@@ -244,7 +244,7 @@ checking. Then run only the test target and module affected by the change, for e
 ```bash
 ./dev.sh test -p vk-core --lib dockerignore::tests
 ./dev.sh test -p vk-core --test exec disconnect_kills_remote_process
-./dev.sh test -p vk-driver --bin vk atop_view::tests
+./dev.sh test -p vk-driver --bin vk lifecycle::tests
 ```
 
 `./dev.sh clippy -p <crate>` runs CI's Clippy gate for one crate. It defaults to

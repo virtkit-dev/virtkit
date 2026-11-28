@@ -12,11 +12,11 @@
 #   ./dev.sh test
 #   ./dev.sh build -p vk-testkit
 #   ./dev.sh check -p vk-core
-#   ./dev.sh clippy -p vk-driver --lib
+#   ./dev.sh clippy -p vk-run --lib
 #   ./dev.sh test -p vk-core dockerignore::tests
 #   ./dev.sh test -p vk-core --lib dockerignore::tests
 #   ./dev.sh test -p vk-core --test exec disconnect_kills_remote_process
-#   ./dev.sh test -p vk-driver --bin vk atop_view::tests
+#   ./dev.sh test -p vk-driver --bin vk lifecycle::tests
 #   ./dev.sh shell
 #   ./dev.sh stop
 #
