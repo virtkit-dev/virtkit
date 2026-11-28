@@ -5,12 +5,16 @@
 # 1. Heartbeats keep a node's last-seen time fresh.
 # 2. A VM started on the host's node shows up among its workloads, and is gone once stopped.
 # 3. A node with no VMs reports none.
+# 4. Each node's Usage page charts its CPU, memory and network over the last hour, and the
+#    disk under a node service's job storage.
 #
 # Run:  VK=./dist/vk tests/fleet-monitoring-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent and the `vk-hub` beside it, KVM with nesting,
-# openssl, and a registry to pull alpine.
+# openssl, curl, and a registry to pull alpine.
 set -euo pipefail
+HUB_UI=1
 . "$(dirname "$0")/fleet/lib.sh"
+command -v curl >/dev/null || { echo "need curl, for the hub's web UI"; exit 2; }
 
 echo "== boot a hub, a node service and a node on this host =="
 fleet_up n1
@@ -64,4 +68,27 @@ echo "== a node with no VMs reports none =="
 [ "$(node_cell "$n1" VMS)" = 0 ] || fail "n1 reports VMs it does not run"
 hub workloads --node "$n1"
 
-echo "PASS: heartbeats and workloads reach the hub"
+echo "== each node's Usage page charts what it reports =="
+# charted <id> <pattern>...: node <id>'s Usage page has every pattern.
+charted() {
+  local id=$1 page p
+  shift
+  page=$(hub_ui "/node/$id?tab=usage") || return 1
+  for p in "$@"; do
+    grep -qF -- "$p" <<<"$page" || return 1
+  done
+}
+charts=('<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (GiB)</figcaption>'
+  'in use <b>' '<figcaption>Network ' 'received <b>' '<path class="s1" d="M')
+for id in "$kvm" "$n1"; do
+  extra=()
+  # The node service's job storage is on its VM's disk; the test host's may be tmpfs.
+  [ "$id" = "$n1" ] && extra=('<figcaption>Disk ' 'read <b>')
+  wait_for 60 charted "$id" "${charts[@]}" "${extra[@]}" || {
+    hub_ui "/node/$id?tab=usage" | grep -o '<figcaption>[^<]*</figcaption>\|<li>.*</li>' || true
+    fail "node $id's Usage page charts too little"
+  }
+  hub_ui "/node/$id?tab=usage" | grep -o '<figcaption>[^<]*</figcaption>' | sed "s/^/$id: /"
+done
+
+echo "PASS: heartbeats, workloads and usage reach the hub"
