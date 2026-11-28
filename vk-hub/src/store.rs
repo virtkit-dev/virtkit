@@ -3582,8 +3582,7 @@ fn display_safe_settings(settings: SettingsReport) -> SettingsReport {
 /// `heartbeat` cut to what an inventory may hold: [`MAX_INVENTORY_ITEMS`] filesystems, and
 /// the memory of at most [`vk_hub_proto::MAX_WORKLOADS`] workloads, each keyed by an ID of
 /// the shape `vk` gives one — anything else is dropped rather than stored for display. Its
-/// usage keeps at most [`vk_hub_proto::MAX_USAGE_DISKS`] disks with a canonical `major:minor`
-/// ID and [`vk_hub_proto::MAX_NICS`] NICs, its boot ID and NIC names display-safe.
+/// usage is bounded by [`bound_usage`].
 fn bound_heartbeat(mut heartbeat: Heartbeat) -> Heartbeat {
     heartbeat.storage.truncate(MAX_INVENTORY_ITEMS);
     let mem = std::mem::take(&mut heartbeat.workload_mem_bytes);
@@ -3593,19 +3592,40 @@ fn bound_heartbeat(mut heartbeat: Heartbeat) -> Heartbeat {
         .take(vk_hub_proto::MAX_WORKLOADS)
         .collect();
     if let Some(usage) = heartbeat.usage.as_mut() {
-        usage.boot_id = vk_hub_proto::display_safe(&usage.boot_id);
-        if let Some(disks) = usage.disks.as_mut() {
-            disks.retain(|d| is_device_number(&d.device));
-            disks.truncate(vk_hub_proto::MAX_USAGE_DISKS);
-        }
-        if let Some(nics) = usage.nics.as_mut() {
-            nics.truncate(vk_hub_proto::MAX_NICS);
-            for nic in nics {
-                nic.name = vk_hub_proto::display_safe(&nic.name);
-            }
-        }
+        bound_usage(usage);
     }
     heartbeat
+}
+
+/// Keep at most [`vk_hub_proto::MAX_USAGE_DISKS`] disks with a canonical `major:minor` ID and
+/// [`vk_hub_proto::MAX_NICS`] NICs in `usage`, and make its boot ID and NIC names
+/// display-safe. A device ID or NIC name listed twice, as reported or once display-safe, is
+/// dropped altogether: which counters are whose is unknown.
+pub(crate) fn bound_usage(usage: &mut vk_hub_proto::Usage) {
+    usage.boot_id = vk_hub_proto::display_safe(&usage.boot_id);
+    if let Some(disks) = usage.disks.as_mut() {
+        disks.retain(|d| is_device_number(&d.device));
+        unique(disks, |d| &d.device);
+        disks.truncate(vk_hub_proto::MAX_USAGE_DISKS);
+        disks.shrink_to_fit();
+    }
+    if let Some(nics) = usage.nics.as_mut() {
+        nics.truncate(vk_hub_proto::MAX_NICS);
+        for nic in nics.iter_mut() {
+            nic.name = vk_hub_proto::display_safe(&nic.name);
+        }
+        unique(nics, |n| &n.name);
+        nics.shrink_to_fit();
+    }
+}
+
+/// `items` without those whose `key` another one shares.
+fn unique<T>(items: &mut Vec<T>, key: impl Fn(&T) -> &str) {
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    for item in items.iter() {
+        *seen.entry(key(item).to_string()).or_default() += 1;
+    }
+    items.retain(|item| seen.get(key(item)) == Some(&1));
 }
 
 /// Whether `s` is a device number as a node names a block device: `major:minor`, both plain
@@ -3932,7 +3952,10 @@ mod tests {
             device: device.into(),
             ..Default::default()
         };
-        let mut disks = vec![disk("8:1"); vk_hub_proto::MAX_USAGE_DISKS + 5];
+        let many = vk_hub_proto::MAX_USAGE_DISKS + 5;
+        // Two disks under one ID: which counters are whose is unknown.
+        let mut disks = vec![disk("8:1"), disk("8:1")];
+        disks.extend((2..2 + many).map(|i| disk(&format!("8:{i}"))));
         for bad in [
             "8",
             "8:",
@@ -3946,16 +3969,19 @@ mod tests {
         ] {
             disks.insert(0, disk(bad));
         }
-        let nic = vk_hub_proto::NicCounters {
-            name: "eno\u{1b}[2J1".into(),
+        let nic = |name: &str| vk_hub_proto::NicCounters {
+            name: name.into(),
             ..Default::default()
         };
+        // Two NICs one name once display-safe.
+        let mut nics = vec![nic("eth0"), nic("eth\u{1b}0")];
+        nics.extend((0..vk_hub_proto::MAX_NICS + 5).map(|i| nic(&format!("eno\u{1b}[2J{i}"))));
         let heartbeat = Heartbeat {
             usage: Some(vk_hub_proto::Usage {
                 boot_id: "b\u{202e}oot".into(),
                 boottime_ms: 1,
                 disks: Some(disks),
-                nics: Some(vec![nic; vk_hub_proto::MAX_NICS + 5]),
+                nics: Some(nics),
                 ..Default::default()
             }),
             ..Heartbeat::default()
@@ -3963,11 +3989,22 @@ mod tests {
         let usage = bound_heartbeat(heartbeat.clone()).usage.unwrap();
         assert_eq!(usage.boot_id, "boot");
         let disks = usage.disks.unwrap();
-        assert_eq!(disks.len(), vk_hub_proto::MAX_USAGE_DISKS);
-        assert!(disks.iter().all(|d| d.device == "8:1"));
-        let nics = usage.nics.unwrap();
-        assert_eq!(nics.len(), vk_hub_proto::MAX_NICS);
-        assert!(nics.iter().all(|n| n.name == "eno[2J1"));
+        let devices: Vec<String> = disks.iter().map(|d| d.device.clone()).collect();
+        let want: Vec<String> = (2..2 + vk_hub_proto::MAX_USAGE_DISKS)
+            .map(|i| format!("8:{i}"))
+            .collect();
+        assert_eq!(devices, want);
+        assert_eq!(disks.capacity(), disks.len());
+        let names: Vec<&str> = usage
+            .nics
+            .iter()
+            .flatten()
+            .map(|n| n.name.as_str())
+            .collect();
+        let want: Vec<String> = (0..vk_hub_proto::MAX_NICS - 2)
+            .map(|i| format!("eno[2J{i}"))
+            .collect();
+        assert_eq!(names, want);
 
         let db = Db::open_memory().unwrap();
         let (token, _) = db.create_token(DAY, "uid 0", 0).unwrap();

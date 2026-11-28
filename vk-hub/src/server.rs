@@ -204,6 +204,8 @@ pub struct Hub {
     pub(crate) media_uploads: Arc<Semaphore>,
     /// The one install medium rename let run at a time ([`crate::media::rename`]).
     pub(crate) media_renames: Semaphore,
+    /// Each node's last hour of usage.
+    pub(crate) usage: crate::usage::Usages,
 }
 
 /// One node's open session.
@@ -292,6 +294,7 @@ impl Hub {
             runner_tokens: crate::relays::RunnerTokens::default(),
             media_uploads: Arc::new(Semaphore::new(1)),
             media_renames: Semaphore::new(1),
+            usage: crate::usage::Usages::default(),
         }
     }
 
@@ -630,12 +633,44 @@ impl Hub {
     }
 
     /// End `node_id`'s session, if it has one, as revoked. The caller has removed the node.
+    /// Its usage goes too.
     pub(crate) fn revoke(&self, node_id: &str) {
-        if let Some(live) = self.lock_live().remove(node_id) {
+        let ended = {
+            // Under the sessions' lock, so a heartbeat its session is taking cannot bring the
+            // usage back ([`Hub::record_usage`]).
+            let mut live = self.lock_live();
+            self.usage.forget(node_id);
+            live.remove(node_id)
+        };
+        if let Some(live) = ended {
             live.ending.revoked.store(true, Ordering::Relaxed);
             live.ending.notify.notify_one();
         }
         self.changed(node_id);
+    }
+
+    /// Take the usage counters out of `heartbeat`, received now by `session` of `node_id`, and
+    /// record them if the session is still the node's.
+    pub(crate) fn record_usage(
+        &self,
+        node_id: &str,
+        session: u64,
+        heartbeat: &mut vk_hub_proto::Heartbeat,
+    ) {
+        let Some(mut usage) = heartbeat.usage.take() else {
+            return;
+        };
+        crate::store::bound_usage(&mut usage);
+        let gauges = crate::usage::Gauges {
+            mem_available_mib: heartbeat.mem_available_mib,
+            admission: heartbeat.admission.clone(),
+        };
+        let at = Instant::now();
+        let live = self.lock_live();
+        if live.get(node_id).is_some_and(|l| l.session == session) {
+            self.usage
+                .record(node_id, usage, gauges, at, self.heartbeat);
+        }
     }
 
     /// Note that `session` heard from its node.

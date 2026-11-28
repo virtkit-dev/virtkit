@@ -969,6 +969,57 @@ async fn the_latest_of_reports_past_the_rate_is_stored() {
     .await;
 }
 
+/// A heartbeat held back from the node's row still counts toward its usage, and a removed
+/// node's usage goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_heartbeat_counts_toward_usage_until_the_node_is_removed() {
+    let (addr, hub) = start().await;
+    let key = keypair();
+    let node_id = enrolled(addr, &hub, &key).await;
+    let mut ws = dial(addr).await;
+    assert!(matches!(
+        open(&mut ws, &node_id, &"14".repeat(16), &key).await,
+        HubMsg::Welcome { .. }
+    ));
+    for n in 0..3 {
+        let heartbeat = Heartbeat {
+            mem_available_mib: Some(n),
+            usage: Some(vk_hub_proto::Usage {
+                boot_id: "b".into(),
+                boottime_ms: 1 + n * server::HEARTBEAT.as_millis() as u64,
+                ..Default::default()
+            }),
+            ..Heartbeat::default()
+        };
+        send(&mut ws, &NodeMsg::Heartbeat(heartbeat)).await;
+    }
+    eventually(|| hub.usage.samples(&node_id, std::time::Instant::now()).len() == 3).await;
+    let mem: Vec<_> = (hub
+        .usage
+        .samples(&node_id, std::time::Instant::now())
+        .iter())
+    .map(|s| s.mem_available_mib)
+    .collect();
+    assert_eq!(mem, [Some(0), Some(1), Some(2)]);
+    eventually(|| {
+        hub.db
+            .node(&node_id)
+            .unwrap()
+            .is_some_and(|row| row.heartbeat.is_some())
+    })
+    .await;
+    let row = hub.db.node(&node_id).unwrap().unwrap();
+    assert_eq!(row.heartbeat.unwrap().usage, None);
+
+    assert!(hub.db.remove_node(&node_id, "uid 0", now_secs()).unwrap());
+    hub.revoke(&node_id);
+    assert!(
+        hub.usage
+            .samples(&node_id, std::time::Instant::now())
+            .is_empty()
+    );
+}
+
 /// Enrollment reads every hex field as lowercase only, so a key has one spelling to pin.
 #[tokio::test(flavor = "multi_thread")]
 async fn enrollment_takes_lowercase_hex_only() {

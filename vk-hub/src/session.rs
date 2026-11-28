@@ -507,7 +507,12 @@ async fn serve(
                         names_registry = true;
                         Some(Write::Inventory(inventory, pace.inventory_durable(now)))
                     }
-                    NodeMsg::Heartbeat(heartbeat) => pace.heartbeat(heartbeat, now).map(|h| Write::Heartbeat(h, now)),
+                    NodeMsg::Heartbeat(mut heartbeat) => {
+                        // Usage is taken before writes are paced: a heartbeat held back
+                        // counts as much as one stored.
+                        hub.record_usage(&node.id, session, &mut heartbeat);
+                        pace.heartbeat(heartbeat, now).map(|h| Write::Heartbeat(h, now))
+                    }
                     NodeMsg::Report(r) if node.version < STEERING => {
                         pace.report(r.without_steering(), now).map(Write::Report)
                     }

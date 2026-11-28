@@ -56,6 +56,7 @@ mod tokens;
 mod tools;
 mod ui;
 mod update;
+mod usage;
 mod workloads;
 
 use config::HubConfig;
