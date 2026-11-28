@@ -3181,6 +3181,21 @@ enum Cmd {
 /// runtime — so dispatching them inside a `#[tokio::main]` runtime panics with
 /// "Cannot start a runtime from within a runtime". The CLI proper runs on the runtime
 /// [`on_runtime`] enters.
+/// Should this invocation daemonize? True for `vk run --detach`, and for the `vk dev`
+/// actions that boot the environment and so leave it running behind them.
+///
+/// Decided on the parsed command line rather than on raw argv: a global flag before the
+/// action (`vk --config x.toml dev up`) does not hide it, and `--help`/`--version` never
+/// reach here at all — clap answers those and exits before the fork.
+fn wants_detach(cmd: &Cmd) -> bool {
+    match cmd {
+        // Parsed, so a `--detach` after `--` is the guest's own argument and not this flag.
+        Cmd::Run { detach, .. } => *detach,
+        Cmd::Dev(dev) => dev.boots(),
+        _ => false,
+    }
+}
+
 fn main() -> ExitCode {
     // Raise this process's soft open-file limit toward its hard cap (≤1M) before anything
     // else: vk serves each guest's virtio-fs shares in-process (libkrun's built-in fs opens
@@ -3234,8 +3249,8 @@ fn main() -> ExitCode {
     // ready. The fork must precede the Tokio runtime (forking a live multi-threaded runtime
     // is undefined behavior): the child continues as the background daemon, the parent
     // supervises the foreground build/boot.
-    if detach::wants_detach(&cli.cmd)
-        && let detach::Forked::Parent { code, ok } = detach::fork()
+    if wants_detach(&cli.cmd)
+        && let detach::Forked::Parent { code, ok } = detach::fork(vms::own_start_ticks())
     {
         // For `vk dev` the boot is only the first half: the parent is released the moment
         // the guest is ready, which is where the steps *around* the boot belong — the child
@@ -9914,5 +9929,66 @@ mod tests {
         let cli =
             Cli::try_parse_from(["vk", "cp", "--service", "win", "a.txt", ":C:/a.txt"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Cp { service: Some(s), .. } if s == "win"));
+    }
+
+    /// What `main` decides on, for the argv given: the parse the fork reads.
+    fn wants_detach(parts: &[&str]) -> bool {
+        super::wants_detach(&Cli::parse_from(parts).cmd)
+    }
+
+    /// `-q` before the command quiets the run; after `--` it is the guest command's.
+    #[test]
+    fn quiet_is_taken_only_before_the_command() {
+        let quiet = |parts: &[&str]| match Cli::parse_from(parts).cmd {
+            Cmd::Run { quiet, .. } => quiet,
+            _ => unreachable!(),
+        };
+        assert!(quiet(&["vk", "run", "-q", "--", "true"]));
+        assert!(quiet(&["vk", "run", "--quiet"]));
+        assert!(!quiet(&["vk", "run", "--", "grep", "-q", "x"]));
+    }
+
+    #[test]
+    fn detach_before_double_dash_is_honored() {
+        assert!(wants_detach(&["vk", "run", "--detach"]));
+        assert!(wants_detach(&["vk", "run", "--detach", "--", "sleep", "1"]));
+        assert!(wants_detach(&[
+            "vk", "run", "--ssh", "--detach", "--", "sh"
+        ]));
+    }
+
+    #[test]
+    fn detach_after_double_dash_is_a_guest_arg() {
+        assert!(!wants_detach(&["vk", "run", "--", "cmd", "--detach"]));
+        assert!(!wants_detach(&["vk", "run", "--", "--detach"]));
+    }
+
+    #[test]
+    fn only_the_run_subcommand_detaches() {
+        // No other command has the flag at all — clap refuses `vk build --detach` before
+        // this is consulted — so what is left to check is that a plain `run` does not.
+        assert!(!wants_detach(&["vk", "build"]));
+        assert!(!wants_detach(&["vk", "run", "alpine"]));
+    }
+
+    #[test]
+    fn a_dev_boot_detaches_behind_any_global_flag() {
+        // A global flag of `vk` or of `vk dev`, before the action, must not hide it from
+        // the scan that reads off the parse.
+        assert!(wants_detach(&["vk", "dev", "shell"]));
+        assert!(wants_detach(&["vk", "--config", "/x.toml", "dev", "shell"]));
+        assert!(wants_detach(&[
+            "vk",
+            "dev",
+            "--workspace",
+            "/w",
+            "--freshness",
+            "reuse",
+            "exec",
+            "--",
+            "ls"
+        ]));
+        // `--workspace up` names a directory, not the action.
+        assert!(!wants_detach(&["vk", "dev", "--workspace", "up", "status"]));
     }
 }

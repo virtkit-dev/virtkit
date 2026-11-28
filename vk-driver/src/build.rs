@@ -147,7 +147,7 @@ pub fn set_tuning(build: &crate::config::Build) {
     *BUILD_MEM.lock().unwrap() = build.mem.clone();
     // The scheduling priority a build's guests, helpers and worker threads start at, which
     // the same `[build]` section configures.
-    crate::prio::set_policy(build);
+    crate::prio::set_policy(build.nice, build.ionice);
 }
 
 /// `MemTotal` for the host-memory gate to measure against, or `None` when there is no gate:

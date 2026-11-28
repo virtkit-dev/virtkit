@@ -165,21 +165,6 @@ pub enum Forked {
     Child,
 }
 
-/// Should this invocation daemonize? True for `vk run --detach`, and for the `vk dev`
-/// actions that boot the environment and so leave it running behind them.
-///
-/// Decided on the parsed command line rather than on raw argv: a global flag before the
-/// action (`vk --config x.toml dev up`) does not hide it, and `--help`/`--version` never
-/// reach here at all — clap answers those and exits before the fork.
-pub fn wants_detach(cmd: &crate::Cmd) -> bool {
-    match cmd {
-        // Parsed, so a `--detach` after `--` is the guest's own argument and not this flag.
-        crate::Cmd::Run { detach, .. } => *detach,
-        crate::Cmd::Dev(dev) => dev.boots(),
-        _ => false,
-    }
-}
-
 extern "C" fn forward_term(_sig: libc::c_int) {
     let pid = CHILD_PID.load(Ordering::Relaxed);
     if pid > 0 {
@@ -194,11 +179,12 @@ extern "C" fn forward_term(_sig: libc::c_int) {
 /// running) or the child exits first (→ mirror its status, so a build/boot failure surfaces
 /// in the foreground). Both share the foreground group, so the terminal delivers Ctrl-C /
 /// Ctrl-Z to the child directly and the parent reacts to them by default. A failed pipe/fork
-/// degrades to a foreground run.
-pub fn fork() -> Forked {
+/// degrades to a foreground run. `own_start_ticks` is this process's start time, from procfs,
+/// recorded beside its pid for the child's [`parent`].
+pub fn fork(own_start_ticks: Option<u64>) -> Forked {
     // Before the fork, so both sides end up with the same value in their own memory.
     let _ = boot_nonce();
-    let parent = (std::process::id(), crate::vms::own_start_ticks());
+    let parent = (std::process::id(), own_start_ticks);
     let mut fds = [0 as RawFd; 2];
     // SAFETY: called from `main` before any thread or Tokio runtime exists.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -361,8 +347,6 @@ fn open_log(log: Option<&Path>) -> RawFd {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
-
     /// A failing readiness hook still runs only once.
     #[test]
     fn what_waits_for_readiness_runs_then_and_once() {
@@ -377,66 +361,5 @@ mod tests {
         assert!(e.to_string().contains("could not publish it"), "{e}");
         super::run_before_ready().unwrap();
         assert_eq!(RAN.load(Ordering::Relaxed), 1);
-    }
-
-    /// What `main` decides on, for the argv given: the parse the fork reads.
-    fn wants_detach(parts: &[&str]) -> bool {
-        super::wants_detach(&crate::Cli::parse_from(parts).cmd)
-    }
-
-    /// `-q` before the command quiets the run; after `--` it is the guest command's.
-    #[test]
-    fn quiet_is_taken_only_before_the_command() {
-        let quiet = |parts: &[&str]| match crate::Cli::parse_from(parts).cmd {
-            crate::Cmd::Run { quiet, .. } => quiet,
-            _ => unreachable!(),
-        };
-        assert!(quiet(&["vk", "run", "-q", "--", "true"]));
-        assert!(quiet(&["vk", "run", "--quiet"]));
-        assert!(!quiet(&["vk", "run", "--", "grep", "-q", "x"]));
-    }
-
-    #[test]
-    fn detach_before_double_dash_is_honored() {
-        assert!(wants_detach(&["vk", "run", "--detach"]));
-        assert!(wants_detach(&["vk", "run", "--detach", "--", "sleep", "1"]));
-        assert!(wants_detach(&[
-            "vk", "run", "--ssh", "--detach", "--", "sh"
-        ]));
-    }
-
-    #[test]
-    fn detach_after_double_dash_is_a_guest_arg() {
-        assert!(!wants_detach(&["vk", "run", "--", "cmd", "--detach"]));
-        assert!(!wants_detach(&["vk", "run", "--", "--detach"]));
-    }
-
-    #[test]
-    fn only_the_run_subcommand_detaches() {
-        // No other command has the flag at all — clap refuses `vk build --detach` before
-        // this is consulted — so what is left to check is that a plain `run` does not.
-        assert!(!wants_detach(&["vk", "build"]));
-        assert!(!wants_detach(&["vk", "run", "alpine"]));
-    }
-
-    #[test]
-    fn a_dev_boot_detaches_behind_any_global_flag() {
-        // A global flag of `vk` or of `vk dev`, before the action, must not hide it from
-        // the scan that reads off the parse.
-        assert!(wants_detach(&["vk", "dev", "shell"]));
-        assert!(wants_detach(&["vk", "--config", "/x.toml", "dev", "shell"]));
-        assert!(wants_detach(&[
-            "vk",
-            "dev",
-            "--workspace",
-            "/w",
-            "--freshness",
-            "reuse",
-            "exec",
-            "--",
-            "ls"
-        ]));
-        // `--workspace up` names a directory, not the action.
-        assert!(!wants_detach(&["vk", "dev", "--workspace", "up", "status"]));
     }
 }

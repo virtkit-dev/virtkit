@@ -314,4 +314,32 @@ mod tests {
         assert_eq!(live_driver(&dir), None, "gone once it exits");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// The node reads prepare's activity with the stage. Nested reports restore the outer
+    /// activity when they end; the last report removes the file.
+    #[test]
+    fn an_activity_reaches_the_node_and_goes() {
+        use vk_hub_proto::dispatch::Activity;
+        let dir = std::env::temp_dir().join(format!("vk-activity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = crate::activity::Sink::new(Some(dir.join(ACTIVITY)));
+        let building = Activity::Building {
+            image: "docker/wab/Dockerfile#builder".into(),
+        };
+        let pulling = Activity::Pulling {
+            image: "cache".into(),
+        };
+        let outer = sink.say(building.clone());
+        assert_eq!(read_activity(&dir), Some(building.clone()));
+        let inner = sink.say(pulling.clone());
+        assert_eq!(read_activity(&dir), Some(pulling.clone()));
+        drop(inner);
+        assert_eq!(read_activity(&dir), Some(building));
+        outer.change(pulling.clone());
+        assert_eq!(read_activity(&dir), Some(pulling));
+        drop(outer);
+        assert_eq!(read_activity(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

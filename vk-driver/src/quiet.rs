@@ -58,7 +58,7 @@ pub(crate) struct Held(Arc<Mutex<VecDeque<String>>>);
 
 impl Held {
     /// The progress sink that holds each line, dropping the oldest past [`HELD_LINES`].
-    pub(crate) fn sink(&self) -> crate::build::ProgressSink {
+    pub(crate) fn sink(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
         let lines = Arc::clone(&self.0);
         Arc::new(move |line: &str| {
             let mut lines = lines.lock().unwrap();

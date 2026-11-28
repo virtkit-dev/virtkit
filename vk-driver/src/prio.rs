@@ -38,6 +38,21 @@
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
+/// `[build] ionice`: the I/O priority class a build's work runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum IoNice {
+    /// The ordinary class, at its lowest level: the build still gets its turn, behind
+    /// everything asking at the default level.
+    #[default]
+    BestEffort,
+    /// Only when nothing else wants the disk. The most a desktop can be spared, and the
+    /// most a build can be starved by one.
+    Idle,
+    /// Leave the I/O priority as inherited.
+    None,
+}
+
 /// `[build] nice`: how much a build's threads and children raise their nice value over the
 /// driver's own, capped at the kernel's 19. 0 = leave scheduling priority alone.
 static NICE: AtomicI32 = AtomicI32::new(0);
@@ -95,23 +110,19 @@ impl Prio {
     }
 }
 
-/// Read the host's `[build]` priority policy. Called once from [`crate::build::set_tuning`],
-/// before any build starts; a plain store rather than a `OnceLock` so the re-exec'd
-/// `gitlab supervise` and the tests can set it again.
-pub(crate) fn set_policy(build: &crate::config::Build) {
+/// Take the host's `[build]` priority policy, its `nice` and `ionice`. Called once from
+/// `build::set_tuning`, before any build starts; a plain store rather than a `OnceLock` so
+/// the re-exec'd `gitlab supervise` and the tests can set it again.
+pub(crate) fn set_policy(nice: Option<u8>, ionice: Option<IoNice>) {
     NICE.store(
-        i32::from(build.nice.unwrap_or(DEFAULT_NICE)).min(NICE_MAX),
+        i32::from(nice.unwrap_or(DEFAULT_NICE)).min(NICE_MAX),
         Ordering::Relaxed,
     );
-    IOPRIO.store(
-        ioprio_word(build.ionice.unwrap_or_default()),
-        Ordering::Relaxed,
-    );
+    IOPRIO.store(ioprio_word(ionice.unwrap_or_default()), Ordering::Relaxed);
 }
 
 /// The raw priority word a `[build] ionice` class asks for.
-fn ioprio_word(io: crate::config::IoNice) -> u32 {
-    use crate::config::IoNice;
+fn ioprio_word(io: IoNice) -> u32 {
     match io {
         IoNice::None => 0,
         IoNice::BestEffort => (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | IOPRIO_BE_LOWEST,
@@ -231,14 +242,6 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn policy(nice: Option<u8>, ionice: crate::config::IoNice) -> crate::config::Build {
-        crate::config::Build {
-            nice,
-            ionice: Some(ionice),
-            ..Default::default()
-        }
-    }
-
     /// The nice value `pid` runs at (0 = the calling thread), straight from the kernel. -1 is
     /// both an error and a legitimate nice value, so errno is what tells them apart.
     fn nice_of(pid: u32) -> i32 {
@@ -280,7 +283,7 @@ mod tests {
     #[test]
     fn a_build_child_is_niced_and_a_normal_one_is_not() {
         let _serial = serial();
-        set_policy(&policy(Some(7), crate::config::IoNice::Idle));
+        set_policy(Some(7), Some(IoNice::Idle));
         let ours = nice_of(0);
 
         for (prio, want) in [
@@ -306,7 +309,7 @@ mod tests {
     #[test]
     fn a_zero_policy_defers_nothing() {
         let _serial = serial();
-        set_policy(&policy(Some(0), crate::config::IoNice::None));
+        set_policy(Some(0), Some(IoNice::None));
         let ours = nice_of(0);
         let child = sleeper(Prio::Build);
         assert_eq!(nice_of(child.id()), ours);
@@ -318,7 +321,7 @@ mod tests {
     #[test]
     fn a_deferred_thread_passes_its_priority_to_the_threads_it_spawns() {
         let _serial = serial();
-        set_policy(&policy(Some(5), crate::config::IoNice::BestEffort));
+        set_policy(Some(5), Some(IoNice::BestEffort));
         let ours = nice_of(0);
         // In a thread of its own: the nice value cannot be lowered again, so the test must
         // not leave the harness's own thread deferred.
@@ -343,7 +346,7 @@ mod tests {
     #[test]
     fn the_shared_spawner_does_not_carry_a_build_priority_to_a_normal_helper() {
         let _serial = serial();
-        set_policy(&policy(Some(9), crate::config::IoNice::Idle));
+        set_policy(Some(9), Some(IoNice::Idle));
         let ours = nice_of(0);
         // What `build::run_dag` does before it spawns a worker, and the whole reason the
         // helpers below come out at the priority they do. Also what `lower_this_thread`
@@ -376,14 +379,14 @@ mod tests {
     #[test]
     fn the_increment_is_relative_and_capped() {
         let _serial = serial();
-        set_policy(&policy(Some(200), crate::config::IoNice::None));
+        set_policy(Some(200), Some(IoNice::None));
         assert_eq!(
             NICE.load(Ordering::Relaxed),
             NICE_MAX,
             "clamped to the ceiling"
         );
 
-        set_policy(&policy(Some(4), crate::config::IoNice::None));
+        set_policy(Some(4), Some(IoNice::None));
         let already = std::thread::spawn(|| {
             // Stand in for a `vk` launched under `nice 15`.
             // SAFETY: sets only this thread's own nice value.
@@ -400,7 +403,7 @@ mod tests {
     #[test]
     fn the_default_policy_defers_the_build() {
         let _serial = serial();
-        set_policy(&crate::config::Build::default());
+        set_policy(None, None);
         assert_eq!(NICE.load(Ordering::Relaxed), i32::from(DEFAULT_NICE));
         assert_eq!(
             IOPRIO.load(Ordering::Relaxed),

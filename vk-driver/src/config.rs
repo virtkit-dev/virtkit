@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub use crate::prio::IoNice;
+
 pub const DEFAULT_PATH: &str = "/etc/virtkit/config.toml";
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -191,21 +193,6 @@ pub struct Build {
     /// no credential of its own ([`crate::build::cache_registry`]). Never read from a config.
     #[serde(skip)]
     pub(crate) node_access: Option<crate::node::registry_access::Source>,
-}
-
-/// `[build] ionice`: the I/O priority class a build's work runs in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum IoNice {
-    /// The ordinary class, at its lowest level: the build still gets its turn, behind
-    /// everything asking at the default level.
-    #[default]
-    BestEffort,
-    /// Only when nothing else wants the disk. The most a desktop can be spared, and the
-    /// most a build can be starved by one.
-    Idle,
-    /// Leave the I/O priority as inherited.
-    None,
 }
 
 /// Memory admission for CI jobs. A runner takes as many jobs as its `concurrent` limit
