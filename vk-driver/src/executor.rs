@@ -408,8 +408,10 @@ async fn report_resource_usage(ctx: &JobCtx) {
         );
     }
     if let Some(pid) = crate::vm::live_supervisor_pid(ctx)
-        && let Some(usage) = crate::usage::tree(pid)
-            .map(|u| u.with_network(&ctx.net_bytes_log()).with_overlay(overlay))
+        && let Some(usage) = crate::usage::tree(pid).map(|u| {
+            u.with_network(crate::egress_report::read_net_bytes(&ctx.net_bytes_log()))
+                .with_overlay(overlay)
+        })
     {
         eprintln!("{}", usage.summary("job"));
         // Recorded before it is summarised, so the line below counts this run too, and in the

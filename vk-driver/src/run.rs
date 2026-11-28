@@ -3435,7 +3435,9 @@ async fn build_and_boot(
     if let Some(usage) = meter.read() {
         crate::quiet::enote!(
             "{}",
-            usage.with_network(&work.join(NET_BYTES)).summary("run")
+            usage
+                .with_network(crate::egress_report::read_net_bytes(&work.join(NET_BYTES)))
+                .summary("run")
         );
     }
     result
@@ -4393,7 +4395,9 @@ async fn compose_up(
     if let Some(usage) = meter.read() {
         crate::quiet::enote!(
             "{}",
-            usage.with_network(&work.join(NET_BYTES)).summary("run")
+            usage
+                .with_network(crate::egress_report::read_net_bytes(&work.join(NET_BYTES)))
+                .summary("run")
         );
     }
     Ok(())

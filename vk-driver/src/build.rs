@@ -1353,7 +1353,9 @@ fn build_backend(inputs: Vec<PlanInput>, opts: &Options, microvm: bool) -> Resul
         // The egress figure comes from the stage switches, which publish into the channels
         // this reads before removing the scratch — a build's guests are gone by now, and each was
         // stopped rather than killed so nothing it carried went unpublished.
-        let usage = usage.with_network(&channels.join(crate::run::NET_BYTES));
+        let usage = usage.with_network(crate::egress_report::read_net_bytes(
+            &channels.join(crate::run::NET_BYTES),
+        ));
         crate::quiet::enote!("{}", usage.summary("build"));
     }
     // After the dashboard froze, so it is safe to print.
@@ -1832,7 +1834,9 @@ pub fn build_units(units: Vec<BuildUnit>, opts: &Options) -> Result<HashMap<Stri
     drop(mv);
     // What the whole fleet build cost the host (see build_backend's counterpart).
     if let Some(usage) = meter.read() {
-        let usage = usage.with_network(&channels.join(crate::run::NET_BYTES));
+        let usage = usage.with_network(crate::egress_report::read_net_bytes(
+            &channels.join(crate::run::NET_BYTES),
+        ));
         crate::quiet::enote!("{}", usage.summary("build"));
     }
     // After the dashboard froze, so it is safe to print.

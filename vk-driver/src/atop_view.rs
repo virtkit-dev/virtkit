@@ -1276,15 +1276,18 @@ mod tests {
             .unwrap()
             .write_all(&text.as_bytes()[split..])
             .unwrap();
-        crate::atop::compress_log(&dir, u64::MAX).unwrap();
-        assert!(!path.exists());
+        // As `atop::compress_log` does: the zstd copy beside it, then the plain log unlinked.
+        let packed = dir.join("atop.log.zst");
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&packed, zstd::encode_all(&whole[..], 9).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
         assert_eq!(
             tail.read().unwrap().len(),
             2,
             "the rest, from the unlinked file"
         );
 
-        let mut finished = Tail::open(&dir.join(crate::atop::LOG_ZST_NAME)).unwrap();
+        let mut finished = Tail::open(&packed).unwrap();
         assert!(!finished.grows(), "a compressed log is not followed");
         assert_eq!(finished.read().unwrap().len(), 3);
         assert!(finished.read().unwrap().is_empty(), "and read once");

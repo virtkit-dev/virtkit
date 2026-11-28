@@ -40,7 +40,22 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use crate::config::NumaMode;
+/// `[numa] mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NumaMode {
+    /// Place each VM on the emptiest node it fits on — by the admission ledger for a CI job
+    /// on a host that has one, else by the nodes' live free memory — and interleave one that
+    /// fits nowhere.
+    #[default]
+    Auto,
+    /// Place nothing; the kernel decides, as it did before.
+    Off,
+    /// Interleave every VM across all nodes, choosing none. For a host whose VMs are all
+    /// larger than a node, or one where the per-node accounting cannot be trusted because
+    /// something outside virtkit is taking the memory.
+    Interleave,
+}
 
 /// Where the kernel publishes the node topology.
 const SYSFS: &str = "/sys/devices/system/node";

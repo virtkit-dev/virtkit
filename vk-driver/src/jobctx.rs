@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::admit::JOB_DIGEST_HEX;
 use crate::config::Config;
 
 pub struct JobCtx {
@@ -705,11 +706,6 @@ fn job_component(raw: &str) -> String {
         .collect();
     format!("{}-{short}", path_component(raw, "job"))
 }
-
-/// How many hex characters [`job_component`] appends. Named because the report that reads
-/// these directories back has to take the same number off again (see `admit::readable_job`),
-/// and a digest that grew without the reader knowing would print raw directory names.
-pub(crate) const JOB_DIGEST_HEX: usize = 32;
 
 /// One safe path component out of free text: a job name can be anything (`test:unit 1/3`),
 /// so everything outside a plain filename becomes `_`, leading dots go, and a long name is

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub use crate::numa::NumaMode;
 pub use crate::prio::IoNice;
 
 pub const DEFAULT_PATH: &str = "/etc/virtkit/config.toml";
@@ -494,23 +495,6 @@ impl From<ByteSize> for String {
 #[serde(deny_unknown_fields, default)]
 pub struct Numa {
     pub mode: NumaMode,
-}
-
-/// `[numa] mode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum NumaMode {
-    /// Place each VM on the emptiest node it fits on — by the admission ledger for a CI job
-    /// on a host that has one, else by the nodes' live free memory — and interleave one that
-    /// fits nowhere.
-    #[default]
-    Auto,
-    /// Place nothing; the kernel decides, as it did before.
-    Off,
-    /// Interleave every VM across all nodes, choosing none. For a host whose VMs are all
-    /// larger than a node, or one where the per-node accounting cannot be trusted because
-    /// something outside virtkit is taking the memory.
-    Interleave,
 }
 
 /// `[node]` — what `vk node` tells a fleet hub about this host that it cannot measure, and

@@ -73,14 +73,12 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Fold in what the switch at `bytes_log` forwarded. Separate from the rest because the
-    /// egress is measured by another process entirely: neither `getrusage` nor `/proc` can
-    /// say what it carried, only the switch that carried it.
-    pub fn with_network(self, bytes_log: &std::path::Path) -> Usage {
-        Usage {
-            network: crate::egress_report::read_net_bytes(bytes_log),
-            ..self
-        }
+    /// Fold in what the switch forwarded, `(sent, received)` as its byte log reads
+    /// (`egress_report::read_net_bytes`). Separate from the rest because the egress is
+    /// measured by another process entirely: neither `getrusage` nor `/proc` can say what it
+    /// carried, only the switch that carried it.
+    pub fn with_network(self, network: Option<(u64, u64)>) -> Usage {
+        Usage { network, ..self }
     }
 
     /// Fold in the guest's writable-layer mark, for the same reason [`Usage::with_network`]

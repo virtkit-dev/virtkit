@@ -1662,6 +1662,11 @@ fn jobs_of(root: &Path, dir: &Path, project: &str) -> Vec<JobUsage> {
     jobs
 }
 
+/// How many hex characters `jobctx::job_component` appends to a job's directory name. Named
+/// because [`readable_job`] has to take the same number off again, and a digest that grew
+/// without the reader knowing would print raw directory names.
+pub(crate) const JOB_DIGEST_HEX: usize = 32;
+
 /// A job directory's readable half and the digest that follows it: two job names can reduce
 /// to the same readable half — `deploy:prod` and `deploy prod` both key on `deploy_prod` —
 /// and it is the digest that keeps their histories apart, so a report showing one row per
@@ -1669,8 +1674,7 @@ fn jobs_of(root: &Path, dir: &Path, project: &str) -> Vec<JobUsage> {
 pub(crate) fn readable_job(component: &str) -> (String, String) {
     match component.rsplit_once('-') {
         Some((name, digest))
-            if digest.len() == crate::jobctx::JOB_DIGEST_HEX
-                && digest.chars().all(|c| c.is_ascii_hexdigit()) =>
+            if digest.len() == JOB_DIGEST_HEX && digest.chars().all(|c| c.is_ascii_hexdigit()) =>
         {
             (name.to_string(), digest.to_string())
         }
