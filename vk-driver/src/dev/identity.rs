@@ -3,13 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
 
 use crate::dev::plan::{HookPlan, Plan, Source};
 
 use super::hooks::stamped;
 use super::session::running_vm;
 use super::{GENERATION_MARKER, Identity};
+use crate::devstate::compose_fingerprints;
+pub(super) use crate::devstate::{COMPOSE_SNAPSHOT, sha256_hex};
 
 /// What this `vk` records as an environment's creator: what `vk --version` prints.
 pub(super) fn own_version() -> String {
@@ -529,17 +530,6 @@ fn compose_source(plan: &Plan) -> Option<&Path> {
     }
 }
 
-/// `<state-dir>/compose-booted.json`: the compose fingerprints of the text a boot's `vk run`
-/// loaded (see [`write_compose_snapshot`]).
-pub(super) const COMPOSE_SNAPSHOT: &str = "compose-booted.json";
-
-/// Record the fingerprints of `text`, the compose file `vk run` has just loaded under the
-/// state dir's lock, for the boot's readying to put in the identity.
-pub(crate) fn write_compose_snapshot(path: &Path, text: &str) -> Result<()> {
-    let json = serde_json::to_vec(&compose_fingerprints(text)).context("serializing")?;
-    vk_fs::write_atomic(path, &json, 0o600)
-}
-
 /// The snapshot a boot's `vk run` left, `None` when it left none. One that cannot be read or
 /// parsed is reported and taken as none, as a boot by an earlier vk: readying still completes,
 /// and the environment's compose edits go unseen until its next boot.
@@ -560,39 +550,6 @@ fn read_compose_snapshot(plan: &Plan) -> Option<serde_json::Value> {
             None
         }
     }
-}
-
-/// The compose file as the identity records it: an opaque fingerprint of each top-level entry,
-/// and of each service under `services`, over the parsed, uninterpolated document. A comment,
-/// a reformat or the obsolete top-level `version` is no change; a reordered argument or an
-/// emptied list is one; no value the file holds reaches the manifest or a diff. Interpolated
-/// values (`.env`, the environment) and `env_file` contents are not part of it. Best effort: a
-/// file that cannot be read or parsed is `null`, a difference from any document — and the
-/// boot reports why.
-fn compose_fingerprints(text: &str) -> serde_json::Value {
-    let Ok(serde_json::Value::Object(doc)) = crate::compose::yaml_value(text) else {
-        return serde_json::Value::Null;
-    };
-    let print = |v: &serde_json::Value| {
-        serde_json::Value::String(sha256_hex(v.to_string())[..16].to_string())
-    };
-    doc.iter()
-        // Compose ignores it, so it says nothing about what booted.
-        .filter(|(key, _)| key.as_str() != "version")
-        .map(|(key, value)| {
-            let entry = match (key.as_str(), value) {
-                ("services", serde_json::Value::Object(services)) => serde_json::Value::Object(
-                    services
-                        .iter()
-                        .map(|(n, s)| (n.clone(), print(s)))
-                        .collect(),
-                ),
-                _ => print(value),
-            };
-            (key.clone(), entry)
-        })
-        .collect::<serde_json::Map<_, _>>()
-        .into()
 }
 
 /// The environment as *materialized*, rather than as configured: the root image it booted,
@@ -784,13 +741,6 @@ fn scrub_value(value: &mut serde_json::Value, secrets: &[&str]) {
         serde_json::Value::Object(map) => map.values_mut().for_each(|v| scrub_value(v, secrets)),
         _ => {}
     }
-}
-
-pub(super) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
-    Sha256::digest(bytes.as_ref())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// The running environment's identity for this plan's state dir, and the VM it was read for.
@@ -1047,6 +997,7 @@ mod tests {
     use crate::dev::config::Freshness;
     use crate::dev::plan::EnvVar;
     use crate::dev::testutil::{env_guard, mount, plan_in, scratch, shell};
+    use crate::devstate::write_compose_snapshot;
 
     /// A marker for `vm`, as `after_boot` leaves it for `plan` when its readying fails.
     fn left_for(plan: &Plan, vm: VmTie) -> NotReady {

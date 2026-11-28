@@ -15,7 +15,7 @@
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
@@ -109,7 +109,7 @@ pub(crate) fn maybe_start(cfg: &Config, state_dir: &Path) {
     // Linked tiers can occupy different filesystems. Pick the largest shortfall, keeping
     // the first readable filesystem on a tie. Skip GC if none can be measured.
     let mut space = None;
-    for fs in crate::gc::tier_filesystems(state_dir) {
+    for fs in tier_filesystems(state_dir) {
         let Ok(sp) = crate::usage::fs_space(&fs) else {
             continue;
         };
@@ -341,6 +341,32 @@ pub(crate) fn finished(state_dir: &Path, complete: bool, short: Option<bool>) {
         }
         None => {}
     }
+}
+
+/// The image caches under `state_dir`.
+const TIERS: [&str; 3] = ["registry", "docker", "build"];
+
+/// The image tiers under `state_dir`, each of which may be a link to another filesystem.
+pub(crate) fn tiers(state_dir: &Path) -> [PathBuf; 3] {
+    TIERS.map(|t| state_dir.join(t))
+}
+
+/// Paths for checking `[gc] min_free` on each image-tier filesystem. Use `state_dir`
+/// until a tier exists.
+pub(crate) fn tier_filesystems(state_dir: &Path) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for tier in tiers(state_dir).into_iter().filter(|t| t.exists()) {
+        let id = crate::usage::fs_id(&tier);
+        if id.is_none() || !seen.contains(&id) {
+            seen.push(id);
+            out.push(tier);
+        }
+    }
+    if out.is_empty() {
+        out.push(state_dir.to_path_buf());
+    }
+    out
 }
 
 #[cfg(test)]

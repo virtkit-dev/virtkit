@@ -27,7 +27,7 @@ use anyhow::Result;
 use vk_hub_proto::{Workload, WorkloadKind, WorkloadList, bound_workloads};
 
 use crate::config::Config;
-use crate::dev::list::Row;
+use crate::devlist::Row;
 use crate::jobctx::JobRecord;
 use crate::vms::VmEntry;
 
@@ -149,17 +149,17 @@ fn started_by(e: &VmEntry) -> bool {
 
 /// The running dev environments' rows, read from their own state dirs alone.
 fn dev_rows(vms: &[VmEntry]) -> Result<Vec<Row>> {
-    let base = crate::dev::plan::dev_state_base()?;
-    let running: Vec<crate::dev::list::Running> = vms
+    let base = crate::devstate::dev_state_base()?;
+    let running: Vec<crate::devlist::Running> = vms
         .iter()
-        .map(|e| crate::dev::list::Running {
+        .map(|e| crate::devlist::Running {
             state_dir: e.state_dir.clone(),
             // Measured by the [`Meter`], for every kind alike.
             mem_used: None,
             mem: e.mem.clone(),
         })
         .collect();
-    Ok(crate::dev::list::running_rows(&base, &running))
+    Ok(crate::devlist::running_rows(&base, &running))
 }
 
 /// The job dirs under `jobs_dir` with a live supervisor.
@@ -209,7 +209,7 @@ fn workloads(sources: &Sources) -> Vec<(Workload, Option<i32>)> {
             started_at: Some(e.created_secs),
             ssh_alias: dev
                 .filter(|row| sources.ssh.contains(&row.dir))
-                .map(|row| crate::dev::alias_for(&row.dir)),
+                .map(|row| crate::devstate::alias_for(&row.dir)),
             guest_workspace: dev.and_then(|row| row.workspace_folder.clone()),
             job_url: None,
             name: sources.names.get(&e.state_dir).cloned(),
@@ -596,12 +596,12 @@ mod tests {
         )
         .unwrap();
         let e = entry(&env, 200);
-        let running = [crate::dev::list::Running {
+        let running = [crate::devlist::Running {
             state_dir: env.clone(),
             mem_used: None,
             mem: e.mem.clone(),
         }];
-        let dev = crate::dev::list::running_rows(&base, &running);
+        let dev = crate::devlist::running_rows(&base, &running);
         let found = workloads(&Sources {
             vms: vec![e.clone()],
             dev: dev.clone(),

@@ -421,7 +421,7 @@ mod tests {
     /// run's.
     #[test]
     fn a_stop_touches_only_its_own_run_s_record() {
-        let t = crate::dev::testutil::scratch("vmstate");
+        let t = crate::testutil::scratch("vmstate");
         let dir = &t.0;
         let (me, ticks) = (std::process::id(), crate::vms::own_start_ticks());
         assert_eq!(read(dir), None);
@@ -461,7 +461,7 @@ mod tests {
     /// to clear its record once its run is down: it has a deadline to keep.
     #[test]
     fn a_stop_skips_a_record_it_would_wait_for() {
-        let t = crate::dev::testutil::scratch("vmstate-held");
+        let t = crate::testutil::scratch("vmstate-held");
         let dir = &t.0;
         let held = vk_fs::LockFile::new(std::fs::File::create(dir.join(LOCK)).unwrap());
         // SAFETY: a lock on a file this test opened, released when `held` drops.
@@ -507,7 +507,7 @@ mod tests {
     /// A stop is taken over only while its record is still the one expected.
     #[test]
     fn a_claim_takes_only_the_record_it_expects() {
-        let t = crate::dev::testutil::scratch("vmstate-claim");
+        let t = crate::testutil::scratch("vmstate-claim");
         let dir = &t.0;
         let (me, ticks) = (std::process::id(), crate::vms::own_start_ticks());
         stopping(dir, me, ticks, None);

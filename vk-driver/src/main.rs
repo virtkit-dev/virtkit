@@ -25,6 +25,8 @@ mod check;
 mod cicheck;
 mod console;
 mod dev;
+mod devlist;
+mod devstate;
 mod dockerhash;
 mod embed;
 mod ensure;
@@ -50,6 +52,8 @@ mod sshclient;
 use vk_testchild as testchild;
 #[cfg(test)]
 use vk_testtmp as testtmp;
+#[cfg(test)]
+mod testutil;
 mod tidy;
 mod toolchain;
 mod uefi;
@@ -7643,7 +7647,7 @@ mod tests {
 
     #[test]
     fn paths_report_names_the_data_dir_and_where_vms_keep_state() {
-        let homes = crate::dev::testutil::Homes::new("paths");
+        let homes = crate::testutil::Homes::new("paths");
         let report = paths_report(&config::Config::default(), false).unwrap();
         let data = homes.dir().join("XDG_DATA_HOME/virtkit");
         let state = homes.dir().join("XDG_STATE_HOME/virtkit");
@@ -7675,7 +7679,7 @@ mod tests {
     /// new paths after migration. Bundles and the VM registry stay in the data directory.
     #[test]
     fn paths_report_names_a_pending_move_and_moves_nothing() {
-        let homes = crate::dev::testutil::Homes::new("paths-moved");
+        let homes = crate::testutil::Homes::new("paths-moved");
         let data = homes.dir().join("XDG_DATA_HOME/virtkit");
         let cache = homes.dir().join("XDG_CACHE_HOME/virtkit");
         for tier in ["registry", "docker", "build", "vms"] {
@@ -7743,7 +7747,7 @@ mod tests {
     /// shared `registry/` there even when the other uses its default.
     #[test]
     fn a_configured_cache_location_is_never_moved() {
-        let homes = crate::dev::testutil::Homes::new("paths-configured");
+        let homes = crate::testutil::Homes::new("paths-configured");
         let data = homes.dir().join("XDG_DATA_HOME/virtkit");
         let cache = homes.dir().join("XDG_CACHE_HOME/virtkit");
         for tier in ["registry", "docker", "build"] {
@@ -7806,7 +7810,7 @@ mod tests {
     #[test]
     fn paths_report_escapes_a_non_utf8_vm_state_base() {
         use std::os::unix::ffi::OsStrExt;
-        let homes = crate::dev::testutil::Homes::new("paths-bytes");
+        let homes = crate::testutil::Homes::new("paths-bytes");
         let odd = homes.dir().join(std::ffi::OsStr::from_bytes(b"st\xffate"));
         // SAFETY: serialized by the Homes guard, which puts XDG_STATE_HOME back.
         unsafe { std::env::set_var("XDG_STATE_HOME", &odd) };
@@ -7820,7 +7824,7 @@ mod tests {
 
     #[test]
     fn paths_report_survives_a_missing_vm_state_base() {
-        let _homes = crate::dev::testutil::Homes::new("paths-nostate");
+        let _homes = crate::testutil::Homes::new("paths-nostate");
         let home = std::env::var_os("HOME");
         // SAFETY: serialized by the Homes guard; XDG_STATE_HOME is put back by its drop,
         // HOME below.
@@ -7847,7 +7851,7 @@ mod tests {
     // `vk run` caches under.
     #[test]
     fn paths_report_gitlab_matches_jobctx() {
-        let _homes = crate::dev::testutil::Homes::new("paths-gitlab");
+        let _homes = crate::testutil::Homes::new("paths-gitlab");
         let ctx =
             jobctx::JobCtx::new_for_job(config::Config::default(), "job-1".to_string()).unwrap();
         let report = paths_report(&config::Config::default(), true).unwrap();
@@ -7861,7 +7865,7 @@ mod tests {
     // resolve the same store, so the report and the commands cannot disagree.
     #[test]
     fn paths_report_names_the_configured_registry_store() {
-        let _homes = crate::dev::testutil::Homes::new("paths-store");
+        let _homes = crate::testutil::Homes::new("paths-store");
         let mut cfg = config::Config::default();
         let report = paths_report(&cfg, false).unwrap();
         assert!(
@@ -8889,7 +8893,7 @@ mod tests {
     // that just exited is exactly the one whose console is wanted, and its state dir keeps it.
     #[test]
     fn a_console_is_read_from_a_state_dir_the_registry_has_dropped() {
-        let homes = crate::dev::testutil::Homes::new("logs");
+        let homes = crate::testutil::Homes::new("logs");
         std::fs::create_dir_all(homes.dir().join("saved/svc-db")).unwrap();
         let dir = std::fs::canonicalize(homes.dir().join("saved")).unwrap();
         // Nothing there yet: the registry's own error is what the caller gets.
@@ -8934,7 +8938,7 @@ mod tests {
     // `vk ssh`/`vk ssh-config` reach a stopped VM's state dir however the REF spells it.
     #[test]
     fn a_stopped_state_dir_is_found_by_any_ref() {
-        let homes = crate::dev::testutil::Homes::new("ssh");
+        let homes = crate::testutil::Homes::new("ssh");
         let dir = homes.dir().join("saved");
         std::fs::create_dir_all(&dir).unwrap();
         let canon = std::fs::canonicalize(&dir).unwrap();
@@ -8958,7 +8962,7 @@ mod tests {
     // a Windows guest's socket is looked for under is one name.
     #[test]
     fn a_windows_service_is_looked_for_in_the_named_run() {
-        let homes = crate::dev::testutil::Homes::new("win");
+        let homes = crate::testutil::Homes::new("win");
         let (run, _live) = run_with_sockets("by-name", &[("win", true)]);
         let run = std::fs::canonicalize(run).unwrap();
         // `src` is also a directory where the tests run: the name wins.
@@ -9004,7 +9008,7 @@ mod tests {
     /// state dir.
     #[test]
     fn stopping_a_stopped_vm_exits_1_however_it_is_named() {
-        let homes = crate::dev::testutil::Homes::new("stop-stopped");
+        let homes = crate::testutil::Homes::new("stop-stopped");
         let dir = homes.dir().join("state");
         std::fs::create_dir_all(&dir).unwrap();
         homes.name(&dir, "app");
@@ -9025,7 +9029,7 @@ mod tests {
     // same dispatch `vk stop`, `reboot`, `pause` and `resume` take.
     #[test]
     fn recursive_without_a_ref_is_the_current_directory_and_below() {
-        let _homes = crate::dev::testutil::Homes::new("recursive");
+        let _homes = crate::testutil::Homes::new("recursive");
         let stop = |sel: Option<vms::Selector>| {
             vms::stop_cmd(
                 sel,
@@ -9067,7 +9071,7 @@ mod tests {
     // its way.
     #[test]
     fn a_directory_s_service_socket_answers_before_the_registry() {
-        let _homes = crate::dev::testutil::Homes::new("direct");
+        let _homes = crate::testutil::Homes::new("direct");
         let (run, _live) = run_with_sockets("direct", &[("win", true)]);
         let socket = run.join("svc-win").join(uefi::GUEST_AGENT_SOCKET);
         let target = exec_target(run.to_str(), Some("win")).unwrap();
@@ -9085,7 +9089,7 @@ mod tests {
     // one of its consoles still has a writer; released, the follow ends.
     #[tokio::test]
     async fn a_services_only_console_is_followed_while_its_run_holds_the_lock() {
-        let homes = crate::dev::testutil::Homes::new("follow");
+        let homes = crate::testutil::Homes::new("follow");
         let dir = std::fs::canonicalize(homes.dir()).unwrap();
         std::fs::create_dir_all(dir.join("svc-db")).unwrap();
         let log = dir.join("svc-db").join(run::CONSOLE_LOG);

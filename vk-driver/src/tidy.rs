@@ -203,7 +203,7 @@ fn end(o: &Overdue) -> Result<&'static str, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dev::testutil::{Homes, StandIn};
+    use crate::testutil::{Homes, StandIn};
     use crate::vmstate::State;
     use std::path::Path;
 

@@ -25,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::dev::plan::{Plan, Source};
+pub(crate) use crate::devlist::dir_size;
 
 /// An item's intended lifetime, which determines its storage category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -253,33 +254,6 @@ fn measure(path: &Path, sizes: bool) -> (bool, Option<u64>) {
         true => (true, Some(dir_size(path))),
         false => (true, Some(meta.len())),
     }
-}
-
-/// How deep [`dir_size`] descends. A backing is a few levels of cache or an extracted
-/// server; deeper than this is not a backing we created; the cap bounds the recursion.
-const SIZE_MAX_DEPTH: u32 = 64;
-
-/// A directory's contents added up, symlinks counted as themselves rather than followed.
-/// Best-effort: what cannot be read counts as nothing, so a figure is a lower bound, and the
-/// walk stops at [`SIZE_MAX_DEPTH`].
-pub(crate) fn dir_size(path: &Path) -> u64 {
-    dir_size_to(path, SIZE_MAX_DEPTH)
-}
-
-fn dir_size_to(path: &Path, depth: u32) -> u64 {
-    let Some(depth) = depth.checked_sub(1) else {
-        return 0;
-    };
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => dir_size_to(&e.path(), depth),
-            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
-        })
-        .sum()
 }
 
 /// `vk dev storage list` as text: one line per item.

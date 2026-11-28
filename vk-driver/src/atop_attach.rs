@@ -318,7 +318,7 @@ mod tests {
     /// fragments and paths keep answering exactly as before.
     #[test]
     fn a_target_that_is_no_directory_reads_the_archive() {
-        let homes = crate::dev::testutil::Homes::new("atop");
+        let homes = crate::testutil::Homes::new("atop");
         for t in ["42137", "test_unit", "no/such/path", "-", ""] {
             match classify(Some(t)) {
                 Ok(Target::Recorded(job)) => assert_eq!(job, t),

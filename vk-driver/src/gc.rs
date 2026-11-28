@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::autogc::{tier_filesystems, tiers};
 use crate::config::Config;
 use crate::usage::fmt_bytes;
 
@@ -37,32 +38,6 @@ pub(crate) struct Request {
     pub(crate) image_idle: Duration,
     /// How long a host checkout must sit unused.
     pub(crate) checkout_idle: Duration,
-}
-
-/// The image caches under `state_dir`.
-const TIERS: [&str; 3] = ["registry", "docker", "build"];
-
-/// The image tiers under `state_dir`, each of which may be a link to another filesystem.
-fn tiers(state_dir: &Path) -> [PathBuf; 3] {
-    TIERS.map(|t| state_dir.join(t))
-}
-
-/// Paths for checking `[gc] min_free` on each image-tier filesystem. Use `state_dir`
-/// until a tier exists.
-pub(crate) fn tier_filesystems(state_dir: &Path) -> Vec<PathBuf> {
-    let mut seen = Vec::new();
-    let mut out = Vec::new();
-    for tier in tiers(state_dir).into_iter().filter(|t| t.exists()) {
-        let id = crate::usage::fs_id(&tier);
-        if id.is_none() || !seen.contains(&id) {
-            seen.push(id);
-            out.push(tier);
-        }
-    }
-    if out.is_empty() {
-        out.push(state_dir.to_path_buf());
-    }
-    out
 }
 
 /// Run a pass over the image tiers under `state_dir` (the one `vk run` caches under) and the
@@ -1148,9 +1123,9 @@ mod tests {
         const CHILD: &str = "VK_TEST_GC_TASK_STORE";
         const NAME: &str =
             "gc::tests::a_pass_collects_the_shared_cache_only_as_a_private_store_of_its_own";
-        let Some(home) = crate::dev::testutil::child_marker(CHILD).map(PathBuf::from) else {
-            let _guard = crate::dev::testutil::env_guard();
-            let tmp = crate::dev::testutil::scratch("gc-task-store");
+        let Some(home) = crate::testutil::child_marker(CHILD).map(PathBuf::from) else {
+            let _guard = crate::testutil::env_guard();
+            let tmp = crate::testutil::scratch("gc-task-store");
             // `/dev/shm` is a tmpfs apart from the scratch dir's filesystem on most hosts.
             let shm = Path::new("/dev/shm");
             let cache = match shm.is_dir() {
@@ -1159,7 +1134,7 @@ mod tests {
             };
             let _ = std::fs::remove_dir_all(&cache);
             std::fs::create_dir(&cache).unwrap();
-            let output = crate::dev::testutil::child_test(NAME)
+            let output = crate::testutil::child_test(NAME)
                 .env(CHILD, &tmp.0)
                 .env("XDG_STATE_HOME", tmp.0.join("state"))
                 .env("XDG_DATA_HOME", tmp.0.join("data"))
@@ -1167,7 +1142,7 @@ mod tests {
                 .output()
                 .unwrap();
             let _ = std::fs::remove_dir_all(&cache);
-            crate::dev::testutil::ran_alone(NAME, &output);
+            crate::testutil::ran_alone(NAME, &output);
             return;
         };
         let root = crate::sharedcache::store_root().unwrap();
@@ -1337,15 +1312,15 @@ mod tests {
         const CHILD: &str = "VK_TEST_GC_DRY_RUN_HOMES";
         const NAME: &str = "gc::tests::a_dry_run_changes_no_registration_name_or_record";
         const HOMES: [&str; 3] = ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"];
-        let Some(home) = crate::dev::testutil::child_marker(CHILD).map(PathBuf::from) else {
-            let _guard = crate::dev::testutil::env_guard();
-            let tmp = crate::dev::testutil::scratch("gc-dry-run");
-            let output = crate::dev::testutil::child_test(NAME)
+        let Some(home) = crate::testutil::child_marker(CHILD).map(PathBuf::from) else {
+            let _guard = crate::testutil::env_guard();
+            let tmp = crate::testutil::scratch("gc-dry-run");
+            let output = crate::testutil::child_test(NAME)
                 .env(CHILD, &tmp.0)
                 .envs(HOMES.map(|v| (v, tmp.0.join(v))))
                 .output()
                 .unwrap();
-            crate::dev::testutil::ran_alone(NAME, &output);
+            crate::testutil::ran_alone(NAME, &output);
             return;
         };
         // The test runs real garbage collection, so check all three homes first.
@@ -1441,7 +1416,7 @@ mod tests {
     /// Dry-run and real GC each count the migrated build entry once and preserve the old link.
     #[test]
     fn a_pass_after_the_move_collects_each_tier_once() {
-        let homes = crate::dev::testutil::Homes::new("gc-moved");
+        let homes = crate::testutil::Homes::new("gc-moved");
         let data = homes.dir().join("XDG_DATA_HOME/virtkit");
         let cache = homes.dir().join("XDG_CACHE_HOME/virtkit");
         let base = data.join("build/fp");
@@ -1501,7 +1476,7 @@ mod tests {
     #[test]
     fn each_tier_is_accounted_on_its_own_filesystem() {
         use std::os::unix::fs::MetadataExt;
-        let homes = crate::dev::testutil::Homes::new("gc-devices");
+        let homes = crate::testutil::Homes::new("gc-devices");
         let root = homes.dir().join("XDG_CACHE_HOME/virtkit");
         let Some(other) = elsewhere(homes.dir(), "devices") else {
             eprintln!("no second filesystem to test with");

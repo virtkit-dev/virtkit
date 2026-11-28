@@ -300,6 +300,27 @@ pub fn clip(line: &str, cols: usize) -> String {
     }
 }
 
+/// Whether there is a terminal to ask a question on — stdin to read the answer from and
+/// stderr to print it to.
+pub fn on_terminal() -> bool {
+    // SAFETY: isatty has no failure mode beyond returning 0.
+    unsafe { libc::isatty(0) == 1 && libc::isatty(2) == 1 }
+}
+
+/// A yes/no question, answered on the terminal — and answered "no" where there is none, so
+/// a script never hangs on a prompt it cannot see.
+pub fn ask_on_terminal(question: &str) -> Result<bool> {
+    if !on_terminal() {
+        return Ok(false);
+    }
+    eprint!("virtkit: {question} [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("reading the answer")?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

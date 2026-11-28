@@ -24,7 +24,7 @@ const LOCK: &str = ".lock";
 /// `$XDG_STATE_HOME/virtkit`, else `~/.local/state/virtkit`: the root `vk dev`'s state dirs,
 /// managed run dirs and the name index share.
 pub fn state_base() -> Result<PathBuf> {
-    let dev = crate::dev::plan::dev_state_base()?;
+    let dev = crate::devstate::dev_state_base()?;
     Ok(dev
         .parent()
         .context("the dev state base has no parent")?
@@ -140,7 +140,7 @@ pub fn sanitize(raw: &str) -> String {
 /// Resolve an indexed name or a dev state directory's basename without claiming a name.
 /// Return `None` for no match and an error if the two names resolve to different directories.
 pub fn resolve(word: &str) -> Result<Option<PathBuf>> {
-    resolve_in(&Index::open()?, &crate::dev::plan::dev_state_base()?, word)
+    resolve_in(&Index::open()?, &crate::devstate::dev_state_base()?, word)
 }
 
 /// [`resolve`] against the index `idx` and the dev base `dev_base`.
@@ -420,7 +420,7 @@ impl Index {
     pub fn forgettable(&self, name: &str, target: &Path) -> bool {
         if std::fs::symlink_metadata(self.dir.join(marker(name))).is_ok() {
             // Its run holds the dir's lock until it ends.
-            return crate::dev::list::try_lock_state_dir(target).is_some() || !target.exists();
+            return crate::devlist::try_lock_state_dir(target).is_some() || !target.exists();
         }
         let managed = (self.roots()).is_some_and(|roots| {
             target

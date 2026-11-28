@@ -410,7 +410,7 @@ pub fn render(rows: &[Row], home: Option<&Path>, wide: bool, stale: bool) -> Str
             row
         })
         .collect();
-    crate::dev::list::table(&headers, &cells)
+    crate::devlist::table(&headers, &cells)
 }
 
 #[cfg(test)]

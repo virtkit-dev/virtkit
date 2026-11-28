@@ -1127,7 +1127,7 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
     let idx = crate::names::Index::open()?;
     let named = idx.try_all()?;
     // An unindexed dev directory is still selectable by its directory name.
-    let unnamed = crate::dev::list::unnamed_dirs(&named)?;
+    let unnamed = crate::devlist::unnamed_dirs(&named)?;
     // Read startup records before the registry. Registration attempts to publish the
     // entry before it clears startup.
     let transients: HashMap<&Path, (crate::vmstate::Transient, Standing)> = (named.iter())
@@ -1142,7 +1142,7 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
         vms.retain(|e| sel.matches(e));
     }
     let name_of = |dir: &Path| crate::names::name_in(&named, dir);
-    let dev_base = crate::dev::plan::dev_state_base()
+    let dev_base = crate::devstate::dev_state_base()
         .map(|b| canonical(&b))
         .ok();
     let kind_of = |dir: &Path| kind_of(dir, dev_base.as_deref());
@@ -1406,7 +1406,7 @@ pub(crate) fn project_of(
 fn dev_identity(state_dir: &Path) -> (Option<PathBuf>, Option<String>) {
     let path = state_dir.join("dev.json");
     let read = match std::fs::read(&path) {
-        Ok(json) => serde_json::from_slice::<crate::dev::Identity>(&json)
+        Ok(json) => serde_json::from_slice::<crate::devstate::Identity>(&json)
             .with_context(|| format!("parsing {}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -4049,7 +4049,7 @@ PUBLISHED     -
 
     /// The registry record of `stand_in`, run on `dir`, as `vk run` writes it: with its start
     /// time.
-    fn run_entry(dir: &Path, stand_in: &crate::dev::testutil::StandIn) -> VmEntry {
+    fn run_entry(dir: &Path, stand_in: &crate::testutil::StandIn) -> VmEntry {
         let mut e = entry(dir.to_path_buf(), None);
         e.pid = stand_in.id();
         e.pid_start_ticks = crate::usage::proc_starttime(i32::try_from(e.pid).unwrap());
@@ -4066,8 +4066,8 @@ PUBLISHED     -
     /// the whole stop: each is signalled before any is waited for.
     #[test]
     fn a_stop_signals_every_run_before_waiting_for_any() {
-        use crate::dev::testutil::StandIn;
-        let _env = crate::dev::testutil::env_guard();
+        use crate::testutil::StandIn;
+        let _env = crate::testutil::env_guard();
 
         let reg = tmpdir("stops-reg");
         let (stuck_dir, quick_dir) = (tmpdir("stops-stuck"), tmpdir("stops-quick"));
@@ -4112,8 +4112,8 @@ PUBLISHED     -
     /// its publishers.
     #[test]
     fn a_stop_ends_with_its_run_not_with_a_replacement() {
-        use crate::dev::testutil::StandIn;
-        let _env = crate::dev::testutil::env_guard();
+        use crate::testutil::StandIn;
+        let _env = crate::testutil::env_guard();
 
         let reg = tmpdir("stops-replaced-reg");
         let dir = tmpdir("stops-replaced");
@@ -4173,8 +4173,8 @@ PUBLISHED     -
     /// reported stopped while something else holds the run's state dir, forced or not.
     #[test]
     fn a_pid_that_is_no_longer_its_run_is_never_signalled() {
-        use crate::dev::testutil::StandIn;
-        let _env = crate::dev::testutil::env_guard();
+        use crate::testutil::StandIn;
+        let _env = crate::testutil::env_guard();
 
         let dir = tmpdir("stops-other");
         let _holder = StandIn::locking(&dir, false);
@@ -4196,8 +4196,8 @@ PUBLISHED     -
     /// or a stopped one's.
     #[test]
     fn a_contended_publisher_lock_delays_no_signal() {
-        use crate::dev::testutil::StandIn;
-        let _env = crate::dev::testutil::env_guard();
+        use crate::testutil::StandIn;
+        let _env = crate::testutil::env_guard();
 
         let (a_dir, b_dir) = (tmpdir("stops-contended-a"), tmpdir("stops-contended-b"));
         let stale = tmpdir("stops-contended-stale");
@@ -4296,7 +4296,7 @@ PUBLISHED     -
     /// An immediate kill targets the VMM. The run exits on its own and its other child survives.
     #[test]
     fn a_kill_takes_the_vmms_and_leaves_the_run_to_follow() {
-        let _env = crate::dev::testutil::env_guard();
+        let _env = crate::testutil::env_guard();
         let dir = tmpdir("stops-kill");
         let var = crate::vmm::BOOT_SPEC_ENV;
         let script = format!("sleep 600 & {var}=x sleep 600 & wait $!");
@@ -4331,7 +4331,7 @@ PUBLISHED     -
     /// Their other children survive.
     #[test]
     fn a_forced_stop_escalates_on_every_run_together() {
-        let _env = crate::dev::testutil::env_guard();
+        let _env = crate::testutil::env_guard();
         let var = crate::vmm::BOOT_SPEC_ENV;
         let script = format!("{var}=x sleep 600 & sleep 600 & wait");
         let dirs = [tmpdir("stops-force-a"), tmpdir("stops-force-b")];
@@ -4439,8 +4439,8 @@ PUBLISHED     -
     /// listed after it.
     #[test]
     fn a_vmm_forked_between_listings_is_held() {
-        use crate::dev::testutil::StandIn;
-        let _env = crate::dev::testutil::env_guard();
+        use crate::testutil::StandIn;
+        let _env = crate::testutil::env_guard();
 
         let (keeper, child) = (StandIn::spawn(), StandIn::spawn());
         let ids = [keeper.id(), child.id()].map(|p| i32::try_from(p).unwrap());
@@ -4454,8 +4454,8 @@ PUBLISHED     -
     /// A new VMM on the final scan fails the batch and releases its pidfds.
     #[test]
     fn vmms_that_never_settle_are_not_held() {
-        use crate::dev::testutil::StandIn;
-        let _env = crate::dev::testutil::env_guard();
+        use crate::testutil::StandIn;
+        let _env = crate::testutil::env_guard();
 
         let all: Vec<StandIn> = (0..VMM_SCANS).map(|_| StandIn::spawn()).collect();
         let ids: Vec<i32> = all.iter().map(|s| i32::try_from(s.id()).unwrap()).collect();
@@ -4473,8 +4473,8 @@ PUBLISHED     -
     /// A run is down only once every VMM of it that was killed is gone too.
     #[test]
     fn a_run_is_down_only_with_its_vmms() {
-        use crate::dev::testutil::StandIn;
-        let _env = crate::dev::testutil::env_guard();
+        use crate::testutil::StandIn;
+        let _env = crate::testutil::env_guard();
 
         let dir = tmpdir("stops-vmms");
         let run = StandIn::spawn();
@@ -4503,7 +4503,7 @@ PUBLISHED     -
     /// replaced it: neither that run nor its relays are signalled.
     #[test]
     fn stop_entry_leaves_a_vm_whose_lock_another_process_holds() {
-        use crate::dev::testutil::StandIn;
+        use crate::testutil::StandIn;
 
         let dir = tmpdir("stop-entry");
         let lock = std::fs::File::open(&dir).unwrap();
@@ -4606,7 +4606,7 @@ PUBLISHED     -
     /// End-to-end listing with a temporary name index and registry.
     mod listing {
         use super::*;
-        use crate::dev::testutil::Homes;
+        use crate::testutil::Homes;
         use crate::vmlist::{Filter, Kind};
         use std::ffi::OsString;
 
@@ -4626,7 +4626,7 @@ PUBLISHED     -
                     stale_recipe: None,
                 });
             }
-            let lock = crate::dev::list::try_lock_state_dir(&dir).unwrap();
+            let lock = crate::devlist::try_lock_state_dir(&dir).unwrap();
             (register(e), lock)
         }
 
@@ -4743,7 +4743,7 @@ PUBLISHED     -
             let _homes = Homes::new("list-claim");
             let dir = run_dir("boot");
             std::fs::create_dir_all(&dir).unwrap();
-            let held = crate::dev::list::try_lock_state_dir(&dir).unwrap();
+            let held = crate::devlist::try_lock_state_dir(&dir).unwrap();
             let idx = crate::names::Index::open().unwrap();
             assert!(idx.provisional().claim_exact(&dir, "boot").unwrap());
             for filter in [Filter::default(), stopped_only()] {
@@ -4801,7 +4801,7 @@ PUBLISHED     -
             let homes = Homes::new("list-alias");
             let proj = project(&homes);
             let alias = "shop-3f9c0d1e2a4b5c6d";
-            let dir = crate::dev::plan::dev_state_base().unwrap().join(alias);
+            let dir = crate::devstate::dev_state_base().unwrap().join(alias);
             let running = up(&dir, &proj, &["db"]);
             homes.name(&dir, "shop");
             let db = OsString::from(format!("{alias}/db"));
@@ -4867,7 +4867,7 @@ PUBLISHED     -
             let odd = PathBuf::from(OsStr::from_bytes(b"/w/\xff"));
             let dir = stopped(&homes, "odd", &odd);
             let dir = canonical(&dir);
-            let lock = crate::dev::list::try_lock_state_dir(&dir).unwrap();
+            let lock = crate::devlist::try_lock_state_dir(&dir).unwrap();
             let mut e = entry(dir.clone(), Some(odd.clone()));
             let dockerfile = odd.join("Dockerfile");
             e.stale_recipe = Some(StaleRecipe {
@@ -4903,7 +4903,7 @@ PUBLISHED     -
             let proj = project(&homes);
             let dir = canonical(&run_dir("boot"));
             std::fs::create_dir_all(&dir).unwrap();
-            let held = crate::dev::list::try_lock_state_dir(&dir).unwrap();
+            let held = crate::devlist::try_lock_state_dir(&dir).unwrap();
             let idx = crate::names::Index::open().unwrap();
             assert!(idx.provisional().claim_exact(&dir, "boot").unwrap());
             crate::vmstate::starting(&dir);
@@ -5045,7 +5045,7 @@ PUBLISHED     -
             let mut old = entry(dir.clone(), None);
             old.pid += 1;
             record_in(&registry_dir().unwrap(), &old).unwrap();
-            let held = crate::dev::list::try_lock_state_dir(&dir).unwrap();
+            let held = crate::devlist::try_lock_state_dir(&dir).unwrap();
             crate::vmstate::starting(&dir);
             assert!(!alive(&old));
             // Nor one of an earlier run that had this run's pid.
@@ -5071,7 +5071,7 @@ PUBLISHED     -
             let homes = Homes::new("list-locked");
             let proj = project(&homes);
             let dir = stopped(&homes, "app", &proj);
-            let held = crate::dev::list::try_lock_state_dir(&dir).unwrap();
+            let held = crate::devlist::try_lock_state_dir(&dir).unwrap();
             assert_eq!(list(None, stopped_only(), &["name"], false), "");
             drop(held);
             assert_eq!(list(None, stopped_only(), &["name"], false), "app\n");
@@ -5084,7 +5084,7 @@ PUBLISHED     -
             stopped(&homes, "app", &project(&homes));
             let bases = [
                 crate::names::state_base().unwrap().join("names"),
-                crate::dev::plan::dev_state_base().unwrap(),
+                crate::devstate::dev_state_base().unwrap(),
             ];
             for dir in bases {
                 std::fs::create_dir_all(&dir).unwrap();

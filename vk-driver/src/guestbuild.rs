@@ -1339,7 +1339,7 @@ mod tests {
         };
         assert!(
             *name == wrapper
-                && crate::dev::testutil::runs_only(layout, "guestbuild::tests::reaper_child"),
+                && crate::testutil::runs_only(layout, "guestbuild::tests::reaper_child"),
             "{AS_REAPER} is set, but this is not the reaper a wrapper started: unset it \
              ({AS_REAPER}={wrapper:?}, args {args:?})"
         );
@@ -1355,7 +1355,7 @@ mod tests {
     #[test]
     #[ignore = "a helper process of another test"]
     fn wrapper_child() {
-        let Some(state) = crate::dev::testutil::child_marker(AS_WRAPPER) else {
+        let Some(state) = crate::testutil::child_marker(AS_WRAPPER) else {
             return;
         };
         let cfg = Config {
@@ -1387,7 +1387,7 @@ mod tests {
         std::fs::create_dir_all(&job_dir).unwrap();
         let name = "guestbuild::tests::wrapper_child";
         let mut cmd = this_test(name);
-        let mut wrapper = crate::dev::testutil::mark_child(&mut cmd, name)
+        let mut wrapper = crate::testutil::mark_child(&mut cmd, name)
             .env(AS_WRAPPER, &dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

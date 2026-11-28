@@ -24,7 +24,6 @@ pub mod endpoints;
 mod hooks;
 mod identity;
 pub mod init;
-pub mod list;
 pub mod plan;
 pub(crate) mod prune;
 pub mod schema;
@@ -39,53 +38,20 @@ pub mod wsl;
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
 use crate::dev::config::Freshness;
 
-pub(crate) use boot::{alias_for, lock_holder};
+// The inventory of dev state dirs, which the VM registry and `vk workloads` read too.
+pub(crate) use crate::devlist as list;
+pub(crate) use crate::devstate::{Identity, lock_holder};
+pub use crate::term::{ask_on_terminal, on_terminal};
 pub use boot::{boot, build, task_args};
 pub(crate) use hooks::{Where, run_hook};
 pub use identity::plan_diff;
-pub(crate) use identity::write_compose_snapshot;
 pub use session::{
-    LOGIN_SHELL, after_boot, ask_on_terminal, exec_in_guest, exec_in_guest_with, exec_in_service,
-    exec_session, guest_cwd, launch_checks, launch_editor, on_terminal, running_vm, service,
-    service_within, stop,
+    LOGIN_SHELL, after_boot, exec_in_guest, exec_in_guest_with, exec_in_service, exec_session,
+    guest_cwd, launch_checks, launch_editor, running_vm, service, service_within, stop,
 };
 pub use status::{doctor, status};
-
-/// What the running environment was booted from: `<state-dir>/dev.json`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Identity {
-    /// digest of `manifest`, which is what `up` compares
-    pub digest: String,
-    pub booted_secs: u64,
-    /// the `vk` that booted it, as its `--version` reports — an environment built by a
-    /// development build is worth telling apart from one built by a release. Defaulted, so
-    /// a `dev.json` an older `vk` wrote still loads.
-    #[serde(default)]
-    pub created_by: String,
-    /// the environment as materialized when it booted (see
-    /// [`generation_of`](identity::generation_of)) — what the `create` hook's stamp is keyed
-    /// on. Defaulted, so a `dev.json` an older `vk` wrote still loads.
-    #[serde(default)]
-    pub generation: String,
-    /// the plan as booted, with host-environment values fingerprinted rather than stored
-    pub manifest: serde_json::Value,
-    /// the durable and managed storage backings this environment declared at boot, absolute:
-    /// what `vk dev prune --storage` removes. Recorded so prune can find them by name, without
-    /// re-reading the workspace's config — which may have moved or changed. `None` from a
-    /// `dev.json` written before this was recorded; prune by name then falls back to its
-    /// fixed-name storage and says the declared backings could not be identified.
-    #[serde(default)]
-    pub storage_backings: Option<Vec<std::path::PathBuf>>,
-    /// whether the VM's own boot readied it. False when a later claim completes setup left
-    /// unfinished, or when an older `vk` omitted the flag from `dev.json`. Only an explicit
-    /// `true` counts as the VM's own boot.
-    #[serde(default)]
-    pub readied_by_its_boot: bool,
-}
 
 /// How long to wait for the note the child leaves for its parent.
 const TRANSITION_WAIT: Duration = Duration::from_secs(2);
@@ -126,50 +92,9 @@ pub(crate) mod testutil {
     use crate::dev::config::Freshness;
     use crate::dev::plan::{HookCommand, HookPlan, MountPlan, Plan, Source};
 
-    pub(crate) struct TmpDir(pub(crate) PathBuf);
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
-        }
-    }
-
-    /// A directory of this test's own: the tag is not unique across modules (two of them
-    /// use `"cache"`), and tests in one binary share a pid, so a counter keeps two of them
-    /// from working in — and dropping — the same directory.
-    pub(crate) fn scratch(tag: &str) -> TmpDir {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("vk-dev-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        TmpDir(dir)
-    }
-
-    pub(crate) use vk_testchild::{
-        child_marker, child_test, env_guard, in_child, mark_child, ran_alone, runs_only,
+    pub(crate) use crate::testutil::{
+        Homes, StandIn, TmpDir, child_marker, child_test, env_guard, in_child, ran_alone, scratch,
     };
-
-    /// Isolates VM lookups with an empty name index and registry: [`vk_testchild::Homes`],
-    /// which can name a state dir in that index.
-    pub(crate) struct Homes(vk_testchild::Homes);
-
-    impl Homes {
-        pub(crate) fn new(tag: &str) -> Homes {
-            Homes(vk_testchild::Homes::new(tag))
-        }
-
-        pub(crate) fn dir(&self) -> &Path {
-            self.0.dir()
-        }
-
-        /// Name `state` `name` in this index.
-        pub(crate) fn name(&self, state: &Path, name: &str) {
-            crate::names::Index::open()
-                .unwrap()
-                .claim_exact(state, name)
-                .unwrap();
-        }
-    }
 
     pub(super) fn plan_in(dir: &Path) -> Plan {
         Plan {
@@ -270,58 +195,6 @@ pub(crate) mod testutil {
         }))
         .unwrap();
         crate::vms::register(entry)
-    }
-
-    /// Stand-in for a registered VM's `vk run`, keeping stop signals out of the test process.
-    /// Its process group is killed on drop or test process death.
-    pub(crate) struct StandIn(crate::testchild::Kept);
-
-    impl StandIn {
-        pub(crate) fn spawn() -> Self {
-            Self(crate::testchild::Kept::spawn(
-                std::process::Command::new("sleep").arg("600"),
-            ))
-        }
-
-        /// A stand-in holding `dir`'s lock for as long as it runs; one that `ignores_term`
-        /// outlasts any stop.
-        pub(crate) fn locking(dir: &Path, ignores_term: bool) -> Self {
-            use std::os::unix::ffi::OsStrExt;
-            use std::os::unix::process::CommandExt;
-            let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
-            let mut cmd = std::process::Command::new("sleep");
-            cmd.arg("600");
-            // SAFETY: only `signal`, `open` and `flock` run between fork and exec, all
-            // async-signal-safe. The descriptor is left open across the exec, so the lock lasts
-            // as long as the `sleep`; an ignored signal stays ignored across it, so the stand-in
-            // ignores a stop from the moment it exists.
-            unsafe {
-                cmd.pre_exec(move || {
-                    if ignores_term && libc::signal(libc::SIGTERM, libc::SIG_IGN) == libc::SIG_ERR {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    let fd = libc::open(dir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
-                    if fd < 0 || libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            Self(crate::testchild::Kept::spawn(&mut cmd))
-        }
-
-        pub(crate) fn id(&self) -> u32 {
-            self.0.id()
-        }
-
-        /// How it exited, once it has.
-        pub(crate) fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
-            self.0.try_wait().unwrap()
-        }
-
-        pub(crate) fn alive(&mut self) -> bool {
-            self.try_wait().is_none()
-        }
     }
 
     pub(super) fn shell(line: &str) -> HookPlan {

@@ -205,7 +205,7 @@ pub async fn join(
             None => enroll_here(cfg, &hub, &token, ca, opts.replace).await?,
         }
         if opts.service {
-            let timeout = crate::dev::config::parse_duration(service::DEFAULT_STOP_TIMEOUT)?;
+            let timeout = crate::config::parse_duration(service::DEFAULT_STOP_TIMEOUT)?;
             let ci_user = match (&opts.user, opts.ignore_ci_user) {
                 // Checked above, or left unchecked there for a managed runner.
                 (Some(_), _) => service::CiUser::Checked,

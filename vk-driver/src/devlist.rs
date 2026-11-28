@@ -1,7 +1,7 @@
 //! Workspace and host-wide dev environment inventories, and garbage collection of dev state.
 //!
 //! [`crate::dev::plan`] derives a state directory from the canonical workspace path and the
-//! environment name, so the directories under [`crate::dev::plan::dev_state_base`] are the
+//! environment name, so the directories under [`crate::devstate::dev_state_base`] are the
 //! host-wide state inventory — and nothing in a checkout points back at them. Deleting a worktree
 //! therefore leaves its environment's storage behind with nothing to name it, and a task
 //! that ran in a throwaway environment leaves a directory holding a root image and console
@@ -262,7 +262,7 @@ fn service(
     .or_else(|| booted.then(|| crate::vmlist::STOPPED.to_string()));
     Service {
         name: name.to_string(),
-        size_bytes: (sizes && status.is_some()).then(|| crate::dev::storage::dir_size(&dir)),
+        size_bytes: (sizes && status.is_some()).then(|| dir_size(&dir)),
         status,
         dir,
     }
@@ -284,7 +284,7 @@ impl Row {
 /// An up-to-date index needs no writes. Until named, each environment resolves by its
 /// state directory name.
 pub fn name_unnamed() -> Result<()> {
-    let base = crate::dev::plan::dev_state_base()?;
+    let base = crate::devstate::dev_state_base()?;
     name_unnamed_in(&base, &crate::names::Index::open()?)
 }
 
@@ -304,7 +304,7 @@ pub(crate) fn name_unnamed_in(base: &Path, idx: &crate::names::Index) -> Result<
         .filter(|dir| !named.contains(dir))
         .filter_map(|dir| {
             let bytes = std::fs::read(dir.join("dev.json")).ok()?;
-            let identity: crate::dev::Identity = serde_json::from_slice(&bytes).ok()?;
+            let identity: crate::devstate::Identity = serde_json::from_slice(&bytes).ok()?;
             let text = |key: &str| identity.manifest.get(key)?.as_str().map(str::to_string);
             let base = default_name(
                 Path::new(&text("workspace").unwrap_or_default()),
@@ -328,7 +328,7 @@ pub(crate) fn name_unnamed_in(base: &Path, idx: &crate::names::Index) -> Result<
 /// Includes both candidates for [`name_unnamed`] and directories without a recorded boot.
 /// A missing dev base is empty. Other directory read errors propagate.
 pub fn unnamed_dirs(named: &[(String, PathBuf)]) -> Result<Vec<(String, PathBuf, bool)>> {
-    let base = crate::dev::plan::dev_state_base()?;
+    let base = crate::devstate::dev_state_base()?;
     let read = |e| anyhow::Error::from(e).context(format!("reading {}", base.display()));
     let entries = match std::fs::read_dir(&base) {
         Ok(entries) => entries,
@@ -385,7 +385,7 @@ pub fn owned(dir: &Path) -> Result<()> {
     }
     let path = dir.join("dev.json");
     let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_slice::<crate::dev::Identity>(&bytes)
+    serde_json::from_slice::<crate::devstate::Identity>(&bytes)
         .with_context(|| format!("reading {}", path.display()))?;
     Ok(())
 }
@@ -443,7 +443,7 @@ pub fn running_rows(base: &Path, running: &[Running]) -> Vec<Row> {
 fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> Row {
     let identity = std::fs::read(dir.join("dev.json"))
         .ok()
-        .and_then(|b| serde_json::from_slice::<crate::dev::Identity>(&b).ok());
+        .and_then(|b| serde_json::from_slice::<crate::devstate::Identity>(&b).ok());
     let manifest = |key: &str| -> Option<String> {
         Some(identity.as_ref()?.manifest.get(key)?.as_str()?.to_string())
     };
@@ -494,7 +494,7 @@ fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> R
         age_secs: booted_secs.map(|s| crate::vms::unix_now().saturating_sub(s)),
         mem_used_bytes: live.and_then(|r| r.mem_used),
         mem: live.and_then(|r| r.mem.clone()),
-        size_bytes: with_sizes.then(|| crate::dev::storage::dir_size(dir)),
+        size_bytes: with_sizes.then(|| dir_size(dir)),
         flags,
         deletable: owned(dir).is_ok(),
         services: Vec::new(),
@@ -520,7 +520,7 @@ pub fn contents(dir: &Path) -> Vec<Entry> {
         .map(|e| Entry {
             name: e.file_name().to_string_lossy().into(),
             size_bytes: match e.file_type().is_ok_and(|t| t.is_dir()) {
-                true => crate::dev::storage::dir_size(&e.path()),
+                true => dir_size(&e.path()),
                 false => e.metadata().map(|m| m.len()).unwrap_or(0),
             },
         })
@@ -794,7 +794,8 @@ pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<String> {
     let mut locked = Vec::new();
     for row in selected {
         let Some(lock) = try_lock_state_dir(&row.dir) else {
-            let held = crate::dev::lock_holder(&row.dir).unwrap_or_else(|| "another vk".into());
+            let held =
+                crate::devstate::lock_holder(&row.dir).unwrap_or_else(|| "another vk".into());
             bail!(
                 "{} is in use by {held} — try again when it is done",
                 row.name
@@ -867,7 +868,7 @@ pub fn state(sizes: bool) -> Result<Vec<Row>> {
 /// [`state`] against `live`, the running VMs as the caller read them.
 pub fn state_in(live: &[crate::vms::VmEntry], sizes: bool) -> Result<Vec<Row>> {
     let mut rows = scan(
-        &crate::dev::plan::dev_state_base()?,
+        &crate::devstate::dev_state_base()?,
         &running_vms(live),
         sizes,
     )?;
@@ -878,7 +879,7 @@ pub fn state_in(live: &[crate::vms::VmEntry], sizes: bool) -> Result<Vec<Row>> {
 /// Measure disk usage after filtering rows so excluded directories need no walk.
 pub fn measure(rows: &mut [Row]) {
     for row in rows {
-        row.size_bytes = Some(crate::dev::storage::dir_size(&row.dir));
+        row.size_bytes = Some(dir_size(&row.dir));
     }
 }
 
@@ -900,7 +901,7 @@ pub fn apply_names(rows: &mut [Row]) {
 /// [`state`] without sizes or flags: no workspace is looked at, so a hung share or an
 /// automount cannot stall the caller — a background `vk gc`, which holds its lock meanwhile.
 pub fn state_unflagged() -> Result<Vec<Row>> {
-    let base = crate::dev::plan::dev_state_base()?;
+    let base = crate::devstate::dev_state_base()?;
     let running = running_vms(&crate::vms::running());
     let Ok(entries) = std::fs::read_dir(&base) else {
         return Ok(Vec::new());
@@ -931,6 +932,33 @@ pub fn json(rows: &[Row]) -> Result<String> {
         })
         .collect();
     Ok(format!("{}\n", serde_json::to_string_pretty(&rows)?))
+}
+
+/// How deep [`dir_size`] descends. A backing is a few levels of cache or an extracted
+/// server; deeper than this is not a backing we created; the cap bounds the recursion.
+const SIZE_MAX_DEPTH: u32 = 64;
+
+/// A directory's contents added up, symlinks counted as themselves rather than followed.
+/// Best-effort: what cannot be read counts as nothing, so a figure is a lower bound, and the
+/// walk stops at [`SIZE_MAX_DEPTH`].
+pub(crate) fn dir_size(path: &Path) -> u64 {
+    dir_size_to(path, SIZE_MAX_DEPTH)
+}
+
+fn dir_size_to(path: &Path, depth: u32) -> u64 {
+    let Some(depth) = depth.checked_sub(1) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size_to(&e.path(), depth),
+            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
+        })
+        .sum()
 }
 
 #[cfg(test)]

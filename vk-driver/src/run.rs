@@ -4103,7 +4103,7 @@ fn load_compose(args: &RunArgs, work: &Path) -> Result<Vec<crate::compose::Unit>
     // Supply run-specific `${VK_*}` values without storing host paths in the compose file.
     let (units, text) = crate::compose::load_text(p, Some(&compose_builtins(args, work)?))?;
     if let Some(snapshot) = &args.compose_snapshot {
-        crate::dev::write_compose_snapshot(snapshot, &text)?;
+        crate::devstate::write_compose_snapshot(snapshot, &text)?;
     }
     Ok(units)
 }
@@ -4830,7 +4830,7 @@ fn status_poll_period(inactivity_timeout_secs: Option<u64>) -> Duration {
 
 /// Whether `name` is a host-owned entry at the top of a run's state dir: boot images,
 /// listening sockets, logs and accounting read by the host, service directories, or the
-/// files `vk dev` keeps there ([`crate::dev::plan::DEV_CONTROL_ENTRIES`]). Guest writes to
+/// files `vk dev` keeps there ([`crate::devstate::DEV_CONTROL_ENTRIES`]). Guest writes to
 /// these entries could steer the host or another VM. Staging siblings with `.tmp` or
 /// `.raw.tmp` appended count too. Matching ignores ASCII case (`SVC-db` matches `svc-db`);
 /// a name outside ASCII counts as well, as a casefold directory's Unicode folding could
@@ -4898,7 +4898,7 @@ pub(crate) fn is_host_state_entry(name: &OsStr) -> bool {
     uefi_disk
         || NAMES
             .iter()
-            .chain(crate::dev::plan::DEV_CONTROL_ENTRIES)
+            .chain(crate::devstate::DEV_CONTROL_ENTRIES)
             .any(|n| name == n.as_bytes())
         || PREFIXES.iter().any(|p| name.starts_with(p.as_bytes()))
 }
@@ -9223,7 +9223,7 @@ mod tests {
     /// if the primary never registered. Services-only runs leave no startup record.
     #[test]
     fn only_a_run_that_registers_a_vm_is_starting() {
-        let t = crate::dev::testutil::scratch("starting");
+        let t = crate::testutil::scratch("starting");
         let starting = |dir: &Path| crate::vmstate::read(dir).map(|r| r.state);
         let work = WorkDir::pinned(t.0.clone(), None).unwrap();
         work.say_starting(false);

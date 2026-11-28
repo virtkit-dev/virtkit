@@ -19,28 +19,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
+pub(crate) use crate::devstate::{DEV_CONTROL_ENTRIES, EGRESS_FILE, dev_state_base};
+
 use crate::dev::config::{
     CheckoutMode, Command, Cpus, Environment, Freshness, Loaded, Nested, Policy, Requires,
     lexical_join,
 };
-
-/// Where `vk dev` keeps environment state: `$XDG_STATE_HOME/virtkit/dev`, else
-/// `~/.local/state/virtkit/dev`. State home, not the data or cache base: these directories
-/// hold a live VM's sockets, keys and logs, which a cache sweep must never reclaim.
-pub fn dev_state_base() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(dir);
-        // Relative, it would put a VM's state wherever the command happened to be run.
-        if !dir.is_absolute() {
-            bail!("XDG_STATE_HOME {} is not an absolute path", dir.display());
-        }
-        return Ok(dir.join("virtkit/dev"));
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .context("neither XDG_STATE_HOME nor HOME is set, so there is nowhere to keep VM state")?;
-    Ok(PathBuf::from(home).join(".local/state/virtkit/dev"))
-}
 
 /// What the primary VM boots from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -288,35 +272,9 @@ pub struct Plan {
     pub secrets: BTreeSet<String>,
 }
 
-/// Allowlist file in the state dir, followed by a restricted environment's switch.
-/// `vk dev up` rewrites it to apply edits without a restart.
-pub(crate) const EGRESS_FILE: &str = "egress.json";
-
 /// The name vk gives the mount it makes for a persistent editor server, reserved so a
 /// configured mount cannot claim it.
 const EDITOR_MOUNT: &str = "vscode-server";
-
-/// `vk dev`'s own files in the state dir, which the host reads back or runs: a guest that
-/// could write the recorded identity, the host-exec wrapper or the allowlist would be steering
-/// the host. [`crate::run::is_host_state_entry`] counts them with what the `vk run` it drives
-/// keeps there (the SSH client setup, published ports, persistent backings), so neither a
-/// mount nor, with service exec, a compose volume may name them.
-pub(crate) const DEV_CONTROL_ENTRIES: &[&str] = &[
-    "endpoints.json",
-    "dev.json",
-    "lifecycle",
-    "host-exec-wrapper",
-    // the compose fingerprints the identity records
-    super::identity::COMPOSE_SNAPSHOT,
-    "boot.log",
-    // the allowlist the switch follows: a guest that could write it would choose its own
-    EGRESS_FILE,
-    // the readying marker and its lock (`super::identity`)
-    "not-ready",
-    "not-ready.lock",
-    // the `[dev.ssh]` keys `vk run` lets through the agent forward (`super::boot`)
-    "ssh-agent-allow",
-];
 
 /// Reserved entries beside [`DEV_CONTROL_ENTRIES`]: the editor-server mount and `vk run`'s
 /// SSH client setup, published ports and persistent backings. Mounts also exclude the other

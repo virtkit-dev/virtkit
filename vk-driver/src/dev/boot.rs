@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::dev::config::{CheckoutMode, Cpus, Freshness};
 use crate::dev::plan::{Plan, Source};
+use crate::devstate::{alias_for, lock_holder};
 
 use super::hooks::{Where, check_requirements, note_lock, run_hook};
 use super::identity::{
@@ -17,8 +18,9 @@ use super::identity::{
     note_older_creator, older_creator, read_not_ready, restore_identity, same_config, sha256_hex,
     try_read_identity,
 };
-use super::session::{ask_on_terminal, on_terminal, running_vm};
+use super::session::running_vm;
 use super::{GENERATION_MARKER, INFLIGHT_POLL, Identity, Overrides, TRANSITION_WAIT, Transition};
+use crate::term::{ask_on_terminal, on_terminal};
 
 /// Shared stop timeout for refresh and the default `vk dev stop --timeout`, in seconds.
 pub(super) const STOP_TIMEOUT_SECS: u64 = 10;
@@ -564,15 +566,6 @@ fn checked_alias(plan: &Plan) -> Result<String> {
 /// alias and the name survives a reboot.
 pub fn alias(plan: &Plan) -> String {
     alias_for(&plan.state_dir)
-}
-
-/// [`alias`], for the environment whose state directory is `state_dir`.
-pub fn alias_for(state_dir: &Path) -> String {
-    let name = state_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "workspace".into());
-    format!("vk-{name}")
 }
 
 /// What an `up` does about a running environment that is [`Stale`].
@@ -1492,24 +1485,6 @@ fn build_into_cache(
     let opts = crate::run::service_build_options(&args, &kernel.path, &agent.path);
     crate::build::build_units(to_build, &opts)?;
     Ok(())
-}
-
-/// Who holds a state directory's lock, if anyone: the `vk` booting the environment or
-/// holding its VM — which is also what tells an idle state directory from one somebody is
-/// in the middle of using ([`crate::dev::list`] removes only the idle ones), and what a
-/// second boot names instead of failing on the lock with nothing to say about whose it is.
-///
-/// Asked of `/proc/locks`, never by taking the lock: a probe that grabs it, even for the
-/// instant it takes to drop it again, is one a real [`crate::run::lock_state_dir`] running at
-/// that moment has to wait out (see [`crate::run::STATE_DIR_LOCK_GRACE`]), and this one runs
-/// in a loop. The trade is that a holder
-/// procfs cannot name — a lock over NFS, or a filesystem whose `st_dev` is not the
-/// superblock device the file lists — reads here as nobody, and the boot that follows fails
-/// on the lock itself as it did before this existed.
-pub(crate) fn lock_holder(state_dir: &Path) -> Option<String> {
-    // No state dir is no lock and so no boot in flight: this runs before `up` creates it.
-    let f = std::fs::File::open(state_dir).ok()?;
-    crate::run::flock_holder(&f)
 }
 
 /// How long a joined boot may sit with its VM up but nothing recorded before this gives up
@@ -3103,7 +3078,8 @@ mod tests {
         let text = "services:\n  devcontainer:\n    image: debian\n";
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
-        crate::dev::write_compose_snapshot(&plan.state_dir.join(COMPOSE_SNAPSHOT), text).unwrap();
+        crate::devstate::write_compose_snapshot(&plan.state_dir.join(COMPOSE_SNAPSHOT), text)
+            .unwrap();
         let wanted = identity_of(&plan, None).unwrap();
         // The joiner's parent, alive so the claim can name it.
         let joiner = StandIn::spawn();
@@ -3290,7 +3266,8 @@ mod tests {
         let text = "services:\n  devcontainer:\n    image: debian\n";
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
-        crate::dev::write_compose_snapshot(&plan.state_dir.join(COMPOSE_SNAPSHOT), text).unwrap();
+        crate::devstate::write_compose_snapshot(&plan.state_dir.join(COMPOSE_SNAPSHOT), text)
+            .unwrap();
         // Same parent pid, different start ticks and invocation nonce.
         let joiner = StandIn::spawn();
         let joiner_ticks = crate::usage::proc_starttime(joiner.id() as i32).unwrap();

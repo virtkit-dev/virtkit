@@ -35,6 +35,7 @@
 //! This module reads, layers and validates; resolving the result against a host — expanding
 //! paths and variables, deriving state — is a separate step.
 
+pub use crate::config::parse_duration;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -1265,24 +1266,6 @@ impl Hook {
             }
         }
     }
-}
-
-/// `90s`, `10m`, `1h`, or a bare number of seconds.
-pub fn parse_duration(text: &str) -> Result<std::time::Duration> {
-    let (digits, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
-        Some(i) => text.split_at(i),
-        None => (text, "s"),
-    };
-    let n: u64 = digits
-        .parse()
-        .map_err(|_| anyhow::anyhow!("expected a duration such as 90s, 10m or 1h"))?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n.saturating_mul(60),
-        "h" => n.saturating_mul(3600),
-        _ => bail!("expected a duration such as 90s, 10m or 1h"),
-    };
-    Ok(std::time::Duration::from_secs(secs))
 }
 
 // ---------------------------------------------------------------------------

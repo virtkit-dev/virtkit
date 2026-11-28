@@ -1633,9 +1633,9 @@ mod tests {
     #[test]
     fn a_queued_service_stop_goes_only_to_its_run() {
         use std::io::Read;
-        let _env = crate::dev::testutil::env_guard();
-        let tmp = crate::dev::testutil::scratch("stop-svc");
-        let stand_in = crate::dev::testutil::StandIn::spawn();
+        let _env = crate::testutil::env_guard();
+        let tmp = crate::testutil::scratch("stop-svc");
+        let stand_in = crate::testutil::StandIn::spawn();
         let vsock = tmp.0.join("vsock.sock");
         let mut entry = run_of(&tmp.0, &stand_in, &["db"]);
         entry.exec_addr = format!("vsock-auto://{}:4444", vsock.display());
@@ -1662,7 +1662,7 @@ mod tests {
     /// A child still running at the deadline fails the operation rather than holding it.
     #[test]
     fn a_child_past_the_deadline_is_not_waited_for() {
-        let _env = crate::dev::testutil::env_guard();
+        let _env = crate::testutil::env_guard();
         // Left to end by itself, shortly after.
         let mut cmd = std::process::Command::new("sleep");
         cmd.arg("3");
@@ -1711,7 +1711,7 @@ mod tests {
     #[test]
     fn the_service_manager_answers_or_the_service_fails() {
         use std::io::{BufRead, Write};
-        let t = crate::dev::testutil::scratch("control");
+        let t = crate::testutil::scratch("control");
         let gone = t.0.join("gone.sock");
         let err = control_unit(&gone, "app/db", "db", false, false, 1).unwrap_err();
         assert!(!crate::build::not_cached(&err));
@@ -1747,7 +1747,7 @@ mod tests {
     /// needs a terminal is refused before anything is stopped for it.
     #[test]
     fn a_recipe_replays_detached_or_says_why_not() {
-        let tmp = crate::dev::testutil::scratch("replay");
+        let tmp = crate::testutil::scratch("replay");
         let t = Target {
             name: "app".into(),
             dir: tmp.0.clone(),
@@ -1831,7 +1831,7 @@ mod tests {
     /// A dev environment starts only while its workspace and the config it recorded are there.
     #[test]
     fn a_dev_environment_needs_its_workspace_and_recorded_config() {
-        let tmp = crate::dev::testutil::scratch("dev-selection");
+        let tmp = crate::testutil::scratch("dev-selection");
         let config = tmp.0.join("shop.toml");
         let identity = |config: &Path| crate::dev::Identity {
             digest: "d".into(),
@@ -1857,7 +1857,7 @@ mod tests {
     /// `--state-dir` is in the dev base is a run.
     #[test]
     fn a_state_dir_is_what_its_vm_recorded() {
-        let homes = crate::dev::testutil::Homes::new("kind");
+        let homes = crate::testutil::Homes::new("kind");
         let dir = crate::dev::plan::dev_state_base().unwrap().join("scratch");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(kind_of(&dir).unwrap(), Kind::Dev);
@@ -1903,7 +1903,7 @@ mod tests {
 
     /// A stopped run named `name`, in a state dir `vk` made for it under the run base, whose
     /// last registration declared `services`.
-    fn stopped_run(homes: &crate::dev::testutil::Homes, name: &str, services: &[&str]) -> PathBuf {
+    fn stopped_run(homes: &crate::testutil::Homes, name: &str, services: &[&str]) -> PathBuf {
         let dir = crate::names::run_base()
             .unwrap()
             .join(format!("{name}-00000000"));
@@ -1937,7 +1937,7 @@ mod tests {
     }
 
     /// [`entry`] of the run `stand_in` stands for, with its start time as `vk run` records it.
-    fn run_of(dir: &Path, stand_in: &crate::dev::testutil::StandIn, services: &[&str]) -> VmEntry {
+    fn run_of(dir: &Path, stand_in: &crate::testutil::StandIn, services: &[&str]) -> VmEntry {
         let mut e = entry(dir, stand_in.id(), services);
         e.pid_start_ticks = crate::usage::proc_starttime(i32::try_from(e.pid).unwrap());
         e
@@ -1951,7 +1951,7 @@ mod tests {
     /// that VM stays down: one started between the plan and the removal keeps it.
     #[test]
     fn a_service_is_deleted_only_as_declared_and_with_its_vm_down() {
-        let homes = crate::dev::testutil::Homes::new("rm-svc");
+        let homes = crate::testutil::Homes::new("rm-svc");
         let dir = stopped_run(&homes, "app", &["db", "link"]);
         let plain = stopped_run(&homes, "plain", &[]);
         for d in [
@@ -1989,7 +1989,7 @@ mod tests {
     /// the service's state stays, and so does every other target of the same `vk delete`.
     #[test]
     fn a_service_dir_in_use_on_its_own_is_kept() {
-        let homes = crate::dev::testutil::Homes::new("rm-svc-lock");
+        let homes = crate::testutil::Homes::new("rm-svc-lock");
         let dir = stopped_run(&homes, "app", &["db"]);
         let other = stopped_run(&homes, "other", &[]);
         std::fs::create_dir_all(dir.join("svc-db")).unwrap();
@@ -2010,7 +2010,7 @@ mod tests {
     /// forgets them. One that reads, with no run's recipe beside it, goes whole.
     #[test]
     fn a_dev_dir_goes_whole_only_with_the_identity_it_recorded() {
-        let homes = crate::dev::testutil::Homes::new("rm-devjson");
+        let homes = crate::testutil::Homes::new("rm-devjson");
         let dir = crate::dev::plan::dev_state_base().unwrap().join("scratch");
         std::fs::create_dir_all(dir.join("editor")).unwrap();
         let dir = vms::canonical(&dir);
@@ -2040,7 +2040,7 @@ mod tests {
     /// registration. A failure to remove either keeps the name.
     #[test]
     fn delete_removes_only_what_vk_made() {
-        let homes = crate::dev::testutil::Homes::new("rm-own");
+        let homes = crate::testutil::Homes::new("rm-own");
         let made = stopped_run(&homes, "made", &[]);
         let unmarked = stopped_run(&homes, "unmarked", &[]);
         std::fs::remove_file(unmarked.join(crate::names::MADE)).unwrap();
@@ -2082,7 +2082,7 @@ mod tests {
     /// Repeated primary starts succeed. Service start, stop, restart and delete refuse a starting VM.
     #[test]
     fn a_starting_vm_is_left_to_come_up() {
-        let homes = crate::dev::testutil::Homes::new("starting");
+        let homes = crate::testutil::Homes::new("starting");
         let dir = stopped_run(&homes, "app", &["db"]);
         // This process is the run that holds the dir and has registered nothing yet.
         let _held = crate::dev::list::try_lock_state_dir(&dir).unwrap();
@@ -2112,7 +2112,7 @@ mod tests {
     /// prune its own registration while the state directory still exists.
     #[test]
     fn only_a_delete_that_goes_ahead_writes() {
-        let homes = crate::dev::testutil::Homes::new("rm-preview");
+        let homes = crate::testutil::Homes::new("rm-preview");
         let app = stopped_run(&homes, "app", &[]);
         let idx = crate::names::Index::open().unwrap();
         let abandoned = crate::names::run_base().unwrap().join("boot-00000000");
@@ -2147,7 +2147,7 @@ mod tests {
     /// Stopping a VM or selecting an empty project preserves other VMs' registrations and names.
     #[test]
     fn a_stop_repairs_only_its_own_vm() {
-        let homes = crate::dev::testutil::Homes::new("stop-local");
+        let homes = crate::testutil::Homes::new("stop-local");
         let app = stopped_run(&homes, "app", &[]);
         let legacy = crate::dev::plan::dev_state_base().unwrap().join("old-1111");
         std::fs::create_dir_all(&legacy).unwrap();
@@ -2170,7 +2170,7 @@ mod tests {
             assert!(slug.exists(), "another run's entry was dropped");
         };
 
-        let mut stand_in = crate::dev::testutil::StandIn::locking(&app, false);
+        let mut stand_in = crate::testutil::StandIn::locking(&app, false);
         let _registered = vms::register(run_of(&app, &stand_in, &[]));
         let sel = Selector::parse(&os("app")).unwrap();
         let deadline = vms::Deadline::in_secs(10);
@@ -2191,7 +2191,7 @@ mod tests {
     /// else is in it kept.
     #[test]
     fn a_run_in_the_dev_base_keeps_its_dir() {
-        let homes = crate::dev::testutil::Homes::new("rm-devbase");
+        let homes = crate::testutil::Homes::new("rm-devbase");
         let dir = crate::dev::plan::dev_state_base().unwrap().join("scratch");
         std::fs::create_dir_all(&dir).unwrap();
         let dir = vms::canonical(&dir);
@@ -2208,7 +2208,7 @@ mod tests {
     /// A run recipe or an unreadable dev identity prevents reset from removing data.
     #[test]
     fn reset_takes_only_a_dir_known_to_be_a_dev_environment() {
-        let homes = crate::dev::testutil::Homes::new("reset-own");
+        let homes = crate::testutil::Homes::new("reset-own");
         let dir = crate::dev::plan::dev_state_base().unwrap().join("scratch");
         std::fs::create_dir_all(dir.join("editor")).unwrap();
         let dir = vms::canonical(&dir);
@@ -2233,7 +2233,7 @@ mod tests {
     /// recipe goes from the dir planned on, and the name stays.
     #[test]
     fn forget_acts_on_the_dir_it_holds() {
-        let homes = crate::dev::testutil::Homes::new("rm-swap");
+        let homes = crate::testutil::Homes::new("rm-swap");
         let mine = homes.dir().join("mine");
         std::fs::create_dir_all(&mine).unwrap();
         homes.name(&mine, "mine");
@@ -2257,7 +2257,7 @@ mod tests {
     /// for their state dir.
     #[test]
     fn delete_takes_one_lock_per_state_dir() {
-        let homes = crate::dev::testutil::Homes::new("rm-siblings");
+        let homes = crate::testutil::Homes::new("rm-siblings");
         let dir = stopped_run(&homes, "app", &["db", "cache"]);
         for s in ["svc-db", "svc-cache"] {
             std::fs::create_dir_all(dir.join(s)).unwrap();
@@ -2271,7 +2271,7 @@ mod tests {
     /// One VM in use deletes none; a plan gone stale removes nothing it did not plan on.
     #[test]
     fn delete_checks_every_vm_first_and_acts_only_on_what_it_planned() {
-        let homes = crate::dev::testutil::Homes::new("rm-stale");
+        let homes = crate::testutil::Homes::new("rm-stale");
         let a = stopped_run(&homes, "a", &[]);
         let b = stopped_run(&homes, "b", &[]);
         let busy = crate::dev::list::try_lock_state_dir(&b).unwrap();
@@ -2306,7 +2306,7 @@ mod tests {
     /// Invalid boot inputs must leave the running VM alive.
     #[test]
     fn restart_resolves_once_and_stops_only_what_can_start_again() {
-        let homes = crate::dev::testutil::Homes::new("restart");
+        let homes = crate::testutil::Homes::new("restart");
         let dir = stopped_run(&homes, "app", &[]);
         let recipe = |args: &[&str]| {
             crate::names::Recipe {
@@ -2318,7 +2318,7 @@ mod tests {
             .unwrap()
         };
         recipe(&["run", "alpine"]);
-        let stand_in = crate::dev::testutil::StandIn::locking(&dir, false);
+        let stand_in = crate::testutil::StandIn::locking(&dir, false);
         let _registered = vms::register(run_of(&dir, &stand_in, &[]));
         let t = resolve(&os(&stand_in.id().to_string()), Among::ProjectVm).unwrap();
         assert_eq!((t.name.as_str(), t.dir.as_path()), ("app", dir.as_path()));
@@ -2335,7 +2335,7 @@ mod tests {
             ),
         ] {
             recipe(args);
-            let mut stand_in = crate::dev::testutil::StandIn::locking(&dir, false);
+            let mut stand_in = crate::testutil::StandIn::locking(&dir, false);
             let _registered = vms::register(run_of(&dir, &stand_in, &[]));
             let err = format!("{:#}", restart_one(&t, O).unwrap_err());
             assert!(err.contains(said), "{err}");

@@ -72,7 +72,7 @@ pub(crate) fn ledger_dir() -> Result<PathBuf> {
 /// Note that a run built its root image into the pinned `state_dir`, as it is now. A dir under
 /// the `vk dev` state base is not noted: `vk gc` reclaims an environment's images as a whole.
 pub(crate) fn record(state_dir: &Path) -> Result<()> {
-    if let Ok(base) = crate::dev::plan::dev_state_base()
+    if let Ok(base) = crate::devstate::dev_state_base()
         && let (Ok(base), Ok(dir)) = (
             std::fs::canonicalize(base),
             std::fs::canonicalize(state_dir),

@@ -4682,7 +4682,7 @@ mod tests {
     #[test]
     fn scratch_claim_holder() {
         use std::io::{Read, Write};
-        let Some(dir) = crate::dev::testutil::child_marker("VK_TEST_SCRATCH_CLAIM") else {
+        let Some(dir) = crate::testutil::child_marker("VK_TEST_SCRATCH_CLAIM") else {
             return;
         };
         let _owner = claim_scratch(Path::new(&dir)).unwrap();
@@ -4705,7 +4705,7 @@ mod tests {
         let claimed = root.join(format!("{SCRATCH_PREFIX}{}-0", dead_pid()));
 
         let mut holder = Reaped(
-            crate::dev::testutil::mark_child(
+            crate::testutil::mark_child(
                 &mut std::process::Command::new(std::env::current_exe().unwrap()),
                 SCRATCH_HOLDER,
             )

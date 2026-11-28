@@ -17,27 +17,6 @@ use super::identity::{
 };
 use super::{Identity, Transition};
 
-/// Whether there is a terminal to ask a question on — stdin to read the answer from and
-/// stderr to print it to.
-pub fn on_terminal() -> bool {
-    // SAFETY: isatty has no failure mode beyond returning 0.
-    unsafe { libc::isatty(0) == 1 && libc::isatty(2) == 1 }
-}
-
-/// A yes/no question, answered on the terminal — and answered "no" where there is none, so
-/// a script never hangs on a prompt it cannot see.
-pub fn ask_on_terminal(question: &str) -> Result<bool> {
-    if !on_terminal() {
-        return Ok(false);
-    }
-    eprint!("virtkit: {question} [y/N] ");
-    let mut answer = String::new();
-    std::io::stdin()
-        .read_line(&mut answer)
-        .context("reading the answer")?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
-}
-
 /// This plan's VM, if it is up.
 pub fn running_vm(plan: &Plan) -> Option<crate::vms::VmEntry> {
     vm_at(&plan.state_dir)
@@ -1305,7 +1284,8 @@ mod tests {
         let text = "services:\n  devcontainer:\n    image: debian\n";
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
-        crate::dev::write_compose_snapshot(&plan.state_dir.join(COMPOSE_SNAPSHOT), text).unwrap();
+        crate::devstate::write_compose_snapshot(&plan.state_dir.join(COMPOSE_SNAPSHOT), text)
+            .unwrap();
 
         // No note: whatever is running was not booted by this invocation, so its recorded
         // identity is left exactly as it is.

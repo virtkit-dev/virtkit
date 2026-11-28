@@ -370,10 +370,10 @@ fn apply(remedy: &[Step]) -> Result<bool, String> {
     for step in remedy {
         println!("  {step}");
     }
-    if !crate::dev::on_terminal() {
+    if !crate::term::on_terminal() {
         return Err("refusing to apply without a terminal — run the steps above".to_string());
     }
-    if !crate::dev::ask_on_terminal("apply?").map_err(|e| format!("{e:#}"))? {
+    if !crate::term::ask_on_terminal("apply?").map_err(|e| format!("{e:#}"))? {
         return Ok(false);
     }
     let mut manual = Vec::new();
@@ -1412,7 +1412,7 @@ mod tests {
     /// run would refuse.
     #[test]
     fn the_shared_cache_feature_names_its_store() {
-        let _homes = crate::dev::testutil::Homes::new("check-shared-cache");
+        let _homes = crate::testutil::Homes::new("check-shared-cache");
         let root = crate::sharedcache::store_root().unwrap();
         let o = shared_cache();
         assert_eq!(o.status, Status::Ok, "{}", o.detail);
