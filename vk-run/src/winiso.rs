@@ -31,7 +31,7 @@ use crate::vmm::Disk;
 use crate::wincache::Lookup;
 
 /// The image scheme of a Windows install stage.
-pub(crate) const SCHEME: &str = "winiso:";
+pub const SCHEME: &str = "winiso:";
 
 const ANSWER_TEMPLATE: &str = include_str!("winiso/autounattend.xml");
 const SETUP_CMD: &str = include_str!("winiso/setup.cmd");
@@ -72,7 +72,7 @@ const SETTLE_ATTEMPTS: u32 = 6;
 
 /// A file named with the digest it must have: `<path>@sha256:<hex>`.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Pinned {
+pub struct Pinned {
     pub path: PathBuf,
     pub sha256: String,
 }
@@ -256,7 +256,7 @@ impl Pinned {
 }
 
 /// The sha256 of the file at `path`, in hex, read a piece at a time.
-pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -272,7 +272,7 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
 }
 
 /// The value of the flag `name` among `flags`, the `(name, value)` pairs of a `FROM` or `RUN`.
-pub(crate) fn flag<'a>(flags: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub fn flag<'a>(flags: &'a [(String, String)], name: &str) -> Option<&'a str> {
     flags
         .iter()
         .find(|(k, _)| k == name)
@@ -292,7 +292,7 @@ const EDITIONS: [(&str, &str); 6] = [
 
 /// Publish the finished entry `tmp` as `dir`. When a concurrent build published the same key
 /// first, theirs stays and `tmp` goes: the key names the content, so either will do.
-pub(crate) fn publish(tmp: &Path, dir: &Path) -> Result<()> {
+pub fn publish(tmp: &Path, dir: &Path) -> Result<()> {
     match std::fs::rename(tmp, dir) {
         Ok(()) => Ok(()),
         Err(e) if matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY)) => {
@@ -305,7 +305,7 @@ pub(crate) fn publish(tmp: &Path, dir: &Path) -> Result<()> {
 }
 
 /// A fresh directory beside `dir` to make its entry in, named after this process.
-pub(crate) fn scratch_beside(dir: &Path) -> Result<PathBuf> {
+pub fn scratch_beside(dir: &Path) -> Result<PathBuf> {
     let mut name = dir
         .file_name()
         .context("a cache entry with no name")?
@@ -320,7 +320,7 @@ pub(crate) fn scratch_beside(dir: &Path) -> Result<PathBuf> {
 
 /// What a `FROM winiso:` stage installs.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Source {
+pub struct Source {
     pub iso: Pinned,
     pub drivers: Pinned,
     pub edition: Option<String>,
@@ -479,7 +479,7 @@ fn is_product_key(key: &str) -> bool {
 
 /// A base layer: its disk, the Administrator password the settle boot gave it, and its key.
 #[derive(Debug, Clone)]
-pub(crate) struct Base {
+pub struct Base {
     pub disk: PathBuf,
     pub password: String,
     pub key: String,
@@ -488,7 +488,7 @@ pub(crate) struct Base {
 }
 
 /// The base layer `key` recorded in its directory `dir`, if `dir` holds one.
-pub(crate) fn read_base(dir: &Path, key: &str) -> Result<Option<Base>> {
+pub fn read_base(dir: &Path, key: &str) -> Result<Option<Base>> {
     let path = dir.join("base.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -523,7 +523,7 @@ fn write_base_record(tmp: &Path, record: &serde_json::Value) -> Result<()> {
 }
 
 /// The disk of the base layer `key` if `cache` holds it.
-pub(crate) fn cached_base(cache: &Path, key: &str) -> Option<PathBuf> {
+pub fn cached_base(cache: &Path, key: &str) -> Option<PathBuf> {
     let dir = cache.join("settled").join(key);
     dir.join("base.json")
         .is_file()
@@ -589,14 +589,14 @@ fn count_reinstall(path: &Path) -> Result<()> {
 /// none. With `approved`, a medium not in the build context must have one of those digests,
 /// whether it would be fetched or found in the cache.
 #[derive(Clone, Copy)]
-pub(crate) struct MediaSource<'a> {
+pub struct MediaSource<'a> {
     pub dir: &'a Path,
     pub registry: Result<&'a crate::config::Registry, &'a str>,
     pub approved: Option<&'a [String]>,
 }
 
 /// Why a build outside a placed job has no registry to fetch media from.
-pub(crate) const NO_REGISTRY: &str = "no build cache registry to fetch it from";
+pub const NO_REGISTRY: &str = "no build cache registry to fetch it from";
 
 /// Mark the media `source` pins as in use in `rg`, so the registry's retention keeps them for
 /// as long as builds use what was installed from them. Best effort: only the asking matters,
@@ -618,7 +618,7 @@ fn keep_media(rg: &crate::config::Registry, source: &Source, approved: Option<&[
 /// Base dependencies, down to the install, are referenced into `refs` once local;
 /// remote dependencies only after pulling.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn base(
+pub fn base(
     source: &Source,
     disk_size: u64,
     cpus: u32,
@@ -761,7 +761,7 @@ fn remote_base(rg: &crate::config::Registry, dir: &Path, key: &str) -> Lookup<Ba
 
 /// Pull the base layer `key`, the build cache's manifest `digest`, into its directory under
 /// `cache`, with its record.
-pub(crate) fn pull_base(
+pub fn pull_base(
     rg: &crate::config::Registry,
     cache: &Path,
     key: &str,
@@ -1170,7 +1170,7 @@ fn random_password() -> Result<String> {
     Ok(format!("Vk-{body}-9a"))
 }
 
-pub(crate) fn xml_escape(s: &str) -> String {
+pub fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1186,7 +1186,7 @@ fn humantime(d: Duration) -> String {
 /// override `[build]`. Only registry servers can be shared across hosts. Reject a store on
 /// disk named on the command line; ignore one named in config. With nothing configured,
 /// use no registry and skip resolving the on-disk builtin store that Linux builds default to.
-pub(crate) fn windows_registry(
+pub fn windows_registry(
     cli: Option<&str>,
     insecure: bool,
     b: &crate::config::Build,
@@ -1220,7 +1220,7 @@ pub(crate) fn windows_registry(
 ///   used for these fetches because its guest's proxy lends it.
 ///
 /// The outer error reports invalid node configuration, independent of the job.
-pub(crate) fn media_registry(
+pub fn media_registry(
     cfg: &crate::config::Config,
     registry: Option<&vk_hub_proto::dispatch::JobRegistry>,
     approved: bool,

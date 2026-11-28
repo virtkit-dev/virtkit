@@ -273,7 +273,7 @@ GitLab's branch protection, a weaker anchor the grant states openly.
   every cache entry the build used was hermetic too.
 - **Installs from ISOs.** `FROM debiso:` and `FROM winiso:` are recipes like any other.
   Their helper images (the Windows medium's is `FROM debian:trixie` with packages from apt
-  today, `vk-driver/src/winiso/Dockerfile`) become recipes themselves, pinned by archive
+  today, `vk-run/src/winiso/Dockerfile`) become recipes themselves, pinned by archive
   digest. The provenance lists every material the install injects: the medium's hooks and
   scripts, drivers, and the firmware, which comes with the `vk` version.
 

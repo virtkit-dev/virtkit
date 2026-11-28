@@ -1,0 +1,67 @@
+[package]
+name = "vk-run"
+description = "vk's runs, builds and VM registry: vk run, Dockerfile builds, Windows guests, host checks"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+# `src/build/parser.rs` tests read vk-hub's CI tools Dockerfile, outside the crate directory.
+publish = false
+
+[features]
+# The fixtures the runs' and the VM registry's tests share with `vk dev`'s (`testutil`).
+test-util = ["dep:vk-testchild"]
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+bzip2.workspace = true
+clap.workspace = true
+flate2.workspace = true
+futures.workspace = true
+indicatif.workspace = true
+libc.workspace = true
+log.workspace = true
+lzma-rust2.workspace = true
+oci-client.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "signal"] }
+tokio-util = { workspace = true, features = ["io-util"] }
+toml.workspace = true
+unicode-width.workspace = true
+zstd.workspace = true
+vk-accounting = { path = "../vk-accounting" }
+vk-compose = { path = "../vk-compose" }
+vk-config = { path = "../vk-config" }
+vk-core = { path = "../vk-core" }
+vk-disk = { path = "../vk-disk" }
+vk-fs = { path = "../vk-fs" }
+vk-guest = { path = "../vk-guest" }
+vk-host = { path = "../vk-host" }
+vk-hub-proto = { path = "../vk-hub-proto" }
+vk-image = { path = "../vk-image" }
+vk-peer = { path = "../vk-peer" }
+vk-registry = { path = "../vk-registry" }
+vk-switch = { path = "../vk-switch" }
+vk-testchild = { path = "../vk-testchild", optional = true }
+vk-vmm = { path = "../vk-vmm" }
+
+[dev-dependencies]
+# Match indicatif's line measurement in the progress tests.
+console.workspace = true
+# Writes the xz archives the ADD tests unpack.
+lzma-rust2 = { workspace = true, features = ["encoder"] }
+tokio = { workspace = true, features = ["test-util"] }
+vk-accounting = { path = "../vk-accounting", features = ["test-util"] }
+vk-config = { path = "../vk-config", features = ["test-util"] }
+vk-disk = { path = "../vk-disk", features = ["test-util"] }
+vk-guest = { path = "../vk-guest", features = ["test-util"] }
+vk-host = { path = "../vk-host", features = ["test-util"] }
+vk-image = { path = "../vk-image", features = ["test-util"] }
+vk-testchild = { path = "../vk-testchild" }
+vk-testtmp = { path = "../vk-testtmp" }

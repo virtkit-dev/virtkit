@@ -4,7 +4,7 @@
 # On the libkrun backend each cache checkpoint drains the block device's dirty set and
 # cross-checks it against the qcow2 allocation map. A cluster the guest allocated this
 # interval but the dirty set failed to report is a dropped write, and the build ABORTS with
-# "dirty-tracking gap ..." (see `cache_save` in vk-driver/src/build/exec.rs). The old
+# "dirty-tracking gap ..." (see `cache_save` in vk-run/src/build/exec.rs). The old
 # side-channel dropped gigabytes on COPY-heavy stages, cached a stale delta, and a restored
 # stage later failed fsck; this test drives that exact shape into a fresh local cache and
 # fails if it recurs:

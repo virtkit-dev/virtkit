@@ -161,7 +161,7 @@ pub fn rows(live: &[Live], known: &[Known], now: u64) -> Vec<Row> {
 
 /// [`crate::units::boot_unit`] gives the VMM its console log path. The log records a
 /// start. The directory alone is insufficient because provisioning creates it first.
-pub(crate) fn booted(svc_dir: &Path) -> bool {
+pub fn booted(svc_dir: &Path) -> bool {
     svc_dir.join(crate::run::CONSOLE_LOG).exists()
 }
 
@@ -418,7 +418,7 @@ mod tests {
     use super::*;
 
     fn entry(dir: &str, project: &str, pid: u32, services: &[&str]) -> VmEntry {
-        let mut e = crate::vms::tests::entry(PathBuf::from(dir), Some(PathBuf::from(project)));
+        let mut e = crate::vms::testutil::entry(PathBuf::from(dir), Some(PathBuf::from(project)));
         e.pid = pid;
         e.label = format!("img-{pid}");
         e.created_secs = 100;

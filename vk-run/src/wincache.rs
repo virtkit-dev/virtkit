@@ -25,9 +25,9 @@ use crate::config::Registry;
 
 const CACHE_REPO: &str = vk_registry::BUILD_CACHE_REPO;
 /// The disk of a layer this host made: a qcow2 overlay over its parent's.
-pub(crate) const BUILT_DISK: &str = "disk.qcow2";
+pub const BUILT_DISK: &str = "disk.qcow2";
 /// The disk of a layer pulled from the registry: a lazy view over its chunks.
-pub(crate) const PULLED_DISK: &str = "disk.vk_ro_img";
+pub const PULLED_DISK: &str = "disk.vk_ro_img";
 /// In a layer's directory: the registry manifest the layer's disk is, byte for byte, when it
 /// was pulled from or pushed to the registry. Only then can a child's push reuse its chunks.
 const DIGEST: &str = "registry-digest";
@@ -36,7 +36,7 @@ const PASSWORD: &str = "admin-password";
 
 /// What looking a layer up in the build cache found. `Failed` has been warned of: the build
 /// goes on as if the registry lacked the layer, best effort as a push is.
-pub(crate) enum Lookup<T> {
+pub enum Lookup<T> {
     Found(T),
     Missing,
     Failed,
@@ -45,7 +45,7 @@ pub(crate) enum Lookup<T> {
 #[cfg(test)]
 impl<T> Lookup<T> {
     /// What was found, missing and failed alike `None`.
-    pub(crate) fn found(self) -> Option<T> {
+    pub fn found(self) -> Option<T> {
         match self {
             Lookup::Found(t) => Some(t),
             Lookup::Missing | Lookup::Failed => None,
@@ -54,7 +54,7 @@ impl<T> Lookup<T> {
 }
 
 /// What every layer's registry tag starts with.
-pub(crate) const TAG_PREFIX: &str = "win-";
+pub const TAG_PREFIX: &str = "win-";
 
 /// The registry tag of layer `key`.
 fn tag(key: &str) -> String {
@@ -62,7 +62,7 @@ fn tag(key: &str) -> String {
 }
 
 /// The disk of the layer whose directory is `dir`, built here or pulled.
-pub(crate) fn layer_disk(dir: &Path) -> PathBuf {
+pub fn layer_disk(dir: &Path) -> PathBuf {
     let pulled = dir.join(PULLED_DISK);
     if pulled.exists() {
         pulled
@@ -72,7 +72,7 @@ pub(crate) fn layer_disk(dir: &Path) -> PathBuf {
 }
 
 /// The password the layer in `dir` recorded, if it recorded one.
-pub(crate) fn password(dir: &Path) -> Result<Option<String>> {
+pub fn password(dir: &Path) -> Result<Option<String>> {
     let path = dir.join(PASSWORD);
     match std::fs::read_to_string(&path) {
         Ok(p) => Ok(Some(p.trim().to_string()).filter(|p| !p.is_empty())),
@@ -82,7 +82,7 @@ pub(crate) fn password(dir: &Path) -> Result<Option<String>> {
 }
 
 /// Record `password` in the unpublished layer directory `dir`, readable only by its owner.
-pub(crate) fn write_password(dir: &Path, password: &str) -> Result<()> {
+pub fn write_password(dir: &Path, password: &str) -> Result<()> {
     let path = dir.join(PASSWORD);
     // A record left by an earlier attempt in this unpublished directory; absent is the norm.
     let _ = std::fs::remove_file(&path);
@@ -98,13 +98,13 @@ pub(crate) fn write_password(dir: &Path, password: &str) -> Result<()> {
 
 /// How long a host waits for another to make a layer: longer than a Windows 11 install with
 /// its settle, the longest step there is. A holder that dies loses its lease long before.
-pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
 
 /// Take the build lock on layer `key`, waiting while another host of the fleet, or with a
 /// local store another process of this one, makes it. `None` when the lock cannot be taken
 /// or the wait runs out: the build then goes on uncoordinated, and says so if it had said
 /// it waits.
-pub(crate) fn lock(rg: &Registry, key: &str, what: &str) -> Option<crate::registry::BuildLock> {
+pub fn lock(rg: &Registry, key: &str, what: &str) -> Option<crate::registry::BuildLock> {
     let mut waited = false;
     let started = std::time::Instant::now();
     let lock = crate::registry::build_lock_waiting(
@@ -138,7 +138,7 @@ fn gave_up(what: &str, key: &str, waited: std::time::Duration) -> String {
 /// Whether the registry has layer `key`, without pulling it: the manifest digest that names it,
 /// and what it was pushed with. A build takes a layer's password and licensing from here, and
 /// pulls the layer only once something builds on it or boots it ([`pull`] with the digest).
-pub(crate) fn remote(rg: &Registry, key: &str) -> Result<Option<(String, serde_json::Value)>> {
+pub fn remote(rg: &Registry, key: &str) -> Result<Option<(String, serde_json::Value)>> {
     Ok(crate::registry::fetch_bundle(rg, CACHE_REPO, &tag(key))?
         .map(|b| (b.digest, b.meta.unwrap_or_default())))
 }
@@ -146,7 +146,7 @@ pub(crate) fn remote(rg: &Registry, key: &str) -> Result<Option<(String, serde_j
 /// Pull layer `key` — the manifest `digest` names when given, else what its tag names now —
 /// into the unpublished layer directory `tmp`, the chunks into the shared chunk cache under
 /// `root`. Returns what the layer was pushed with, or `None` when the registry does not have it.
-pub(crate) fn pull(
+pub fn pull(
     rg: &Registry,
     root: &Path,
     key: &str,
@@ -198,7 +198,7 @@ pub(crate) fn pull(
 /// with `meta`; `parent` is the directory of the layer under it, `None` for an install. Records
 /// the manifest's digest in the layer's directory. A diff over the parent's chunks when the
 /// parent is in the registry as this host has it, the whole chain otherwise.
-pub(crate) fn push(
+pub fn push(
     rg: &Registry,
     key: &str,
     disk: &Path,
@@ -290,7 +290,7 @@ fn sidecars(dir: &Path) -> (PathBuf, PathBuf) {
 
 /// Reference the cache entry `dir` for as long as the guard lives, so [`gc`] leaves it. Taken
 /// before the entry is looked at, so a sweep cannot reclaim it between the look and the use.
-pub(crate) fn reference(dir: &Path) -> Result<crate::cachelock::Guard> {
+pub fn reference(dir: &Path) -> Result<crate::cachelock::Guard> {
     // A first install references its entry before anything has made the directory holding it.
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)
@@ -303,13 +303,11 @@ pub(crate) fn reference(dir: &Path) -> Result<crate::cachelock::Guard> {
 /// The references a build or a job holds on entries of the Windows cache, one per entry, for
 /// as long as this lives or the guards it hands over do.
 #[derive(Default)]
-pub(crate) struct Refs(
-    std::cell::RefCell<std::collections::BTreeMap<PathBuf, crate::cachelock::Guard>>,
-);
+pub struct Refs(std::cell::RefCell<std::collections::BTreeMap<PathBuf, crate::cachelock::Guard>>);
 
 impl Refs {
     /// Reference the entry `dir` ([`reference`]), unless this holds it already.
-    pub(crate) fn reference(&self, dir: &Path) -> Result<()> {
+    pub fn reference(&self, dir: &Path) -> Result<()> {
         if self.0.borrow().contains_key(dir) {
             return Ok(());
         }
@@ -322,7 +320,7 @@ impl Refs {
     /// ([`walk_chain`]), each before its disk is opened. One a sweep took since it was found is
     /// an error: a later build of its key could make a disk over it read other bytes. For a
     /// bundle a job boots, or a disk a build builds on.
-    pub(crate) fn reference_chain(&self, root: &Path, disk: &Path) -> Result<()> {
+    pub fn reference_chain(&self, root: &Path, disk: &Path) -> Result<()> {
         walk_chain(root, disk, &mut Vec::new(), |entry| {
             self.reference(entry)?;
             match std::fs::metadata(entry) {
@@ -337,18 +335,18 @@ impl Refs {
     }
 
     /// Drop this reference to the entry `dir`, if it holds one.
-    pub(crate) fn release(&self, dir: &Path) {
+    pub fn release(&self, dir: &Path) {
         self.0.borrow_mut().remove(dir);
     }
 
     /// Whether this references the entry `dir`.
     #[cfg(test)]
-    pub(crate) fn holds(&self, dir: &Path) -> bool {
+    pub fn holds(&self, dir: &Path) -> bool {
         self.0.borrow().contains_key(dir)
     }
 
     /// The references, for a caller that keeps them past the build or job that took them.
-    pub(crate) fn into_guards(self) -> Vec<crate::cachelock::Guard> {
+    pub fn into_guards(self) -> Vec<crate::cachelock::Guard> {
         self.0.into_inner().into_values().collect()
     }
 }
@@ -406,7 +404,7 @@ fn entry_of(kinds: &[PathBuf], disk: &Path) -> Option<PathBuf> {
 /// pulls fill this store (`registry::chunks_cache_dir` under `root`); a Linux pull fills
 /// `<state_dir>/registry/chunks`, which `image::sweep_chunks` sweeps by the `chunks.list` each
 /// pull writes first, and takes no such lock.
-pub(crate) fn hold_chunks(root: &Path) -> Result<crate::cachelock::Guard> {
+pub fn hold_chunks(root: &Path) -> Result<crate::cachelock::Guard> {
     let registry = root.join("registry");
     std::fs::create_dir_all(&registry)
         .with_context(|| format!("creating {}", registry.display()))?;
@@ -419,7 +417,7 @@ pub(crate) fn hold_chunks(root: &Path) -> Result<crate::cachelock::Guard> {
 /// [`gc`] on the host's Windows cache at `root` and on every local scope's under it
 /// ([`crate::winbuild::scope_root`]): each scope's chains stand on its own entries alone. A
 /// scope's directory stays once its entries are gone; it holds nothing then but empty kinds.
-pub(crate) fn gc_all(root: &Path, idle: std::time::Duration) {
+pub fn gc_all(root: &Path, idle: std::time::Duration) {
     gc(root, idle);
     let Ok(scopes) = std::fs::read_dir(root.join(crate::winbuild::SCOPES)) else {
         return;
@@ -436,7 +434,7 @@ pub(crate) fn gc_all(root: &Path, idle: std::time::Duration) {
 /// layer still reads, what a process that is gone left unpublished, and the sidecars of
 /// references to entries never made. Entries made before this sweep existed are dated now.
 /// Best effort.
-pub(crate) fn gc(root: &Path, idle: std::time::Duration) {
+pub fn gc(root: &Path, idle: std::time::Duration) {
     let now = std::time::SystemTime::now();
     let mut freed = 0usize;
     // First every idle entry nobody holds is locked, and stays locked to the end: a build
@@ -561,7 +559,7 @@ fn remove_entry(dir: &Path) -> Result<()> {
 /// Remove the entry `dir` now, as [`gc`] would, unless someone references it: for a build that
 /// made it and found it unusable. Returns whether it is gone; one still referenced is left for
 /// [`gc`] to take once idle.
-pub(crate) fn discard(dir: &Path) -> Result<bool> {
+pub fn discard(dir: &Path) -> Result<bool> {
     let (lock, used) = sidecars(dir);
     let Some(held) = crate::cachelock::try_exclusive(&lock) else {
         return Ok(false);
@@ -596,7 +594,7 @@ fn remove_sidecars(lock: &Path, used: &Path) {
 /// have been untouched for `idle`; restrict to `key` when given. The idle window preserves
 /// failed attempts' logs for readers of their errors. Return the removal count; failures stay
 /// for the next sweep.
-pub(crate) fn clear_dead_scratch(
+pub fn clear_dead_scratch(
     kind: &Path,
     key: Option<&str>,
     idle: std::time::Duration,

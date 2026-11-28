@@ -75,7 +75,7 @@ pub struct Plan {
     /// context. Set from the build options after planning; empty by default.
     pub named_contexts: BTreeMap<String, PathBuf>,
     /// [`super::add::Fetch`] defaults to `BuildNet::All`. Build options supply the effective policy.
-    pub(crate) fetch: super::add::Fetch,
+    pub fetch: super::add::Fetch,
     by_name: BTreeMap<String, usize>,
 }
 
@@ -300,7 +300,7 @@ impl Plan {
     /// image (so it does not create a build edge). `${ARG}` in the reference is expanded
     /// against the global args (e.g. `COPY --from=builder-${ver}`); a stage-local ARG in
     /// a `--from` is still not resolved here (it is not in scope at plan time).
-    pub(crate) fn stage_ref(&self, reference: &str) -> Option<usize> {
+    pub fn stage_ref(&self, reference: &str) -> Option<usize> {
         let reference = interp::interpolate(reference, &self.global_args);
         if let Some(&i) = self.by_name.get(&reference) {
             return Some(i);
@@ -346,7 +346,7 @@ impl Plan {
     /// Resolved *after* stages and *before* an external image, so declaring a context can
     /// never change what an existing Dockerfile means: a stage of the same name still wins.
     /// `${ARG}` is expanded as in [`Plan::stage_ref`].
-    pub(crate) fn named_context(&self, reference: &str) -> Option<&Path> {
+    pub fn named_context(&self, reference: &str) -> Option<&Path> {
         let reference = interp::interpolate(reference, &self.global_args);
         self.named_contexts.get(&reference).map(PathBuf::as_path)
     }

@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 # The single shipped binary is `vk` — vk-driver with the guest kernel and vk-agent
-# appended after the link (see assemble.sh + src/embed.rs).
+# appended after the link (see assemble.sh + vk-run/src/embed.rs).
 [[bin]]
 name = "vk"
 path = "src/main.rs"
@@ -31,6 +31,8 @@ vk-image = { path = "../vk-image" }
 vk-switch = { path = "../vk-switch" }
 # the compose model: services, volumes and boot axes, and their healthchecks
 vk-compose = { path = "../vk-compose" }
+# the runs, builds and VM registry below `vk dev` and `vk node`, and the host checks
+vk-run = { path = "../vk-run" }
 # the microVM runtime: the VM spec, the libkrun boot child, boot disks, taps, guest commands
 vk-vmm = { path = "../vk-vmm" }
 # qemu-ga and the Windows exec over it, the filtered ssh-agent forward
@@ -52,13 +54,10 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
-oci-client.workspace = true
 flate2.workspace = true
 sha2.workspace = true
 fastcdc.workspace = true
 zstd.workspace = true
-bzip2.workspace = true
-lzma-rust2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "signal"] }
 tokio-util = { workspace = true, features = ["io-util"] }
 toml.workspace = true
@@ -75,8 +74,6 @@ vk-hub-proto = { path = "../vk-hub-proto" }
 tokio-tungstenite.workspace = true
 
 log.workspace = true
-indicatif.workspace = true
-unicode-width.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
 jemallocator.workspace = true
@@ -86,6 +83,8 @@ jemallocator.workspace = true
 vk-testtmp = { path = "../vk-testtmp" }
 # Test child processes killed with their group, and tests rerun in a child of their own.
 vk-testchild = { path = "../vk-testchild" }
+# Scratch dirs, isolated homes and the `vk run` stand-in (`testutil`).
+vk-run = { path = "../vk-run", features = ["test-util"] }
 # Test stand-ins (`detach::set_parent`, `activity::Sink::heard`).
 vk-host = { path = "../vk-host", features = ["test-util"] }
 # Synthetic atop logs (`atoplog::synthetic_log`).
@@ -96,12 +95,6 @@ vk-config = { path = "../vk-config", features = ["test-util"] }
 vk-image = { path = "../vk-image", features = ["test-util"] }
 # qga's fake guest agent (`qga::testutil`).
 vk-guest = { path = "../vk-guest", features = ["test-util"] }
-# ext4 fix-ups only tests use (`set_uuid`, `has_journal`).
-vk-disk = { path = "../vk-disk", features = ["test-util"] }
-# Writes the xz archives the ADD tests unpack.
-lzma-rust2 = { workspace = true, features = ["encoder"] }
 # `vk node`: ed25519 signatures its tests check.
 ring.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-# Match indicatif's line measurement in dashboard tests.
-console.workspace = true

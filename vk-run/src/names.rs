@@ -144,7 +144,7 @@ pub fn resolve(word: &str) -> Result<Option<PathBuf>> {
 }
 
 /// [`resolve`] against the index `idx` and the dev base `dev_base`.
-pub(crate) fn resolve_in(idx: &Index, dev_base: &Path, word: &str) -> Result<Option<PathBuf>> {
+pub fn resolve_in(idx: &Index, dev_base: &Path, word: &str) -> Result<Option<PathBuf>> {
     let named = idx.lookup(word);
     // Only an immediate directory of its own, never a link leading elsewhere.
     let own = is_dir_name(word)
@@ -694,7 +694,7 @@ impl Raw {
 }
 
 /// Serialize an `OsString` or `PathBuf` as [`Raw`]. Existing JSON strings remain valid.
-pub(crate) mod os_string {
+pub mod os_string {
     use super::{OsStr, OsString, Raw};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -708,7 +708,7 @@ pub(crate) mod os_string {
 }
 
 /// [`os_string`] for an optional value, `null` for none.
-pub(crate) mod opt_os_string {
+pub mod opt_os_string {
     use super::{OsStr, OsString, Raw};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -727,7 +727,7 @@ pub(crate) mod opt_os_string {
 }
 
 /// `#[serde(with)]` for a list of `OsString`s or `PathBuf`s, each as [`Raw`].
-pub(crate) mod os_strings {
+pub mod os_strings {
     use super::{OsStr, OsString, Raw};
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -746,7 +746,7 @@ pub(crate) mod os_strings {
 }
 
 /// `#[serde(with)]` for a list of `(name, path)` pairs, each path as [`Raw`].
-pub(crate) mod named_os_strings {
+pub mod named_os_strings {
     use super::Raw;
     use serde::{Deserialize, Deserializer, Serializer};
     use std::path::PathBuf;

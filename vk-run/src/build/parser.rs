@@ -215,7 +215,7 @@ pub fn parse(src: &str) -> Result<Dockerfile> {
 }
 
 /// The keyword a parsed instruction came from, for diagnostics.
-pub(crate) fn keyword_of(instr: &Instruction) -> &str {
+pub fn keyword_of(instr: &Instruction) -> &str {
     match instr {
         Instruction::From(_) => "FROM",
         Instruction::Run(_) => "RUN",
@@ -535,7 +535,7 @@ fn parse_add(rest: &str) -> Result<Copy> {
 }
 
 /// Reject Git sources and require exactly one URL when `--checksum` is set.
-pub(crate) fn check_add_sources(sources: &[String], checksum: Option<&str>) -> Result<()> {
+pub fn check_add_sources(sources: &[String], checksum: Option<&str>) -> Result<()> {
     if let Some(git) = sources.iter().find(|s| is_git_source(s)) {
         bail!("ADD {git}: a git source is not supported; clone it in a RUN instead");
     }
@@ -550,7 +550,7 @@ pub(crate) fn check_add_sources(sources: &[String], checksum: Option<&str>) -> R
     Ok(())
 }
 
-pub(crate) fn is_url(src: &str) -> bool {
+pub fn is_url(src: &str) -> bool {
     src.starts_with("http://") || src.starts_with("https://")
 }
 

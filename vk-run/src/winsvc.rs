@@ -33,7 +33,7 @@ use crate::uefi::{Bundle, GUEST_AGENT_SOCKET};
 /// OOBE — at the start and after each restart its provisioning asks for. Generous: on a
 /// loaded host a nested Windows 11 can take most of 15 minutes per boot, and a guest that
 /// powers off is noticed within half a minute anyway.
-pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+pub const START_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
 /// How long a guest restored from its snapshot has for its agent to answer: it resumes
 /// where it was rather than boots.
@@ -41,19 +41,19 @@ const RESUME_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// How long a Windows service has to power off before it is ended: a domain controller can
 /// take minutes to shut down.
-pub(crate) const STOP_GRACE: Duration = Duration::from_secs(3 * 60);
+pub const STOP_GRACE: Duration = Duration::from_secs(3 * 60);
 
 /// How many restarts one start's provisioning may ask for.
 const MAX_RESTARTS: u32 = 4;
 
-pub(crate) use crate::compose::SECRETS_DIR;
+pub use crate::compose::SECRETS_DIR;
 
 /// The provisioning's output, in the unit's runtime dir.
-pub(crate) const PROVISION_LOG: &str = "provision.log";
+pub const PROVISION_LOG: &str = "provision.log";
 
 /// The unit's address on its run's LAN, in its runtime dir: what `vk snapshot --run-dir`
 /// records, so a restore can check it gets the same one.
-pub(crate) const ADDRESS: &str = "address";
+pub const ADDRESS: &str = "address";
 
 /// What a bundle unit boots with when neither its compose `x-virtkit` nor its `vm.json` sizes it.
 const DEFAULT_CPUS: u32 = 2;
@@ -61,7 +61,7 @@ const DEFAULT_MEM: &str = "4G";
 
 /// Boot the bundle unit `svc` in its runtime dir `dir`, on the switch port `net_port`. Returns
 /// the VMM and the firmware it boots, which must stay held while it runs.
-pub(crate) fn boot(
+pub fn boot(
     svc: &crate::units::Provisioned,
     dir: &Path,
     net_port: u32,
@@ -125,7 +125,7 @@ fn new_machine(dir: &Path, bundle: &Bundle) -> Result<Vec<crate::vmm::Disk>> {
 }
 
 /// What one start's provisioning runs, gathered so it can run without the units lock.
-pub(crate) struct Provisioning {
+pub struct Provisioning {
     pub name: String,
     pub dir: PathBuf,
     /// the compose `command:`, else the image's `CMD`; `None`: nothing to run
@@ -146,7 +146,7 @@ pub(crate) struct Provisioning {
 impl Provisioning {
     /// The provisioning of the bundle unit `svc`, whose compose unit is `unit` and runtime dir
     /// `dir`, on the LAN whose gateway is `gateway`.
-    pub(crate) fn of(
+    pub fn of(
         svc: &crate::units::Provisioned,
         unit: &crate::compose::Unit,
         dir: &Path,
@@ -199,7 +199,7 @@ impl Provisioning {
 
     /// Wait for Windows to come up, then run the provisioning, restarting Windows as often as
     /// it asks. `running` says whether the guest is still up.
-    pub(crate) fn run(&self, running: &mut dyn FnMut() -> bool) -> Result<()> {
+    pub fn run(&self, running: &mut dyn FnMut() -> bool) -> Result<()> {
         let socket = self.dir.join(GUEST_AGENT_SOCKET);
         let console = self.dir.join(crate::run::CONSOLE_LOG);
         let log_path = self.dir.join(PROVISION_LOG);
@@ -329,7 +329,7 @@ impl Provisioning {
 /// Stop the Windows service `name` whose VMM is `child` and runtime dir `dir` as `vk stop` stops a
 /// UEFI guest, ending it past [`STOP_GRACE`] ([`crate::uefi::force_off`]), and reap it; `false`
 /// if it had to be ended.
-pub(crate) fn stop(name: &str, child: &mut Child, dir: &Path) -> bool {
+pub fn stop(name: &str, child: &mut Child, dir: &Path) -> bool {
     let off = match crate::uefi::power_off_blocking(child, dir, STOP_GRACE) {
         Ok(off) => off.is_some(),
         Err(e) => {
@@ -343,7 +343,7 @@ pub(crate) fn stop(name: &str, child: &mut Child, dir: &Path) -> bool {
 
 /// Restart the Windows guest behind the qemu-ga socket in `dir` in place; `false` when its
 /// agent does not answer.
-pub(crate) fn reboot(dir: &Path) -> bool {
+pub fn reboot(dir: &Path) -> bool {
     crate::qga::Client::connect(&dir.join(GUEST_AGENT_SOCKET), Duration::from_secs(5))
         .and_then(|mut ga| ga.exec("shutdown.exe", &["/r", "/t", "0"].map(String::from), false))
         .is_ok()

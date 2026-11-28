@@ -558,7 +558,7 @@ fn is_addr_in_use(e: &anyhow::Error) -> bool {
 
 /// Arguments `ensure` passes to `vk publish serve`, excluding the program name. Kept
 /// separate so a CLI parsing test catches flags renamed on only one side.
-pub(crate) fn serve_argv(
+pub fn serve_argv(
     state_dir: &Path,
     name: &str,
     listen: &SocketAddr,
@@ -1059,15 +1059,15 @@ fn wait_gone(state_dir: &Path, name: &str, timeout: Duration) -> bool {
 
 /// Hold `state_dir`'s publisher operation lock, as a `vk publish` in flight there does.
 #[cfg(test)]
-pub(crate) fn hold_op_lock(state_dir: &Path) -> vk_fs::LockFile {
+pub fn hold_op_lock(state_dir: &Path) -> vk_fs::LockFile {
     make_dir(state_dir).unwrap();
     op_lock(state_dir).unwrap()
 }
 
 /// Model a live publisher for tests here and in modules that stop publishers. Hold its lifetime
 /// lock beside its record. `service` names the dialing compose sibling, or `None` for the primary.
-#[cfg(test)]
-pub(crate) fn fake_publisher(
+#[cfg(any(test, feature = "test-util"))]
+pub fn fake_publisher(
     state_dir: &Path,
     name: &str,
     listen: &str,

@@ -47,7 +47,7 @@ const AGENT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SYSPREP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// A bundle's record of the layer it boots.
-pub(crate) const LAYER_RECORD: &str = "layer.json";
+pub const LAYER_RECORD: &str = "layer.json";
 
 /// The version of the [`LAYER_RECORD`] format this build writes and reads.
 const LAYER_RECORD_VERSION: u64 = 1;
@@ -59,7 +59,7 @@ const EVALUATION: &str = "evaluation.json";
 /// Whether `text` is a Dockerfile for Windows: one of its stages installs from `winiso:`,
 /// names the Windows platform, or starts from a bundle a Windows build wrote (relative to
 /// `context`).
-pub(crate) fn is_windows(text: &str, context: &Path) -> Result<bool> {
+pub fn is_windows(text: &str, context: &Path) -> Result<bool> {
     Ok(parser::parse(text)?.instructions.iter().any(|i| match i {
         Instruction::From(f) => names_windows(f) || layer_record(&context.join(&f.image)).is_some(),
         _ => false,
@@ -68,7 +68,7 @@ pub(crate) fn is_windows(text: &str, context: &Path) -> Result<bool> {
 
 /// Whether a stage of the Dockerfile `text` installs Windows or targets a Windows platform,
 /// by its text alone: [`is_windows`] without looking for a bundle on disk.
-pub(crate) fn installs_windows(text: &str) -> Result<bool> {
+pub fn installs_windows(text: &str) -> Result<bool> {
     Ok(parser::parse(text)?.instructions.iter().any(|i| match i {
         Instruction::From(f) => names_windows(f),
         _ => false,
@@ -84,7 +84,7 @@ fn names_windows(f: &parser::From) -> bool {
 
 /// The vCPUs and memory a Windows build's guests get unless a stage says otherwise:
 /// `[build] cpus` and `mem`, else 4 and 4G.
-pub(crate) fn default_size() -> (u32, String) {
+pub fn default_size() -> (u32, String) {
     (
         crate::build::configured_build_cpus().unwrap_or(4),
         crate::build::configured_build_mem().unwrap_or_else(|| "4G".to_string()),
@@ -99,7 +99,7 @@ pub(crate) fn default_size() -> (u32, String) {
 /// included. A path naming nothing there is left alone: an image reference, or a medium
 /// fetched by its digest. The build resolves these paths again; the checkout is the job's own
 /// and does not change while it prepares, so what is checked here is what is built.
-pub(crate) fn check_confined(text: &str, context: &Path) -> Result<()> {
+pub fn check_confined(text: &str, context: &Path) -> Result<()> {
     let root = context
         .canonicalize()
         .with_context(|| format!("resolving {}", context.display()))?;
@@ -146,7 +146,7 @@ pub(crate) fn check_confined(text: &str, context: &Path) -> Result<()> {
 
 /// What to build.
 #[derive(Clone)]
-pub(crate) struct Options {
+pub struct Options {
     pub dockerfile: PathBuf,
     pub context: PathBuf,
     pub target: Option<String>,
@@ -361,7 +361,7 @@ fn target_index(stages: &[Stage], target: Option<&str>) -> Result<usize> {
 }
 
 /// The least memory, in MiB, a Windows guest installs and runs with.
-pub(crate) const WINDOWS_MIN_MIB: u64 = 2048;
+pub const WINDOWS_MIN_MIB: u64 = 2048;
 
 /// The vCPUs and memory of a stage's guests: its `# vk:` line's, else the build's, held under
 /// the build's [`Options::ceiling`]. Under a ceiling (a CI job's build), a size below what
@@ -392,7 +392,7 @@ fn guest_size(stage: &Stage, opts: &Options) -> Result<(u32, String)> {
 /// The vCPUs and memory the bundle `dockerfile`'s stage `target` builds boots with: its
 /// `# vk: cpus=`/`mem=`, else `cpus`/`mem`: what [`build`] sizes before applying its ceiling,
 /// which the caller applies instead.
-pub(crate) fn target_size(
+pub fn target_size(
     dockerfile: &Path,
     target: Option<&str>,
     (cpus, mem): (u32, &str),
@@ -418,7 +418,7 @@ fn stage_mem(stage: &Stage, mem: &str) -> String {
 /// Build `opts` and write its bundle.
 /// Returns the references on the cache entries the bundle stands on, and only those, for a
 /// caller that must keep them past the build ([`crate::wincache::gc`]).
-pub(crate) fn build(opts: &Options) -> Result<Vec<crate::cachelock::Guard>> {
+pub fn build(opts: &Options) -> Result<Vec<crate::cachelock::Guard>> {
     match build_with(opts) {
         Err(e) if opts.pull_layers && e.chain().any(|c| c.is::<PullFailed>()) => {
             eprintln!(
@@ -437,12 +437,12 @@ pub(crate) fn build(opts: &Options) -> Result<Vec<crate::cachelock::Guard>> {
 
 /// The Windows cache for local scope `scope`, under the unscoped cache at `shared`.
 /// It isolates a placed job's layers, bases and installs, using the unscoped cache's layout.
-pub(crate) fn scope_root(shared: &Path, scope: &str) -> PathBuf {
+pub fn scope_root(shared: &Path, scope: &str) -> PathBuf {
     shared.join(SCOPES).join(scope)
 }
 
 /// Under the host's Windows cache: one cache per local scope ([`scope_root`]).
-pub(crate) const SCOPES: &str = "scopes";
+pub const SCOPES: &str = "scopes";
 
 /// [`build`], once.
 fn build_with(opts: &Options) -> Result<Vec<crate::cachelock::Guard>> {
@@ -942,7 +942,7 @@ fn bundle_evaluation(dir: &Path) -> crate::wineval::Evaluation {
 }
 
 /// Warn, as `what`, when the bundle at `dir` records an evaluation past or near its end.
-pub(crate) fn warn_evaluation(dir: &Path, what: &str) {
+pub fn warn_evaluation(dir: &Path, what: &str) {
     if let Some(warning) = bundle_evaluation(dir).warning(crate::vms::unix_now()) {
         eprintln!("virtkit: warning: {what}: {warning}");
     }
@@ -1047,14 +1047,14 @@ fn read_layer(dir: &Path) -> Result<Layer> {
 /// What a service needs from a bundle's layer record: the image's provisioning and the
 /// directory it runs in.
 #[derive(Debug, Default)]
-pub(crate) struct Provisioning {
+pub struct Provisioning {
     pub provision: Option<String>,
     pub workdir: Option<String>,
 }
 
 /// The provisioning the bundle at `dir` records; none for a bundle without a layer record (one
 /// not made by `vk build`).
-pub(crate) fn provisioning(dir: &Path) -> Result<Provisioning> {
+pub fn provisioning(dir: &Path) -> Result<Provisioning> {
     let path = dir.join(LAYER_RECORD);
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Provisioning::default()),
@@ -1212,7 +1212,7 @@ fn copy_step(
 
 /// The Windows command line `cmd` is: a shell form after `shell`, as Docker runs it on
 /// Windows, or the exec form's arguments quoted.
-pub(crate) fn command_line(shell: &[String], cmd: &Cmdline) -> String {
+pub fn command_line(shell: &[String], cmd: &Cmdline) -> String {
     let quoted = |args: &[String]| {
         args.iter()
             .map(|a| crate::winexec::quote_arg(a))

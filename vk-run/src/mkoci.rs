@@ -64,7 +64,7 @@ struct Manifest {
 /// files added to the image's own. Its runtime config goes to
 /// [`crate::build::config_sidecar`]`(out)`, for the boot to apply — never into the image.
 /// The `mkext-oci` CLI dispatch is its caller.
-pub(crate) fn archive_to_ext4(
+pub fn archive_to_ext4(
     archive: &Path,
     out: &Path,
     injects: &[(&str, &Path, u16)],

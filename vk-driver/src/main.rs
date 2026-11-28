@@ -18,78 +18,61 @@ static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
 vk_hub_proto::version_mark!("vk");
 
 mod atop;
-mod atop_attach;
-mod autogc;
-mod build;
-mod check;
 mod cicheck;
-mod console;
 mod dev;
 mod devcli;
-mod devlist;
-mod devstate;
-mod dockerhash;
-mod embed;
-mod ensure;
 mod executor;
 mod gc;
 mod guestbuild;
-mod hostexec;
 mod jobctx;
 mod lifecycle;
-mod manager;
-mod mkoci;
-mod names;
 mod node;
-mod ova;
-mod publish;
-mod run;
-mod rundirs;
 mod schedule;
-mod services;
-mod snapshot;
-mod sshclient;
+#[cfg(test)]
+use vk_run::testutil;
 #[cfg(test)]
 use vk_testchild as testchild;
 #[cfg(test)]
 use vk_testtmp as testtmp;
-#[cfg(test)]
-mod testutil;
 mod tidy;
 mod toolchain;
-mod uefi;
-mod units;
 mod vm;
-mod vmlist;
 mod vmmthreads;
-mod vms;
-mod vmstate;
-mod winbuild;
-mod wincache;
-mod winiso;
-mod winsvc;
 mod workloads;
 
-// The compose model and its healthchecks, reachable as `crate::compose` and `crate::health`.
-use vk_compose::{compose, health};
+// The runs, the builds, the VM registry and the host checks below `vk dev` and `vk node`,
+// reachable as `crate::run` and so on.
+#[cfg(test)]
+use vk_run::manager;
+use vk_run::{
+    atop_attach, autogc, build, check, console, devlist, devstate, dockerhash, embed, ensure,
+    hostexec, mkoci, names, ova, publish, run, rundirs, services, snapshot, sshclient, uefi, units,
+    vmlist, vms, vmstate, winbuild, wincache, winiso, winsvc,
+};
+// The compose model, reachable as `crate::compose`.
+use vk_compose::compose;
 // The microVM runtime: the VM spec, the libkrun boot child, boot disks, taps and the guest
 // commands, reachable as `crate::vmm` and so on.
-use vk_vmm::{bootdisk, fullvm, guestexec, libkrun_sys, net, oomkills, shutdown, vmm, wintap};
+use vk_vmm::{guestexec, libkrun_sys, net, oomkills, shutdown, vmm};
 // Images, the registries and stores they come from, and the guests' registry proxy, reachable
 // as `crate::registry` and so on.
-use vk_image::{cachedest, files, image, oci, pipeline, registry, regproxy, sharedcache, source};
+#[cfg(test)]
+use vk_image::cachedest;
+use vk_image::{files, image, oci, pipeline, registry, regproxy, sharedcache};
 // The per-job switch and its egress reports, reachable as `crate::switch`.
 use vk_switch::{egress_report, switch};
 // The host configuration and the node's registry access, reachable as `crate::config`.
 use vk_config::{config, registry_access};
 // Resource accounting and the atop recordings, reachable as `crate::usage` and so on.
-use vk_accounting::{admit, atop_report, atop_view, atoplog, checkout, numa, sites, timing, usage};
+use vk_accounting::{admit, atop_report, atop_view, atoplog, checkout, numa, sites, usage};
 // The guest agent clients and the ssh-agent forward, reachable as `crate::qga` and so on.
-use vk_guest::{qga, sshagent, sshconf, wineval, winexec};
+#[cfg(test)]
+use vk_guest::qga;
+use vk_guest::{sshagent, winexec};
 // The host-side plumbing, reachable as `crate::spawn` and so on.
 use vk_host::{
-    activity, blockrt, cachelock, consolelog, detach, exec, hostpolicy, jobevents, outrelay, prio,
-    quiet, scratch, shell, spawn, statefile, task, term, termclean, vmmctl, wsl,
+    activity, cachelock, consolelog, detach, exec, hostpolicy, jobevents, outrelay, prio, quiet,
+    shell, spawn, statefile, term, wsl,
 };
 // The disk image formats, reachable as `crate::qcow2` and so on.
 use vk_disk::{ext4, ext4_read, initramfs, iso9660, qcow2, vmdk};

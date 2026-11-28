@@ -61,18 +61,18 @@ pub struct Identity {
 
 /// Allowlist file in the state dir, followed by a restricted environment's switch.
 /// `vk dev up` rewrites it to apply edits without a restart.
-pub(crate) const EGRESS_FILE: &str = "egress.json";
+pub const EGRESS_FILE: &str = "egress.json";
 
 /// `<state-dir>/compose-booted.json`: the compose fingerprints of the text a boot's `vk run`
 /// loaded (see [`write_compose_snapshot`]).
-pub(crate) const COMPOSE_SNAPSHOT: &str = "compose-booted.json";
+pub const COMPOSE_SNAPSHOT: &str = "compose-booted.json";
 
 /// `vk dev`'s own files in the state dir, which the host reads back or runs: a guest that
 /// could write the recorded identity, the host-exec wrapper or the allowlist would be steering
 /// the host. [`crate::run::is_host_state_entry`] counts them with what the `vk run` it drives
 /// keeps there (the SSH client setup, published ports, persistent backings), so neither a
 /// mount nor, with service exec, a compose volume may name them.
-pub(crate) const DEV_CONTROL_ENTRIES: &[&str] = &[
+pub const DEV_CONTROL_ENTRIES: &[&str] = &[
     "endpoints.json",
     "dev.json",
     "lifecycle",
@@ -91,7 +91,7 @@ pub(crate) const DEV_CONTROL_ENTRIES: &[&str] = &[
 
 /// Record the fingerprints of `text`, the compose file `vk run` has just loaded under the
 /// state dir's lock, for the boot's readying to put in the identity.
-pub(crate) fn write_compose_snapshot(path: &Path, text: &str) -> Result<()> {
+pub fn write_compose_snapshot(path: &Path, text: &str) -> Result<()> {
     let json = serde_json::to_vec(&compose_fingerprints(text)).context("serializing")?;
     vk_fs::write_atomic(path, &json, 0o600)
 }
@@ -103,7 +103,7 @@ pub(crate) fn write_compose_snapshot(path: &Path, text: &str) -> Result<()> {
 /// values (`.env`, the environment) and `env_file` contents are not part of it. Best effort: a
 /// file that cannot be read or parsed is `null`, a difference from any document — and the
 /// boot reports why.
-pub(crate) fn compose_fingerprints(text: &str) -> serde_json::Value {
+pub fn compose_fingerprints(text: &str) -> serde_json::Value {
     let Ok(serde_json::Value::Object(doc)) = crate::compose::yaml_value(text) else {
         return serde_json::Value::Null;
     };
@@ -130,7 +130,7 @@ pub(crate) fn compose_fingerprints(text: &str) -> serde_json::Value {
 }
 
 /// The SHA-256 of `bytes`, in lowercase hex.
-pub(crate) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     Sha256::digest(bytes.as_ref())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -158,7 +158,7 @@ pub fn alias_for(state_dir: &Path) -> String {
 /// procfs cannot name — a lock over NFS, or a filesystem whose `st_dev` is not the
 /// superblock device the file lists — reads here as nobody, and the boot that follows fails
 /// on the lock itself as it did before this existed.
-pub(crate) fn lock_holder(state_dir: &Path) -> Option<String> {
+pub fn lock_holder(state_dir: &Path) -> Option<String> {
     // No state dir is no lock and so no boot in flight: this runs before `up` creates it.
     let f = std::fs::File::open(state_dir).ok()?;
     crate::run::flock_holder(&f)

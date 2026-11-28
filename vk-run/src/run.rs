@@ -86,22 +86,22 @@ pub use crate::fullvm::{InitSource, KernelSource, RootMode};
 
 const VSOCK_PORT: u32 = 4444;
 /// vsock port the guest SSH-agent forwarder dials; the host splices it to `$SSH_AUTH_SOCK`.
-pub(crate) const SSH_AGENT_VSOCK_PORT: u32 = 2223;
-pub(crate) use crate::sshagent::MAX_CLIENTS as SSH_AGENT_MAX_CONNS;
+pub const SSH_AGENT_VSOCK_PORT: u32 = 2223;
+pub use crate::sshagent::MAX_CLIENTS as SSH_AGENT_MAX_CONNS;
 pub use crate::sshconf::GUEST_SSH_AGENT_SOCK;
 /// Guest vsock port the agent's ssh-serve listens on (`--ssh`); mirrors the
 /// agent's `SSH_VSOCK_PORT`.
 const SSH_VSOCK_PORT: u32 = 2222;
 /// Base of the switch's per-NIC port range: interface i is served on `NET_VSOCK_PORT + i`,
 /// backing its virtio-net device.
-pub(crate) const NET_VSOCK_PORT: u32 = 1024;
+pub const NET_VSOCK_PORT: u32 = 1024;
 /// Switch VM id for the primary guest. Siblings use higher ids, and all NICs of a guest share
 /// one id so `switch::handle_frame` accepts its addresses on any of its interfaces.
 const PRIMARY_VM: u32 = 0;
 /// vsock port the guest's host-exec forwarder dials (`--host-exec`); the host side
 /// is a `vk-agent serve` on the bridged per-port socket, so guest tooling can run
 /// host commands through its allowlist wrapper. Sits next to the control port (1099).
-pub(crate) const HOST_EXEC_PORT: u32 = 1100;
+pub const HOST_EXEC_PORT: u32 = 1100;
 /// Where a VM with service exec (`VIRTKIT_SERVICE_EXEC`) has the `vk-agent` that reaches it:
 /// the agent's own directory, on the guest's `/run` tmpfs.
 const GUEST_AGENT_DIR: &str = "/run/vk/bin";
@@ -109,39 +109,38 @@ const GUEST_AGENT_DIR: &str = "/run/vk/bin";
 /// the guest agent's forwarder for that guest path and spliced host-side to the host socket
 /// by `spawn_socket_forward`. Sits above the NIC range (1024 + up to 8) and the control and
 /// host-exec ports, and [`MAX_SOCKET_VOLUMES`] keeps it below ssh (2222).
-pub(crate) const SOCKET_VOLUME_PORT_BASE: u32 = 1300;
+pub const SOCKET_VOLUME_PORT_BASE: u32 = 1300;
 /// The most `socket` volumes one guest may declare. A ceiling at all because the ports run
 /// upward from [`SOCKET_VOLUME_PORT_BASE`] and would eventually reach the ssh (2222) and
 /// exec (4444) ports; this high because nothing here has wanted a fraction of it, and a
 /// compose file that asks for more should be told the limit rather than boot a guest whose
 /// ssh channel is somebody's docker socket.
-pub(crate) const MAX_SOCKET_VOLUMES: usize = 64;
+pub const MAX_SOCKET_VOLUMES: usize = 64;
 
 /// The vsock port bridging the `n`-th `socket` volume of one guest, refusing a guest that
 /// declared more than [`MAX_SOCKET_VOLUMES`]. `guest` names the volume in the error.
-pub(crate) fn socket_volume_port(n: usize, guest: &str) -> Result<u32> {
+pub fn socket_volume_port(n: usize, guest: &str) -> Result<u32> {
     if n >= MAX_SOCKET_VOLUMES {
         bail!("socket volume {guest}: at most {MAX_SOCKET_VOLUMES} socket volumes per guest");
     }
     Ok(SOCKET_VOLUME_PORT_BASE + n as u32)
 }
 /// The run LAN: gateway .1, the run VM .2, services from the top down.
-pub(crate) const RUN_SUBNET: &str = "192.168.127.0/24";
+pub const RUN_SUBNET: &str = "192.168.127.0/24";
 /// Default run VM hostname; compose primaries use their service's hostname.
 const PRIMARY_HOSTNAME: &str = "vm";
 
-pub(crate) use crate::guestexec::GUEST_AGENT;
+pub use crate::guestexec::GUEST_AGENT;
 
 /// Guest mountpoint of a `--workdir` host-dir share (the live tree the command runs in).
 const WORKDIR_MOUNT: &str = "/work";
 
-pub(crate) use crate::egress_report::{AUDIT_LOG, NET_BYTES};
+pub use crate::egress_report::{AUDIT_LOG, NET_BYTES};
 
 /// Wait for pending guest uploads and traffic accounting before the switch exits.
 /// Covers [`crate::switch::DRAIN_DEADLINE`] plus shutdown margin. With no active flows,
 /// the switch exits immediately.
-pub(crate) const SWITCH_STOP: Duration =
-    Duration::from_secs(crate::switch::DRAIN_DEADLINE.as_secs() + 3);
+pub const SWITCH_STOP: Duration = Duration::from_secs(crate::switch::DRAIN_DEADLINE.as_secs() + 3);
 
 /// Where a `run <image>` rootfs comes from.
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
@@ -256,7 +255,7 @@ fn check_boot_cmdline(extra: &str) -> Result<()> {
 /// A stop signal (its number) that ended the run during the services' starts. The run then
 /// exits with 128 + its number ([`stop_code`]), so a `--detach` parent reports the failure.
 #[derive(Debug, PartialEq)]
-pub(crate) struct Stopped(pub(crate) i32);
+pub struct Stopped(pub i32);
 
 impl Stopped {
     fn exit_code(&self) -> i32 {
@@ -273,12 +272,12 @@ impl std::fmt::Display for Stopped {
 impl std::error::Error for Stopped {}
 
 /// The exit code of a run that `e` says was stopped by a signal while its services started.
-pub(crate) fn stop_code(e: &anyhow::Error) -> Option<i32> {
+pub fn stop_code(e: &anyhow::Error) -> Option<i32> {
     e.downcast_ref::<Stopped>().map(Stopped::exit_code)
 }
 
 /// [`run`] for a caller with nothing to do after a stop: exit as [`stop_code`] says, at once.
-pub(crate) async fn run_or_exit_on_stop(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
+pub async fn run_or_exit_on_stop(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
     let result = run(args, cfg).await;
     if let Some(code) = result.as_ref().err().and_then(stop_code) {
         std::process::exit(code);
@@ -555,7 +554,7 @@ pub struct RunArgs {
 }
 
 /// `--boot-timeout`'s default: how long a guest may take for its agent to answer.
-pub(crate) const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 120;
 
 /// The values `vk run`'s own flags default to, so a caller that builds a run from something
 /// other than a command line — `vk dev`, from a devcontainer config — states only what it
@@ -808,7 +807,7 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
 /// The data dir: `$XDG_DATA_HOME/virtkit`, else `~/.local/share/virtkit`. What `vk` must not
 /// lose lives here — the VM registry, the runs ledger, the baked `local/<name>` bundles of a
 /// run with no `state_dir` — apart from its caches ([`cache_root`]).
-pub(crate) fn default_data_base() -> Result<PathBuf> {
+pub fn default_data_base() -> Result<PathBuf> {
     vk_registry::cachehome::data_base().context("neither XDG_DATA_HOME nor HOME is set")
 }
 
@@ -817,7 +816,7 @@ const CACHE_TIERS: [&str; 3] = [vk_registry::cachehome::REGISTRY, "docker", "bui
 
 /// The caches a configuration names, which no lookup moves: the tiers of a configured
 /// `state_dir`, and an in-process store `[build] cache_registry` names.
-pub(crate) fn configured_caches(cfg: &crate::config::Config) -> Vec<PathBuf> {
+pub fn configured_caches(cfg: &crate::config::Config) -> Vec<PathBuf> {
     let mut kept: Vec<PathBuf> = match &cfg.state_dir {
         Some(dir) => CACHE_TIERS.iter().map(|t| dir.join(t)).collect(),
         None => Vec::new(),
@@ -833,7 +832,7 @@ pub(crate) fn configured_caches(cfg: &crate::config::Config) -> Vec<PathBuf> {
 /// The dir `vk run` and the builds keep the image caches under: a configured `state_dir`,
 /// else the default ([`vk_registry::cachehome::resolve_base`]), migrating the caches an older
 /// release left in the data dir.
-pub(crate) fn cache_root(cfg: &crate::config::Config) -> Result<PathBuf> {
+pub fn cache_root(cfg: &crate::config::Config) -> Result<PathBuf> {
     match &cfg.state_dir {
         Some(dir) => Ok(dir.clone()),
         None => Ok(
@@ -845,7 +844,7 @@ pub(crate) fn cache_root(cfg: &crate::config::Config) -> Result<PathBuf> {
 
 /// [`cache_root`], changing nothing: for `vk gc` and `vk paths`, which use the caches where
 /// they are.
-pub(crate) fn located_cache_root(cfg: &crate::config::Config) -> Result<PathBuf> {
+pub fn located_cache_root(cfg: &crate::config::Config) -> Result<PathBuf> {
     match &cfg.state_dir {
         Some(dir) => Ok(dir.clone()),
         None => Ok(located_default_cache_root(cfg)?.into_path()),
@@ -854,14 +853,14 @@ pub(crate) fn located_cache_root(cfg: &crate::config::Config) -> Result<PathBuf>
 
 /// The default image-cache root where it is now: `$XDG_CACHE_HOME/virtkit` (else
 /// `~/.cache/virtkit`) once each tier is there, else the data dir.
-pub(crate) fn located_default_cache_root(
+pub fn located_default_cache_root(
     cfg: &crate::config::Config,
 ) -> Result<vk_registry::cachehome::Home> {
     vk_registry::cachehome::locate_base(&CACHE_TIERS, &configured_caches(cfg))
 }
 
 /// Resolve the host's default `windows` cache, migrating it from the data dir if possible.
-pub(crate) fn windows_cache() -> Result<PathBuf> {
+pub fn windows_cache() -> Result<PathBuf> {
     Ok(vk_registry::cachehome::resolve("windows", &[])?.into_path())
 }
 
@@ -901,7 +900,7 @@ fn launch_dir(base: &Path) -> Result<WorkDir> {
 /// the dir, every [`ACTIVE_EVERY`] while it holds it, and when it lets it go, so its mtime
 /// tells when the dir was last in use to within that period, however the run ended. Dot-named,
 /// so a guest share never writes it (see [`is_host_state_entry`]).
-pub(crate) const ACTIVE_STAMP: &str = ".virtkit-active";
+pub const ACTIVE_STAMP: &str = ".virtkit-active";
 const ACTIVE_EVERY: Duration = Duration::from_secs(600);
 
 /// Date `dir`'s [`ACTIVE_STAMP`] to now. Best-effort: a stamp that cannot be written leaves the
@@ -920,7 +919,7 @@ fn mark_active(dir: &Path) {
 
 /// When the pinned state dir `dir` was last in use, by its [`ACTIVE_STAMP`]; `None` when a run
 /// of this `vk` never held it.
-pub(crate) fn last_active(dir: &Path) -> Option<std::time::SystemTime> {
+pub fn last_active(dir: &Path) -> Option<std::time::SystemTime> {
     std::fs::symlink_metadata(dir.join(ACTIVE_STAMP))
         .ok()
         .filter(std::fs::Metadata::is_file)?
@@ -933,11 +932,11 @@ const DEAD_LAUNCH_GRACE: Duration = Duration::from_secs(3600);
 
 /// What [`collect_dead_launch_dirs`] reclaimed and left.
 #[derive(Debug, Default)]
-pub(crate) struct DeadLaunches {
-    pub(crate) dirs: u64,
-    pub(crate) bytes: u64,
+pub struct DeadLaunches {
+    pub dirs: u64,
+    pub bytes: u64,
     /// What a removal left in place or failed on.
-    pub(crate) left: Vec<String>,
+    pub left: Vec<String>,
 }
 
 /// Remove the `launch-<pid>` dirs under the scratch base that runs killed by a signal left
@@ -946,7 +945,7 @@ pub(crate) struct DeadLaunches {
 /// misjudges a run in another pid namespace or a recycled pid, and a run of a `vk` that took no
 /// lock is told only by the other two. The lock is held through the removal, which goes through
 /// descriptors (see [`vk_fs::remove_tree_in`]). With `dry_run`, what it would remove.
-pub(crate) fn collect_dead_launch_dirs(dry_run: bool) -> DeadLaunches {
+pub fn collect_dead_launch_dirs(dry_run: bool) -> DeadLaunches {
     match default_scratch_base() {
         Ok(base) => dead_launch_dirs_in(&base, DEAD_LAUNCH_GRACE, dry_run),
         Err(_) => DeadLaunches::default(),
@@ -1035,7 +1034,7 @@ fn dead_launch_dirs_in(base: &Path, grace: Duration, dry_run: bool) -> DeadLaunc
 /// `sun_path` field for the base and socket name.
 /// Shared with the build path (`build_units`), which anchors a cache-only build's scratch
 /// here for the same reason.
-pub(crate) fn default_scratch_base() -> Result<PathBuf> {
+pub fn default_scratch_base() -> Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(xdg).join("virtkit"));
     }
@@ -1043,7 +1042,7 @@ pub(crate) fn default_scratch_base() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".cache/virtkit"))
 }
 
-pub(crate) use vk_core::unixpath::SUN_PATH_MAX;
+pub use vk_core::unixpath::SUN_PATH_MAX;
 
 /// The longest socket name the VMM itself binds or dials in a state dir — the vsock socket of
 /// the highest port a bridged or published port can take. The host-only control socket
@@ -1053,7 +1052,7 @@ const LONGEST_SOCKET_NAME: &str = "vsock.sock_65535";
 
 /// State directory byte limit for binding sockets by name, reserving room for the
 /// separator and longest socket name.
-pub(crate) const STATE_DIR_MAX: usize = SUN_PATH_MAX - 1 - LONGEST_SOCKET_NAME.len();
+pub const STATE_DIR_MAX: usize = SUN_PATH_MAX - 1 - LONGEST_SOCKET_NAME.len();
 
 /// A boot session's own directory under `base` (the temp dir): its guest's exec socket, its
 /// console log and its overlay's dirty-tracking socket. The name, `virtkit-session-<pid>-<stem>`,
@@ -1198,18 +1197,18 @@ impl WorkDir {
 
 /// `<state-dir>/.virtkit-gc`: the pid of a `vk gc` holding the dir's lock while it removes
 /// what it reclaims there, for a run starting on the dir to wait it out rather than fail.
-pub(crate) const GC_HOLDER: &str = ".virtkit-gc";
+pub const GC_HOLDER: &str = ".virtkit-gc";
 /// How long [`lock_state_dir`] waits for a `vk gc` that holds the dir.
 const GC_HOLD_WAIT: Duration = Duration::from_secs(10);
 
 /// A `vk gc`'s [`GC_HOLDER`] note in a state dir it holds locked, removed when dropped — before
 /// the lock is let go.
-pub(crate) struct GcHolder(PathBuf);
+pub struct GcHolder(PathBuf);
 
 impl GcHolder {
     /// Write the note into the open, locked state dir `dir`. Best-effort: without it a run
     /// starting meanwhile fails as on any other holder.
-    pub(crate) fn mark(dir: &std::fs::File) -> Option<GcHolder> {
+    pub fn mark(dir: &std::fs::File) -> Option<GcHolder> {
         use std::io::Write;
         use std::os::unix::io::AsRawFd;
         let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(GC_HOLDER);
@@ -1249,7 +1248,7 @@ fn gc_holds(dir: &Path, f: &std::fs::File) -> bool {
 /// `vk list` and `vk stop` do, through [`crate::vms::alive`] — must not read as a live run to
 /// a run starting on the dir at that moment. A live run holds the lock for its whole
 /// lifetime, so it is still refused.
-pub(crate) const STATE_DIR_LOCK_GRACE: Duration = Duration::from_millis(100);
+pub const STATE_DIR_LOCK_GRACE: Duration = Duration::from_millis(100);
 /// How often [`lock_state_dir`] retries within [`STATE_DIR_LOCK_GRACE`].
 const STATE_DIR_LOCK_RETRY: Duration = Duration::from_millis(5);
 
@@ -1257,7 +1256,7 @@ const STATE_DIR_LOCK_RETRY: Duration = Duration::from_millis(5);
 /// unlink the live run's sockets and fight over the binds, so refuse it up front, once the
 /// lock has stayed held for [`STATE_DIR_LOCK_GRACE`]. Advisory and filesystem-local, like the
 /// other locks in the tree.
-pub(crate) fn lock_state_dir(dir: &Path) -> Result<std::fs::File> {
+pub fn lock_state_dir(dir: &Path) -> Result<std::fs::File> {
     lock_state_dir_within(dir, STATE_DIR_LOCK_GRACE, || {
         std::thread::sleep(STATE_DIR_LOCK_RETRY)
     })
@@ -1306,7 +1305,7 @@ fn lock_state_dir_within(
 }
 
 /// Whether `locked`, a dir's open handle, is still the dir at `dir`: same device and inode.
-pub(crate) fn same_dir(locked: &std::fs::File, dir: &Path) -> Result<()> {
+pub fn same_dir(locked: &std::fs::File, dir: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let held = locked.metadata().context("reading a locked state dir")?;
     let now = std::fs::metadata(dir).ok();
@@ -1335,7 +1334,7 @@ pub(crate) fn same_dir(locked: &std::fs::File, dir: &Path) -> Result<()> {
 /// running editor reconciliation (`vk dev code`) instead of starting another. The text is
 /// for display only. `vms::stop_entry` uses the pid from [`flock_holder_pid`]: it signals
 /// the registered VM when the pid matches its run, or when `None` leaves the holder unknown.
-pub(crate) fn flock_holder(f: &std::fs::File) -> Option<String> {
+pub fn flock_holder(f: &std::fs::File) -> Option<String> {
     let pid = flock_holder_pid(f)?;
     Some(match crate::usage::proc_age(pid) {
         Some(age) => format!("pid {pid}, up {}", crate::vms::fmt_uptime(age.as_secs())),
@@ -1344,7 +1343,7 @@ pub(crate) fn flock_holder(f: &std::fs::File) -> Option<String> {
 }
 
 /// The pid [`flock_holder`] names, under the same caveats: the process that took the lock.
-pub(crate) fn flock_holder_pid(f: &std::fs::File) -> Option<i32> {
+pub fn flock_holder_pid(f: &std::fs::File) -> Option<i32> {
     let want = proc_locks_key(f)?;
     // A lock released between reads can shift a live holder out of the listing.
     // Retry before concluding that nobody holds the lock.
@@ -1503,7 +1502,7 @@ async fn resolve_source(args: &RunArgs) -> Result<Source> {
 /// the two are ORed rather than ranked the way the sizing and init/kernel axes are, which
 /// also means a primary service declaring it nests with or without the request. Shared with
 /// the executor (`crate::vm`) so one rule decides it on both paths.
-pub(crate) fn effective_nested(requested: bool, primary_marker: bool) -> bool {
+pub fn effective_nested(requested: bool, primary_marker: bool) -> bool {
     requested || primary_marker
 }
 
@@ -1540,13 +1539,13 @@ fn primary_nested_marker(
 /// run given a relative `--state-dir` and a reader arriving by another path agree on the key.
 /// Both the entry itself and the service-image correction the manager makes to it go through
 /// here, so the two cannot disagree about which file they mean.
-pub(crate) fn registry_key(work: &Path) -> PathBuf {
+pub fn registry_key(work: &Path) -> PathBuf {
     crate::vms::canonical(work)
 }
 
 /// As a remembered run's VM is first ready, commit its name and record its recipe.
 /// Best-effort like the registry entry: the VM is up whether or not they are recorded.
-pub(crate) fn publish_remembered(args: &RunArgs) {
+pub fn publish_remembered(args: &RunArgs) {
     if let Some(Err(e)) = args.remembered.as_ref().map(|r| r.publish()) {
         eprintln!("virtkit: warning: could not record the VM's name and run.json: {e:#}");
     }
@@ -1554,7 +1553,7 @@ pub(crate) fn publish_remembered(args: &RunArgs) {
 
 /// Canonical project directory used by `vk list` and directory selectors: `--workspace`,
 /// then `--workdir`, then the launch directory. `None` only when the cwd is unavailable.
-pub(crate) fn project_dir(args: &RunArgs) -> Option<PathBuf> {
+pub fn project_dir(args: &RunArgs) -> Option<PathBuf> {
     args.workspace
         .as_deref()
         .or(args.workdir.as_deref())
@@ -3468,7 +3467,7 @@ fn teardown_run(
 /// Let the switch drain the last guest upload and publish traffic totals ([`NET_BYTES`]).
 /// Killing it with the other helpers can truncate a flow closing at guest exit and omit
 /// its bytes from the reported total. Force-kill it if it exceeds [`SWITCH_STOP`].
-pub(crate) fn stop_switch(mut child: Child) {
+pub fn stop_switch(mut child: Child) {
     // The supervisor may have reaped a failed switch before stopping the VMs. Its PID
     // can then be reused; unlike Child::kill, a raw signal does not check cached status.
     if matches!(child.try_wait(), Ok(Some(_))) {
@@ -3649,7 +3648,7 @@ fn default_dax(units: &mut [crate::compose::Unit], policy: Option<crate::vmm::Da
 
 /// Prefer the guest's `x-virtkit.dax`, then the run's `--dax` / `[executor.vm] dax`, then the
 /// default window.
-pub(crate) fn effective_dax(
+pub fn effective_dax(
     declared: Option<crate::vmm::Dax>,
     fallback: Option<crate::vmm::Dax>,
 ) -> crate::vmm::Dax {
@@ -3658,7 +3657,7 @@ pub(crate) fn effective_dax(
 
 /// What each guest directory share is served with: its DAX window and file-size floor;
 /// `None` for no window.
-pub(crate) fn dax_share(
+pub fn dax_share(
     declared: Option<crate::vmm::Dax>,
     fallback: Option<crate::vmm::Dax>,
 ) -> Option<crate::vmm::DaxShare> {
@@ -3667,7 +3666,7 @@ pub(crate) fn dax_share(
 
 /// The `VIRTKIT_VIRTIOFS_DAX` value for these shares: the tags that got a window, which is
 /// what tells the agent to mount them through it. Empty when none did.
-pub(crate) fn dax_tags(shares: &[crate::vmm::FsShare]) -> String {
+pub fn dax_tags(shares: &[crate::vmm::FsShare]) -> String {
     shares
         .iter()
         .filter(|s| s.dax.is_some())
@@ -3678,7 +3677,7 @@ pub(crate) fn dax_tags(shares: &[crate::vmm::FsShare]) -> String {
 
 /// The `VIRTKIT_VIRTIOFS_DAX_INODE` value: the subset of [`dax_tags`] whose window serves
 /// only files above a size floor, which the agent mounts `dax=inode` rather than `always`.
-pub(crate) fn dax_inode_tags(shares: &[crate::vmm::FsShare]) -> String {
+pub fn dax_inode_tags(shares: &[crate::vmm::FsShare]) -> String {
     shares
         .iter()
         .filter(|s| s.dax.is_some_and(|d| d.inode_min.is_some()))
@@ -3689,7 +3688,7 @@ pub(crate) fn dax_inode_tags(shares: &[crate::vmm::FsShare]) -> String {
 
 /// Prefer the guest's `x-virtkit.reclaim`, then the run's `--reclaim` / `[executor.vm] reclaim`,
 /// then `auto`.
-pub(crate) fn effective_reclaim(
+pub fn effective_reclaim(
     declared: Option<vk_core::reclaim::Policy>,
     fallback: Option<vk_core::reclaim::Policy>,
 ) -> vk_core::reclaim::Policy {
@@ -3700,7 +3699,7 @@ pub(crate) fn effective_reclaim(
 
 /// The cmdline fragment for a guest's idle page-cache trimming under `policy`, its floor sized
 /// against the guest RAM `mem` (`<n>G`, `<n>M` or MiB). Empty when the policy is `off`.
-pub(crate) fn reclaim_cmdline(policy: vk_core::reclaim::Policy, mem: &str) -> Result<String> {
+pub fn reclaim_cmdline(policy: vk_core::reclaim::Policy, mem: &str) -> Result<String> {
     let mem_mib = parse_mem_mib(mem).with_context(|| format!("invalid guest RAM {mem:?}"))?;
     Ok(vk_core::reclaim::cmdline_knob(policy, mem_mib))
 }
@@ -3709,7 +3708,7 @@ pub(crate) fn reclaim_cmdline(policy: vk_core::reclaim::Policy, mem: &str) -> Re
 /// reclaim knob ask the kernel for pressure stall information, and a guest that records and
 /// trims wants it asked for once — a repeated parameter is harmless to the kernel and
 /// confusing in `vk logs`.
-pub(crate) fn push_knob(cmdline: &mut String, knob: &str) {
+pub fn push_knob(cmdline: &mut String, knob: &str) {
     if cmdline.contains(" psi=1") {
         cmdline.push_str(&knob.replace(" psi=1", ""));
     } else {
@@ -3781,7 +3780,7 @@ fn apply_service_overrides(
 /// `image:` service. Computed the same way as [`build_compose_images`], so a `--compose` build
 /// warms precisely what a boot needs and leaves a profiled-down `build:` service for its first
 /// on-demand `vk service up`. Name a service's profile with `--profile` to build it anyway.
-pub(crate) fn compose_build_selection(
+pub fn compose_build_selection(
     units: &[crate::compose::Unit],
     profiles: &[String],
     primary: Option<&str>,
@@ -3986,7 +3985,7 @@ fn plan_services(
 /// always do, the primary with `--net`), and a primary tap a VMM cannot attach. A sibling's
 /// tap is probed when it starts ([`crate::units::boot_unit`]), since it may never start.
 /// The unit at `primary_idx` is the primary, whose tap `primary` already settles.
-pub(crate) fn check_taps(
+pub fn check_taps(
     cfg: &crate::config::Config,
     primary: Option<&crate::net::TapNet>,
     primary_on_switch: bool,
@@ -4300,11 +4299,7 @@ fn manager_build_opts(args: &RunArgs, kernel: &Path, agent: &Path) -> crate::uni
 /// instruction cache, egress policy). Per-service inputs/target/args/out are filled in by
 /// the caller; [`build_units`](crate::build::build_units) reads them from each `BuildUnit`
 /// instead, so the `out`/`dockerfiles`/`build_args` left here are unused on that path.
-pub(crate) fn service_build_options(
-    args: &RunArgs,
-    kernel: &Path,
-    agent: &Path,
-) -> crate::build::Options {
+pub fn service_build_options(args: &RunArgs, kernel: &Path, agent: &Path) -> crate::build::Options {
     crate::build::Options {
         dockerfiles: Vec::new(),
         target: None,
@@ -4338,7 +4333,7 @@ pub(crate) fn service_build_options(
 /// contexts, target, output, and job limit while retaining its cache, egress policy, and
 /// build arguments. `--build-audit-egress` audits this build's RUN egress;
 /// `--audit-egress` audits the booted guest, matching `--net`/`--build-net`.
-pub(crate) fn dockerfile_build_options(
+pub fn dockerfile_build_options(
     args: &RunArgs,
     kernel: &Path,
     agent: &Path,
@@ -4364,7 +4359,7 @@ pub(crate) fn dockerfile_build_options(
 /// cache only). Build args are the global `--build-arg`s with the service's own `build.args`
 /// layered on top (a service arg wins on a duplicate key). Each target is labelled with its
 /// service name, so the returned [`Built`] map is keyed by service name.
-pub(crate) fn compose_build_units(
+pub fn compose_build_units(
     global_build_args: &[(String, String)],
     units: &[crate::compose::Unit],
     selected: &[usize],
@@ -4835,7 +4830,7 @@ fn status_poll_period(inactivity_timeout_secs: Option<u64>) -> Duration {
 /// `.raw.tmp` appended count too. Matching ignores ASCII case (`SVC-db` matches `svc-db`);
 /// a name outside ASCII counts as well, as a casefold directory's Unicode folding could
 /// take it for one (`ſvc-db`).
-pub(crate) fn is_host_state_entry(name: &OsStr) -> bool {
+pub fn is_host_state_entry(name: &OsStr) -> bool {
     use crate::uefi::{
         CONSOLE_SOCKET, CONTROL_SOCKET, GENERATION_ID, GUEST_AGENT_SOCKET, SYSTEM_UUID, TAP_SPEC,
         TPM_STATE, UEFI_VARS,
@@ -5460,7 +5455,7 @@ async fn run_shell(addr: &SocketAddr) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn spawn_vmm(
+pub fn spawn_vmm(
     vmm: &dyn Vmm,
     spec: &crate::vmm::VmSpec,
     prio: crate::prio::Prio,
@@ -5567,7 +5562,7 @@ pub(crate) fn spawn_vmm(
 /// `vk reboot --force` (or a `vk reboot` no agent answers) SIGUSR1s the managing `vk run`:
 /// forward it to the VMM keeper `keeper`, which hard-resets the guest and relaunches it in
 /// place. The keeper pid is stable across reboots, so one forwarder covers the whole run.
-pub(crate) fn forward_hard_resets(keeper: &Child) {
+pub fn forward_hard_resets(keeper: &Child) {
     let Ok(keeper_pid) = i32::try_from(keeper.id()) else {
         return;
     };
@@ -5586,7 +5581,7 @@ pub(crate) fn forward_hard_resets(keeper: &Child) {
 
 /// Report a VMM exit during boot with guest serial and VMM stdout/stderr tails.
 /// libkrun writes its abort reason to `<serial>.vmm.log`.
-pub(crate) fn boot_failure(console: &Path, status: std::process::ExitStatus) -> String {
+pub fn boot_failure(console: &Path, status: std::process::ExitStatus) -> String {
     let vmm_log = console.with_extension("vmm.log");
     // Read once for both the tail and the complaints to avoid rereading a large guest log
     // when reporting a boot failure.
@@ -5627,13 +5622,13 @@ pub(crate) fn boot_failure(console: &Path, status: std::process::ExitStatus) -> 
     )
 }
 
-pub(crate) use crate::vmm::parse_mem_mib;
+pub use crate::vmm::parse_mem_mib;
 
 /// Guest serial console filename within its state directory, shared by the VMM writers
 /// and `vk logs`.
-pub(crate) const CONSOLE_LOG: &str = "console.log";
+pub const CONSOLE_LOG: &str = "console.log";
 
-pub(crate) fn tail(path: &Path, lines: usize) -> String {
+pub fn tail(path: &Path, lines: usize) -> String {
     tail_of(&read_lossy(path), lines)
 }
 
@@ -5659,9 +5654,9 @@ fn tail_of(text: &str, lines: usize) -> String {
 /// A checkpoint's mutated clusters drained from the block device, split by last operation:
 /// `(written, discarded)` byte ranges — written clusters to read and push, discarded ones to
 /// represent as holes.
-pub(crate) type DrainedDirty = (Vec<(u64, u64)>, Vec<(u64, u64)>);
+pub type DrainedDirty = (Vec<(u64, u64)>, Vec<(u64, u64)>);
 
-pub(crate) struct VmSession {
+pub struct VmSession {
     ch: Child,
     addr: SocketAddr,
     /// the stage's rw qcow2 image, booted directly — the guest's writes land in it, so it
@@ -5686,7 +5681,7 @@ pub(crate) struct VmSession {
 }
 
 /// Guest mountpoint of the build-context virtiofs share (for `COPY` from the context).
-pub(crate) const CONTEXT_MOUNT: &str = "/run/virtkit-context";
+pub const CONTEXT_MOUNT: &str = "/run/virtkit-context";
 
 /// Every host id, shown to the guest as root: a context's owners are those of whoever
 /// checked it out, and a build sees them as Docker does, root's.
@@ -5752,7 +5747,7 @@ fn switch_egress(args: &RunArgs) -> Result<SwitchEgress<'_>> {
 /// attaches to it (its NICs or vsock bridges, plus the agent's cmdline fragment). Waits for
 /// the switch to bind.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn spawn_vm_switch(
+pub async fn spawn_vm_switch(
     vsock: &Path,
     work: &Path,
     net_port: u32,
@@ -5865,7 +5860,7 @@ pub(crate) async fn spawn_vm_switch(
 /// report (see `build::EgressRecord`): where, and the service whose image it builds (`None`
 /// for the job's own); and the hub's layer it enforces.
 #[derive(Clone, Debug)]
-pub(crate) struct StageRecord {
+pub struct StageRecord {
     pub denied_log: PathBuf,
     pub source: Option<String>,
     pub hub: Option<crate::switch::HubLayer>,
@@ -5874,7 +5869,7 @@ pub(crate) struct StageRecord {
 /// The disk format of a stage image, by extension: forked stages are `.qcow2` (a
 /// copy-on-write overlay over their parent), bases are raw `.ext4`, and (lazy restore) a
 /// cached base can be a `.vk_ro_img` chunk view.
-pub(crate) fn disk_format(path: &Path) -> &'static str {
+pub fn disk_format(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()) {
         Some("qcow2") => "qcow2",
         Some("vk_ro_img") => "vk_lazy",
@@ -5899,12 +5894,12 @@ fn build_empty_disk(image: &Path, role: &str) -> Result<PathBuf> {
 }
 
 /// The ephemeral disk backing a build guest's `/tmp` (the default; off under `--build-tmp-tmpfs`).
-pub(crate) fn build_tmp_disk(image: &Path) -> Result<PathBuf> {
+pub fn build_tmp_disk(image: &Path) -> Result<PathBuf> {
     build_empty_disk(image, "tmpdisk")
 }
 
 /// The ephemeral disk backing a stage's `RUN --mount=type=bind,from=scratch,rw` targets.
-pub(crate) fn build_scratch_disk(image: &Path) -> Result<PathBuf> {
+pub fn build_scratch_disk(image: &Path) -> Result<PathBuf> {
     build_empty_disk(image, "scratchdisk")
 }
 
@@ -5938,7 +5933,7 @@ fn build_guest_cmdline(tmp_dev: Option<&str>, image_kernel: bool) -> String {
 /// agent. Unless `net` is `None`, a `vk switch` gives egress (DHCP + DNS + transparent
 /// proxy), restricted to `net`'s allowlist if it has one.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn boot_session(
+pub async fn boot_session(
     kernel: &Path,
     agent: &Path,
     image: &Path,
@@ -6213,13 +6208,13 @@ pub(crate) async fn boot_session(
 
 impl VmSession {
     /// Guest device of this session's writable scratch disk, if one was attached at boot.
-    pub(crate) fn scratch_dev(&self) -> Option<&str> {
+    pub fn scratch_dev(&self) -> Option<&str> {
         self.scratch_dev.as_deref()
     }
 
     /// Run `command` (optionally as `user`) in the live guest, relaying its output through
     /// `sink`; returns its exit code, 128 + the signal's number for a killed command.
-    pub(crate) async fn exec(
+    pub async fn exec(
         &self,
         command: &[String],
         user: Option<String>,
@@ -6230,7 +6225,7 @@ impl VmSession {
 
     /// [`VmSession::exec`], with `env` (`NAME=value` entries) added to the command's
     /// environment.
-    pub(crate) async fn exec_env(
+    pub async fn exec_env(
         &self,
         command: &[String],
         env: Vec<String>,
@@ -6253,12 +6248,12 @@ impl VmSession {
 
     /// Fetch this stage guest's OOM kills through the session so cancellation also stops the
     /// diagnostic.
-    pub(crate) async fn oomkills(&self) -> Option<Vec<crate::oomkills::Kill>> {
+    pub async fn oomkills(&self) -> Option<Vec<crate::oomkills::Kill>> {
         crate::oomkills::fetch(&self.addr, self.cancel.as_ref()).await
     }
 
     /// OOM kills since this stage guest booted. See [`crate::oomkills::count`].
-    pub(crate) async fn oom_count(&self) -> Option<u64> {
+    pub async fn oom_count(&self) -> Option<u64> {
         crate::oomkills::count(&self.addr, self.cancel.as_ref()).await
     }
 
@@ -6284,7 +6279,7 @@ impl VmSession {
     /// (flushes + marks the ext4 clean) when the guest supports it, else a plain `sync`.
     /// Returns whether the freeze took (so [`Self::thaw`] knows to unfreeze). The freeze MUST
     /// be paired with `thaw` even on error, or the guest hangs.
-    pub(crate) async fn freeze(&self) -> bool {
+    pub async fn freeze(&self) -> bool {
         let frozen = self.guest_ok(&[GUEST_AGENT, "fsfreeze", "-f", "/"]).await;
         if !frozen {
             let _ = crate::guestexec::exec_script(
@@ -6305,12 +6300,12 @@ impl VmSession {
     /// the last checkpoint are released and never enter the delta. Best-effort: a fs/backend
     /// without discard support just keeps them (a larger, still-correct delta). Run before the
     /// freeze — a frozen fs rejects the discard.
-    pub(crate) async fn trim(&self) {
+    pub async fn trim(&self) {
         let _ = self.guest_ok(&[GUEST_AGENT, "fstrim", "/"]).await;
     }
 
     /// Undo a [`Self::freeze`]; `frozen` is that call's return.
-    pub(crate) async fn thaw(&self, frozen: bool) {
+    pub async fn thaw(&self, frozen: bool) {
         if frozen {
             let _ = self.guest_ok(&[GUEST_AGENT, "fsfreeze", "-u", "/"]).await;
         }
@@ -6318,7 +6313,7 @@ impl VmSession {
 
     /// The live stage overlay (the booted rw qcow2). During a freeze it is a stable snapshot
     /// source; the dirty-tracked build path reads its delta extents directly from it.
-    pub(crate) fn image(&self) -> &Path {
+    pub fn image(&self) -> &Path {
         &self.image
     }
 
@@ -6327,7 +6322,7 @@ impl VmSession {
     /// whose last touch put data there vs. clusters freed or zeroed (to hole, not read). Also
     /// flushes the device's writes to the image file, so a subsequent host-side read of `image()`
     /// sees them. Freeze the guest first (so no write races the drain).
-    pub(crate) fn drain_dirty(&self) -> Result<DrainedDirty> {
+    pub fn drain_dirty(&self) -> Result<DrainedDirty> {
         use std::io::{Read, Write};
         let sock = &self.dirty_socket;
         let mut conn = vk_core::unixpath::connect(sock)
@@ -6393,7 +6388,7 @@ impl VmSession {
     /// and stubs, quiesce, and flush the block device to the host image. [`Self::finish`] calls
     /// this before killing the VM. The build calls it earlier when it must drain the dirty log
     /// after `cleanup`. Guest steps run only once.
-    pub(crate) async fn quiesce_for_shutdown(&mut self) {
+    pub async fn quiesce_for_shutdown(&mut self) {
         if !self.shutdown_quiesced {
             // Native `cleanup` removes agent-created mountpoints and stubs, then quiesces even a
             // shell-less `FROM scratch` stage. Older agents fall back to native fsfreeze, then
@@ -6435,7 +6430,7 @@ impl VmSession {
     /// libkrun keeps guest writes in that cache until an explicit flush, so a bare SIGKILL would
     /// truncate the stage qcow2 (an L2 entry past EOF a later native read rejects) — [`flush_disk`]
     /// makes it durable first, over the stage's control socket.
-    pub(crate) async fn finish(mut self) -> Result<()> {
+    pub async fn finish(mut self) -> Result<()> {
         self.quiesce_for_shutdown().await;
         let _ = self.ch.kill();
         let _ = self.ch.wait();
@@ -6468,7 +6463,7 @@ impl Drop for VmSession {
 /// Have `args`'s run serve the shared caches `aliases` names at `registry.vk` and advertise
 /// them in the guest's environment, which [`crate::sharedcache::refuse_guest_env`] checks
 /// first.
-pub(crate) fn lend_shared_caches(
+pub fn lend_shared_caches(
     args: &mut RunArgs,
     aliases: &[String],
     asked_as: &'static str,

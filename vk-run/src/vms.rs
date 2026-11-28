@@ -169,7 +169,7 @@ impl Freshness {
             Freshness::Unknown => "unknown",
         }
     }
-    pub(crate) fn json(self) -> Option<bool> {
+    pub fn json(self) -> Option<bool> {
         match self {
             Freshness::Stale => Some(true),
             Freshness::Fresh => Some(false),
@@ -269,14 +269,14 @@ fn combine(parts: impl Iterator<Item = Freshness>) -> Freshness {
 /// The registry directory: `<data base>/vms`, alongside `vk run`'s image cache. Public so
 /// `vk paths` can report it.
 pub fn registry_dir() -> Result<PathBuf> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if let Some(dir) = THREAD_REGISTRY.with_borrow(Clone::clone) {
         return Ok(dir);
     }
     Ok(crate::run::default_data_base()?.join("vms"))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 std::thread_local! {
     /// This thread's override for [`registry_dir`].
     static THREAD_REGISTRY: std::cell::RefCell<Option<PathBuf>> =
@@ -285,17 +285,17 @@ std::thread_local! {
 
 /// Override [`registry_dir`] on the current thread and restore it on drop. Tests can prune
 /// a private registry without changing the process environment.
-#[cfg(test)]
-pub(crate) struct ThreadRegistry(Option<PathBuf>);
+#[cfg(any(test, feature = "test-util"))]
+pub struct ThreadRegistry(Option<PathBuf>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl ThreadRegistry {
-    pub(crate) fn set(dir: &Path) -> ThreadRegistry {
+    pub fn set(dir: &Path) -> ThreadRegistry {
         ThreadRegistry(THREAD_REGISTRY.replace(Some(dir.to_path_buf())))
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl Drop for ThreadRegistry {
     fn drop(&mut self) {
         THREAD_REGISTRY.set(self.0.take());
@@ -304,7 +304,7 @@ impl Drop for ThreadRegistry {
 
 /// Content-addressed file name for a state dir: a short hash of its path, so distinct state
 /// dirs never collide and the same one always maps to the same file.
-pub(crate) fn slug(state_dir: &Path) -> String {
+pub fn slug(state_dir: &Path) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(state_dir.as_os_str().as_bytes());
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
@@ -319,7 +319,7 @@ pub fn unix_now() -> u64 {
 }
 
 /// This process's [`VmEntry::pid_start_ticks`], for the entry its run registers.
-pub(crate) fn own_start_ticks() -> Option<u64> {
+pub fn own_start_ticks() -> Option<u64> {
     i32::try_from(std::process::id())
         .ok()
         .and_then(crate::usage::proc_starttime)
@@ -458,7 +458,7 @@ pub fn forget_if_gone(state_dir: &Path) {
 }
 
 /// [`running`], for the registry at `dir`.
-pub(crate) fn running_in(dir: &Path) -> Vec<VmEntry> {
+pub fn running_in(dir: &Path) -> Vec<VmEntry> {
     let mut out = Vec::new();
     for entry in load_all_in(dir) {
         if alive(&entry) {
@@ -599,7 +599,7 @@ fn note_service_image_in(
 }
 
 /// Canonicalize a path for comparison, falling back to it as-given if it does not resolve.
-pub(crate) fn canonical(p: &Path) -> PathBuf {
+pub fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
@@ -657,7 +657,7 @@ fn uptime(created_secs: u64) -> String {
 /// How long something has been up, as `vk list`'s UPTIME column renders it: `45s`, `19m`,
 /// `3h7m`, `2d4h`. Shared so a run named anywhere else — the refusal a second `vk run`
 /// on its state dir gets, say — reads the same as it does in the listing.
-pub(crate) fn fmt_uptime(s: u64) -> String {
+pub fn fmt_uptime(s: u64) -> String {
     if s < 60 {
         format!("{s}s")
     } else if s < 3600 {
@@ -670,7 +670,7 @@ pub(crate) fn fmt_uptime(s: u64) -> String {
 }
 
 /// A managed publisher's record and whether it was shown to be running.
-pub(crate) type Published = (crate::publish::Entry, crate::publish::Liveness);
+pub type Published = (crate::publish::Entry, crate::publish::Liveness);
 
 /// The reported status of the declared service `name`, if the VM answered and listed it.
 fn find_unit<'a>(units: Option<&'a [UnitStatus]>, name: &str) -> Option<&'a UnitStatus> {
@@ -678,13 +678,13 @@ fn find_unit<'a>(units: Option<&'a [UnitStatus]>, name: &str) -> Option<&'a Unit
 }
 
 /// The service manager reports addresses as `ip/prefix`; the view shows only the address.
-pub(crate) fn bare_ip(ip: &str) -> &str {
+pub fn bare_ip(ip: &str) -> &str {
     ip.split_once('/').map_or(ip, |(addr, _)| addr)
 }
 
 /// Ask the run's service manager for every unit's status, or `None` if it cannot be reached
 /// or refuses (callers then fall back to the registry's declared set).
-pub(crate) fn service_units(entry: &VmEntry) -> Option<Vec<UnitStatus>> {
+pub fn service_units(entry: &VmEntry) -> Option<Vec<UnitStatus>> {
     if entry.services.is_empty() {
         return None;
     }
@@ -714,7 +714,7 @@ fn published(entry: &VmEntry) -> Vec<Published> {
 
 /// One publisher as `listen->to`, with `@service` when a compose sibling rather than the
 /// primary dials the target.
-pub(crate) fn published_addr(e: &crate::publish::Entry) -> String {
+pub fn published_addr(e: &crate::publish::Entry) -> String {
     let mut addr = format!("{}->{}", bare_tcp(&e.listen), bare_tcp(&e.to));
     if let Some(service) = &e.service {
         addr.push('@');
@@ -785,7 +785,7 @@ pub fn control_by(
 
 /// A connection to a run's service manager. Every read and write on it, as its connect,
 /// waits no longer than its timeout, nor past its deadline.
-pub(crate) struct Control {
+pub struct Control {
     stream: std::os::unix::net::UnixStream,
     deadline: Deadline,
     timeout: Option<Duration>,
@@ -793,7 +793,7 @@ pub(crate) struct Control {
 
 impl Control {
     /// Connect to the manager on `ctl`. With `run`, only one that run serves is kept.
-    pub(crate) fn open(
+    pub fn open(
         ctl: &Path,
         deadline: Deadline,
         timeout: Option<Duration>,
@@ -820,7 +820,7 @@ impl Control {
 
     /// Send `req`, then read its reply. Progress lines (an on-demand build a `Start`
     /// streams) go to `on_progress`.
-    pub(crate) fn request(self, req: &Request, mut on_progress: impl FnMut(&str)) -> Result<Reply> {
+    pub fn request(self, req: &Request, mut on_progress: impl FnMut(&str)) -> Result<Reply> {
         use std::io::{BufRead, BufReader};
         let mut text = serde_json::to_string(req).context("encoding the control request")?;
         text.push('\n');
@@ -940,7 +940,7 @@ where
 /// Usage includes service VMs and helpers, so this is not guest used/total memory.
 /// Each unknown half reads `-` (an unreadable tree or an older `vk run` that did not record
 /// `--mem`); when both are unknown, the cell is a single `-`.
-pub(crate) fn mem_cell(used: Option<u64>, configured: Option<&str>) -> String {
+pub fn mem_cell(used: Option<u64>, configured: Option<&str>) -> String {
     if used.is_none() && configured.is_none() {
         return "-".to_string();
     }
@@ -974,7 +974,7 @@ fn compact_bytes(bytes: u64) -> String {
 
 /// The PROJECT column: the directory as recorded, or with `$HOME` folded to `~` unless
 /// `wide`. `-` when the run recorded none.
-pub(crate) fn project_cell(project_dir: Option<&Path>, home: Option<&Path>, wide: bool) -> String {
+pub fn project_cell(project_dir: Option<&Path>, home: Option<&Path>, wide: bool) -> String {
     let Some(dir) = project_dir else {
         return "-".to_string();
     };
@@ -1324,7 +1324,7 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
 /// children of the canonical dev base as dev environments. `vk list` and lifecycle commands
 /// share this rule. A run can place its state directory in the dev base, so the kind
 /// cannot establish directory ownership.
-pub(crate) fn kind_of(dir: &Path, dev_base: Option<&Path>) -> crate::vmlist::Kind {
+pub fn kind_of(dir: &Path, dev_base: Option<&Path>) -> crate::vmlist::Kind {
     use crate::vmlist::Kind;
     let dev = dir.join("dev.json").is_file();
     let run = dir.join(crate::names::RECIPE).is_file();
@@ -1380,7 +1380,7 @@ fn attention(
 /// Project and environment for a stopped VM in `vk list`. Use the workspace from
 /// `dev.json` or the project from `run.json`, falling back to the last registration's
 /// project for both display and directory matching.
-pub(crate) fn project_of(
+pub fn project_of(
     dir: &Path,
     kind: crate::vmlist::Kind,
     last: Option<&VmEntry>,
@@ -1704,7 +1704,7 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 /// A process held by its pidfd: a signal sent through it reaches the process it was opened
 /// on or nothing, whatever its pid has come to name since, and it reads as exited once that
 /// process has, reaped or not.
-pub(crate) struct Held {
+pub struct Held {
     fd: std::os::fd::OwnedFd,
     pid: i32,
 }
@@ -1758,7 +1758,7 @@ impl Held {
     }
 
     /// Whether it has exited: its pidfd reads as ready.
-    pub(crate) fn exited(&self) -> bool {
+    pub fn exited(&self) -> bool {
         let mut fd = libc::pollfd {
             fd: self.fd.as_raw_fd(),
             events: libc::POLLIN,
@@ -1821,7 +1821,7 @@ fn identity(entry: &VmEntry, pid: i32) -> Identity {
 /// The run `entry` records, held by its pidfd once identified, so neither a signal nor the
 /// wait for its exit can reach another process: `Ok(None)` when it is gone, or an error
 /// saying why it is not signalled. A run whose identity cannot be told is never signalled.
-pub(crate) fn held_run(entry: &VmEntry) -> std::result::Result<Option<Held>, String> {
+pub fn held_run(entry: &VmEntry) -> std::result::Result<Option<Held>, String> {
     let pid = i32::try_from(entry.pid)
         .ok()
         .filter(|pid| *pid > 1)
@@ -1845,12 +1845,12 @@ pub(crate) fn held_run(entry: &VmEntry) -> std::result::Result<Option<Held>, Str
 }
 
 /// Whether both entries have the same [`run_id`].
-pub(crate) fn same_run(a: &VmEntry, b: &VmEntry) -> bool {
+pub fn same_run(a: &VmEntry, b: &VmEntry) -> bool {
     run_id(a) == run_id(b)
 }
 
 /// Identify a registration by pid, optional process start time and registration time.
-pub(crate) fn run_id(entry: &VmEntry) -> String {
+pub fn run_id(entry: &VmEntry) -> String {
     let ticks = entry
         .pid_start_ticks
         .map_or("-".to_string(), |t| t.to_string());
@@ -2128,7 +2128,7 @@ const VMM_SCANS: usize = 8;
 /// Runs stopped together: every one is told to stop ([`Stops::begin`]) before any is waited
 /// for ([`Stops::finish`]), and one deadline bounds both. The deadline never kills: a run
 /// still there when it passes is reported, whatever `how`.
-pub(crate) struct Stops {
+pub struct Stops {
     runs: Vec<RunStop>,
     deadline: Deadline,
     /// where their records are pruned once they are gone
@@ -2150,7 +2150,7 @@ impl Stops {
     /// Send every run in `entries` SIGTERM, or with [`StopHow::Kill`] kill its VMMs, then
     /// stop the managed publishers of each, and those left on record in each of `stale`, a
     /// state dir no run holds.
-    pub(crate) fn begin(
+    pub fn begin(
         entries: Vec<VmEntry>,
         stale: Vec<PathBuf>,
         deadline: Deadline,
@@ -2234,7 +2234,7 @@ impl Stops {
     /// Wait for every run to exit, or the deadline to pass; prune the records of those gone.
     /// Returns one report line per run, and whether every one went down. A run still
     /// stopping when the deadline passes is reported and left to finish its shutdown.
-    pub(crate) fn finish(mut self) -> (String, bool) {
+    pub fn finish(mut self) -> (String, bool) {
         loop {
             self.runs.iter_mut().for_each(RunStop::check);
             if self.runs.iter().all(|r| r.fate != Fate::Stopping) || self.deadline.passed() {
@@ -2640,7 +2640,7 @@ pub fn stop_cmd(
 
 /// Whether procfs identifies a different pid holding the state-directory lock. An unknown
 /// holder passes this check. [`held_run`] still verifies identity before signalling.
-pub(crate) fn held_by_another(entry: &VmEntry) -> bool {
+pub fn held_by_another(entry: &VmEntry) -> bool {
     std::fs::File::open(&entry.state_dir)
         .ok()
         .and_then(|f| crate::run::flock_holder_pid(&f))
@@ -2649,7 +2649,7 @@ pub(crate) fn held_by_another(entry: &VmEntry) -> bool {
 
 /// Stop the VM `entry` records, and only it: `None`, with nothing stopped or signalled,
 /// when [`held_by_another`]. Otherwise the report line, and whether it went down.
-pub(crate) fn stop_entry(entry: &VmEntry, timeout: u64) -> Option<(String, bool)> {
+pub fn stop_entry(entry: &VmEntry, timeout: u64) -> Option<(String, bool)> {
     if held_by_another(entry) {
         return None;
     }
@@ -2658,7 +2658,7 @@ pub(crate) fn stop_entry(entry: &VmEntry, timeout: u64) -> Option<(String, bool)
 }
 
 /// The running VMs `sel` selects, and what to say when it selects none.
-pub(crate) fn running_selected(sel: Selector) -> Result<(Vec<VmEntry>, String)> {
+pub fn running_selected(sel: Selector) -> Result<(Vec<VmEntry>, String)> {
     let (sel, matched) = select_running(Some(sel))?;
     Ok((matched, sel.not_found()))
 }
@@ -2812,7 +2812,7 @@ pub fn snapshot_cmd(target: Option<Selector>, out: &Path) -> Result<String> {
 /// Bind a control socket that answers the first request line with `frames`, in order.
 /// `None` closes the connection without answering.
 #[cfg(test)]
-pub(crate) fn serve_frames(
+pub fn serve_frames(
     tag: &str,
     frames: Option<Vec<Frame>>,
 ) -> (PathBuf, std::thread::JoinHandle<()>) {
@@ -2820,8 +2820,8 @@ pub(crate) fn serve_frames(
 }
 
 /// [`serve_frames`] for several connections: the `n`th accepted is answered from `conns[n]`.
-#[cfg(test)]
-pub(crate) fn serve_connections(
+#[cfg(any(test, feature = "test-util"))]
+pub fn serve_connections(
     tag: &str,
     conns: Vec<Option<Vec<Frame>>>,
 ) -> (PathBuf, std::thread::JoinHandle<()>) {
@@ -2853,24 +2853,15 @@ pub(crate) fn serve_connections(
     (sock, server)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use crate::publish::Liveness;
+/// Fixtures for the tests here and in the crates above that read the registry.
+#[cfg(any(test, feature = "test-util"))]
+pub mod testutil {
+    use std::path::PathBuf;
 
-    fn tmpdir(tag: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static N: AtomicU64 = AtomicU64::new(0);
-        let d = crate::testtmp::root().join(format!(
-            "vms-{}-{}",
-            tag,
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use super::{VmEntry, unix_now};
 
-    pub(crate) fn entry(state_dir: PathBuf, project: Option<PathBuf>) -> VmEntry {
+    /// A registry entry for `state_dir`, managed by this process.
+    pub fn entry(state_dir: PathBuf, project: Option<PathBuf>) -> VmEntry {
         VmEntry {
             state_dir,
             project_dir: project,
@@ -2892,6 +2883,25 @@ pub(crate) mod tests {
             guest_agent: None,
             control: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::entry;
+    use super::*;
+    use crate::publish::Liveness;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let d = crate::testtmp::root().join(format!(
+            "vms-{}-{}",
+            tag,
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 
     fn unit(name: &str, state: &str, ip: &str) -> UnitStatus {

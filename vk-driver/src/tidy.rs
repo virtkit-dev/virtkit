@@ -214,7 +214,7 @@ mod tests {
         name: &str,
         stand_in: &StandIn,
     ) -> crate::vms::Registration {
-        let mut e = crate::vms::tests::entry(dir.to_path_buf(), None);
+        let mut e = crate::vms::testutil::entry(dir.to_path_buf(), None);
         e.pid = stand_in.id();
         e.pid_start_ticks = crate::usage::proc_starttime(i32::try_from(e.pid).unwrap());
         let reg = crate::vms::register(e.clone());

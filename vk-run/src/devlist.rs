@@ -289,7 +289,7 @@ pub fn name_unnamed() -> Result<()> {
 }
 
 /// Only directories with a readable, valid `dev.json` qualify for a name.
-pub(crate) fn name_unnamed_in(base: &Path, idx: &crate::names::Index) -> Result<()> {
+pub fn name_unnamed_in(base: &Path, idx: &crate::names::Index) -> Result<()> {
     let entries = match std::fs::read_dir(base) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -532,7 +532,7 @@ pub fn contents(dir: &Path) -> Vec<Entry> {
 /// Column layout for `vk list` and the dev environment, storage and endpoint tables.
 /// Widths include the header. Columns have two spaces between them and no trailing
 /// padding. Short rows keep their columns, and extra cells widen the table.
-pub(crate) fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
+pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut width: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
@@ -669,7 +669,7 @@ fn short_paths<'a>(paths: &[&'a Path]) -> std::collections::HashMap<&'a Path, St
 
 /// A size the caller asked for, or `-` where there is none to show — either because the
 /// caller did not ask to measure, or because there is nothing there yet.
-pub(super) fn fmt_size(size: Option<u64>) -> String {
+pub fn fmt_size(size: Option<u64>) -> String {
     size.map(fmt_bytes).unwrap_or_else(|| "-".into())
 }
 
@@ -773,7 +773,7 @@ pub fn preview(selected: &[Row]) -> String {
 
 /// Take a state directory's lock — the one a boot and a live run hold — for as long as the
 /// returned file lives. `None` when somebody else holds it, or when the directory is gone.
-pub(crate) fn try_lock_state_dir(dir: &Path) -> Option<vk_fs::LockFile> {
+pub fn try_lock_state_dir(dir: &Path) -> Option<vk_fs::LockFile> {
     use std::os::fd::AsRawFd;
     let f = vk_fs::LockFile::new(std::fs::File::open(dir).ok()?);
     // SAFETY: the fd is owned by `f`, which the caller keeps alive; LOCK_NB does not block.
@@ -941,7 +941,7 @@ const SIZE_MAX_DEPTH: u32 = 64;
 /// A directory's contents added up, symlinks counted as themselves rather than followed.
 /// Best-effort: what cannot be read counts as nothing, so a figure is a lower bound, and the
 /// walk stops at [`SIZE_MAX_DEPTH`].
-pub(crate) fn dir_size(path: &Path) -> u64 {
+pub fn dir_size(path: &Path) -> u64 {
     dir_size_to(path, SIZE_MAX_DEPTH)
 }
 

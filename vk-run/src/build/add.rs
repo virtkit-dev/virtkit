@@ -66,7 +66,7 @@ impl Default for Fetch {
 }
 
 impl Fetch {
-    pub(crate) fn new(net: BuildNet, hub: Option<crate::switch::HubLayer>) -> Self {
+    pub fn new(net: BuildNet, hub: Option<crate::switch::HubLayer>) -> Self {
         Fetch {
             net,
             hub,
@@ -77,7 +77,7 @@ impl Fetch {
     }
 
     /// Apply the build network policy. A placed job also uses its hub rules and record-local cache.
-    pub(crate) fn for_build(net: BuildNet, record: Option<&super::EgressRecord>) -> Self {
+    pub fn for_build(net: BuildNet, record: Option<&super::EgressRecord>) -> Self {
         let mut f = Self::new(net, record.and_then(|r| r.hub.clone()));
         f.cache = record.map(|r| r.dir.join("add-cache"));
         f
@@ -93,7 +93,7 @@ impl Fetch {
 
     /// Image freshness checks hash local inputs without caching them. Only URLs with a
     /// verified checksum already in the cache can be keyed offline.
-    pub(crate) fn offline() -> Self {
+    pub fn offline() -> Self {
         let mut f = Self::new(BuildNet::None, None);
         f.keeps = false;
         f
@@ -152,7 +152,7 @@ struct Match {
 
 /// How to copy a run of sources from [`batches`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Batch {
+pub enum Batch {
     /// From the build context, as a COPY.
     Context,
     /// Files from the staging context.
@@ -181,14 +181,14 @@ static BUILDING: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::
 /// Distinguish temporary paths created concurrently by this process.
 static TEMP: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn is_staged(name: &str) -> bool {
+pub fn is_staged(name: &str) -> bool {
     name.starts_with(STAGED_PREFIX)
 }
 
 /// Key expanded sources under the stage's declared egress policy. Record the staging
 /// context on `c` when downloads or archive matches need one. `local_hash` keys ordinary
 /// context sources as `COPY` does. Return `None` when all sources follow the `COPY` path.
-pub(crate) fn key(
+pub fn key(
     fetch: &Fetch,
     declared: Option<&StageEgress>,
     context: &Path,
@@ -826,7 +826,7 @@ fn unpack(path: &Path, dir: &Path) -> Result<()> {
 /// Materialize the context on first use. Downloads go in `<i>/<name>`, matched files in
 /// `<i>/<j>/<name>`. Archives unpack into the corresponding parent directory. Build in a
 /// temporary directory and rename it into place so other builds can reuse a complete context.
-pub(crate) fn materialize(name: &str) -> Result<PathBuf> {
+pub fn materialize(name: &str) -> Result<PathBuf> {
     let lock = Arc::clone(
         BUILDING
             .lock()
@@ -924,7 +924,7 @@ fn place(cache: &Path, digest: &str, at: &Path, name: &str, mode: u32) -> Result
 
 /// Group adjacent sources by copy mode, preserving source order. Staged batches use paths
 /// relative to the staging context. Context batches use the original paths and `None`.
-pub(crate) fn batches(c: &Copy) -> Vec<(Batch, Option<String>, Vec<String>)> {
+pub fn batches(c: &Copy) -> Vec<(Batch, Option<String>, Vec<String>)> {
     let staged = c.add.as_ref().and_then(|a| a.staged.clone());
     let recipe = staged
         .as_ref()

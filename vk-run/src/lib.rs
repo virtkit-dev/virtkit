@@ -1,0 +1,62 @@
+//! The runs, builds and VM registry below `vk dev` and `vk node`: `vk run` and the compose
+//! services it boots (`run`, `units`, `services`, `manager`, `ensure`), image builds from a
+//! Dockerfile (`build`), Windows and UEFI guests (`uefi`, `winbuild`, `winiso`, `wincache`,
+//! `winsvc`, `snapshot`, `console`), the registry of running VMs and the names they go by
+//! (`vms`, `vmstate`, `vmlist`, `names`, `publish`), what `vk dev` keeps of an environment that
+//! the runs and the registry read back (`devlist`, `devstate`), the host checks (`check`), the
+//! embedded guest assets (`embed`), and the background gc a run starts (`autogc`).
+
+pub mod atop_attach;
+pub mod autogc;
+pub mod build;
+pub mod check;
+pub mod console;
+pub mod devlist;
+pub mod devstate;
+pub mod dockerhash;
+pub mod embed;
+pub mod ensure;
+pub mod hostexec;
+pub mod manager;
+pub mod mkoci;
+pub mod names;
+pub mod ova;
+pub mod publish;
+pub mod run;
+pub mod rundirs;
+pub mod services;
+pub mod snapshot;
+pub mod sshclient;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testutil;
+pub mod uefi;
+pub mod units;
+pub mod vmlist;
+pub mod vms;
+pub mod vmstate;
+pub mod winbuild;
+pub mod wincache;
+pub mod winiso;
+pub mod winsvc;
+
+// Reachable as `crate::config` and so on, as in vk-driver.
+use vk_accounting::{atop_view, numa, timing, usage};
+use vk_compose::{compose, health};
+use vk_config::config;
+#[cfg(test)]
+use vk_config::registry_access;
+#[cfg(test)]
+use vk_disk::ext4_read;
+use vk_disk::{ext4, initramfs, qcow2, vmdk};
+use vk_guest::{qga, sshagent, sshconf, wineval, winexec};
+use vk_host::{
+    blockrt, cachelock, consolelog, detach, hostpolicy, prio, quiet, scratch, shell, spawn,
+    statefile, task, term, termclean, vmmctl, wsl,
+};
+use vk_image::{cachedest, files, image, oci, registry, regproxy, sharedcache, source};
+use vk_switch::{egress_report, switch};
+#[cfg(test)]
+use vk_testchild as testchild;
+#[cfg(test)]
+use vk_testtmp as testtmp;
+use vk_vmm::{bootdisk, fullvm, guestexec, libkrun_sys, net, oomkills, shutdown, vmm, wintap};

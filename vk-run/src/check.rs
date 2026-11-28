@@ -85,7 +85,7 @@ impl Feature {
         <Feature as clap::ValueEnum>::from_str(name, false).ok()
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Feature::Kvm => "kvm",
             Feature::Vmm => "vmm",
@@ -107,16 +107,16 @@ impl Feature {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Status {
+pub enum Status {
     Ok,
     /// the feature is not enabled here, so there is nothing to verify
     Skip,
     Fail,
 }
 
-pub(crate) struct Outcome {
-    pub(crate) status: Status,
-    pub(crate) detail: String,
+pub struct Outcome {
+    pub status: Status,
+    pub detail: String,
     /// Steps to resolve a diagnosed failure; empty for other outcomes.
     remedy: Vec<Step>,
 }
@@ -124,16 +124,16 @@ pub(crate) struct Outcome {
 /// The checks of the CI executor's own setup — [`Feature::Gitlab`], and a configured
 /// [`Feature::Share`]'s dir — which resolve the node's runner and the job VM's share roots
 /// above this module. The binary registers them ([`register_ci`]) before any check runs.
-pub(crate) struct CiChecks {
-    pub(crate) gitlab: fn(&Config) -> Outcome,
+pub struct CiChecks {
+    pub gitlab: fn(&Config) -> Outcome,
     /// The `[executor.share] dir` of a config that sets one.
-    pub(crate) share: fn(&Config, &Path) -> Outcome,
+    pub share: fn(&Config, &Path) -> Outcome,
 }
 
 static CI: OnceLock<CiChecks> = OnceLock::new();
 
 /// Register the CI executor's checks; the first registration stands.
-pub(crate) fn register_ci(checks: CiChecks) {
+pub fn register_ci(checks: CiChecks) {
     let _ = CI.set(checks);
 }
 
@@ -142,21 +142,21 @@ fn ci() -> &'static CiChecks {
         .expect("internal: the CI executor's checks are registered before any check runs")
 }
 
-pub(crate) fn ok(detail: impl Into<String>) -> Outcome {
+pub fn ok(detail: impl Into<String>) -> Outcome {
     Outcome {
         status: Status::Ok,
         detail: detail.into(),
         remedy: Vec::new(),
     }
 }
-pub(crate) fn skip(detail: impl Into<String>) -> Outcome {
+pub fn skip(detail: impl Into<String>) -> Outcome {
     Outcome {
         status: Status::Skip,
         detail: detail.into(),
         remedy: Vec::new(),
     }
 }
-pub(crate) fn fail(detail: impl Into<String>) -> Outcome {
+pub fn fail(detail: impl Into<String>) -> Outcome {
     Outcome {
         status: Status::Fail,
         detail: detail.into(),
@@ -882,7 +882,7 @@ fn login_name_from(
 /// `vk check` gives. `vk run` and the executor's `prepare` call this before pulling or
 /// building an image: without it a missing `/dev/kvm` surfaces only as the VMM aborting
 /// mid-boot ("Error creating the Kvm object: Error(2)"), after the pull.
-pub(crate) fn require_kvm() -> anyhow::Result<()> {
+pub fn require_kvm() -> anyhow::Result<()> {
     kvm_ready(Path::new(KVM_DEV)).map_err(|why| anyhow::anyhow!("{why} — see `vk check`"))
 }
 
@@ -1170,7 +1170,7 @@ fn access_ok(path: &Path, mode: libc::c_int) -> bool {
 
 /// Whether the current user can create files in `dir` (created if missing),
 /// proven by writing and removing an empty probe file.
-pub(crate) fn dir_writable(dir: &Path) -> Result<(), String> {
+pub fn dir_writable(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let probe = dir.join(format!(".vk-check-{}", std::process::id()));
     std::fs::OpenOptions::new()

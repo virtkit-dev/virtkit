@@ -474,7 +474,7 @@ impl ExtraNics {
 pub const VSOCK_PORT: u32 = 4444;
 
 /// A unit's base vsock socket, in its runtime dir: the VMM's, and the switch's for its NICs.
-pub(crate) const VSOCK_SOCKET: &str = "vsock.sock";
+pub const VSOCK_SOCKET: &str = "vsock.sock";
 
 /// Boot one unit in `dir` (its runtime state: overlay, sockets, console, boot
 /// initramfs — distinct from where the image lives): a throwaway CoW overlay over

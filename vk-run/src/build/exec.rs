@@ -1121,7 +1121,7 @@ fn cleanup_delta(
 
 /// The Linux disk name for the `n`th virtio-blk device (0 = `vda`, 25 = `vdz`,
 /// 26 = `vdaa`, …) — matches the kernel's `disk_name` enumeration order.
-pub(crate) fn vd_name(n: usize) -> String {
+pub fn vd_name(n: usize) -> String {
     let mut n = n + 1;
     let mut s = String::new();
     while n > 0 {
@@ -1234,7 +1234,7 @@ fn select_source_batch(
 /// stage's label is `<stage>` or `<unit>:<stage>`, a compose service name is a DNS label, and
 /// `Plan::check_reserved_names` rejects a `/` in a Dockerfile `AS` name — which the parser
 /// itself would otherwise accept.
-pub(crate) fn image_source_label(image: &str) -> String {
+pub fn image_source_label(image: &str) -> String {
     format!("image/{image}")
 }
 
@@ -1245,7 +1245,7 @@ const CONTEXT_LABEL_PREFIX: &str = "context/";
 /// The label a named build context is attached under, as a `--from=<name>` source. Collision-free
 /// against a stage label for the same reason [`image_source_label`] is, and against an image
 /// source because the two differ in their first path component.
-pub(crate) fn context_source_label(name: &str) -> String {
+pub fn context_source_label(name: &str) -> String {
     format!("{CONTEXT_LABEL_PREFIX}{name}")
 }
 
@@ -1296,7 +1296,7 @@ pub(super) fn base_cache_key(image: &str) -> String {
 }
 
 /// The host's logical CPU count (fallback 4) — what [`BuildCpus::Shared`] shares out.
-pub(crate) fn host_cpus() -> u32 {
+pub fn host_cpus() -> u32 {
     std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(4)
@@ -1311,7 +1311,7 @@ const SHARED_CPUS_MIN: u32 = 2;
 
 /// The build-wide per-stage vCPU default (`[build] cpus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BuildCpus {
+pub enum BuildCpus {
     /// A configured count, given to every stage as-is.
     Fixed(u32),
     /// Unset: the host's CPUs, shared out among the stages holding a build slot when each
@@ -1328,7 +1328,7 @@ pub(crate) enum BuildCpus {
 
 impl BuildCpus {
     /// The vCPUs for a stage admitted while `active` stages (itself included) hold a slot.
-    pub(crate) fn for_active(self, active: usize) -> u32 {
+    pub fn for_active(self, active: usize) -> u32 {
         match self {
             BuildCpus::Fixed(n) => n,
             BuildCpus::Shared { host } => {
@@ -1364,7 +1364,7 @@ impl std::fmt::Display for BuildCpus {
 /// Per-stage build guest vCPUs: the configured `[build] cpus` verbatim when it is `>= 1`
 /// (an explicit request is honoured uncapped); unset shares `host` out among the stages
 /// running at once ([`BuildCpus::Shared`]).
-pub(crate) fn resolve_build_cpus(cfg: Option<u32>, host: u32) -> BuildCpus {
+pub fn resolve_build_cpus(cfg: Option<u32>, host: u32) -> BuildCpus {
     match cfg.filter(|&n| n >= 1) {
         Some(n) => BuildCpus::Fixed(n),
         None => BuildCpus::Shared { host },
@@ -1375,7 +1375,7 @@ pub(crate) fn resolve_build_cpus(cfg: Option<u32>, host: u32) -> BuildCpus {
 /// headroom for the parallel compile/link processes a high-vCPU stage spawns. Raising it
 /// lowers the RAM-derived job count (`resolve_build_jobs`), trading stage concurrency for
 /// per-stage throughput. Passed to the VMM as-is, like `--mem`.
-pub(crate) fn resolve_build_mem(cfg: Option<&str>) -> String {
+pub fn resolve_build_mem(cfg: Option<&str>) -> String {
     cfg.map(str::trim)
         .filter(|v| !v.is_empty())
         .map(String::from)
@@ -2371,7 +2371,7 @@ fn scratch_mount_target(specs: &[&Mount]) -> Result<Option<String>> {
 /// absolute — a relative `WORKDIR` is stored verbatim (not stacked onto the previous one, a
 /// pre-existing limitation) and so yields a relative dest, which stays consistent with how
 /// `RUN` uses `WORKDIR` as its cwd from `/`.
-pub(crate) fn resolve_copy_dest(dest: &str, workdir: &str) -> String {
+pub fn resolve_copy_dest(dest: &str, workdir: &str) -> String {
     if dest.starts_with('/') {
         return dest.to_string();
     }

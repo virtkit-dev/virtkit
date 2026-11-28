@@ -25,32 +25,32 @@ use crate::net::TapNet;
 use crate::run::RunArgs;
 use crate::vmm::{Disk, Net, VmSpec};
 
-pub(crate) use crate::compose::MANIFEST;
+pub use crate::compose::MANIFEST;
 
 /// Overrides the UEFI firmware vk embeds: an edk2 OvmfPkg/CloudHv build (`CLOUDHV.fd`, an ELF
 /// with a PVH entry point).
-pub(crate) const FIRMWARE_ENV: &str = "VIRTKIT_UEFI_FIRMWARE";
+pub const FIRMWARE_ENV: &str = "VIRTKIT_UEFI_FIRMWARE";
 
 /// The run directory's qemu-ga socket ([`crate::qga`]).
-pub(crate) const GUEST_AGENT_SOCKET: &str = "qga.sock";
+pub const GUEST_AGENT_SOCKET: &str = "qga.sock";
 
 /// The run directory's socket for COM1's input (`vk console`).
-pub(crate) const CONSOLE_SOCKET: &str = "console.sock";
+pub const CONSOLE_SOCKET: &str = "console.sock";
 
 /// The run directory's socket for VM control (pause, resume): [`crate::vmmctl`].
-pub(crate) const CONTROL_SOCKET: &str = "vmm.sock";
+pub const CONTROL_SOCKET: &str = "vmm.sock";
 
 /// The run directory's VM generation ID, beside the disk overlays it belongs to.
-pub(crate) const GENERATION_ID: &str = "vmgenid";
+pub const GENERATION_ID: &str = "vmgenid";
 /// The SMBIOS system UUID of a run directory's disks, kept as the generation ID is.
-pub(crate) const SYSTEM_UUID: &str = "system-uuid";
+pub const SYSTEM_UUID: &str = "system-uuid";
 /// The UEFI variable store of a run directory's disks (the firmware's flash), kept with them.
-pub(crate) const UEFI_VARS: &str = "uefi-vars.fd";
+pub const UEFI_VARS: &str = "uefi-vars.fd";
 /// The firmware's variable store flash length. Every store vk boots, including templates and
 /// bundle stores, must match this length for the firmware's flash layout.
 const UEFI_VARS_LEN: u64 = 0x84000;
 /// The machine's permanent TPM state, kept in its run directory beside its disks.
-pub(crate) const TPM_STATE: &str = "tpm-state";
+pub const TPM_STATE: &str = "tpm-state";
 
 /// How long a guest has to answer the ACPI power button before vk asks its qemu-ga to shut it
 /// down instead. Windows starts shutting down within a second or two of the button, unless it
@@ -60,7 +60,7 @@ pub(crate) const TPM_STATE: &str = "tpm-state";
 const BUTTON_GRACE: Duration = Duration::from_secs(10);
 
 /// How long a build guest has to power off before it is ended ([`force_off`]).
-pub(crate) const BUILD_STOP_GRACE: Duration = Duration::from_secs(10 * 60);
+pub const BUILD_STOP_GRACE: Duration = Duration::from_secs(10 * 60);
 
 /// A VMM that exits within this long of its spawn failed to boot; past it, the guest is up
 /// as far as a detached run's parent cares (Windows has no agent to answer earlier).
@@ -68,14 +68,14 @@ const BOOT_SETTLE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Firmware {
+pub enum Firmware {
     Uefi,
 }
 
 /// `vm.json`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Manifest {
+pub struct Manifest {
     pub firmware: Firmware,
     pub cpus: Option<u32>,
     pub mem: Option<String>,
@@ -103,7 +103,7 @@ pub(crate) struct Manifest {
 /// What a snapshot bundle's run must match: the VM it was taken of.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SnapshotInfo {
+pub struct SnapshotInfo {
     /// The VM's address on its run's network, which its NIC's MAC derives from and the guest
     /// keeps using; None: it had no network.
     pub addr: Option<Ipv4Addr>,
@@ -114,10 +114,10 @@ pub(crate) struct SnapshotInfo {
 }
 
 /// The run directory's record of the guest's tap ([`record_tap`]), which a snapshot keeps.
-pub(crate) const TAP_SPEC: &str = "tap.json";
+pub const TAP_SPEC: &str = "tap.json";
 
 /// Record in `work` the tap the guest booting there is on, or that it has none.
-pub(crate) fn record_tap(work: &Path, tap: Option<&TapNet>) -> Result<()> {
+pub fn record_tap(work: &Path, tap: Option<&TapNet>) -> Result<()> {
     let path = work.join(TAP_SPEC);
     match tap {
         Some(tap) => std::fs::write(&path, serde_json::to_vec(tap)?),
@@ -130,7 +130,7 @@ pub(crate) fn record_tap(work: &Path, tap: Option<&TapNet>) -> Result<()> {
 }
 
 /// The tap [`record_tap`] recorded in `work`; None: the guest has none.
-pub(crate) fn recorded_tap(work: &Path) -> Result<Option<TapNet>> {
+pub fn recorded_tap(work: &Path) -> Result<Option<TapNet>> {
     let path = work.join(TAP_SPEC);
     match std::fs::read(&path) {
         Ok(bytes) => Ok(Some(
@@ -146,7 +146,7 @@ pub(crate) fn recorded_tap(work: &Path) -> Result<Option<TapNet>> {
 /// memory `mem`, address `addr` or tap `tap` than it was taken with: its saved CPU, memory and
 /// NIC state fit only those. `cpus` and `mem` are overrides (None: the manifest's); `addr` is
 /// the guest's address on its run's network (None: no network).
-pub(crate) fn check_restore(
+pub fn check_restore(
     manifest: &Manifest,
     cpus: Option<u32>,
     mem: Option<&str>,
@@ -191,7 +191,7 @@ pub(crate) fn check_restore(
 
 /// A bundle directory and its parsed manifest.
 #[derive(Debug)]
-pub(crate) struct Bundle {
+pub struct Bundle {
     pub dir: PathBuf,
     pub manifest: Manifest,
 }
@@ -208,7 +208,7 @@ impl Bundle {
     }
 
     /// The bundle at `dir`, a directory holding a `vm.json`.
-    pub(crate) fn open(dir: &Path) -> Result<Bundle> {
+    pub fn open(dir: &Path) -> Result<Bundle> {
         Ok(Bundle {
             manifest: Self::parse(&dir.join(MANIFEST))?,
             dir: std::fs::canonicalize(dir).with_context(|| format!("bundle {}", dir.display()))?,
@@ -246,7 +246,7 @@ impl Bundle {
     }
 
     /// The bundle's disks as absolute paths, each checked to exist.
-    pub(crate) fn disks(&self) -> Result<Vec<PathBuf>> {
+    pub fn disks(&self) -> Result<Vec<PathBuf>> {
         self.manifest
             .disks
             .iter()
@@ -271,7 +271,7 @@ impl Bundle {
 /// The firmware image to boot: [`FIRMWARE_ENV`], else the copy embedded in `vk` (a memfd the
 /// VMM inherits, held open by the returned [`crate::embed::Resolved`]), else the on-disk
 /// default.
-pub(crate) fn firmware() -> Result<crate::embed::Resolved> {
+pub fn firmware() -> Result<crate::embed::Resolved> {
     let explicit = std::env::var_os(FIRMWARE_ENV)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -287,7 +287,7 @@ pub(crate) fn firmware() -> Result<crate::embed::Resolved> {
 
 /// One overlay per bundle disk in `work`, reused when it is already there (a `--state-dir`
 /// run picks up the guest's disk where the last one left it) and over the same disk.
-pub(crate) fn overlays(disks: &[PathBuf], work: &Path) -> Result<Vec<Disk>> {
+pub fn overlays(disks: &[PathBuf], work: &Path) -> Result<Vec<Disk>> {
     disks
         .iter()
         .enumerate()
@@ -378,7 +378,7 @@ fn refuse_unsupported(args: &RunArgs) -> Result<()> {
 /// Prepare `bundle`'s disk overlays ([`overlays`]) and variable store ([`seed_uefi_vars`]) in
 /// `work`. `fresh` first removes the previous overlays, store and TPM state to start from the
 /// bundle (a TPM then starts new, or on a snapshot's state).
-pub(crate) fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<Vec<Disk>> {
+pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<Vec<Disk>> {
     let bundle_disks = bundle.disks()?;
     if fresh {
         let kept = (0..bundle_disks.len()).map(|i| format!("disk{i}.qcow2"));
@@ -393,10 +393,7 @@ pub(crate) fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result
 }
 
 /// Remove the files `names` from `dir`, ignoring missing files.
-pub(crate) fn remove_files<N: AsRef<Path>>(
-    dir: &Path,
-    names: impl IntoIterator<Item = N>,
-) -> Result<()> {
+pub fn remove_files<N: AsRef<Path>>(dir: &Path, names: impl IntoIterator<Item = N>) -> Result<()> {
     for name in names {
         let path = dir.join(name);
         match std::fs::remove_file(&path) {
@@ -426,7 +423,7 @@ fn uefi_vars(work: &Path) -> Result<Option<PathBuf>> {
 /// Seed the disks in `work` with `bundle`'s variable store unless they already have one. Copy
 /// the bundle's store so it stays unchanged for the next machine; otherwise use Microsoft's
 /// keys for a Secure Boot bundle.
-pub(crate) fn seed_uefi_vars(work: &Path, bundle: &Bundle) -> Result<()> {
+pub fn seed_uefi_vars(work: &Path, bundle: &Bundle) -> Result<()> {
     let path = work.join(UEFI_VARS);
     if path.exists() {
         return Ok(());
@@ -449,7 +446,7 @@ pub(crate) fn seed_uefi_vars(work: &Path, bundle: &Bundle) -> Result<()> {
 /// bug-check 0x1E in the firmware's runtime services. And without SMM it guards only the boot
 /// chain below the guest's kernel: that kernel can rewrite the variable store directly,
 /// replacing PK, KEK, db or dbx or turning Secure Boot off for good.
-pub(crate) fn seed_secure_boot(work: &Path) -> Result<()> {
+pub fn seed_secure_boot(work: &Path) -> Result<()> {
     let path = work.join(UEFI_VARS);
     if path.exists() {
         return Ok(());
@@ -586,7 +583,7 @@ fn random_uuid_v4() -> Result<[u8; 16]> {
 
 /// The TPM state file in `work` for `manifest`, if the machine has a TPM.
 /// Otherwise its [`guest_spec`] has none.
-pub(crate) fn tpm_state(work: &Path, manifest: &Manifest) -> Option<PathBuf> {
+pub fn tpm_state(work: &Path, manifest: &Manifest) -> Option<PathBuf> {
     manifest.tpm.then(|| work.join(TPM_STATE))
 }
 
@@ -597,7 +594,7 @@ pub(crate) fn tpm_state(work: &Path, manifest: &Manifest) -> Option<PathBuf> {
 /// for (a domain controller then resets its invocation ID and RID pool), and libkrun refuses
 /// to restore a guest that had one without a new one. It keeps the snapshot's system UUID, and
 /// the caller gives `work` the snapshot's variable store ([`seed_uefi_vars`]).
-pub(crate) fn guest_spec(
+pub fn guest_spec(
     firmware: &Path,
     work: &Path,
     name: &str,
@@ -661,7 +658,7 @@ pub(crate) fn guest_spec(
 }
 
 /// The first NIC of a guest on `tap`: none without one. Its switch ports follow it.
-pub(crate) fn tap_net(tap: Option<&TapNet>) -> Net {
+pub fn tap_net(tap: Option<&TapNet>) -> Net {
     match tap {
         Some(tap) => Net::Tap {
             tap: tap.tap.clone(),
@@ -704,7 +701,7 @@ async fn power_off(ch: &mut Child, work: &Path, grace: Duration) -> Option<Durat
 
 /// How long a VMM asked to quit has to flush its disks and exit before it is killed; the boot
 /// child's own backstop (`libkrun_sys::QUIT_BACKSTOP`) gives it as long.
-pub(crate) const QUIT_GRACE: Duration = Duration::from_secs(10);
+pub const QUIT_GRACE: Duration = Duration::from_secs(10);
 
 // The boot child's power-button backstop outlasts every grace vk gives a UEFI guest before
 // ending it itself: a build step's and a Windows service's stop, each with the quit after it.
@@ -720,7 +717,7 @@ const _: () = {
 /// skips that flush: imago's cached qcow2 metadata never reaches the overlay, whose L2 tables
 /// and refcounts may then disagree, and the next run of a kept disk (`--state-dir`) allocates
 /// a cluster already in use and corrupts the guest's filesystem. Then reap it.
-pub(crate) async fn force_off(ch: &mut Child, work: &Path) {
+pub async fn force_off(ch: &mut Child, work: &Path) {
     if ch.try_wait().ok().flatten().is_none() {
         match crate::vmmctl::quit(&work.join(CONTROL_SOCKET)) {
             Ok(()) if exited_by(ch, Instant::now() + QUIT_GRACE).await => {}
@@ -737,7 +734,7 @@ pub(crate) async fn force_off(ch: &mut Child, work: &Path) {
 }
 
 /// [`force_off`] from synchronous code, as [`power_off_blocking`] runs [`power_off`].
-pub(crate) fn force_off_blocking(ch: &mut Child, work: &Path) {
+pub fn force_off_blocking(ch: &mut Child, work: &Path) {
     let ended = std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -760,7 +757,7 @@ pub(crate) fn force_off_blocking(ch: &mut Child, work: &Path) {
 /// [`power_off`] from synchronous code, on a thread of its own (so it can block whether or not
 /// the caller is inside a runtime). A guest already off counts as off at once. Each call costs
 /// a thread and a runtime: `Manager::stop_all` makes one per Windows unit, a handful at most.
-pub(crate) fn power_off_blocking(
+pub fn power_off_blocking(
     ch: &mut Child,
     work: &Path,
     grace: Duration,
@@ -786,7 +783,7 @@ pub(crate) fn power_off_blocking(
 /// first boot of a generalized image, specialize and OOBE restart it once its agent is already
 /// up — and return a connection to its qemu-ga. `running` says whether the guest is still up;
 /// `console` is its serial log, for the error; `label` names the guest in progress lines.
-pub(crate) fn wait_started(
+pub fn wait_started(
     socket: &Path,
     console: &Path,
     timeout: Duration,
@@ -836,7 +833,7 @@ pub(crate) fn wait_started(
 
 /// A UEFI guest a build boots: no registry entry, and a network only through `nics`, in a run
 /// directory of its own. Dropping it kills a guest still running.
-pub(crate) struct Guest {
+pub struct Guest {
     ch: Child,
     work: PathBuf,
     /// Holds an embedded firmware's memfd open for the VMM.
@@ -846,7 +843,7 @@ pub(crate) struct Guest {
 impl Guest {
     /// Boot `disks` as the guest `name`, with `work` as its run directory and `nics` on a
     /// switch (none: no network). No TPM: a build's guests run without one.
-    pub(crate) fn boot(
+    pub fn boot(
         work: &Path,
         name: &str,
         disks: Vec<Disk>,
@@ -867,23 +864,23 @@ impl Guest {
     }
 
     /// The guest's qemu-ga socket.
-    pub(crate) fn agent_socket(&self) -> PathBuf {
+    pub fn agent_socket(&self) -> PathBuf {
         self.work.join(GUEST_AGENT_SOCKET)
     }
 
     /// The guest's serial console log.
-    pub(crate) fn console(&self) -> PathBuf {
+    pub fn console(&self) -> PathBuf {
         self.work.join(crate::run::CONSOLE_LOG)
     }
 
     /// Whether the guest is still running.
-    pub(crate) fn running(&mut self) -> bool {
+    pub fn running(&mut self) -> bool {
         self.ch.try_wait().ok().flatten().is_none()
     }
 
     /// Wait up to `timeout` for the guest to power off by itself (a reboot does not end it):
     /// `true` once it has, `false` if it is still running. A VMM that fails is an error.
-    pub(crate) fn wait_poweroff(&mut self, timeout: Duration) -> Result<bool> {
+    pub fn wait_poweroff(&mut self, timeout: Duration) -> Result<bool> {
         let end = Instant::now() + timeout;
         loop {
             if let Some(status) = self.ch.try_wait().context("waiting for the VMM")? {
@@ -903,7 +900,7 @@ impl Guest {
     /// layer must close cleanly, and a Windows that has just changed roles takes its time).
     /// Return an error if it had to be ended: the guest never shut down, so its filesystems may
     /// not be clean. Blocks; call outside async tasks (builds run on a blocking thread).
-    pub(crate) fn shutdown(mut self) -> Result<Duration> {
+    pub fn shutdown(mut self) -> Result<Duration> {
         if !self.running() {
             return Ok(Duration::ZERO);
         }
@@ -924,7 +921,7 @@ impl Drop for Guest {
 }
 
 /// Boot `bundle` and hold it until the guest powers off or the run is stopped.
-pub(crate) async fn run(
+pub async fn run(
     args: &RunArgs,
     cfg: &crate::config::Config,
     work: &Path,
@@ -1151,7 +1148,7 @@ fn set_tap_address(work: &Path, tap: &TapNet, running: &mut dyn FnMut() -> bool)
 }
 
 /// Set the clock of the guest behind `ga` to the host's.
-pub(crate) fn set_clock(ga: &mut crate::qga::Client) -> Result<()> {
+pub fn set_clock(ga: &mut crate::qga::Client) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos() as u64;

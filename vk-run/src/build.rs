@@ -40,16 +40,16 @@ mod add;
 mod exec;
 pub use add::Fetch;
 mod interp;
-pub(crate) mod parser;
+pub mod parser;
 
 // Disk-device naming (0 = vda, 1 = vdb, …) — also used by `run::boot_session` to name the
 // build guest's ephemeral /tmp scratch disk.
-pub(crate) use exec::vd_name;
+pub use exec::vd_name;
 mod plan;
 mod progress;
 // The heartbeat cadence, wait format and plain-mode test, shared with the waits that run
 // before a build has a reporter (`image::acquire_pull_lock`).
-pub(crate) use vk_host::progress::fmt_wait;
+pub use vk_host::progress::fmt_wait;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -122,7 +122,7 @@ fn gate_total_mib(host_total_mib: Option<u64>) -> Option<u64> {
 }
 
 /// The configured per-stage build vCPUs (`[build] cpus`), None when unset.
-pub(crate) fn configured_build_cpus() -> Option<u32> {
+pub fn configured_build_cpus() -> Option<u32> {
     match BUILD_CPUS.load(std::sync::atomic::Ordering::Relaxed) {
         0 => None,
         n => Some(n),
@@ -130,7 +130,7 @@ pub(crate) fn configured_build_cpus() -> Option<u32> {
 }
 
 /// The configured per-stage build RAM (`[build] mem`), None when unset.
-pub(crate) fn configured_build_mem() -> Option<String> {
+pub fn configured_build_mem() -> Option<String> {
     BUILD_MEM.lock().unwrap().clone()
 }
 
@@ -4108,7 +4108,7 @@ fn glob_seg(pat: &str, s: &str) -> bool {
 }
 
 /// `bytes` as lowercase hex, as digests are spelled.
-pub(crate) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         s.push_str(&format!("{b:02x}"));

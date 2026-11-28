@@ -6,7 +6,7 @@
 #   sh assemble.sh <out> <vk-bare> <name>=<file>...
 #
 # Each <name> is the blob's name in the payload index (vmlinux, vk-agent, CLOUDHV.fd, ...),
-# appended in the order given. The layout, which vk-driver/src/embed.rs reads back:
+# appended in the order given. The layout, which vk-run/src/embed.rs reads back:
 #
 #   <vk-bare> <blob>... <index> "VKPAYLOAD1 <index offset> <index length>\n"
 #
@@ -14,7 +14,7 @@
 # start of the file) and the trailer's numbers as 16 lowercase hex digits. Nothing in it
 # depends on the host or the time, so the same parts always give the same bytes.
 #
-# POSIX sh: build.sh runs it on the host, vk-driver's tests in the build image.
+# POSIX sh: build.sh runs it on the host, vk-run's tests in the build image.
 set -eu
 
 usage() {
@@ -52,7 +52,7 @@ for arg in "$@"; do
   name=${arg%%=*}
   file=${arg#*=}
   [ "$name" != "$arg" ] || usage
-  # The names vk reads back: Asset::filename in vk-driver/src/embed.rs.
+  # The names vk reads back: Asset::filename in vk-run/src/embed.rs.
   case $name in
     vmlinux | vk-agent | CLOUDHV.fd | CLOUDHV_VARS.fd | CLOUDHV_VARS.ms.fd) ;;
     *) echo "assemble.sh: unknown blob name '$name'" >&2; exit 2 ;;

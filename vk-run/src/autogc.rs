@@ -31,7 +31,7 @@ const STARTED: &str = ".gc-started";
 const SHORT: &str = ".gc-short";
 /// Held by the pass that runs, so a second one finds it held and leaves, and a manual one
 /// waits for it.
-pub(crate) const LOCK: &str = ".gc.lock";
+pub const LOCK: &str = ".gc.lock";
 const LOG: &str = "gc.log";
 /// The least time between two passes started, whatever started them.
 const RETRY: Duration = Duration::from_secs(600);
@@ -46,7 +46,7 @@ const LOG_MAX: u64 = 1 << 20;
 
 /// Why a pass is due.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Due {
+pub enum Due {
     Interval,
     /// `avail` bytes are free, under the `floor`.
     Pressure {
@@ -57,20 +57,20 @@ pub(crate) enum Due {
 
 /// Previous pass timestamps, read before deciding whether another pass is due.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct Stamps {
+pub struct Stamps {
     /// The last pass that ran to its end.
-    pub(crate) done: Option<SystemTime>,
+    pub done: Option<SystemTime>,
     /// The last pass a command started.
-    pub(crate) started: Option<SystemTime>,
+    pub started: Option<SystemTime>,
     /// The last pass that stayed short of space.
-    pub(crate) short: Option<SystemTime>,
+    pub short: Option<SystemTime>,
 }
 
 /// Whether a pass is due at `now`: the last started more than [`RETRY`] ago, and either the
 /// filesystem below `floor` — unless a pass short of space within [`SHORT_BACKOFF`] could not
 /// help — or the last finished more than `interval` ago (or never). A stamp more than [`SKEW`]
 /// in the future is ignored.
-pub(crate) fn due(
+pub fn due(
     now: SystemTime,
     stamps: Stamps,
     interval: Option<Duration>,
@@ -97,7 +97,7 @@ pub(crate) fn due(
 /// Start a background pass over `state_dir` if one is due, unless `[gc] auto = false` or
 /// `VK_GC_AUTO=0`. Best-effort: a pass that cannot be started is tried again by a later
 /// command.
-pub(crate) fn maybe_start(cfg: &Config, state_dir: &Path) {
+pub fn maybe_start(cfg: &Config, state_dir: &Path) {
     if !cfg.gc.auto() || std::env::var_os("VK_GC_AUTO").is_some_and(|v| v == "0") {
         return;
     }
@@ -222,7 +222,7 @@ fn start(cfg: &Config, state_dir: &Path, now: SystemTime) -> anyhow::Result<()> 
 /// priority, for good: the reading of the build cache a background pass does under the shared
 /// lock, which builds share (see `vk_registry::GcPolicy::lower_planning`). Not the idle I/O
 /// class, which a busy disk would starve outright.
-pub(crate) fn lower_planning() {
+pub fn lower_planning() {
     const IOPRIO_WHO_PROCESS: libc::c_int = 1;
     const IOPRIO_BE_LOWEST: libc::c_int = (2 << 13) | 7;
     // SAFETY: both act on the calling thread alone (`0` names it); a failure leaves it as it was.
@@ -266,10 +266,10 @@ fn detach_child() {
 }
 
 /// How long a manual `vk gc` waits for a background pass to finish.
-pub(crate) const MANUAL_WAIT: Duration = Duration::from_secs(60);
+pub const MANUAL_WAIT: Duration = Duration::from_secs(60);
 
 /// What [`lock`] got.
-pub(crate) enum Pass {
+pub enum Pass {
     /// [`LOCK`], held for the pass.
     Held { _lock: vk_fs::LockFile },
     /// Another pass holds it, past the wait.
@@ -280,7 +280,7 @@ pub(crate) enum Pass {
 
 /// Hold [`LOCK`] for a pass, waiting up to `wait` for the one holding it: none for
 /// `vk gc --auto`, which leaves; [`MANUAL_WAIT`] for a manual `vk gc`, saying so.
-pub(crate) fn lock(state_dir: &Path, wait: Duration) -> Pass {
+pub fn lock(state_dir: &Path, wait: Duration) -> Pass {
     let Ok(file) = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -311,14 +311,14 @@ pub(crate) fn lock(state_dir: &Path, wait: Duration) -> Pass {
 }
 
 /// The log a background pass appends to under `state_dir`.
-pub(crate) fn log_path(state_dir: &Path) -> std::path::PathBuf {
+pub fn log_path(state_dir: &Path) -> std::path::PathBuf {
     state_dir.join(LOG)
 }
 
 /// Date a pass that ran to its end, for the next interval to count from — not one that left a
 /// category for the next — and say whether it is still `short` of space after a pass that tried
 /// to free it, which holds off the next such pass for [`SHORT_BACKOFF`].
-pub(crate) fn finished(state_dir: &Path, complete: bool, short: Option<bool>) {
+pub fn finished(state_dir: &Path, complete: bool, short: Option<bool>) {
     let date = |name: &str| {
         let stamp = std::fs::OpenOptions::new()
             .write(true)
@@ -347,13 +347,13 @@ pub(crate) fn finished(state_dir: &Path, complete: bool, short: Option<bool>) {
 const TIERS: [&str; 3] = ["registry", "docker", "build"];
 
 /// The image tiers under `state_dir`, each of which may be a link to another filesystem.
-pub(crate) fn tiers(state_dir: &Path) -> [PathBuf; 3] {
+pub fn tiers(state_dir: &Path) -> [PathBuf; 3] {
     TIERS.map(|t| state_dir.join(t))
 }
 
 /// Paths for checking `[gc] min_free` on each image-tier filesystem. Use `state_dir`
 /// until a tier exists.
-pub(crate) fn tier_filesystems(state_dir: &Path) -> Vec<PathBuf> {
+pub fn tier_filesystems(state_dir: &Path) -> Vec<PathBuf> {
     let mut seen = Vec::new();
     let mut out = Vec::new();
     for tier in tiers(state_dir).into_iter().filter(|t| t.exists()) {

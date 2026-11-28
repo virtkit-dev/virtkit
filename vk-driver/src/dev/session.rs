@@ -1514,7 +1514,7 @@ mod tests {
         let plan = plan_in(homes.dir());
         let gone = homes.dir().join("gone");
         std::fs::create_dir_all(&gone).unwrap();
-        let mut dead = crate::vms::tests::entry(crate::vms::canonical(&gone), None);
+        let mut dead = crate::vms::testutil::entry(crate::vms::canonical(&gone), None);
         dead.pid = std::process::id();
         dead.pid_start_ticks = Some(1);
         let reg = crate::vms::registry_dir().unwrap();

@@ -65,13 +65,13 @@ impl Artifact {
 }
 
 /// The runs ledger under the default data base, independent of the configured `state_dir`.
-pub(crate) fn ledger_dir() -> Result<PathBuf> {
+pub fn ledger_dir() -> Result<PathBuf> {
     Ok(crate::run::default_data_base()?.join("runs"))
 }
 
 /// Note that a run built its root image into the pinned `state_dir`, as it is now. A dir under
 /// the `vk dev` state base is not noted: `vk gc` reclaims an environment's images as a whole.
-pub(crate) fn record(state_dir: &Path) -> Result<()> {
+pub fn record(state_dir: &Path) -> Result<()> {
     if let Ok(base) = crate::devstate::dev_state_base()
         && let (Ok(base), Ok(dir)) = (
             std::fs::canonicalize(base),
@@ -157,7 +157,7 @@ fn stat_in(dir: &std::fs::File, name: &str) -> Option<libc::stat> {
 }
 
 /// The state dirs noted, for a pass to read the space on their filesystems before it starts.
-pub(crate) fn noted_dirs() -> Vec<PathBuf> {
+pub fn noted_dirs() -> Vec<PathBuf> {
     let Ok(ledger) = ledger_dir() else {
         return Vec::new();
     };
@@ -185,10 +185,10 @@ fn notes(ledger: &Path) -> Vec<(PathBuf, Entry)> {
 
 /// What [`collect`] removed, and what it left and why.
 #[derive(Debug, Default)]
-pub(crate) struct Collected {
+pub struct Collected {
     /// State dirs it removed a root image from, and the space each freed.
-    pub(crate) dirs: Vec<(PathBuf, u64)>,
-    pub(crate) kept: Vec<String>,
+    pub dirs: Vec<(PathBuf, u64)>,
+    pub kept: Vec<String>,
 }
 
 /// Remove the root images of the noted state dirs no run has held for `idle`, by
@@ -198,7 +198,7 @@ pub(crate) struct Collected {
 /// is left unless it is still the one the run built, and only those [`ARTIFACTS`] go. With
 /// `only_on`, only dirs on that filesystem ([`crate::usage::fs_id`]). A note whose dir is gone or replaced is dropped. With
 /// `dry_run`, what it would remove.
-pub(crate) fn collect(idle: Duration, only_on: Option<u64>, dry_run: bool) -> Collected {
+pub fn collect(idle: Duration, only_on: Option<u64>, dry_run: bool) -> Collected {
     // A dry run reads the registry without pruning the dead registrations it finds.
     let live = if dry_run {
         crate::vms::registered().0

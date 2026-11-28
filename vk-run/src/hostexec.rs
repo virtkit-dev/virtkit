@@ -60,11 +60,11 @@ impl std::str::FromStr for HostForms {
 
 /// How many of a VM's `vk exec --service` its host runs at once: each is a host `vk` (and a
 /// pty with `-t`), outside the VM's own limits. One past it is refused.
-pub(crate) const SERVICE_EXEC_MAX_CONCURRENT: u32 = 4;
+pub const SERVICE_EXEC_MAX_CONCURRENT: u32 = 4;
 
 /// Log bytes kept for service exec or --host-exec; the rest are dropped.
 /// The guest controls request volume and therefore log volume.
-pub(crate) const SERVE_LOG_MAX: u64 = 1 << 20;
+pub const SERVE_LOG_MAX: u64 = 1 << 20;
 
 /// Build `vk service-exec <dir> --allow <forms> [--config <file>] --` to restrict host
 /// requests to `forms`: `vk exec --service` into `svc-<name>` services under `dir`, `vk
@@ -72,7 +72,7 @@ pub(crate) const SERVE_LOG_MAX: u64 = 1 << 20;
 /// the serve may run elsewhere. Resolve this vk's path now: a `vk update` during the VM's
 /// lifetime replaces that binary, so later requests run the updated version with these
 /// arguments.
-pub(crate) fn service_exec_command(
+pub fn service_exec_command(
     dir: &Path,
     forms: HostForms,
     config: Option<&Path>,
@@ -102,7 +102,7 @@ pub(crate) fn service_exec_command(
 
 /// Pipe serve output to a thread that keeps at most `max` bytes in `log`; the guest controls
 /// output volume. The thread ends when every write end closes.
-pub(crate) fn capped_log_pipe(log: std::fs::File, max: u64) -> Result<std::io::PipeWriter> {
+pub fn capped_log_pipe(log: std::fs::File, max: u64) -> Result<std::io::PipeWriter> {
     let (log_read, log_write) = std::io::pipe().context("creating a log pipe")?;
     std::thread::spawn(move || {
         if let Err(e) = copy_capped(log_read, log, max) {
@@ -119,7 +119,7 @@ pub(crate) fn capped_log_pipe(log: std::fs::File, max: u64) -> Result<std::io::P
 /// `vk run --compose`'s. It runs in `dir` as the serve's user, whatever directory or user the
 /// guest asks for, in the foreground of its session, at most [`SERVICE_EXEC_MAX_CONCURRENT`]
 /// at once. Its log is `dir/service-exec.log`, at most [`SERVE_LOG_MAX`] bytes of it.
-pub(crate) fn spawn_service_exec_serve_at(
+pub fn spawn_service_exec_serve_at(
     vsock: &Path,
     dir: &Path,
     agent: &Path,
@@ -182,7 +182,7 @@ fn copy_capped(mut from: impl Read, mut to: impl std::io::Write, max: u64) -> st
 
 /// Poll the held child (exact — no /proc parsing, no pid-reuse race) until it
 /// exits or `timeout` passes.
-pub(crate) fn wait_child_gone(child: &mut std::process::Child, timeout: Duration) -> bool {
+pub fn wait_child_gone(child: &mut std::process::Child, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if matches!(child.try_wait(), Ok(Some(_))) {

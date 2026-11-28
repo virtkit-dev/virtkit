@@ -9,7 +9,7 @@
 # unchanged parent block (e.g. a base inode table) came back as a hole (zeros) and a
 # restored stage failed fsck with "deleted inode referenced". The fix pins the parent
 # by its immutable manifest digest, so the fetch resolves exactly the content this
-# stage forked from (see `parent_for_push` in vk-driver/src/build/exec.rs).
+# stage forked from (see `parent_for_push` in vk-run/src/build/exec.rs).
 #
 # This test drives that exact scenario: N concurrent `vk` processes build one
 # multi-stage target (a base + several independent diff stages + an assembling

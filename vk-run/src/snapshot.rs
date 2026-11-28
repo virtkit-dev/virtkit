@@ -171,7 +171,7 @@ const VIRTIO_ID_RNG: u64 = 4;
 
 /// Whether the VM `snapshot` was taken of had a virtio-rng, which its restore must then have,
 /// and only then: libkrun restores the virtio-pci functions in order.
-pub(crate) fn has_rng(snapshot: &Path) -> Result<bool> {
+pub fn has_rng(snapshot: &Path) -> Result<bool> {
     let state = snapshot_state(snapshot)?;
     let pci = state["pci"]
         .as_array()

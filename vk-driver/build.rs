@@ -1,6 +1,6 @@
 //! Stamp the source commit into the `vk` binary. The guest kernel, vk-agent and UEFI firmware
 //! are not part of the compile: build.sh appends them to the linked binary (assemble.sh, read
-//! back by src/embed.rs).
+//! back by vk-run/src/embed.rs).
 use std::path::PathBuf;
 
 fn main() {
