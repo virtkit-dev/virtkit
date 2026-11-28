@@ -230,6 +230,19 @@ fn project_path<'a>(projects: &'a [ProjectView], gitlab: &str, id: u64) -> Optio
         .filter(|p| !p.is_empty())
 }
 
+/// Lanes `ids` as this page names them, by [`LaneId::param`]. Reads the database: call off
+/// the runtime.
+pub(super) fn labels(
+    hub: &Hub,
+    ids: impl IntoIterator<Item = LaneId>,
+) -> Result<std::collections::HashMap<String, String>> {
+    let known = Known::read(hub)?;
+    Ok(ids
+        .into_iter()
+        .map(|id| (id.param(), known.label(&id)))
+        .collect())
+}
+
 /// The address of lane `id`'s edit form, or of mapping it, for a runner without one.
 pub(super) fn edit_href(id: &LaneId) -> String {
     format!("{PATH}?edit={}", super::jobs::percent_encode(&id.param()))

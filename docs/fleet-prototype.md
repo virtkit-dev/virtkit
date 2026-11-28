@@ -1826,6 +1826,22 @@ range; nodes that reported under half their time, or nothing, come last. A remov
 still counts in the figures until it expires; operators can pick one listed below and, after a
 question, purge its usage history (`POST /utilization`, `op=purge`, audited).
 
+Beside the CPU chart, *Placement waits* stacks the job-minutes queued jobs waited in each
+period, by reason: the memory, vCPUs or job storage the nodes they could go to lacked (as the
+*Lanes* page says while it happens), no node available, a lane, runner, relay or node job
+limit, their turn, or another. *Waited for capacity* totals the first four in job-hours.
+*Placement wait p95* is the upper bound of the class of the 95th percentile of the waits that
+ended in the range, once a node accepted the job or it ran out of time (up to 10 s, 30 s, 1, 2,
+5, 10, 20 or 30 min, 1 or 2 h, or over 2 h). *Waiting to be placed* charts the queued jobs and
+runners' requests for room (a runner asks before it knows of a job) apart from *Jobs*, whose
+waiting jobs wait for admission on their node. *Waiting by lane* names each lane as the *Lanes*
+page does (an operator's link leads to its form) with its job-hours waited, its main job wait
+reason (to the page's live view), placements, timeouts, longest job wait and its requests'
+request-hours. A pool's figures count the waits of the work its placement or lane assigns to
+that pool; the fleet's all of them. The hub counts waits after each placement pass into the
+same history (`usage.db`), per lane and where its work may go, at most 32 a period and the rest
+together.
+
 Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
 valid for an hour, ten minutes, a day or seven days. A plain POST to `/tokens` uses the same
 origin, CSRF and role checks and returns a page showing the token once. Issuance is audited as

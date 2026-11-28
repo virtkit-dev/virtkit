@@ -613,6 +613,14 @@ ul.legend i.peak { opacity: 0.5; }
 .chart .s2 { stroke: var(--warn); background: var(--warn); }
 .chart .s3 { stroke: var(--bad); background: var(--bad); }
 .chart .s4 { stroke: var(--muted); background: var(--muted); }
+figure.chart path.area { stroke: none; }
+.chart .w1 { fill: var(--bad); background: var(--bad); }
+.chart .w2 { fill: var(--warn); background: var(--warn); }
+.chart .w3 { fill: var(--accent); background: var(--accent); }
+.chart .w4 { fill: var(--muted); background: var(--muted); }
+.chart .w5 { fill: var(--ok); background: var(--ok); }
+.chart .w6 { fill: var(--busy); background: var(--busy); opacity: 0.45; }
+.chart .w7 { fill: var(--line); background: var(--line); }
 ul.legend { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); list-style: none; margin: var(--s1) 0 0; padding: 0; color: var(--muted); font-size: 0.9em; }
 ul.legend i { display: inline-block; width: 0.9em; height: 0.25em; margin-right: var(--s1); vertical-align: middle; border-radius: 1px; }
 ul.legend b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }

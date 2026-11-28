@@ -75,6 +75,12 @@ pub(crate) const TIERS: [&Tier; 3] = [&MINUTES, &QUARTERS, &SIX_HOURS];
 /// The history file's cache: reads of a node's range are point lookups, and writes append.
 const CACHE_BYTES: usize = 64 << 20;
 
+/// A row [`Store::scan`] reads: a node's bucket, by node ID, or a period's waits.
+pub(crate) enum Row<'a> {
+    Node(&'a str, &'a Bucket),
+    Waits(&'a Waits),
+}
+
 /// Every node's buckets of one closed minute, and its waits.
 #[derive(Debug, Default)]
 pub(crate) struct Batch {
@@ -320,14 +326,14 @@ impl Store {
     }
 
     /// Hand `each` every node's buckets [`Store::range`] reads one node's from, by period then
-    /// node, with their start and length in minutes and their node's ID; a longer period
-    /// kept in parts, each part.
+    /// node, with their start and length in minutes and their node's ID, a longer period kept
+    /// in parts, each part; and the waits of those periods. All as of one read.
     pub(crate) fn scan(
         &self,
         tier: &Tier,
         from: u32,
         to: u32,
-        mut each: impl FnMut(u32, u32, &str, &Bucket),
+        mut each: impl FnMut(u32, u32, Row<'_>),
     ) -> Result<()> {
         let txn = self.db.begin_read().context("starting a history read")?;
         let mut ids = HashMap::new();
@@ -346,16 +352,21 @@ impl Store {
                     && let Some(parts) = Bucket::decode_parts(row.value())
                 {
                     for part in &parts {
-                        each(start, t.minutes, id, part);
+                        each(start, t.minutes, Row::Node(id, part));
                     }
+                }
+            }
+            for row in txn.open_table(t.waits)?.range(at..end)? {
+                let (start, row) = row?;
+                if let Some(waits) = Waits::decode(row.value()) {
+                    each(start.value(), t.minutes, Row::Waits(&waits));
                 }
             }
         }
         Ok(())
     }
 
-    /// Hand `each` the waits of the periods [`Store::scan`] reads, with their start and length
-    /// in minutes.
+    /// The waits [`Store::scan`] reads, with their start and length in minutes.
     #[cfg(test)]
     pub(crate) fn scan_waits(
         &self,
@@ -364,19 +375,11 @@ impl Store {
         to: u32,
         mut each: impl FnMut(u32, u32, &Waits),
     ) -> Result<()> {
-        let txn = self.db.begin_read().context("starting a history read")?;
-        for (t, at, end) in spans(&txn.open_table(PROGRESS)?, tier, from, to)? {
-            if at >= end {
-                continue;
+        self.scan(tier, from, to, |start, len, row| {
+            if let Row::Waits(w) = row {
+                each(start, len, w);
             }
-            for row in txn.open_table(t.waits)?.range(at..end)? {
-                let (start, row) = row?;
-                if let Some(waits) = Waits::decode(row.value()) {
-                    each(start.value(), t.minutes, &waits);
-                }
-            }
-        }
-        Ok(())
+        })
     }
 
     /// The parts of node `node_id`'s row of `tier` at `start`.

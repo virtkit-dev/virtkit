@@ -4,11 +4,13 @@
 //!
 //! A bucket counts in a pool's sums when the node was in the pool; a longer period a node
 //! spent in several sets of pools is kept in a part for each ([`super::store`]). A bucket
-//! without a standing counts only in the whole fleet's.
+//! without a standing counts only in the whole fleet's. Work waiting to be placed counts in a
+//! pool's when its placement or lane names the pool, otherwise only in the whole fleet's.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::bucket::{Bucket, ratio};
+use super::waits::{Kinds, Waits};
 
 /// What buckets add up to across nodes and periods: volumes, and gauges weighted by the
 /// milliseconds they stood for, each beside the milliseconds it was measured for.
@@ -183,6 +185,12 @@ pub(crate) struct Fleet {
     pub(crate) pools: BTreeSet<String>,
     /// Usage by node ID, of the buckets counted.
     pub(crate) nodes: BTreeMap<String, NodeUse>,
+    /// Waits per point, with its wait rows' first start and last end in minutes.
+    pub(crate) wait_points: Vec<(Kinds, Option<(u32, u32)>)>,
+    /// Waits across the range.
+    pub(crate) waits: Kinds,
+    /// Waits by lane; `None` holds those summed together past the most kept apart.
+    pub(crate) lanes: BTreeMap<Option<String>, Kinds>,
 }
 
 /// A node's usage over a range.
@@ -222,7 +230,43 @@ impl Fleet {
     pub(crate) fn new(grid: Grid) -> Fleet {
         Fleet {
             points: vec![(Sums::default(), None); grid.count()],
+            wait_points: vec![(Kinds::default(), None); grid.count()],
             ..Fleet::default()
+        }
+    }
+
+    /// Add `waits`, of `len` minutes from `start`, on `grid`: those of the work its placement
+    /// or lane assigns to `pool`, or all of it (`None`).
+    pub(crate) fn add_waits(
+        &mut self,
+        grid: Grid,
+        start: u32,
+        len: u32,
+        waits: &Waits,
+        pool: Option<&str>,
+    ) {
+        let i = (start.saturating_sub(grid.first()) / grid.width) as usize;
+        for l in &waits.lanes {
+            for p in &l.pools {
+                if !self.pools.contains(p) {
+                    self.pools.insert(p.clone());
+                }
+            }
+            if pool.is_some_and(|p| !l.pools.iter().any(|q| q == p)) {
+                continue;
+            }
+            self.waits.absorb(&l.kinds);
+            self.lanes
+                .entry(l.lane.clone())
+                .or_default()
+                .absorb(&l.kinds);
+            if let Some((point, _)) = self.wait_points.get_mut(i) {
+                point.absorb(&l.kinds);
+            }
+        }
+        if let Some((_, span)) = self.wait_points.get_mut(i) {
+            let (from, to) = span.unwrap_or((start, start + len));
+            *span = Some((from.min(start), to.max(start + len)));
         }
     }
 

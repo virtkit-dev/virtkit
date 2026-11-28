@@ -36,6 +36,27 @@ impl Reason {
         Reason::Turn,
         Reason::Other,
     ];
+
+    /// Whether work waiting for it waits for capacity the nodes lack.
+    pub(crate) fn capacity(self) -> bool {
+        matches!(
+            self,
+            Reason::Memory | Reason::Cpus | Reason::Disk | Reason::NoNode
+        )
+    }
+
+    /// How a chart's legend names it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Reason::Memory => "insufficient free memory",
+            Reason::Cpus => "insufficient free vCPUs",
+            Reason::Disk => "insufficient free job storage",
+            Reason::NoNode => "no node available",
+            Reason::Limit => "job limits",
+            Reason::Turn => "waiting its turn",
+            Reason::Other => "other",
+        }
+    }
 }
 
 /// Inclusive upper bounds in seconds of the classes ended waits are counted in; longer waits
@@ -88,15 +109,25 @@ impl Kind {
         plus(&mut self.waited[at], 1);
     }
 
+    /// Milliseconds waited for any reason.
+    pub(crate) fn total_ms(&self) -> u64 {
+        self.ms.iter().fold(0, |a, &n| a.saturating_add(n))
+    }
+
+    /// Milliseconds waited for capacity the nodes lack ([`Reason::capacity`]).
+    pub(crate) fn capacity_ms(&self) -> u64 {
+        (Reason::ALL.iter().zip(self.ms))
+            .filter(|(r, _)| r.capacity())
+            .fold(0, |a, (_, n)| a.saturating_add(n))
+    }
+
     /// How many waits ended.
-    #[cfg(test)]
     pub(crate) fn ended_count(&self) -> u64 {
         self.waited.iter().fold(0, |a, &n| a.saturating_add(n))
     }
 
     /// The upper bound in seconds of the class of the 95th percentile of ended waits, nearest
     /// rank: `Some(None)` past the last bound, `None` with none ended.
-    #[cfg(test)]
     pub(crate) fn p95(&self) -> Option<Option<u64>> {
         let rank = self.ended_count().saturating_mul(95).div_ceil(100);
         if rank == 0 {

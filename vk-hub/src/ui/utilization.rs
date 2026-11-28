@@ -1,6 +1,8 @@
 //! Fleet → *Utilization* at [`PATH`]: the fleet's CPU, memory, job storage, network and jobs
 //! over a [`Range`], or a pool's, as the node *Usage* tab charts a node's
-//! ([`crate::history::fleet`]), with how much of the enrolled nodes' time was reported.
+//! ([`crate::history::fleet`]), with how much of the enrolled nodes' time was reported, and
+//! how long work that could go there waited to be placed, and why
+//! ([`crate::history::waits`]).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,6 +18,7 @@ use super::usage::{Line, Plot, Range, STALE, Scale, Unit, significant, value_tex
 use super::{Auth, Body, Ui, actions, blocking, decode_form, field, page};
 use crate::history::fleet::{Fleet, Grid, NodeUse, Sums};
 use crate::history::store::MINUTES;
+use crate::history::waits::{Kind, Kinds, Reason, WAITED};
 use crate::history::{Enrolled, MINUTE_MS, minute_of};
 use crate::server::Hub;
 use crate::store::Role;
@@ -143,6 +146,10 @@ pub(super) struct View {
     roster: Vec<Member>,
     /// The nodes no longer enrolled that have usage history.
     removed: Vec<String>,
+    /// The lanes with waits, as the *Lanes* page names them, by [`crate::policy::LaneId::param`].
+    lanes: std::collections::HashMap<String, String>,
+    /// Whether an operator reads the page.
+    operator: bool,
 }
 
 /// A node enrolled, as the ranking names it.
@@ -186,12 +193,18 @@ impl View {
                 };
                 let fleet = match &hub.history {
                     Some(history) => {
-                        let mut fleet = (*history.fleet(pool, &MINUTES, grid)?).clone();
                         let enrolled = (rows.iter())
                             .map(|(id, r)| (id.clone(), Enrolled::of(r)))
                             .collect();
-                        for (minute, id, b) in history.open_rows(&enrolled, now_ms) {
-                            fleet.add(grid, minute, 1, &id, &b, pool);
+                        // The minutes open first, then those closed before them: a minute
+                        // closing meanwhile is in neither until written, never in both.
+                        let open = history.open(&enrolled, now_ms);
+                        let mut fleet = (*history.fleet(pool, &MINUTES, grid, open.first)?).clone();
+                        for (minute, id, b) in &open.rows {
+                            fleet.add(grid, *minute, 1, id, b, pool);
+                        }
+                        for (minute, waits) in &open.waits {
+                            fleet.add_waits(grid, *minute, 1, waits, pool);
                         }
                         Some(Arc::new(fleet))
                     }
@@ -214,7 +227,7 @@ impl View {
                     },
                 };
                 let fleet = match &hub.history {
-                    Some(history) => Some(history.fleet(pool, tier, grid)?),
+                    Some(history) => Some(history.fleet(pool, tier, grid, grid.to)?),
                     None => None,
                 };
                 let from_ms = u64::from(from - from % tier.minutes) * MINUTE_MS;
@@ -232,6 +245,14 @@ impl View {
                 history.removed(|id| ids.contains(id))?
             }
             _ => Vec::new(),
+        };
+        let ids = (fleet.iter())
+            .flat_map(|f| f.lanes.keys().flatten())
+            .filter_map(|l| crate::policy::LaneId::parse(l));
+        let ids: Vec<_> = ids.collect();
+        let lanes = match ids.is_empty() {
+            true => Default::default(),
+            false => super::lanes::labels(hub, ids)?,
         };
         let roster = (rows.iter())
             .map(|(id, r)| Member {
@@ -254,6 +275,8 @@ impl View {
             reporting,
             roster,
             removed,
+            lanes,
+            operator,
         })
     }
 }
@@ -393,7 +416,7 @@ fn usage(h: &mut Html, v: &View) {
         return;
     };
     let t = &fleet.total;
-    if t.enrolled_ms == 0 && t.reported_ms == 0 {
+    if t.enrolled_ms == 0 && t.reported_ms == 0 && fleet.waits == Kinds::default() {
         h.raw("<p class=\"empty\">No usage recorded in the ")
             .text(range.heading().to_lowercase())
             .raw(".</p>");
@@ -432,6 +455,21 @@ fn usage(h: &mut Html, v: &View) {
         Line::from(label, class, &indices, |i| {
             mean(i, n, measured).map(|m| m * k)
         })
+    };
+    // The waits' points: those with rows of nodes or of waits, a minute with no wait row
+    // having none.
+    let wait_spans: Vec<_> = (fleet.points.iter().zip(&fleet.wait_points))
+        .map(|((_, a), (_, b))| match (a, b) {
+            (Some((s, e)), Some((t, f))) => Some(((*s).min(*t), (*e).max(*f))),
+            (a, b) => a.or(*b),
+        })
+        .collect();
+    let wait_plot = Plot::points(range, v.now, first, v.grid.width, &wait_spans);
+    // Each point's mean of the work of a kind waiting to be placed, where it has rows.
+    let waiting = |i: usize, kind: fn(&Kinds) -> &Kind| {
+        wait_spans[i]?;
+        let ms = point_ms[i];
+        (ms > 0).then(|| kind(&fleet.wait_points[i].0).total_ms() as f64 / ms as f64)
     };
     let coverage = t
         .coverage()
@@ -473,6 +511,7 @@ fn usage(h: &mut Html, v: &View) {
         ],
         note,
     );
+    waits_chart(h, v, fleet, &wait_plot, &wait_spans);
     let gib = 1.0 / 1024.0;
     plot.chart(
         h,
@@ -517,11 +556,25 @@ fn usage(h: &mut Html, v: &View) {
         Unit::Count,
         &[
             line("running", "s1", |s| s.running, jobs, 1.0),
-            line("waiting", "s3", |s| s.waiting, jobs, 1.0),
+            line("waiting on a node to start", "s3", |s| s.waiting, jobs, 1.0),
         ],
         note,
     );
+    wait_plot.chart(
+        h,
+        "Waiting to be placed",
+        Scale::Fit,
+        Unit::Count,
+        &[
+            Line::from("queued jobs", "s2", &indices, |i| waiting(*i, |k| &k.jobs)),
+            Line::from("runner requests for room", "s4", &indices, |i| {
+                waiting(*i, |k| &k.requests)
+            }),
+        ],
+        None,
+    );
     h.raw("</div>");
+    lanes(h, v, fleet);
     ranking(h, v, fleet);
     h.raw("</section>");
 }
@@ -603,6 +656,24 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
         },
         lowest.as_deref(),
     );
+    let jobs = &fleet.waits.jobs;
+    let all = format!(
+        "memory, vCPUs, job storage or a node; {} in all",
+        job_hours(jobs.total_ms())
+    );
+    tile(
+        h,
+        "Waited for capacity",
+        &job_hours(jobs.capacity_ms()),
+        Some(&all),
+    );
+    let ended = format!("{} placed · {} timed out", jobs.placed, jobs.timed_out);
+    tile(
+        h,
+        "Placement wait p95",
+        &jobs.p95().map_or("–".to_string(), wait_class),
+        Some(&ended),
+    );
     let reported = t
         .coverage()
         .map(|c| format!("{} of node time reported", pct(c)));
@@ -613,6 +684,147 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
         reported.as_deref(),
     );
     h.raw("</div>");
+}
+
+/// `ms` of jobs waiting, in job-hours.
+fn job_hours(ms: u64) -> String {
+    value_text(ms as f64 / 3_600_000.0, "job-h")
+}
+
+/// `ms` of runner requests waiting, in request-hours.
+fn request_hours(ms: u64) -> String {
+    value_text(ms as f64 / 3_600_000.0, "request-h")
+}
+
+/// A class of waits by its bound in seconds ([`WAITED`]), `None` past the last.
+fn wait_class(bound: Option<u64>) -> String {
+    let text = |secs: u64| match secs {
+        ..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        _ => format!("{} h", secs / 3600),
+    };
+    match bound {
+        Some(secs) => format!("up to {}", text(secs)),
+        None => format!("over {}", text(WAITED[WAITED.len() - 1])),
+    }
+}
+
+/// Queued job-minutes per point, stacked by why the jobs waited, on `plot`, whose points
+/// `spans` says have rows.
+fn waits_chart(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Option<(u32, u32)>]) {
+    let shown: Vec<(usize, Reason)> = (Reason::ALL.into_iter().enumerate())
+        .filter(|(i, _)| fleet.waits.jobs.ms[*i] > 0)
+        .collect();
+    let points: Vec<usize> = (0..fleet.points.len()).collect();
+    let layers: Vec<Line> = (shown.iter())
+        .map(|&(r, reason)| {
+            Line::from(reason.label(), CLASSES[r], &points, |&i| {
+                spans[i]?;
+                Some(fleet.wait_points[i].0.jobs.ms[r] as f64 / MINUTE_MS as f64)
+            })
+        })
+        .collect();
+    let title = format!(
+        "Placement waits per {}",
+        match v.grid.width {
+            w if w % 60 == 0 => format!("{} h", w / 60),
+            1 => "minute".to_string(),
+            w => format!("{w} min"),
+        }
+    );
+    let note = match (shown.is_empty(), &v.query.pool) {
+        (true, _) => Some("No placement wait time recorded."),
+        (false, Some(_)) => Some("Waits of the work its placement or lane assigns to the pool."),
+        (false, None) => None,
+    };
+    plot.stacked(h, &title, "job-min", &layers, note);
+}
+
+/// Each reason's classes in `ui.css`, in [`Reason::ALL`]'s order.
+const CLASSES: [&str; Reason::ALL.len()] = ["w1", "w2", "w3", "w4", "w5", "w6", "w7"];
+
+/// The lanes whose queued jobs or runner requests waited, most waited first, each named as
+/// the *Lanes* page names it, leading an operator to its form there, with why its jobs waited
+/// most leading to the page's live view.
+fn lanes(h: &mut Html, v: &View, fleet: &Fleet) {
+    let mut rows: Vec<_> = (fleet.lanes.iter())
+        .filter(|(_, k)| {
+            [&k.jobs, &k.requests]
+                .iter()
+                .any(|k| k.total_ms() > 0 || k.longest_ms > 0 || k.ended_count() > 0)
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_by(|(a, x), (b, y)| {
+        (y.jobs.total_ms(), y.requests.total_ms())
+            .cmp(&(x.jobs.total_ms(), x.requests.total_ms()))
+            .then(a.cmp(b))
+    });
+    h.raw("<h3>Waiting by lane</h3><table class=\"grid\"><thead><tr><th>Lane</th>")
+        .raw("<th class=\"num\">Queued jobs waited</th><th>Main job wait reason</th>")
+        .raw("<th class=\"num\">Placed</th><th class=\"num\">Timed out</th>")
+        .raw("<th class=\"num\">Longest job wait</th>")
+        .raw("<th class=\"num\">Runner requests waited</th></tr></thead><tbody>");
+    for (lane, k) in rows {
+        h.raw("<tr><td>");
+        match lane.as_deref().and_then(crate::policy::LaneId::parse) {
+            Some(id) => {
+                let param = id.param();
+                let name = v
+                    .lanes
+                    .get(&param)
+                    .cloned()
+                    .unwrap_or_else(|| id.to_string());
+                if v.operator {
+                    h.raw("<a href=\"")
+                        .text(super::lanes::edit_href(&id))
+                        .raw("\">")
+                        .text(name)
+                        .raw("</a>");
+                } else {
+                    h.text(name);
+                }
+            }
+            None => {
+                h.raw("Other lanes");
+            }
+        }
+        let most = (Reason::ALL.into_iter().zip(k.jobs.ms))
+            .filter(|(_, ms)| *ms > 0)
+            .max_by_key(|(_, ms)| *ms)
+            .map(|(r, _)| r);
+        h.raw("</td><td class=\"num\">")
+            .text(job_hours(k.jobs.total_ms()))
+            .raw("</td><td>");
+        match most {
+            Some(r) => {
+                h.raw("<a href=\"")
+                    .raw(super::lanes::PATH)
+                    .raw("#live\">")
+                    .text(r.label())
+                    .raw("</a>");
+            }
+            None => {
+                h.raw("–");
+            }
+        }
+        h.raw("</td><td class=\"num\">")
+            .text(k.jobs.placed)
+            .raw("</td><td class=\"num\">")
+            .text(k.jobs.timed_out)
+            .raw("</td><td class=\"num\">")
+            .text(if k.jobs.longest_ms > 0 {
+                crate::jobs::run_text(k.jobs.longest_ms)
+            } else {
+                "–".to_string()
+            })
+            .raw("</td><td class=\"num\">")
+            .text(request_hours(k.requests.total_ms()))
+            .raw("</td></tr>");
+    }
+    h.raw("</tbody></table>");
 }
 
 /// The least coverage of a node ranked with the first group.

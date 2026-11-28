@@ -21,6 +21,8 @@ All notable changes to virtkit will be documented in this file.
   or one pool, over the same ranges as a node's *Usage* tab.
 - The *Utilization* page compares the nodes, each leading to its *Usage* tab over the same
   range.
+- The *Utilization* page charts placement wait time by reason beside CPU use, with the time
+  waited for capacity, the 95th percentile of the waits that ended, and waits by lane.
 - Operators can purge a removed node's usage history, taking it out of the fleet's figures.
 
 ### Changed

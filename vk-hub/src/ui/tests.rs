@@ -2964,7 +2964,7 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
 /// a viewer's cookie.
 async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
     use crate::history::bucket::{Cpu, Mem, Standing};
-    use crate::history::{Batch, Bucket, History, Store};
+    use crate::history::{Batch, Bucket, History, Reason, Store};
 
     let db = Arc::new(Db::open_memory().unwrap());
     let enrolling = Hub::new(db.clone(), None);
@@ -3021,10 +3021,29 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
                 ..Bucket::default()
             }
         };
+        // Each of the last ten minutes holds a job-minute of memory waits in pool big, two
+        // placements after 25 s, and half a job-minute waiting for a turn with no pool named;
+        // the last also a timeout.
+        let mut waits = crate::history::Waits::default();
+        if m >= to - 10 {
+            let big = waits.entry(
+                "runner/gl/42",
+                crate::history::Scope::Pools,
+                &["big".to_string()],
+            );
+            big.jobs.ms[Reason::Memory as usize] = 60_000;
+            big.jobs.ended(25_000, true);
+            big.jobs.ended(25_000, true);
+            if m == to - 1 {
+                big.jobs.ended(9_000_000, false);
+            }
+            let any = waits.entry("default", crate::history::Scope::Any, &[]);
+            any.jobs.ms[Reason::Turn as usize] = 30_000;
+        }
         let batch = Batch {
             minute: m,
             rows: vec![(a.clone(), minute(8, 4, &["linux"])), (b.clone(), b_row)],
-            ..Batch::default()
+            waits,
         };
         store.write(&batch).unwrap();
     }
@@ -3070,6 +3089,22 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
         "enrolled <b>2</b>",
         "reporting <b>1</b>",
         "Coverage: 90 % of enrolled node time reported.",
+        // Ten job-minutes for memory, five more for a turn; 20 waits of 25 s, one long.
+        "<span class=\"k\">Waited for capacity</span><span class=\"v\">0.167 job-h</span>\
+         <span class=\"s\">memory, vCPUs, job storage or a node; 0.25 job-h in all</span>",
+        "<span class=\"k\">Placement wait p95</span><span class=\"v\">up to 30 s</span>\
+         <span class=\"s\">20 placed · 1 timed out</span>",
+        "<figcaption>Placement waits per 3 min (job-min)</figcaption>",
+        "<figcaption>Waiting to be placed</figcaption>",
+        "<path class=\"area w1\"",
+        "insufficient free memory <b>",
+        "waiting its turn <b>",
+        "<h3>Waiting by lane</h3>",
+        "</td><td class=\"num\">0.167 job-h</td>\
+         <td><a href=\"/lanes#live\">insufficient free memory</a></td>\
+         <td class=\"num\">20</td><td class=\"num\">1</td><td class=\"num\">2h30m</td>\
+         <td class=\"num\">0 request-h</td></tr>",
+        "<tr><td>Other API keys</td><td class=\"num\">0.0833 job-h</td>",
     ] {
         assert!(day.body.contains(want), "{want}: {}", day.body);
     }
@@ -3122,8 +3157,19 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
         "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 / 1</span>",
         "<h2>Last 7 days</h2>",
         "<th class=\"num\"><a href=\"/utilization?range=7d&amp;pool=big&amp;sort=peak\">p95 of 15-min means</a></th>",
+        // Only the work that could go to the pool.
+        "<span class=\"s\">memory, vCPUs, job storage or a node; 0.167 job-h in all</span>",
+        "<figcaption>Placement waits per 30 min (job-min)</figcaption>",
+        "Waits of the work its placement or lane assigns to the pool.",
     ] {
         assert!(big.body.contains(want), "{want}: {}", big.body);
+    }
+    let linux = get(addr, "/utilization?range=24h&pool=linux", Some(&cookie)).await;
+    for want in [
+        "<span class=\"k\">Placement wait p95</span><span class=\"v\">–</span>",
+        "No placement wait time recorded.",
+    ] {
+        assert!(linux.body.contains(want), "{want}: {}", linux.body);
     }
     // `a` was never in it.
     assert!(!big.body.contains("ci-a"), "{}", big.body);

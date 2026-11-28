@@ -56,8 +56,9 @@ type RangeKey = (String, u32, u32, u32);
 /// How many ranges read are kept at most.
 const RANGES: usize = 64;
 
-/// A pool, or the whole fleet, the tier length read and the grid summed on.
-type FleetKey = (Option<String>, u32, fleet::Grid);
+/// A pool, or the whole fleet, the tier length read, the grid summed on and the minute read
+/// until.
+type FleetKey = (Option<String>, u32, fleet::Grid, u32);
 
 /// How many closed minutes may wait for the history file.
 const QUEUE: usize = 8;
@@ -136,6 +137,16 @@ pub(crate) struct Ended {
     pub(crate) placed: bool,
     pub(crate) waited: Duration,
     pub(crate) at: Instant,
+}
+
+/// The minutes still open, read at once ([`History::open`]).
+pub(crate) struct OpenMinutes {
+    /// The first of them: those before are closed.
+    pub(crate) first: u32,
+    /// Every node's buckets, by minute, with the node's ID.
+    pub(crate) rows: Vec<(u32, String, Bucket)>,
+    /// The waits, by minute.
+    pub(crate) waits: Vec<(u32, Waits)>,
 }
 
 /// What a node's row on the hub says of its place in the fleet.
@@ -524,17 +535,18 @@ impl History {
         Ok(rows)
     }
 
-    /// The usage of `pool`, or of the whole fleet, on `grid`, from `tier` and the finer tiers
-    /// ([`Store::scan`]), summed once for every page showing it until the file is written
-    /// again.
+    /// The usage of the fleet, or of `pool`, with the waits of the work its placement or lane
+    /// assigns there, on `grid` up to minute `until`, from `tier` and the finer tiers
+    /// ([`Store::scan`]); cached until the file is written again.
     pub(crate) fn fleet(
         &self,
         pool: Option<&str>,
         tier: &store::Tier,
         grid: fleet::Grid,
+        until: u32,
     ) -> Result<Arc<fleet::Fleet>> {
         let writes = self.store.writes();
-        let key = (pool.map(str::to_string), tier.minutes, grid);
+        let key = (pool.map(str::to_string), tier.minutes, grid, until);
         let lock = || self.fleets.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((w, sums)) = lock().get(&key)
             && *w == writes
@@ -542,8 +554,10 @@ impl History {
             return Ok(sums.clone());
         }
         let mut sums = fleet::Fleet::new(grid);
-        (self.store).scan(tier, grid.from, grid.to, |start, len, id, b| {
-            sums.add(grid, start, len, id, b, pool);
+        let to = grid.to.min(until);
+        (self.store).scan(tier, grid.from, to, |start, len, row| match row {
+            store::Row::Node(id, b) => sums.add(grid, start, len, id, b, pool),
+            store::Row::Waits(w) => sums.add_waits(grid, start, len, w, pool),
         })?;
         sums.finish();
         let sums = Arc::new(sums);
@@ -556,21 +570,28 @@ impl History {
         Ok(sums)
     }
 
-    /// Every node's buckets of the minutes still open to `now_ms`, as they would close then, a
-    /// silent node's too: by minute, with the node's ID, standing as the hub read its row for
-    /// that minute, or as `enrolled` says otherwise.
+    /// [`History::open`]'s buckets.
+    #[cfg(test)]
     pub(crate) fn open_rows(
         &self,
         enrolled: &HashMap<String, Enrolled>,
         now_ms: u64,
     ) -> Vec<(u32, String, Bucket)> {
+        self.open(enrolled, now_ms).rows
+    }
+
+    /// The minutes still open to `now_ms`, as one read: every node's buckets as they would
+    /// close then, a silent node's too, by minute, with the node's ID, standing as the hub read
+    /// its row for that minute, or as `enrolled` says otherwise; and the waits.
+    pub(crate) fn open(&self, enrolled: &HashMap<String, Enrolled>, now_ms: u64) -> OpenMinutes {
         // Copied under the lock, read after it: a heartbeat adding its sample waits on neither.
-        let (first, buckets, standings) = {
+        let (first, buckets, standings, waits) = {
             let open = self.lock();
             let buckets: Vec<(u32, String, Bucket)> = (open.nodes.iter())
                 .flat_map(|(id, n)| n.buckets.iter().map(|(m, b)| (*m, id.clone(), b.clone())))
                 .collect();
-            (open.first, buckets, open.standings.clone())
+            let waits = open.waits.iter().map(|(m, w)| (*m, w.clone())).collect();
+            (open.first, buckets, open.standings.clone(), waits)
         };
         let mut rows: BTreeMap<(u32, String), Bucket> =
             buckets.into_iter().map(|(m, id, b)| ((m, id), b)).collect();
@@ -589,7 +610,11 @@ impl History {
                 out.push((minute, id, b));
             }
         }
-        out
+        OpenMinutes {
+            first,
+            rows: out,
+            waits,
+        }
     }
 
     /// The waits of the minutes still open, by minute, as they would close now.

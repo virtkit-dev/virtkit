@@ -864,21 +864,43 @@ impl Plot {
             Scale::Fit => rounded_up(highest),
         };
         let y = |v: f64| BOTTOM - (v / per / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
+        self.open(h, &title, top, unit);
+        for line in lines {
+            let d = self.path(&line.values, y);
+            if d.is_empty() {
+                continue;
+            }
+            h.raw("<path class=\"")
+                .raw(line.class)
+                .raw("\" d=\"")
+                .text(d)
+                .raw("\"/>");
+        }
+        h.raw("</svg>");
+        self.legend(h, lines, per, unit);
+        if let Some(note) = note {
+            h.raw("<p class=\"sub\">").text(note).raw("</p>");
+        }
+        h.raw("</figure>");
+    }
+
+    /// Open a chart's figure titled `title`, with its axes up to `top` in `unit`.
+    fn open(&self, h: &mut Html, title: &str, top: f64, unit: &str) {
         h.raw("<figure class=\"chart\"><figcaption>")
-            .text(&title)
+            .text(title)
             .raw("</figcaption><svg viewBox=\"0 0 ")
             .text(WIDTH)
             .raw(" ")
             .text(HEIGHT)
             .raw("\" role=\"img\" aria-label=\"")
-            .text(&title)
+            .text(title)
             .raw(", ")
             .text(self.range.heading().to_lowercase())
             .raw("\">");
         // Axes: the value at the bottom, middle and top; the range's ticks evenly across.
         h.raw("<g class=\"axis\">");
         for v in [0.0, top / 2.0, top] {
-            let at = y(v * per);
+            let at = BOTTOM - (v / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
             h.raw("<line x1=\"")
                 .text(LEFT)
                 .raw("\" x2=\"")
@@ -914,18 +936,99 @@ impl Plot {
                 .raw("</text>");
         }
         h.raw("</g>");
-        for line in lines {
-            let d = self.path(&line.values, y);
+    }
+
+    /// A chart of `layers` stacked, each over those before it, each value across its point's
+    /// width, counted in `unit`, with `note` under its legend: where a layer has no value, none
+    /// has.
+    pub(super) fn stacked(
+        &self,
+        h: &mut Html,
+        title: &str,
+        unit: &str,
+        layers: &[Line],
+        note: Option<&str>,
+    ) {
+        // Each layer's top: its value over those before it.
+        let mut tops: Vec<Vec<Option<f64>>> = Vec::new();
+        for layer in layers {
+            let below = tops.last();
+            let top = (layer.values.iter().enumerate())
+                .map(|(i, v)| {
+                    let under = below.map_or(Some(0.0), |b| b[i]);
+                    Some(under? + (*v)?)
+                })
+                .collect();
+            tops.push(top);
+        }
+        let highest = (tops.last().into_iter().flatten().flatten()).fold(0.0f64, |a, &b| a.max(b));
+        let top = rounded_up(highest);
+        let title = match unit {
+            "" => title.to_string(),
+            unit => format!("{title} ({unit})"),
+        };
+        self.open(h, &title, top, unit);
+        let y = |v: f64| BOTTOM - (v / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
+        // Half a point's width: half the widest step between points.
+        let half = (self.x.windows(2))
+            .map(|w| w[1].0 - w[0].0)
+            .fold(2.0, f64::max)
+            / 2.0;
+        for (k, layer) in layers.iter().enumerate() {
+            let upper = &tops[k];
+            let lower = k.checked_sub(1).map(|b| &tops[b]);
+            let mut d = String::new();
+            // Each run of points following on from each other, as an area.
+            let mut i = 0;
+            while i < self.x.len() {
+                if upper[i].is_none() {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < self.x.len() && upper[j].is_some() && self.x[j].1 {
+                    j += 1;
+                }
+                let at = |p: usize, of: Option<&Vec<Option<f64>>>| {
+                    y(of.and_then(|v| v[p]).unwrap_or(0.0))
+                };
+                // Each point's period across its width.
+                let xs: Vec<(f64, usize)> = (i..j)
+                    .flat_map(|p| {
+                        let x = self.x[p].0;
+                        [((x - half).max(LEFT), p), ((x + half).min(RIGHT), p)]
+                    })
+                    .collect();
+                for (n, &(x, p)) in xs.iter().enumerate() {
+                    let to = if n == 0 { 'M' } else { 'L' };
+                    d.push_str(&format!("{to}{x:.1} {:.1}", at(p, Some(upper))));
+                }
+                for &(x, p) in xs.iter().rev() {
+                    d.push_str(&format!("L{x:.1} {:.1}", at(p, lower)));
+                }
+                d.push('Z');
+                i = j;
+            }
             if d.is_empty() {
                 continue;
             }
-            h.raw("<path class=\"")
-                .raw(line.class)
+            h.raw("<path class=\"area ")
+                .raw(layer.class)
                 .raw("\" d=\"")
                 .text(d)
                 .raw("\"/>");
         }
-        h.raw("</svg><ul class=\"legend\">");
+        h.raw("</svg>");
+        self.legend(h, layers, 1.0, unit);
+        if let Some(note) = note {
+            h.raw("<p class=\"sub\">").text(note).raw("</p>");
+        }
+        h.raw("</figure>");
+    }
+
+    /// The legend of `lines`, each with its latest value in `unit`, `per` of which make one.
+    fn legend(&self, h: &mut Html, lines: &[Line], per: f64, unit: &str) {
+        h.raw("<ul class=\"legend\">");
         for line in lines {
             h.raw("<li><i class=\"")
                 .raw(line.class)
@@ -937,10 +1040,6 @@ impl Plot {
             h.raw("</li>");
         }
         h.raw("</ul>");
-        if let Some(note) = note {
-            h.raw("<p class=\"sub\">").text(note).raw("</p>");
-        }
-        h.raw("</figure>");
     }
 
     /// SVG path data for `values`: a line from each point to the next, broken where a value is
