@@ -521,9 +521,6 @@ impl JobCtx {
     pub fn vmm_threads_file(&self) -> PathBuf {
         self.job_dir.join(crate::vmmthreads::FILE_NAME)
     }
-    pub fn net_lease(&self) -> PathBuf {
-        self.job_dir.join("net.lease")
-    }
     /// The directory `[executor] tools_dir` resolved to at boot, recorded by the supervisor.
     /// Prepare runs separately and must report that directory even if the link is repointed.
     pub fn tools_root_file(&self) -> PathBuf {

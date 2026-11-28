@@ -89,9 +89,9 @@ fn kernel_format(path: &Path) -> Result<KernelFormat> {
 
 /// Parse a memory size token into MiB for `VmmBuilder::ram_mib`, accepting the same
 /// forms as the CLI (`<n>G`, `<n>M`, plain MiB — see
-/// `run::parse_mem_mib`).
+/// `vmm::parse_mem_mib`).
 fn mem_mib(mem: &str) -> Result<u32> {
-    crate::run::parse_mem_mib(mem)
+    crate::vmm::parse_mem_mib(mem)
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| anyhow::anyhow!("memory size {mem:?} is not <n>G, <n>M or a MiB count"))
 }
@@ -103,15 +103,11 @@ const GUEST_CID: u64 = 3;
 /// itself, disks flushed: a backstop for a guest that ignores it after `vk` is gone. Each
 /// outlasts the longest grace `vk` gives that kind of guest, so that `vk` ends the VM itself
 /// whenever it is there to: a Linux guest's stop (`shutdown::STOP_GRACE`), and for a UEFI
-/// (Windows) guest a build step's ten minutes (`uefi::BUILD_STOP_GRACE`).
+/// (Windows) guest a build step's ten minutes (`uefi::BUILD_STOP_GRACE`, held under it
+/// there).
 const POWER_BUTTON_GRACE: Duration = Duration::from_secs(70);
-const UEFI_POWER_BUTTON_GRACE: Duration = Duration::from_secs(11 * 60);
-const _: () = {
-    let quit = crate::uefi::QUIT_GRACE.as_secs();
-    assert!(POWER_BUTTON_GRACE.as_secs() > crate::shutdown::STOP_GRACE.as_secs());
-    assert!(UEFI_POWER_BUTTON_GRACE.as_secs() > crate::uefi::BUILD_STOP_GRACE.as_secs() + quit);
-    assert!(UEFI_POWER_BUTTON_GRACE.as_secs() > crate::winsvc::STOP_GRACE.as_secs() + quit);
-};
+pub(crate) const UEFI_POWER_BUTTON_GRACE: Duration = Duration::from_secs(11 * 60);
+const _: () = assert!(POWER_BUTTON_GRACE.as_secs() > crate::shutdown::STOP_GRACE.as_secs());
 
 /// How long the VM has to flush its disks and exit once the backstop ends it, before the boot
 /// child exits anyway: as long as `uefi::QUIT_GRACE` gives it when vk ends it.

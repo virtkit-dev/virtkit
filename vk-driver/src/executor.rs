@@ -1,61 +1,22 @@
 //! run_exec: execute one gitlab-runner stage script inside the job's VM.
 //!
 //! gitlab-runner hands us a script *path*; we pipe its content into the stdin of
-//! a shell started by the in-guest virtkit-agent (vsock), and relay stdout/stderr —
-//! gitlab-runner captures both for the job log. This is the virtkit-agent client
-//! protocol with a file (not the terminal) as the stdin source, hence a local
-//! pump instead of vk_core::exec::client.
+//! a shell started by the in-guest virtkit-agent (vsock) through [`crate::guestexec`], and
+//! relay stdout/stderr — gitlab-runner captures both for the job log.
 
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
-use futures::{SinkExt, StreamExt};
-use tokio_util::sync::CancellationToken;
+use anyhow::{Context, Result};
 use vk_core::addr::SocketAddr;
-use vk_core::messages::{CmdExec, CmdResult, Fd, Message, RunMode};
+use vk_core::messages::CmdResult;
 
 use crate::jobctx::JobCtx;
-use crate::task::AbortOnDrop;
 
-const STDIN_CHUNK: usize = 4096;
-
-/// Where a guest command's stdout/stderr go. `Inherit` relays them straight to the
-/// process stdout/stderr (the default — `vk run`, the gitlab-runner stages, internal
-/// quiesce commands). `Routed` hands each chunk to a callback tagged by fd — the `vk
-/// build` progress reporter uses this to line-buffer and stage-prefix RUN output so
-/// concurrent stages stay legible instead of interleaving unattributed.
-/// The callback a [`OutputSink::Routed`] hands each output chunk to, tagged by fd.
-pub type OutputFn = Arc<dyn Fn(Fd, &[u8]) + Send + Sync>;
-
-#[derive(Clone)]
-pub enum OutputSink {
-    Inherit,
-    Routed(OutputFn),
-}
-
-impl OutputSink {
-    fn relay(&self, fd: Fd, msg: &[u8]) -> std::io::Result<()> {
-        match self {
-            OutputSink::Inherit => {
-                if matches!(fd, Fd::Stderr) {
-                    let mut err = std::io::stderr();
-                    err.write_all(msg)?;
-                    err.flush()
-                } else {
-                    let mut out = std::io::stdout();
-                    out.write_all(msg)?;
-                    out.flush()
-                }
-            }
-            OutputSink::Routed(f) => {
-                f(fd, msg);
-                Ok(())
-            }
-        }
-    }
-}
+pub(crate) use crate::guestexec::{
+    GUEST_ROOT, OutputSink, capture_overran, exec_script, exec_script_env, next, parse_mark,
+    stdout_capture,
+};
 
 /// gitlab-runner's final `run_exec` sub-stage, run unconditionally after every other stage
 /// (even after a failed script). Its output still lands in the job trace — unlike
@@ -476,49 +437,6 @@ async fn overlay_mark(ctx: &JobCtx) -> Option<(u64, u64)> {
     parse_mark(&out.lock().ok()?)
 }
 
-/// The most of a guest command's stdout [`stdout_capture`] keeps. Every caller asks the agent
-/// for a few lines of figures; the guest decides what answers, so past this it is not one.
-const MAX_CAPTURE: usize = 1 << 20;
-
-/// Capture a guest command's stdout into a shared buffer, discarding its stderr. At most
-/// `MAX_CAPTURE + 1` bytes are kept; [`capture_overran`] reports a buffer that hit the bound.
-///
-/// Agent mark commands return figures on stdout and diagnostics on stderr.
-pub(crate) fn stdout_capture() -> (Arc<std::sync::Mutex<Vec<u8>>>, OutputSink) {
-    let out = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = {
-        let out = Arc::clone(&out);
-        OutputSink::Routed(Arc::new(move |fd, bytes: &[u8]| {
-            if matches!(fd, Fd::Stdout)
-                && let Ok(mut buf) = out.lock()
-            {
-                let room = (MAX_CAPTURE + 1).saturating_sub(buf.len());
-                buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
-            }
-        }))
-    };
-    (out, sink)
-}
-
-/// Whether a [`stdout_capture`] buffer exceeded its limit and holds truncated output
-/// rather than a complete answer.
-pub(crate) fn capture_overran(buf: &[u8]) -> bool {
-    buf.len() > MAX_CAPTURE
-}
-
-/// Parse the exact `<used> <total>` byte pair printed by `vk-agent fsmark` and `memmark`.
-/// Anything else is not a measurement, preventing partial lines from understating demand.
-pub(crate) fn parse_mark(out: &[u8]) -> Option<(u64, u64)> {
-    let text = std::str::from_utf8(out).ok()?;
-    let mut figures = text.split_whitespace();
-    let used = figures.next()?.parse().ok()?;
-    let total = figures.next()?.parse().ok()?;
-    if figures.next().is_some() {
-        return None;
-    }
-    Some((used, total))
-}
-
 /// Follow the run's own figures with what runs of this job have been using lately — the
 /// number `[executor.schedule] mem_budget` has to be sized against, and what a host reserving from
 /// history sizes the next run's reservation from. Printed whether or not the host reserves
@@ -591,145 +509,9 @@ pub fn guest_shell(ctx: &JobCtx) -> Vec<String> {
     }
 }
 
-/// Run guest commands as root regardless of the image's USER.
-/// Numeric uid 0 also works without a `root` passwd entry.
-pub(crate) const GUEST_ROOT: &str = "0";
-
-/// Run `script` (piped to `command`, e.g. bash) as `user` and relay its output,
-/// returning the command result.
-///
-/// `cancel`, when set, aborts the running command promptly (the caller tears the guest
-/// down afterwards): the parallel build passes the shared build-cancellation token so a
-/// stage failure stops the RUN steps still executing in sibling stages' guests.
-pub async fn exec_script(
-    addr: &SocketAddr,
-    command: &[String],
-    script: Vec<u8>,
-    user: Option<String>,
-    output: &OutputSink,
-    cancel: Option<&CancellationToken>,
-) -> Result<CmdResult> {
-    exec_script_env(addr, command, Vec::new(), script, user, output, cancel).await
-}
-
-/// [`exec_script`], with `env` (`NAME=value` entries) added to the command's environment.
-pub async fn exec_script_env(
-    addr: &SocketAddr,
-    command: &[String],
-    env: Vec<String>,
-    script: Vec<u8>,
-    user: Option<String>,
-    output: &OutputSink,
-    cancel: Option<&CancellationToken>,
-) -> Result<CmdResult> {
-    let (mut stream, mut sink) = vk_core::net::connect(addr)
-        .await
-        .context("connecting to the VM's vk-agent")?;
-
-    let (name, args) = command
-        .split_first()
-        .ok_or_else(|| anyhow!("run command is empty"))?;
-    sink.send(Message::CmdExec(CmdExec {
-        name: name.clone(),
-        args: args.to_vec(),
-        env,
-        clear_env: false,
-        mode: RunMode::Interactive,
-        dir: None,
-        tty: None,
-        user,
-    }))
-    .await?;
-
-    match next(&mut stream).await? {
-        Message::StartOK => {}
-        Message::StartErr { msg } => bail!("starting {name} in the VM: {msg}"),
-        other => bail!("unexpected reply to exec: {other:?}"),
-    }
-
-    // The guest interleaves stdin consumption with output: pump the script in
-    // concurrently with the output loop, or a chatty script would deadlock both
-    // sides on full buffers. The feeder owns the connection's write half, so an early `?`
-    // that merely dropped its handle would leave it pumping into a socket nobody closes:
-    // the guest never sees stdin EOF, the remote process keeps running, and the fd plus
-    // the whole script buffer leak. Hence abort on drop.
-    let feed_stdin = AbortOnDrop(tokio::spawn(async move {
-        for chunk in script.chunks(STDIN_CHUNK) {
-            sink.send(Message::Data {
-                fd: Fd::Stdin,
-                msg: chunk.to_vec(),
-            })
-            .await?;
-        }
-        sink.send(Message::Close {
-            fd: Fd::Stdin,
-            error: None,
-        })
-        .await?;
-        Ok::<_, std::io::Error>(())
-    }));
-
-    let result = loop {
-        let msg = match cancel {
-            // Race the next guest message against cancellation so a build-wide abort
-            // interrupts a long RUN mid-flight instead of waiting for it to finish.
-            Some(c) => tokio::select! {
-                biased;
-                () = c.cancelled() => {
-                    bail!("guest command aborted: build stopped after an earlier stage failed");
-                }
-                m = next(&mut stream) => m?,
-            },
-            None => next(&mut stream).await?,
-        };
-        match msg {
-            Message::Data {
-                fd: Fd::Stdout,
-                msg,
-            } => output.relay(Fd::Stdout, &msg)?,
-            Message::Data {
-                fd: Fd::Stderr,
-                msg,
-            } => output.relay(Fd::Stderr, &msg)?,
-            // the shell exited without draining the script: stop feeding it
-            Message::Close { fd: Fd::Stdin, .. } => feed_stdin.abort(),
-            Message::Close { .. } => {}
-            Message::ExecDone(result) => break result,
-            other => bail!("unexpected message: {other:?}"),
-        }
-    };
-    Ok(result)
-}
-
-/// The next message from the guest, with the connection falling silent reported as the
-/// error it is. Shared with the other exec-channel drivers (`atop_attach`).
-pub async fn next(
-    stream: &mut (impl futures::Stream<Item = Result<Message, std::io::Error>> + Unpin),
-) -> Result<Message> {
-    Ok(stream
-        .next()
-        .await
-        .ok_or_else(|| anyhow!("connection to the VM lost"))??)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Fd, MAX_CAPTURE, OutputSink, blocked_header, parse_mark, section, stdout_capture};
-
-    /// A guest answering a mark with far more than a mark is kept to the bound.
-    #[test]
-    fn a_capture_holds_no_more_than_its_bound() {
-        let (out, sink) = stdout_capture();
-        let OutputSink::Routed(route) = &sink else {
-            panic!("a capture routes its output");
-        };
-        let chunk = vec![b'7'; 64 << 10];
-        for _ in 0..(2 * MAX_CAPTURE / chunk.len()) {
-            route(Fd::Stdout, &chunk);
-        }
-        assert_eq!(out.lock().unwrap().len(), MAX_CAPTURE + 1);
-        assert_eq!(parse_mark(&out.lock().unwrap()), None);
-    }
+    use super::{blocked_header, section};
 
     /// The egress-denied block header names its stage and, in dry-run, says nothing was
     /// actually blocked — so a recurring block is not read as a duplicate, and a dry-run
@@ -860,42 +642,5 @@ mod tests {
             "{out:?}"
         );
         assert!(out.contains("section_end:7:vk_atop_2"), "{out:?}");
-    }
-
-    #[test]
-    fn the_writable_layer_mark_is_the_two_figures_the_agent_prints() {
-        assert_eq!(
-            parse_mark(b"10431037440 10737418240\n"),
-            Some((10_431_037_440, 10_737_418_240))
-        );
-    }
-
-    #[test]
-    fn anything_but_two_figures_is_no_mark() {
-        // The guest is asked over the same channel that runs job scripts, so the reply has to
-        // be checked rather than trusted: an agent too old for the subcommand, a shell that
-        // wrote a diagnostic to stdout, or a reply cut short all mean "unmeasured" — and half a
-        // pair reported as a whole one would understate the layer a job was working in.
-        for out in [
-            &b""[..],
-            b"10431037440",
-            b"10431037440 \n",
-            b"nine 10737418240",
-            b"/proc/self/exe: not found\n",
-            b"-1 10737418240",
-            b"10431037440 10737418240 trailing",
-        ] {
-            assert_eq!(
-                parse_mark(out),
-                None,
-                "accepted {:?}",
-                String::from_utf8_lossy(out)
-            );
-        }
-    }
-
-    #[test]
-    fn a_mark_that_is_not_utf8_is_no_mark() {
-        assert_eq!(parse_mark(&[0xff, 0xfe]), None);
     }
 }

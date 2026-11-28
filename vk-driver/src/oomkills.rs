@@ -19,15 +19,15 @@ const MAX: usize = 64;
 
 /// Guest OOM kills since boot, or `None` if no valid count arrives within [`BUDGET`].
 pub(crate) async fn count(addr: &SocketAddr, cancel: Option<&CancellationToken>) -> Option<u64> {
-    let (out, sink) = crate::executor::stdout_capture();
+    let (out, sink) = crate::guestexec::stdout_capture();
     let argv = [
-        crate::run::GUEST_AGENT.to_string(),
+        crate::guestexec::GUEST_AGENT.to_string(),
         "oomkills".to_string(),
         "--count".to_string(),
     ];
     let asked = tokio::time::timeout(
         BUDGET,
-        crate::executor::exec_script(addr, &argv, Vec::new(), None, &sink, cancel),
+        crate::guestexec::exec_script(addr, &argv, Vec::new(), None, &sink, cancel),
     )
     .await;
     if !matches!(asked, Ok(Ok(r)) if r.code == Some(0)) {
@@ -44,18 +44,21 @@ pub(crate) async fn fetch(
     addr: &SocketAddr,
     cancel: Option<&CancellationToken>,
 ) -> Option<Vec<Kill>> {
-    let (out, sink) = crate::executor::stdout_capture();
-    let argv = [crate::run::GUEST_AGENT.to_string(), "oomkills".to_string()];
+    let (out, sink) = crate::guestexec::stdout_capture();
+    let argv = [
+        crate::guestexec::GUEST_AGENT.to_string(),
+        "oomkills".to_string(),
+    ];
     let asked = tokio::time::timeout(
         BUDGET,
-        crate::executor::exec_script(addr, &argv, Vec::new(), None, &sink, cancel),
+        crate::guestexec::exec_script(addr, &argv, Vec::new(), None, &sink, cancel),
     )
     .await;
     if !matches!(asked, Ok(Ok(r)) if r.code == Some(0)) {
         return None;
     }
     let buf = out.lock().ok()?;
-    if crate::executor::capture_overran(&buf) {
+    if crate::guestexec::capture_overran(&buf) {
         return None;
     }
     Some(Kill::parse_all(std::str::from_utf8(&buf).ok()?, MAX))

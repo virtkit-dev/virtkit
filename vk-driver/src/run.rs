@@ -171,27 +171,7 @@ impl RootMode {
     }
 }
 
-/// Which kernel the guest boots on. `Default` = virtkit's pinned/embedded kernel
-/// (virtio + ext4 built in); `Image` = the image's own `/boot/vmlinuz` + its modules,
-/// extracted host-side; `Path` = an explicit vmlinux/bzImage file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KernelSource {
-    Default,
-    Image,
-    Path(PathBuf),
-}
-
-impl KernelSource {
-    /// clap `value_parser`: the literal `default`/`image` map to those variants,
-    /// anything else is a path to a kernel file.
-    pub fn parse(s: &str) -> std::result::Result<Self, std::convert::Infallible> {
-        Ok(match s {
-            "default" => KernelSource::Default,
-            "image" => KernelSource::Image,
-            other => KernelSource::Path(PathBuf::from(other)),
-        })
-    }
-}
+pub use crate::fullvm::KernelSource;
 
 const VSOCK_PORT: u32 = 4444;
 /// vsock port the guest SSH-agent forwarder dials; the host splices it to `$SSH_AUTH_SOCK`.
@@ -239,11 +219,7 @@ pub(crate) const RUN_SUBNET: &str = "192.168.127.0/24";
 /// Default run VM hostname; compose primaries use their service's hostname.
 const PRIMARY_HOSTNAME: &str = "vm";
 
-/// How the host re-invokes the agent's native subcommands (`fsfreeze`, `mount`, `copy`,
-/// `fsmark`) inside the guest. `/proc/self/exe` resolves, in the forked child, to the
-/// running agent binary — so this works whether the agent was injected into the rootfs
-/// (legacy) or booted from an initramfs and pivoted in (its on-disk path then gone).
-pub(crate) const GUEST_AGENT: &str = "/proc/self/exe";
+pub(crate) use crate::guestexec::GUEST_AGENT;
 
 /// Guest mountpoint of a `--workdir` host-dir share (the live tree the command runs in).
 const WORKDIR_MOUNT: &str = "/work";
@@ -5734,20 +5710,7 @@ pub(crate) fn boot_failure(console: &Path, status: std::process::ExitStatus) -> 
     )
 }
 
-/// Parse a `--mem` value into MiB: `<n>G`, `<n>M`, or a plain MiB count. `None` for
-/// anything else; the boot path (`libkrun_sys::mem_mib`) rejects it, and advisory callers
-/// skip their check.
-pub(crate) fn parse_mem_mib(mem: &str) -> Option<u64> {
-    if let Some(g) = mem.strip_suffix(['G', 'g']) {
-        // Checked: this now parses Dockerfile text (`# vk: mem=…`), so an absurd figure is
-        // untrusted input, and `n * 1024` on it panics in a debug build and wraps in release.
-        return g.parse::<u64>().ok().and_then(|n| n.checked_mul(1024));
-    }
-    if let Some(m) = mem.strip_suffix(['M', 'm']) {
-        return m.parse().ok();
-    }
-    mem.parse().ok()
-}
+pub(crate) use crate::vmm::parse_mem_mib;
 
 /// Guest serial console filename within its state directory, shared by the VMM writers
 /// and `vk logs`.

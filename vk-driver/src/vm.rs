@@ -402,7 +402,7 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
     // supervisor — everything it owns cascades by PDEATHSIG — and drop the state. Done before
     // the checkout so a dying supervisor is not still virtio-fs-sharing the checkout dir.
     stop_supervisor(ctx);
-    crate::net::release(ctx);
+    crate::net::release(&ctx.cfg, &ctx.job_id, &ctx.job_dir);
     fresh_job_dir(ctx)?;
 
     // Admission (`[executor.schedule]`) reserves guest and service RAM and vCPUs and job-dir
@@ -1889,7 +1889,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             }
         }
         "pool" => {
-            let lease = crate::net::allocate(ctx)?;
+            let lease = crate::net::allocate(&ctx.cfg, &ctx.job_id, &ctx.job_dir)?;
             net = crate::vmm::Net::Tap {
                 tap: lease.tap.clone(),
                 mac: lease.mac.clone(),
@@ -4489,7 +4489,7 @@ pub(crate) fn wait_child_gone(child: &mut std::process::Child, timeout: Duration
 
 pub fn cleanup(ctx: &JobCtx) -> Result<()> {
     stop_supervisor(ctx);
-    crate::net::release(ctx);
+    crate::net::release(&ctx.cfg, &ctx.job_id, &ctx.job_dir);
     // After the supervisor is gone, so the freed budget is visible to the next job the
     // moment its entry disappears rather than while its VM is still shutting down.
     crate::admit::release(&ctx.admit_dir(), &ctx.job_id);

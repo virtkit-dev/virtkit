@@ -491,6 +491,21 @@ impl ShareCache {
     }
 }
 
+/// Parse a `--mem` value into MiB: `<n>G`, `<n>M`, or a plain MiB count. `None` for
+/// anything else; the boot path (`libkrun_sys::mem_mib`) rejects it, and advisory callers
+/// skip their check.
+pub fn parse_mem_mib(mem: &str) -> Option<u64> {
+    if let Some(g) = mem.strip_suffix(['G', 'g']) {
+        // Checked: this now parses Dockerfile text (`# vk: mem=…`), so an absurd figure is
+        // untrusted input, and `n * 1024` on it panics in a debug build and wraps in release.
+        return g.parse::<u64>().ok().and_then(|n| n.checked_mul(1024));
+    }
+    if let Some(m) = mem.strip_suffix(['M', 'm']) {
+        return m.parse().ok();
+    }
+    mem.parse().ok()
+}
+
 /// Drop windows that do not fit the guest's DAX span so the agent receives only usable tags.
 ///
 /// Match libkrun's placement within [`DAX_TOTAL_MAX`]: PCI memory BARs require power-of-two
@@ -501,7 +516,7 @@ pub fn apply_dax_budget(shares: &mut [FsShare], mem: &str) {
     // A guest whose RAM reaches into the span is given no span at all, so every window is
     // refused rather than the ones past the ceiling. An unparseable size gives no RAM figure
     // to hold the span against, so the windows are left to libkrun's own placement.
-    if crate::run::parse_mem_mib(mem).is_some_and(|mib| mib > DAX_MAX_GUEST_MIB) {
+    if parse_mem_mib(mem).is_some_and(|mib| mib > DAX_MAX_GUEST_MIB) {
         if shares.iter().any(|s| s.dax.is_some()) {
             eprintln!(
                 "virtkit: a guest with more than {} GiB of RAM has no room for DAX windows; \

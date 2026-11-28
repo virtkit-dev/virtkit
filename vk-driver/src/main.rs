@@ -34,6 +34,7 @@ mod fdpressure;
 mod fullvm;
 mod gc;
 mod guestbuild;
+mod guestexec;
 mod health;
 mod jobctx;
 mod libkrun_sys;

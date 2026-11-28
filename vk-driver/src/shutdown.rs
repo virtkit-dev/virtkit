@@ -300,14 +300,17 @@ where
 async fn agent_command(addr: &SocketAddr, command: &str, budget: Duration) -> Result<bool> {
     let result = tokio::time::timeout(
         budget,
-        crate::executor::exec_script(
+        crate::guestexec::exec_script(
             addr,
-            &[crate::run::GUEST_AGENT.to_string(), command.to_string()],
+            &[
+                crate::guestexec::GUEST_AGENT.to_string(),
+                command.to_string(),
+            ],
             Vec::new(),
             // Only root may identify and signal the guest's PID 1, and the session's default
             // user is the image's USER.
-            Some(crate::executor::GUEST_ROOT.into()),
-            &crate::executor::OutputSink::Inherit,
+            Some(crate::guestexec::GUEST_ROOT.into()),
+            &crate::guestexec::OutputSink::Inherit,
             None,
         ),
     )
@@ -576,6 +579,9 @@ mod tests {
         );
     }
 
+    /// The port a guest's exec channel would be on; nothing listens on it here.
+    const EXEC_PORT: u32 = 4444;
+
     fn spawn(cmd: &str, args: &[&str]) -> crate::testchild::Kept {
         crate::testchild::Kept::spawn(std::process::Command::new(cmd).args(args))
     }
@@ -604,7 +610,7 @@ mod tests {
         // With no VMM socket, poweroff is refused immediately. Kill the guest after its
         // wait for an answer expires.
         let dir = std::env::temp_dir().join(format!("vk-shutdown-test-{}", std::process::id()));
-        let addr = crate::vmm::exec_addr(&dir.join("vsock.sock"), crate::units::VSOCK_PORT);
+        let addr = crate::vmm::exec_addr(&dir.join("vsock.sock"), EXEC_PORT);
         let mut child = spawn("sleep", &["30"]);
         let started = Instant::now();
         let wait = Duration::from_millis(500);
@@ -755,10 +761,7 @@ mod tests {
 
     #[test]
     fn power_off_then_kill_leaves_an_exited_vmm_out_of_the_killed() {
-        let addr = crate::vmm::exec_addr(
-            &std::env::temp_dir().join("vsock.sock"),
-            crate::units::VSOCK_PORT,
-        );
+        let addr = crate::vmm::exec_addr(&std::env::temp_dir().join("vsock.sock"), EXEC_PORT);
         let mut child = spawn("true", &[]);
         let _ = child.wait();
         assert!(power_off_then_kill(&mut [("db", &addr, &mut child)]).is_empty());

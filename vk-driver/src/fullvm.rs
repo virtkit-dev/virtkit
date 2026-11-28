@@ -16,7 +16,28 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::ext4_read::{Ext4Reader, FileType};
-use crate::run::KernelSource;
+
+/// Which kernel the guest boots on. `Default` = virtkit's pinned/embedded kernel
+/// (virtio + ext4 built in); `Image` = the image's own `/boot/vmlinuz` + its modules,
+/// extracted host-side; `Path` = an explicit vmlinux/bzImage file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KernelSource {
+    Default,
+    Image,
+    Path(PathBuf),
+}
+
+impl KernelSource {
+    /// clap `value_parser`: the literal `default`/`image` map to those variants,
+    /// anything else is a path to a kernel file.
+    pub fn parse(s: &str) -> std::result::Result<Self, std::convert::Infallible> {
+        Ok(match s {
+            "default" => KernelSource::Default,
+            "image" => KernelSource::Image,
+            other => KernelSource::Path(PathBuf::from(other)),
+        })
+    }
+}
 
 /// Boot-critical modules. A stock Debian bookworm kernel is modular, so the
 /// preinit must `insmod` these before mounting `/dev/vda`: virtio-pci + virtio-blk +

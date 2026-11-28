@@ -20,8 +20,7 @@ use anyhow::{Context, Result, bail};
 use vk_core::addr::SocketAddr;
 use vk_core::messages::Fd;
 
-use crate::executor::{GUEST_ROOT, OutputSink, exec_script};
-use crate::run::GUEST_AGENT;
+use crate::guestexec::{GUEST_AGENT, GUEST_ROOT, OutputSink, exec_script};
 
 const POLL: Duration = Duration::from_secs(1);
 

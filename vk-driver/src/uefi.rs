@@ -707,6 +707,14 @@ async fn power_off(ch: &mut Child, work: &Path, grace: Duration) -> Option<Durat
 /// child's own backstop (`libkrun_sys::QUIT_BACKSTOP`) gives it as long.
 pub(crate) const QUIT_GRACE: Duration = Duration::from_secs(10);
 
+// The boot child's power-button backstop outlasts every grace vk gives a UEFI guest before
+// ending it itself: a build step's and a Windows service's stop, each with the quit after it.
+const _: () = {
+    let backstop = crate::libkrun_sys::UEFI_POWER_BUTTON_GRACE.as_secs();
+    assert!(backstop > BUILD_STOP_GRACE.as_secs() + QUIT_GRACE.as_secs());
+    assert!(backstop > crate::winsvc::STOP_GRACE.as_secs() + QUIT_GRACE.as_secs());
+};
+
 /// End the guest behind `ch`, with run directory `work`, now: ask its VMM over the control
 /// socket to quit, which flushes every disk's write-back cache before the process exits (as a
 /// guest power-off does), and kill it only if it is still there after [`QUIT_GRACE`]. A kill

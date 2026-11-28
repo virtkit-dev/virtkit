@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::jobctx::JobCtx;
+use crate::config::Config;
 
 #[derive(Debug, PartialEq)]
 pub struct Lease {
@@ -28,20 +28,26 @@ pub struct Lease {
 /// for other static uses of the subnet.
 const FIRST_HOST: u32 = 16;
 
-pub fn allocate(ctx: &JobCtx) -> Result<Lease> {
-    allocate_with(ctx, |tap| {
+/// Lease a tap of `cfg`'s pool to job `job_id`, recording it in the job's dir `job_dir`.
+pub fn allocate(cfg: &Config, job_id: &str, job_dir: &Path) -> Result<Lease> {
+    allocate_with(cfg, job_id, job_dir, |tap| {
         PathBuf::from("/sys/class/net").join(tap).exists()
     })
 }
 
-fn allocate_with(ctx: &JobCtx, tap_exists: impl Fn(&str) -> bool) -> Result<Lease> {
-    let net = &ctx.cfg.net;
+fn allocate_with(
+    cfg: &Config,
+    job_id: &str,
+    job_dir: &Path,
+    tap_exists: impl Fn(&str) -> bool,
+) -> Result<Lease> {
+    let net = &cfg.net;
     let (base, prefix) = parse_subnet(&net.subnet)?;
     if net.count + FIRST_HOST > 254 {
         bail!("net.count {} does not fit in {}", net.count, net.subnet);
     }
 
-    let locks = locks_dir(ctx);
+    let locks = locks_dir(cfg);
     std::fs::create_dir_all(&locks).with_context(|| format!("creating {}", locks.display()))?;
 
     let mut pool_seen = false;
@@ -59,17 +65,17 @@ fn allocate_with(ctx: &JobCtx, tap_exists: impl Fn(&str) -> bool) -> Result<Leas
         {
             Ok(mut f) => {
                 use std::io::Write;
-                f.write_all(ctx.job_id.as_bytes())?;
+                f.write_all(job_id.as_bytes())?;
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 // a leftover lock of THIS job (crashed earlier attempt) is ours
-                if std::fs::read_to_string(&lock).unwrap_or_default() != ctx.job_id {
+                if std::fs::read_to_string(&lock).unwrap_or_default() != job_id {
                     continue;
                 }
             }
             Err(e) => return Err(e).with_context(|| format!("creating {}", lock.display())),
         }
-        std::fs::write(ctx.net_lease(), &lease.tap)?;
+        std::fs::write(lease_file(job_dir), &lease.tap)?;
         return Ok(lease);
     }
     if pool_seen {
@@ -86,16 +92,16 @@ fn allocate_with(ctx: &JobCtx, tap_exists: impl Fn(&str) -> bool) -> Result<Leas
     );
 }
 
-/// Release the tap leased by this job, if any. Idempotent: no lease file, or a
-/// lock already taken over by another job, are fine.
-pub fn release(ctx: &JobCtx) {
-    release_lease(&locks_dir(ctx), &ctx.job_dir, &ctx.job_id);
+/// Release the tap leased by job `job_id` in `job_dir`, if any. Idempotent: no lease file, or
+/// a lock already taken over by another job, are fine.
+pub fn release(cfg: &Config, job_id: &str, job_dir: &Path) {
+    release_lease(&locks_dir(cfg), job_dir, job_id);
 }
 
 /// [`release`] for job `job_id` in `job_dir`, its locks in `locks`: what a node's reset does
 /// for the job dirs whose cleanup never ran.
 pub fn release_lease(locks: &Path, job_dir: &Path, job_id: &str) {
-    let lease = job_dir.join("net.lease");
+    let lease = lease_file(job_dir);
     let Ok(tap) = std::fs::read_to_string(&lease) else {
         return;
     };
@@ -112,8 +118,13 @@ pub fn release_lease(locks: &Path, job_dir: &Path, job_id: &str) {
     let _ = std::fs::remove_file(&lease);
 }
 
-fn locks_dir(ctx: &JobCtx) -> PathBuf {
-    ctx.cfg.state_dir().join("jobs").join(".net")
+fn locks_dir(cfg: &Config) -> PathBuf {
+    cfg.state_dir().join("jobs").join(".net")
+}
+
+/// Where the job in `job_dir` records the tap it leased.
+fn lease_file(job_dir: &Path) -> PathBuf {
+    job_dir.join("net.lease")
 }
 
 fn pool_entry(net: &crate::config::Net, base: Ipv4Addr, prefix: u8, i: u32) -> Lease {
@@ -555,7 +566,6 @@ fn default_mac(tap: &str, host: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
 
     fn test_cfg(dir: &std::path::Path) -> Config {
         Config {
@@ -569,12 +579,6 @@ mod tests {
             },
             ..Default::default()
         }
-    }
-
-    fn test_ctx(dir: &std::path::Path, job_id: &str) -> JobCtx {
-        let ctx = JobCtx::new_for_job(test_cfg(dir), job_id.into()).unwrap();
-        std::fs::create_dir_all(&ctx.job_dir).unwrap();
-        ctx
     }
 
     #[test]
@@ -613,26 +617,31 @@ mod tests {
     fn allocate_release_cycle() {
         let dir = std::env::temp_dir().join(format!("ch-net-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let ctx = test_ctx(&dir, "42");
+        let cfg = test_cfg(&dir);
+        let job = |id: &str| {
+            let job_dir = dir.join("jobs").join(id);
+            std::fs::create_dir_all(&job_dir).unwrap();
+            job_dir
+        };
+        let (dir42, dir43) = (job("42"), job("43"));
 
         // only tap 1 "exists": allocation must pick it, twice in a row (reuse
         // by the same job), and a second job must find the pool full
-        let lease = allocate_with(&ctx, |t| t == "tttap1").unwrap();
+        let lease = allocate_with(&cfg, "42", &dir42, |t| t == "tttap1").unwrap();
         assert_eq!(lease.tap, "tttap1");
-        let again = allocate_with(&ctx, |t| t == "tttap1").unwrap();
+        let again = allocate_with(&cfg, "42", &dir42, |t| t == "tttap1").unwrap();
         assert_eq!(again.tap, "tttap1");
 
-        let ctx2 = test_ctx(&dir, "43");
-        let err = allocate_with(&ctx2, |t| t == "tttap1").unwrap_err();
+        let err = allocate_with(&cfg, "43", &dir43, |t| t == "tttap1").unwrap_err();
         assert!(err.to_string().contains("no free tap"), "{err}");
 
-        release(&ctx);
-        let lease2 = allocate_with(&ctx2, |t| t == "tttap1").unwrap();
+        release(&cfg, "42", &dir42);
+        let lease2 = allocate_with(&cfg, "43", &dir43, |t| t == "tttap1").unwrap();
         assert_eq!(lease2.tap, "tttap1");
 
         // release is idempotent and never steals another job's lock
-        release(&ctx);
-        let err = allocate_with(&ctx, |t| t == "tttap1").unwrap_err();
+        release(&cfg, "42", &dir42);
+        let err = allocate_with(&cfg, "42", &dir42, |t| t == "tttap1").unwrap_err();
         assert!(err.to_string().contains("no free tap"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
