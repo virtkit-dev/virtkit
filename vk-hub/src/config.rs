@@ -495,6 +495,11 @@ impl HubConfig {
         self.data_dir.join("hub.db")
     }
 
+    /// Where each node's usage history is kept.
+    pub fn history_path(&self) -> PathBuf {
+        self.data_dir.join("usage.db")
+    }
+
     /// Where release binaries are kept.
     pub fn releases_dir(&self) -> PathBuf {
         self.data_dir.join("releases")

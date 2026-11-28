@@ -206,6 +206,8 @@ pub struct Hub {
     pub(crate) media_renames: Semaphore,
     /// Each node's last hour of usage.
     pub(crate) usage: crate::usage::Usages,
+    /// Each node's usage history, when the hub keeps one.
+    pub(crate) history: Option<Arc<crate::history::History>>,
 }
 
 /// One node's open session.
@@ -295,7 +297,14 @@ impl Hub {
             media_uploads: Arc::new(Semaphore::new(1)),
             media_renames: Semaphore::new(1),
             usage: crate::usage::Usages::default(),
+            history: None,
         }
+    }
+
+    /// Keep each node's usage history in `history`.
+    pub fn with_history(mut self, history: Arc<crate::history::History>) -> Self {
+        self.history = Some(history);
+        self
     }
 
     /// Drop a node's session after `quiet` of silence instead of
@@ -633,7 +642,7 @@ impl Hub {
     }
 
     /// End `node_id`'s session, if it has one, as revoked. The caller has removed the node.
-    /// Its usage goes too.
+    /// Its last hour of usage goes too; its usage history stays until it expires.
     pub(crate) fn revoke(&self, node_id: &str) {
         let ended = {
             // Under the sessions' lock, so a heartbeat its session is taking cannot bring the
@@ -667,9 +676,13 @@ impl Hub {
         };
         let at = Instant::now();
         let live = self.lock_live();
-        if live.get(node_id).is_some_and(|l| l.session == session) {
-            self.usage
-                .record(node_id, usage, gauges, at, self.heartbeat);
+        if live.get(node_id).is_some_and(|l| l.session == session)
+            && let Some(sample) = self
+                .usage
+                .record(node_id, usage, gauges, at, self.heartbeat)
+            && let Some(history) = &self.history
+        {
+            history.add(node_id, &sample, crate::history::now_ms());
         }
     }
 

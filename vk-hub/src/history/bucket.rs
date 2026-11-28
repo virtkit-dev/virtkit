@@ -1,0 +1,616 @@
+//! What a node's usage adds up to over a period: sums that add exactly into those of a longer
+//! period, and the extremes within it.
+//!
+//! Volumes are what the rates of each sample come to over the part of its interval inside the
+//! period: CPU time in core-milliseconds, stalled time in microseconds, bytes, I/Os, packets.
+//! The parts of one sample add up to its whole rounded volume. Gauges are summed weighted by
+//! the milliseconds they stood for, so a sum over the covered milliseconds of its family is
+//! the period's mean. A share is held in basis points. Sums saturate rather than wrap.
+
+use crate::usage::Sample;
+
+/// One node's usage over one period.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Bucket {
+    pub(crate) cpu: Option<Cpu>,
+    pub(crate) stall: Option<Stall>,
+    pub(crate) mem: Option<Mem>,
+    pub(crate) admission: Option<Admission>,
+    /// By device: every one seen in the period.
+    pub(crate) disks: Vec<Disk>,
+    /// By name: every one seen in the period.
+    pub(crate) nics: Vec<Nic>,
+    /// The host's CPUs and memory its latest sample in the period had from its inventory.
+    pub(crate) cpus: Option<u32>,
+    pub(crate) mem_total_mib: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Cpu {
+    /// Milliseconds covered.
+    pub(crate) ms: u64,
+    /// Core-milliseconds in all, and busy, stolen and in I/O wait.
+    pub(crate) total: u64,
+    pub(crate) busy: u64,
+    pub(crate) steal: u64,
+    pub(crate) iowait: u64,
+    /// The busiest sample's busy share.
+    pub(crate) peak: u16,
+    /// The busiest minute's busy share.
+    pub(crate) peak_minute: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Stall {
+    pub(crate) ms: u64,
+    /// Microseconds stalled: CPU some, memory some and full, I/O some and full.
+    pub(crate) us: [u64; 5],
+    /// The highest share of a minute some task stalled on CPU.
+    pub(crate) peak_minute: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Mem {
+    pub(crate) ms: u64,
+    /// MiB in use, weighted by milliseconds.
+    pub(crate) used: u64,
+    /// The least MiB available in any sample.
+    pub(crate) least_available: u64,
+    /// The most MiB in use in any sample.
+    pub(crate) most_used: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Admission {
+    pub(crate) ms: u64,
+    /// MiB committed, jobs running and jobs waiting, weighted by milliseconds.
+    pub(crate) committed: u64,
+    pub(crate) running: u64,
+    pub(crate) waiting: u64,
+    /// The most jobs waiting in any sample.
+    pub(crate) most_waiting: u32,
+    /// The memory budget in MiB, vCPUs committed and the vCPU budget, where reported.
+    pub(crate) budget: Option<Gauge>,
+    pub(crate) cpus_committed: Option<Gauge>,
+    pub(crate) cpu_budget: Option<Gauge>,
+}
+
+/// A gauge some samples lack, with the milliseconds it covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Gauge {
+    pub(crate) ms: u64,
+    pub(crate) sum: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Disk {
+    /// `major:minor`.
+    pub(crate) device: String,
+    pub(crate) ms: u64,
+    pub(crate) read_bytes: u64,
+    pub(crate) write_bytes: u64,
+    pub(crate) reads: u64,
+    pub(crate) writes: u64,
+    /// Milliseconds with I/O in flight.
+    pub(crate) busy_ms: u64,
+    /// The busiest minute's busy share.
+    pub(crate) peak_minute: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Nic {
+    pub(crate) name: String,
+    pub(crate) ms: u64,
+    pub(crate) rx_bytes: u64,
+    pub(crate) tx_bytes: u64,
+    pub(crate) drops: u64,
+    pub(crate) errors: u64,
+    /// The busiest minute's bytes per second, received and sent.
+    pub(crate) peak_minute_rx: u64,
+    pub(crate) peak_minute_tx: u64,
+    /// Link speed in Mb/s its latest sample in the period had from its inventory.
+    pub(crate) speed_mbps: Option<u32>,
+}
+
+/// The basis points `share` makes.
+pub(crate) fn bp(share: f64) -> u16 {
+    (share.clamp(0.0, 1.0) * 10_000.0).round() as u16
+}
+
+/// Add `n` to `sum`, saturating.
+fn plus(sum: &mut u64, n: u64) {
+    *sum = sum.saturating_add(n);
+}
+
+/// The part from millisecond `from` to `to` of `total` spread evenly over `span` ms: the
+/// difference of the rounded running totals, so the parts of a span add up to its total.
+fn part(total: f64, from: u64, to: u64, span: u64) -> u64 {
+    let at = |ms: u64| (total * ms as f64 / span as f64).round() as u64;
+    at(to).saturating_sub(at(from))
+}
+
+impl Bucket {
+    /// Add the part from millisecond `from` to `to` of joined `sample`'s interval, the part
+    /// that falls in this period.
+    pub(crate) fn add(&mut self, sample: &Sample, from: u64, to: u64) {
+        let span = u64::try_from(sample.span.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let ms = to - from;
+        let secs = span as f64 / 1000.0;
+        let part = |total: f64| part(total, from, to, span);
+        if let (Some(c), Some(cpus)) = (sample.cpu, sample.cpus) {
+            let core_ms = span as f64 * f64::from(cpus);
+            let b = self.cpu.get_or_insert_default();
+            plus(&mut b.ms, ms);
+            plus(&mut b.total, ms.saturating_mul(cpus.into()));
+            plus(&mut b.busy, part(f64::from(c.busy) * core_ms));
+            plus(&mut b.steal, part(f64::from(c.steal) * core_ms));
+            plus(&mut b.iowait, part(f64::from(c.iowait) * core_ms));
+            b.peak = b.peak.max(bp(c.busy.into()));
+        }
+        if let Some(p) = sample.stall {
+            let b = self.stall.get_or_insert_default();
+            plus(&mut b.ms, ms);
+            let shares = [
+                p.cpu_some,
+                p.memory_some,
+                p.memory_full,
+                p.io_some,
+                p.io_full,
+            ];
+            for (us, share) in b.us.iter_mut().zip(shares) {
+                plus(us, part(f64::from(share) * span as f64 * 1000.0));
+            }
+        }
+        if let (Some(available), Some(total)) = (sample.mem_available_mib, sample.mem_total_mib) {
+            let first = self.mem.is_none();
+            let b = self.mem.get_or_insert_default();
+            plus(&mut b.ms, ms);
+            plus(
+                &mut b.used,
+                total.saturating_sub(available).saturating_mul(ms),
+            );
+            b.least_available = if first {
+                available
+            } else {
+                b.least_available.min(available)
+            };
+            b.most_used = b.most_used.max(total.saturating_sub(available));
+        }
+        if let Some(a) = &sample.admission {
+            let b = self.admission.get_or_insert_default();
+            plus(&mut b.ms, ms);
+            plus(&mut b.committed, a.committed_mib.saturating_mul(ms));
+            plus(&mut b.running, u64::from(a.running).saturating_mul(ms));
+            plus(&mut b.waiting, u64::from(a.waiting).saturating_mul(ms));
+            b.most_waiting = b.most_waiting.max(a.waiting);
+            let gauge = |g: &mut Option<Gauge>, v: Option<u64>| {
+                if let Some(v) = v {
+                    let g = g.get_or_insert_default();
+                    plus(&mut g.ms, ms);
+                    plus(&mut g.sum, v.saturating_mul(ms));
+                }
+            };
+            gauge(&mut b.budget, a.budget_mib);
+            gauge(&mut b.cpus_committed, a.committed_cpus.map(u64::from));
+            gauge(&mut b.cpu_budget, a.cpu_budget.map(u64::from));
+        }
+        for d in &sample.disks {
+            let b = entry(
+                &mut self.disks,
+                |b| b.device == *d.device,
+                || Disk {
+                    device: d.device.to_string(),
+                    ..Disk::default()
+                },
+            );
+            plus(&mut b.ms, ms);
+            plus(
+                &mut b.read_bytes,
+                part(f64::from(d.read_bytes_per_s) * secs),
+            );
+            plus(
+                &mut b.write_bytes,
+                part(f64::from(d.write_bytes_per_s) * secs),
+            );
+            plus(&mut b.reads, part(f64::from(d.reads_per_s) * secs));
+            plus(&mut b.writes, part(f64::from(d.writes_per_s) * secs));
+            plus(&mut b.busy_ms, part(f64::from(d.busy) * span as f64));
+        }
+        for n in &sample.nics {
+            let b = entry(
+                &mut self.nics,
+                |b| b.name == *n.name,
+                || Nic {
+                    name: n.name.to_string(),
+                    ..Nic::default()
+                },
+            );
+            plus(&mut b.ms, ms);
+            plus(&mut b.rx_bytes, part(f64::from(n.rx_bytes_per_s) * secs));
+            plus(&mut b.tx_bytes, part(f64::from(n.tx_bytes_per_s) * secs));
+            plus(&mut b.drops, part(f64::from(n.drops_per_s) * secs));
+            plus(&mut b.errors, part(f64::from(n.errors_per_s) * secs));
+            b.speed_mbps = n.speed_mbps;
+        }
+        self.cpus = sample.cpus;
+        self.mem_total_mib = sample.mem_total_mib;
+    }
+
+    /// Set the busiest minute of each family from this bucket's means: it is a minute's.
+    pub(crate) fn close_minute(&mut self) {
+        if let Some(c) = self.cpu.as_mut() {
+            c.peak_minute = bp(ratio(c.busy, c.total));
+        }
+        if let Some(s) = self.stall.as_mut() {
+            s.peak_minute = bp(ratio(s.us[0], s.ms.saturating_mul(1000)));
+        }
+        for d in &mut self.disks {
+            d.peak_minute = bp(ratio(d.busy_ms, d.ms));
+        }
+        for n in &mut self.nics {
+            n.peak_minute_rx = (ratio(n.rx_bytes, n.ms) * 1000.0).round() as u64;
+            n.peak_minute_tx = (ratio(n.tx_bytes, n.ms) * 1000.0).round() as u64;
+        }
+    }
+
+    /// Add `later`, the bucket of a period after this one's, into this one.
+    pub(crate) fn absorb(&mut self, later: &Bucket) {
+        if let Some(l) = later.cpu {
+            let b = self.cpu.get_or_insert_default();
+            plus(&mut b.ms, l.ms);
+            plus(&mut b.total, l.total);
+            plus(&mut b.busy, l.busy);
+            plus(&mut b.steal, l.steal);
+            plus(&mut b.iowait, l.iowait);
+            b.peak = b.peak.max(l.peak);
+            b.peak_minute = b.peak_minute.max(l.peak_minute);
+        }
+        if let Some(l) = later.stall {
+            let b = self.stall.get_or_insert_default();
+            plus(&mut b.ms, l.ms);
+            for (us, l) in b.us.iter_mut().zip(l.us) {
+                plus(us, l);
+            }
+            b.peak_minute = b.peak_minute.max(l.peak_minute);
+        }
+        if let Some(l) = later.mem {
+            match self.mem.as_mut() {
+                Some(b) => {
+                    plus(&mut b.ms, l.ms);
+                    plus(&mut b.used, l.used);
+                    b.least_available = b.least_available.min(l.least_available);
+                    b.most_used = b.most_used.max(l.most_used);
+                }
+                None => self.mem = Some(l),
+            }
+        }
+        if let Some(l) = later.admission {
+            let b = self.admission.get_or_insert_default();
+            plus(&mut b.ms, l.ms);
+            plus(&mut b.committed, l.committed);
+            plus(&mut b.running, l.running);
+            plus(&mut b.waiting, l.waiting);
+            b.most_waiting = b.most_waiting.max(l.most_waiting);
+            let gauge = |g: &mut Option<Gauge>, l: Option<Gauge>| {
+                if let Some(l) = l {
+                    let g = g.get_or_insert_default();
+                    plus(&mut g.ms, l.ms);
+                    plus(&mut g.sum, l.sum);
+                }
+            };
+            gauge(&mut b.budget, l.budget);
+            gauge(&mut b.cpus_committed, l.cpus_committed);
+            gauge(&mut b.cpu_budget, l.cpu_budget);
+        }
+        for l in &later.disks {
+            let b = entry(
+                &mut self.disks,
+                |b| b.device == l.device,
+                || Disk {
+                    device: l.device.clone(),
+                    ..Disk::default()
+                },
+            );
+            plus(&mut b.ms, l.ms);
+            plus(&mut b.read_bytes, l.read_bytes);
+            plus(&mut b.write_bytes, l.write_bytes);
+            plus(&mut b.reads, l.reads);
+            plus(&mut b.writes, l.writes);
+            plus(&mut b.busy_ms, l.busy_ms);
+            b.peak_minute = b.peak_minute.max(l.peak_minute);
+        }
+        for l in &later.nics {
+            let b = entry(
+                &mut self.nics,
+                |b| b.name == l.name,
+                || Nic {
+                    name: l.name.clone(),
+                    ..Nic::default()
+                },
+            );
+            plus(&mut b.ms, l.ms);
+            plus(&mut b.rx_bytes, l.rx_bytes);
+            plus(&mut b.tx_bytes, l.tx_bytes);
+            plus(&mut b.drops, l.drops);
+            plus(&mut b.errors, l.errors);
+            b.peak_minute_rx = b.peak_minute_rx.max(l.peak_minute_rx);
+            b.peak_minute_tx = b.peak_minute_tx.max(l.peak_minute_tx);
+            b.speed_mbps = l.speed_mbps;
+        }
+        self.cpus = later.cpus;
+        self.mem_total_mib = later.mem_total_mib;
+    }
+}
+
+/// `n` over `of`; 0 over nothing.
+pub(crate) fn ratio(n: u64, of: u64) -> f64 {
+    if of == 0 { 0.0 } else { n as f64 / of as f64 }
+}
+
+/// The item of `items` that `is` picks, added by `new` if there is none.
+fn entry<T>(items: &mut Vec<T>, is: impl Fn(&T) -> bool, new: impl FnOnce() -> T) -> &mut T {
+    let i = match items.iter().position(is) {
+        Some(i) => i,
+        None => {
+            items.push(new());
+            items.len() - 1
+        }
+    };
+    &mut items[i]
+}
+
+/// The version of the row a bucket is stored as.
+const VERSION: u8 = 1;
+
+/// The families a row holds, as bits.
+const CPU: u64 = 1;
+const STALL: u64 = 1 << 1;
+const MEM: u64 = 1 << 2;
+const ADMISSION: u64 = 1 << 3;
+const BUDGET: u64 = 1 << 4;
+const CPUS_COMMITTED: u64 = 1 << 5;
+const CPU_BUDGET: u64 = 1 << 6;
+
+impl Bucket {
+    /// The row this bucket is stored as: a version byte, then LEB128 integers, an optional one
+    /// stored plus one, a string as its length and bytes.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut w = Writer(vec![VERSION]);
+        let admission = self.admission.as_ref();
+        let flags = [
+            (self.cpu.is_some(), CPU),
+            (self.stall.is_some(), STALL),
+            (self.mem.is_some(), MEM),
+            (admission.is_some(), ADMISSION),
+            (admission.is_some_and(|a| a.budget.is_some()), BUDGET),
+            (
+                admission.is_some_and(|a| a.cpus_committed.is_some()),
+                CPUS_COMMITTED,
+            ),
+            (
+                admission.is_some_and(|a| a.cpu_budget.is_some()),
+                CPU_BUDGET,
+            ),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |f, (_, bit)| f | bit);
+        w.int(flags);
+        w.opt(self.cpus.map(u64::from));
+        w.opt(self.mem_total_mib);
+        if let Some(c) = &self.cpu {
+            w.ints(&[c.ms, c.total, c.busy, c.steal, c.iowait]);
+            w.ints(&[c.peak.into(), c.peak_minute.into()]);
+        }
+        if let Some(s) = &self.stall {
+            w.int(s.ms);
+            w.ints(&s.us);
+            w.int(s.peak_minute.into());
+        }
+        if let Some(m) = &self.mem {
+            w.ints(&[m.ms, m.used, m.least_available, m.most_used]);
+        }
+        if let Some(a) = admission {
+            w.ints(&[
+                a.ms,
+                a.committed,
+                a.running,
+                a.waiting,
+                a.most_waiting.into(),
+            ]);
+            for g in [a.budget, a.cpus_committed, a.cpu_budget]
+                .into_iter()
+                .flatten()
+            {
+                w.ints(&[g.ms, g.sum]);
+            }
+        }
+        w.int(self.disks.len() as u64);
+        for d in &self.disks {
+            w.str(&d.device);
+            w.ints(&[
+                d.ms,
+                d.read_bytes,
+                d.write_bytes,
+                d.reads,
+                d.writes,
+                d.busy_ms,
+            ]);
+            w.int(d.peak_minute.into());
+        }
+        w.int(self.nics.len() as u64);
+        for n in &self.nics {
+            w.str(&n.name);
+            w.opt(n.speed_mbps.map(u64::from));
+            w.ints(&[n.ms, n.rx_bytes, n.tx_bytes, n.drops, n.errors]);
+            w.ints(&[n.peak_minute_rx, n.peak_minute_tx]);
+        }
+        w.0
+    }
+
+    /// The bucket `row` holds; `None` for a row of another version or cut short.
+    pub(crate) fn decode(row: &[u8]) -> Option<Bucket> {
+        let (&VERSION, rest) = row.split_first()? else {
+            return None;
+        };
+        let mut r = Reader(rest);
+        let flags = r.int()?;
+        let has = |bit| flags & bit != 0;
+        let mut b = Bucket {
+            cpus: r.opt()?.map(u32::try_from).transpose().ok()?,
+            mem_total_mib: r.opt()?,
+            ..Bucket::default()
+        };
+        if has(CPU) {
+            let [ms, total, busy, steal, iowait] = r.ints()?;
+            let [peak, peak_minute] = r.ints()?;
+            b.cpu = Some(Cpu {
+                ms,
+                total,
+                busy,
+                steal,
+                iowait,
+                peak: u16::try_from(peak).ok()?,
+                peak_minute: u16::try_from(peak_minute).ok()?,
+            });
+        }
+        if has(STALL) {
+            b.stall = Some(Stall {
+                ms: r.int()?,
+                us: r.ints()?,
+                peak_minute: u16::try_from(r.int()?).ok()?,
+            });
+        }
+        if has(MEM) {
+            let [ms, used, least_available, most_used] = r.ints()?;
+            b.mem = Some(Mem {
+                ms,
+                used,
+                least_available,
+                most_used,
+            });
+        }
+        if has(ADMISSION) {
+            let [ms, committed, running, waiting, most_waiting] = r.ints()?;
+            let mut gauge = |bit| -> Option<Option<Gauge>> {
+                if !has(bit) {
+                    return Some(None);
+                }
+                let [ms, sum] = r.ints()?;
+                Some(Some(Gauge { ms, sum }))
+            };
+            b.admission = Some(Admission {
+                ms,
+                committed,
+                running,
+                waiting,
+                most_waiting: u32::try_from(most_waiting).ok()?,
+                budget: gauge(BUDGET)?,
+                cpus_committed: gauge(CPUS_COMMITTED)?,
+                cpu_budget: gauge(CPU_BUDGET)?,
+            });
+        }
+        for _ in 0..r.count()? {
+            let device = r.str()?;
+            let [ms, read_bytes, write_bytes, reads, writes, busy_ms] = r.ints()?;
+            b.disks.push(Disk {
+                device,
+                ms,
+                read_bytes,
+                write_bytes,
+                reads,
+                writes,
+                busy_ms,
+                peak_minute: u16::try_from(r.int()?).ok()?,
+            });
+        }
+        for _ in 0..r.count()? {
+            let name = r.str()?;
+            let speed_mbps = r.opt()?.map(u32::try_from).transpose().ok()?;
+            let [ms, rx_bytes, tx_bytes, drops, errors] = r.ints()?;
+            let [peak_minute_rx, peak_minute_tx] = r.ints()?;
+            b.nics.push(Nic {
+                name,
+                ms,
+                rx_bytes,
+                tx_bytes,
+                drops,
+                errors,
+                peak_minute_rx,
+                peak_minute_tx,
+                speed_mbps,
+            });
+        }
+        Some(b)
+    }
+}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn int(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.0.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+
+    fn ints(&mut self, vs: &[u64]) {
+        for &v in vs {
+            self.int(v);
+        }
+    }
+
+    fn opt(&mut self, v: Option<u64>) {
+        self.int(v.map_or(0, |v| v.saturating_add(1)));
+    }
+
+    fn str(&mut self, s: &str) {
+        self.int(s.len() as u64);
+        self.0.extend_from_slice(s.as_bytes());
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn int(&mut self) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = self.0.split_first()?;
+            self.0 = rest;
+            v |= u64::from(byte & 0x7f).checked_shl(shift)?;
+            if byte & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn ints<const N: usize>(&mut self) -> Option<[u64; N]> {
+        let mut out = [0; N];
+        for o in &mut out {
+            *o = self.int()?;
+        }
+        Some(out)
+    }
+
+    /// A count of items, each of at least a byte.
+    fn count(&mut self) -> Option<u64> {
+        self.int().filter(|&n| n <= self.0.len() as u64)
+    }
+
+    fn opt(&mut self) -> Option<Option<u64>> {
+        Some(self.int()?.checked_sub(1))
+    }
+
+    fn str(&mut self) -> Option<String> {
+        let len = usize::try_from(self.int()?).ok()?;
+        let bytes = self.0.get(..len)?;
+        self.0 = &self.0[len..];
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+}

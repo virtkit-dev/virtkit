@@ -28,6 +28,8 @@ pub(crate) struct Sample {
     /// Whether it follows the previous sample on the same boot, at most [`MISSED_HEARTBEATS`]
     /// heartbeat intervals later on the node's clock. Only a joined sample has rates.
     pub(crate) joined: bool,
+    /// The interval its rates cover on the node's clock; zero unless joined.
+    pub(crate) span: Duration,
     pub(crate) cpu: Option<Cpu>,
     pub(crate) stall: Option<Stall>,
     /// The disks with a rate, by device.
@@ -37,6 +39,8 @@ pub(crate) struct Sample {
     pub(crate) mem_available_mib: Option<u64>,
     /// The host's memory as its inventory last said when the sample was taken.
     pub(crate) mem_total_mib: Option<u64>,
+    /// The host's CPUs as its inventory last said when the sample was taken.
+    pub(crate) cpus: Option<u32>,
     pub(crate) admission: Option<Admission>,
 }
 
@@ -103,7 +107,7 @@ const SWEEP: Duration = Duration::from_secs(60);
 
 impl Usages {
     /// Take `usage` and its `gauges`, from a heartbeat of node `node_id` received at `at`; the
-    /// node heartbeats `every`.
+    /// node heartbeats `every`. Returns the sample they made, if they made one.
     pub(crate) fn record(
         &self,
         node_id: &str,
@@ -111,9 +115,9 @@ impl Usages {
         gauges: Gauges,
         at: Instant,
         every: Duration,
-    ) {
+    ) -> Option<Sample> {
         let mut nodes = self.lock();
-        nodes
+        let sample = nodes
             .by_id
             .entry(node_id.to_string())
             .or_default()
@@ -129,6 +133,7 @@ impl Usages {
                 None => true,
             });
         }
+        sample
     }
 
     /// Node `node_id`'s samples at most [`WINDOW`] old at `now`, oldest first.
@@ -145,12 +150,13 @@ impl Usages {
             .unwrap_or_default()
     }
 
-    /// Note what node `node_id`'s `inventory` says of its memory and NICs, for the samples
-    /// taken after it.
+    /// Note what node `node_id`'s `inventory` says of its CPUs, memory and NICs, for the
+    /// samples taken after it.
     pub(crate) fn inventory(&self, node_id: &str, inventory: &Inventory) {
         let mut nodes = self.lock();
         let series = nodes.by_id.entry(node_id.to_string()).or_default();
         series.mem_total_mib = inventory.hardware.mem_total_mib;
+        series.cpus = Some(inventory.hardware.cpus).filter(|&n| n > 0);
         series.speeds = (inventory.nics.iter().flatten())
             .take(vk_hub_proto::MAX_NICS)
             .map(|n| (vk_hub_proto::display_safe(&n.name), n.speed_mbps))
@@ -182,23 +188,28 @@ struct Series {
     samples: VecDeque<Sample>,
     /// From the latest inventory.
     mem_total_mib: Option<u64>,
+    cpus: Option<u32>,
     /// Each NIC's link speed, by name, from the latest inventory.
     speeds: Vec<(String, Option<u32>)>,
 }
 
 impl Series {
-    /// Add the sample `usage` and `gauges` make at `at`. On the same boot, one no later than
-    /// the baseline or less than half a heartbeat after it is ignored: the baseline stays,
-    /// and the next sample spans both.
-    fn push(&mut self, usage: Usage, gauges: Gauges, at: Instant, every: Duration) {
+    /// Add the sample `usage` and `gauges` make at `at`, and return it. On the same boot, one
+    /// no later than the baseline or less than half a heartbeat after it is ignored: the
+    /// baseline stays, and the next sample spans both.
+    fn push(
+        &mut self,
+        usage: Usage,
+        gauges: Gauges,
+        at: Instant,
+        every: Duration,
+    ) -> Option<Sample> {
         let every_ms = u64::try_from(every.as_millis()).unwrap_or(u64::MAX);
         let elapsed_ms = match &self.baseline {
             Some(b) if b.boot_id == usage.boot_id => {
-                let Some(elapsed) = usage.boottime_ms.checked_sub(b.boottime_ms) else {
-                    return;
-                };
+                let elapsed = usage.boottime_ms.checked_sub(b.boottime_ms)?;
                 if elapsed == 0 || elapsed < every_ms / 2 {
-                    return;
+                    return None;
                 }
                 Some(elapsed)
             }
@@ -214,24 +225,28 @@ impl Series {
                 Sample {
                     at,
                     joined: true,
+                    span: Duration::from_millis(elapsed_ms),
                     cpu: cpu(from.cpu.as_ref(), usage.cpu.as_ref()),
                     stall: stall(from.pressure.as_ref(), usage.pressure.as_ref(), secs),
                     disks: disks(from.disks.as_deref(), usage.disks.as_deref(), secs, last),
                     nics: nics(from.nics.as_deref(), usage.nics.as_deref(), secs, last),
                     mem_available_mib: gauges.mem_available_mib,
                     mem_total_mib: self.mem_total_mib,
+                    cpus: self.cpus,
                     admission: gauges.admission,
                 }
             }
             None => Sample {
                 at,
                 joined: false,
+                span: Duration::ZERO,
                 cpu: None,
                 stall: None,
                 disks: Box::default(),
                 nics: Box::default(),
                 mem_available_mib: gauges.mem_available_mib,
                 mem_total_mib: self.mem_total_mib,
+                cpus: self.cpus,
                 admission: gauges.admission,
             },
         };
@@ -242,7 +257,7 @@ impl Series {
                 .and_then(|(_, speed)| *speed);
         }
         self.baseline = Some(usage);
-        self.samples.push_back(sample);
+        self.samples.push_back(sample.clone());
         let window_ms = u64::try_from(WINDOW.as_millis()).unwrap_or(u64::MAX);
         // Samples of one boot are half a heartbeat apart on the node's clock, but may reach the
         // hub together, and a new boot is a sample at any time: the count is capped as well as
@@ -256,6 +271,7 @@ impl Series {
         {
             self.samples.pop_front();
         }
+        Some(sample)
     }
 }
 

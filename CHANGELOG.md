@@ -12,6 +12,7 @@ All notable changes to virtkit will be documented in this file.
 - A node's page on the hub has a *Usage* tab showing how its CPU, memory, job storage and
   network use and its running and waiting jobs changed over the last hour. Nodes running this
   release or later report it.
+- The hub keeps each node's usage for up to two years, a removed node's too.
 
 ### Changed
 

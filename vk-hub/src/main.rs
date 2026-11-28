@@ -34,6 +34,7 @@ mod config;
 mod deploy;
 mod egress;
 mod fetch;
+mod history;
 mod jobs;
 mod local;
 mod media;
@@ -2605,6 +2606,18 @@ async fn serve(mut cfg: HubConfig) -> Result<()> {
         }
         hub = hub.with_oidc();
     }
+    // Without it the hub keeps only the last hour, in memory.
+    let history_path = cfg.history_path();
+    match tokio::task::spawn_blocking(move || {
+        crate::history::Store::open(&history_path)
+            .and_then(|s| crate::history::History::start(s, crate::history::now_ms()))
+    })
+    .await
+    .context("opening the usage history")?
+    {
+        Ok(history) => hub = hub.with_history(history),
+        Err(e) => eprintln!("vk-hub: warning: keeping no usage history: {e:#}"),
+    }
     let hub = Arc::new(
         hub.with_jobs(cfg.jobs_dir(), cfg.job_lost_after, cfg.job_history)?
             .keeping_failure_output(cfg.kept_failure_output)
@@ -2645,6 +2658,7 @@ async fn serve(mut cfg: HubConfig) -> Result<()> {
     tokio::spawn(jobs::drive(hub.clone()));
     tokio::spawn(jobs::pack(hub.clone()));
     tokio::spawn(clients::drive(hub.clone()));
+    tokio::spawn(history::drive(hub.clone()));
     // Fatal, unlike the registry's optional admin socket: here it is the only way to issue
     // a token, so a hub without it could never enroll anything.
     let admin_socket = cfg.admin_socket();

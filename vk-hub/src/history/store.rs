@@ -1,0 +1,357 @@
+//! The usage history file: a [`redb`] database beside the hub's, of [`Bucket`] rows keyed by
+//! period and node, so each period's rows of every node are written together at the end of
+//! its tier's table.
+//!
+//! Three tiers: [`MINUTES`] for two days, [`QUARTERS`] of an hour for 30 days and
+//! [`SIX_HOURS`] for two years. A coarser bucket is the sum of the finer rows of its period,
+//! written once the period has ended, keyed so that writing it again writes the same row. The
+//! file records the next period to fill in each coarser tier, and fills every period with
+//! finer rows before those rows expire, after a stop of any length too. A row is kept while
+//! its period ends within its tier's retention.
+//!
+//! Each closed minute is one durable commit, with quick repair so that opening the file after
+//! a crash does not walk it whole. A minute once written, or filled into a coarser tier, is
+//! final: the file records the next minute it takes. Nodes are numbered in the file, so a row's key is two integers; a node's
+//! number goes once its last row has expired.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, Table, TableDefinition, TableHandle,
+    WriteTransaction,
+};
+
+use super::bucket::Bucket;
+
+/// Key: node ID. Value: its number in the file, and the last minute since the epoch written
+/// for it.
+const NODES: TableDefinition<&str, (u32, u32)> = TableDefinition::new("nodes");
+/// Key: a tier's table name. Value: the next minute since the epoch it takes; a coarser tier's
+/// periods before it are filled. Key [`NEXT_NODE`]: the next node's number.
+const PROGRESS: TableDefinition<&str, u32> = TableDefinition::new("progress");
+const NEXT_NODE: &str = "next node";
+
+/// Periods of one length, kept for so long.
+pub(crate) struct Tier {
+    /// Its periods' length, in minutes; each starts at a multiple of it since the epoch.
+    pub(crate) minutes: u32,
+    /// How long its rows are kept, in minutes.
+    pub(crate) keep: u32,
+    /// Key: (period start in minutes since the epoch, node number). Value: a [`Bucket`] row.
+    table: TableDefinition<'static, (u32, u32), &'static [u8]>,
+}
+
+const DAY: u32 = 24 * 60;
+
+pub(crate) const MINUTES: Tier = Tier {
+    minutes: 1,
+    keep: 2 * DAY,
+    table: TableDefinition::new("minutes"),
+};
+
+pub(crate) const QUARTERS: Tier = Tier {
+    minutes: 15,
+    keep: 30 * DAY,
+    table: TableDefinition::new("quarters"),
+};
+
+pub(crate) const SIX_HOURS: Tier = Tier {
+    minutes: 6 * 60,
+    keep: 730 * DAY,
+    table: TableDefinition::new("six_hours"),
+};
+
+/// Finest first.
+pub(crate) const TIERS: [&Tier; 3] = [&MINUTES, &QUARTERS, &SIX_HOURS];
+
+/// The history file's cache: reads of a node's range are point lookups, and writes append.
+const CACHE_BYTES: usize = 64 << 20;
+
+/// Every node's buckets of one closed minute.
+#[derive(Debug, Default)]
+pub(crate) struct Batch {
+    /// Minutes since the epoch.
+    pub(crate) minute: u32,
+    /// By node ID.
+    pub(crate) rows: Vec<(String, Bucket)>,
+}
+
+pub(crate) struct Store {
+    db: Database,
+}
+
+impl Store {
+    /// Open the history file at `path`, creating it if absent.
+    pub(crate) fn open(path: &Path) -> Result<Store> {
+        let file = crate::store::open_file(path, "usage history")?;
+        let db = redb::backends::FileBackend::new(file)
+            .and_then(|backend| {
+                Database::builder()
+                    .set_cache_size(CACHE_BYTES)
+                    .create_with_backend(backend)
+            })
+            .with_context(|| {
+                format!(
+                    "opening the usage history at {}: only one vk-hub may hold it",
+                    path.display()
+                )
+            })?;
+        Store::init(db)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory() -> Store {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        Store::init(db).unwrap()
+    }
+
+    fn init(db: Database) -> Result<Store> {
+        let txn = db
+            .begin_write()
+            .context("starting the history's first write")?;
+        txn.open_table(NODES)
+            .context("opening the history's nodes")?;
+        txn.open_table(PROGRESS)
+            .context("opening the history's progress")?;
+        for tier in TIERS {
+            txn.open_table(tier.table)
+                .with_context(|| format!("opening the history table {}", tier.table))?;
+        }
+        txn.commit().context("creating the history's tables")?;
+        Ok(Store { db })
+    }
+
+    /// Write `batch`, then fill the coarser tiers and drop the rows it makes too old. A batch
+    /// of a minute already written or filled into a coarser tier is left out.
+    ///
+    /// The batch is committed first, without waiting for the disk, so a coarser period that
+    /// cannot be filled loses no minute; the filling's commit is durable, and with it the
+    /// batch.
+    pub(crate) fn write(&self, batch: &Batch) -> Result<()> {
+        let mut txn = self.db.begin_write().context("starting a history write")?;
+        txn.set_durability(Durability::None)?;
+        {
+            let mut progress = txn.open_table(PROGRESS)?;
+            if next_minute(&progress)?.is_some_and(|m| m > batch.minute) {
+                return Ok(());
+            }
+            progress.insert(MINUTES.table.name(), batch.minute + 1)?;
+            let mut nodes = txn.open_table(NODES)?;
+            let mut minutes = txn.open_table(MINUTES.table)?;
+            for (id, bucket) in &batch.rows {
+                let node = number(&mut nodes, &mut progress, id)?;
+                nodes.insert(id.as_str(), (node, batch.minute))?;
+                minutes.insert((batch.minute, node), bucket.encode().as_slice())?;
+            }
+        }
+        txn.commit().context("committing a history write")?;
+        let settled = self.catch_up(batch.minute + 1);
+        if settled.is_err() {
+            let mut txn = self.db.begin_write().context("starting a history write")?;
+            txn.set_quick_repair(true);
+            txn.commit().context("committing a history write")?;
+        }
+        settled
+    }
+
+    /// The first minute since the epoch the file takes: after every minute written or filled
+    /// into a coarser tier.
+    pub(crate) fn next_minute(&self) -> Result<Option<u32>> {
+        let txn = self.db.begin_read().context("starting a history read")?;
+        next_minute(&txn.open_table(PROGRESS)?)
+    }
+
+    /// The node IDs with a number.
+    #[cfg(test)]
+    pub(crate) fn nodes(&self) -> Vec<String> {
+        let txn = self.db.begin_read().unwrap();
+        let nodes = txn.open_table(NODES).unwrap();
+        let ids = nodes
+            .iter()
+            .unwrap()
+            .map(|n| n.unwrap().0.value().to_string());
+        ids.collect()
+    }
+
+    /// Put `row` as node `node_id`'s at `minute`, whatever it holds.
+    #[cfg(test)]
+    pub(crate) fn write_row(&self, minute: u32, node_id: &str, row: &[u8]) {
+        let txn = self.db.begin_write().unwrap();
+        let node = txn
+            .open_table(NODES)
+            .unwrap()
+            .get(node_id)
+            .unwrap()
+            .unwrap()
+            .value()
+            .0;
+        txn.open_table(MINUTES.table)
+            .unwrap()
+            .insert((minute, node), row)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Forget the next period of each coarser tier, as a file written before they were.
+    #[cfg(test)]
+    pub(crate) fn forget_filled(&self) {
+        let txn = self.db.begin_write().unwrap();
+        let mut progress = txn.open_table(PROGRESS).unwrap();
+        for tier in &TIERS[1..] {
+            progress.remove(tier.table.name()).unwrap();
+        }
+        drop(progress);
+        txn.commit().unwrap();
+    }
+
+    /// Fill the coarser tiers with what was written before minute `now`, and drop the rows
+    /// too old by then: what a stop left undone.
+    pub(crate) fn catch_up(&self, now: u32) -> Result<()> {
+        let mut txn = self.db.begin_write().context("starting a history write")?;
+        txn.set_quick_repair(true);
+        settle(&txn, now)?;
+        txn.commit().context("committing a history write")
+    }
+
+    /// Node `node_id`'s buckets of `tier` that start from minute `from` and before `to`, with
+    /// their start, oldest first.
+    #[cfg(test)]
+    pub(crate) fn read(
+        &self,
+        node_id: &str,
+        tier: &Tier,
+        from: u32,
+        to: u32,
+    ) -> Result<Vec<(u32, Bucket)>> {
+        let txn = self.db.begin_read().context("starting a history read")?;
+        let Some((node, _)) = txn.open_table(NODES)?.get(node_id)?.map(|n| n.value()) else {
+            return Ok(Vec::new());
+        };
+        let table = txn.open_table(tier.table)?;
+        let mut out = Vec::new();
+        let mut start = from.next_multiple_of(tier.minutes);
+        while start < to {
+            if let Some(row) = table.get((start, node))?
+                && let Some(bucket) = Bucket::decode(row.value())
+            {
+                out.push((start, bucket));
+            }
+            start += tier.minutes;
+        }
+        Ok(out)
+    }
+}
+
+/// The first minute since the epoch `progress` lets the file take.
+fn next_minute(progress: &impl ReadableTable<&'static str, u32>) -> Result<Option<u32>> {
+    let mut next = None;
+    for tier in TIERS {
+        if let Some(m) = progress.get(tier.table.name())? {
+            next = next.max(Some(m.value()));
+        }
+    }
+    Ok(next)
+}
+
+/// Node `id`'s number, given the next one if it has none.
+fn number(
+    nodes: &mut Table<&str, (u32, u32)>,
+    progress: &mut Table<&str, u32>,
+    id: &str,
+) -> Result<u32> {
+    if let Some(n) = nodes.get(id)? {
+        return Ok(n.value().0);
+    }
+    let next = progress.get(NEXT_NODE)?.map_or(0, |n| n.value());
+    progress.insert(NEXT_NODE, next + 1)?;
+    Ok(next)
+}
+
+/// With every minute before `end` closed, fill each coarser tier with the periods ended by
+/// then, and drop the rows and node numbers older than their tiers keep. A finer row stays
+/// until its coarser period is filled.
+fn settle(txn: &WriteTransaction, end: u32) -> Result<()> {
+    let mut progress = txn.open_table(PROGRESS)?;
+    // A row goes once its period's end is older than the tier keeps.
+    let cutoff = |tier: &Tier| end.saturating_sub(tier.keep + tier.minutes - 1);
+    let mut complete = end;
+    let mut cutoffs = Vec::new();
+    for pair in TIERS.windows(2) {
+        let [finer, coarser] = pair else {
+            continue;
+        };
+        complete = fill(txn, &mut progress, finer, coarser, complete, cutoff(finer))?;
+        cutoffs.push(cutoff(finer).min(complete));
+    }
+    cutoffs.push(cutoff(TIERS[TIERS.len() - 1]));
+    for (tier, cutoff) in TIERS.iter().zip(cutoffs) {
+        txn.open_table(tier.table)?
+            .retain_in(..(cutoff, 0), |_, _| false)?;
+    }
+    let last = TIERS[TIERS.len() - 1];
+    let cutoff = end.saturating_sub(last.keep + last.minutes);
+    txn.open_table(NODES)?
+        .retain(|_, (_, written)| written >= cutoff)?;
+    Ok(())
+}
+
+/// Write `coarser`'s buckets of each period with `finer` rows that ends by minute `complete`,
+/// from the next period `progress` gives; returns the next period to fill.
+///
+/// A period with an unreadable row is held back, and the rows after it with it, until its
+/// rows are due to go before minute `expiring`: then it is filled without that row.
+fn fill(
+    txn: &WriteTransaction,
+    progress: &mut Table<&str, u32>,
+    finer: &Tier,
+    coarser: &Tier,
+    complete: u32,
+    expiring: u32,
+) -> Result<u32> {
+    let name = coarser.table.name();
+    let width = coarser.minutes;
+    let next = progress.get(name)?.map_or(0, |f| f.value());
+    let mut start = next - next % width;
+    let from = txn.open_table(finer.table)?;
+    let mut to = txn.open_table(coarser.table)?;
+    'periods: loop {
+        // The period of the first finer row from `start` on: those between have none.
+        let Some(row) = from.range((start, 0)..)?.next() else {
+            start = start.max(complete - complete % width);
+            break;
+        };
+        let first = row?.0.value().0;
+        start = start.max(first - first % width);
+        if start + width > complete {
+            break;
+        }
+        let mut sums: BTreeMap<u32, Bucket> = BTreeMap::new();
+        for row in from.range((start, 0)..(start + width, 0))? {
+            let (key, row) = row?;
+            let (minute, node) = key.value();
+            let Some(bucket) = Bucket::decode(row.value()) else {
+                eprintln!(
+                    "vk-hub: warning: the usage history's {} row of node number {node} at \
+                     minute {minute} is unreadable",
+                    finer.table
+                );
+                if start + width <= expiring {
+                    continue;
+                }
+                break 'periods;
+            };
+            sums.entry(node).or_default().absorb(&bucket);
+        }
+        for (node, sum) in sums {
+            to.insert((start, node), sum.encode().as_slice())?;
+        }
+        start += width;
+    }
+    let start = start.max(next);
+    progress.insert(name, start)?;
+    Ok(start)
+}
