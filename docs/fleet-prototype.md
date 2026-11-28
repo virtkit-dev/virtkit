@@ -1792,7 +1792,17 @@ offers follows the node; the limit's number field is kept through updates (`hx-p
 action other than removal returns a status line through htmx, and every action also works as a
 plain form. Monitoring-only nodes
 are marked, offer no actions and reject steering posts. Viewers see where the node stands and no
-actions. Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
+actions. A node's *Usage* tab (`/node/<id>?tab=usage`, live over
+`/events/node/<id>?tab=usage`) charts its last hour: CPU busy, steal and CPU pressure stall;
+memory in use against admitted memory and its budget; read and write throughput of each disk
+under its job storage, with its operations per second and busy share; traffic of each
+device-backed NIC against its link speed, with drops and errors; and the jobs running and
+waiting. The hub derives the rates from the cumulative counters on each heartbeat it receives,
+timed by the node's clock, and keeps them in memory only, so a restarted hub starts with an
+empty hour. A reboot, a gap over three heartbeat intervals or a counter going back breaks the
+lines; a node whose `vk` predates this reports none. Each chart reads its throughput in the unit
+its highest value suits, and the memory total and link speeds are those the node's inventory
+gave when each sample was taken. Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
 valid for an hour, ten minutes, a day or seven days. A plain POST to `/tokens` uses the same
 origin, CSRF and role checks and returns a page showing the token once. Issuance is audited as
 the session's principal; the token is never logged.

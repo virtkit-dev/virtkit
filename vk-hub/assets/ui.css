@@ -594,3 +594,20 @@ ul.access { margin: 0 0 var(--s3); padding-left: 1.2rem; }
 /* A job's network access: destinations and variables are long and unbroken. */
 .job-access li { overflow-wrap: anywhere; }
 ul.access li + li { margin-top: var(--s1); }
+
+/* A node's usage charts. */
+.charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr)); gap: var(--s4); }
+figure.chart { margin: 0; min-width: 0; }
+figure.chart figcaption { font-weight: 600; margin: 0 0 var(--s1); }
+figure.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+figure.chart .axis line { stroke: var(--line); stroke-width: 1; }
+figure.chart .axis text { fill: var(--muted); font-size: 11px; }
+figure.chart path { fill: none; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
+figure.chart path.ref { stroke-dasharray: 5 4; stroke-width: 1.25; }
+.chart .s1 { stroke: var(--accent); background: var(--accent); }
+.chart .s2 { stroke: var(--warn); background: var(--warn); }
+.chart .s3 { stroke: var(--bad); background: var(--bad); }
+ul.legend { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); list-style: none; margin: var(--s1) 0 0; padding: 0; color: var(--muted); font-size: 0.9em; }
+ul.legend i { display: inline-block; width: 0.9em; height: 0.25em; margin-right: var(--s1); vertical-align: middle; border-radius: 1px; }
+ul.legend b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+figure.chart p.sub { margin: var(--s1) 0 0; font-size: 0.9em; }

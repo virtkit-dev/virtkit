@@ -502,6 +502,7 @@ async fn serve(
                 let mut names_registry = false;
                 let write = match msg {
                     NodeMsg::Inventory(inventory) => {
+                        hub.usage_inventory(&node.id, session, &inventory);
                         // What it enforces may move the Fallback in its desired state.
                         report = true;
                         names_registry = true;

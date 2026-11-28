@@ -2806,6 +2806,144 @@ async fn a_ci_job_links_to_its_gitlab_page() {
     assert!(!page.body.contains("javascript:"), "{}", page.body);
 }
 
+/// A node's Usage tab says when there is nothing to chart, then charts its last hour, kept
+/// live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_s_usage_tab_charts_its_last_hour() {
+    let (addr, hub, _) = start_fleet().await;
+    let node = enrolled_node(&hub, "ci-1");
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let page = get(addr, &format!("/node/{node}?tab=usage"), Some(&cookie)).await;
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains("<p class=\"empty\">No usage reported in the last hour."),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("<figure"), "{}", page.body);
+    let inventory = vk_hub_proto::Inventory {
+        hostname: "ci-1".into(),
+        hardware: vk_hub_proto::Hardware {
+            cpus: 8,
+            mem_total_mib: Some(16 * 1024),
+            ..Default::default()
+        },
+        storage: vec![vk_hub_proto::Filesystem {
+            role: vk_hub_proto::StorageRole::Jobs,
+            path: "/var/lib/virtkit".into(),
+            device: "259:0".into(),
+            size_bytes: 1 << 40,
+            tmpfs: false,
+            speed: None,
+        }],
+        nics: Some(vec![vk_hub_proto::Nic {
+            name: "eno<1>".into(),
+            speed_mbps: Some(10_000),
+        }]),
+        ..Default::default()
+    };
+    hub.usage.inventory(&node, &inventory);
+    hub.db.record_inventory(&node, inventory, true, 2).unwrap();
+    let usage = |ms: u64, n: u64| vk_hub_proto::Usage {
+        boot_id: "b".into(),
+        boottime_ms: ms,
+        cpu: Some(vk_hub_proto::CpuTicks {
+            user: 3 * n,
+            idle: 7 * n,
+            ..Default::default()
+        }),
+        pressure: None,
+        disks: Some(vec![vk_hub_proto::DiskCounters {
+            device: "259:0".into(),
+            read_sectors: 2048 * n,
+            ..Default::default()
+        }]),
+        nics: Some(vec![vk_hub_proto::NicCounters {
+            name: "eno<1>".into(),
+            rx_bytes: n << 20,
+            ..Default::default()
+        }]),
+    };
+    let gauges = crate::usage::Gauges {
+        mem_available_mib: Some(12 * 1024),
+        admission: Some(vk_hub_proto::Admission {
+            committed_mib: 2048,
+            budget_mib: Some(8192),
+            running: 2,
+            waiting: 1,
+            committed_cpus: None,
+            cpu_budget: None,
+        }),
+    };
+    let now = std::time::Instant::now();
+    for (i, n) in [0, 5, 10].into_iter().enumerate() {
+        let at = now - Duration::from_secs(10 - 5 * i as u64);
+        hub.usage.record(
+            &node,
+            usage(5000 * i as u64, n),
+            gauges.clone(),
+            at,
+            hub.heartbeat,
+        );
+    }
+    let page = get(addr, &format!("/node/{node}?tab=usage"), Some(&cookie)).await;
+    assert_eq!(page.status, 200);
+    for want in [
+        &format!("<a href=\"/node/{node}?tab=usage\" aria-current=\"page\">Usage</a>"),
+        &format!("sse-connect=\"/events/node/{node}?tab=usage\""),
+        "<figcaption>CPU, 8 CPUs (%)</figcaption>",
+        "busy <b>30 %</b>",
+        "<figcaption>Memory (GiB)</figcaption>",
+        "in use <b>4 GiB</b>",
+        "committed <b>2 GiB</b>",
+        "budget <b>8 GiB</b>",
+        "<figcaption>Disk 259:0, jobs (MiB/s)</figcaption>",
+        "read <b>1 MiB/s</b>",
+        "<figcaption>Network eno&lt;1&gt;, link 10 Gb/s (MiB/s)</figcaption>",
+        "received <b>1 MiB/s</b>",
+        "link speed <b>1192 MiB/s</b>",
+        "<figcaption>Jobs</figcaption>",
+        "running <b>2</b>",
+        "waiting <b>1</b>",
+        "<path class=\"s1\" d=\"M",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    assert!(!page.body.contains("<1>"), "{}", page.body);
+    // The default view is the Overview tab.
+    let overview = get(addr, &format!("/node/{node}"), Some(&cookie)).await;
+    assert!(
+        overview.body.contains(&format!(
+            "<a href=\"/node/{node}\" aria-current=\"page\">Overview</a>"
+        )),
+        "{}",
+        overview.body
+    );
+
+    let mut live = Events::open(addr, &format!("/events/node/{node}?tab=usage"), &cookie).await;
+    let first = live.next().await.unwrap();
+    assert!(first.starts_with("event: node\ndata: "), "{first}");
+    assert!(first.contains("running <b>2</b>"), "{first}");
+    hub.usage.record(
+        &node,
+        usage(15_000, 15),
+        crate::usage::Gauges {
+            admission: Some(vk_hub_proto::Admission {
+                running: 3,
+                ..gauges.admission.clone().unwrap()
+            }),
+            ..gauges.clone()
+        },
+        std::time::Instant::now(),
+        hub.heartbeat,
+    );
+    hub.changed(&node);
+    next_with(&mut live, "running <b>3</b>").await;
+    let other = format!("/events/node/{node}?tab=other");
+    assert_eq!(get(addr, &other, Some(&cookie)).await.status, 404);
+}
+
 /// A node's page follows that node alone.
 #[tokio::test]
 async fn a_node_change_wakes_that_node_s_followers_only() {

@@ -251,10 +251,18 @@ pub(super) fn source(
         .strip_prefix("node/")
         .filter(|id| vk_hub_proto::valid_id(id))?
         .to_string();
+    let tab = match query {
+        None => NodeTab::Overview,
+        Some(USAGE_QUERY) => NodeTab::Usage,
+        Some(_) => return None,
+    };
     let render: sse::Render = {
         let (hub, id) = (hub.clone(), id.clone());
         let csrf = steer_token(auth).map(str::to_string);
-        Arc::new(move || render_node(&hub, &id, csrf.as_deref()))
+        Arc::new(move || match tab {
+            NodeTab::Overview => render_node(&hub, &id, csrf.as_deref()),
+            NodeTab::Usage => render_usage(&hub, &id),
+        })
     };
     Some(Source::Own {
         name: "node",
@@ -421,6 +429,18 @@ pub(super) async fn get(
         && vk_hub_proto::valid_id(id)
     {
         let id = id.to_string();
+        if NodeTab::of(query) == NodeTab::Usage {
+            let read = blocking(move || {
+                let row = hub.db.node(&id)?;
+                let now = std::time::Instant::now();
+                anyhow::Ok(row.map(|row| (hub.usage.samples(&id, now), id, row)))
+            })
+            .await?;
+            return Ok(Some(match read {
+                Some((samples, id, row)) => page(node_usage(auth, &id, &row, &samples)),
+                None => message(StatusCode::NOT_FOUND, "There is no such node."),
+            }));
+        }
         let detail = blocking(move || read_node(&hub, &id)).await?;
         return Ok(Some(match detail {
             Some(detail) => page(node(auth, &detail, now)),
@@ -547,6 +567,17 @@ fn rollouts_events(hub: &Arc<Hub>, steer: bool) -> sse::Events {
 fn render_node(hub: &Hub, id: &str, csrf: Option<&str>) -> Result<String> {
     Ok(match read_node(hub, id)? {
         Some(detail) => node_detail(&detail, crate::now_secs(), csrf).into_string(),
+        None => gone().into_string(),
+    })
+}
+
+/// Node `id`'s *Usage* tab fragment, or the line saying it has gone.
+fn render_usage(hub: &Hub, id: &str) -> Result<String> {
+    Ok(match hub.db.node(id)? {
+        Some(row) => {
+            let samples = hub.usage.samples(id, std::time::Instant::now());
+            usage_detail(&row, &samples).into_string()
+        }
         None => gone().into_string(),
     })
 }
@@ -1455,6 +1486,76 @@ fn nodes_table(nodes: &[NodeView], now: u64) -> Html {
     h
 }
 
+/// A node page's views: `/node/<id>` and `?tab=usage`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeTab {
+    /// What it reports, what the hub asks of it, and its steering.
+    Overview,
+    /// Its last hour of CPU, memory, storage, network and jobs.
+    Usage,
+}
+
+/// The query of a node page's *Usage* tab, and of its stream.
+const USAGE_QUERY: &str = "tab=usage";
+
+impl NodeTab {
+    const ALL: [(NodeTab, &'static str, &'static str); 2] = [
+        (NodeTab::Overview, "", "Overview"),
+        (NodeTab::Usage, "?tab=usage", "Usage"),
+    ];
+
+    fn of(query: Option<&str>) -> Self {
+        let query = super::decode_form(query.unwrap_or("").as_bytes());
+        match field(&query, "tab") {
+            Some("usage") => NodeTab::Usage,
+            _ => NodeTab::Overview,
+        }
+    }
+}
+
+/// Node `id`'s name and tabs, marking `here` as current.
+fn node_heading(h: &mut Html, id: &str, hostname: &str, here: NodeTab) {
+    h.raw("<h1>").node(hostname).raw("</h1>");
+    h.raw("<nav class=\"tabs\" aria-label=\"Node views\">");
+    for (t, suffix, label) in NodeTab::ALL {
+        h.raw("<a href=\"/node/")
+            .text(id)
+            .raw(suffix)
+            .raw("\"")
+            .raw(if t == here {
+                " aria-current=\"page\""
+            } else {
+                ""
+            })
+            .raw(">")
+            .raw(label)
+            .raw("</a>");
+    }
+    h.raw("</nav>");
+}
+
+/// `/node/<id>?tab=usage`, its node's `row` and usage `samples`.
+fn node_usage(auth: &Auth, id: &str, row: &NodeRow, samples: &[crate::usage::Sample]) -> Html {
+    let mut main = Html::new();
+    node_heading(&mut main, id, &row.hostname, NodeTab::Usage);
+    main.raw("<div id=\"detail\" hx-ext=\"sse\" sse-connect=\"/events/node/")
+        .text(id)
+        .raw("?")
+        .raw(USAGE_QUERY)
+        .raw("\" sse-swap=\"node\" sse-close=\"close\">")
+        .html(&usage_detail(row, samples))
+        .raw("</div>");
+    layout(&row.hostname, "/", auth, &main)
+}
+
+/// A node's *Usage* tab below its name and tabs.
+fn usage_detail(row: &NodeRow, samples: &[crate::usage::Sample]) -> Html {
+    let mut h = Html::new();
+    let now = std::time::Instant::now();
+    super::usage::section(&mut h, samples, row.inventory.as_ref(), now);
+    h
+}
+
 /// `/node/<id>`.
 ///
 /// The node's ID goes into `sse-connect` and the forms' paths: it is one the hub issued, and
@@ -1462,7 +1563,7 @@ fn nodes_table(nodes: &[NodeView], now: u64) -> Html {
 fn node(auth: &Auth, detail: &NodeDetail, now: u64) -> Html {
     let id = &detail.view.id;
     let mut main = Html::new();
-    main.raw("<h1>").node(&detail.view.hostname).raw("</h1>");
+    node_heading(&mut main, id, &detail.view.hostname, NodeTab::Overview);
     let csrf = steer_token(auth);
     if csrf.is_some() && !detail.view.monitoring_only() {
         // Outside the live fragment, so an update never clears what an action said.

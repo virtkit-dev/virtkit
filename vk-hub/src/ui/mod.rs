@@ -92,6 +92,7 @@ mod sse;
 mod target;
 mod tools;
 mod updates;
+mod usage;
 mod users;
 
 pub use actions::{HandedQuestion, Questions};

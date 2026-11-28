@@ -673,6 +673,20 @@ impl Hub {
         }
     }
 
+    /// Note what `inventory`, received now by `session` of `node_id`, says for its usage, if
+    /// the session is still the node's.
+    pub(crate) fn usage_inventory(
+        &self,
+        node_id: &str,
+        session: u64,
+        inventory: &vk_hub_proto::Inventory,
+    ) {
+        let live = self.lock_live();
+        if live.get(node_id).is_some_and(|l| l.session == session) {
+            self.usage.inventory(node_id, inventory);
+        }
+    }
+
     /// Note that `session` heard from its node.
     pub(crate) fn heard(&self, node_id: &str, session: u64) {
         if let Some(live) = self.lock_live().get_mut(node_id)

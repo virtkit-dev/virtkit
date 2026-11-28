@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use vk_hub_proto::{Admission, CpuTicks, DiskCounters, NicCounters, Pressure, Usage};
+use vk_hub_proto::{Admission, CpuTicks, DiskCounters, Inventory, NicCounters, Pressure, Usage};
 
 use crate::server::MISSED_HEARTBEATS;
 
@@ -35,6 +35,8 @@ pub(crate) struct Sample {
     /// The NICs with a rate, by name.
     pub(crate) nics: Box<[Nic]>,
     pub(crate) mem_available_mib: Option<u64>,
+    /// The host's memory as its inventory last said when the sample was taken.
+    pub(crate) mem_total_mib: Option<u64>,
     pub(crate) admission: Option<Admission>,
 }
 
@@ -80,6 +82,8 @@ pub(crate) struct Nic {
     pub(crate) drops_per_s: f32,
     /// Errors, receiving and sending.
     pub(crate) errors_per_s: f32,
+    /// Link speed in Mb/s as the inventory last said when the sample was taken.
+    pub(crate) speed_mbps: Option<u32>,
 }
 
 /// Every node's samples.
@@ -119,16 +123,15 @@ impl Usages {
             .is_none_or(|t| at.saturating_duration_since(t) >= SWEEP)
         {
             nodes.swept = Some(at);
-            nodes.by_id.retain(|_, s| {
-                s.samples
-                    .back()
-                    .is_some_and(|l| at.saturating_duration_since(l.at) <= WINDOW)
+            nodes.by_id.retain(|_, s| match s.samples.back() {
+                Some(l) => at.saturating_duration_since(l.at) <= WINDOW,
+                // Only an inventory so far.
+                None => true,
             });
         }
     }
 
     /// Node `node_id`'s samples at most [`WINDOW`] old at `now`, oldest first.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no page shows them yet"))]
     pub(crate) fn samples(&self, node_id: &str, now: Instant) -> Vec<Sample> {
         self.lock()
             .by_id
@@ -140,6 +143,18 @@ impl Usages {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Note what node `node_id`'s `inventory` says of its memory and NICs, for the samples
+    /// taken after it.
+    pub(crate) fn inventory(&self, node_id: &str, inventory: &Inventory) {
+        let mut nodes = self.lock();
+        let series = nodes.by_id.entry(node_id.to_string()).or_default();
+        series.mem_total_mib = inventory.hardware.mem_total_mib;
+        series.speeds = (inventory.nics.iter().flatten())
+            .take(vk_hub_proto::MAX_NICS)
+            .map(|n| (vk_hub_proto::display_safe(&n.name), n.speed_mbps))
+            .collect();
     }
 
     pub(crate) fn forget(&self, node_id: &str) {
@@ -165,6 +180,10 @@ pub(crate) struct Gauges {
 struct Series {
     baseline: Option<Usage>,
     samples: VecDeque<Sample>,
+    /// From the latest inventory.
+    mem_total_mib: Option<u64>,
+    /// Each NIC's link speed, by name, from the latest inventory.
+    speeds: Vec<(String, Option<u32>)>,
 }
 
 impl Series {
@@ -200,6 +219,7 @@ impl Series {
                     disks: disks(from.disks.as_deref(), usage.disks.as_deref(), secs, last),
                     nics: nics(from.nics.as_deref(), usage.nics.as_deref(), secs, last),
                     mem_available_mib: gauges.mem_available_mib,
+                    mem_total_mib: self.mem_total_mib,
                     admission: gauges.admission,
                 }
             }
@@ -211,9 +231,16 @@ impl Series {
                 disks: Box::default(),
                 nics: Box::default(),
                 mem_available_mib: gauges.mem_available_mib,
+                mem_total_mib: self.mem_total_mib,
                 admission: gauges.admission,
             },
         };
+        let mut sample = sample;
+        for nic in &mut sample.nics {
+            nic.speed_mbps = (self.speeds.iter())
+                .find(|(name, _)| *name == *nic.name)
+                .and_then(|(_, speed)| *speed);
+        }
         self.baseline = Some(usage);
         self.samples.push_back(sample);
         let window_ms = u64::try_from(WINDOW.as_millis()).unwrap_or(u64::MAX);
@@ -353,6 +380,7 @@ fn nics(
                 tx_bytes_per_s: per_s(tx as f64, secs),
                 drops_per_s: per_s(rx_drops as f64 + tx_drops as f64, secs),
                 errors_per_s: per_s(rx_errors as f64 + tx_errors as f64, secs),
+                speed_mbps: None,
             })
         })
         .collect()
@@ -592,6 +620,36 @@ mod tests {
             &appeared.disks[0].device,
             &gone.disks[0].device
         ));
+    }
+
+    #[test]
+    fn a_sample_has_the_memory_and_link_speeds_of_the_inventory_before_it() {
+        let usages = Usages::default();
+        let inventory = |mib: u64, speed: u32| Inventory {
+            hardware: vk_hub_proto::Hardware {
+                mem_total_mib: Some(mib),
+                ..Default::default()
+            },
+            nics: Some(vec![vk_hub_proto::Nic {
+                name: "eno1".into(),
+                speed_mbps: Some(speed),
+            }]),
+            ..Default::default()
+        };
+        usages.inventory("n", &inventory(1024, 1000));
+        usages.record("n", usage(BOOT, 0, 0), gauges(1), ms(0), EVERY);
+        usages.record("n", usage(BOOT, 5000, 1), gauges(1), ms(5000), EVERY);
+        usages.inventory("n", &inventory(2048, 10_000));
+        usages.record("n", usage(BOOT, 10_000, 2), gauges(1), ms(10_000), EVERY);
+        let samples = usages.samples("n", ms(10_000));
+        let totals: Vec<_> = samples.iter().map(|s| s.mem_total_mib).collect();
+        assert_eq!(totals, [Some(1024), Some(1024), Some(2048)]);
+        let speeds: Vec<_> = samples
+            .iter()
+            .flat_map(|s| s.nics.iter())
+            .map(|n| n.speed_mbps)
+            .collect();
+        assert_eq!(speeds, [Some(1000), Some(10_000)]);
     }
 
     #[test]

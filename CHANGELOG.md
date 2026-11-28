@@ -9,6 +9,9 @@ All notable changes to virtkit will be documented in this file.
 - Operators adding a runner in the hub can choose where its jobs run and which projects it
   accepts. The hub applies the lane when the relay reports the runner's GitLab ID. The VM
   envelope, job limit and request concurrency are collapsed under “VM and requests”.
+- A node's page on the hub has a *Usage* tab showing how its CPU, memory, job storage and
+  network use and its running and waiting jobs changed over the last hour. Nodes running this
+  release or later report it.
 
 ### Changed
 
