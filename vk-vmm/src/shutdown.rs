@@ -23,7 +23,7 @@ use vk_core::status::{BOOT_PROBE_BUDGET, get_status_within};
 /// `vk-agent init` gives the guest's other processes 10 s (`TERM_GRACE` in
 /// `vk-agent/src/poweroff.rs`), then its service 20 s (`SERVICE_STOP_GRACE_SECS` in
 /// `vk-agent/src/init.rs`), then powers off regardless.
-pub(crate) const STOP_GRACE: Duration = Duration::from_secs(60);
+pub const STOP_GRACE: Duration = Duration::from_secs(60);
 
 /// Maximum time for the poweroff request to reach the guest. The request returns when shutdown
 /// begins, so exceeding this budget means the guest cannot answer.
@@ -36,7 +36,7 @@ const REQUEST_BUDGET: Duration = Duration::from_secs(10);
 /// two boots has no agent to ask — and the VMM is killed otherwise. Kill and reap every
 /// remaining VMM, returning the names still alive when killed; those guests suffered a power
 /// cut.
-pub(crate) fn power_off_then_kill(vmms: &mut [(&str, &SocketAddr, &mut Child)]) -> Vec<String> {
+pub fn power_off_then_kill(vmms: &mut [(&str, &SocketAddr, &mut Child)]) -> Vec<String> {
     power_off_then_kill_within(vmms, REFUSED_WAIT)
 }
 
@@ -286,7 +286,7 @@ fn own_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 /// Run `task` on a dedicated thread with its own runtime: a synchronous caller may be on the
 /// owner's runtime, which must not block on its own futures. Thread creation failure is
 /// returned for the caller to treat as a refusal; panicking would poison the held units lock.
-pub(crate) fn on_own_runtime<T, F, Fut>(task: F) -> std::io::Result<JoinHandle<Result<T>>>
+pub fn on_own_runtime<T, F, Fut>(task: F) -> std::io::Result<JoinHandle<Result<T>>>
 where
     T: Send + 'static,
     F: FnOnce() -> Fut + Send + 'static,
@@ -318,7 +318,7 @@ async fn agent_command(addr: &SocketAddr, command: &str, budget: Duration) -> Re
     Ok(result.code == Some(0))
 }
 
-pub(crate) fn kill_and_reap(child: &mut Child) {
+pub fn kill_and_reap(child: &mut Child) {
     // A child that already exited makes kill fail; wait then just returns its status.
     let _ = child.kill();
     let _ = child.wait();
@@ -327,7 +327,7 @@ pub(crate) fn kill_and_reap(child: &mut Child) {
 /// Ask the guest at `addr` to power off and report whether it accepted — for a single guest,
 /// such as a `vk run` VM. A refusal (unreachable guest, no thread) is logged, and the caller
 /// kills the VMM, the power cut this exists to avoid.
-pub(crate) fn request_poweroff(addr: &SocketAddr) -> bool {
+pub fn request_poweroff(addr: &SocketAddr) -> bool {
     let addr = addr.clone();
     let request =
         on_own_runtime(
@@ -354,7 +354,7 @@ pub(crate) fn request_poweroff(addr: &SocketAddr) -> bool {
 }
 
 /// [`request_poweroff`] for a caller on its own runtime, whose futures stay polled meanwhile.
-pub(crate) async fn ask_poweroff(addr: &SocketAddr) -> bool {
+pub async fn ask_poweroff(addr: &SocketAddr) -> bool {
     match agent_command(addr, "poweroff", REQUEST_BUDGET).await {
         Ok(accepted) => accepted,
         Err(e) => {
@@ -372,7 +372,7 @@ pub(crate) async fn ask_poweroff(addr: &SocketAddr) -> bool {
 /// powers its guests off. Never resolves for files and live terminals, for a socket whose peer
 /// only half-closed it, in the `--detach` child (whose output goes to its log), or if the watch
 /// cannot start. Once the output has closed, it resolves at once on every later call.
-pub(crate) async fn output_closed() {
+pub async fn output_closed() {
     use std::sync::OnceLock;
     static CLOSED: OnceLock<Option<tokio::sync::watch::Receiver<bool>>> = OnceLock::new();
 
@@ -406,7 +406,7 @@ pub(crate) async fn output_closed() {
 
 /// [`output_closed`] when `watch`, else never: a run's second wait for a stop (a further
 /// signal ends it at once) must not take the output that already stopped it for another.
-pub(crate) async fn output_closed_if(watch: bool) {
+pub async fn output_closed_if(watch: bool) {
     if watch {
         output_closed().await
     } else {
@@ -466,7 +466,7 @@ fn wait_closed(fds: [RawFd; 2]) -> Vec<RawFd> {
 /// Wait for SIGTERM, as sent by `vk stop` and `vk publish stop`.
 /// If the handler cannot be installed, wait forever and leave SIGTERM's default termination
 /// in place.
-pub(crate) async fn terminate_signal() {
+pub async fn terminate_signal() {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(mut sig) => {
             sig.recv().await;
@@ -478,7 +478,7 @@ pub(crate) async fn terminate_signal() {
 /// Ask the guest at `addr` to reboot (`vk-agent reboot` over the exec channel) and report
 /// whether it accepted. The guest resets in place; the boot child's keeper relaunches it. A
 /// refusal means the caller falls back to a hard reset. Runs on [`on_own_runtime`].
-pub(crate) fn request_reboot(addr: &SocketAddr) -> bool {
+pub fn request_reboot(addr: &SocketAddr) -> bool {
     let addr = addr.clone();
     let request =
         on_own_runtime(move || async move { agent_command(&addr, "reboot", REQUEST_BUDGET).await });
@@ -488,14 +488,14 @@ pub(crate) fn request_reboot(addr: &SocketAddr) -> bool {
 /// SIGTERM the VMM `child`: its libkrun boot child presses the guest's ACPI power button (an
 /// orderly power-off) rather than dying. The stop fallback when the agent is
 /// unreachable. Returns false only if the pid is unusable.
-pub(crate) fn press_power_button(child: &Child) -> bool {
+pub fn press_power_button(child: &Child) -> bool {
     signal_child(child, libc::SIGTERM)
 }
 
 /// SIGUSR1 the VMM `child`: its keeper hard-resets the guest (ends the VM through its quit,
 /// killing it only if it lingers) and relaunches it in place — the reboot equivalent of the
 /// power button, for an unreachable agent.
-pub(crate) fn hard_reset(child: &Child) -> bool {
+pub fn hard_reset(child: &Child) -> bool {
     signal_child(child, libc::SIGUSR1)
 }
 
@@ -511,7 +511,7 @@ fn signal_child(child: &Child, sig: libc::c_int) -> bool {
 }
 
 /// Wait until `deadline` for the VMM `child` to exit.
-pub(crate) fn wait_exit(child: &mut Child, deadline: Instant) {
+pub fn wait_exit(child: &mut Child, deadline: Instant) {
     while Instant::now() < deadline {
         // An unreadable status is taken as alive: keep waiting, the deadline bounds it.
         if child.try_wait().ok().flatten().is_some() {

@@ -742,7 +742,7 @@ pub struct VmSpec {
     /// services, `vk run` sessions); left off for build/job VMs, which end on reset.
     #[serde(default)]
     pub reboot: bool,
-    /// Guest RAM and vCPU placement, applied before exec by [`crate::run::spawn_vmm`] and
+    /// Guest RAM and vCPU placement, applied before exec by `run::spawn_vmm` and
     /// inherited by the VMM's threads. Defaults to [`crate::numa::Numa::Auto`], which lets
     /// the boot path choose under the host's `[numa] mode`. Applies without changing the VMM's
     /// arguments.

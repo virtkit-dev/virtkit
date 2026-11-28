@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use vk_core::addr::SocketAddr;
 
-pub(crate) use vk_core::oomkills::Kill;
+pub use vk_core::oomkills::Kill;
 
 /// Maximum time to wait for a guest that may be unresponsive under memory pressure.
 const BUDGET: Duration = Duration::from_secs(5);
@@ -18,7 +18,7 @@ const BUDGET: Duration = Duration::from_secs(5);
 const MAX: usize = 64;
 
 /// Guest OOM kills since boot, or `None` if no valid count arrives within [`BUDGET`].
-pub(crate) async fn count(addr: &SocketAddr, cancel: Option<&CancellationToken>) -> Option<u64> {
+pub async fn count(addr: &SocketAddr, cancel: Option<&CancellationToken>) -> Option<u64> {
     let (out, sink) = crate::guestexec::stdout_capture();
     let argv = [
         crate::guestexec::GUEST_AGENT.to_string(),
@@ -40,10 +40,7 @@ pub(crate) async fn count(addr: &SocketAddr, cancel: Option<&CancellationToken>)
 /// Fetch recorded OOM kills from the live guest at `addr`, stopping at [`BUDGET`] or when
 /// `cancel` fires. Return `None` when no reliable answer is available, allowing callers to
 /// distinguish that case from a watched guest with no kills.
-pub(crate) async fn fetch(
-    addr: &SocketAddr,
-    cancel: Option<&CancellationToken>,
-) -> Option<Vec<Kill>> {
+pub async fn fetch(addr: &SocketAddr, cancel: Option<&CancellationToken>) -> Option<Vec<Kill>> {
     let (out, sink) = crate::guestexec::stdout_capture();
     let argv = [
         crate::guestexec::GUEST_AGENT.to_string(),
@@ -65,14 +62,14 @@ pub(crate) async fn fetch(
 }
 
 /// Format fetched kills, or return `None` when no report is available.
-pub(crate) fn line(kills: Option<&[Kill]>, hint: &str) -> Option<String> {
+pub fn line(kills: Option<&[Kill]>, hint: &str) -> Option<String> {
     summary(kills?, hint)
 }
 
 /// Summarize `kills` on one line, or return `None` when empty. Sizes are anonymous RSS,
 /// times are guest uptime, and `hint` is appended as parenthesized advice such as
 /// `raise --mem`.
-pub(crate) fn summary(kills: &[Kill], hint: &str) -> Option<String> {
+pub fn summary(kills: &[Kill], hint: &str) -> Option<String> {
     if kills.is_empty() {
         return None;
     }

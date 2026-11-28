@@ -1,0 +1,52 @@
+[package]
+name = "vk-vmm"
+description = "vk's microVM runtime: the VM spec, the libkrun boot child, boot disks, taps, guest commands"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+# `ShareCache` is a `--workdir-cache` value.
+clap.workspace = true
+flate2.workspace = true
+futures.workspace = true
+libc.workspace = true
+lzma-rs.workspace = true
+lzma-rust2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "signal", "sync"] }
+tokio-util.workspace = true
+zstd.workspace = true
+vk-accounting = { path = "../vk-accounting" }
+vk-config = { path = "../vk-config" }
+vk-core = { path = "../vk-core" }
+vk-disk = { path = "../vk-disk" }
+vk-fs = { path = "../vk-fs" }
+vk-guest = { path = "../vk-guest" }
+vk-host = { path = "../vk-host" }
+vk-switch = { path = "../vk-switch" }
+
+# libkrun, the VMM, an rlib crate dep so it shares vk's std — no double-std / broken
+# unwinding that a static libkrun.a link hits. Vendored under third_party/libkrun
+# (libkrun 2.0-dev and PR #875, locally patched; see its VENDOR.md) and driven through its
+# Rust API (src/libkrun_sys.rs). default-features off drops the init blob (we supply our own
+# init); blk + net, snapshot for serializable VM state, and tpm for a Windows guest's TPM 2.0
+# (vk-tpm).
+[dependencies.krun]
+path = "../third_party/libkrun/src/libkrun"
+package = "libkrun"
+default-features = false
+features = ["blk", "net", "snapshot", "tpm", "uefi-vars"]
+
+[dev-dependencies]
+# Writes the BCJ-filtered xz payloads the kernel extraction tests decode.
+lzma-rust2 = { workspace = true, features = ["encoder"] }
+tokio = { workspace = true, features = ["test-util"] }
+vk-guest = { path = "../vk-guest", features = ["test-util"] }
+vk-testchild = { path = "../vk-testchild" }
+vk-testtmp = { path = "../vk-testtmp" }

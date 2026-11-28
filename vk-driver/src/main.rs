@@ -20,7 +20,6 @@ vk_hub_proto::version_mark!("vk");
 mod atop;
 mod atop_attach;
 mod autogc;
-mod bootdisk;
 mod build;
 mod check;
 mod compose;
@@ -30,28 +29,21 @@ mod dockerhash;
 mod embed;
 mod ensure;
 mod executor;
-mod fdpressure;
-mod fullvm;
 mod gc;
 mod guestbuild;
-mod guestexec;
 mod health;
 mod jobctx;
-mod libkrun_sys;
 mod lifecycle;
 mod manager;
 mod mkoci;
 mod names;
-mod net;
 mod node;
-mod oomkills;
 mod ova;
 mod publish;
 mod run;
 mod rundirs;
 mod schedule;
 mod services;
-mod shutdown;
 mod snapshot;
 mod sshclient;
 #[cfg(test)]
@@ -64,7 +56,6 @@ mod uefi;
 mod units;
 mod vm;
 mod vmlist;
-mod vmm;
 mod vmmthreads;
 mod vms;
 mod vmstate;
@@ -72,9 +63,11 @@ mod winbuild;
 mod wincache;
 mod winiso;
 mod winsvc;
-mod wintap;
 mod workloads;
 
+// The microVM runtime: the VM spec, the libkrun boot child, boot disks, taps and the guest
+// commands, reachable as `crate::vmm` and so on.
+use vk_vmm::{bootdisk, fullvm, guestexec, libkrun_sys, net, oomkills, shutdown, vmm, wintap};
 // Images, the registries and stores they come from, and the guests' registry proxy, reachable
 // as `crate::registry` and so on.
 use vk_image::{cachedest, files, image, oci, pipeline, registry, regproxy, sharedcache, source};
@@ -85,14 +78,14 @@ use vk_config::{config, registry_access};
 // Resource accounting and the atop recordings, reachable as `crate::usage` and so on.
 use vk_accounting::{admit, atop_report, atop_view, atoplog, checkout, numa, sites, timing, usage};
 // The guest agent clients and the ssh-agent forward, reachable as `crate::qga` and so on.
-use vk_guest::{qga, relay, sshagent, sshconf, wineval, winexec};
+use vk_guest::{qga, sshagent, sshconf, wineval, winexec};
 // The host-side plumbing, reachable as `crate::spawn` and so on.
 use vk_host::{
     activity, blockrt, cachelock, consolelog, detach, exec, hostpolicy, jobevents, outrelay, prio,
     quiet, scratch, shell, spawn, statefile, task, term, termclean, vmmctl, wsl,
 };
 // The disk image formats, reachable as `crate::qcow2` and so on.
-use vk_disk::{cpio, diskimg, ext4, ext4_read, gpt, initramfs, iso9660, qcow2, vmdk};
+use vk_disk::{ext4, ext4_read, initramfs, iso9660, qcow2, vmdk};
 
 use std::borrow::Cow;
 use std::num::NonZeroUsize;

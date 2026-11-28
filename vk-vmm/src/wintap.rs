@@ -23,7 +23,7 @@ fn quoted(s: &str) -> String {
 /// static address and default route are replaced only when they differ, since
 /// `New-NetIPAddress` refuses an address the adapter already holds; DHCP is turned on only when
 /// it is off.
-pub(crate) fn address_script(tap: &TapNet) -> String {
+pub fn address_script(tap: &TapNet) -> String {
     let mac = quoted(&tap.mac.replace(':', "-").to_ascii_uppercase());
     let head = format!(
         r#"$ErrorActionPreference = 'Stop'
@@ -62,7 +62,7 @@ Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses {dns}
 
 /// PowerShell that pins `hosts` (name, ip) in the guest's hosts file, replacing the previous
 /// run's block and preserving the rest of the file.
-pub(crate) fn hosts_script(hosts: &[(String, String)]) -> String {
+pub fn hosts_script(hosts: &[(String, String)]) -> String {
     let lines: Vec<String> = hosts
         .iter()
         .map(|(name, ip)| format!("$keep.Add({})", quoted(&format!("{ip} {name}"))))
@@ -89,7 +89,7 @@ Clear-DnsClientCache
 
 /// Configure the Windows guest behind `ga` for `tap`: its address ([`address_script`]),
 /// then any `hosts` (name, ip) in its hosts file.
-pub(crate) fn configure(ga: &mut Client, tap: &TapNet, hosts: &[(String, String)]) -> Result<()> {
+pub fn configure(ga: &mut Client, tap: &TapNet, hosts: &[(String, String)]) -> Result<()> {
     let code = crate::winexec::powershell(ga, &address_script(tap), "tap address")?;
     if code != 0 {
         bail!("setting the tap's address in the guest exited {code}");

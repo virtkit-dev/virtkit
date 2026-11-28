@@ -4212,9 +4212,7 @@ dependencies = [
  "indicatif",
  "jemallocator",
  "libc",
- "libkrun",
  "log",
- "lzma-rs",
  "lzma-rust2",
  "oci-client",
  "reqwest",
@@ -4247,6 +4245,7 @@ dependencies = [
  "vk-switch",
  "vk-testchild",
  "vk-testtmp",
+ "vk-vmm",
  "zstd",
 ]
 
@@ -4582,6 +4581,36 @@ dependencies = [
  "rsa",
  "sha1",
  "sha2",
+]
+
+[[package]]
+name = "vk-vmm"
+version = "0.118.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "flate2",
+ "futures",
+ "libc",
+ "libkrun",
+ "lzma-rs",
+ "lzma-rust2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+ "vk-accounting",
+ "vk-config",
+ "vk-core",
+ "vk-disk",
+ "vk-fs",
+ "vk-guest",
+ "vk-host",
+ "vk-switch",
+ "vk-testchild",
+ "vk-testtmp",
+ "zstd",
 ]
 
 [[package]]

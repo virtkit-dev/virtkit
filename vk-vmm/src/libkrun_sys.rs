@@ -106,7 +106,7 @@ const GUEST_CID: u64 = 3;
 /// (Windows) guest a build step's ten minutes (`uefi::BUILD_STOP_GRACE`, held under it
 /// there).
 const POWER_BUTTON_GRACE: Duration = Duration::from_secs(70);
-pub(crate) const UEFI_POWER_BUTTON_GRACE: Duration = Duration::from_secs(11 * 60);
+pub const UEFI_POWER_BUTTON_GRACE: Duration = Duration::from_secs(11 * 60);
 const _: () = assert!(POWER_BUTTON_GRACE.as_secs() > crate::shutdown::STOP_GRACE.as_secs());
 
 /// How long the VM has to flush its disks and exit once the backstop ends it, before the boot

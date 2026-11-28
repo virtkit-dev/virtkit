@@ -205,7 +205,7 @@ async fn trim(agent: &SocketAddr, trim: Trim) -> Result<()> {
 
 /// Watch held inodes on a dedicated thread for the process's lifetime.
 /// `agent` is the host socket of the guest's exec channel.
-pub(crate) fn watch(agent: &Path) -> Result<()> {
+pub fn watch(agent: &Path) -> Result<()> {
     let Some(limits) = nofile().map(Limits::of) else {
         return Ok(());
     };
