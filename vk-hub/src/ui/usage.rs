@@ -1,12 +1,15 @@
-//! A node page's *Usage* tab: its last hour of CPU, memory, job storage, network and jobs
-//! ([`crate::usage`]), as SVG charts drawn here and coloured by `ui.css`, so they follow the
-//! theme with no script.
+//! A node page's *Usage* tab: its CPU, memory, job storage, network and jobs over the last
+//! hour ([`crate::usage`]) or a longer [`Range`] ([`crate::history`]), as SVG charts drawn here
+//! and coloured by `ui.css`, so they follow the theme with no script.
 
 use std::time::{Duration, Instant};
 
 use vk_hub_proto::{Inventory, MAX_NICS, MAX_USAGE_DISKS, StorageRole};
 
 use super::html::Html;
+use crate::history::Bucket;
+use crate::history::bucket::ratio;
+use crate::history::store::{MINUTES, QUARTERS, SIX_HOURS, Tier};
 use crate::usage::{Disk, Nic, Sample, WINDOW};
 
 /// SVG dimensions and plot bounds, in user units.
@@ -45,6 +48,8 @@ pub(super) fn section(
     let x = |s: &Sample| RIGHT - age(s).as_secs_f64() / WINDOW.as_secs_f64() * (RIGHT - LEFT);
     let plot = Plot {
         x: samples.iter().map(|s| (x(s), s.joined)).collect(),
+        range: Range::Hour,
+        latest: samples.len().checked_sub(1),
     };
     h.raw("<div class=\"charts\">");
 
@@ -208,6 +213,501 @@ pub(super) fn section(
     );
 }
 
+/// What the tab charts: the samples of the hour, or the history of a longer range.
+pub(super) enum View {
+    Hour(Vec<Sample>),
+    Span(Span),
+}
+
+impl View {
+    /// Node `node_id`'s usage over `range`, as of now.
+    pub(super) fn read(
+        hub: &crate::server::Hub,
+        node_id: &str,
+        range: Range,
+    ) -> anyhow::Result<View> {
+        Ok(match read_span(hub.history.as_deref(), node_id, range)? {
+            Some(span) => View::Span(span),
+            None => View::Hour(hub.usage.samples(node_id, Instant::now())),
+        })
+    }
+
+    pub(super) fn range(&self) -> Range {
+        match self {
+            View::Hour(_) => Range::Hour,
+            View::Span(span) => span.range,
+        }
+    }
+
+    /// The tab's fragment.
+    pub(super) fn section(&self, h: &mut Html, inventory: Option<&Inventory>) {
+        match self {
+            View::Hour(samples) => section(h, samples, inventory, Instant::now()),
+            View::Span(span) => history_section(h, span, inventory),
+        }
+    }
+}
+
+/// The query of the tab over `range`, and of its stream.
+pub(super) fn query(range: Range) -> String {
+    match range {
+        Range::Hour => "tab=usage".to_string(),
+        r => format!("tab=usage&range={}", r.param()),
+    }
+}
+
+/// The range whose tab or stream `query` is, if it is one's.
+pub(super) fn of_query(query: &str) -> Option<Range> {
+    Range::ALL.into_iter().find(|&r| query == self::query(r))
+}
+
+/// Links to the tab of node `id` over each range, marking `here` as current.
+pub(super) fn ranges(h: &mut Html, id: &str, here: Range) {
+    h.raw("<nav class=\"ranges\" aria-label=\"Usage range\">");
+    for r in Range::ALL {
+        h.raw("<a href=\"/node/")
+            .text(id)
+            .raw("?")
+            .text(query(r))
+            .raw("\"")
+            .raw(if r == here {
+                " aria-current=\"page\""
+            } else {
+                ""
+            })
+            .raw(">")
+            .raw(r.param())
+            .raw("</a>");
+    }
+    h.raw("</nav>");
+}
+
+/// How far back the tab looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Range {
+    /// From the samples in memory.
+    Hour,
+    /// From the history's minutes.
+    Day,
+    /// From its quarter hours.
+    Week,
+    Month,
+    /// From its six-hour periods.
+    Year,
+}
+
+impl Range {
+    pub(super) const ALL: [Range; 5] = [
+        Range::Hour,
+        Range::Day,
+        Range::Week,
+        Range::Month,
+        Range::Year,
+    ];
+
+    /// The range a `range` query value names; the hour without one.
+    pub(super) fn of(value: Option<&str>) -> Option<Range> {
+        match value {
+            None => Some(Range::Hour),
+            Some(v) => Range::ALL.into_iter().find(|r| r.param() == v),
+        }
+    }
+
+    /// Its `range` query value, and its label.
+    pub(super) fn param(self) -> &'static str {
+        match self {
+            Range::Hour => "1h",
+            Range::Day => "24h",
+            Range::Week => "7d",
+            Range::Month => "30d",
+            Range::Year => "1y",
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            Range::Hour => "Last hour",
+            Range::Day => "Last 24 hours",
+            Range::Week => "Last 7 days",
+            Range::Month => "Last 30 days",
+            Range::Year => "Last year",
+        }
+    }
+
+    fn ticks(self) -> &'static [&'static str] {
+        match self {
+            Range::Hour => &["-60 min", "-45 min", "-30 min", "-15 min", "now"],
+            Range::Day => &["-24 h", "-18 h", "-12 h", "-6 h", "now"],
+            Range::Week => &[
+                "-7 d", "-6 d", "-5 d", "-4 d", "-3 d", "-2 d", "-1 d", "now",
+            ],
+            Range::Month => &["-30 d", "-20 d", "-10 d", "now"],
+            Range::Year => &["-12 mo", "-9 mo", "-6 mo", "-3 mo", "now"],
+        }
+    }
+
+    /// Its length, the history tier it reads, and the minutes each point of a chart sums: at
+    /// most one per unit across the plot.
+    fn history(self) -> Option<(u32, &'static Tier, u32)> {
+        const DAY: u32 = 24 * 60;
+        match self {
+            Range::Hour => None,
+            Range::Day => Some((DAY, &MINUTES, 3)),
+            Range::Week => Some((7 * DAY, &QUARTERS, 30)),
+            Range::Month => Some((30 * DAY, &QUARTERS, 90)),
+            Range::Year => Some((365 * DAY, &SIX_HOURS, 18 * 60)),
+        }
+    }
+}
+
+/// A node's history over a range longer than the hour.
+pub(super) struct Span {
+    range: Range,
+    /// Minutes since the epoch: the range's start, and its end, the first minute not closed.
+    from: u32,
+    to: u32,
+    /// Now on the hub's wall clock, in minutes since the epoch: where the charts end.
+    now: f64,
+    /// The buckets read, with their start and length in minutes, oldest first; `None` when
+    /// the hub keeps no history.
+    rows: Option<crate::history::Ranged>,
+}
+
+/// Node `node_id`'s history over `range`, if it is longer than the hour, as of now.
+pub(super) fn read_span(
+    history: Option<&crate::history::History>,
+    node_id: &str,
+    range: Range,
+) -> anyhow::Result<Option<Span>> {
+    let Some((minutes, tier, _)) = range.history() else {
+        return Ok(None);
+    };
+    let now = crate::history::now_ms() as f64 / 60_000.0;
+    let Some(history) = history else {
+        return Ok(Some(Span {
+            range,
+            from: 0,
+            to: 0,
+            now,
+            rows: None,
+        }));
+    };
+    let to = history.open_from();
+    let from = (now as u32).saturating_sub(minutes);
+    let rows = history.range(node_id, tier, from, to)?;
+    Ok(Some(Span {
+        range,
+        from,
+        to,
+        now,
+        rows: Some(rows),
+    }))
+}
+
+/// The tab's fragment over `span`: the charts [`section`] draws, each point the mean of its
+/// period, with the busiest minute, the most memory in use and the most jobs waiting beside
+/// the means.
+pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inventory>) {
+    let range = span.range;
+    h.raw("<section><h2>").raw(range.heading()).raw("</h2>");
+    let Some((minutes, _, width)) = range.history() else {
+        return;
+    };
+    let Some(rows) = &span.rows else {
+        h.raw("<p class=\"empty\">Usage history is unavailable.</p></section>");
+        return;
+    };
+    if rows.is_empty() {
+        h.raw("<p class=\"empty\">No usage recorded in the ")
+            .text(range.heading().to_lowercase())
+            .raw(".</p></section>");
+        return;
+    }
+    // Points sum the rows of `width` minutes each, on multiples of it, so they keep their
+    // periods as the range moves on; each spans its rows' first start to last end.
+    let first = span.from - span.from % width;
+    let count = span.to.saturating_sub(first).div_ceil(width).max(1) as usize;
+    let mut points = vec![Bucket::default(); count];
+    let mut spans: Vec<Option<(u32, u32)>> = vec![None; count];
+    for (start, len, bucket) in rows.iter() {
+        let i = (start.saturating_sub(first) / width) as usize;
+        if let (Some(p), Some(s)) = (points.get_mut(i), spans.get_mut(i)) {
+            p.absorb(bucket);
+            let (from, _) = s.unwrap_or((*start, 0));
+            *s = Some((from, start + len));
+        }
+    }
+    let x = |i: usize| {
+        let mid = f64::from(first) + (i as f64 + 0.5) * f64::from(width);
+        let from = span.now - f64::from(minutes);
+        (LEFT + (mid - from) / f64::from(minutes) * (RIGHT - LEFT)).clamp(LEFT, RIGHT)
+    };
+    // A line runs on from a point only where its rows reach the next one's.
+    let joined = |i: usize| {
+        let boundary = first + i as u32 * width;
+        i > 0
+            && spans[i - 1].is_some_and(|(_, end)| end == boundary)
+            && spans[i].is_some_and(|(start, _)| start == boundary)
+    };
+    let plot = Plot {
+        x: (0..count).map(|i| (x(i), joined(i))).collect(),
+        range,
+        latest: spans.iter().rposition(Option::is_some),
+    };
+    let latest = |f: &dyn Fn(&Bucket) -> Option<u64>| points.iter().rev().find_map(f);
+    h.raw("<div class=\"charts\">");
+
+    let pct = |share: f64| share * 100.0;
+    let cpus = latest(&|b| b.cpus.map(u64::from))
+        .or(inventory.map(|i| u64::from(i.hardware.cpus)))
+        .filter(|&n| n > 0);
+    let p95 = (range == Range::Month).then(|| {
+        let mut means: Vec<f64> = (rows.iter())
+            .filter(|(_, len, _)| *len == QUARTERS.minutes)
+            .filter_map(|(_, _, b)| b.cpu.filter(|c| c.total > 0))
+            .map(|c| ratio(c.busy, c.total))
+            .collect();
+        means.sort_by(f64::total_cmp);
+        let at = (means.len() * 95).div_ceil(100).checked_sub(1)?;
+        Some(format!(
+            "p95 of 15-min means: busy {:.0} %",
+            pct(*means.get(at)?)
+        ))
+    });
+    plot.chart(
+        h,
+        &match cpus {
+            Some(1) => "CPU, 1 CPU".to_string(),
+            Some(n) => format!("CPU, {n} CPUs"),
+            None => "CPU".to_string(),
+        },
+        Scale::Fixed(100.0),
+        Unit::Percent,
+        &[
+            Line::from("busy", "s1", &points, |b| {
+                b.cpu
+                    .filter(|c| c.total > 0)
+                    .map(|c| pct(ratio(c.busy, c.total)))
+            }),
+            Line::from("busiest minute", "s1 peak", &points, |b| {
+                b.cpu
+                    .filter(|c| c.ms > 0)
+                    .map(|c| f64::from(c.peak_minute) / 100.0)
+            }),
+            Line::from("steal", "s3", &points, |b| {
+                b.cpu
+                    .filter(|c| c.total > 0)
+                    .map(|c| pct(ratio(c.steal, c.total)))
+            }),
+            Line::from("time stalled", "s2", &points, |b| {
+                b.stall
+                    .filter(|s| s.ms > 0)
+                    .map(|s| pct(ratio(s.us[0], s.ms.saturating_mul(1000))))
+            }),
+        ],
+        p95.flatten().as_deref(),
+    );
+
+    let gib = |mib: f64| mib / 1024.0;
+    let total = latest(&|b| b.mem_total_mib).or(inventory.and_then(|i| i.hardware.mem_total_mib));
+    plot.chart(
+        h,
+        "Memory",
+        total.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t as f64))),
+        Unit::GiB,
+        &[
+            Line::from("in use", "s1", &points, |b| {
+                b.mem.filter(|m| m.ms > 0).map(|m| gib(ratio(m.used, m.ms)))
+            }),
+            Line::from("most in use", "s1 peak", &points, |b| {
+                let m = b.mem.filter(|m| m.ms > 0)?;
+                Some(gib(m.most_used as f64))
+            }),
+            Line::from("committed", "s2", &points, |b| {
+                b.admission
+                    .filter(|a| a.ms > 0)
+                    .map(|a| gib(ratio(a.committed, a.ms)))
+            }),
+            Line::from("budget", "s3 ref", &points, |b| {
+                let g = b.admission?.budget.filter(|g| g.ms > 0)?;
+                Some(gib(ratio(g.sum, g.ms)))
+            }),
+        ],
+        None,
+    );
+
+    for device in newest_first(
+        &points,
+        |b| b.disks.iter().map(|d| d.device.as_str()),
+        MAX_USAGE_DISKS,
+    ) {
+        let disk = |b: &Bucket| {
+            b.disks
+                .iter()
+                .find(|d| d.device == device)
+                .filter(|d| d.ms > 0)
+                .cloned()
+        };
+        let roles: Vec<&str> = inventory
+            .into_iter()
+            .flat_map(|i| &i.storage)
+            .filter(|f| f.device == device)
+            .map(|f| match f.role {
+                StorageRole::Jobs => "jobs",
+                StorageRole::Checkouts => "checkouts",
+            })
+            .collect();
+        let title = if roles.is_empty() {
+            format!("Disk {device}")
+        } else {
+            format!("Disk {device}, {}", roles.join(" and "))
+        };
+        let all = points.iter().filter_map(disk);
+        let (busy_ms, ms, peak) = all.fold((0, 0, 0), |(busy, ms, peak), d| {
+            (busy + d.busy_ms, ms + d.ms, peak.max(d.peak_minute))
+        });
+        let note = format!(
+            "Busy {:.0} % on average, {:.0} % in the busiest minute",
+            pct(ratio(busy_ms, ms)),
+            f64::from(peak) / 100.0
+        );
+        let per_s = |bytes: u64, ms: u64| ratio(bytes, ms) * 1000.0;
+        plot.chart(
+            h,
+            &title,
+            Scale::Fit,
+            Unit::BytesPerS,
+            &[
+                Line::from("read", "s1", &points, |b| {
+                    disk(b).map(|d| per_s(d.read_bytes, d.ms))
+                }),
+                Line::from("write", "s2", &points, |b| {
+                    disk(b).map(|d| per_s(d.write_bytes, d.ms))
+                }),
+            ],
+            Some(&note),
+        );
+    }
+
+    for name in newest_first(
+        &points,
+        |b| b.nics.iter().map(|n| n.name.as_str()),
+        MAX_NICS,
+    ) {
+        let nic = |b: &Bucket| {
+            b.nics
+                .iter()
+                .find(|n| n.name == name)
+                .filter(|n| n.ms > 0)
+                .cloned()
+        };
+        let speed = |n: &crate::history::bucket::Nic| n.speed_mbps;
+        let title = match points
+            .iter()
+            .rev()
+            .find_map(|b| nic(b).as_ref().and_then(speed))
+        {
+            Some(m) => format!("Network {name}, link {}", link_text(m)),
+            None => format!("Network {name}"),
+        };
+        let all = points.iter().filter_map(nic);
+        let (rx, tx, drops, errors) = all.fold((0, 0, 0, 0), |(rx, tx, d, e), n| {
+            (
+                rx.max(n.peak_minute_rx),
+                tx.max(n.peak_minute_tx),
+                d + n.drops,
+                e + n.errors,
+            )
+        });
+        let note = format!(
+            "Most in a minute: {} received; {} sent. {drops} drops, {errors} errors",
+            rate_text(rx as f64),
+            rate_text(tx as f64)
+        );
+        let per_s = |bytes: u64, ms: u64| ratio(bytes, ms) * 1000.0;
+        plot.chart(
+            h,
+            &title,
+            Scale::Fit,
+            Unit::BytesPerS,
+            &[
+                Line::from("received", "s1", &points, |b| {
+                    nic(b).map(|n| per_s(n.rx_bytes, n.ms))
+                }),
+                Line::from("sent", "s2", &points, |b| {
+                    nic(b).map(|n| per_s(n.tx_bytes, n.ms))
+                }),
+                Line::from("link speed", "s3 ref", &points, |b| {
+                    nic(b)
+                        .as_ref()
+                        .and_then(speed)
+                        .map(|m| f64::from(m) * 1e6 / 8.0)
+                }),
+            ],
+            Some(&note),
+        );
+    }
+
+    plot.chart(
+        h,
+        "Jobs",
+        Scale::Fit,
+        Unit::Count,
+        &[
+            Line::from("running", "s1", &points, |b| {
+                b.admission
+                    .filter(|a| a.ms > 0)
+                    .map(|a| ratio(a.running, a.ms))
+            }),
+            Line::from("waiting", "s3", &points, |b| {
+                b.admission
+                    .filter(|a| a.ms > 0)
+                    .map(|a| ratio(a.waiting, a.ms))
+            }),
+            Line::from("most waiting", "s3 peak", &points, |b| {
+                b.admission
+                    .filter(|a| a.ms > 0)
+                    .map(|a| f64::from(a.most_waiting))
+            }),
+        ],
+        None,
+    );
+    h.raw("</div></section>");
+}
+
+/// The distinct names `names` gives across `points`, newest first, at most `most` of them.
+fn newest_first<'a, I: Iterator<Item = &'a str>>(
+    points: &'a [Bucket],
+    names: impl Fn(&'a Bucket) -> I,
+    most: usize,
+) -> Vec<&'a str> {
+    let mut order: Vec<&str> = Vec::new();
+    for b in points.iter().rev() {
+        // A point lists its devices in the order first seen.
+        let listed: Vec<&str> = names(b).collect();
+        for name in listed.into_iter().rev() {
+            if !order.contains(&name) {
+                order.push(name);
+            }
+        }
+    }
+    order.truncate(most);
+    order
+}
+
+/// A rate in bytes per second, in the power of 1024 that suits it.
+fn rate_text(v: f64) -> String {
+    let (per, unit) = [
+        (1u64 << 30, "GiB/s"),
+        (1 << 20, "MiB/s"),
+        (1 << 10, "KiB/s"),
+    ]
+    .into_iter()
+    .find(|&(per, _)| v >= per as f64)
+    .map_or((1.0, "B/s"), |(per, unit)| (per as f64, unit));
+    value_text(v / per, unit)
+}
+
 /// The distinct names `names` gives across `samples`, newest first, at most `most` of them.
 fn latest_first<'a, I: Iterator<Item = &'a str>>(
     samples: &[&'a Sample],
@@ -230,6 +730,9 @@ fn latest_first<'a, I: Iterator<Item = &'a str>>(
 /// Where each sample sits across the plot, and whether a line runs to it from the one before.
 struct Plot {
     x: Vec<(f64, bool)>,
+    range: Range,
+    /// The point whose values the legends give: the latest measured.
+    latest: Option<usize>,
 }
 
 /// One line of a chart: its value at each sample, where it has one.
@@ -241,20 +744,30 @@ struct Line {
 }
 
 impl Line {
+    /// The line of `value` at each of `points`.
+    fn from<T>(
+        label: &'static str,
+        class: &'static str,
+        points: &[T],
+        value: impl Fn(&T) -> Option<f64>,
+    ) -> Line {
+        Line {
+            label,
+            class,
+            values: points
+                .iter()
+                .map(|p| value(p).filter(|v| v.is_finite()))
+                .collect(),
+        }
+    }
+
     fn of(
         label: &'static str,
         class: &'static str,
         samples: &[&Sample],
         value: impl Fn(&Sample) -> Option<f64>,
     ) -> Line {
-        Line {
-            label,
-            class,
-            values: samples
-                .iter()
-                .map(|s| value(s).filter(|v| v.is_finite()))
-                .collect(),
-        }
+        Line::from(label, class, samples, |s| value(s))
     }
 }
 
@@ -329,8 +842,10 @@ impl Plot {
             .text(HEIGHT)
             .raw("\" role=\"img\" aria-label=\"")
             .text(&title)
-            .raw(", last hour\">");
-        // Axes: the value at the bottom, middle and top; a quarter hour apart across.
+            .raw(", ")
+            .text(self.range.heading().to_lowercase())
+            .raw("\">");
+        // Axes: the value at the bottom, middle and top; the range's ticks evenly across.
         h.raw("<g class=\"axis\">");
         for v in [0.0, top / 2.0, top] {
             let at = y(v * per);
@@ -350,11 +865,10 @@ impl Plot {
                 .text(axis_value(v, unit))
                 .raw("</text>");
         }
-        for (i, label) in ["-60 min", "-45 min", "-30 min", "-15 min", "now"]
-            .into_iter()
-            .enumerate()
-        {
-            let at = LEFT + (RIGHT - LEFT) * i as f64 / 4.0;
+        let ticks = self.range.ticks();
+        let last = ticks.len() - 1;
+        for (i, &label) in ticks.iter().enumerate() {
+            let at = LEFT + (RIGHT - LEFT) * i as f64 / last as f64;
             h.raw("<text x=\"")
                 .text(at)
                 .raw("\" y=\"")
@@ -362,7 +876,7 @@ impl Plot {
                 .raw("\" text-anchor=\"")
                 .raw(match i {
                     0 => "start",
-                    4 => "end",
+                    i if i == last => "end",
                     _ => "middle",
                 })
                 .raw("\">")
@@ -387,7 +901,7 @@ impl Plot {
                 .raw(line.class)
                 .raw("\"></i>")
                 .raw(line.label);
-            if let Some(Some(v)) = line.values.last() {
+            if let Some(Some(v)) = self.latest.and_then(|i| line.values.get(i)) {
                 h.raw(" <b>").text(value_text(v / per, unit)).raw("</b>");
             }
             h.raw("</li>");
@@ -526,6 +1040,8 @@ mod tests {
     #[test]
     fn a_line_breaks_at_a_gap_and_a_point_alone_is_a_dot() {
         let plot = Plot {
+            range: Range::Hour,
+            latest: None,
             x: vec![
                 (0.0, false),
                 (1.0, true),

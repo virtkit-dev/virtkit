@@ -1802,7 +1802,13 @@ timed by the node's clock, and keeps them in memory only, so a restarted hub sta
 empty hour. A reboot, a gap over three heartbeat intervals or a counter going back breaks the
 lines; a node whose `vk` predates this reports none. Each chart reads its throughput in the unit
 its highest value suits, and the memory total and link speeds are those the node's inventory
-gave when each sample was taken. Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
+gave when each sample was taken. The tab's 24h, 7d, 30d and 1y ranges (`&range=24h`, `7d`,
+`30d`, `1y`) chart the history the hub keeps in `<data_dir>/usage.db`: per minute for two days,
+per quarter hour for 30 days and per six hours for two years, a removed node's included. Each
+point is the mean of a few minutes to 18 hours, at most one per unit across the chart, beside
+the busiest minute, the most memory in use and the most jobs waiting; disk and NIC charts note
+the busiest minute and the drops and errors over the range, and 30d gives the p95 of the
+quarter-hour CPU means. A period with nothing recorded is a gap. Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
 valid for an hour, ten minutes, a day or seven days. A plain POST to `/tokens` uses the same
 origin, CSRF and role checks and returns a page showing the token once. Issuance is audited as
 the session's principal; the token is never logged.

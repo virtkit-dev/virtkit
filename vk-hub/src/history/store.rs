@@ -80,6 +80,8 @@ pub(crate) struct Batch {
 
 pub(crate) struct Store {
     db: Database,
+    /// Bumped by each write, so a reader can tell what it read is still current.
+    writes: std::sync::atomic::AtomicU64,
 }
 
 impl Store {
@@ -122,7 +124,10 @@ impl Store {
                 .with_context(|| format!("opening the history table {}", tier.table))?;
         }
         txn.commit().context("creating the history's tables")?;
-        Ok(Store { db })
+        Ok(Store {
+            db,
+            writes: std::sync::atomic::AtomicU64::new(0),
+        })
     }
 
     /// Write `batch`, then fill the coarser tiers and drop the rows it makes too old. A batch
@@ -149,6 +154,8 @@ impl Store {
             }
         }
         txn.commit().context("committing a history write")?;
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         let settled = self.catch_up(batch.minute + 1);
         if settled.is_err() {
             let mut txn = self.db.begin_write().context("starting a history write")?;
@@ -214,7 +221,55 @@ impl Store {
         let mut txn = self.db.begin_write().context("starting a history write")?;
         txn.set_quick_repair(true);
         settle(&txn, now)?;
-        txn.commit().context("committing a history write")
+        txn.commit().context("committing a history write")?;
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// How many writes have been committed.
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Node `node_id`'s buckets overlapping minutes `from` to `to`, oldest first, with their
+    /// start and length in minutes: `tier`'s up to its next period to fill, then each finer
+    /// tier's for the rest.
+    pub(crate) fn range(
+        &self,
+        node_id: &str,
+        tier: &Tier,
+        from: u32,
+        to: u32,
+    ) -> Result<Vec<(u32, u32, Bucket)>> {
+        let txn = self.db.begin_read().context("starting a history read")?;
+        let Some((node, _)) = txn.open_table(NODES)?.get(node_id)?.map(|n| n.value()) else {
+            return Ok(Vec::new());
+        };
+        let progress = txn.open_table(PROGRESS)?;
+        let mut out = Vec::new();
+        let mut start = from;
+        for t in TIERS.iter().rev().skip_while(|t| t.minutes > tier.minutes) {
+            let end = if t.minutes == MINUTES.minutes {
+                to
+            } else {
+                let next = progress.get(t.table.name())?.map(|n| n.value());
+                next.unwrap_or(start).min(to)
+            };
+            let table = txn.open_table(t.table)?;
+            // From the row that holds `start`, the first one overlapping.
+            let mut at = start - start % t.minutes;
+            while at < end {
+                if let Some(row) = table.get((at, node))?
+                    && let Some(bucket) = Bucket::decode(row.value())
+                {
+                    out.push((at, t.minutes, bucket));
+                }
+                at += t.minutes;
+            }
+            start = start.max(end);
+        }
+        Ok(out)
     }
 
     /// Node `node_id`'s buckets of `tier` that start from minute `from` and before `to`, with

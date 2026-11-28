@@ -10,8 +10,9 @@ All notable changes to virtkit will be documented in this file.
   accepts. The hub applies the lane when the relay reports the runner's GitLab ID. The VM
   envelope, job limit and request concurrency are collapsed under “VM and requests”.
 - A node's page on the hub has a *Usage* tab showing how its CPU, memory, job storage and
-  network use and its running and waiting jobs changed over the last hour. Nodes running this
-  release or later report it.
+  network use and its running and waiting jobs changed over the last hour, 24 hours, 7 days,
+  30 days or year, with the busiest minute and the most memory in use beside the averages.
+  Nodes running this release or later report it.
 - The hub keeps each node's usage for up to two years, a removed node's too.
 
 ### Changed

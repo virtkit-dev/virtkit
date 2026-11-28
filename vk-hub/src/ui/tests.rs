@@ -2940,7 +2940,204 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
     );
     hub.changed(&node);
     next_with(&mut live, "running <b>3</b>").await;
+    let day = get(
+        addr,
+        &format!("/node/{node}?tab=usage&range=24h"),
+        Some(&cookie),
+    )
+    .await;
+    assert!(
+        day.body
+            .contains("<p class=\"empty\">Usage history is unavailable.</p>"),
+        "{}",
+        day.body
+    );
     let other = format!("/events/node/{node}?tab=other");
+    assert_eq!(get(addr, &other, Some(&cookie)).await.status, 404);
+}
+
+/// A node's Usage tab charts its history over the longer ranges, a point per few minutes or
+/// hours, with gaps where nothing was recorded, and follows it live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
+    use crate::history::bucket::{Admission, Cpu, Disk, Mem, Nic};
+    use crate::history::{Batch, Bucket, History, Store};
+
+    let db = Arc::new(Db::open_memory().unwrap());
+    let enrolling = Hub::new(db.clone(), None);
+    let node = enrolled_node(&enrolling, "ci-1");
+    let (token, _) = db
+        .create_token(Duration::from_secs(60), "uid 0", crate::now_secs())
+        .unwrap();
+    let crate::store::Enrollment::Enrolled { node_id: quiet } = db
+        .enroll(&token, &"cd".repeat(16), "ci-2", "peer q", 1)
+        .unwrap()
+    else {
+        panic!("expected an enrollment");
+    };
+    let minute = |busy: u64| Bucket {
+        cpu: Some(Cpu {
+            ms: 60_000,
+            total: 8 * 60_000,
+            busy: busy * 8 * 600,
+            peak_minute: (busy * 100) as u16,
+            ..Cpu::default()
+        }),
+        mem: Some(Mem {
+            ms: 60_000,
+            used: 4096 * 60_000,
+            least_available: 8192,
+            most_used: 7 * 1024,
+        }),
+        admission: Some(Admission {
+            ms: 60_000,
+            running: 2 * 60_000,
+            waiting: 60_000,
+            most_waiting: 3,
+            ..Admission::default()
+        }),
+        disks: vec![Disk {
+            device: "259:0".into(),
+            ms: 60_000,
+            read_bytes: 60 << 20,
+            busy_ms: 6000,
+            peak_minute: 1000,
+            ..Disk::default()
+        }],
+        nics: vec![Nic {
+            name: "eno1".into(),
+            ms: 60_000,
+            rx_bytes: 60 << 20,
+            drops: 2,
+            peak_minute_rx: 1 << 20,
+            speed_mbps: Some(1000),
+            ..Nic::default()
+        }],
+        cpus: Some(8),
+        mem_total_mib: Some(16 * 1024),
+        ..Bucket::default()
+    };
+    // Two hours, half busy, but for a quiet ten minutes an hour ago; memory doubled half an
+    // hour ago.
+    let store = Store::memory();
+    let to = crate::history::minute_of(crate::history::now_ms());
+    for m in to - 120..to {
+        if (to - 60..to - 50).contains(&m) {
+            continue;
+        }
+        let mut bucket = minute(50);
+        if m >= to - 30 {
+            bucket.mem_total_mib = Some(32 * 1024);
+            bucket.mem.as_mut().unwrap().most_used = 12 * 1024;
+        }
+        let batch = Batch {
+            minute: m,
+            rows: vec![(node.clone(), bucket)],
+        };
+        store.write(&batch).unwrap();
+    }
+    // As of the minute the rows lead up to, whatever minute it is now.
+    let history = History::start(store, u64::from(to) * 60_000).unwrap();
+    let listener = crate::server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let hub = Arc::new(Hub::new(db, Some(origin.clone())).with_history(history.clone()));
+    tokio::spawn(serve(
+        listener,
+        None,
+        Arc::new(Ui::new(hub.clone(), &origin)),
+    ));
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+
+    let day = get(
+        addr,
+        &format!("/node/{node}?tab=usage&range=24h"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(day.status, 200);
+    for want in [
+        &format!("<a href=\"/node/{node}?tab=usage&amp;range=24h\" aria-current=\"page\">24h</a>"),
+        &format!("<a href=\"/node/{node}?tab=usage\">1h</a>"),
+        &format!("sse-connect=\"/events/node/{node}?tab=usage&amp;range=24h\""),
+        "<h2>Last 24 hours</h2>",
+        "<figcaption>CPU, 8 CPUs (%)</figcaption>",
+        "busy <b>50 %</b>",
+        "busiest minute <b>50 %</b>",
+        "in use <b>4 GiB</b>",
+        "most in use <b>12 GiB</b>",
+        "<figcaption>Disk 259:0 (MiB/s)</figcaption>",
+        "read <b>1 MiB/s</b>",
+        "Busy 10 % on average, 10 % in the busiest minute",
+        "<figcaption>Network eno1, link 1 Gb/s (MiB/s)</figcaption>",
+        "Most in a minute: 1 MiB/s received; 0 B/s sent. 220 drops, 0 errors",
+        "running <b>2</b>",
+        "most waiting <b>3</b>",
+        "-24 h",
+    ] {
+        assert!(day.body.contains(want), "{want}: {}", day.body);
+    }
+    assert!(!day.body.contains("p95"), "{}", day.body);
+    // The quiet ten minutes break each line, at half its height.
+    let busy = day.body.split("<path class=\"s1\" d=\"").nth(1).unwrap();
+    let busy = &busy[..busy.find('"').unwrap()];
+    assert_eq!(busy.matches('M').count(), 2, "{busy}");
+    let heights = busy.split(['M', 'L']).filter(|p| !p.is_empty());
+    assert!(heights.clone().all(|p| p.ends_with(" 77.0")), "{busy}");
+    assert!(heights.count() >= 30, "{busy}");
+    // At most a point per three minutes over the day.
+    assert!(busy.matches('L').count() <= 480, "{busy}");
+
+    let month = get(
+        addr,
+        &format!("/node/{node}?tab=usage&range=30d"),
+        Some(&cookie),
+    )
+    .await;
+    for want in [
+        "<h2>Last 30 days</h2>",
+        "p95 of 15-min means: busy 50 %",
+        "busy <b>50 %</b>",
+        "-30 d",
+    ] {
+        assert!(month.body.contains(want), "{want}: {}", month.body);
+    }
+    let year = get(
+        addr,
+        &format!("/node/{node}?tab=usage&range=1y"),
+        Some(&cookie),
+    )
+    .await;
+    for want in ["<h2>Last year</h2>", "busy <b>50 %</b>", "-6 mo"] {
+        assert!(year.body.contains(want), "{want}: {}", year.body);
+    }
+    let none = get(
+        addr,
+        &format!("/node/{quiet}?tab=usage&range=7d"),
+        Some(&cookie),
+    )
+    .await;
+    assert!(
+        none.body
+            .contains("<p class=\"empty\">No usage recorded in the last 7 days.</p>"),
+        "{}",
+        none.body
+    );
+
+    let path = format!("/events/node/{node}?tab=usage&range=24h");
+    let mut live = Events::open(addr, &path, &cookie).await;
+    let first = live.next().await.unwrap();
+    assert!(first.contains("<h2>Last 24 hours</h2>"), "{first}");
+    let batch = Batch {
+        minute: to,
+        rows: vec![(node.clone(), minute(90))],
+    };
+    history.store().write(&batch).unwrap();
+    // The minute closes.
+    history.close(crate::history::now_ms() + 2 * 60_000, Duration::ZERO);
+    hub.changed(&node);
+    next_with(&mut live, "busiest minute <b>90 %</b>").await;
+    let other = format!("/events/node/{node}?tab=usage&range=2d");
     assert_eq!(get(addr, &other, Some(&cookie)).await.status, 404);
 }
 

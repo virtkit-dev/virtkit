@@ -28,11 +28,22 @@ use crate::usage::Sample;
 
 const MINUTE_MS: u64 = 60_000;
 
+/// A node's buckets over a range, with their start and length in minutes ([`Store::range`]).
+pub(crate) type Ranged = Arc<Vec<(u32, u32, Bucket)>>;
+
+/// Node ID, tier length, and the range's start and end in minutes.
+type RangeKey = (String, u32, u32, u32);
+
+/// How many ranges read are kept at most.
+const RANGES: usize = 64;
+
 /// How many closed minutes may wait for the history file.
 const QUEUE: usize = 8;
 
 pub(crate) struct History {
     store: Arc<Store>,
+    /// What [`History::range`] last read, by its arguments, and the file's writes then.
+    ranges: Mutex<HashMap<RangeKey, (u64, Ranged)>>,
     open: Mutex<Open>,
     queue: SyncSender<Batch>,
 }
@@ -85,6 +96,7 @@ impl History {
         let first = minute_of(now_ms).max(store.next_minute()?.unwrap_or(0));
         let history = History {
             store: Arc::new(store),
+            ranges: Mutex::default(),
             open: Mutex::new(Open {
                 nodes: HashMap::new(),
                 first,
@@ -192,6 +204,37 @@ impl History {
     #[cfg(test)]
     pub(crate) fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// [`Store::range`], read once for every page showing it until the file is written again.
+    pub(crate) fn range(
+        &self,
+        node_id: &str,
+        tier: &store::Tier,
+        from: u32,
+        to: u32,
+    ) -> Result<Ranged> {
+        let writes = self.store.writes();
+        let key = (node_id.to_string(), tier.minutes, from, to);
+        let lock = || self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((w, rows)) = lock().get(&key)
+            && *w == writes
+        {
+            return Ok(rows.clone());
+        }
+        let rows = Arc::new(self.store.range(node_id, tier, from, to)?);
+        let mut ranges = lock();
+        ranges.retain(|_, (w, _)| *w == writes);
+        if ranges.len() >= RANGES {
+            ranges.clear();
+        }
+        ranges.insert(key, (writes, rows.clone()));
+        Ok(rows)
+    }
+
+    /// The first minute since the epoch still open: those before it are closed.
+    pub(crate) fn open_from(&self) -> u32 {
+        self.lock().first
     }
 
     /// A panic while it was held loses at worst a part of a sample or the minutes being closed,

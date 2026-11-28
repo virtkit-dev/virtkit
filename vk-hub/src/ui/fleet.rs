@@ -252,16 +252,15 @@ pub(super) fn source(
         .filter(|id| vk_hub_proto::valid_id(id))?
         .to_string();
     let tab = match query {
-        None => NodeTab::Overview,
-        Some(USAGE_QUERY) => NodeTab::Usage,
-        Some(_) => return None,
+        None => None,
+        Some(q) => Some(super::usage::of_query(q)?),
     };
     let render: sse::Render = {
         let (hub, id) = (hub.clone(), id.clone());
         let csrf = steer_token(auth).map(str::to_string);
         Arc::new(move || match tab {
-            NodeTab::Overview => render_node(&hub, &id, csrf.as_deref()),
-            NodeTab::Usage => render_usage(&hub, &id),
+            None => render_node(&hub, &id, csrf.as_deref()),
+            Some(range) => render_usage(&hub, &id, range),
         })
     };
     Some(Source::Own {
@@ -430,14 +429,19 @@ pub(super) async fn get(
     {
         let id = id.to_string();
         if NodeTab::of(query) == NodeTab::Usage {
+            let form = super::decode_form(query.unwrap_or("").as_bytes());
+            let range =
+                super::usage::Range::of(field(&form, "range")).unwrap_or(super::usage::Range::Hour);
             let read = blocking(move || {
-                let row = hub.db.node(&id)?;
-                let now = std::time::Instant::now();
-                anyhow::Ok(row.map(|row| (hub.usage.samples(&id, now), id, row)))
+                let Some(row) = hub.db.node(&id)? else {
+                    return anyhow::Ok(None);
+                };
+                let view = super::usage::View::read(&hub, &id, range)?;
+                anyhow::Ok(Some((view, id, row)))
             })
             .await?;
             return Ok(Some(match read {
-                Some((samples, id, row)) => page(node_usage(auth, &id, &row, &samples)),
+                Some((view, id, row)) => page(node_usage(auth, &id, &row, &view)),
                 None => message(StatusCode::NOT_FOUND, "There is no such node."),
             }));
         }
@@ -571,12 +575,12 @@ fn render_node(hub: &Hub, id: &str, csrf: Option<&str>) -> Result<String> {
     })
 }
 
-/// Node `id`'s *Usage* tab fragment, or the line saying it has gone.
-fn render_usage(hub: &Hub, id: &str) -> Result<String> {
+/// Node `id`'s *Usage* tab fragment over `range`, or the line saying it has gone.
+fn render_usage(hub: &Hub, id: &str, range: super::usage::Range) -> Result<String> {
     Ok(match hub.db.node(id)? {
         Some(row) => {
-            let samples = hub.usage.samples(id, std::time::Instant::now());
-            usage_detail(&row, &samples).into_string()
+            let view = super::usage::View::read(hub, id, range)?;
+            usage_detail(&row, &view).into_string()
         }
         None => gone().into_string(),
     })
@@ -1495,9 +1499,6 @@ enum NodeTab {
     Usage,
 }
 
-/// The query of a node page's *Usage* tab, and of its stream.
-const USAGE_QUERY: &str = "tab=usage";
-
 impl NodeTab {
     const ALL: [(NodeTab, &'static str, &'static str); 2] = [
         (NodeTab::Overview, "", "Overview"),
@@ -1534,25 +1535,25 @@ fn node_heading(h: &mut Html, id: &str, hostname: &str, here: NodeTab) {
     h.raw("</nav>");
 }
 
-/// `/node/<id>?tab=usage`, its node's `row` and usage `samples`.
-fn node_usage(auth: &Auth, id: &str, row: &NodeRow, samples: &[crate::usage::Sample]) -> Html {
+/// `/node/<id>?tab=usage`, its node's `row` and what it charts.
+fn node_usage(auth: &Auth, id: &str, row: &NodeRow, view: &super::usage::View) -> Html {
     let mut main = Html::new();
     node_heading(&mut main, id, &row.hostname, NodeTab::Usage);
+    super::usage::ranges(&mut main, id, view.range());
     main.raw("<div id=\"detail\" hx-ext=\"sse\" sse-connect=\"/events/node/")
         .text(id)
         .raw("?")
-        .raw(USAGE_QUERY)
+        .text(super::usage::query(view.range()))
         .raw("\" sse-swap=\"node\" sse-close=\"close\">")
-        .html(&usage_detail(row, samples))
+        .html(&usage_detail(row, view))
         .raw("</div>");
     layout(&row.hostname, "/", auth, &main)
 }
 
-/// A node's *Usage* tab below its name and tabs.
-fn usage_detail(row: &NodeRow, samples: &[crate::usage::Sample]) -> Html {
+/// A node's *Usage* tab below its name, tabs and ranges.
+fn usage_detail(row: &NodeRow, view: &super::usage::View) -> Html {
     let mut h = Html::new();
-    let now = std::time::Instant::now();
-    super::usage::section(&mut h, samples, row.inventory.as_ref(), now);
+    view.section(&mut h, row.inventory.as_ref());
     h
 }
 
