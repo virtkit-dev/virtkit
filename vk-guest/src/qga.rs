@@ -30,7 +30,7 @@ pub struct Client {
 
 /// Reports long Windows waits on stderr about once a minute, as what waits (its `label`, e.g.
 /// `service dc`).
-pub(crate) struct Progress<'a> {
+pub struct Progress<'a> {
     label: &'a str,
     start: Instant,
     next: Instant,
@@ -39,7 +39,7 @@ pub(crate) struct Progress<'a> {
 impl<'a> Progress<'a> {
     const EVERY: Duration = Duration::from_secs(60);
 
-    pub(crate) fn new(label: &'a str) -> Progress<'a> {
+    pub fn new(label: &'a str) -> Progress<'a> {
         let start = Instant::now();
         Progress {
             label,
@@ -49,7 +49,7 @@ impl<'a> Progress<'a> {
     }
 
     /// Print the line if a minute has passed since the last one.
-    pub(crate) fn tick(&mut self) {
+    pub fn tick(&mut self) {
         let now = Instant::now();
         if now >= self.next {
             let waited = now - self.start;
@@ -83,7 +83,7 @@ fn lost(e: impl Into<anyhow::Error>) -> anyhow::Error {
 
 /// A `guest-sync-delimited` id unlikely to be another connection's, so that an answer to an
 /// earlier sync cannot pass for the answer to this one.
-pub(crate) fn sync_id() -> u64 {
+pub fn sync_id() -> u64 {
     let id = (std::process::id() as u64) << 32
         | std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -94,7 +94,7 @@ pub(crate) fn sync_id() -> u64 {
 
 /// The request line of a `guest-sync-delimited` with `id`. Its leading 0xFF makes the agent
 /// drop any partial request; the answer comes after a 0xFF of its own.
-pub(crate) fn sync_request(id: u64) -> Vec<u8> {
+pub fn sync_request(id: u64) -> Vec<u8> {
     let mut line = vec![0xff];
     line.extend(
         serde_json::json!({ "execute": "guest-sync-delimited", "arguments": { "id": id } })
@@ -107,7 +107,7 @@ pub(crate) fn sync_request(id: u64) -> Vec<u8> {
 
 /// The JSON object on an answer line from the agent, if any. What precedes a 0xFF is an earlier
 /// client's leftover, never valid JSON text (0xFF is not UTF-8).
-pub(crate) fn answer(line: &[u8]) -> Option<serde_json::Value> {
+pub fn answer(line: &[u8]) -> Option<serde_json::Value> {
     let line = match line.iter().rposition(|&b| b == 0xff) {
         Some(ff) => &line[ff + 1..],
         None => line,
@@ -116,7 +116,7 @@ pub(crate) fn answer(line: &[u8]) -> Option<serde_json::Value> {
 }
 
 /// Whether `line` answers the `guest-sync-delimited` with `id`.
-pub(crate) fn is_synced(line: &[u8], id: u64) -> bool {
+pub fn is_synced(line: &[u8], id: u64) -> bool {
     answer(line).and_then(|a| a.get("return")?.as_u64()) == Some(id)
 }
 
@@ -454,12 +454,12 @@ impl Client {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testutil {
+#[cfg(any(test, feature = "test-util"))]
+pub mod testutil {
     use super::*;
 
     /// A guest agent on `port` answering each request with what `respond` makes of it.
-    pub(crate) fn fake_agent(
+    pub fn fake_agent(
         mut port: UnixStream,
         respond: impl Fn(&serde_json::Value) -> Vec<u8> + Send + 'static,
     ) {
@@ -490,17 +490,17 @@ pub(crate) mod testutil {
     }
 
     /// What qemu-ga answers a 0xFF with.
-    pub(crate) const STRAY_FF: &[u8] =
+    pub const STRAY_FF: &[u8] =
         b"{\"error\": {\"class\": \"GenericError\", \"desc\": \"JSON parse error, stray '\\uFFFD'\"}}\n";
 
     /// What a fake agent's `respond` returns to close the connection instead of answering.
-    pub(crate) const HANG_UP: &[u8] = b"\0hang up\0";
+    pub const HANG_UP: &[u8] = b"\0hang up\0";
 
     /// A temporary directory, removed when dropped.
-    pub(crate) struct TempDir(pub std::path::PathBuf);
+    pub struct TempDir(pub std::path::PathBuf);
 
     impl TempDir {
-        pub(crate) fn new(name: &str) -> TempDir {
+        pub fn new(name: &str) -> TempDir {
             let dir = std::env::temp_dir().join(format!("vk-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -516,7 +516,7 @@ pub(crate) mod testutil {
 
     /// A socket at `path` where each connection gets a fake agent running `respond`, as a
     /// guest agent reached through a relay that may drop a connection.
-    pub(crate) fn agent_socket(
+    pub fn agent_socket(
         path: &Path,
         respond: impl Fn(&serde_json::Value) -> Vec<u8> + Send + Sync + 'static,
     ) {
@@ -531,16 +531,14 @@ pub(crate) mod testutil {
     }
 
     /// What qemu-ga answers `guest-sync-delimited` with.
-    pub(crate) fn synced(request: &serde_json::Value) -> Vec<u8> {
+    pub fn synced(request: &serde_json::Value) -> Vec<u8> {
         let mut reply = vec![0xff];
         reply.extend(format!("{{\"return\": {}}}\n", request["arguments"]["id"]).bytes());
         reply
     }
 
     /// A [`Client`] on one end of a socketpair whose other end runs `respond` as the agent.
-    pub(crate) fn client(
-        respond: impl Fn(&serde_json::Value) -> Vec<u8> + Send + 'static,
-    ) -> Client {
+    pub fn client(respond: impl Fn(&serde_json::Value) -> Vec<u8> + Send + 'static) -> Client {
         let (port, stream) = UnixStream::pair().unwrap();
         fake_agent(port, respond);
         let mut client = Client {

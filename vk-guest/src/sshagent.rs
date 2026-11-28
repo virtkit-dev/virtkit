@@ -92,7 +92,7 @@ fn parse_identities(answer: &[u8]) -> Result<Vec<Identity>> {
 /// Upper bound on guest connections the ssh-agent forward (filtered or not) relays
 /// concurrently. Each holds a thread here and a connection to the user's agent; an ssh client
 /// uses one at a time.
-pub(crate) const MAX_CLIENTS: usize = 32;
+pub const MAX_CLIENTS: usize = 32;
 
 /// Whether a connection past [`MAX_CLIENTS`] has been reported (once per process).
 static REJECTION_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -250,7 +250,7 @@ fn put_string(out: &mut Vec<u8>, s: &[u8]) {
 }
 
 /// Encode bytes as standard base64 with `=` padding.
-pub(crate) fn b64_encode(bytes: &[u8]) -> String {
+pub fn b64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -277,7 +277,7 @@ pub(crate) fn b64_encode(bytes: &[u8]) -> String {
 }
 
 /// Decode standard base64 (with optional `=` padding); `None` on any invalid input.
-pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),

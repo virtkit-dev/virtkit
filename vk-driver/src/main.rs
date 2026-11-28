@@ -54,10 +54,8 @@ mod oomkills;
 mod ova;
 mod pipeline;
 mod publish;
-mod qga;
 mod registry;
 mod regproxy;
-mod relay;
 mod run;
 mod rundirs;
 mod schedule;
@@ -66,9 +64,7 @@ mod sharedcache;
 mod shutdown;
 mod snapshot;
 mod source;
-mod sshagent;
 mod sshclient;
-mod sshconf;
 mod switch;
 #[cfg(test)]
 use vk_testchild as testchild;
@@ -86,8 +82,6 @@ mod vms;
 mod vmstate;
 mod winbuild;
 mod wincache;
-mod wineval;
-mod winexec;
 mod winiso;
 mod winsvc;
 mod wintap;
@@ -95,6 +89,8 @@ mod workloads;
 
 // Resource accounting and the atop recordings, reachable as `crate::usage` and so on.
 use vk_accounting::{admit, atop_report, atop_view, atoplog, checkout, numa, sites, timing, usage};
+// The guest agent clients and the ssh-agent forward, reachable as `crate::qga` and so on.
+use vk_guest::{qga, relay, sshagent, sshconf, wineval, winexec};
 // The host-side plumbing, reachable as `crate::spawn` and so on.
 use vk_host::{
     activity, blockrt, cachelock, consolelog, detach, exec, hostpolicy, jobevents, outrelay, prio,

@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 21 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 22 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -57,6 +57,10 @@ The edition 2024 workspace in `Cargo.toml` has 21 members, including the benchma
   memory and disk usage, NUMA placement, CI job admission against the host's memory and
   disk, the shared checkout cache, the external sites jobs reach, the timing breakdown, and
   a job's recorded atop samples (`vk atop` report and panel).
+- **`vk-guest/`** — the host's side of agents `vk` did not put in a guest: qemu-ga, the
+  agent of a Windows guest, with the boot child's relay sharing its port, and `vk exec`,
+  `vk cp` and the evaluation lifetime through it; and the ssh-agent forward, filtered to the
+  keys of chosen `~/.ssh/config` hosts.
 - **`vk-agent/`** — the guest PID 1 / agent (depends on `vk-core`): brings a systemd-less
   guest up (mounts, networking, hostname, virtio-fs, optional SSH) and serves an exec
   channel over `vsock` so the host can run commands inside the VM.

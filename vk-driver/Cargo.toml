@@ -23,6 +23,8 @@ vk-fs = { path = "../vk-fs" }
 vk-host = { path = "../vk-host" }
 # resource accounting: usage, NUMA placement, admission, the atop recordings
 vk-accounting = { path = "../vk-accounting" }
+# qemu-ga and the Windows exec over it, the filtered ssh-agent forward
+vk-guest = { path = "../vk-guest" }
 # disk image formats: qcow2 and `.vk_ro_img`, ext4, GPT, ISO 9660, VMDK, cpio initramfs
 vk-disk = { path = "../vk-disk" }
 # the content-addressed OCI store + helpers, shared with the standalone vk-registry
@@ -94,6 +96,8 @@ vk-testchild = { path = "../vk-testchild" }
 vk-host = { path = "../vk-host", features = ["test-util"] }
 # Synthetic atop logs (`atoplog::synthetic_log`).
 vk-accounting = { path = "../vk-accounting", features = ["test-util"] }
+# qga's fake guest agent (`qga::testutil`).
+vk-guest = { path = "../vk-guest", features = ["test-util"] }
 # ext4 fix-ups only tests use (`set_uuid`, `has_journal`).
 vk-disk = { path = "../vk-disk", features = ["test-util"] }
 # Writes the BCJ-filtered xz payloads the kernel extraction tests decode.

@@ -117,7 +117,7 @@ fn activate_script() -> String {
 /// Activate Windows online. An already licensed evaluation keeps its original expiry.
 /// Warn if the script detects an earlier activation. `allowlist` enables network guidance
 /// for activation errors on a restricted build network.
-pub(crate) fn activate(ga: &mut Client, allowlist: bool) -> Result<()> {
+pub fn activate(ga: &mut Client, allowlist: bool) -> Result<()> {
     let mut out = Bounded::within(ACTIVATE_TIMEOUT + ACTIVATE_MARGIN);
     let code = crate::winexec::powershell_output(ga, &activate_script(), &mut out)
         .context("activating Windows online")?;
@@ -149,7 +149,7 @@ fn activated_earlier(code: i32, said: &str, allowlist: bool) -> Result<bool> {
 }
 
 /// Tell that Windows could not be asked, and why.
-pub(crate) fn warn_unread(e: &anyhow::Error) {
+pub fn warn_unread(e: &anyhow::Error) {
     eprintln!(
         "virtkit: warning: could not read Windows' licensing ({e:#}); \
          the bundle records no evaluation end"
@@ -160,7 +160,7 @@ pub(crate) fn warn_unread(e: &anyhow::Error) {
 /// recorded in a bundle's layer record. Empty for a generalized image, one activated for good
 /// (retail, volume, KMS), or when Windows could not be asked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Evaluation {
+pub struct Evaluation {
     /// An activated evaluation: when it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_expires: Option<u64>,
@@ -189,7 +189,7 @@ impl Evaluation {
     }
 
     /// The warning a run of the image gives at `now`, if any.
-    pub(crate) fn warning(&self, now: u64) -> Option<String> {
+    pub fn warning(&self, now: u64) -> Option<String> {
         if let Some(end) = self.eval_expires
             && end < now.saturating_add(EVAL_WARN_BEFORE)
         {
@@ -224,7 +224,7 @@ fn date(secs: u64) -> String {
 
 /// Ask Windows behind `ga` how long it keeps working, within [`QUERY_TIMEOUT`]. On failure,
 /// warn and return None: the image records nothing.
-pub(crate) fn query(ga: &mut Client) -> Option<Evaluation> {
+pub fn query(ga: &mut Client) -> Option<Evaluation> {
     match ask(ga) {
         Ok(evaluation) => Some(evaluation),
         Err(e) => {

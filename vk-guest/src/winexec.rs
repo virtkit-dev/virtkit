@@ -221,7 +221,7 @@ pub fn check_command(argv: &[String], dir: Option<&str>) -> Result<()> {
 }
 
 /// Refuse a command line or working directory a batch file cannot carry.
-pub(crate) fn check_line(command_line: &str, dir: Option<&str>) -> Result<()> {
+pub fn check_line(command_line: &str, dir: Option<&str>) -> Result<()> {
     if command_line.contains(['\r', '\n']) {
         bail!("{command_line:?}: a Windows guest's command line cannot hold newlines");
     }
@@ -238,13 +238,13 @@ fn check_dir(dir: Option<&str>, what: &str) -> Result<()> {
 }
 
 /// Write `bytes` to the guest file `path`, creating or truncating it.
-pub(crate) fn put(ga: &mut Client, path: &str, bytes: &[u8]) -> Result<()> {
+pub fn put(ga: &mut Client, path: &str, bytes: &[u8]) -> Result<()> {
     write_from(ga, path, bytes).map(drop)
 }
 
 /// Write what `src` holds to the guest file `path`, creating or truncating it, one
 /// [`CHUNK`] at a time; returns the bytes written.
-pub(crate) fn write_from(ga: &mut Client, path: &str, mut src: impl Read) -> Result<u64> {
+pub fn write_from(ga: &mut Client, path: &str, mut src: impl Read) -> Result<u64> {
     let handle = ga
         .file_open(path, "wb")
         .with_context(|| format!("opening {path} for writing in the guest"))?;
@@ -280,13 +280,13 @@ fn open_if_present(ga: &mut Client, path: &str) -> Result<Option<i64>> {
 /// Run `cmd.exe /d /v:off /c <words>` and wait for it, for vk's own housekeeping. Each word
 /// goes as its own argument and must need no quoting (qemu-ga's quoting is not cmd.exe's):
 /// vk's paths under [`RUN_DIR`] have no blanks.
-pub(crate) fn cmd(ga: &mut Client, words: &[&str]) -> Result<i32> {
+pub fn cmd(ga: &mut Client, words: &[&str]) -> Result<i32> {
     run_program(ga, "cmd.exe", &[&["/d", "/v:off", "/c"], words].concat())
 }
 
 /// Run the guest program `path` with `args` and wait for it; returns its exit code. qemu-ga
 /// quotes each argument, so no shell sees them.
-pub(crate) fn run_program(ga: &mut Client, path: &str, args: &[&str]) -> Result<i32> {
+pub fn run_program(ga: &mut Client, path: &str, args: &[&str]) -> Result<i32> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let pid = ga.exec(path, &args, false)?;
     loop {
@@ -302,13 +302,9 @@ pub(crate) fn run_program(ga: &mut Client, path: &str, args: &[&str]) -> Result<
 /// file, but straight under cmd.exe, its output dropped: no PowerShell wrapper to wait for.
 /// Returns its pid, waiting at most `timeout` for the agent to start it, and the batch file,
 /// which deletes itself as it ends.
-pub(crate) fn start_line(
-    ga: &mut Client,
-    command_line: &str,
-    timeout: Duration,
-) -> Result<(i64, String)> {
+pub fn start_line(ga: &mut Client, command_line: &str, timeout: Duration) -> Result<(i64, String)> {
     check_line(command_line, None)?;
-    let bat = format!(r"{RUN_DIR}\{}.cmd", crate::scratch::random_nonce()?);
+    let bat = format!(r"{RUN_DIR}\{}.cmd", vk_host::scratch::random_nonce()?);
     put_run_file(ga, &bat, script(command_line, &[], None, None).as_bytes())?;
     let args = ["/d", "/v:off", "/c", &bat].map(String::from);
     let pid = ga.exec_within("cmd.exe", &args, timeout)?;
@@ -332,7 +328,7 @@ fn put_run_file(ga: &mut Client, path: &str, body: &[u8]) -> Result<()> {
 /// its output with each line prefixed by `what`. Write the script as a `.ps1` under [`RUN_DIR`]
 /// and delete it afterward: a command line would cap it at cmd's 8191 characters. Only SYSTEM
 /// and administrators can read the file; a fixed-size [`run_ps1_command_line`] runs it.
-pub(crate) fn powershell(ga: &mut Client, script: &str, what: &str) -> Result<i32> {
+pub fn powershell(ga: &mut Client, script: &str, what: &str) -> Result<i32> {
     let mut out = Vec::new();
     let code = powershell_output(ga, script, &mut out)?;
     if code != 0 {
@@ -345,12 +341,8 @@ pub(crate) fn powershell(ga: &mut Client, script: &str, what: &str) -> Result<i3
 
 /// Run PowerShell `script` as [`powershell`] does, stream its output to `out`, and return its
 /// exit code.
-pub(crate) fn powershell_output(
-    ga: &mut Client,
-    script: &str,
-    out: &mut impl Write,
-) -> Result<i32> {
-    let path = format!(r"{RUN_DIR}\{}.ps1", crate::scratch::random_nonce()?);
+pub fn powershell_output(ga: &mut Client, script: &str, out: &mut impl Write) -> Result<i32> {
+    let path = format!(r"{RUN_DIR}\{}.ps1", vk_host::scratch::random_nonce()?);
     // With a BOM: without one, Windows PowerShell reads the file in the ANSI code page.
     put_run_file(ga, &path, format!("\u{feff}{script}").as_bytes())?;
     let ran = exec_command_line(ga, &run_ps1_command_line(&path), &[], None, false, out);
@@ -377,14 +369,14 @@ const RESTART_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// The exit code of a command that has started Windows restarting
 /// (`ERROR_SUCCESS_REBOOT_INITIATED`).
-pub(crate) const RESTART_INITIATED: i32 = 1641;
+pub const RESTART_INITIATED: i32 = 1641;
 
 /// Restart the guest through `ga`, after a command that exited `code`, and wait until its agent
 /// stops answering, so that the next connection reaches the agent of the restarted guest rather
 /// than syncing with this one; `running` tells whether the guest is still up. After
 /// [`RESTART_INITIATED`], Windows is restarting already: its agent may refuse the restart asked
 /// on top, which is no failure.
-pub(crate) fn restart(ga: &mut Client, code: i32, running: &mut dyn FnMut() -> bool) -> Result<()> {
+pub fn restart(ga: &mut Client, code: i32, running: &mut dyn FnMut() -> bool) -> Result<()> {
     let asked = ga.exec("shutdown.exe", &["/r", "/t", "0"].map(String::from), false);
     if code != RESTART_INITIATED {
         asked?;
@@ -463,7 +455,7 @@ fn run_line(
     background: bool,
     out: &mut impl Write,
 ) -> Result<i32> {
-    let base = format!(r"{RUN_DIR}\{}", crate::scratch::random_nonce()?);
+    let base = format!(r"{RUN_DIR}\{}", vk_host::scratch::random_nonce()?);
     let log = format!("{base}.log");
     let body = script(command_line, env, dir, background.then_some(log.as_str()));
     match run(ga, &base, body.as_bytes(), background, out) {

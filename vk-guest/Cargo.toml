@@ -1,0 +1,21 @@
+[package]
+name = "vk-guest"
+description = "Host side of a guest's agents: qemu-ga, Windows exec, the ssh-agent forward"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# qga's fake guest agent and fixtures (`qga::testutil`), for vk-driver's tests.
+test-util = []
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vk-core = { path = "../vk-core" }
+vk-host = { path = "../vk-host" }
