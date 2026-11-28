@@ -280,6 +280,8 @@ struct State {
     /// The last [`step`]'s [`ArbitrationView`]s after [`ArbitrationView::settled`].
     /// Changes wake the live updates of a GitLab server's page, where runners show.
     arbitration_shown: HashMap<(String, u64), ArbitrationView>,
+    /// Waits ended since the last [`step`] counted them into the placement-wait history.
+    waits_ended: Vec<crate::history::Ended>,
     /// Finished jobs not settled whose final row the database holds and memory no longer does,
     /// by ID: what [`notices`] tells of them until they are settled or expire.
     stored: HashMap<String, StoredJob>,
@@ -745,6 +747,8 @@ struct LiveJob {
     reservation: Option<String>,
     /// Placed by then, or ended [`FailureClass::NoCapacity`].
     deadline: Instant,
+    /// When it was queued; for one recovered after a restart, when it was recovered.
+    queued: Instant,
     /// Nodes that refused it since the round of offers began.
     tried: HashSet<String>,
     /// When the last node it could go to refused it.
@@ -1417,6 +1421,7 @@ async fn on_held(hub: &Hub, node: &str, held: Held) -> Result<Vec<HubJobMsg>> {
         let named: HashSet<String> = held.jobs.iter().map(|j| j.job.clone()).collect();
         let mut unknown = Vec::new();
         let mut disowned = HashSet::new();
+        let mut accepted = Vec::new();
         for j in held.jobs {
             let Some(job) = (state.jobs.get_mut(&j.job)).filter(|x| x.node() == Some(node)) else {
                 if !j.finished {
@@ -1428,6 +1433,9 @@ async fn on_held(hub: &Hub, node: &str, held: Held) -> Result<Vec<HubJobMsg>> {
             let before = job.row.clone();
             let now = crate::now_secs();
             // Journaled: accepted, whatever answer was lost.
+            if job.row.state == JobState::Starting {
+                accepted.push((j.job.clone(), job.queued.elapsed()));
+            }
             if job.row.state != JobState::Running {
                 job.row.state = JobState::Running;
                 job.row.started_at.get_or_insert(now);
@@ -1484,6 +1492,9 @@ async fn on_held(hub: &Hub, node: &str, held: Held) -> Result<Vec<HubJobMsg>> {
             ) {
                 writes.push((id, w.0, w.1));
             }
+        }
+        for (job, waited) in accepted {
+            wait_ended(&mut state, format!("job/{job}"), true, waited);
         }
         if disowned.is_empty() {
             state.disowned.remove(node);
@@ -1548,7 +1559,8 @@ fn on_offer_reply(hub: &Hub, node: &str, id: &str, reply: OfferReply) -> Vec<Hub
         _ => Vec::new(),
     };
     if accepted
-        && let Some(ticket) = ticket.and_then(|t| state.tickets.get_mut(&t))
+        && let Some(t) = ticket
+        && let Some(ticket) = state.tickets.get_mut(&t)
         && let TicketPhase::Offering { reservation, since } = &ticket.phase
         && reservation == id
     {
@@ -1556,6 +1568,9 @@ fn on_offer_reply(hub: &Hub, node: &str, id: &str, reply: OfferReply) -> Vec<Hub
             reservation: id.to_owned(),
             accepted: *since,
         };
+        // Its wait ends once the node accepts the room offered.
+        let waited = ticket.created.elapsed();
+        wait_ended(&mut state, format!("request/{t}"), true, waited);
     }
     result
 }
@@ -1675,6 +1690,7 @@ async fn on_job_state(hub: &Hub, node: &str, id: &str, run: RunState) -> Result<
             .then(|| job.image_key.clone())
             .flatten();
         let row = &mut job.row;
+        let starting = row.state == JobState::Starting;
         let mut events = Vec::new();
         match run {
             RunState::Accepted => {
@@ -1728,6 +1744,11 @@ async fn on_job_state(hub: &Hub, node: &str, id: &str, run: RunState) -> Result<
         }
         row.revision = row.revision.saturating_add(1);
         let write = (row.clone(), events);
+        // Its wait ends once its node accepts it.
+        if starting && row.state == JobState::Running {
+            let waited = job.queued.elapsed();
+            wait_ended(&mut state, format!("job/{id}"), true, waited);
+        }
         if let Some(key) = warmed {
             warm_touch(&mut state, key, node, crate::now_secs());
         }
@@ -2858,6 +2879,22 @@ pub fn poll_ticket(
     }))
 }
 
+/// Count the wait of request `id` as run out of time, if it still waits for room or for a
+/// node's answer: its client stops waiting.
+pub fn ticket_timed_out(hub: &Hub, id: &str) {
+    let mut state = hub.dispatch.lock();
+    let Some(ticket) = state.tickets.get(id) else {
+        return;
+    };
+    if matches!(
+        ticket.phase,
+        TicketPhase::Waiting | TicketPhase::Offering { .. }
+    ) {
+        let waited = ticket.created.elapsed();
+        wait_ended(&mut state, format!("request/{id}"), false, waited);
+    }
+}
+
 pub fn cancel_ticket(hub: &Hub, principal: &ApiPrincipal, id: &str) -> Result<(), ApiError> {
     let mut state = hub.dispatch.lock();
     if state.pending_admissions.contains(id) {
@@ -3611,6 +3648,7 @@ pub fn admit(
             spec: Some(Arc::new(spec)),
             reservation,
             deadline: Instant::now() + place_within,
+            queued: Instant::now(),
             tried: HashSet::new(),
             round_ended: None,
             blocked: None,
@@ -3966,6 +4004,7 @@ pub async fn recover(hub: &Hub) -> Result<()> {
                     spec: None,
                     reservation: None,
                     deadline: Instant::now(),
+                    queued: Instant::now(),
                     tried: HashSet::new(),
                     round_ended: None,
                     blocked: None,
@@ -3992,6 +4031,7 @@ pub async fn recover(hub: &Hub) -> Result<()> {
                 spec: None,
                 reservation: None,
                 deadline: Instant::now(),
+                queued: Instant::now(),
                 tried: HashSet::new(),
                 round_ended: None,
                 blocked: None,
@@ -4379,6 +4419,7 @@ async fn step(hub: &Hub) -> Result<()> {
     let mut moved = false;
     let admission_changes;
     let arbitration_changed;
+    let (waits, ended);
     {
         let mut state = hub.dispatch.lock();
         retire_finished_jobs(&mut state);
@@ -4466,6 +4507,10 @@ async fn step(hub: &Hub) -> Result<()> {
                 Some(why) => format!("no node took it within its placement window ({why})"),
                 None => "no node took it within its placement window".to_string(),
             };
+            // Expired on its first pass, it was never counted waiting.
+            let work = wait_work(&policy, &job_lane(&job.row), &job.row.placement, false);
+            let waited = waited(job);
+            ended_where(&mut state, format!("job/{id}"), Some(work), false, waited);
             if let Some(w) = finish(
                 &mut state,
                 &id,
@@ -4476,6 +4521,8 @@ async fn step(hub: &Hub) -> Result<()> {
             }
         }
         admission_changes = state.admission_changes.clone();
+        waits = hub.history.is_some().then(|| waiting(&state, &policy, now));
+        ended = std::mem::take(&mut state.waits_ended);
         // What a server's page shows of arbitration, in O(tickets + jobs) as the pass itself.
         let mut shown = arbitration_views(&state, now);
         shown.values_mut().for_each(|view| *view = view.settled());
@@ -4486,6 +4533,14 @@ async fn step(hub: &Hub) -> Result<()> {
     }
     if arbitration_changed {
         hub.arbitration_changed();
+    }
+    if let (Some(history), Some(waits)) = (&hub.history, waits) {
+        history.waiting(
+            Instant::now().into_std(),
+            crate::history::now_ms(),
+            &waits,
+            &ended,
+        );
     }
     if !admission_changes.is_empty() {
         let changes = admission_changes.clone();
@@ -4506,6 +4561,122 @@ async fn step(hub: &Hub) -> Result<()> {
         hub.dispatch.bump();
     }
     schedule_result
+}
+
+/// `lane`'s work of `placement`, a request's or a queued job's, as the placement-wait history
+/// counts it: where it may go, by the pool its placement names or else by its lane.
+fn wait_work(
+    policy: &crate::policy::Policy,
+    lane: &crate::policy::LaneId,
+    placement: &Placement,
+    request: bool,
+) -> crate::history::Work {
+    use crate::history::Scope;
+    let (scope, named) = if !placement.pool.is_empty() {
+        (Scope::Pools, vec![placement.pool.clone()])
+    } else {
+        match policy.lane(lane) {
+            None => (Scope::Other, Vec::new()),
+            Some(l) if l.selects_nothing() => (Scope::Nothing, Vec::new()),
+            Some(l) if !l.selects() => (Scope::Any, Vec::new()),
+            Some(l) => (Scope::Pools, l.pools.clone()),
+        }
+    };
+    // A node's own pool is no pool of the fleet's.
+    let mut pools: Vec<String> = (named.iter())
+        .filter(|p| crate::store::valid_name(p))
+        .cloned()
+        .collect();
+    pools.sort();
+    pools.dedup();
+    let mut scope = scope;
+    if pools.len() != named.len() || pools.len() > crate::history::waits::MAX_POOLS {
+        scope = Scope::Other;
+    }
+    if pools.len() > crate::history::waits::MAX_POOLS {
+        pools.clear();
+    }
+    crate::history::Work {
+        lane: lane.param(),
+        scope,
+        pools,
+        request,
+    }
+}
+
+/// How long queued job `job` has waited.
+fn waited(job: &LiveJob) -> Duration {
+    job.queued.elapsed()
+}
+
+/// The requests and queued jobs waiting in `state` at `now`, those offered to a node too, as
+/// the placement-wait history counts them.
+fn waiting(
+    state: &State,
+    policy: &crate::policy::Policy,
+    now: Instant,
+) -> Vec<crate::history::Waiter> {
+    // Work of one lane and pool alike, as counted once this pass.
+    type Key = (crate::policy::LaneId, String, bool);
+    let mut works: HashMap<Key, crate::history::Work> = HashMap::new();
+    let mut work = |lane: &crate::policy::LaneId, placement: &Placement, request: bool| {
+        (works.entry((lane.clone(), placement.pool.clone(), request)))
+            .or_insert_with(|| wait_work(policy, lane, placement, request))
+            .clone()
+    };
+    let mut out = Vec::new();
+    for (id, t) in &state.tickets {
+        let reason = match t.phase {
+            TicketPhase::Waiting => Some(scheduler::reason(t.blocked, t.short)),
+            TicketPhase::Offering { .. } => None,
+            _ => continue,
+        };
+        out.push(crate::history::Waiter {
+            id: format!("request/{id}"),
+            work: work(&t.identity.lane, &t.placement, true),
+            reason,
+            waited: now.saturating_duration_since(t.created),
+        });
+    }
+    for (id, j) in &state.jobs {
+        let reason = match j.row.state {
+            JobState::Queued if j.row.cancel.is_none() => {
+                Some(scheduler::reason(j.blocked, j.short))
+            }
+            JobState::Starting => None,
+            _ => continue,
+        };
+        out.push(crate::history::Waiter {
+            id: format!("job/{id}"),
+            work: work(&job_lane(&j.row), &j.row.placement, false),
+            reason,
+            waited: now.saturating_duration_since(j.queued),
+        });
+    }
+    out
+}
+
+/// Count work `id`'s wait as ended, placed or not, after `waited`, in the placement-wait
+/// history.
+fn wait_ended(state: &mut State, id: String, placed: bool, waited: Duration) {
+    ended_where(state, id, None, placed, waited);
+}
+
+/// [`wait_ended`], of work where `work` says, if it was never counted waiting.
+fn ended_where(
+    state: &mut State,
+    id: String,
+    work: Option<crate::history::Work>,
+    placed: bool,
+    waited: Duration,
+) {
+    (state.waits_ended).push(crate::history::Ended {
+        id,
+        work,
+        placed,
+        waited,
+        at: Instant::now().into_std(),
+    });
 }
 
 /// What [`place`] reads of the database, once per pass of [`step`].
@@ -6182,6 +6353,7 @@ mod tests {
             spec: None,
             reservation: None,
             deadline: Instant::now(),
+            queued: Instant::now(),
             tried: HashSet::new(),
             round_ended: None,
             blocked: None,

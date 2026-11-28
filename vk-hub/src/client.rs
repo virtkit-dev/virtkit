@@ -925,6 +925,9 @@ async fn reserve(
             break grant;
         }
         if Instant::now() >= deadline || hub.dispatch.requests_ended() {
+            if !hub.dispatch.requests_ended() {
+                jobs::ticket_timed_out(hub, &ticket);
+            }
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::NoCapacity,

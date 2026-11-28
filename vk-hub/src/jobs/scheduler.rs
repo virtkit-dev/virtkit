@@ -57,6 +57,40 @@ const HELD: &str = "capacity policy awaiting activation";
 /// keeps for production.
 pub(super) const PRODUCTION_HEADROOM: &str = "production headroom";
 
+/// Why work waits: its lane, its relay or its runner holds its most slots.
+const LANE_FULL: &str = "lane at max slots";
+const RELAY_FULL: &str = "relay concurrent limit";
+const RUNNER_FULL: &str = "runner limit";
+
+/// Why a request waits: its runner's last request found no job or failed, the shared probe
+/// budget is spent, or its runner probes already.
+const BACKOFF: &str = "backoff";
+const PROBE_BUDGET: &str = "shared probe budget";
+const PROBING: &str = "runner already probing";
+
+/// Why a request waits: other work went first this pass, or normal work is owed a turn.
+const LANE_SHARE: &str = "waiting for lane share";
+const TURN_OWED: &str = "normal turn owed";
+
+/// The class the placement-wait history counts work waiting for `blocked` in, given what the
+/// nodes lacked, `short`; work not passed over yet waits for its turn.
+pub(crate) fn reason(blocked: Option<&str>, short: Option<Short>) -> crate::history::Reason {
+    use crate::history::Reason;
+    match (blocked, short) {
+        (None | Some(NO_FITTING_NODE), Some(short)) => match short {
+            Short::Memory => Reason::Memory,
+            Short::Cpus => Reason::Cpus,
+            Short::Disk => Reason::Disk,
+            Short::Jobs => Reason::Limit,
+            Short::Closed => Reason::NoNode,
+        },
+        (Some(LANE_NODES | LANE_EMPTY), _) => Reason::NoNode,
+        (Some(LANE_FULL | RELAY_FULL | RUNNER_FULL | PRODUCTION_HEADROOM), _) => Reason::Limit,
+        (None | Some(LANE_SHARE | TURN_OWED | BACKOFF | PROBE_BUDGET | PROBING), _) => Reason::Turn,
+        (Some(_), _) => Reason::Other,
+    }
+}
+
 /// Fleet room reserved by the policy's headroom entries for [`admission_node`]. Read on the
 /// first normal admission and cached until the next placement changes it ([`Kept::new`] again).
 pub(super) struct Kept<'a> {
@@ -1089,11 +1123,11 @@ fn arbitrate(
             };
             let load = loads.lane_load(&ticket.identity.lane);
             if lane.max_slots.is_some_and(|max| load >= u64::from(max)) {
-                blocked(state, id, "lane at max slots");
+                blocked(state, id, LANE_FULL);
                 continue;
             }
             if loads.relay_load(relays, &ticket.key) >= u64::from(ticket.identity.concurrent) {
-                blocked(state, id, "relay concurrent limit");
+                blocked(state, id, RELAY_FULL);
                 continue;
             }
             if let Some(runner) = &ticket.identity.runner
@@ -1101,7 +1135,7 @@ fn arbitrate(
                     loads.runner_load(relays, &ticket.key, runner) >= u64::from(limit)
                 })
             {
-                blocked(state, id, "runner limit");
+                blocked(state, id, RUNNER_FULL);
                 continue;
             }
             let demand_key = ticket
@@ -1115,7 +1149,7 @@ fn arbitrate(
                 .and_then(|d| d.backoff_until)
                 .is_some_and(|until| now < until)
             {
-                blocked(state, id, "backoff");
+                blocked(state, id, BACKOFF);
                 continue;
             }
             let probe = demand_key.is_some()
@@ -1124,7 +1158,7 @@ fn arbitrate(
                     .is_some_and(|until| now < until);
             let last_probe = demand.and_then(|d| d.last_probe);
             if probe && loads.probes >= probe_limit {
-                blocked(state, id, "shared probe budget");
+                blocked(state, id, PROBE_BUDGET);
                 continue;
             }
             if probe
@@ -1132,7 +1166,7 @@ fn arbitrate(
                     .as_ref()
                     .is_some_and(|key| loads.probing.contains(key))
             {
-                blocked(state, id, "runner already probing");
+                blocked(state, id, PROBING);
                 continue;
             }
             if lane.selects_nothing() {
@@ -1175,7 +1209,7 @@ fn arbitrate(
             let lane_probe = probe
                 .then(|| state.lane_probe.get(&ticket.identity.lane).copied())
                 .flatten();
-            blocked(state, id, "waiting for lane share");
+            blocked(state, id, LANE_SHARE);
             eligible.push(Candidate {
                 id: id.clone(),
                 lane: ticket.identity.lane.clone(),
@@ -1257,7 +1291,7 @@ fn arbitrate(
                         .and_then(|l| l.max_slots)
                         .is_some_and(|max| load >= u64::from(max)) =>
                     {
-                        Some("lane at max slots")
+                        Some(LANE_FULL)
                     }
                     None => None,
                     Some(None) => Some("its relay's inventory is unknown"),
@@ -1265,7 +1299,7 @@ fn arbitrate(
                         if loads.relay_load(relays, &row.key)
                             >= u64::from(inventory.concurrent) =>
                     {
-                        Some("relay concurrent limit")
+                        Some(RELAY_FULL)
                     }
                     Some(Some(inventory)) => match identity.and_then(|i| i.runner_id) {
                         None => None,
@@ -1281,7 +1315,7 @@ fn arbitrate(
                                         >= u64::from(limit)
                                 }) =>
                             {
-                                Some("runner limit")
+                                Some(RUNNER_FULL)
                             }
                             Some(_) => None,
                         },
@@ -1435,7 +1469,7 @@ fn arbitrate(
                 .map(|e| e.id.clone())
                 .collect();
             for id in passed {
-                blocked(state, &id, "normal turn owed");
+                blocked(state, &id, TURN_OWED);
             }
         }
         placed += 1;
@@ -1553,6 +1587,38 @@ fn arbitrate(
 mod tests {
     use super::*;
     use crate::policy::Class;
+
+    #[test]
+    fn each_reason_counts_in_its_class() {
+        use crate::history::Reason;
+        for (blocked, short, class) in [
+            (None, Some(Short::Memory), Reason::Memory),
+            (Some(NO_FITTING_NODE), Some(Short::Cpus), Reason::Cpus),
+            (None, Some(Short::Disk), Reason::Disk),
+            (None, Some(Short::Jobs), Reason::Limit),
+            (None, Some(Short::Closed), Reason::NoNode),
+            (Some(LANE_NODES), None, Reason::NoNode),
+            (Some(LANE_EMPTY), None, Reason::NoNode),
+            (Some(LANE_FULL), None, Reason::Limit),
+            (Some(RELAY_FULL), None, Reason::Limit),
+            (Some(RUNNER_FULL), None, Reason::Limit),
+            (Some(PRODUCTION_HEADROOM), None, Reason::Limit),
+            (Some(LANE_SHARE), None, Reason::Turn),
+            (Some(TURN_OWED), None, Reason::Turn),
+            (Some(BACKOFF), None, Reason::Turn),
+            (Some(PROBE_BUDGET), None, Reason::Turn),
+            (Some(PROBING), None, Reason::Turn),
+            (None, None, Reason::Turn),
+            // Refused by the nodes with room: asked again after a pause.
+            (Some(NO_FITTING_NODE), None, Reason::Other),
+            (Some(HELD), None, Reason::Other),
+            (Some(DELISTED), None, Reason::Other),
+            // A policy reason wins over what the nodes lack.
+            (Some(LANE_FULL), Some(Short::Memory), Reason::Limit),
+        ] {
+            assert_eq!(reason(blocked, short), class, "{blocked:?} {short:?}");
+        }
+    }
 
     fn candidate(class: Class, probe: bool, reserved: bool) -> Candidate {
         Candidate {

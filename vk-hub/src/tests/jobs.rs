@@ -3548,6 +3548,64 @@ async fn a_lost_node_loses_its_job_and_is_told_to_cancel_it_when_back() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A queued job's wait counts from its submission until its node accepts it, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_s_wait_counts_until_its_node_accepts_it() {
+    use crate::history::{History, Store};
+    let dir = scratch("waits");
+    let history = History::start(Store::memory(), crate::history::now_ms()).unwrap();
+    let kept = history.clone();
+    let db = Arc::new(Db::open_memory().unwrap());
+    let (addr, hub) = serve_hub_with(db, &dir, Duration::from_secs(60), move |hub| {
+        hub.with_history(kept)
+    })
+    .await;
+    let key = jobs_key(&hub);
+    let submitted = std::time::Instant::now();
+    let resp = api(
+        addr,
+        "POST",
+        "/v1/jobs",
+        Some(&key),
+        Some(job_body(1, None, 30)),
+    )
+    .await;
+    let view: JobView = resp.json();
+    // No node: it waits.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut node = ready_node(addr, &hub, 8192).await;
+    let HubJobMsg::Start(_) = node.job().await else {
+        panic!("expected a start");
+    };
+    // Sent, it waits on until its node accepts it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    node.send(NodeJobMsg::Job {
+        job: view.id.clone(),
+        state: RunState::Accepted,
+    });
+    view_until(addr, &key, &view.id, |v| v.state == JobState::Running).await;
+    let waited = submitted.elapsed();
+    let jobs = || {
+        let mut sum = crate::history::waits::Kind::default();
+        for (_, w) in history.open_waits() {
+            for l in &w.lanes {
+                sum.absorb(&l.kinds.jobs);
+            }
+        }
+        sum
+    };
+    wait_until(|| jobs().placed == 1).await;
+    // Later passes count it no more.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let k = jobs();
+    let ms: u64 = k.ms.iter().sum();
+    assert_eq!((k.placed, k.timed_out, k.ended_count()), (1, 0, 1));
+    let waited = u64::try_from(waited.as_millis()).unwrap();
+    assert!((1_900..=waited + 1_100).contains(&ms), "{ms} of {waited}");
+    assert!(k.longest_ms >= 1_900 && k.longest_ms <= waited, "{k:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_is_placed_again_only_while_no_node_can_have_started_it() {
     let dir = scratch("replace");

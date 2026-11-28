@@ -1,6 +1,6 @@
 //! The usage history file: a [`redb`] database beside the hub's, of [`Bucket`] rows keyed by
 //! period and node, so each period's rows of every node are written together at the end of
-//! its tier's table.
+//! its tier's table, and of each period's [`Waits`] row in a table of their own.
 //!
 //! Three tiers: [`MINUTES`] for two days, [`QUARTERS`] of an hour for 30 days and
 //! [`SIX_HOURS`] for two years. A coarser bucket is the sum of the finer rows of its period,
@@ -24,6 +24,7 @@ use redb::{
 };
 
 use super::bucket::{Bucket, MAX_STANDINGS};
+use super::waits::Waits;
 
 /// Key: node ID. Value: its number in the file, and the last minute since the epoch written
 /// for it.
@@ -41,6 +42,8 @@ pub(crate) struct Tier {
     pub(crate) keep: u32,
     /// Key: (period start in minutes since the epoch, node number). Value: a [`Bucket`] row.
     table: TableDefinition<'static, (u32, u32), &'static [u8]>,
+    /// Key: period start in minutes since the epoch. Value: a [`Waits`] row.
+    waits: TableDefinition<'static, u32, &'static [u8]>,
 }
 
 const DAY: u32 = 24 * 60;
@@ -49,18 +52,21 @@ pub(crate) const MINUTES: Tier = Tier {
     minutes: 1,
     keep: 2 * DAY,
     table: TableDefinition::new("minutes"),
+    waits: TableDefinition::new("waits_minutes"),
 };
 
 pub(crate) const QUARTERS: Tier = Tier {
     minutes: 15,
     keep: 30 * DAY,
     table: TableDefinition::new("quarters"),
+    waits: TableDefinition::new("waits_quarters"),
 };
 
 pub(crate) const SIX_HOURS: Tier = Tier {
     minutes: 6 * 60,
     keep: 730 * DAY,
     table: TableDefinition::new("six_hours"),
+    waits: TableDefinition::new("waits_six_hours"),
 };
 
 /// Finest first.
@@ -69,13 +75,14 @@ pub(crate) const TIERS: [&Tier; 3] = [&MINUTES, &QUARTERS, &SIX_HOURS];
 /// The history file's cache: reads of a node's range are point lookups, and writes append.
 const CACHE_BYTES: usize = 64 << 20;
 
-/// Every node's buckets of one closed minute.
+/// Every node's buckets of one closed minute, and its waits.
 #[derive(Debug, Default)]
 pub(crate) struct Batch {
     /// Minutes since the epoch.
     pub(crate) minute: u32,
     /// By node ID.
     pub(crate) rows: Vec<(String, Bucket)>,
+    pub(crate) waits: Waits,
 }
 
 pub(crate) struct Store {
@@ -122,6 +129,8 @@ impl Store {
         for tier in TIERS {
             txn.open_table(tier.table)
                 .with_context(|| format!("opening the history table {}", tier.table))?;
+            txn.open_table(tier.waits)
+                .with_context(|| format!("opening the history table {}", tier.waits))?;
         }
         txn.commit().context("creating the history's tables")?;
         Ok(Store {
@@ -151,6 +160,10 @@ impl Store {
                 let node = number(&mut nodes, &mut progress, id)?;
                 nodes.insert(id.as_str(), (node, batch.minute))?;
                 minutes.insert((batch.minute, node), bucket.encode().as_slice())?;
+            }
+            if !batch.waits.is_empty() {
+                (txn.open_table(MINUTES.waits)?)
+                    .insert(batch.minute, batch.waits.encode().as_slice())?;
             }
         }
         txn.commit().context("committing a history write")?;
@@ -341,6 +354,31 @@ impl Store {
         Ok(())
     }
 
+    /// Hand `each` the waits of the periods [`Store::scan`] reads, with their start and length
+    /// in minutes.
+    #[cfg(test)]
+    pub(crate) fn scan_waits(
+        &self,
+        tier: &Tier,
+        from: u32,
+        to: u32,
+        mut each: impl FnMut(u32, u32, &Waits),
+    ) -> Result<()> {
+        let txn = self.db.begin_read().context("starting a history read")?;
+        for (t, at, end) in spans(&txn.open_table(PROGRESS)?, tier, from, to)? {
+            if at >= end {
+                continue;
+            }
+            for row in txn.open_table(t.waits)?.range(at..end)? {
+                let (start, row) = row?;
+                if let Some(waits) = Waits::decode(row.value()) {
+                    each(start.value(), t.minutes, &waits);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The parts of node `node_id`'s row of `tier` at `start`.
     #[cfg(test)]
     pub(crate) fn parts(&self, node_id: &str, tier: &Tier, start: u32) -> Vec<Bucket> {
@@ -501,6 +539,8 @@ fn settle(txn: &WriteTransaction, end: u32) -> Result<()> {
     for (tier, cutoff) in TIERS.iter().zip(cutoffs) {
         txn.open_table(tier.table)?
             .retain_in(..(cutoff, 0), |_, _| false)?;
+        txn.open_table(tier.waits)?
+            .retain_in(..cutoff, |_, _| false)?;
     }
     let last = TIERS[TIERS.len() - 1];
     let cutoff = end.saturating_sub(last.keep + last.minutes);
@@ -509,8 +549,8 @@ fn settle(txn: &WriteTransaction, end: u32) -> Result<()> {
     Ok(())
 }
 
-/// Write `coarser`'s buckets of each period with `finer` rows that ends by minute `complete`,
-/// from the next period `progress` gives; returns the next period to fill.
+/// Write `coarser`'s buckets and waits of each period with `finer` rows that ends by minute
+/// `complete`, from the next period `progress` gives; returns the next period to fill.
 ///
 /// A period with an unreadable row is held back, and the rows after it with it, until its
 /// rows are due to go before minute `expiring`: then it is filled without that row.
@@ -528,13 +568,17 @@ fn fill(
     let mut start = next - next % width;
     let from = txn.open_table(finer.table)?;
     let mut to = txn.open_table(coarser.table)?;
+    let from_waits = txn.open_table(finer.waits)?;
+    let mut to_waits = txn.open_table(coarser.waits)?;
     'periods: loop {
         // The period of the first finer row from `start` on: those between have none.
-        let Some(row) = from.range((start, 0)..)?.next() else {
+        let node = from.range((start, 0)..)?.next().transpose()?;
+        let waits = from_waits.range(start..)?.next().transpose()?;
+        let first = node.map(|(k, _)| k.value().0);
+        let Some(first) = first.into_iter().chain(waits.map(|(k, _)| k.value())).min() else {
             start = start.max(complete - complete % width);
             break;
         };
-        let first = row?.0.value().0;
         start = start.max(first - first % width);
         if start + width > complete {
             break;
@@ -560,8 +604,27 @@ fn fill(
                 add_part(sum, part);
             }
         }
+        let mut waits = Waits::default();
+        for row in from_waits.range(start..start + width)? {
+            let (minute, row) = row?;
+            let Some(w) = Waits::decode(row.value()) else {
+                eprintln!(
+                    "vk-hub: warning: the usage history's {} row at minute {} is unreadable",
+                    finer.waits,
+                    minute.value()
+                );
+                if start + width <= expiring {
+                    continue;
+                }
+                break 'periods;
+            };
+            waits.absorb(&w);
+        }
         for (node, parts) in sums {
             to.insert((start, node), Bucket::encode_parts(&parts).as_slice())?;
+        }
+        if !waits.is_empty() {
+            to_waits.insert(start, waits.encode().as_slice())?;
         }
         start += width;
     }

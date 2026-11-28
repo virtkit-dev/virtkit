@@ -3024,6 +3024,7 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
         let batch = Batch {
             minute: m,
             rows: vec![(a.clone(), minute(8, 4, &["linux"])), (b.clone(), b_row)],
+            ..Batch::default()
         };
         store.write(&batch).unwrap();
     }
@@ -3231,6 +3232,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
         let batch = Batch {
             minute: m,
             rows: vec![(node.clone(), bucket)],
+            ..Batch::default()
         };
         store.write(&batch).unwrap();
     }
@@ -3330,6 +3332,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
     let batch = Batch {
         minute: to,
         rows: vec![(node.clone(), minute(90))],
+        ..Batch::default()
     };
     history.store().write(&batch).unwrap();
     // The minute closes.

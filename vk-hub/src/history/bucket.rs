@@ -749,10 +749,10 @@ impl Bucket {
     }
 }
 
-struct Writer(Vec<u8>);
+pub(super) struct Writer(pub(super) Vec<u8>);
 
 impl Writer {
-    fn int(&mut self, mut v: u64) {
+    pub(super) fn int(&mut self, mut v: u64) {
         while v >= 0x80 {
             self.0.push(v as u8 | 0x80);
             v >>= 7;
@@ -760,26 +760,26 @@ impl Writer {
         self.0.push(v as u8);
     }
 
-    fn ints(&mut self, vs: &[u64]) {
+    pub(super) fn ints(&mut self, vs: &[u64]) {
         for &v in vs {
             self.int(v);
         }
     }
 
-    fn opt(&mut self, v: Option<u64>) {
+    pub(super) fn opt(&mut self, v: Option<u64>) {
         self.int(v.map_or(0, |v| v.saturating_add(1)));
     }
 
-    fn str(&mut self, s: &str) {
+    pub(super) fn str(&mut self, s: &str) {
         self.int(s.len() as u64);
         self.0.extend_from_slice(s.as_bytes());
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
 impl Reader<'_> {
-    fn int(&mut self) -> Option<u64> {
+    pub(super) fn int(&mut self) -> Option<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let (&byte, rest) = self.0.split_first()?;
@@ -792,7 +792,7 @@ impl Reader<'_> {
         None
     }
 
-    fn ints<const N: usize>(&mut self) -> Option<[u64; N]> {
+    pub(super) fn ints<const N: usize>(&mut self) -> Option<[u64; N]> {
         let mut out = [0; N];
         for o in &mut out {
             *o = self.int()?;
@@ -801,15 +801,15 @@ impl Reader<'_> {
     }
 
     /// A count of items, each of at least a byte.
-    fn count(&mut self) -> Option<u64> {
+    pub(super) fn count(&mut self) -> Option<u64> {
         self.int().filter(|&n| n <= self.0.len() as u64)
     }
 
-    fn opt(&mut self) -> Option<Option<u64>> {
+    pub(super) fn opt(&mut self) -> Option<Option<u64>> {
         Some(self.int()?.checked_sub(1))
     }
 
-    fn str(&mut self) -> Option<String> {
+    pub(super) fn str(&mut self) -> Option<String> {
         let len = usize::try_from(self.int()?).ok()?;
         let bytes = self.0.get(..len)?;
         self.0 = &self.0[len..];

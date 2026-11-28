@@ -242,6 +242,7 @@ fn minutes_are_kept_two_days() {
     let row = |minute| Batch {
         minute,
         rows: vec![("n".to_string(), Bucket::default())],
+        ..Batch::default()
     };
     store.write(&row(t0)).unwrap();
     store.write(&row(t0 + 1)).unwrap();
@@ -334,6 +335,7 @@ fn write_minutes(store: &Store, from: u32, to: u32) {
             .write(&Batch {
                 minute: minute_of(T0) + m,
                 rows,
+                ..Batch::default()
             })
             .unwrap();
     }
@@ -395,6 +397,7 @@ fn history_keeps_two_days_of_minutes_30_of_quarters_and_two_years_of_six_hours()
     let at = |minute: u32| Batch {
         minute: minute_of(T0) + minute,
         rows: Vec::new(),
+        ..Batch::default()
     };
     store.write(&at(MINUTES.keep + 359)).unwrap();
     assert_eq!(kept(&MINUTES), [360]);
@@ -457,6 +460,7 @@ fn a_hardware_change_leaves_the_history_before_it() {
             b.mem_total_mib = Some(total);
             b
         })],
+        ..Batch::default()
     };
     for m in 0..15 {
         let (cpus, total) = if m < 10 { (4, 16_384) } else { (8, 32_768) };
@@ -495,6 +499,7 @@ fn a_coarser_bucket_keeps_every_device_seen() {
     let row = |m: u32, b: Bucket| Batch {
         minute: minute_of(T0) + m,
         rows: vec![("n".to_string(), b)],
+        ..Batch::default()
     };
     store.write(&row(0, with(0..8))).unwrap();
     store.write(&row(1, with(1..9))).unwrap();
@@ -554,6 +559,7 @@ fn a_written_minute_is_final_after_a_restart_too() {
         let batch = Batch {
             minute: minute_of(T0) + m,
             rows: vec![("a".to_string(), minute(60, 1.0, 64))],
+            ..Batch::default()
         };
         store.write(&batch).unwrap();
     }
@@ -570,6 +576,7 @@ fn an_unreadable_row_holds_its_period_back_until_it_reads_or_expires() {
     let row = |m: u32| Batch {
         minute: minute_of(T0) + m,
         rows: vec![("b".to_string(), minute(60, 0.5, 4))],
+        ..Batch::default()
     };
     store.write(&row(15)).unwrap();
     store.write(&row(16)).unwrap();
@@ -943,6 +950,7 @@ fn a_longer_period_keeps_each_set_of_pools_apart() {
             .write(&Batch {
                 minute: t0 + m,
                 rows: vec![("n".to_string(), b)],
+                ..Batch::default()
             })
             .unwrap();
     }
@@ -950,6 +958,7 @@ fn a_longer_period_keeps_each_set_of_pools_apart() {
         .write(&Batch {
             minute: t0 + 15,
             rows: vec![],
+            ..Batch::default()
         })
         .unwrap();
     let parts = store.parts("n", &QUARTERS, t0);
@@ -996,6 +1005,7 @@ fn a_longer_period_keeps_at_most_so_many_sets_of_pools_apart() {
             .write(&Batch {
                 minute: t0 + m,
                 rows: vec![("n".to_string(), in_pools(&[&pool]))],
+                ..Batch::default()
             })
             .unwrap();
     }
@@ -1003,6 +1013,7 @@ fn a_longer_period_keeps_at_most_so_many_sets_of_pools_apart() {
         .write(&Batch {
             minute: t0 + 15,
             rows: vec![],
+            ..Batch::default()
         })
         .unwrap();
     let kept: Vec<_> = store
@@ -1133,6 +1144,7 @@ fn a_node_back_in_its_first_pools_keeps_its_latest_cpu_count() {
             .write(&Batch {
                 minute: t0 + m,
                 rows: vec![("n".to_string(), b)],
+                ..Batch::default()
             })
             .unwrap();
     }
@@ -1176,4 +1188,205 @@ fn a_purged_node_s_minutes_closed_before_are_not_written_after() {
     assert_eq!(history.store().nodes().unwrap(), ["kept"]);
     assert_eq!(history.removed(|_| false).unwrap(), ["kept"]);
     assert!(!history.purge("gone").unwrap());
+}
+
+/// Work of lane `lane` that may go to `pools`, a request's if `request`.
+fn work(lane: &str, pools: &[&str], request: bool) -> Work {
+    Work {
+        lane: lane.to_string(),
+        scope: if pools.is_empty() {
+            Scope::Any
+        } else {
+            Scope::Pools
+        },
+        pools: pools.iter().map(|p| p.to_string()).collect(),
+        request,
+    }
+}
+
+/// The waits on file of `tier` from minute `from` before `to` after [`T0`], by start after
+/// it.
+fn waits_of(store: &Store, tier: &Tier, from: u32, to: u32) -> Vec<(u32, u32, Waits)> {
+    let t0 = minute_of(T0);
+    let mut out = Vec::new();
+    (store.scan_waits(tier, t0 + from, t0 + to, |start, len, w| {
+        out.push((start - t0, len, w.clone()));
+    }))
+    .unwrap();
+    out
+}
+
+#[test]
+fn a_job_waiting_three_minutes_waits_a_minute_in_each() {
+    let (history, batches) = history(8);
+    let job = work("runner/gl/42", &["ci"], false);
+    let request = work("default", &[], true);
+    let old = work("key/old", &[], false);
+    let waiter = |id: &str, work: &Work, reason, waited_ms| Waiter {
+        id: id.to_string(),
+        work: work.clone(),
+        reason,
+        waited: Duration::from_millis(waited_ms),
+    };
+    // The first count counts no time: queued long before, it waits from then on.
+    let base = Instant::now();
+    history.waiting(
+        base,
+        T0,
+        &[
+            waiter("old", &old, Some(Reason::Turn), 600_000),
+            waiter("job", &job, Some(Reason::Memory), 0),
+        ],
+        &[],
+    );
+    // Counted every 7 s. The job lacks memory as of the count at 98 s, vCPUs as of the next,
+    // and is placed at 180 s, counted at 182 s. A request waits at a limit, then is offered
+    // to a node from 150 s on, and its client stops waiting at 161 s: the node's acceptance
+    // after counts no more. The old job is gone by the second count.
+    for n in 1..=26 {
+        let at = n * 7_000;
+        let mut waiting = vec![];
+        if at < 180_000 {
+            let reason = if at <= 98_000 {
+                Reason::Memory
+            } else {
+                Reason::Cpus
+            };
+            waiting.push(waiter("job", &job, Some(reason), at));
+        }
+        let offered = (at < 150_000).then_some(Reason::Limit);
+        waiting.push(waiter("request", &request, offered, at));
+        let end = |id: &str, placed, ms| Ended {
+            id: id.to_string(),
+            work: None,
+            placed,
+            waited: Duration::from_millis(ms),
+            at: base + Duration::from_millis(ms),
+        };
+        let ended = match at {
+            161_000 => vec![end("request", false, 161_000)],
+            182_000 => vec![end("job", true, 180_000), end("request", true, 181_000)],
+            _ => vec![],
+        };
+        let now = base + Duration::from_millis(at);
+        history.waiting(now, T0 + at, &waiting, &ended);
+    }
+    history.close(T0 + 4 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let read = waits_of(history.store(), &MINUTES, 0, 4);
+    let of = |w: &Waits, lane: &str| -> waits::Kinds {
+        (w.lanes.iter())
+            .find(|l| l.lane.as_deref() == Some(lane))
+            .map(|l| l.kinds.clone())
+            .unwrap_or_default()
+    };
+    let minutes: Vec<_> = (read.iter())
+        .map(|(m, _, w)| {
+            let k = of(w, "runner/gl/42").jobs;
+            let r = of(w, "default").requests;
+            (*m, k.ms[0], k.ms[1], r.ms[4])
+        })
+        .collect();
+    // Each count's time goes to why the work waited as of the one before.
+    assert_eq!(
+        minutes,
+        [
+            (0, 60_000, 0, 60_000),
+            (1, 45_000, 15_000, 60_000),
+            (2, 0, 60_000, 60_000),
+            (3, 0, 0, 2_000),
+        ]
+    );
+    // Its pools are kept with it; its wait ended once, in the minute it was counted.
+    let last = &read[3].2;
+    let lane = last.lanes.iter().find(|l| l.pools == ["ci"]).unwrap();
+    assert_eq!((lane.kinds.jobs.placed, lane.kinds.jobs.timed_out), (1, 0));
+    assert_eq!(lane.kinds.jobs.longest_ms, 180_000);
+    let requests = of(&read[2].2, "default").requests;
+    assert_eq!((requests.placed, requests.timed_out), (0, 1));
+    assert_eq!(of(&read[3].2, "default").requests.ended_count(), 0);
+    let old = of(&read[0].2, "key/old").jobs;
+    assert_eq!((old.ms[5], old.longest_ms), (7_000, 600_000));
+}
+
+#[test]
+fn a_coarser_period_s_waits_are_the_sum_of_its_minutes() {
+    let store = Store::memory();
+    let t0 = minute_of(T0);
+    let (mut sum, mut all) = (Waits::default(), Waits::default());
+    for m in 0..16 {
+        let mut waits = Waits::default();
+        // A lane of its own each minute, and a shared one.
+        let own = waits.entry(&format!("key/{m}"), Scope::Any, &[]);
+        own.jobs.ms[0] = 1000 * u64::from(m);
+        own.jobs.ended(u64::from(m) * 20_000, m % 3 != 0);
+        let shared = waits.entry("default", Scope::Pools, &["ci".to_string()]);
+        shared.requests.ms[5] = 60_000;
+        shared.jobs.longest_ms = u64::from(m) * 1000;
+        if m < 15 {
+            sum.absorb(&waits);
+        }
+        all.absorb(&waits);
+        store
+            .write(&Batch {
+                minute: t0 + m,
+                waits,
+                ..Batch::default()
+            })
+            .unwrap();
+    }
+    let quarters = waits_of(&store, &QUARTERS, 0, 15);
+    assert_eq!(quarters, [(0, 15, sum.clone())]);
+    let total = |w: &Waits| -> (u64, u64, u64) {
+        let k = w.lanes.iter().fold(waits::Kinds::default(), |mut a, l| {
+            a.absorb(&l.kinds);
+            a
+        });
+        (
+            k.jobs.ms[0],
+            k.requests.ms[5],
+            k.jobs.placed + k.jobs.timed_out,
+        )
+    };
+    assert_eq!(
+        total(&sum),
+        ((0..15).map(|m| 1000 * m).sum(), 15 * 60_000, 15)
+    );
+    // The minutes expire; their quarter stays, and their six-hour period sums them all.
+    store.catch_up(t0 + MINUTES.keep + 60).unwrap();
+    assert!(waits_of(&store, &MINUTES, 0, 15).is_empty());
+    assert_eq!(waits_of(&store, &QUARTERS, 0, 15), [(0, 15, sum)]);
+    assert_eq!(waits_of(&store, &SIX_HOURS, 0, 360), [(0, 360, all)]);
+}
+
+#[test]
+fn a_wall_clock_going_back_counts_no_time_twice_and_loses_no_end() {
+    let (history, batches) = history(8);
+    let job = work("default", &[], false);
+    let waiter = |waited_ms| Waiter {
+        id: "job".to_string(),
+        work: job.clone(),
+        reason: Some(Reason::Memory),
+        waited: Duration::from_millis(waited_ms),
+    };
+    let base = Instant::now();
+    let at = |ms: u64| base + Duration::from_millis(ms);
+    history.waiting(at(0), T0 + 20_000, &[waiter(0)], &[]);
+    history.waiting(at(1_000), T0 + 10_000, &[waiter(1_000)], &[]);
+    // Never counted waiting: where it waited comes with its end.
+    let expired = Ended {
+        id: "other".to_string(),
+        work: Some(work("key/k", &[], false)),
+        placed: false,
+        waited: Duration::ZERO,
+        at: at(2_000),
+    };
+    history.waiting(at(2_000), T0 + 30_000, &[waiter(2_000)], &[expired]);
+    history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let read = waits_of(history.store(), &MINUTES, 0, 1);
+    let lanes = &read[0].2.lanes;
+    let ms = |lane: &str| lanes.iter().find(|l| l.lane.as_deref() == Some(lane));
+    assert_eq!(ms("default").unwrap().kinds.jobs.ms[0], 10_000);
+    assert_eq!(ms("key/k").unwrap().kinds.jobs.timed_out, 1);
 }

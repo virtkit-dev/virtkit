@@ -14,6 +14,8 @@ All notable changes to virtkit will be documented in this file.
   30 days or year, with the busiest minute and the most memory in use beside the averages.
   Nodes running this release or later report it.
 - The hub keeps each node's usage for up to two years, a removed node's too.
+- The hub keeps up to two years of how long CI jobs and runners' requests waited to be placed,
+  and why: the resource the nodes lacked, a job limit, or their turn.
 - The hub's *Fleet → Utilization* page shows CPU, memory, job storage and network use,
   running and waiting jobs, and how much of the nodes' time was reported, for the whole fleet
   or one pool, over the same ranges as a node's *Usage* tab.

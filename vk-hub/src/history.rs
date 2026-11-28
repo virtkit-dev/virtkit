@@ -15,20 +15,29 @@
 //! read takes counting for the whole minute. The minute's rows carry it, a
 //! silent node's too, so the fleet's history keeps the capacity and pools of the time,
 //! whatever changed since. A minute the hub could not read its nodes for has none.
+//!
+//! After each placement pass the hub also counts the time each request and queued job waited
+//! since the one before, by lane, where it may go and why it waited as of that one
+//! ([`waits`]), into the minutes it spans; work gone since waited until this pass. Work
+//! offered to a node waits on until the node accepts it. Waits that ended in a placement or
+//! ran out of time count once, with how long they lasted. Those minutes close with the
+//! nodes'.
 
 pub(crate) mod bucket;
 pub(crate) mod fleet;
 pub(crate) mod store;
+pub(crate) mod waits;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
 pub(crate) use bucket::Bucket;
 pub(crate) use store::{Batch, Store};
+pub(crate) use waits::{Reason, Scope, Waits};
 
 use vk_hub_proto::Acquisition;
 
@@ -79,6 +88,54 @@ struct Open {
     /// The nodes enrolled at the end of each minute still open that the hub read them for
     /// ([`History::stand`]), by ID.
     standings: BTreeMap<u32, HashMap<String, Enrolled>>,
+    /// The waits of each minute still open, by minute.
+    waits: BTreeMap<u32, Waits>,
+    /// When the waits were last counted, on the hub's wall clock in milliseconds.
+    waited_to: Option<u64>,
+    /// The work waiting then, by ID, as it was counted.
+    waiting: HashMap<String, Counted>,
+}
+
+/// Work waiting, as last counted.
+struct Counted {
+    work: Work,
+    reason: Reason,
+    /// Counted up to then, on the hub's wall clock in milliseconds.
+    to_ms: u64,
+    /// Whether its wait's end is counted: a later one is not.
+    ended: bool,
+}
+
+/// Work that waits for a node: a lane's queued job or a runner's request for room.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Work {
+    /// As [`crate::policy::LaneId::param`] names it.
+    pub(crate) lane: String,
+    pub(crate) scope: Scope,
+    /// Counted in each pool's waits; at most [`waits::MAX_POOLS`].
+    pub(crate) pools: Vec<String>,
+    pub(crate) request: bool,
+}
+
+/// Work waiting, by an ID of its own, why, and for how long so far; why is `None` while it is
+/// offered to a node: it waits on for what it waited for before, where it was counted then.
+#[derive(Clone, Debug)]
+pub(crate) struct Waiter {
+    pub(crate) id: String,
+    pub(crate) work: Work,
+    pub(crate) reason: Option<Reason>,
+    pub(crate) waited: Duration,
+}
+
+/// The wait of work `id` that ended at `at`, by placing it or not, after `waited`; `work`
+/// says where it waited if it was never counted waiting.
+#[derive(Clone, Debug)]
+pub(crate) struct Ended {
+    pub(crate) id: String,
+    pub(crate) work: Option<Work>,
+    pub(crate) placed: bool,
+    pub(crate) waited: Duration,
+    pub(crate) at: Instant,
 }
 
 /// What a node's row on the hub says of its place in the fleet.
@@ -180,6 +237,9 @@ impl History {
                 dropping: false,
                 gone: false,
                 standings: BTreeMap::new(),
+                waits: BTreeMap::new(),
+                waited_to: None,
+                waiting: HashMap::new(),
             }),
             queue: tx,
             purged: Arc::default(),
@@ -234,16 +294,124 @@ impl History {
         }
     }
 
+    /// Count the work `waiting` at `now`, `now_ms` on the hub's wall clock, as waiting since
+    /// the last count for why it waited then, work not counted then since it began, and the
+    /// work gone since until its wait ended, or now; and count the waits `ended` since, each
+    /// once, in the minute it ended. The first count counts no time waited. Time counted never
+    /// goes back with the wall clock.
+    pub(crate) fn waiting(&self, now: Instant, now_ms: u64, waiting: &[Waiter], ended: &[Ended]) {
+        let mut guard = self.lock();
+        let open = &mut *guard;
+        let previous = open.waited_to;
+        let now_ms = now_ms.max(previous.unwrap_or(0));
+        open.waited_to = Some(now_ms);
+        // Minutes past the most kept open would be dropped: they are not counted into.
+        let minute = minute_of(now_ms);
+        let floor = u64::from(open.first.max(minute.saturating_sub(QUEUE as u32 - 1))) * MINUTE_MS;
+        let charge = |waits: &mut BTreeMap<u32, Waits>, c: &Counted, to: u64| {
+            let mut from = c.to_ms.max(floor);
+            while from < to {
+                let m = minute_of(from);
+                let end = to.min((u64::from(m) + 1) * MINUTE_MS);
+                let ms = &mut kind(waits, m, &c.work).ms[c.reason as usize];
+                *ms = ms.saturating_add(end - from);
+                from = end;
+            }
+        };
+        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        // Each wait's first end, and where on the wall clock it fell.
+        let mut ends: HashMap<&str, (&Ended, u64)> = HashMap::new();
+        for e in ended {
+            let at = now_ms.saturating_sub(millis(now.saturating_duration_since(e.at)));
+            ends.entry(e.id.as_str()).or_insert((e, at));
+        }
+        let by_id: HashMap<&str, &Waiter> = match ends.is_empty() {
+            true => HashMap::new(),
+            false => waiting.iter().map(|w| (w.id.as_str(), w)).collect(),
+        };
+        let mut done = HashSet::new();
+        for (id, (e, at)) in &ends {
+            let counted = open.waiting.get(*id);
+            if counted.is_some_and(|c| c.ended) {
+                continue;
+            }
+            let work = (counted.map(|c| &c.work))
+                .or_else(|| by_id.get(id).map(|w| &w.work))
+                .or(e.work.as_ref());
+            // In the minute it ended, or the first still counted into.
+            if let Some(work) = work
+                && now_ms >= floor
+            {
+                let m = minute_of((*at).max(floor));
+                kind(&mut open.waits, m, work).ended(millis(e.waited), e.placed);
+            }
+            done.insert(*id);
+        }
+        let mut counted = HashMap::with_capacity(waiting.len());
+        for w in waiting {
+            let waited = millis(w.waited);
+            let mut work = w.work.clone();
+            let mut ended = done.contains(w.id.as_str());
+            let reason = match open.waiting.remove(&w.id) {
+                Some(c) => {
+                    charge(&mut open.waits, &c, now_ms);
+                    ended |= c.ended;
+                    match w.reason {
+                        Some(reason) => reason,
+                        None => {
+                            work = c.work;
+                            c.reason
+                        }
+                    }
+                }
+                None => {
+                    let reason = w.reason.unwrap_or(Reason::Other);
+                    if let Some(previous) = previous {
+                        let since = now_ms.saturating_sub(waited).max(previous);
+                        let c = Counted {
+                            work: w.work.clone(),
+                            reason,
+                            to_ms: since,
+                            ended,
+                        };
+                        charge(&mut open.waits, &c, now_ms);
+                    }
+                    reason
+                }
+            };
+            if now_ms >= floor {
+                let kind = kind(&mut open.waits, minute, &work);
+                kind.longest_ms = kind.longest_ms.max(waited);
+            }
+            let c = Counted {
+                work,
+                reason,
+                to_ms: now_ms,
+                ended,
+            };
+            counted.insert(w.id.clone(), c);
+        }
+        // Gone since: waited until its wait ended, or now.
+        for (id, c) in std::mem::replace(&mut open.waiting, counted) {
+            let to = ends.get(id.as_str()).map_or(now_ms, |(_, at)| *at);
+            charge(&mut open.waits, &c, to);
+        }
+        // Minutes not closed for long are dropped, as their standings are.
+        while open.waits.len() > QUEUE {
+            open.waits.pop_first();
+        }
+    }
+
     /// Close the minutes no sample can reach at `now_ms` any more, given samples arrive within
-    /// `grace` of their end, and queue those with buckets or standings for the file, and the
-    /// latest.
+    /// `grace` of their end, and queue those with buckets, standings or waits for the file,
+    /// and the latest.
     pub(crate) fn close(&self, now_ms: u64, grace: Duration) {
         let grace = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
         let end = minute_of(now_ms.saturating_sub(grace));
         // What closes is taken out under the lock, and standings added after it: a heartbeat
         // adding its sample waits on neither.
         let mut closed: BTreeMap<u32, BTreeMap<String, Bucket>> = BTreeMap::new();
-        let standings = {
+        let (standings, mut waits) = {
             let mut open = self.lock();
             if end <= open.first {
                 return;
@@ -259,9 +427,14 @@ impl History {
                 !n.buckets.is_empty() || n.end.is_some_and(|e| e.saturating_add(grace) >= now_ms)
             });
             open.first = end;
+            let later = open.waits.split_off(&end);
+            let waits = std::mem::replace(&mut open.waits, later);
             let later = open.standings.split_off(&end);
-            std::mem::replace(&mut open.standings, later)
+            (std::mem::replace(&mut open.standings, later), waits)
         };
+        for minute in waits.keys() {
+            closed.entry(*minute).or_default();
+        }
         for (minute, enrolled) in &standings {
             let rows = closed.entry(*minute).or_default();
             for id in enrolled.keys() {
@@ -282,7 +455,12 @@ impl History {
                     (bucket.measured() || bucket.standing.is_some()).then_some((id, bucket))
                 })
                 .collect();
-            Batch { minute, rows }
+            let waits = waits.remove(&minute).unwrap_or_default();
+            Batch {
+                minute,
+                rows,
+                waits,
+            }
         });
         let batches: Vec<Batch> = batches.collect();
         let mut open = self.lock();
@@ -414,6 +592,13 @@ impl History {
         out
     }
 
+    /// The waits of the minutes still open, by minute, as they would close now.
+    #[cfg(test)]
+    pub(crate) fn open_waits(&self) -> Vec<(u32, Waits)> {
+        let open = self.lock();
+        open.waits.iter().map(|(m, w)| (*m, w.clone())).collect()
+    }
+
     /// The nodes with usage history, on file or in the minutes still open, that `enrolled`
     /// says are not enrolled.
     pub(crate) fn removed(&self, enrolled: impl Fn(&str) -> bool) -> Result<Vec<String>> {
@@ -456,6 +641,13 @@ impl History {
     fn lock(&self) -> std::sync::MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// What `work` waiting came to in `minute` of `waits`.
+fn kind<'a>(waits: &'a mut BTreeMap<u32, Waits>, minute: u32, work: &Work) -> &'a mut waits::Kind {
+    (waits.entry(minute).or_default())
+        .entry(&work.lane, work.scope, &work.pools)
+        .kind(work.request)
 }
 
 /// Write `batch` to `store` but for the rows of nodes `purged`.
