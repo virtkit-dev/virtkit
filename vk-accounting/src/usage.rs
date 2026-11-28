@@ -887,6 +887,69 @@ pub fn fs_space(path: &std::path::Path) -> std::io::Result<FsSpace> {
     })
 }
 
+/// What this host's `/proc/meminfo` says, in MiB.
+#[derive(Clone, Copy)]
+pub struct HostMemory {
+    pub available_mib: u64,
+    pub total_mib: u64,
+    /// tmpfs and other shared pages. They sit on the file LRU, so `MemAvailable` counts them
+    /// as reclaimable although they can only leave for swap — a reader that must not
+    /// over-count what the host can hand out subtracts them again (see
+    /// `crate::build::foreign_used_mib`). `0` on a kernel that does not report it.
+    pub shmem_mib: u64,
+}
+
+/// This host's memory, from `/proc/meminfo`. `None` — a host whose memory cannot be read — is
+/// treated as roomy: the ledger is the real guard, and this is only the brake for what the
+/// ledger cannot see.
+pub fn host_memory() -> Option<HostMemory> {
+    let (available_kib, total_kib, shmem_kib) = meminfo(std::path::Path::new("/proc/meminfo"))?;
+    Some(HostMemory {
+        available_mib: available_kib / 1024,
+        total_mib: total_kib / 1024,
+        shmem_mib: shmem_kib / 1024,
+    })
+}
+
+/// This host's `MemTotal` in MiB — what a percentage `[executor.schedule] mem_budget` is a share of,
+/// and what a build fits its stages' declared sizes into to pick an auto `[build] jobs`
+/// (`build::resolve_build_jobs`), and measures against to admit them. `None` on a host whose
+/// memory cannot be read, which each caller answers its own way: the budget is a share that
+/// cannot be resolved, the build falls back to a modest assumed size.
+pub fn host_total_mib() -> Option<u64> {
+    total_mib(std::path::Path::new("/proc/meminfo"))
+}
+
+/// `MemTotal` in MiB, on its own: a caller that wants only the size of the host must not be
+/// denied it by a `/proc/meminfo` that happens to omit `MemAvailable`.
+fn total_mib(path: &std::path::Path) -> Option<u64> {
+    Some(meminfo_field(&std::fs::read_to_string(path).ok()?, "MemTotal:")? / 1024)
+}
+
+/// `(MemAvailable, MemTotal, Shmem)` in kB. The first two are required — a `/proc/meminfo`
+/// without them is not one this can read — while `Shmem` reads as 0 when absent, which is
+/// what a kernel that does not report it effectively means.
+fn meminfo(path: &std::path::Path) -> Option<(u64, u64, u64)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some((
+        meminfo_field(&text, "MemAvailable:")?,
+        meminfo_field(&text, "MemTotal:")?,
+        meminfo_field(&text, "Shmem:").unwrap_or(0),
+    ))
+}
+
+/// One `/proc/meminfo` field in kB, by its `Name:` prefix. `None` when it is absent or
+/// unparsable.
+fn meminfo_field(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        l.strip_prefix(name)?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1660,5 +1723,33 @@ mod tests {
             fs_space(&gone).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn reads_the_meminfo_fields_each_caller_needs() {
+        let dir = std::env::temp_dir().join(format!("vk-meminfo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meminfo");
+        std::fs::write(
+            &path,
+            "MemTotal:       65790616 kB\nMemFree:  123 kB\nMemAvailable:   32895308 kB\n\
+             Shmem:           1048576 kB\n",
+        )
+        .unwrap();
+        assert_eq!(meminfo(&path), Some((32895308, 65790616, 1048576)));
+        // A kernel that reports no Shmem reads as none held, not as an unreadable host.
+        let no_shmem = dir.join("meminfo-no-shmem");
+        std::fs::write(&no_shmem, "MemTotal: 100 kB\nMemAvailable: 50 kB\n").unwrap();
+        assert_eq!(meminfo(&no_shmem), Some((50, 100, 0)));
+        assert_eq!(meminfo(std::path::Path::new("/nonexistent")), None);
+        assert_eq!(total_mib(&path), Some(64248));
+
+        // A size question is answered from `MemTotal` alone. A kernel that reports no
+        // `MemAvailable` still has a size, and a caller asking only for it gets an answer.
+        std::fs::write(&path, "MemTotal:       65790616 kB\nMemFree:  123 kB\n").unwrap();
+        assert_eq!(total_mib(&path), Some(64248));
+        assert_eq!(meminfo(&path), None);
+        assert_eq!(total_mib(std::path::Path::new("/nonexistent")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

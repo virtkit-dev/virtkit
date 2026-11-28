@@ -260,7 +260,7 @@ pub trait Executor {
     /// Route this stage's guest command output through `sink` (the build progress
     /// reporter, which line-buffers + stage-prefixes it). Default: ignored — only the
     /// microVM backend runs guests that produce output.
-    fn set_output_sink(&mut self, _sink: crate::executor::OutputSink) {}
+    fn set_output_sink(&mut self, _sink: crate::guestexec::OutputSink) {}
 
     /// Count this stage's registry pulls into `meter` (the progress reporter's per-stage
     /// meter), so a plain build's heartbeat can say how far a long restore has got. Default:
@@ -416,7 +416,7 @@ fn run_invocation(shell: &str, heredoc: bool, state: &ShellState) -> (Vec<String
 fn unmount_all<'a>(
     session: &crate::run::VmSession,
     targets: impl Iterator<Item = &'a String>,
-    sink: &crate::executor::OutputSink,
+    sink: &crate::guestexec::OutputSink,
 ) -> Result<()> {
     let mut left: Vec<&str> = Vec::new();
     for target in targets {
@@ -839,7 +839,7 @@ pub struct MicroVm {
     parent_layers: Option<(Vec<oci_client::manifest::OciDescriptor>, u64)>,
     /// where this stage's guest command output goes — set per stage by the driver to the
     /// progress reporter's stage sink. `Inherit` (the default) writes straight to stdout.
-    output_sink: crate::executor::OutputSink,
+    output_sink: crate::guestexec::OutputSink,
     /// where this stage's registry pulls count their bytes — set per stage by the driver to
     /// the progress reporter's stage meter. `None` counts nothing.
     meter: Option<Arc<crate::registry::TransferMeter>>,
@@ -1443,7 +1443,7 @@ impl MicroVm {
             push_seq: 0,
             stage_last_digest: Arc::new(Mutex::new(HashMap::new())),
             parent_layers: None,
-            output_sink: crate::executor::OutputSink::Inherit,
+            output_sink: crate::guestexec::OutputSink::Inherit,
             meter: None,
             cancel: None,
             stage_prev_extents: HashMap::new(),
@@ -1492,7 +1492,7 @@ impl MicroVm {
     /// the memory-mark query fails because memory pressure can prevent that first response.
     fn record_stage_usage(&self, label: &str, session: &crate::run::VmSession) {
         let t = std::time::Instant::now();
-        let (out, sink) = crate::executor::stdout_capture();
+        let (out, sink) = crate::guestexec::stdout_capture();
         let argv = [GUEST_AGENT.to_string(), "memmark".to_string()];
         // Construct the timeout after entering the shared runtime; `run_dag` stage workers have
         // no Tokio context in which to create it.
@@ -1509,7 +1509,7 @@ impl MicroVm {
         {
             // Discard the guest's MemTotal: hints target the slightly larger host-assigned
             // size. Requiring both figures still rejects a half-written mark.
-            if let Some((peak, _)) = crate::executor::parse_mark(&buf) {
+            if let Some((peak, _)) = crate::guestexec::parse_mark(&buf) {
                 self.timings
                     .record_mem(label, peak, self.mem_mib().saturating_mul(1024 * 1024));
             }
@@ -1582,7 +1582,7 @@ impl MicroVm {
             parent_layers: None,
             // A fresh worker inherits nothing; the driver sets the stage's sink before
             // its instructions run.
-            output_sink: crate::executor::OutputSink::Inherit,
+            output_sink: crate::guestexec::OutputSink::Inherit,
             meter: None,
             // Set per stage by the driver (`build_stage`), before its instructions run.
             cancel: None,
@@ -3208,7 +3208,7 @@ impl Executor for MicroVm {
         Ok(())
     }
 
-    fn set_output_sink(&mut self, sink: crate::executor::OutputSink) {
+    fn set_output_sink(&mut self, sink: crate::guestexec::OutputSink) {
         self.output_sink = sink;
     }
     fn set_transfer_meter(&mut self, meter: Arc<crate::registry::TransferMeter>) {

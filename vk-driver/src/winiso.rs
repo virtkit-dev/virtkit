@@ -1182,6 +1182,76 @@ fn humantime(d: Duration) -> String {
     format!("{}m{:02}s", s / 60, s % 60)
 }
 
+/// Resolve a Windows build's shared registry: `--cache-registry` and `--cache-insecure`
+/// override `[build]`. Only registry servers can be shared across hosts. Reject a store on
+/// disk named on the command line; ignore one named in config. With nothing configured,
+/// use no registry and skip resolving the on-disk builtin store that Linux builds default to.
+pub(crate) fn windows_registry(
+    cli: Option<&str>,
+    insecure: bool,
+    b: &crate::config::Build,
+) -> Result<Option<crate::config::Registry>> {
+    let cache = crate::build::CacheOpts::resolve(cli, insecure, b);
+    let registry = if cache.registry.is_some() {
+        crate::build::shared_cache_registry(&cache)?
+    } else {
+        None
+    };
+    if let Some(named) = cli
+        && named != "none"
+        && registry.is_none()
+    {
+        bail!(
+            "--cache-registry {named}: a Windows build shares only through a registry server, \
+             not a store on disk"
+        );
+    }
+    if insecure && registry.is_none() {
+        bail!("--cache-insecure: this Windows build uses no registry server");
+    }
+    Ok(registry)
+}
+
+/// Resolve the registry for fetching Windows media by digest at `now`, or explain its absence:
+/// - the node's remote `[build] cache_registry` takes precedence for every job;
+/// - otherwise, `approved` jobs (placed jobs on nodes caching by scope) use the root of
+///   `[registry]` with the hub's media token. The file store holds arbitrary uploads, so the
+///   node accepts only `[executor] windows_media`'s digests. The ordinary job token is not
+///   used for these fetches because its guest's proxy lends it.
+///
+/// The outer error reports invalid node configuration, independent of the job.
+pub(crate) fn media_registry(
+    cfg: &crate::config::Config,
+    registry: Option<&vk_hub_proto::dispatch::JobRegistry>,
+    approved: bool,
+    now: u64,
+) -> Result<std::result::Result<crate::config::Registry, String>> {
+    if let Some(rg) = windows_registry(None, false, &cfg.build)? {
+        return Ok(Ok(rg));
+    }
+    if !approved {
+        return Ok(Err(NO_REGISTRY.to_string()));
+    }
+    let none = |why: &str| Ok(Err(format!("{NO_REGISTRY}: {why}")));
+    let Some(media) = registry.and_then(|r| r.media.as_ref()) else {
+        return none(
+            "this node has no [build] cache_registry, and the hub gave this job no media token \
+             (a hub that predates them, a registry it mints no tokens for, or one that has not \
+             yet heard this node lists [executor] windows_media)",
+        );
+    };
+    if now >= media.expires_at {
+        return none("the job's media token has expired");
+    }
+    let Some(rg) = cfg.registry.as_ref() else {
+        return none("this node has no [registry] to use the hub's media token on");
+    };
+    match crate::registry::at_path(rg, "", Some(crate::config::JobToken::of_media(media))) {
+        Some(rg) => Ok(Ok(rg)),
+        None => none("this node's [registry] is not a remote registry"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1848,9 +1918,7 @@ mod tests {
                 .local_or_fetched(&dir.join("c1"), Ok(&with_job), Some(&approved))
                 .is_err()
         );
-        let rg = crate::jobctx::media_registry(&cfg, Some(&job), true, 1)
-            .unwrap()
-            .unwrap();
+        let rg = media_registry(&cfg, Some(&job), true, 1).unwrap().unwrap();
         let local = missing
             .local_or_fetched(&dir.join("c2"), Ok(&rg), Some(&approved))
             .unwrap();
@@ -1868,7 +1936,7 @@ mod tests {
             media: None,
             ..job.clone()
         };
-        let why = crate::jobctx::media_registry(&cfg, Some(&older), true, 1)
+        let why = media_registry(&cfg, Some(&older), true, 1)
             .unwrap()
             .unwrap_err();
         let err = format!(
@@ -2120,5 +2188,38 @@ mod tests {
         assert!(refs.holds(&cache.join("media").join(source.media_key())));
         assert!(refs.holds(&fetched) && refs.holds(&linked));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_windows_build_shares_only_through_a_registry_server() {
+        let none = crate::config::Build::default();
+        let on_disk = crate::config::Build {
+            cache_registry: Some("/var/cache/vk".to_string()),
+            ..Default::default()
+        };
+        assert!(windows_registry(None, false, &none).unwrap().is_none());
+        assert!(
+            windows_registry(Some("none"), false, &on_disk)
+                .unwrap()
+                .is_none()
+        );
+        // A store the config names is not shared, and not an error either.
+        assert!(windows_registry(None, false, &on_disk).unwrap().is_none());
+        let configured = crate::config::Build {
+            cache_registry: Some("127.0.0.1:5000".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            windows_registry(None, false, &configured)
+                .unwrap()
+                .is_some()
+        );
+        assert!(windows_registry(Some("/var/cache/vk"), false, &none).is_err());
+        assert!(windows_registry(None, true, &none).is_err());
+        assert!(windows_registry(Some("none"), true, &none).is_err());
+        let server = windows_registry(Some("127.0.0.1:5000"), true, &none)
+            .unwrap()
+            .unwrap();
+        assert!(server.local_root().is_none());
     }
 }

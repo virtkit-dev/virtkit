@@ -323,7 +323,7 @@ async fn sync_session_env(plan: &Plan) {
             None,
             false,
             // The session-env file is root-owned, whatever the image's USER.
-            Some(crate::executor::GUEST_ROOT.into()),
+            Some(crate::guestexec::GUEST_ROOT.into()),
             "sh".into(),
             vec!["-c".into(), script.into(), "sh".into(), path.into()],
             Stdin::Closed,

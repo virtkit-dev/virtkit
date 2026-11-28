@@ -3177,11 +3177,11 @@ async fn build_and_boot(
             service_exec,
         ))
     } else if service_exec {
-        Some(crate::vm::spawn_service_exec_serve_at(
+        Some(crate::hostexec::spawn_service_exec_serve_at(
             &vsock,
             work,
             agent,
-            crate::vm::HostForms::EXEC,
+            crate::hostexec::HostForms::EXEC,
             None,
         ))
     } else {
@@ -3475,7 +3475,7 @@ pub(crate) fn stop_switch(mut child: Child) {
         return;
     }
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    if !crate::vm::wait_child_gone(&mut child, SWITCH_STOP) {
+    if !crate::hostexec::wait_child_gone(&mut child, SWITCH_STOP) {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -4490,11 +4490,13 @@ fn spawn_host_exec_serve(
 ) -> Result<Child> {
     let listen = crate::vmm::hybrid_socket(vsock, HOST_EXEC_PORT);
     let services = service_exec
-        .then(|| crate::vm::service_exec_command(work, crate::vm::HostForms::EXEC, None))
+        .then(|| {
+            crate::hostexec::service_exec_command(work, crate::hostexec::HostForms::EXEC, None)
+        })
         .transpose()?;
     let log = std::fs::File::create(work.join("host-exec-serve.log"))
         .context("creating the host-exec serve log")?;
-    let log = crate::vm::capped_log_pipe(log, crate::vm::SERVE_LOG_MAX)?;
+    let log = crate::hostexec::capped_log_pipe(log, crate::hostexec::SERVE_LOG_MAX)?;
     let mut cmd = Command::new(agent);
     cmd.args(host_exec_serve_args(
         &listen,
@@ -4518,10 +4520,10 @@ fn spawn_host_exec_serve(
 /// (`--exec-wrapper-env`) when a wrapper was given. Without a wrapper the serve
 /// runs commands unrestricted — the opt-in contract of `--host-exec`.
 ///
-/// `services` supplies this vk and its arguments ([`crate::vm::service_exec_command`]).
+/// `services` supplies this vk and its arguments ([`crate::hostexec::service_exec_command`]).
 /// With a wrapper, `--vk-wrapper` routes a command named `vk` to
 /// `vk service-exec <dir> -- …`: only `vk exec --service` into that dir's services, at most
-/// [`crate::vm::SERVICE_EXEC_MAX_CONCURRENT`] at once. Without a wrapper, no route is needed.
+/// [`crate::hostexec::SERVICE_EXEC_MAX_CONCURRENT`] at once. Without a wrapper, no route is needed.
 fn host_exec_serve_args(
     listen: &Path,
     wrapper: Option<&Path>,
@@ -4544,7 +4546,11 @@ fn host_exec_serve_args(
                 argv.push(arg.into());
             }
             argv.push("--vk-wrapper-max-concurrent".into());
-            argv.push(crate::vm::SERVICE_EXEC_MAX_CONCURRENT.to_string().into());
+            argv.push(
+                crate::hostexec::SERVICE_EXEC_MAX_CONCURRENT
+                    .to_string()
+                    .into(),
+            );
         }
     }
     argv
@@ -5330,12 +5336,12 @@ async fn drive(
             run_tty(addr, "sh", vec!["-c".into(), script]).await
         } else {
             let command = vec!["sh".into(), "-c".into(), script];
-            crate::executor::exec_script(
+            crate::guestexec::exec_script(
                 addr,
                 &command,
                 Vec::new(),
                 None,
-                &crate::executor::OutputSink::Inherit,
+                &crate::guestexec::OutputSink::Inherit,
                 None,
             )
             .await
@@ -5405,12 +5411,12 @@ async fn write_guest_ssh_config(addr: &SocketAddr, config: &str, user: Option<&s
         "-c".into(),
         "umask 077 && mkdir -p ~/.ssh && cat > ~/.ssh/config".into(),
     ];
-    let r = crate::executor::exec_script(
+    let r = crate::guestexec::exec_script(
         addr,
         &cmd,
         config.as_bytes().to_vec(),
         user.map(str::to_string),
-        &crate::executor::OutputSink::Inherit,
+        &crate::guestexec::OutputSink::Inherit,
         None,
     )
     .await
@@ -6217,7 +6223,7 @@ impl VmSession {
         &self,
         command: &[String],
         user: Option<String>,
-        sink: &crate::executor::OutputSink,
+        sink: &crate::guestexec::OutputSink,
     ) -> Result<i32> {
         self.exec_env(command, Vec::new(), user, sink).await
     }
@@ -6229,9 +6235,9 @@ impl VmSession {
         command: &[String],
         env: Vec<String>,
         user: Option<String>,
-        sink: &crate::executor::OutputSink,
+        sink: &crate::guestexec::OutputSink,
     ) -> Result<i32> {
-        let r = crate::executor::exec_script_env(
+        let r = crate::guestexec::exec_script_env(
             &self.addr,
             command,
             env,
@@ -6261,12 +6267,12 @@ impl VmSession {
     async fn guest_ok(&self, argv: &[&str]) -> bool {
         let cmd: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         matches!(
-            crate::executor::exec_script(
+            crate::guestexec::exec_script(
                 &self.addr,
                 &cmd,
                 Vec::new(),
                 None,
-                &crate::executor::OutputSink::Inherit,
+                &crate::guestexec::OutputSink::Inherit,
                 None,
             )
             .await,
@@ -6281,12 +6287,12 @@ impl VmSession {
     pub(crate) async fn freeze(&self) -> bool {
         let frozen = self.guest_ok(&[GUEST_AGENT, "fsfreeze", "-f", "/"]).await;
         if !frozen {
-            let _ = crate::executor::exec_script(
+            let _ = crate::guestexec::exec_script(
                 &self.addr,
                 &["sync".to_string()],
                 Vec::new(),
                 None,
-                &crate::executor::OutputSink::Inherit,
+                &crate::guestexec::OutputSink::Inherit,
                 None,
             )
             .await;
@@ -6404,12 +6410,12 @@ impl VmSession {
             }
             let quiesced = cleaned || self.guest_ok(&[GUEST_AGENT, "fsfreeze", "-f", "/"]).await;
             if !quiesced {
-                let _ = crate::executor::exec_script(
+                let _ = crate::guestexec::exec_script(
                     &self.addr,
                     &["sync".to_string()],
                     Vec::new(),
                     None,
-                    &crate::executor::OutputSink::Inherit,
+                    &crate::guestexec::OutputSink::Inherit,
                     None,
                 )
                 .await;
@@ -9048,7 +9054,7 @@ mod tests {
                 "/dev/vdb".into(),
                 "/mnt/src".into(),
             ];
-            let sink = crate::executor::OutputSink::Inherit;
+            let sink = crate::guestexec::OutputSink::Inherit;
             assert_eq!(
                 s.exec(&mount, None, &sink).await.unwrap(),
                 0,

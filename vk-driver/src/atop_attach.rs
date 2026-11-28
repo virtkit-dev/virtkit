@@ -164,10 +164,10 @@ pub async fn attach(entry: &vms::VmEntry, interval_secs: u64, summary: bool) -> 
         dir: None,
         tty: None,
         // The sampler reads every process's /proc entries.
-        user: Some(crate::executor::GUEST_ROOT.into()),
+        user: Some(crate::guestexec::GUEST_ROOT.into()),
     }))
     .await?;
-    match crate::executor::next(&mut stream).await? {
+    match crate::guestexec::next(&mut stream).await? {
         Message::StartOK => {}
         Message::StartErr { msg } => bail!("starting the sampler in the VM: {msg}"),
         other => bail!("unexpected reply to exec: {other:?}"),
@@ -285,7 +285,7 @@ async fn pump(
                 sink.send(Message::Close { fd: Fd::Stdin, error: None }).await?;
                 continue;
             }
-            m = crate::executor::next(&mut stream) => m?,
+            m = crate::guestexec::next(&mut stream) => m?,
         };
         match msg {
             Message::Data {

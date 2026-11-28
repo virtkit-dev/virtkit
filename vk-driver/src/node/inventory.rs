@@ -451,7 +451,10 @@ fn job_media(cfg: &Config) -> bool {
     super::caches_jobs_by_scope(cfg)
         && !cfg.executor.windows_media.is_empty()
         && cfg.registry.is_some()
-        && matches!(crate::windows_registry(None, false, &cfg.build), Ok(None))
+        && matches!(
+            crate::winiso::windows_registry(None, false, &cfg.build),
+            Ok(None)
+        )
 }
 
 #[cfg(test)]

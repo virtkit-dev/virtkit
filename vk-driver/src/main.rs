@@ -30,6 +30,7 @@ mod ensure;
 mod executor;
 mod gc;
 mod guestbuild;
+mod hostexec;
 mod jobctx;
 mod lifecycle;
 mod manager;
@@ -98,6 +99,7 @@ use vk_peer::release_key;
 use crate::compose::strip_env_quotes;
 use crate::config::Config;
 use crate::jobctx::JobCtx;
+use crate::winiso::windows_registry;
 
 /// This binary as `vk update` replaces it: the release asset `vk` ships as, and the
 /// version this build was made from.
@@ -1315,7 +1317,7 @@ enum Cmd {
         dir: PathBuf,
         /// the forms the VM may ask for, comma-separated: exec, build [default: exec]
         #[arg(long, value_name = "FORMS")]
-        allow: Option<vm::HostForms>,
+        allow: Option<hostexec::HostForms>,
         /// the guest's request, `vk` first, after `--`
         #[arg(last = true)]
         argv: Vec<String>,
@@ -3951,7 +3953,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         return guestbuild::reap(name);
     }
     if let Cmd::ServiceExec { dir, allow, argv } = &cli.cmd {
-        let forms = allow.unwrap_or(vm::HostForms::EXEC);
+        let forms = allow.unwrap_or(hostexec::HostForms::EXEC);
         return vm::service_exec(dir, forms, cli.config.as_deref(), argv).await;
     }
     // `update` replaces the binary and reads nothing from the config — handle it before
@@ -6497,36 +6499,6 @@ fn report_vms(result: anyhow::Result<(String, bool)>) -> ExitCode {
     }
 }
 
-/// Resolve a Windows build's shared registry: `--cache-registry` and `--cache-insecure`
-/// override `[build]`. Only registry servers can be shared across hosts. Reject a store on
-/// disk named on the command line; ignore one named in config. With nothing configured,
-/// use no registry and skip resolving the on-disk builtin store that Linux builds default to.
-fn windows_registry(
-    cli: Option<&str>,
-    insecure: bool,
-    b: &config::Build,
-) -> anyhow::Result<Option<config::Registry>> {
-    let cache = build::CacheOpts::resolve(cli, insecure, b);
-    let registry = if cache.registry.is_some() {
-        build::shared_cache_registry(&cache)?
-    } else {
-        None
-    };
-    if let Some(named) = cli
-        && named != "none"
-        && registry.is_none()
-    {
-        anyhow::bail!(
-            "--cache-registry {named}: a Windows build shares only through a registry server, \
-             not a store on disk"
-        );
-    }
-    if insecure && registry.is_none() {
-        anyhow::bail!("--cache-insecure: this Windows build uses no registry server");
-    }
-    Ok(registry)
-}
-
 /// The build cache registry `vk registry put|get` use: `--cache-registry`, else
 /// `[build] cache_registry`, else the builtin store.
 fn files_registry(
@@ -7531,39 +7503,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_windows_build_shares_only_through_a_registry_server() {
-        let none = config::Build::default();
-        let on_disk = config::Build {
-            cache_registry: Some("/var/cache/vk".to_string()),
-            ..Default::default()
-        };
-        assert!(windows_registry(None, false, &none).unwrap().is_none());
-        assert!(
-            windows_registry(Some("none"), false, &on_disk)
-                .unwrap()
-                .is_none()
-        );
-        // A store the config names is not shared, and not an error either.
-        assert!(windows_registry(None, false, &on_disk).unwrap().is_none());
-        let configured = config::Build {
-            cache_registry: Some("127.0.0.1:5000".to_string()),
-            ..Default::default()
-        };
-        assert!(
-            windows_registry(None, false, &configured)
-                .unwrap()
-                .is_some()
-        );
-        assert!(windows_registry(Some("/var/cache/vk"), false, &none).is_err());
-        assert!(windows_registry(None, true, &none).is_err());
-        assert!(windows_registry(Some("none"), true, &none).is_err());
-        let server = windows_registry(Some("127.0.0.1:5000"), true, &none)
-            .unwrap()
-            .unwrap();
-        assert!(server.local_root().is_none());
-    }
-
-    #[test]
     fn a_failing_scripts_exit_code_goes_to_build_exit_code_file() {
         let path = std::env::temp_dir().join(format!("vk-exit-code-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -7993,7 +7932,7 @@ mod tests {
         assert_eq!(argv[0], "--config=/x");
         assert_eq!(argv[1..3], ["vk", "exec"]);
         assert_eq!(
-            vm::service_exec(&dir, vm::HostForms::EXEC, None, &argv).await,
+            vm::service_exec(&dir, hostexec::HostForms::EXEC, None, &argv).await,
             ExitCode::from(2),
             "{argv:?}"
         );
@@ -8031,7 +7970,7 @@ mod tests {
             };
             (allow, argv)
         };
-        let both = vm::HostForms {
+        let both = hostexec::HostForms {
             exec: true,
             build: true,
         };
@@ -8073,7 +8012,7 @@ mod tests {
         .unwrap();
         assert_eq!(cli.config.as_deref(), Some(Path::new("/etc/vk.toml")));
         // What the node passes parses back to the forms and config it gave.
-        let (_, args) = vm::service_exec_command(
+        let (_, args) = hostexec::service_exec_command(
             Path::new("/job"),
             "exec,build".parse().unwrap(),
             Some(Path::new("/etc/vk.toml")),

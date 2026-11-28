@@ -13,10 +13,7 @@ use vk_core::messages::CmdResult;
 
 use crate::jobctx::JobCtx;
 
-pub(crate) use crate::guestexec::{
-    GUEST_ROOT, OutputSink, capture_overran, exec_script, exec_script_env, next, parse_mark,
-    stdout_capture,
-};
+use crate::guestexec::{GUEST_ROOT, OutputSink, exec_script, parse_mark, stdout_capture};
 
 /// gitlab-runner's final `run_exec` sub-stage, run unconditionally after every other stage
 /// (even after a failed script). Its output still lands in the job trace — unlike

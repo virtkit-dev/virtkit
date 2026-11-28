@@ -22,7 +22,7 @@
 //! progress, for how long, and how many bytes a registry pull has restored when it knows.
 //!
 //! Because stages build concurrently, RUN output is routed here (via
-//! [`crate::executor::OutputSink`]) rather than written straight to stdout, so it can be
+//! [`crate::guestexec::OutputSink`]) rather than written straight to stdout, so it can be
 //! line-buffered and stage-prefixed instead of interleaving unattributed.
 
 use std::collections::HashMap;
@@ -41,7 +41,7 @@ use unicode_width::UnicodeWidthChar;
 use vk_core::messages::Fd;
 use vk_core::pty::get_winsize;
 
-use crate::executor::OutputSink;
+use crate::guestexec::OutputSink;
 use crate::registry::TransferMeter;
 
 /// Stage identity as the build driver knows it (the plan's stage index).

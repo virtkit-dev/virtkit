@@ -704,7 +704,7 @@ fn make_microvm(
     // contacts whatever audit says; a placed job's are attributed, and kept for its report.
     // The audit summary stays an audit feature.
     let record = Some(crate::run::StageRecord {
-        denied_log: crate::jobctx::JobCtx::egress_denied_log_in(channels),
+        denied_log: crate::egress_report::denied_log_in(channels),
         source: opts.record.as_ref().and_then(|r| r.source.clone()),
         hub: opts.record.as_ref().and_then(|r| r.hub.clone()),
     });
@@ -750,7 +750,7 @@ fn egress_channels(opts: &Options, scratch: &Path) -> Result<PathBuf> {
 /// What the build's RUN steps were refused, from its `channels`, whatever audit says: a step
 /// that failed for want of a host it did not declare says so here.
 fn print_refusals(channels: &Path) {
-    let denied = crate::jobctx::JobCtx::egress_denied_log_in(channels);
+    let denied = crate::egress_report::denied_log_in(channels);
     let (denials, _) = crate::egress_report::read_records_since(&denied, 0);
     let denials: Vec<_> = denials.into_iter().map(|(d, _)| d).collect();
     let lines = crate::egress_report::denial_lines(&denials);
@@ -978,7 +978,7 @@ fn build_backend(inputs: Vec<PlanInput>, opts: &Options, microvm: bool) -> Resul
             // One reading for both: the ceiling fits stages into it, the gate measures
             // against it. The ceiling is over the sizes this build's stages actually
             // declare, not over one nominal size they no longer share.
-            let host_total_mib = crate::schedule::host_total_mib();
+            let host_total_mib = crate::usage::host_total_mib();
             let sizes = stage_sizes(&plan, &order, mv.mem_mib());
             let jobs = resolve_build_jobs(opts, &sizes, host_total_mib);
             progress.note(&concurrency_line(
@@ -1187,7 +1187,7 @@ pub fn build_units(units: Vec<BuildUnit>, opts: &Options) -> Result<HashMap<Stri
     // One job budget for every unit's stages combined (not per unit), so concurrent work
     // stays within host RAM instead of multiplying live guests. The ceiling itself is
     // resolved further down, once every unit's plan says how big its stages are.
-    let host_total_mib = crate::schedule::host_total_mib();
+    let host_total_mib = crate::usage::host_total_mib();
 
     // A lone unit's stage names are already unique, so it needs no prefix (the dashboard
     // reads exactly like a single build); several units prefix by label to disambiguate.
@@ -2904,7 +2904,7 @@ impl Drop for MemReservation<'_> {
 }
 
 /// Host memory committed to anything other than this build's guests, in MiB.
-fn foreign_used_mib(host: crate::schedule::HostMemory, ours_mib: u64) -> u64 {
+fn foreign_used_mib(host: crate::usage::HostMemory, ours_mib: u64) -> u64 {
     (host.total_mib.saturating_add(host.shmem_mib))
         .saturating_sub(host.available_mib)
         .saturating_sub(ours_mib)
@@ -2920,7 +2920,7 @@ fn foreign_used_mib(host: crate::schedule::HostMemory, ours_mib: u64) -> u64 {
 /// dir, which a build does not carry.
 fn measure_foreign_mib() -> Option<u64> {
     Some(foreign_used_mib(
-        crate::schedule::host_memory()?,
+        crate::usage::host_memory()?,
         build_rss_mib(Path::new("/proc"))?,
     ))
 }
@@ -7789,7 +7789,7 @@ RUN ship
         // Unavailable is 14 GiB; the tmpfs counts as unavailable too (`MemAvailable` calls it
         // reclaimable, but it can only leave for swap), and our own 6 GiB comes back out, since the
         // ledger charges those guests by declaration.
-        let host = crate::schedule::HostMemory {
+        let host = crate::usage::HostMemory {
             total_mib: 32768,
             available_mib: 18432,
             shmem_mib: 2048,

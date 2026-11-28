@@ -388,7 +388,7 @@ impl JobCtx {
         &self,
         approved: bool,
     ) -> Result<std::result::Result<crate::config::Registry, String>> {
-        media_registry(
+        crate::winiso::media_registry(
             &self.cfg,
             self.job_registry.as_ref(),
             approved,
@@ -938,51 +938,11 @@ fn cache_dest(
     }
 }
 
-/// Resolve the registry for fetching Windows media by digest at `now`, or explain its absence:
-/// - the node's remote `[build] cache_registry` takes precedence for every job;
-/// - otherwise, `approved` jobs (placed jobs on nodes caching by scope) use the root of
-///   `[registry]` with the hub's media token. The file store holds arbitrary uploads, so the
-///   node accepts only `[executor] windows_media`'s digests. The ordinary job token is not
-///   used for these fetches because its guest's proxy lends it.
-///
-/// The outer error reports invalid node configuration, independent of the job.
-pub(crate) fn media_registry(
-    cfg: &Config,
-    registry: Option<&vk_hub_proto::dispatch::JobRegistry>,
-    approved: bool,
-    now: u64,
-) -> Result<std::result::Result<crate::config::Registry, String>> {
-    use crate::winiso::NO_REGISTRY;
-    if let Some(rg) = crate::windows_registry(None, false, &cfg.build)? {
-        return Ok(Ok(rg));
-    }
-    if !approved {
-        return Ok(Err(NO_REGISTRY.to_string()));
-    }
-    let none = |why: &str| Ok(Err(format!("{NO_REGISTRY}: {why}")));
-    let Some(media) = registry.and_then(|r| r.media.as_ref()) else {
-        return none(
-            "this node has no [build] cache_registry, and the hub gave this job no media token \
-             (a hub that predates them, a registry it mints no tokens for, or one that has not \
-             yet heard this node lists [executor] windows_media)",
-        );
-    };
-    if now >= media.expires_at {
-        return none("the job's media token has expired");
-    }
-    let Some(rg) = cfg.registry.as_ref() else {
-        return none("this node has no [registry] to use the hub's media token on");
-    };
-    match crate::registry::at_path(rg, "", Some(crate::config::JobToken::of_media(media))) {
-        Some(rg) => Ok(Ok(rg)),
-        None => none("this node's [registry] is not a remote registry"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Executor;
+    use crate::winiso::media_registry;
     use std::path::Path;
 
     /// A placed job's driver gives its context an environment of its own, not this
