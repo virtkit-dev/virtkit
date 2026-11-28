@@ -13,6 +13,10 @@
 //! a crash does not walk it whole. A minute once written, or filled into a coarser tier, is
 //! final: the file records the next minute it takes. Nodes are numbered in the file, so a row's key is two integers; a node's
 //! number goes once its last row has expired.
+//!
+//! The CI jobs that ended are summed by day and node in a table of their own ([`sizing`]),
+//! each into the rows of the day it was last seen running as the minute its end was seen
+//! in is written, kept for [`sizing::KEEP_DAYS`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -24,6 +28,8 @@ use redb::{
 };
 
 use super::bucket::{Bucket, MAX_STANDINGS};
+use super::minute_of;
+use super::sizing::{self, Class, Finished, Sizes};
 use super::waits::Waits;
 
 /// Key: node ID. Value: its number in the file, and the last minute since the epoch written
@@ -33,6 +39,8 @@ const NODES: TableDefinition<&str, (u32, u32)> = TableDefinition::new("nodes");
 /// periods before it are filled. Key [`NEXT_NODE`]: the next node's number.
 const PROGRESS: TableDefinition<&str, u32> = TableDefinition::new("progress");
 const NEXT_NODE: &str = "next node";
+/// Key: day since the epoch, node number, and [`sizing::key`]. Value: a [`Sizes`] row.
+const JOB_SIZES: TableDefinition<(u32, u32, &[u8]), &[u8]> = TableDefinition::new("job_sizes");
 
 /// Periods of one length, kept for so long.
 pub(crate) struct Tier {
@@ -46,7 +54,8 @@ pub(crate) struct Tier {
     waits: TableDefinition<'static, u32, &'static [u8]>,
 }
 
-const DAY: u32 = 24 * 60;
+/// Minutes in a day.
+pub(crate) const DAY: u32 = 24 * 60;
 
 pub(crate) const MINUTES: Tier = Tier {
     minutes: 1,
@@ -81,7 +90,7 @@ pub(crate) enum Row<'a> {
     Waits(&'a Waits),
 }
 
-/// Every node's buckets of one closed minute, and its waits.
+/// Every node's buckets of one closed minute, its waits, and the CI jobs that ended in it.
 #[derive(Debug, Default)]
 pub(crate) struct Batch {
     /// Minutes since the epoch.
@@ -89,6 +98,8 @@ pub(crate) struct Batch {
     /// By node ID.
     pub(crate) rows: Vec<(String, Bucket)>,
     pub(crate) waits: Waits,
+    /// By node ID.
+    pub(crate) jobs: Vec<(String, Finished)>,
 }
 
 pub(crate) struct Store {
@@ -132,6 +143,8 @@ impl Store {
             .context("opening the history's nodes")?;
         txn.open_table(PROGRESS)
             .context("opening the history's progress")?;
+        txn.open_table(JOB_SIZES)
+            .context("opening the history's job sizes")?;
         for tier in TIERS {
             txn.open_table(tier.table)
                 .with_context(|| format!("opening the history table {}", tier.table))?;
@@ -170,6 +183,22 @@ impl Store {
             if !batch.waits.is_empty() {
                 (txn.open_table(MINUTES.waits)?)
                     .insert(batch.minute, batch.waits.encode().as_slice())?;
+            }
+            if !batch.jobs.is_empty() {
+                let mut sizes = txn.open_table(JOB_SIZES)?;
+                let mut counted = HashMap::new();
+                for (id, job) in &batch.jobs {
+                    let node = number(&mut nodes, &mut progress, id)?;
+                    nodes.insert(id.as_str(), (node, batch.minute))?;
+                    let day = minute_of(job.end_ms) / DAY;
+                    let rows = match counted.entry((day, node)) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(day_rows(&sizes, day, node)?)
+                        }
+                    };
+                    add_job(&mut sizes, day, node, rows, job)?;
+                }
             }
         }
         txn.commit().context("committing a history write")?;
@@ -242,6 +271,8 @@ impl Store {
         for tier in TIERS {
             txn.open_table(tier.table)?.retain(|(_, n), _| n != node)?;
         }
+        txn.open_table(JOB_SIZES)?
+            .retain(|(_, n, _), _| n != node)?;
         txn.commit().context("purging a node's history")?;
         self.writes
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -294,6 +325,34 @@ impl Store {
     /// How many writes have been committed.
     pub(crate) fn writes(&self) -> u64 {
         self.writes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Hand `each` every row of the CI jobs that ended from day `from` and before `to` on a
+    /// node with a number in the file, with the pools and class it is of; an unreadable row
+    /// is skipped.
+    pub(crate) fn sizes(
+        &self,
+        from: u32,
+        to: u32,
+        mut each: impl FnMut(Vec<String>, Class, Sizes),
+    ) -> Result<()> {
+        let txn = self.db.begin_read().context("starting a history read")?;
+        let mut numbers = std::collections::HashSet::new();
+        for node in txn.open_table(NODES)?.iter()? {
+            numbers.insert(node?.1.value().0);
+        }
+        let table = txn.open_table(JOB_SIZES)?;
+        for row in table.range((from, 0, &[][..])..(to, 0, &[][..]))? {
+            let (key, row) = row?;
+            let (_, node, key) = key.value();
+            if numbers.contains(&node)
+                && let Some((pools, class)) = sizing::decode_key(key)
+                && let Some(sizes) = Sizes::decode(row.value())
+            {
+                each(pools, class, sizes);
+            }
+        }
+        Ok(())
     }
 
     /// Node `node_id`'s buckets overlapping minutes `from` to `to`, oldest first, with their
@@ -549,6 +608,41 @@ fn settle(txn: &WriteTransaction, end: u32) -> Result<()> {
     let cutoff = end.saturating_sub(last.keep + last.minutes);
     txn.open_table(NODES)?
         .retain(|_, (_, written)| written >= cutoff)?;
+    // The days before the last kept, today's being the one of the minute before `end`.
+    let first = (end.saturating_sub(1) / DAY).saturating_sub(sizing::KEEP_DAYS - 1);
+    txn.open_table(JOB_SIZES)?
+        .retain_in(..(first, 0, &[][..]), |_, _| false)?;
+    Ok(())
+}
+
+/// How many rows node `node` has on `day` in `table`.
+fn day_rows(table: &Table<(u32, u32, &[u8]), &[u8]>, day: u32, node: u32) -> Result<usize> {
+    let rows = table.range((day, node, &[][..])..(day, node + 1, &[][..]))?;
+    Ok(rows.count())
+}
+
+/// Add `job` into node `node`'s row of its class and pools on `day` in `table`, of which it
+/// has `rows`. A class with no row once the node has [`sizing::MAX_CLASSES`] goes into its
+/// row of the rest, of no pool. A row that does not decode is replaced.
+fn add_job(
+    table: &mut Table<(u32, u32, &[u8]), &[u8]>,
+    day: u32,
+    node: u32,
+    rows: &mut usize,
+    job: &Finished,
+) -> Result<()> {
+    let mut key = sizing::key(&job.pools, &job.class);
+    let mut row = (table.get((day, node, key.as_slice()))?).map(|r| r.value().to_vec());
+    if row.is_none() && *rows >= sizing::MAX_CLASSES {
+        key = sizing::key(&[], &Class::default());
+        row = (table.get((day, node, key.as_slice()))?).map(|r| r.value().to_vec());
+    }
+    if row.is_none() {
+        *rows += 1;
+    }
+    let mut sizes = row.as_deref().and_then(Sizes::decode).unwrap_or_default();
+    sizes.add(job);
+    table.insert((day, node, key.as_slice()), sizes.encode().as_slice())?;
     Ok(())
 }
 

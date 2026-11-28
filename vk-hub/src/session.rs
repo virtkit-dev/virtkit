@@ -512,12 +512,16 @@ async fn serve(
                         // Usage is taken before writes are paced: a heartbeat held back
                         // counts as much as one stored.
                         hub.record_usage(&node.id, session, &mut heartbeat);
+                        hub.sample_jobs(&node.id, session, &heartbeat);
                         pace.heartbeat(heartbeat, now).map(|h| Write::Heartbeat(h, now))
                     }
                     NodeMsg::Report(r) if node.version < STEERING => {
+                        hub.record_jobs(&node.id, session, &r);
                         pace.report(r.without_steering(), now).map(Write::Report)
                     }
                     NodeMsg::Report(r) => {
+                        // Every listing, before reports are paced.
+                        hub.record_jobs(&node.id, session, &r);
                         steer.applied = Some(r.applied_generation());
                         report = true;
                         pace.report(r, now).map(Write::Report)

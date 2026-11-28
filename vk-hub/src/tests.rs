@@ -1020,6 +1020,78 @@ async fn every_heartbeat_counts_toward_usage_until_the_node_is_removed() {
     );
 }
 
+/// A CI job a node lists is measured by every heartbeat that carries a measurement, held
+/// back from its row or not, and recorded once the node lists it no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ci_job_s_memory_is_measured_until_its_node_lists_it_no_more() {
+    use crate::history::{History, Store};
+    let history = History::start(Store::memory(), crate::history::now_ms()).unwrap();
+    let kept = history.clone();
+    let (addr, hub) = serve_configured(None, move |hub| hub.with_history(kept)).await;
+    let key = keypair();
+    let node_id = enrolled(addr, &hub, &key).await;
+    let mut ws = dial(addr).await;
+    assert!(matches!(
+        open(&mut ws, &node_id, &"15".repeat(16), &key).await,
+        HubMsg::Welcome { .. }
+    ));
+    let job = vk_hub_proto::Workload {
+        id: "cd".repeat(8),
+        kind: vk_hub_proto::WorkloadKind::CiJob,
+        state_dir: "/var/lib/vk/jobs/9".into(),
+        label: None,
+        project: Some("acme/web".into()),
+        job_name: Some("test".into()),
+        job_id: Some("9".into()),
+        workspace: None,
+        environment: None,
+        pid: Some(9),
+        cpus: Some(2),
+        mem_reserved_mib: Some(1024),
+        started_at: None,
+        ssh_alias: None,
+        guest_workspace: None,
+        job_url: None,
+        name: None,
+    };
+    let report = |workloads| vk_hub_proto::Report {
+        workloads: Some(workloads),
+        ..vk_hub_proto::Report::default()
+    };
+    send(&mut ws, &NodeMsg::Report(report(vec![job.clone()]))).await;
+    for mib in [256, 768, 512] {
+        let bytes = std::collections::BTreeMap::from([(job.id.clone(), mib << 20)]);
+        let heartbeat = Heartbeat {
+            workload_mem_bytes: bytes.clone(),
+            workload_mem_measured: Some(vk_hub_proto::MemMeasured {
+                every_secs: 30,
+                bytes,
+            }),
+            ..Heartbeat::default()
+        };
+        send(&mut ws, &NodeMsg::Heartbeat(heartbeat)).await;
+    }
+    send(&mut ws, &NodeMsg::Report(report(Vec::new()))).await;
+    // Each read closes the minutes up to one later than the last.
+    let later = std::cell::Cell::new(0);
+    let sized = || {
+        later.set(later.get() + 1);
+        let at = crate::history::now_ms() + later.get() * 60_000;
+        history.close(at, Duration::ZERO);
+        history.sizing(None, 0, u32::MAX).unwrap().classes.clone()
+    };
+    eventually(|| !sized().is_empty()).await;
+    let sizes = sized();
+    let [(class, s)] = &sizes[..] else {
+        panic!("{sizes:?}");
+    };
+    assert_eq!(
+        (class.project.as_str(), class.job.as_str()),
+        ("acme/web", "test")
+    );
+    assert_eq!((s.jobs, s.reserved_mib, s.peak_max_mib), (1, 1024, 768));
+}
+
 /// Enrollment reads every hex field as lowercase only, so a key has one spelling to pin.
 #[tokio::test(flavor = "multi_thread")]
 async fn enrollment_takes_lowercase_hex_only() {

@@ -649,6 +649,9 @@ impl Hub {
             // usage back ([`Hub::record_usage`]).
             let mut live = self.lock_live();
             self.usage.forget(node_id);
+            if let Some(history) = &self.history {
+                history.forget_jobs(node_id);
+            }
             live.remove(node_id)
         };
         if let Some(live) = ended {
@@ -683,6 +686,45 @@ impl Hub {
             && let Some(history) = &self.history
         {
             history.add(node_id, &sample, crate::history::now_ms());
+        }
+    }
+
+    /// Note the CI jobs `report`, received now by `session` of `node_id`, lists, if the
+    /// session is still the node's: those no longer listed ended.
+    pub(crate) fn record_jobs(&self, node_id: &str, session: u64, report: &vk_hub_proto::Report) {
+        let (Some(history), Some(listed)) = (&self.history, &report.workloads) else {
+            return;
+        };
+        // A node lists its CI jobs first: all of them it could read unless they fill the
+        // list.
+        let whole = !report.workloads_partial
+            && (report.workloads_omitted == 0
+                || (listed.iter()).any(|w| w.kind != vk_hub_proto::WorkloadKind::CiJob));
+        let live = self.lock_live();
+        if live.get(node_id).is_some_and(|l| l.session == session) {
+            history.listed(node_id, listed, whole, crate::history::now_ms());
+        }
+    }
+
+    /// Note what `heartbeat`, received now by `session` of `node_id`, says of the node's CI
+    /// jobs, if the session is still the node's.
+    pub(crate) fn sample_jobs(
+        &self,
+        node_id: &str,
+        session: u64,
+        heartbeat: &vk_hub_proto::Heartbeat,
+    ) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let live = self.lock_live();
+        if live.get(node_id).is_some_and(|l| l.session == session) {
+            history.heartbeat(
+                node_id,
+                &heartbeat.workload_mem_bytes,
+                heartbeat.workload_mem_measured.as_ref(),
+                crate::history::now_ms(),
+            );
         }
     }
 

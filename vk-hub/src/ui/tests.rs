@@ -2956,6 +2956,42 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
     assert_eq!(get(addr, &other, Some(&cookie)).await.status, 404);
 }
 
+/// CI jobs that ended on node `b`: 20 of `acme/web`'s `test` on 2 vCPUs, reserving 4 GiB in
+/// pools `big` and `linux`, 19 peaking at half of it and one at all of it, 90 % measured; and
+/// 3 of `acme/api`'s `lint` on 1 vCPU, reserving 1 GiB in pool `linux`, 2 peaking at 95 %, 40 %
+/// measured, and one never measured.
+fn sized_jobs(b: &str, end_ms: u64) -> Vec<(String, crate::history::sizing::Finished)> {
+    use crate::history::sizing::{Class, Finished, PEAKS, Peak};
+    let job = |project: &str, job: &str, pools: &[&str], cpus, mib: u64, pct: u64, cover| {
+        let finished = Finished {
+            class: Class {
+                server: "gitlab.example.com".into(),
+                project: project.into(),
+                job: job.into(),
+            },
+            pools: pools.iter().map(|p| p.to_string()).collect(),
+            reserved_mib: mib,
+            cpus,
+            ms: 100_000,
+            covered_ms: cover,
+            end_ms,
+            peak: (pct > 0).then(|| Peak {
+                peak_mib: (mib * pct).div_ceil(100),
+                mean_mib: mib * pct / 200,
+                ratio: pct * 10,
+                class: PEAKS.partition_point(|&p| pct > p),
+            }),
+        };
+        (b.to_string(), finished)
+    };
+    let test = |pct| job("acme/web", "test", &["big", "linux"], 2, 4096, pct, 90_000);
+    let mut jobs = vec![test(100)];
+    jobs.extend((0..19).map(|_| test(50)));
+    jobs.extend((0..2).map(|_| job("acme/api", "lint", &["linux"], 1, 1024, 95, 40_000)));
+    jobs.push(job("acme/api", "lint", &["linux"], 1, 1024, 0, 0));
+    jobs
+}
+
 /// A node's Usage tab charts its history over the longer ranges, a point per few minutes or
 /// hours, with gaps where nothing was recorded, and follows it live.
 /// A history of node `a`, 8 CPUs half busy in pool `linux`, and `b`, 16 CPUs a quarter busy
@@ -3044,6 +3080,11 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
             minute: m,
             rows: vec![(a.clone(), minute(8, 4, &["linux"])), (b.clone(), b_row)],
             waits,
+            jobs: if m == to - 5 {
+                sized_jobs(&b, u64::from(m) * 60_000)
+            } else {
+                Vec::new()
+            },
         };
         store.write(&batch).unwrap();
     }
@@ -3118,6 +3159,23 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
              <td class=\"num\">–</td><td class=\"num\">{cover}</td></tr>"
             )
         };
+    // The jobs that ended, the most memory reserved past their p95 peak first.
+    let sized = "<h2>Job sizing, last 7 days</h2>";
+    let test = "<tr><td>acme/web</td><td>test</td><td class=\"num\">20</td>\
+                <td class=\"num\">20</td><td class=\"num\">2</td>\
+                <td class=\"num\">4 GiB</td><td class=\"num\">≤ 50 %</td>\
+                <td class=\"num\">4 GiB</td><td class=\"num\">38 GiB</td>\
+                <td class=\"num\">90 %</td></tr>";
+    let lint = "<tr><td>acme/api</td><td>lint</td><td class=\"num\">3</td>\
+                <td class=\"num\">2</td><td class=\"num\">1</td>\
+                <td class=\"num\">1 GiB</td><td class=\"num\">≤ 100 %</td>\
+                <td class=\"num\">0.95 GiB</td><td class=\"num\">0.0996 GiB</td>\
+                <td class=\"num\">27 %</td></tr>";
+    assert!(
+        day.body.contains(sized) && day.body.contains(&format!("{test}{lint}")),
+        "{}",
+        day.body
+    );
     let a_row = row(&a, "ci-a", "linux", "50 %", "50 %", 8, "100 %");
     let b_row = row(&b, "ci-b", "big, linux", "25 %", "25 %", 16, "80 %");
     assert!(
@@ -3171,8 +3229,19 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
     ] {
         assert!(linux.body.contains(want), "{want}: {}", linux.body);
     }
-    // `a` was never in it.
+    // `a` was never in it, nor `lint`'s jobs.
     assert!(!big.body.contains("ci-a"), "{}", big.body);
+    assert!(
+        big.body.contains(test) && !big.body.contains("lint"),
+        "{}",
+        big.body
+    );
+    let month = get(addr, "/utilization?range=30d", Some(&cookie)).await;
+    assert!(
+        month.body.contains("<h2>Job sizing, last 30 days</h2>") && month.body.contains(test),
+        "{}",
+        month.body
+    );
     // The hour from the minutes closed: (4 × 60 + 4 × 36) busy of (8 × 60 + 16 × 36).
     let hour = get(addr, "/utilization", Some(&cookie)).await;
     for want in [
@@ -3369,6 +3438,14 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
             .contains("<p class=\"empty\">No usage recorded in the last 7 days.</p>"),
         "{}",
         none.body
+    );
+    let fleet = get(addr, "/utilization?range=7d", Some(&cookie)).await;
+    assert!(
+        fleet
+            .body
+            .contains("<p class=\"empty\">No CI job ended in the last 7 days.</p>"),
+        "{}",
+        fleet.body
     );
 
     let path = format!("/events/node/{node}?tab=usage&range=24h");

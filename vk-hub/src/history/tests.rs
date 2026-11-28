@@ -1390,3 +1390,259 @@ fn a_wall_clock_going_back_counts_no_time_twice_and_loses_no_end() {
     assert_eq!(ms("default").unwrap().kinds.jobs.ms[0], 10_000);
     assert_eq!(ms("key/k").unwrap().kinds.jobs.timed_out, 1);
 }
+
+/// A CI job of `project`'s job `job`, ended on a node of `pools`, reserving 1000 MiB and
+/// peaking at `peak_pct` percent of it.
+fn ended(project: &str, job: &str, pools: &[&str], peak_pct: u64) -> sizing::Finished {
+    sizing::Finished {
+        class: sizing::Class {
+            server: "gitlab.example.com".into(),
+            project: project.to_string(),
+            job: job.to_string(),
+        },
+        pools: pools.iter().map(|p| p.to_string()).collect(),
+        reserved_mib: 1000,
+        cpus: 2,
+        ms: 60_000,
+        covered_ms: 60_000,
+        end_ms: T0,
+        peak: Some(sizing::Peak {
+            peak_mib: peak_pct * 10,
+            mean_mib: peak_pct * 5,
+            ratio: peak_pct * 10,
+            class: sizing::PEAKS.partition_point(|&p| peak_pct > p),
+        }),
+    }
+}
+
+/// Every class's sizes over days `from` to `to` of `history`, in pool `pool` or any.
+fn sizes_of(
+    history: &History,
+    pool: Option<&str>,
+    from: u32,
+    to: u32,
+) -> Vec<(sizing::Class, sizing::Sizes)> {
+    history.sizing(pool, from, to).unwrap().classes.clone()
+}
+
+/// A CI job of `acme/web`'s `build`, reserving 2 GiB on 4 vCPUs.
+fn build_job() -> vk_hub_proto::Workload {
+    vk_hub_proto::Workload {
+        id: "ab".repeat(8),
+        kind: vk_hub_proto::WorkloadKind::CiJob,
+        state_dir: "/var/lib/vk/jobs/7".into(),
+        label: None,
+        project: Some("acme/web".into()),
+        job_name: Some("build".into()),
+        job_id: Some("7".into()),
+        workspace: None,
+        environment: None,
+        pid: Some(7),
+        cpus: Some(4),
+        mem_reserved_mib: Some(2048),
+        started_at: None,
+        ssh_alias: None,
+        guest_workspace: None,
+        job_url: None,
+        name: None,
+    }
+}
+
+#[test]
+fn a_job_listed_measured_and_gone_is_recorded_once_in_its_node_s_pools_then() {
+    let (history, batches) = history(8);
+    let t0 = minute_of(T0);
+    let day = t0 / store::DAY;
+    let job = build_job();
+    let enrolled = |pools: &[&str]| Enrolled {
+        pools: pools.iter().map(|p| p.to_string()).collect(),
+        cpus: Some(8),
+        eligible: true,
+        since_ms: 0,
+    };
+    history.stand(t0, HashMap::from([("n".to_string(), enrolled(&["linux"]))]));
+    history.listed("n", std::slice::from_ref(&job), true, T0 + 10_000);
+    let measured = |mib: u64| vk_hub_proto::MemMeasured {
+        every_secs: 30,
+        bytes: BTreeMap::from([(job.id.clone(), mib << 20)]),
+    };
+    for (s, mib) in [(10, 1024), (40, 1536), (70, 512)] {
+        let m = measured(mib);
+        history.heartbeat("n", &m.bytes, Some(&m), T0 + s * 1000);
+    }
+    history.listed("n", &[], true, T0 + 75_000);
+    history.listed("n", &[], true, T0 + 80_000);
+    // Moved to another pool after: the job counts in the one it ended in.
+    history.stand(
+        t0 + 1,
+        HashMap::from([("n".to_string(), enrolled(&["big"]))]),
+    );
+    history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let read = sizes_of(&history, None, day, day + 1);
+    let [(class, s)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!(
+        (class.project.as_str(), class.job.as_str()),
+        ("acme/web", "build")
+    );
+    assert_eq!(
+        (s.jobs, s.measured, s.reserved_mib, s.cpus),
+        (1, 1, 2048, 4)
+    );
+    assert_eq!((s.peak_max_mib, s.ratio_max), (1536, 750));
+    assert_eq!((s.ms, s.covered_ms), (60_000, 60_000));
+    assert_eq!(sizes_of(&history, Some("linux"), day, day + 1), read);
+    assert!(sizes_of(&history, Some("big"), day, day + 1).is_empty());
+    assert_eq!(history.sizing(None, day, day + 1).unwrap().pools, ["linux"]);
+}
+
+#[test]
+fn a_purged_node_s_jobs_leave_job_sizing_written_or_not() {
+    let (history, batches) = history(8);
+    let t0 = minute_of(T0);
+    let day = t0 / store::DAY;
+    let written = Batch {
+        minute: t0,
+        jobs: ["gone", "kept"]
+            .map(|node| (node.to_string(), ended("acme/web", node, &[], 50)))
+            .into(),
+        ..Batch::default()
+    };
+    history.store().write(&written).unwrap();
+    // One ended and not yet written, one followed.
+    history.listed("gone", &[build_job()], true, T0 + MINUTE_MS + 1000);
+    history.listed("gone", &[], true, T0 + MINUTE_MS + 2000);
+    let next = vk_hub_proto::Workload {
+        pid: Some(8),
+        ..build_job()
+    };
+    history.listed("gone", &[next], true, T0 + MINUTE_MS + 3000);
+    history.purge("gone").unwrap();
+    history.listed("gone", &[], true, T0 + MINUTE_MS + 4000);
+    history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let read = sizes_of(&history, None, day, day + 1);
+    let jobs: Vec<&str> = read.iter().map(|(c, _)| c.job.as_str()).collect();
+    assert_eq!(jobs, ["kept"]);
+}
+
+#[test]
+fn a_node_s_day_keeps_a_row_per_class_and_pools_up_to_the_most_then_sums_the_rest() {
+    let store = Store::memory();
+    let t0 = minute_of(T0);
+    let day = t0 / store::DAY;
+    let on = |job: sizing::Finished| ("n".to_string(), job);
+    let mut jobs = vec![
+        on(ended("acme/web", "test", &["linux"], 50)),
+        on(ended("acme/web", "test", &["linux"], 70)),
+        // Its own row: other pools.
+        on(ended("acme/web", "test", &["big", "linux"], 90)),
+        // Another node's.
+        ("m".to_string(), ended("acme/web", "test", &["linux"], 20)),
+    ];
+    for i in 0..sizing::MAX_CLASSES + 1 {
+        jobs.push(on(ended("acme/many", &format!("job {i}"), &["linux"], 10)));
+    }
+    let batch = Batch {
+        minute: t0,
+        jobs,
+        ..Batch::default()
+    };
+    store.write(&batch).unwrap();
+    // A class with a row keeps adding to it; a new one goes to the rest.
+    let batch = Batch {
+        minute: t0 + 1,
+        jobs: vec![
+            on(ended("acme/web", "test", &["linux"], 30)),
+            on(ended("acme/new", "lint", &["linux"], 20)),
+        ],
+        ..Batch::default()
+    };
+    store.write(&batch).unwrap();
+    let mut rows = Vec::new();
+    store
+        .sizes(day, day + 1, |pools, class, s| rows.push((pools, class, s)))
+        .unwrap();
+    // The node's rows and the other node's one.
+    assert_eq!(rows.len(), sizing::MAX_CLASSES + 2);
+    let row = |pools: &[&str], project: &str, job: &str| {
+        let found =
+            (rows.iter()).filter(|(p, c, _)| p == pools && c.project == project && c.job == job);
+        found.map(|(_, _, s)| s.clone()).collect::<Vec<_>>()
+    };
+    let test = row(&["linux"], "acme/web", "test");
+    assert_eq!(test.len(), 2, "one a node");
+    assert!(test.iter().any(|s| (s.jobs, s.peak_max_mib) == (3, 700)));
+    assert_eq!(row(&["big", "linux"], "acme/web", "test")[0].jobs, 1);
+    // The rows left went to 254 of the many; the other 3 and the new class are the rest.
+    let rest = &row(&[], "", "")[0];
+    assert_eq!((rest.jobs, rest.peak_max_mib), (4, 200));
+    // Read by class, whatever the node and pools.
+    let history = History::queued(store, T0, 8).unwrap().0;
+    let read = sizes_of(&history, None, day, day + 1);
+    let all = &read.iter().find(|(c, _)| c.job == "test").unwrap().1;
+    assert_eq!((all.jobs, all.peak_max_mib), (5, 900));
+    let big = sizes_of(&history, Some("big"), day, day + 1);
+    assert_eq!(big.len(), 1);
+    assert_eq!(big[0].1.jobs, 1);
+}
+
+#[test]
+fn job_sizes_are_kept_30_days() {
+    let store = Store::memory();
+    let day = minute_of(T0) / store::DAY;
+    for d in [day, day + 1] {
+        store
+            .write(&Batch {
+                minute: d * store::DAY,
+                jobs: vec![(
+                    "n".to_string(),
+                    sizing::Finished {
+                        end_ms: u64::from(d * store::DAY) * MINUTE_MS,
+                        ..ended("acme/web", "test", &[], 50)
+                    },
+                )],
+                ..Batch::default()
+            })
+            .unwrap();
+    }
+    let days = |store: &Store| {
+        let mut rows = 0;
+        store.sizes(0, u32::MAX, |_, _, _| rows += 1).unwrap();
+        rows
+    };
+    // The last minute of the 30th day: both are kept.
+    store
+        .catch_up((day + sizing::KEEP_DAYS) * store::DAY)
+        .unwrap();
+    assert_eq!(days(&store), 2);
+    // A minute later, the first goes.
+    store
+        .catch_up((day + sizing::KEEP_DAYS) * store::DAY + 1)
+        .unwrap();
+    assert_eq!(days(&store), 1);
+}
+
+#[test]
+fn a_job_counts_on_the_day_it_was_last_seen_running() {
+    let store = Store::memory();
+    let day = minute_of(T0) / store::DAY;
+    // Its end seen two days on, after its node was away.
+    let late = sizing::Finished {
+        end_ms: T0,
+        ..ended("acme/web", "test", &[], 50)
+    };
+    let batch = Batch {
+        minute: (day + 2) * store::DAY,
+        jobs: vec![("n".to_string(), late)],
+        ..Batch::default()
+    };
+    store.write(&batch).unwrap();
+    let mut days = Vec::new();
+    store.sizes(0, u32::MAX, |_, _, _| days.push(())).unwrap();
+    let mut on = 0;
+    store.sizes(day, day + 1, |_, _, s| on += s.jobs).unwrap();
+    assert_eq!((days.len(), on), (1, 1));
+}

@@ -2,7 +2,8 @@
 //! over a [`Range`], or a pool's, as the node *Usage* tab charts a node's
 //! ([`crate::history::fleet`]), with how much of the enrolled nodes' time was reported, and
 //! how long work that could go there waited to be placed, and why
-//! ([`crate::history::waits`]).
+//! ([`crate::history::waits`]); and the memory the CI jobs that ended there reserved next to
+//! what they held ([`crate::history::sizing`]).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,9 +18,10 @@ use super::html::Html;
 use super::usage::{Line, Plot, Range, STALE, Scale, Unit, significant, value_text};
 use super::{Auth, Body, Ui, actions, blocking, decode_form, field, page};
 use crate::history::fleet::{Fleet, Grid, NodeUse, Sums};
-use crate::history::store::MINUTES;
+use crate::history::sizing::{PEAKS, Sizes};
+use crate::history::store::{DAY, MINUTES};
 use crate::history::waits::{Kind, Kinds, Reason, WAITED};
-use crate::history::{Enrolled, MINUTE_MS, minute_of};
+use crate::history::{Enrolled, MINUTE_MS, Sizing, minute_of};
 use crate::server::Hub;
 use crate::store::Role;
 
@@ -139,6 +141,10 @@ pub(super) struct View {
     to_ms: u64,
     /// `None` when the hub keeps no history.
     fleet: Option<Arc<Fleet>>,
+    /// The CI jobs that ended over the last [`View::sizing_days`]; `None` when the hub keeps
+    /// no history.
+    sizing: Option<Sizing>,
+    sizing_days: u32,
     /// The nodes in the pool now, and how many of them reported in the last minute.
     enrolled: usize,
     reporting: usize,
@@ -234,8 +240,20 @@ impl View {
                 (grid, from_ms, u64::from(to) * MINUTE_MS, fleet)
             }
         };
+        let sizing_days = match query.range {
+            Range::Hour | Range::Day | Range::Week => 7,
+            Range::Month | Range::Year => 30,
+        };
+        let today = minute_of(now_ms) / DAY;
+        let sizing = match &hub.history {
+            Some(history) => {
+                Some(history.sizing(pool, (today + 1).saturating_sub(sizing_days), today + 1)?)
+            }
+            None => None,
+        };
         let mut pools: Vec<String> = rows.iter().flat_map(|(_, r)| r.pools.clone()).collect();
         pools.extend(fleet.iter().flat_map(|f| f.pools.iter().cloned()));
+        pools.extend(sizing.iter().flat_map(|s| s.pools.iter().cloned()));
         pools.sort();
         pools.dedup();
         let removed = match &hub.history {
@@ -271,6 +289,8 @@ impl View {
             from_ms,
             to_ms,
             fleet,
+            sizing,
+            sizing_days,
             enrolled: in_pool.len(),
             reporting,
             roster,
@@ -398,6 +418,9 @@ fn fragment(v: &View, csrf: Option<&str>) -> Html {
     let mut h = Html::new();
     filters(&mut h, v);
     usage(&mut h, v);
+    if let Some(sizing) = &v.sizing {
+        job_sizing(&mut h, v.sizing_days, sizing);
+    }
     if let Some(csrf) = csrf {
         removed(&mut h, &v.removed, csrf);
     }
@@ -943,6 +966,88 @@ fn ranking(h: &mut Html, v: &View, fleet: &Fleet) {
             .raw("</td></tr>");
     }
     h.raw("</tbody></table>");
+}
+
+/// The most classes of jobs the sizing table lists.
+const SIZED: usize = 100;
+
+/// The CI jobs that ended over the last `days`, by class, the most memory reserved above
+/// their measured peaks first.
+fn job_sizing(h: &mut Html, days: u32, sizing: &Sizing) {
+    h.raw("<section><h2>Job sizing, last ")
+        .text(days)
+        .raw(" days</h2>");
+    if sizing.classes.is_empty() {
+        h.raw("<p class=\"empty\">No CI job ended in the last ")
+            .text(days)
+            .raw(" days.</p></section>");
+        return;
+    }
+    let above = |s: &Sizes| s.measured_reserved_mib.saturating_sub(s.peak_mib);
+    let mut rows: Vec<_> = sizing.classes.iter().collect();
+    rows.sort_by(|(a, x), (b, y)| above(y).cmp(&above(x)).then(a.cmp(b)));
+    // A project of the same path on more than one GitLab is named with its GitLab.
+    let servers = |project: &str| {
+        let mut servers: Vec<&str> = (sizing.classes.iter())
+            .filter(|(c, _)| c.project == project)
+            .map(|(c, _)| c.server.as_str())
+            .collect();
+        servers.dedup();
+        servers.len()
+    };
+    h.raw("<table class=\"grid\"><thead><tr><th>Project</th><th>Job</th>")
+        .raw("<th class=\"num\">Jobs</th><th class=\"num\">Measured</th>")
+        .raw("<th class=\"num\">Mean vCPUs</th><th class=\"num\">Mean reserved</th>")
+        .raw("<th class=\"num\">Peak / reserved, p95</th>")
+        .raw("<th class=\"num\">Highest peak</th>")
+        .raw("<th class=\"num\">Reserved above peak, all jobs</th>")
+        .raw("<th class=\"num\">Run time measured</th></tr></thead><tbody>");
+    let gib = |mib: f64| value_text(mib / 1024.0, "GiB");
+    let dash = || "–".to_string();
+    for (class, s) in rows.into_iter().take(SIZED) {
+        let jobs = s.jobs.max(1) as f64;
+        if class.is_rest() {
+            h.raw("<tr><td colspan=\"2\">Other jobs</td>");
+        } else {
+            h.raw("<tr><td>").text(&class.project);
+            if !class.server.is_empty() && servers(&class.project) > 1 {
+                h.raw(" on ").text(&class.server);
+            }
+            h.raw("</td><td>").text(&class.job).raw("</td>");
+        }
+        let p95 = match s.p95() {
+            Some(Some(pct)) => format!("≤ {pct} %"),
+            Some(None) => format!("> {} %", PEAKS[PEAKS.len() - 1]),
+            None => dash(),
+        };
+        let measured = s.measured > 0;
+        h.raw("<td class=\"num\">")
+            .text(s.jobs)
+            .raw("</td><td class=\"num\">")
+            .text(s.measured)
+            .raw("</td><td class=\"num\">")
+            .text(significant(s.cpus as f64 / jobs))
+            .raw("</td><td class=\"num\">")
+            .text(gib(s.reserved_mib as f64 / jobs))
+            .raw("</td><td class=\"num\">")
+            .text(p95)
+            .raw("</td><td class=\"num\">")
+            .text(if measured {
+                gib(s.peak_max_mib as f64)
+            } else {
+                dash()
+            })
+            .raw("</td><td class=\"num\">")
+            .text(if measured {
+                gib(above(s) as f64)
+            } else {
+                dash()
+            })
+            .raw("</td><td class=\"num\">")
+            .text(s.coverage().map_or_else(dash, pct))
+            .raw("</td></tr>");
+    }
+    h.raw("</tbody></table></section>");
 }
 
 /// The removed nodes with usage history, each with a form purging it.

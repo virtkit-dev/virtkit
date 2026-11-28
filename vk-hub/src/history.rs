@@ -22,9 +22,14 @@
 //! offered to a node waits on until the node accepts it. Waits that ended in a placement or
 //! ran out of time count once, with how long they lasted. Those minutes close with the
 //! nodes'.
+//!
+//! The hub also follows the CI jobs each node lists, with what each holds as the node
+//! measures it, and counts each that ended in the minute its end was seen ([`sizing`]), in
+//! the pools its node was in as last read.
 
 pub(crate) mod bucket;
 pub(crate) mod fleet;
+pub(crate) mod sizing;
 pub(crate) mod store;
 pub(crate) mod waits;
 
@@ -39,7 +44,7 @@ pub(crate) use bucket::Bucket;
 pub(crate) use store::{Batch, Store};
 pub(crate) use waits::{Reason, Scope, Waits};
 
-use vk_hub_proto::Acquisition;
+use vk_hub_proto::{Acquisition, Workload};
 
 use crate::server::{Hub, MISSED_HEARTBEATS};
 use crate::store::NodeRow;
@@ -52,6 +57,19 @@ pub(crate) type Ranged = Arc<Vec<(u32, u32, Bucket)>>;
 
 /// Node ID, tier length, and the range's start and end in minutes.
 type RangeKey = (String, u32, u32, u32);
+
+/// A pool, or the whole fleet, and the first and the end of the days read.
+type SizingKey = (Option<String>, u32, u32);
+
+/// What the jobs of each class came to over some days ([`History::sizing`]).
+#[derive(Debug, Default)]
+pub(crate) struct Sizes {
+    pub(crate) classes: Vec<(sizing::Class, sizing::Sizes)>,
+    /// Every pool their jobs ended in.
+    pub(crate) pools: Vec<String>,
+}
+
+pub(crate) type Sizing = Arc<Sizes>;
 
 /// How many ranges read are kept at most.
 const RANGES: usize = 64;
@@ -69,6 +87,8 @@ pub(crate) struct History {
     ranges: Mutex<HashMap<RangeKey, (u64, Ranged)>>,
     /// What [`History::fleet`] last summed, by its arguments, and the file's writes then.
     fleets: Mutex<HashMap<FleetKey, (u64, Arc<fleet::Fleet>)>>,
+    /// What [`History::sizing`] last summed, by its arguments, and the file's writes then.
+    sizings: Mutex<HashMap<SizingKey, (u64, Sizing)>>,
     open: Mutex<Open>,
     queue: SyncSender<Batch>,
     /// The nodes whose history was purged: their rows are written no more, whenever their
@@ -95,6 +115,12 @@ struct Open {
     waited_to: Option<u64>,
     /// The work waiting then, by ID, as it was counted.
     waiting: HashMap<String, Counted>,
+    /// The CI jobs running on the nodes.
+    jobs: sizing::Jobs,
+    /// The jobs that ended in each minute still open, by minute, with their node's ID.
+    finished: BTreeMap<u32, Vec<(String, sizing::Finished)>>,
+    /// Each node's pools, as last read ([`History::stand`]).
+    pools: HashMap<String, Vec<String>>,
 }
 
 /// Work waiting, as last counted.
@@ -242,6 +268,7 @@ impl History {
             store: Arc::new(store),
             ranges: Mutex::default(),
             fleets: Mutex::default(),
+            sizings: Mutex::default(),
             open: Mutex::new(Open {
                 nodes: HashMap::new(),
                 first,
@@ -251,6 +278,9 @@ impl History {
                 waits: BTreeMap::new(),
                 waited_to: None,
                 waiting: HashMap::new(),
+                jobs: sizing::Jobs::default(),
+                finished: BTreeMap::new(),
+                pools: HashMap::new(),
             }),
             queue: tx,
             purged: Arc::default(),
@@ -293,9 +323,13 @@ impl History {
     }
 
     /// Note the nodes `enrolled` at the end of `minute`, by ID: the standing of each when it
-    /// closes, a silent one's too. A minute the hub has not read them for has none.
+    /// closes, a silent one's too, and the pools a CI job that ends on it is counted in from
+    /// now on. A minute the hub has not read them for has none.
     pub(crate) fn stand(&self, minute: u32, enrolled: HashMap<String, Enrolled>) {
         let mut open = self.lock();
+        open.pools = (enrolled.iter())
+            .map(|(id, e)| (id.clone(), e.pools.clone()))
+            .collect();
         if minute >= open.first {
             open.standings.insert(minute, enrolled);
         }
@@ -413,16 +447,60 @@ impl History {
         }
     }
 
+    /// Note the workloads node `node_id` listed at `at_ms`, every CI job it runs if `whole`,
+    /// and count each of its jobs that ended ([`sizing::Jobs::listed`]) in the minute of
+    /// `at_ms`, in the pools the node was in as last read.
+    pub(crate) fn listed(&self, node_id: &str, workloads: &[Workload], whole: bool, at_ms: u64) {
+        let mut guard = self.lock();
+        let open = &mut *guard;
+        let ended = open.jobs.listed(node_id, workloads, whole, at_ms);
+        if ended.is_empty() {
+            return;
+        }
+        let pools = open.pools.get(node_id).cloned().unwrap_or_default();
+        let minute = minute_of(at_ms).max(open.first);
+        let finished = open.finished.entry(minute).or_default();
+        finished.extend(ended.into_iter().map(|f| {
+            let f = sizing::Finished {
+                pools: pools.clone(),
+                ..f
+            };
+            (node_id.to_string(), f)
+        }));
+        // Minutes not closed for long are dropped, as their standings are.
+        while open.finished.len() > QUEUE {
+            open.finished.pop_first();
+        }
+    }
+
+    /// Note what node `node_id`'s heartbeat at `at_ms` says of its CI jobs: those with a
+    /// figure in `figures` run, and `measured` holds what some held
+    /// ([`sizing::Jobs::heartbeat`]).
+    pub(crate) fn heartbeat(
+        &self,
+        node_id: &str,
+        figures: &BTreeMap<String, u64>,
+        measured: Option<&vk_hub_proto::MemMeasured>,
+        at_ms: u64,
+    ) {
+        (self.lock().jobs).heartbeat(node_id, figures, measured, at_ms);
+    }
+
+    /// Stop following node `node_id`'s CI jobs.
+    pub(crate) fn forget_jobs(&self, node_id: &str) {
+        self.lock().jobs.forget(node_id);
+    }
+
     /// Close the minutes no sample can reach at `now_ms` any more, given samples arrive within
-    /// `grace` of their end, and queue those with buckets, standings or waits for the file,
-    /// and the latest.
+    /// `grace` of their end, and queue those with buckets, standings, waits or jobs ended for
+    /// the file, and the latest.
     pub(crate) fn close(&self, now_ms: u64, grace: Duration) {
         let grace = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
         let end = minute_of(now_ms.saturating_sub(grace));
         // What closes is taken out under the lock, and standings added after it: a heartbeat
         // adding its sample waits on neither.
         let mut closed: BTreeMap<u32, BTreeMap<String, Bucket>> = BTreeMap::new();
-        let (standings, mut waits) = {
+        let (standings, mut waits, mut finished) = {
             let mut open = self.lock();
             if end <= open.first {
                 return;
@@ -440,10 +518,16 @@ impl History {
             open.first = end;
             let later = open.waits.split_off(&end);
             let waits = std::mem::replace(&mut open.waits, later);
+            let later = open.finished.split_off(&end);
+            let finished = std::mem::replace(&mut open.finished, later);
             let later = open.standings.split_off(&end);
-            (std::mem::replace(&mut open.standings, later), waits)
+            (
+                std::mem::replace(&mut open.standings, later),
+                waits,
+                finished,
+            )
         };
-        for minute in waits.keys() {
+        for minute in waits.keys().chain(finished.keys()) {
             closed.entry(*minute).or_default();
         }
         for (minute, enrolled) in &standings {
@@ -467,10 +551,12 @@ impl History {
                 })
                 .collect();
             let waits = waits.remove(&minute).unwrap_or_default();
+            let jobs = finished.remove(&minute).unwrap_or_default();
             Batch {
                 minute,
                 rows,
                 waits,
+                jobs,
             }
         });
         let batches: Vec<Batch> = batches.collect();
@@ -570,6 +656,41 @@ impl History {
         Ok(sums)
     }
 
+    /// What each class of jobs came to over days `from` to `to`, in `pool` or any
+    /// ([`Store::sizes`]), the jobs of the classes past [`sizing::MAX_CLASSES`] summed
+    /// together; cached until the file is written again.
+    pub(crate) fn sizing(&self, pool: Option<&str>, from: u32, to: u32) -> Result<Sizing> {
+        let writes = self.store.writes();
+        let key = (pool.map(str::to_string), from, to);
+        let lock = || self.sizings.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((w, sizes)) = lock().get(&key)
+            && *w == writes
+        {
+            return Ok(sizes.clone());
+        }
+        let mut classes: BTreeMap<sizing::Class, sizing::Sizes> = BTreeMap::new();
+        let mut seen = HashSet::new();
+        self.store.sizes(from, to, |pools, class, sizes| {
+            if pool.is_none_or(|p| pools.iter().any(|q| q == p)) {
+                classes.entry(class).or_default().absorb(&sizes);
+            }
+            seen.extend(pools);
+        })?;
+        let mut pools: Vec<String> = seen.into_iter().collect();
+        pools.sort();
+        let sizes: Sizing = Arc::new(Sizes {
+            classes: classes.into_iter().collect(),
+            pools,
+        });
+        let mut sizings = lock();
+        sizings.retain(|_, (w, _)| *w == writes);
+        if sizings.len() >= RANGES {
+            sizings.clear();
+        }
+        sizings.insert(key, (writes, sizes.clone()));
+        Ok(sizes)
+    }
+
     /// [`History::open`]'s buckets.
     #[cfg(test)]
     pub(crate) fn open_rows(
@@ -647,6 +768,10 @@ impl History {
         for enrolled in open.standings.values_mut() {
             enrolled.remove(node_id);
         }
+        open.jobs.forget(node_id);
+        for jobs in open.finished.values_mut() {
+            jobs.retain(|(id, _)| id != node_id);
+        }
         Ok(on_file || open_too)
     }
 
@@ -679,6 +804,7 @@ fn kind<'a>(waits: &'a mut BTreeMap<u32, Waits>, minute: u32, work: &Work) -> &'
 fn write(store: &Store, purged: &Mutex<HashSet<String>>, mut batch: Batch) -> Result<()> {
     let purged = lock(purged);
     batch.rows.retain(|(id, _)| !purged.contains(id));
+    batch.jobs.retain(|(id, _)| !purged.contains(id));
     store.write(&batch)
 }
 

@@ -24,6 +24,8 @@ All notable changes to virtkit will be documented in this file.
 - The *Utilization* page charts placement wait time by reason beside CPU use, with the time
   waited for capacity, the 95th percentile of the waits that ended, and waits by lane.
 - Operators can purge a removed node's usage history, taking it out of the fleet's figures.
+- The *Utilization* page compares the memory CI jobs reserved with what they held on the host,
+  by project and job, over the last 7 or 30 days, for the whole fleet or one pool.
 
 ### Changed
 
