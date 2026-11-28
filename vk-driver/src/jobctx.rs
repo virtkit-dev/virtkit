@@ -583,7 +583,7 @@ impl JobCtx {
     }
     /// [`Self::egress_denied_log`] of the job in `job_dir`.
     pub fn egress_denied_log_in(job_dir: &Path) -> PathBuf {
-        job_dir.join("egress-denied.log")
+        crate::egress_report::denied_log_in(job_dir)
     }
     /// Audit channel: every allowed external domain the switch saw this job's guest
     /// resolve, appended one-per-line and drained into the end-of-job "domains contacted"
@@ -595,7 +595,7 @@ impl JobCtx {
     /// [`Self::egress_audit_log`] of the job in `job_dir` — named as a `vk run --audit-egress`
     /// names its own in its state dir.
     pub fn egress_audit_log_in(job_dir: &Path) -> PathBuf {
-        job_dir.join(crate::run::AUDIT_LOG)
+        crate::egress_report::audit_log_in(job_dir)
     }
     /// Whether this job audits its run-phase egress: the host `[egress] audit` toggle or the
     /// job's own `MICROVM_EGRESS_AUDIT` request (either enables it — audit only observes).

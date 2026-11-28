@@ -10419,7 +10419,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vk-switch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch dir");
-        dir.join(crate::run::NET_BYTES)
+        dir.join(crate::egress_report::NET_BYTES)
     }
 
     /// Every byte counted reaches the channel exactly once, however many publishers race.

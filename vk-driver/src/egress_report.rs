@@ -18,7 +18,31 @@ use vk_hub_proto::egress::{
     MAX_EGRESS_CONTACTS, MAX_EGRESS_DENIALS,
 };
 
-/// A placed job's egress record ([`crate::jobctx::JobCtx::egress_record`]) keeps each of the
+/// Typed egress-denial records the switch appends in a job's dir, or a run's or a build's work
+/// dir, drained into the job trace and the reports here. Separate from the human `switch.log`.
+pub const DENIED_LOG: &str = "egress-denied.log";
+
+/// Audit-mode channel filename in a switch's work dir (or the build scratch): the switch
+/// appends every external domain the guest resolves, the caller prints the summary at the
+/// end. Same basename the gitlab executor uses in the job dir.
+pub const AUDIT_LOG: &str = "egress-audit.log";
+
+/// Where the switches of a run or build publish the bytes they forwarded, in the same work
+/// dir, for the resource line each phase ends with. Every switch of a build appends its own
+/// deltas, so the file is the whole phase's traffic.
+pub const NET_BYTES: &str = "net.bytes";
+
+/// The [`DENIED_LOG`] in `dir`.
+pub fn denied_log_in(dir: &Path) -> PathBuf {
+    dir.join(DENIED_LOG)
+}
+
+/// The [`AUDIT_LOG`] in `dir`.
+pub fn audit_log_in(dir: &Path) -> PathBuf {
+    dir.join(AUDIT_LOG)
+}
+
+/// A placed job's egress record (the job context's `egress_record`) keeps each of the
 /// job's builds' channels in a dir of its own, named with this prefix, laid out as a build's
 /// scratch lays them out.
 pub const BUILD_PREFIX: &str = "build-";
@@ -395,7 +419,6 @@ pub fn denial_lines(denials: &[Denial]) -> Vec<String> {
 /// anything. The dir does not record whether a job's allowlist was dry-run, so the refusals'
 /// header names both cases.
 pub fn report(dir: &Path) -> Option<String> {
-    use crate::jobctx::JobCtx;
     let header = |what: &str, cut: bool| {
         if cut {
             format!("{what} (the log's last MiB)")
@@ -403,7 +426,7 @@ pub fn report(dir: &Path) -> Option<String> {
             what.to_string()
         }
     };
-    let (denied, denied_cut) = read_tail(&JobCtx::egress_denied_log_in(dir), REPORT_TAIL);
+    let (denied, denied_cut) = read_tail(&denied_log_in(dir), REPORT_TAIL);
     let denials: Vec<Denial> = parse_records(&denied)
         .0
         .into_iter()
@@ -420,7 +443,7 @@ pub fn report(dir: &Path) -> Option<String> {
         }
         s
     });
-    let (audit, audit_cut) = read_tail(&JobCtx::egress_audit_log_in(dir), REPORT_TAIL);
+    let (audit, audit_cut) = read_tail(&audit_log_in(dir), REPORT_TAIL);
     let audit = String::from_utf8_lossy(&audit);
     let blocks: Vec<String> = [
         refused,
@@ -580,7 +603,6 @@ pub fn create_record_dir(dir: &Path) -> std::io::Result<()> {
 /// swapped in either meanwhile redirects nothing. Best-effort: a channel that cannot be kept
 /// leaves the report without it.
 pub fn keep_run_channels(job_dir: &Path, record: &Path) {
-    use crate::jobctx::JobCtx;
     use std::os::fd::AsFd;
     let (Ok(job), Ok(record)) = (vk_fs::open_dir(job_dir), vk_fs::open_dir(record)) else {
         return;
@@ -589,9 +611,9 @@ pub fn keep_run_channels(job_dir: &Path, record: &Path) {
         return;
     };
     for from in [
-        JobCtx::egress_denied_log_in(job_dir),
-        JobCtx::egress_audit_log_in(job_dir),
-        job_dir.join(crate::run::NET_BYTES),
+        denied_log_in(job_dir),
+        audit_log_in(job_dir),
+        job_dir.join(NET_BYTES),
     ] {
         if let Some(name) = from.file_name() {
             // Best-effort, as above: the report goes without the channel.
@@ -813,15 +835,11 @@ impl Tally {
         phase: EgressPhase,
         count: &mut PhaseCount,
     ) {
-        use crate::jobctx::JobCtx;
         let source = |attrs: &Attrs| match &attrs.vm {
             Some(name) => EgressSource::Service { name: name.clone() },
             None => EgressSource::Job,
         };
-        let denied = read
-            .denied
-            .read(&JobCtx::egress_denied_log_in(dir))
-            .unwrap_or_default();
+        let denied = read.denied.read(&denied_log_in(dir)).unwrap_or_default();
         for (outcome, n) in omitted_records(&denied) {
             count.omitted.add(outcome, n);
         }
@@ -853,10 +871,7 @@ impl Tally {
             );
             self.add(key, d.count, attrs.at_ms, &mut count.omitted);
         }
-        let audit = read
-            .audit
-            .read(&JobCtx::egress_audit_log_in(dir))
-            .unwrap_or_default();
+        let audit = read.audit.read(&audit_log_in(dir)).unwrap_or_default();
         for (outcome, n) in omitted_records(&audit) {
             count.omitted.add(outcome, n);
         }
@@ -885,7 +900,7 @@ impl Tally {
             );
             self.add(key, 1, attrs.at_ms, &mut count.omitted);
         }
-        if let Some(bytes) = read.bytes.read(&dir.join(crate::run::NET_BYTES)) {
+        if let Some(bytes) = read.bytes.read(&dir.join(NET_BYTES)) {
             let (sent, received) = sum_net_bytes(&String::from_utf8_lossy(&bytes));
             count.sent_bytes = Some(count.sent_bytes.unwrap_or(0).saturating_add(sent));
             count.received_bytes = Some(count.received_bytes.unwrap_or(0).saturating_add(received));
@@ -1002,7 +1017,7 @@ impl JobRecord {
             self.tally
                 .add_channels(dir, read, EgressPhase::Build, &mut self.build);
         }
-        let watched = self.run_dir.join(crate::run::NET_BYTES).exists();
+        let watched = self.run_dir.join(NET_BYTES).exists();
         // A switch's byte channel seen, then gone: the run's channels were not all kept.
         self.run.bytes.cut |= self.watched && !watched;
         self.watched |= watched;
@@ -1627,7 +1642,6 @@ mod tests {
     /// declarations; and each phase with its coverage and bytes.
     #[test]
     fn a_job_record_reads_as_its_report() {
-        use crate::jobctx::JobCtx;
         let record = std::env::temp_dir().join(format!("vk-egress-job-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&record);
         let (build, run) = (record.join("build-a"), record.join(RUN_DIR));
@@ -1641,7 +1655,7 @@ mod tests {
             at_ms: Some(ms),
             rule: None,
         };
-        let build_denied = JobCtx::egress_denied_log_in(&build);
+        let build_denied = denied_log_in(&build);
         append(
             &build_denied,
             Proto::Dns,
@@ -1655,9 +1669,9 @@ mod tests {
             4,
             &at(1_500, Some(EgressLayer::NodeCap), None, false),
         );
-        std::fs::write(build.join(crate::run::NET_BYTES), "0 0\n10 20\n").unwrap();
+        std::fs::write(build.join(NET_BYTES), "0 0\n10 20\n").unwrap();
 
-        let run_denied = JobCtx::egress_denied_log_in(&run);
+        let run_denied = denied_log_in(&run);
         append(
             &run_denied,
             Proto::Tcp,
@@ -1681,7 +1695,7 @@ mod tests {
         append_omitted(&run_denied, EgressOutcome::WouldBlock, 3);
         // From an older switch: nothing known but the record.
         append(&run_denied, Proto::Udp, "10.0.0.2:53", &Attrs::default());
-        let run_audit = JobCtx::egress_audit_log_in(&run);
+        let run_audit = audit_log_in(&run);
         append_contact(&run_audit, "debian.org", &at(3_000, None, None, false));
         append_contact(&run_audit, "debian.org", &at(5_000, None, None, false));
         let by_ip = Attrs {
@@ -1689,7 +1703,7 @@ mod tests {
             ..at(3_200, None, Some("db"), false)
         };
         append_ip_contact(&run_audit, "10.0.0.3:123", &by_ip);
-        std::fs::write(run.join(crate::run::NET_BYTES), "0 0\n5 6\n").unwrap();
+        std::fs::write(run.join(NET_BYTES), "0 0\n5 6\n").unwrap();
 
         let refusal = EgressRefusal {
             variable: "MICROVM_EGRESS_ALLOW_NAME".into(),
@@ -1856,8 +1870,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&record);
         let run = record.join(RUN_DIR);
         std::fs::create_dir_all(&run).unwrap();
-        std::fs::write(run.join(crate::run::NET_BYTES), "0 0\n").unwrap();
-        let denied = crate::jobctx::JobCtx::egress_denied_log_in(&run);
+        std::fs::write(run.join(NET_BYTES), "0 0\n").unwrap();
+        let denied = denied_log_in(&run);
         for i in 0..MAX_EGRESS_DENIALS + 5 {
             append_repeats(
                 &denied,
@@ -1882,7 +1896,6 @@ mod tests {
     /// the run's channels kept in the record by cleanup — reports as it does read whole.
     #[test]
     fn a_job_record_read_as_it_grows_reads_as_it_does_whole() {
-        use crate::jobctx::JobCtx;
         use std::io::Write;
         let tmp = std::env::temp_dir().join(format!("vk-egress-grow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1894,10 +1907,10 @@ mod tests {
             at_ms: Some(ms),
             ..Attrs::default()
         };
-        let denied = JobCtx::egress_denied_log_in(&job);
+        let denied = denied_log_in(&job);
         let mut live = JobRecord::new(&record, &job);
         live.read();
-        std::fs::write(job.join(crate::run::NET_BYTES), "1 2\n").unwrap();
+        std::fs::write(job.join(NET_BYTES), "1 2\n").unwrap();
         append(&denied, Proto::Dns, "a.example", &attrs(1_000));
         live.read();
         assert_eq!(live.report(&[], true, 1).entries.len(), 1);
@@ -1911,13 +1924,13 @@ mod tests {
         let build = record.join("build-x");
         std::fs::create_dir_all(&build).unwrap();
         append(
-            &JobCtx::egress_denied_log_in(&build),
+            &denied_log_in(&build),
             Proto::Tcp,
             "10.0.0.1:443",
             &attrs(2_500),
         );
         live.read();
-        std::fs::write(job.join(crate::run::NET_BYTES), "1 2\n3 4\n").unwrap();
+        std::fs::write(job.join(NET_BYTES), "1 2\n3 4\n").unwrap();
         keep_run_channels(&job, &record);
         live.move_run(&record.join(RUN_DIR));
         live.read();
@@ -1938,16 +1951,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let run = tmp.join(RUN_DIR);
         std::fs::create_dir_all(&run).unwrap();
-        let denied = crate::jobctx::JobCtx::egress_denied_log_in(&run);
+        let denied = denied_log_in(&run);
         let coverage = |live: &JobRecord| live.report(&[], true, 1).phases[0].coverage;
         for lose in [
             |run: &Path| std::fs::remove_dir_all(run).unwrap(),
-            |run: &Path| {
-                std::fs::write(crate::jobctx::JobCtx::egress_denied_log_in(run), "").unwrap()
-            },
+            |run: &Path| std::fs::write(denied_log_in(run), "").unwrap(),
         ] {
             std::fs::create_dir_all(&run).unwrap();
-            std::fs::write(run.join(crate::run::NET_BYTES), "1 2\n").unwrap();
+            std::fs::write(run.join(NET_BYTES), "1 2\n").unwrap();
             append(&denied, Proto::Dns, "a.example", &Attrs::default());
             let mut live = JobRecord::new(&tmp, &run);
             live.read();
@@ -1969,7 +1980,7 @@ mod tests {
         let (job, record) = (tmp.join("job"), tmp.join("record"));
         std::fs::create_dir_all(&job).unwrap();
         std::fs::create_dir_all(&record).unwrap();
-        std::fs::write(job.join(crate::run::NET_BYTES), "0 0\n").unwrap();
+        std::fs::write(job.join(NET_BYTES), "0 0\n").unwrap();
         std::fs::write(job.join("egress-denied.log"), "dns\ta.example\n").unwrap();
         keep_run_channels(&job, &record);
         let run = record.join(RUN_DIR);
@@ -1977,8 +1988,8 @@ mod tests {
             std::fs::read_to_string(run.join("egress-denied.log")).unwrap(),
             "dns\ta.example\n"
         );
-        assert!(run.join(crate::run::NET_BYTES).exists());
-        assert!(!run.join(crate::run::AUDIT_LOG).exists());
+        assert!(run.join(NET_BYTES).exists());
+        assert!(!run.join(AUDIT_LOG).exists());
         assert!(!job.join("egress-denied.log").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2005,12 +2016,11 @@ mod tests {
     /// same destination's denial by another layer; the trace reads it as any other record.
     #[test]
     fn a_dry_run_rules_denial_names_its_rule() {
-        use crate::jobctx::JobCtx;
         let record = std::env::temp_dir().join(format!("vk-egress-rule-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&record);
         let run = record.join(RUN_DIR);
         std::fs::create_dir_all(&run).unwrap();
-        let denied = JobCtx::egress_denied_log_in(&run);
+        let denied = denied_log_in(&run);
         let by = |rule: Option<&str>| Attrs {
             layer: Some(EgressLayer::HubRule),
             would_block: true,

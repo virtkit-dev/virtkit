@@ -248,21 +248,13 @@ pub(crate) const GUEST_AGENT: &str = "/proc/self/exe";
 /// Guest mountpoint of a `--workdir` host-dir share (the live tree the command runs in).
 const WORKDIR_MOUNT: &str = "/work";
 
-/// Where the switches of a run or build publish the bytes they forwarded, in the same work
-/// dir, for the resource line each phase ends with. Every switch of a build appends its own
-/// deltas, so the file is the whole phase's traffic.
-pub(crate) const NET_BYTES: &str = "net.bytes";
+pub(crate) use crate::egress_report::{AUDIT_LOG, NET_BYTES};
 
 /// Wait for pending guest uploads and traffic accounting before the switch exits.
 /// Covers [`crate::switch::DRAIN_DEADLINE`] plus shutdown margin. With no active flows,
 /// the switch exits immediately.
 pub(crate) const SWITCH_STOP: Duration =
     Duration::from_secs(crate::switch::DRAIN_DEADLINE.as_secs() + 3);
-
-/// Audit-mode channel filename in a switch's work dir (or the build scratch): the switch
-/// appends every external domain the guest resolves, the caller prints the summary at the
-/// end (see egress_report). Same basename the gitlab executor uses in the job dir.
-pub(crate) const AUDIT_LOG: &str = "egress-audit.log";
 
 /// Where a `run <image>` rootfs comes from.
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
