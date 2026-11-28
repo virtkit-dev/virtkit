@@ -22,6 +22,7 @@ mod atop_attach;
 mod autogc;
 mod build;
 mod check;
+mod cicheck;
 mod console;
 mod dev;
 mod dockerhash;
@@ -3183,6 +3184,10 @@ fn main() -> ExitCode {
             Err(e) => fail(&e, 1),
         };
     }
+
+    // The checks that need the node and the job VM, which `vk check`, `vk dev` and `vk node`
+    // run through `check`.
+    check::register_ci(cicheck::checks());
 
     // Parsed here, before the fork below and before any runtime exists: what detaches is a
     // property of the command, and clap answers `--help`/`--version` by printing and
