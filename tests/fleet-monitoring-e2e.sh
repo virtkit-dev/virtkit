@@ -9,6 +9,7 @@
 #    disk under a node service's job storage.
 # 5. Once a minute has closed, its 24h range charts the node's usage history.
 # 6. The fleet's Utilization page charts both nodes over 24h and ranks them.
+# 7. A request for room no node can take waits, and the Utilization page shows it by lane.
 #
 # Run:  VK=./dist/vk tests/fleet-monitoring-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent and the `vk-hub` beside it, KVM with nesting,
@@ -120,4 +121,29 @@ wait_for 60 utilized || {
 hub_ui "/utilization?range=24h" | grep -o '<span class="[kv]">[^<]*' | sed 's/<span class="[kv]">//' |
   paste - - | sed 's/^/fleet 24h: /'
 
-echo "PASS: heartbeats, workloads, usage and its history reach the hub"
+echo "== a request for room in a pool no node is in waits, and the page shows it =="
+# The key goes in a header file, off the command line.
+key=$(hub keys create --name e2e-waits --pool '*' 2>/dev/null) ||
+  fail "could not issue an API key"
+(umask 077 && printf 'Authorization: Bearer %s\n' "$key" >"$FLEET/key.header")
+code=$(curl -sS -o "$FLEET/reservation.json" -w '%{http_code}' --cacert "$FLEET/ca.pem" \
+  --connect-to "hub:8443:127.0.0.1:$HUB_PORT" -H @"$FLEET/key.header" \
+  -H 'Content-Type: application/json' https://hub:8443/v1/reservations --data \
+  '{"request_id": "'"$(openssl rand -hex 16)"'", "lease_secs": 60, "wait_secs": 5,
+    "placement": {"pool": "e2e-none", "labels": [], "envelope": {"mem_mib": 64, "cpus": 1, "disk_bytes": 0}}}')
+[ "$code" = 503 ] || { cat "$FLEET/reservation.json"; fail "the request was answered $code, not 503"; }
+waited() {
+  local page p
+  page=$(hub_ui /utilization) || return 1
+  for p in '<h3>Waiting by lane</h3>' '<tr><td>Other API keys</td>' \
+    'runner requests for room <b>' '<figcaption>Placement waits per minute (job-min)</figcaption>'; do
+    grep -qF -- "$p" <<<"$page" || return 1
+  done
+}
+wait_for 30 waited || {
+  hub_ui /utilization | grep -o '<h3>[^<]*</h3>\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<tr><td>.*</tr>' || true
+  fail "the Utilization page does not show the request's wait"
+}
+hub_ui /utilization | grep -o '<h3>Waiting by lane</h3>.*' | sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
+
+echo "PASS: heartbeats, workloads, usage, its history and placement waits reach the hub"
