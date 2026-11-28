@@ -4,6 +4,21 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.118.3] - 2026-11-29
+
+### Changed
+
+- Dev builds (`./dev.sh`, `./build.sh --fast`) compile every dependency at `opt-level = 3`
+  without debuginfo, so tests that hash, compress or parse run at release speed.
+  Workspace crates keep the dev opt-level.
+- `./dev.sh` refuses `--target` values other than `x86_64-unknown-linux-musl`.
+- A release `./build.sh` compiles in `target/release-build`, apart from the sccache-backed
+  `target/` that `./dev.sh` and `./build.sh --fast` share. The first release build after
+  upgrading starts from scratch.
+- `vk-driver` is split into library crates (`vk-run`, `vk-node`, `vk-dev` and eleven lower
+  layers), which sccache can cache across checkouts. An edit rebuilds only the crates above
+  it. `vk` behaves the same.
+
 ## [0.118.2] - 2026-11-28
 
 ### Fixed
@@ -6064,6 +6079,7 @@ All notable changes to virtkit will be documented in this file.
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
 [Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.118.2...HEAD
+[0.118.3]: https://github.com/virtkit-dev/virtkit/compare/v0.118.2...v0.118.3
 [0.118.2]: https://github.com/virtkit-dev/virtkit/compare/v0.118.1...v0.118.2
 [0.118.1]: https://github.com/virtkit-dev/virtkit/compare/v0.118.0...v0.118.1
 [0.118.0]: https://github.com/virtkit-dev/virtkit/compare/v0.117.1...v0.118.0
