@@ -21,6 +21,8 @@ vk-core = { path = "../vk-core" }
 vk-fs = { path = "../vk-fs" }
 # host-side plumbing: subprocesses, priority, terminal, cache locks, scratch files
 vk-host = { path = "../vk-host" }
+# resource accounting: usage, NUMA placement, admission, the atop recordings
+vk-accounting = { path = "../vk-accounting" }
 # disk image formats: qcow2 and `.vk_ro_img`, ext4, GPT, ISO 9660, VMDK, cpio initramfs
 vk-disk = { path = "../vk-disk" }
 # the content-addressed OCI store + helpers, shared with the standalone vk-registry
@@ -90,6 +92,8 @@ vk-testtmp = { path = "../vk-testtmp" }
 vk-testchild = { path = "../vk-testchild" }
 # Test stand-ins (`detach::set_parent`, `activity::Sink::heard`).
 vk-host = { path = "../vk-host", features = ["test-util"] }
+# Synthetic atop logs (`atoplog::synthetic_log`).
+vk-accounting = { path = "../vk-accounting", features = ["test-util"] }
 # ext4 fix-ups only tests use (`set_uuid`, `has_journal`).
 vk-disk = { path = "../vk-disk", features = ["test-util"] }
 # Writes the BCJ-filtered xz payloads the kernel extraction tests decode.

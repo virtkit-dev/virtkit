@@ -16,7 +16,7 @@
 //! handler. Keys are read on a thread of their own: the read blocks, and the poll for new
 //! samples must not wait for it.
 //!
-//! The alternate screen, signal restoration and key decoding come from [`crate::term`].
+//! The alternate screen, signal restoration and key decoding come from [`vk_host::term`].
 //!
 //! The panel is drawn in no colour: what it has to say it says in figures, bars and the marker
 //! on the sorted column, so it reads the same on a terminal that has colour and one that has
@@ -33,10 +33,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::atop_report::{EXITED_UNNAMED, NO_PID, Totals, plain, secs_of};
 use crate::atoplog::{SECTOR, Sample};
-use crate::term::{
+use crate::usage::{fmt_bytes, fmt_cpu};
+use vk_host::term::{
     AltScreen, Press, bar, catch_terminating_signals, clip, current_termios, key_thread,
 };
-use crate::usage::{fmt_bytes, fmt_cpu};
 
 /// How often `--follow` looks for samples the guest has committed since the last look. Well
 /// under the shortest interval a job can record at, so a new sample shows up as it lands.

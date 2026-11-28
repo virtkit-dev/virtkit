@@ -103,6 +103,8 @@ pub struct Timings {
 }
 
 impl Timings {
+    /// Start the clock. Not a `Default`: it reads the time.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Timings {
             start: Instant::now(),
@@ -176,7 +178,7 @@ impl Timings {
 
     /// Print the breakdown to stdout. A no-op when nothing was recorded, or on a quiet run.
     pub fn render(&self) {
-        if crate::quiet::on() {
+        if vk_host::quiet::on() {
             return;
         }
         if let Some(text) = self.inner.lock().unwrap().format(self.start.elapsed()) {

@@ -1244,12 +1244,12 @@ fn window_of(samples: &[Sample], now: u64) -> &[Sample] {
 }
 
 /// `dir/key`, or `None` for a key that would not stay under `dir`. Every key comes from
-/// [`crate::jobctx::JobCtx::usage_key`], which builds it out of sanitised components — but
+/// `jobctx::JobCtx::usage_key`, which builds it out of sanitised components — but
 /// `Path::join` drops the base entirely for an absolute key, so nothing here takes that on
 /// trust from a caller two modules away. Shared with [`crate::sites`], which keys its own
 /// per-job store the same way: one guard, so a fix to it cannot reach one store and not the
 /// other.
-pub(crate) fn under(dir: &Path, key: &Path) -> Option<PathBuf> {
+pub fn under(dir: &Path, key: &Path) -> Option<PathBuf> {
     let mut parts = key.components().peekable();
     parts.peek()?; // an empty key would name the history root itself
     parts
@@ -1665,13 +1665,13 @@ fn jobs_of(root: &Path, dir: &Path, project: &str) -> Vec<JobUsage> {
 /// How many hex characters `jobctx::job_component` appends to a job's directory name. Named
 /// because [`readable_job`] has to take the same number off again, and a digest that grew
 /// without the reader knowing would print raw directory names.
-pub(crate) const JOB_DIGEST_HEX: usize = 32;
+pub const JOB_DIGEST_HEX: usize = 32;
 
 /// A job directory's readable half and the digest that follows it: two job names can reduce
 /// to the same readable half — `deploy:prod` and `deploy prod` both key on `deploy_prod` —
 /// and it is the digest that keeps their histories apart, so a report showing one row per
 /// name has to be able to tell them apart too.
-pub(crate) fn readable_job(component: &str) -> (String, String) {
+pub fn readable_job(component: &str) -> (String, String) {
     match component.rsplit_once('-') {
         Some((name, digest))
             if digest.len() == JOB_DIGEST_HEX && digest.chars().all(|c| c.is_ascii_hexdigit()) =>
@@ -2042,7 +2042,7 @@ fn locked(file: &File) -> bool {
 
 /// Take the directory's exclusive lock, held until the returned file drops. Blocking: the
 /// critical section is a directory scan, and a waiter is better than a spuriously refused job.
-pub(crate) fn lock_dir(dir: &Path) -> Result<LockFile> {
+pub fn lock_dir(dir: &Path) -> Result<LockFile> {
     match lock_dir_with(dir, libc::LOCK_EX)? {
         Some(file) => Ok(file),
         // A blocking flock waits rather than answer EWOULDBLOCK.

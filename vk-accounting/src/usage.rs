@@ -410,7 +410,7 @@ fn descendants(root: i32, skip: &HashSet<i32>) -> Vec<i32> {
 
 /// Every process descending from `root`, `root` itself left out, each after its parent.
 /// Empty when `root` is gone.
-pub(crate) fn descendants_of(root: i32) -> Vec<i32> {
+pub fn descendants_of(root: i32) -> Vec<i32> {
     descendants(root, &HashSet::new())
         .into_iter()
         .skip(1)
@@ -420,10 +420,10 @@ pub(crate) fn descendants_of(root: i32) -> Vec<i32> {
 /// How the walk from a process to its children goes: the kernel's own child lists, or —
 /// without them — the parent → children links of every process on the host, derived once
 /// from their ppids and shared by every walk made over one reading.
-pub(crate) struct Links(Option<HashMap<i32, Vec<i32>>>);
+pub struct Links(Option<HashMap<i32, Vec<i32>>>);
 
 impl Links {
-    pub(crate) fn read() -> Links {
+    pub fn read() -> Links {
         Links((!kernel_lists_children()).then(ppid_links))
     }
 }
@@ -473,7 +473,7 @@ fn kernel_children(pid: i32) -> Vec<i32> {
 /// Whether this kernel publishes per-thread child lists (`CONFIG_PROC_CHILDREN`). Probed
 /// once: the answer cannot change while we run, and the fallback costs a scan of every
 /// process on the host.
-pub(crate) fn kernel_lists_children() -> bool {
+pub fn kernel_lists_children() -> bool {
     static PRESENT: OnceLock<bool> = OnceLock::new();
     *PRESENT.get_or_init(|| {
         std::fs::read_dir("/proc/self/task").is_ok_and(|mut threads| {
@@ -503,7 +503,7 @@ fn ppid_links() -> HashMap<i32, Vec<i32>> {
 }
 
 /// The parent of `pid`, `None` once it is gone.
-pub(crate) fn parent_of(pid: i32) -> Option<i32> {
+pub fn parent_of(pid: i32) -> Option<i32> {
     stat(pid).map(|(ppid, _)| ppid)
 }
 
@@ -539,7 +539,7 @@ fn parse_stat(line: &str) -> Option<(i32, u64)> {
 /// `/proc/uptime`. Both are boot-relative, so no wall-clock jump can skew the answer.
 /// `None` for a pid that is already gone, one procfs times against a boot it predates,
 /// or a procfs that does not answer.
-pub(crate) fn proc_age(pid: i32) -> Option<Duration> {
+pub fn proc_age(pid: i32) -> Option<Duration> {
     let started = proc_starttime(pid)?;
     let uptime: f64 = std::fs::read_to_string("/proc/uptime")
         .ok()?
@@ -555,13 +555,13 @@ pub(crate) fn proc_age(pid: i32) -> Option<Duration> {
 
 /// Start time in clock ticks since boot; paired with `pid`, distinguishes reused pids.
 /// Returns `None` for a process that is gone or has exited, including one awaiting reap.
-pub(crate) fn proc_starttime(pid: i32) -> Option<u64> {
+pub fn proc_starttime(pid: i32) -> Option<u64> {
     parse_starttime(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
 /// In the same pid namespace, a missing procfs entry, zombie or dead state, or changed
 /// start ticks confirm exit. Other read errors and inconclusive stat data do not.
-pub(crate) fn proc_exited(pid: i32, started: u64) -> bool {
+pub fn proc_exited(pid: i32, started: u64) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         Ok(line) => {
@@ -619,7 +619,7 @@ fn parse_mem(status: &str) -> Option<(u64, u64)> {
 /// `getrusage`'s block counters stay at zero, so a phase's disk figures were never
 /// measurable — which is a different thing from a phase that touched no disk. Probed once:
 /// a kernel does not grow the option while we run.
-pub(crate) fn io_accounted() -> bool {
+pub fn io_accounted() -> bool {
     static ACCOUNTED: OnceLock<bool> = OnceLock::new();
     *ACCOUNTED.get_or_init(|| std::path::Path::new("/proc/self/io").exists())
 }
@@ -663,7 +663,7 @@ fn ticks_to_duration(ticks: u64, hz: u64) -> Duration {
 }
 
 /// CPU time at job scale: `12.3s` under a minute, then `2m14s`, then `1h04m`.
-pub(crate) fn fmt_cpu(d: Duration) -> String {
+pub fn fmt_cpu(d: Duration) -> String {
     // Rounded, not truncated: branching on 59 while the sub-minute arm prints the rounded
     // 60.0 would render 59.97s as "60.0s" instead of "1m00s".
     let secs = d.as_secs_f64().round() as u64;
@@ -679,7 +679,7 @@ pub(crate) fn fmt_cpu(d: Duration) -> String {
 /// A sizing figure — `1.6 GiB`, `842 MiB`, `300 KiB`. Memory never reaches the smaller units,
 /// but disk traffic does: a job that fetched a few hundred kilobytes moved something, and
 /// rounding it to `0 MiB` would report it as having moved nothing.
-pub(crate) fn fmt_bytes(bytes: u64) -> String {
+pub fn fmt_bytes(bytes: u64) -> String {
     let (mib, kib) = (bytes as f64 / (1024.0 * 1024.0), bytes as f64 / 1024.0);
     // Rounded at each boundary rather than truncated, for the same reason as fmt_cpu:
     // branching on the untruncated value while printing the rounded one renders 1023.7 MiB as
@@ -700,7 +700,7 @@ pub(crate) fn fmt_bytes(bytes: u64) -> String {
 /// another filesystem's space. A file linked in several places counts once. `None` when `dir`
 /// cannot be read; anything under it that goes away or cannot be read during the walk counts
 /// as nothing.
-pub(crate) fn allocated_bytes(dir: &std::path::Path) -> Option<u64> {
+pub fn allocated_bytes(dir: &std::path::Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(dir).ok()?.dev();
     let mut total = 0u64;
@@ -732,7 +732,7 @@ pub(crate) fn allocated_bytes(dir: &std::path::Path) -> Option<u64> {
 /// elsewhere. Symlinks are not followed, nor another device entered — what is mounted inside
 /// is neither removed nor counted. `None` when `dir` cannot be read; anything under it that
 /// goes away or cannot be read during the walk counts as nothing.
-pub(crate) fn removable_bytes(dir: &std::path::Path) -> Option<u64> {
+pub fn removable_bytes(dir: &std::path::Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     let top = std::fs::metadata(dir).ok()?;
     let dev = top.dev();
@@ -772,12 +772,12 @@ pub(crate) fn removable_bytes(dir: &std::path::Path) -> Option<u64> {
 ///
 /// Processes that exit during the walk are skipped. Returns `None` when `root` is gone
 /// or no process has a readable memory measurement.
-pub(crate) fn tree_resident(root: i32) -> Option<u64> {
+pub fn tree_resident(root: i32) -> Option<u64> {
     tree_resident_in(root, &Links::read())
 }
 
 /// [`tree_resident`] over process links already read, for several trees measured together.
-pub(crate) fn tree_resident_in(root: i32, links: &Links) -> Option<u64> {
+pub fn tree_resident_in(root: i32, links: &Links) -> Option<u64> {
     stat(root)?;
     let pids = descendants_in(root, &HashSet::new(), links);
     if pids.is_empty() {
@@ -817,7 +817,7 @@ fn parse_pss(rollup: &str) -> Option<u64> {
 /// A filesystem's size and what is left of it for an unprivileged writer, in bytes and in
 /// inodes. The blocks and inodes ext4 reserves for root count as used: `vk` cannot take them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FsSpace {
+pub struct FsSpace {
     pub avail: u64,
     pub total: u64,
     pub files_avail: u64,
@@ -841,7 +841,7 @@ impl FsSpace {
 /// older kernel leaves zero for every tmpfs. Every mount of one superblock, a tmpfs bind-mounted
 /// twice say, reads as one. Falls back to `st_dev` where the kernel (before 5.8) names no mount
 /// or mountinfo does not list it.
-pub(crate) fn fs_id(path: &std::path::Path) -> Option<u64> {
+pub fn fs_id(path: &std::path::Path) -> Option<u64> {
     const STATX_MNT_ID: u32 = 0x1000;
     let sx = crate::checkout::statx_at(path, 0, STATX_MNT_ID).ok()?;
     let st_dev = libc::makedev(sx.stx_dev_major, sx.stx_dev_minor);
@@ -867,7 +867,7 @@ fn mount_dev(info: &[u8], id: u64) -> Option<u64> {
 }
 
 /// [`FsSpace`] of the filesystem holding `path`.
-pub(crate) fn fs_space(path: &std::path::Path) -> std::io::Result<FsSpace> {
+pub fn fs_space(path: &std::path::Path) -> std::io::Result<FsSpace> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut buf = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -901,14 +901,14 @@ mod tests {
             "s=$(head -c {} /dev/zero | tr '\\0' x); while true; do sleep 1; done",
             mib * 1024 * 1024
         );
-        Reap::running_sh(crate::testchild::Kept::spawn(
+        Reap::running_sh(vk_testchild::Kept::spawn(
             std::process::Command::new("sh").args(["-c", &script]),
         ))
     }
 
     /// These fixtures loop forever. Killing their group on drop or test process death
     /// releases the memory they hold on the runner.
-    struct Reap(crate::testchild::Kept);
+    struct Reap(vk_testchild::Kept);
 
     impl Reap {
         /// `child`, once its `/proc/<pid>/cmdline` is `sh`'s. `spawn` goes through a
@@ -917,7 +917,7 @@ mod tests {
         /// installed: read in between, the child's `VmHWM` and `VmRSS` are this test binary's,
         /// which after a run of sibling tests is far above any threshold a test waits for — so
         /// the wait would end on a figure not the child's.
-        fn running_sh(child: crate::testchild::Kept) -> Self {
+        fn running_sh(child: vk_testchild::Kept) -> Self {
             let mut reap = Reap(child);
             let started = Instant::now();
             while !std::fs::read(format!("/proc/{}/cmdline", reap.pid()))
@@ -1037,7 +1037,7 @@ mod tests {
         let me = std::process::id() as i32;
         // `sleep` under a shell that waits on it: the shell is the child, the sleep the
         // grandchild, and both outlive the assertions.
-        let child = Reap(crate::testchild::Kept::spawn(
+        let child = Reap(vk_testchild::Kept::spawn(
             std::process::Command::new("sh").args(["-c", "sleep 30 & wait"]),
         ));
         let pid = child.pid();
@@ -1289,7 +1289,7 @@ mod tests {
         // the sweep would pass without ever descending. Only a live one puts them where
         // nothing but the walk can find them.
         let (blob, done) = (dir.join("blob"), dir.join("done"));
-        let child = Reap(crate::testchild::Kept::spawn(
+        let child = Reap(vk_testchild::Kept::spawn(
             std::process::Command::new("sh").arg("-c").arg(format!(
                 "dd if=/dev/zero of={} bs=1M count=32 conv=fsync 2>/dev/null; \
                  : > {}; while true; do sleep 1; done",
@@ -1546,7 +1546,7 @@ mod tests {
             "s=$(head -c {} /dev/zero | tr \"\\0\" x); sleep 100000 & wait",
             mib * 1024 * 1024
         );
-        Reap::running_sh(crate::testchild::Kept::spawn(
+        Reap::running_sh(vk_testchild::Kept::spawn(
             std::process::Command::new("sh").args([
                 "-c",
                 &format!("{}wait", format!("sh -c '{inner}' & ").repeat(count)),

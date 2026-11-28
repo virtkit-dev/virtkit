@@ -24,7 +24,7 @@
 //! faulting run on. Both are inherited by every thread the VMM goes on to create, vCPU
 //! threads included.
 //!
-//! [`crate::run::spawn_vmm`] calls [`auto_place`] at boot for `vk run`, build stages,
+//! `run::spawn_vmm` calls [`auto_place`] at boot for `vk run`, build stages,
 //! compose services and CI jobs under the host-wide `[numa] mode`. Placement uses live
 //! per-node free memory plus this process's outstanding allocations, so parallel build
 //! stages account for guests whose RAM has not yet been faulted in. For CI jobs with an
@@ -97,7 +97,7 @@ pub struct NodeLoad {
 }
 
 /// Where one VM's memory and vCPUs go. Self-contained — it is applied in a forked child that
-/// may read nothing — and carried in the [`crate::vmm::VmSpec`] the libkrun boot child is
+/// may read nothing — and carried in the `vmm::VmSpec` the libkrun boot child is
 /// handed as JSON.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Placement {
@@ -115,7 +115,7 @@ pub enum Placement {
     Interleave { nodes: Vec<u32> },
 }
 
-/// What a [`crate::vmm::VmSpec`] says about where its VM goes.
+/// What a `vmm::VmSpec` says about where its VM goes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Numa {
     /// Decide at the boot, under the host's `[numa] mode` and against what this process has
@@ -131,7 +131,7 @@ pub enum Numa {
 
 /// `vk run --numa`: a mode for this one VM, or the node to put it on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NumaArg {
+pub enum NumaArg {
     Off,
     Auto,
     Interleave,
@@ -140,7 +140,7 @@ pub(crate) enum NumaArg {
 
 impl NumaArg {
     /// clap value parser for `vk run --numa`.
-    pub(crate) fn parse(s: &str) -> Result<NumaArg, String> {
+    pub fn parse(s: &str) -> Result<NumaArg, String> {
         match s {
             "off" => Ok(NumaArg::Off),
             "auto" => Ok(NumaArg::Auto),
@@ -154,7 +154,7 @@ impl NumaArg {
 
     /// Resolve a node id to its CPUs and reject nonexistent nodes on the command line,
     /// before boot.
-    pub(crate) fn resolve(self) -> anyhow::Result<Numa> {
+    pub fn resolve(self) -> anyhow::Result<Numa> {
         match (self, topology()) {
             (NumaArg::Off, _) => Ok(Numa::Off),
             (NumaArg::Auto, _) => Ok(Numa::Auto),
@@ -197,7 +197,7 @@ impl Topology {
     ///
     /// Require every read: a partial topology gives a wrong total and can place a VM on
     /// an already-full node.
-    pub(crate) fn from_sysfs(root: &Path) -> Option<Topology> {
+    pub fn from_sysfs(root: &Path) -> Option<Topology> {
         let online = parse_list(&std::fs::read_to_string(root.join("online")).ok()?)?;
         if online.len() < 2 {
             return None;
@@ -225,7 +225,7 @@ impl Topology {
     /// read: it measures what has been faulted in, so it lags a VM that was placed a moment
     /// ago and has not touched its RAM yet. A node whose `meminfo` cannot be read is left out
     /// rather than reported as empty.
-    pub(crate) fn free_mib(&self) -> HashMap<u32, u64> {
+    pub fn free_mib(&self) -> HashMap<u32, u64> {
         self.nodes
             .iter()
             .filter_map(|n| {
@@ -236,20 +236,20 @@ impl Topology {
             .collect()
     }
 
-    pub(crate) fn nodes_total(&self) -> u32 {
+    pub fn nodes_total(&self) -> u32 {
         u32::try_from(self.nodes.len()).unwrap_or(u32::MAX)
     }
 
     /// The online node ids, which is what a nodemask handed to the kernel may name — see
     /// [`Placement::Interleave`].
-    pub(crate) fn node_ids(&self) -> Vec<u32> {
+    pub fn node_ids(&self) -> Vec<u32> {
         self.nodes.iter().map(|n| n.id).collect()
     }
 
     /// A topology with no `/sys` behind it, for tests in this crate that need one to place
     /// against rather than one to parse.
     #[cfg(test)]
-    pub(crate) fn of(nodes: Vec<Node>) -> Topology {
+    pub fn of(nodes: Vec<Node>) -> Topology {
         Topology {
             nodes,
             root: PathBuf::from(SYSFS),
@@ -264,7 +264,7 @@ const MODE_INTERLEAVE: u8 = 2;
 
 /// The host's `[numa] mode`, read by every boot. A plain store rather than a `OnceLock` so
 /// the re-exec'd `gitlab supervise` and the tests can set it again, as `[build]`'s priority
-/// policy is ([`crate::prio::set_policy`]).
+/// policy is ([`vk_host::prio::set_policy`]).
 static MODE: AtomicU8 = AtomicU8::new(MODE_AUTO);
 
 /// The host's topology, read once: `/sys` does not change under a running process short of a
@@ -273,7 +273,7 @@ static MODE: AtomicU8 = AtomicU8::new(MODE_AUTO);
 static TOPOLOGY: OnceLock<Option<Topology>> = OnceLock::new();
 
 /// Read the host's `[numa]` policy. Called once from `main`, before any VM boots.
-pub(crate) fn set_policy(mode: NumaMode) {
+pub fn set_policy(mode: NumaMode) {
     MODE.store(
         match mode {
             NumaMode::Auto => MODE_AUTO,
@@ -363,7 +363,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// is spawned. Dropping it instead releases the node, so a boot that fails between the two
 /// does not hold a node against the VMs after it.
 #[derive(Debug)]
-pub(crate) struct Ticket<'a> {
+pub struct Ticket<'a> {
     registry: &'a Mutex<Vec<Outstanding>>,
     /// `None` once the placement has a VMM holding it, so the drop releases nothing.
     id: Option<u64>,
@@ -372,7 +372,7 @@ pub(crate) struct Ticket<'a> {
 impl Ticket<'_> {
     /// The VMM took the placement: the claim stays, now under `pid`, and is swept once that
     /// process is gone.
-    pub(crate) fn spawned(mut self, pid: u32) {
+    pub fn spawned(mut self, pid: u32) {
         let Some(id) = self.id.take() else { return };
         let mut placed = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = placed.iter_mut().find(|entry| entry.id == id) {
@@ -392,7 +392,7 @@ impl Drop for Ticket<'_> {
 /// Where the VM about to be spawned goes under the host's `[numa] mode`, with a [`Ticket`]
 /// holding its node until the VMM has it. `None` — place nothing — under `mode = "off"` and
 /// on a host with one memory node, which between them are nearly every host.
-pub(crate) fn auto_place(cpus: u32, mem_mib: u64) -> Option<(Placement, Ticket<'static>)> {
+pub fn auto_place(cpus: u32, mem_mib: u64) -> Option<(Placement, Ticket<'static>)> {
     let topology = topology()?;
     let free = topology.free_mib();
     place(
@@ -423,7 +423,7 @@ fn place<'a>(
     // when it exits because nothing reports that: a `vk run` keeps its VMM for the session,
     // a build's stage guests come and go under it, and either way the next placement is the
     // first thing that cares.
-    placed.retain(|entry| entry.pid.is_none_or(crate::spawn::pid_alive));
+    placed.retain(|entry| entry.pid.is_none_or(vk_host::spawn::pid_alive));
     let placement = match mode {
         NumaMode::Interleave => Placement::Interleave {
             nodes: topology.node_ids(),
@@ -506,7 +506,7 @@ fn load(
 }
 
 /// Describe the placement, adding the fallback reason when auto mode interleaves a VM.
-pub(crate) fn announce(placement: &Placement) -> String {
+pub fn announce(placement: &Placement) -> String {
     match (placement, mode()) {
         (Placement::Interleave { .. }, NumaMode::Auto) => {
             format!("{} (the VM does not fit one node)", placement.describe())
@@ -524,7 +524,7 @@ pub(crate) fn announce(placement: &Placement) -> String {
 /// running fewer VMs and then to the lowest id, so the choice is stable rather than dependent
 /// on directory order. A VM that fits nowhere is interleaved — never refused: admission is the
 /// gate that says no, and this only decides where what it admitted goes.
-pub(crate) fn pick(
+pub fn pick(
     topology: &Topology,
     load: &HashMap<u32, NodeLoad>,
     cap_mib_for: impl Fn(&Node) -> u64,
@@ -561,11 +561,11 @@ pub(crate) fn pick(
 impl Placement {
     /// Apply this placement to `cmd`'s child, through a `pre_exec` hook — so it lands on the
     /// VMM alone and not on the shared spawner thread every child is forked from
-    /// ([`crate::spawn::spawn_tied`]), whose policy the next child would otherwise inherit.
+    /// ([`vk_host::spawn::spawn_tied`]), whose policy the next child would otherwise inherit.
     ///
     /// Everything the hook needs is computed here, before the fork: the hook itself only makes
     /// syscalls, which is all a forked child may do before exec.
-    pub(crate) fn apply(&self, cmd: &mut Command) {
+    pub fn apply(&self, cmd: &mut Command) {
         let (mode, nodes, affinity) = match self {
             // Preferred, not `MPOL_BIND`: a hard bind turns an allocation the node cannot
             // satisfy into reclaim and then an OOM kill on that node while the rest of the
@@ -613,7 +613,7 @@ impl Placement {
     }
 
     /// How this placement reads in a job trace.
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             Placement::Bind {
                 node,
@@ -633,7 +633,7 @@ impl Placement {
 /// Whether `pid`'s affinity is the one a [`Placement::Bind`] asked for, by the mask the kernel
 /// reports for it. `None` when there is nothing to check (an interleaved VM is left free to
 /// roam) or the process is already gone — neither is a failed bind.
-pub(crate) fn landed(pid: u32, placement: &Placement) -> Option<bool> {
+pub fn landed(pid: u32, placement: &Placement) -> Option<bool> {
     let Placement::Bind { cpus, .. } = placement else {
         return None;
     };
@@ -712,7 +712,7 @@ fn meminfo_field(text: &str, name: &str) -> Option<u64> {
 /// how many there are: the kernel reads whole words of it, so a mask narrower than the policy
 /// names would have it read past the allocation, and node ids are not always dense. An id past
 /// [`MAX_LIST`] is dropped rather than widening the mask without bound — the ids come from
-/// `/sys`, but a [`Placement`] also arrives as JSON in a [`crate::vmm::VmSpec`].
+/// `/sys`, but a [`Placement`] also arrives as JSON in a `vmm::VmSpec`.
 fn nodemask(nodes: impl Iterator<Item = u32>) -> Vec<libc::c_ulong> {
     let nodes: Vec<usize> = nodes
         .filter_map(|node| usize::try_from(node).ok())
@@ -753,7 +753,7 @@ mod tests {
     use super::*;
 
     fn tmpdir(name: &str) -> PathBuf {
-        let dir = crate::testtmp::root().join(format!("numa-{name}"));
+        let dir = vk_testtmp::root().join(format!("numa-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1179,7 +1179,7 @@ mod tests {
         let mut cmd = Command::new("sleep");
         cmd.arg("30");
         placement.apply(&mut cmd);
-        let mut child = crate::testchild::Kept::spawn(&mut cmd);
+        let mut child = vk_testchild::Kept::spawn(&mut cmd);
         let pid = child.id();
 
         // The hook runs after the fork, so the mask may not be set the instant spawn returns.

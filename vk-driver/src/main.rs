@@ -17,17 +17,12 @@ static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
 vk_hub_proto::version_mark!("vk");
 
-mod admit;
 mod atop;
 mod atop_attach;
-mod atop_report;
-mod atop_view;
-mod atoplog;
 mod autogc;
 mod bootdisk;
 mod build;
 mod check;
-mod checkout;
 mod compose;
 mod config;
 mod console;
@@ -54,7 +49,6 @@ mod mkoci;
 mod names;
 mod net;
 mod node;
-mod numa;
 mod oci;
 mod oomkills;
 mod ova;
@@ -70,7 +64,6 @@ mod schedule;
 mod services;
 mod sharedcache;
 mod shutdown;
-mod sites;
 mod snapshot;
 mod source;
 mod sshagent;
@@ -82,11 +75,9 @@ use vk_testchild as testchild;
 #[cfg(test)]
 use vk_testtmp as testtmp;
 mod tidy;
-mod timing;
 mod toolchain;
 mod uefi;
 mod units;
-mod usage;
 mod vm;
 mod vmlist;
 mod vmm;
@@ -102,6 +93,8 @@ mod winsvc;
 mod wintap;
 mod workloads;
 
+// Resource accounting and the atop recordings, reachable as `crate::usage` and so on.
+use vk_accounting::{admit, atop_report, atop_view, atoplog, checkout, numa, sites, timing, usage};
 // The host-side plumbing, reachable as `crate::spawn` and so on.
 use vk_host::{
     activity, blockrt, cachelock, consolelog, detach, exec, hostpolicy, jobevents, outrelay, prio,

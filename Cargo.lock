@@ -4102,6 +4102,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
+name = "vk-accounting"
+version = "0.118.2"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "vk-core",
+ "vk-fs",
+ "vk-host",
+ "vk-testchild",
+ "vk-testtmp",
+ "zstd",
+]
+
+[[package]]
 name = "vk-agent"
 version = "0.118.2"
 dependencies = [
@@ -4197,6 +4214,7 @@ dependencies = [
  "toml",
  "tower-service",
  "unicode-width",
+ "vk-accounting",
  "vk-core",
  "vk-disk",
  "vk-fs",

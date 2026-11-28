@@ -1,0 +1,27 @@
+[package]
+name = "vk-accounting"
+description = "What vk's work costs the host: usage, NUMA placement, admission, atop logs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Synthetic atop logs and the keep-reading fold, for vk-driver's tests.
+test-util = []
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zstd.workspace = true
+vk-core = { path = "../vk-core" }
+vk-fs = { path = "../vk-fs" }
+vk-host = { path = "../vk-host" }
+
+[dev-dependencies]
+vk-testchild = { path = "../vk-testchild" }
+vk-testtmp = { path = "../vk-testtmp" }

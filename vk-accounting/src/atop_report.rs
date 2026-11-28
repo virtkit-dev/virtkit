@@ -14,7 +14,7 @@
 //! a peak the guest really reached is not less true for having happened during boot.
 //!
 //! The log itself is written by the job's own guest, on a directory it had read-write (see
-//! [`crate::atop`]), so everything here reads it as text a hostile process chose: a figure
+//! `atop`), so everything here reads it as text a hostile process chose: a figure
 //! that cannot be represented is dropped rather than trusted, and no arithmetic over one may
 //! panic.
 
@@ -35,7 +35,7 @@ const TOP_PROCS: usize = 10;
 /// Seconds as a duration, saturating. A guest writes both its tick counters and the `hertz`
 /// they are counted in, so the quotient can be a number no `Duration` names — and a report is
 /// not the place to panic over one.
-pub(crate) fn secs_of(v: f64) -> std::time::Duration {
+pub fn secs_of(v: f64) -> std::time::Duration {
     std::time::Duration::try_from_secs_f64(v).unwrap_or(std::time::Duration::MAX)
 }
 
@@ -67,7 +67,7 @@ pub fn summarize_as(path: &Path, named: Option<&str>) -> Result<String> {
 /// section holding it is already headed with the job's name. `None` where there is nothing to
 /// account, which is a job whose guest died before it finished a sample; a log whose every
 /// sample is too long to hold says so instead.
-pub(crate) fn trace_body(path: &Path) -> Option<String> {
+pub fn trace_body(path: &Path) -> Option<String> {
     let mut scan = StallScan::default();
     let parsed = crate::atoplog::read_folding(path, |s| scan.feed(&s)).ok()?;
     if parsed.samples.is_empty() && parsed.oversized > 0 {
@@ -648,7 +648,7 @@ fn processes(samples: &[Sample]) -> String {
 
 /// One process across every sample it appears in — what the whole job charged to it. Shared
 /// with the panel, whose `a` key asks the same question of the samples it has read.
-pub(crate) struct Totals {
+pub struct Totals {
     pid: i32,
     command: String,
     cpu: f64,
@@ -673,7 +673,7 @@ impl Totals {
     /// Every process of a recording, one entry each. Keyed on the pid *and* when it started:
     /// a guest that runs thousands of short commands reuses pids, and two processes that
     /// shared one must not merge into a third that ran for as long as both.
-    pub(crate) fn over(samples: &[Sample]) -> Vec<Totals> {
+    pub fn over(samples: &[Sample]) -> Vec<Totals> {
         // A map rather than a scan: a long job holds tens of thousands of distinct processes,
         // and finding each one linearly in every sample is quadratic in exactly the case this
         // exists for. A start time has one-second resolution, so two processes that reused a
@@ -692,13 +692,13 @@ impl Totals {
         rows
     }
 
-    pub(crate) fn pid(&self) -> i32 {
+    pub fn pid(&self) -> i32 {
         self.pid
     }
 
     /// What to call this row: the command, and how many runs of it there were where it stands
     /// for a burst of them.
-    pub(crate) fn command(&self) -> String {
+    pub fn command(&self) -> String {
         let mut out = self.command.clone();
         if self.runs > 1 {
             out.push_str(&format!(" ×{}", self.runs));
@@ -712,27 +712,27 @@ impl Totals {
     /// The processor time the whole job charged to the process. A `Duration` rather than the
     /// quotient it came from: a guest writes both its tick counters and the `hertz` they are
     /// counted in, so the figure can be one no `Duration` names.
-    pub(crate) fn cpu_time(&self) -> std::time::Duration {
+    pub fn cpu_time(&self) -> std::time::Duration {
         secs_of(self.cpu)
     }
 
     /// The state a panel shows for this row: `E` for a task that ended while the job ran, as
     /// atop marks an exited one, and `-` for a process the recording only ever saw alive.
-    pub(crate) fn state(&self) -> char {
+    pub fn state(&self) -> char {
         match self.exited {
             true => 'E',
             false => '-',
         }
     }
 
-    pub(crate) fn peak_rss_bytes(&self) -> u64 {
+    pub fn peak_rss_bytes(&self) -> u64 {
         self.rss_peak_kib.saturating_mul(1024)
     }
 
     /// Everything the process moved, read and written together — the panel sorts on one
     /// figure where the report has room for both. `None` where no sample could account its
     /// traffic at all, which is not the same as having moved nothing.
-    pub(crate) fn disk_bytes(&self) -> Option<u64> {
+    pub fn disk_bytes(&self) -> Option<u64> {
         self.io_stats
             .then(|| self.read.saturating_add(self.written))
     }
@@ -1087,11 +1087,11 @@ fn burst_rows(totals: Vec<Totals>) -> Vec<Totals> {
 
 /// Negative pid for the aggregate built by [`exited_unknown`], distinct from positive
 /// process pids. [`Totals::row`] displays it as `-` because it identifies no single task.
-pub(crate) const NO_PID: i32 = -1;
+pub const NO_PID: i32 = -1;
 
 /// Shared aggregate label to keep the report and panel consistent. Each adds the `×N`
 /// suffix where the count is known.
-pub(crate) const EXITED_UNNAMED: &str = "(exited, unnamed)";
+pub const EXITED_UNNAMED: &str = "(exited, unnamed)";
 
 /// Sum unnamed exited tasks (pid 0) across the recording into one row. Their CPU time
 /// belongs in the job's totals despite the missing commands and pids. `runs` counts the
@@ -1138,12 +1138,12 @@ fn head() -> Cells {
 
 /// A guest's own text, as a report or a panel may write it: one cell per character, and nothing
 /// a terminal reads as an instruction. The log is written on a directory the job's guest had
-/// read-write (see [`crate::atop`]), so a command line can hold an escape sequence — and one
+/// read-write (see `atop`), so a command line can hold an escape sequence — and one
 /// drawn into a full-screen panel would move the cursor rather than name a process.
 ///
 /// Applied where the text enters a row, not where the row is drawn: what this module adds
 /// afterwards (`×1184`, `(2 failed)`) is its own and must survive.
-pub(crate) fn plain(s: &str) -> String {
+pub fn plain(s: &str) -> String {
     s.chars()
         .map(|c| match c.is_ascii_graphic() || c == ' ' {
             true => c,

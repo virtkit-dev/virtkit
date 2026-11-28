@@ -30,7 +30,7 @@ use vk_core::atop::{self, Label};
 /// Maximum text size of the retained samples, or of any single line or sample. The guest
 /// owns the log directory and can fill it, so retention must be bounded. Evict the oldest
 /// samples as newer ones arrive to keep the end of a hung job.
-pub(crate) const MAX_LOG: u64 = 256 * 1024 * 1024;
+pub const MAX_LOG: u64 = 256 * 1024 * 1024;
 
 /// The most of a log one read goes through — read from a plain log, decoded from a compressed
 /// one. The log is guest input, a sparse file or a zstd frame (which may sit under the plain
@@ -41,7 +41,7 @@ pub(crate) const MAX_LOG: u64 = 256 * 1024 * 1024;
 /// It is an upper bound, not a budget: a guest that fills its log can make the job-end report
 /// parse up to this much before the job is done — a longer job end, accepted as the price of
 /// reading a real log whole.
-pub(crate) const MAX_READ: u64 = 8 * 1024 * 1024 * 1024;
+pub const MAX_READ: u64 = 8 * 1024 * 1024 * 1024;
 
 /// How much of a log is read or decoded at a time.
 const CHUNK: usize = 1024 * 1024;
@@ -57,7 +57,7 @@ const WINDOW_LOG_MAX: u32 = 27;
 
 /// A line that closes a sample, with the newline ending the line before it: what a follower
 /// that starts part-way into a log resynchronises on.
-pub(crate) const SEP_LINE: &[u8] = b"\nSEP\n";
+pub const SEP_LINE: &[u8] = b"\nSEP\n";
 
 /// Every sample of a log, opened by [`open_log`] — or, for one whose samples span more than
 /// [`MAX_LOG`], its last ones (see [`read_folding`]).
@@ -86,8 +86,8 @@ pub fn read_folding(path: &Path, mut evicted: impl FnMut(Sample)) -> Result<Pars
 
 /// [`read_folding`] with a `keep`-byte retention limit, so tests in other modules can
 /// exercise eviction with small logs.
-#[cfg(test)]
-pub(crate) fn read_folding_keeping(
+#[cfg(any(test, feature = "test-util"))]
+pub fn read_folding_keeping(
     path: &Path,
     keep: u64,
     mut evicted: impl FnMut(Sample),
@@ -339,7 +339,7 @@ impl<'a> Stream<'a> {
 /// boundary at or after `len − keep`, or — where the tail closes no sample — the last bytes a
 /// [`SEP_LINE`] still to come may begin with, for the follower to resynchronise from as the
 /// log grows ([`after_first_sep`]).
-pub(crate) fn tail_start(file: &std::fs::File, keep: u64) -> std::io::Result<(u64, bool)> {
+pub fn tail_start(file: &std::fs::File, keep: u64) -> std::io::Result<(u64, bool)> {
     tail_start_by(file, keep, 64 * 1024)
 }
 
@@ -368,7 +368,7 @@ fn tail_start_by(file: &std::fs::File, keep: u64, chunk: usize) -> std::io::Resu
 }
 
 /// One past the first [`SEP_LINE`] in `bytes`.
-pub(crate) fn after_first_sep(bytes: &[u8]) -> Option<usize> {
+pub fn after_first_sep(bytes: &[u8]) -> Option<usize> {
     bytes
         .windows(SEP_LINE.len())
         .position(|w| w == SEP_LINE)
@@ -1232,8 +1232,8 @@ fn stall(r: &Record, resource: &str) -> Stall {
 /// A log of `samples` samples for a test to write, compress and read back: each a CPU record
 /// and a process whose command line varies from one sample to the next, so it compresses the
 /// way a real log does — well, but not to nothing.
-#[cfg(test)]
-pub(crate) fn synthetic_log(samples: usize) -> String {
+#[cfg(any(test, feature = "test-util"))]
+pub fn synthetic_log(samples: usize) -> String {
     use std::fmt::Write;
     let mut text = String::from("RESET\n");
     let mut seed: u64 = 42;

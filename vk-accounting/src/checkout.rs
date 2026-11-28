@@ -14,7 +14,7 @@
 //! The CI tools are static, so they run on hosts as well as guests.
 //!
 //! A checkout is kept and reused by later jobs on the same slot, so it is a cache and is
-//! reclaimed like one — on [`crate::cachelock`]'s protocol, the same one the materialized image
+//! reclaimed like one — on [`vk_host::cachelock`]'s protocol, the same one the materialized image
 //! bases use. That matters most where a checkout is worth caching at all: a `checkout_dir` on a
 //! tmpfs, where an abandoned tree costs host RAM that the runner's own concurrency is measured
 //! against.
@@ -32,7 +32,7 @@ use anyhow::{Context, Result, bail};
 
 /// Hold a checkout across the clone and the job that uses it, so the idle sweep cannot remove
 /// the tree while prepare is updating it or a supervisor is sharing it into a guest.
-pub(crate) fn acquire_use_lock(dest: &Path) -> Result<crate::cachelock::Guard> {
+pub fn acquire_use_lock(dest: &Path) -> Result<vk_host::cachelock::Guard> {
     let s = sidecars(dest)?;
     // The lock and markers name a private, token-bearing checkout, so create their directory
     // 0700 from the start rather than chmod'ing it afterwards. An explicit `checkout_dir` may
@@ -43,7 +43,7 @@ pub(crate) fn acquire_use_lock(dest: &Path) -> Result<crate::cachelock::Guard> {
         .mode(0o700)
         .create(&s.dir)
         .with_context(|| format!("creating {}", s.dir.display()))?;
-    crate::cachelock::acquire_shared(&s.lock, &s.used)
+    vk_host::cachelock::acquire_shared(&s.lock, &s.used)
 }
 
 /// Create the checkout directory and record the identity of what it created, while the caller
@@ -51,7 +51,7 @@ pub(crate) fn acquire_use_lock(dest: &Path) -> Result<crate::cachelock::Guard> {
 /// through a clone still leaves a remnant the idle sweep can find. [`tree_at`] rechecks the
 /// record immediately before removal, so bookkeeping detached from an externally removed tree
 /// cannot authorize removing a replacement that has appeared at the same path since.
-pub(crate) fn claim(dest: &Path) -> Result<()> {
+pub fn claim(dest: &Path) -> Result<()> {
     let s = sidecars(dest)?;
     // A checkout's `.git/config` holds the job's token-bearing remote, so the tree is private
     // from the moment it exists rather than from the chmod after its first clone.
@@ -115,7 +115,7 @@ fn statx(dest: &Path, mask: u32) -> std::io::Result<Statx> {
 }
 
 /// Call `statx(2)` on `path` with `AT_*` flags and the requested `mask`.
-pub(crate) fn statx_at(path: &Path, flags: libc::c_int, mask: u32) -> std::io::Result<Statx> {
+pub fn statx_at(path: &Path, flags: libc::c_int, mask: u32) -> std::io::Result<Statx> {
     use std::os::unix::ffi::OsStrExt;
 
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
@@ -162,8 +162,8 @@ struct StatxTimestamp {
     dead_code,
     reason = "an ABI mirror: the kernel writes every field, this reads a handful"
 )]
-pub(crate) struct Statx {
-    pub(crate) stx_mask: u32,
+pub struct Statx {
+    pub stx_mask: u32,
     stx_blksize: u32,
     stx_attributes: u64,
     stx_nlink: u32,
@@ -181,9 +181,9 @@ pub(crate) struct Statx {
     stx_mtime: StatxTimestamp,
     stx_rdev_major: u32,
     stx_rdev_minor: u32,
-    pub(crate) stx_dev_major: u32,
-    pub(crate) stx_dev_minor: u32,
-    pub(crate) stx_mnt_id: u64,
+    pub stx_dev_major: u32,
+    pub stx_dev_minor: u32,
+    pub stx_mnt_id: u64,
     stx_dio_mem_align: u32,
     stx_dio_offset_align: u32,
     _spare3: [u64; 12],
@@ -223,22 +223,22 @@ fn tree_at(dest: &Path, id: &Path) -> Tree {
 /// for at least `idle`. Only a tree whose bookkeeping still names it qualifies; an explicit
 /// `checkout_dir` also puts this whole root in a private namespace, outside sibling trees
 /// belonging to another GitLab executor.
-pub(crate) fn gc_idle(root: &Path, idle: Duration) {
+pub fn gc_idle(root: &Path, idle: Duration) {
     sweep(root, idle, Sweep::Evict);
 }
 
 /// What [`collect_idle`] reclaimed: trees and the disk space they held.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Reclaimed {
-    pub(crate) trees: u64,
-    pub(crate) bytes: u64,
+pub struct Reclaimed {
+    pub trees: u64,
+    pub bytes: u64,
     /// What a removal left in place: a mount, another filesystem, another user's entry.
-    pub(crate) left: Vec<String>,
+    pub left: Vec<String>,
 }
 
 /// [`gc_idle`] without naming each tree, measuring what each held instead. With `dry_run`,
 /// what it would remove, judged under the same locks and left in place.
-pub(crate) fn collect_idle(root: &Path, idle: Duration, dry_run: bool) -> Reclaimed {
+pub fn collect_idle(root: &Path, idle: Duration, dry_run: bool) -> Reclaimed {
     sweep(
         root,
         idle,
@@ -266,7 +266,7 @@ fn sweep(root: &Path, idle: Duration, how: Sweep) -> Reclaimed {
     let mut done = Reclaimed::default();
     for (dest, s) in checkouts(root) {
         let mut counted = false;
-        crate::cachelock::try_reclaim(&s.lock, &s.used, idle, now, || {
+        vk_host::cachelock::try_reclaim(&s.lock, &s.used, idle, now, || {
             match tree_at(&dest, &s.id) {
                 // Not the tree this bookkeeping dates, so removing it is not ours to do — and
                 // nothing ties the markers to the stranger standing in its place, so retiring
@@ -417,7 +417,7 @@ fn sidecars(dest: &Path) -> Result<Sidecars> {
 }
 
 /// Every reclaimable checkout under `root`, with its bookkeeping. A checkout is exactly two
-/// directories below the root (`<concurrent slot>/<project>`, see [`crate::jobctx::JobCtx`]), and
+/// directories below the root (`<concurrent slot>/<project>`, see `jobctx::JobCtx`), and
 /// must carry both a `.used` marker and the identity [`claim`] recorded for it — so a tree
 /// virtkit never made is never a candidate.
 fn checkouts(root: &Path) -> Vec<(PathBuf, Sidecars)> {
@@ -455,7 +455,7 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 /// The marker stays outside the tree, beyond the guest's reach. The guest can rewrite
 /// everything under `dest`, including `.git`, so [`discard_if_untrusted`] prevents later
 /// jobs from running host `git` in it.
-pub(crate) fn mark_guest_writable(dest: &Path) -> Result<()> {
+pub fn mark_guest_writable(dest: &Path) -> Result<()> {
     let s = sidecars(dest)?;
     std::fs::OpenOptions::new()
         .write(true)
@@ -472,7 +472,7 @@ pub(crate) fn mark_guest_writable(dest: &Path) -> Result<()> {
 /// or if its origin differs or `.git` is not a real directory, so the next job's guest cannot
 /// read another remote's objects and refs. This also covers id-less runs whose slugs fold
 /// together. Called before [`claim`]; a fresh clone follows.
-pub(crate) fn discard_if_untrusted(dest: &Path, url: &str, git: &Git) -> Result<()> {
+pub fn discard_if_untrusted(dest: &Path, url: &str, git: &Git) -> Result<()> {
     let s = sidecars(dest)?;
     // A mark that cannot be checked is taken as present: re-cloning costs a fetch's worth of
     // time, trusting a tree the guest wrote costs the host.
@@ -811,14 +811,14 @@ const CA_CANDIDATES: &[&str] = &[
 
 /// Host checkout's executable `git` from `[executor] tools_dir`, falling back to PATH.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Git {
+pub struct Git {
     /// The tools directory holding the `git` to run; `None` for PATH's.
     tools: Option<PathBuf>,
 }
 
 impl Git {
     /// `tools_dir`'s git when it holds an executable one, else PATH's.
-    pub(crate) fn host(tools_dir: Option<&Path>) -> Git {
+    pub fn host(tools_dir: Option<&Path>) -> Git {
         let tools = tools_dir
             .filter(|dir| {
                 std::fs::metadata(dir.join("git"))
@@ -829,7 +829,7 @@ impl Git {
     }
 
     /// The `git` program, as the job log names it.
-    pub(crate) fn shown(&self) -> String {
+    pub fn shown(&self) -> String {
         self.tools.as_ref().map_or_else(
             || "git from PATH".to_string(),
             |dir| dir.join("git").display().to_string(),
@@ -1171,7 +1171,7 @@ mod tests {
 
     /// A checkout root with two slot/project trees in it, one of them ours to reclaim.
     fn root(name: &str) -> PathBuf {
-        let root = crate::testtmp::root().join(format!("checkout-{name}"));
+        let root = vk_testtmp::root().join(format!("checkout-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         root
     }
