@@ -196,12 +196,8 @@ impl KernelSource {
 const VSOCK_PORT: u32 = 4444;
 /// vsock port the guest SSH-agent forwarder dials; the host splices it to `$SSH_AUTH_SOCK`.
 pub(crate) const SSH_AGENT_VSOCK_PORT: u32 = 2223;
-/// Upper bound on guest connections the ssh-agent forward (filtered or not) relays
-/// concurrently. Each holds a connection to the user's agent; an ssh client uses one at a time.
-pub(crate) const SSH_AGENT_MAX_CONNS: usize = 32;
-/// Guest path the forwarded agent socket binds at — must match vk-agent's `SSH_AGENT_SOCK`
-/// (vk-agent/src/init.rs). Emitted as `IdentityAgent` in generated `~/.ssh/config`.
-pub const GUEST_SSH_AGENT_SOCK: &str = "/run/virtkit-ssh-agent.sock";
+pub(crate) use crate::sshagent::MAX_CLIENTS as SSH_AGENT_MAX_CONNS;
+pub use crate::sshconf::GUEST_SSH_AGENT_SOCK;
 /// Guest vsock port the agent's ssh-serve listens on (`--ssh`); mirrors the
 /// agent's `SSH_VSOCK_PORT`.
 const SSH_VSOCK_PORT: u32 = 2222;
@@ -7097,7 +7093,7 @@ mod tests {
 
     #[test]
     fn a_boot_disk_is_never_a_file_the_run_writes() {
-        let t = crate::qga::tests::TempDir::new("boot-disk-target");
+        let t = crate::qga::testutil::TempDir::new("boot-disk-target");
         let work = t.0.join("state");
         std::fs::create_dir_all(&work).unwrap();
         let elsewhere = t.0.join("disk.qcow2");
@@ -7728,7 +7724,7 @@ mod tests {
     /// a file — which then carries the lists, written before the switch reads it.
     #[test]
     fn switch_egress_restricts_by_list_or_follows_a_file() {
-        let t = crate::qga::tests::TempDir::new("run-egress");
+        let t = crate::qga::testutil::TempDir::new("run-egress");
         let path = t.0.join("egress.json");
 
         let open = RunArgs::default();
@@ -8513,7 +8509,7 @@ mod tests {
     /// storage, is allowed.
     #[test]
     fn service_exec_refuses_a_guest_writable_state_dir() {
-        let t = crate::qga::tests::TempDir::new("service-exec-state");
+        let t = crate::qga::testutil::TempDir::new("service-exec-state");
         let repo = t.0.join("repo");
         let state = repo.join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -8678,7 +8674,7 @@ mod tests {
     /// once booted.
     #[test]
     fn service_exec_refuses_a_path_through_a_writable_share() {
-        let t = crate::qga::tests::TempDir::new("service-exec-through");
+        let t = crate::qga::testutil::TempDir::new("service-exec-through");
         let state = t.0.join("state");
         std::fs::create_dir_all(state.join("store/nested")).unwrap();
         std::fs::create_dir_all(state.join("sockets")).unwrap();
@@ -8745,7 +8741,7 @@ mod tests {
     /// records every location it passes, a symlink's target included.
     #[test]
     fn walk_to_be_follows_the_path_as_given() {
-        let t = crate::qga::tests::TempDir::new("walk-to-be");
+        let t = crate::qga::testutil::TempDir::new("walk-to-be");
         let d = std::fs::canonicalize(&t.0).unwrap();
         std::fs::create_dir_all(d.join("a/b")).unwrap();
         std::fs::create_dir_all(d.join("svc-db")).unwrap();

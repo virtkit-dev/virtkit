@@ -5268,7 +5268,7 @@ mod tests {
     /// is dialed.
     #[test]
     fn a_vms_service_exec_reaches_only_its_own_services() {
-        let job = crate::qga::tests::TempDir::new("service-exec");
+        let job = crate::qga::testutil::TempDir::new("service-exec");
         std::fs::create_dir_all(job.0.join("svc-db")).unwrap();
         std::fs::create_dir_all(job.0.join("other")).unwrap();
         // A link named like a service is not one: it could name another run's.
@@ -5351,7 +5351,7 @@ mod tests {
     /// with `exec`, never with `build` alone; a `vk-agent build` request with `build` only.
     #[test]
     fn a_vms_host_command_channel_runs_only_the_forms_it_allows() {
-        let job = crate::qga::tests::TempDir::new("host-forms");
+        let job = crate::qga::testutil::TempDir::new("host-forms");
         std::fs::create_dir_all(job.0.join("svc-db")).unwrap();
         let _listener = std::os::unix::net::UnixListener::bind(
             job.0

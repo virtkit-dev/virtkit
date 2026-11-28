@@ -172,7 +172,7 @@ mod tests {
         hosts: &[(String, String)],
         exit: i32,
     ) -> (Result<()>, Vec<String>) {
-        use crate::qga::tests::{client, synced};
+        use crate::qga::testutil::{client, synced};
         let scripts = Arc::new(Mutex::new(Vec::new()));
         let seen = scripts.clone();
         // The file being written: whether it is a script, and its bytes.

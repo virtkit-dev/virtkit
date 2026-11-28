@@ -779,7 +779,7 @@ mod tests {
     /// A fake agent whose wrapper has exited, with stderr `stderr`, leaving the guest files
     /// `files`, and [`follow`]'s result against it with what it wrote.
     fn follow_with(files: &[(&str, &str)], stderr: &str) -> (Result<i32>, String) {
-        use crate::qga::tests::{client, synced};
+        use crate::qga::testutil::{client, synced};
         let files: Vec<(String, String)> = files
             .iter()
             .map(|(p, b)| (p.to_string(), b.to_string()))
@@ -846,7 +846,7 @@ mod tests {
         hang_up: impl Fn(&serde_json::Value) -> bool + Send + Sync + 'static,
         out: &mut impl Write,
     ) -> (Result<i32>, Vec<i64>) {
-        use crate::qga::tests::{HANG_UP, agent_socket, synced};
+        use crate::qga::testutil::{HANG_UP, agent_socket, synced};
         use std::collections::HashMap;
         use std::sync::{Arc, Mutex};
         #[derive(Default)]
@@ -924,7 +924,7 @@ mod tests {
     #[test]
     fn follow_resumes_a_dropped_segment_where_it_was() {
         use std::sync::atomic::{AtomicU32, Ordering};
-        let dir = crate::qga::tests::TempDir::new("winexec-resume");
+        let dir = crate::qga::testutil::TempDir::new("winexec-resume");
         // The second read, of " worl", is lost with the connection.
         let reads = AtomicU32::new(0);
         let mut out = Vec::new();
@@ -942,7 +942,7 @@ mod tests {
 
     #[test]
     fn follow_gives_up_after_its_reconnects() {
-        let dir = crate::qga::tests::TempDir::new("winexec-give-up");
+        let dir = crate::qga::testutil::TempDir::new("winexec-give-up");
         let (code, _) = follow_dropped(&dir.0, |_| true, &mut Vec::new());
         let e = code.unwrap_err();
         assert!(e.downcast_ref::<crate::qga::Lost>().is_some(), "{e:#}");
@@ -961,7 +961,7 @@ mod tests {
                 Ok(())
             }
         }
-        let dir = crate::qga::tests::TempDir::new("winexec-epipe");
+        let dir = crate::qga::testutil::TempDir::new("winexec-epipe");
         let requests = Arc::new(AtomicU32::new(0));
         let counted = requests.clone();
         let (code, closed) = follow_dropped(
@@ -980,7 +980,7 @@ mod tests {
 
     #[test]
     fn a_restart_waits_for_the_agent_to_stop_answering() {
-        use crate::qga::tests::{client, synced};
+        use crate::qga::testutil::{client, synced};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         // Answer pings according to `answers`; refuse `guest-exec` unless `exec`.

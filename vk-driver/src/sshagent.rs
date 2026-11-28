@@ -89,9 +89,10 @@ fn parse_identities(answer: &[u8]) -> Result<Vec<Identity>> {
     Ok(out)
 }
 
-/// Upper bound on guest connections relayed concurrently. Each holds a thread here and a
-/// connection to the user's agent; an ssh client uses one at a time.
-const MAX_CLIENTS: usize = crate::run::SSH_AGENT_MAX_CONNS;
+/// Upper bound on guest connections the ssh-agent forward (filtered or not) relays
+/// concurrently. Each holds a thread here and a connection to the user's agent; an ssh client
+/// uses one at a time.
+pub(crate) const MAX_CLIENTS: usize = 32;
 
 /// Whether a connection past [`MAX_CLIENTS`] has been reported (once per process).
 static REJECTION_LOGGED: AtomicBool = AtomicBool::new(false);

@@ -248,7 +248,9 @@ fn ask(ga: &mut Client) -> Result<Evaluation> {
         status,
         grace_minutes,
         timebased,
-        crate::vms::unix_now(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
     ))
 }
 

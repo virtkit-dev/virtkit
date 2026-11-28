@@ -6,6 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
+/// Guest path the forwarded agent socket binds at — must match vk-agent's `SSH_AGENT_SOCK`
+/// (vk-agent/src/init.rs). Emitted as `IdentityAgent` in generated `~/.ssh/config`.
+pub const GUEST_SSH_AGENT_SOCK: &str = "/run/virtkit-ssh-agent.sock";
+
 /// A resolved `Host` alias from `~/.ssh/config`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostEntry {
@@ -32,10 +36,7 @@ impl HostEntry {
         if let Some(p) = self.port {
             s.push_str(&format!("    Port {p}\n"));
         }
-        s.push_str(&format!(
-            "    IdentityAgent {}\n",
-            crate::run::GUEST_SSH_AGENT_SOCK
-        ));
+        s.push_str(&format!("    IdentityAgent {}\n", GUEST_SSH_AGENT_SOCK));
         s
     }
 }

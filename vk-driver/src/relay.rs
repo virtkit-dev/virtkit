@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn a_guest_that_stops_reading_input_does_not_hold_the_console() {
-        let dir = crate::qga::tests::TempDir::new("relay-console-full");
+        let dir = crate::qga::testutil::TempDir::new("relay-console-full");
         let sock = dir.0.join("relay.sock");
         let (mut port, host) = small_port();
         serve_socket(&sock, host, "vk-relay-test").unwrap();
@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn the_answer_to_a_client_that_left_goes_to_no_one() {
-        let dir = crate::qga::tests::TempDir::new("relay-left");
+        let dir = crate::qga::testutil::TempDir::new("relay-left");
         let (sock, mut port, _) = shared(&dir.0);
 
         let mut left = vk_core::unixpath::connect(&sock).unwrap();
@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn an_unanswered_request_costs_its_client_and_the_relay_resyncs() {
-        let dir = crate::qga::tests::TempDir::new("relay-unanswered");
+        let dir = crate::qga::testutil::TempDir::new("relay-unanswered");
         let (sock, mut port, clock) = shared(&dir.0);
 
         let mut stuck = vk_core::unixpath::connect(&sock).unwrap();
@@ -827,8 +827,9 @@ mod tests {
         assert_eq!(stuck.read(&mut gone).unwrap(), 0);
         // The late answer, the error for the sync's 0xFF, then the sync's answer.
         port.write_all(b"answer a\n").unwrap();
-        port.write_all(crate::qga::tests::STRAY_FF).unwrap();
-        port.write_all(&crate::qga::tests::synced(&sync)).unwrap();
+        port.write_all(crate::qga::testutil::STRAY_FF).unwrap();
+        port.write_all(&crate::qga::testutil::synced(&sync))
+            .unwrap();
         assert_eq!(line(&port), request("b"));
         port.write_all(b"answer b\n").unwrap();
         assert_eq!(line(&client), b"answer b\n");
@@ -836,7 +837,7 @@ mod tests {
 
     #[test]
     fn a_line_that_is_not_one_json_object_is_answered_by_the_relay() {
-        let dir = crate::qga::tests::TempDir::new("relay-invalid");
+        let dir = crate::qga::testutil::TempDir::new("relay-invalid");
         let (sock, mut port, _) = shared(&dir.0);
 
         let mut client = vk_core::unixpath::connect(&sock).unwrap();
@@ -858,7 +859,7 @@ mod tests {
 
     #[test]
     fn pipelined_requests_are_answered_in_turn() {
-        let dir = crate::qga::tests::TempDir::new("relay-pipelined");
+        let dir = crate::qga::testutil::TempDir::new("relay-pipelined");
         let (sock, mut port, _) = shared(&dir.0);
 
         let mut client = vk_core::unixpath::connect(&sock).unwrap();
@@ -875,7 +876,7 @@ mod tests {
 
     #[test]
     fn a_client_that_shut_down_its_sending_side_is_answered() {
-        let dir = crate::qga::tests::TempDir::new("relay-half-closed");
+        let dir = crate::qga::testutil::TempDir::new("relay-half-closed");
         let (sock, mut port, _) = shared(&dir.0);
 
         let mut client = vk_core::unixpath::connect(&sock).unwrap();
@@ -896,7 +897,7 @@ mod tests {
 
     #[test]
     fn a_command_with_no_reply_frees_the_agent_at_once() {
-        let dir = crate::qga::tests::TempDir::new("relay-no-reply");
+        let dir = crate::qga::testutil::TempDir::new("relay-no-reply");
         let (sock, mut port, _) = shared(&dir.0);
 
         let mut stopping = vk_core::unixpath::connect(&sock).unwrap();
@@ -905,8 +906,9 @@ mod tests {
         let sync = relay_sync(&port);
         let mut client = vk_core::unixpath::connect(&sock).unwrap();
         client.write_all(&request("b")).unwrap();
-        port.write_all(crate::qga::tests::STRAY_FF).unwrap();
-        port.write_all(&crate::qga::tests::synced(&sync)).unwrap();
+        port.write_all(crate::qga::testutil::STRAY_FF).unwrap();
+        port.write_all(&crate::qga::testutil::synced(&sync))
+            .unwrap();
         assert_eq!(line(&port), request("b"));
         port.write_all(b"answer b\n").unwrap();
         assert_eq!(line(&client), b"answer b\n");
@@ -914,7 +916,7 @@ mod tests {
 
     #[test]
     fn a_client_dropped_as_it_is_answered_does_not_stall_the_others() {
-        let dir = crate::qga::tests::TempDir::new("relay-dropped");
+        let dir = crate::qga::testutil::TempDir::new("relay-dropped");
         let (sock, mut port, _) = shared(&dir.0);
 
         let mut stuck = vk_core::unixpath::connect(&sock).unwrap();
@@ -978,8 +980,8 @@ mod tests {
                 // The first read triggered the sync. Its reply arrives with the discarded tail.
                 let sync = relay_sync(&port);
                 let answer = [
-                    crate::qga::tests::STRAY_FF,
-                    &crate::qga::tests::synced(&sync),
+                    crate::qga::testutil::STRAY_FF,
+                    &crate::qga::testutil::synced(&sync),
                 ];
                 relay
                     .on_agent_output(&[&rest[..], &answer.concat()].concat())
@@ -988,9 +990,11 @@ mod tests {
             } else {
                 relay.on_agent_output(&rest).unwrap();
                 let sync = relay_sync(&port);
-                relay.on_agent_output(crate::qga::tests::STRAY_FF).unwrap();
                 relay
-                    .on_agent_output(&crate::qga::tests::synced(&sync))
+                    .on_agent_output(crate::qga::testutil::STRAY_FF)
+                    .unwrap();
+                relay
+                    .on_agent_output(&crate::qga::testutil::synced(&sync))
                     .unwrap();
                 sync
             };
@@ -1019,7 +1023,7 @@ mod tests {
         let sync = relay_sync(&port);
         // No newline separates the oversized answer from the sync reply.
         relay
-            .on_agent_output(&[&b"xx"[..], &crate::qga::tests::synced(&sync)].concat())
+            .on_agent_output(&[&b"xx"[..], &crate::qga::testutil::synced(&sync)].concat())
             .unwrap();
         assert!(relay.awaiting == Awaiting::Nothing);
         assert!(relay.from_guest.is_empty());
@@ -1047,7 +1051,7 @@ mod tests {
 
     #[test]
     fn an_outstanding_request_bounds_the_poll_of_an_idle_relay() {
-        let dir = crate::qga::tests::TempDir::new("relay-idle");
+        let dir = crate::qga::testutil::TempDir::new("relay-idle");
         let listener = vk_core::unixpath::bind(&dir.0.join("qga.sock")).unwrap();
         let (port, host) = UnixStream::pair().unwrap();
         let (mut relay, _client, moved) = one_request(&host, &port);
@@ -1142,7 +1146,7 @@ mod tests {
 
     #[test]
     fn a_guest_that_stops_reading_costs_the_request_and_not_the_relay() {
-        let dir = crate::qga::tests::TempDir::new("relay-port-full");
+        let dir = crate::qga::testutil::TempDir::new("relay-port-full");
         let listener = vk_core::unixpath::bind(&dir.0.join("qga.sock")).unwrap();
         let (port, host) = small_port();
         let request = long_request("a");
@@ -1177,17 +1181,19 @@ mod tests {
         got.clear();
         read_ready(&port, &mut got);
         assert_eq!(got, sync);
-        relay.on_agent_output(crate::qga::tests::STRAY_FF).unwrap();
+        relay
+            .on_agent_output(crate::qga::testutil::STRAY_FF)
+            .unwrap();
         let sync = serde_json::from_slice(&sync[1..]).unwrap();
         relay
-            .on_agent_output(&crate::qga::tests::synced(&sync))
+            .on_agent_output(&crate::qga::testutil::synced(&sync))
             .unwrap();
         assert!(relay.awaiting == Awaiting::Nothing);
     }
 
     #[test]
     fn a_line_sent_before_the_port_took_a_request_is_not_its_answer() {
-        let dir = crate::qga::tests::TempDir::new("relay-port-full-stale");
+        let dir = crate::qga::testutil::TempDir::new("relay-port-full-stale");
         let listener = vk_core::unixpath::bind(&dir.0.join("qga.sock")).unwrap();
         let (mut port, host) = small_port();
         let request = long_request("a");
@@ -1216,7 +1222,7 @@ mod tests {
 
     #[test]
     fn a_command_with_no_reply_is_its_clients_until_the_port_takes_it() {
-        let dir = crate::qga::tests::TempDir::new("relay-port-full-no-reply");
+        let dir = crate::qga::testutil::TempDir::new("relay-port-full-no-reply");
         let listener = vk_core::unixpath::bind(&dir.0.join("qga.sock")).unwrap();
         let request = long_request("guest-shutdown");
 
@@ -1246,7 +1252,7 @@ mod tests {
 
     #[test]
     fn an_answer_read_once_its_time_is_up_is_late() {
-        let dir = crate::qga::tests::TempDir::new("relay-expired");
+        let dir = crate::qga::testutil::TempDir::new("relay-expired");
         let listener = vk_core::unixpath::bind(&dir.0.join("qga.sock")).unwrap();
         let (mut port, host) = UnixStream::pair().unwrap();
         let (mut relay, mut client, moved) = one_request(&host, &port);

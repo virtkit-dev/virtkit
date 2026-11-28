@@ -494,7 +494,7 @@ mod tests {
     fn put_secrets_with(
         exit: impl Fn(&str) -> i32 + Send + 'static,
     ) -> (Result<()>, Vec<String>, Vec<String>) {
-        use crate::qga::tests::{client, synced};
+        use crate::qga::testutil::{client, synced};
         use std::sync::{Arc, Mutex};
         let dir = crate::testtmp::Scratch::dir(format!(
             "vk-winsvc-put-{}",

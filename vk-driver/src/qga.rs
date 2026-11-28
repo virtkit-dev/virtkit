@@ -455,11 +455,11 @@ impl Client {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub(crate) mod testutil {
     use super::*;
 
     /// A guest agent on `port` answering each request with what `respond` makes of it.
-    fn fake_agent(
+    pub(crate) fn fake_agent(
         mut port: UnixStream,
         respond: impl Fn(&serde_json::Value) -> Vec<u8> + Send + 'static,
     ) {
@@ -552,6 +552,12 @@ pub(crate) mod tests {
         client.sync(std::time::Duration::from_secs(5)).unwrap();
         client
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::*;
+    use super::*;
 
     #[test]
     fn clients_share_the_agent_request_by_request() {

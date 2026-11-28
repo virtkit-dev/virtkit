@@ -824,7 +824,7 @@ mod tests {
     /// The format assemble.sh writes is the one `parse` reads.
     #[test]
     fn assemble_sh_writes_what_parse_reads() {
-        let dir = crate::qga::tests::TempDir::new("embed-assemble");
+        let dir = crate::qga::testutil::TempDir::new("embed-assemble");
         let write = |name: &str, bytes: &[u8]| {
             let p = dir.0.join(name);
             std::fs::write(&p, bytes).unwrap();
@@ -858,7 +858,7 @@ mod tests {
 
     #[test]
     fn assemble_sh_refuses_bad_arguments() {
-        let dir = crate::qga::tests::TempDir::new("embed-assemble-refuses");
+        let dir = crate::qga::testutil::TempDir::new("embed-assemble-refuses");
         let write = |name: &str, bytes: &[u8]| {
             let p = dir.0.join(name);
             std::fs::write(&p, bytes).unwrap();
