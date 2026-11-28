@@ -863,54 +863,61 @@ pub struct Db {
     job_briefs: std::sync::RwLock<jobs::BriefState>,
 }
 
-impl Db {
-    /// Open the database at `path`, creating it — and a `0700` directory for it — if absent.
-    ///
-    /// The file holds who may sign in, so it is created `0600` and only ever opened
-    /// `O_NOFOLLOW`, as the registry's accounts db is.
-    pub fn open(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+/// Open the database file at `path`, creating it — and a `0700` directory for it — if absent;
+/// `what` names it in a warning.
+///
+/// The file is created `0600` and only ever opened `O_NOFOLLOW`, as the registry's accounts db
+/// is: the hub database holds who may sign in.
+pub(crate) fn open_file(path: &Path, what: &str) -> Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-            crate::warn_if_mode(
-                parent,
-                0o022,
-                "the hub's data directory",
-                "it is writable by others, who could replace the database in it",
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        crate::warn_if_mode(
+            parent,
+            0o022,
+            "the hub's data directory",
+            "it is writable by others, who could replace the database in it",
+        );
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    // `create_new` first: creation is when the mode is honoured and a planted symlink
+    // refused outright.
+    match opts.clone().create_new(true).open(path) {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = opts.open(path).with_context(|| {
+                format!(
+                    "opening {} (a symlink at this path is refused)",
+                    path.display()
+                )
+            })?;
+            crate::warn_if_file_mode(
+                &file,
+                path,
+                0o077,
+                what,
+                "it is group/world-accessible — restrict it to 0600",
             );
+            Ok(file)
         }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
-        // `create_new` first: creation is when the mode is honoured and a planted symlink
-        // refused outright.
-        let file = match opts.clone().create_new(true).open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let file = opts.open(path).with_context(|| {
-                    format!(
-                        "opening {} (a symlink at this path is refused)",
-                        path.display()
-                    )
-                })?;
-                crate::warn_if_file_mode(
-                    &file,
-                    path,
-                    0o077,
-                    "hub database",
-                    "it is group/world-accessible — restrict it to 0600",
-                );
-                file
-            }
-            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
-        };
+        Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+}
+
+impl Db {
+    /// Open the database at `path`, creating it — and a `0700` directory for it — if absent
+    /// ([`open_file`]).
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = open_file(path, "hub database")?;
         let db = redb::backends::FileBackend::new(file)
             .and_then(|backend| Database::builder().create_with_backend(backend))
             .with_context(|| {
