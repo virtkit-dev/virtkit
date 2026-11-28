@@ -149,7 +149,7 @@ jobs:
         run: |
           workflow=$(sed -n '/gh release create "\$TAG"/,/--title/p' .github/workflows/release.yml |
             sed -n 's|^ *dist/\([a-z0-9-]*\) \\$|\1|p' | sort -u)
-          code=$(sed -n '/^const DEFAULT_ARTIFACTS/,/];/p' vk-driver/src/toolchain.rs |
+          code=$(sed -n '/^const DEFAULT_ARTIFACTS/,/];/p' vk-dev/src/toolchain.rs |
             grep -o '"[a-z0-9-]*"' | tr -d '"' | sort -u)
           [ -n "$workflow" ] && [ -n "$code" ] || { echo "neither list could be read"; exit 1; }
           [ "$workflow" = "$code" ] || {

@@ -32,17 +32,17 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 29 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 30 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
   `oomkills`), plus the runtime helpers both sides build on (`exec`, `forward`, `pty`,
   `dockerignore`). Deliberately free of guest-only concerns and of russh, so the host
   links none of that.
-- **`vk-driver/`** — the host driver, the `vk` binary (depends on `vk-core`): its command
-  line, `vk dev`, and the commands that stop, start and remove what it runs, over `vk node`
-  and the GitLab executor of `vk-node` and the runs and builds of `vk-run` (the pinned guest
-  kernel and vk-agent are embedded so `vk` runs self-contained).
+- **`vk-driver/`** — the `vk` binary parses and dispatches commands, including `vk dev`
+  and the start, stop, restart and delete commands. Starting a stopped standalone run
+  replays its recorded command line. The driver uses `vk-core`, `vk-dev`, `vk-node` and
+  `vk-run` and embeds the pinned guest kernel and vk-agent.
 - **`vk-run/`** — the runs, builds and VM registry below `vk dev` and `vk node`: `vk run`
   and the compose services it boots with their control plane, image building and conversion
   (Dockerfile → OCI → ext4/initramfs), Windows and UEFI guests, the registry of running VMs
@@ -52,6 +52,10 @@ The edition 2024 workspace in `Cargo.toml` has 29 members, including the benchma
   the hub, runs placed jobs in job VMs, installs CI tools and updates, manages concurrency
   and job context, builds images in guests, records job statistics, lists VMs for
   `vk workloads` and checks the executor setup.
+- **`vk-dev/`** — `vk dev` and the host cleanup, above the runs and beside `vk-node`: the
+  environments a workspace's `.virtkit/config.toml` describes, brought up, attached to and
+  torn down through `vk run`, `vk gc` over the caches, checkouts and state the runs leave,
+  the stale entries `vk stop --tidy` removes, and the toolchain `vk toolchain` installs.
 - **`vk-disk/`** — the disk image formats `vk-driver` reads and writes in-process: qcow2 and
   the `.vk_ro_img` lazy view over a chunk cache, ext4 (writer and reader), GPT, ISO 9660,
   VMDK, and the cpio initramfs.

@@ -42,7 +42,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use crate::compose::absolute;
+pub use crate::compose::absolute;
 use crate::dev::schema::directive;
 
 /// The tracked config, relative to the workspace root.
@@ -1461,12 +1461,12 @@ fn open_file(path: &Path, follow: bool) -> Result<Option<std::fs::File>> {
 }
 
 /// The contents of a regular `path`, or `None` when it is not there. See [`open_regular`].
-pub(crate) fn read_regular(path: &Path) -> Result<Option<String>> {
+pub fn read_regular(path: &Path) -> Result<Option<String>> {
     read_opened(path, false)
 }
 
 /// Read a regular file through a symlink, as compose boot does.
-pub(crate) fn read_regular_followed(path: &Path) -> Result<Option<String>> {
+pub fn read_regular_followed(path: &Path) -> Result<Option<String>> {
     read_opened(path, true)
 }
 
@@ -2001,7 +2001,7 @@ pub fn write_template(workspace: &Path, force: bool) -> Result<PathBuf> {
 
 /// How one piece of an imported source fared.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Fate {
+pub enum Fate {
     /// carried into the draft
     Translated,
     /// needs a person: the draft says what, and an `essential` one leaves it unusable
@@ -2012,7 +2012,7 @@ pub(crate) enum Fate {
 
 /// One line of a conversion report.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Item {
+pub struct Item {
     pub fate: Fate,
     /// the source key, as the source spells it
     pub key: String,
@@ -2022,7 +2022,7 @@ pub(crate) struct Item {
 /// A config draft and its conversion report. Sections contain TOML values or commented
 /// choices for the reader to fill in. Insertion order keeps the rendered file readable.
 #[derive(Debug, Default)]
-pub(crate) struct Draft {
+pub struct Draft {
     header: Vec<String>,
     /// what stands before the first `[table]`
     root: Vec<Entry>,
@@ -2047,12 +2047,12 @@ enum Entry {
 
 impl Draft {
     /// A line for the comment block at the top of the file.
-    pub(crate) fn header(&mut self, line: impl Into<String>) {
+    pub fn header(&mut self, line: impl Into<String>) {
         self.header.push(line.into());
     }
 
     /// Start (or continue) the table at `path`; entries go there until the next call.
-    pub(crate) fn section(&mut self, path: &[&str]) {
+    pub fn section(&mut self, path: &[&str]) {
         let path: Vec<String> = path.iter().map(|s| s.to_string()).collect();
         if self.sections.last().is_some_and(|s| s.path == path) {
             return;
@@ -2071,35 +2071,35 @@ impl Draft {
         }
     }
 
-    pub(crate) fn set(&mut self, key: &str, value: impl Into<toml::Value>) {
+    pub fn set(&mut self, key: &str, value: impl Into<toml::Value>) {
         let value = value.into();
         self.entries().push(Entry::Set(key.to_string(), value));
     }
 
     /// `# key = text`, for a value the reader must supply.
-    pub(crate) fn commented(&mut self, key: &str, text: impl Into<String>) {
+    pub fn commented(&mut self, key: &str, text: impl Into<String>) {
         self.entries()
             .push(Entry::Commented(key.to_string(), text.into()));
     }
 
-    pub(crate) fn comment(&mut self, text: impl Into<String>) {
+    pub fn comment(&mut self, text: impl Into<String>) {
         self.entries().push(Entry::Comment(text.into()));
     }
 
-    pub(crate) fn translated(&mut self, key: &str, note: impl Into<String>) {
+    pub fn translated(&mut self, key: &str, note: impl Into<String>) {
         self.note(Fate::Translated, key, note);
     }
 
-    pub(crate) fn action(&mut self, key: &str, note: impl Into<String>) {
+    pub fn action(&mut self, key: &str, note: impl Into<String>) {
         self.note(Fate::Action { essential: false }, key, note);
     }
 
     /// Something without which the draft cannot describe the environment.
-    pub(crate) fn essential(&mut self, key: &str, note: impl Into<String>) {
+    pub fn essential(&mut self, key: &str, note: impl Into<String>) {
         self.note(Fate::Action { essential: true }, key, note);
     }
 
-    pub(crate) fn omitted(&mut self, key: &str, note: impl Into<String>) {
+    pub fn omitted(&mut self, key: &str, note: impl Into<String>) {
         self.note(Fate::Omitted, key, note);
     }
 
@@ -2112,14 +2112,14 @@ impl Draft {
     }
 
     /// Whether anything essential is missing.
-    pub(crate) fn needs_work(&self) -> bool {
+    pub fn needs_work(&self) -> bool {
         self.items
             .iter()
             .any(|i| i.fate == Fate::Action { essential: true })
     }
 
     /// The file, with the schema directive editors read on its first line.
-    pub(crate) fn render(&self) -> String {
+    pub fn render(&self) -> String {
         let mut out = format!("{}\n", crate::dev::schema::DIRECTIVE);
         for line in &self.header {
             out.push_str(&format!("# {line}\n"));
@@ -2139,7 +2139,7 @@ impl Draft {
 
     /// The opening every import writes: where the draft came from, the schema version and
     /// the `[requires]` table, with the environment's own section open after it.
-    pub(crate) fn preamble(&mut self, from: &str) {
+    pub fn preamble(&mut self, from: &str) {
         self.header(format!(
             "Written by `vk dev init` from {from}. Paths are relative to the project root."
         ));
@@ -2152,7 +2152,7 @@ impl Draft {
     }
 
     /// The report: what was carried over, what needs a person, what was left out.
-    pub(crate) fn report(&self) -> String {
+    pub fn report(&self) -> String {
         let mut out = String::new();
         for (fate, title) in [
             (Fate::Translated, "translated"),

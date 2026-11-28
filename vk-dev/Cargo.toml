@@ -1,0 +1,43 @@
+[package]
+name = "vk-dev"
+description = "vk dev and the host cleanup above the runs: dev environments, vk gc, the pinned toolchain"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+# `src/dev/schema.rs` embeds the schema from `docs/schema/`, outside the crate directory.
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "signal"] }
+toml.workspace = true
+vk-accounting = { path = "../vk-accounting" }
+vk-compose = { path = "../vk-compose" }
+vk-config = { path = "../vk-config" }
+vk-core = { path = "../vk-core" }
+vk-disk = { path = "../vk-disk" }
+vk-fs = { path = "../vk-fs" }
+vk-guest = { path = "../vk-guest" }
+vk-host = { path = "../vk-host" }
+vk-image = { path = "../vk-image" }
+vk-registry = { path = "../vk-registry" }
+vk-run = { path = "../vk-run" }
+vk-selfupdate = { path = "../vk-selfupdate" }
+vk-switch = { path = "../vk-switch" }
+vk-vmm = { path = "../vk-vmm" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+vk-host = { path = "../vk-host", features = ["test-util"] }
+vk-image = { path = "../vk-image", features = ["test-util"] }
+vk-run = { path = "../vk-run", features = ["test-util"] }
+vk-testchild = { path = "../vk-testchild" }
+vk-testtmp = { path = "../vk-testtmp" }

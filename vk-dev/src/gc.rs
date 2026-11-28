@@ -25,24 +25,24 @@ const AUTO_STORE_WAIT: Duration = Duration::from_secs(5);
 const STORE_WAIT: Duration = Duration::from_secs(60);
 
 /// What a `vk gc` pass may take.
-pub(crate) struct Request {
+pub struct Request {
     /// Count what would go and remove nothing.
-    pub(crate) dry_run: bool,
+    pub dry_run: bool,
     /// Ignore the configured retention and idle windows; the floors above still hold.
-    pub(crate) all_unused: bool,
+    pub all_unused: bool,
     /// A background pass ([`crate::autogc`]): looks at no workspace, waits at most
     /// [`AUTO_STORE_WAIT`] for each store lock, and goes past the idle windows, on each
     /// filesystem of the image caches below `[gc] min_free`, while it is.
-    pub(crate) auto: bool,
+    pub auto: bool,
     /// How long a materialized base must sit unused.
-    pub(crate) image_idle: Duration,
+    pub image_idle: Duration,
     /// How long a host checkout must sit unused.
-    pub(crate) checkout_idle: Duration,
+    pub checkout_idle: Duration,
 }
 
 /// Run a pass over the image tiers under `state_dir` (the one `vk run` caches under) and the
 /// executor's checkouts.
-pub(crate) fn run(cfg: &Config, state_dir: &Path, req: &Request) -> Summary {
+pub fn run(cfg: &Config, state_dir: &Path, req: &Request) -> Summary {
     let checkout_root = cfg.checkout_root();
     let store = cache_store(cfg);
     // Every filesystem the pass may free space on, its space read before anything goes.
@@ -664,7 +664,7 @@ fn fmt_secs(d: Duration) -> String {
 
 /// What a pass reclaimed, per category, and what it kept.
 #[derive(Debug, Default)]
-pub(crate) struct Summary {
+pub struct Summary {
     dry_run: bool,
     rows: Vec<Row>,
     /// What the pass found but left, each with why.
@@ -672,9 +672,9 @@ pub(crate) struct Summary {
     /// The filesystems the pass reclaimed on.
     space: Vec<Space>,
     /// Whether every category was collected: not when one was left for the next pass.
-    pub(crate) complete: bool,
+    pub complete: bool,
     /// After a pass short of space went past the idle windows, whether it still is.
-    pub(crate) still_short: Option<bool>,
+    pub still_short: Option<bool>,
     /// Filesystems may first be named by a row, and then show no space.
     lazy: bool,
 }
@@ -740,14 +740,7 @@ impl Summary {
 
     /// Add a category's row, its bytes freed on `on`'s filesystem. A category with nothing to
     /// show whose root does not exist is left out.
-    pub(crate) fn row(
-        &mut self,
-        category: &'static str,
-        count: u64,
-        bytes: u64,
-        on: &Path,
-        why: String,
-    ) {
+    pub fn row(&mut self, category: &'static str, count: u64, bytes: u64, on: &Path, why: String) {
         if count == 0 && bytes == 0 && !on.exists() {
             return;
         }
@@ -773,7 +766,7 @@ impl Summary {
 
     /// Add a category's row whose bytes came off several filesystems: `parts`, each a path on
     /// one and the bytes freed there.
-    pub(crate) fn row_on(
+    pub fn row_on(
         &mut self,
         category: &'static str,
         count: u64,
@@ -807,7 +800,7 @@ impl Summary {
     }
 
     /// Note what the pass found but left, once.
-    pub(crate) fn keep(&mut self, what: String) {
+    pub fn keep(&mut self, what: String) {
         if !self.kept.contains(&what) {
             self.kept.push(what);
         }
@@ -839,12 +832,12 @@ impl Summary {
             .fold(0u64, |t, (_, b)| t.saturating_add(*b))
     }
 
-    pub(crate) fn total(&self) -> u64 {
+    pub fn total(&self) -> u64 {
         self.rows.iter().fold(0, |t, r| t.saturating_add(r.bytes))
     }
 
     /// The summary as printed.
-    pub(crate) fn render(&self) -> String {
+    pub fn render(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
         let verb = if self.dry_run {

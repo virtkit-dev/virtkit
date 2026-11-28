@@ -15,7 +15,7 @@ use super::plan::Plan;
 use vk_fs::LockFile;
 
 #[derive(Args, Default)]
-pub(crate) struct Options {
+pub struct Options {
     /// remove local boot images and disposable boot media (the default selection)
     #[arg(long)]
     images: bool,
@@ -35,7 +35,7 @@ pub(crate) struct Options {
 
 impl Options {
     /// Selected flags in long form, each prefixed with a space for the reset hint.
-    pub(crate) fn flags(&self) -> String {
+    pub fn flags(&self) -> String {
         [
             (self.images, " --images"),
             (self.storage, " --storage"),
@@ -448,19 +448,19 @@ fn env_of_state(dir: &Path) -> Env {
     }
 }
 
-pub(crate) fn run(plan: &Plan, opts: &Options) -> Result<String> {
+pub fn run(plan: &Plan, opts: &Options) -> Result<String> {
     run_env(&env_of_plan(plan)?, opts, default_confirm)
 }
 
 /// Prune the state directory already resolved and checked, by `vk reset` or by
 /// `vk dev prune NAME`, from what it recorded at its last boot.
-pub(crate) fn run_in(dir: &Path, opts: &Options) -> Result<String> {
+pub fn run_in(dir: &Path, opts: &Options) -> Result<String> {
     run_env(&env_of_state(dir), opts, default_confirm)
 }
 
 /// What [`reclaim_images`] did with an environment's boot images.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Reclaimed {
+pub enum Reclaimed {
     /// Removed, or on a dry run would remove, these many files holding these many bytes.
     Images { files: u64, bytes: u64 },
     /// Left: its declared storage was never recorded, so a disk backing that took a boot-media
@@ -475,7 +475,7 @@ pub(crate) enum Reclaimed {
 
 /// `<state-dir>/.virtkit-reclaimed`: left by [`reclaim_images`] for the next boot to say why it
 /// rebuilds and runs `hooks.create` again.
-pub(crate) const RECLAIMED: &str = ".virtkit-reclaimed";
+pub const RECLAIMED: &str = ".virtkit-reclaimed";
 
 /// What [`reclaim_images`] renames an image to under the environment's locks, to unlink once
 /// it has let them go, so it holds them for renames only, not for the unlink of a disk image
@@ -496,7 +496,7 @@ fn has_create_hook(manifest: &serde_json::Value) -> bool {
 /// `idle` — read again under its locks, so a run that took it since the caller looked keeps it.
 /// An environment whose storage was never recorded is left, and one whose config has a
 /// `hooks.create` unless `with_create_hook`. Fails, removing nothing, on one in use.
-pub(crate) fn reclaim_images(
+pub fn reclaim_images(
     dir: &Path,
     idle: std::time::Duration,
     with_create_hook: bool,

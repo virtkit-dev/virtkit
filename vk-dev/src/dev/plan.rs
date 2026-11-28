@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-pub(crate) use crate::devstate::{DEV_CONTROL_ENTRIES, EGRESS_FILE, dev_state_base};
+pub use crate::devstate::{DEV_CONTROL_ENTRIES, EGRESS_FILE, dev_state_base};
 
 use crate::dev::config::{
     CheckoutMode, Command, Cpus, Environment, Freshness, Loaded, Nested, Policy, Requires,
@@ -816,7 +816,7 @@ impl Plan {
 }
 
 /// A path a config wrote, relative to the project like every other path in the file.
-pub(crate) fn in_workspace(workspace: &Path, rel: &str) -> PathBuf {
+pub fn in_workspace(workspace: &Path, rel: &str) -> PathBuf {
     lexical_join(workspace, Path::new(rel))
 }
 
@@ -831,7 +831,7 @@ fn guest_path(to: &str) -> Result<String> {
 }
 
 /// The guest home for a user, overridable as `editor.vscode.home`.
-pub(crate) fn guest_home(user: Option<&str>) -> String {
+pub fn guest_home(user: Option<&str>) -> String {
     match user {
         None | Some("root") => "/root".to_string(),
         Some(u) => format!("/home/{u}"),
@@ -999,14 +999,14 @@ const READABLE_MAX: usize = 64;
 const TASK_NAME_MAX: usize = 32;
 
 /// Directory name budget: [`crate::run::STATE_DIR_MAX`] minus `base` and its separator.
-pub(crate) fn state_dir_room(base: &Path) -> Result<usize> {
+pub fn state_dir_room(base: &Path) -> Result<usize> {
     crate::run::STATE_DIR_MAX
         .checked_sub(base.as_os_str().len() + 1)
         .filter(|room| *room >= 1)
         .ok_or_else(|| no_room(base))
 }
 
-pub(crate) fn no_room(base: &Path) -> anyhow::Error {
+pub fn no_room(base: &Path) -> anyhow::Error {
     anyhow!(
         "{} leaves no room for a VM's own state directory: its sockets are bound under \
          that directory and a unix socket path holds at most {} bytes. Point XDG_STATE_HOME \
@@ -1020,7 +1020,7 @@ pub(crate) fn no_room(base: &Path) -> anyhow::Error {
 /// the canonical workspace path and the environment name — so two worktrees of one repo,
 /// and two environments of one workspace, never share a VM, and the same one always resolves
 /// to the same directory.
-pub(crate) fn derived_state_dir(workspace: &Path, environment: &str) -> Result<PathBuf> {
+pub fn derived_state_dir(workspace: &Path, environment: &str) -> Result<PathBuf> {
     let base = dev_state_base()?;
     let name = NameParts::of(workspace, environment)?.environment_dir(&base)?;
     Ok(base.join(name))

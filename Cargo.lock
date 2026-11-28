@@ -4197,6 +4197,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "vk-dev"
+version = "0.118.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "toml",
+ "vk-accounting",
+ "vk-compose",
+ "vk-config",
+ "vk-core",
+ "vk-disk",
+ "vk-fs",
+ "vk-guest",
+ "vk-host",
+ "vk-image",
+ "vk-registry",
+ "vk-run",
+ "vk-selfupdate",
+ "vk-switch",
+ "vk-testchild",
+ "vk-testtmp",
+ "vk-vmm",
+]
+
+[[package]]
 name = "vk-disk"
 version = "0.118.2"
 dependencies = [
@@ -4226,11 +4258,8 @@ dependencies = [
  "jemallocator",
  "libc",
  "log",
- "reqwest",
  "rustls",
- "serde",
  "serde_json",
- "sha2",
  "tokio",
  "toml",
  "tower-service",
@@ -4238,6 +4267,7 @@ dependencies = [
  "vk-compose",
  "vk-config",
  "vk-core",
+ "vk-dev",
  "vk-disk",
  "vk-fs",
  "vk-guest",
@@ -4250,8 +4280,6 @@ dependencies = [
  "vk-run",
  "vk-selfupdate",
  "vk-switch",
- "vk-testchild",
- "vk-testtmp",
  "vk-vmm",
 ]
 

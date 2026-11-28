@@ -24,7 +24,7 @@ mod hooks;
 mod identity;
 pub mod init;
 pub mod plan;
-pub(crate) mod prune;
+pub mod prune;
 pub mod schema;
 mod session;
 pub mod sshsetup;
@@ -40,18 +40,18 @@ use std::time::Duration;
 use crate::dev::config::Freshness;
 
 // The inventory of dev state dirs, which the VM registry and `vk workloads` read too.
-pub(crate) use crate::devlist as list;
-pub(crate) use crate::devstate::{Identity, lock_holder};
+pub use crate::devstate::{Identity, lock_holder};
 pub use crate::term::{ask_on_terminal, on_terminal};
-pub(crate) use boot::STOP_TIMEOUT_SECS;
+pub use boot::STOP_TIMEOUT_SECS;
 pub use boot::{boot, build, task_args};
-pub(crate) use hooks::{Where, run_hook};
+pub use hooks::{Where, run_hook};
 pub use identity::{plan_diff, set_own_version};
 pub use session::{
     LOGIN_SHELL, after_boot, exec_in_guest, exec_in_guest_with, exec_in_service, exec_session,
     guest_cwd, launch_checks, launch_editor, running_vm, service, service_within, stop,
 };
 pub use status::{doctor, status};
+pub use vk_run::devlist as list;
 
 /// How long to wait for the note the child leaves for its parent.
 const TRANSITION_WAIT: Duration = Duration::from_secs(2);
@@ -59,7 +59,7 @@ const TRANSITION_WAIT: Duration = Duration::from_secs(2);
 const INFLIGHT_POLL: Duration = Duration::from_millis(500);
 
 /// The token a managed directory carries for as long as it exists: `<dir>/.vk-generation`.
-pub(crate) const GENERATION_MARKER: &str = ".vk-generation";
+pub const GENERATION_MARKER: &str = ".vk-generation";
 
 /// Did this invocation boot the environment, or find it already up? `postStartCommand` runs
 /// on the transition, not on an idempotent `up`.
@@ -86,13 +86,13 @@ pub struct Overrides {
 /// The fixtures every submodule's tests build on: a scratch directory that removes itself,
 /// the plan they run against, and a one-line hook.
 #[cfg(test)]
-pub(crate) mod testutil {
+pub mod testutil {
     use std::path::{Path, PathBuf};
 
     use crate::dev::config::Freshness;
     use crate::dev::plan::{HookCommand, HookPlan, MountPlan, Plan, Source};
 
-    pub(crate) use crate::testutil::{
+    pub use crate::testutil::{
         Homes, StandIn, TmpDir, child_marker, child_test, env_guard, in_child, ran_alone, scratch,
     };
 

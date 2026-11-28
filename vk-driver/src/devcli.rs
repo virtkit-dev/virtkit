@@ -2123,7 +2123,7 @@ mod tests {
     #[test]
     fn a_bare_list_follows_the_config_and_all_lists_the_host() {
         const CHILD: &str = "VK_TEST_DEV_LIST";
-        if crate::dev::testutil::child_marker(CHILD).is_some() {
+        if crate::testutil::child_marker(CHILD).is_some() {
             let cwd = std::env::current_dir().unwrap();
             let ws = std::fs::canonicalize(&cwd).unwrap();
             let state = |env: &str| plan::derived_state_dir(&ws, env).unwrap();
@@ -2240,8 +2240,8 @@ mod tests {
             );
             return;
         }
-        let _guard = crate::dev::testutil::env_guard();
-        let tmp = crate::dev::testutil::scratch("dev-list");
+        let _guard = crate::testutil::env_guard();
+        let tmp = crate::testutil::scratch("dev-list");
         let cwd = tmp.0.join("ws");
         std::fs::create_dir_all(cwd.join(".virtkit")).unwrap();
         std::fs::write(
@@ -2251,7 +2251,7 @@ mod tests {
              [environments.e2e]\nbuild = { context = \"gone\" }\nworkspace = \"/w\"\n",
         )
         .unwrap();
-        let output = crate::dev::testutil::child_test(
+        let output = crate::testutil::child_test(
             "devcli::tests::a_bare_list_follows_the_config_and_all_lists_the_host",
         )
         .env(CHILD, "1")
@@ -2261,7 +2261,7 @@ mod tests {
         .current_dir(&cwd)
         .output()
         .unwrap();
-        crate::dev::testutil::ran_alone(
+        crate::testutil::ran_alone(
             "devcli::tests::a_bare_list_follows_the_config_and_all_lists_the_host",
             &output,
         );
@@ -2270,7 +2270,7 @@ mod tests {
     #[test]
     fn bare_gc_removes_this_workspaces_environment_and_a_named_gc_stays_in_it() {
         const CHILD: &str = "VK_TEST_BARE_GC";
-        if crate::dev::testutil::child_marker(CHILD).is_some() {
+        if crate::testutil::child_marker(CHILD).is_some() {
             let cwd = std::env::current_dir().unwrap();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -2364,8 +2364,8 @@ mod tests {
             assert!(base.join("other").is_dir());
             return;
         }
-        let _guard = crate::dev::testutil::env_guard();
-        let tmp = crate::dev::testutil::scratch("bare-gc");
+        let _guard = crate::testutil::env_guard();
+        let tmp = crate::testutil::scratch("bare-gc");
         let cwd = tmp.0.join("ws");
         std::fs::create_dir_all(cwd.join(".virtkit")).unwrap();
         std::fs::write(
@@ -2373,7 +2373,7 @@ mod tests {
             "schema = 1\n[dev]\nimage = \"x\"\nworkspace = \"/w\"\n",
         )
         .unwrap();
-        let output = crate::dev::testutil::child_test(
+        let output = crate::testutil::child_test(
             "devcli::tests::bare_gc_removes_this_workspaces_environment_and_a_named_gc_stays_in_it",
         )
         .env(CHILD, "1")
@@ -2382,7 +2382,7 @@ mod tests {
         .current_dir(&cwd)
         .output()
         .unwrap();
-        crate::dev::testutil::ran_alone(
+        crate::testutil::ran_alone(
             "devcli::tests::bare_gc_removes_this_workspaces_environment_and_a_named_gc_stays_in_it",
             &output,
         );
@@ -2394,7 +2394,7 @@ mod tests {
     #[test]
     fn a_named_stop_stays_in_its_workspace() {
         const CHILD: &str = "VK_TEST_NAMED_STOP";
-        if crate::dev::testutil::child_marker(CHILD).is_some() {
+        if crate::testutil::child_marker(CHILD).is_some() {
             let cwd = std::env::current_dir().unwrap();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -2427,8 +2427,8 @@ mod tests {
             assert_eq!(stop("known", None), exit_code(NO_WORKSPACE_EXIT));
             return;
         }
-        let _guard = crate::dev::testutil::env_guard();
-        let tmp = crate::dev::testutil::scratch("named-stop");
+        let _guard = crate::testutil::env_guard();
+        let tmp = crate::testutil::scratch("named-stop");
         let state = tmp.0.join("state");
         let base = state.join("virtkit/dev");
         let cwd = tmp.0.join("ws");
@@ -2443,7 +2443,7 @@ mod tests {
         std::os::unix::fs::symlink(base.join("known"), base.join("linked")).unwrap();
         std::fs::create_dir_all(state.join("virtkit/outside")).unwrap();
         let output =
-            crate::dev::testutil::child_test("devcli::tests::a_named_stop_stays_in_its_workspace")
+            crate::testutil::child_test("devcli::tests::a_named_stop_stays_in_its_workspace")
                 .env(CHILD, "1")
                 .env("XDG_STATE_HOME", &state)
                 .env("XDG_DATA_HOME", tmp.0.join("data"))
@@ -2451,7 +2451,7 @@ mod tests {
                 .current_dir(&cwd)
                 .output()
                 .unwrap();
-        crate::dev::testutil::ran_alone(
+        crate::testutil::ran_alone(
             "devcli::tests::a_named_stop_stays_in_its_workspace",
             &output,
         );
@@ -2479,7 +2479,7 @@ mod tests {
     fn a_child_boot_carries_this_one_s_options_and_paths() {
         use std::ffi::{OsStr, OsString};
         use std::os::unix::ffi::OsStrExt;
-        let tmp = crate::dev::testutil::scratch("child-args");
+        let tmp = crate::testutil::scratch("child-args");
         let ws = tmp.0.join(OsStr::from_bytes(b"ws-\xff"));
         std::fs::create_dir_all(ws.join(".virtkit")).unwrap();
         std::fs::write(
@@ -2535,7 +2535,7 @@ mod tests {
     /// one `shop-test` recorded, not the one this command read.
     #[test]
     fn another_environment_goes_by_the_config_it_was_booted_with() {
-        let homes = crate::dev::testutil::Homes::new("own-config");
+        let homes = crate::testutil::Homes::new("own-config");
         let ws = homes.dir().join("shop");
         std::fs::create_dir_all(ws.join(".virtkit")).unwrap();
         std::fs::write(

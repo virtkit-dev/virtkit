@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-# `src/dev/schema.rs` embeds the schema from `docs/schema/`, outside the crate directory.
 publish = false
 
 # The single shipped binary is `vk` — vk-driver with the guest kernel and vk-agent
@@ -35,6 +34,8 @@ vk-compose = { path = "../vk-compose" }
 vk-run = { path = "../vk-run" }
 # `vk node` and the GitLab executor's jobs: the hub session, the job VM, the runner's concurrency
 vk-node = { path = "../vk-node" }
+# `vk dev`, `vk gc` and the toolchain a workspace pins
+vk-dev = { path = "../vk-dev" }
 # the microVM runtime: the VM spec, the libkrun boot child, boot disks, taps, guest commands
 vk-vmm = { path = "../vk-vmm" }
 # qemu-ga and the Windows exec over it, the filtered ssh-agent forward
@@ -49,9 +50,7 @@ vk-peer = { path = "../vk-peer" }
 # `vk update`: the release-install path, shared with the vk-registry binary.
 vk-selfupdate = { path = "../vk-selfupdate" }
 libc.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 fastcdc.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "signal"] }
 toml.workspace = true
@@ -61,7 +60,6 @@ http-body-util.workspace = true
 http.workspace = true
 tower-service.workspace = true
 bytes.workspace = true
-reqwest.workspace = true
 rustls.workspace = true
 # Shared formats: what `vk workloads` prints for its readers, and the hub↔node wire types.
 vk-hub-proto = { path = "../vk-hub-proto" }
@@ -72,22 +70,8 @@ log.workspace = true
 jemallocator.workspace = true
 
 [dev-dependencies]
-# Private scratch directories for the unit tests.
-vk-testtmp = { path = "../vk-testtmp" }
-# Test child processes killed with their group, and tests rerun in a child of their own.
-vk-testchild = { path = "../vk-testchild" }
 # Scratch dirs, isolated homes and the `vk run` stand-in (`testutil`).
 vk-run = { path = "../vk-run", features = ["test-util"] }
 # A job context for a named job id (`JobCtx::new_for_job`).
 vk-node = { path = "../vk-node", features = ["test-util"] }
-# Test stand-ins (`detach::set_parent`, `activity::Sink::heard`).
-vk-host = { path = "../vk-host", features = ["test-util"] }
-# Synthetic atop logs (`atoplog::synthetic_log`).
-vk-accounting = { path = "../vk-accounting", features = ["test-util"] }
-# Registry access held for tests (`registry_access::testutil`, `JobToken::secret`).
-vk-config = { path = "../vk-config", features = ["test-util"] }
-# Served registries and proxy requests (`registry::testutil`, `sharedcache::testutil`).
-vk-image = { path = "../vk-image", features = ["test-util"] }
-# qga's fake guest agent (`qga::testutil`).
-vk-guest = { path = "../vk-guest", features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }

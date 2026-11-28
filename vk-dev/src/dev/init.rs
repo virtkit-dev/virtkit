@@ -222,14 +222,14 @@ fn from_compose(path: &Path, workspace: &Path) -> Result<Draft> {
 }
 
 /// The service names a compose file declares, without resolving anything else in it.
-pub(crate) fn service_names(path: &Path) -> Result<Vec<String>> {
+pub fn service_names(path: &Path) -> Result<Vec<String>> {
     let text = crate::dev::config::read_regular(path)?
         .with_context(|| format!("{} is gone", path.display()))?;
     names_in(&text, path)
 }
 
 /// Read service names through compose symlinks, as boot does.
-pub(crate) fn booted_service_names(path: &Path) -> Result<Vec<String>> {
+pub fn booted_service_names(path: &Path) -> Result<Vec<String>> {
     let text = crate::dev::config::read_regular_followed(path)?
         .with_context(|| format!("{} is gone", path.display()))?;
     names_in(&text, path)

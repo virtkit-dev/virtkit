@@ -28,24 +28,24 @@ use crate::dev::plan::{EndpointPlan, Plan};
 
 /// The allocation band: `127.0.<FIRST..=LAST>.x`, above the low blocks Debian and local
 /// configuration commonly use.
-pub(crate) const BLOCK_FIRST: u8 = 20;
-pub(crate) const BLOCK_LAST: u8 = 250;
+pub const BLOCK_FIRST: u8 = 20;
+pub const BLOCK_LAST: u8 = 250;
 
 /// `<state>/endpoints.json`
-pub(crate) const FILE: &str = "endpoints.json";
+pub const FILE: &str = "endpoints.json";
 
 /// What an environment remembers: its block, and the octet each service got.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Allocation {
-    pub(crate) block: u8,
+pub struct Allocation {
+    pub block: u8,
     /// service name → last octet; the primary is the empty key
     #[serde(default)]
-    pub(crate) octets: BTreeMap<String, u8>,
+    pub octets: BTreeMap<String, u8>,
 }
 
 impl Allocation {
     /// The address `service` (the primary for `None`) was given, if it has one.
-    pub(crate) fn address(&self, service: Option<&str>) -> Option<Ipv4Addr> {
+    pub fn address(&self, service: Option<&str>) -> Option<Ipv4Addr> {
         let octet = *self.octets.get(service.unwrap_or(""))?;
         Some(Ipv4Addr::new(127, 0, self.block, octet))
     }
@@ -75,7 +75,7 @@ fn state_base(plan: &Plan) -> Result<PathBuf> {
 ///
 /// An unreadable file is an error: treating it as absent would allocate a new block
 /// and change every published URL.
-pub(crate) fn load(plan: &Plan) -> Result<Option<Allocation>> {
+pub fn load(plan: &Plan) -> Result<Option<Allocation>> {
     let path = path(plan);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -125,7 +125,7 @@ fn named(service: Option<&str>) -> String {
 /// and moving those under them is what this module promises never happens. For the same
 /// reason this is a no-op while `service` itself still has a publisher up — the octet is not
 /// free to give away while something answers on it.
-pub(crate) fn forget(plan: &Plan, service: Option<&str>) -> bool {
+pub fn forget(plan: &Plan, service: Option<&str>) -> bool {
     let still_up = published_names(plan, service);
     if !still_up.is_empty() {
         eprintln!(
@@ -219,7 +219,7 @@ fn bindable(addr: Ipv4Addr, ports: &[u16]) -> Result<bool> {
 /// Return a socket bound to `at` with `SO_REUSEADDR`, without listening. A relay can bind
 /// the address even if a forked child keeps the probe open until exec. An existing listener
 /// or a socket bound there without `SO_REUSEADDR` still causes `EADDRINUSE`.
-pub(crate) fn probe_bind(at: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpSocket> {
+pub fn probe_bind(at: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpSocket> {
     let sock = match at {
         std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
         std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
@@ -253,7 +253,7 @@ fn auto_endpoints<'a>(plan: &'a Plan, service: Option<&str>) -> Vec<&'a Endpoint
 /// Only the ports no relay of ours holds yet are probed: our own publisher answering on a
 /// port is exactly what a bind cannot tell apart from a stranger holding it, and would
 /// otherwise condemn every block.
-pub(crate) fn allocate(plan: &Plan, service: Option<&str>, live: bool) -> Result<Ipv4Addr> {
+pub fn allocate(plan: &Plan, service: Option<&str>, live: bool) -> Result<Ipv4Addr> {
     let published = published_names(plan, service);
     let ports: Vec<u16> = auto_endpoints(plan, service)
         .iter()
@@ -331,20 +331,20 @@ pub(crate) fn allocate(plan: &Plan, service: Option<&str>, live: bool) -> Result
 
 /// One endpoint as it stands on this host.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct View {
-    pub(crate) name: String,
-    pub(crate) service: Option<String>,
+pub struct View {
+    pub name: String,
+    pub service: Option<String>,
     /// `tcp://<address>:<port>`, or `None` for an auto address not allocated yet
-    pub(crate) listen: Option<String>,
-    pub(crate) to: String,
+    pub listen: Option<String>,
+    pub to: String,
     /// `<scheme>://<address>:<port><path>`, when the endpoint names a scheme and has an address
-    pub(crate) url: Option<String>,
-    pub(crate) required: bool,
-    pub(crate) published: bool,
+    pub url: Option<String>,
+    pub required: bool,
+    pub published: bool,
 }
 
 /// The host address of `ep` as configured or remembered — never allocating.
-pub(crate) fn address_of(alloc: Option<&Allocation>, ep: &EndpointPlan) -> Option<String> {
+pub fn address_of(alloc: Option<&Allocation>, ep: &EndpointPlan) -> Option<String> {
     if ep.auto() {
         alloc?.address(ep.service.as_deref()).map(|a| a.to_string())
     } else {
@@ -355,7 +355,7 @@ pub(crate) fn address_of(alloc: Option<&Allocation>, ep: &EndpointPlan) -> Optio
 /// Refuse a configured host address that is not loopback. A published endpoint binds a guest
 /// port on the host, so a tracked config a clone brought must not reach it onto the LAN;
 /// `auto` and `127.0.0.0/8`/`::1` are the only addresses that stay on this machine.
-pub(crate) fn require_bindable(name: &str, address: &str) -> Result<()> {
+pub fn require_bindable(name: &str, address: &str) -> Result<()> {
     let ip: std::net::IpAddr = address
         .parse()
         .with_context(|| format!("[endpoint {name}] address {address:?}"))?;
@@ -372,7 +372,7 @@ pub(crate) fn require_bindable(name: &str, address: &str) -> Result<()> {
 /// and as a URL authority — a configured `::1` renders as `[::1]:<port>`, not the
 /// unparseable `::1:<port>`. Auto addresses are IPv4, so this only ever changes a
 /// configured loopback address a caller wrote as `::1`.
-pub(crate) fn authority(address: &str, port: u16) -> String {
+pub fn authority(address: &str, port: u16) -> String {
     if address.contains(':') && !address.starts_with('[') {
         format!("[{address}]:{port}")
     } else {
@@ -381,12 +381,12 @@ pub(crate) fn authority(address: &str, port: u16) -> String {
 }
 
 /// `tcp://<address>:<port>` for `ep` on `address`.
-pub(crate) fn listen_on(ep: &EndpointPlan, address: &str) -> String {
+pub fn listen_on(ep: &EndpointPlan, address: &str) -> String {
     format!("tcp://{}", authority(address, ep.host_port))
 }
 
 /// The URL `ep` is reached at on `address`, if it names a scheme.
-pub(crate) fn url_on(ep: &EndpointPlan, address: &str) -> Option<String> {
+pub fn url_on(ep: &EndpointPlan, address: &str) -> Option<String> {
     let scheme = ep.scheme.as_deref()?;
     Some(format!(
         "{scheme}://{}{}",
@@ -397,7 +397,7 @@ pub(crate) fn url_on(ep: &EndpointPlan, address: &str) -> Option<String> {
 
 /// Which endpoints a caller is asking about.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Which<'a> {
+pub enum Which<'a> {
     /// every endpoint the plan declares
     All,
     /// the primary's own — those no compose service claims
@@ -408,7 +408,7 @@ pub(crate) enum Which<'a> {
 
 /// The endpoints `which` selects, with each one's address and whether a publisher is live
 /// for it. Reads only.
-pub(crate) fn views(plan: &Plan, which: Which<'_>) -> Vec<View> {
+pub fn views(plan: &Plan, which: Which<'_>) -> Vec<View> {
     // A listing answers with what it can rather than failing: an unreadable allocation costs
     // the address column, and the note says why it is empty.
     let alloc = load(plan).unwrap_or_else(|e| {
@@ -444,7 +444,7 @@ pub(crate) fn views(plan: &Plan, which: Which<'_>) -> Vec<View> {
 
 /// `vk dev endpoints` as text: one row per endpoint, in the same table the other dev
 /// listings use.
-pub(crate) fn render(views: &[View]) -> String {
+pub fn render(views: &[View]) -> String {
     if views.is_empty() {
         return "no endpoints configured\n".into();
     }

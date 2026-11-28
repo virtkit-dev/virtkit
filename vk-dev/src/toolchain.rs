@@ -70,7 +70,7 @@ struct Entry {
 
 /// What `vk toolchain export` prints.
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
-pub(crate) enum Format {
+pub enum Format {
     /// `NAME='value'` lines, for `eval "$(vk toolchain export)"`
     Shell,
     /// one JSON object: the version and each artifact's path and digest
@@ -104,7 +104,7 @@ fn find_lock(from: &Path) -> Option<PathBuf> {
 }
 
 /// The lock to read: the one named, else the one found from the current directory.
-pub(crate) fn lock_to_read(explicit: Option<&Path>) -> Result<PathBuf> {
+pub fn lock_to_read(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
@@ -120,7 +120,7 @@ pub(crate) fn lock_to_read(explicit: Option<&Path>) -> Result<PathBuf> {
 
 /// The lock to write: the one named, else the one already in this checkout, else a new one
 /// at the checkout root (the current directory outside a checkout).
-pub(crate) fn lock_to_write(explicit: Option<&Path>) -> Result<PathBuf> {
+pub fn lock_to_write(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
@@ -274,7 +274,7 @@ fn build_lock(
 }
 
 /// `vk toolchain lock`: resolve a release and record what this project builds against.
-pub(crate) async fn lock(
+pub async fn lock(
     version: Option<&str>,
     mirrors: &[String],
     artifacts: &[String],
@@ -349,7 +349,7 @@ fn cache_root_from(
 /// The toolchain cache, how many releases it holds and the space they take: what `vk gc`
 /// reports and leaves, since a project's lock may pin any of them and reinstalling one takes
 /// the network. `None` when there is none.
-pub(crate) fn cache_usage() -> Option<(PathBuf, usize, u64)> {
+pub fn cache_usage() -> Option<(PathBuf, usize, u64)> {
     let root = cache_root().ok()?;
     let releases = std::fs::read_dir(&root)
         .ok()?
@@ -498,7 +498,7 @@ impl Fetch for Download {
 }
 
 /// `vk toolchain install`: put the locked artifacts of this platform in the cache.
-pub(crate) async fn install(path: &Path, filter: &[String], offline: bool) -> Result<()> {
+pub async fn install(path: &Path, filter: &[String], offline: bool) -> Result<()> {
     let lock = read_lock(path)?;
     let dir = cache_root()?.join(&lock.version);
     let plan = plan_install(&lock, &dir, &platform(), filter)?;
@@ -593,7 +593,7 @@ fn export_vars(
 }
 
 /// `vk toolchain export`: the lock, in a form a script consumes without parsing TOML.
-pub(crate) fn export(path: &Path, format: Format) -> Result<()> {
+pub fn export(path: &Path, format: Format) -> Result<()> {
     let lock = read_lock(path)?;
     let dir = cache_root()?.join(&lock.version);
     // The same test `status` reports, so a cache entry that no longer matches is never
@@ -642,7 +642,7 @@ fn against_lock(own: &str, locked: &str) -> &'static str {
 /// The version a workspace's lock pins, when this `vk` is older than it — the one case
 /// worth a word during `vk dev up`: a newer `vk` is a deliberate development build, and an
 /// equal one needs no note.
-pub(crate) fn older_than_lock(workspace: &Path) -> Option<String> {
+pub fn older_than_lock(workspace: &Path) -> Option<String> {
     let lock = read_lock(&find_lock(workspace)?).ok()?;
     let own: crate::check::Version = env!("CARGO_PKG_VERSION").parse().ok()?;
     let locked: crate::check::Version = lock.version.parse().ok()?;
@@ -650,7 +650,7 @@ pub(crate) fn older_than_lock(workspace: &Path) -> Option<String> {
 }
 
 /// `vk toolchain status`: what is locked, what is installed, and which `vk` is answering.
-pub(crate) fn status(path: &Path) -> Result<()> {
+pub fn status(path: &Path) -> Result<()> {
     let lock = read_lock(path)?;
     let platform = platform();
     let dir = cache_root()?.join(&lock.version);

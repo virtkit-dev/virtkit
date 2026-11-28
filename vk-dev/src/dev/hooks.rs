@@ -12,7 +12,7 @@ use super::session::exec_in_guest_with;
 
 /// Where a hook runs.
 #[derive(Clone, Copy)]
-pub(crate) enum Where {
+pub enum Where {
     /// on this machine, from the workspace — before the environment exists
     Host,
     /// in the guest, as the configured user in the workspace folder, with `exec-env`
@@ -49,7 +49,7 @@ fn stamp(plan: &Plan, hook: &str, digest: &str) -> Result<()> {
 /// members share a guest and may depend on each other. Any required failure fails the
 /// group; best-effort failures are reported and execution continues. Add `env` to the
 /// guest's `exec-env` or the host environment.
-pub(crate) async fn run_hook(
+pub async fn run_hook(
     plan: &Plan,
     name: &str,
     hook: &HookPlan,

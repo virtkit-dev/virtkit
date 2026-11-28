@@ -25,7 +25,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::dev::plan::{Plan, Source};
-pub(crate) use crate::devlist::dir_size;
+pub use crate::devlist::dir_size;
 
 /// An item's intended lifetime, which determines its storage category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

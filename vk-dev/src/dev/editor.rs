@@ -761,47 +761,47 @@ async fn probe(plan: &Plan, script: String, args: &[&str]) -> Result<bool> {
 /// `vk dev editor status` as data: what the config describes, whether an operation holds the
 /// lock, and what has been reconciled. The text rendering and `--json` are the same view.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct StatusView {
+pub struct StatusView {
     /// absent when the config has no `[dev.editor.vscode]`, which is the whole answer
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) configured: Option<Configured>,
+    pub configured: Option<Configured>,
     /// who holds the operation's lock, when anyone does
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) running: Option<String>,
+    pub running: Option<String>,
     /// one per completed reconciliation still stamped under the state directory
-    pub(crate) reconciled: Vec<Reconciled>,
-    pub(crate) logs: Vec<Log>,
+    pub reconciled: Vec<Reconciled>,
+    pub logs: Vec<Log>,
 }
 
 /// What `[dev.editor.vscode]` asks for.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct Configured {
-    pub(crate) extensions: usize,
-    pub(crate) settings: usize,
-    pub(crate) reconcile_command: bool,
+pub struct Configured {
+    pub extensions: usize,
+    pub settings: usize,
+    pub reconcile_command: bool,
     /// whether the server's storage outlives the environment's image generation
-    pub(crate) persistent: bool,
+    pub persistent: bool,
 }
 
 /// One completed reconciliation, named by the server it was applied to.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct Reconciled {
+pub struct Reconciled {
     /// `<channel>-<commit>`, the server this concerns
-    pub(crate) server: String,
+    pub server: String,
     /// how long ago it was stamped, when the stamp's time can be read
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) age_secs: Option<u64>,
+    pub age_secs: Option<u64>,
 }
 
 /// One reconciliation log kept under the state directory.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct Log {
-    pub(crate) server: String,
-    pub(crate) path: PathBuf,
+pub struct Log {
+    pub server: String,
+    pub path: PathBuf,
 }
 
 /// `vk dev editor status`, read from the config and the operation's own files.
-pub(crate) fn status_view(plan: &Plan) -> StatusView {
+pub fn status_view(plan: &Plan) -> StatusView {
     let configured = plan.vscode.as_ref().map(|vs| Configured {
         extensions: vs.extensions.len(),
         settings: vs.settings.as_object().map(|o| o.len()).unwrap_or(0),

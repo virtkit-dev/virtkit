@@ -17,19 +17,13 @@ static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
 vk_hub_proto::version_mark!("vk");
 
-mod dev;
 mod devcli;
-mod gc;
 mod lifecycle;
 #[cfg(test)]
 use vk_run::testutil;
-#[cfg(test)]
-use vk_testchild as testchild;
-#[cfg(test)]
-use vk_testtmp as testtmp;
-mod tidy;
-mod toolchain;
 
+// `vk dev` and the host cleanup, reachable as `crate::dev` and so on.
+use vk_dev::{dev, gc, tidy, toolchain};
 // `vk node` and the GitLab executor's jobs, reachable as `crate::node` and so on.
 use vk_node::{atop, cicheck, executor, guestbuild, jobctx, node, schedule, vm, workloads};
 // The runs, the builds, the VM registry and the host checks below `vk dev` and `vk node`,
@@ -37,15 +31,15 @@ use vk_node::{atop, cicheck, executor, guestbuild, jobctx, node, schedule, vm, w
 #[cfg(test)]
 use vk_run::manager;
 use vk_run::{
-    atop_attach, autogc, build, check, console, devlist, devstate, dockerhash, embed, ensure,
-    hostexec, mkoci, names, ova, publish, run, rundirs, snapshot, sshclient, uefi, units, vmlist,
-    vms, vmstate, winbuild, wincache, winiso,
+    atop_attach, autogc, build, check, console, dockerhash, ensure, hostexec, mkoci, names, ova,
+    publish, run, rundirs, snapshot, sshclient, uefi, units, vmlist, vms, vmstate, winbuild,
+    winiso,
 };
 // The compose model, reachable as `crate::compose`.
 use vk_compose::compose;
 // The microVM runtime: the VM spec, the libkrun boot child, boot disks, taps and the guest
 // commands, reachable as `crate::vmm` and so on.
-use vk_vmm::{guestexec, libkrun_sys, net, oomkills, shutdown, vmm};
+use vk_vmm::{libkrun_sys, net, oomkills, vmm};
 // Images, the registries and stores they come from, and the guests' registry proxy, reachable
 // as `crate::registry` and so on.
 #[cfg(test)]
@@ -56,13 +50,13 @@ use vk_switch::{egress_report, switch};
 // The host configuration and the node's registry access, reachable as `crate::config`.
 use vk_config::config;
 // Resource accounting and the atop recordings, reachable as `crate::usage` and so on.
-use vk_accounting::{admit, atop_report, atop_view, atoplog, checkout, numa, usage};
+#[cfg(test)]
+use vk_accounting::usage;
+use vk_accounting::{admit, atop_report, atop_view, atoplog, numa};
 // The guest agent clients and the ssh-agent forward, reachable as `crate::qga` and so on.
 use vk_guest::{sshagent, winexec};
 // The host-side plumbing, reachable as `crate::spawn` and so on.
-use vk_host::{
-    consolelog, detach, exec, hostpolicy, outrelay, quiet, shell, spawn, statefile, term, wsl,
-};
+use vk_host::{consolelog, detach, exec, hostpolicy, outrelay, quiet, statefile, term};
 // The disk image formats, reachable as `crate::qcow2` and so on.
 use vk_disk::{ext4, iso9660, qcow2, vmdk};
 
