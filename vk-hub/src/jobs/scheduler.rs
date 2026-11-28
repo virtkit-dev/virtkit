@@ -1,5 +1,7 @@
 //! Capacity arbitration for queued jobs and reservation tickets.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 /// Bound the work under the dispatch lock; the next pass continues arbitration.
@@ -223,6 +225,16 @@ fn admission_node(
 fn blocked(state: &mut State, id: &str, reason: &'static str) {
     if let Some(ticket) = state.tickets.get_mut(id) {
         ticket.blocked = Some(reason);
+        ticket.short = None;
+    }
+}
+
+/// Why work waits, as told: what the nodes lacked in place of [`NO_FITTING_NODE`], or of no
+/// reason given a queued job.
+pub(super) fn told(blocked: Option<&'static str>, short: Option<Short>) -> Option<&'static str> {
+    match (blocked, short) {
+        (None | Some(NO_FITTING_NODE), Some(short)) => Some(short.text()),
+        (blocked, _) => blocked,
     }
 }
 
@@ -501,12 +513,42 @@ pub(super) fn charged(state: &State, row: &JobRow) -> bool {
             .is_some_and(|id| state.tickets.get(id).is_some_and(|t| holds(&t.phase)))
 }
 
-/// Each placement's nodes with room ([`candidates`], skipping none), until the next placement
-/// changes them.
+/// Node capacity by placement, until the next placement changes it.
 #[derive(Default)]
-struct Found(Vec<(Placement, Vec<(String, u64)>)>);
+struct Found(Vec<Rooms>);
+
+/// One placement's nodes with room ([`candidates`], skipping none), those without and why,
+/// and what each lane's nodes lack, once asked.
+struct Rooms {
+    placement: Placement,
+    found: Vec<(String, u64)>,
+    shorts: Shorts,
+    lanes: Vec<(crate::policy::LaneId, Option<Short>)>,
+}
 
 impl Found {
+    fn at(
+        &mut self,
+        hub: &Hub,
+        state: &State,
+        nodes: &[(String, NodeRow)],
+        placement: &Placement,
+    ) -> usize {
+        match self.0.iter().position(|r| r.placement == *placement) {
+            Some(at) => at,
+            None => {
+                let (found, shorts) = candidates_and_shorts(hub, state, nodes, placement);
+                self.0.push(Rooms {
+                    placement: placement.clone(),
+                    found,
+                    shorts,
+                    lanes: Vec::new(),
+                });
+                self.0.len().saturating_sub(1)
+            }
+        }
+    }
+
     fn get(
         &mut self,
         hub: &Hub,
@@ -514,15 +556,40 @@ impl Found {
         nodes: &[(String, NodeRow)],
         placement: &Placement,
     ) -> &[(String, u64)] {
-        let at = match self.0.iter().position(|(p, _)| p == placement) {
-            Some(at) => at,
-            None => {
-                let found = candidates(hub, state, nodes, placement, &HashSet::new());
-                self.0.push((placement.clone(), found));
-                self.0.len().saturating_sub(1)
+        let at = self.at(hub, state, nodes, placement);
+        self.0.get(at).map_or(&[], |r| r.found.as_slice())
+    }
+
+    /// The most frequent shortage ([`Short`]) of the nodes lane `lane` may use, those outside
+    /// `excluded`, for `placement`; [`Short::Closed`] when none of them could take it, `None`
+    /// when one has room.
+    fn short(
+        &mut self,
+        hub: &Hub,
+        state: &State,
+        nodes: &[(String, NodeRow)],
+        placement: &Placement,
+        (lane, excluded): (&crate::policy::LaneId, &HashSet<String>),
+    ) -> Option<Short> {
+        let at = self.at(hub, state, nodes, placement);
+        let rooms = self.0.get_mut(at)?;
+        if let Some((_, short)) = rooms.lanes.iter().find(|(l, _)| l == lane) {
+            return *short;
+        }
+        let short = if (rooms.found.iter()).any(|(node, _)| !excluded.contains(node)) {
+            None
+        } else {
+            let mut counts: BTreeMap<Short, usize> = BTreeMap::new();
+            for (node, short) in &rooms.shorts {
+                if *short != Short::Closed && !excluded.contains(node) {
+                    *counts.entry(*short).or_default() += 1;
+                }
             }
+            let most = (counts.iter()).max_by(|(a, x), (b, y)| x.cmp(y).then(b.cmp(a)));
+            Some(most.map_or(Short::Closed, |(short, _)| *short))
         };
-        self.0.get(at).map_or(&[], |(_, found)| found.as_slice())
+        rooms.lanes.push((lane.clone(), short));
+        short
     }
 }
 
@@ -1095,6 +1162,13 @@ fn arbitrate(
                     let ruled_out =
                         !fits.is_empty() && fits.iter().all(|(node, _)| excluded.contains(node));
                     blocked(state, id, if ruled_out { LANE_NODES } else { why });
+                    if why == NO_FITTING_NODE && !ruled_out {
+                        let lane = (&ticket.identity.lane, &excluded);
+                        let short = found.short(hub, state, nodes, &ticket.placement, lane);
+                        if let Some(live) = state.tickets.get_mut(id) {
+                            live.short = short;
+                        }
+                    }
                     continue;
                 }
             };
@@ -1220,7 +1294,10 @@ fn arbitrate(
                     continue;
                 }
             }
-            let previous = state.jobs.get_mut(&id).and_then(|job| job.blocked.take());
+            let previous = state.jobs.get_mut(&id).and_then(|job| {
+                job.short = None;
+                job.blocked.take()
+            });
             let reserved = reservation
                 .as_ref()
                 .is_some_and(|r| usable_reservation(hub, state, nodes, &excluded, r).is_some());
@@ -1258,9 +1335,18 @@ fn arbitrate(
                             (fits.iter().all(|(node, _)| excluded.contains(node)))
                                 .then_some(LANE_NODES)
                         };
+                        let blocked =
+                            ruled_out.or_else(|| (why == PRODUCTION_HEADROOM).then_some(why));
+                        let short = blocked
+                            .is_none()
+                            .then(|| {
+                                let lane = (&lane_id, &excluded);
+                                found.short(hub, state, nodes, &row.placement, lane)
+                            })
+                            .flatten();
                         if let Some(job) = state.jobs.get_mut(&id) {
-                            job.blocked =
-                                ruled_out.or_else(|| (why == PRODUCTION_HEADROOM).then_some(why));
+                            job.blocked = blocked;
+                            job.short = short;
                         }
                         continue;
                     }

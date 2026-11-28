@@ -237,7 +237,9 @@ none):
 | `backoff` | its last request found no job, or failed |
 | `shared probe budget`, `runner already probing` | `probe_limit` probes are out, or one of its own |
 | `normal turn owed` | a production probe passed over for normal work's turn |
-| `no fitting node` | no node of its placement has room |
+| `insufficient free memory`, `insufficient free vCPUs`, `insufficient free job storage`, `node job limit reached` | no node of its placement its lane may use has room. Each that could take it counts its first shortage in this order; the most frequent is shown, ties going to the first |
+| `no node can take it now` | none of those nodes takes placed work now, or work this large |
+| `no fitting node` | the nodes with room refused it; they are asked again after a pause |
 | `production headroom` | the room left is headroom kept for production |
 | `awaiting relay reconciliation` | its relay's session has not yet listed what it holds |
 | `its lane's allowed nodes` | nodes have room, none its lane may use |

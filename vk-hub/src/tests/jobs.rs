@@ -3575,7 +3575,9 @@ async fn a_job_is_placed_again_only_while_no_node_can_have_started_it() {
         job_audit(&hub, id),
         [
             format!("{actor} submitted job {id}: GitLab job 1 of group/project (test)"),
-            format!("job {id} ended: no capacity: no node took it within its placement window"),
+            format!(
+                "job {id} ended: no capacity: no node took it within its placement window (no node can take it now)"
+            ),
         ]
     );
 

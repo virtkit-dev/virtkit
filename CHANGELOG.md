@@ -26,6 +26,9 @@ All notable changes to virtkit will be documented in this file.
 - The hub's lane editor shows eligible nodes above separate tables for pools and individual
   nodes. Each table shows which nodes belong to which pools. The project list appears only
   for lanes restricted to selected projects.
+- The *Lanes* and runner pages show which resource is holding up waiting work: memory, vCPUs,
+  job storage or node job limits. A job that reaches its placement deadline gives it in its
+  error.
 
 ## [0.118.3] - 2026-11-29
 

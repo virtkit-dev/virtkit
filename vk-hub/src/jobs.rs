@@ -423,7 +423,8 @@ fn arbitration_views(state: &State, now: Instant) -> HashMap<(String, u64), Arbi
                 let this = (ticket.created, id.as_str());
                 if oldest.get(&key).is_none_or(|o| this < *o) {
                     oldest.insert(key, this);
-                    view.reason = ticket.blocked.or(Some("waiting for scheduling"));
+                    view.reason = scheduler::told(ticket.blocked, ticket.short)
+                        .or(Some("waiting for scheduling"));
                     view.oldest = Some(id.clone());
                 }
             }
@@ -437,7 +438,8 @@ fn arbitration_views(state: &State, now: Instant) -> HashMap<(String, u64), Arbi
     let mut oldest: HashMap<(String, u64), (u64, &str)> = HashMap::new();
     for (id, job) in &state.jobs {
         let counted = (job.row.admission.as_ref()).is_some_and(|id| state.tickets.contains_key(id));
-        if counted && job.blocked.is_none() {
+        let told = scheduler::told(job.blocked, job.short);
+        if counted && told.is_none() {
             continue;
         }
         let Some(key) = (job.row.scheduling.as_ref())
@@ -451,7 +453,7 @@ fn arbitration_views(state: &State, now: Instant) -> HashMap<(String, u64), Arbi
         }
         if view.waiting == 0
             && job.row.state == JobState::Queued
-            && let Some(why) = job.blocked
+            && let Some(why) = told
         {
             let this = (job.row.created_at, id.as_str());
             if oldest.get(&key).is_none_or(|o| this < *o) {
@@ -599,7 +601,8 @@ pub fn live_view(hub: &Hub) -> LiveView {
                 envelope: ticket.placement.envelope,
                 step: Step::of(ticket.identity.class, probe),
                 waited_secs: now.duration_since(ticket.created).as_secs(),
-                reason: ticket.blocked.unwrap_or("waiting for its turn"),
+                reason: scheduler::told(ticket.blocked, ticket.short)
+                    .unwrap_or("waiting for its turn"),
             });
     }
     for (id, job) in &state.jobs {
@@ -625,7 +628,7 @@ pub fn live_view(hub: &Hub) -> LiveView {
             envelope: job.row.placement.envelope,
             step,
             waited_secs: secs.saturating_sub(job.row.created_at),
-            reason: job.blocked.unwrap_or("waiting for a node"),
+            reason: scheduler::told(job.blocked, job.short).unwrap_or("waiting for a node"),
         });
     }
     lanes.retain(|_, l| l.held > 0 || !l.waiting.is_empty());
@@ -677,6 +680,8 @@ struct Ticket {
     tried: HashSet<String>,
     round_ended: Option<Instant>,
     blocked: Option<&'static str>,
+    /// What the nodes its lane may use lacked when none had room for it.
+    short: Option<Short>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -748,6 +753,8 @@ struct LiveJob {
     /// its lane, relay or runner, production headroom, its lane's nodes or its delisting. Told
     /// when it ends at its deadline.
     blocked: Option<&'static str>,
+    /// What the nodes its lane may use lacked when none had room for it.
+    short: Option<Short>,
     /// The most output stored for it.
     output_cap: u64,
     /// Since when its node's admission ledger holds it, on the hub's clock in seconds: when the
@@ -1958,34 +1965,74 @@ fn room(
     placed: u64,
     extra: Option<Envelope>,
 ) -> Option<u64> {
-    let link = state.links.get(node)?;
+    fit(hub, state, node, row, placement, placed, extra).ok()
+}
+
+/// Why a node has no room for a placement: the first resource short, in this order, which
+/// also breaks ties between nodes; else that it takes none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Short {
+    Memory,
+    Cpus,
+    Disk,
+    /// It holds its most placed jobs.
+    Jobs,
+    /// It takes no placed work now, or none this large.
+    Closed,
+}
+
+impl Short {
+    /// Why work waits, told when no node may take it for this reason.
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Short::Memory => "insufficient free memory",
+            Short::Cpus => "insufficient free vCPUs",
+            Short::Disk => "insufficient free job storage",
+            Short::Jobs => "node job limit reached",
+            Short::Closed => "no node can take it now",
+        }
+    }
+}
+
+/// [`room`], or why there is none.
+fn fit(
+    hub: &Hub,
+    state: &State,
+    node: &str,
+    row: &NodeRow,
+    placement: &Placement,
+    placed: u64,
+    extra: Option<Envelope>,
+) -> Result<u64, Short> {
+    let closed = Short::Closed;
+    let link = state.links.get(node).ok_or(closed)?;
     if !link.held || hub.reach(node) != Reach::Connected {
-        return None;
+        return Err(closed);
     }
     // A relay's work names no pool: its lane selects where it goes ([`lane_exclusions`]).
     if !placement.pool.is_empty() && !crate::policy::node_in(node, &row.pools, &placement.pool) {
-        return None;
+        return Err(closed);
     }
-    let inventory = row.inventory.as_ref()?;
+    let inventory = row.inventory.as_ref().ok_or(closed)?;
     if !enforces_rules(hub, row) {
-        return None;
+        return Err(closed);
     }
     if !caches_builds_as_required(hub, row) {
-        return None;
+        return Err(closed);
     }
     let report = row.report.as_ref();
     if !takes_placed_work(row) {
-        return None;
+        return Err(closed);
     }
     let env = placement.envelope;
     if env.cpus > inventory.hardware.cpus {
-        return None;
+        return Err(closed);
     }
     let below_cap = match placed_cap(row.desired.as_ref(), report) {
         Some(cap) => u64::from(cap).saturating_sub(placed),
         None => MAX_FITS,
     };
-    let heartbeat = row.heartbeat.as_ref()?;
+    let heartbeat = row.heartbeat.as_ref().ok_or(closed)?;
     // When its admission was read: as old as the node says, rounded up, before it arrived.
     let read_secs = heartbeat.admission_age_ms.map_or(0, |ms| ms.div_ceil(1000));
     let since = row.heartbeat_at.unwrap_or(0).saturating_sub(read_secs);
@@ -2018,31 +2065,42 @@ fn room(
             add(j.row.placement.envelope);
         }
     }
-    let mem_free =
-        mem_room(heartbeat, inventory.hardware.mem_total_mib)?.saturating_sub(pending.mem_mib);
-    let mut fits = below_cap.min(MAX_FITS);
-    if let Some(n) = mem_free.checked_div(env.mem_mib) {
-        fits = fits.min(n);
-    }
-    if let Some(n) = cpu_room(heartbeat)
-        .map(|free| free.saturating_sub(u64::from(pending.cpus)))
-        .and_then(|free| free.checked_div(u64::from(env.cpus)))
-    {
-        fits = fits.min(n);
-    }
-    if let Some(free) = heartbeat
-        .storage
-        .iter()
+    let mem_free = mem_room(heartbeat, inventory.hardware.mem_total_mib)
+        .ok_or(closed)?
+        .saturating_sub(pending.mem_mib);
+    let mut fits = MAX_FITS;
+    let mut short = None;
+    let mut limit = |n: Option<u64>, why: Short| {
+        if let Some(n) = n {
+            fits = fits.min(n);
+            if n == 0 {
+                short = short.or(Some(why));
+            }
+        }
+    };
+    limit(mem_free.checked_div(env.mem_mib), Short::Memory);
+    limit(
+        cpu_room(heartbeat)
+            .map(|free| free.saturating_sub(u64::from(pending.cpus)))
+            .and_then(|free| free.checked_div(u64::from(env.cpus))),
+        Short::Cpus,
+    );
+    let disk_free = (heartbeat.storage.iter())
         .filter(|f| f.role == StorageRole::Jobs)
         .map(|f| f.free_bytes)
-        .max()
-        && let Some(n) = free
-            .saturating_sub(pending.disk_bytes)
-            .checked_div(env.disk_bytes)
-    {
-        fits = fits.min(n);
+        .max();
+    limit(
+        disk_free.and_then(|free| {
+            free.saturating_sub(pending.disk_bytes)
+                .checked_div(env.disk_bytes)
+        }),
+        Short::Disk,
+    );
+    limit(Some(below_cap), Short::Jobs);
+    match short {
+        Some(why) => Err(why),
+        None => Ok(fits),
     }
-    (fits > 0).then_some(fits)
 }
 
 /// Guest memory available for placement in MiB at `heartbeat`: the smaller of uncommitted
@@ -2290,7 +2348,34 @@ fn candidates(
     placement: &Placement,
     skip: &HashSet<String>,
 ) -> Vec<(String, u64)> {
-    let found = rooms(hub, state, nodes, placement, skip)
+    ranked(rooms(hub, state, nodes, placement, skip))
+}
+
+/// Nodes without room for a placement, and why.
+type Shorts = Vec<(String, Short)>;
+
+/// [`candidates`] skipping none, and each node without room for `placement` with why.
+fn candidates_and_shorts(
+    hub: &Hub,
+    state: &State,
+    nodes: &[(String, NodeRow)],
+    placement: &Placement,
+) -> (Vec<(String, u64)>, Shorts) {
+    let tallies = tallies(state);
+    let (mut found, mut shorts) = (Vec::new(), Vec::new());
+    for (id, row) in nodes {
+        let tally = tallies.get(id.as_str()).copied().unwrap_or_default();
+        match fit(hub, state, id, row, placement, tally.placed, None) {
+            Ok(room) => found.push((id.as_str(), row, room, tally)),
+            Err(short) => shorts.push((id.clone(), short)),
+        }
+    }
+    (ranked(found), shorts)
+}
+
+/// Nodes with room, as [`rooms`] finds them, in [`candidates`] order.
+fn ranked(found: Vec<(&str, &NodeRow, u64, Tally)>) -> Vec<(String, u64)> {
+    let found = found
         .into_iter()
         .map(|(id, row, room, tally)| {
             let load = load(
@@ -2708,6 +2793,7 @@ pub fn queue_reservation(
             tried: HashSet::new(),
             round_ended: None,
             blocked: None,
+            short: None,
         },
     );
     drop(state);
@@ -3528,6 +3614,7 @@ pub fn admit(
             tried: HashSet::new(),
             round_ended: None,
             blocked: None,
+            short: None,
             output_cap: limit.saturating_add(OUTPUT_SLACK).min(MAX_OUTPUT),
             committed_at: None,
             image_key,
@@ -3860,6 +3947,7 @@ pub async fn recover(hub: &Hub) -> Result<()> {
                     tried: HashSet::new(),
                     round_ended: None,
                     blocked: None,
+                    short: None,
                 },
             );
         }
@@ -3881,6 +3969,7 @@ pub async fn recover(hub: &Hub) -> Result<()> {
                     tried: HashSet::new(),
                     round_ended: None,
                     blocked: None,
+                    short: None,
                     // Its spec, and its limit, are gone: what it has stored, and the default
                     // limit's worth past it.
                     output_cap: limit.saturating_add(DEFAULT_OUTPUT_LIMIT).min(MAX_OUTPUT),
@@ -3906,6 +3995,7 @@ pub async fn recover(hub: &Hub) -> Result<()> {
                 tried: HashSet::new(),
                 round_ended: None,
                 blocked: None,
+                short: None,
                 output_cap: 0,
                 committed_at: None,
                 image_key: None,
@@ -4372,8 +4462,7 @@ async fn step(hub: &Hub) -> Result<()> {
             else {
                 continue;
             };
-            // Why arbitration last passed it over, when that was not the nodes' room.
-            let message = match job.blocked {
+            let message = match scheduler::told(job.blocked, job.short) {
                 Some(why) => format!("no node took it within its placement window ({why})"),
                 None => "no node took it within its placement window".to_string(),
             };
@@ -5201,6 +5290,7 @@ mod tests {
             tried: HashSet::new(),
             round_ended: None,
             blocked: None,
+            short: None,
         }
     }
 
@@ -5242,11 +5332,11 @@ mod tests {
         let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
         {
             let mut state = hub.dispatch.lock();
-            for (id, created_at, blocked) in [
-                ("a", 20, Some("runner limit")),
-                ("b", 10, None),
-                ("c", 15, Some("lane at max slots")),
-                ("d", 15, Some("backoff")),
+            for (id, created_at, blocked, short) in [
+                ("a", 20, Some("runner limit"), None),
+                ("b", 10, None, None),
+                ("c", 15, Some("lane at max slots"), None),
+                ("d", 15, Some("backoff"), None),
             ] {
                 let mut job = sent("n1", 1, None);
                 job.row.state = JobState::Queued;
@@ -5259,6 +5349,7 @@ mod tests {
                     runner_id: Some(42),
                 });
                 job.blocked = blocked;
+                job.short = short;
                 state.jobs.insert(id.into(), job);
             }
         }
@@ -5266,6 +5357,17 @@ mod tests {
         let view = &snapshot[&("gl".to_string(), 42)];
         assert_eq!((view.waiting, view.jobs), (0, 4));
         assert_eq!(view.reason, Some("lane at max slots"));
+        // An older job no node had the memory for goes before them.
+        {
+            let mut state = hub.dispatch.lock();
+            let mut job = sent("n1", 1, None);
+            job.row = state.jobs["b"].row.clone();
+            (job.row.created_at, job.short) = (5, Some(Short::Memory));
+            state.jobs.insert("e".into(), job);
+        }
+        let snapshot = arbitration_snapshot(&hub).unwrap();
+        let view = &snapshot[&("gl".to_string(), 42)];
+        assert_eq!(view.reason, Some("insufficient free memory"));
     }
 
     /// A runner with only a finished request has nothing to show; one with no request but a
@@ -5502,6 +5604,7 @@ mod tests {
                     tried: HashSet::new(),
                     round_ended: None,
                     blocked: None,
+                    short: None,
                 },
             );
             state.reservations.insert(
@@ -6082,6 +6185,7 @@ mod tests {
             tried: HashSet::new(),
             round_ended: None,
             blocked: None,
+            short: None,
             output_cap: 0,
             committed_at: None,
             image_key: None,

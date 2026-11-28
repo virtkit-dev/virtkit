@@ -813,9 +813,9 @@ async fn the_lane_holding_less_is_granted_first() {
     }
     // Both lanes wait, 42's first; one slot frees up and goes to `other`'s.
     let tests = queue(addr, &key, 3).await;
-    wait_reason_of(&hub, 42, "no fitting node").await;
+    wait_reason_of(&hub, 42, "node job limit reached").await;
     let other = queue_for(addr, &key, 4, "other").await;
-    wait_reason_of(&hub, 43, "no fitting node").await;
+    wait_reason_of(&hub, 43, "node job limit reached").await;
     let mut free = ready_node(addr, &hub, 4096).await;
     let grant = accept_ticket(addr, &key, &other, &mut free).await;
     assert_eq!(grant.admission.as_deref(), Some(other.as_str()));
@@ -1206,6 +1206,19 @@ async fn a_refusal_on_the_only_node_that_keeps_headroom_is_asked_again() {
         wait_reason(&hub, "no fitting node").await;
     }
     busy.quiet(Duration::from_millis(100)).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_request_says_what_the_nodes_lack() {
+    let dir = scratch("capacity-short");
+    let (addr, hub) = start_jobs(&dir, Duration::from_secs(30)).await;
+    let key = jobs_key(&hub);
+    ready_relay(&hub, &key);
+    let mut small = ready_node(addr, &hub, 1024).await;
+    queue(addr, &key, 1).await;
+    wait_reason(&hub, "insufficient free memory").await;
+    small.quiet(Duration::from_millis(100)).await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
