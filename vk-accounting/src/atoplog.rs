@@ -43,6 +43,14 @@ pub const MAX_LOG: u64 = 256 * 1024 * 1024;
 /// reading a real log whole.
 pub const MAX_READ: u64 = 8 * 1024 * 1024 * 1024;
 
+/// A finished job's log, compressed, where [`atop::LOG_NAME`] was. Only the host writes it,
+/// once the guest is gone; the guest only ever writes the plain log.
+pub const LOG_ZST_NAME: &str = "atop.log.zst";
+
+/// The zstd level a finished log is compressed at. On a 736 KB job log (`zstd -b`, one core),
+/// 9 compresses 23× at 166 MB/s; 19 reaches 26× at 1.8 MB/s, and 3 19× at 636 MB/s.
+pub const ZSTD_LEVEL: i32 = 9;
+
 /// How much of a log is read or decoded at a time.
 const CHUNK: usize = 1024 * 1024;
 
@@ -417,6 +425,118 @@ pub fn open_log(path: &Path) -> Result<(std::fs::File, u64)> {
         bail!("{} is not a regular file; not a recording", path.display());
     }
     Ok((file, md.len()))
+}
+
+/// Replace the plain log in `dir` with [`LOG_ZST_NAME`], unless it is larger than `max`. Returns
+/// how many bytes of plain log it read: zero where there was none, or it already was zstd.
+///
+/// Streamed at [`ZSTD_LEVEL`] into a staging file beside it, which is fsynced, given the plain
+/// log's mtime (what the newest-run lookup orders by), renamed into place and the directory
+/// fsynced, before the plain log is unlinked — so a crash at any point leaves a whole copy
+/// under one of the two names, and vk-node's `atop::log_path` answers with the plain one while
+/// both are there. The frame pledges the log's size and carries a checksum: a log that grows or
+/// shrinks while it is read fails the frame and stays plain, and a reader can tell damage from
+/// an end.
+///
+/// The plain log is opened as every reader opens it ([`open_log`]): a symlink or anything but a
+/// regular file is refused and left where it is.
+pub fn compress_log(dir: &Path, max: u64) -> Result<u64> {
+    let plain = dir.join(atop::LOG_NAME);
+    let (src, len) = match open_log(&plain) {
+        Ok(opened) => opened,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(0);
+        }
+        Err(e) => return Err(e).context("stats log left plain"),
+    };
+    if len > max {
+        bail!(
+            "{} is {}, over the {} limit for compressing it; left plain",
+            plain.display(),
+            crate::usage::fmt_bytes(len),
+            crate::usage::fmt_bytes(max)
+        );
+    }
+    // A guest can leave a zstd frame under the plain name; it reads as it is, and compressing
+    // it again would only nest it.
+    if is_compressed(&src).with_context(|| format!("reading {}", plain.display()))? {
+        return Ok(0);
+    }
+    let modified = src
+        .metadata()
+        .and_then(|md| md.modified())
+        .with_context(|| format!("reading {}", plain.display()))?;
+    pack(dir, src, len, modified)
+        .with_context(|| format!("compressing {}; left plain", plain.display()))?;
+    // Already gone is a concurrent sweep that compressed the same log and unlinked it first:
+    // the `.zst` either of them renamed into place is whole.
+    if let Err(e) = std::fs::remove_file(&plain)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e).with_context(|| {
+            format!(
+                "compressed to {}, but removing {}",
+                dir.join(LOG_ZST_NAME).display(),
+                plain.display()
+            )
+        });
+    }
+    Ok(len)
+}
+
+/// What the name of a staging file [`compress_log`] writes in starts and ends with; between them
+/// is the writer's pid, so two runners sweeping one archive never share one.
+pub const STAGING_PREFIX: &str = ".atop.log.zst.";
+pub const STAGING_SUFFIX: &str = ".tmp";
+
+/// Write `src`, pledged to be `len` bytes, to [`LOG_ZST_NAME`] in `dir` with mtime `modified`,
+/// through a staging file that is removed again if anything fails — `src` ending before `len`
+/// or going past it included.
+fn pack(
+    dir: &Path,
+    mut src: impl std::io::Read,
+    len: u64,
+    modified: std::time::SystemTime,
+) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let packed = dir.join(LOG_ZST_NAME);
+    // One left by a crashed pass of this pid is removed rather than written through.
+    let staged = dir.join(format!(
+        "{STAGING_PREFIX}{}{STAGING_SUFFIX}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&staged);
+    // `create_new` is `O_EXCL`, which refuses a name already taken — a symlink included.
+    let out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        // Owner-only: a command line in the log can carry a job's secrets.
+        .mode(0o600)
+        .open(&staged)
+        .with_context(|| format!("creating {}", staged.display()))?;
+    let written = (|| -> std::io::Result<()> {
+        let mut enc = zstd::stream::write::Encoder::new(out, ZSTD_LEVEL)?;
+        enc.include_checksum(true)?;
+        enc.set_pledged_src_size(Some(len))?;
+        std::io::copy(&mut src, &mut enc)?;
+        let mut out = enc.finish()?;
+        out.flush()?;
+        out.set_modified(modified)?;
+        out.sync_all()?;
+        std::fs::rename(&staged, &packed)?;
+        std::fs::File::open(dir)?.sync_all()
+    })();
+    if let Err(e) = written {
+        // Ignored: the failure above is the one to report, and a staging file that will not go
+        // either is a name no reader looks at.
+        let _ = std::fs::remove_file(&staged);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// Every complete sample of a log, and how far into the text they reach.
@@ -2126,6 +2246,40 @@ SEP
             after_first_sep(&grown.as_bytes()[start as usize..]).map(|at| start + at as u64),
             Some(len + 2)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A source that ends before the pledged size or runs past it fails the frame: the staging
+    /// file goes, and the plain log is all the directory holds.
+    #[test]
+    fn a_log_that_changes_while_read_stays_plain() {
+        let dir = scratch("frame");
+        let text = synthetic_log(3);
+        std::fs::write(dir.join(atop::LOG_NAME), &text).unwrap();
+        let len = text.len() as u64;
+        let grown = format!("{text}more");
+        let shrunk = &text.as_bytes()[..text.len() - 1];
+        for src in [grown.as_bytes(), shrunk] {
+            pack(&dir, src, len, std::time::SystemTime::now()).expect_err("size broke its pledge");
+            let names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, [atop::LOG_NAME]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A zstd frame under the plain name is left as it is rather than compressed again.
+    #[test]
+    fn a_plain_log_that_is_already_zstd_is_not_compressed_again() {
+        let dir = scratch("nested");
+        let text = synthetic_log(3);
+        let frame = zstd::encode_all(text.as_bytes(), 1).unwrap();
+        std::fs::write(dir.join(atop::LOG_NAME), &frame).unwrap();
+        assert_eq!(compress_log(&dir, u64::MAX).unwrap(), 0);
+        assert_eq!(std::fs::read(dir.join(atop::LOG_NAME)).unwrap(), frame);
+        assert!(!dir.join(LOG_ZST_NAME).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
