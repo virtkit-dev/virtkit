@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub use crate::numa::NumaMode;
-pub use crate::prio::IoNice;
+pub use vk_accounting::numa::NumaMode;
+pub use vk_host::prio::IoNice;
 
 pub const DEFAULT_PATH: &str = "/etc/virtkit/config.toml";
 
@@ -225,7 +225,7 @@ pub struct Build {
     /// user is doing while the build still gets the whole machine when nothing else wants
     /// it; `0` renices nothing. Only ever raises the nice value — coming back down needs
     /// `RLIMIT_NICE` — and a value past the kernel's ceiling of 19 is clamped. See
-    /// [`crate::prio`].
+    /// `vk_host::prio`.
     pub nice: Option<u8>,
     /// The I/O priority class the same work starts at: `best-effort` (at its lowest level,
     /// the default), `idle`, or `none` to leave I/O priority alone. Only a block scheduler
@@ -234,9 +234,9 @@ pub struct Build {
     /// `nice`.
     pub ionice: Option<IoNice>,
     /// The node's own access to the registry its hub names, for a cache on that registry with
-    /// no credential of its own ([`crate::build::cache_registry`]). Never read from a config.
+    /// no credential of its own (the builder's `cache_registry`). Never read from a config.
     #[serde(skip)]
-    pub(crate) node_access: Option<crate::registry_access::Source>,
+    pub node_access: Option<crate::registry_access::Source>,
 }
 
 /// Memory admission for CI jobs. A runner takes as many jobs as its `concurrent` limit
@@ -564,7 +564,7 @@ pub struct Node {
     /// no gitlab-runner and takes only the jobs the hub places, which the node stops itself;
     /// `vk node run` refuses to start where it finds a runner with the vk executor. Unset:
     /// `"none"` where no gitlab-runner shows on the host, else `"external"`
-    /// ([`crate::node::runner_mode`]).
+    /// (the node's `runner_mode`).
     pub runner: Option<vk_hub_proto::RunnerMode>,
     /// The gitlab-runner binary a managed runner runs. Unset: `gitlab-runner`, on `PATH`.
     pub gitlab_runner: Option<PathBuf>,
@@ -660,7 +660,7 @@ pub struct Executor {
     /// (a security win), and the host has the tree available to build a git-defined image
     /// (`ci-boots-git-defined-images`). The host uses an executable `git` from `tools_dir`,
     /// falling back to PATH; the enrolled default only on a node accepting unsigned releases
-    /// ([`crate::node::tools::run_on_host`]). Off by default.
+    /// (the node's `tools::run_on_host`). Off by default.
     pub host_checkout: bool,
     /// Host storage directory for `host_checkout`. Trees are keyed by concurrent slot + project
     /// in its private `vk` subtree, so sibling content from another executor is outside the idle
@@ -1121,22 +1121,22 @@ pub struct Registry {
     #[serde(default)]
     pub pipeline_root: Option<String>,
     /// A runtime bearer token for reaching the registry on a job's behalf, overriding the
-    /// configured credential. Never read from a config. [`crate::registry::at_path`] sets it,
+    /// configured credential. Never read from a config. The registry client's `at_path` sets it,
     /// required, on a copy for the job's own content, and a placed job's context on its own
     /// config when the node has no credential of its own; the node's `[registry]` is
-    /// unchanged. [`crate::registry::credential`] supplies it to every request through that copy.
+    /// unchanged. Its `credential` supplies it to every request through that copy.
     #[serde(skip)]
-    pub(crate) job_token: Option<JobToken>,
+    pub job_token: Option<JobToken>,
     /// Where the node's own token for this registry is read, on an enrolled host whose
     /// `[registry]` the hub names ([`crate::registry_access`]). Never read from a config.
     #[serde(skip)]
-    pub(crate) node_access: Option<crate::registry_access::Source>,
+    pub node_access: Option<crate::registry_access::Source>,
 }
 
 /// A job's registry token, kept out of `Debug`, when it expires, and whether a request may go
 /// on without it once it has.
 #[derive(Clone)]
-pub(crate) struct JobToken {
+pub struct JobToken {
     token: String,
     /// Seconds since the epoch.
     expires_at: u64,
@@ -1146,7 +1146,7 @@ pub(crate) struct JobToken {
 }
 
 impl JobToken {
-    pub(crate) fn new(token: &str, expires_at: u64) -> JobToken {
+    pub fn new(token: &str, expires_at: u64) -> JobToken {
         JobToken {
             token: token.to_string(),
             expires_at,
@@ -1155,13 +1155,13 @@ impl JobToken {
     }
 
     /// The token the hub gave a job for `registry`.
-    pub(crate) fn of(registry: &vk_hub_proto::dispatch::JobRegistry) -> JobToken {
+    pub fn of(registry: &vk_hub_proto::dispatch::JobRegistry) -> JobToken {
         JobToken::new(&registry.token, registry.expires_at)
     }
 
     /// This token, needed by every request made with it: past its expiry they fail, rather
-    /// than go on with the node's own access ([`crate::registry::credential`]).
-    pub(crate) fn required(self) -> JobToken {
+    /// than go on with the node's own access (the registry client's `credential`).
+    pub fn required(self) -> JobToken {
         JobToken {
             required: true,
             ..self
@@ -1169,25 +1169,25 @@ impl JobToken {
     }
 
     /// Whether requests need this token ([`JobToken::required`]).
-    pub(crate) fn is_required(&self) -> bool {
+    pub fn is_required(&self) -> bool {
         self.required
     }
 
     /// The hub's Windows media token, marked [`JobToken::required`] so expiry fails a fetch
     /// rather than falling back to the node's credential.
-    pub(crate) fn of_media(media: &vk_hub_proto::dispatch::MediaToken) -> JobToken {
+    pub fn of_media(media: &vk_hub_proto::dispatch::MediaToken) -> JobToken {
         JobToken::new(&media.token, media.expires_at).required()
     }
 
     /// The token while it is live. From its expiry on, a registry refuses it, so a request
     /// does not send it.
-    pub(crate) fn live(&self) -> Option<&str> {
+    pub fn live(&self) -> Option<&str> {
         (vk_peer::now_secs() < self.expires_at).then_some(self.token.as_str())
     }
 
     /// The token, live or not.
-    #[cfg(test)]
-    pub(crate) fn secret(&self) -> &str {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn secret(&self) -> &str {
         &self.token
     }
 }
@@ -1268,7 +1268,7 @@ impl Registry {
     /// The node's own token for this registry, read again whenever the hub renewed it: `None`
     /// where it holds none for this registry; an error once the one it holds expired, rather
     /// than reaching the registry anonymously.
-    pub(crate) fn node_token(&self) -> Result<Option<crate::registry_access::NodeToken>> {
+    pub fn node_token(&self) -> Result<Option<crate::registry_access::NodeToken>> {
         match &self.node_access {
             Some(source) => source.live(vk_peer::now_secs()),
             None => Ok(None),
@@ -1676,12 +1676,24 @@ mod tests {
     /// Default local runs keep bundles in the data directory. Other roots keep their own bundles.
     #[test]
     fn baked_bundles_stay_in_the_data_dir() {
-        let homes = crate::dev::testutil::Homes::new("local-dir");
+        let _env = vk_testchild::env_guard();
+        let homes = vk_testtmp::Scratch::dir(format!("vk-cfg-local-dir-{}", std::process::id()));
+        let vars = ["XDG_DATA_HOME", "XDG_CACHE_HOME"];
+        let saved = vars.map(std::env::var_os);
+        for v in vars {
+            // SAFETY: serialized by env_guard, put back below.
+            unsafe { std::env::set_var(v, homes.join(v)) };
+        }
         let cache = vk_registry::cachehome::cache_base().unwrap();
-        assert_eq!(
-            Config::default().local_dir_under(&cache),
-            homes.dir().join("XDG_DATA_HOME/virtkit/images")
-        );
+        let data_dir = Config::default().local_dir_under(&cache);
+        for (v, val) in vars.into_iter().zip(saved) {
+            // SAFETY: still under env_guard.
+            match val {
+                Some(val) => unsafe { std::env::set_var(v, val) },
+                None => unsafe { std::env::remove_var(v) },
+            }
+        }
+        assert_eq!(data_dir, homes.join("XDG_DATA_HOME/virtkit/images"));
         assert_eq!(
             Config::default().local_dir_under(Path::new("/var/lib/virtkit")),
             Path::new("/var/lib/virtkit/images")
@@ -2160,7 +2172,7 @@ mod tests {
     /// `vk config --example` prints a config this `vk` loads.
     #[test]
     fn the_example_config_parses() {
-        toml::from_str::<Config>(include_str!("../config.example.toml")).unwrap();
+        toml::from_str::<Config>(include_str!("../../vk-driver/config.example.toml")).unwrap();
     }
 
     /// The nested tables parse under `[executor.*]` and round-trip through `vk config`.

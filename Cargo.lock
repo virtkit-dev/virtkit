@@ -4140,6 +4140,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vk-config"
+version = "0.118.2"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "toml",
+ "vk-accounting",
+ "vk-fs",
+ "vk-host",
+ "vk-hub-proto",
+ "vk-peer",
+ "vk-registry",
+ "vk-testchild",
+ "vk-testtmp",
+]
+
+[[package]]
 name = "vk-core"
 version = "0.118.2"
 dependencies = [
@@ -4215,6 +4234,7 @@ dependencies = [
  "tower-service",
  "unicode-width",
  "vk-accounting",
+ "vk-config",
  "vk-core",
  "vk-disk",
  "vk-fs",

@@ -24,7 +24,6 @@ mod bootdisk;
 mod build;
 mod check;
 mod compose;
-mod config;
 mod console;
 mod dev;
 mod dockerhash;
@@ -55,7 +54,6 @@ mod ova;
 mod pipeline;
 mod publish;
 mod registry;
-mod registry_access;
 mod regproxy;
 mod run;
 mod rundirs;
@@ -88,6 +86,8 @@ mod winsvc;
 mod wintap;
 mod workloads;
 
+// The host configuration and the node's registry access, reachable as `crate::config`.
+use vk_config::{config, registry_access};
 // Resource accounting and the atop recordings, reachable as `crate::usage` and so on.
 use vk_accounting::{admit, atop_report, atop_view, atoplog, checkout, numa, sites, timing, usage};
 // The guest agent clients and the ssh-agent forward, reachable as `crate::qga` and so on.

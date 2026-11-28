@@ -1,0 +1,30 @@
+[package]
+name = "vk-config"
+description = "vk's host configuration, and the node's registry access it carries"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Registry access held for vk-driver's tests (`registry_access::testutil`), and a job
+# token's secret (`JobToken::secret`).
+test-util = []
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+vk-accounting = { path = "../vk-accounting" }
+vk-fs = { path = "../vk-fs" }
+vk-host = { path = "../vk-host" }
+vk-hub-proto = { path = "../vk-hub-proto" }
+vk-peer = { path = "../vk-peer" }
+vk-registry = { path = "../vk-registry" }
+
+[dev-dependencies]
+vk-testchild = { path = "../vk-testchild" }
+vk-testtmp = { path = "../vk-testtmp" }

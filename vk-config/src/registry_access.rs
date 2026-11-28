@@ -301,8 +301,8 @@ fn parse(file: std::fs::File, path: &Path) -> Result<Option<Saved>> {
 }
 
 /// Access held for other modules' tests.
-#[cfg(test)]
-pub(crate) mod testutil {
+#[cfg(any(test, feature = "test-util"))]
+pub mod testutil {
     use super::*;
 
     /// A source over the node dir `dir` holding `token` until `expires_at` for
@@ -361,8 +361,8 @@ mod tests {
     use super::testutil::{ORIGIN, access, issuer};
     use super::*;
 
-    fn scratch(tag: &str) -> crate::testtmp::Scratch {
-        crate::testtmp::Scratch::dir(format!("vk-registry-access-{tag}-{}", std::process::id()))
+    fn scratch(tag: &str) -> vk_testtmp::Scratch {
+        vk_testtmp::Scratch::dir(format!("vk-registry-access-{tag}-{}", std::process::id()))
     }
 
     /// Kept `0600`, read while live, replaced whole and seen by a reader that read the one
