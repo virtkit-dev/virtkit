@@ -1,0 +1,29 @@
+[package]
+name = "vk-switch"
+description = "vk's per-job userspace network switch and its egress reports"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+etherparse.workspace = true
+ipstack.workspace = true
+libc.workspace = true
+# `set_boxed_logger`, for the switch subprocess's own log.
+log = { workspace = true, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "sync", "signal"] }
+vk-core = { path = "../vk-core" }
+vk-fs = { path = "../vk-fs" }
+vk-host = { path = "../vk-host" }
+vk-hub-proto = { path = "../vk-hub-proto" }
+vk-image = { path = "../vk-image" }
+
+[dev-dependencies]
+rustls.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+vk-testtmp = { path = "../vk-testtmp" }

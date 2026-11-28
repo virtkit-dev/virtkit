@@ -27,6 +27,8 @@ vk-accounting = { path = "../vk-accounting" }
 vk-config = { path = "../vk-config" }
 # images, the registries and stores they come from, and the guests' registry proxy
 vk-image = { path = "../vk-image" }
+# the per-job userspace switch and its egress reports
+vk-switch = { path = "../vk-switch" }
 # qemu-ga and the Windows exec over it, the filtered ssh-agent forward
 vk-guest = { path = "../vk-guest" }
 # disk image formats: qcow2 and `.vk_ro_img`, ext4, GPT, ISO 9660, VMDK, cpio initramfs
@@ -58,8 +60,6 @@ lzma-rust2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "signal"] }
 tokio-util = { workspace = true, features = ["io-util"] }
 toml.workspace = true
-etherparse.workspace = true
-ipstack.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true

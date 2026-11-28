@@ -4202,7 +4202,6 @@ dependencies = [
  "bzip2",
  "clap",
  "console",
- "etherparse 0.21.1",
  "fastcdc",
  "flate2",
  "futures",
@@ -4211,7 +4210,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "indicatif",
- "ipstack",
  "jemallocator",
  "libc",
  "libkrun",
@@ -4246,6 +4244,7 @@ dependencies = [
  "vk-registry",
  "vk-runnerctl",
  "vk-selfupdate",
+ "vk-switch",
  "vk-testchild",
  "vk-testtmp",
  "zstd",
@@ -4508,6 +4507,27 @@ dependencies = [
  "sha2",
  "tokio",
  "vk-fs",
+]
+
+[[package]]
+name = "vk-switch"
+version = "0.118.2"
+dependencies = [
+ "anyhow",
+ "etherparse 0.21.1",
+ "ipstack",
+ "libc",
+ "log",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "vk-core",
+ "vk-fs",
+ "vk-host",
+ "vk-hub-proto",
+ "vk-image",
+ "vk-testtmp",
 ]
 
 [[package]]

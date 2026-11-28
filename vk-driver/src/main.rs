@@ -27,7 +27,6 @@ mod compose;
 mod console;
 mod dev;
 mod dockerhash;
-mod egress_report;
 mod embed;
 mod ensure;
 mod executor;
@@ -54,7 +53,6 @@ mod services;
 mod shutdown;
 mod snapshot;
 mod sshclient;
-mod switch;
 #[cfg(test)]
 use vk_testchild as testchild;
 #[cfg(test)]
@@ -79,6 +77,8 @@ mod workloads;
 // Images, the registries and stores they come from, and the guests' registry proxy, reachable
 // as `crate::registry` and so on.
 use vk_image::{cachedest, files, image, oci, pipeline, registry, regproxy, sharedcache, source};
+// The per-job switch and its egress reports, reachable as `crate::switch`.
+use vk_switch::{egress_report, switch};
 // The host configuration and the node's registry access, reachable as `crate::config`.
 use vk_config::{config, registry_access};
 // Resource accounting and the atop recordings, reachable as `crate::usage` and so on.

@@ -48,7 +48,7 @@ const ETH_HDR: usize = 14;
 /// share the LAN, so they have to agree. Jumbo packets reduce per-frame overhead during
 /// bulk transfers. The ceiling is an IPv4 datagram (65535) and [`MAX_FRAME`] once the
 /// 14-byte ethernet header is added.
-pub(crate) const MTU: u16 = vk_core::net::SWITCH_MTU;
+pub const MTU: u16 = vk_core::net::SWITCH_MTU;
 const _: () = assert!(MAX_FRAME >= 14 + MTU as usize);
 /// Largest TCP payload the link carries: the MTU less the IPv4 and TCP headers. The gateway
 /// advertises it in the SYN-ACK.
@@ -110,7 +110,7 @@ const DNS_DENIALS_PER_WINDOW: u32 = 32;
 /// for the switch's life so its repeats are counted rather than written out one by one.
 const DNS_DENIED_NAMES: usize = 4096;
 /// The target denials past [`DNS_DENIED_NAMES`] are recorded under: a count, not a destination.
-pub(crate) const DNS_DENIED_MORE: &str = "more names (not recorded)";
+pub const DNS_DENIED_MORE: &str = "more names (not recorded)";
 /// How often the repeats of DNS denials already recorded are written out, each name's as one
 /// counted record: a stage's last few seconds of them reach the trace with the next stage.
 const DNS_REPEATS_FLUSH: Duration = Duration::from_secs(2);
@@ -150,7 +150,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// a receiver on a slow link to take what a handful of flows hold, short enough that a
 /// destination which has stopped reading altogether costs the teardown seconds rather than
 /// minutes. Whoever stops a switch allows for it (see run's `SWITCH_STOP`).
-pub(crate) const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+pub const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 /// How long a draining flow with nothing left to write waits for more guest bytes before
 /// closing the host writer. It covers the hand-off from the stack's session task
 /// to the flow — a task wakeup — and deliberately little more: a connection the guest left
@@ -343,7 +343,7 @@ impl Egress {
     }
     /// Direct (non-proxied) egress: allow only listed IPv4 ranges, each optionally scoped
     /// to a destination port (IPv6 denied under an allowlist).
-    pub(crate) fn allows_ip(&self, ip: IpAddr, port: u16) -> bool {
+    pub fn allows_ip(&self, ip: IpAddr, port: u16) -> bool {
         match self {
             Egress::AllowAll => true,
             Egress::Allow { ips, .. } => match ip {
@@ -1753,7 +1753,7 @@ fn unroutable(dst: Ipv4Addr) -> bool {
 
 /// Guest egress and `ADD` reject [`unroutable`] IPv4 addresses. For IPv6, reject loopback,
 /// unspecified, multicast, link-local (`fe80::/10`) and IPv4-mapped unroutable addresses.
-pub(crate) fn unroutable_ip(ip: IpAddr) -> bool {
+pub fn unroutable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => unroutable(v4),
         IpAddr::V6(v6) => {

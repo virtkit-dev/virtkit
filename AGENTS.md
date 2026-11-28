@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 24 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 25 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -41,9 +41,8 @@ The edition 2024 workspace in `Cargo.toml` has 24 members, including the benchma
   links none of that.
 - **`vk-driver/`** — the host driver (depends on `vk-core`): image building/conversion
   (OCI → ext4/initramfs), the compose service runner + control plane, the GitLab executor,
-  the userspace L2 network switch (ARP/DHCP/DNS + transparent TCP/UDP egress via
-  `ipstack`), and the libkrun VMM (`vmm`/`libkrun_sys`; the pinned guest kernel and
-  vk-agent are embedded so `vk` runs self-contained).
+  and the libkrun VMM (`vmm`/`libkrun_sys`; the pinned guest kernel and vk-agent are
+  embedded so `vk` runs self-contained).
 - **`vk-disk/`** — the disk image formats `vk-driver` reads and writes in-process: qcow2 and
   the `.vk_ro_img` lazy view over a chunk cache, ext4 (writer and reader), GPT, ISO 9660,
   VMDK, and the cpio initramfs.
@@ -59,6 +58,10 @@ The edition 2024 workspace in `Cargo.toml` has 24 members, including the benchma
 - **`vk-image/`** — manages registry and local image bundles, the host image cache, OCI pulls
   without Docker, and build cache destinations. It provides the guest registry proxy at
   `registry.vk` and lends shared caches to guests.
+- **`vk-switch/`** — the userspace network a run's or a job's microVMs share: an L2 switch
+  and gateway (ARP/DHCP/DNS) that re-originates their TCP/UDP flows through the host's
+  sockets (`ipstack`), enforces `[egress]` and serves `registry.vk`; and the egress records
+  it writes, read back as a job's or a run's report.
 - **`vk-accounting/`** — what `vk-driver`'s work costs the host and where it may run: CPU,
   memory and disk usage, NUMA placement, CI job admission against the host's memory and
   disk, the shared checkout cache, the external sites jobs reach, the timing breakdown, and
