@@ -10,6 +10,7 @@
 # 5. Once a minute has closed, its 24h range charts the node's usage history.
 # 6. The fleet's Utilization page charts both nodes over 24h and ranks them.
 # 7. A request for room no node can take waits, and the Utilization page shows it by lane.
+# 8. A CI job run on the host's node is listed under the page's job sizing once it ends.
 #
 # Run:  VK=./dist/vk tests/fleet-monitoring-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent and the `vk-hub` beside it, KVM with nesting,
@@ -146,4 +147,58 @@ wait_for 30 waited || {
 }
 hub_ui /utilization | grep -o '<h3>Waiting by lane</h3>.*' | sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
 
-echo "PASS: heartbeats, workloads, usage, its history and placement waits reach the hub"
+echo "== a CI job run on the host's node is listed under job sizing once it ends =="
+# Journaled as the node journals a placed job, and run by its driver as the node runs it.
+job=$(printf '%032x' 4242)
+jdir=$FLEET/kvm/journal/$job
+mkdir -p "$jdir"
+chmod 700 "$FLEET/kvm/journal" "$jdir"
+cat >"$jdir/start.json" <<EOF
+{"job": "$job", "envelope": {"mem_mib": 512, "cpus": 1, "disk_bytes": 0},
+ "spec": {"kind": "gitlab_ci",
+  "server_url": "https://gitlab.example.com",
+  "job": {"id": 4242, "name": "e2e-sizing", "stage": "test", "pipeline_id": 1, "project_id": 12,
+          "project_name": "web", "project_path": "acme/web", "namespace_id": 1,
+          "root_namespace_id": 1, "user_id": 1, "runner_id": 1},
+  "token": "glcbt-64_e2etoken",
+  "timeout_secs": 600,
+  "sources": {"repo_url": "https://gitlab.example.com/acme/web.git", "object_format": "sha1",
+              "ref": "main", "ref_type": "branch", "sha": "$(printf '%040d' 0)",
+              "before_sha": "$(printf '%040d' 0)", "depth": 0, "protected": false,
+              "allow_fetch": false},
+  "image": {"name": "docker.io/library/alpine:3.21"},
+  "variables": [
+    {"key": "GIT_STRATEGY", "value": "none", "public": true, "file": false, "masked": false, "raw": false}
+  ],
+  "steps": [
+    {"name": "script", "script": ["sleep 30"], "timeout_secs": 600, "when": "on_success", "allow_failure": false}
+  ],
+  "trace": {"sections": true, "limit_bytes": 1048576}}}
+EOF
+printf '{"gitlab_id": 4242, "slot": 0, "project_slot": 0, "project_id": 12}' >"$jdir/meta.json"
+printf '{"id": 4242, "job_info": {"name": "e2e-sizing", "project_id": 12, "project_full_path": "acme/web"}}' \
+  >"$jdir/job_response.json"
+VIRTKIT_CONFIG=$FLEET/kvm/config.toml "$KVM_VK" node job "$jdir" >"$jdir/driver.log" 2>&1 &
+driver=$!
+running() { hub workloads --node "$kvm" | grep -F -- e2e-sizing >/dev/null; }
+wait_for 120 running || {
+  cat "$jdir/driver.log"
+  hub workloads
+  fail "the CI job is not among the host's workloads"
+}
+hub workloads --node "$kvm"
+wait "$driver" || { cat "$jdir/driver.log"; fail "the CI job's driver failed"; }
+# sized: the 7d page lists the job's class: one job, measured.
+sized() {
+  hub_ui "/utilization?range=7d" | grep -qF -- \
+    '<tr><td>acme/web</td><td>e2e-sizing</td><td class="num">1</td><td class="num">1</td>'
+}
+# Its minute closes four heartbeats after its end.
+wait_for 150 sized || {
+  hub_ui "/utilization?range=7d" | grep -o '<h2>Job sizing.*' | sed 's#</section>.*##' || true
+  fail "the Utilization page does not list the CI job"
+}
+hub_ui "/utilization?range=7d" | grep -o '<h2>Job sizing.*' |
+  sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
+
+echo "PASS: heartbeats, workloads, usage, its history, placement waits and job sizing reach the hub"
