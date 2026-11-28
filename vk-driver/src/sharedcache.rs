@@ -1,6 +1,6 @@
 //! Shared caches: named caches in a content-addressed store of their own, which the guests
 //! of `vk dev` environments and of `vk run --shared-cache` reach through their registry
-//! proxy. `[dev.cache] shared` and `--shared-cache` select the names it serves ([`lend`]).
+//! proxy. `[dev.cache] shared` and `--shared-cache` select the names it serves (the run's `lend_shared_caches`).
 //!
 //! To the proxy, each shared cache is an area, as a CI job's namespace alias is: its name is
 //! the alias, its repositories those under `dev/<alias>`. Each run that asks for shared
@@ -62,11 +62,11 @@ pub fn flat_bindings(
 /// store of anything else before it is served or collected.
 const MARKER: &str = "vk-shared-cache";
 
-/// The store: `shared-cache` under the scratch base ([`crate::run::default_scratch_base`]),
+/// The store: `shared-cache` under the scratch base ([`crate::config::default_scratch_base`]),
 /// so `$XDG_CACHE_HOME/virtkit/shared-cache`, else `~/.cache/virtkit/shared-cache`, beside the
 /// build cache's default store. Everything in it can be rebuilt.
 pub fn store_root() -> Result<PathBuf> {
-    Ok(crate::run::default_scratch_base()
+    Ok(crate::config::default_scratch_base()
         .context("resolving the shared cache store dir")?
         .join("shared-cache"))
 }
@@ -160,34 +160,6 @@ pub fn refuse_guest_env<'a>(
              drop the shared caches"
         );
     }
-    Ok(())
-}
-
-/// Have `args`'s run serve the shared caches `aliases` names at `registry.vk` and advertise
-/// them in the guest's environment, which [`refuse_guest_env`] checks first.
-pub fn lend(
-    args: &mut crate::run::RunArgs,
-    aliases: &[String],
-    asked_as: &'static str,
-    what: &str,
-) -> Result<()> {
-    if aliases.is_empty() {
-        return Ok(());
-    }
-    for alias in aliases {
-        if let Err(why) = check_alias(alias) {
-            bail!("{asked_as} {alias:?} {why}");
-        }
-    }
-    refuse_guest_env(
-        aliases,
-        args.env.iter().map(|(name, _)| name.as_str()),
-        what,
-        asked_as,
-    )?;
-    let aliases = canonical(aliases);
-    args.env.extend(guest_env(&aliases));
-    args.registry_proxy = Some(crate::run::RegistryProxy::Areas { aliases, asked_as });
     Ok(())
 }
 
@@ -385,67 +357,11 @@ pub(crate) mod tests {
 
     #[test]
     fn the_store_is_a_cache() {
-        let homes = crate::dev::testutil::Homes::new("sharedcache-root");
+        let homes = vk_testchild::Homes::new("sharedcache-root");
         assert_eq!(
             store_root().unwrap(),
             homes.dir().join("XDG_CACHE_HOME/virtkit/shared-cache")
         );
-    }
-
-    #[test]
-    fn a_run_lent_areas_serves_them_and_names_them_to_its_guest() {
-        let lent = |aliases: &[&str], env: &[&str]| {
-            let mut args = crate::run::RunArgs {
-                env: env.iter().map(|n| (n.to_string(), "x".into())).collect(),
-                ..Default::default()
-            };
-            let aliases: Vec<String> = aliases.iter().map(|a| a.to_string()).collect();
-            lend(&mut args, &aliases, RUN_SHARED, "--env").map(|()| args)
-        };
-        // Without shared caches the caller owns the registry variables.
-        let args = lent(&[], &["VK_REGISTRY"]).unwrap();
-        assert_eq!(args.registry_proxy, None);
-        assert_eq!(args.env.len(), 1);
-
-        let args = lent(&["task-cache", "other", "task-cache"], &["X"]).unwrap();
-        assert_eq!(
-            args.registry_proxy,
-            Some(crate::run::RegistryProxy::Areas {
-                aliases: vec!["other".into(), "task-cache".into()],
-                asked_as: RUN_SHARED,
-            })
-        );
-        let names: Vec<&str> = args.env.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "X",
-                "VK_REGISTRY",
-                "VK_REGISTRY_CACHES",
-                "VK_REGISTRY_AREAS"
-            ]
-        );
-
-        let err = format!(
-            "{:#}",
-            lent(&["task-cache"], &["VK_REGISTRY_AREAS"]).err().unwrap()
-        );
-        assert!(
-            err.contains("--env sets VK_REGISTRY_AREAS, which --shared-cache sets"),
-            "{err}"
-        );
-        let err = format!(
-            "{:#}",
-            lent(&["task-cache"], &["VK_REGISTRY_CACHES"])
-                .err()
-                .unwrap()
-        );
-        assert!(
-            err.contains("--env sets VK_REGISTRY_CACHES, which --shared-cache sets"),
-            "{err}"
-        );
-        let err = format!("{:#}", lent(&["Bad"], &[]).err().unwrap());
-        assert!(err.starts_with("--shared-cache \"Bad\" is not"), "{err}");
     }
 
     #[test]
@@ -584,14 +500,14 @@ pub(crate) mod tests {
         const CHILD: &str = "VK_TEST_TASKCACHE_HTTP_PROXY";
         const NAME: &str =
             "sharedcache::tests::no_http_proxy_stands_between_the_proxy_and_the_store";
-        let Some(dir) = crate::dev::testutil::child_marker(CHILD).map(PathBuf::from) else {
-            let _guard = crate::dev::testutil::env_guard();
+        let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
+            let _guard = vk_testchild::env_guard();
             let dir = crate::testtmp::Scratch::dir("sharedcache-http-proxy");
             // A proxy nothing listens on: a request sent to it fails.
             let nowhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let proxy = format!("http://{}", nowhere.local_addr().unwrap());
             drop(nowhere);
-            let mut cmd = crate::dev::testutil::child_test(NAME);
+            let mut cmd = vk_testchild::child_test(NAME);
             for var in ["NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
                 cmd.env_remove(var);
             }
@@ -599,7 +515,7 @@ pub(crate) mod tests {
                 cmd.env(var, &proxy);
             }
             let output = cmd.env(CHILD, &*dir).output().unwrap();
-            crate::dev::testutil::ran_alone(NAME, &output);
+            vk_testchild::ran_alone(NAME, &output);
             return;
         };
         let _ = rustls::crypto::ring::default_provider().install_default();

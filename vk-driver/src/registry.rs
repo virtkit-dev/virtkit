@@ -3721,7 +3721,7 @@ fn acquire_once(
 /// acquisition fails/times out — the caller then builds uncoordinated. Blocks until
 /// acquired or [`BUILD_LOCK_WAIT`].
 ///
-/// The lock records this job's identity (`jobctx::job_identity`) as the holder, so a
+/// The lock records this job's identity (`vk_host::jobid::job_identity`) as the holder, so a
 /// peer waiting on the same key can name who owns the build. When the first (non-blocking)
 /// attempt finds the key already held, `on_wait` is called once with that holder's identity
 /// before parking — the caller uses it to show a "waiting for a concurrent build" message.
@@ -3754,7 +3754,7 @@ pub fn build_lock_waiting(
         base: lock_base(rg)?,
         http: http_client(rg).ok()?,
     });
-    let identity = crate::jobctx::job_identity();
+    let identity = vk_host::jobid::job_identity();
 
     // Try once without blocking; on contention, name the holder before we park on the wait.
     let held = match acquire_once(&locks, key, &identity, Duration::ZERO) {
@@ -3854,7 +3854,7 @@ fn local_build_lock(
     let addr = vk_registry::lock::HostLocks::new(root)
         .and_then(|locks| locks.addr(key))
         .ok()?;
-    let identity = crate::jobctx::job_identity();
+    let identity = vk_host::jobid::job_identity();
     // SAFETY: geteuid(2) has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
     let deadline = std::time::Instant::now() + wait;
@@ -3929,7 +3929,7 @@ fn memo_pipeline(whose: Whose) -> Option<Option<String>> {
     match whose {
         Whose::Job => Some(None),
         Whose::Node => None,
-        Whose::Own | Whose::Nobody => crate::jobctx::pipeline_identity().map(Some),
+        Whose::Own | Whose::Nobody => vk_host::jobid::pipeline_identity().map(Some),
     }
 }
 
@@ -7377,12 +7377,12 @@ pub(crate) mod tests {
         // In a process of its own: a child another test forks keeps a copy of a lock's
         // socket until it execs, and nothing unbinds a socket before then.
         const CHILD: &str = "VK_TEST_LOCAL_BUILD_LOCK";
-        let Some(root) = crate::dev::testutil::child_marker(CHILD).map(PathBuf::from) else {
+        let Some(root) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
             let root = std::env::temp_dir().join(format!(
                 "virtkit-test-local-build-lock-{}",
                 std::process::id()
             ));
-            crate::dev::testutil::in_child(
+            vk_testchild::in_child(
                 "registry::tests::a_local_stores_build_lock_is_shared_on_the_host",
                 CHILD,
                 &root,
@@ -7390,7 +7390,7 @@ pub(crate) mod tests {
             return;
         };
         let rg = local_registry(&root);
-        let me = crate::jobctx::job_identity();
+        let me = vk_host::jobid::job_identity();
         let poll = Duration::from_millis(10);
         let soon = Duration::from_secs(10);
         let mut waits: Vec<String> = Vec::new();

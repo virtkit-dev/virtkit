@@ -376,7 +376,7 @@ fn run_args(
         "`exec-env`",
         crate::sharedcache::DEV_SHARED,
     )?;
-    crate::sharedcache::lend(
+    crate::run::lend_shared_caches(
         &mut args,
         &plan.cache.shared,
         crate::sharedcache::DEV_SHARED,

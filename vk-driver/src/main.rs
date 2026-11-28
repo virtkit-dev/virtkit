@@ -22,6 +22,7 @@ mod atop_attach;
 mod autogc;
 mod bootdisk;
 mod build;
+mod cachedest;
 mod check;
 mod compose;
 mod console;
@@ -4677,7 +4678,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             detach_log: detach_log.clone(),
             command: command.clone(),
         };
-        if let Err(e) = sharedcache::lend(
+        if let Err(e) = run::lend_shared_caches(
             &mut args,
             shared_cache,
             sharedcache::RUN_SHARED,
@@ -7880,7 +7881,7 @@ mod tests {
             "{report}"
         );
         assert_eq!(run::cache_root(&pinned_state).unwrap(), data);
-        let store = build::cache_repo(None).unwrap().unwrap();
+        let store = cachedest::cache_repo(None).unwrap().unwrap();
         assert_eq!(PathBuf::from(store), data.join("registry"));
         for tier in ["registry", "docker", "build"] {
             assert!(

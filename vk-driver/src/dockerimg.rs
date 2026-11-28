@@ -157,7 +157,7 @@ fn relay_target(cfg: &Config) -> Option<(String, Relay<'_>)> {
             .filter(|h| registry_host_name(h))
             .map(str::to_string)
     };
-    if let Some(repo) = crate::build::cache_repo(cfg.build.cache_registry.as_deref())
+    if let Some(repo) = crate::cachedest::cache_repo(cfg.build.cache_registry.as_deref())
         .ok()
         .flatten()
         && let Some(host) = host_of(&repo)
@@ -710,7 +710,7 @@ mod tests {
     /// and working that out never fails — an image is pulled either way.
     #[test]
     fn the_relay_target_prefers_the_build_cache_registry() {
-        let _homes = crate::dev::testutil::Homes::new("relay-target");
+        let _homes = vk_testchild::Homes::new("relay-target");
         let cfg = |cache: Option<&str>, registry: Option<&str>| Config {
             build: crate::config::Build {
                 cache_registry: cache.map(String::from),

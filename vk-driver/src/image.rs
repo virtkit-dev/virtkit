@@ -28,6 +28,10 @@ use crate::config::Config;
 use vk_hub_proto::dispatch::Activity;
 use vk_registry::hostlock;
 
+/// Build-tier qcow2 image holding the unit's ext4, beside its `.json` config sidecar.
+/// Idle GC also recognizes legacy `runner.ext4` entries.
+pub const UNIT_IMAGE: &str = "runner.qcow2";
+
 /// The boot flavour recorded per cached bundle (`boot.kind`), so a cache hit
 /// — which skips the pull/build — still knows how to boot it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +169,7 @@ fn pull_lock_addr(dir: &Path) -> std::io::Result<SocketAddr> {
     hostlock::addr("virtkit-pull", dir.as_os_str().as_bytes())
 }
 
-/// A held pull lock. It answers waiters with `jobctx::job_identity()` until dropped.
+/// A held pull lock. It answers waiters with `vk_host::jobid::job_identity()` until dropped.
 pub(crate) struct PullLock {
     /// The activity set by [`PullLock::report`]. Declared before `_held` so it is withdrawn
     /// before the lock is let go.
@@ -193,7 +197,7 @@ pub(crate) fn acquire_pull_lock(
 ) -> Result<PullLock> {
     // Off a terminal (a job log) nothing else shows the wait is still on; a terminal has the
     // first line and the dashboard to come.
-    let beat = crate::build::plain_progress().then_some(crate::build::HEARTBEAT);
+    let beat = vk_host::progress::plain_progress().then_some(vk_host::progress::HEARTBEAT);
     acquire_pull_lock_with(
         dir,
         verb,
@@ -238,7 +242,7 @@ fn pull_lock_held(dir: &Path) -> bool {
 /// answers waiters as a waited-for lock does, so they wait for it rather than give up.
 fn try_acquire_pull_lock(dir: &Path) -> Option<PullLock> {
     let addr = pull_lock_addr(dir).ok()?;
-    let held = hostlock::try_acquire(&addr, &crate::jobctx::job_identity()).ok()??;
+    let held = hostlock::try_acquire(&addr, &vk_host::jobid::job_identity()).ok()??;
     Some(pull_lock(held, crate::activity::sink()))
 }
 
@@ -255,7 +259,7 @@ fn acquire_pull_lock_with(
     sink: Arc<crate::activity::Sink>,
 ) -> Result<PullLock> {
     let addr = pull_lock_addr(dir)?;
-    let identity = crate::jobctx::job_identity();
+    let identity = vk_host::jobid::job_identity();
     // Said while it waits, and over when the wait is, the lock taken or not.
     let mut waiting: Option<crate::activity::Said> = None;
     // The holder it was last said to wait for.
@@ -303,7 +307,7 @@ fn acquire_pull_lock_with(
                     if beat.due(waited) {
                         crate::quiet::note!(
                             "virtkit: still waiting for the concurrent {verb} of {name}, {}",
-                            crate::build::fmt_wait(waited)
+                            vk_host::progress::fmt_wait(waited)
                         );
                     }
                 } else {
@@ -497,7 +501,7 @@ fn remove_base(base: &Path) -> Result<u64> {
     let mut bytes = 0u64;
     // SAFETY: geteuid(2) has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    for image in ["runner.ext4", crate::ensure::UNIT_IMAGE] {
+    for image in ["runner.ext4", UNIT_IMAGE] {
         let image = std::ffi::OsStr::new(image);
         // Another user's is left to the tree removal, which reports it.
         let Some(st) = stat_in(dir.as_fd(), image).filter(|st| st.st_uid == me) else {
@@ -848,7 +852,7 @@ pub(crate) fn remembered_bases(dir: &Path, key: &Path) -> Vec<PathBuf> {
 /// marker; a `.tmp`'s own cleanup is [`sweep_orphaned_build_tmp`]'s job, not this walk's.
 /// A promoted image: pulled-tier `runner.ext4` or the current or legacy build-tier name.
 fn is_base_dir(dir: &Path) -> bool {
-    dir.join("runner.ext4").is_file() || dir.join(crate::ensure::UNIT_IMAGE).is_file()
+    dir.join("runner.ext4").is_file() || dir.join(UNIT_IMAGE).is_file()
 }
 
 fn base_dirs(root: &Path) -> Vec<PathBuf> {
@@ -1257,12 +1261,10 @@ pub(crate) fn last_changed(dir: &std::fs::File) -> Option<std::time::SystemTime>
 
 /// Whether the open dir `dir` is a promoted base, by [`is_base_dir`]'s test.
 fn holds_base(dir: &std::os::fd::OwnedFd) -> bool {
-    ["runner.ext4", crate::ensure::UNIT_IMAGE]
-        .iter()
-        .any(|name| {
-            stat_in(std::os::fd::AsFd::as_fd(dir), std::ffi::OsStr::new(name))
-                .is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG)
-        })
+    ["runner.ext4", UNIT_IMAGE].iter().any(|name| {
+        stat_in(std::os::fd::AsFd::as_fd(dir), std::ffi::OsStr::new(name))
+            .is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG)
+    })
 }
 
 /// The name a pull stages a chunk under before renaming it onto its digest: the digest,
@@ -1405,6 +1407,14 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicBool;
 
+    /// Where a test's activity sink writes, in the dir it names.
+    const ACTIVITY: &str = "activity.json";
+
+    /// What the sink last said in `dir`.
+    fn read_activity(dir: &Path) -> Option<Activity> {
+        serde_json::from_slice(&std::fs::read(dir.join(ACTIVITY)).ok()?).ok()
+    }
+
     /// Exactly `sha256:` and 64 lowercase hex digits names a file; every other spelling fails
     /// rather than being stripped down to one that would.
     #[test]
@@ -1457,14 +1467,10 @@ mod tests {
         // In a process of its own: a child another test forks keeps a copy of the lock's
         // socket until it execs, and nothing unbinds a socket before then.
         const CHILD: &str = "VK_TEST_PULL_LOCK_DIR";
-        let Some(dir) = crate::dev::testutil::child_marker(CHILD).map(PathBuf::from) else {
+        let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
             let dir =
                 std::env::temp_dir().join(format!("virtkit-test-pull-lock-{}", std::process::id()));
-            crate::dev::testutil::in_child(
-                "image::tests::pull_lock_excludes_and_releases",
-                CHILD,
-                &dir,
-            );
+            vk_testchild::in_child("image::tests::pull_lock_excludes_and_releases", CHILD, &dir);
             return;
         };
         let addr = pull_lock_addr(&dir).unwrap();
@@ -1507,8 +1513,7 @@ mod tests {
             std::env::temp_dir().join(format!("virtkit-test-full-said-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&said);
         std::fs::create_dir_all(&said).unwrap();
-        let sink =
-            crate::activity::Sink::new(Some(said.join(crate::node::jobs::journal::ACTIVITY)));
+        let sink = crate::activity::Sink::new(Some(said.join(ACTIVITY)));
         let _outer = sink.say(Activity::Other);
         let err = acquire_pull_lock_with(
             &dir,
@@ -1523,10 +1528,7 @@ mod tests {
         .expect("a holder that never answers is refused")
         .to_string();
         assert!(err.contains("does not answer"), "{err}");
-        assert_eq!(
-            crate::node::jobs::journal::read_activity(&said),
-            Some(Activity::Other)
-        );
+        assert_eq!(read_activity(&said), Some(Activity::Other));
         let _ = std::fs::remove_dir_all(&said);
         drop((held, squatter));
     }
@@ -1550,19 +1552,19 @@ mod tests {
         const CHILD: &str = "VK_TEST_PULL_WAITED_OUT";
         const NAME: &str = "image::tests::a_lock_taken_without_waiting_is_waited_out";
         const JOB: &str = "https://ci.example/job/7";
-        let Some(dir) = crate::dev::testutil::child_marker(CHILD).map(PathBuf::from) else {
-            let _guard = crate::dev::testutil::env_guard();
+        let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
+            let _guard = vk_testchild::env_guard();
             let dir = std::env::temp_dir()
                 .join(format!("virtkit-test-waited-out-{}", std::process::id()));
-            let output = crate::dev::testutil::child_test(NAME)
+            let output = vk_testchild::child_test(NAME)
                 .env(CHILD, &dir)
                 .env("CUSTOM_ENV_CI_JOB_URL", JOB)
                 .output()
                 .unwrap();
-            crate::dev::testutil::ran_alone(NAME, &output);
+            vk_testchild::ran_alone(NAME, &output);
             return;
         };
-        assert_eq!(crate::jobctx::job_identity(), JOB);
+        assert_eq!(vk_host::jobid::job_identity(), JOB);
         let held = try_acquire_pull_lock(&dir).expect("a free lock is taken");
         assert!(try_acquire_pull_lock(&dir).is_none(), "a held lock is not");
         let addr = pull_lock_addr(&dir).unwrap();
@@ -1610,14 +1612,13 @@ mod tests {
     /// nothing leaves it unchanged.
     #[test]
     fn a_wait_is_said_until_the_lock_is_taken() {
-        use crate::node::jobs::journal::{ACTIVITY, read_activity};
         // Isolate the listener so a sibling fork cannot keep its address bound and
         // unanswered when the waiter tries to claim it.
         const CHILD: &str = "VK_TEST_PULL_WAIT_SAID";
-        let Some(root) = crate::dev::testutil::child_marker(CHILD).map(PathBuf::from) else {
+        let Some(root) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
             let root =
                 std::env::temp_dir().join(format!("virtkit-test-wait-said-{}", std::process::id()));
-            crate::dev::testutil::in_child(
+            vk_testchild::in_child(
                 "image::tests::a_wait_is_said_until_the_lock_is_taken",
                 CHILD,
                 &root,
@@ -1738,10 +1739,10 @@ mod tests {
     fn pull_lock_answers_holder_identity_then_releases() {
         // In a process of its own, for the reason `pull_lock_excludes_and_releases` gives.
         const CHILD: &str = "VK_TEST_PULL_HOLDER_DIR";
-        let Some(dir) = crate::dev::testutil::child_marker(CHILD).map(PathBuf::from) else {
+        let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
             let dir =
                 std::env::temp_dir().join(format!("virtkit-test-holder-{}", std::process::id()));
-            crate::dev::testutil::in_child(
+            vk_testchild::in_child(
                 "image::tests::pull_lock_answers_holder_identity_then_releases",
                 CHILD,
                 &dir,
@@ -1795,12 +1796,13 @@ mod tests {
         // Isolate the immediate post-release sweep from forks that could inherit the socket.
         // The variable selects the child branch. The child creates its own sweep root.
         const CHILD: &str = "VK_TEST_SWEEP_TMP_ROOT";
-        if crate::dev::testutil::child_marker(CHILD).is_none() {
-            let t = crate::dev::testutil::scratch("sweep-tmp-parent");
-            crate::dev::testutil::in_child(
+        if vk_testchild::child_marker(CHILD).is_none() {
+            let t =
+                crate::testtmp::Scratch::dir(format!("vk-sweep-tmp-parent-{}", std::process::id()));
+            vk_testchild::in_child(
                 "image::tests::sweep_orphaned_build_tmp_reclaims_only_dead_staging_dirs",
                 CHILD,
-                &t.0,
+                &t,
             );
             return;
         }

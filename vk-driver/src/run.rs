@@ -415,7 +415,7 @@ pub enum RegistryProxy {
     Upstream(String),
     /// The shared cache store ([`crate::sharedcache`]), its proxy confined to the shared
     /// caches these aliases name. `asked_as` names the flag or config key that asked for
-    /// them, for diagnostics ([`crate::sharedcache::lend`]).
+    /// them, for diagnostics ([`lend_shared_caches`]).
     Areas {
         aliases: Vec<String>,
         asked_as: &'static str,
@@ -6593,12 +6593,98 @@ impl Drop for VmSession {
     }
 }
 
+/// Have `args`'s run serve the shared caches `aliases` names at `registry.vk` and advertise
+/// them in the guest's environment, which [`crate::sharedcache::refuse_guest_env`] checks
+/// first.
+pub(crate) fn lend_shared_caches(
+    args: &mut RunArgs,
+    aliases: &[String],
+    asked_as: &'static str,
+    what: &str,
+) -> Result<()> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    for alias in aliases {
+        if let Err(why) = crate::sharedcache::check_alias(alias) {
+            bail!("{asked_as} {alias:?} {why}");
+        }
+    }
+    crate::sharedcache::refuse_guest_env(
+        aliases,
+        args.env.iter().map(|(name, _)| name.as_str()),
+        what,
+        asked_as,
+    )?;
+    let aliases = crate::sharedcache::canonical(aliases);
+    args.env.extend(crate::sharedcache::guest_env(&aliases));
+    args.registry_proxy = Some(RegistryProxy::Areas { aliases, asked_as });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use vk_core::messages::CmdResult;
 
     /// A run's variables win over every copy of the name an image lists, keeping the first
     /// copy's place.
+    #[test]
+    fn a_run_lent_areas_serves_them_and_names_them_to_its_guest() {
+        let lent = |aliases: &[&str], env: &[&str]| {
+            let mut args = RunArgs {
+                env: env.iter().map(|n| (n.to_string(), "x".into())).collect(),
+                ..Default::default()
+            };
+            let aliases: Vec<String> = aliases.iter().map(|a| a.to_string()).collect();
+            lend_shared_caches(&mut args, &aliases, crate::sharedcache::RUN_SHARED, "--env")
+                .map(|()| args)
+        };
+        // Without shared caches the caller owns the registry variables.
+        let args = lent(&[], &["VK_REGISTRY"]).unwrap();
+        assert_eq!(args.registry_proxy, None);
+        assert_eq!(args.env.len(), 1);
+
+        let args = lent(&["task-cache", "other", "task-cache"], &["X"]).unwrap();
+        assert_eq!(
+            args.registry_proxy,
+            Some(RegistryProxy::Areas {
+                aliases: vec!["other".into(), "task-cache".into()],
+                asked_as: crate::sharedcache::RUN_SHARED,
+            })
+        );
+        let names: Vec<&str> = args.env.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "X",
+                "VK_REGISTRY",
+                "VK_REGISTRY_CACHES",
+                "VK_REGISTRY_AREAS"
+            ]
+        );
+
+        let err = format!(
+            "{:#}",
+            lent(&["task-cache"], &["VK_REGISTRY_AREAS"]).err().unwrap()
+        );
+        assert!(
+            err.contains("--env sets VK_REGISTRY_AREAS, which --shared-cache sets"),
+            "{err}"
+        );
+        let err = format!(
+            "{:#}",
+            lent(&["task-cache"], &["VK_REGISTRY_CACHES"])
+                .err()
+                .unwrap()
+        );
+        assert!(
+            err.contains("--env sets VK_REGISTRY_CACHES, which --shared-cache sets"),
+            "{err}"
+        );
+        let err = format!("{:#}", lent(&["Bad"], &[]).err().unwrap());
+        assert!(err.starts_with("--shared-cache \"Bad\" is not"), "{err}");
+    }
+
     #[test]
     fn a_run_variable_replaces_every_image_copy() {
         let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
@@ -7529,7 +7615,7 @@ mod tests {
         args.cache = crate::build::CacheOpts {
             registry: Some("registry.example/cache".into()),
             insecure: true,
-            auth: crate::build::CacheAuth {
+            auth: crate::cachedest::CacheAuth {
                 username: "ci".into(),
                 password_file: Some("/etc/vk/pass".into()),
                 ..Default::default()
@@ -7540,15 +7626,16 @@ mod tests {
 
         // Destination and credentials together. Taking one and defaulting the other sends an
         // authenticated host at a gated registry anonymously, and every build there misses.
-        let carried = |registry: Option<&str>, insecure: bool, auth: &crate::build::CacheAuth| {
-            assert_eq!(registry, Some("registry.example/cache"));
-            assert!(insecure);
-            assert_eq!(auth.username, "ci");
-            assert_eq!(
-                auth.password_file.as_deref(),
-                Some(Path::new("/etc/vk/pass"))
-            );
-        };
+        let carried =
+            |registry: Option<&str>, insecure: bool, auth: &crate::cachedest::CacheAuth| {
+                assert_eq!(registry, Some("registry.example/cache"));
+                assert!(insecure);
+                assert_eq!(auth.username, "ci");
+                assert_eq!(
+                    auth.password_file.as_deref(),
+                    Some(Path::new("/etc/vk/pass"))
+                );
+            };
         let o = dockerfile_build_options(&args, kernel, agent, PathBuf::from("/root.ext4"), None);
         carried(
             o.cache.configured().registry.as_deref(),

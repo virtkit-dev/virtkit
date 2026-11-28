@@ -146,10 +146,10 @@ impl Creds {
     /// What `[build]`'s `cache_*` keys name, for the vk-registry a runner is handed as its
     /// build cache — also the first server a job image that nothing routes is offered to. A
     /// cache on the registry the node's hub names, naming no credential, gets the node's own
-    /// access there, as [`crate::build::cache_registry`] gives it.
+    /// access there, as [`crate::cachedest::cache_registry`] gives it.
     pub fn from_build_cache(b: &Build) -> Result<Creds> {
-        let cache = crate::build::CacheOpts::from_config(b);
-        if let Some(rg) = crate::build::cache_registry(&cache)?
+        let cache = crate::cachedest::CacheOpts::from_config(b);
+        if let Some(rg) = crate::cachedest::cache_registry(&cache)?
             && rg.node_access.is_some()
         {
             return Creds::from_registry(&rg);

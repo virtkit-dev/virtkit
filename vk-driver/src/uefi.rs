@@ -1578,7 +1578,7 @@ mod tests {
         );
         // Shared caches are refused as asked for, not as the variables they set.
         let mut args = RunArgs::default();
-        crate::sharedcache::lend(
+        crate::run::lend_shared_caches(
             &mut args,
             &["task-cache".into()],
             crate::sharedcache::RUN_SHARED,

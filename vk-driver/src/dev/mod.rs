@@ -149,34 +149,17 @@ pub(crate) mod testutil {
         child_marker, child_test, env_guard, in_child, mark_child, ran_alone, runs_only,
     };
 
-    /// Isolates VM lookups with an empty name index and registry. Holds [`env_guard`]
-    /// until the original environment has been restored.
-    pub(crate) struct Homes {
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        // Dropped after `drop` has put the variables back: the directory, then the guard.
-        dir: TmpDir,
-        _env: std::sync::MutexGuard<'static, ()>,
-    }
+    /// Isolates VM lookups with an empty name index and registry: [`vk_testchild::Homes`],
+    /// which can name a state dir in that index.
+    pub(crate) struct Homes(vk_testchild::Homes);
 
     impl Homes {
         pub(crate) fn new(tag: &str) -> Homes {
-            let env = env_guard();
-            let dir = scratch(tag);
-            let vars = ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"];
-            let saved = vars.map(|v| (v, std::env::var_os(v))).to_vec();
-            for v in vars {
-                // SAFETY: serialized by env_guard, put back on drop.
-                unsafe { std::env::set_var(v, dir.0.join(v)) };
-            }
-            Homes {
-                saved,
-                dir,
-                _env: env,
-            }
+            Homes(vk_testchild::Homes::new(tag))
         }
 
         pub(crate) fn dir(&self) -> &Path {
-            &self.dir.0
+            self.0.dir()
         }
 
         /// Name `state` `name` in this index.
@@ -185,18 +168,6 @@ pub(crate) mod testutil {
                 .unwrap()
                 .claim_exact(state, name)
                 .unwrap();
-        }
-    }
-
-    impl Drop for Homes {
-        fn drop(&mut self) {
-            for (v, val) in &self.saved {
-                // SAFETY: still under env_guard, which is released after this.
-                match val {
-                    Some(val) => unsafe { std::env::set_var(v, val) },
-                    None => unsafe { std::env::remove_var(v) },
-                }
-            }
         }
     }
 

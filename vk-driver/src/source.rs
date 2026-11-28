@@ -8,6 +8,26 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
+/// The runtime-config sidecar path for a built ext4: `<out>.json` (appended, so
+/// `svc.ext4` maps to `svc.ext4.json`).
+pub fn config_sidecar(out: &Path) -> PathBuf {
+    let mut s = out.as_os_str().to_os_string();
+    s.push(".json");
+    PathBuf::from(s)
+}
+
+/// The runtime config a build published beside `image` (its [`config_sidecar`]). The build
+/// tier writes the two together, so a missing or unparsable sidecar is a broken entry, not an
+/// image without config.
+pub fn read_config_sidecar(image: &Path) -> Result<vk_core::runcfg::RunConfig> {
+    let sidecar = config_sidecar(image);
+    vk_core::runcfg::RunConfig::from_json(
+        &std::fs::read_to_string(&sidecar)
+            .with_context(|| format!("reading {}", sidecar.display()))?,
+    )
+    .with_context(|| format!("parsing {}", sidecar.display()))
+}
+
 pub enum Source {
     /// `docker export` a local (already pulled) image — needs the docker daemon.
     Docker { docker: PathBuf, image: String },
@@ -129,7 +149,7 @@ pub async fn oci_flatten(
             )
         })
         .await?;
-    let sidecar = crate::build::config_sidecar(out);
+    let sidecar = config_sidecar(out);
     std::fs::write(&sidecar, config.to_json())
         .with_context(|| format!("writing {}", sidecar.display()))?;
     Ok(config)

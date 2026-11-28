@@ -1392,6 +1392,23 @@ impl Default for Net {
     }
 }
 
+/// Default base for a run's launch scratch: `$XDG_CACHE_HOME/virtkit`, else
+/// `~/.cache/virtkit`. Deliberately NOT `std::env::temp_dir()`: that is often a small
+/// RAM-backed tmpfs (e.g. a 16 GiB `/tmp`), and a `-f` build writes its stage ext4s and the
+/// assembled `root.ext4` here — a large build would exhaust the tmpfs (ENOSPC) while the
+/// real disk sits idle. Launch scratch is regenerable and removed on drop. `--state-dir`
+/// overrides the base. The short `launch-<pid>` leaf leaves more of the 108-byte AF_UNIX
+/// `sun_path` field for the base and socket name.
+/// Shared with the build path (`build_units`), which anchors a cache-only build's scratch
+/// here for the same reason.
+pub fn default_scratch_base() -> Result<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("virtkit"));
+    }
+    let home = std::env::var_os("HOME").context("neither XDG_CACHE_HOME nor HOME is set")?;
+    Ok(PathBuf::from(home).join(".cache/virtkit"))
+}
+
 /// The user-level config path: `$XDG_CONFIG_HOME/virtkit/config.toml`, else
 /// `~/.config/virtkit/config.toml`. None when neither XDG_CONFIG_HOME nor HOME
 /// is set (a bare service environment) — the system path still applies then.

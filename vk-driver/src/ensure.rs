@@ -150,9 +150,7 @@ pub fn ensure_unit_build(
     Ok(())
 }
 
-/// Build-tier qcow2 image holding the unit's ext4, beside its `.json` config sidecar.
-/// Idle GC also recognizes legacy `runner.ext4` entries.
-pub const UNIT_IMAGE: &str = "runner.qcow2";
+pub use crate::image::UNIT_IMAGE;
 
 /// The build-tier directory for a `build:` stage: `<state_dir>/build/<uuid>/`, named by the
 /// stage's content fingerprint (the same value stamped into the ext4), so an identical stage —
