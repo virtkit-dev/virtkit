@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The hub's lane editor shows eligible nodes above separate tables for pools and individual
+  nodes. Each table shows which nodes belong to which pools. The project list appears only
+  for lanes restricted to selected projects.
+
 ## [0.118.3] - 2026-11-29
 
 ### Changed

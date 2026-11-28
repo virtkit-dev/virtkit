@@ -445,9 +445,22 @@ form.wide details > div { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s
 /* The egress rule editor: each phase an explicit choice, its lists beside it. */
 form.rule fieldset { flex-basis: 100%; align-items: flex-start; }
 form.rule textarea { display: block; min-width: 18rem; font-family: var(--mono); font-size: 12.5px; }
-/* Node and pool pickers: a long label wraps rather than overflow. */
+/* Long labels wrap in lane fields and node pickers. */
 form.wide fieldset.pick label { overflow-wrap: anywhere; }
 form.wide fieldset.pick input[type="text"] { min-width: 0; width: 10rem; }
+/* Lane tables and notes each take a full row. */
+form.wide fieldset.pick > :is(table, details, p, div.row) { flex-basis: 100%; margin: 0; }
+form.wide fieldset.pick div.row { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); align-items: center; }
+form.wide fieldset.pick table.grid td { padding-top: var(--s1); padding-bottom: var(--s1); }
+form.wide fieldset.pick table.grid td:first-child { width: 1%; white-space: normal; }
+form.wide fieldset.pick table.grid td:first-child label { min-width: 10rem; max-width: 20rem; }
+form.wide fieldset.pick details > table { margin: var(--s2) 0 0; }
+form.wide fieldset.pick table.grid td.sub { white-space: normal; overflow-wrap: anywhere; }
+form.wide fieldset.pick table.grid label { color: var(--fg); }
+form.wide fieldset.targets #runs-on { font-weight: 600; }
+form.wide fieldset.targets #runs-on:not(.bad) { color: var(--ok); }
+/* Projects are listed only while "Only those ticked" is chosen. */
+form.wide fieldset.projects:has(input[name="projects"][value="any"]:checked) .listed { display: none; }
 /* A runner's picker, open in its row, wraps within a readable width. */
 td details.targets { white-space: normal; max-width: 36rem; }
 /* The capacity policy's editors: numbers sized to them, lists a full row each. */

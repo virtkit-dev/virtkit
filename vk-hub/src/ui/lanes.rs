@@ -180,13 +180,6 @@ impl Known {
         })
     }
 
-    fn project_path(&self, gitlab: &str, id: u64) -> Option<&str> {
-        (self.projects.iter())
-            .find(|p| p.gitlab == gitlab && p.id == id)
-            .map(|p| p.row.path.as_str())
-            .filter(|p| !p.is_empty())
-    }
-
     /// Lane `id` as its row reads: "Runner 42 app-main", "API key ci-bot", "Other API keys".
     fn label(&self, id: &LaneId) -> String {
         match id {
@@ -217,8 +210,7 @@ impl Known {
         }
         (projects.iter())
             .map(|p| {
-                let name = self
-                    .project_path(&p.gitlab, p.id)
+                let name = project_path(&self.projects, &p.gitlab, p.id)
                     .map_or_else(|| p.id.to_string(), str::to_owned);
                 match &p.branches {
                     None => format!("{name} · all"),
@@ -228,6 +220,14 @@ impl Known {
             .collect::<Vec<_>>()
             .join("; ")
     }
+}
+
+/// Nonempty project path for this GitLab instance and project ID, if known.
+fn project_path<'a>(projects: &'a [ProjectView], gitlab: &str, id: u64) -> Option<&'a str> {
+    (projects.iter())
+        .find(|p| p.gitlab == gitlab && p.id == id)
+        .map(|p| p.row.path.as_str())
+        .filter(|p| !p.is_empty())
 }
 
 /// Lane `id` as a query or form names it: `runner/<gitlab>/<id>`, `key/<principal>` or
@@ -463,10 +463,39 @@ fn edit_page(
     let lane = existing.cloned().unwrap_or_else(|| Lane::new(id));
     h.raw("<h1>").text(title).raw("</h1>");
     if existing.is_none() {
-        h.raw("<p class=\"sub\">No lane yet: saving adds it.</p>");
+        h.raw("<p class=\"sub\"><strong>No lane yet:</strong> ");
+        if lane.runner.is_some() {
+            h.raw("this runner gets no job until one is saved.</p>");
+        } else {
+            h.raw("saving adds it.</p>");
+        }
     }
     edit_form(h, auth, SAVE, digest);
     hidden(h, "lane", lane_param(id));
+    share_picker(h, &lane);
+    targets_picker(h, &known.nodes, &lane);
+    if let LaneId::Runner { gitlab, .. } = id {
+        projects_picker(h, gitlab, &lane, &known.projects);
+    }
+    h.raw("<div class=\"actions\"><button class=\"primary\">Save</button></div></form>");
+    if existing.is_some() {
+        match id {
+            LaneId::Runner { .. } => {
+                let fields = [("lane", lane_param(id))];
+                button_form(h, auth, UNMAP, digest, &fields, "Unmap");
+            }
+            LaneId::Key(_) => {
+                let fields = [("lane", lane_param(id))];
+                button_form(h, auth, REMOVE, digest, &fields, "Remove");
+            }
+            LaneId::Default => {}
+        }
+    }
+    h.raw("<p><a href=\"").raw(PATH).raw("\">Back</a></p>");
+}
+
+fn share_picker(h: &mut Html, lane: &Lane) {
+    h.raw("<fieldset class=\"pick\"><legend>Share</legend><div class=\"row\">");
     if lane.runner.is_some() {
         h.raw("<label>Class <select name=\"class\">");
         for class in [Class::Normal, Class::Production] {
@@ -488,64 +517,50 @@ fn edit_page(
     if let Some(max) = lane.max_slots {
         h.text(max);
     }
-    h.raw("\"></label>");
-    targets_picker(h, &known.nodes, &lane);
-    if let LaneId::Runner { gitlab, .. } = id {
-        projects_picker(h, gitlab, &lane, known);
+    h.raw("\"></label></div><p class=\"sub\">");
+    if lane.runner.is_some() {
+        h.raw("A production lane may use the production headroom and must list its ")
+            .raw("projects, each with its branches. ");
     }
-    h.raw("<button>Save</button></form>");
-    if existing.is_some() {
-        match id {
-            LaneId::Runner { .. } => {
-                let fields = [("lane", lane_param(id))];
-                button_form(h, auth, UNMAP, digest, &fields, "Unmap");
-            }
-            LaneId::Key(_) => {
-                let fields = [("lane", lane_param(id))];
-                button_form(h, auth, REMOVE, digest, &fields, "Remove");
-            }
-            LaneId::Default => {}
-        }
-    }
-    h.raw("<p><a href=\"").raw(PATH).raw("\">Back</a></p>");
+    h.raw("Lanes waiting for slots get them in proportion to their weight; max slots caps ")
+        .raw("what this one holds at once.</p></fieldset>");
 }
 
-/// A runner lane's projects: any, or those ticked, each with its branches.
-fn projects_picker(h: &mut Html, gitlab: &str, lane: &Lane, known: &Known) {
+/// The runner's project and branch filters. The listed table is hidden for "Any project"
+/// in `ui.css`.
+fn projects_picker(h: &mut Html, gitlab: &str, lane: &Lane, projects: &[ProjectView]) {
     let listed = lane.projects.as_ref();
-    h.raw("<fieldset class=\"pick\"><legend>Projects</legend><label><input type=\"radio\" ")
-        .raw("name=\"projects\" value=\"any\"")
+    h.raw("<fieldset class=\"pick projects\"><legend>Projects</legend><div class=\"row\">")
+        .raw("<label><input type=\"radio\" name=\"projects\" value=\"any\"")
         .raw(if listed.is_none() { " checked" } else { "" })
         .raw("> Any project</label><label><input type=\"radio\" name=\"projects\" ")
         .raw("value=\"listed\"")
         .raw(if listed.is_some() { " checked" } else { "" })
-        .raw("> Only those ticked</label><table class=\"grid\"><thead><tr><th></th>")
+        .raw("> Only those ticked</label></div><table class=\"grid listed\"><thead><tr>")
         .raw("<th>project</th><th>branches</th></tr></thead><tbody>");
     let mut rows: Vec<(u64, Option<&LaneProject>)> = (listed.into_iter().flatten())
         .map(|p| (p.id, Some(p)))
         .collect();
-    for p in known.projects.iter().filter(|p| p.gitlab == gitlab) {
+    for p in projects.iter().filter(|p| p.gitlab == gitlab) {
         if rows.iter().all(|(id, _)| *id != p.id) {
             rows.push((p.id, None));
         }
     }
     for (id, project) in rows {
-        h.raw("<tr><td><input type=\"checkbox\" name=\"project\" value=\"")
+        h.raw("<tr><td><label><input type=\"checkbox\" name=\"project\" value=\"")
             .text(id)
             .raw(if project.is_some() {
                 "\" checked"
             } else {
                 "\""
             })
-            .raw(" aria-label=\"Project ")
-            .text(id)
-            .raw("\"></td><td>")
-            .text(known.project_path(gitlab, id).unwrap_or(""))
+            .raw("> ")
+            .text(project_path(projects, gitlab, id).unwrap_or(""))
             .raw(" <span class=\"sub\">")
             .text(id)
-            .raw("</span></td><td><textarea name=\"branches.")
+            .raw("</span></label></td><td><textarea name=\"branches.")
             .text(id)
-            .raw("\" rows=\"2\" spellcheck=\"false\" placeholder=\"all\" ")
+            .raw("\" rows=\"1\" spellcheck=\"false\" placeholder=\"all\" ")
             .raw("aria-label=\"Branches\">")
             .text(
                 project
@@ -555,68 +570,70 @@ fn projects_picker(h: &mut Html, gitlab: &str, lane: &Lane, known: &Known) {
             )
             .raw("</textarea></td></tr>");
     }
-    h.raw("<tr><td></td><td><input type=\"number\" name=\"project_new\" min=\"1\" ")
-        .raw("placeholder=\"project ID\" aria-label=\"Another project\"></td><td>")
-        .raw("<textarea name=\"branches.new\" rows=\"2\" spellcheck=\"false\" ")
+    h.raw("<tr><td><input type=\"number\" name=\"project_new\" ")
+        .raw("placeholder=\"another project ID\" aria-label=\"Another project\"></td><td>")
+        .raw("<textarea name=\"branches.new\" rows=\"1\" spellcheck=\"false\" ")
         .raw("placeholder=\"all\" aria-label=\"Branches\"></textarea></td>")
-        .raw("</tr></tbody></table><p class=\"sub\">Branches: one per line, ")
-        .raw("<code>*</code> matches any text. A production lane lists its projects, each ")
-        .raw("with its branches.</p></fieldset>");
+        .raw("</tr></tbody></table><p class=\"sub listed\">Branches: one per line; ")
+        .raw("<code>*</code> matches any text but <code>/</code>, <code>**</code> any text. ")
+        .raw("Empty allows any branch, which a production lane refuses.</p></fieldset>");
 }
 
-/// Checkboxes posting `pools`: known pools with their members, then nodes as implicit pools
-/// with their pool memberships. Keep unknown selections ticked so saving preserves them;
-/// pools with no nodes can also be typed. Below, show resolved nodes, updated by `checks.js`
-/// from each checked box's `data-nodes`.
+/// Pools and individual nodes both post as `pools`. Keep unknown targets checked so saving
+/// preserves them. Operators can also enter a pool with no members.
+/// `checks.js` updates the eligible nodes from each checked box's `data-nodes`.
 fn targets_picker(h: &mut Html, known: &[KnownNode], lane: &Lane) {
-    /// A checkbox posting `value` as `pools`, resolving to `members`, labelled by what `label`
-    /// writes.
-    fn tick(
+    fn row(
         h: &mut Html,
         value: &str,
         ticked: bool,
         members: &[&str],
-        label: impl FnOnce(&mut Html),
+        name: impl FnOnce(&mut Html),
+        detail: &str,
     ) {
-        h.raw("<label><input type=\"checkbox\" name=\"pools\" value=\"")
+        h.raw("<tr><td><label><input type=\"checkbox\" name=\"pools\" value=\"")
             .text(value)
             .raw("\" data-nodes=\"")
             .text(members.join("\n"))
             .raw(if ticked { "\" checked> " } else { "\"> " });
-        label(h);
-        h.raw("</label>");
+        name(h);
+        h.raw("</label></td><td class=\"sub\">")
+            .text(detail)
+            .raw("</td></tr>");
     }
     let selected = |t: &str| lane.pools.iter().any(|p| p == t);
     // An empty API key selection leaves each job to its pool.
-    h.raw("<fieldset class=\"pick\" data-runs-on=\"");
+    h.raw("<fieldset class=\"pick targets\" data-runs-on=\"");
     if lane.runner.is_none() {
         h.text(ANY_NODE_OF_THE_JOBS_POOL);
     }
-    h.raw("\"><legend>Where its work runs</legend>");
+    h.raw("\"><legend>Where its work runs</legend><p id=\"runs-on\"");
+    let (text, none) = runs_on_parts(lane, known, usize::MAX);
+    if none {
+        h.raw(" class=\"bad\"");
+    }
+    h.raw(">Its work can go to: <span>")
+        .text(text)
+        .raw("</span></p>");
     let mut pools: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for n in known {
         for pool in &n.pools {
             pools.entry(pool).or_default().push(&n.label);
         }
     }
+    h.raw("<table class=\"grid\"><thead><tr><th>pool</th><th>its nodes</th></tr></thead>")
+        .raw("<tbody>");
     for (pool, members) in &pools {
-        tick(h, pool, selected(pool), members, |h| {
-            h.text(pool)
-                .raw(" <span class=\"sub\">")
-                .text(members.join(", "))
-                .raw("</span>");
-        });
-    }
-    for n in known {
-        let pool = crate::policy::node_pool(&n.id);
-        tick(h, &pool, selected(&pool), &[&n.label], |h| {
-            h.text(&n.label);
-            if !n.pools.is_empty() {
-                h.raw(" <span class=\"sub\">")
-                    .text(n.pools.join(", "))
-                    .raw("</span>");
-            }
-        });
+        row(
+            h,
+            pool,
+            selected(pool),
+            members,
+            |h| {
+                h.text(pool);
+            },
+            &members.join(", "),
+        );
     }
     for t in &lane.pools {
         if pools.contains_key(t.as_str())
@@ -624,36 +641,69 @@ fn targets_picker(h: &mut Html, known: &[KnownNode], lane: &Lane) {
         {
             continue;
         }
-        tick(h, t, true, &[], |h| match crate::policy::node_of_pool(t) {
-            Some(id) => {
-                h.raw("<code>")
-                    .text(id)
-                    .raw("</code> <span class=\"sub\">node not enrolled</span>");
-            }
-            None => {
-                h.text(t).raw(" <span class=\"sub\">no node</span>");
-            }
-        });
+        match crate::policy::node_of_pool(t) {
+            Some(id) => row(
+                h,
+                t,
+                true,
+                &[],
+                |h| {
+                    h.raw("<code>").text(id).raw("</code>");
+                },
+                "node not enrolled",
+            ),
+            None => row(
+                h,
+                t,
+                true,
+                &[],
+                |h| {
+                    h.text(t);
+                },
+                "no node",
+            ),
+        }
     }
-    if known.is_empty() && lane.pools.is_empty() {
-        h.raw("<span class=\"sub\">No node enrolled yet.</span>");
+    h.raw("<tr><td colspan=\"2\"><input type=\"text\" name=\"pools\" spellcheck=\"false\" ")
+        .raw("placeholder=\"another pool\" aria-label=\"Another pool\"></td></tr>")
+        .raw("</tbody></table>");
+    if known.is_empty() {
+        h.raw("<p class=\"sub\">No node enrolled yet.</p>");
+    } else {
+        let node_ticked = (known.iter()).any(|n| selected(&crate::policy::node_pool(&n.id)));
+        h.raw("<details")
+            .raw(if node_ticked || pools.is_empty() {
+                " open"
+            } else {
+                ""
+            })
+            .raw("><summary>Single nodes (")
+            .text(known.len())
+            .raw(")</summary><table class=\"grid\"><thead><tr><th>node</th><th>its pools</th>")
+            .raw("</tr></thead><tbody>");
+        for n in known {
+            let pool = crate::policy::node_pool(&n.id);
+            row(
+                h,
+                &pool,
+                selected(&pool),
+                &[&n.label],
+                |h| {
+                    h.text(&n.label);
+                },
+                &n.pools.join(", "),
+            );
+        }
+        h.raw("</tbody></table></details>");
     }
-    h.raw("<label>Another pool <input type=\"text\" name=\"pools\" spellcheck=\"false\" ")
-        .raw("aria-label=\"Another pool\"></label><p id=\"runs-on\"");
-    let (text, none) = runs_on_parts(lane, known, usize::MAX);
-    if none {
-        h.raw(" class=\"bad\"");
-    }
-    h.raw(">Its work can go to: <span>")
-        .text(text)
-        .raw("</span></p></fieldset>");
     if lane.runner.is_some() {
-        h.raw("<p class=\"sub\">A runner's work goes only where its lane selects; selecting ")
-            .raw("nothing gives it none.</p>");
+        h.raw("<p class=\"sub\">Tick pools, or single nodes: its jobs go to their nodes ")
+            .raw("only. Ticking nothing gives it no work.</p>");
     } else {
         h.raw("<p class=\"sub\">A job naming a pool also goes only to that pool's nodes; ")
-            .raw("selecting nothing leaves each job to the pool it names.</p>");
+            .raw("ticking nothing leaves each job to the pool it names.</p>");
     }
+    h.raw("</fieldset>");
 }
 
 fn headroom_section(h: &mut Html, policy: &Policy, auth: &Auth, digest: &str, steer: bool) {

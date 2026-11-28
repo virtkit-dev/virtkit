@@ -14104,6 +14104,55 @@ fn posted_form(page: &str, op: &str, nth: usize) -> String {
     fields.join("&")
 }
 
+/// Pool rows list their nodes. The node list opens for a selected node or when no known
+/// node belongs to a pool.
+#[tokio::test]
+async fn the_lane_editor_folds_single_nodes_unless_needed() {
+    let (addr, hub, _origin) = start_fleet().await;
+    let now = crate::now_secs();
+    let node = enrolled_node(&hub, "ci-1");
+    let (operator, _csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let edit = || async {
+        get(addr, "/lanes?edit=runner%2Fgl%2F7", Some(&operator))
+            .await
+            .body
+    };
+    // No known node belongs to a pool.
+    let page = edit().await;
+    assert!(
+        page.contains("<details open><summary>Single nodes (1)</summary>"),
+        "{page}"
+    );
+    hub.db.set_pools(&node, &["p".into()], "u", now).unwrap();
+    let page = edit().await;
+    assert!(
+        page.contains(
+            "<tr><td><label><input type=\"checkbox\" name=\"pools\" value=\"p\" \
+             data-nodes=\"ci-1\"> p</label></td><td class=\"sub\">ci-1</td></tr>"
+        ) && page.contains("<details><summary>Single nodes (1)</summary>"),
+        "{page}"
+    );
+    // Keep the selected node visible.
+    let mut policy = hub.db.capacity_policy().unwrap();
+    let digest = policy.digest().unwrap();
+    let mut lane = crate::policy::Lane::new(&crate::policy::LaneId::Runner {
+        gitlab: "gl".into(),
+        id: 7,
+    });
+    lane.pools = vec![crate::policy::node_pool(&node)];
+    policy.lanes.push(lane);
+    assert!(
+        hub.db
+            .replace_capacity_policy_if(&policy, &digest, "u", now)
+            .unwrap()
+    );
+    let page = edit().await;
+    assert!(
+        page.contains("<details open><summary>Single nodes (1)</summary>"),
+        "{page}"
+    );
+}
+
 /// The lanes' page lists each lane with what it holds, and a project's page the lanes that
 /// may run it. Operators map a runner, edit its lane, keep and release production headroom,
 /// unmap it and replace the whole policy there, each asked first what changes, audited,
@@ -14140,14 +14189,28 @@ async fn operators_edit_lanes_from_their_page() {
         .await
         .body;
     assert!(edit.contains("<h1>Runner 7</h1>"), "{edit}");
-    assert!(edit.contains("No lane yet"), "{edit}");
+    assert!(
+        edit.contains(
+            "<p class=\"sub\"><strong>No lane yet:</strong> this runner gets no job until one \
+             is saved.</p>"
+        ),
+        "{edit}"
+    );
     assert!(edit.contains("name=\"branches.42\""), "{edit}");
+    // The listed table is hidden for "Any project".
+    assert!(
+        edit.contains("<fieldset class=\"pick projects\">")
+            && edit.contains("<table class=\"grid listed\">")
+            && edit.contains(
+                "<label><input type=\"checkbox\" name=\"project\" value=\"42\"> acme/web"
+            ),
+        "{edit}"
+    );
     // One list of where its work runs, resolving to no node while none is enrolled.
     assert!(
         edit.contains(
-            "<fieldset class=\"pick\" data-runs-on=\"\"><legend>Where its work runs</legend>"
-        ) && edit.contains(
-            "<p id=\"runs-on\" class=\"bad\">Its work can go to: <span>no node</span></p>"
+            "<fieldset class=\"pick targets\" data-runs-on=\"\"><legend>Where its work runs\
+             </legend><p id=\"runs-on\" class=\"bad\">Its work can go to: <span>no node</span></p>"
         ),
         "{edit}"
     );
@@ -14155,7 +14218,7 @@ async fn operators_edit_lanes_from_their_page() {
     let default = get(addr, "/lanes?edit=default", Some(&operator)).await.body;
     assert!(
         default.contains(
-            "<fieldset class=\"pick\" data-runs-on=\"any node of the job&#39;s pool\">"
+            "<fieldset class=\"pick targets\" data-runs-on=\"any node of the job&#39;s pool\">"
         ) && default.contains(
             "<p id=\"runs-on\">Its work can go to: <span>any node of the job&#39;s pool</span></p>"
         ),
@@ -14244,8 +14307,8 @@ async fn operators_edit_lanes_from_their_page() {
         .body;
     assert!(
         edit.contains(
-            "<label><input type=\"checkbox\" name=\"pools\" value=\"ci\" data-nodes=\"\" \
-             checked> ci <span class=\"sub\">no node</span></label>"
+            "<tr><td><label><input type=\"checkbox\" name=\"pools\" value=\"ci\" \
+             data-nodes=\"\" checked> ci</label></td><td class=\"sub\">no node</td></tr>"
         ),
         "{edit}"
     );
