@@ -19,11 +19,9 @@ use vk_hub_proto::{DesiredState, Setting, SettingSource, SettingsReport};
 use super::state::Issuer;
 use super::{read_enrollment, read_nofollow};
 use crate::config::Config;
+use crate::registry_access::{REGISTRY_CA, ca_name_of};
 
 const FILE: &str = "settings.json";
-/// The CAs of the registries the hub names, pinned from their `ca_pem`, each named by its
-/// content ([`ca_name`]) so a job keeps the one it started with.
-const REGISTRY_CA: &str = "registry-ca-";
 /// Retain retired CAs for the maximum job-token lifetime (`max_job_token_secs` at most),
 /// so jobs that started with them keep registry access until their tokens expire.
 const RETIRED_CA_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
@@ -163,17 +161,6 @@ fn for_node(settings: &BTreeMap<String, Value>, dir: &Path) -> BTreeMap<String, 
 fn ca_name(pem: &str) -> String {
     use sha2::Digest;
     ca_name_of(&vk_hub_proto::to_hex(&sha2::Sha256::digest(pem.as_bytes())))
-}
-
-/// The name a CA whose SHA-256 is `hash`, hex, is pinned under in the node dir.
-fn ca_name_of(hash: &str) -> String {
-    format!("{REGISTRY_CA}{}.pem", hash.get(..16).unwrap_or(hash))
-}
-
-/// Where the node dir `dir` pins a CA whose SHA-256 is `hash`, hex: the `ca_file` of a
-/// `[registry]` the hub names with it.
-pub fn ca_file(dir: &Path, hash: &str) -> std::path::PathBuf {
-    dir.join(ca_name_of(hash))
 }
 
 /// The registry CA `settings` carry, as the hub sent it.
@@ -512,7 +499,7 @@ impl Held {
         // to send.
         let registry = |s: Option<&Saved>| s.and_then(|s| s.settings.get("registry")).cloned();
         if registry(self.saved.as_ref()) != registry(Some(&saved)) {
-            super::registry_access::clear(dir)?;
+            crate::registry_access::clear(dir)?;
         }
         let path = dir.join(FILE);
         if desired.settings.is_empty() {

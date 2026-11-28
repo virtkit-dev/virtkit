@@ -144,7 +144,7 @@ pub struct ProxyCfg {
     pub creds: Creds,
     /// Where the token the node lends its runner's guests is read for each request, injected
     /// in place of `creds`' ([`ProxyCfg::for_guests`]).
-    guests: Option<crate::node::registry_access::Source>,
+    guests: Option<crate::registry_access::Source>,
     pub client: reqwest::Client,
 }
 
@@ -1878,7 +1878,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let origin = format!("http://{up_addr}");
         let held = |guest: Option<&str>, expires_at: u64| {
-            crate::node::registry_access::tests::held_for_guests(&dir, &origin, guest, expires_at)
+            crate::registry_access::testutil::held_for_guests(&dir, &origin, guest, expires_at)
         };
         let far = vk_peer::now_secs() + 3600;
         let mut rg = registry(up_addr);

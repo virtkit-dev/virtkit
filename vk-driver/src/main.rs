@@ -55,6 +55,7 @@ mod ova;
 mod pipeline;
 mod publish;
 mod registry;
+mod registry_access;
 mod regproxy;
 mod run;
 mod rundirs;
@@ -4048,7 +4049,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             Err(e) => fail(&anyhow::anyhow!(e), 2),
         };
     }
-    let cfg = match Config::load(cli.config.as_deref()) {
+    let cfg = match Config::load(cli.config.as_deref(), node::layer::lay) {
         Ok(cfg) => cfg,
         Err(e) => return fail(&e, 2),
     };

@@ -4,7 +4,8 @@
 //! (/etc/virtkit/config.toml). Every field has a default so the file can stay
 //! minimal; no file at all yields the defaults (enough for `config`, not for
 //! `prepare`, which validates the image paths). On a host enrolled with a fleet hub, the
-//! hub's settings fill in the keys that file leaves unset; see [`crate::node::hub_settings`].
+//! hub's settings fill in the keys that file leaves unset: the layer [`Config::load`] takes,
+//! the node's `layer::lay`.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -98,6 +99,48 @@ pub struct Layers {
     pub detected: std::collections::BTreeSet<&'static str>,
 }
 
+/// How aggressively a build populates the instruction cache.
+///
+/// Resuming from the newest cached snapshot and the fully-cached-stage fast path both
+/// work at stage granularity in every mode, so a build whose target is unchanged costs
+/// the same regardless. The mode only changes *which* intermediate `RUN`/`COPY` snapshots
+/// are pushed on a cold or partial build — trading the per-instruction commit overhead (a
+/// guest freeze + diff + push per step) against how much of a stage a later edit re-runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildCache {
+    /// Checkpoint past a work threshold: a stage's final step is always cached (so
+    /// stage-level reuse and `COPY --from` still hit), plus any intermediate step once
+    /// the uncommitted run time since the last checkpoint crosses the builder's threshold
+    /// (20 s; override `[build] cache_checkpoint_secs`). Trivial steps fold into the
+    /// next checkpoint's delta, so a long stage pays a handful of commits instead of one
+    /// per instruction, while a late-instruction edit still resumes from a recent
+    /// checkpoint.
+    #[default]
+    Auto,
+    /// One commit per stage: cache only each stage's final snapshot, with no intermediate
+    /// snapshots and no partial-prefix restore. Fastest cold build; any mid-stage change
+    /// re-runs the whole stage.
+    Layers,
+    /// Cache every `RUN`/`COPY` snapshot, so a rebuild resumes right at the changed
+    /// instruction and re-runs only the tail — at the cost of a commit per instruction.
+    Instructions,
+}
+
+impl std::str::FromStr for BuildCache {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "layers" => Ok(Self::Layers),
+            "instructions" => Ok(Self::Instructions),
+            other => Err(format!(
+                "invalid build cache mode {other:?} (expected auto, layers, or instructions)"
+            )),
+        }
+    }
+}
+
 /// VMM backend selector for the `vmm` config key. `cloud-hypervisor` and its old aliases
 /// (`cloud_hypervisor`, `ch`) still parse so an old config loads, then warn at startup; a
 /// typo still fails at parse time.
@@ -142,7 +185,7 @@ pub struct Build {
     pub cache_token_file: Option<PathBuf>,
     /// how aggressively the instruction cache is populated: `auto` (default), `layers`
     /// (one snapshot per stage), or `instructions` (one per RUN/COPY).
-    pub build_cache: crate::build::BuildCache,
+    pub build_cache: BuildCache,
     /// Skip adding an ext4 journal to the exported image (the build's own intermediate
     /// snapshots always stay journal-less regardless of this). A journal is added by
     /// default: a build output commonly outlives the build that produced it (e.g. attached
@@ -193,7 +236,7 @@ pub struct Build {
     /// The node's own access to the registry its hub names, for a cache on that registry with
     /// no credential of its own ([`crate::build::cache_registry`]). Never read from a config.
     #[serde(skip)]
-    pub(crate) node_access: Option<crate::node::registry_access::Source>,
+    pub(crate) node_access: Option<crate::registry_access::Source>,
 }
 
 /// Memory admission for CI jobs. A runner takes as many jobs as its `concurrent` limit
@@ -249,9 +292,6 @@ pub struct Schedule {
     /// `wait_timeout_secs`. Unset: no vCPU gate, except on an enrolled fleet node, where it is 2.
     pub cpu_overcommit: Option<f64>,
 }
-
-/// `[executor.schedule] cpu_overcommit` on a host enrolled with a fleet hub when unset.
-pub const ENROLLED_CPU_OVERCOMMIT: f64 = 2.0;
 
 /// `[executor.schedule] wait_timeout_secs` when unset.
 pub const WAIT_TIMEOUT_SECS: u64 = 600;
@@ -1088,9 +1128,9 @@ pub struct Registry {
     #[serde(skip)]
     pub(crate) job_token: Option<JobToken>,
     /// Where the node's own token for this registry is read, on an enrolled host whose
-    /// `[registry]` the hub names ([`crate::node::registry_access`]). Never read from a config.
+    /// `[registry]` the hub names ([`crate::registry_access`]). Never read from a config.
     #[serde(skip)]
-    pub(crate) node_access: Option<crate::node::registry_access::Source>,
+    pub(crate) node_access: Option<crate::registry_access::Source>,
 }
 
 /// A job's registry token, kept out of `Debug`, when it expires, and whether a request may go
@@ -1228,7 +1268,7 @@ impl Registry {
     /// The node's own token for this registry, read again whenever the hub renewed it: `None`
     /// where it holds none for this registry; an error once the one it holds expired, rather
     /// than reaching the registry anonymously.
-    pub(crate) fn node_token(&self) -> Result<Option<crate::node::registry_access::NodeToken>> {
+    pub(crate) fn node_token(&self) -> Result<Option<crate::registry_access::NodeToken>> {
         match &self.node_access {
             Some(source) => source.live(vk_peer::now_secs()),
             None => Ok(None),
@@ -1365,12 +1405,15 @@ pub fn user_path() -> Option<PathBuf> {
 
 /// The pure tail of [`Config::load`]: read `explicit` when given (any failure,
 /// including absence, is an error — the caller named that file), else the first
-/// existing fallback; nothing found = the built-in defaults. On a host enrolled with a fleet
-/// hub, the hub's settings fill in what the file leaves unset; when they would leave the
-/// config unloadable, they are warned about and ignored. The loaded file is
-/// recorded in `Config::source`. Split from `load` so tests can drive it
-/// without mutating the process environment.
-fn load_resolved(explicit: Option<PathBuf>, fallbacks: &[PathBuf]) -> Result<Config> {
+/// existing fallback; nothing found = the built-in defaults. `layer` then lays what the host
+/// adds under the file, as [`Config::load`]'s does. The loaded file is recorded in
+/// `Config::source`. Split from `load` so tests can drive it without mutating the process
+/// environment.
+pub fn load_resolved(
+    explicit: Option<PathBuf>,
+    fallbacks: &[PathBuf],
+    layer: impl FnOnce(&mut Config),
+) -> Result<Config> {
     let path = match explicit {
         Some(p) => Some(p),
         None => fallbacks.iter().find(|p| p.is_file()).cloned(),
@@ -1385,39 +1428,8 @@ fn load_resolved(explicit: Option<PathBuf>, fallbacks: &[PathBuf]) -> Result<Con
         None => "loading the built-in defaults".to_string(),
     };
     let mut cfg = from_table(local.clone()).with_context(parsing)?;
-    if let Some(hub) = crate::node::hub_settings::layer(cfg.state_dir()) {
-        let mut merged = local.clone();
-        let taken = crate::node::hub_settings::merge(&mut merged, &hub);
-        match from_table(merged) {
-            Ok(with_hub) => {
-                cfg = with_hub;
-                cfg.layers.hub = taken;
-                // The node's own access is for the registry the hub names, never one the file
-                // sets.
-                if cfg.layers.hub.contains_key("registry") {
-                    let source = crate::node::registry_access::source(&cfg);
-                    cfg.build.node_access.clone_from(&source);
-                    if let Some(registry) = cfg.registry.as_mut() {
-                        registry.node_access = source;
-                    }
-                }
-            }
-            Err(e) => eprintln!(
-                "virtkit: warning: ignoring the fleet hub's settings, which leave the \
-                 configuration unloadable: {e:#}"
-            ),
-        }
-    }
     cfg.layers.local = local;
-    if crate::node::enrolled(&cfg) {
-        enrolled_defaults(
-            &mut cfg,
-            crate::schedule::host_total_mib(),
-            Some(crate::node::online_cpus()),
-        );
-        let tools = crate::node::tools::current_path(&cfg);
-        enrolled_tools_dir(&mut cfg, tools);
-    }
+    layer(&mut cfg);
     for warning in ineffective_settings(&cfg) {
         match &shown {
             Some(path) => eprintln!("virtkit: warning: {path}: {warning}"),
@@ -1426,81 +1438,6 @@ fn load_resolved(explicit: Option<PathBuf>, fallbacks: &[PathBuf]) -> Result<Con
     }
     cfg.source = path;
     Ok(cfg)
-}
-
-/// Fill in what a host enrolled with a fleet hub takes from its own size where neither the
-/// local file nor the hub sets it (`docs/fleet-design.md`, *Defaults on an enrolled node*): a
-/// memory budget of [`enrolled_budget_gib`], a per-job vCPU ceiling of the host's `cpus`
-/// online, a vCPU overcommit of [`ENROLLED_CPU_OVERCOMMIT`], and the base VM held to them, so
-/// a job that asks for nothing fits. A figure this host cannot read leaves its default as it
-/// is. Its jobs get the per-job switch's network unless the local file says otherwise: the
-/// hub's egress layer narrows it, and only the switch serves `registry.vk`. The hub never sets
-/// the mode, so it takes only the file's.
-fn enrolled_defaults(cfg: &mut Config, total_mib: Option<u64>, cpus: Option<u32>) {
-    if !crate::node::hub_settings::is_set(&cfg.layers.local, "net.mode") {
-        cfg.net.mode = "switch".into();
-    }
-    let detected = &mut cfg.layers.detected;
-    let schedule = &mut cfg.executor.schedule;
-    if schedule.mem_budget.is_none() {
-        schedule.mem_budget = total_mib
-            .map(enrolled_budget_gib)
-            .filter(|gib| *gib > 0)
-            .map(|gib| format!("{gib}G"));
-        if schedule.mem_budget.is_some() {
-            detected.insert("executor.schedule.mem_budget");
-        }
-    }
-    let overcommit = *schedule
-        .cpu_overcommit
-        .get_or_insert(ENROLLED_CPU_OVERCOMMIT);
-    let vm = &mut cfg.executor.vm;
-    if vm.max_cpus.is_none() {
-        vm.max_cpus = cpus.filter(|n| *n > 0);
-        if vm.max_cpus.is_some() {
-            detected.insert("executor.vm.max_cpus");
-        }
-    }
-    let set = |key| {
-        crate::node::hub_settings::is_set(&cfg.layers.local, key)
-            || cfg.layers.hub.contains_key(key)
-    };
-    if !set("executor.vm.cpus") {
-        let budget = cpus.and_then(|n| crate::vm::cpu_budget_of(n, overcommit));
-        if let Some(max) = vm.max_cpus.into_iter().chain(budget).min()
-            && max < vm.cpus
-        {
-            vm.cpus = max;
-            cfg.layers.detected.insert("executor.vm.cpus");
-        }
-    }
-    // A budget that does not resolve fails every job anyway, which says why.
-    if !set("executor.vm.mem")
-        && let Some(Ok(budget_mib)) = crate::vm::budget_mib(cfg)
-        && let Ok(mem) = crate::vm::parse_gib(&cfg.executor.vm.mem)
-        && let gib @ 1.. = budget_mib / 1024
-        && gib < mem
-    {
-        cfg.executor.vm.mem = format!("{gib}G");
-        cfg.layers.detected.insert("executor.vm.mem");
-    }
-}
-
-/// Give an enrolled host's jobs the CI tools the hub had it install, `tools` (the
-/// `<state_dir>/tools/current` link), where the local file sets no `[executor] tools_dir` —
-/// once the link is there: a job given a directory that is not there fails to boot. The hub
-/// never sets it.
-fn enrolled_tools_dir(cfg: &mut Config, tools: PathBuf) {
-    if cfg.executor.tools_dir.is_none() && std::fs::symlink_metadata(&tools).is_ok() {
-        cfg.executor.tools_dir = Some(tools);
-    }
-}
-
-/// An enrolled host's `total_mib` less the smaller of 4 GiB and 10 %, reserved for the host,
-/// rounded down to whole GiB like job sizes.
-fn enrolled_budget_gib(total_mib: u64) -> u64 {
-    let reserve = total_mib.div_ceil(10).min(4 * 1024);
-    total_mib.saturating_sub(reserve) / 1024
 }
 
 /// The local config file at `path` as a table, refused when it uses a key that moved and
@@ -1521,7 +1458,7 @@ fn read_local(path: &Path) -> Result<toml::Table> {
 }
 
 /// The config `table` holds, refused when it sets what it cannot keep.
-pub(crate) fn from_table(table: toml::Table) -> Result<Config> {
+pub fn from_table(table: toml::Table) -> Result<Config> {
     let cfg: Config = table.try_into()?;
     refuse_conflicts(&cfg)?;
     Ok(cfg)
@@ -1628,9 +1565,10 @@ fn ineffective_settings(cfg: &Config) -> Vec<&'static str> {
 impl Config {
     /// Load the config from the first file found: the `--config` flag, then
     /// `$VIRTKIT_CONFIG`, then the user config, then the system config (see the
-    /// module doc). Exactly one file is read — no merging across tiers — with the hub's
-    /// settings under it on an enrolled host.
-    pub fn load(flag: Option<&Path>) -> Result<Config> {
+    /// module doc). Exactly one file is read — no merging across tiers — and `layer` lays
+    /// under it what the host adds: the hub's settings and defaults from its size on a host
+    /// enrolled with a fleet hub.
+    pub fn load(flag: Option<&Path>, layer: impl FnOnce(&mut Config)) -> Result<Config> {
         let explicit = flag
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("VIRTKIT_CONFIG").map(PathBuf::from));
@@ -1638,7 +1576,7 @@ impl Config {
             .into_iter()
             .chain([PathBuf::from(DEFAULT_PATH)])
             .collect();
-        load_resolved(explicit, &fallbacks)
+        load_resolved(explicit, &fallbacks, layer)
     }
 
     /// Whether a job may ask for `vk-agent build` (`[executor] guest_build`): unset, unless
@@ -1806,7 +1744,12 @@ mod tests {
         assert!(ineffective_settings(&Config::default()).is_empty());
     }
 
-    /// A scratch dir of config files for the load_resolved tests; removed on drop.
+    /// [`load_resolved`] with nothing laid under the file.
+    fn load_file(explicit: Option<PathBuf>, fallbacks: &[PathBuf]) -> Result<Config> {
+        load_resolved(explicit, fallbacks, |_| {})
+    }
+
+    /// A scratch dir of config files for the load_file tests; removed on drop.
     struct Dir(PathBuf);
     impl Dir {
         fn new(tag: &str) -> Dir {
@@ -1831,264 +1774,19 @@ mod tests {
         let dir = Dir::new("explicit");
         let explicit = dir.file("explicit.toml", "[executor.vm]\ncpus = 7\n");
         let fallback = dir.file("fallback.toml", "[executor.vm]\ncpus = 9\n");
-        let cfg = load_resolved(Some(explicit.clone()), std::slice::from_ref(&fallback)).unwrap();
+        let cfg = load_file(Some(explicit.clone()), std::slice::from_ref(&fallback)).unwrap();
         assert_eq!(cfg.executor.vm.cpus, 7);
         assert_eq!(cfg.source.as_deref(), Some(explicit.as_path()));
     }
 
-    /// On an enrolled host the hub's settings fill in what the file leaves unset; they are
-    /// ignored for another enrollment, or when unreadable.
+    /// A vCPU overcommit ratio must be positive.
     #[test]
-    fn hub_settings_fill_in_under_the_file_on_an_enrolled_host() {
-        let dir = Dir::new("hub-settings");
-        let state = dir.0.join("state");
-        let node = state.join("node");
-        std::fs::create_dir_all(&node).unwrap();
-        let node_id = "ab".repeat(16);
-        std::fs::write(
-            node.join("enrollment.json"),
-            format!(r#"{{"hub": "https://hub.example", "node_id": "{node_id}"}}"#),
-        )
-        .unwrap();
-        let settings = |hub: &str| {
-            std::fs::write(
-                node.join("settings.json"),
-                format!(
-                    r#"{{"hub": "{hub}", "node_id": "{node_id}", "generation": 3,
-                        "settings": {{"executor.vm.cpus": 8, "executor.vm.max_cpus": 16,
-                                      "state_dir": "/elsewhere"}}}}"#
-                ),
-            )
-            .unwrap();
-        };
-        settings("https://hub.example");
-        let file = dir.file(
-            "c.toml",
-            &format!("state_dir = {state:?}\n[executor.vm]\ncpus = 4\n"),
-        );
-        let cfg = load_resolved(Some(file.clone()), &[]).unwrap();
-        assert_eq!(cfg.executor.vm.cpus, 4);
-        assert_eq!(cfg.executor.vm.max_cpus, Some(16));
-        assert_eq!(cfg.state_dir.as_deref(), Some(state.as_path()));
-        assert_eq!(
-            cfg.layers.hub.keys().collect::<Vec<_>>(),
-            ["executor.vm.max_cpus"]
-        );
-        // Else the host's own size, as on any enrolled host.
-        let online = Some(crate::node::online_cpus());
-        settings("https://other.example");
-        let cfg = load_resolved(Some(file.clone()), &[]).unwrap();
-        assert_eq!(cfg.executor.vm.max_cpus, online);
-        std::fs::write(node.join("settings.json"), "{").unwrap();
-        let cfg = load_resolved(Some(file), &[]).unwrap();
-        assert_eq!(
-            (cfg.executor.vm.cpus, cfg.executor.vm.max_cpus),
-            (4, online)
-        );
-    }
-
-    /// The node's own registry access is read for a `[registry]` the hub names, never for one
-    /// the file sets; it is live until it expires, then an error.
-    #[test]
-    fn the_node_s_registry_access_reaches_a_registry_the_hub_names() {
-        let dir = Dir::new("node-access");
-        let state = dir.0.join("state");
-        let node = state.join("node");
-        std::fs::create_dir_all(&node).unwrap();
-        let node_id = "ab".repeat(16);
-        std::fs::write(
-            node.join("enrollment.json"),
-            format!(r#"{{"hub": "https://hub.example", "node_id": "{node_id}"}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            node.join("settings.json"),
-            format!(
-                r#"{{"hub": "https://hub.example", "node_id": "{node_id}", "generation": 3,
-                    "settings": {{"registry": {{"repo": "reg.example.com",
-                                                "guest_credential": "job"}}}}}}"#
-            ),
-        )
-        .unwrap();
-        let issuer = crate::node::registry_access::Issuer {
-            hub: "https://hub.example".into(),
-            node_id: node_id.clone(),
-        };
-        let now = vk_peer::now_secs();
-        let access = |expires_at: u64| vk_hub_proto::NodeRegistryAccess {
-            registry_id: "cd".repeat(16),
-            origin: "https://reg.example.com".into(),
-            ca_sha256: None,
-            generation: 3,
-            issued_at: expires_at - 3600,
-            expires_at,
-            grants: Vec::new(),
-            token: "vkt_node".into(),
-            guest_token: None,
-            guest_grants: Vec::new(),
-        };
-        crate::node::registry_access::store(&node, &issuer, &access(now + 600)).unwrap();
-        let hub_named = dir.file("c.toml", &format!("state_dir = {state:?}\n"));
-        let cfg = load_resolved(Some(hub_named.clone()), &[]).unwrap();
-        // A build cache on that registry reaches it the same way.
-        assert!(cfg.build.node_access.is_some());
-        let registry = cfg.registry.as_ref().unwrap();
-        assert!(!registry.has_credential());
-        assert_eq!(registry.node_token().unwrap().unwrap().token, "vkt_node");
-        assert!(!format!("{registry:?}").contains("vkt_"));
-        crate::node::registry_access::store(&node, &issuer, &access(now - 1)).unwrap();
-        assert!(registry.node_token().is_err());
-
-        let own = dir.file(
-            "own.toml",
-            &format!("state_dir = {state:?}\n[registry]\nrepo = \"reg.example.com\"\n"),
-        );
-        let cfg = load_resolved(Some(own), &[]).unwrap();
-        assert!(cfg.registry.as_ref().unwrap().node_access.is_none());
-        assert!(cfg.build.node_access.is_none());
-        assert_eq!(cfg.registry.unwrap().node_token().unwrap(), None);
-    }
-
-    /// An enrolled host with nothing set budgets its memory less a reserve, lets a job ask for
-    /// every CPU and sizes the base VM within both; what a layer sets stays.
-    #[test]
-    fn an_enrolled_host_takes_defaults_from_its_size() {
-        let defaults = |text: &str, hub: &[&str], total_mib, cpus| {
-            let local: toml::Table = toml::from_str(text).unwrap();
-            let mut cfg = from_table(local.clone()).unwrap();
-            cfg.layers.local = local;
-            cfg.layers.hub = hub
-                .iter()
-                .map(|k| (k.to_string(), serde_json::Value::Null))
-                .collect();
-            enrolled_defaults(&mut cfg, total_mib, cpus);
-            let (schedule, vm) = (&cfg.executor.schedule, &cfg.executor.vm);
-            let budget = schedule.mem_budget.clone();
-            (budget, vm.max_cpus, vm.cpus, vm.mem.clone())
-        };
-        let some = |s: &str| Some(s.to_string());
-        // 4 GiB kept back past 40 GiB, a tenth below; whole GiB.
-        assert_eq!(
-            defaults("", &[], Some(257_000), Some(64)),
-            (some("246G"), Some(64), 4, "4G".into())
-        );
-        assert_eq!(
-            defaults("", &[], Some(7_900), Some(2)),
-            (some("6G"), Some(2), 2, "4G".into())
-        );
-        // The tenth rounded up: 4551 - 456 is under 4 GiB.
-        assert_eq!(
-            defaults("", &[], Some(4_551), Some(2)),
-            (some("3G"), Some(2), 2, "3G".into())
-        );
-        // Unreadable figures leave the defaults as they are; a budget under a GiB is none.
-        assert_eq!(
-            defaults("", &[], None, Some(0)),
-            (None, None, 4, "4G".into())
-        );
-        assert_eq!(
-            defaults("", &[], Some(1_000), None),
-            (None, None, 4, "4G".into())
-        );
-        // Set in the file or by the hub, a value stays; the base VM is held to a set ceiling.
-        let set = "[executor.schedule]\nmem_budget = \"2G\"\n[executor.vm]\nmax_cpus = 3\n";
-        assert_eq!(
-            defaults(set, &[], Some(257_000), Some(64)),
-            (some("2G"), Some(3), 3, "2G".into())
-        );
-        let vm = "[executor.vm]\ncpus = 8\nmem = \"8G\"\n";
-        let (_, _, cpus, mem) = defaults(vm, &[], Some(4_551), Some(2));
-        assert_eq!((cpus, mem.as_str()), (8, "8G"), "set in the file");
-        let hub = ["executor.vm.cpus", "executor.vm.mem"];
-        let (_, _, cpus, mem) = defaults("", &hub, Some(4_551), Some(2));
-        assert_eq!((cpus, mem.as_str()), (4, "4G"), "set by the hub");
-        // What the host's size supplied or held down is detected; the rest is built in.
-        let detected = |total_mib, cpus| {
-            let mut cfg = from_table(toml::Table::new()).unwrap();
-            enrolled_defaults(&mut cfg, total_mib, cpus);
-            cfg.layers.detected.into_iter().collect::<Vec<_>>()
-        };
-        assert_eq!(
-            detected(Some(4_551), Some(2)),
-            [
-                "executor.schedule.mem_budget",
-                "executor.vm.cpus",
-                "executor.vm.max_cpus",
-                "executor.vm.mem"
-            ]
-        );
-        assert_eq!(
-            detected(Some(257_000), Some(64)),
-            ["executor.schedule.mem_budget", "executor.vm.max_cpus"]
-        );
-        assert!(detected(None, None).is_empty());
-    }
-
-    /// An enrolled host's jobs get the tools the hub installed once there are any, unless its
-    /// file names a tools dir of its own.
-    #[test]
-    fn an_enrolled_host_gives_its_jobs_the_hubs_tools_once_installed() {
-        let dir = std::env::temp_dir().join(format!("vk-cfg-tools-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let current = dir.join("current");
-        let tools_dir = |text: &str| {
-            let mut cfg = from_table(toml::from_str(text).unwrap()).unwrap();
-            enrolled_tools_dir(&mut cfg, current.clone());
-            cfg.executor.tools_dir
-        };
-        assert_eq!(tools_dir(""), None, "nothing installed yet");
-        std::os::unix::fs::symlink("abc", &current).unwrap();
-        assert_eq!(tools_dir(""), Some(current.clone()));
-        let own = "[executor]\ntools_dir = \"/opt/tools\"\n";
-        assert_eq!(tools_dir(own), Some(PathBuf::from("/opt/tools")));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// An enrolled host's jobs get the switch's network unless its file sets a mode, even
-    /// the old default.
-    #[test]
-    fn an_enrolled_host_networks_its_jobs_through_the_switch() {
-        let mode = |text: &str| {
-            let local: toml::Table = toml::from_str(text).unwrap();
-            let mut cfg = from_table(local.clone()).unwrap();
-            cfg.layers.local = local;
-            enrolled_defaults(&mut cfg, Some(257_000), Some(64));
-            cfg.net.mode
-        };
-        assert_eq!(mode(""), "switch");
-        assert_eq!(mode("[net]\nsubnet = \"10.9.8.0/24\"\n"), "switch");
-        assert_eq!(mode("[net]\nmode = \"none\"\n"), "none");
-        assert_eq!(mode("[net]\nmode = \"pool\"\n"), "pool");
-        assert_eq!(Config::default().net.mode, "none", "not enrolled");
-    }
-
-    /// An enrolled host overcommits its CPUs twice unless told otherwise, and holds the base
-    /// VM to the vCPU budget a smaller ratio leaves; a ratio must be positive, and may be
-    /// written as a whole number.
-    #[test]
-    fn an_enrolled_host_overcommits_its_cpus_twice() {
-        let defaults = |text: &str, cpus| {
-            let local: toml::Table = toml::from_str(text).unwrap();
-            let mut cfg = from_table(local.clone()).unwrap();
-            cfg.layers.local = local;
-            enrolled_defaults(&mut cfg, Some(257_000), cpus);
-            (cfg.executor.schedule.cpu_overcommit, cfg.executor.vm.cpus)
-        };
-        assert_eq!(defaults("", Some(64)), (Some(2.0), 4));
-        assert_eq!(defaults("", None), (Some(2.0), 4));
-        let low = "[executor.schedule]\ncpu_overcommit = 0.5\n";
-        assert_eq!(defaults(low, Some(6)), (Some(0.5), 3));
-        let whole = "[executor.schedule]\ncpu_overcommit = 3\n";
-        assert_eq!(defaults(whole, Some(6)), (Some(3.0), 4));
+    fn cpu_overcommit_must_be_positive() {
         for bad in ["0", "-1.5", "nan", "inf"] {
             let text = format!("[executor.schedule]\ncpu_overcommit = {bad}\n");
             let err = from_table(toml::from_str(&text).unwrap()).unwrap_err();
             assert!(format!("{err:#}").contains("positive"), "{bad}: {err:#}");
         }
-        assert_eq!(crate::vm::cpu_budget_of(6, 0.1), Some(1));
-        assert_eq!(crate::vm::cpu_budget_of(6, 1.5), Some(9));
-        assert_eq!(crate::vm::cpu_budget_of(0, 2.0), None);
     }
 
     #[test]
@@ -2096,7 +1794,7 @@ mod tests {
         let dir = Dir::new("explicit-missing");
         let fallback = dir.file("fallback.toml", "[executor.vm]\ncpus = 9\n");
         // The caller named the file; silently falling back would mask the typo.
-        assert!(load_resolved(Some(dir.0.join("nope.toml")), &[fallback]).is_err());
+        assert!(load_file(Some(dir.0.join("nope.toml")), &[fallback]).is_err());
     }
 
     #[test]
@@ -2105,7 +1803,7 @@ mod tests {
         let user = dir.file("user.toml", "[executor.vm]\ncpus = 2\n");
         let system = dir.file("system.toml", "[executor.vm]\ncpus = 3\n");
         let missing = dir.0.join("missing.toml");
-        let cfg = load_resolved(None, &[missing, user.clone(), system]).unwrap();
+        let cfg = load_file(None, &[missing, user.clone(), system]).unwrap();
         assert_eq!(cfg.executor.vm.cpus, 2);
         assert_eq!(cfg.source.as_deref(), Some(user.as_path()));
     }
@@ -2113,7 +1811,7 @@ mod tests {
     #[test]
     fn load_nothing_found_yields_defaults() {
         let dir = Dir::new("none");
-        let cfg = load_resolved(None, &[dir.0.join("a.toml"), dir.0.join("b.toml")]).unwrap();
+        let cfg = load_file(None, &[dir.0.join("a.toml"), dir.0.join("b.toml")]).unwrap();
         assert_eq!(cfg.executor.vm.cpus, Vm::default().cpus);
         assert!(cfg.source.is_none());
     }
@@ -2122,7 +1820,7 @@ mod tests {
     fn load_parse_error_is_fatal_even_from_a_fallback() {
         let dir = Dir::new("bad");
         let bad = dir.file("bad.toml", "not toml at all [");
-        assert!(load_resolved(None, &[bad]).is_err());
+        assert!(load_file(None, &[bad]).is_err());
     }
 
     /// The migration hint reaches the real file-load path, not just `reject_migrated_keys`:
@@ -2131,7 +1829,7 @@ mod tests {
     fn load_names_where_a_migrated_section_moved() {
         let dir = Dir::new("migrated");
         let stale = dir.file("stale.toml", "[vm]\ncpus = 1\n");
-        let err = format!("{:#}", load_resolved(Some(stale), &[]).unwrap_err());
+        let err = format!("{:#}", load_file(Some(stale), &[]).unwrap_err());
         assert!(err.contains("[executor.vm]"), "{err}");
     }
 
@@ -2140,7 +1838,7 @@ mod tests {
     #[test]
     fn guest_build_defaults_off_beside_a_node_credential_proxy() {
         let dir = Dir::new("guest-build");
-        let load = |name: &str, text: &str| load_resolved(Some(dir.file(name, text)), &[]);
+        let load = |name: &str, text: &str| load_file(Some(dir.file(name, text)), &[]);
         const NODE: &str = "[registry]\nrepo = \"reg.example/x\"\nproxy_guests = true\n";
         const JOB: &str = "[registry]\nrepo = \"reg.example/x\"\nproxy_guests = true\nguest_credential = \"job\"\n";
         let cfg = load("none.toml", "").unwrap();
@@ -2181,7 +1879,7 @@ mod tests {
         let dir = Dir::new("pipeline-root");
         let load = |name: &str, root: &str| {
             let text = format!("[registry]\nrepo = \"reg.example/x\"\n{root}");
-            load_resolved(Some(dir.file(name, &text)), &[])
+            load_file(Some(dir.file(name, &text)), &[])
         };
         let root = |cfg: Config| cfg.registry.unwrap().pipeline_root().to_string();
         assert_eq!(root(load("default.toml", "").unwrap()), "ci-pipeline");
@@ -2198,7 +1896,7 @@ mod tests {
     fn load_ignores_a_removed_key() {
         let dir = Dir::new("removed");
         let old = dir.file("old.toml", "virtiofsd = \"/x\"\n");
-        load_resolved(Some(old), &[]).unwrap();
+        load_file(Some(old), &[]).unwrap();
     }
 
     // `vk config` serializes the effective config to TOML; the defaults must
@@ -2232,7 +1930,7 @@ mod tests {
             back.docker.as_ref().unwrap().repo.as_deref(),
             Some("reg.example.com/team")
         );
-        assert_eq!(back.build.build_cache, crate::build::BuildCache::Layers);
+        assert_eq!(back.build.build_cache, BuildCache::Layers);
     }
 
     /// `[executor.vm] nested` is a host grant, so the default matters as much as the parse: a
@@ -2668,13 +2366,10 @@ mod tests {
         assert_eq!(cfg.build.kernel.as_deref(), Some(Path::new("/k/vmlinux")));
         assert_eq!(cfg.build.cache_registry.as_deref(), Some("127.0.0.1:5000"));
         assert!(cfg.build.cache_insecure && !cfg.build.no_journal);
-        assert_eq!(cfg.build.build_cache, crate::build::BuildCache::Layers);
+        assert_eq!(cfg.build.build_cache, BuildCache::Layers);
         // absent [build] = all unset, cache mode defaults to auto
         assert!(Config::default().build.cache_registry.is_none());
-        assert_eq!(
-            Config::default().build.build_cache,
-            crate::build::BuildCache::Auto
-        );
+        assert_eq!(Config::default().build.build_cache, BuildCache::Auto);
     }
 
     #[test]

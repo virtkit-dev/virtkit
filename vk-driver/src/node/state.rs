@@ -183,12 +183,7 @@ pub struct Abilities {
     pub update: Result<(), String>,
 }
 
-/// Whose generations and commands these are.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Issuer {
-    pub hub: String,
-    pub node_id: String,
-}
+pub use crate::registry_access::Issuer;
 
 /// One journaled command and what became of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

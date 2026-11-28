@@ -548,7 +548,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vk-relay-node-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let access = crate::node::registry_access::tests::held(&dir, "vkt_node", u64::MAX);
+        let access = crate::registry_access::testutil::held(&dir, "vkt_node", u64::MAX);
         let cfg = |cache: &str| {
             let mut registry = Registry::for_share(
                 "reg.example.com/ci".into(),

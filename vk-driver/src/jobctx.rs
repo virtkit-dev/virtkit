@@ -1138,7 +1138,7 @@ mod tests {
         let sent = |job: &vk_hub_proto::dispatch::JobRegistry| {
             let mut cfg = crate::config::from_table(toml::from_str(lends).unwrap()).unwrap();
             cfg.registry.as_mut().unwrap().node_access = Some(
-                crate::node::registry_access::tests::held(&dir, "vkt_node", u64::MAX),
+                crate::registry_access::testutil::held(&dir, "vkt_node", u64::MAX),
             );
             let rg = with_job_token(cfg, Some(job)).registry.unwrap();
             let (cred, whose) = crate::registry::credential(&rg).unwrap();

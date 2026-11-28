@@ -5195,7 +5195,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let held = |token: &str, expires_at| {
-            crate::node::registry_access::tests::held(&dir, token, expires_at)
+            crate::registry_access::testutil::held(&dir, token, expires_at)
         };
         let mut rg = auth_registry("", None, None);
         rg.repo = "reg.example.com/ci".into();

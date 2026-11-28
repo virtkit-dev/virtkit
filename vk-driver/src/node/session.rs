@@ -534,8 +534,8 @@ async fn keep_access(node: &Node, access: Option<vk_hub_proto::NodeRegistryAcces
         None => "the hub withdrew this node's registry access".to_string(),
     };
     tokio::task::spawn_blocking(move || match &access {
-        Some(a) => super::registry_access::store(&dir, &issuer, a),
-        None => super::registry_access::clear(&dir),
+        Some(a) => crate::registry_access::store(&dir, &issuer, a),
+        None => crate::registry_access::clear(&dir),
     })
     .await
     .context("keeping the registry access")??;
@@ -570,7 +570,7 @@ fn refusal(code: vk_hub_proto::RefusalCode, reason: &str, dir: &Path) -> anyhow:
     };
     if let Some(gone) = gone {
         // Its registry access goes with its enrollment.
-        if let Err(e) = super::registry_access::clear(dir) {
+        if let Err(e) = crate::registry_access::clear(dir) {
             say!("{e:#}");
         }
         message.push_str(&format!(

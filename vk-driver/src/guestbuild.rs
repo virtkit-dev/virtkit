@@ -220,7 +220,7 @@ fn admit(
     config: Option<&Path>,
     req: &BuildRequest,
 ) -> Result<(JobCtx, std::fs::File), Denied> {
-    let cfg = Config::load(config).map_err(Denied::Failed)?;
+    let cfg = Config::load(config, crate::node::layer::lay).map_err(Denied::Failed)?;
     let ctx = JobCtx::new(cfg).map_err(Denied::Failed)?;
     offered(&ctx, dir).map_err(Denied::Refused)?;
     tie_to_job(&ctx)?;

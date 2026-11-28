@@ -69,47 +69,7 @@ use progress::{Outcome, Progress, StageInit};
 
 use crate::timing::{Phase, Timings};
 
-/// How aggressively a build populates the instruction cache.
-///
-/// Resuming from the newest cached snapshot and the fully-cached-stage fast path both
-/// work at stage granularity in every mode, so a build whose target is unchanged costs
-/// the same regardless. The mode only changes *which* intermediate `RUN`/`COPY` snapshots
-/// are pushed on a cold or partial build — trading the per-instruction commit overhead (a
-/// guest freeze + diff + push per step) against how much of a stage a later edit re-runs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BuildCache {
-    /// Checkpoint past a work threshold: a stage's final step is always cached (so
-    /// stage-level reuse and `COPY --from` still hit), plus any intermediate step once
-    /// the uncommitted run time since the last checkpoint crosses [`CHECKPOINT_SECS`]
-    /// (override `[build] cache_checkpoint_secs`). Trivial steps fold into the
-    /// next checkpoint's delta, so a long stage pays a handful of commits instead of one
-    /// per instruction, while a late-instruction edit still resumes from a recent
-    /// checkpoint.
-    #[default]
-    Auto,
-    /// One commit per stage: cache only each stage's final snapshot, with no intermediate
-    /// snapshots and no partial-prefix restore. Fastest cold build; any mid-stage change
-    /// re-runs the whole stage.
-    Layers,
-    /// Cache every `RUN`/`COPY` snapshot, so a rebuild resumes right at the changed
-    /// instruction and re-runs only the tail — at the cost of a commit per instruction.
-    Instructions,
-}
-
-impl std::str::FromStr for BuildCache {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "auto" => Ok(Self::Auto),
-            "layers" => Ok(Self::Layers),
-            "instructions" => Ok(Self::Instructions),
-            other => Err(format!(
-                "invalid build cache mode {other:?} (expected auto, layers, or instructions)"
-            )),
-        }
-    }
-}
+pub use crate::config::BuildCache;
 
 /// `auto` mode's default checkpoint threshold (seconds): an intermediate snapshot is
 /// pushed once this much uncommitted run time has accrued since the last checkpoint.
@@ -208,7 +168,7 @@ pub struct CacheAuth {
     pub token_file: Option<PathBuf>,
     /// The node's own access to the registry its hub names: a cache there with none of the
     /// credentials above is reached with it.
-    pub(crate) node_access: Option<crate::node::registry_access::Source>,
+    pub(crate) node_access: Option<crate::registry_access::Source>,
 }
 
 impl CacheAuth {
@@ -6165,11 +6125,11 @@ mod tests {
     #[test]
     fn a_cache_on_the_hubs_registry_takes_the_nodes_access() {
         let dir = tmpdir("cache-node");
-        let access = crate::node::registry_access::tests::held(&dir, "vkt_node", u64::MAX);
+        let access = crate::registry_access::testutil::held(&dir, "vkt_node", u64::MAX);
         let ca = dir.join("ca.pem");
-        let access = crate::node::registry_access::Source::new(
+        let access = crate::registry_access::Source::new(
             &dir,
-            crate::node::registry_access::tests::issuer("n1"),
+            crate::registry_access::testutil::issuer("n1"),
             access.origin().to_string(),
             Some(ca.clone()),
         );

@@ -15,9 +15,28 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::NodeRegistryAccess;
 
-pub(crate) use super::state::Issuer;
-
 const FILE: &str = "registry-access.json";
+/// The CAs of the registries the hub names, pinned in the node dir from their `ca_pem`, each
+/// named by its content so a job keeps the one it started with.
+pub const REGISTRY_CA: &str = "registry-ca-";
+
+/// The enrollment, hub and node ID, whose generations and commands these are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issuer {
+    pub hub: String,
+    pub node_id: String,
+}
+
+/// The name a CA whose SHA-256 is `hash`, hex, is pinned under in the node dir.
+pub fn ca_name_of(hash: &str) -> String {
+    format!("{REGISTRY_CA}{}.pem", hash.get(..16).unwrap_or(hash))
+}
+
+/// Where the node dir `dir` pins a CA whose SHA-256 is `hash`, hex: the `ca_file` of a
+/// `[registry]` the hub names with it.
+pub fn ca_file(dir: &Path, hash: &str) -> PathBuf {
+    dir.join(ca_name_of(hash))
+}
 
 /// `registry-access.json`: the access, and the enrollment it was sent to.
 #[derive(Clone, Serialize, Deserialize)]
@@ -139,7 +158,7 @@ struct Bound {
     issuer: Issuer,
     origin: String,
     /// The CA the config pins, which the hub's settings name by its SHA-256
-    /// ([`super::hub_settings::ca_file`]): `None` for the system's roots.
+    /// ([`ca_file`]): `None` for the system's roots.
     ca_file: Option<PathBuf>,
     dir: PathBuf,
     cache: Mutex<Option<Cached>>,
@@ -217,10 +236,7 @@ impl Source {
         };
         let access = &saved.access;
         // The hub's settings pin a CA in the node dir under a name its digest gives.
-        let ca_file = access
-            .ca_sha256
-            .as_deref()
-            .map(|h| super::hub_settings::ca_file(&bound.dir, h));
+        let ca_file = access.ca_sha256.as_deref().map(|h| ca_file(&bound.dir, h));
         if (saved.hub.as_str(), saved.node_id.as_str())
             != (bound.issuer.hub.as_str(), bound.issuer.node_id.as_str())
             || access.origin != bound.origin
@@ -284,37 +300,21 @@ fn parse(file: std::fs::File, path: &Path) -> Result<Option<Saved>> {
     Ok(check(&saved.access).is_ok().then_some(saved))
 }
 
-/// The source of the node's access for `cfg`, whose `[registry]` the hub's settings name: on
-/// a host enrolled under its state dir, for the registry's URL and CA as the config has them.
-/// `None` for a host not enrolled, as far as this user can tell, or a registry with no URL.
-pub fn source(cfg: &crate::config::Config) -> Option<Source> {
-    let dir = cfg.state_dir().join("node");
-    let enrollment = super::read_enrollment(&dir).ok()?;
-    let registry = cfg.registry.as_ref()?;
-    let (origin, _) = registry.base_url()?;
-    let issuer = Issuer {
-        hub: enrollment.hub,
-        node_id: enrollment.node_id,
-    };
-    Some(Source::new(&dir, issuer, origin, registry.ca_file.clone()))
-}
-
+/// Access held for other modules' tests.
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
+pub(crate) mod testutil {
     use super::*;
 
     /// A source over the node dir `dir` holding `token` until `expires_at` for
     /// `https://reg.example.com` (a `[registry]` of `reg.example.com/…`), replacing what it
     /// held: what another module's test reads the node's token from.
-    pub(crate) fn held(dir: &Path, token: &str, expires_at: u64) -> Source {
+    pub fn held(dir: &Path, token: &str, expires_at: u64) -> Source {
         store(dir, &issuer("n1"), &access(token, expires_at, None)).unwrap();
         Source::new(dir, issuer("n1"), ORIGIN.into(), None)
     }
 
     /// [`held`], with `guest` the token for the node's runner's guests, at `origin`.
-    pub(crate) fn held_for_guests(
+    pub fn held_for_guests(
         dir: &Path,
         origin: &str,
         guest: Option<&str>,
@@ -329,20 +329,16 @@ pub(crate) mod tests {
         Source::new(dir, issuer("n1"), origin.into(), None)
     }
 
-    fn scratch(tag: &str) -> crate::testtmp::Scratch {
-        crate::testtmp::Scratch::dir(format!("vk-registry-access-{tag}-{}", std::process::id()))
-    }
-
-    pub(crate) fn issuer(node_id: &str) -> Issuer {
+    pub fn issuer(node_id: &str) -> Issuer {
         Issuer {
             hub: "https://hub.example.com".into(),
             node_id: node_id.into(),
         }
     }
 
-    const ORIGIN: &str = "https://reg.example.com";
+    pub(super) const ORIGIN: &str = "https://reg.example.com";
 
-    fn access(token: &str, expires_at: u64, ca: Option<&str>) -> NodeRegistryAccess {
+    pub(super) fn access(token: &str, expires_at: u64, ca: Option<&str>) -> NodeRegistryAccess {
         NodeRegistryAccess {
             registry_id: "ab".repeat(16),
             origin: ORIGIN.into(),
@@ -355,6 +351,18 @@ pub(crate) mod tests {
             guest_token: None,
             guest_grants: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::testutil::{ORIGIN, access, issuer};
+    use super::*;
+
+    fn scratch(tag: &str) -> crate::testtmp::Scratch {
+        crate::testtmp::Scratch::dir(format!("vk-registry-access-{tag}-{}", std::process::id()))
     }
 
     /// Kept `0600`, read while live, replaced whole and seen by a reader that read the one
@@ -401,23 +409,23 @@ pub(crate) mod tests {
         let dir = scratch("bound");
         let ca = "cd".repeat(32);
         store(&dir, &issuer("n1"), &access("vkt_x", 5000, Some(&ca))).unwrap();
-        let ca_file = Some(super::super::hub_settings::ca_file(&dir, &ca));
-        let ok = Source::new(&dir, issuer("n1"), ORIGIN.into(), ca_file.clone());
+        let pinned = Some(ca_file(&dir, &ca));
+        let ok = Source::new(&dir, issuer("n1"), ORIGIN.into(), pinned.clone());
         assert!(ok.live(10).unwrap().is_some());
         for other in [
-            Source::new(&dir, issuer("n2"), ORIGIN.into(), ca_file.clone()),
+            Source::new(&dir, issuer("n2"), ORIGIN.into(), pinned.clone()),
             Source::new(
                 &dir,
                 issuer("n1"),
                 "https://other.example.com".into(),
-                ca_file,
+                pinned,
             ),
             Source::new(&dir, issuer("n1"), ORIGIN.into(), None),
             Source::new(
                 &dir,
                 issuer("n1"),
                 ORIGIN.into(),
-                Some(super::super::hub_settings::ca_file(&dir, &"ef".repeat(32))),
+                Some(ca_file(&dir, &"ef".repeat(32))),
             ),
         ] {
             assert_eq!(other.live(10).unwrap(), None);

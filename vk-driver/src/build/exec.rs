@@ -3566,7 +3566,7 @@ mod tests {
             None,
             None,
         );
-        rg.node_access = Some(crate::node::registry_access::tests::held(
+        rg.node_access = Some(crate::registry_access::testutil::held(
             &dir,
             "vkt_node",
             u64::MAX,
@@ -3585,7 +3585,7 @@ mod tests {
         assert_eq!(token("docker.io/library/alpine:3"), None);
         assert_eq!(token("alpine"), None);
         assert_eq!(token("reg.example.com:5000/images/base:1"), None);
-        crate::node::registry_access::tests::held(&dir, "vkt_renewed", u64::MAX);
+        crate::registry_access::testutil::held(&dir, "vkt_renewed", u64::MAX);
         assert_eq!(
             token("reg.example.com/images/base:1").as_deref(),
             Some("vkt_renewed")
@@ -3596,7 +3596,7 @@ mod tests {
                 .is_none()
         );
         // Expired: the pull fails saying so, rather than going anonymously.
-        crate::node::registry_access::tests::held(&dir, "vkt_late", vk_peer::now_secs());
+        crate::registry_access::testutil::held(&dir, "vkt_late", vk_peer::now_secs());
         assert!(base_creds(Some(&rg), "reg.example.com/images/base:1").is_err());
         assert_eq!(token_free(&rg), None);
         let _ = std::fs::remove_dir_all(&dir);
