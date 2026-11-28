@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-A Cargo workspace (`Cargo.toml`, edition 2024) with fifteen crates:
+The edition 2024 workspace in `Cargo.toml` has 17 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -118,6 +118,8 @@ A Cargo workspace (`Cargo.toml`, edition 2024) with fifteen crates:
 - **`vk-testkit/`** — helpers the end-to-end tests (`tests/*.sh`) run on the host, so a test
   needs nothing of it but a shell and `vk`: `git-repo` writes a bare repository git's dumb
   HTTP transport can clone. Test-only, never shipped.
+- **`vk-testtmp/`** — the unit tests' private scratch directories under the system temp
+  directory, removed on drop and at process exit. A dev-dependency only.
 
 libkrun is vendored (its own cargo workspace, locally patched) under
 `third_party/libkrun` — see its `VENDOR.md` for the patch list. Its `devices` crate depends on

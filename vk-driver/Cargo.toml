@@ -80,6 +80,8 @@ default-features = false
 features = ["blk", "net", "snapshot", "tpm", "uefi-vars"]
 
 [dev-dependencies]
+# Private scratch directories for the unit tests.
+vk-testtmp = { path = "../vk-testtmp" }
 # Writes the BCJ-filtered xz payloads the kernel extraction tests decode.
 lzma-rust2 = { workspace = true, features = ["encoder"] }
 # `vk node`: ed25519 signatures its tests check.

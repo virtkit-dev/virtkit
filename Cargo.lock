@@ -4189,6 +4189,7 @@ dependencies = [
  "vk-registry",
  "vk-runnerctl",
  "vk-selfupdate",
+ "vk-testtmp",
  "zstd",
 ]
 
@@ -4391,6 +4392,13 @@ dependencies = [
  "flate2",
  "libc",
  "sha1",
+]
+
+[[package]]
+name = "vk-testtmp"
+version = "0.118.2"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -106,7 +106,7 @@ mod termclean;
 #[cfg(test)]
 mod testchild;
 #[cfg(test)]
-mod testtmp;
+use vk_testtmp as testtmp;
 mod tidy;
 mod timing;
 mod toolchain;

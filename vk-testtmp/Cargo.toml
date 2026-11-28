@@ -1,0 +1,11 @@
+[package]
+name = "vk-testtmp"
+description = "Private scratch directories for unit tests, removed on drop and at exit"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true

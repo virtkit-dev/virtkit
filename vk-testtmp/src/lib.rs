@@ -8,9 +8,9 @@ use std::sync::OnceLock;
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 /// Create the process's private directory on first use. mkdtemp(3) avoids PID-reuse collisions.
-pub(crate) fn root() -> &'static Path {
+pub fn root() -> &'static Path {
     ROOT.get_or_init(|| {
-        let template = std::env::temp_dir().join("vk-driver-test-XXXXXX");
+        let template = std::env::temp_dir().join("vk-test-XXXXXX");
         let mut template = std::ffi::CString::new(template.as_os_str().as_bytes())
             .unwrap()
             .into_bytes_with_nul();
@@ -44,11 +44,11 @@ extern "C" fn remove_root() {
 
 /// Remove this path and its contents on drop.
 #[derive(Debug)]
-pub(crate) struct Scratch(PathBuf);
+pub struct Scratch(PathBuf);
 
 impl Scratch {
     /// Create an empty directory under [`root`]. Panics if the name already exists.
-    pub(crate) fn dir(name: impl AsRef<Path>) -> Scratch {
+    pub fn dir(name: impl AsRef<Path>) -> Scratch {
         // Create the guard only after creation succeeds so a collision leaves the existing tree alone.
         let dir = root().join(name);
         std::fs::create_dir(&dir).unwrap();
@@ -56,7 +56,7 @@ impl Scratch {
     }
 
     /// Guard a path under [`root`] that the test will create.
-    pub(crate) fn path(name: impl AsRef<Path>) -> Scratch {
+    pub fn path(name: impl AsRef<Path>) -> Scratch {
         Scratch(root().join(name))
     }
 }
