@@ -117,6 +117,7 @@ pub fn inventory(cfg: &Config) -> Inventory {
         }),
         // Its config takes the hub's settings under its own file, and its report says how.
         hub_settings: true,
+        nics: None,
     }
 }
 
@@ -253,6 +254,7 @@ pub fn heartbeat(cfg: &Config, readings: &mut Readings) -> (Heartbeat, Listed) {
             .and_then(|t| load1_hundredths(&t)),
         // Set at send time from [`Readings::admission_read`].
         admission_age_ms: None,
+        usage: None,
     };
     (heartbeat, workloads)
 }

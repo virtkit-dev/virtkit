@@ -846,7 +846,26 @@ pub struct Inventory {
     /// is missing, cannot be read, or has a non-UTF-8 name or home directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// The host's device-backed network interfaces by name, up to [`MAX_NICS`]. `None` when
+    /// unreadable or from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nics: Option<Vec<Nic>>,
 }
+
+/// A device-backed network interface, physical or virtio: not a bridge, veth or tunnel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nic {
+    pub name: String,
+    /// Link speed in Mb/s. `None` when the link is down or the driver omits the speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u32>,
+}
+
+/// The most entries a node reports in [`Inventory::nics`] and [`Usage::nics`].
+pub const MAX_NICS: usize = 8;
+
+/// The most entries a node reports in [`Usage::disks`].
+pub const MAX_USAGE_DISKS: usize = 16;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hardware {
@@ -1022,6 +1041,90 @@ pub struct Heartbeat {
     /// last reading while the ledger is busy. `None` without a reading or from an older node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_age_ms: Option<u64>,
+    /// Cumulative host counters, for rates between two heartbeats. `None` when unreadable or
+    /// from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// A node's cumulative kernel counters. They do not compare across boots, and a disk's or
+/// NIC's restart when it is re-created within one. Each family is `None` where the host cannot
+/// read it, independently of the others.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Kernel boot ID: counters from two boots do not compare.
+    pub boot_id: String,
+    /// Sample time in milliseconds since boot, suspend included.
+    pub boottime_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuTicks>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<Pressure>,
+    /// Up to [`MAX_USAGE_DISKS`] block devices backing the inventory's non-tmpfs filesystems.
+    /// A device without counters of its own is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disks: Option<Vec<DiskCounters>>,
+    /// The device-backed network interfaces, up to [`MAX_NICS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nics: Option<Vec<NicCounters>>,
+}
+
+/// Aggregate `/proc/stat` time across all host CPUs, in clock ticks. `user` includes `guest`,
+/// and `nice` includes `guest_nice`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuTicks {
+    pub user: u64,
+    pub nice: u64,
+    pub system: u64,
+    pub idle: u64,
+    pub iowait: u64,
+    pub irq: u64,
+    pub softirq: u64,
+    pub steal: u64,
+    pub guest: u64,
+    pub guest_nice: u64,
+}
+
+/// Host pressure stall totals in microseconds: how long at least one (`some`) or all
+/// (`full`) non-idle tasks were stalled on a resource.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pressure {
+    pub cpu_some_us: u64,
+    pub memory_some_us: u64,
+    pub memory_full_us: u64,
+    pub io_some_us: u64,
+    pub io_full_us: u64,
+}
+
+/// A block device's I/O counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskCounters {
+    /// Device ID, `major:minor`, as [`Filesystem::device`] names it.
+    pub device: String,
+    /// Reads completed.
+    pub reads: u64,
+    /// 512-byte sectors read.
+    pub read_sectors: u64,
+    /// Writes completed.
+    pub writes: u64,
+    /// 512-byte sectors written.
+    pub write_sectors: u64,
+    /// Milliseconds the device had I/O in flight.
+    pub io_ms: u64,
+}
+
+/// A network interface's traffic counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NicCounters {
+    pub name: String,
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_errors: u64,
+    pub rx_drops: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_errors: u64,
+    pub tx_drops: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1732,6 +1835,7 @@ mod tests {
             egress_caps: None,
             hub_settings: false,
             user: Some("gitlab-runner".into()),
+            nics: None,
         }
     }
 
@@ -1821,6 +1925,7 @@ mod tests {
             workload_mem_bytes: BTreeMap::from([("ab".repeat(8), 1 << 30)]),
             load1_hundredths: Some(250),
             admission_age_ms: Some(1500),
+            usage: None,
         }
     }
 
@@ -2005,6 +2110,128 @@ mod tests {
                 "nonce": "ab",
             }),
         );
+    }
+
+    /// In version 1, older nodes omit heartbeat usage and inventory NICs, and older hubs
+    /// ignore both.
+    #[test]
+    fn usage_and_nics_are_optional_on_the_wire() {
+        /// [`Heartbeat`] as decoded by a hub predating `usage`.
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct OldHeartbeat {
+            admission: Option<Admission>,
+            desired_concurrency: Option<u32>,
+            mem_available_mib: Option<u64>,
+            storage: Vec<FsUsage>,
+            #[serde(default)]
+            workload_mem_bytes: BTreeMap<String, u64>,
+            #[serde(default)]
+            load1_hundredths: Option<u32>,
+            #[serde(default)]
+            admission_age_ms: Option<u64>,
+        }
+        /// Selected [`Inventory`] fields, as decoded by a hub predating `nics`.
+        #[derive(Debug, Deserialize)]
+        struct OldInventory {
+            hostname: String,
+            #[serde(default)]
+            user: Option<String>,
+        }
+
+        let usage = Usage {
+            boot_id: "0f5c4a3e-1d2b-4c6a-9e8f-7a6b5c4d3e2f".into(),
+            boottime_ms: 86_400_000,
+            cpu: Some(CpuTicks {
+                user: 1,
+                nice: 2,
+                system: 3,
+                idle: 4,
+                iowait: 5,
+                irq: 6,
+                softirq: 7,
+                steal: 8,
+                guest: 9,
+                guest_nice: 10,
+            }),
+            pressure: Some(Pressure {
+                cpu_some_us: 11,
+                memory_some_us: 12,
+                memory_full_us: 13,
+                io_some_us: 14,
+                io_full_us: 15,
+            }),
+            disks: Some(vec![DiskCounters {
+                device: "259:0".into(),
+                reads: 16,
+                read_sectors: 17,
+                writes: 18,
+                write_sectors: 19,
+                io_ms: 20,
+            }]),
+            nics: Some(vec![NicCounters {
+                name: "eno1".into(),
+                rx_bytes: 21,
+                rx_packets: 22,
+                rx_errors: 23,
+                rx_drops: 24,
+                tx_bytes: 25,
+                tx_packets: 26,
+                tx_errors: 27,
+                tx_drops: 28,
+            }]),
+        };
+        let beat = Heartbeat {
+            usage: Some(usage),
+            ..heartbeat()
+        };
+        let mut wire = serde_json::to_value(NodeMsg::Heartbeat(heartbeat())).unwrap();
+        assert!(wire.get("usage").is_none());
+        wire["usage"] = json!({
+            "boot_id": "0f5c4a3e-1d2b-4c6a-9e8f-7a6b5c4d3e2f",
+            "boottime_ms": 86_400_000,
+            "cpu": {"user": 1, "nice": 2, "system": 3, "idle": 4, "iowait": 5, "irq": 6,
+                    "softirq": 7, "steal": 8, "guest": 9, "guest_nice": 10},
+            "pressure": {"cpu_some_us": 11, "memory_some_us": 12, "memory_full_us": 13,
+                         "io_some_us": 14, "io_full_us": 15},
+            "disks": [{"device": "259:0", "reads": 16, "read_sectors": 17, "writes": 18,
+                       "write_sectors": 19, "io_ms": 20}],
+            "nics": [{"name": "eno1", "rx_bytes": 21, "rx_packets": 22, "rx_errors": 23,
+                      "rx_drops": 24, "tx_bytes": 25, "tx_packets": 26, "tx_errors": 27,
+                      "tx_drops": 28}],
+        });
+        pinned(&NodeMsg::Heartbeat(beat.clone()), wire.clone());
+        let old: OldHeartbeat = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.mem_available_mib, heartbeat().mem_available_mib);
+        // Boot ID and sample time remain when every family is missing.
+        pinned(
+            &Usage {
+                boot_id: "b".into(),
+                boottime_ms: 1,
+                ..Usage::default()
+            },
+            json!({"boot_id": "b", "boottime_ms": 1}),
+        );
+
+        let inv = Inventory {
+            nics: Some(vec![
+                Nic {
+                    name: "eno1".into(),
+                    speed_mbps: Some(25_000),
+                },
+                Nic {
+                    name: "eno2".into(),
+                    speed_mbps: None,
+                },
+            ]),
+            ..inventory()
+        };
+        let mut wire = serde_json::to_value(inventory()).unwrap();
+        assert!(wire.get("nics").is_none());
+        wire["nics"] = json!([{"name": "eno1", "speed_mbps": 25_000}, {"name": "eno2"}]);
+        pinned(&inv, wire.clone());
+        let old: OldInventory = serde_json::from_value(wire).unwrap();
+        assert_eq!((old.hostname, old.user), (inv.hostname, inv.user.clone()));
     }
 
     /// Admission's two vCPU fields are ignored by older hubs and optional in older heartbeats.

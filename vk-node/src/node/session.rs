@@ -91,7 +91,7 @@ pub enum Gathered {
     Inventory(Box<Inventory>),
     /// The heartbeat, the workloads its memory readings are for, and when its admission was
     /// read.
-    Heartbeat(Heartbeat, Listed, Option<Instant>),
+    Heartbeat(Box<Heartbeat>, Listed, Option<Instant>),
 }
 
 /// What is asked and not yet taken up: one flag per kind, so asking again while the gatherer
@@ -150,7 +150,11 @@ impl Gatherer {
                         Ask::Heartbeat => {
                             let (heartbeat, workloads) =
                                 super::inventory::heartbeat(&cfg, &mut readings);
-                            Gathered::Heartbeat(heartbeat, workloads, readings.admission_read())
+                            Gathered::Heartbeat(
+                                Box::new(heartbeat),
+                                workloads,
+                                readings.admission_read(),
+                            )
                         }
                     };
                     (g, readings)
@@ -292,7 +296,7 @@ pub async fn run(
                         // they are for.
                         workloads = Some(listed);
                         msgs.extend(told.news(&node.core, workloads.as_ref(), version));
-                        msgs.push(NodeMsg::Heartbeat(hb));
+                        msgs.push(NodeMsg::Heartbeat(*hb));
                     }
                     Gathered::Inventory(inventory)
                         if sent_inventory.as_ref() == Some(&*inventory) => continue,
@@ -1016,7 +1020,7 @@ mod tests {
                 (&same, false),
                 (&changed, true),
             ] {
-                let beat = Gathered::Heartbeat(Heartbeat::default(), workloads.clone(), None);
+                let beat = Gathered::Heartbeat(Box::default(), workloads.clone(), None);
                 feed.send(beat).await.unwrap();
                 // Reports may also carry the node's runner state; count only those with workloads.
                 let mut with_workloads = Vec::new();
