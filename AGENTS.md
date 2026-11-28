@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 19 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 20 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -47,6 +47,12 @@ The edition 2024 workspace in `Cargo.toml` has 19 members, including the benchma
 - **`vk-disk/`** — the disk image formats `vk-driver` reads and writes in-process: qcow2 and
   the `.vk_ro_img` lazy view over a chunk cache, ext4 (writer and reader), GPT, ISO 9660,
   VMDK, and the cpio initramfs.
+- **`vk-host/`** — the lower layer of `vk-driver`, needing nothing of its configuration,
+  images or runs: tied helper subprocesses, the `--detach` fork and a build's scheduling
+  priority, the blocking bridge into async code, terminal panels and cleanup on signals,
+  output that cannot panic and `--quiet` notes, the shared cache lock protocol, state-file
+  permissions and scratch files, the `vk exec` and VMM control socket clients, console and
+  VMM log reading, and the WSL facts and host-command policies a run consults.
 - **`vk-agent/`** — the guest PID 1 / agent (depends on `vk-core`): brings a systemd-less
   guest up (mounts, networking, hostname, virtio-fs, optional SSH) and serves an exec
   channel over `vsock` so the host can run commands inside the VM.

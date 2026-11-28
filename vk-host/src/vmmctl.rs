@@ -1,5 +1,5 @@
 //! The boot child answers pause, resume, snapshot and quit requests for a running VM on a
-//! Unix socket in the run's directory ([`crate::vmm::VmSpec::control`]).
+//! Unix socket in the run's directory (`vmm::VmSpec::control`).
 //!
 //! One request per line, one answer per line: `ok`, or `error: <why>`. Requests:
 //! - `pause`: freeze every vCPU; the guest's devices stay as they are.

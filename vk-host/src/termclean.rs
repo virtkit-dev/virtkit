@@ -68,12 +68,12 @@ static OWNER: AtomicI32 = AtomicI32::new(0);
 static GONE: AtomicBool = AtomicBool::new(false);
 
 /// Keeps a dir registered for removal on SIGTERM or SIGINT; dropping it unregisters it.
-pub(crate) struct Registration(u64);
+pub struct Registration(u64);
 
 /// Remove `dir`, which the caller holds open as `opened`, if SIGTERM or SIGINT ends the process
 /// before the returned registration drops. Register a dir only while this process owns it
 /// outright. A dir whose parent cannot be opened now is not registered.
-pub(crate) fn remove_on_signal(dir: &Path, opened: BorrowedFd<'_>) -> Registration {
+pub fn remove_on_signal(dir: &Path, opened: BorrowedFd<'_>) -> Registration {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let Some(target) = open_target(dir, opened) else {
         return Registration(id);
@@ -365,7 +365,7 @@ mod tests {
     #[test]
     #[ignore = "a stand-in process for the termclean tests, run by them"]
     fn stand_in() {
-        let Some(dir) = crate::dev::testutil::child_marker(DIR_VAR).map(PathBuf::from) else {
+        let Some(dir) = vk_testchild::child_marker(DIR_VAR).map(PathBuf::from) else {
             return;
         };
         let signal: libc::c_int = std::env::var(SIGNAL_VAR).unwrap().parse().unwrap();
@@ -431,7 +431,7 @@ mod tests {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         let name = "termclean::tests::stand_in";
         cmd.args(["--ignored", "--exact", name]).env(DIR_VAR, dir);
-        crate::dev::testutil::mark_child(&mut cmd, name)
+        vk_testchild::mark_child(&mut cmd, name)
             .env(SIGNAL_VAR, signal.to_string())
             .env(MODE_VAR, mode)
             .stdout(std::process::Stdio::null())

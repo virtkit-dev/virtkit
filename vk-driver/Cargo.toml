@@ -19,6 +19,8 @@ clap.workspace = true
 vk-core = { path = "../vk-core" }
 # filesystem objects created private and published whole: the state dir's artifacts
 vk-fs = { path = "../vk-fs" }
+# host-side plumbing: subprocesses, priority, terminal, cache locks, scratch files
+vk-host = { path = "../vk-host" }
 # disk image formats: qcow2 and `.vk_ro_img`, ext4, GPT, ISO 9660, VMDK, cpio initramfs
 vk-disk = { path = "../vk-disk" }
 # the content-addressed OCI store + helpers, shared with the standalone vk-registry
@@ -86,6 +88,8 @@ features = ["blk", "net", "snapshot", "tpm", "uefi-vars"]
 vk-testtmp = { path = "../vk-testtmp" }
 # Test child processes killed with their group, and tests rerun in a child of their own.
 vk-testchild = { path = "../vk-testchild" }
+# Test stand-ins (`detach::set_parent`, `activity::Sink::heard`).
+vk-host = { path = "../vk-host", features = ["test-util"] }
 # ext4 fix-ups only tests use (`set_uuid`, `has_journal`).
 vk-disk = { path = "../vk-disk", features = ["test-util"] }
 # Writes the BCJ-filtered xz payloads the kernel extraction tests decode.

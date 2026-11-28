@@ -22,8 +22,8 @@ use anyhow::{Context, Result};
 
 /// Whether this terminal can carry a panel at all — for a caller that has something else
 /// to do when it cannot (a live attach records headless), rather than a flag to refuse.
-/// [`crate::atop_view::view`] refuses on the same conditions; keep the two in step.
-pub(crate) fn can_draw() -> bool {
+/// `atop_view::view` refuses on the same conditions; keep the two in step.
+pub fn can_draw() -> bool {
     std::io::stdout().is_terminal()
         && std::io::stdin().is_terminal()
         && std::env::var("TERM").map(|t| t != "dumb").unwrap_or(true)
@@ -38,7 +38,7 @@ static ON_SIGNAL_ALT_SCREEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// This terminal's settings as they stand, or `None` where stdin is not one.
-pub(crate) fn current_termios(fd: libc::c_int) -> Option<libc::termios> {
+pub fn current_termios(fd: libc::c_int) -> Option<libc::termios> {
     // SAFETY: tcgetattr only fills the termios it is given.
     let mut t: libc::termios = unsafe { std::mem::zeroed() };
     match unsafe { libc::tcgetattr(fd, &mut t) } {
@@ -70,7 +70,7 @@ extern "C" fn restore_and_reraise(sig: libc::c_int) {
 /// Catch the signals that would otherwise end a raw-mode caller without unwinding, restoring
 /// `saved` and, while an [`AltScreen`] is held, the main screen and the cursor. SIGINT is not
 /// among them: raw mode clears ISIG, so Ctrl-C arrives as a byte the caller handles.
-pub(crate) fn catch_terminating_signals(saved: libc::termios) {
+pub fn catch_terminating_signals(saved: libc::termios) {
     if let Ok(mut slot) = ON_SIGNAL.lock() {
         *slot = Some(saved);
     }
@@ -84,7 +84,7 @@ pub(crate) fn catch_terminating_signals(saved: libc::termios) {
 
 /// A key as a panel receives it, whatever the terminal spelled it as.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Press {
+pub enum Press {
     Left,
     Right,
     Up,
@@ -194,7 +194,7 @@ impl Keys {
 
 /// Presses from a thread of its own: reading a byte blocks, and a panel's own work must not
 /// wait for it, so a channel joins the two.
-pub(crate) fn key_thread() -> Receiver<Press> {
+pub fn key_thread() -> Receiver<Press> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut keys = Keys::default();
@@ -245,10 +245,10 @@ pub(crate) fn key_thread() -> Receiver<Press> {
 
 /// The alternate screen: a panel draws on a screen of its own, and the shell's scrollback
 /// comes back untouched when it leaves.
-pub(crate) struct AltScreen;
+pub struct AltScreen;
 
 impl AltScreen {
-    pub(crate) fn enter() -> Result<AltScreen> {
+    pub fn enter() -> Result<AltScreen> {
         let mut out = std::io::stdout();
         // hide the cursor too: it would otherwise sit wherever the last line ended
         out.write_all(b"\x1b[?1049h\x1b[?25l")
@@ -270,7 +270,7 @@ impl Drop for AltScreen {
 
 /// A proportional bar `width` cells wide. Full blocks with a partial one at the edge, so a
 /// short bar still shows the difference between nothing and a little.
-pub(crate) fn bar(share: f64, width: usize) -> String {
+pub fn bar(share: f64, width: usize) -> String {
     const PARTIAL: [char; 8] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
     let share = share.clamp(0.0, 1.0);
     let eighths = (share * (width * 8) as f64).round() as usize;
@@ -293,7 +293,7 @@ pub(crate) fn bar(share: f64, width: usize) -> String {
 
 /// A line cut to the width of the screen, counted in characters — a bar and a command line
 /// are both full of multi-byte ones.
-pub(crate) fn clip(line: &str, cols: usize) -> String {
+pub fn clip(line: &str, cols: usize) -> String {
     match line.chars().count() > cols {
         true => line.chars().take(cols).collect(),
         false => line.to_string(),

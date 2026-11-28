@@ -17,7 +17,6 @@ static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
 vk_hub_proto::version_mark!("vk");
 
-mod activity;
 mod admit;
 mod atop;
 mod atop_attach;
@@ -25,24 +24,19 @@ mod atop_report;
 mod atop_view;
 mod atoplog;
 mod autogc;
-mod blockrt;
 mod bootdisk;
 mod build;
-mod cachelock;
 mod check;
 mod checkout;
 mod compose;
 mod config;
 mod console;
-mod consolelog;
-mod detach;
 mod dev;
 mod dockerhash;
 mod dockerimg;
 mod egress_report;
 mod embed;
 mod ensure;
-mod exec;
 mod executor;
 mod fdpressure;
 mod files;
@@ -50,10 +44,8 @@ mod fullvm;
 mod gc;
 mod guestbuild;
 mod health;
-mod hostpolicy;
 mod image;
 mod jobctx;
-mod jobevents;
 mod libkrun_sys;
 mod lifecycle;
 mod local;
@@ -65,36 +57,26 @@ mod node;
 mod numa;
 mod oci;
 mod oomkills;
-mod outrelay;
 mod ova;
 mod pipeline;
-mod prio;
 mod publish;
 mod qga;
-mod quiet;
 mod registry;
 mod regproxy;
 mod relay;
 mod run;
 mod rundirs;
 mod schedule;
-mod scratch;
 mod services;
 mod sharedcache;
-mod shell;
 mod shutdown;
 mod sites;
 mod snapshot;
 mod source;
-mod spawn;
 mod sshagent;
 mod sshclient;
 mod sshconf;
-mod statefile;
 mod switch;
-mod task;
-mod term;
-mod termclean;
 #[cfg(test)]
 use vk_testchild as testchild;
 #[cfg(test)]
@@ -108,7 +90,6 @@ mod usage;
 mod vm;
 mod vmlist;
 mod vmm;
-mod vmmctl;
 mod vmmthreads;
 mod vms;
 mod vmstate;
@@ -120,8 +101,12 @@ mod winiso;
 mod winsvc;
 mod wintap;
 mod workloads;
-mod wsl;
 
+// The host-side plumbing, reachable as `crate::spawn` and so on.
+use vk_host::{
+    activity, blockrt, cachelock, consolelog, detach, exec, hostpolicy, jobevents, outrelay, prio,
+    quiet, scratch, shell, spawn, statefile, task, term, termclean, vmmctl, wsl,
+};
 // The disk image formats, reachable as `crate::qcow2` and so on.
 use vk_disk::{cpio, diskimg, ext4, ext4_read, gpt, initramfs, iso9660, qcow2, vmdk};
 

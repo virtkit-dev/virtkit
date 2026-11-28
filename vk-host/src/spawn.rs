@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 /// version-mismatched `vk` newly landed on disk. Do NOT use for a persistent
 /// systemd `ExecStart` or a path shown to the user — those need the real on-disk
 /// path (`current_exe`).
-pub(crate) fn self_exe() -> PathBuf {
+pub fn self_exe() -> PathBuf {
     PathBuf::from("/proc/self/exe")
 }
 
@@ -31,7 +31,7 @@ pub(crate) fn self_exe() -> PathBuf {
 /// path stays outside the guest. Both primary and sibling VMs use this shared helper; their
 /// owners kill it on teardown. The guest dials only after its agent boots, so no bind wait
 /// is needed here.
-pub(crate) fn spawn_socket_forward(
+pub fn spawn_socket_forward(
     vsock: &Path,
     port: u32,
     host_sock: &Path,
@@ -74,7 +74,7 @@ pub(crate) fn spawn_socket_forward(
 /// that group, and so does a script run without job control — and a VMM ends on SIGINT. Off
 /// the terminal from the start, the helper hears nothing from it; PDEATHSIG still ties it
 /// to this process. So does a process that called [`isolate_helpers`].
-pub(crate) fn spawn_tied(mut cmd: Command) -> std::io::Result<Child> {
+pub fn spawn_tied(mut cmd: Command) -> std::io::Result<Child> {
     let isolate = crate::detach::is_child() || ISOLATE.load(std::sync::atomic::Ordering::Relaxed);
     // SAFETY: `tie`'s hook calls only async-signal-safe functions, so it is valid in a
     // pre-exec hook (which runs in the forked child between fork and exec).
@@ -94,7 +94,7 @@ static ISOLATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// Give each future helper its own session off the terminal, as a `--detach` child does.
 /// The run handles terminal Ctrl-C by stopping its guest in order; a VMM killed by the same
 /// SIGINT would prevent that shutdown.
-pub(crate) fn isolate_helpers() {
+pub fn isolate_helpers() {
     ISOLATE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -138,13 +138,13 @@ fn spawner() -> &'static std::sync::mpsc::Sender<(Command, Reply)> {
 /// caller's — and a thread first created from inside a deferred build would hand that
 /// priority, unrecoverably, to the switch and VMM of every `vk run` guest booted
 /// afterwards in the same process. Called from [`crate::prio::pin_shared_threads`].
-pub(crate) fn pin_spawner() {
+pub fn pin_spawner() {
     let _ = spawner();
 }
 
 /// Whether `pid` is a live process. `kill(pid, 0)` sends no signal — it only reports
 /// whether the target exists (`ESRCH` = gone; `EPERM` = alive but not ours, so live).
-pub(crate) fn pid_alive(pid: u32) -> bool {
+pub fn pid_alive(pid: u32) -> bool {
     // SAFETY: signal 0 performs only the existence/permission check, delivering nothing.
     if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
         return true;
@@ -155,7 +155,7 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
 
 /// Whether the process `pid` is running: there, and not a zombie its parent has yet to reap,
 /// which [`pid_alive`] counts as alive.
-pub(crate) fn pid_running(pid: u32) -> bool {
+pub fn pid_running(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         // The state follows the command name, which is parenthesized and may hold anything.
         stat.rsplit_once(") ")

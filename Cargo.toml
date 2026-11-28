@@ -4,6 +4,7 @@ members = [
     "vk-core",
     "vk-driver",
     "vk-disk",
+    "vk-host",
     "vk-agent",
     "vk-fs",
     "vk-registry",

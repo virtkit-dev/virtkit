@@ -13,16 +13,16 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 /// Where a WSL install keeps `wsl.exe`, for a PATH without the interop directories.
-pub(crate) const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
+pub const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
 /// The Windows-side file that turns nested virtualization on, under `%USERPROFILE%`.
 const WSLCONFIG: &str = ".wslconfig";
 /// The `[wsl2]` key that decides whether this distro's CPUs expose virtualization at all.
 const NESTED: &str = "nestedVirtualization";
 /// The distro-side settings WSL applies to every boot of it.
-pub(crate) const WSL_CONF: &str = "/etc/wsl.conf";
+pub const WSL_CONF: &str = "/etc/wsl.conf";
 
 /// The Windows facts this side cannot work out on its own, each an interop call.
-pub(crate) trait Windows {
+pub trait Windows {
     /// `%USERPROFILE%`, as a path this distro can open.
     fn user_profile(&self) -> Result<PathBuf>;
     /// `%APPDATA%`, likewise — where a Windows VS Code keeps its user settings.
@@ -35,7 +35,7 @@ pub(crate) trait Windows {
 
 /// Detect WSL by its distro name, or by the binfmt handler if the shell lost the name. This
 /// answers for interop; [`is_wsl2`] answers for the kernel underneath.
-pub(crate) fn in_wsl() -> bool {
+pub fn in_wsl() -> bool {
     std::env::var_os("WSL_DISTRO_NAME").is_some_and(|name| !name.is_empty())
         || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
 }
@@ -44,7 +44,7 @@ pub(crate) fn in_wsl() -> bool {
 /// `/dev/kvm` and never gets this far. Read from the kernel's release string rather than the
 /// environment, so a distro shell carrying neither `WSL_DISTRO_NAME` nor interop is still
 /// recognised; the loose `microsoft` match also keeps a custom-built WSL2 kernel in scope.
-pub(crate) fn is_wsl2() -> bool {
+pub fn is_wsl2() -> bool {
     std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| osrelease_is_wsl(&s))
 }
 
@@ -56,14 +56,14 @@ fn osrelease_is_wsl(osrelease: &str) -> bool {
 
 /// A CPU's virtualization extension, which also names the KVM module that drives it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Virt {
+pub enum Virt {
     Intel,
     Amd,
 }
 
 impl Virt {
     /// The KVM module for this vendor, as `modprobe` spells it.
-    pub(crate) fn module(self) -> &'static str {
+    pub fn module(self) -> &'static str {
         match self {
             Virt::Intel => "kvm_intel",
             Virt::Amd => "kvm_amd",
@@ -74,7 +74,7 @@ impl Virt {
 /// The virtualization extension this host's CPUs expose, or `None` when they expose neither.
 /// Under WSL2 both are absent until `nestedVirtualization` takes effect, so this is what
 /// separates a distro that cannot host KVM at all from one that only lacks the module.
-pub(crate) fn cpu_virt() -> Option<Virt> {
+pub fn cpu_virt() -> Option<Virt> {
     cpu_virt_of(&std::fs::read_to_string("/proc/cpuinfo").ok()?)
 }
 
@@ -95,7 +95,7 @@ fn cpu_virt_of(cpuinfo: &str) -> Option<Virt> {
 
 /// `%USERPROFILE%\.wslconfig`'s `[wsl2] nestedVirtualization`. `None` when the file, the key,
 /// or a value WSL would read as a boolean is absent — all of which leave nesting off.
-pub(crate) fn wslconfig_nested(w: &impl Windows) -> Result<Option<bool>> {
+pub fn wslconfig_nested(w: &impl Windows) -> Result<Option<bool>> {
     let text = read_or_empty(&wslconfig(w)?)?;
     Ok(ini_get(&text, "wsl2", NESTED).and_then(ini_bool))
 }
@@ -103,7 +103,7 @@ pub(crate) fn wslconfig_nested(w: &impl Windows) -> Result<Option<bool>> {
 /// Enable nested virtualization in `%USERPROFILE%\.wslconfig` and return its path.
 /// Preserve all other settings, including memory and network tuning. Repeated calls
 /// leave the file unchanged.
-pub(crate) fn wslconfig_set_nested(w: &impl Windows) -> Result<PathBuf> {
+pub fn wslconfig_set_nested(w: &impl Windows) -> Result<PathBuf> {
     let path = wslconfig(w)?;
     let text = read_or_empty(&path)?;
     let edited = ini_set(&text, "wsl2", NESTED, "true", eol(&text, "\r\n"));
@@ -116,7 +116,7 @@ pub(crate) fn wslconfig_set_nested(w: &impl Windows) -> Result<PathBuf> {
 
 /// Return `/etc/wsl.conf` with `[boot] command` set to `command`, preserving the rest.
 /// The caller needs root to write the result.
-pub(crate) fn wsl_conf_with_boot_command(command: &str) -> Result<Vec<u8>> {
+pub fn wsl_conf_with_boot_command(command: &str) -> Result<Vec<u8>> {
     let text = read_or_empty(Path::new(WSL_CONF))?;
     Ok(ini_set(&text, "boot", "command", command, eol(&text, "\n")))
 }
@@ -129,7 +129,7 @@ fn wslconfig(w: &impl Windows) -> Result<PathBuf> {
 /// The same file as Windows spells it, for a message a user has to act on there. Built from
 /// the profile's Windows path rather than translated from its own, so it can be named before
 /// it exists; the literal stands in when interop cannot say.
-pub(crate) fn wslconfig_win_path(w: &impl Windows) -> String {
+pub fn wslconfig_win_path(w: &impl Windows) -> String {
     match w.user_profile().and_then(|p| w.to_windows(&p)) {
         Ok(profile) => format!("{}\\{WSLCONFIG}", profile.trim_end_matches('\\')),
         Err(_) => format!(r"%USERPROFILE%\{WSLCONFIG}"),
@@ -140,7 +140,7 @@ pub(crate) fn wslconfig_win_path(w: &impl Windows) -> String {
 /// distro. `Ok(None)` when the file or the key is absent; `Err` only when the file exists but
 /// cannot be read, since then what it already runs cannot be judged. Read as bytes like
 /// `.wslconfig`, so a non-UTF-8 byte elsewhere in the file does not hide an ASCII command.
-pub(crate) fn wsl_conf_boot_command() -> Result<Option<String>> {
+pub fn wsl_conf_boot_command() -> Result<Option<String>> {
     let text = read_or_empty(Path::new(WSL_CONF))?;
     Ok(ini_get(&text, "boot", "command")
         .and_then(|v| std::str::from_utf8(v).ok())
@@ -257,7 +257,7 @@ fn ini_bool(value: &[u8]) -> Option<bool> {
 }
 
 /// Require the distro name for `wsl.exe -d`; fail rather than guess a default.
-pub(crate) fn distro() -> Result<String> {
+pub fn distro() -> Result<String> {
     let name = std::env::var("WSL_DISTRO_NAME").unwrap_or_default();
     if !name.is_empty() {
         return Ok(name);
@@ -272,7 +272,7 @@ pub(crate) fn distro() -> Result<String> {
 }
 
 /// The Windows side, reached through WSL interop.
-pub(crate) struct Interop;
+pub struct Interop;
 
 impl Windows for Interop {
     fn user_profile(&self) -> Result<PathBuf> {

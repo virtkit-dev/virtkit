@@ -327,7 +327,7 @@ mod tests {
     /// put them — alone in its process, since the relay repoints the process's own streams.
     #[test]
     fn relayed_child() {
-        let Some(mode) = crate::dev::testutil::child_marker(CHILD) else {
+        let Some(mode) = vk_testchild::child_marker(CHILD) else {
             return;
         };
         if mode == "closed" {
@@ -363,7 +363,7 @@ mod tests {
     }
 
     fn child(mode: &str, stdout: impl Into<std::process::Stdio>) -> std::process::Command {
-        let mut cmd = crate::dev::testutil::child_test("outrelay::tests::relayed_child");
+        let mut cmd = vk_testchild::child_test("outrelay::tests::relayed_child");
         cmd.env(CHILD, mode).stdout(stdout);
         cmd
     }

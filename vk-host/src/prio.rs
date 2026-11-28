@@ -81,7 +81,7 @@ const IOPRIO_BE_LOWEST: u32 = 7;
 
 /// Whether a spawned child is part of a build, and so gets `[build]`'s priority.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Prio {
+pub enum Prio {
     /// Something the user is waiting on: a `vk run` guest, a compose service, a CI job VM.
     /// Left at the driver's own priority.
     Normal,
@@ -93,7 +93,7 @@ impl Prio {
     /// Apply this priority to `cmd`'s child, through a `pre_exec` hook — so it lands on the
     /// child alone and not on the spawner thread every helper is spawned from. A no-op for
     /// [`Prio::Normal`], and for a `[build]` policy that asks for nothing.
-    pub(crate) fn apply(self, cmd: &mut Command) {
+    pub fn apply(self, cmd: &mut Command) {
         let (nice, ioprio) = (NICE.load(Ordering::Relaxed), IOPRIO.load(Ordering::Relaxed));
         if self == Prio::Normal || (nice == 0 && ioprio == 0) {
             return;
@@ -113,7 +113,7 @@ impl Prio {
 /// Take the host's `[build]` priority policy, its `nice` and `ionice`. Called once from
 /// `build::set_tuning`, before any build starts; a plain store rather than a `OnceLock` so
 /// the re-exec'd `gitlab supervise` and the tests can set it again.
-pub(crate) fn set_policy(nice: Option<u8>, ionice: Option<IoNice>) {
+pub fn set_policy(nice: Option<u8>, ionice: Option<IoNice>) {
     NICE.store(
         i32::from(nice.unwrap_or(DEFAULT_NICE)).min(NICE_MAX),
         Ordering::Relaxed,
@@ -137,7 +137,7 @@ fn ioprio_word(io: IoNice) -> u32 {
 /// Never call it on a thread shared with the interactive paths: without `RLIMIT_NICE` the
 /// nice value cannot be lowered again, so such a thread would stay deferred for the life of
 /// the process.
-pub(crate) fn lower_this_thread() {
+pub fn lower_this_thread() {
     debug_assert!(
         PINNED.load(Ordering::Relaxed),
         "pin_shared_threads must run before any thread defers itself"
@@ -152,10 +152,10 @@ pub(crate) fn lower_this_thread() {
 /// inside a deferred build would carry that priority, with no way back, to every `vk run`
 /// guest and switch of a `vk run -f Dockerfile` that builds first and boots after.
 ///
-/// Call it once, before any thread defers itself — [`crate::build`] does, on the thread that
+/// Call it once, before any thread defers itself — `build` does, on the thread that
 /// spawns the stage workers, which is the only place [`lower_this_thread`] is reached from
 /// and the last point at which the driver's own priority is still what a new thread inherits.
-pub(crate) fn pin_shared_threads() {
+pub fn pin_shared_threads() {
     crate::spawn::pin_spawner();
     crate::blockrt::pin_runtime();
     PINNED.store(true, Ordering::Relaxed);
@@ -236,10 +236,14 @@ mod tests {
     /// each other's. Guards `()`, so a poisoning carries nothing to propagate.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Also pins the shared threads, as `build` does before any thread defers itself:
+    /// [`lower_this_thread`] asserts on it, and no test may depend on another having run first.
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL
+        let serial = SERIAL
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pin_shared_threads();
+        serial
     }
 
     /// The nice value `pid` runs at (0 = the calling thread), straight from the kernel. -1 is
@@ -266,11 +270,11 @@ mod tests {
     }
 
     /// A sleeping child, killed and reaped when the assertions on it are done.
-    fn sleeper(prio: Prio) -> crate::testchild::Kept {
+    fn sleeper(prio: Prio) -> vk_testchild::Kept {
         let mut cmd = Command::new("sleep");
         cmd.arg("30");
         prio.apply(&mut cmd);
-        crate::testchild::Kept::spawn(&mut cmd)
+        vk_testchild::Kept::spawn(&mut cmd)
     }
 
     fn reap(mut child: std::process::Child) {

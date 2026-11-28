@@ -8,28 +8,29 @@ use std::sync::{Arc, Mutex};
 
 static QUIET: AtomicBool = AtomicBool::new(false);
 
-/// [`crate::vmm`] sets this only on the VMM boot child. A `--host-exec` command that runs
+/// `vmm` sets this only on the VMM boot child. A `--host-exec` command that runs
 /// `vk` uses its own quiet setting.
-pub(crate) const ENV: &str = "VIRTKIT_QUIET";
+pub const ENV: &str = "VIRTKIT_QUIET";
 
 /// Silence this process's status notes from here on.
-pub(crate) fn set() {
+pub fn set() {
     QUIET.store(true, Ordering::Relaxed);
 }
 
 /// Take the setting the parent `vk` passed this VMM boot child, if any.
-pub(crate) fn inherit() {
+pub fn inherit() {
     if std::env::var_os(ENV).is_some() {
         QUIET.store(true, Ordering::Relaxed);
     }
 }
 
 /// Whether status notes are silenced.
-pub(crate) fn on() -> bool {
+pub fn on() -> bool {
     QUIET.load(Ordering::Relaxed)
 }
 
 /// `println!` a status note, unless silenced.
+#[macro_export]
 macro_rules! note {
     ($($arg:tt)*) => {
         if !$crate::quiet::on() {
@@ -39,6 +40,7 @@ macro_rules! note {
 }
 
 /// `eprintln!` a status note, unless silenced.
+#[macro_export]
 macro_rules! enote {
     ($($arg:tt)*) => {
         if !$crate::quiet::on() {
@@ -47,18 +49,18 @@ macro_rules! enote {
     };
 }
 
-pub(crate) use {enote, note};
+pub use crate::{enote, note};
 
 /// Maximum number of recent build log lines to print on failure.
 const HELD_LINES: usize = 1000;
 
 /// A quiet build's progress log, buffered until failure.
 #[derive(Clone, Default)]
-pub(crate) struct Held(Arc<Mutex<VecDeque<String>>>);
+pub struct Held(Arc<Mutex<VecDeque<String>>>);
 
 impl Held {
     /// The progress sink that holds each line, dropping the oldest past [`HELD_LINES`].
-    pub(crate) fn sink(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+    pub fn sink(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
         let lines = Arc::clone(&self.0);
         Arc::new(move |line: &str| {
             let mut lines = lines.lock().unwrap();
@@ -70,7 +72,7 @@ impl Held {
     }
 
     /// Print what was held, to stderr.
-    pub(crate) fn dump(&self) {
+    pub fn dump(&self) {
         let lines = std::mem::take(&mut *self.0.lock().unwrap());
         for line in lines {
             eprintln!("{line}");

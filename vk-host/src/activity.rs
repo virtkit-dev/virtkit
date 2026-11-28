@@ -21,7 +21,7 @@ pub struct Sink {
     /// The last id given, and what is said, innermost last.
     said: Mutex<(u64, Vec<(u64, Activity)>)>,
     /// Receives new and changed activities after the best-effort write.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     heard: Option<std::sync::mpsc::Sender<Activity>>,
 }
 
@@ -37,19 +37,19 @@ impl Sink {
         Arc::new(Sink {
             path,
             said: Mutex::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             heard: None,
         })
     }
 
     /// Sends new and changed activities to `heard` without writing a file.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn heard(heard: std::sync::mpsc::Sender<Activity>) -> Arc<Sink> {
         Self::heard_at(None, heard)
     }
 
     /// Sends new and changed activities to `heard` after attempting to update `path`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn heard_at(path: Option<PathBuf>, heard: std::sync::mpsc::Sender<Activity>) -> Arc<Sink> {
         Arc::new(Sink {
             path,
@@ -58,7 +58,7 @@ impl Sink {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fn tell(&self, activity: &Activity) {
         if let Some(heard) = &self.heard {
             // The test may have dropped its receiver.
@@ -71,11 +71,11 @@ impl Sink {
         let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         said.0 += 1;
         let id = said.0;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let told = activity.clone();
         said.1.push((id, activity));
         self.write(&said.1);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         self.tell(&told);
         Said {
             sink: self.clone(),
@@ -113,13 +113,13 @@ impl Said {
             .said
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let told = activity.clone();
         if let Some(entry) = said.1.iter_mut().find(|(id, _)| *id == self.id) {
             entry.1 = activity;
         }
         self.sink.write(&said.1);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         self.sink.tell(&told);
     }
 }

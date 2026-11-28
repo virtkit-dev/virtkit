@@ -56,13 +56,13 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 /// worker pool is created with it and outlives every caller, so a runtime first built from a
 /// deferred build thread would hand a permanently deferred pool to the interactive and CI
 /// callers above. Called from [`crate::prio::pin_shared_threads`].
-pub(crate) fn pin_runtime() {
+pub fn pin_runtime() {
     let _ = runtime();
 }
 
 /// Drive `fut` to completion from a sync context, on a dedicated OS thread entering the
 /// shared runtime. A panic inside `fut` propagates to the caller unchanged.
-pub(crate) fn block_on<F>(fut: F) -> F::Output
+pub fn block_on<F>(fut: F) -> F::Output
 where
     F: std::future::Future + Send,
     F::Output: Send,

@@ -391,7 +391,7 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
         .map_err(krun("building the VM"))?;
     let handle = vmm.handle().map_err(krun("VM handle"))?;
     if let Some(socket) = &spec.control {
-        crate::vmmctl::serve(socket, handle.clone())?;
+        crate::vmmctl::serve(socket, Controlled(handle.clone()))?;
     }
     // `hyperv` stands for "a UEFI (Windows) guest" here; no other spec sets it.
     let grace = if spec.hyperv {
@@ -521,21 +521,24 @@ fn block_sigterm() {
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
 }
 
-impl crate::vmmctl::Control for VmmHandle {
+/// The VMM, as the control socket drives it.
+struct Controlled(VmmHandle);
+
+impl crate::vmmctl::Control for Controlled {
     fn pause(&self) -> Result<()> {
-        VmmHandle::pause(self).map_err(|e| anyhow::anyhow!("pausing the VM: {e}"))
+        VmmHandle::pause(&self.0).map_err(|e| anyhow::anyhow!("pausing the VM: {e}"))
     }
 
     fn resume(&self) -> Result<()> {
-        VmmHandle::resume(self).map_err(|e| anyhow::anyhow!("resuming the VM: {e}"))
+        VmmHandle::resume(&self.0).map_err(|e| anyhow::anyhow!("resuming the VM: {e}"))
     }
 
     fn snapshot(&self, dir: &std::path::Path) -> Result<()> {
-        VmmHandle::snapshot(self, dir).map_err(|e| anyhow::anyhow!("snapshotting the VM: {e}"))
+        VmmHandle::snapshot(&self.0, dir).map_err(|e| anyhow::anyhow!("snapshotting the VM: {e}"))
     }
 
     fn quit(&self) -> Result<()> {
-        VmmHandle::quit(self).map_err(|e| anyhow::anyhow!("ending the VM: {e}"))
+        VmmHandle::quit(&self.0).map_err(|e| anyhow::anyhow!("ending the VM: {e}"))
     }
 }
 

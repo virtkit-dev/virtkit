@@ -28,7 +28,7 @@ use vk_fs::LockFile;
 /// acquisition instead would leave a long job's entry looking idle for the length of it.
 // `Debug` so a `Result` carrying a guard stays `unwrap_err`-able in tests.
 #[derive(Debug)]
-pub(crate) struct Guard {
+pub struct Guard {
     _file: LockFile,
     used: PathBuf,
 }
@@ -49,7 +49,7 @@ const ACQUIRE_ATTEMPTS: u32 = 3;
 
 /// Whether `e` is (or wraps) a "no such file or directory" — how an acquisition reports an
 /// entry a reclaim took away entirely, which the image tiers read as "rebuild it".
-pub(crate) fn is_not_found(e: &anyhow::Error) -> bool {
+pub fn is_not_found(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
@@ -60,7 +60,7 @@ pub(crate) fn is_not_found(e: &anyhow::Error) -> bool {
 /// reclaim's exclusive lock, and date the entry to now — and again on release. Stamping
 /// `used` is best-effort: an entry with no marker is one [`try_reclaim`] leaves alone, and
 /// the next acquisition stamps it again.
-pub(crate) fn acquire_shared(lock: &Path, used: &Path) -> Result<Guard> {
+pub fn acquire_shared(lock: &Path, used: &Path) -> Result<Guard> {
     for _ in 0..ACQUIRE_ATTEMPTS {
         let file = LockFile::new(open_lock(lock)?);
         // SAFETY: `file` owns this fd and the returned guard keeps it open.
@@ -91,7 +91,7 @@ pub(crate) fn acquire_shared(lock: &Path, used: &Path) -> Result<Guard> {
 /// unlinked it, or a rebuild has replaced it with a new one. Works on a directory just as
 /// well as a file: `build::claim_scratch` uses it to check the scratch dir it locked is
 /// still the one its path names.
-pub(crate) fn same_file(file: &std::fs::File, path: &Path) -> Result<bool> {
+pub fn same_file(file: &std::fs::File, path: &Path) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let held = file
         .metadata()
@@ -106,7 +106,7 @@ pub(crate) fn same_file(file: &std::fs::File, path: &Path) -> Result<bool> {
 /// Ensure the entry's lock sidecar exists and bump its `.used` marker to now, without taking
 /// a reference — for callers that resolve an entry before taking their reference, so both
 /// sidecars are always created by this module with one mode. Best-effort.
-pub(crate) fn stamp(lock: &Path, used: &Path) {
+pub fn stamp(lock: &Path, used: &Path) {
     let _ = open_lock(lock);
     let _ = std::fs::File::create(used);
 }
@@ -116,7 +116,7 @@ pub(crate) fn stamp(lock: &Path, used: &Path) {
 /// blocks on it, then finds the entry gone and rebuilds it. Returns whether `remove` ran. Pass
 /// one `now` for a whole sweep, so every entry in it is judged against the same instant.
 /// Best-effort: an entry that cannot be locked or dated is left for the next sweep.
-pub(crate) fn try_reclaim(
+pub fn try_reclaim(
     lock: &Path,
     used: &Path,
     idle: Duration,
@@ -147,7 +147,7 @@ fn reclaim_opened(
 
 /// Whether the entry dated by `used` has been idle at least `idle` at `now`. A missing or
 /// unreadable marker is an entry mid-setup, never idle.
-pub(crate) fn is_idle(used: &Path, idle: Duration, now: SystemTime) -> bool {
+pub fn is_idle(used: &Path, idle: Duration, now: SystemTime) -> bool {
     match std::fs::metadata(used).and_then(|m| m.modified()) {
         // A `.used` timestamp can read microseconds *ahead* of `now`: the filesystem stamps
         // mtime from a coarse clock while `now` is precise, so under load the marker can appear
@@ -175,13 +175,13 @@ fn lock_exclusive(file: &std::fs::File, lock: &Path) -> bool {
 /// A sweep's exclusive lock on an entry, held for as long as this lives: every would-be user
 /// waits behind it in [`acquire_shared`], then finds the entry as the sweep left it.
 #[derive(Debug)]
-pub(crate) struct Exclusive {
+pub struct Exclusive {
     _file: LockFile,
 }
 
 /// Lock the entry whose sidecar is `lock` exclusively, without waiting. Returns `None` if held,
 /// unopenable or replaced. Unlike [`try_reclaim`], keeps new references blocked across steps.
-pub(crate) fn try_exclusive(lock: &Path) -> Option<Exclusive> {
+pub fn try_exclusive(lock: &Path) -> Option<Exclusive> {
     let file = LockFile::new(open_lock(lock).ok()?);
     lock_exclusive(&file, lock).then_some(Exclusive { _file: file })
 }
@@ -189,7 +189,7 @@ pub(crate) fn try_exclusive(lock: &Path) -> Option<Exclusive> {
 /// Lock `lock` exclusively, waiting up to `wait` behind whoever holds it: for a step one
 /// process on the host takes at a time. `None` once `wait` is out. Polled rather than blocked
 /// on, so the wait has an end. Created 0600 as every sidecar here is.
-pub(crate) fn lock_exclusive_within(lock: &Path, wait: Duration) -> Result<Option<Exclusive>> {
+pub fn lock_exclusive_within(lock: &Path, wait: Duration) -> Result<Option<Exclusive>> {
     let file = LockFile::new(open_lock(lock)?);
     let deadline = std::time::Instant::now() + wait;
     loop {

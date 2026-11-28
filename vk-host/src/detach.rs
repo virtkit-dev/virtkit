@@ -45,7 +45,7 @@ static CHILD_PID: AtomicI32 = AtomicI32::new(-1);
 /// after it detaches. Read by [`crate::spawn::spawn_tied`] and [`interrupt`].
 static IS_CHILD: AtomicBool = AtomicBool::new(false);
 /// Marks the parent released when the guest is ready to run the post-boot steps. Set by
-/// `main` after [`fork`] returns and read by [`crate::dev::cli`]. An environment variable
+/// `main` after [`fork`] returns and read by `dev::cli`. An environment variable
 /// would be inherited by editors, hooks and task commands and mistaken for their own state.
 static AFTER_BOOT: AtomicBool = AtomicBool::new(false);
 /// Capture the parent's pid and start ticks before the fork. The pid may be reused
@@ -72,8 +72,8 @@ pub fn parent() -> Option<(u32, Option<u64>)> {
 }
 
 /// Stand in for the fork having recorded `parent`.
-#[cfg(test)]
-pub(crate) fn set_parent(parent: (u32, Option<u64>)) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_parent(parent: (u32, Option<u64>)) {
     PARENT.set(parent).unwrap();
 }
 
@@ -90,7 +90,7 @@ pub fn before_ready(f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
 }
 
 /// Run the registered readiness hook once.
-pub(crate) fn run_before_ready() -> anyhow::Result<()> {
+pub fn run_before_ready() -> anyhow::Result<()> {
     let hook = BEFORE_READY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -124,7 +124,7 @@ pub async fn interrupt() {
 
 /// This invocation's boot nonce, initialized before the fork so both processes share it.
 /// The child includes it in its state-dir note; the parent rejects a different nonce as
-/// an earlier run's leftover (see [`crate::dev::boot`]).
+/// an earlier run's leftover (see `dev::boot`).
 pub fn boot_nonce() -> &'static str {
     static BOOT_NONCE: OnceLock<String> = OnceLock::new();
     BOOT_NONCE.get_or_init(nonce)
@@ -133,7 +133,7 @@ pub fn boot_nonce() -> &'static str {
 /// A token no other invocation has: 16 bytes of `/dev/urandom`, hex — the clock and this
 /// pid where that cannot be read. What matters is that two runs differ, not that it is
 /// unguessable.
-pub(crate) fn nonce() -> String {
+pub fn nonce() -> String {
     use std::io::Read;
 
     let mut bytes = [0u8; 16];

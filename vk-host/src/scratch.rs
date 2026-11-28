@@ -95,7 +95,7 @@ pub fn os_pipe() -> Result<(File, File)> {
 /// 64 bits of `/dev/urandom` in hex, for a file or directory name nobody else computes or
 /// could have planted. There is no fallback: a name that is not random puts the collision it
 /// avoids straight back, so an unreadable `/dev/urandom` is an error.
-pub(crate) fn random_nonce() -> Result<String> {
+pub fn random_nonce() -> Result<String> {
     use std::io::Read;
 
     let mut bytes = [0u8; 8];

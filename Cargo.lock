@@ -4200,6 +4200,7 @@ dependencies = [
  "vk-core",
  "vk-disk",
  "vk-fs",
+ "vk-host",
  "vk-hub-proto",
  "vk-peer",
  "vk-registry",
@@ -4246,6 +4247,22 @@ dependencies = [
  "vk-fs",
  "vk-hub-proto",
  "vk-peer",
+]
+
+[[package]]
+name = "vk-host"
+version = "0.118.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "vk-core",
+ "vk-fs",
+ "vk-hub-proto",
+ "vk-testchild",
 ]
 
 [[package]]

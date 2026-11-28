@@ -13,7 +13,7 @@ use vk_hub_proto::job::{JobEvent, JobEventKind, MAX_JOB_EVENTS};
 /// Set by the node's job driver for the executor commands it runs: the driver reports the job's
 /// events itself, into the trace and to the hub, so the executor leaves them out. Without it —
 /// a classic gitlab-runner custom executor — the executor writes them into the trace.
-pub(crate) const FROM_NODE_ENV: &str = "VK_JOB_EVENTS_FROM_NODE";
+pub const FROM_NODE_ENV: &str = "VK_JOB_EVENTS_FROM_NODE";
 
 /// What libkrun's virtio-fs stall check writes to the VMM log when it suspects a lost
 /// notification (`third_party/libkrun/src/devices/src/virtio/fs/worker.rs`): at WARN the first
@@ -23,7 +23,7 @@ const STALL_MARKERS: [&[u8]; 2] = [b"suspected lost kick", b"suspected lost inte
 /// The events a job's VMM log records, each kind once, counted, with its first occurrence. A
 /// virtio-fs stall counts its warnings ([`JobEvent::count`]). An unreadable or missing log (a
 /// VM that never started) has none.
-pub(crate) fn from_vmm_log(path: &Path) -> Vec<JobEvent> {
+pub fn from_vmm_log(path: &Path) -> Vec<JobEvent> {
     match std::fs::File::open(path) {
         Ok(file) => from_vmm_reader(BufReader::new(file)),
         Err(_) => Vec::new(),
@@ -72,7 +72,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// The events the executor writes into the trace, given [`FROM_NODE_ENV`]'s value: none under
 /// a node's driver, which reports them itself.
-pub(crate) fn for_executor(vmm_log: &Path, from_node: Option<&OsStr>) -> Vec<JobEvent> {
+pub fn for_executor(vmm_log: &Path, from_node: Option<&OsStr>) -> Vec<JobEvent> {
     match from_node {
         Some(_) => Vec::new(),
         None => from_vmm_log(vmm_log),

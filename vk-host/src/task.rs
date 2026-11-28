@@ -2,7 +2,7 @@
 
 /// A [`tokio::spawn`]ed task aborted on drop, including error exits.
 /// Awaiting the handle awaits the task.
-pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
+pub struct AbortOnDrop<T>(pub tokio::task::JoinHandle<T>);
 
 impl<T> std::future::Future for AbortOnDrop<T> {
     type Output = Result<T, tokio::task::JoinError>;
@@ -15,7 +15,7 @@ impl<T> std::future::Future for AbortOnDrop<T> {
 }
 
 impl<T> AbortOnDrop<T> {
-    pub(crate) fn abort(&self) {
+    pub fn abort(&self) {
         self.0.abort();
     }
 }
