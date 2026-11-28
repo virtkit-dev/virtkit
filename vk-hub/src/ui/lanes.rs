@@ -230,40 +230,9 @@ fn project_path<'a>(projects: &'a [ProjectView], gitlab: &str, id: u64) -> Optio
         .filter(|p| !p.is_empty())
 }
 
-/// Lane `id` as a query or form names it: `runner/<gitlab>/<id>`, `key/<principal>` or
-/// `default`.
-fn lane_param(id: &LaneId) -> String {
-    match id {
-        LaneId::Runner { gitlab, id } => format!("runner/{gitlab}/{id}"),
-        LaneId::Key(principal) => format!("key/{principal}"),
-        LaneId::Default => "default".to_owned(),
-    }
-}
-
-/// The lane [`lane_param`] names, if valid.
-fn parse_lane(param: &str) -> Option<LaneId> {
-    if param == "default" {
-        return Some(LaneId::Default);
-    }
-    if let Some(rest) = param.strip_prefix("runner/") {
-        let (gitlab, id) = rest.split_once('/')?;
-        let id = id.parse::<u64>().ok().filter(|&id| id > 0)?;
-        return crate::store::valid_gitlab_name(gitlab).then(|| LaneId::Runner {
-            gitlab: gitlab.to_owned(),
-            id,
-        });
-    }
-    let principal = param.strip_prefix("key/")?;
-    (!principal.is_empty() && principal.len() <= 255 && !principal.chars().any(char::is_control))
-        .then(|| LaneId::Key(principal.to_owned()))
-}
-
 /// The address of lane `id`'s edit form, or of mapping it, for a runner without one.
 pub(super) fn edit_href(id: &LaneId) -> String {
-    format!(
-        "{PATH}?edit={}",
-        super::jobs::percent_encode(&lane_param(id))
-    )
+    format!("{PATH}?edit={}", super::jobs::percent_encode(&id.param()))
 }
 
 /// What the page reads: the policy, what converting it left to review, what the hub knows,
@@ -303,7 +272,7 @@ pub(super) async fn get(query: Option<&str>, auth: &Auth, ui: &Ui) -> Result<Res
         }
     };
     let digest = policy.digest()?;
-    if steer && let Some(id) = field(&query, "edit").and_then(parse_lane) {
+    if steer && let Some(id) = field(&query, "edit").and_then(LaneId::parse) {
         let title = shown.known.label(&id);
         edit_page(&mut main, &title, &id, policy, &shown.known, auth, &digest);
         return Ok(page(fleet::layout(&title, PATH, auth, &main)));
@@ -440,7 +409,7 @@ fn add_section(h: &mut Html, policy: &Policy, known: &Known) {
             .raw("\"><label>API key <select name=\"edit\">");
         for (principal, name) in keys {
             h.raw("<option value=\"")
-                .text(lane_param(&LaneId::Key(principal.clone())))
+                .text(LaneId::Key(principal.clone()).param())
                 .raw("\">")
                 .text(name)
                 .raw("</option>");
@@ -471,7 +440,7 @@ fn edit_page(
         }
     }
     edit_form(h, auth, SAVE, digest);
-    hidden(h, "lane", lane_param(id));
+    hidden(h, "lane", id.param());
     share_picker(h, &lane);
     targets_picker(h, &known.nodes, &lane);
     if let LaneId::Runner { gitlab, .. } = id {
@@ -481,11 +450,11 @@ fn edit_page(
     if existing.is_some() {
         match id {
             LaneId::Runner { .. } => {
-                let fields = [("lane", lane_param(id))];
+                let fields = [("lane", id.param())];
                 button_form(h, auth, UNMAP, digest, &fields, "Unmap");
             }
             LaneId::Key(_) => {
-                let fields = [("lane", lane_param(id))];
+                let fields = [("lane", id.param())];
                 button_form(h, auth, REMOVE, digest, &fields, "Remove");
             }
             LaneId::Default => {}
@@ -839,7 +808,7 @@ fn live_fragment(shown: &Shown, policy: &Policy, now: u64) -> Html {
             .raw("</td><td>")
             .text(share_text(lane.held, weight))
             .raw("</td><td><details data-keep=\"")
-            .text(lane_param(id))
+            .text(id.param())
             .raw("\"><summary>")
             .text(lane.waiting.len())
             .raw(" waiting</summary><ul>");
@@ -1178,7 +1147,7 @@ pub(super) fn runner_lane_from(gitlab: &str, form: &[(String, String)]) -> Resul
 /// The policy `op` makes of `current` with `form`'s fields, not yet validated.
 fn propose(current: &Policy, op: &str, form: &[(String, String)], held: bool) -> Result<Policy> {
     let value = |name| field(form, name).unwrap_or("");
-    let lane = || parse_lane(value("lane")).context("no such lane");
+    let lane = || LaneId::parse(value("lane")).context("no such lane");
     let mut policy = current.clone();
     match op {
         SAVE => {
@@ -1327,7 +1296,7 @@ pub(super) async fn action(
     }
     // Before confirmation, warn of empty runner selections and lanes left without nodes.
     let edited = (op == SAVE)
-        .then(|| field(&form, "lane").and_then(parse_lane))
+        .then(|| field(&form, "lane").and_then(LaneId::parse))
         .flatten();
     if let Some(lane) = &edited
         && proposed.lane(lane).is_some_and(Lane::selects_nothing)
@@ -1435,23 +1404,6 @@ mod tests {
             assert_eq!(moved(old).as_deref(), Some(PATH), "{old}");
         }
         assert_eq!(moved("/capacityx"), None);
-    }
-
-    #[test]
-    fn lanes_are_named_in_queries_and_back() {
-        for id in [
-            LaneId::Runner {
-                gitlab: "gl".into(),
-                id: 42,
-            },
-            LaneId::Key("0123abcd".into()),
-            LaneId::Default,
-        ] {
-            assert_eq!(parse_lane(&lane_param(&id)), Some(id));
-        }
-        for bad in ["runner/gl/0", "runner/gl", "key/", "other", "runner/../1"] {
-            assert_eq!(parse_lane(bad), None, "{bad}");
-        }
     }
 
     #[test]

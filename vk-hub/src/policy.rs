@@ -109,6 +109,37 @@ pub enum LaneId {
     Default,
 }
 
+impl LaneId {
+    /// As a query or form names it: `runner/<gitlab>/<id>`, `key/<principal>` or `default`.
+    pub fn param(&self) -> String {
+        match self {
+            Self::Runner { gitlab, id } => format!("runner/{gitlab}/{id}"),
+            Self::Key(principal) => format!("key/{principal}"),
+            Self::Default => "default".to_owned(),
+        }
+    }
+
+    /// The lane [`LaneId::param`] names, if valid.
+    pub fn parse(param: &str) -> Option<LaneId> {
+        if param == "default" {
+            return Some(LaneId::Default);
+        }
+        if let Some(rest) = param.strip_prefix("runner/") {
+            let (gitlab, id) = rest.split_once('/')?;
+            let id = id.parse::<u64>().ok().filter(|&id| id > 0)?;
+            return crate::store::valid_gitlab_name(gitlab).then(|| LaneId::Runner {
+                gitlab: gitlab.to_owned(),
+                id,
+            });
+        }
+        let principal = param.strip_prefix("key/")?;
+        (!principal.is_empty()
+            && principal.len() <= 255
+            && !principal.chars().any(char::is_control))
+        .then(|| LaneId::Key(principal.to_owned()))
+    }
+}
+
 impl std::fmt::Display for LaneId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -662,6 +693,23 @@ pub fn digest_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lanes_are_named_in_queries_and_back() {
+        for id in [
+            LaneId::Runner {
+                gitlab: "gl".into(),
+                id: 42,
+            },
+            LaneId::Key("0123abcd".into()),
+            LaneId::Default,
+        ] {
+            assert_eq!(LaneId::parse(&id.param()), Some(id));
+        }
+        for bad in ["runner/gl/0", "runner/gl", "key/", "other", "runner/../1"] {
+            assert_eq!(LaneId::parse(bad), None, "{bad}");
+        }
+    }
 
     const NODE: &str = "0123456789abcdef0123456789abcdef";
 
