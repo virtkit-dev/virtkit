@@ -281,6 +281,20 @@ pub fn ensure_build_tier(
 mod tests {
     use super::*;
 
+    /// `ext4::fs_uuid` reports a UUID in this canonical form (its own test pins that), and
+    /// `unit_fresh` compares it with a fingerprint by parsing it back.
+    #[test]
+    fn parse_uuid_reads_the_form_ext4_fs_uuid_reports() {
+        let uuid = [
+            0x03, 0x56, 0xa1, 0xda, 0xfc, 0x66, 0xc4, 0x87, 0x3b, 0x3a, 0xdc, 0x29, 0xd7, 0x60,
+            0xf2, 0x03,
+        ];
+        assert_eq!(
+            parse_uuid("0356a1da-fc66-c487-3b3a-dc29d760f203"),
+            Some(uuid)
+        );
+    }
+
     /// A scoped entry is apart from the unscoped one and from another scope's, for the same
     /// stage; the image it holds is still stamped with the stage's own fingerprint.
     #[test]

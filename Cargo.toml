@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "vk-core",
     "vk-driver",
+    "vk-disk",
     "vk-agent",
     "vk-fs",
     "vk-registry",

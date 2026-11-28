@@ -66,6 +66,7 @@ impl DiskImage {
         })
     }
 
+    #[allow(clippy::len_without_is_empty)] // a byte length; no caller asks for emptiness
     pub fn len(&self) -> u64 {
         self.len
     }

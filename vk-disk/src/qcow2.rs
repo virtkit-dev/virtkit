@@ -342,7 +342,7 @@ pub fn create_overlay(path: &Path, backing: &Path) -> Result<()> {
                 // Caught here rather than as garbage guest reads: libkrun resolves a manifest by
                 // extension only, so an overlay naming one under any other name would boot with
                 // the manifest's own bytes served as the disk.
-                let ext = crate::registry::VK_RO_IMG_EXT;
+                let ext = crate::vk_ro_img::VK_RO_IMG_EXT;
                 if backing.extension() != Some(OsStr::new(ext)) {
                     bail!(
                         "{} is a .{ext} manifest but is not named `*.{ext}`; libkrun resolves a \
@@ -950,7 +950,7 @@ fn merge_extents(mut ext: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 
 /// What an image file's first bytes say it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImageKind {
+pub enum ImageKind {
     /// A `.vk_ro_img` manifest — a lazy chunk view of a cached stage, not an image itself.
     Lazy,
     /// A qcow2, to be read through its format layer.
@@ -963,12 +963,12 @@ pub(crate) enum ImageKind {
 /// `.vk_ro_img`, so it reads as raw. The longer `.vk_ro_img` magic is checked first — a qcow2
 /// magic never collides with it (a `VkRoImg::open` on real qcow2 bytes would just fail its own
 /// magic check anyway).
-pub(crate) fn sniff_kind(f: &File) -> ImageKind {
+pub fn sniff_kind(f: &File) -> ImageKind {
     let mut magic8 = [0u8; 8];
     if f.read_exact_at(&mut magic8, 0).is_err() {
         return ImageKind::Raw;
     }
-    if &magic8 == crate::registry::VK_RO_IMG_MAGIC {
+    if &magic8 == crate::vk_ro_img::VK_RO_IMG_MAGIC {
         ImageKind::Lazy
     } else if be32(&magic8, 0) == MAGIC {
         ImageKind::Qcow2
@@ -986,8 +986,8 @@ fn open_backing(path: &Path) -> Result<Backing> {
     }
 }
 
-/// A parsed `.vk_ro_img` manifest (see `registry.rs`'s `write_vk_ro_img` for the exact byte
-/// layout — this is the second of two independent readers, alongside
+/// A parsed `.vk_ro_img` manifest (see [`crate::vk_ro_img::write_vk_ro_img`] for the exact
+/// byte layout — this is the second of two independent readers, alongside
 /// `third_party/libkrun`'s `LazyChunkStorage`, which the guest's virtio-blk uses instead).
 /// This one exists so a stage that never boots (or a diff-push instruction snapshot) can be
 /// exported/diffed straight from the host, without booting a guest just to decompress a
@@ -1015,7 +1015,7 @@ struct VkRoChunk {
 }
 
 impl VkRoImg {
-    pub(crate) fn open(path: &Path) -> Result<VkRoImg> {
+    pub fn open(path: &Path) -> Result<VkRoImg> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let mut p = 0usize;
         let mut take = |n: usize| -> Result<&[u8]> {
@@ -1027,7 +1027,7 @@ impl VkRoImg {
             p = end;
             Ok(s)
         };
-        if take(8)? != crate::registry::VK_RO_IMG_MAGIC.as_slice() {
+        if take(8)? != crate::vk_ro_img::VK_RO_IMG_MAGIC.as_slice() {
             bail!("{}: not a .vk_ro_img manifest", path.display());
         }
         let total_size = u64::from_le_bytes(take(8)?.try_into().unwrap());
@@ -1083,7 +1083,7 @@ impl VkRoImg {
     }
 
     /// The digests of the chunks this view reads, in offset order.
-    pub(crate) fn digests(&self) -> impl Iterator<Item = &[u8; 32]> {
+    pub fn digests(&self) -> impl Iterator<Item = &[u8; 32]> {
         self.chunks.iter().map(|c| &c.digest)
     }
 
@@ -1105,12 +1105,12 @@ impl VkRoImg {
             *pair = [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0xf)]];
         }
         let hex = hex.as_flattened();
-        let sub = if chunk.codec == crate::registry::VK_RO_IMG_CODEC_ZSTD {
+        let sub = if chunk.codec == crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD {
             "blobs/zstd"
         } else {
             "blobs/sha256"
         };
-        let sub = (self.layout == crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT).then_some(sub);
+        let sub = (self.layout == crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT).then_some(sub);
         let mut path = PathBuf::with_capacity(
             self.cache_dir.as_os_str().len() + "/blobs/sha256/".len() + hex.len(),
         );
@@ -1128,7 +1128,7 @@ impl VkRoImg {
         let path = self.chunk_path(chunk);
         let reading = || format!("reading chunk {}", path.display());
         let file = File::open(&path).with_context(reading)?;
-        let zstd = chunk.codec == crate::registry::VK_RO_IMG_CODEC_ZSTD;
+        let zstd = chunk.codec == crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD;
         // Read at most the claimed length plus one byte to reject oversized chunks without
         // buffering them whole.
         let limit = chunk.length as usize + 1;
@@ -1194,7 +1194,7 @@ impl VkRoImg {
         const BLOCK: usize = 64 << 10;
         let next = AtomicUsize::new(0);
         let decode_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
-        let workers = crate::registry::chunk_workers(self.chunks.len());
+        let workers = crate::vk_ro_img::chunk_workers(self.chunks.len());
         // Bounded: at most the channel's `workers` queued plus one blocked mid-`send` in
         // each decoder, so roughly twice that many buffers are in flight. The writer returns
         // buffers for reuse, with at most `ChunkBuffers::MAX_IDLE_BYTES` idle.
@@ -1328,7 +1328,7 @@ impl VkRoImg {
 /// Initial capacity covers the smaller of the claimed length and the largest chunk vk
 /// writes, plus one byte to detect overruns. Larger chunks grow the buffer as needed.
 fn chunk_buffer_size(length: u32) -> usize {
-    (length as usize).min(crate::registry::CDC_MAX) + 1
+    (length as usize).min(crate::vk_ro_img::CDC_MAX) + 1
 }
 
 /// Overwrite `buf` with up to `limit` bytes from `src`, starting with `size` bytes of room.
@@ -1416,7 +1416,7 @@ impl ChunkBuffers {
 
     /// Keep `buf` for a later chunk, dropping the oldest buffers to stay within the limits.
     fn put(&self, buf: Vec<u8>) {
-        if buf.capacity() > crate::registry::CDC_MAX + 1 {
+        if buf.capacity() > crate::vk_ro_img::CDC_MAX + 1 {
             return;
         }
         let mut freed = Vec::new();
@@ -1459,7 +1459,7 @@ fn read_backing_name(file: &File, h: &[u8], path: &Path) -> Result<Option<PathBu
 /// The image `path` is an overlay over, from its header alone: `None` for one that stands on
 /// nothing (a raw image, a `.vk_ro_img`, or a qcow2 without a backing file). Unlike
 /// [`Qcow2::open`] it opens nothing down the chain, so a caller walks it one link at a time.
-pub(crate) fn backing_name(path: &Path) -> Result<Option<PathBuf>> {
+pub fn backing_name(path: &Path) -> Result<Option<PathBuf>> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     if sniff_kind(&file) != ImageKind::Qcow2 {
         return Ok(None);
@@ -1564,24 +1564,24 @@ mod tests {
         let chunk_b_offset: u64 = 150_007; // deliberately not cluster-aligned
         let total_size: u64 = 300_000;
         let chunks = vec![
-            crate::registry::LazyChunk {
+            crate::vk_ro_img::LazyChunk {
                 offset: 0,
                 length: chunk_a.len() as u32,
-                codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                 digest: digest_a,
             },
-            crate::registry::LazyChunk {
+            crate::vk_ro_img::LazyChunk {
                 offset: chunk_b_offset,
                 length: chunk_b.len() as u32,
-                codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                 digest: digest_b,
             },
         ];
         let manifest = dir.join("base.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             total_size,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &cache_dir,
             &chunks,
         )
@@ -2181,22 +2181,22 @@ mod tests {
         std::fs::write(dir.join(digest_hex(&digest_tail)), tail).unwrap();
 
         let manifest = dir.join("stage.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             image.len() as u64,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &dir,
             &[
-                crate::registry::LazyChunk {
+                crate::vk_ro_img::LazyChunk {
                     offset: 0,
                     length: head.len() as u32,
-                    codec: crate::registry::VK_RO_IMG_CODEC_ZSTD,
+                    codec: crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD,
                     digest: digest_head,
                 },
-                crate::registry::LazyChunk {
+                crate::vk_ro_img::LazyChunk {
                     offset: split as u64,
                     length: tail.len() as u32,
-                    codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                    codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                     digest: digest_tail,
                 },
             ],
@@ -2241,22 +2241,22 @@ mod tests {
         let b_off = chunk_a.len() as u64 + gap;
         let total_size = b_off + chunk_b.len() as u64 + 4096;
         let manifest = dir.join("stage.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             total_size,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &dir,
             &[
-                crate::registry::LazyChunk {
+                crate::vk_ro_img::LazyChunk {
                     offset: 0,
                     length: chunk_a.len() as u32,
-                    codec: crate::registry::VK_RO_IMG_CODEC_ZSTD,
+                    codec: crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD,
                     digest: digest_a,
                 },
-                crate::registry::LazyChunk {
+                crate::vk_ro_img::LazyChunk {
                     offset: b_off,
                     length: chunk_b.len() as u32,
-                    codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                    codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                     digest: digest_b,
                 },
             ],
@@ -2410,22 +2410,22 @@ mod tests {
         // total_size leaves a 1000-byte gap between the chunks and a 1000-byte gap after b.
         let total_size = chunk_a.len() as u64 + 1000 + chunk_b.len() as u64 + 1000;
         let manifest = dir.join("test.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             total_size,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &dir,
             &[
-                crate::registry::LazyChunk {
+                crate::vk_ro_img::LazyChunk {
                     offset: 0,
                     length: chunk_a.len() as u32,
-                    codec: crate::registry::VK_RO_IMG_CODEC_ZSTD,
+                    codec: crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD,
                     digest: digest_a,
                 },
-                crate::registry::LazyChunk {
+                crate::vk_ro_img::LazyChunk {
                     offset: chunk_a.len() as u64 + 1000,
                     length: chunk_b.len() as u32,
-                    codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                    codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                     digest: digest_b,
                 },
             ],
@@ -2479,15 +2479,15 @@ mod tests {
         .unwrap();
         let manifest = dir.join("length.vk_ro_img");
         for claimed in [50u32, 100, 200] {
-            crate::registry::write_vk_ro_img(
+            crate::vk_ro_img::write_vk_ro_img(
                 &manifest,
                 u64::from(claimed),
-                crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+                crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
                 &dir,
-                &[crate::registry::LazyChunk {
+                &[crate::vk_ro_img::LazyChunk {
                     offset: 0,
                     length: claimed,
-                    codec: crate::registry::VK_RO_IMG_CODEC_ZSTD,
+                    codec: crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD,
                     digest,
                 }],
             )
@@ -2531,15 +2531,15 @@ mod tests {
 
         let total_size = chunk.len() as u64;
         let manifest = dir.join("holes.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             total_size,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &dir,
-            &[crate::registry::LazyChunk {
+            &[crate::vk_ro_img::LazyChunk {
                 offset: 0,
                 length: chunk.len() as u32,
-                codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                 digest,
             }],
         )
@@ -2575,21 +2575,21 @@ mod tests {
         let mut entries = Vec::new();
         for (n, (data, codec)) in chunks.iter().enumerate() {
             let digest = fake_digest(n as u8 + 1);
-            let zstd = *codec == crate::registry::VK_RO_IMG_CODEC_ZSTD;
+            let zstd = *codec == crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD;
             let blob = if zstd {
                 zstd::encode_all(&data[..], 3).unwrap()
             } else {
                 data.clone()
             };
             let blob_dir = match layout {
-                crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT if zstd => dir.join("blobs/zstd"),
-                crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT => dir.join("blobs/sha256"),
+                crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT if zstd => dir.join("blobs/zstd"),
+                crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT => dir.join("blobs/sha256"),
                 _ => dir.to_path_buf(),
             };
             std::fs::create_dir_all(&blob_dir).unwrap();
             std::fs::write(blob_dir.join(digest_hex(&digest)), blob).unwrap();
             want.resize(want.len() + gap, 0);
-            entries.push(crate::registry::LazyChunk {
+            entries.push(crate::vk_ro_img::LazyChunk {
                 offset: want.len() as u64,
                 length: data.len() as u32,
                 codec: *codec,
@@ -2599,7 +2599,7 @@ mod tests {
         }
         want.resize(want.len() + gap, 0);
         let manifest = dir.join("view.vk_ro_img");
-        crate::registry::write_vk_ro_img(&manifest, want.len() as u64, layout, dir, &entries)
+        crate::vk_ro_img::write_vk_ro_img(&manifest, want.len() as u64, layout, dir, &entries)
             .unwrap();
         (manifest, want)
     }
@@ -2628,17 +2628,17 @@ mod tests {
                 };
                 data[zeros].fill(0);
                 let codec = match n % 4 {
-                    0 | 1 => crate::registry::VK_RO_IMG_CODEC_ZSTD,
-                    2 => crate::registry::VK_RO_IMG_CODEC_RAW,
+                    0 | 1 => crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD,
+                    2 => crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                     _ if n == 7 => 9,
-                    _ => crate::registry::VK_RO_IMG_CODEC_RAW,
+                    _ => crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                 };
                 (data, codec)
             })
             .collect();
         for layout in [
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
-            crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT,
         ] {
             let sub = dir.join(format!("layout-{layout}"));
             std::fs::create_dir(&sub).unwrap();
@@ -2676,12 +2676,12 @@ mod tests {
         let big: Vec<u8> = (0..200_000u32).map(|i| (i % 249 + 1) as u8).collect();
         let small: Vec<u8> = (0..50_000u32).map(|i| (i % 241 + 2) as u8).collect();
         let chunks = [
-            (big.clone(), crate::registry::VK_RO_IMG_CODEC_ZSTD),
-            (small.clone(), crate::registry::VK_RO_IMG_CODEC_RAW),
-            (small.clone(), crate::registry::VK_RO_IMG_CODEC_ZSTD),
+            (big.clone(), crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD),
+            (small.clone(), crate::vk_ro_img::VK_RO_IMG_CODEC_RAW),
+            (small.clone(), crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD),
         ];
         let (manifest, want) =
-            write_chunked_view(&dir, crate::registry::VK_RO_IMG_LAYOUT_FLAT, &chunks, 0);
+            write_chunked_view(&dir, crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT, &chunks, 0);
         let mut img = VkRoImg::open(&manifest).unwrap();
         let read = |img: &mut VkRoImg, idx: usize| {
             let c = &img.chunks[idx];
@@ -2726,8 +2726,8 @@ mod tests {
             zstd::encode_all(&b[..], 3).unwrap(),
         );
         let both = [a, b].concat();
-        let zstd = crate::registry::VK_RO_IMG_CODEC_ZSTD;
-        let raw = crate::registry::VK_RO_IMG_CODEC_RAW;
+        let zstd = crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD;
+        let raw = crate::vk_ro_img::VK_RO_IMG_CODEC_RAW;
         let cases = [
             (
                 "concatenated",
@@ -2774,12 +2774,12 @@ mod tests {
                 std::fs::create_dir(sub.join(digest_hex(&digest))).unwrap();
             }
             let manifest = sub.join("blob.vk_ro_img");
-            crate::registry::write_vk_ro_img(
+            crate::vk_ro_img::write_vk_ro_img(
                 &manifest,
                 both.len() as u64,
-                crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+                crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
                 &sub,
-                &[crate::registry::LazyChunk {
+                &[crate::vk_ro_img::LazyChunk {
                     offset: 0,
                     length: both.len() as u32,
                     codec,
@@ -2810,12 +2810,12 @@ mod tests {
             .map(|n| {
                 (
                     vec![n as u8 + 1; 70_000],
-                    crate::registry::VK_RO_IMG_CODEC_ZSTD,
+                    crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD,
                 )
             })
             .collect();
         let (manifest, _) =
-            write_chunked_view(&dir, crate::registry::VK_RO_IMG_LAYOUT_FLAT, &chunks, 0);
+            write_chunked_view(&dir, crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT, &chunks, 0);
         let img = VkRoImg::open(&manifest).unwrap();
         let mut calls = 0;
         let err = img
@@ -2854,15 +2854,15 @@ mod tests {
         assert_eq!(caps, [3, 4, 5], "oldest dropped");
 
         let pool = ChunkBuffers::new(16);
-        pool.put(Vec::with_capacity(crate::registry::CDC_MAX + 2));
+        pool.put(Vec::with_capacity(crate::vk_ro_img::CDC_MAX + 2));
         assert!(pool.lock().is_empty(), "more room than any chunk vk writes");
         for _ in 0..16 {
-            pool.put(Vec::with_capacity(crate::registry::CDC_MAX + 1));
+            pool.put(Vec::with_capacity(crate::vk_ro_img::CDC_MAX + 1));
         }
         let held: usize = pool.lock().iter().map(Vec::capacity).sum();
         assert_eq!(
             pool.lock().len(),
-            ChunkBuffers::MAX_IDLE_BYTES / (crate::registry::CDC_MAX + 1)
+            ChunkBuffers::MAX_IDLE_BYTES / (crate::vk_ro_img::CDC_MAX + 1)
         );
         assert!(held <= ChunkBuffers::MAX_IDLE_BYTES);
     }
@@ -2875,10 +2875,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = dir.join("test.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             100,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &dir,
             &[],
         )
@@ -2903,15 +2903,15 @@ mod tests {
         let digest = fake_digest(9);
         std::fs::write(dir.join(digest_hex(&digest)), &chunk).unwrap();
         let manifest = dir.join("base.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             chunk.len() as u64,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &dir,
-            &[crate::registry::LazyChunk {
+            &[crate::vk_ro_img::LazyChunk {
                 offset: 0,
                 length: chunk.len() as u32,
-                codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                 digest,
             }],
         )
@@ -2994,15 +2994,15 @@ mod tests {
         let digest = fake_digest(7);
         std::fs::write(dir.join(digest_hex(&digest)), &chunk).unwrap();
         let manifest = dir.join("base.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             chunk.len() as u64,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &dir,
-            &[crate::registry::LazyChunk {
+            &[crate::vk_ro_img::LazyChunk {
                 offset: 0,
                 length: chunk.len() as u32,
-                codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                 digest,
             }],
         )
@@ -3044,22 +3044,22 @@ mod tests {
         std::fs::write(dir.join(digest_hex(&digest_b)), &chunk_b).unwrap();
         let total_size = 1 << 20;
         let manifest = dir.join("base.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             total_size,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &dir,
             &[
-                crate::registry::LazyChunk {
+                crate::vk_ro_img::LazyChunk {
                     offset: 0,
                     length: cs as u32,
-                    codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                    codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                     digest: digest_a,
                 },
-                crate::registry::LazyChunk {
+                crate::vk_ro_img::LazyChunk {
                     offset: (cs * 2) as u64,
                     length: cs as u32,
-                    codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+                    codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                     digest: digest_b,
                 },
             ],
@@ -3101,10 +3101,10 @@ mod tests {
 
         let total_size = 1 << 20;
         let manifest = dir.join("base.vk_ro_img");
-        crate::registry::write_vk_ro_img(
+        crate::vk_ro_img::write_vk_ro_img(
             &manifest,
             total_size,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &dir,
             &[],
         )
@@ -3133,18 +3133,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let chunk = |offset, length| crate::registry::LazyChunk {
+        let chunk = |offset, length| crate::vk_ro_img::LazyChunk {
             offset,
             length,
-            codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+            codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
             digest: fake_digest(13),
         };
         let manifest = dir.join("base.vk_ro_img");
-        let write = |chunks: &[crate::registry::LazyChunk]| {
-            crate::registry::write_vk_ro_img(
+        let write = |chunks: &[crate::vk_ro_img::LazyChunk]| {
+            crate::vk_ro_img::write_vk_ro_img(
                 &manifest,
                 1 << 20,
-                crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+                crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
                 &dir,
                 chunks,
             )
@@ -3224,10 +3224,10 @@ mod tests {
         let chunk = vec![7u8; 4096];
         let digest = fake_digest(3);
         std::fs::write(dir.join(digest_hex(&digest)), &chunk).unwrap();
-        let chunks = [crate::registry::LazyChunk {
+        let chunks = [crate::vk_ro_img::LazyChunk {
             offset: 0,
             length: chunk.len() as u32,
-            codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+            codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
             digest,
         }];
 
@@ -3235,10 +3235,10 @@ mod tests {
         let good = dir.join("base.vk_ro_img");
         let bad = dir.join("base.img");
         for dest in [&good, &bad] {
-            crate::registry::write_vk_ro_img(
+            crate::vk_ro_img::write_vk_ro_img(
                 dest,
                 chunk.len() as u64,
-                crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+                crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
                 &dir,
                 &chunks,
             )

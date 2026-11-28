@@ -1214,6 +1214,7 @@ the unoptimized development profile and is not a release artifact.
 ```text
 vk-core/         shared host/guest protocol and runtime helpers
 vk-driver/       host driver, builder, VMM, networking, compose, and GitLab executor
+vk-disk/         disk image formats: qcow2, ext4, GPT, ISO 9660, VMDK, initramfs
 vk-agent/        guest PID 1 and exec server
 vk-registry/     optional central OCI store and distribution server
 vk-hub/          experimental fleet hub, and local web UI for this machine's VMs

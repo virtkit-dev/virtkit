@@ -1,0 +1,26 @@
+[package]
+name = "vk-disk"
+description = "Disk image formats vk reads and writes in-process"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Path-based ext4 fix-ups that only tests use, for vk-driver's tests.
+test-util = []
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+libc.workspace = true
+tar.workspace = true
+vk-core = { path = "../vk-core" }
+# qcow2 decodes `.vk_ro_img` chunks through the store's zstd context pool.
+vk-registry = { path = "../vk-registry" }
+
+[dev-dependencies]
+vk-fs = { path = "../vk-fs" }
+vk-testtmp = { path = "../vk-testtmp" }
+zstd.workspace = true

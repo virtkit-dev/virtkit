@@ -19,6 +19,8 @@ clap.workspace = true
 vk-core = { path = "../vk-core" }
 # filesystem objects created private and published whole: the state dir's artifacts
 vk-fs = { path = "../vk-fs" }
+# disk image formats: qcow2 and `.vk_ro_img`, ext4, GPT, ISO 9660, VMDK, cpio initramfs
+vk-disk = { path = "../vk-disk" }
 # the content-addressed OCI store + helpers, shared with the standalone vk-registry
 # daemon; vk links it for its in-process build cache (registry.rs `mod local`).
 vk-registry = { path = "../vk-registry" }
@@ -82,6 +84,8 @@ features = ["blk", "net", "snapshot", "tpm", "uefi-vars"]
 [dev-dependencies]
 # Private scratch directories for the unit tests.
 vk-testtmp = { path = "../vk-testtmp" }
+# ext4 fix-ups only tests use (`set_uuid`, `has_journal`).
+vk-disk = { path = "../vk-disk", features = ["test-util"] }
 # Writes the BCJ-filtered xz payloads the kernel extraction tests decode.
 lzma-rust2 = { workspace = true, features = ["encoder"] }
 # `vk node`: ed25519 signatures its tests check.

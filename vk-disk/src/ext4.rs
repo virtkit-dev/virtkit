@@ -55,7 +55,7 @@ impl BlockIo for crate::qcow2::Qcow2Writer {
 }
 
 /// Open a raw image for test-only path-based fix-ups.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 fn open_rw(image: &Path) -> Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -397,7 +397,7 @@ pub fn normalize_superblock_in(io: &mut dyn BlockIo, what: &str) -> Result<()> {
 /// mirroring the build path. Refuses a journaled image: the JBD2 superblock embeds the
 /// fs UUID at journal creation, so a restamp would desynchronize them — stamp first,
 /// [`add_journal`] after.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub fn set_uuid(image: &Path, uuid: &[u8; 16]) -> Result<()> {
     set_uuid_in(&mut open_rw(image)?, &image.display().to_string(), uuid)
 }
@@ -2005,7 +2005,7 @@ const XATTR_PREFIXES: &[(u8, &str)] = &[
 /// Collect the xattrs a tar entry carries as PAX `SCHILY.xattr.<name>` records
 /// (docker export emits these) — e.g. /usr/bin/ping's security.capability, which
 /// would otherwise be dropped on the way into the ext4 inode.
-pub(crate) fn tar_xattrs<R: Read>(e: &mut tar::Entry<'_, R>) -> Vec<(String, Vec<u8>)> {
+pub fn tar_xattrs<R: Read>(e: &mut tar::Entry<'_, R>) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     if let Ok(Some(exts)) = e.pax_extensions() {
         for ext in exts.flatten() {
@@ -2097,8 +2097,8 @@ fn read_superblock(image: &Path) -> Option<[u8; 1024]> {
 
 /// Return whether `image` contains a journaled ext4, reading raw and qcow2 images. Return
 /// `None` if it contains no ext4.
-#[cfg(test)]
-pub(crate) fn has_journal(image: &Path) -> Option<bool> {
+#[cfg(any(test, feature = "test-util"))]
+pub fn has_journal(image: &Path) -> Option<bool> {
     let sb = read_superblock(image)?;
     Some(rd32(&sb, 0x5c) & EXT4_FEATURE_COMPAT_HAS_JOURNAL != 0)
 }
@@ -2113,7 +2113,7 @@ pub(crate) fn has_journal(image: &Path) -> Option<bool> {
 /// never equals the fingerprint it is compared against. The musl images this ships in carry
 /// exactly that `blkid` and no `dumpe2fs` to fall back to. Rendered like
 /// `ensure::fingerprint`, the value it is compared against.
-pub(crate) fn fs_uuid(image: &Path) -> Option<String> {
+pub fn fs_uuid(image: &Path) -> Option<String> {
     let sb = read_superblock(image)?;
     // All-zero is an image nothing has stamped yet, not a UUID of zeros.
     if sb[0x68..0x78] == [0u8; 16] {
@@ -2361,12 +2361,6 @@ mod tests {
         assert_eq!(
             fs_uuid(&img).as_deref(),
             Some("0356a1da-fc66-c487-3b3a-dc29d760f203")
-        );
-        // The whole point: it is directly comparable with a fingerprint, which is what
-        // `ensure::unit_fresh` does with it.
-        assert_eq!(
-            crate::ensure::parse_uuid(&fs_uuid(&img).unwrap()),
-            Some(uuid)
         );
         let _ = std::fs::remove_dir_all(&base);
     }

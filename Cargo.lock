@@ -4143,6 +4143,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vk-disk"
+version = "0.118.2"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "libc",
+ "tar",
+ "vk-core",
+ "vk-fs",
+ "vk-registry",
+ "vk-testtmp",
+ "zstd",
+]
+
+[[package]]
 name = "vk-driver"
 version = "0.118.2"
 dependencies = [
@@ -4183,6 +4198,7 @@ dependencies = [
  "tower-service",
  "unicode-width",
  "vk-core",
+ "vk-disk",
  "vk-fs",
  "vk-hub-proto",
  "vk-peer",
