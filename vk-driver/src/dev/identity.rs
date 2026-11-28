@@ -1,6 +1,7 @@
 //! What the environment was booted from, and how a later plan differs from it.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 
@@ -12,9 +13,20 @@ use super::{GENERATION_MARKER, Identity};
 use crate::devstate::compose_fingerprints;
 pub(super) use crate::devstate::{COMPOSE_SNAPSHOT, sha256_hex};
 
-/// What this `vk` records as an environment's creator: what `vk --version` prints.
+/// What `vk --version` prints after `vk`: the release and the commit the binary was built
+/// from, set by the binary ([`set_own_version`]).
+static OWN_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+/// Set what `vk --version` prints after `vk`; the first call stands.
+pub fn set_own_version(version: &'static str) {
+    let _ = OWN_VERSION.set(version);
+}
+
+/// What this `vk` records as an environment's creator: what `vk --version` prints. The
+/// release alone until the binary sets its version.
 pub(super) fn own_version() -> String {
-    format!("vk {} ({})", env!("CARGO_PKG_VERSION"), env!("VK_GIT_HASH"))
+    let version = OWN_VERSION.get().copied();
+    format!("vk {}", version.unwrap_or(env!("CARGO_PKG_VERSION")))
 }
 
 /// The release that created a running environment, when it is older than this vk: the

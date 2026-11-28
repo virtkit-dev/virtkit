@@ -46,7 +46,7 @@ pub use crate::term::{ask_on_terminal, on_terminal};
 pub(crate) use boot::STOP_TIMEOUT_SECS;
 pub use boot::{boot, build, task_args};
 pub(crate) use hooks::{Where, run_hook};
-pub use identity::plan_diff;
+pub use identity::{plan_diff, set_own_version};
 pub use session::{
     LOGIN_SHELL, after_boot, exec_in_guest, exec_in_guest_with, exec_in_service, exec_session,
     guest_cwd, launch_checks, launch_editor, running_vm, service, service_within, stop,

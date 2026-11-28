@@ -107,6 +107,9 @@ use crate::config::Config;
 use crate::jobctx::JobCtx;
 use crate::winiso::windows_registry;
 
+/// What `vk --version` prints after `vk`: the release and the commit this binary was built from.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("VK_GIT_HASH"), ")");
+
 /// This binary as `vk update` replaces it: the release asset `vk` ships as, and the
 /// version this build was made from.
 const VK: vk_selfupdate::Tool = vk_selfupdate::Tool {
@@ -238,7 +241,7 @@ fn parse_named_nics(s: &str) -> Result<(String, u32), String> {
 /// Boot OCI/Docker images as fast, rootless microVMs
 #[derive(Parser)]
 #[command(
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("VK_GIT_HASH"), ")"),
+    version = VERSION,
     after_help = "\
 Examples:
   vk run alpine                          boot alpine:latest, interactive shell
@@ -3190,6 +3193,8 @@ fn main() -> ExitCode {
         };
     }
 
+    // What `vk dev` records as an environment's creator.
+    dev::set_own_version(VERSION);
     // The checks that need the node and the job VM, which `vk check`, `vk dev` and `vk node`
     // run through `check`.
     check::register_ci(cicheck::checks());
