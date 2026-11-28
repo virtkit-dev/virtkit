@@ -22,7 +22,6 @@ mod atop_attach;
 mod autogc;
 mod build;
 mod check;
-mod compose;
 mod console;
 mod dev;
 mod dockerhash;
@@ -31,7 +30,6 @@ mod ensure;
 mod executor;
 mod gc;
 mod guestbuild;
-mod health;
 mod jobctx;
 mod lifecycle;
 mod manager;
@@ -65,6 +63,8 @@ mod winiso;
 mod winsvc;
 mod workloads;
 
+// The compose model and its healthchecks, reachable as `crate::compose` and `crate::health`.
+use vk_compose::{compose, health};
 // The microVM runtime: the VM spec, the libkrun boot child, boot disks, taps and the guest
 // commands, reachable as `crate::vmm` and so on.
 use vk_vmm::{bootdisk, fullvm, guestexec, libkrun_sys, net, oomkills, shutdown, vmm, wintap};

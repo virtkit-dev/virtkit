@@ -526,7 +526,7 @@ fn path_value(name: &str, p: &Path) -> Result<String> {
 ///
 /// This keeps `${VK_STATE_DIR}` identical for `vk build`, which creates nothing, and
 /// `vk run`, which creates the directory first, so prebuild cache keys match the boot.
-pub(crate) fn absolute(p: &Path) -> Result<PathBuf> {
+pub fn absolute(p: &Path) -> Result<PathBuf> {
     let joined = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -981,7 +981,7 @@ fn yaml_options() -> serde_saphyr::Options {
 }
 
 /// A YAML document as a node tree, its mapping keys all strings.
-pub(crate) fn yaml_node(yaml: &str) -> Result<YamlNode> {
+pub fn yaml_node(yaml: &str) -> Result<YamlNode> {
     serde_saphyr::from_str_with_options(yaml, yaml_options()).map_err(plain_error)
 }
 
@@ -1009,19 +1009,19 @@ fn plain_error(e: serde_saphyr::Error) -> anyhow::Error {
 /// A YAML value tree. Numbers with a leading zero or an `_`, or too large for 64 bits,
 /// keep their source text as strings, so `UMASK: 0022` keeps its zeros. So does a boolean
 /// in a case YAML 1.2 does not define (`tRuE`).
-pub(crate) fn yaml_value(yaml: &str) -> Result<serde_json::Value> {
+pub fn yaml_value(yaml: &str) -> Result<serde_json::Value> {
     Ok(yaml_node(yaml)?.into_json(yaml, None))
 }
 
 /// A parsed YAML node whose children retain source locations to recover number spellings.
-pub(crate) enum YamlNode {
+pub enum YamlNode {
     Leaf(serde_json::Value),
     Seq(Vec<serde_saphyr::Spanned<YamlNode>>),
     Map(Vec<(YamlKey, serde_saphyr::Spanned<YamlNode>)>),
 }
 
 /// Mapping keys must be strings: `1:` and `true:` are refused, not coerced to strings.
-pub(crate) struct YamlKey(pub(crate) String);
+pub struct YamlKey(pub String);
 
 impl YamlNode {
     /// `at` is where the node is defined: an alias or a merged key points at its anchor.
@@ -1234,7 +1234,7 @@ fn bundle_image(image: &str, base: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Reject a service name compose would not boot: it must be a DNS label.
-pub(crate) fn check_service_name(name: &str) -> Result<()> {
+pub fn check_service_name(name: &str) -> Result<()> {
     if !is_dns_label(name) {
         bail!(
             "service name {name:?} must be a DNS label \
@@ -2208,7 +2208,7 @@ pub fn parse_symlink(spec: &str) -> Result<(String, String)> {
 
 /// The first `x-virtkit` key set among those that only an `init: image` handoff honors, for
 /// refusing them anywhere else.
-pub(crate) fn handoff_key(
+pub fn handoff_key(
     handoff: &vk_core::runcfg::Handoff,
     root: crate::fullvm::RootMode,
 ) -> Option<&'static str> {
@@ -2225,7 +2225,7 @@ pub(crate) fn handoff_key(
 
 /// An argv the guest agent `execvp`s as it stands: a program to run, and no NUL anywhere, which
 /// would cut an argument short on its way to exec.
-pub(crate) fn exec_argv(argv: Vec<String>) -> Result<Vec<String>> {
+pub fn exec_argv(argv: Vec<String>) -> Result<Vec<String>> {
     match argv.first() {
         None => bail!("an empty command names no program to run"),
         Some(prog) if prog.is_empty() => bail!("the program to run is an empty string"),
@@ -2240,7 +2240,7 @@ pub(crate) fn exec_argv(argv: Vec<String>) -> Result<Vec<String>> {
 /// Split a compose string-form command into argv, shell-words style (like compose,
 /// without running a shell): single/double quotes group words, and a backslash
 /// escapes the next character — except inside single quotes, where it is literal.
-pub(crate) fn shell_words(s: &str) -> Result<Vec<String>> {
+pub fn shell_words(s: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;

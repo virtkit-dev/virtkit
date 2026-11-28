@@ -4140,6 +4140,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vk-compose"
+version = "0.118.2"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "vk-core",
+ "vk-disk",
+ "vk-guest",
+ "vk-host",
+ "vk-vmm",
+]
+
+[[package]]
 name = "vk-config"
 version = "0.118.2"
 dependencies = [
@@ -4219,7 +4237,6 @@ dependencies = [
  "ring",
  "rustls",
  "serde",
- "serde-saphyr",
  "serde_json",
  "sha2",
  "tar",
@@ -4230,6 +4247,7 @@ dependencies = [
  "tower-service",
  "unicode-width",
  "vk-accounting",
+ "vk-compose",
  "vk-config",
  "vk-core",
  "vk-disk",

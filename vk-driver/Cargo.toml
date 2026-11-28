@@ -29,6 +29,8 @@ vk-config = { path = "../vk-config" }
 vk-image = { path = "../vk-image" }
 # the per-job userspace switch and its egress reports
 vk-switch = { path = "../vk-switch" }
+# the compose model: services, volumes and boot axes, and their healthchecks
+vk-compose = { path = "../vk-compose" }
 # the microVM runtime: the VM spec, the libkrun boot child, boot disks, taps, guest commands
 vk-vmm = { path = "../vk-vmm" }
 # qemu-ga and the Windows exec over it, the filtered ssh-agent forward
@@ -49,7 +51,6 @@ futures.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde-saphyr.workspace = true
 tar.workspace = true
 oci-client.workspace = true
 flate2.workspace = true

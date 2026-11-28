@@ -1,0 +1,28 @@
+[package]
+name = "vk-compose"
+description = "vk's compose model: services, volumes and boot axes from a compose file, and their healthchecks"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["time"] }
+vk-core = { path = "../vk-core" }
+vk-disk = { path = "../vk-disk" }
+vk-guest = { path = "../vk-guest" }
+vk-host = { path = "../vk-host" }
+vk-vmm = { path = "../vk-vmm" }
+
+[dev-dependencies]
+# ext4 fix-ups only tests use (`has_journal`).
+vk-disk = { path = "../vk-disk", features = ["test-util"] }
+# qga's fake guest agent (`qga::testutil`).
+vk-guest = { path = "../vk-guest", features = ["test-util"] }

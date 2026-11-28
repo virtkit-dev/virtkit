@@ -10,6 +10,7 @@ members = [
     "vk-image",
     "vk-switch",
     "vk-vmm",
+    "vk-compose",
     "vk-guest",
     "vk-agent",
     "vk-fs",

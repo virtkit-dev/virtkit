@@ -1220,6 +1220,7 @@ vk-config/       host configuration and the node's registry access
 vk-image/        images, the registries and stores they come from, the registry proxy
 vk-switch/       per-job userspace network switch and its egress reports
 vk-vmm/          microVM runtime: VM spec, libkrun boot child, boot disks, taps
+vk-compose/      compose model: services, volumes, boot axes, healthchecks
 vk-accounting/   host usage, NUMA placement, job admission, atop recordings
 vk-guest/        qemu-ga and Windows exec over it, the filtered ssh-agent forward
 vk-agent/        guest PID 1 and exec server
