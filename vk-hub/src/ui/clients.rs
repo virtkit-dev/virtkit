@@ -1649,7 +1649,9 @@ fn create_form(h: &mut Html, auth: &Auth) {
         .raw("<code>jobs</code> gives the client API except job submission, which needs an ")
         .raw("enrolled relay. Scope <code>capacity</code> only asks for room. Scope ")
         .raw("<code>metrics</code> only reads the fleet's metrics, for Prometheus, and needs ")
-        .raw("no pool. Separate pools with commas, or use <code>*</code> for any. Give a job's largest memory and disk ")
+        .raw("no pool; the <a href=\"")
+        .raw(super::utilization::DASHBOARD_PATH)
+        .raw("\" download>Grafana dashboard</a> charts them. Separate pools with commas, or use <code>*</code> for any. Give a job's largest memory and disk ")
         .raw("as <code>&lt;n&gt;K|M|G|T</code>. Memory must be at least <code>1M</code>. A ")
         .raw("limit left empty is unbounded. The key is shown a single time.</p></section>");
 }

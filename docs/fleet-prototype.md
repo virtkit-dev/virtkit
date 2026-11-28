@@ -1441,6 +1441,14 @@ classes, a project's job on a GitLab, are unbounded.
 
 A scrape reads the nodes' rows and what the hub holds in memory, never the usage history.
 
+The *Utilization* page links a Grafana dashboard (`/utilization/grafana-dashboard.json`, also
+`vk-hub/grafana/fleet-dashboard.json` in the source) charting these metrics as the page charts
+the history: the fleet's CPUs online, taking placed jobs and busy, memory, committed memory and
+vCPUs against their budgets, coverage, placement waits by reason, the wait p95 and waits by lane,
+and each node's CPU, memory, pressure, disk and network. Import it into Grafana, then pick the
+Prometheus *Data source* on the dashboard. *Pool* narrows every chart, placement waits to the
+work assigned to the pool; *Node* narrows the nodes' charts.
+
 **GitLab relays.** `vk-gitlab` enrolls with the hub as a relay, with `vk-gitlab join`
 ([design](gitlab-relay-enrollment.md)). `vk-hub token create --kind
 gitlab` issues a token only a relay's enrollment, at `POST /v1/gitlab/enroll`, spends; the

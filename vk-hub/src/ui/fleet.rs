@@ -416,6 +416,9 @@ pub(super) async fn get(
     if path == super::lanes::PATH {
         return super::lanes::get(query, auth, ui).await.map(Some);
     }
+    if path == super::utilization::DASHBOARD_PATH {
+        return Ok(Some(super::utilization::dashboard()));
+    }
     if path == super::utilization::PATH {
         return super::utilization::get(query, auth, &ui.hub)
             .await

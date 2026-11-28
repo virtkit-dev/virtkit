@@ -29,6 +29,10 @@ use crate::store::Role;
 pub(super) const PATH: &str = "/utilization";
 pub(super) const EVENT: &str = "utilization";
 
+/// The Grafana dashboard charting the hub's metrics as the page charts its history.
+pub(super) const DASHBOARD_PATH: &str = "/utilization/grafana-dashboard.json";
+pub(super) const DASHBOARD: &str = include_str!("../../grafana/fleet-dashboard.json");
+
 /// What the page shows: a range, a pool or the whole fleet, and the nodes' order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Query {
@@ -333,8 +337,26 @@ pub(super) async fn get(
         .raw(EVENT)
         .raw("\">")
         .html(&fragment(&view, csrf))
-        .raw("</div>");
+        .raw("</div><p class=\"sub\">Prometheus can scrape these figures from the hub's ")
+        .raw("<code>/v1/metrics</code> with an API key of scope <code>metrics</code>. <a href=\"")
+        .raw(DASHBOARD_PATH)
+        .raw("\" download>Download the Grafana dashboard</a> to chart them.</p>");
     Ok(page(super::fleet::layout("Utilization", PATH, auth, &main)))
+}
+
+/// `GET /utilization/grafana-dashboard.json`: the dashboard, as a file to import.
+pub(super) fn dashboard() -> Response<Body> {
+    let mut resp = Response::new(Body::from(DASHBOARD.as_bytes()));
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"vk-hub-fleet-dashboard.json\""),
+    );
+    resp
 }
 
 /// What `/events/utilization[?query]` renders: the page's fragment, with the purge forms of

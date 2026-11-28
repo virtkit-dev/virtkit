@@ -605,3 +605,267 @@ fn wait_histograms_are_cumulative_and_waits_only_grow() {
     let limit = r#"vk_placement_wait_seconds_total{lane="default",scope="any",pools="",work="request",reason="limit"} 8350"#;
     assert!(text.contains(limit), "{text}");
 }
+
+/// Every label name the samples of each name carry, as [`render`] writes them.
+fn labels_of(text: &str) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, labels, _) in parse(text) {
+        let names = out.entry(name).or_default();
+        for label in labels
+            .split(',')
+            .filter_map(|l| l.split_once('='))
+            .map(|(n, _)| n)
+        {
+            if !names.iter().any(|n| n == label) {
+                names.push(label.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Words PromQL gives meaning to, which name no metric.
+const KEYWORDS: [&str; 10] = [
+    "by",
+    "without",
+    "on",
+    "ignoring",
+    "group_left",
+    "group_right",
+    "and",
+    "or",
+    "unless",
+    "bool",
+];
+
+/// PromQL's aggregations, which may take `by (…)` before their parentheses.
+const AGGREGATIONS: [&str; 12] = [
+    "sum",
+    "min",
+    "max",
+    "avg",
+    "count",
+    "stddev",
+    "stdvar",
+    "topk",
+    "bottomk",
+    "quantile",
+    "count_values",
+    "group",
+];
+
+/// Every vector selector of `expr`: each metric name, with the label names of its matchers.
+/// Label names in `by (…)`, `on (…)` and the like, a function's name, a quoted string, a
+/// `$variable` and a `[range]` are none.
+fn selectors(expr: &str) -> Vec<(String, Vec<String>)> {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    // Whether the parentheses about to open list labels.
+    let mut labels_next = false;
+    let mut in_labels = false;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' => {
+                i += 1;
+                while chars[i] != '"' {
+                    i += if chars[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            '[' => i = i + chars[i..].iter().position(|&c| c == ']').unwrap() + 1,
+            '$' => {
+                i += 1;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+            }
+            '(' => {
+                in_labels = labels_next;
+                labels_next = false;
+                i += 1;
+            }
+            ')' => {
+                in_labels = false;
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == '_' || c == ':' => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == ':')
+                {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                let rest = chars[i..].iter().find(|c| !c.is_whitespace());
+                if in_labels {
+                    continue;
+                }
+                if AGGREGATIONS.contains(&word.as_str()) {
+                    continue;
+                }
+                if KEYWORDS.contains(&word.as_str()) {
+                    labels_next = rest == Some(&'(');
+                    continue;
+                }
+                if rest == Some(&'(') {
+                    continue; // A function or an aggregation.
+                }
+                let mut labels = Vec::new();
+                if chars.get(i) == Some(&'{') {
+                    // `name op "value"`, comma-separated, a value's quote escaped.
+                    i += 1;
+                    loop {
+                        while chars[i] == ',' || chars[i].is_whitespace() {
+                            i += 1;
+                        }
+                        if chars[i] == '}' {
+                            i += 1;
+                            break;
+                        }
+                        let start = i;
+                        while chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
+                            i += 1;
+                        }
+                        labels.push(chars[start..i].iter().collect());
+                        i += chars[i..].iter().position(|&c| c == '"').unwrap() + 1;
+                        while chars[i] != '"' {
+                            i += if chars[i] == '\\' { 2 } else { 1 };
+                        }
+                        i += 1;
+                    }
+                }
+                out.push((word, labels));
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+#[test]
+fn selectors_are_found_whatever_surrounds_them() {
+    let found = selectors(
+        r#"sum by (node, le) (rate(x_total{a=~"(.*,)?($pool)(,.*)?",b!="q\"}"}[$__rate_interval])) * on(node) group_left(hostname) (y and on(node) node_up) > bool 0"#,
+    );
+    let want = [
+        ("x_total", vec!["a", "b"]),
+        ("y", vec![]),
+        ("node_up", vec![]),
+    ];
+    let want: Vec<(String, Vec<String>)> = (want.into_iter())
+        .map(|(n, l)| (n.to_string(), l.into_iter().map(String::from).collect()))
+        .collect();
+    assert_eq!(found, want);
+}
+
+/// Every string at `key` anywhere in `v`.
+fn strings_at<'a>(v: &'a serde_json::Value, key: &str, out: &mut Vec<&'a str>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                match v {
+                    serde_json::Value::String(s) if k == key => out.push(s),
+                    v => strings_at(v, key, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| strings_at(v, key, out)),
+        _ => {}
+    }
+}
+
+/// The queries of `dashboard`: its panels' and its variables'.
+fn queries(dashboard: &serde_json::Value) -> Vec<String> {
+    let mut panels = Vec::new();
+    strings_at(&dashboard["panels"], "expr", &mut panels);
+    let mut exprs: Vec<String> = panels.into_iter().map(String::from).collect();
+    for v in dashboard["templating"]["list"].as_array().unwrap() {
+        if v["type"] == "query" {
+            let query = v["query"]["query"].as_str().unwrap();
+            assert_eq!(v["definition"], query);
+            let query = (query.strip_prefix("query_result("))
+                .and_then(|q| q.strip_suffix(')'))
+                .unwrap_or(query);
+            match (query.strip_prefix("label_values(")).and_then(|q| q.strip_suffix(')')) {
+                // Values of a label of a metric: that label of it, matched.
+                Some(args) => {
+                    let (metric, label) = args.split_once(',').unwrap();
+                    exprs.push(format!("{metric}{{{}=~\".*\"}}", label.trim()));
+                }
+                None => exprs.push(query.to_string()),
+            }
+        }
+    }
+    exprs
+}
+
+#[test]
+fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
+    let dashboard: serde_json::Value =
+        serde_json::from_str(include_str!("../../grafana/fleet-dashboard.json")).unwrap();
+    // Every sample the endpoint writes, with every label it may carry.
+    let n = row("n", &["ci"], true);
+    let current = Current {
+        counters: Some(usage(100)),
+        mem_available_mib: Some(1),
+        admission: Some(admission()),
+    };
+    let nodes = [Node {
+        id: "n",
+        row: &n,
+        up: true,
+        eligible: true,
+        current: Some(&current),
+    }];
+    let mut totals = Totals::default();
+    totals.ended(&work("default", &["ci"], false), 1, true);
+    let known = labels_of(&render(0, &nodes, Some(&totals)));
+
+    let exprs = queries(&dashboard);
+    assert!(exprs.len() > 20, "{exprs:?}");
+    let mut charted = std::collections::HashSet::new();
+    for expr in &exprs {
+        for (name, labels) in selectors(expr) {
+            let Some(carried) = known.get(&name) else {
+                panic!("{name} in {expr}: not a series the hub gives");
+            };
+            for label in &labels {
+                assert!(
+                    carried.contains(label),
+                    "{name}{{{label}}} in {expr}: no such label"
+                );
+            }
+            charted.insert(name);
+        }
+    }
+    // The views the Utilization page has.
+    for name in [
+        "vk_node_info",
+        "vk_node_up",
+        "vk_node_cpu_seconds_total",
+        "vk_node_memory_available_bytes",
+        "vk_node_admission_memory_committed_bytes",
+        "vk_node_admission_vcpus_budget",
+        "vk_node_usage_reporting",
+        "vk_placement_wait_seconds_total",
+        "vk_placement_wait_duration_seconds_bucket",
+        "vk_node_disk_read_bytes_total",
+        "vk_node_network_transmit_bytes_total",
+    ] {
+        assert!(charted.contains(name), "{name} is not charted");
+    }
+
+    // Data source references and variable names.
+    let mut sources = Vec::new();
+    strings_at(&dashboard, "uid", &mut sources);
+    assert!(
+        (sources.iter())
+            .filter(|s| **s != "vk-hub-fleet")
+            .all(|s| *s == "${DS_PROMETHEUS}")
+    );
+    let mut names = Vec::new();
+    strings_at(&dashboard["templating"], "name", &mut names);
+    assert_eq!(names, ["DS_PROMETHEUS", "pool", "node"]);
+}

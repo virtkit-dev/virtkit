@@ -3105,6 +3105,28 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_utilization_page_offers_its_grafana_dashboard() {
+    let (addr, _hub, _, cookie) = utilization_hub().await;
+    let page = get(addr, "/utilization", Some(&cookie)).await;
+    assert!(
+        (page.body).contains("<a href=\"/utilization/grafana-dashboard.json\" download>"),
+        "{}",
+        page.body
+    );
+    let file = get(addr, "/utilization/grafana-dashboard.json", Some(&cookie)).await;
+    assert_eq!(file.status, 200, "{}", file.body);
+    assert_eq!(file.header("content-type"), Some("application/json"));
+    assert_eq!(
+        file.header("content-disposition"),
+        Some("attachment; filename=\"vk-hub-fleet-dashboard.json\"")
+    );
+    assert_eq!(file.body, super::utilization::DASHBOARD);
+    assert_secure(&file);
+    let out = get(addr, "/utilization/grafana-dashboard.json", None).await;
+    assert_eq!(out.status, 401);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_utilization_page_charts_the_fleet_or_a_pool() {
     let (addr, hub, [a, b], cookie) = utilization_hub().await;
     let day = get(addr, "/utilization?range=24h", Some(&cookie)).await;
