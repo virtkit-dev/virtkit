@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # dev.sh — fast, crate-scoped type checking, linting, formatting and targeted tests, plus
 # an interactive shell in a shared vk development VM that shuts down when idle. The
-# mold-linking RUSTFLAGS and shared target/ directory match every build.sh invocation,
-# and the dev profile matches build.sh --fast, so dependency artifacts are reused
-# between the two workflows.
+# mold-linking RUSTFLAGS match every build.sh invocation, and the dev profile and target/
+# directory match build.sh --fast, so the two workflows reuse each other's artifacts.
 #
 # Examples:
 #   ./dev.sh check
@@ -469,7 +468,8 @@ exec 9>&-
 # A hit leaves local incremental state untouched, so the next edit can take longer to build.
 # New entries from edited crates share the store's size cap with dependencies.
 # Cargo excludes RUSTC_WRAPPER from unit fingerprints, and no build script here tracks it.
-# This lets build.sh reuse target/ even though it runs without sccache.
+# This lets build.sh --fast reuse target/ even though it runs without sccache. A release
+# build compiles in its own target dir, so cached objects never reach a shipped binary.
 case " $shape " in
   *" --shared-cache sccache "*)
     DEV_ENV+=(

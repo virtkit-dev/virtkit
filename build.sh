@@ -158,6 +158,11 @@ fi
 # copy below so --fast changes both consistently.
 CARGO_PROFILE_FLAG="--release"; PROFILE_DIR=release
 [ -n "$FAST" ] && { CARGO_PROFILE_FLAG=""; PROFILE_DIR=debug; }
+# Cargo fingerprints omit RUSTC_WRAPPER. Isolate releases so they cannot reuse artifacts
+# from a release built through sccache in ./dev.sh shell. Keep --fast on dev.sh's target/
+# to reuse dev-profile artifacts.
+TARGET_ROOT=target/release-build
+[ -n "$FAST" ] && TARGET_ROOT=target
 if [ -n "$USE_VIRTKIT" ] && [ -n "$BOOTSTRAP_CHECK" ]; then
   echo "--bootstrap-check runs the Docker build first; it cannot be combined with --use-virtkit" >&2
   exit 2
@@ -199,8 +204,8 @@ fi
 # strip.
 # One linker for every build: mold, pinned in the build image via the flake, instead of
 # the GNU ld gcc defaults to. It is deterministic, so the reproducible release link is
-# unaffected, and it keeps this string identical to dev.sh's RUSTFLAGS — the two share
-# target/, and any divergence silently stops them reusing each other's artifacts. The time
+# unaffected, and it keeps this string identical to dev.sh's RUSTFLAGS — --fast shares
+# target/ with it, and any divergence silently stops them reusing each other's artifacts. The time
 # it saves is in the incremental link the edit loop is dominated by; thin LTO with one
 # codegen unit leaves the release link little to do either way.
 # Not the LLD the toolchain bundles: that copy is built without zlib support, and Alpine's
@@ -223,7 +228,7 @@ commit="$VK_GIT_COMMIT"
 BUILD_ENV=(
   HOME=/tmp
   CARGO_HOME=/work/target/.cargo-home
-  CARGO_TARGET_DIR=/work/target
+  "CARGO_TARGET_DIR=/work/$TARGET_ROOT"
   SOURCE_DATE_EPOCH=0
   "RUSTFLAGS=$RUSTFLAGS_VAL"
   "CFLAGS_x86_64_unknown_linux_musl=-ffile-prefix-map=/work=/src -ffile-prefix-map=/work/target/.cargo-home=/cargo"
@@ -390,7 +395,7 @@ for b in $COMPILE; do
   dest=$(part_file "$b")
   # Gone first, so a run that dies before writing the new stamp leaves none at all.
   rm -f "$OUT/$dest.build"
-  cp "target/$TARGET/$PROFILE_DIR/$b" "$OUT/.$dest.tmp"
+  cp "$TARGET_ROOT/$TARGET/$PROFILE_DIR/$b" "$OUT/.$dest.tmp"
   mv -f "$OUT/.$dest.tmp" "$OUT/$dest"
   ( cd "$OUT" && sha256sum "$dest" > "$dest.sha256" )
   build_stamp "$b" "$OUT/$dest" > "$OUT/$dest.build"

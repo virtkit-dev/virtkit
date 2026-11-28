@@ -207,7 +207,9 @@ minutes where a scoped run takes seconds.
 `dev.sh` is Docker-free: on first use it boots the pinned build image as a shared
 `vk` development VM; later invocations use `vk exec`, avoiding another image build and
 boot. It reuses `target/` — its RUSTFLAGS match `build.sh`'s exactly, so it shares
-dependency artifacts with `./build.sh --fast` — and rejects optimized invocations. The
+dependency artifacts with `./build.sh --fast` — and rejects optimized invocations and
+targets other than musl. Release builds use `target/release-build` to isolate their artifacts
+from dev.sh's cache. The
 VM powers itself off after half an hour with no cargo command or open shell, so a
 forgotten one stops holding memory; `./dev.sh stop` ends it immediately. Starting a VM
 also deletes the stopped VMs of this repository's checkouts that no longer exist. A
