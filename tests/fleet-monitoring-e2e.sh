@@ -11,14 +11,21 @@
 # 6. The fleet's Utilization page charts both nodes over 24h and ranks them.
 # 7. A request for room no node can take waits, and the Utilization page shows it by lane.
 # 8. A CI job run on the host's node is listed under the page's job sizing once it ends.
+# 9. A key of scope metrics scrapes both nodes' metrics and the placement waits; others may
+#    not. The Utilization page offers the Grafana dashboard.
+# 10. A Prometheus scrapes the hub and evaluates the downloaded Grafana dashboard: its pool and
+#     node variables, and each panel's query over all nodes, one pool and one node.
 #
 # Run:  VK=./dist/vk tests/fleet-monitoring-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent and the `vk-hub` beside it, KVM with nesting,
-# openssl, curl, and a registry to pull alpine.
+# openssl, curl, jq, and a registry to pull alpine and prom/prometheus; promtool, if on PATH,
+# checks the metrics.
 set -euo pipefail
 HUB_UI=1
+FLEET_PROMETHEUS=1
 . "$(dirname "$0")/fleet/lib.sh"
 command -v curl >/dev/null || { echo "need curl, for the hub's web UI"; exit 2; }
+command -v jq >/dev/null || { echo "need jq, for the Grafana dashboard's queries"; exit 2; }
 
 echo "== boot a hub, a node service and a node on this host =="
 fleet_up n1
@@ -201,4 +208,126 @@ wait_for 150 sized || {
 hub_ui "/utilization?range=7d" | grep -o '<h2>Job sizing.*' |
   sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
 
-echo "PASS: heartbeats, workloads, usage, its history, placement waits and job sizing reach the hub"
+echo "== Prometheus scrapes both nodes' metrics with a key of scope metrics =="
+mkey=$(hub keys create --name e2e-metrics --scope metrics 2>/dev/null) ||
+  fail "could not issue a metrics key"
+(umask 077 && printf 'Authorization: Bearer %s\n' "$mkey" >"$FLEET/metrics.header")
+# scrape [<header file>]: the status of GET /v1/metrics, its body in $FLEET/metrics.txt and its
+# headers in $FLEET/metrics.head.
+scrape() {
+  curl -sS -o "$FLEET/metrics.txt" -D "$FLEET/metrics.head" -w '%{http_code}' \
+    --cacert "$FLEET/ca.pem" --connect-to "hub:8443:127.0.0.1:$HUB_PORT" \
+    ${1:+-H @"$1"} https://hub:8443/v1/metrics
+}
+[ "$(scrape)" = 401 ] || fail "metrics were answered without a key"
+[ "$(scrape "$FLEET/key.header")" = 403 ] || fail "metrics were answered to a key without the scope"
+[ "$(scrape "$FLEET/metrics.header")" = 200 ] || { cat "$FLEET/metrics.txt"; fail "metrics refused"; }
+grep -qi '^content-type: text/plain; version=0.0.4' "$FLEET/metrics.head" ||
+  { cat "$FLEET/metrics.head"; fail "metrics are not in the text format"; }
+if command -v promtool >/dev/null; then
+  promtool check metrics <"$FLEET/metrics.txt" || fail "promtool finds the metrics malformed"
+fi
+# value <series>: the value of the series named so, whole, in the last scrape.
+value() { awk -v s="$1" 'index($0, s " ") == 1 { print $NF }' "$FLEET/metrics.txt"; }
+for id in "$n1" "$kvm"; do
+  for s in "vk_node_up{node=\"$id\"}" "vk_node_usage_reporting{node=\"$id\"}"; do
+    [ "$(value "$s")" = 1 ] || { grep -F "node=\"$id\"" "$FLEET/metrics.txt"; fail "$s is not 1"; }
+  done
+  for s in "vk_node_cpu_seconds_total{node=\"$id\",mode=\"user\"}" \
+    "vk_node_memory_available_bytes{node=\"$id\"}" "vk_node_cpus{node=\"$id\"}"; do
+    [ -n "$(value "$s")" ] || { grep -F "node=\"$id\"" "$FLEET/metrics.txt"; fail "no $s"; }
+  done
+  grep -q "^vk_node_info{node=\"$id\",hostname=\"[^\"]*\"} 1\$" "$FLEET/metrics.txt" ||
+    fail "node $id has no vk_node_info"
+done
+grep -q '^vk_node_disk_read_bytes_total{node="'"$n1"'",device="[0-9]*:[0-9]*"} ' "$FLEET/metrics.txt" ||
+  fail "n1's job storage has no disk counters"
+grep -q '^vk_placement_wait_seconds_total{lane="[^"]*",scope="[a-z]*",pools="[^"]*",work="request",reason="[a-z_]*"} [1-9]' \
+  "$FLEET/metrics.txt" || { grep '^vk_placement' "$FLEET/metrics.txt"; fail "the request's wait is not counted"; }
+grep -q '^vk_placement_wait_duration_seconds_bucket{.*,work="request",le="+Inf"} [1-9]' \
+  "$FLEET/metrics.txt" || fail "the request's ended wait is not in the histogram"
+user=$(value "vk_node_cpu_seconds_total{node=\"$kvm\",mode=\"user\"}")
+grown() {
+  scrape "$FLEET/metrics.header" >/dev/null &&
+    awk -v a="$user" -v b="$(value "vk_node_cpu_seconds_total{node=\"$kvm\",mode=\"user\"}")" \
+      'BEGIN { exit !(b > a) }'
+}
+wait_for 30 grown || fail "the host's CPU time did not grow from scrape to scrape"
+grep -c '^vk_' "$FLEET/metrics.txt" | sed 's/$/ series/'
+page=$(hub_ui /utilization) && grep -qF 'href="/utilization/grafana-dashboard.json" download' <<<"$page" ||
+  fail "the Utilization page does not offer the Grafana dashboard"
+dashboard=$(hub_ui /utilization/grafana-dashboard.json) &&
+  grep -qF '"uid": "vk-hub-fleet"' <<<"$dashboard" || fail "the Grafana dashboard does not download"
+
+echo "== a Prometheus scrapes the hub and evaluates the Grafana dashboard =="
+hub nodes pools "$n1" e2e-mon >/dev/null || fail "could not put n1 in a pool"
+(umask 022 && printf '%s' "$mkey" >"$FLEET/prometheus/key")
+ctl prometheus start
+# prom <path> [<query>]: Prometheus' JSON answer at /api/v1/<path>, the query posted.
+prom() {
+  "$VK" exec "$RUN" --service prometheus -- wget -qO- \
+    ${2+--post-data "query=$(jq -rn --arg q "$2" '$q | @uri')"} \
+    "http://127.0.0.1:9090/api/v1/$1" </dev/null
+}
+# result <query>: its instant result; fails on an error.
+result() {
+  local r
+  r=$(prom query "$1") && jq -e '.status == "success"' >/dev/null <<<"$r" &&
+    jq -c '.data.result' <<<"$r"
+}
+# Rates need two scrapes of each node, and the pool its first scrape since.
+ready() {
+  [ "$(result 'count(count by (node) (rate(vk_node_cpu_seconds_total[1m])))' |
+    jq -r '.[0].value[1]')" = 2 ] &&
+    [ "$(result 'vk_node_pool{pool="e2e-mon"}' | jq length)" = 1 ]
+}
+wait_for 120 ready || { "$VK" exec "$RUN" -- tail -n 20 /run/vk/services/prometheus/log;
+  prom query up || true; fail "Prometheus has no rates of both nodes, or not n1's pool"; }
+var() { jq -r --arg v "$1" ".templating.list[] | select(.name == \$v) | .$2" <<<"$dashboard"; }
+# The pool variable: label_values(<metric>, <label>).
+def=$(var pool query.query)
+[[ $def =~ ^label_values\(([a-z_]+),\ ([a-z_]+)\)$ ]] || fail "unexpected pool variable: $def"
+pools=$(prom "label/${BASH_REMATCH[2]}/values?match[]=${BASH_REMATCH[1]}" | jq -r '.data[]')
+grep -qx e2e-mon <<<"$pools" || fail "the dashboard's pool variable lists [$pools], not e2e-mon"
+# node_var <pool>: the node IDs the node variable lists for <pool>, as Grafana takes them with
+# the variable's regex. jq drops an empty match, which a regex of lookaheads alone is.
+node_var() {
+  local q
+  q=$(var node query.query | sed 's/^query_result(\(.*\))$/\1/')
+  result "${q//\$pool/$1}" | jq -r --arg re "$(var node regex | sed 's|^/||; s|/$||')" \
+    '.[].metric | "{hostname=\"\(.hostname)\", node=\"\(.node)\"} 1" |
+      capture($re + ".*") | .value' | sort
+}
+[ "$(node_var '.*')" = "$(printf '%s\n' "$n1" "$kvm" | sort)" ] ||
+  fail "the dashboard's node variable lists [$(node_var '.*')], not both nodes"
+[ "$(node_var e2e-mon)" = "$n1" ] ||
+  fail "the dashboard's node variable lists [$(node_var e2e-mon)] for pool e2e-mon, not n1"
+# Every panel's query, over all nodes, pool e2e-mon (n1 alone) and n1, whose job storage has a
+# disk: each answers, and those of node metrics with series. Placement waits, admission budgets
+# and link speeds, which virtual NICs do not have, may have none. The node count is checked.
+exprs=$(jq -c '[.. | .expr? // empty]' <<<"$dashboard")
+[ "$(jq length <<<"$exprs")" -gt 0 ] || fail "the dashboard has no queries"
+counted=0 checked=0
+while IFS= read -r expr; do
+  expr=$(jq -r . <<<"$expr")
+  for vars in ".*|.*|2" "e2e-mon|.*|1" ".*|$n1|1"; do
+    IFS='|' read -r p n nodes <<<"$vars"
+    q=${expr//\$__rate_interval/1m}
+    q=${q//\$pool/$p}
+    q=${q//\$node/$n}
+    got=$(result "$q") || fail "Prometheus refuses the dashboard's query: $q"
+    case $q in *vk_placement_* | *admission_*_budget* | *_speed_*) ;; *)
+      [ "$(jq length <<<"$got")" -gt 0 ] || fail "no series for the dashboard's query: $q" ;;
+    esac
+    case $q in count\(\(vk_node_info*)
+      [ "$(jq -r '.[0].value[1]' <<<"$got")" = "$nodes" ] ||
+        fail "the dashboard counts $got nodes, not $nodes: $q"
+      counted=$((counted + 1)) ;;
+    esac
+    checked=$((checked + 1))
+  done
+done < <(jq -c '.[]' <<<"$exprs")
+[ "$counted" -gt 0 ] || fail "the dashboard has no node count"
+echo "$checked dashboard queries answered"
+
+echo "PASS: heartbeats, workloads, usage, its history, placement waits, job sizing and metrics reach the hub"

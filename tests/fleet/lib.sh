@@ -19,8 +19,10 @@
 # /usr/local/share/vk-next, for the hub to hold as a release; IMAGE, the node services' base
 # image (tests/fleet/node/Dockerfile otherwise); HUB_TOML, lines appended to the hub's
 # hub.toml; FLEET_TOOLS=1 leaves the hub's `tools` setting at its default, which has every
-# node build the hub's built-in CI tools, rather than `none`; E2E_REQUIRE_KVM=1 fails, rather
-# than skips, on a host without KVM or nesting.
+# node build the hub's built-in CI tools, rather than `none`; FLEET_PROMETHEUS=1 adds a
+# `prometheus` service, started with `ctl prometheus start`, which scrapes the hub's metrics with
+# the key in $FLEET/prometheus/key; E2E_REQUIRE_KVM=1 fails, rather than skips, on a host without
+# KVM or nesting.
 # Needs: KVM with nesting, openssl, and a registry to pull alpine.
 
 FLEET_LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -144,6 +146,7 @@ EOF
       echo "      - ./seed/$n:/seed:ro"
       echo "    x-virtkit: {mem: 1G, nested: true, persist_root: true}"
     done
+    [ "${FLEET_PROMETHEUS:-}" != 1 ] || fleet_prometheus
   } >"$FLEET/compose.yml"
   # Only the primary boots: a node service is started by node_start.
   (cd "$FLEET" && "$VK" run --compose compose.yml --primary hub --state-dir "$RUN" \
@@ -155,6 +158,29 @@ EOF
   [ "${FLEET_TOOLS:-}" = 1 ] || hub settings set tools none >/dev/null 2>&1 || true
   fleet_publish hub 8443 HUB_PORT
   [ "${HUB_UI:-}" != 1 ] || fleet_publish ui 8444 UI_PORT
+}
+
+# fleet_prometheus: the compose service of a Prometheus scraping the hub every 5 s.
+fleet_prometheus() {
+  mkdir -p "$FLEET/prometheus"
+  cp "$FLEET/ca.pem" "$FLEET/prometheus/"
+  cat >"$FLEET/prometheus/prometheus.yml" <<EOF
+global: {scrape_interval: 5s}
+scrape_configs:
+  - job_name: vk-hub
+    scheme: https
+    metrics_path: /v1/metrics
+    authorization: {credentials_file: /etc/prometheus/key}
+    tls_config: {ca_file: /etc/prometheus/ca.pem}
+    static_configs: [{targets: ["hub:8443"]}]
+EOF
+  echo "  prometheus:"
+  echo "    image: docker.io/prom/prometheus:v3.5.0"
+  # As root: the image's busybox setpriv cannot drop to its USER.
+  echo "    user: root"
+  echo "    volumes:"
+  echo "      - ./prometheus:/etc/prometheus:ro"
+  echo "    x-virtkit: {mem: 512M}"
 }
 
 # fleet_publish <name> <port> <var>: publish the primary's <port> on a free test-host loopback
