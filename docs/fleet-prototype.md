@@ -1808,7 +1808,20 @@ per quarter hour for 30 days and per six hours for two years, a removed node's i
 point is the mean of a few minutes to 18 hours, at most one per unit across the chart, beside
 the busiest minute, the most memory in use and the most jobs waiting; disk and NIC charts note
 the busiest minute and the drops and errors over the range, and 30d gives the p95 of the
-quarter-hour CPU means. A period with nothing recorded is a gap. Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
+quarter-hour CPU means. A period with nothing recorded is a gap. 
+
+Fleet → *Utilization* (`/utilization[?range=…&pool=…]`, live over `/events/utilization` with the
+same query) charts CPU, memory, job storage and network throughput, and running and waiting jobs
+for the fleet or one pool, over the same ranges, each chart with the share of the enrolled nodes'
+time reported. CPU utilization is the share of the CPU time reported that was busy, so a node
+weighs as much as its CPUs; vCPUs and memory committed compare with their budgets only while a
+budget was known. The CPU chart keeps apart the CPUs online and those of nodes able to take
+placed jobs. Just after each minute ends the hub records each enrolled node's pools, CPUs and
+whether it could take placed jobs, a silent node's too, and a pool counts a node only for the
+time it was in it. The hour and day give the fleet's busiest minute; the week and month the 95th
+percentile of its 15-minute means, the year of its six-hour means.
+
+Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
 valid for an hour, ten minutes, a day or seven days. A plain POST to `/tokens` uses the same
 origin, CSRF and role checks and returns a page showing the token once. Issuance is audited as
 the session's principal; the token is never logged.

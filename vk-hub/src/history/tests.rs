@@ -116,7 +116,10 @@ fn a_sample_across_a_minute_is_shared_in_proportion() {
     let a = first.admission.unwrap();
     assert_eq!((a.running, a.waiting, a.most_waiting), (20_000, 10_000, 1));
     // Commitment against the budget, while it is known.
-    assert_eq!((a.committed_in_budget, a.cpus_in_budget), (4096 * 10_000, 0));
+    assert_eq!(
+        (a.committed_in_budget, a.cpus_in_budget),
+        (4096 * 10_000, 0)
+    );
     assert_eq!(a.budget.unwrap().sum, 12_288 * 10_000);
     assert!(a.cpus_committed.is_none());
     assert_eq!((first.cpus, first.mem_total_mib), (Some(4), Some(16_384)));
@@ -908,7 +911,6 @@ fn each_closed_minute_records_where_each_enrolled_node_stood_at_its_end() {
     assert_eq!(standing("new"), [(0, of(&[], MINUTE_MS, None, true, 0))]);
     assert_eq!(standing("late"), [(0, of(&[], 15_000, Some(2), true, 0))]);
     assert!(standing("gone").iter().all(|(_, s)| s.is_none()));
-
 }
 
 /// A minute of [`minute`] standing in `pools`, half busy on 4 CPUs.
@@ -962,9 +964,17 @@ fn a_longer_period_keeps_each_set_of_pools_apart() {
     assert_eq!(
         summary,
         [
-            (Some((Some(vec!["linux".to_string()]), 9 * MINUTE_MS)), 9 * half, 8192),
+            (
+                Some((Some(vec!["linux".to_string()]), 9 * MINUTE_MS)),
+                9 * half,
+                8192
+            ),
             (None, half, 8192),
-            (Some((Some(vec!["windows".to_string()]), 5 * MINUTE_MS)), 0, 1),
+            (
+                Some((Some(vec!["windows".to_string()]), 5 * MINUTE_MS)),
+                0,
+                1
+            ),
         ]
     );
     // The node's own range reads them whole.
@@ -1074,6 +1084,44 @@ fn a_node_stands_eligible_unless_its_state_runner_or_acquisition_keeps_placed_wo
     late.inventory = Some(vk_hub_proto::Inventory::default());
     assert_eq!(Enrolled::of(&late).cpus, None);
 }
+
+#[test]
+fn the_open_minutes_read_as_they_would_close() {
+    let (history, _batches) = history(8);
+    let t0 = minute_of(T0);
+    let enrolled = |pools: &[&str]| Enrolled {
+        pools: pools.iter().map(|p| p.to_string()).collect(),
+        cpus: Some(4),
+        eligible: true,
+        since_ms: 0,
+    };
+    history.add("n", &sample(20), T0 + 20_000);
+    history.add("n", &sample(20), T0 + 70_000);
+    // Read at the first minute's end, before the node moved.
+    history.stand(t0, HashMap::from([("n".to_string(), enrolled(&["a"]))]));
+    let now = HashMap::from([
+        ("n".to_string(), enrolled(&["b"])),
+        ("silent".to_string(), enrolled(&[])),
+    ]);
+    let rows: Vec<_> = history
+        .open_rows(&now, T0 + 90_000)
+        .into_iter()
+        .map(|(m, id, b)| {
+            let s = b.standing.unwrap();
+            (m - t0, id, b.cpu.map(|c| c.ms), s.pools.unwrap(), s.ms)
+        })
+        .collect();
+    let pools = |p: &[&str]| p.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            (0, "n".to_string(), Some(30_000), pools(&["a"]), MINUTE_MS),
+            (1, "n".to_string(), Some(10_000), pools(&["b"]), 30_000),
+            (1, "silent".to_string(), None, pools(&[]), 30_000),
+        ]
+    );
+}
+
 #[test]
 fn a_node_back_in_its_first_pools_keeps_its_latest_cpu_count() {
     let store = Store::memory();

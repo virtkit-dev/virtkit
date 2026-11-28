@@ -14,7 +14,7 @@
 //! final: the file records the next minute it takes. Nodes are numbered in the file, so a row's key is two integers; a node's
 //! number goes once its last row has expired.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -278,19 +278,9 @@ impl Store {
         let Some((node, _)) = txn.open_table(NODES)?.get(node_id)?.map(|n| n.value()) else {
             return Ok(Vec::new());
         };
-        let progress = txn.open_table(PROGRESS)?;
         let mut out = Vec::new();
-        let mut start = from;
-        for t in TIERS.iter().rev().skip_while(|t| t.minutes > tier.minutes) {
-            let end = if t.minutes == MINUTES.minutes {
-                to
-            } else {
-                let next = progress.get(t.table.name())?.map(|n| n.value());
-                next.unwrap_or(start).min(to)
-            };
+        for (t, mut at, end) in spans(&txn.open_table(PROGRESS)?, tier, from, to)? {
             let table = txn.open_table(t.table)?;
-            // From the row that holds `start`, the first one overlapping.
-            let mut at = start - start % t.minutes;
             while at < end {
                 if let Some(row) = table.get((at, node))?
                     && let Some(parts) = Bucket::decode_parts(row.value())
@@ -299,16 +289,57 @@ impl Store {
                 }
                 at += t.minutes;
             }
-            start = start.max(end);
         }
         Ok(out)
+    }
+
+    /// Hand `each` every node's buckets [`Store::range`] reads one node's from, by period then
+    /// node, with their start and length in minutes and their node's ID; a longer period
+    /// kept in parts, each part.
+    pub(crate) fn scan(
+        &self,
+        tier: &Tier,
+        from: u32,
+        to: u32,
+        mut each: impl FnMut(u32, u32, &str, &Bucket),
+    ) -> Result<()> {
+        let txn = self.db.begin_read().context("starting a history read")?;
+        let mut ids = HashMap::new();
+        for node in txn.open_table(NODES)?.iter()? {
+            let (id, number) = node?;
+            ids.insert(number.value().0, id.value().to_string());
+        }
+        for (t, at, end) in spans(&txn.open_table(PROGRESS)?, tier, from, to)? {
+            if at >= end {
+                continue;
+            }
+            for row in txn.open_table(t.table)?.range((at, 0)..(end, 0))? {
+                let (key, row) = row?;
+                let (start, node) = key.value();
+                if let Some(id) = ids.get(&node)
+                    && let Some(parts) = Bucket::decode_parts(row.value())
+                {
+                    for part in &parts {
+                        each(start, t.minutes, id, part);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The parts of node `node_id`'s row of `tier` at `start`.
     #[cfg(test)]
     pub(crate) fn parts(&self, node_id: &str, tier: &Tier, start: u32) -> Vec<Bucket> {
         let txn = self.db.begin_read().unwrap();
-        let node = txn.open_table(NODES).unwrap().get(node_id).unwrap().unwrap().value().0;
+        let node = txn
+            .open_table(NODES)
+            .unwrap()
+            .get(node_id)
+            .unwrap()
+            .unwrap()
+            .value()
+            .0;
         let table = txn.open_table(tier.table).unwrap();
         let row = table.get((start, node)).unwrap().unwrap();
         Bucket::decode_parts(row.value()).unwrap()
@@ -341,6 +372,31 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// Where to read buckets overlapping minutes `from` to `to`: each tier from `tier` to the
+/// finest, with the first and the end of its periods to read, `tier`'s up to its next period
+/// to fill, then each finer tier's for the rest.
+fn spans(
+    progress: &impl ReadableTable<&'static str, u32>,
+    tier: &Tier,
+    from: u32,
+    to: u32,
+) -> Result<Vec<(&'static Tier, u32, u32)>> {
+    let mut out = Vec::new();
+    let mut start = from;
+    for &t in TIERS.iter().rev().skip_while(|t| t.minutes > tier.minutes) {
+        let end = if t.minutes == MINUTES.minutes {
+            to
+        } else {
+            let next = progress.get(t.table.name())?.map(|n| n.value());
+            next.unwrap_or(start).min(to)
+        };
+        // From the period that holds `start`, the first one overlapping.
+        out.push((t, start - start % t.minutes, end));
+        start = start.max(end);
+    }
+    Ok(out)
 }
 
 /// One bucket of `parts`.

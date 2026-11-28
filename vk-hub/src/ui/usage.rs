@@ -21,7 +21,7 @@ const TOP: f64 = 8.0;
 const BOTTOM: f64 = 146.0;
 
 /// A latest sample older than this is said to be.
-const STALE: Duration = Duration::from_secs(60);
+pub(super) const STALE: Duration = Duration::from_secs(60);
 
 /// The tab's fragment: a chart for each of CPU, memory, the disks and NICs reported in the
 /// hour to `now` (those of the latest sample first, at most as many as one sample holds), and
@@ -324,7 +324,7 @@ impl Range {
         }
     }
 
-    fn heading(self) -> &'static str {
+    pub(super) fn heading(self) -> &'static str {
         match self {
             Range::Hour => "Last hour",
             Range::Day => "Last 24 hours",
@@ -346,17 +346,34 @@ impl Range {
         }
     }
 
-    /// Its length, the history tier it reads, and the minutes each point of a chart sums: at
-    /// most one per unit across the plot.
-    fn history(self) -> Option<(u32, &'static Tier, u32)> {
+    /// Its length in minutes.
+    pub(super) fn minutes(self) -> u32 {
         const DAY: u32 = 24 * 60;
         match self {
-            Range::Hour => None,
-            Range::Day => Some((DAY, &MINUTES, 3)),
-            Range::Week => Some((7 * DAY, &QUARTERS, 30)),
-            Range::Month => Some((30 * DAY, &QUARTERS, 90)),
-            Range::Year => Some((365 * DAY, &SIX_HOURS, 18 * 60)),
+            Range::Hour => 60,
+            Range::Day => DAY,
+            Range::Week => 7 * DAY,
+            Range::Month => 30 * DAY,
+            Range::Year => 365 * DAY,
         }
+    }
+
+    /// Its length, the history tier it reads, and the minutes each point of a chart sums: at
+    /// most one per unit across the plot.
+    pub(super) fn history(self) -> Option<(u32, &'static Tier, u32)> {
+        let tier: &Tier = match self {
+            Range::Hour => return None,
+            Range::Day => &MINUTES,
+            Range::Week | Range::Month => &QUARTERS,
+            Range::Year => &SIX_HOURS,
+        };
+        let width = match self {
+            Range::Hour | Range::Day => 3,
+            Range::Week => 30,
+            Range::Month => 90,
+            Range::Year => 18 * 60,
+        };
+        Some((self.minutes(), tier, width))
     }
 }
 
@@ -410,7 +427,7 @@ pub(super) fn read_span(
 pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inventory>) {
     let range = span.range;
     h.raw("<section><h2>").raw(range.heading()).raw("</h2>");
-    let Some((minutes, _, width)) = range.history() else {
+    let Some((_, _, width)) = range.history() else {
         return;
     };
     let Some(rows) = &span.rows else {
@@ -437,23 +454,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inve
             *s = Some((from, start + len));
         }
     }
-    let x = |i: usize| {
-        let mid = f64::from(first) + (i as f64 + 0.5) * f64::from(width);
-        let from = span.now - f64::from(minutes);
-        (LEFT + (mid - from) / f64::from(minutes) * (RIGHT - LEFT)).clamp(LEFT, RIGHT)
-    };
-    // A line runs on from a point only where its rows reach the next one's.
-    let joined = |i: usize| {
-        let boundary = first + i as u32 * width;
-        i > 0
-            && spans[i - 1].is_some_and(|(_, end)| end == boundary)
-            && spans[i].is_some_and(|(start, _)| start == boundary)
-    };
-    let plot = Plot {
-        x: (0..count).map(|i| (x(i), joined(i))).collect(),
-        range,
-        latest: spans.iter().rposition(Option::is_some),
-    };
+    let plot = Plot::points(range, span.now, first, width, &spans);
     let latest = |f: &dyn Fn(&Bucket) -> Option<u64>| points.iter().rev().find_map(f);
     h.raw("<div class=\"charts\">");
 
@@ -696,7 +697,7 @@ fn newest_first<'a, I: Iterator<Item = &'a str>>(
 }
 
 /// A rate in bytes per second, in the power of 1024 that suits it.
-fn rate_text(v: f64) -> String {
+pub(super) fn rate_text(v: f64) -> String {
     let (per, unit) = [
         (1u64 << 30, "GiB/s"),
         (1 << 20, "MiB/s"),
@@ -728,15 +729,15 @@ fn latest_first<'a, I: Iterator<Item = &'a str>>(
 }
 
 /// Where each sample sits across the plot, and whether a line runs to it from the one before.
-struct Plot {
-    x: Vec<(f64, bool)>,
-    range: Range,
+pub(super) struct Plot {
+    pub(super) x: Vec<(f64, bool)>,
+    pub(super) range: Range,
     /// The point whose values the legends give: the latest measured.
-    latest: Option<usize>,
+    pub(super) latest: Option<usize>,
 }
 
 /// One line of a chart: its value at each sample, where it has one.
-struct Line {
+pub(super) struct Line {
     label: &'static str,
     /// Its classes in `ui.css`.
     class: &'static str,
@@ -745,7 +746,7 @@ struct Line {
 
 impl Line {
     /// The line of `value` at each of `points`.
-    fn from<T>(
+    pub(super) fn from<T>(
         label: &'static str,
         class: &'static str,
         points: &[T],
@@ -773,7 +774,7 @@ impl Line {
 
 /// What a chart's values are, and so how they read.
 #[derive(Clone, Copy, PartialEq)]
-enum Unit {
+pub(super) enum Unit {
     Percent,
     GiB,
     /// Bytes per second, read in the power of 1024 that suits the chart's highest value.
@@ -783,7 +784,7 @@ enum Unit {
 
 /// How high a chart's axis goes.
 #[derive(Clone, Copy)]
-enum Scale {
+pub(super) enum Scale {
     Fixed(f64),
     /// To this or the highest value, whichever is higher, rounded up.
     AtLeast(f64),
@@ -792,8 +793,37 @@ enum Scale {
 }
 
 impl Plot {
+    /// The plot of points `width` minutes each from minute `first`, over `range` to `now` in
+    /// minutes since the epoch, each spanning `spans` of its rows' first start and last end.
+    pub(super) fn points(
+        range: Range,
+        now: f64,
+        first: u32,
+        width: u32,
+        spans: &[Option<(u32, u32)>],
+    ) -> Plot {
+        let minutes = f64::from(range.minutes());
+        let x = |i: usize| {
+            let mid = f64::from(first) + (i as f64 + 0.5) * f64::from(width);
+            let from = now - minutes;
+            (LEFT + (mid - from) / minutes * (RIGHT - LEFT)).clamp(LEFT, RIGHT)
+        };
+        // A line runs on from a point only where its rows reach the next one's.
+        let joined = |i: usize| {
+            let boundary = first + i as u32 * width;
+            i > 0
+                && spans[i - 1].is_some_and(|(_, end)| end == boundary)
+                && spans[i].is_some_and(|(start, _)| start == boundary)
+        };
+        Plot {
+            x: (0..spans.len()).map(|i| (x(i), joined(i))).collect(),
+            range,
+            latest: spans.iter().rposition(Option::is_some),
+        }
+    }
+
     /// A chart of `lines` in `unit`, with `note` under its legend.
-    fn chart(
+    pub(super) fn chart(
         &self,
         h: &mut Html,
         title: &str,
@@ -969,7 +999,7 @@ fn axis_value(v: f64, unit: &str) -> String {
 }
 
 /// A legend's value, with its unit.
-fn value_text(v: f64, unit: &str) -> String {
+pub(super) fn value_text(v: f64, unit: &str) -> String {
     let n = match unit {
         "" | "%" => format!("{v:.0}"),
         _ => significant(v),
@@ -982,7 +1012,7 @@ fn value_text(v: f64, unit: &str) -> String {
 }
 
 /// `v` to three significant digits, whole from 100 up, trailing zeros dropped.
-fn significant(v: f64) -> String {
+pub(super) fn significant(v: f64) -> String {
     if v == 0.0 || !v.is_finite() {
         return "0".to_string();
     }

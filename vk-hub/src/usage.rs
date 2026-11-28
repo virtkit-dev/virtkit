@@ -150,6 +150,13 @@ impl Usages {
             .unwrap_or_default()
     }
 
+    /// When the hub received node `node_id`'s latest sample.
+    pub(crate) fn latest(&self, node_id: &str) -> Option<Instant> {
+        (self.lock().by_id.get(node_id))
+            .and_then(|s| s.samples.back())
+            .map(|s| s.at)
+    }
+
     /// Note what node `node_id`'s `inventory` says of its CPUs, memory and NICs, for the
     /// samples taken after it.
     pub(crate) fn inventory(&self, node_id: &str, inventory: &Inventory) {

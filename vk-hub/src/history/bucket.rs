@@ -252,7 +252,10 @@ impl Bucket {
             gauge(&mut b.cpus_committed, a.committed_cpus.map(u64::from));
             gauge(&mut b.cpu_budget, a.cpu_budget.map(u64::from));
             if a.budget_mib.is_some() {
-                plus(&mut b.committed_in_budget, a.committed_mib.saturating_mul(ms));
+                plus(
+                    &mut b.committed_in_budget,
+                    a.committed_mib.saturating_mul(ms),
+                );
             }
             if let (Some(budget), Some(cpus)) = (a.cpu_budget, a.committed_cpus) {
                 plus(&mut b.cpus_in_budget, u64::from(cpus).saturating_mul(ms));

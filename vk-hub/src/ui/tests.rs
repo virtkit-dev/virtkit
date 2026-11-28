@@ -2958,6 +2958,150 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
 
 /// A node's Usage tab charts its history over the longer ranges, a point per few minutes or
 /// hours, with gaps where nothing was recorded, and follows it live.
+/// A history of node `a`, 8 CPUs half busy in pool `linux`, and `b`, 16 CPUs a quarter busy
+/// in pools `big` and `linux`, over the two hours to now, `b` silent for the last 24 minutes;
+/// and a hub keeping it, its UI served. Returns the hub's address, the hub, the nodes' IDs and
+/// a viewer's cookie.
+async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
+    use crate::history::bucket::{Cpu, Mem, Standing};
+    use crate::history::{Batch, Bucket, History, Store};
+
+    let db = Arc::new(Db::open_memory().unwrap());
+    let enrolling = Hub::new(db.clone(), None);
+    let a = enrolled_node(&enrolling, "ci-a");
+    let (token, _) = db
+        .create_token(Duration::from_secs(60), "uid 0", crate::now_secs())
+        .unwrap();
+    let crate::store::Enrollment::Enrolled { node_id: b } = db
+        .enroll(&token, &"cd".repeat(16), "ci-b", "peer q", 1)
+        .unwrap()
+    else {
+        panic!("expected an enrollment");
+    };
+    db.set_pools(&a, &["linux".into()], "uid 0", 1).unwrap();
+    db.set_pools(&b, &["linux".into(), "big".into()], "uid 0", 1)
+        .unwrap();
+    let standing = |cpus: u64, pools: &[&str]| Standing {
+        pools: Some(pools.iter().map(|p| p.to_string()).collect()),
+        ms: 60_000,
+        known_ms: 60_000,
+        eligible_ms: 60_000,
+        core_ms: cpus * 60_000,
+        eligible_core_ms: cpus * 60_000,
+    };
+    let minute = |cpus: u64, busy: u64, pools: &[&str]| Bucket {
+        cpu: Some(Cpu {
+            ms: 60_000,
+            total: cpus * 60_000,
+            busy: busy * 60_000,
+            peak_minute: (busy * 10_000 / cpus) as u16,
+            ..Cpu::default()
+        }),
+        mem: Some(Mem {
+            ms: 60_000,
+            used: 1024 * cpus * 60_000,
+            least_available: 1024 * cpus,
+            most_used: 1024 * cpus,
+            total: 2048 * cpus * 60_000,
+        }),
+        cpus: Some(cpus as u32),
+        mem_total_mib: Some(2048 * cpus),
+        standing: Some(standing(cpus, pools)),
+        ms: 60_000,
+        ..Bucket::default()
+    };
+    let store = Store::memory();
+    let to = crate::history::minute_of(crate::history::now_ms());
+    for m in to - 120..to {
+        let b_row = if m < to - 24 {
+            minute(16, 4, &["big", "linux"])
+        } else {
+            Bucket {
+                standing: Some(standing(16, &["big", "linux"])),
+                ..Bucket::default()
+            }
+        };
+        let batch = Batch {
+            minute: m,
+            rows: vec![(a.clone(), minute(8, 4, &["linux"])), (b.clone(), b_row)],
+        };
+        store.write(&batch).unwrap();
+    }
+    // Started as of the minute the rows lead up to, whatever minute it is now: the last of
+    // them is the latest closed.
+    let history = History::start(store, u64::from(to) * crate::history::MINUTE_MS).unwrap();
+    let listener = crate::server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let hub = Arc::new(Hub::new(db, Some(origin.clone())).with_history(history));
+    tokio::spawn(serve(
+        listener,
+        None,
+        Arc::new(Ui::new(hub.clone(), &origin)),
+    ));
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    (addr, hub, [a, b], cookie)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_utilization_page_charts_the_fleet_or_a_pool() {
+    let (addr, hub, [_, b], cookie) = utilization_hub().await;
+    let day = get(addr, "/utilization?range=24h", Some(&cookie)).await;
+    assert_eq!(day.status, 200, "{}", day.body);
+    for want in [
+        "<a href=\"/utilization\" aria-current=\"page\">Utilization</a>",
+        "<a href=\"/utilization?range=24h\" aria-current=\"page\">All nodes</a>",
+        "<a href=\"/utilization?range=24h&amp;pool=big\">pool big</a>",
+        "<a href=\"/utilization?range=24h&amp;pool=linux\">pool linux</a>",
+        "<a href=\"/utilization\">1h</a>",
+        "sse-connect=\"/events/utilization?range=24h\"",
+        "<h2>Last 24 hours</h2>",
+        // (4 × 120 + 4 × 96) busy of (8 × 120 + 16 × 96) CPU-minutes reported.
+        "<span class=\"k\">CPU busy</span><span class=\"v\">35 %</span>\
+         <span class=\"s\">busiest minute: 50 %</span>",
+        "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 / 2</span>\
+         <span class=\"s\">90 % of node time reported</span>",
+        "lowest available on one node: 8 GiB",
+        "<figcaption>CPU capacity and use (CPUs)</figcaption>",
+        // The latest minutes: `a` alone reports.
+        "online <b>8</b>",
+        "busy <b>4</b>",
+        "enrolled <b>2</b>",
+        "reporting <b>1</b>",
+        "Coverage: 90 % of enrolled node time reported.",
+    ] {
+        assert!(day.body.contains(want), "{want}: {}", day.body);
+    }
+    let big = get(addr, "/utilization?range=7d&pool=big", Some(&cookie)).await;
+    for want in [
+        "<a href=\"/utilization?range=7d&amp;pool=big\" aria-current=\"page\">pool big</a>",
+        "<span class=\"k\">CPU busy</span><span class=\"v\">25 %</span>",
+        "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 / 1</span>",
+        "<h2>Last 7 days</h2>",
+    ] {
+        assert!(big.body.contains(want), "{want}: {}", big.body);
+    }
+    // The hour from the minutes closed: (4 × 60 + 4 × 36) busy of (8 × 60 + 16 × 36).
+    let hour = get(addr, "/utilization", Some(&cookie)).await;
+    for want in [
+        "<h2>Last hour</h2>",
+        "<span class=\"k\">CPU busy</span><span class=\"v\">36 %</span>",
+    ] {
+        assert!(hour.body.contains(want), "{want}: {}", hour.body);
+    }
+    let unknown = get(addr, "/utilization?pool=a%20b", Some(&cookie)).await;
+    assert_eq!(unknown.status, 404);
+
+    let mut live = Events::open(addr, "/events/utilization?range=24h&pool=linux", &cookie).await;
+    let first = live.next().await.unwrap();
+    assert!(first.contains("<h2>Last 24 hours</h2>"), "{first}");
+    assert!(first.contains("35 %"), "{first}");
+    // A pool new since the page opened is offered.
+    hub.db.set_pools(&b, &["gpu".into()], "uid 0", 2).unwrap();
+    hub.changed(&b);
+    next_with(&mut live, "pool gpu").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
     use crate::history::bucket::{Admission, Cpu, Disk, Mem, Nic};
@@ -4184,6 +4328,7 @@ async fn releases_and_rollouts_are_shown_live() {
     assert_secure(&page);
     for want in [
         "<nav class=\"subnav\" aria-label=\"Fleet\"><a href=\"/\">Compute</a>\
+         <a href=\"/utilization\">Utilization</a>\
          <a href=\"/registries\">Storage</a>\
          <a href=\"/updates\" aria-current=\"page\">Updates</a>\
          <a href=\"/media\">Media</a>\

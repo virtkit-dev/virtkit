@@ -1,0 +1,508 @@
+//! Node usage summed for the fleet or one pool: CPU busy as the share of the CPU time
+//! reported, so a node weighs as much as its CPUs, and the fleet's peaks and percentiles from
+//! its own aligned periods, never from node peaks added up.
+//!
+//! A bucket counts in a pool's sums when the node was in the pool; a longer period a node
+//! spent in several sets of pools is kept in a part for each ([`super::store`]). A bucket
+//! without a standing counts only in the whole fleet's.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::bucket::{Bucket, ratio};
+
+/// What buckets add up to across nodes and periods: volumes, and gauges weighted by the
+/// milliseconds they stood for, each beside the milliseconds it was measured for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sums {
+    /// Node-milliseconds enrolled, and reported.
+    pub(crate) enrolled_ms: u64,
+    pub(crate) reported_ms: u64,
+    /// Core-milliseconds enrolled, reported, reported while able to take placed work, and
+    /// busy; node-milliseconds with CPU measured.
+    pub(crate) enrolled_core_ms: u64,
+    pub(crate) online_core_ms: u64,
+    pub(crate) eligible_core_ms: u64,
+    pub(crate) busy_core_ms: u64,
+    pub(crate) cpu_ms: u64,
+    /// vCPUs committed, by milliseconds; and committed and budgeted while both were known.
+    pub(crate) vcpus: u64,
+    pub(crate) vcpus_budgeted: u64,
+    pub(crate) vcpu_budget: u64,
+    /// MiB by milliseconds: of the hosts, in use, committed; committed and budgeted while a
+    /// budget was known; node-milliseconds with memory measured.
+    pub(crate) mem_total: u64,
+    pub(crate) mem_used: u64,
+    pub(crate) mem_committed: u64,
+    pub(crate) mem_committed_budgeted: u64,
+    pub(crate) mem_budget: u64,
+    pub(crate) mem_ms: u64,
+    /// Jobs by milliseconds, running and waiting; node-milliseconds with jobs measured.
+    pub(crate) running: u64,
+    pub(crate) waiting: u64,
+    pub(crate) jobs_ms: u64,
+    /// Bytes read and written on job storage, received and sent; node-milliseconds with any
+    /// disk, any NIC measured.
+    pub(crate) read_bytes: u64,
+    pub(crate) write_bytes: u64,
+    pub(crate) disk_ms: u64,
+    pub(crate) rx_bytes: u64,
+    pub(crate) tx_bytes: u64,
+    pub(crate) nic_ms: u64,
+    /// Node-milliseconds with stall measured, and the microseconds some task stalled on CPU,
+    /// memory and I/O.
+    pub(crate) stall_ms: u64,
+    pub(crate) stall_us: [u64; 3],
+    /// The least MiB any node had available.
+    pub(crate) least_available: Option<u64>,
+}
+
+fn plus(sum: &mut u64, n: u64) {
+    *sum = sum.saturating_add(n);
+}
+
+impl Sums {
+    /// Add `b`, one node's bucket.
+    pub(crate) fn add(&mut self, b: &Bucket) {
+        plus(&mut self.reported_ms, b.ms);
+        match &b.standing {
+            Some(s) => {
+                plus(&mut self.enrolled_ms, s.ms);
+                plus(&mut self.enrolled_core_ms, s.core_ms);
+                plus(&mut self.eligible_core_ms, s.eligible_core_ms);
+            }
+            // Its standing unknown: enrolled while it reported.
+            None => {
+                plus(&mut self.enrolled_ms, b.ms);
+                plus(&mut self.enrolled_core_ms, b.cpu.map_or(0, |c| c.total));
+            }
+        }
+        if let Some(c) = b.cpu {
+            plus(&mut self.online_core_ms, c.total);
+            plus(&mut self.busy_core_ms, c.busy);
+            plus(&mut self.cpu_ms, c.ms);
+        }
+        if let Some(m) = b.mem {
+            plus(&mut self.mem_total, m.total);
+            plus(&mut self.mem_used, m.used);
+            plus(&mut self.mem_ms, m.ms);
+            self.least_available = Some(
+                self.least_available
+                    .map_or(m.least_available, |l| l.min(m.least_available)),
+            );
+        }
+        if let Some(a) = b.admission {
+            plus(&mut self.mem_committed, a.committed);
+            plus(&mut self.mem_committed_budgeted, a.committed_in_budget);
+            plus(&mut self.mem_budget, a.budget.map_or(0, |g| g.sum));
+            plus(&mut self.vcpus, a.cpus_committed.map_or(0, |g| g.sum));
+            plus(&mut self.vcpus_budgeted, a.cpus_in_budget);
+            plus(&mut self.vcpu_budget, a.cpu_budget_paired);
+            plus(&mut self.running, a.running);
+            plus(&mut self.waiting, a.waiting);
+            plus(&mut self.jobs_ms, a.ms);
+        }
+        if let Some(s) = b.stall {
+            plus(&mut self.stall_ms, s.ms);
+            for (sum, us) in self.stall_us.iter_mut().zip([s.us[0], s.us[1], s.us[3]]) {
+                plus(sum, us);
+            }
+        }
+        for d in &b.disks {
+            plus(&mut self.read_bytes, d.read_bytes);
+            plus(&mut self.write_bytes, d.write_bytes);
+        }
+        plus(
+            &mut self.disk_ms,
+            b.disks.iter().map(|d| d.ms).max().unwrap_or(0),
+        );
+        for n in &b.nics {
+            plus(&mut self.rx_bytes, n.rx_bytes);
+            plus(&mut self.tx_bytes, n.tx_bytes);
+        }
+        plus(
+            &mut self.nic_ms,
+            b.nics.iter().map(|n| n.ms).max().unwrap_or(0),
+        );
+    }
+
+    /// The share of the CPU time reported that was busy.
+    pub(crate) fn busy(&self) -> Option<f64> {
+        (self.online_core_ms > 0).then(|| ratio(self.busy_core_ms, self.online_core_ms))
+    }
+
+    /// The share of the node time enrolled that was reported.
+    pub(crate) fn coverage(&self) -> Option<f64> {
+        (self.enrolled_ms > 0).then(|| ratio(self.reported_ms, self.enrolled_ms).min(1.0))
+    }
+}
+
+/// Where a chart's points fall: from minute `from` before `to`, each point `width` minutes
+/// on multiples of it; peaks and percentiles from periods of `period` minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Grid {
+    pub(crate) from: u32,
+    pub(crate) to: u32,
+    pub(crate) width: u32,
+    pub(crate) period: u32,
+}
+
+impl Grid {
+    /// The first point's start.
+    pub(crate) fn first(&self) -> u32 {
+        self.from - self.from % self.width
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.to
+            .saturating_sub(self.first())
+            .div_ceil(self.width)
+            .max(1) as usize
+    }
+
+    /// How long point `i` spans within the range from `from_ms` to `to_ms`.
+    pub(crate) fn point_ms(&self, i: usize, from_ms: u64, to_ms: u64) -> u64 {
+        let minute = super::MINUTE_MS;
+        let start = u64::from(self.first() + i as u32 * self.width) * minute;
+        let end = start + u64::from(self.width) * minute;
+        end.min(to_ms).saturating_sub(start.max(from_ms))
+    }
+}
+
+/// The fleet's usage, or a pool's, over a range.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Fleet {
+    /// Each point's sums, and its rows' first start and last end in minutes.
+    pub(crate) points: Vec<(Sums, Option<(u32, u32)>)>,
+    /// Over the whole range.
+    pub(crate) total: Sums,
+    /// The first minute with a row: the range's averages are over the time from it.
+    pub(crate) since: Option<u32>,
+    /// By start, the sums of each whole period of the grid's.
+    periods: BTreeMap<u32, Sums>,
+    /// Every pool a bucket read stood in, counted or not.
+    pub(crate) pools: BTreeSet<String>,
+}
+
+/// The 95th percentile of `values`, nearest rank.
+pub(crate) fn p95(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    let at = (values.len() * 95).div_ceil(100).checked_sub(1)?;
+    values.get(at).copied()
+}
+
+impl Fleet {
+    pub(crate) fn new(grid: Grid) -> Fleet {
+        Fleet {
+            points: vec![(Sums::default(), None); grid.count()],
+            ..Fleet::default()
+        }
+    }
+
+    /// Add `b`, a node's bucket of `len` minutes from `start`, on `grid`, if it counts in
+    /// `pool`, or the whole fleet's (`None`).
+    pub(crate) fn add(&mut self, grid: Grid, start: u32, len: u32, b: &Bucket, pool: Option<&str>) {
+        let pools = b.standing.as_ref().and_then(|s| s.pools.as_ref());
+        for p in pools.into_iter().flatten() {
+            if !self.pools.contains(p) {
+                self.pools.insert(p.clone());
+            }
+        }
+        if pool.is_some_and(|p| !pools.is_some_and(|ps| ps.iter().any(|q| q == p))) {
+            return;
+        }
+        self.total.add(b);
+        self.since = Some(self.since.map_or(start, |s| s.min(start)));
+        // A period of the grid's whole within the range, of rows as long or shorter.
+        let period = start - start % grid.period;
+        if len <= grid.period && period >= grid.from && period + grid.period <= grid.to {
+            self.periods.entry(period).or_default().add(b);
+        }
+        let i = (start.saturating_sub(grid.first()) / grid.width) as usize;
+        if let Some((sums, span)) = self.points.get_mut(i) {
+            sums.add(b);
+            let (from, to) = span.unwrap_or((start, start + len));
+            *span = Some((from.min(start), to.max(start + len)));
+        }
+    }
+
+    /// The share of CPU time busy in the busiest period, and the 95th percentile of the
+    /// periods'.
+    pub(crate) fn busiest(&self) -> Option<f64> {
+        self.periods
+            .values()
+            .filter_map(Sums::busy)
+            .reduce(f64::max)
+    }
+
+    pub(crate) fn p95(&self) -> Option<f64> {
+        p95(self.periods.values().filter_map(Sums::busy).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::history::MINUTE_MS;
+    use crate::history::bucket::{Cpu, Mem, Nic, Standing};
+
+    /// A minute of a node with `cpus` CPUs, `busy` of them busy, enrolled in `pools`, able to
+    /// take placed work if `eligible`.
+    fn minute(cpus: u64, busy: u64, pools: &[&str], eligible: bool) -> Bucket {
+        let ms = MINUTE_MS;
+        Bucket {
+            ms,
+            cpu: Some(Cpu {
+                ms,
+                total: cpus * ms,
+                busy: busy * ms,
+                peak_minute: (busy * 10_000 / cpus) as u16,
+                ..Cpu::default()
+            }),
+            mem: Some(Mem {
+                ms,
+                used: 1024 * cpus * ms,
+                least_available: 1024 * cpus,
+                most_used: 1024 * cpus,
+                total: 4096 * cpus * ms,
+            }),
+            cpus: Some(cpus as u32),
+            mem_total_mib: Some(4096 * cpus),
+            standing: Some(silent(cpus, pools, eligible, cpus * ms)),
+            ..Bucket::default()
+        }
+    }
+
+    fn silent(cpus: u64, pools: &[&str], eligible: bool, eligible_core_ms: u64) -> Standing {
+        Standing {
+            pools: Some(pools.iter().map(|p| p.to_string()).collect()),
+            ms: MINUTE_MS,
+            known_ms: MINUTE_MS,
+            eligible_ms: if eligible { MINUTE_MS } else { 0 },
+            core_ms: cpus * MINUTE_MS,
+            eligible_core_ms: if eligible { eligible_core_ms } else { 0 },
+        }
+    }
+
+    const GRID: Grid = Grid {
+        from: 0,
+        to: 4,
+        width: 2,
+        period: 1,
+    };
+
+    /// `rows` of a minute each, by their start, summed in `pool` on `grid`.
+    fn sum(rows: &[(u32, Bucket)], pool: Option<&str>, grid: Grid) -> Fleet {
+        let mut f = Fleet::new(grid);
+        for (m, b) in rows {
+            f.add(grid, *m, 1, b, pool);
+        }
+        f
+    }
+
+    #[test]
+    fn a_big_node_weighs_as_much_as_its_cpus_and_memory() {
+        let r = [(0, minute(4, 4, &[], true)), (0, minute(60, 0, &[], true))];
+        let f = sum(&r, None, GRID);
+        assert_eq!(f.total.busy(), Some(4.0 / 64.0));
+        assert_eq!(f.total.online_core_ms, 64 * MINUTE_MS);
+        assert_eq!(f.total.mem_used * 4, f.total.mem_total);
+        assert_eq!(f.total.least_available, Some(4096));
+        assert_eq!(f.total.coverage(), Some(1.0));
+    }
+
+    #[test]
+    fn a_resized_host_counts_each_size_for_its_time() {
+        let mut b = Bucket::default();
+        let sample = |total| crate::usage::Sample {
+            at: Instant::now(),
+            joined: true,
+            span: Duration::from_secs(30),
+            cpu: None,
+            stall: None,
+            disks: Box::default(),
+            nics: Box::default(),
+            mem_available_mib: Some(0),
+            mem_total_mib: Some(total),
+            cpus: None,
+            admission: None,
+        };
+        b.add(&sample(64 * 1024), 0, 30_000);
+        b.add(&sample(16 * 1024), 0, 30_000);
+        let t = sum(&[(0, b)], None, GRID).total;
+        assert_eq!(t.mem_used, t.mem_total);
+    }
+
+    #[test]
+    fn commitment_counts_only_while_a_budget_is_known() {
+        let sample = |cpus, budget, mib, mem_budget| crate::usage::Sample {
+            at: Instant::now(),
+            joined: true,
+            span: Duration::from_secs(30),
+            cpu: None,
+            stall: None,
+            disks: Box::default(),
+            nics: Box::default(),
+            mem_available_mib: None,
+            mem_total_mib: None,
+            cpus: None,
+            admission: Some(vk_hub_proto::Admission {
+                committed_mib: mib,
+                budget_mib: mem_budget,
+                running: 2,
+                waiting: 1,
+                committed_cpus: Some(cpus),
+                cpu_budget: budget,
+            }),
+        };
+        // Committed alike for both halves of the minute, a budget known for one.
+        let mut b = Bucket::default();
+        b.add(&sample(8, Some(8), 1024, Some(1024)), 0, 30_000);
+        b.add(&sample(8, None, 1024, None), 0, 30_000);
+        let t = sum(&[(0, b)], None, GRID).total;
+        assert_eq!((t.vcpus_budgeted, t.vcpu_budget), (8 * 30_000, 8 * 30_000));
+        assert_eq!(t.vcpus, 8 * MINUTE_MS);
+        assert_eq!(
+            (t.mem_committed_budgeted, t.mem_budget, t.mem_committed),
+            (1024 * 30_000, 1024 * 30_000, 1024 * MINUTE_MS)
+        );
+        // Jobs add up.
+        assert_eq!((t.running, t.waiting), (2 * MINUTE_MS, MINUTE_MS));
+    }
+
+    #[test]
+    fn a_node_offline_lowers_the_coverage_not_the_busy_share() {
+        let mut r = vec![];
+        for m in 0..4 {
+            r.push((m, minute(4, 2, &[], true)));
+            r.push((
+                m,
+                if m < 2 {
+                    minute(4, 2, &[], true)
+                } else {
+                    // Enrolled, silent.
+                    Bucket {
+                        standing: Some(silent(4, &[], true, 0)),
+                        ..Bucket::default()
+                    }
+                },
+            ));
+        }
+        let f = sum(&r, None, GRID);
+        assert_eq!(f.total.busy(), Some(0.5));
+        assert_eq!(f.total.coverage(), Some(0.75));
+        let [(first, _), (second, _)] = &f.points[..] else {
+            panic!("{:?}", f.points);
+        };
+        assert_eq!(
+            (first.coverage(), second.coverage()),
+            (Some(1.0), Some(0.5))
+        );
+        // Online capacity is what reported; enrolled, all of it.
+        assert_eq!(second.online_core_ms, 2 * 4 * MINUTE_MS);
+        assert_eq!(second.enrolled_core_ms, 2 * 8 * MINUTE_MS);
+    }
+
+    #[test]
+    fn each_family_counts_the_time_it_was_measured() {
+        // Network alone measured.
+        let b = Bucket {
+            ms: MINUTE_MS,
+            nics: vec![Nic {
+                name: "eno1".into(),
+                ms: MINUTE_MS,
+                rx_bytes: 60_000,
+                ..Nic::default()
+            }],
+            ..Bucket::default()
+        };
+        let t = sum(&[(0, b)], None, GRID).total;
+        assert_eq!(
+            (t.reported_ms, t.nic_ms, t.rx_bytes),
+            (MINUTE_MS, MINUTE_MS, 60_000)
+        );
+        assert_eq!((t.cpu_ms, t.mem_ms, t.jobs_ms, t.disk_ms), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_drained_node_reports_its_load_but_offers_no_capacity() {
+        let r = [(0, minute(4, 1, &[], true)), (0, minute(4, 3, &[], false))];
+        let t = sum(&r, None, GRID).total;
+        assert_eq!(t.busy(), Some(0.5));
+        assert_eq!(t.eligible_core_ms, 4 * MINUTE_MS);
+        assert_eq!(t.online_core_ms, 8 * MINUTE_MS);
+    }
+
+    #[test]
+    fn a_pool_counts_a_node_for_the_time_it_was_in_it() {
+        // `a` in both pools; `b` moved from y to z after the first minute; `c` stands nowhere
+        // known, `d` in sets of pools no longer kept apart.
+        let mut d = minute(2, 2, &[], true);
+        d.standing.as_mut().unwrap().pools = None;
+        let r = [
+            (0, minute(4, 4, &["x", "y"], true)),
+            (0, minute(8, 0, &["y"], true)),
+            (1, minute(4, 4, &["x", "y"], true)),
+            (1, minute(8, 8, &["z"], true)),
+            (
+                1,
+                Bucket {
+                    standing: None,
+                    ..minute(2, 2, &[], true)
+                },
+            ),
+            (1, d),
+        ];
+        let y = sum(&r, Some("y"), GRID);
+        assert_eq!(y.total.online_core_ms, (4 + 8 + 4) * MINUTE_MS);
+        assert_eq!(y.total.busy_core_ms, 8 * MINUTE_MS);
+        let z = sum(&r, Some("z"), GRID).total;
+        assert_eq!(
+            (z.online_core_ms, z.busy_core_ms),
+            (8 * MINUTE_MS, 8 * MINUTE_MS)
+        );
+        assert_eq!(sum(&r, Some("x"), GRID).total.busy(), Some(1.0));
+        let all = sum(&r, None, GRID).total;
+        assert_eq!(all.online_core_ms, (4 + 8 + 4 + 8 + 2 + 2) * MINUTE_MS);
+        // Every pool read, whichever was shown.
+        let pools: Vec<_> = y.pools.iter().map(String::as_str).collect();
+        assert_eq!(pools, ["x", "y", "z"]);
+    }
+
+    #[test]
+    fn fleet_peaks_come_from_its_own_periods_not_from_node_peaks_added_up() {
+        // Each node fully busy in a different minute.
+        let r = [
+            (0, minute(4, 4, &[], true)),
+            (0, minute(4, 0, &[], true)),
+            (1, minute(4, 0, &[], true)),
+            (1, minute(4, 4, &[], true)),
+            (2, minute(4, 1, &[], true)),
+            (2, minute(4, 1, &[], true)),
+        ];
+        let f = sum(&r, None, GRID);
+        assert_eq!(f.busiest(), Some(0.5));
+        assert_eq!(f.p95(), Some(0.5));
+        assert_eq!(p95((1..=100).map(f64::from).collect()), Some(95.0));
+        assert_eq!(p95(vec![]), None);
+        // Over quarter hours, minutes count in theirs only when it is whole in the range.
+        let grid = Grid {
+            from: 0,
+            to: 20,
+            width: 15,
+            period: 15,
+        };
+        let mut f = Fleet::new(grid);
+        for m in 0..20 {
+            f.add(
+                grid,
+                m,
+                1,
+                &minute(4, if m < 15 { 1 } else { 4 }, &[], true),
+                None,
+            );
+        }
+        assert_eq!((f.busiest(), f.p95()), (Some(0.25), Some(0.25)));
+    }
+}

@@ -17,6 +17,7 @@
 //! whatever changed since. A minute the hub could not read its nodes for has none.
 
 pub(crate) mod bucket;
+pub(crate) mod fleet;
 pub(crate) mod store;
 
 use std::collections::{BTreeMap, HashMap};
@@ -35,7 +36,7 @@ use crate::server::{Hub, MISSED_HEARTBEATS};
 use crate::store::NodeRow;
 use crate::usage::Sample;
 
-const MINUTE_MS: u64 = 60_000;
+pub(crate) const MINUTE_MS: u64 = 60_000;
 
 /// A node's buckets over a range, with their start and length in minutes ([`Store::range`]).
 pub(crate) type Ranged = Arc<Vec<(u32, u32, Bucket)>>;
@@ -46,6 +47,9 @@ type RangeKey = (String, u32, u32, u32);
 /// How many ranges read are kept at most.
 const RANGES: usize = 64;
 
+/// A pool, or the whole fleet, the tier length read and the grid summed on.
+type FleetKey = (Option<String>, u32, fleet::Grid);
+
 /// How many closed minutes may wait for the history file.
 const QUEUE: usize = 8;
 
@@ -53,6 +57,8 @@ pub(crate) struct History {
     store: Arc<Store>,
     /// What [`History::range`] last read, by its arguments, and the file's writes then.
     ranges: Mutex<HashMap<RangeKey, (u64, Ranged)>>,
+    /// What [`History::fleet`] last summed, by its arguments, and the file's writes then.
+    fleets: Mutex<HashMap<FleetKey, (u64, Arc<fleet::Fleet>)>>,
     open: Mutex<Open>,
     queue: SyncSender<Batch>,
 }
@@ -101,10 +107,12 @@ impl Enrolled {
         }
     }
 
-    /// Its standing over `minute`, whose usage is `bucket`, if it was enrolled by its end.
-    fn standing(&self, minute: u32, bucket: &Bucket) -> Option<bucket::Standing> {
+    /// Its standing over `minute`, whose usage is `bucket`, up to `until` milliseconds since
+    /// the epoch at most, if it was enrolled by then.
+    fn standing(&self, minute: u32, bucket: &Bucket, until: u64) -> Option<bucket::Standing> {
         let start = u64::from(minute) * MINUTE_MS;
-        let ms = (start + MINUTE_MS).checked_sub(self.since_ms.max(start))?;
+        let end = (start + MINUTE_MS).min(until);
+        let ms = end.checked_sub(self.since_ms.max(start))?;
         let known_ms = if self.cpus.is_some() { ms } else { 0 };
         let eligible_ms = if self.eligible { ms } else { 0 };
         let eligible_core_ms = match (self.eligible, bucket.cpu) {
@@ -161,6 +169,7 @@ impl History {
         let history = History {
             store: Arc::new(store),
             ranges: Mutex::default(),
+            fleets: Mutex::default(),
             open: Mutex::new(Open {
                 nodes: HashMap::new(),
                 first,
@@ -262,7 +271,7 @@ impl History {
                 .filter_map(|(id, mut bucket)| {
                     bucket.close_minute();
                     if let Some(e) = enrolled.and_then(|e| e.get(&id)) {
-                        bucket.standing = e.standing(minute, &bucket);
+                        bucket.standing = e.standing(minute, &bucket, u64::MAX);
                     }
                     // Not enrolled yet by the minute's end, and silent.
                     (bucket.measured() || bucket.standing.is_some()).then_some((id, bucket))
@@ -330,6 +339,73 @@ impl History {
         }
         ranges.insert(key, (writes, rows.clone()));
         Ok(rows)
+    }
+
+    /// The usage of `pool`, or of the whole fleet, on `grid`, from `tier` and the finer tiers
+    /// ([`Store::scan`]), summed once for every page showing it until the file is written
+    /// again.
+    pub(crate) fn fleet(
+        &self,
+        pool: Option<&str>,
+        tier: &store::Tier,
+        grid: fleet::Grid,
+    ) -> Result<Arc<fleet::Fleet>> {
+        let writes = self.store.writes();
+        let key = (pool.map(str::to_string), tier.minutes, grid);
+        let lock = || self.fleets.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((w, sums)) = lock().get(&key)
+            && *w == writes
+        {
+            return Ok(sums.clone());
+        }
+        let mut sums = fleet::Fleet::new(grid);
+        (self.store).scan(tier, grid.from, grid.to, |start, len, _, b| {
+            sums.add(grid, start, len, b, pool);
+        })?;
+        let sums = Arc::new(sums);
+        let mut fleets = lock();
+        fleets.retain(|_, (w, _)| *w == writes);
+        if fleets.len() >= RANGES {
+            fleets.clear();
+        }
+        fleets.insert(key, (writes, sums.clone()));
+        Ok(sums)
+    }
+
+    /// Every node's buckets of the minutes still open to `now_ms`, as they would close then, a
+    /// silent node's too: by minute, with the node's ID, standing as the hub read its row for
+    /// that minute, or as `enrolled` says otherwise.
+    pub(crate) fn open_rows(
+        &self,
+        enrolled: &HashMap<String, Enrolled>,
+        now_ms: u64,
+    ) -> Vec<(u32, String, Bucket)> {
+        // Copied under the lock, read after it: a heartbeat adding its sample waits on neither.
+        let (first, buckets, standings) = {
+            let open = self.lock();
+            let buckets: Vec<(u32, String, Bucket)> = (open.nodes.iter())
+                .flat_map(|(id, n)| n.buckets.iter().map(|(m, b)| (*m, id.clone(), b.clone())))
+                .collect();
+            (open.first, buckets, open.standings.clone())
+        };
+        let mut rows: BTreeMap<(u32, String), Bucket> =
+            buckets.into_iter().map(|(m, id, b)| ((m, id), b)).collect();
+        for minute in first..=minute_of(now_ms) {
+            let read = standings.get(&minute).unwrap_or(enrolled);
+            for id in read.keys() {
+                rows.entry((minute, id.clone())).or_default();
+            }
+        }
+        let mut out = Vec::new();
+        for ((minute, id), mut b) in rows {
+            let read = standings.get(&minute).unwrap_or(enrolled);
+            b.close_minute();
+            b.standing = read.get(&id).and_then(|e| e.standing(minute, &b, now_ms));
+            if b.measured() || b.standing.is_some() {
+                out.push((minute, id, b));
+            }
+        }
+        out
     }
 
     /// The first minute since the epoch still open: those before it are closed.

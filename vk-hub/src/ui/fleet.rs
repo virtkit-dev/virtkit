@@ -122,6 +122,7 @@ pub(super) fn event_name(event: &str) -> Option<&'static str> {
         _ if super::clients::server_event(event).is_some() => Some(super::clients::SERVER_EVENT),
         super::egress::EVENT => Some(super::egress::EVENT),
         super::lanes::EVENT => Some(super::lanes::EVENT),
+        super::utilization::EVENT => Some(super::utilization::EVENT),
         _ if job_event(event).is_some() => Some(job_output::RECORD),
         _ => event
             .strip_prefix("node/")
@@ -192,6 +193,14 @@ pub(super) fn source(
                 name: super::lanes::EVENT,
                 changes: hub.subscribe_server(),
                 render: counted(hub, super::lanes::live_render(hub)),
+            });
+        }
+        super::utilization::EVENT => {
+            let query = super::utilization::Query::of(query)?;
+            return Some(Source::Own {
+                name: super::utilization::EVENT,
+                changes: hub.subscribe(),
+                render: counted(hub, super::utilization::live_render(hub, query)),
             });
         }
         "nodes" => {
@@ -399,6 +408,11 @@ pub(super) async fn get(
     }
     if path == super::lanes::PATH {
         return super::lanes::get(query, auth, ui).await.map(Some);
+    }
+    if path == super::utilization::PATH {
+        return super::utilization::get(query, auth, &ui.hub)
+            .await
+            .map(Some);
     }
     if let Some(id) = super::relays::add_runner_target(path) {
         return super::relays::add_runner_page(id, auth, ui).await.map(Some);
@@ -1097,6 +1111,7 @@ fn nav(users: bool, gitlabs: &[String]) -> Vec<pages::Section> {
             label: "Fleet",
             tabs: vec![
                 tab("/", "Compute"),
+                tab(super::utilization::PATH, "Utilization"),
                 Tab {
                     // A registry's page, `/registry/<id>`.
                     also: &["/registry"],
