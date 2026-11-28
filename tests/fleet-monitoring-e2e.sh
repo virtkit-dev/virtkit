@@ -7,6 +7,7 @@
 # 3. A node with no VMs reports none.
 # 4. Each node's Usage page charts its CPU, memory and network over the last hour, and the
 #    disk under a node service's job storage.
+# 5. Once a minute has closed, its 24h range charts the node's usage history.
 #
 # Run:  VK=./dist/vk tests/fleet-monitoring-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent and the `vk-hub` beside it, KVM with nesting,
@@ -69,11 +70,11 @@ echo "== a node with no VMs reports none =="
 hub workloads --node "$n1"
 
 echo "== each node's Usage page charts what it reports =="
-# charted <id> <pattern>...: node <id>'s Usage page has every pattern.
+# charted <query> <id> <pattern>...: node <id>'s Usage page at <query> has every pattern.
 charted() {
-  local id=$1 page p
-  shift
-  page=$(hub_ui "/node/$id?tab=usage") || return 1
+  local query=$1 id=$2 page p
+  shift 2
+  page=$(hub_ui "/node/$id?$query") || return 1
   for p in "$@"; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
@@ -84,11 +85,21 @@ for id in "$kvm" "$n1"; do
   extra=()
   # The node service's job storage is on its VM's disk; the test host's may be tmpfs.
   [ "$id" = "$n1" ] && extra=('<figcaption>Disk ' 'read <b>')
-  wait_for 60 charted "$id" "${charts[@]}" "${extra[@]}" || {
+  wait_for 60 charted tab=usage "$id" "${charts[@]}" "${extra[@]}" || {
     hub_ui "/node/$id?tab=usage" | grep -o '<figcaption>[^<]*</figcaption>\|<li>.*</li>' || true
     fail "node $id's Usage page charts too little"
   }
   hub_ui "/node/$id?tab=usage" | grep -o '<figcaption>[^<]*</figcaption>' | sed "s/^/$id: /"
 done
 
-echo "PASS: heartbeats, workloads and usage reach the hub"
+echo "== the 24h range charts the history once a minute has closed =="
+# A minute closes four heartbeats after its end.
+history='tab=usage&range=24h'
+wait_for 150 charted "$history" "$n1" '<h2>Last 24 hours</h2>' "${charts[@]}" \
+  'busiest minute <b>' || {
+  hub_ui "/node/$n1?$history" | grep -o '<h2>[^<]*</h2>\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
+  fail "node $n1's 24h range charts too little"
+}
+hub_ui "/node/$n1?$history" | grep -o '<figcaption>[^<]*</figcaption>' | sed "s/^/$n1 24h: /"
+
+echo "PASS: heartbeats, workloads, usage and its history reach the hub"
