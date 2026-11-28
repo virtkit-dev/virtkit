@@ -46,8 +46,7 @@ pub(crate) const STOP_GRACE: Duration = Duration::from_secs(3 * 60);
 /// How many restarts one start's provisioning may ask for.
 const MAX_RESTARTS: u32 = 4;
 
-/// Where a Windows service reads its compose secrets, as Docker puts them on Windows.
-pub(crate) const SECRETS_DIR: &str = r"C:\ProgramData\Docker\secrets";
+pub(crate) use crate::compose::SECRETS_DIR;
 
 /// The provisioning's output, in the unit's runtime dir.
 pub(crate) const PROVISION_LOG: &str = "provision.log";

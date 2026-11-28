@@ -25,8 +25,7 @@ use crate::net::TapNet;
 use crate::run::RunArgs;
 use crate::vmm::{Disk, Net, VmSpec};
 
-/// The bundle's machine description.
-pub(crate) const MANIFEST: &str = "vm.json";
+pub(crate) use crate::compose::MANIFEST;
 
 /// Overrides the UEFI firmware vk embeds: an edk2 OvmfPkg/CloudHv build (`CLOUDHV.fd`, an ELF
 /// with a PVH entry point).

@@ -65,8 +65,8 @@ fn probe_agent(
     let argv = linux_argv(test);
     let addr = addr.clone();
     let run = crate::shutdown::on_own_runtime(move || async move {
-        let quiet = crate::executor::OutputSink::Routed(std::sync::Arc::new(|_, _| {}));
-        let exec = crate::executor::exec_script(&addr, &argv, Vec::new(), user, &quiet, None);
+        let quiet = crate::guestexec::OutputSink::Routed(std::sync::Arc::new(|_, _| {}));
+        let exec = crate::guestexec::exec_script(&addr, &argv, Vec::new(), user, &quiet, None);
         let result = tokio::time::timeout(timeout, exec)
             .await
             .map_err(|_| anyhow!("timed out after {timeout:?}"))??;

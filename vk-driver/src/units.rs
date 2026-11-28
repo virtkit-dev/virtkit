@@ -432,12 +432,7 @@ pub fn nth_static_ip(gateway: Ipv4Addr, prefix: u8, n: u32) -> Result<Ipv4Addr> 
 /// Re-export the shared guest MAC derivation to preserve existing driver call sites.
 pub use vk_core::net::mac_for_ip;
 
-/// The most NICs one guest may ask for (compose `x-virtkit.nics`, `vk run --nics`).
-/// Each NIC consumes a static address, switch port, and a libkrun virtio-pci slot. Eight
-/// NICs plus a service guest's fixed devices (rootfs, console, vsock, rng, and balloon)
-/// leave 18 of PCI bus 0's 31 usable slots for virtiofs shares and disks. No current
-/// appliance needs more; reject larger values explicitly instead of exhausting the LAN.
-pub const MAX_NICS: u32 = 8;
+pub use crate::vmm::MAX_NICS;
 
 /// Hands out the static addresses of the NICs after eth0, continuing the same top-down
 /// region the service addresses come from ([`nth_static_ip`]) so an extra NIC never lands

@@ -491,6 +491,13 @@ impl ShareCache {
     }
 }
 
+/// The most NICs one guest may ask for (compose `x-virtkit.nics`, `vk run --nics`).
+/// Each NIC consumes a static address, switch port, and a libkrun virtio-pci slot. Eight
+/// NICs plus a service guest's fixed devices (rootfs, console, vsock, rng, and balloon)
+/// leave 18 of PCI bus 0's 31 usable slots for virtiofs shares and disks. No current
+/// appliance needs more; reject larger values explicitly instead of exhausting the LAN.
+pub const MAX_NICS: u32 = 8;
+
 /// Parse a `--mem` value into MiB: `<n>G`, `<n>M`, or a plain MiB count. `None` for
 /// anything else; the boot path (`libkrun_sys::mem_mib`) rejects it, and advisory callers
 /// skip their check.

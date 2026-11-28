@@ -36,6 +36,7 @@
 //! merged by [`merged_config`] and handed to the guest at boot. Changing an
 //! override never rebuilds an image.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -43,6 +44,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use vk_core::runcfg::RunConfig;
+
+/// A Windows bundle's machine description: the file that makes a directory an `image:` names
+/// a bundle, which `uefi` boots.
+pub const MANIFEST: &str = "vm.json";
+
+/// Where a Windows service reads its compose secrets, as Docker puts them on Windows.
+pub const SECRETS_DIR: &str = r"C:\ProgramData\Docker\secrets";
 
 /// One declared service, mapped from a compose `services.<name>` entry.
 #[derive(Debug, Clone)]
@@ -73,11 +81,11 @@ pub struct Unit {
     /// identically whether the unit boots as the primary (`--primary`) or a sibling.
     /// `Default` = vk-agent; `Image` = the image's own `/sbin/init`; `Entrypoint` =
     /// the image's own ENTRYPOINT+CMD.
-    pub init: crate::run::InitSource,
+    pub init: crate::fullvm::InitSource,
     /// Which kernel this unit's guest boots on (compose `x-virtkit.kernel`), applied
     /// identically primary or sibling. `Default` = the pinned kernel; `Image` = the
     /// image's own kernel + modules; `Path` = an explicit kernel file.
-    pub kernel: crate::run::KernelSource,
+    pub kernel: crate::fullvm::KernelSource,
     /// This unit's guest vCPU count (compose `x-virtkit.cpus`), applied identically
     /// primary or sibling; `None` = the consumer's default.
     pub cpus: Option<u32>,
@@ -118,7 +126,7 @@ pub struct Unit {
     pub handoff: vk_core::runcfg::Handoff,
     /// How `/` is mounted when `init: image` hands PID 1 over (compose `x-virtkit.root`),
     /// applied identically primary or sibling.
-    pub root: crate::run::RootMode,
+    pub root: crate::fullvm::RootMode,
     /// The service's `secrets:`, resolved against the top-level declarations. A Linux guest
     /// reads each at `/run/secrets/<target>` through a read-only
     /// single-file bind in [`Self::volumes`]; a Windows one gets a copy at
@@ -187,7 +195,7 @@ pub enum Source {
         args: Vec<(String, String)>,
     },
     /// A UEFI bundle directory (`vm.json` + disks — what `vk build` makes of a Windows
-    /// Dockerfile), named by an `image:` path; booted by [`crate::winsvc`].
+    /// Dockerfile), named by an `image:` path; booted by `winsvc`.
     Bundle {
         dir: PathBuf,
         /// the compose `command:` as a Windows command line (`CreateProcess`'s), which
@@ -645,11 +653,59 @@ fn parse_with_env(
     parse(raw, base, &resolve, builtins).with_context(|| format!("in {}", path.display()))
 }
 
+/// Strip one matching pair of leading/trailing quotes (`'` or `"`) docker-compose's
+/// env_file loader would strip — nothing past that: no escape-sequence decoding
+/// (`\n`, octal, …), no `$VAR` expansion. Shared with `vk run --env-file`, the same
+/// convention as the `.env` [`load_dotenv`] reads.
+///
+/// The terminator is the first *unescaped* occurrence of the opening quote,
+/// scanned left to right — not just the value's last byte — so `'it\'s here'`
+/// round-trips to `it's here` (`\'`/`\"` unescape to a literal quote) instead of
+/// being cut short at the embedded one; a backslash before anything else is kept
+/// literal, same as compose's own scanner. A value with no opening quote,
+/// unterminated quoting, or content trailing the close (`'abc'def`) is returned
+/// unchanged — mismatched/malformed input is left as the raw string it always was,
+/// not a hard error.
+pub fn strip_env_quotes(v: &str) -> Cow<'_, str> {
+    let quote = match v.as_bytes().first() {
+        Some(&b @ (b'\'' | b'"')) => b as char,
+        _ => return Cow::Borrowed(v),
+    };
+
+    let mut out = String::new();
+    let mut escaped = false;
+    for (i, c) in v.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            if c == quote {
+                out.push(c);
+            } else {
+                out.push('\\');
+                out.push(c);
+            }
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == quote {
+            return if i + c.len_utf8() == v.len() {
+                Cow::Owned(out) // the terminator is the value's last char
+            } else {
+                Cow::Borrowed(v) // trailing content after the close
+            };
+        }
+        out.push(c);
+    }
+    Cow::Borrowed(v) // unterminated
+}
+
 /// Load `KEY=VALUE` pairs from a `.env` beside the compose file — docker-compose's
 /// interpolation source. A missing file is not an error (no vars). Blank lines and
 /// `#` comments are skipped; the value is taken raw (same convention as
 /// `--env-file`) past one matching pair of quotes stripped by
-/// `crate::strip_env_quotes` — no escape sequences, no `$VAR` expansion.
+/// [`strip_env_quotes`] — no escape sequences, no `$VAR` expansion.
 fn load_dotenv(dir: &Path) -> Result<Vec<(String, String)>> {
     read_env_file(&dir.join(".env"), false)
 }
@@ -689,7 +745,7 @@ fn is_env_name(k: &str) -> bool {
 /// of quotes stripped, no escapes and no `$VAR` expansion. A `#` inside a value is part of
 /// the value, as docker reads it.
 ///
-/// Deliberately not the rules [`crate::dev::config::read_env_file`] applies to
+/// Deliberately not the rules `dev::config::read_env_file` applies to
 /// `.virtkit/local.env`: that file is vk's own, so ` #` starts a comment there, quotes take
 /// escapes, and text after a closing quote is refused. These files belong to a compose
 /// project, where reading them differently from docker would be the bug.
@@ -718,7 +774,7 @@ fn read_env_file(path: &Path, required: bool) -> Result<Vec<(String, String)>> {
                         n + 1
                     );
                 }
-                vars.push((k.to_string(), crate::strip_env_quotes(v).into_owned()));
+                vars.push((k.to_string(), strip_env_quotes(v).into_owned()));
             }
             // Do not quote a potentially secret line in a job log; `path:line` identifies it.
             None => bail!("{}:{}: expected KEY=VALUE", path.display(), n + 1),
@@ -1135,7 +1191,7 @@ fn is_secret_target(target: &str) -> bool {
         && stem.len() == 4
         && stem.as_bytes()[3].is_ascii_digit();
     !target.is_empty()
-        && crate::winsvc::SECRETS_DIR.len() + 1 + target.len() < 260
+        && SECRETS_DIR.len() + 1 + target.len() < 260
         && !target.starts_with('.')
         && !target.ends_with('.')
         && target
@@ -1165,11 +1221,11 @@ fn bundle_image(image: &str, base: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let dir = base.join(image);
-    if !dir.join(crate::uefi::MANIFEST).is_file() {
+    if !dir.join(MANIFEST).is_file() {
         bail!(
             "image {image:?} is a path but {} holds no {}",
             dir.display(),
-            crate::uefi::MANIFEST
+            MANIFEST
         );
     }
     std::fs::canonicalize(&dir)
@@ -1273,8 +1329,8 @@ fn map_service(
                 x.root()?,
             ),
             None => (
-                crate::run::InitSource::Default,
-                crate::run::KernelSource::Default,
+                crate::fullvm::InitSource::Default,
+                crate::fullvm::KernelSource::Default,
                 None,
                 None,
                 None,
@@ -1284,13 +1340,13 @@ fn map_service(
                 false,
                 None,
                 vk_core::runcfg::Handoff::default(),
-                crate::run::RootMode::Rw,
+                crate::fullvm::RootMode::Rw,
             ),
         };
     // Only the image's own init is handed these: an entrypoint is PID 1's argv itself, and
     // the agent never execs an init. Refused rather than ignored, like every other x-virtkit
     // key the boot cannot honor.
-    if init != crate::run::InitSource::Image
+    if init != crate::fullvm::InitSource::Image
         && let Some(key) = handoff_key(&handoff, root)
     {
         bail!("service {name:?}: {key} needs `init: image`, not `init: {init}`");
@@ -1318,9 +1374,9 @@ fn map_service(
                 (!volumes.is_empty(), "volumes"),
                 (svc.entrypoint.is_some(), "entrypoint"),
                 (svc.user.is_some(), "user"),
-                (init != crate::run::InitSource::Default, "x-virtkit.init"),
+                (init != crate::fullvm::InitSource::Default, "x-virtkit.init"),
                 (
-                    kernel != crate::run::KernelSource::Default,
+                    kernel != crate::fullvm::KernelSource::Default,
                     "x-virtkit.kernel",
                 ),
                 (reclaim.is_some(), "x-virtkit.reclaim"),
@@ -1587,7 +1643,7 @@ pub fn parse_volume(spec: &str, base: &Path) -> Result<Option<Volume>> {
                 bail!("volume {spec:?}: size= given more than once");
             }
             saw_size = true;
-            disk_size_mib = Some(crate::run::parse_mem_mib(size).with_context(|| {
+            disk_size_mib = Some(crate::vmm::parse_mem_mib(size).with_context(|| {
                 format!("volume {spec:?}: bad disk size {size:?} (want e.g. 10G, 512M)")
             })?);
             continue;
@@ -2154,13 +2210,13 @@ pub fn parse_symlink(spec: &str) -> Result<(String, String)> {
 /// refusing them anywhere else.
 pub(crate) fn handoff_key(
     handoff: &vk_core::runcfg::Handoff,
-    root: crate::run::RootMode,
+    root: crate::fullvm::RootMode,
 ) -> Option<&'static str> {
     if !handoff.init.is_empty() {
         Some("x-virtkit.init_argv")
     } else if !handoff.prepare.is_empty() {
         Some("x-virtkit.prepare")
-    } else if root == crate::run::RootMode::Ro {
+    } else if root == crate::fullvm::RootMode::Ro {
         Some("x-virtkit `root: ro`")
     } else {
         None
@@ -2376,7 +2432,7 @@ struct ComposeService {
 }
 
 /// The `x-virtkit` per-service marker: the init/kernel axes as compose strings,
-/// parsed into [`crate::run::InitSource`] / [`crate::run::KernelSource`], plus the
+/// parsed into [`crate::fullvm::InitSource`] / [`crate::fullvm::KernelSource`], plus the
 /// guest sizing (`cpus`/`mem`), idle page-cache trimming (`reclaim`), the DAX window its
 /// shares get (`dax`), nested virtualization (`nested`), NIC count (`nics`) and root
 /// persistence (`persist_root`), a host tap for eth0 (`tap`), and the argv `init: image` hands
@@ -2440,12 +2496,12 @@ struct XTap {
 }
 
 impl XVirtkit {
-    /// `init: default|image|entrypoint` → [`crate::run::InitSource`] (absent = Default).
-    fn init(&self) -> Result<crate::run::InitSource> {
+    /// `init: default|image|entrypoint` → [`crate::fullvm::InitSource`] (absent = Default).
+    fn init(&self) -> Result<crate::fullvm::InitSource> {
         match self.init.as_deref() {
-            None | Some("default") => Ok(crate::run::InitSource::Default),
-            Some("image") => Ok(crate::run::InitSource::Image),
-            Some("entrypoint") => Ok(crate::run::InitSource::Entrypoint),
+            None | Some("default") => Ok(crate::fullvm::InitSource::Default),
+            Some("image") => Ok(crate::fullvm::InitSource::Image),
+            Some("entrypoint") => Ok(crate::fullvm::InitSource::Entrypoint),
             Some(other) => {
                 bail!(
                     "x-virtkit.init: expected \"default\", \"image\" or \"entrypoint\", \
@@ -2474,22 +2530,22 @@ impl XVirtkit {
         })
     }
 
-    /// `root: rw|ro` → [`crate::run::RootMode`] (absent = rw).
-    fn root(&self) -> Result<crate::run::RootMode> {
+    /// `root: rw|ro` → [`crate::fullvm::RootMode`] (absent = rw).
+    fn root(&self) -> Result<crate::fullvm::RootMode> {
         match self.root.as_deref() {
-            None | Some("rw") => Ok(crate::run::RootMode::Rw),
-            Some("ro") => Ok(crate::run::RootMode::Ro),
+            None | Some("rw") => Ok(crate::fullvm::RootMode::Rw),
+            Some("ro") => Ok(crate::fullvm::RootMode::Ro),
             Some(other) => bail!("x-virtkit.root: expected \"rw\" or \"ro\", got {other:?}"),
         }
     }
 
-    /// `kernel: default|image|<path>` → [`crate::run::KernelSource`] (absent =
+    /// `kernel: default|image|<path>` → [`crate::fullvm::KernelSource`] (absent =
     /// Default; a non-keyword string is a kernel file path).
-    fn kernel(&self) -> Result<crate::run::KernelSource> {
+    fn kernel(&self) -> Result<crate::fullvm::KernelSource> {
         Ok(match self.kernel.as_deref() {
-            None => crate::run::KernelSource::Default,
+            None => crate::fullvm::KernelSource::Default,
             // Infallible parser: "default"/"image" map to those variants, else a Path.
-            Some(s) => crate::run::KernelSource::parse(s).unwrap(),
+            Some(s) => crate::fullvm::KernelSource::parse(s).unwrap(),
         })
     }
 
@@ -2513,7 +2569,7 @@ impl XVirtkit {
             .clone()
             .map(|m| {
                 let s = m.into_string();
-                crate::run::parse_mem_mib(&s)
+                crate::vmm::parse_mem_mib(&s)
                     .filter(|mib| *mib > 0)
                     .with_context(|| {
                         format!("x-virtkit.mem: expected a non-zero <n>G, <n>M or MiB, got {s:?}")
@@ -2550,7 +2606,7 @@ impl XVirtkit {
     }
 
     /// `nics: <n>` → how many interfaces the guest gets on the run LAN (absent = 1,
-    /// eth0 alone). Capped at [`crate::units::MAX_NICS`] so a typo fails the compose load
+    /// eth0 alone). Capped at [`crate::vmm::MAX_NICS`] so a typo fails the compose load
     /// with the limit named, rather than exhausting the LAN's static addresses at boot.
     fn nics(&self) -> Result<u32> {
         let Some(n) = self.nics.clone().map(Scalar::into_string) else {
@@ -2559,11 +2615,11 @@ impl XVirtkit {
         let count = n
             .parse::<u32>()
             .ok()
-            .filter(|c| (1..=crate::units::MAX_NICS).contains(c))
+            .filter(|c| (1..=crate::vmm::MAX_NICS).contains(c))
             .with_context(|| {
                 format!(
                     "x-virtkit.nics: expected a count from 1 to {}, got {n:?}",
-                    crate::units::MAX_NICS
+                    crate::vmm::MAX_NICS
                 )
             })?;
         Ok(count)
@@ -2886,7 +2942,7 @@ mod tests {
                 std::env::temp_dir().join(format!("vk-compose-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("win")).unwrap();
-            std::fs::write(dir.join("win").join(crate::uefi::MANIFEST), "{}").unwrap();
+            std::fs::write(dir.join("win").join(MANIFEST), "{}").unwrap();
             BundleDir(dir)
         }
     }
@@ -4433,7 +4489,7 @@ mod tests {
             "services:\n  s:\n    image: x\n    command: [--config, /etc/app.toml]\n\
              \x20   x-virtkit: { init: entrypoint }\n",
         );
-        assert_eq!(unit.init, crate::run::InitSource::Entrypoint);
+        assert_eq!(unit.init, crate::fullvm::InitSource::Entrypoint);
         let image = RunConfig {
             entrypoint: vec!["/prepare-machine.sh".into()],
             cmd: vec!["/sbin/init".into()],
@@ -4515,7 +4571,7 @@ mod tests {
 
     #[test]
     fn x_virtkit_marker_sets_the_init_kernel_axes() {
-        use crate::run::{InitSource, KernelSource};
+        use crate::fullvm::{InitSource, KernelSource};
         // no marker → Default/Default (today's behavior)
         let u = one("services:\n  s:\n    image: x\n");
         assert_eq!(u.init, InitSource::Default);
@@ -4581,7 +4637,7 @@ mod tests {
         assert_eq!((u.cpus, u.mem.as_deref()), (Some(8), Some("2G")));
         // sizing composes with the other axes under one marker
         let u = one("services:\n  s:\n    image: x\n    x-virtkit: { init: image, mem: 2G }\n");
-        assert_eq!(u.init, crate::run::InitSource::Image);
+        assert_eq!(u.init, crate::fullvm::InitSource::Image);
         assert_eq!((u.cpus, u.mem.as_deref()), (None, Some("2G")));
         // a ${VAR} reference sizes a service from the environment
         let u = super::parse(
@@ -4951,8 +5007,8 @@ mod tests {
 
         let app = by_name("app");
         assert_eq!(app.hostname, "appliance");
-        assert_eq!(app.init, crate::run::InitSource::Image);
-        assert_eq!(app.kernel, crate::run::KernelSource::Image);
+        assert_eq!(app.init, crate::fullvm::InitSource::Image);
+        assert_eq!(app.kernel, crate::fullvm::KernelSource::Image);
         assert_eq!((app.cpus, app.nics), (Some(4), 2));
         assert_eq!(
             app.persist_root_backing.as_deref(),
@@ -5198,7 +5254,7 @@ mod tests {
         // value is taken raw after the first '='; key is trimmed, `export ` stripped
         assert_eq!(v.iter().find(|(k, _)| k == "B").unwrap().1, " two words");
         assert_eq!(v.iter().find(|(k, _)| k == "C").unwrap().1, "");
-        // one matching pair of quotes is stripped (crate::strip_env_quotes)
+        // one matching pair of quotes is stripped (strip_env_quotes)
         assert_eq!(v.iter().find(|(k, _)| k == "D").unwrap().1, "quoted");
         // a missing .env is empty, not an error
         assert!(load_dotenv(Path::new("/no/such/dir")).unwrap().is_empty());
@@ -5374,5 +5430,27 @@ mod tests {
         assert_eq!(super::absolute(&noisy).unwrap(), after);
         std::fs::remove_dir(&target).unwrap();
         assert_eq!(super::absolute(&noisy).unwrap(), after);
+    }
+
+    // The terminator is the first *unescaped* occurrence of the opening quote, not
+    // just the value's last byte — so an embedded, escaped delimiter (`\'`/`\"`)
+    // unescapes to a literal quote instead of ending the value early, matching
+    // compose-go's own scanner; a backslash before anything else round-trips as-is.
+    #[test]
+    fn strip_env_quotes_unescapes_an_embedded_delimiter() {
+        assert_eq!(strip_env_quotes(r"'it\'s here'").as_ref(), "it's here");
+        assert_eq!(strip_env_quotes(r#""say \"hi\"""#).as_ref(), r#"say "hi""#);
+        // a backslash not immediately before the quote char is kept literal
+        assert_eq!(
+            strip_env_quotes(r"'C:\Users\foo'").as_ref(),
+            r"C:\Users\foo"
+        );
+        // content trailing the close, or no terminator at all: left fully raw
+        assert_eq!(strip_env_quotes("'abc'def").as_ref(), "'abc'def");
+        assert_eq!(
+            strip_env_quotes(r"'unterminated\").as_ref(),
+            r"'unterminated\"
+        );
+        assert_eq!(strip_env_quotes("''").as_ref(), "");
     }
 }

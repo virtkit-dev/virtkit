@@ -21,71 +21,6 @@ use crate::source::Source;
 use crate::timing::{Phase, Timings};
 use crate::vmm::Vmm;
 
-/// Who runs as PID 1 in the guest. `Default` = vk-agent (virtkit's default); `Image`
-/// = the image's own init (`/sbin/init`, e.g. systemd) via the preinit handoff;
-/// `Entrypoint` = the image's ENTRYPOINT+CMD via that same handoff, for an image whose
-/// entrypoint prepares the machine and only then execs the real init — a step `Image`
-/// skips. The entrypoint runs as the image's `USER`, as a compose service of the same image
-/// does; an entrypoint that execs an init needs root, and an image declaring otherwise is
-/// broken under `docker run` too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum InitSource {
-    /// vk-agent, virtkit's own PID 1
-    Default,
-    /// the image's own init (`/sbin/init`, e.g. systemd), via the preinit handoff
-    Image,
-    /// the image's ENTRYPOINT+CMD, via that same handoff
-    ///
-    /// For an image whose entrypoint prepares the machine and only then execs the real
-    /// init — a step `image` skips.
-    Entrypoint,
-}
-
-impl InitSource {
-    /// Which [`ImageInit`] axis the guest hands PID 1 to, or `None` for the agent.
-    /// Exhaustive on purpose: a new axis has to say here what PID 1 becomes, rather
-    /// than reaching the guest as a token nothing acts on.
-    pub fn image_init(self) -> Option<vk_core::runcfg::ImageInit> {
-        use vk_core::runcfg::ImageInit;
-        match self {
-            InitSource::Default => None,
-            InitSource::Image => Some(ImageInit::Init),
-            InitSource::Entrypoint => Some(ImageInit::Entrypoint),
-        }
-    }
-
-    /// Does this hand PID 1 to the image? Every guard that rejects a flag the preinit
-    /// handoff cannot carry, and the boot-medium choice that selects that handoff, ask
-    /// exactly this.
-    pub fn is_image(self) -> bool {
-        self.image_init().is_some()
-    }
-
-    /// The cmdline fragment (leading space, empty for `Default`) telling the guest agent
-    /// what PID 1 becomes.
-    pub fn handoff_tokens(self) -> String {
-        use vk_core::runcfg::ImageInit;
-        let Some(axis) = self.image_init() else {
-            return String::new();
-        };
-        let mut tokens = format!(" VIRTKIT_INIT={}", axis.token());
-        // The image's own init needs its path spelled out. An entrypoint argv rides the
-        // boot config the agent already reads instead, so nothing with spaces in it has
-        // to survive the kernel cmdline.
-        if axis == ImageInit::Init {
-            tokens.push_str(" VIRTKIT_HANDOFF=/sbin/init");
-        }
-        tokens
-    }
-}
-
-/// The `--init` / `x-virtkit.init` value this axis is spelled as, for error messages.
-impl std::fmt::Display for InitSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.image_init().map_or("default", |axis| axis.token()))
-    }
-}
-
 /// What the primary's `init: image` hands PID 1 to, and what runs first: `--init-argv` and
 /// `--prepare` over the --primary service's `x-virtkit.init_argv` and `prepare`, as `--init`
 /// overrides its `init`. They have to reach the image's own init, so an effective axis that is
@@ -147,31 +82,7 @@ fn primary_init(args: &RunArgs, primary: Option<&crate::compose::Unit>) -> InitS
     }
 }
 
-/// How `/` is mounted when `init: image` hands PID 1 over. `Ro` is what a real boot hands its
-/// init (the kernel's `ro`): the image's own init then remounts it rw from its fstab, and
-/// whatever it does before that — first-boot unit presets, for systemd — finds it read-only.
-/// `Rw` keeps the writable root the agent pivoted into.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum RootMode {
-    /// writable, as the agent's setup left it
-    #[default]
-    Rw,
-    /// read-only, as a real boot hands it to its init
-    Ro,
-}
-
-impl RootMode {
-    /// The kernel cmdline fragment (leading space, empty for `Rw`) asking the guest agent
-    /// for a read-only root at the handoff: the kernel's own `ro`, as a real boot carries it.
-    pub fn cmdline_token(self) -> &'static str {
-        match self {
-            RootMode::Rw => "",
-            RootMode::Ro => " ro",
-        }
-    }
-}
-
-pub use crate::fullvm::KernelSource;
+pub use crate::fullvm::{InitSource, KernelSource, RootMode};
 
 const VSOCK_PORT: u32 = 4444;
 /// vsock port the guest SSH-agent forwarder dials; the host splices it to `$SSH_AUTH_SOCK`.
