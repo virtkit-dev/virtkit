@@ -55,7 +55,7 @@ const S_IFREG: u32 = 0o100_000;
 const S_IFLNK: u32 = 0o120_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     File,
     Dir,
     Symlink,
@@ -63,7 +63,7 @@ pub(crate) enum Kind {
 
 /// What an entry is, apart from its data.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Meta {
+pub struct Meta {
     /// Relative, `/`-separated, without a trailing `/`.
     pub name: Vec<u8>,
     pub kind: Kind,
@@ -102,7 +102,7 @@ struct Central {
 }
 
 /// The largest central directory written or read: its records are held in memory whole.
-pub(crate) const MAX_CENTRAL: u64 = 256 << 20;
+pub const MAX_CENTRAL: u64 = 256 << 20;
 
 /// A central directory record's fixed part, and the most extra fields this writer gives one.
 const CENTRAL_FIXED: u64 = 46;
@@ -110,7 +110,7 @@ const CENTRAL_EXTRA_MAX: u64 = 28 + 24;
 
 /// A zip written to a seekable file: each local header is patched once its data is written,
 /// so no data descriptors are needed.
-pub(crate) struct ZipWriter<W: Write + Seek> {
+pub struct ZipWriter<W: Write + Seek> {
     w: W,
     entries: Vec<Central>,
     /// The central directory's size so far, against `max_central`.
@@ -168,7 +168,7 @@ fn unix_extra(uid: u32, gid: u32, mtime: u32) -> Vec<u8> {
 }
 
 /// Seconds since the epoch as an MS-DOS date and time, UTC, clamped to the years it can hold.
-pub(crate) fn dos_time(secs: u64) -> (u16, u16) {
+pub fn dos_time(secs: u64) -> (u16, u16) {
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let (y, m, d) = civil(i64::try_from(days).unwrap_or(i64::MAX));
@@ -202,7 +202,7 @@ fn civil(z: i64) -> (i64, u32, u32) {
 }
 
 impl<W: Write + Seek> ZipWriter<W> {
-    pub(crate) fn new(w: W) -> Self {
+    pub fn new(w: W) -> Self {
         ZipWriter {
             w,
             entries: Vec::new(),
@@ -214,7 +214,7 @@ impl<W: Write + Seek> ZipWriter<W> {
 
     /// Add an entry. `data` is a file's content or a symlink's target, `size` how many bytes
     /// it holds; a directory has none.
-    pub(crate) fn add(&mut self, meta: &Meta, data: &mut dyn Read, size: u64) -> Result<()> {
+    pub fn add(&mut self, meta: &Meta, data: &mut dyn Read, size: u64) -> Result<()> {
         let mut name = meta.name.clone();
         let (method, size) = match meta.kind {
             Kind::Dir => {
@@ -350,7 +350,7 @@ impl<W: Write + Seek> ZipWriter<W> {
     }
 
     /// Write the central directory and its end records. Returns the inner writer.
-    pub(crate) fn finish(mut self) -> Result<W> {
+    pub fn finish(mut self) -> Result<W> {
         let start = self.w.stream_position()?;
         for e in &self.entries {
             let mut z64 = Vec::new();
@@ -434,7 +434,7 @@ impl<W: Write + Seek> ZipWriter<W> {
 
 /// An entry of a zip read back.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ZipEntry {
+pub struct ZipEntry {
     /// As the archive names it; directories keep their trailing `/`.
     pub name: Vec<u8>,
     pub method: u16,
@@ -450,7 +450,7 @@ pub(crate) struct ZipEntry {
 }
 
 impl ZipEntry {
-    pub(crate) fn kind(&self) -> Option<Kind> {
+    pub fn kind(&self) -> Option<Kind> {
         if self.name.ends_with(b"/") || self.external & MSDOS_DIR != 0 {
             return Some(Kind::Dir);
         }
@@ -494,7 +494,7 @@ fn le64(b: &[u8], at: usize) -> Result<u64> {
 }
 
 /// The central directory of the zip in `r`.
-pub(crate) fn read_central<R: Read + Seek>(r: &mut R) -> Result<Vec<ZipEntry>> {
+pub fn read_central<R: Read + Seek>(r: &mut R) -> Result<Vec<ZipEntry>> {
     let len = r.seek(SeekFrom::End(0))?;
     let tail_len = len.min(22 + 0xFFFF + 20);
     r.seek(SeekFrom::Start(len - tail_len))?;
@@ -632,10 +632,7 @@ fn dos_to_unix(date: u16, time: u16) -> u64 {
 }
 
 /// The data of `e`, decompressed, read at most `e.usize` bytes from its local header on.
-pub(crate) fn open_entry<'a, R: Read + Seek>(
-    r: &'a mut R,
-    e: &ZipEntry,
-) -> Result<Box<dyn Read + 'a>> {
+pub fn open_entry<'a, R: Read + Seek>(r: &'a mut R, e: &ZipEntry) -> Result<Box<dyn Read + 'a>> {
     r.seek(SeekFrom::Start(e.offset))?;
     let mut h = [0u8; 30];
     r.read_exact(&mut h)?;
@@ -698,7 +695,7 @@ impl<R: Read> Read for Checked<R> {
 
 /// `name` as a safe relative path: no root, no `..`, no empty or `.` components (dropped).
 /// `None` for a name that would land outside the directory it is unpacked in.
-pub(crate) fn safe_name(name: &[u8]) -> Option<Vec<u8>> {
+pub fn safe_name(name: &[u8]) -> Option<Vec<u8>> {
     let mut parts: Vec<&[u8]> = Vec::new();
     if name.starts_with(b"/") || name.contains(&0) {
         return None;
@@ -737,7 +734,7 @@ fn tar_header(kind: Kind, perm: u32, mtime: u64, size: u64) -> tar::Header {
 /// gitlab-runner's `zip_extract.go` extracts them. An entry whose name would escape the
 /// directory, or that is a pipe, socket or device, is left out and reported through `warn`.
 /// Returns how many entries the tar holds.
-pub(crate) fn zip_to_tar<R: Read + Seek, W: Write>(
+pub fn zip_to_tar<R: Read + Seek, W: Write>(
     r: &mut R,
     out: W,
     warn: &mut dyn FnMut(String),
@@ -915,7 +912,7 @@ fn each_entry<R: Read>(
 
 /// The guest's tar as a zip on `out`. Returns how many entries it holds; entries the zip
 /// format leaves out (hard links, devices) are reported through `warn`.
-pub(crate) fn tar_to_zip<R: Read, W: Write + Seek>(
+pub fn tar_to_zip<R: Read, W: Write + Seek>(
     tar: R,
     out: W,
     warn: &mut dyn FnMut(String),
@@ -956,7 +953,7 @@ pub(crate) fn tar_to_zip<R: Read, W: Write + Seek>(
 
 /// `gzip_create.go`'s `sanitizePath`: a name with anything but ASCII, or a `%`, is written
 /// `e:` and path-escaped, as Go's `url.PathEscape` escapes it.
-pub(crate) fn gzip_name(s: &[u8]) -> Vec<u8> {
+pub fn gzip_name(s: &[u8]) -> Vec<u8> {
     if !s.iter().any(|&b| b > 0x7F || b == b'%') {
         return s.to_vec();
     }
@@ -980,7 +977,7 @@ pub(crate) fn gzip_name(s: &[u8]) -> Vec<u8> {
 /// named after the file, with its path as the comment. Directories are passed over; a
 /// symlink is refused, as gitlab-runner refuses anything but a regular file. Returns how
 /// many files it holds.
-pub(crate) fn tar_to_gzip<R: Read, W: Write>(
+pub fn tar_to_gzip<R: Read, W: Write>(
     tar: R,
     mut out: W,
     warn: &mut dyn FnMut(String),
@@ -1018,7 +1015,7 @@ pub(crate) fn tar_to_gzip<R: Read, W: Write>(
 }
 
 /// The guest's tar as a raw artifact: the one regular file it holds, as it is.
-pub(crate) fn tar_to_raw<R: Read, W: Write>(
+pub fn tar_to_raw<R: Read, W: Write>(
     tar: R,
     mut out: W,
     warn: &mut dyn FnMut(String),

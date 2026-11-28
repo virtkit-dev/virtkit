@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 28 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 29 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -40,13 +40,18 @@ The edition 2024 workspace in `Cargo.toml` has 28 members, including the benchma
   `dockerignore`). Deliberately free of guest-only concerns and of russh, so the host
   links none of that.
 - **`vk-driver/`** — the host driver, the `vk` binary (depends on `vk-core`): its command
-  line, `vk dev`, `vk node` and the GitLab executor, over the runs and builds of `vk-run`
-  (the pinned guest kernel and vk-agent are embedded so `vk` runs self-contained).
+  line, `vk dev`, and the commands that stop, start and remove what it runs, over `vk node`
+  and the GitLab executor of `vk-node` and the runs and builds of `vk-run` (the pinned guest
+  kernel and vk-agent are embedded so `vk` runs self-contained).
 - **`vk-run/`** — the runs, builds and VM registry below `vk dev` and `vk node`: `vk run`
   and the compose services it boots with their control plane, image building and conversion
   (Dockerfile → OCI → ext4/initramfs), Windows and UEFI guests, the registry of running VMs
   and the names they go by, what `vk dev` keeps of an environment that the runs read back,
   the host checks, and the guest kernel and vk-agent embedded in the `vk` binary.
+- **`vk-node/`** — handles fleet sessions and GitLab jobs on top of the run layer. It joins
+  the hub, runs placed jobs in job VMs, installs CI tools and updates, manages concurrency
+  and job context, builds images in guests, records job statistics, lists VMs for
+  `vk workloads` and checks the executor setup.
 - **`vk-disk/`** — the disk image formats `vk-driver` reads and writes in-process: qcow2 and
   the `.vk_ro_img` lazy view over a chunk cache, ext4 (writer and reader), GPT, ISO 9660,
   VMDK, and the cpio initramfs.

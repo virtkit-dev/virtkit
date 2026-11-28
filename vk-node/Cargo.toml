@@ -1,0 +1,61 @@
+[package]
+name = "vk-node"
+description = "vk node and the GitLab executor's jobs: the hub session, the job VM, the runner's concurrency"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+# `src/node/hub_settings.rs` tests read vk-hub's test CA, outside the crate directory.
+publish = false
+
+[features]
+# A job context for a named job id (`JobCtx::new_for_job`), for vk-driver's tests.
+test-util = []
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+flate2.workspace = true
+futures.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "signal"] }
+tokio-tungstenite.workspace = true
+tokio-util = { workspace = true, features = ["io-util"] }
+toml.workspace = true
+zstd.workspace = true
+vk-accounting = { path = "../vk-accounting" }
+vk-compose = { path = "../vk-compose" }
+vk-config = { path = "../vk-config" }
+vk-core = { path = "../vk-core" }
+vk-disk = { path = "../vk-disk" }
+vk-fs = { path = "../vk-fs" }
+vk-guest = { path = "../vk-guest" }
+vk-host = { path = "../vk-host" }
+vk-hub-proto = { path = "../vk-hub-proto" }
+vk-image = { path = "../vk-image" }
+vk-peer = { path = "../vk-peer" }
+vk-run = { path = "../vk-run" }
+vk-runnerctl = { path = "../vk-runnerctl" }
+vk-selfupdate = { path = "../vk-selfupdate" }
+vk-switch = { path = "../vk-switch" }
+vk-vmm = { path = "../vk-vmm" }
+
+[dev-dependencies]
+# ed25519 signatures the update tests check.
+ring.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+vk-accounting = { path = "../vk-accounting", features = ["test-util"] }
+vk-config = { path = "../vk-config", features = ["test-util"] }
+vk-guest = { path = "../vk-guest", features = ["test-util"] }
+vk-host = { path = "../vk-host", features = ["test-util"] }
+vk-image = { path = "../vk-image", features = ["test-util"] }
+vk-run = { path = "../vk-run", features = ["test-util"] }
+vk-testchild = { path = "../vk-testchild" }
+vk-testtmp = { path = "../vk-testtmp" }

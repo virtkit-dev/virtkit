@@ -1041,7 +1041,7 @@ pub fn ready(state: vk_hub_proto::NodeState, acquiring: bool) -> bool {
 /// A node's jobs for a test: admission against `budget_mib` in `node_dir`, and a driver that
 /// writes its output and result at once.
 #[cfg(test)]
-pub(crate) fn for_test(node_dir: &Path, cfg: Config, budget_mib: Option<u64>) -> Arc<Jobs> {
+pub fn for_test(node_dir: &Path, cfg: Config, budget_mib: Option<u64>) -> Arc<Jobs> {
     let limits = Limits {
         admit_dir: node_dir.join("admit"),
         jobs_dir: node_dir.join("vm-jobs"),
@@ -1061,12 +1061,12 @@ pub(crate) fn for_test(node_dir: &Path, cfg: Config, budget_mib: Option<u64>) ->
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
     use vk_hub_proto::dispatch::CancelMode;
     use vk_hub_proto::job::Envelope;
 
-    pub(crate) fn fake_driver(
+    pub fn fake_driver(
         _: &Jobs,
         dir: &Path,
         held: Option<crate::admit::Reservation>,
@@ -1090,13 +1090,13 @@ pub(crate) mod tests {
     }
 
     /// Marks the job's dir as cleaned up, and ends at once.
-    pub(crate) fn fake_cleanup(_: &Jobs, dir: &Path, done: Arc<AtomicBool>) -> Result<()> {
+    pub fn fake_cleanup(_: &Jobs, dir: &Path, done: Arc<AtomicBool>) -> Result<()> {
         std::fs::write(dir.join("cleaned"), "")?;
         done.store(true, Ordering::Release);
         Ok(())
     }
 
-    pub(crate) fn spec(id: u64) -> JobSpec {
+    pub fn spec(id: u64) -> JobSpec {
         let mut job = CiJob::default();
         job.job.id = id;
         job.job.project_id = 12;
@@ -1107,11 +1107,11 @@ pub(crate) mod tests {
         JobSpec::GitlabCi(job)
     }
 
-    pub(crate) fn hex(c: &str) -> String {
+    pub fn hex(c: &str) -> String {
         c.repeat(32)
     }
 
-    pub(crate) fn envelope(mem_mib: u64) -> Envelope {
+    pub fn envelope(mem_mib: u64) -> Envelope {
         Envelope {
             mem_mib,
             cpus: 2,

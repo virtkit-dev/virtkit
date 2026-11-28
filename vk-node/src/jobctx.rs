@@ -213,7 +213,7 @@ impl JobCtx {
     /// A context for a named job id, reading whatever job response the environment offers.
     /// Test-only since [`JobCtx::new`] threads its own single read down: two reads of the same
     /// path are two chances to get two different answers.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn new_for_job(cfg: Config, job_id: String) -> Result<JobCtx> {
         let response = JobResponse::read(&process_env);
         Self::with_response(cfg, job_id, response, &process_env)

@@ -329,13 +329,13 @@ impl Once {
 
 /// The workloads a list carries, and how many running ones it leaves out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Listed {
-    pub(crate) workloads: Vec<Workload>,
-    pub(crate) omitted: u32,
+pub struct Listed {
+    pub workloads: Vec<Workload>,
+    pub omitted: u32,
 }
 
 /// What a look at the admission ledger found.
-pub(crate) enum Ledger {
+pub enum Ledger {
     Read(crate::admit::Held),
     /// Held by an admission: the last reading stands in.
     Busy,
@@ -344,7 +344,7 @@ pub(crate) enum Ledger {
 }
 
 /// What listing the host's workloads keeps from one look to the next.
-pub(crate) struct Lister {
+pub struct Lister {
     meter: Meter,
     /// The VM registry the running VMs are read from; `None` for the user's own
     /// ([`crate::vms::registry_dir`]).
@@ -360,7 +360,7 @@ pub(crate) struct Lister {
 
 impl Lister {
     /// A lister of the VMs in `registry`, or the user's own registry's when `None`.
-    pub(crate) fn new(mem_every: Duration, registry: Option<PathBuf>) -> Self {
+    pub fn new(mem_every: Duration, registry: Option<PathBuf>) -> Self {
         Lister {
             meter: Meter::new(mem_every),
             registry,
@@ -392,7 +392,7 @@ impl Lister {
     /// with it rather than queue behind, or ahead of, a poll every interval, and the
     /// reservations last read stand in until the next look finds it free. They are as fresh
     /// as an admission could make them anyway: a job's own changes only as it is admitted.
-    pub(crate) fn read_ledger(&mut self, cfg: &Config) -> Ledger {
+    pub fn read_ledger(&mut self, cfg: &Config) -> Ledger {
         match crate::admit::try_committed(&cfg.state_dir().join("admit")) {
             Ok(Some((held, anomalies))) => {
                 self.ledger_said.say(None);
@@ -413,7 +413,7 @@ impl Lister {
     }
 
     /// The workloads with the reservations last read, and what each holds by ID.
-    pub(crate) fn look(&mut self, cfg: &Config) -> (Listed, BTreeMap<String, u64>) {
+    pub fn look(&mut self, cfg: &Config) -> (Listed, BTreeMap<String, u64>) {
         let sources = Sources::read(
             cfg,
             self.registry.as_deref(),

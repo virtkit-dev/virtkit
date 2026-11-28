@@ -8,11 +8,11 @@ use crate::check::{CiChecks, Outcome, dir_writable, fail, ok, skip};
 use crate::config::Config;
 
 /// What [`crate::check::register_ci`] takes.
-pub(crate) fn checks() -> CiChecks {
+pub fn checks() -> CiChecks {
     CiChecks { gitlab, share }
 }
 
-pub(crate) fn gitlab(cfg: &Config) -> Outcome {
+pub fn gitlab(cfg: &Config) -> Outcome {
     gitlab_with(cfg, &crate::node::ci_user::SYSTEMD_PATH)
 }
 
@@ -225,7 +225,7 @@ fn follow_in_share(root: &Path, name: &Path) -> Result<std::fs::Metadata, String
 }
 
 /// A configured `[executor.share] dir`: resolved as the executor does, and readable.
-pub(crate) fn share(cfg: &Config, dir: &Path) -> Outcome {
+pub fn share(cfg: &Config, dir: &Path) -> Outcome {
     let shown = match readable_root(cfg, dir, crate::vm::ShareRoot::Workdir) {
         Ok((_, shown)) => shown,
         Err(e) => return fail(format!("share dir {e}")),

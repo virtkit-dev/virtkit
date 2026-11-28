@@ -336,7 +336,7 @@ Two places check trust. Neither relies on the other.
 ## CI tools
 
 CI tools definitions (`fleet-design.md`, *CI tools*) are a build context identified by its
-sha256, built today by every node on its own (`vk-driver/src/node/tools.rs`). Under this model
+sha256, built today by every node on its own (`vk-node/src/node/tools.rs`). Under this model
 they are recipes under a grant of kind `tools`:
 
 - builders build them, and a node installs only a tools output that is trusted;

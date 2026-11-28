@@ -240,7 +240,7 @@ impl Trace {
     }
 
     /// The output's length so far.
-    pub fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         lock(&self.inner).written
     }
 }

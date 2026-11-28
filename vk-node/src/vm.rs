@@ -343,7 +343,7 @@ fn record_refusals(ctx: &JobCtx, e: &anyhow::Error) {
 
 /// Make the job dir afresh, a leftover's dropped, with what the job's later commands read back
 /// from it: the Fallback its prepare took, which its supervisor holds the run phase to.
-pub(crate) fn fresh_job_dir(ctx: &JobCtx) -> Result<()> {
+pub fn fresh_job_dir(ctx: &JobCtx) -> Result<()> {
     if ctx.job_dir.exists() {
         std::fs::remove_dir_all(&ctx.job_dir)
             .with_context(|| format!("removing stale {}", ctx.job_dir.display()))?;
@@ -809,7 +809,7 @@ fn build_git_image(
 }
 
 /// Image build inputs, with every path confined to its source tree.
-pub(crate) struct ImageSources {
+pub struct ImageSources {
     pub dockerfile: PathBuf,
     pub context: PathBuf,
     /// Named build contexts, for `COPY --from=<NAME>`.
@@ -876,7 +876,7 @@ fn git_image_sources(ctx: &JobCtx, spec: &str, service: Option<&str>) -> Result<
 /// and a held reference on the entry (see [`crate::ensure::ensure_build_tier`]).
 /// The caller has confined every path in `sources`: the build reads them on the host,
 /// outside the microVM boundary.
-pub(crate) fn build_image_sources(
+pub fn build_image_sources(
     ctx: &JobCtx,
     sources: ImageSources,
 ) -> Result<(PathBuf, vk_core::runcfg::RunConfig, crate::cachelock::Guard)> {
@@ -2945,10 +2945,7 @@ fn switch_lists(filter: crate::switch::Cap) -> (Vec<String>, Vec<String>, bool) 
 /// This job's own run-phase filter, its `MICROVM_EGRESS_ALLOW_IP` / `_ALLOW_NAME`
 /// ([`declared_filter`]), with the `[egress]` cap checked by its keys. The switch checks it on
 /// its own, after the cap and the hub's layer: it narrows nothing and is narrowed by nothing.
-pub(crate) fn run_job_filter(
-    cfg: &crate::config::Config,
-    ctx: &JobCtx,
-) -> Result<crate::switch::Cap> {
+pub fn run_job_filter(cfg: &crate::config::Config, ctx: &JobCtx) -> Result<crate::switch::Cap> {
     checked_cap(
         cfg.egress.allow_ip.as_deref(),
         cfg.egress.allow_name.as_deref(),
@@ -3202,9 +3199,9 @@ impl Declarer<'_> {
 /// first, as it would read alone, and every entry refused. Found in the error's chain by
 /// [`prepare`], which records the refusals for the job's report.
 #[derive(Debug)]
-pub(crate) struct Refused {
+pub struct Refused {
     error: anyhow::Error,
-    pub(crate) refusals: Vec<EgressRefusal>,
+    pub refusals: Vec<EgressRefusal>,
 }
 
 impl std::fmt::Display for Refused {
@@ -3450,10 +3447,7 @@ struct HubBound {
 /// every entry checked as a switch checks it. `None` where the hub sends none, or sets nothing
 /// for the phase and has no dry-run rule for it. A layer that fails the checks fails the job:
 /// it would otherwise run under less than the hub's rules.
-pub(crate) fn hub_layer(
-    ctx: &JobCtx,
-    phase: EgressPhase,
-) -> Result<Option<crate::switch::HubLayer>> {
+pub fn hub_layer(ctx: &JobCtx, phase: EgressPhase) -> Result<Option<crate::switch::HubLayer>> {
     let Some(egress) = &ctx.hub_egress else {
         return Ok(None);
     };
@@ -3562,7 +3556,7 @@ fn lists(ips: Option<&[String]>, names: Option<&[String]>) -> String {
 }
 
 /// How a message names the hub's rules for a placed job.
-pub(crate) fn hub_rules_label(ctx: &JobCtx) -> String {
+pub fn hub_rules_label(ctx: &JobCtx) -> String {
     match ctx.hub_egress.as_ref().map(|e| e.rules.as_slice()) {
         None | Some([]) => "the hub's egress rules (none selects this job)".to_string(),
         Some(rules) => format!("the hub's egress rules ({})", rules.join(", ")),
@@ -3691,7 +3685,7 @@ fn refuse_job_nesting(granted: bool, unit: &crate::compose::Unit) -> Result<()> 
 /// and cannot use it, so the jobs counting on it fail deep inside themselves instead of at
 /// the misconfiguration. Refused in `prepare`, whose error reaches the job trace, rather than
 /// in the detached supervisor's log.
-pub(crate) fn refuse_unsupported_nesting(requested: bool, host_nests: bool) -> Result<()> {
+pub fn refuse_unsupported_nesting(requested: bool, host_nests: bool) -> Result<()> {
     if requested && !host_nests {
         bail!(
             "[executor.vm] nested is set but this host does not allow nesting — load kvm_intel or \
@@ -3831,7 +3825,7 @@ fn job_placement(
 
 /// The vCPUs and guest RAM (MiB) this job declares: `MICROVM_CPUS` and `MICROVM_MEM` clamped
 /// by the host ceilings.
-pub(crate) fn declared_size(ctx: &JobCtx) -> Result<(u32, u64)> {
+pub fn declared_size(ctx: &JobCtx) -> Result<(u32, u64)> {
     let (cpus, mem) = vm_size(ctx)?;
     let mem_mib = parse_gib(&mem)?
         .checked_mul(1024)
@@ -3841,7 +3835,7 @@ pub(crate) fn declared_size(ctx: &JobCtx) -> Result<(u32, u64)> {
 
 /// The guest RAM this job declares, in MiB (see `declared_size`): the figure a reservation is
 /// capped at and the job's history is read against.
-pub(crate) fn declared_mem_mib(ctx: &JobCtx) -> Result<u64> {
+pub fn declared_mem_mib(ctx: &JobCtx) -> Result<u64> {
     Ok(declared_size(ctx)?.1)
 }
 
@@ -4136,7 +4130,7 @@ const DISK_DEFAULT: u64 = 8 << 30;
 /// percentage and `/proc/meminfo` is unreadable — which the report has to tell apart, since a
 /// budget it cannot resolve is one every job's prepare is already failing on, not the absence of
 /// a budget. The error names the setting, so callers add no context of their own.
-pub(crate) fn budget_mib(cfg: &crate::config::Config) -> Option<Result<u64>> {
+pub fn budget_mib(cfg: &crate::config::Config) -> Option<Result<u64>> {
     let raw = cfg.executor.schedule.mem_budget.as_deref()?;
     // Only a percentage needs the host measured, and a `<n>G` budget must keep working on a host
     // whose `/proc/meminfo` cannot be read.
@@ -4154,7 +4148,7 @@ pub(crate) fn budget_mib(cfg: &crate::config::Config) -> Option<Result<u64>> {
 
 /// The host's vCPU budget, `[executor.schedule] cpu_overcommit` times its online CPUs (see
 /// [`cpu_budget_of`]). `None` without a ratio, or on a host whose CPUs cannot be counted.
-pub(crate) fn cpu_budget(cfg: &crate::config::Config) -> Option<u32> {
+pub fn cpu_budget(cfg: &crate::config::Config) -> Option<u32> {
     cpu_budget_of(
         crate::node::online_cpus(),
         cfg.executor.schedule.cpu_overcommit?,
@@ -4162,7 +4156,7 @@ pub(crate) fn cpu_budget(cfg: &crate::config::Config) -> Option<u32> {
 }
 
 /// `online` CPUs times `ratio`, rounded down and at least one; `None` for no CPUs.
-pub(crate) fn cpu_budget_of(online: u32, ratio: f64) -> Option<u32> {
+pub fn cpu_budget_of(online: u32, ratio: f64) -> Option<u32> {
     // A float-to-int `as` saturates, and the config refuses a ratio that is not positive.
     (online > 0).then(|| ((f64::from(online) * ratio) as u32).max(1))
 }
@@ -4199,7 +4193,7 @@ fn parse_budget_mib(raw: &str, host_total_mib: Option<u64>) -> Result<u64> {
 }
 
 /// "<n>G" (GiB) — the only size format the sizing variables accept
-pub(crate) fn parse_gib(s: &str) -> Result<u64> {
+pub fn parse_gib(s: &str) -> Result<u64> {
     let n = s
         .strip_suffix('G')
         .ok_or_else(|| anyhow!("expected <n>G"))?
@@ -4256,7 +4250,7 @@ pub fn live_supervisor_pid_in(job_dir: &Path) -> Option<i32> {
 /// ([`live_supervisor_pid_in`]). A job dir left behind by a failed cleanup counts only
 /// if its supervisor — and so its VM — is still up; dot-directories are shared state, not
 /// jobs. A directory that cannot be read is an error, never a list of none.
-pub(crate) fn live_job_supervisors(jobs_dir: &Path) -> Result<Vec<(PathBuf, i32)>> {
+pub fn live_job_supervisors(jobs_dir: &Path) -> Result<Vec<(PathBuf, i32)>> {
     let entries = match std::fs::read_dir(jobs_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -4376,7 +4370,7 @@ fn spawn_detached(mut cmd: Command, log: &Path) -> Result<std::process::Child> {
 /// The executor share a root is resolved for, which decides the guest-writable trees it must
 /// stay out of.
 #[derive(Clone, Copy)]
-pub(crate) enum ShareRoot {
+pub enum ShareRoot {
     /// `[executor.share] dir`.
     Workdir,
     /// `[executor] tools_dir`.
@@ -4451,11 +4445,11 @@ impl GuestTree {
 /// a read-write `[executor.share]`. Computed once per boot: [`GuestWritable::resolve_share`]
 /// adds the resolved workdir tree, so the tools share is checked against the directory
 /// actually served to the job.
-pub(crate) struct GuestWritable(Vec<GuestTree>);
+pub struct GuestWritable(Vec<GuestTree>);
 
 impl GuestWritable {
     /// The trees that bar either share: everything but the read-write `[executor.share]`.
-    pub(crate) fn new(cfg: &crate::config::Config) -> Self {
+    pub fn new(cfg: &crate::config::Config) -> Self {
         let ex = &cfg.executor;
         let mut trees = Vec::new();
         if crate::atop::enabled(cfg) {
@@ -4469,7 +4463,7 @@ impl GuestWritable {
 
     /// Resolve the `[executor.share]` root, then, when it is read-write, bar the tools share
     /// from the directory it resolved to.
-    pub(crate) fn resolve_share(&mut self, share: &crate::config::Share) -> Result<PathBuf> {
+    pub fn resolve_share(&mut self, share: &crate::config::Share) -> Result<PathBuf> {
         let (root, id) = resolve_root(&share.dir, &self.0)?;
         if !share.readonly {
             self.0
@@ -4479,18 +4473,14 @@ impl GuestWritable {
     }
 
     /// Resolve a share root against these trees.
-    pub(crate) fn resolve(&self, dir: &Path) -> Result<PathBuf> {
+    pub fn resolve(&self, dir: &Path) -> Result<PathBuf> {
         Ok(resolve_root(dir, &self.0)?.0)
     }
 }
 
 /// Resolve a share root as a job boot does, for `vk check`: a tools root is barred from the
 /// read-write `[executor.share]` as it resolves now, or as configured where it does not.
-pub(crate) fn share_root(
-    cfg: &crate::config::Config,
-    dir: &Path,
-    which: ShareRoot,
-) -> Result<PathBuf> {
+pub fn share_root(cfg: &crate::config::Config, dir: &Path, which: ShareRoot) -> Result<PathBuf> {
     let mut trees = GuestWritable::new(cfg);
     if let (ShareRoot::Tools, Some(share)) = (which, &cfg.executor.share)
         && !share.readonly

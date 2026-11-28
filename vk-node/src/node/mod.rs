@@ -40,9 +40,9 @@ macro_rules! say {
     }};
 }
 
-pub(crate) mod ci_user;
+pub mod ci_user;
 mod core;
-pub(crate) mod hub_settings;
+pub mod hub_settings;
 mod inventory;
 pub mod jobs;
 pub mod layer;
@@ -51,12 +51,12 @@ mod runner;
 pub mod service;
 mod session;
 mod state;
-pub(crate) mod tools;
+pub mod tools;
 mod update;
 
 pub use ci_user::{runner_mode, runner_mode_in};
 pub use inventory::egress_caps;
-pub(crate) use inventory::online_cpus;
+pub use inventory::online_cpus;
 
 use std::io::Read;
 use std::os::fd::AsRawFd;

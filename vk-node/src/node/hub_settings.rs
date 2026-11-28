@@ -275,7 +275,7 @@ fn insert_unset(table: &mut toml::Table, key: &str, value: toml::Value) -> bool 
 }
 
 /// Whether dotted `key` is set in `table`.
-pub(crate) fn is_set(table: &toml::Table, key: &str) -> bool {
+pub fn is_set(table: &toml::Table, key: &str) -> bool {
     let mut at = table;
     let mut parts = key.split('.').peekable();
     while let Some(part) = parts.next() {

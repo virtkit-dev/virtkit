@@ -108,7 +108,7 @@ pub fn local_runner(cfg: &Config) -> Option<String> {
 }
 
 /// systemd's default `PATH`, where a runner service finds its binary.
-pub(crate) const SYSTEMD_PATH: [&str; 6] = [
+pub const SYSTEMD_PATH: [&str; 6] = [
     "/usr/local/sbin",
     "/usr/local/bin",
     "/usr/sbin",
@@ -169,7 +169,7 @@ fn visible_runner(unit_dirs: &[&str], path: &[&str]) -> Option<String> {
 }
 
 /// The first `gitlab-runner` file in a directory of `path`.
-pub(crate) fn runner_on_path(path: &[&str]) -> Option<PathBuf> {
+pub fn runner_on_path(path: &[&str]) -> Option<PathBuf> {
     path.iter()
         .map(|dir| Path::new(dir).join("gitlab-runner"))
         .find(|p| p.is_file())

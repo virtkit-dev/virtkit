@@ -43,7 +43,7 @@ pub fn desired_file(cfg: &Config) -> PathBuf {
 /// The runner's concurrency and what it was worked out from:
 /// `effective = min(estimate, hub ceiling, ceiling)`, each term optional.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Decision {
+pub struct Decision {
     /// What the host can take, by [`concurrency`]; `None` without a memory budget to measure
     /// against.
     pub estimate: Option<u32>,
@@ -73,7 +73,7 @@ struct Basis {
 /// gitlab-runner has, and a runner that accepts nothing never picks up again. The config
 /// refuses a zero ceiling already, and a hub's ceiling of zero means one: stopping acquisition
 /// is a state of its own, not a number.
-pub(crate) fn effective(
+pub fn effective(
     estimate: Option<u32>,
     hub_ceiling: Option<u32>,
     ceiling: Option<u32>,
@@ -87,18 +87,14 @@ pub(crate) fn effective(
 
 /// Decide concurrency from the host, ledger, `hub_ceiling` and local ceiling. The estimate
 /// rises from the previous *effective* answer, one step at a time when a ceiling is lifted.
-pub(crate) fn decide(cfg: &Config, hub_ceiling: Option<u32>) -> Result<Decision> {
+pub fn decide(cfg: &Config, hub_ceiling: Option<u32>) -> Result<Decision> {
     decide_with(cfg, hub_ceiling, true)
 }
 
 /// Like [`decide`], but let the effective answer rise above the previous one only when
 /// `may_rise`. Pass false for changes between periods, so concurrency can fall at once but
 /// rises at most once per period, whichever term lifted.
-pub(crate) fn decide_with(
-    cfg: &Config,
-    hub_ceiling: Option<u32>,
-    may_rise: bool,
-) -> Result<Decision> {
+pub fn decide_with(cfg: &Config, hub_ceiling: Option<u32>, may_rise: bool) -> Result<Decision> {
     let ceiling = cfg
         .executor
         .schedule
@@ -171,7 +167,7 @@ fn held_below(want: u32, previous: Option<u32>, may_rise: bool) -> u32 {
 /// Write `decision` to the desired-concurrency file: it records this host's request and
 /// feeds `vk-runnerctl` for a root-managed runner. Also set `concurrent` directly when
 /// [`runner_config`] names a config this user owns.
-pub(crate) fn apply(cfg: &Config, decision: &Decision) -> Result<()> {
+pub fn apply(cfg: &Config, decision: &Decision) -> Result<()> {
     let Some(want) = decision.effective else {
         return Ok(());
     };
@@ -226,7 +222,7 @@ pub fn tune(cfg: &Config) -> Result<()> {
 }
 
 /// One line saying what the concurrency is and which term set it.
-pub(crate) fn describe(d: &Decision) -> String {
+pub fn describe(d: &Decision) -> String {
     let Some(want) = d.effective else {
         return "runner concurrency left alone: no budget and no ceiling".to_string();
     };

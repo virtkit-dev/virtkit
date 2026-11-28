@@ -1213,8 +1213,9 @@ the unoptimized development profile and is not a release artifact.
 
 ```text
 vk-core/         shared host/guest protocol and runtime helpers
-vk-driver/       the vk binary: its command line, vk dev, vk node, GitLab executor
+vk-driver/       the vk binary: its command line, vk dev, vk start/stop/delete
 vk-run/          vk run, image builds, Windows guests, the VM registry, host checks
+vk-node/         vk node and the GitLab executor's jobs, vk workloads
 vk-disk/         disk image formats: qcow2, ext4, GPT, ISO 9660, VMDK, initramfs
 vk-host/         host-side plumbing: subprocesses, priority, terminal, cache locks
 vk-config/       host configuration and the node's registry access

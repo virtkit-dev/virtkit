@@ -12,6 +12,7 @@ members = [
     "vk-vmm",
     "vk-compose",
     "vk-run",
+    "vk-node",
     "vk-guest",
     "vk-agent",
     "vk-fs",
