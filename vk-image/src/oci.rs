@@ -314,7 +314,7 @@ pub async fn resolve_digest(reference: &str) -> Result<String> {
 
 /// Pin `reference` to `digest` and drop its tag. Fetch digest-keyed content by that digest
 /// because a tag can change after resolution.
-pub(crate) fn pinned_ref(reference: &str, digest: &str) -> Result<String> {
+pub fn pinned_ref(reference: &str, digest: &str) -> Result<String> {
     let parsed: Reference = reference
         .parse()
         .with_context(|| format!("parsing OCI reference {reference:?}"))?;
@@ -537,7 +537,7 @@ const LAYER_DOWNLOADS: usize = 4;
 /// scratch file in `scratch_dir`), plus the layer count. The caller picks the output
 /// form: `finish` to a tar file, or `finish_to` a writer to stream with no
 /// intermediate tar.
-pub(crate) async fn pull_merged(
+pub async fn pull_merged(
     reference: &str,
     creds: &Creds,
     scratch_dir: &Path,
@@ -634,7 +634,7 @@ struct Entry {
 /// opaque dirs. Shared by the registry path (`pull_flatten`) and the local-archive
 /// path (`mkoci`); `apply_layer` is reader-generic so callers feed it either an
 /// in-memory layer slice or a seeked file range over an OCI tar.
-pub(crate) struct Merger {
+pub struct Merger {
     entries: BTreeMap<String, Entry>,
     blob: std::fs::File,
     off: u64,
@@ -644,7 +644,7 @@ impl Merger {
     /// `blob` is the spill file for regular-file data: it must be open read+write
     /// (apply_layer appends, finish seeks back to read) — e.g. a `scratch()` file,
     /// which no aborted run can leak.
-    pub(crate) fn new(blob: std::fs::File) -> Merger {
+    pub fn new(blob: std::fs::File) -> Merger {
         Merger {
             entries: BTreeMap::new(),
             blob,
@@ -654,7 +654,7 @@ impl Merger {
 
     /// Apply one layer: collect its entries + whiteouts, remove whited-out paths
     /// from the accumulated set, then merge this layer's entries (override).
-    pub(crate) fn apply_layer(&mut self, reader: impl Read, media_type: &str) -> Result<()> {
+    pub fn apply_layer(&mut self, reader: impl Read, media_type: &str) -> Result<()> {
         let reader: Box<dyn Read> = if media_type.contains("gzip") {
             Box::new(GzDecoder::new(reader))
         } else {
@@ -722,18 +722,18 @@ impl Merger {
 
     /// Total file-content bytes accumulated in the spill (an upper bound on the
     /// rootfs data size, for sizing a streamed ext4).
-    pub(crate) fn data_bytes(&self) -> u64 {
+    pub fn data_bytes(&self) -> u64 {
         self.off
     }
 
     /// Number of merged entries (files + dirs + links), for sizing the inode table.
-    pub(crate) fn entry_count(&self) -> usize {
+    pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
 
     /// Write the merged set as a single rootfs tar to `out_tar`; returns the entry
     /// count.
-    pub(crate) fn finish(self, out_tar: &Path) -> Result<usize> {
+    pub fn finish(self, out_tar: &Path) -> Result<usize> {
         let file = std::fs::File::create(out_tar)
             .with_context(|| format!("creating {}", out_tar.display()))?;
         self.finish_to(file)
@@ -742,7 +742,7 @@ impl Merger {
     /// Write the merged set as a single rootfs tar to any writer; returns the entry
     /// count. Lets the caller stream the flattened rootfs straight into the ext4
     /// builder (via a pipe) instead of materialising an intermediate tar file.
-    pub(crate) fn finish_to<W: Write>(mut self, w: W) -> Result<usize> {
+    pub fn finish_to<W: Write>(mut self, w: W) -> Result<usize> {
         let mut builder = tar::Builder::new(w);
         let n = self.entries.len();
         // BTreeMap iterates in path order, so parents precede children

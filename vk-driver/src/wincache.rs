@@ -795,7 +795,7 @@ mod tests {
         }
         let tmp = std::env::temp_dir().join(format!("vk-wincache-http-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let rg = crate::registry::tests::served_store(&tmp.join("store"));
+        let rg = crate::registry::testutil::served_store(&tmp.join("store"));
         round_trip(&rg, &tmp, true);
     }
 
@@ -1080,7 +1080,7 @@ mod tests {
         crate::registry::write_vk_ro_img(
             &staged.join(PULLED_DISK),
             4096,
-            crate::registry::VK_RO_IMG_LAYOUT_FLAT,
+            vk_disk::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
             &chunks,
             &[crate::registry::LazyChunk {
                 offset: 0,

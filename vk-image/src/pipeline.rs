@@ -651,7 +651,7 @@ mod tests {
         let dir = tmpdir("publish");
         let store = dir.join("store");
         let c = Config {
-            registry: Some(crate::registry::tests::served_store(&store)),
+            registry: Some(crate::registry::testutil::served_store(&store)),
             ..Default::default()
         };
         let own = job(Some("ci-pipeline/gl/42/7"));
@@ -709,7 +709,7 @@ mod tests {
         let dir = tmpdir("resolve");
         let store = dir.join("store");
         let c = Config {
-            registry: Some(crate::registry::tests::served_store(&store)),
+            registry: Some(crate::registry::testutil::served_store(&store)),
             ..Default::default()
         };
         let state = dir.join("state");
@@ -796,7 +796,7 @@ mod tests {
         let dir = tmpdir("order");
         let store = dir.join("store");
         let c = Config {
-            registry: Some(crate::registry::tests::served_store(&store)),
+            registry: Some(crate::registry::testutil::served_store(&store)),
             ..Default::default()
         };
         // A directory where the `current` tag file goes, so the store cannot write it.
@@ -818,7 +818,7 @@ mod tests {
             let auth = vk_registry::auth::Auth::Bearer {
                 token: token.into(),
             };
-            let url = crate::registry::tests::serve_store(store.clone(), auth);
+            let url = crate::registry::testutil::serve_store(store.clone(), auth);
             Config {
                 registry: Some(crate::config::Registry::for_share(
                     url,

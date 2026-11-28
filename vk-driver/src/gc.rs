@@ -1066,7 +1066,7 @@ mod tests {
     /// a 404 over S3, and a fresh key stays readable. This applies to tag-backed S3 areas.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_shared_cache_loses_its_unused_s3_objects() {
-        use crate::sharedcache::tests::{ask, request};
+        use crate::sharedcache::testutil::{ask, request};
         let _ = rustls::crypto::ring::default_provider().install_default();
         let tmp = crate::testtmp::Scratch::dir("gc-shared-cache-s3");
         let dir = tmp.join("shared-cache");

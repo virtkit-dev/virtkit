@@ -1,0 +1,53 @@
+[package]
+name = "vk-image"
+description = "vk's images and the registries, stores and proxy they come through"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Served registries and proxy requests (`registry::testutil`, `sharedcache::testutil`), and the
+# configured cache destination (`CacheDest::configured`), for vk-driver's tests.
+test-util = []
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+fastcdc.workspace = true
+flate2.workspace = true
+futures.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+oci-client.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "fs", "sync"] }
+tokio-util = { workspace = true, features = ["io-util"] }
+tower-service.workspace = true
+zstd.workspace = true
+vk-accounting = { path = "../vk-accounting" }
+vk-config = { path = "../vk-config" }
+vk-core = { path = "../vk-core" }
+vk-disk = { path = "../vk-disk" }
+vk-fs = { path = "../vk-fs" }
+vk-host = { path = "../vk-host" }
+vk-hub-proto = { path = "../vk-hub-proto" }
+vk-peer = { path = "../vk-peer" }
+vk-registry = { path = "../vk-registry" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+toml.workspace = true
+vk-config = { path = "../vk-config", features = ["test-util"] }
+vk-host = { path = "../vk-host", features = ["test-util"] }
+vk-testchild = { path = "../vk-testchild" }
+vk-testtmp = { path = "../vk-testtmp" }

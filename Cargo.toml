@@ -7,6 +7,7 @@ members = [
     "vk-host",
     "vk-accounting",
     "vk-config",
+    "vk-image",
     "vk-guest",
     "vk-agent",
     "vk-fs",

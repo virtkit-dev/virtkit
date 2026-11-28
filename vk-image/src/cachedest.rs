@@ -93,7 +93,7 @@ impl CacheDest {
     }
 
     /// The configured destination, for a test that knows the build took it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn configured(&self) -> &CacheOpts {
         match self {
             CacheDest::Configured(cache) => cache,

@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 23 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 24 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -56,6 +56,9 @@ The edition 2024 workspace in `Cargo.toml` has 23 members, including the benchma
 - **`vk-config/`** — loads one host configuration file from the CLI, environment, user or system
   location (`--config`, `$VIRTKIT_CONFIG`). The driver supplies an enrolled node's defaults.
   The loaded registry settings carry the node's access to the registry named by its hub.
+- **`vk-image/`** — manages registry and local image bundles, the host image cache, OCI pulls
+  without Docker, and build cache destinations. It provides the guest registry proxy at
+  `registry.vk` and lends shared caches to guests.
 - **`vk-accounting/`** — what `vk-driver`'s work costs the host and where it may run: CPU,
   memory and disk usage, NUMA placement, CI job admission against the host's memory and
   disk, the shared checkout cache, the external sites jobs reach, the timing breakdown, and

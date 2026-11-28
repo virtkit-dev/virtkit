@@ -360,7 +360,7 @@ enum Route {
 
 /// A `[docker]` section a pull is routed through, whose credential it sends: its `repo` and
 /// whether it is plain HTTP.
-pub(crate) struct Via<'a> {
+pub struct Via<'a> {
     pub repo: &'a str,
     pub insecure: bool,
 }
@@ -368,7 +368,7 @@ pub(crate) struct Via<'a> {
 /// The repository a job's `image:` is pulled from as `<host>/<path>`, tag and digest dropped,
 /// and the `[docker]` repo or mirror routing it there. A ref nothing routes, or routing
 /// refuses, is returned as written with no section.
-pub(crate) fn routed_repository<'a>(cfg: &'a Config, image: &str) -> (String, Option<Via<'a>>) {
+pub fn routed_repository<'a>(cfg: &'a Config, image: &str) -> (String, Option<Via<'a>>) {
     let (full, via) = match cfg.docker.as_ref().map(|dk| (dk, route(dk, image))) {
         Some((dk, Ok(Route::Repo { full, .. }))) => {
             let via = dk.repo.as_deref().map(|repo| Via {

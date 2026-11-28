@@ -13,11 +13,11 @@ use crate::config::Registry;
 use crate::registry::RawFile;
 
 /// The repository holding every file put under its sha256 hex as the tag.
-pub(crate) const BY_DIGEST: &str = "files/sha256";
+pub const BY_DIGEST: &str = "files/sha256";
 
 /// How long the registry keeps a file put (`vk-registry gc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PutRetention {
+pub enum PutRetention {
     /// While it gets used: dropped once unused for the gc's retention window.
     Idle,
     /// For this long after the put, used or not.
@@ -52,7 +52,7 @@ impl PutRetention {
 }
 
 /// `30m`, `12h`, `7d`, or a bare number of seconds.
-pub(crate) fn parse_ttl(text: &str) -> Result<Duration> {
+pub fn parse_ttl(text: &str) -> Result<Duration> {
     let (digits, unit) = text.split_at(
         text.find(|c: char| !c.is_ascii_digit())
             .unwrap_or(text.len()),
@@ -76,7 +76,7 @@ pub(crate) fn parse_ttl(text: &str) -> Result<Duration> {
 
 /// The repository and tag a file reference names: `sha256:<hex>` for [`BY_DIGEST`], or a
 /// `files/` path, `[files/]<dir>/<name>`.
-pub(crate) fn parse_ref(text: &str) -> Result<(String, String)> {
+pub fn parse_ref(text: &str) -> Result<(String, String)> {
     if let Some(hex) = text.strip_prefix("sha256:") {
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("{text:?}: a digest is sha256: and 64 hex digits");
@@ -112,7 +112,7 @@ fn check_name(repo: &str, tag: &str) -> Result<()> {
 /// name>`. Every name is checked before the file is read, so a put that the registry would
 /// refuse fails before it hashes or uploads anything. Returns its sha256 hex and the
 /// references it can be fetched by.
-pub(crate) fn put(
+pub fn put(
     rg: &Registry,
     path: &Path,
     dir: Option<&str>,
@@ -167,7 +167,7 @@ fn locate(rg: &Registry, repo: &str, tag: &str) -> Result<Option<RawFile>> {
 }
 
 /// Where [`get`] writes the file it fetches.
-pub(crate) enum Dest<'a> {
+pub enum Dest<'a> {
     /// This path, replacing whatever is there.
     File(&'a Path),
     /// This directory, under the file's name — the one the reference gives, or for a digest
@@ -178,11 +178,7 @@ pub(crate) enum Dest<'a> {
 
 /// Fetch the file `reference` names ([`parse_ref`]) to `dest`. `None` when the registry has
 /// no such file.
-pub(crate) fn get(
-    rg: &Registry,
-    reference: &str,
-    dest: Dest,
-) -> Result<Option<(RawFile, PathBuf)>> {
+pub fn get(rg: &Registry, reference: &str, dest: Dest) -> Result<Option<(RawFile, PathBuf)>> {
     let (repo, tag) = parse_ref(reference)?;
     let Some(file) = locate(rg, &repo, &tag)? else {
         return Ok(None);
@@ -208,7 +204,7 @@ pub(crate) fn get(
 
 /// Fetch the file whose sha256 is `sha256` to `dest`, replacing what is there: `false` when
 /// the registry has none.
-pub(crate) fn fetch(rg: &Registry, sha256: &str, dest: &Path) -> Result<bool> {
+pub fn fetch(rg: &Registry, sha256: &str, dest: &Path) -> Result<bool> {
     let Some(file) = locate(rg, BY_DIGEST, sha256)? else {
         return Ok(false);
     };
@@ -218,7 +214,7 @@ pub(crate) fn fetch(rg: &Registry, sha256: &str, dest: &Path) -> Result<bool> {
 
 /// Whether the registry holds the file whose sha256 is `sha256`. Asking counts as a use,
 /// so it keeps an idle file from expiring.
-pub(crate) fn exists(rg: &Registry, sha256: &str) -> bool {
+pub fn exists(rg: &Registry, sha256: &str) -> bool {
     crate::registry::exists(rg, BY_DIGEST, sha256)
 }
 

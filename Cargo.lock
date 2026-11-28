@@ -4241,6 +4241,7 @@ dependencies = [
  "vk-guest",
  "vk-host",
  "vk-hub-proto",
+ "vk-image",
  "vk-peer",
  "vk-registry",
  "vk-runnerctl",
@@ -4357,6 +4358,45 @@ version = "0.118.2"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "vk-image"
+version = "0.118.2"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "fastcdc",
+ "flate2",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "oci-client",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tower-service",
+ "vk-accounting",
+ "vk-config",
+ "vk-core",
+ "vk-disk",
+ "vk-fs",
+ "vk-host",
+ "vk-hub-proto",
+ "vk-peer",
+ "vk-registry",
+ "vk-testchild",
+ "vk-testtmp",
+ "zstd",
 ]
 
 [[package]]

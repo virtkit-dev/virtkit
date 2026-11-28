@@ -351,8 +351,45 @@ fn token() -> Result<String> {
     Ok(token)
 }
 
+/// Requests through a proxy, for tests here and in vk-driver.
+#[cfg(any(test, feature = "test-util"))]
+pub mod testutil {
+    /// Dial `socket` once and send `req`, an HTTP/1.1 request closing its connection; return
+    /// the status and the whole response.
+    pub async fn ask(socket: &crate::regproxy::ProxySocket, req: String) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = crate::regproxy::connect(
+            socket,
+            crate::regproxy::euid(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        conn.read_to_end(&mut out).await.unwrap();
+        let out = String::from_utf8_lossy(&out).into_owned();
+        let status = out
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("no status in {out:?}"));
+        (status, out)
+    }
+
+    /// An HTTP/1.1 request to `registry.vk` that closes its connection.
+    pub fn request(method: &str, target: &str, headers: &str, body: &str) -> String {
+        format!(
+            "{method} {target} HTTP/1.1\r\nhost: registry.vk\r\nconnection: close\r\n\
+             content-length: {}\r\n{headers}\r\n{body}",
+            body.len()
+        )
+    }
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
+    use super::testutil::*;
     use super::*;
 
     #[test]
@@ -528,37 +565,6 @@ pub(crate) mod tests {
         .unwrap();
         let (status, ping) = ask(&socket, request("GET", "/v2/", "", "")).await;
         assert_eq!(status, 200, "{ping}");
-    }
-
-    /// Dial `socket` once and send `req`, an HTTP/1.1 request closing its connection; return
-    /// the status and the whole response.
-    pub(crate) async fn ask(socket: &crate::regproxy::ProxySocket, req: String) -> (u16, String) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut conn = crate::regproxy::connect(
-            socket,
-            crate::regproxy::euid(),
-            std::time::Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        conn.write_all(req.as_bytes()).await.unwrap();
-        let mut out = Vec::new();
-        conn.read_to_end(&mut out).await.unwrap();
-        let out = String::from_utf8_lossy(&out).into_owned();
-        let status = out
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| panic!("no status in {out:?}"));
-        (status, out)
-    }
-
-    pub(crate) fn request(method: &str, target: &str, headers: &str, body: &str) -> String {
-        format!(
-            "{method} {target} HTTP/1.1\r\nhost: registry.vk\r\nconnection: close\r\n\
-             content-length: {}\r\n{headers}\r\n{body}",
-            body.len()
-        )
     }
 
     /// What a run with areas sets up, short of a guest: two of them over one store, each its

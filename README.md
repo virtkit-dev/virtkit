@@ -1217,6 +1217,7 @@ vk-driver/       host driver, builder, VMM, networking, compose, and GitLab exec
 vk-disk/         disk image formats: qcow2, ext4, GPT, ISO 9660, VMDK, initramfs
 vk-host/         host-side plumbing: subprocesses, priority, terminal, cache locks
 vk-config/       host configuration and the node's registry access
+vk-image/        images, the registries and stores they come from, the registry proxy
 vk-accounting/   host usage, NUMA placement, job admission, atop recordings
 vk-guest/        qemu-ga and Windows exec over it, the filtered ssh-agent forward
 vk-agent/        guest PID 1 and exec server

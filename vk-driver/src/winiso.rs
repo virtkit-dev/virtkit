@@ -1804,7 +1804,7 @@ mod tests {
         let auth = vk_registry::auth::Auth::Bearer {
             token: "vkt_media.x".into(),
         };
-        let url = crate::registry::tests::serve_store(store, auth);
+        let url = crate::registry::testutil::serve_store(store, auth);
         let cfg = crate::config::Config {
             registry: Some(crate::config::Registry::for_share(
                 format!("{url}/node"),

@@ -1033,7 +1033,7 @@ mod tests {
 
         // A lazy manifest is a chunk view, not a disk, and must not fall back to raw.
         let lazy = dir.join("view.vk_ro_img");
-        let mut bytes = crate::registry::VK_RO_IMG_MAGIC.to_vec();
+        let mut bytes = vk_disk::vk_ro_img::VK_RO_IMG_MAGIC.to_vec();
         bytes.extend_from_slice(&[0u8; 64]);
         std::fs::write(&lazy, bytes).unwrap();
         let err = Disk::for_image(lazy, false)

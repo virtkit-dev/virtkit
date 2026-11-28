@@ -74,7 +74,7 @@ pub fn resolve_ref(cfg: &Config, state_dir: &Path, image_ref: &str) -> Result<Re
 }
 
 /// Resolve a supported bundle. The host supplies its kernel and agent at boot.
-pub(crate) fn resolved_from_dir(dir: &Path, _kind: BootKind) -> ResolvedImage {
+pub fn resolved_from_dir(dir: &Path, _kind: BootKind) -> ResolvedImage {
     let config = std::fs::read(dir.join("runner.ext4.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
@@ -85,7 +85,7 @@ pub(crate) fn resolved_from_dir(dir: &Path, _kind: BootKind) -> ResolvedImage {
 }
 
 /// Read the bundle marker. Missing and retired boot kinds are unsupported.
-pub(crate) fn read_boot_kind(dir: &Path) -> Option<BootKind> {
+pub fn read_boot_kind(dir: &Path) -> Option<BootKind> {
     parse_boot_kind(
         std::fs::read_to_string(dir.join("boot.kind"))
             .ok()
@@ -93,7 +93,7 @@ pub(crate) fn read_boot_kind(dir: &Path) -> Option<BootKind> {
     )
 }
 
-pub(crate) fn parse_boot_kind(marker: Option<&str>) -> Option<BootKind> {
+pub fn parse_boot_kind(marker: Option<&str>) -> Option<BootKind> {
     match marker.map(str::trim) {
         Some("generic-disk") => Some(BootKind::GenericDisk),
         _ => None,
@@ -102,20 +102,20 @@ pub(crate) fn parse_boot_kind(marker: Option<&str>) -> Option<BootKind> {
 
 /// The `boot.kind` marker string for a boot flavour (the value the registry
 /// config blob and the bundle marker record).
-pub(crate) fn boot_kind_tag(kind: BootKind) -> &'static str {
+pub fn boot_kind_tag(kind: BootKind) -> &'static str {
     match kind {
         BootKind::GenericDisk => "generic-disk",
     }
 }
 
-pub(crate) enum Reference {
+pub enum Reference {
     Tag(String),
     Digest(String),
 }
 
 /// `<name>[:tag|@sha256:<64 hex>]`; name and tag are restricted to one safe
 /// path component each (they end up in registry URLs and cache paths).
-pub(crate) fn parse_ref(s: &str) -> Result<(String, Reference)> {
+pub fn parse_ref(s: &str) -> Result<(String, Reference)> {
     let (name, reference) = if let Some((n, d)) = s.split_once('@') {
         (n, Reference::Digest(d.to_string()))
     } else if let Some((n, t)) = s.split_once(':') {
@@ -142,7 +142,7 @@ pub(crate) fn parse_ref(s: &str) -> Result<(String, Reference)> {
     Ok((name.to_string(), reference))
 }
 
-pub(crate) fn parse_digest(s: &str) -> Option<String> {
+pub fn parse_digest(s: &str) -> Option<String> {
     vk_registry::digest_hex(s).map(|_| s.to_string())
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn parse_digest(s: &str) -> Option<String> {
 /// before it names a file, a cache entry, a lease or a `.vk_ro_img` record. Anything else
 /// fails, never stripped or skipped: `sha256:sha256:<hex>` would otherwise name another
 /// image's cached chunk, and a `/` or `..` a file outside the cache.
-pub(crate) fn digest_hex(digest: &str) -> Result<&str> {
+pub fn digest_hex(digest: &str) -> Result<&str> {
     vk_registry::digest_hex(digest)
         .with_context(|| format!("digest {digest:?} is not sha256:<64 lowercase hex>"))
 }
@@ -170,7 +170,7 @@ fn pull_lock_addr(dir: &Path) -> std::io::Result<SocketAddr> {
 }
 
 /// A held pull lock. It answers waiters with `vk_host::jobid::job_identity()` until dropped.
-pub(crate) struct PullLock {
+pub struct PullLock {
     /// The activity set by [`PullLock::report`]. Declared before `_held` so it is withdrawn
     /// before the lock is let go.
     said: Option<crate::activity::Said>,
@@ -182,19 +182,14 @@ pub(crate) struct PullLock {
 impl PullLock {
     /// Tell the job's hub what is done under the lock, until it is released: for a caller
     /// whose cache, checked again under the lock, missed.
-    pub(crate) fn report(&mut self, activity: Activity) {
+    pub fn report(&mut self, activity: Activity) {
         self.said = Some(self.sink.say(activity));
     }
 }
 
 /// `verb` names the serialized operation in the wait message ("pull" for a registry/OCI
 /// fetch, "build" for a build-tier stage) — the lock itself is shared across both.
-pub(crate) fn acquire_pull_lock(
-    dir: &Path,
-    verb: &str,
-    name: &str,
-    digest: &str,
-) -> Result<PullLock> {
+pub fn acquire_pull_lock(dir: &Path, verb: &str, name: &str, digest: &str) -> Result<PullLock> {
     // Off a terminal (a job log) nothing else shows the wait is still on; a terminal has the
     // first line and the dashboard to come.
     let beat = vk_host::progress::plain_progress().then_some(vk_host::progress::HEARTBEAT);
@@ -356,14 +351,14 @@ fn pull_lock(held: hostlock::Held, sink: Arc<crate::activity::Sink>) -> PullLock
 /// Mark a resolved base as freshly used: ensure its `.inuse` lock file exists and bump the
 /// `.used` idle marker to now, so the idle GC never reclaims a base the executor is about to
 /// overlay. Called on every resolve (hit or miss). Best-effort.
-pub(crate) fn mark_used(dir: &Path) {
+pub fn mark_used(dir: &Path) {
     crate::cachelock::stamp(&dir.join(".inuse"), &dir.join(".used"));
 }
 
 /// The managed cache tiers under `state_dir`: pulled registry bundles, pulled docker
 /// images, and built `build:` stages. A base in any of these is reference-counted and
 /// idle-evicted; a baked `[local]` bundle or an ephemeral rootfs is not.
-pub(crate) fn cache_tiers(state_dir: &Path) -> [PathBuf; 3] {
+pub fn cache_tiers(state_dir: &Path) -> [PathBuf; 3] {
     [
         state_dir.join("registry"),
         state_dir.join("docker"),
@@ -377,7 +372,7 @@ pub(crate) fn cache_tiers(state_dir: &Path) -> [PathBuf; 3] {
 /// guard for as long as anything depends on the base — a live overlay over it, but equally a
 /// caller that resolved it and only boots it later: a base is reclaimable the instant nobody
 /// holds a reference, whatever a freshness check last said.
-pub(crate) fn acquire_use_lock_for(
+pub fn acquire_use_lock_for(
     state_dir: &Path,
     rootfs: &Path,
 ) -> Result<Option<crate::cachelock::Guard>> {
@@ -398,15 +393,15 @@ pub(crate) fn acquire_use_lock_for(
 
 /// What [`gc_idle`] or [`evict_for_room`] evicted.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Evicted {
-    pub(crate) bases: u64,
+pub struct Evicted {
+    pub bases: u64,
     /// Unreferenced registry chunk files, which only [`evict_for_room`] counts.
-    pub(crate) chunks: u64,
+    pub chunks: u64,
     /// The disk space they held.
-    pub(crate) bytes: u64,
+    pub bytes: u64,
     /// On a dry run of [`collect_idle`], the bases it would evict, for [`collect_chunks`] to
     /// count the chunks only they reference.
-    pub(crate) would_evict: Vec<PathBuf>,
+    pub would_evict: Vec<PathBuf>,
 }
 
 /// Evict every materialized base under `root` that no process is overlaying and that has
@@ -414,7 +409,7 @@ pub(crate) struct Evicted {
 /// Bases are found without following a symlink or leaving the tier root's filesystem, and
 /// removed through descriptors (see [`vk_fs::remove_tree_in`]): no symlink inside followed,
 /// nothing mounted inside entered, nothing another user owns removed. Best-effort.
-pub(crate) fn gc_idle(root: &Path, idle: std::time::Duration) -> Evicted {
+pub fn gc_idle(root: &Path, idle: std::time::Duration) -> Evicted {
     let evicted = collect_idle(root, idle, false);
     if evicted.bases > 0 {
         crate::quiet::note!(
@@ -431,7 +426,7 @@ pub(crate) fn gc_idle(root: &Path, idle: std::time::Duration) -> Evicted {
 /// base is judged under the same exclusive lock, then measured once the lock is let go, by the
 /// rule its removal counts by. Like a real pass, a dry one creates the `.inuse` sidecar of a
 /// base that has none, to lock it.
-pub(crate) fn collect_idle(root: &Path, idle: std::time::Duration, dry_run: bool) -> Evicted {
+pub fn collect_idle(root: &Path, idle: std::time::Duration, dry_run: bool) -> Evicted {
     let now = std::time::SystemTime::now();
     let mut evicted = Evicted::default();
     for base in base_dirs(root) {
@@ -459,7 +454,7 @@ pub(crate) fn collect_idle(root: &Path, idle: std::time::Duration, dry_run: bool
 
 /// Evict `base` with [`gc_idle`]'s locking and removal rules but no idle delay.
 /// Only unused entries are removed. Best-effort; removal failures are reported.
-pub(crate) fn evict_unused(base: &Path) {
+pub fn evict_unused(base: &Path) {
     let mut evicted = Evicted::default();
     crate::cachelock::try_reclaim(
         &base.join(".inuse"),
@@ -536,7 +531,7 @@ fn remove_base(base: &Path) -> Result<u64> {
 
 /// Run [`gc_idle`] on the job image tiers under `state_dir`: pulled `virtkit/` bundles,
 /// pulled docker images and built stages. Also remove chunks no bundle references.
-pub(crate) fn evict_idle_images(state_dir: &Path, idle: std::time::Duration) {
+pub fn evict_idle_images(state_dir: &Path, idle: std::time::Duration) {
     let registry = state_dir.join("registry");
     gc_idle(&registry, idle);
     sweep_chunks(&registry);
@@ -551,11 +546,11 @@ pub(crate) fn evict_idle_images(state_dir: &Path, idle: std::time::Duration) {
 /// `vm::prepare`, `vm::supervise`, `vm::plan_services`): moments apart in one process, but
 /// moments a host deep in swap can stretch, and a base caught in between must not go. Short
 /// against the hours an idle window runs to, so what pressure frees is still nearly everything.
-pub(crate) const EVICT_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+pub const EVICT_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The longest [`evict_for_room`] waits for the eviction ahead of it on the same state dir. On a
 /// node the wait holds up its session, heartbeats included, so it is short.
-pub(crate) const EVICT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const EVICT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A base [`evict_for_room`] may take, locked exclusively for as long as this lives: what was
 /// counted toward the room is what is still there to remove.
@@ -570,13 +565,13 @@ struct Candidate {
 /// freed. Below the need it was asked for, that is why it evicted nothing; `None` where it did
 /// not look, held up past its wait by the eviction ahead of it.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct ForRoom {
-    pub(crate) evicted: Evicted,
-    pub(crate) reach: Option<u64>,
+pub struct ForRoom {
+    pub evicted: Evicted,
+    pub reach: Option<u64>,
 }
 
 impl ForRoom {
-    pub(crate) fn reclaimed(&self) -> crate::admit::Reclaimed {
+    pub fn reclaimed(&self) -> crate::admit::Reclaimed {
         crate::admit::Reclaimed {
             freed: self.evicted.bytes,
             reach: self.reach,
@@ -599,7 +594,7 @@ impl ForRoom {
 /// share short. [`gc_idle`] takes no part in that lock. It needs none: both take a base only
 /// under its exclusive lock, so a base one of them holds the other passes over, and one gone
 /// before this scan is simply not counted.
-pub(crate) fn evict_for_room(
+pub fn evict_for_room(
     state_dir: &Path,
     idle: std::time::Duration,
     on: &Path,
@@ -792,7 +787,7 @@ fn removable_bytes(base: &Path) -> u64 {
 /// so the previous run is the best predictor of which bases it needs. Replace the note
 /// by rename; omit paths containing newlines because each line holds one path.
 /// Best-effort, like run history: losing the note costs a re-pull.
-pub(crate) fn remember_bases(dir: &Path, key: &Path, bases: &[PathBuf]) {
+pub fn remember_bases(dir: &Path, key: &Path, bases: &[PathBuf]) {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
     let Some(path) = crate::admit::under(dir, key) else {
@@ -834,7 +829,7 @@ pub(crate) fn remember_bases(dir: &Path, key: &Path, bases: &[PathBuf]) {
 
 /// What [`remember_bases`] last noted under `key`. Only ever a list of what to keep, so a note
 /// naming anything else costs nothing; only absolute paths are read back.
-pub(crate) fn remembered_bases(dir: &Path, key: &Path) -> Vec<PathBuf> {
+pub fn remembered_bases(dir: &Path, key: &Path) -> Vec<PathBuf> {
     let Some(text) = crate::admit::under(dir, key).and_then(|p| std::fs::read(p).ok()) else {
         return Vec::new();
     };
@@ -895,7 +890,7 @@ fn base_dirs(root: &Path) -> Vec<PathBuf> {
 /// [`sweep_orphaned_build_tmp`] reads, with the pull lock, to tell a dead dir from a live one.
 /// A SIGTERM or SIGINT that would end the process removes the dir first (see
 /// [`crate::termclean`]).
-pub(crate) struct TmpGuard<'a> {
+pub struct TmpGuard<'a> {
     path: &'a Path,
     /// `None` on a filesystem that cannot take the `flock`, where the pull lock alone holds.
     claim: Option<vk_fs::LockFile>,
@@ -908,7 +903,7 @@ impl<'a> TmpGuard<'a> {
     /// caller holds the pull lock of the dir `path` is promoted to, so whatever it removes is
     /// dead. On a filesystem that cannot take the claim (NFS, or no `flock` support), the dir
     /// goes unclaimed and the pull lock alone holds; one already claimed is an error.
-    pub(crate) fn create(path: &'a Path) -> Result<Self> {
+    pub fn create(path: &'a Path) -> Result<Self> {
         Self::create_locking(path, flock_nb)
     }
 
@@ -948,7 +943,7 @@ impl<'a> TmpGuard<'a> {
     /// removal disabled by `keep`, without `mem::forget` or `ManuallyDrop`. That destructor
     /// also unregisters the dir from removal on a signal, before the caller promotes it.
     #[must_use = "the claim is to be held until the dir is renamed away"]
-    pub(crate) fn keep(mut self) -> Option<vk_fs::LockFile> {
+    pub fn keep(mut self) -> Option<vk_fs::LockFile> {
         self.keep = true;
         self.claim.take()
     }
@@ -991,22 +986,22 @@ const TMP_SWEEP_DEPTH: usize = 64;
 /// starts or reads — a node reset, the node's first — name them, not every build's and job's.
 /// `vk gc` lists them in its summary instead ([`collect_orphaned_staging`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Leftovers {
+pub enum Leftovers {
     Name,
     Quiet,
 }
 
 /// What [`sweep_orphaned_build_tmp`] reclaimed and left.
 #[derive(Debug, Default)]
-pub(crate) struct Swept {
+pub struct Swept {
     /// Dead staging dirs removed.
-    pub(crate) dirs: u64,
+    pub dirs: u64,
     /// The disk space they held.
-    pub(crate) bytes: u64,
+    pub bytes: u64,
     /// Dead staging dirs another user owns, left for that user's own sweeps.
-    pub(crate) foreign: Vec<PathBuf>,
+    pub foreign: Vec<PathBuf>,
     /// What a removal left in place (a mount inside a staging dir) or failed on.
-    pub(crate) left: Vec<String>,
+    pub left: Vec<String>,
 }
 
 impl Swept {
@@ -1061,7 +1056,7 @@ impl Swept {
 /// walked and removed through descriptors (see [`vk_fs::remove_tree_in`]): a symlink is never
 /// followed, whether to a staging dir or out of one, and nothing mounted inside one is
 /// entered. Best-effort: what cannot be read is left for the next sweep.
-pub(crate) fn sweep_orphaned_build_tmp(root: &Path, leftovers: Leftovers) -> Swept {
+pub fn sweep_orphaned_build_tmp(root: &Path, leftovers: Leftovers) -> Swept {
     let swept = sweep_dead_tmp(root, DEAD_TMP_GRACE, false);
     swept.report(root, leftovers);
     swept
@@ -1069,7 +1064,7 @@ pub(crate) fn sweep_orphaned_build_tmp(root: &Path, leftovers: Leftovers) -> Swe
 
 /// [`sweep_orphaned_build_tmp`] on both tiers under `state_dir` that stage: built stages and
 /// pulled docker images.
-pub(crate) fn sweep_orphaned_staging(state_dir: &Path, leftovers: Leftovers) {
+pub fn sweep_orphaned_staging(state_dir: &Path, leftovers: Leftovers) {
     for tier in ["build", "docker"] {
         sweep_orphaned_build_tmp(&state_dir.join(tier), leftovers);
     }
@@ -1077,7 +1072,7 @@ pub(crate) fn sweep_orphaned_staging(state_dir: &Path, leftovers: Leftovers) {
 
 /// [`sweep_orphaned_build_tmp`] on the staging tier at `root` (`build/` or `docker/`), without
 /// the report. With `dry_run`, count the dead dirs it would remove and leave them.
-pub(crate) fn collect_orphaned_staging(root: &Path, dry_run: bool) -> Swept {
+pub fn collect_orphaned_staging(root: &Path, dry_run: bool) -> Swept {
     sweep_dead_tmp(root, DEAD_TMP_GRACE, dry_run)
 }
 
@@ -1241,7 +1236,7 @@ fn stat_in(dir: std::os::fd::BorrowedFd<'_>, name: &std::ffi::OsStr) -> Option<l
 
 /// When the open dir `dir` or an entry directly in it last changed: a build writing its image
 /// changes that file, not the dir. `None` when it cannot be read.
-pub(crate) fn last_changed(dir: &std::fs::File) -> Option<std::time::SystemTime> {
+pub fn last_changed(dir: &std::fs::File) -> Option<std::time::SystemTime> {
     use std::os::fd::AsFd;
 
     let at = |st: &libc::stat| {
@@ -1273,7 +1268,7 @@ fn holds_base(dir: &std::os::fd::OwnedFd) -> bool {
 /// bytes, since the name is the digest, so the hazard is not a mix but a truncation: one
 /// writer reopening the file empty under another's finished write lets that writer's rename
 /// publish a partial chunk. The pid separates processes, the counter the writes inside one.
-pub(crate) fn staging_chunk_name(hex: &str) -> String {
+pub fn staging_chunk_name(hex: &str) -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     format!(
         "{hex}.{}-{}.tmp",
@@ -1286,7 +1281,7 @@ pub(crate) fn staging_chunk_name(hex: &str) -> String {
 /// file will never be renamed into place. A name that does not carry a pid is from an older
 /// `vk` (or is not ours at all) and is reported as still live — never reclaiming someone
 /// else's in-flight write is worth leaving the odd stale file behind.
-pub(crate) fn staging_writer_is_gone(name: &str) -> bool {
+pub fn staging_writer_is_gone(name: &str) -> bool {
     name.strip_suffix(".tmp")
         .and_then(|rest| rest.rsplit_once('.'))
         .and_then(|(_hex, owner)| owner.split_once('-'))
@@ -1300,7 +1295,7 @@ pub(crate) fn staging_writer_is_gone(name: &str) -> bool {
 /// optimization shared across bundles, so once every bundle that used it has been evicted it
 /// is dead weight — this ties the deduped chunk store's lifetime to the idle-evicted bundles.
 /// Re-materializing a swept chunk just re-downloads it. Best-effort.
-pub(crate) fn sweep_chunks(registry_root: &Path) {
+pub fn sweep_chunks(registry_root: &Path) {
     let (dropped, _) = drop_unreferenced_chunks(registry_root);
     if dropped > 0 {
         println!("virtkit: swept {dropped} unreferenced cache chunk file(s)");
@@ -1310,11 +1305,7 @@ pub(crate) fn sweep_chunks(registry_root: &Path) {
 /// [`sweep_chunks`] without the report: the number of chunk files removed and the space they
 /// held. With `dry_run`, what it would remove, left in place, once the bases a dry
 /// [`collect_idle`] of the registry tier would evict (`would_evict`) are gone.
-pub(crate) fn collect_chunks(
-    registry_root: &Path,
-    dry_run: bool,
-    would_evict: &[PathBuf],
-) -> (u64, u64) {
+pub fn collect_chunks(registry_root: &Path, dry_run: bool, would_evict: &[PathBuf]) -> (u64, u64) {
     if !dry_run {
         let (dropped, bytes) = drop_unreferenced_chunks(registry_root);
         return (u64::try_from(dropped).unwrap_or(u64::MAX), bytes);

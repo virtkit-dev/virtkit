@@ -345,7 +345,7 @@ impl ProxySocket {
     const PREFIX: &str = "virtkit-regproxy-";
 
     /// A name with 128 bits of `/dev/urandom`.
-    pub(crate) fn random() -> Result<Self> {
+    pub fn random() -> Result<Self> {
         let name = format!(
             "{}{}{}",
             Self::PREFIX,

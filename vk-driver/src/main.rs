@@ -22,48 +22,37 @@ mod atop_attach;
 mod autogc;
 mod bootdisk;
 mod build;
-mod cachedest;
 mod check;
 mod compose;
 mod console;
 mod dev;
 mod dockerhash;
-mod dockerimg;
 mod egress_report;
 mod embed;
 mod ensure;
 mod executor;
 mod fdpressure;
-mod files;
 mod fullvm;
 mod gc;
 mod guestbuild;
 mod health;
-mod image;
 mod jobctx;
 mod libkrun_sys;
 mod lifecycle;
-mod local;
 mod manager;
 mod mkoci;
 mod names;
 mod net;
 mod node;
-mod oci;
 mod oomkills;
 mod ova;
-mod pipeline;
 mod publish;
-mod registry;
-mod regproxy;
 mod run;
 mod rundirs;
 mod schedule;
 mod services;
-mod sharedcache;
 mod shutdown;
 mod snapshot;
-mod source;
 mod sshclient;
 mod switch;
 #[cfg(test)]
@@ -87,6 +76,9 @@ mod winsvc;
 mod wintap;
 mod workloads;
 
+// Images, the registries and stores they come from, and the guests' registry proxy, reachable
+// as `crate::registry` and so on.
+use vk_image::{cachedest, files, image, oci, pipeline, registry, regproxy, sharedcache, source};
 // The host configuration and the node's registry access, reachable as `crate::config`.
 use vk_config::{config, registry_access};
 // Resource accounting and the atop recordings, reachable as `crate::usage` and so on.

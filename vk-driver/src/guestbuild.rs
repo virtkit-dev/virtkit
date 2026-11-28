@@ -1222,7 +1222,7 @@ mod tests {
         let store = dir.join("store");
         let cfg = Config {
             state_dir: Some(dir.join("state")),
-            registry: Some(crate::registry::tests::served_store(&store)),
+            registry: Some(crate::registry::testutil::served_store(&store)),
             ..Default::default()
         };
         let env = [("CUSTOM_ENV_CI_JOB_ID".to_string(), "11".to_string())];

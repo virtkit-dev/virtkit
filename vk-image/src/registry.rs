@@ -46,12 +46,12 @@ use vk_registry::{TRANSPARENT_ZSTD_HEADER, zstd_chunk_frame, zstd_with_size};
 // The `.vk_ro_img` manifest format and the chunk sizes live in vk-disk, which reads the
 // manifests back; the rest of vk-driver reaches them through here.
 use vk_disk::vk_ro_img::{CDC_AVG, CDC_MIN};
-pub(crate) use vk_disk::vk_ro_img::{
+pub use vk_disk::vk_ro_img::{
     CDC_MAX, LazyChunk, VK_RO_IMG_CODEC_RAW, VK_RO_IMG_CODEC_ZSTD, VK_RO_IMG_EXT,
     VK_RO_IMG_LAYOUT_STORE_ROOT, chunk_workers, write_vk_ro_img,
 };
 #[cfg(test)]
-pub(crate) use vk_disk::vk_ro_img::{VK_RO_IMG_LAYOUT_FLAT, VK_RO_IMG_MAGIC};
+use vk_disk::vk_ro_img::{VK_RO_IMG_LAYOUT_FLAT, VK_RO_IMG_MAGIC};
 
 mod chunks;
 use chunks::{ChunkGet, ChunkPool, ChunkTransport};
@@ -255,7 +255,7 @@ async fn inspect_async(rg: &Registry, name: &str, reference: &Reference) -> Resu
 /// (empty for its root), and `token`, when given, in place of its credential (a job's own
 /// content takes it [`crate::config::JobToken::required`]); without one, it keeps `rg`'s.
 /// `None` for a local store or a `repo` naming no host.
-pub(crate) fn at_path(
+pub fn at_path(
     rg: &Registry,
     path: &str,
     token: Option<crate::config::JobToken>,
@@ -295,7 +295,7 @@ async fn tag_digest(
 
 /// The digest `<name>:<tag>` names in `rg`, or `None` when the registry says it has no such
 /// tag.
-pub(crate) fn tag_digest_of(rg: &Registry, name: &str, tag: &str) -> Result<Option<String>> {
+pub fn tag_digest_of(rg: &Registry, name: &str, tag: &str) -> Result<Option<String>> {
     block_on(async {
         let (client, auth) = client(rg)?;
         tag_digest(&client, &auth, rg, name, tag).await
@@ -305,7 +305,7 @@ pub(crate) fn tag_digest_of(rg: &Registry, name: &str, tag: &str) -> Result<Opti
 /// Pull+cache the bundle `<name>:<tag>`, asking the registry for the tag even when the bundle
 /// is cached: reading a tag is what dates its last use there. `expect`, when given, must be
 /// the tag's digest. `Ok(None)` when the registry has no such tag.
-pub(crate) fn resolve_tag(
+pub fn resolve_tag(
     cfg: &Config,
     state_dir: &Path,
     rg: &Registry,
@@ -334,7 +334,7 @@ pub(crate) fn resolve_tag(
 /// changes; a concurrent push of the same `first` is the caller's to prevent. Returns the
 /// manifest digest; when `then` cannot be moved, the error names what `first` holds, which
 /// stays published.
-pub(crate) fn push_once_then_tag(
+pub fn push_once_then_tag(
     rg: &Registry,
     dir: &Path,
     name: &str,
@@ -672,26 +672,26 @@ pub fn try_pull_ext4_lazy(
 /// plain-progress heartbeat while the pull runs on another thread. `total` is 0 until the
 /// pull has its manifest.
 #[derive(Debug, Default)]
-pub(crate) struct TransferMeter {
+pub struct TransferMeter {
     done: AtomicU64,
     total: AtomicU64,
 }
 
 impl TransferMeter {
     /// Zero both figures, for a phase about to start a pull of its own.
-    pub(crate) fn reset(&self) {
+    pub fn reset(&self) {
         self.start(0);
     }
     /// A pull of `total` bytes is starting.
-    pub(crate) fn start(&self, total: u64) {
+    pub fn start(&self, total: u64) {
         self.total.store(total, Ordering::Relaxed);
         self.done.store(0, Ordering::Relaxed);
     }
-    pub(crate) fn add(&self, n: u64) {
+    pub fn add(&self, n: u64) {
         self.done.fetch_add(n, Ordering::Relaxed);
     }
     /// `(done, total)`.
-    pub(crate) fn get(&self) -> (u64, u64) {
+    pub fn get(&self) -> (u64, u64) {
         (
             self.done.load(Ordering::Relaxed),
             self.total.load(Ordering::Relaxed),
@@ -1824,7 +1824,7 @@ fn staging_tmp(bundle: &Path) -> PathBuf {
 /// HTTP client oci-client would build from the same settings — the CA added to the system
 /// roots, no timeouts, proxies from the environment — so that chunk downloads can negotiate
 /// zstd.
-pub(crate) fn client(rg: &Registry) -> Result<(oci_client::Client, RegistryAuth)> {
+pub fn client(rg: &Registry) -> Result<(oci_client::Client, RegistryAuth)> {
     let mut cfg = ClientConfig::default();
     if rg.insecure {
         cfg.protocol = ClientProtocol::Http;
@@ -1838,7 +1838,7 @@ pub(crate) fn client(rg: &Registry) -> Result<(oci_client::Client, RegistryAuth)
 }
 
 /// `<registry.repo>/<name>` parsed into an oci-client `Reference` at `tag`/`digest`.
-pub(crate) fn make_ref(rg: &Registry, name: &str, refr: &str) -> Result<OciReference> {
+pub fn make_ref(rg: &Registry, name: &str, refr: &str) -> Result<OciReference> {
     let whole = format!("{}/{name}:{refr}", rg.repo);
     whole
         .parse()
@@ -2270,7 +2270,7 @@ fn chunk_codec_dir(cache: &Path, codec: u8) -> PathBuf {
 }
 
 /// Both codec directories followed by the legacy flat cache.
-pub(crate) fn chunk_cache_dirs(cache: &Path) -> [PathBuf; 3] {
+pub fn chunk_cache_dirs(cache: &Path) -> [PathBuf; 3] {
     [
         chunk_codec_dir(cache, VK_RO_IMG_CODEC_ZSTD),
         chunk_codec_dir(cache, VK_RO_IMG_CODEC_RAW),
@@ -2701,7 +2701,7 @@ async fn pull_blob_to_file(
 
 /// [`pull_blob_to_file`] into `file`, already open: each attempt truncates and rewinds it,
 /// so the file is never reopened by path.
-pub(crate) async fn pull_blob_into(
+pub async fn pull_blob_into(
     client: &oci_client::Client,
     image: &OciReference,
     layer: &OciDescriptor,
@@ -2927,7 +2927,7 @@ where
 /// [`with_transfer_retry`] for callers outside this module with `anyhow` errors.
 /// The reqwest or oci-client error in the chain determines retries; without either,
 /// as with `bail!`, the error is final.
-pub(crate) async fn with_anyhow_retry<T, F, Fut>(what: &str, attempt: F) -> Result<T>
+pub async fn with_anyhow_retry<T, F, Fut>(what: &str, attempt: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -2938,7 +2938,7 @@ where
 /// [`with_transfer_retry`] for callers outside this module that send their own requests.
 /// Retry 503 and 429 responses as back-pressure. When the budget is exhausted, return
 /// the last response unchanged for the caller to forward.
-pub(crate) async fn with_request_retry<F, Fut>(
+pub async fn with_request_retry<F, Fut>(
     what: &str,
     attempt: F,
 ) -> reqwest::Result<reqwest::Response>
@@ -3026,7 +3026,7 @@ impl Transport for Unanswered {
 
 /// Whether [`with_transfer_retry`] retries `e`: a connection not made, cut or turned away,
 /// for a caller outside this module that resumes a transfer itself.
-pub(crate) fn transfer_retried(e: &reqwest::Error) -> bool {
+pub fn transfer_retried(e: &reqwest::Error) -> bool {
     e.retried()
 }
 
@@ -3196,7 +3196,7 @@ fn status_retry(status: u16) -> Retry {
 
 /// Convert back-pressure statuses to errors classified by [`Transport`], for callers
 /// that inspect statuses directly instead of using `error_for_status`.
-pub(crate) fn turned_away(resp: reqwest::Response) -> reqwest::Result<reqwest::Response> {
+pub fn turned_away(resp: reqwest::Response) -> reqwest::Result<reqwest::Response> {
     match status_retry(resp.status().as_u16()) {
         Retry::Pressure => resp.error_for_status(),
         _ => Ok(resp),
@@ -3405,7 +3405,7 @@ async fn authenticate(
 /// Pull `image`'s manifest with transport retries, authenticating first to retry a token
 /// registry's probe. oci-client drops a failed probe and sends the request anonymously,
 /// which the registry answers 401.
-pub(crate) async fn pull_image_manifest(
+pub async fn pull_image_manifest(
     client: &oci_client::Client,
     image: &OciReference,
     auth: &RegistryAuth,
@@ -3419,7 +3419,7 @@ pub(crate) async fn pull_image_manifest(
 
 /// [`pull_image_manifest`] with the image's config: the manifest, its digest and the config
 /// JSON.
-pub(crate) async fn pull_manifest_and_config(
+pub async fn pull_manifest_and_config(
     client: &oci_client::Client,
     image: &OciReference,
     auth: &RegistryAuth,
@@ -3611,14 +3611,14 @@ async fn detect_transparent_zstd(rg: &Registry, image: &OciReference) -> bool {
 
 /// Direct registry requests use rustls and the registry's optional PEM CA. The
 /// transparent-zstd blob push needs this client to set `Content-Encoding` per request.
-pub(crate) fn http_client(rg: &Registry) -> Result<reqwest::Client> {
+pub fn http_client(rg: &Registry) -> Result<reqwest::Client> {
     http_client_builder(rg)?
         .build()
         .context("building the registry HTTP client")
 }
 
 /// [`http_client`]'s builder, for a caller that adds settings of its own (timeouts).
-pub(crate) fn http_client_builder(rg: &Registry) -> Result<reqwest::ClientBuilder> {
+pub fn http_client_builder(rg: &Registry) -> Result<reqwest::ClientBuilder> {
     let mut b = reqwest::Client::builder();
     if let Some(ca) = &rg.ca_file {
         let pem = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
@@ -3935,7 +3935,7 @@ fn memo_pipeline(whose: Whose) -> Option<Option<String>> {
 
 /// The lock and failure-memo name of `repo:tag` in `rg`: `<rg's prefix>/<repo>:<tag>`, so a
 /// job token granted on that prefix covers it. Linux and Windows layers name theirs alike.
-pub(crate) fn lock_name(rg: &Registry, repo: &str, tag: &str) -> String {
+pub fn lock_name(rg: &Registry, repo: &str, tag: &str) -> String {
     match rg.base_url().map_or("", |(_, prefix)| prefix) {
         "" => format!("{repo}:{tag}"),
         prefix => format!("{prefix}/{repo}:{tag}"),
@@ -3984,7 +3984,7 @@ pub fn report_build_failure(rg: &Registry, key: &str, reason: &str) {
 /// The credential a request to a `[registry]` carries. One resolver ([`credential`]) for every
 /// client path (oci_client, raw HTTP, the lock API, the OCI client of [`crate::oci`]) so they
 /// all present the same one.
-pub(crate) enum Cred {
+pub enum Cred {
     None,
     Basic { user: String, pass: String },
     Bearer { token: String },
@@ -3992,7 +3992,7 @@ pub(crate) enum Cred {
 
 /// Whose credential [`credential`] chose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Whose {
+pub enum Whose {
     /// None: the request goes anonymously.
     Nobody,
     /// The section's own `token_file` or Basic pair.
@@ -4004,7 +4004,7 @@ pub(crate) enum Whose {
 }
 
 /// [`credential`]'s choice alone.
-pub(crate) fn cred(rg: &Registry) -> Result<Cred> {
+pub fn cred(rg: &Registry) -> Result<Cred> {
     credential(rg).map(|(cred, _)| cred)
 }
 
@@ -4020,7 +4020,7 @@ pub(crate) fn cred(rg: &Registry) -> Result<Cred> {
 /// Only expiry moves on to the next: a request the job's token is refused is never tried
 /// again with another. Called for each request, or each short-lived client, so a renewed
 /// node token is what the next one sends.
-pub(crate) fn credential(rg: &Registry) -> Result<(Cred, Whose)> {
+pub fn credential(rg: &Registry) -> Result<(Cred, Whose)> {
     if let Some(job) = &rg.job_token {
         if let Some(token) = job.live() {
             let token = token.to_string();
@@ -4043,7 +4043,7 @@ pub(crate) fn credential(rg: &Registry) -> Result<(Cred, Whose)> {
 /// The section's own credential, and nothing else: a static bearer token (`token_file`)
 /// takes precedence over Basic (`username` + `password_file`), else none. What a guest's
 /// proxy lends under `proxy_guests`, which must never be a job's or the node's token.
-pub(crate) fn own_cred(rg: &Registry) -> Result<Cred> {
+pub fn own_cred(rg: &Registry) -> Result<Cred> {
     if let Some(tf) = &rg.token_file {
         // A bearer token carries no meaningful surrounding whitespace, so trim both ends
         // (unlike a password below, which may legitimately begin with whitespace and is
@@ -4085,7 +4085,7 @@ impl Cred {
         }
     }
     /// Attach the credential to a raw reqwest request.
-    pub(crate) fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    pub fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
             Cred::None => req,
             Cred::Basic { user, pass } => req.basic_auth(user, Some(pass)),
@@ -5113,8 +5113,63 @@ mod local {
     }
 }
 
+/// Registries served for tests, here and in vk-driver.
+#[cfg(any(test, feature = "test-util"))]
+pub mod testutil {
+    use std::path::Path;
+
+    use crate::config::Registry;
+
+    /// A `vk-registry` on a loopback port, served from its own thread and runtime so the
+    /// blocking `push` can drive it — the same shape `vk-registry`'s own e2e tests use.
+    pub fn spawn_registry(state: std::sync::Arc<vk_registry::ServerState>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let l = tokio::net::TcpListener::from_std(listener).unwrap();
+                let _ = vk_registry::serve_on(l, state).await;
+            });
+        });
+        format!("{addr}")
+    }
+
+    /// A [`Registry`] reaching, over plain HTTP, a `vk-registry` serving the store at `root`
+    /// with no accounts.
+    pub fn served_store(root: &Path) -> Registry {
+        let store = std::sync::Arc::new(vk_registry::Store::new(root.to_path_buf()).unwrap());
+        let url = serve_store(store, vk_registry::auth::Auth::None);
+        Registry::for_share(url, true, None, String::new(), None, None, None)
+    }
+
+    /// A `vk-registry` serving `store` over plain HTTP, every request checked against `auth`.
+    /// Returns its `host:port`.
+    pub fn serve_store(
+        store: std::sync::Arc<vk_registry::Store>,
+        auth: vk_registry::auth::Auth,
+    ) -> String {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        spawn_registry(std::sync::Arc::new(vk_registry::ServerState {
+            store,
+            upstreams: vec![],
+            locks: vk_registry::lock::LockManager::new(),
+            auth: vk_registry::Authenticator::Shared(auth),
+            tls: None,
+            s3: false,
+            tokens: Default::default(),
+            handover: Default::default(),
+        }))
+    }
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
+    use super::testutil::*;
     use super::*;
     use vk_registry::ZSTD_LEVEL;
 
@@ -6893,52 +6948,6 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("connection reset"));
         assert_eq!(*seen.lock().unwrap(), vec![false], "no retry");
-    }
-
-    /// A `vk-registry` on a loopback port, served from its own thread and runtime so the
-    /// blocking `push` below can drive it — the same shape `vk-registry`'s own e2e tests use.
-    pub(crate) fn spawn_registry(state: std::sync::Arc<vk_registry::ServerState>) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                let l = tokio::net::TcpListener::from_std(listener).unwrap();
-                let _ = vk_registry::serve_on(l, state).await;
-            });
-        });
-        format!("{addr}")
-    }
-
-    /// A [`Registry`] reaching, over plain HTTP, a `vk-registry` serving the store at `root`
-    /// with no accounts.
-    pub(crate) fn served_store(root: &Path) -> Registry {
-        let store = std::sync::Arc::new(vk_registry::Store::new(root.to_path_buf()).unwrap());
-        let url = serve_store(store, vk_registry::auth::Auth::None);
-        Registry::for_share(url, true, None, String::new(), None, None, None)
-    }
-
-    /// A `vk-registry` serving `store` over plain HTTP, every request checked against `auth`.
-    /// Returns its `host:port`.
-    pub(crate) fn serve_store(
-        store: std::sync::Arc<vk_registry::Store>,
-        auth: vk_registry::auth::Auth,
-    ) -> String {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        spawn_registry(std::sync::Arc::new(vk_registry::ServerState {
-            store,
-            upstreams: vec![],
-            locks: vk_registry::lock::LockManager::new(),
-            auth: vk_registry::Authenticator::Shared(auth),
-            tls: None,
-            s3: false,
-            tokens: Default::default(),
-            handover: Default::default(),
-        }))
     }
 
     fn retry_tmpdir(tag: &str) -> std::path::PathBuf {
