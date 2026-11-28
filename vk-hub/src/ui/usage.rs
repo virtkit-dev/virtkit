@@ -417,19 +417,19 @@ pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inve
         h.raw("<p class=\"empty\">Usage history is unavailable.</p></section>");
         return;
     };
-    if rows.is_empty() {
+    if !rows.iter().any(|(_, _, b)| b.measured()) {
         h.raw("<p class=\"empty\">No usage recorded in the ")
             .text(range.heading().to_lowercase())
             .raw(".</p></section>");
         return;
     }
     // Points sum the rows of `width` minutes each, on multiples of it, so they keep their
-    // periods as the range moves on; each spans its rows' first start to last end.
+    // periods as the range moves on; each spans its measured rows' first start to last end.
     let first = span.from - span.from % width;
     let count = span.to.saturating_sub(first).div_ceil(width).max(1) as usize;
     let mut points = vec![Bucket::default(); count];
     let mut spans: Vec<Option<(u32, u32)>> = vec![None; count];
-    for (start, len, bucket) in rows.iter() {
+    for (start, len, bucket) in rows.iter().filter(|(_, _, b)| b.measured()) {
         let i = (start.saturating_sub(first) / width) as usize;
         if let (Some(p), Some(s)) = (points.get_mut(i), spans.get_mut(i)) {
             p.absorb(bucket);

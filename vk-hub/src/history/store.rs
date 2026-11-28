@@ -23,7 +23,7 @@ use redb::{
     WriteTransaction,
 };
 
-use super::bucket::Bucket;
+use super::bucket::{Bucket, MAX_STANDINGS};
 
 /// Key: node ID. Value: its number in the file, and the last minute since the epoch written
 /// for it.
@@ -293,15 +293,25 @@ impl Store {
             let mut at = start - start % t.minutes;
             while at < end {
                 if let Some(row) = table.get((at, node))?
-                    && let Some(bucket) = Bucket::decode(row.value())
+                    && let Some(parts) = Bucket::decode_parts(row.value())
                 {
-                    out.push((at, t.minutes, bucket));
+                    out.push((at, t.minutes, whole(&parts)));
                 }
                 at += t.minutes;
             }
             start = start.max(end);
         }
         Ok(out)
+    }
+
+    /// The parts of node `node_id`'s row of `tier` at `start`.
+    #[cfg(test)]
+    pub(crate) fn parts(&self, node_id: &str, tier: &Tier, start: u32) -> Vec<Bucket> {
+        let txn = self.db.begin_read().unwrap();
+        let node = txn.open_table(NODES).unwrap().get(node_id).unwrap().unwrap().value().0;
+        let table = txn.open_table(tier.table).unwrap();
+        let row = table.get((start, node)).unwrap().unwrap();
+        Bucket::decode_parts(row.value()).unwrap()
     }
 
     /// Node `node_id`'s buckets of `tier` that start from minute `from` and before `to`, with
@@ -323,13 +333,57 @@ impl Store {
         let mut start = from.next_multiple_of(tier.minutes);
         while start < to {
             if let Some(row) = table.get((start, node))?
-                && let Some(bucket) = Bucket::decode(row.value())
+                && let Some(parts) = Bucket::decode_parts(row.value())
             {
-                out.push((start, bucket));
+                out.push((start, whole(&parts)));
             }
             start += tier.minutes;
         }
         Ok(out)
+    }
+}
+
+/// One bucket of `parts`.
+fn whole(parts: &[Bucket]) -> Bucket {
+    let mut sum = Bucket::default();
+    for p in parts {
+        sum.absorb(p);
+    }
+    sum
+}
+
+/// Add `part` into the part of `parts` of its set of pools: a bucket without a standing into
+/// the one without, and past [`MAX_STANDINGS`] sets, into the one of no pool's.
+fn add_part(parts: &mut Vec<Bucket>, part: &Bucket) {
+    let pools = |b: &Bucket| b.standing.as_ref().map(|s| s.pools.clone());
+    let key = pools(part);
+    let sets = parts
+        .iter()
+        .filter(|p| matches!(pools(p), Some(Some(_))))
+        .count();
+    let key = match key {
+        Some(Some(_)) if sets >= MAX_STANDINGS && !parts.iter().any(|p| pools(p) == key) => {
+            Some(None)
+        }
+        key => key,
+    };
+    let i = match parts.iter().position(|p| pools(p) == key) {
+        Some(i) => i,
+        None => {
+            parts.push(Bucket::default());
+            parts.len() - 1
+        }
+    };
+    parts[i].absorb(part);
+    // Each part has the latest CPU count and memory total, so the parts read whole in any
+    // order end with them.
+    for p in parts.iter_mut() {
+        p.cpus = part.cpus.or(p.cpus);
+        p.mem_total_mib = part.mem_total_mib.or(p.mem_total_mib);
+    }
+    // Time of sets no longer kept apart counts in no pool's.
+    if let (Some(None), Some(s)) = (key, parts[i].standing.as_mut()) {
+        s.pools = None;
     }
 }
 
@@ -416,11 +470,12 @@ fn fill(
         if start + width > complete {
             break;
         }
-        let mut sums: BTreeMap<u32, Bucket> = BTreeMap::new();
+        // By node, a part for each set of pools.
+        let mut sums: BTreeMap<u32, Vec<Bucket>> = BTreeMap::new();
         for row in from.range((start, 0)..(start + width, 0))? {
             let (key, row) = row?;
             let (minute, node) = key.value();
-            let Some(bucket) = Bucket::decode(row.value()) else {
+            let Some(parts) = Bucket::decode_parts(row.value()) else {
                 eprintln!(
                     "vk-hub: warning: the usage history's {} row of node number {node} at \
                      minute {minute} is unreadable",
@@ -431,10 +486,13 @@ fn fill(
                 }
                 break 'periods;
             };
-            sums.entry(node).or_default().absorb(&bucket);
+            let sum = sums.entry(node).or_default();
+            for part in &parts {
+                add_part(sum, part);
+            }
         }
-        for (node, sum) in sums {
-            to.insert((start, node), sum.encode().as_slice())?;
+        for (node, parts) in sums {
+            to.insert((start, node), Bucket::encode_parts(&parts).as_slice())?;
         }
         start += width;
     }

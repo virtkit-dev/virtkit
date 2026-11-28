@@ -9,6 +9,12 @@
 //! file falls behind, a whole minute is dropped and shows as a gap, so neither heartbeats nor
 //! admission ever wait on the disk. A stop loses the minutes still open and those the thread
 //! has not written yet.
+//!
+//! Just after each minute ends the hub also reads where each enrolled node stands, from its
+//! row: its pools, its CPUs and whether it can take placed work, a change in the seconds the
+//! read takes counting for the whole minute. The minute's rows carry it, a
+//! silent node's too, so the fleet's history keeps the capacity and pools of the time,
+//! whatever changed since. A minute the hub could not read its nodes for has none.
 
 pub(crate) mod bucket;
 pub(crate) mod store;
@@ -23,7 +29,10 @@ use anyhow::Result;
 pub(crate) use bucket::Bucket;
 pub(crate) use store::{Batch, Store};
 
+use vk_hub_proto::Acquisition;
+
 use crate::server::{Hub, MISSED_HEARTBEATS};
+use crate::store::NodeRow;
 use crate::usage::Sample;
 
 const MINUTE_MS: u64 = 60_000;
@@ -57,6 +66,61 @@ struct Open {
     dropping: bool,
     /// Whether the thread writing the file has gone, reported once.
     gone: bool,
+    /// The nodes enrolled at the end of each minute still open that the hub read them for
+    /// ([`History::stand`]), by ID.
+    standings: BTreeMap<u32, HashMap<String, Enrolled>>,
+}
+
+/// What a node's row on the hub says of its place in the fleet.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Enrolled {
+    pub(crate) pools: Vec<String>,
+    /// Its CPUs, as its inventory gave them.
+    pub(crate) cpus: Option<u32>,
+    /// Whether it can take placed work, as far as its own state goes.
+    pub(crate) eligible: bool,
+    /// When it was enrolled, in milliseconds since the epoch.
+    pub(crate) since_ms: u64,
+}
+
+impl Enrolled {
+    /// What `row` says: it is eligible when its state lets it take placed work
+    /// ([`crate::jobs::takes_placed_work`]) and its acquisition runs.
+    pub(crate) fn of(row: &NodeRow) -> Enrolled {
+        let acquisition = (row.report.as_ref())
+            .and_then(|r| r.acquisition)
+            .or(row.desired.as_ref().map(|d| d.acquisition));
+        Enrolled {
+            pools: row.pools.clone(),
+            // A node that could not count its CPUs says 0.
+            cpus: (row.inventory.as_ref())
+                .map(|i| i.hardware.cpus)
+                .filter(|&n| n > 0),
+            eligible: crate::jobs::takes_placed_work(row) && acquisition != Some(Acquisition::Stop),
+            since_ms: row.enrolled_at.saturating_mul(1000),
+        }
+    }
+
+    /// Its standing over `minute`, whose usage is `bucket`, if it was enrolled by its end.
+    fn standing(&self, minute: u32, bucket: &Bucket) -> Option<bucket::Standing> {
+        let start = u64::from(minute) * MINUTE_MS;
+        let ms = (start + MINUTE_MS).checked_sub(self.since_ms.max(start))?;
+        let known_ms = if self.cpus.is_some() { ms } else { 0 };
+        let eligible_ms = if self.eligible { ms } else { 0 };
+        let eligible_core_ms = match (self.eligible, bucket.cpu) {
+            (true, Some(c)) => c.total,
+            _ => 0,
+        };
+        Some(bucket::Standing {
+            pools: Some(self.pools.clone()),
+            ms,
+            known_ms,
+            eligible_ms,
+            core_ms: ms * u64::from(self.cpus.unwrap_or(0)),
+            eligible_core_ms,
+        })
+        .filter(|s| s.ms > 0)
+    }
 }
 
 #[derive(Default)]
@@ -102,6 +166,7 @@ impl History {
                 first,
                 dropping: false,
                 gone: false,
+                standings: BTreeMap::new(),
             }),
             queue: tx,
         };
@@ -142,38 +207,73 @@ impl History {
         }
     }
 
+    /// Note the nodes `enrolled` at the end of `minute`, by ID: the standing of each when it
+    /// closes, a silent one's too. A minute the hub has not read them for has none.
+    pub(crate) fn stand(&self, minute: u32, enrolled: HashMap<String, Enrolled>) {
+        let mut open = self.lock();
+        if minute >= open.first {
+            open.standings.insert(minute, enrolled);
+        }
+        // Minutes not closed for long are dropped, not queued: their standings with them.
+        while open.standings.len() > QUEUE {
+            open.standings.pop_first();
+        }
+    }
+
     /// Close the minutes no sample can reach at `now_ms` any more, given samples arrive within
-    /// `grace` of their end, and queue those with buckets for the file, and the latest.
+    /// `grace` of their end, and queue those with buckets or standings for the file, and the
+    /// latest.
     pub(crate) fn close(&self, now_ms: u64, grace: Duration) {
         let grace = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
-        let mut open = self.lock();
         let end = minute_of(now_ms.saturating_sub(grace));
-        if end <= open.first {
-            return;
-        }
-        let mut batches: BTreeMap<u32, Batch> = BTreeMap::new();
-        for (id, node) in &mut open.nodes {
-            let later = node.buckets.split_off(&end);
-            for (minute, mut bucket) in std::mem::replace(&mut node.buckets, later) {
-                bucket.close_minute();
-                let batch = batches.entry(minute).or_insert_with(|| Batch {
-                    minute,
-                    rows: Vec::new(),
-                });
-                batch.rows.push((id.clone(), bucket));
+        // What closes is taken out under the lock, and standings added after it: a heartbeat
+        // adding its sample waits on neither.
+        let mut closed: BTreeMap<u32, BTreeMap<String, Bucket>> = BTreeMap::new();
+        let standings = {
+            let mut open = self.lock();
+            if end <= open.first {
+                return;
+            }
+            for (id, node) in &mut open.nodes {
+                let later = node.buckets.split_off(&end);
+                for (minute, bucket) in std::mem::replace(&mut node.buckets, later) {
+                    closed.entry(minute).or_default().insert(id.clone(), bucket);
+                }
+            }
+            // A node silent this long has no interval left to follow on from.
+            open.nodes.retain(|_, n| {
+                !n.buckets.is_empty() || n.end.is_some_and(|e| e.saturating_add(grace) >= now_ms)
+            });
+            open.first = end;
+            let later = open.standings.split_off(&end);
+            std::mem::replace(&mut open.standings, later)
+        };
+        for (minute, enrolled) in &standings {
+            let rows = closed.entry(*minute).or_default();
+            for id in enrolled.keys() {
+                rows.entry(id.clone()).or_default();
             }
         }
-        // A node silent this long has no interval left to follow on from.
-        open.nodes.retain(|_, n| {
-            !n.buckets.is_empty() || n.end.is_some_and(|e| e.saturating_add(grace) >= now_ms)
+        closed.entry(end - 1).or_default();
+        let batches = closed.into_iter().map(|(minute, rows)| {
+            let enrolled = standings.get(&minute);
+            let rows = rows
+                .into_iter()
+                .filter_map(|(id, mut bucket)| {
+                    bucket.close_minute();
+                    if let Some(e) = enrolled.and_then(|e| e.get(&id)) {
+                        bucket.standing = e.standing(minute, &bucket);
+                    }
+                    // Not enrolled yet by the minute's end, and silent.
+                    (bucket.measured() || bucket.standing.is_some()).then_some((id, bucket))
+                })
+                .collect();
+            Batch { minute, rows }
         });
-        batches.entry(end - 1).or_insert_with(|| Batch {
-            minute: end - 1,
-            rows: Vec::new(),
-        });
-        open.first = end;
+        let batches: Vec<Batch> = batches.collect();
+        let mut open = self.lock();
         let mut warnings = Vec::new();
-        for (_, batch) in batches {
+        for batch in batches {
             match self.queue.try_send(batch) {
                 Ok(()) => open.dropping = false,
                 Err(TrySendError::Full(batch)) => {
@@ -256,7 +356,8 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Close each minute as it can be, for as long as the hub has a history.
+/// Note where every node stands at the end of each minute, and close each minute as it can
+/// be, for as long as the hub has a history.
 pub(crate) async fn drive(hub: Arc<Hub>) {
     let Some(history) = hub.history.clone() else {
         return;
@@ -264,9 +365,24 @@ pub(crate) async fn drive(hub: Arc<Hub>) {
     let grace = hub.heartbeat * (MISSED_HEARTBEATS + 1);
     let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
     loop {
+        // At the end of each minute, where every node stands; once no sample can reach the
+        // minute any more and its standing is in, it closes.
         let now = now_ms();
-        let next = (now.saturating_sub(grace_ms) / MINUTE_MS + 1) * MINUTE_MS + grace_ms;
-        tokio::time::sleep(Duration::from_millis(next - now)).await;
+        let boundary = (now / MINUTE_MS + 1) * MINUTE_MS;
+        tokio::time::sleep(Duration::from_millis(boundary - now)).await;
+        let db = hub.db.clone();
+        match tokio::task::spawn_blocking(move || db.nodes()).await {
+            Ok(Ok(rows)) => history.stand(
+                minute_of(boundary) - 1,
+                rows.iter()
+                    .map(|(id, row)| (id.clone(), Enrolled::of(row)))
+                    .collect(),
+            ),
+            Ok(Err(e)) => eprintln!("vk-hub: warning: reading the nodes for their usage: {e:#}"),
+            Err(e) => eprintln!("vk-hub: warning: reading the nodes for their usage: {e}"),
+        }
+        let close = boundary + grace_ms;
+        tokio::time::sleep(Duration::from_millis(close.saturating_sub(now_ms()))).await;
         history.close(now_ms(), grace);
     }
 }

@@ -111,8 +111,12 @@ fn a_sample_across_a_minute_is_shared_in_proportion() {
         (mem.ms, mem.used, mem.least_available, mem.most_used),
         (10_000, 8192 * 10_000, 8192, 8192)
     );
+    assert_eq!((first.ms, second.ms), (10_000, 5000));
+    assert_eq!(mem.total, 16_384 * 10_000);
     let a = first.admission.unwrap();
     assert_eq!((a.running, a.waiting, a.most_waiting), (20_000, 10_000, 1));
+    // Commitment against the budget, while it is known.
+    assert_eq!((a.committed_in_budget, a.cpus_in_budget), (4096 * 10_000, 0));
     assert_eq!(a.budget.unwrap().sum, 12_288 * 10_000);
     assert!(a.cpus_committed.is_none());
     assert_eq!((first.cpus, first.mem_total_mib), (Some(4), Some(16_384)));
@@ -261,6 +265,22 @@ fn a_bucket_round_trips_its_row() {
     bucket.close_minute();
     let row = bucket.encode();
     assert_eq!(Bucket::decode(&row), Some(bucket.clone()));
+    let mut standing = bucket.clone();
+    standing.standing = Some(bucket::Standing {
+        pools: Some(vec!["linux".into(), "big".into()]),
+        ms: 60_000,
+        known_ms: 60_000,
+        eligible_ms: 0,
+        core_ms: 240_000,
+        eligible_core_ms: 20_000,
+    });
+    assert_eq!(Bucket::decode(&standing.encode()), Some(standing.clone()));
+    let parts = [bucket.clone(), standing.clone()];
+    assert_eq!(
+        Bucket::decode_parts(&Bucket::encode_parts(&parts)),
+        Some(parts.to_vec())
+    );
+    assert_eq!(Bucket::decode_parts(&row), Some(vec![bucket.clone()]));
     assert_eq!(Bucket::decode(&[]), None);
     assert_eq!(Bucket::decode(&row[..row.len() - 1]), None);
     let mut later = row.clone();
@@ -804,4 +824,273 @@ fn replay_200_nodes() {
             .unwrap();
         eprintln!("read {name}: {} rows in {:.1?}", rows.len(), read.elapsed());
     }
+}
+
+#[test]
+fn each_closed_minute_records_where_each_enrolled_node_stood_at_its_end() {
+    let (history, batches) = history(8);
+    let t0 = minute_of(T0);
+    let enrolled = |pools: &[&str], cpus, eligible| Enrolled {
+        pools: pools.iter().map(|p| p.to_string()).collect(),
+        cpus,
+        eligible,
+        since_ms: 0,
+    };
+    history.stand(
+        t0,
+        HashMap::from([
+            ("ready".to_string(), enrolled(&["linux"], Some(4), true)),
+            (
+                "drained".to_string(),
+                enrolled(&["linux", "big"], Some(4), false),
+            ),
+            ("silent".to_string(), enrolled(&[], Some(8), true)),
+            ("new".to_string(), enrolled(&[], None, true)),
+            // Enrolled 15 s before the minute's end, and silent.
+            (
+                "late".to_string(),
+                Enrolled {
+                    since_ms: T0 + 45_000,
+                    ..enrolled(&[], Some(2), true)
+                },
+            ),
+        ]),
+    );
+    // Moved to another pool by the end of the second minute; the third was never read.
+    history.stand(
+        t0 + 1,
+        HashMap::from([("ready".to_string(), enrolled(&["windows"], Some(4), true))]),
+    );
+    for at in [
+        20_000, 40_000, 60_000, 80_000, 100_000, 120_000, 140_000, 160_000, 180_000,
+    ] {
+        history.add("ready", &sample(20), T0 + at);
+    }
+    for at in [20_000, 40_000, 60_000] {
+        history.add("drained", &sample(20), T0 + at);
+        // Removed: its usage counts, it stands nowhere.
+        history.add("gone", &sample(20), T0 + at);
+    }
+    history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let standing = |node| -> Vec<(u32, Option<bucket::Standing>)> {
+        let rows = minutes(&history, node, 0, 3).into_iter();
+        rows.map(|(m, b)| (m, b.standing)).collect()
+    };
+    let of = |pools: &[&str], ms, cpus: Option<u64>, eligible: bool, eligible_core_ms| {
+        Some(bucket::Standing {
+            pools: Some(pools.iter().map(|p| p.to_string()).collect()),
+            ms,
+            known_ms: if cpus.is_some() { ms } else { 0 },
+            eligible_ms: if eligible { ms } else { 0 },
+            core_ms: ms * cpus.unwrap_or(0),
+            eligible_core_ms,
+        })
+    };
+    assert_eq!(
+        standing("ready"),
+        [
+            (0, of(&["linux"], MINUTE_MS, Some(4), true, 240_000)),
+            (1, of(&["windows"], MINUTE_MS, Some(4), true, 240_000)),
+            (2, None),
+        ]
+    );
+    assert_eq!(
+        standing("drained"),
+        [(0, of(&["linux", "big"], MINUTE_MS, Some(4), false, 0))]
+    );
+    let silent = minutes(&history, "silent", 0, 3);
+    let [(0, row)] = &silent[..] else {
+        panic!("{silent:?}");
+    };
+    assert!(!row.measured());
+    assert_eq!(row.standing, of(&[], MINUTE_MS, Some(8), true, 0));
+    assert_eq!(standing("new"), [(0, of(&[], MINUTE_MS, None, true, 0))]);
+    assert_eq!(standing("late"), [(0, of(&[], 15_000, Some(2), true, 0))]);
+    assert!(standing("gone").iter().all(|(_, s)| s.is_none()));
+
+}
+
+/// A minute of [`minute`] standing in `pools`, half busy on 4 CPUs.
+fn in_pools(pools: &[&str]) -> Bucket {
+    Bucket {
+        standing: Some(bucket::Standing {
+            pools: Some(pools.iter().map(|p| p.to_string()).collect()),
+            ms: MINUTE_MS,
+            ..Default::default()
+        }),
+        ..minute(60, 0.5, 4)
+    }
+}
+
+#[test]
+fn a_longer_period_keeps_each_set_of_pools_apart() {
+    let store = Store::memory();
+    let t0 = minute_of(T0);
+    // Busy in `linux` for ten minutes, idle in `windows` for five; once in no recorded pool.
+    for m in 0..15 {
+        let mut b = in_pools(if m < 10 { &["linux"] } else { &["windows"] });
+        if m >= 10 {
+            b.cpu.as_mut().unwrap().busy = 0;
+            b.mem.as_mut().unwrap().least_available = 1;
+        }
+        if m == 3 {
+            b.standing = None;
+        }
+        store
+            .write(&Batch {
+                minute: t0 + m,
+                rows: vec![("n".to_string(), b)],
+            })
+            .unwrap();
+    }
+    store
+        .write(&Batch {
+            minute: t0 + 15,
+            rows: vec![],
+        })
+        .unwrap();
+    let parts = store.parts("n", &QUARTERS, t0);
+    let summary: Vec<_> = parts
+        .iter()
+        .map(|p| {
+            let s = p.standing.as_ref().map(|s| (s.pools.clone(), s.ms));
+            (s, p.cpu.unwrap().busy, p.mem.unwrap().least_available)
+        })
+        .collect();
+    let half = 2 * MINUTE_MS;
+    assert_eq!(
+        summary,
+        [
+            (Some((Some(vec!["linux".to_string()]), 9 * MINUTE_MS)), 9 * half, 8192),
+            (None, half, 8192),
+            (Some((Some(vec!["windows".to_string()]), 5 * MINUTE_MS)), 0, 1),
+        ]
+    );
+    // The node's own range reads them whole.
+    let [(0, whole)] = &read(&store, "n", &QUARTERS, 0, 15)[..] else {
+        panic!();
+    };
+    assert_eq!(whole.cpu.unwrap().busy, 10 * half);
+    assert_eq!(whole.standing.as_ref().unwrap().pools, None);
+}
+
+#[test]
+fn a_longer_period_keeps_at_most_so_many_sets_of_pools_apart() {
+    let store = Store::memory();
+    let t0 = minute_of(T0);
+    let sets = bucket::MAX_STANDINGS + 2;
+    for m in 0..15u32 {
+        let pool = format!("p{}", m as usize % sets);
+        store
+            .write(&Batch {
+                minute: t0 + m,
+                rows: vec![("n".to_string(), in_pools(&[&pool]))],
+            })
+            .unwrap();
+    }
+    store
+        .write(&Batch {
+            minute: t0 + 15,
+            rows: vec![],
+        })
+        .unwrap();
+    let kept: Vec<_> = store
+        .parts("n", &QUARTERS, t0)
+        .iter()
+        .map(|p| {
+            let s = p.standing.as_ref().unwrap();
+            (s.pools.clone(), s.ms / MINUTE_MS)
+        })
+        .collect();
+    // p0 to p4 twice, p5 to p7 once; p8 and p9 in no pool's, never in p7's.
+    let mut want: Vec<_> = (0..bucket::MAX_STANDINGS)
+        .map(|i| (Some(vec![format!("p{i}")]), if i < 5 { 2 } else { 1 }))
+        .collect();
+    want.push((None, 2));
+    assert_eq!(kept, want);
+    // A row naming a pool no node can be in does not read.
+    let mut bad = in_pools(&["linux"]);
+    bad.standing.as_mut().unwrap().pools = Some(vec!["a b".into()]);
+    assert_eq!(Bucket::decode(&bad.encode()), None);
+}
+
+#[test]
+fn a_node_stands_eligible_unless_its_state_runner_or_acquisition_keeps_placed_work_off() {
+    use vk_hub_proto::{Acquisition, DesiredState, NodeState, Report};
+    let row = |state, acquisition, desired: Option<Acquisition>| crate::store::NodeRow {
+        pools: vec!["p".into()],
+        report: Some(Report {
+            state,
+            acquisition,
+            ..Report::default()
+        }),
+        desired: desired.map(|acquisition| DesiredState {
+            generation: 1,
+            ceiling: None,
+            acquisition,
+            egress: None,
+            settings: Default::default(),
+        }),
+        ..crate::store::NodeRow::default()
+    };
+    let eligible =
+        |state, acquisition, desired| Enrolled::of(&row(state, acquisition, desired)).eligible;
+    assert!(eligible(None, None, None));
+    assert!(eligible(
+        Some(NodeState::Ready),
+        Some(Acquisition::Run),
+        None
+    ));
+    for state in [
+        NodeState::Draining,
+        NodeState::Drained,
+        NodeState::Maintenance,
+        NodeState::Validating,
+        NodeState::Quarantined,
+    ] {
+        assert!(!eligible(Some(state), None, None));
+    }
+    assert!(!eligible(None, Some(Acquisition::Stop), None));
+    assert!(!eligible(None, None, Some(Acquisition::Stop)));
+    // What the node applied counts over what the hub asked of it.
+    assert!(eligible(
+        None,
+        Some(Acquisition::Run),
+        Some(Acquisition::Stop)
+    ));
+    // Running a gitlab-runner of its own, it takes no placed work.
+    let mut own = row(None, None, None);
+    own.report.as_mut().unwrap().placed = Some(vk_hub_proto::PlacedIntake {
+        runner: Some("gitlab".into()),
+        ..Default::default()
+    });
+    assert!(!Enrolled::of(&own).eligible);
+    let mut late = row(None, None, None);
+    late.enrolled_at = 7;
+    assert_eq!(Enrolled::of(&late).since_ms, 7000);
+    assert_eq!(Enrolled::of(&late).pools, ["p"]);
+    // A node that could not count its CPUs has no known count.
+    late.inventory = Some(vk_hub_proto::Inventory::default());
+    assert_eq!(Enrolled::of(&late).cpus, None);
+}
+#[test]
+fn a_node_back_in_its_first_pools_keeps_its_latest_cpu_count() {
+    let store = Store::memory();
+    let t0 = minute_of(T0);
+    for m in 0..16 {
+        let mut b = in_pools(if (5..10).contains(&m) { &["b"] } else { &["a"] });
+        b.cpus = Some(if m >= 10 { 16 } else { 8 });
+        store
+            .write(&Batch {
+                minute: t0 + m,
+                rows: vec![("n".to_string(), b)],
+            })
+            .unwrap();
+    }
+    assert_eq!(store.parts("n", &QUARTERS, t0).len(), 2);
+    let [(0, whole)] = &read(&store, "n", &QUARTERS, 0, 15)[..] else {
+        panic!();
+    };
+    assert_eq!(whole.cpus, Some(16));
 }

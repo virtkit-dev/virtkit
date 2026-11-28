@@ -23,6 +23,45 @@ pub(crate) struct Bucket {
     /// The host's CPUs and memory its latest sample in the period had from its inventory.
     pub(crate) cpus: Option<u32>,
     pub(crate) mem_total_mib: Option<u64>,
+    /// Where the node stood in the fleet; `None` in rows written before the hub recorded
+    /// it, and for minutes the hub could not read its nodes in.
+    pub(crate) standing: Option<Standing>,
+    /// Milliseconds covered by any sample.
+    pub(crate) ms: u64,
+}
+
+/// The most sets of pools a node's longer period keeps apart, each a part of its row of its
+/// own; time in more counts in no pool's.
+pub(crate) const MAX_STANDINGS: usize = 8;
+
+/// A node's place in the fleet over a period, as the hub read its row just after each minute
+/// ended.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Standing {
+    /// The pools it was in; `None` for time in sets of pools no longer kept apart.
+    pub(crate) pools: Option<Vec<String>>,
+    /// Milliseconds enrolled; of them, with its CPU count known, and able to take placed work.
+    pub(crate) ms: u64,
+    pub(crate) known_ms: u64,
+    pub(crate) eligible_ms: u64,
+    /// Core-milliseconds enrolled, of the CPUs its inventory gave.
+    pub(crate) core_ms: u64,
+    /// Of the CPU time it reported, the core-milliseconds it was able to take placed work.
+    pub(crate) eligible_core_ms: u64,
+}
+
+impl Standing {
+    /// Add `later`'s time; a different set of pools makes them unknown.
+    fn absorb(&mut self, later: &Standing) {
+        if self.pools != later.pools {
+            self.pools = None;
+        }
+        plus(&mut self.ms, later.ms);
+        plus(&mut self.known_ms, later.known_ms);
+        plus(&mut self.eligible_ms, later.eligible_ms);
+        plus(&mut self.core_ms, later.core_ms);
+        plus(&mut self.eligible_core_ms, later.eligible_core_ms);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -58,6 +97,8 @@ pub(crate) struct Mem {
     pub(crate) least_available: u64,
     /// The most MiB in use in any sample.
     pub(crate) most_used: u64,
+    /// The host's MiB, weighted by milliseconds.
+    pub(crate) total: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -73,6 +114,11 @@ pub(crate) struct Admission {
     pub(crate) budget: Option<Gauge>,
     pub(crate) cpus_committed: Option<Gauge>,
     pub(crate) cpu_budget: Option<Gauge>,
+    /// MiB committed while the memory budget was known, and vCPUs committed and the vCPU
+    /// budget while both were, weighted by milliseconds: what compares with a budget.
+    pub(crate) committed_in_budget: u64,
+    pub(crate) cpus_in_budget: u64,
+    pub(crate) cpu_budget_paired: u64,
 }
 
 /// A gauge some samples lack, with the milliseconds it covers.
@@ -139,6 +185,15 @@ impl Bucket {
         let ms = to - from;
         let secs = span as f64 / 1000.0;
         let part = |total: f64| part(total, from, to, span);
+        let measured = sample.cpu.is_some() && sample.cpus.is_some()
+            || sample.stall.is_some()
+            || sample.mem_available_mib.is_some() && sample.mem_total_mib.is_some()
+            || sample.admission.is_some()
+            || !sample.disks.is_empty()
+            || !sample.nics.is_empty();
+        if measured {
+            plus(&mut self.ms, ms);
+        }
         if let (Some(c), Some(cpus)) = (sample.cpu, sample.cpus) {
             let core_ms = span as f64 * f64::from(cpus);
             let b = self.cpu.get_or_insert_default();
@@ -177,6 +232,7 @@ impl Bucket {
                 b.least_available.min(available)
             };
             b.most_used = b.most_used.max(total.saturating_sub(available));
+            plus(&mut b.total, total.saturating_mul(ms));
         }
         if let Some(a) = &sample.admission {
             let b = self.admission.get_or_insert_default();
@@ -195,6 +251,16 @@ impl Bucket {
             gauge(&mut b.budget, a.budget_mib);
             gauge(&mut b.cpus_committed, a.committed_cpus.map(u64::from));
             gauge(&mut b.cpu_budget, a.cpu_budget.map(u64::from));
+            if a.budget_mib.is_some() {
+                plus(&mut b.committed_in_budget, a.committed_mib.saturating_mul(ms));
+            }
+            if let (Some(budget), Some(cpus)) = (a.cpu_budget, a.committed_cpus) {
+                plus(&mut b.cpus_in_budget, u64::from(cpus).saturating_mul(ms));
+                plus(
+                    &mut b.cpu_budget_paired,
+                    u64::from(budget).saturating_mul(ms),
+                );
+            }
         }
         for d in &sample.disks {
             let b = entry(
@@ -238,6 +304,16 @@ impl Bucket {
         self.mem_total_mib = sample.mem_total_mib;
     }
 
+    /// Whether any family was measured in the period.
+    pub(crate) fn measured(&self) -> bool {
+        self.cpu.is_some()
+            || self.stall.is_some()
+            || self.mem.is_some()
+            || self.admission.is_some()
+            || !self.disks.is_empty()
+            || !self.nics.is_empty()
+    }
+
     /// Set the busiest minute of each family from this bucket's means: it is a minute's.
     pub(crate) fn close_minute(&mut self) {
         if let Some(c) = self.cpu.as_mut() {
@@ -257,6 +333,7 @@ impl Bucket {
 
     /// Add `later`, the bucket of a period after this one's, into this one.
     pub(crate) fn absorb(&mut self, later: &Bucket) {
+        plus(&mut self.ms, later.ms);
         if let Some(l) = later.cpu {
             let b = self.cpu.get_or_insert_default();
             plus(&mut b.ms, l.ms);
@@ -282,6 +359,7 @@ impl Bucket {
                     plus(&mut b.used, l.used);
                     b.least_available = b.least_available.min(l.least_available);
                     b.most_used = b.most_used.max(l.most_used);
+                    plus(&mut b.total, l.total);
                 }
                 None => self.mem = Some(l),
             }
@@ -303,6 +381,9 @@ impl Bucket {
             gauge(&mut b.budget, l.budget);
             gauge(&mut b.cpus_committed, l.cpus_committed);
             gauge(&mut b.cpu_budget, l.cpu_budget);
+            plus(&mut b.committed_in_budget, l.committed_in_budget);
+            plus(&mut b.cpus_in_budget, l.cpus_in_budget);
+            plus(&mut b.cpu_budget_paired, l.cpu_budget_paired);
         }
         for l in &later.disks {
             let b = entry(
@@ -339,8 +420,15 @@ impl Bucket {
             b.peak_minute_tx = b.peak_minute_tx.max(l.peak_minute_tx);
             b.speed_mbps = l.speed_mbps;
         }
-        self.cpus = later.cpus;
-        self.mem_total_mib = later.mem_total_mib;
+        if let Some(l) = &later.standing {
+            match &mut self.standing {
+                Some(b) => b.absorb(l),
+                None => self.standing = Some(l.clone()),
+            }
+        }
+        // The latest known CPU count and memory total, each on its own.
+        self.cpus = later.cpus.or(self.cpus);
+        self.mem_total_mib = later.mem_total_mib.or(self.mem_total_mib);
     }
 }
 
@@ -372,6 +460,8 @@ const ADMISSION: u64 = 1 << 3;
 const BUDGET: u64 = 1 << 4;
 const CPUS_COMMITTED: u64 = 1 << 5;
 const CPU_BUDGET: u64 = 1 << 6;
+const STANDING: u64 = 1 << 7;
+const FLEET: u64 = 1 << 8;
 
 impl Bucket {
     /// The row this bucket is stored as: a version byte, then LEB128 integers, an optional one
@@ -393,6 +483,8 @@ impl Bucket {
                 admission.is_some_and(|a| a.cpu_budget.is_some()),
                 CPU_BUDGET,
             ),
+            (self.standing.is_some(), STANDING),
+            (true, FLEET),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -447,6 +539,28 @@ impl Bucket {
             w.ints(&[n.ms, n.rx_bytes, n.tx_bytes, n.drops, n.errors]);
             w.ints(&[n.peak_minute_rx, n.peak_minute_tx]);
         }
+        // Flagged, so this reader takes rows without them, and last, so a reader before them
+        // ignores them.
+        if let Some(st) = &self.standing {
+            w.ints(&[
+                st.ms,
+                st.known_ms,
+                st.eligible_ms,
+                st.core_ms,
+                st.eligible_core_ms,
+            ]);
+            w.opt(st.pools.as_ref().map(|p| p.len() as u64));
+            for p in st.pools.iter().flatten() {
+                w.str(p);
+            }
+        }
+        w.int(self.ms);
+        if let Some(m) = &self.mem {
+            w.int(m.total);
+        }
+        if let Some(a) = admission {
+            w.ints(&[a.committed_in_budget, a.cpus_in_budget, a.cpu_budget_paired]);
+        }
         w.0
     }
 
@@ -490,6 +604,7 @@ impl Bucket {
                 used,
                 least_available,
                 most_used,
+                total: 0,
             });
         }
         if has(ADMISSION) {
@@ -510,6 +625,7 @@ impl Bucket {
                 budget: gauge(BUDGET)?,
                 cpus_committed: gauge(CPUS_COMMITTED)?,
                 cpu_budget: gauge(CPU_BUDGET)?,
+                ..Admission::default()
             });
         }
         for _ in 0..r.count()? {
@@ -543,7 +659,90 @@ impl Bucket {
                 speed_mbps,
             });
         }
+        if has(STANDING) {
+            let [ms, known_ms, eligible_ms, core_ms, eligible_core_ms] = r.ints()?;
+            let pools = match r.opt()? {
+                None => None,
+                Some(n) if n > crate::store::MAX_NODE_POOLS as u64 => return None,
+                Some(n) => Some(
+                    (0..n)
+                        .map(|_| r.str().filter(|p| crate::store::valid_name(p)))
+                        .collect::<Option<Vec<String>>>()?,
+                ),
+            };
+            b.standing = Some(Standing {
+                pools,
+                ms,
+                known_ms,
+                eligible_ms,
+                core_ms,
+                eligible_core_ms,
+            });
+        }
+        if has(FLEET) {
+            b.ms = r.int()?;
+            if let Some(m) = b.mem.as_mut() {
+                m.total = r.int()?;
+            }
+            if let Some(a) = b.admission.as_mut() {
+                [a.committed_in_budget, a.cpus_in_budget, a.cpu_budget_paired] = r.ints()?;
+            }
+        } else {
+            // Written before: the time any family covered.
+            let families = [
+                b.cpu.map(|c| c.ms),
+                b.stall.map(|s| s.ms),
+                b.mem.map(|m| m.ms),
+                b.admission.map(|a| a.ms),
+            ];
+            b.ms = (families.into_iter().flatten())
+                .chain(b.disks.iter().map(|d| d.ms))
+                .chain(b.nics.iter().map(|n| n.ms))
+                .max()
+                .unwrap_or(0);
+        }
         Some(b)
+    }
+}
+
+/// The version of a row holding a node's period in parts, one for each set of pools it was in.
+const PARTS: u8 = 2;
+
+impl Bucket {
+    /// The row a node's period in `parts` is stored as: one part's own row, or the parts'
+    /// version byte, then each part's row as its length and bytes.
+    pub(crate) fn encode_parts(parts: &[Bucket]) -> Vec<u8> {
+        if let [one] = parts {
+            return one.encode();
+        }
+        let mut w = Writer(vec![PARTS]);
+        w.int(parts.len() as u64);
+        for p in parts {
+            let row = p.encode();
+            w.int(row.len() as u64);
+            w.0.extend_from_slice(&row);
+        }
+        w.0
+    }
+
+    /// The parts `row` holds; `None` for a row of another version or cut short.
+    pub(crate) fn decode_parts(row: &[u8]) -> Option<Vec<Bucket>> {
+        let Some((&PARTS, rest)) = row.split_first() else {
+            return Bucket::decode(row).map(|b| vec![b]);
+        };
+        let mut r = Reader(rest);
+        let count = r.count()?;
+        if count > MAX_STANDINGS as u64 + 2 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for _ in 0..count {
+            let len = usize::try_from(r.int()?).ok()?;
+            let part = r.0.get(..len)?;
+            r.0 = &r.0[len..];
+            parts.push(Bucket::decode(part)?);
+        }
+        Some(parts)
     }
 }
 
@@ -612,5 +811,70 @@ impl Reader<'_> {
         let bytes = self.0.get(..len)?;
         self.0 = &self.0[len..];
         String::from_utf8(bytes.to_vec()).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_from_before_the_time_covered_was_recorded_reads_its_families() {
+        let b = Bucket {
+            cpu: Some(Cpu {
+                ms: 40_000,
+                total: 160_000,
+                ..Cpu::default()
+            }),
+            nics: vec![Nic {
+                name: "eno1".into(),
+                ms: 50_000,
+                ..Nic::default()
+            }],
+            ms: 50_000,
+            ..Bucket::default()
+        };
+        // As such a hub wrote it: no flag of its own, nothing after the NICs.
+        let mut w = Writer(vec![VERSION]);
+        w.int(CPU);
+        w.opt(None);
+        w.opt(None);
+        w.ints(&[40_000, 160_000, 0, 0, 0, 0, 0]);
+        w.int(0);
+        w.int(1);
+        w.str("eno1");
+        w.opt(None);
+        w.ints(&[50_000, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(Bucket::decode(&w.0), Some(b.clone()));
+        assert_eq!(&b.encode()[..1], &w.0[..1]);
+    }
+
+    #[test]
+    fn only_a_sample_measuring_something_counts_as_covered_time() {
+        let empty = Sample {
+            at: std::time::Instant::now(),
+            joined: true,
+            span: std::time::Duration::from_secs(10),
+            cpu: None,
+            stall: None,
+            disks: Box::default(),
+            nics: Box::default(),
+            mem_available_mib: None,
+            mem_total_mib: Some(1024),
+            cpus: Some(4),
+            admission: None,
+        };
+        let mut b = Bucket::default();
+        b.add(&empty, 0, 10_000);
+        assert_eq!(b.ms, 0);
+        b.add(
+            &Sample {
+                mem_available_mib: Some(512),
+                ..empty
+            },
+            0,
+            10_000,
+        );
+        assert_eq!(b.ms, 10_000);
     }
 }

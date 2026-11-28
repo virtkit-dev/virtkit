@@ -1974,17 +1974,7 @@ fn room(
         return None;
     }
     let report = row.report.as_ref();
-    if report
-        .and_then(|r| r.state)
-        .is_some_and(|s| s != NodeState::Ready)
-    {
-        return None;
-    }
-    // A host runs its own gitlab-runner or the hub's jobs, never both.
-    if report
-        .and_then(|r| r.placed.as_ref())
-        .is_some_and(|p| p.runner.is_some())
-    {
+    if !takes_placed_work(row) {
         return None;
     }
     let env = placement.envelope;
@@ -2226,6 +2216,18 @@ pub fn placed_cap(desired: Option<&DesiredState>, report: Option<&Report>) -> Op
         .into_iter()
         .flatten()
         .min()
+}
+
+/// Whether node `row`'s own state lets it take placed work: ready, and running no
+/// gitlab-runner of its own, since a host runs its own runner or the hub's jobs, never both.
+pub(crate) fn takes_placed_work(row: &NodeRow) -> bool {
+    let report = row.report.as_ref();
+    report
+        .and_then(|r| r.state)
+        .is_none_or(|s| s == NodeState::Ready)
+        && !report
+            .and_then(|r| r.placed.as_ref())
+            .is_some_and(|p| p.runner.is_some())
 }
 
 /// Load for ordering candidates, in millionths: the maximum of `placed / (placed + room)`,

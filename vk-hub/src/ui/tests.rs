@@ -2988,6 +2988,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
             used: 4096 * 60_000,
             least_available: 8192,
             most_used: 7 * 1024,
+            total: 16 * 1024 * 60_000,
         }),
         admission: Some(Admission {
             ms: 60_000,
@@ -3017,16 +3018,24 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
         mem_total_mib: Some(16 * 1024),
         ..Bucket::default()
     };
-    // Two hours, half busy, but for a quiet ten minutes an hour ago; memory doubled half an
-    // hour ago.
+    // Two hours, half busy, but for a quiet ten minutes an hour ago and the last six, when it
+    // stood enrolled but reported nothing; memory doubled half an hour ago.
     let store = Store::memory();
     let to = crate::history::minute_of(crate::history::now_ms());
     for m in to - 120..to {
-        if (to - 60..to - 50).contains(&m) {
-            continue;
-        }
-        let mut bucket = minute(50);
-        if m >= to - 30 {
+        let silent = Bucket {
+            standing: Some(crate::history::bucket::Standing {
+                ms: 60_000,
+                ..Default::default()
+            }),
+            ..Bucket::default()
+        };
+        let mut bucket = if (to - 60..to - 50).contains(&m) || m >= to - 6 {
+            silent
+        } else {
+            minute(50)
+        };
+        if m >= to - 30 && bucket.measured() {
             bucket.mem_total_mib = Some(32 * 1024);
             bucket.mem.as_mut().unwrap().most_used = 12 * 1024;
         }
@@ -3070,7 +3079,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
         "read <b>1 MiB/s</b>",
         "Busy 10 % on average, 10 % in the busiest minute",
         "<figcaption>Network eno1, link 1 Gb/s (MiB/s)</figcaption>",
-        "Most in a minute: 1 MiB/s received; 0 B/s sent. 220 drops, 0 errors",
+        "Most in a minute: 1 MiB/s received; 0 B/s sent. 208 drops, 0 errors",
         "running <b>2</b>",
         "most waiting <b>3</b>",
         "-24 h",
@@ -3078,7 +3087,8 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
         assert!(day.body.contains(want), "{want}: {}", day.body);
     }
     assert!(!day.body.contains("p95"), "{}", day.body);
-    // The quiet ten minutes break each line, at half its height.
+    // The quiet ten minutes break each line, at half its height; the legends give the latest
+    // measured.
     let busy = day.body.split("<path class=\"s1\" d=\"").nth(1).unwrap();
     let busy = &busy[..busy.find('"').unwrap()];
     assert_eq!(busy.matches('M').count(), 2, "{busy}");
