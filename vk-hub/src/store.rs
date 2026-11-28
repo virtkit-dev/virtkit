@@ -1418,6 +1418,8 @@ impl Db {
             Durability::None
         };
         let mut heartbeat = bound_heartbeat(heartbeat);
+        // Not kept on the row: counters only mean something between two heartbeats.
+        heartbeat.usage = None;
         // Kept apart from the row, as a lookup for the listed workloads.
         let mem = std::mem::take(&mut heartbeat.workload_mem_bytes);
         self.update_txn(now, id, |row, txn| {
@@ -3381,8 +3383,9 @@ pub(crate) fn token_key(token: &str) -> String {
     vk_hub_proto::to_hex(&Sha256::digest(token.as_bytes()))
 }
 
-/// `inventory` with every string in it made [`vk_hub_proto::display_safe`], and each list cut
-/// to [`MAX_INVENTORY_ITEMS`].
+/// `inventory` with its text made [`vk_hub_proto::display_safe`] and its identifiers
+/// validated. Most lists are cut to [`MAX_INVENTORY_ITEMS`], NICs to
+/// [`vk_hub_proto::MAX_NICS`]; tools reports and egress caps have limits of their own.
 fn display_safe_inventory(mut inventory: Inventory) -> Inventory {
     use vk_hub_proto::display_safe as safe;
     let clean = |s: &mut String| *s = safe(s);
@@ -3399,6 +3402,12 @@ fn display_safe_inventory(mut inventory: Inventory) -> Inventory {
     inventory.storage.truncate(MAX_INVENTORY_ITEMS);
     if let Some(runner) = inventory.runner.as_mut() {
         runner.runners.truncate(MAX_INVENTORY_ITEMS);
+    }
+    if let Some(nics) = inventory.nics.as_mut() {
+        nics.truncate(vk_hub_proto::MAX_NICS);
+        for nic in nics {
+            clean(&mut nic.name);
+        }
     }
     clean(&mut inventory.hostname);
     clean_opt(&mut inventory.hardware.cpu_model);
@@ -3572,7 +3581,9 @@ fn display_safe_settings(settings: SettingsReport) -> SettingsReport {
 
 /// `heartbeat` cut to what an inventory may hold: [`MAX_INVENTORY_ITEMS`] filesystems, and
 /// the memory of at most [`vk_hub_proto::MAX_WORKLOADS`] workloads, each keyed by an ID of
-/// the shape `vk` gives one — anything else is dropped rather than stored for display.
+/// the shape `vk` gives one — anything else is dropped rather than stored for display. Its
+/// usage keeps at most [`vk_hub_proto::MAX_USAGE_DISKS`] disks with a canonical `major:minor`
+/// ID and [`vk_hub_proto::MAX_NICS`] NICs, its boot ID and NIC names display-safe.
 fn bound_heartbeat(mut heartbeat: Heartbeat) -> Heartbeat {
     heartbeat.storage.truncate(MAX_INVENTORY_ITEMS);
     let mem = std::mem::take(&mut heartbeat.workload_mem_bytes);
@@ -3581,7 +3592,28 @@ fn bound_heartbeat(mut heartbeat: Heartbeat) -> Heartbeat {
         .filter(|(id, _)| vk_hub_proto::is_workload_id(id))
         .take(vk_hub_proto::MAX_WORKLOADS)
         .collect();
+    if let Some(usage) = heartbeat.usage.as_mut() {
+        usage.boot_id = vk_hub_proto::display_safe(&usage.boot_id);
+        if let Some(disks) = usage.disks.as_mut() {
+            disks.retain(|d| is_device_number(&d.device));
+            disks.truncate(vk_hub_proto::MAX_USAGE_DISKS);
+        }
+        if let Some(nics) = usage.nics.as_mut() {
+            nics.truncate(vk_hub_proto::MAX_NICS);
+            for nic in nics {
+                nic.name = vk_hub_proto::display_safe(&nic.name);
+            }
+        }
+    }
     heartbeat
+}
+
+/// Whether `s` is a device number as a node names a block device: `major:minor`, both plain
+/// decimal `u32`s without leading zeros.
+fn is_device_number(s: &str) -> bool {
+    let number = |n: &str| n.parse::<u32>().is_ok_and(|v| v.to_string() == n);
+    s.split_once(':')
+        .is_some_and(|(major, minor)| number(major) && number(minor))
 }
 
 fn encode<T: Serialize>(row: &T) -> Result<Vec<u8>> {
@@ -3805,6 +3837,13 @@ mod tests {
                 runners: vec!["r".into(); many],
                 ..Default::default()
             }),
+            nics: Some(vec![
+                vk_hub_proto::Nic {
+                    name: "eno\u{1b}1".into(),
+                    speed_mbps: None,
+                };
+                many
+            ]),
             ..Inventory::default()
         };
         db.record_inventory(&node_id, inventory, true, 2).unwrap();
@@ -3816,6 +3855,9 @@ mod tests {
         assert_eq!(kept.hardware.memory_nodes.len(), MAX_INVENTORY_ITEMS);
         assert_eq!(kept.storage.len(), MAX_INVENTORY_ITEMS);
         assert_eq!(kept.runner.unwrap().runners.len(), MAX_INVENTORY_ITEMS);
+        let nics = kept.nics.unwrap();
+        assert_eq!(nics.len(), vk_hub_proto::MAX_NICS);
+        assert!(nics.iter().all(|n| n.name == "eno1"));
 
         // Caps are kept as the node fingerprinted them, or read as unknown.
         let caps = vk_hub_proto::egress::EgressCaps::normalized(
@@ -3882,6 +3924,60 @@ mod tests {
         let mem = db.workloads(&node_id).unwrap().unwrap().mem_bytes;
         assert_eq!(mem.len(), vk_hub_proto::MAX_WORKLOADS);
         assert!(mem.keys().all(|id| vk_hub_proto::is_workload_id(id)));
+    }
+
+    #[test]
+    fn a_heartbeats_usage_is_bounded_and_not_stored() {
+        let disk = |device: &str| vk_hub_proto::DiskCounters {
+            device: device.into(),
+            ..Default::default()
+        };
+        let mut disks = vec![disk("8:1"); vk_hub_proto::MAX_USAGE_DISKS + 5];
+        for bad in [
+            "8",
+            "8:",
+            ":1",
+            "+8:1",
+            "8:1:2",
+            "8:x",
+            "\u{1b}8:1",
+            "99999999999:1",
+            "08:1",
+        ] {
+            disks.insert(0, disk(bad));
+        }
+        let nic = vk_hub_proto::NicCounters {
+            name: "eno\u{1b}[2J1".into(),
+            ..Default::default()
+        };
+        let heartbeat = Heartbeat {
+            usage: Some(vk_hub_proto::Usage {
+                boot_id: "b\u{202e}oot".into(),
+                boottime_ms: 1,
+                disks: Some(disks),
+                nics: Some(vec![nic; vk_hub_proto::MAX_NICS + 5]),
+                ..Default::default()
+            }),
+            ..Heartbeat::default()
+        };
+        let usage = bound_heartbeat(heartbeat.clone()).usage.unwrap();
+        assert_eq!(usage.boot_id, "boot");
+        let disks = usage.disks.unwrap();
+        assert_eq!(disks.len(), vk_hub_proto::MAX_USAGE_DISKS);
+        assert!(disks.iter().all(|d| d.device == "8:1"));
+        let nics = usage.nics.unwrap();
+        assert_eq!(nics.len(), vk_hub_proto::MAX_NICS);
+        assert!(nics.iter().all(|n| n.name == "eno[2J1"));
+
+        let db = Db::open_memory().unwrap();
+        let (token, _) = db.create_token(DAY, "uid 0", 0).unwrap();
+        let Enrollment::Enrolled { node_id } = db.enroll(&token, "aa", "h", "peer p", 1).unwrap()
+        else {
+            panic!("expected an enrollment");
+        };
+        db.record_heartbeat(&node_id, heartbeat, 2).unwrap();
+        let kept = db.node(&node_id).unwrap().unwrap().heartbeat.unwrap();
+        assert_eq!(kept.usage, None);
     }
 
     #[test]
