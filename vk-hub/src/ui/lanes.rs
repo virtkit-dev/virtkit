@@ -1054,50 +1054,64 @@ fn lane_from(id: &LaneId, current: Option<&Lane>, form: &[(String, String)]) -> 
         "" => None,
         max => Some(number(max, "max slots")?),
     };
-    let mut targets: Vec<String> = Vec::new();
-    for t in values(form, "pools") {
-        if !targets.iter().any(|seen| seen == t) {
-            targets.push(t.to_owned());
-        }
-    }
-    lane.pools = same_or(Some(&lane.pools), targets);
+    lane.pools = same_or(Some(&lane.pools), pools_from(form));
     if let LaneId::Runner { gitlab, .. } = id {
         lane.class = match value("class") {
             "normal" => Class::Normal,
             "production" => Class::Production,
             _ => bail!("no such class"),
         };
-        lane.projects = match value("projects") {
-            "any" => None,
-            "listed" => {
-                let mut projects = Vec::new();
-                let new = value("project_new").trim();
-                let ticked = values(form, "project").map(|id| (id, format!("branches.{id}")));
-                let added = (!new.is_empty()).then(|| (new, "branches.new".to_owned()));
-                for (pid, branches_field) in ticked.chain(added) {
-                    let pid: u64 = number(pid, "a project ID")?;
-                    if projects.iter().any(|p: &LaneProject| p.id == pid) {
-                        continue;
-                    }
-                    projects.push(LaneProject {
-                        gitlab: gitlab.clone(),
-                        id: pid,
-                        branches: branches(field(form, &branches_field).unwrap_or("")),
-                    });
-                }
-                let old = lane.projects.as_ref();
-                // Kept in the order listed before, new ones after.
-                let at = |p: &LaneProject| {
-                    old.and_then(|o| o.iter().position(|q| q.id == p.id))
-                        .unwrap_or(usize::MAX)
-                };
-                projects.sort_by_key(at);
-                Some(projects)
-            }
-            _ => bail!("choose any project or those ticked"),
-        };
+        lane.projects = projects_from(gitlab, lane.projects.as_ref(), form)?;
     }
     Ok(lane)
+}
+
+/// The pools [`targets_picker`] posted, once each.
+fn pools_from(form: &[(String, String)]) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for t in values(form, "pools") {
+        if !targets.iter().any(|seen| seen == t) {
+            targets.push(t.to_owned());
+        }
+    }
+    targets
+}
+
+/// Read [`projects_picker`] selections for `gitlab`. Retained projects keep their order
+/// from `old`, followed by new projects. `None` means any project.
+fn projects_from(
+    gitlab: &str,
+    old: Option<&Vec<LaneProject>>,
+    form: &[(String, String)],
+) -> Result<Option<Vec<LaneProject>>> {
+    let value = |name| field(form, name).unwrap_or("");
+    match value("projects") {
+        "any" => Ok(None),
+        "listed" => {
+            let mut projects = Vec::new();
+            let new = value("project_new").trim();
+            let ticked = values(form, "project").map(|id| (id, format!("branches.{id}")));
+            let added = (!new.is_empty()).then(|| (new, "branches.new".to_owned()));
+            for (pid, branches_field) in ticked.chain(added) {
+                let pid: u64 = number(pid, "a project ID")?;
+                if projects.iter().any(|p: &LaneProject| p.id == pid) {
+                    continue;
+                }
+                projects.push(LaneProject {
+                    gitlab: gitlab.to_owned(),
+                    id: pid,
+                    branches: branches(field(form, &branches_field).unwrap_or("")),
+                });
+            }
+            let at = |p: &LaneProject| {
+                old.and_then(|o| o.iter().position(|q| q.id == p.id))
+                    .unwrap_or(usize::MAX)
+            };
+            projects.sort_by_key(at);
+            Ok(Some(projects))
+        }
+        _ => bail!("choose any project or those ticked"),
+    }
 }
 
 /// The policy `op` makes of `current` with `form`'s fields, not yet validated.
