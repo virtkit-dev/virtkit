@@ -16036,3 +16036,66 @@ async fn install_media_are_listed_described_and_kept_by_operators() {
         assert!(audit.iter().any(|a| a.event.contains(want)), "{want}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_purges_a_removed_node_s_usage_history() {
+    use crate::history::Bucket;
+    use crate::history::store::SIX_HOURS;
+
+    let (addr, hub, _, viewer) = utilization_hub().await;
+    let gone = "ef".repeat(16);
+    let history = hub.history.clone().unwrap();
+    let long_ago = crate::history::minute_of(crate::history::now_ms()) / 360 * 360 - 300 * 1440;
+    history
+        .store()
+        .prefill(&SIX_HOURS, long_ago, &[(gone.clone(), Bucket::default())]);
+    let page = get(addr, "/utilization?range=1y", Some(&viewer)).await;
+    assert!(!page.body.contains("Removed nodes"), "{}", page.body);
+    assert!(!page.body.contains("id=\"flash\""), "{}", page.body);
+
+    let origin = format!("http://{addr}");
+    let (cookie, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let page = get(addr, "/utilization", Some(&cookie)).await;
+    for want in [
+        // Where the question shows, outside the live fragment.
+        "<h1>Utilization</h1><div id=\"flash\"></div><div id=\"utilization\"",
+        "<h2>Removed nodes</h2>",
+        &format!("<td><code>{gone}</code></td>"),
+        &format!("name=\"node\" value=\"{gone}\"><button class=\"danger\">Purge usage history"),
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    let form = format!("_csrf={csrf}&op=purge&node={gone}");
+    let reply = post_action(addr, &origin, &cookie, "/utilization", &form, true).await;
+    assert!(reply.body.contains("Purge this node"), "{}", reply.body);
+    let answer = format!("{form}&nonce={}&confirm=yes", hidden(&reply.body, "nonce"));
+    let done = post_action(addr, &origin, &cookie, "/utilization", &answer, true).await;
+    assert!(
+        done.body
+            .contains(&format!("Purged the usage history of removed node {gone}.")),
+        "{}",
+        done.body
+    );
+    assert!(!history.store().nodes().unwrap().contains(&gone));
+    audited(
+        &hub,
+        &format!("purged the usage history of removed node {gone}"),
+    )
+    .await;
+    let page = get(addr, "/utilization", Some(&cookie)).await;
+    assert!(!page.body.contains("Removed nodes"), "{}", page.body);
+
+    // An enrolled node's history stays.
+    let a = hub.db.nodes().unwrap()[0].0.clone();
+    let form = format!("_csrf={csrf}&op=purge&node={a}");
+    let reply = post_action(addr, &origin, &cookie, "/utilization", &form, true).await;
+    let answer = format!("{form}&nonce={}&confirm=yes", hidden(&reply.body, "nonce"));
+    let refused = post_action(addr, &origin, &cookie, "/utilization", &answer, true).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(history.store().nodes().unwrap().contains(&a));
+    // A viewer may not.
+    let (viewer, viewer_csrf) = sign_in(addr, &hub, Role::Viewer).await;
+    let form = format!("_csrf={viewer_csrf}&op=purge&node={a}");
+    let reply = post_action(addr, &origin, &viewer, "/utilization", &form, true).await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+}

@@ -1823,7 +1823,8 @@ percentile of its 15-minute means, the year of its six-hour means. Below the cha
 ranks the enrolled nodes in the pool now or in it during the range (`&sort=busy`, `peak`,
 `free`, `stall`, `coverage` or `node`), each row leading to the node's *Usage* tab over the same
 range; nodes that reported under half their time, or nothing, come last. A removed node's usage
-still counts in the figures until it expires.
+still counts in the figures until it expires; operators can pick one listed below and, after a
+question, purge its usage history (`POST /utilization`, `op=purge`, audited).
 
 Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
 valid for an hour, ten minutes, a day or seven days. A plain POST to `/tokens` uses the same

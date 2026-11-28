@@ -200,7 +200,14 @@ pub(super) fn source(
             return Some(Source::Own {
                 name: super::utilization::EVENT,
                 changes: hub.subscribe(),
-                render: counted(hub, super::utilization::live_render(hub, query)),
+                render: counted(
+                    hub,
+                    super::utilization::live_render(
+                        hub,
+                        query,
+                        steer_token(auth).map(str::to_string),
+                    ),
+                ),
             });
         }
         "nodes" => {

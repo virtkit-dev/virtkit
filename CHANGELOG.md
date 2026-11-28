@@ -19,6 +19,7 @@ All notable changes to virtkit will be documented in this file.
   or one pool, over the same ranges as a node's *Usage* tab.
 - The *Utilization* page compares the nodes, each leading to its *Usage* tab over the same
   range.
+- Operators can purge a removed node's usage history, taking it out of the fleet's figures.
 
 ### Changed
 

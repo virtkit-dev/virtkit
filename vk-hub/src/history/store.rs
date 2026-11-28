@@ -204,16 +204,29 @@ impl Store {
         txn.commit().unwrap();
     }
 
-    /// The node IDs with a number.
-    #[cfg(test)]
-    pub(crate) fn nodes(&self) -> Vec<String> {
-        let txn = self.db.begin_read().unwrap();
-        let nodes = txn.open_table(NODES).unwrap();
-        let ids = nodes
-            .iter()
-            .unwrap()
-            .map(|n| n.unwrap().0.value().to_string());
-        ids.collect()
+    /// The IDs of the nodes with a number in the file.
+    pub(crate) fn nodes(&self) -> Result<Vec<String>> {
+        let txn = self.db.begin_read().context("starting a history read")?;
+        let mut ids = Vec::new();
+        for node in txn.open_table(NODES)?.iter()? {
+            ids.push(node?.0.value().to_string());
+        }
+        Ok(ids)
+    }
+
+    /// Drop every row of node `node_id`, and its number; returns whether it had one.
+    pub(crate) fn purge(&self, node_id: &str) -> Result<bool> {
+        let txn = self.db.begin_write().context("starting a history write")?;
+        let Some((node, _)) = txn.open_table(NODES)?.remove(node_id)?.map(|n| n.value()) else {
+            return Ok(false);
+        };
+        for tier in TIERS {
+            txn.open_table(tier.table)?.retain(|(_, n), _| n != node)?;
+        }
+        txn.commit().context("purging a node's history")?;
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(true)
     }
 
     /// Put `row` as node `node_id`'s at `minute`, whatever it holds.

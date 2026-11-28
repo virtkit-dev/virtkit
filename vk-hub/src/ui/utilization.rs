@@ -6,15 +6,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use hyper::Response;
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderValue};
+use hyper::{Request, Response, StatusCode};
 
+use super::fleet::FleetSite;
 use super::html::Html;
 use super::usage::{Line, Plot, Range, STALE, Scale, Unit, significant, value_text};
-use super::{Auth, Body, blocking, decode_form, field, page};
+use super::{Auth, Body, Ui, actions, blocking, decode_form, field, page};
 use crate::history::fleet::{Fleet, Grid, NodeUse, Sums};
 use crate::history::store::MINUTES;
 use crate::history::{Enrolled, MINUTE_MS, minute_of};
 use crate::server::Hub;
+use crate::store::Role;
 
 /// The page, and its stream's name under `/events/`.
 pub(super) const PATH: &str = "/utilization";
@@ -137,6 +141,8 @@ pub(super) struct View {
     reporting: usize,
     /// Every node enrolled.
     roster: Vec<Member>,
+    /// The nodes no longer enrolled that have usage history.
+    removed: Vec<String>,
 }
 
 /// A node enrolled, as the ranking names it.
@@ -150,8 +156,9 @@ struct Member {
 }
 
 impl View {
-    /// The usage `query` asks for, as of now.
-    pub(super) fn read(hub: &Hub, query: Query) -> Result<View> {
+    /// The usage `query` asks for, as of now; the removed nodes with history too for an
+    /// `operator`.
+    pub(super) fn read(hub: &Hub, query: Query, operator: bool) -> Result<View> {
         let rows = hub.db.nodes()?;
         let now = Instant::now();
         let now_ms = crate::history::now_ms();
@@ -218,6 +225,14 @@ impl View {
         pools.extend(fleet.iter().flat_map(|f| f.pools.iter().cloned()));
         pools.sort();
         pools.dedup();
+        let removed = match &hub.history {
+            Some(history) if operator => {
+                let ids: std::collections::HashSet<&str> =
+                    rows.iter().map(|(id, _)| id.as_str()).collect();
+                history.removed(|id| ids.contains(id))?
+            }
+            _ => Vec::new(),
+        };
         let roster = (rows.iter())
             .map(|(id, r)| Member {
                 id: id.clone(),
@@ -238,6 +253,7 @@ impl View {
             enrolled: in_pool.len(),
             reporting,
             roster,
+            removed,
         })
     }
 }
@@ -250,14 +266,20 @@ pub(super) async fn get(
 ) -> Result<Response<Body>> {
     let Some(query) = Query::of(query) else {
         return Ok(super::message(
-            hyper::StatusCode::NOT_FOUND,
+            StatusCode::NOT_FOUND,
             "No such range, pool or order.",
         ));
     };
+    let csrf = (auth.session.role >= Role::Operator).then_some(auth.csrf.as_str());
     let hub = hub.clone();
-    let view = blocking(move || View::read(&hub, query)).await?;
+    let operator = csrf.is_some();
+    let view = blocking(move || View::read(&hub, query, operator)).await?;
     let mut main = Html::new();
     main.raw("<h1>Utilization</h1>");
+    if operator {
+        // Outside the live fragment, so an update never clears what an action said.
+        main.raw("<div id=\"flash\"></div>");
+    }
     main.raw("<div id=\"utilization\" hx-ext=\"sse\" sse-connect=\"/events/")
         .raw(EVENT);
     let q = view.query.string();
@@ -267,15 +289,23 @@ pub(super) async fn get(
     main.raw("\" sse-swap=\"")
         .raw(EVENT)
         .raw("\">")
-        .html(&fragment(&view))
+        .html(&fragment(&view, csrf))
         .raw("</div>");
     Ok(page(super::fleet::layout("Utilization", PATH, auth, &main)))
 }
 
-/// What `/events/utilization[?query]` renders: the page's fragment.
-pub(super) fn live_render(hub: &Arc<Hub>, query: Query) -> super::sse::Render {
+/// What `/events/utilization[?query]` renders: the page's fragment, with the purge forms of
+/// an operator's session of CSRF token `csrf`.
+pub(super) fn live_render(
+    hub: &Arc<Hub>,
+    query: Query,
+    csrf: Option<String>,
+) -> super::sse::Render {
     let hub = hub.clone();
-    Arc::new(move || Ok(fragment(&View::read(&hub, query.clone())?).into_string()))
+    Arc::new(move || {
+        let view = View::read(&hub, query.clone(), csrf.is_some())?;
+        Ok(fragment(&view, csrf.as_deref()).into_string())
+    })
 }
 
 /// Links to each pool and each range, marking the current ones.
@@ -341,26 +371,35 @@ fn pct(share: f64) -> String {
     value_text(share * 100.0, "%")
 }
 
-pub(super) fn fragment(v: &View) -> Html {
+fn fragment(v: &View, csrf: Option<&str>) -> Html {
     let mut h = Html::new();
-    let range = v.query.range;
     filters(&mut h, v);
+    usage(&mut h, v);
+    if let Some(csrf) = csrf {
+        removed(&mut h, &v.removed, csrf);
+    }
+    h
+}
+
+/// The tiles, charts and ranking, or a line saying there is nothing to show.
+fn usage(h: &mut Html, v: &View) {
+    let range = v.query.range;
     h.raw("<section><h2>").raw(range.heading()).raw("</h2>");
     let none = Fleet::default();
     let Some(fleet) = &v.fleet else {
         h.raw("<p class=\"empty\">Usage history is unavailable.</p>");
-        ranking(&mut h, v, &none);
+        ranking(h, v, &none);
         h.raw("</section>");
-        return h;
+        return;
     };
     let t = &fleet.total;
     if t.enrolled_ms == 0 && t.reported_ms == 0 {
         h.raw("<p class=\"empty\">No usage recorded in the ")
             .text(range.heading().to_lowercase())
             .raw(".</p>");
-        ranking(&mut h, v, fleet);
+        ranking(h, v, fleet);
         h.raw("</section>");
-        return h;
+        return;
     }
     // Averages over the range are over the time it has rows for.
     let since = fleet
@@ -368,7 +407,7 @@ pub(super) fn fragment(v: &View) -> Html {
         .map_or(v.from_ms, |s| (u64::from(s) * MINUTE_MS).max(v.from_ms));
     let span = v.to_ms.saturating_sub(since).max(1) as f64;
     let avg = |n: u64| n as f64 / span;
-    tiles(&mut h, v, fleet, avg);
+    tiles(h, v, fleet, avg);
 
     let first = v.grid.first();
     let spans: Vec<_> = fleet.points.iter().map(|(_, s)| *s).collect();
@@ -404,7 +443,7 @@ pub(super) fn fragment(v: &View) -> Html {
     let mem: fn(&Sums) -> u64 = |s| s.mem_ms;
     h.raw("<div class=\"charts\">");
     plot.chart(
-        &mut h,
+        h,
         "Nodes",
         Scale::Fit,
         Unit::Count,
@@ -416,7 +455,7 @@ pub(super) fn fragment(v: &View) -> Html {
         note,
     );
     plot.chart(
-        &mut h,
+        h,
         "CPU capacity and use (CPUs)",
         Scale::Fit,
         Unit::Count,
@@ -436,7 +475,7 @@ pub(super) fn fragment(v: &View) -> Html {
     );
     let gib = 1.0 / 1024.0;
     plot.chart(
-        &mut h,
+        h,
         "Memory",
         Scale::Fit,
         Unit::GiB,
@@ -449,7 +488,7 @@ pub(super) fn fragment(v: &View) -> Html {
     );
     let disk: fn(&Sums) -> u64 = |s| s.disk_ms;
     plot.chart(
-        &mut h,
+        h,
         "Job storage",
         Scale::Fit,
         Unit::BytesPerS,
@@ -461,7 +500,7 @@ pub(super) fn fragment(v: &View) -> Html {
     );
     let nic: fn(&Sums) -> u64 = |s| s.nic_ms;
     plot.chart(
-        &mut h,
+        h,
         "Network",
         Scale::Fit,
         Unit::BytesPerS,
@@ -472,7 +511,7 @@ pub(super) fn fragment(v: &View) -> Html {
         note,
     );
     plot.chart(
-        &mut h,
+        h,
         "Jobs",
         Scale::Fit,
         Unit::Count,
@@ -483,9 +522,8 @@ pub(super) fn fragment(v: &View) -> Html {
         note,
     );
     h.raw("</div>");
-    ranking(&mut h, v, fleet);
+    ranking(h, v, fleet);
     h.raw("</section>");
-    h
 }
 
 /// The figures over the whole range, `avg` the mean over its time of a sum.
@@ -693,4 +731,105 @@ fn ranking(h: &mut Html, v: &View, fleet: &Fleet) {
             .raw("</td></tr>");
     }
     h.raw("</tbody></table>");
+}
+
+/// The removed nodes with usage history, each with a form purging it.
+fn removed(h: &mut Html, removed: &[String], csrf: &str) {
+    if removed.is_empty() {
+        return;
+    }
+    h.raw(
+        "<section><h2>Removed nodes</h2><p class=\"sub\">Nodes removed from the \
+           fleet whose usage history the hub still keeps, in any pool and range.</p><table class=\"grid\"><tbody>",
+    );
+    for id in removed {
+        h.raw("<tr><td><code>").text(id).raw("</code></td><td>");
+        super::fleet::form_open(h, PATH, csrf);
+        h.raw("<input type=\"hidden\" name=\"op\" value=\"")
+            .raw(PURGE)
+            .raw("\"><input type=\"hidden\" name=\"node\" value=\"")
+            .text(id)
+            .raw("\"><button class=\"danger\">Purge usage history</button></form></td></tr>");
+    }
+    h.raw("</tbody></table></section>");
+}
+
+const PURGE: &str = "purge";
+
+/// `POST /utilization`: purge a removed node's usage history, once the operator confirms.
+pub(super) async fn action(
+    req: Request<Incoming>,
+    ui: &Ui,
+    site: &FleetSite,
+) -> Result<Response<Body>> {
+    let htmx = req.headers().contains_key("hx-request");
+    let (auth, form) = match super::check_post(req, ui, Role::Operator).await? {
+        Ok(checked) => checked,
+        Err((status, text)) => return Ok(actions::refused(htmx, status, text)),
+    };
+    let node = field(&form, "node").unwrap_or("").to_string();
+    if field(&form, "op") != Some(PURGE) || !vk_hub_proto::valid_id(&node) {
+        return Ok(actions::refused(
+            htmx,
+            StatusCode::BAD_REQUEST,
+            "No such action.",
+        ));
+    }
+    let mut detail = Html::new();
+    detail.raw("<p>Node <code>").text(&node).raw("</code></p>");
+    let ask = actions::Ask {
+        path: PATH.to_string(),
+        back: PATH.to_string(),
+        op: PURGE.into(),
+        what: "Purge this node's usage history? Its usage leaves the fleet's and its pools' \
+               figures over every range, for good.",
+        detail,
+        asked: vec![("node", node.clone())],
+    };
+    if let Some(asked) = actions::ask_first(
+        &site.questions,
+        super::fleet::layout,
+        htmx,
+        &auth,
+        &form,
+        &ask,
+    )? {
+        return Ok(asked);
+    }
+    let principal = auth.session.principal();
+    let hub = ui.hub.clone();
+    let id = node.clone();
+    let purged = blocking(move || {
+        if hub.db.node(&id)?.is_some() {
+            return Ok(Err("Refused: the node is enrolled. Remove it first."));
+        }
+        let Some(history) = &hub.history else {
+            return Ok(Err("Usage history is unavailable."));
+        };
+        if !history.removed(|_| false)?.contains(&id) {
+            return Ok(Err("This node has no usage history."));
+        }
+        // Audited before, so a purge leaves its trail however it ends.
+        let event = format!("{principal} purged the usage history of removed node {id}");
+        hub.db
+            .audit_node(Some(&id), &principal, &event, crate::now_secs())?;
+        history.purge(&id)?;
+        eprintln!("vk-hub: {event}");
+        hub.touch();
+        anyhow::Ok(Ok(()))
+    })
+    .await?;
+    if let Err(why) = purged {
+        return Ok(actions::refused(htmx, StatusCode::CONFLICT, why));
+    }
+    if !htmx {
+        let mut resp = Response::new(Body::default());
+        *resp.status_mut() = StatusCode::SEE_OTHER;
+        resp.headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_static(PATH));
+        return Ok(resp);
+    }
+    Ok(super::fleet::said_so(&format!(
+        "Purged the usage history of removed node {node}."
+    )))
 }

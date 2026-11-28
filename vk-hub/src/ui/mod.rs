@@ -456,6 +456,8 @@ async fn route(req: Request<Incoming>, ui: &Ui) -> Result<Response<Body>> {
                     clients::action(req, ui, site).await
                 } else if path == lanes::PATH {
                     lanes::action(req, ui, site).await
+                } else if path == utilization::PATH {
+                    utilization::action(req, ui, site).await
                 } else if path == jobs::PATH {
                     jobs::action(req, ui).await
                 } else if path == egress::ACTION_PATH {

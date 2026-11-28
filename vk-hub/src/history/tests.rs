@@ -409,9 +409,9 @@ fn history_keeps_two_days_of_minutes_30_of_quarters_and_two_years_of_six_hours()
     store.write(&at(SIX_HOURS.keep + 359)).unwrap();
     assert_eq!(kept(&SIX_HOURS), [360]);
     // The node's number goes with its last row.
-    assert_eq!(store.nodes(), ["a", "b"]);
+    assert_eq!(store.nodes().unwrap(), ["a", "b"]);
     store.write(&at(SIX_HOURS.keep + 721)).unwrap();
-    assert!(store.nodes().is_empty());
+    assert!(store.nodes().unwrap().is_empty());
 }
 
 #[test]
@@ -1141,4 +1141,39 @@ fn a_node_back_in_its_first_pools_keeps_its_latest_cpu_count() {
         panic!();
     };
     assert_eq!(whole.cpus, Some(16));
+}
+
+#[test]
+fn a_purged_node_leaves_no_row_and_the_others_stay() {
+    let store = Store::memory();
+    write_minutes(&store, 0, 16);
+    let quarters = |node| read(&store, node, &QUARTERS, 0, 15).len();
+    assert_eq!((quarters("a"), quarters("b")), (1, 1));
+    let writes = store.writes();
+    assert!(store.purge("b").unwrap());
+    assert!(store.writes() > writes);
+    assert_eq!(store.nodes().unwrap(), ["a"]);
+    assert!(read(&store, "b", &MINUTES, 0, 16).is_empty());
+    assert_eq!(read(&store, "a", &MINUTES, 0, 16).len(), 16);
+    assert_eq!((quarters("a"), quarters("b")), (1, 0));
+    assert!(!store.purge("b").unwrap());
+}
+
+#[test]
+fn a_purged_node_s_minutes_closed_before_are_not_written_after() {
+    let (history, batches) = history(8);
+    history.add("gone", &sample(20), T0 + 20_000);
+    history.add("kept", &sample(20), T0 + 20_000);
+    history.close(T0 + MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    // Its last minutes, closed and still open.
+    history.add("gone", &sample(20), T0 + MINUTE_MS + 20_000);
+    assert_eq!(history.removed(|id| id == "kept").unwrap(), ["gone"]);
+    assert!(history.purge("gone").unwrap());
+    history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    for batch in batches.try_iter() {
+        history.write(batch).unwrap();
+    }
+    assert_eq!(history.store().nodes().unwrap(), ["kept"]);
+    assert_eq!(history.removed(|_| false).unwrap(), ["kept"]);
+    assert!(!history.purge("gone").unwrap());
 }

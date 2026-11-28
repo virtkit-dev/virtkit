@@ -20,7 +20,7 @@ pub(crate) mod bucket;
 pub(crate) mod fleet;
 pub(crate) mod store;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -61,6 +61,10 @@ pub(crate) struct History {
     fleets: Mutex<HashMap<FleetKey, (u64, Arc<fleet::Fleet>)>>,
     open: Mutex<Open>,
     queue: SyncSender<Batch>,
+    /// The nodes whose history was purged: their rows are written no more, whenever their
+    /// minutes were closed. Held across each write and each purge, so neither overtakes the
+    /// other.
+    purged: Arc<Mutex<HashSet<String>>>,
 }
 
 /// The minutes not yet closed.
@@ -148,12 +152,12 @@ impl History {
             eprintln!("vk-hub: warning: catching up the usage history: {e:#}");
         }
         let (history, batches) = History::queued(store, now_ms, QUEUE)?;
-        let store = history.store.clone();
+        let (store, purged) = (history.store.clone(), history.purged.clone());
         std::thread::Builder::new()
             .name("vk-hub-history".into())
             .spawn(move || {
                 for batch in batches {
-                    if let Err(e) = store.write(&batch) {
+                    if let Err(e) = write(&store, &purged, batch) {
                         eprintln!("vk-hub: warning: writing the usage history: {e:#}");
                     }
                 }
@@ -178,6 +182,7 @@ impl History {
                 standings: BTreeMap::new(),
             }),
             queue: tx,
+            purged: Arc::default(),
         };
         Ok((Arc::new(history), rx))
     }
@@ -409,6 +414,38 @@ impl History {
         out
     }
 
+    /// The nodes with usage history, on file or in the minutes still open, that `enrolled`
+    /// says are not enrolled.
+    pub(crate) fn removed(&self, enrolled: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+        let mut ids = self.store.nodes()?;
+        ids.extend(self.lock().nodes.keys().cloned());
+        let purged = lock(&self.purged);
+        ids.retain(|id| !enrolled(id) && !purged.contains(id));
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Delete node `node_id`'s usage history, the minutes not yet written too. Returns whether
+    /// any was deleted.
+    pub(crate) fn purge(&self, node_id: &str) -> Result<bool> {
+        let mut purged = lock(&self.purged);
+        let on_file = self.store.purge(node_id)?;
+        purged.insert(node_id.to_string());
+        let mut open = self.lock();
+        let open_too = open.nodes.remove(node_id).is_some();
+        for enrolled in open.standings.values_mut() {
+            enrolled.remove(node_id);
+        }
+        Ok(on_file || open_too)
+    }
+
+    /// Write `batch` as the thread writing the file does.
+    #[cfg(test)]
+    pub(crate) fn write(&self, batch: Batch) -> Result<()> {
+        write(&self.store, &self.purged, batch)
+    }
+
     /// The first minute since the epoch still open: those before it are closed.
     pub(crate) fn open_from(&self) -> u32 {
         self.lock().first
@@ -419,6 +456,19 @@ impl History {
     fn lock(&self) -> std::sync::MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Write `batch` to `store` but for the rows of nodes `purged`.
+fn write(store: &Store, purged: &Mutex<HashSet<String>>, mut batch: Batch) -> Result<()> {
+    let purged = lock(purged);
+    batch.rows.retain(|(id, _)| !purged.contains(id));
+    store.write(&batch)
+}
+
+/// A panic while it was held leaves the set as it was or with one more ID, so poisoning is
+/// ignored.
+fn lock(purged: &Mutex<HashSet<String>>) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    purged.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The minute since the epoch `ms` falls in.
