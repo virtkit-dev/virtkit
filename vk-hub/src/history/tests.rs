@@ -593,3 +593,215 @@ fn intervals_never_overlap_however_they_arrive() {
         .sum();
     assert_eq!(covered, 15_000);
 }
+
+/// The history file's backend, counting the bytes written to it.
+#[derive(Debug)]
+struct Counted {
+    file: redb::backends::FileBackend,
+    written: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl redb::StorageBackend for Counted {
+    fn len(&self) -> std::io::Result<u64> {
+        self.file.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        self.file.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.file.set_len(len)
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.file.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.written
+            .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.file.write(offset, data)
+    }
+}
+
+/// A pseudo-random number in `0..n`, from `seed`.
+fn noise(seed: &mut u64, n: u64) -> u64 {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (*seed >> 33) % n.max(1)
+}
+
+/// A heartbeat's sample of node number `node`: a busy CI host with one or two disks and NICs.
+fn realistic(node: usize, seed: &mut u64) -> Sample {
+    let mut s = sample(5);
+    s.cpus = Some([8, 16, 32, 64][node % 4]);
+    s.cpu = Some(Cpu {
+        busy: noise(seed, 1000) as f32 / 1000.0,
+        steal: noise(seed, 20) as f32 / 1000.0,
+        iowait: noise(seed, 50) as f32 / 1000.0,
+    });
+    s.stall = Some(Stall {
+        cpu_some: noise(seed, 300) as f32 / 1000.0,
+        memory_some: noise(seed, 30) as f32 / 1000.0,
+        memory_full: noise(seed, 10) as f32 / 1000.0,
+        io_some: noise(seed, 100) as f32 / 1000.0,
+        io_full: noise(seed, 50) as f32 / 1000.0,
+    });
+    let disk = |device: &str, seed: &mut u64| Disk {
+        device: device.into(),
+        read_bytes_per_s: noise(seed, 200 << 20) as f32,
+        write_bytes_per_s: noise(seed, 100 << 20) as f32,
+        reads_per_s: noise(seed, 5000) as f32,
+        writes_per_s: noise(seed, 3000) as f32,
+        busy: noise(seed, 1000) as f32 / 1000.0,
+    };
+    let nic = |name: &str, seed: &mut u64| Nic {
+        name: name.into(),
+        rx_bytes_per_s: noise(seed, 100 << 20) as f32,
+        tx_bytes_per_s: noise(seed, 20 << 20) as f32,
+        drops_per_s: noise(seed, 3) as f32,
+        errors_per_s: 0.0,
+        speed_mbps: Some(10_000),
+    };
+    let two = node.is_multiple_of(3);
+    s.disks = if two {
+        Box::new([disk("259:0", seed), disk("259:3", seed)])
+    } else {
+        Box::new([disk("259:0", seed)])
+    };
+    s.nics = if two {
+        Box::new([nic("eno1", seed), nic("eno2", seed)])
+    } else {
+        Box::new([nic("eno1", seed)])
+    };
+    s.mem_total_mib = Some(64 * 1024);
+    s.mem_available_mib = Some(8 * 1024 + noise(seed, 48 * 1024));
+    s.admission = Some(vk_hub_proto::Admission {
+        committed_mib: noise(seed, 48 * 1024),
+        budget_mib: Some(56 * 1024),
+        running: noise(seed, 8) as u32,
+        waiting: noise(seed, 4) as u32,
+        committed_cpus: Some(noise(seed, 32) as u32),
+        cpu_budget: Some(48),
+    });
+    s
+}
+
+/// Node number `node`'s minute: twelve heartbeats' samples.
+fn realistic_minute(node: usize, seed: &mut u64) -> Bucket {
+    let mut b = Bucket::default();
+    for _ in 0..12 {
+        b.add(&realistic(node, seed), 0, 5000);
+    }
+    b.close_minute();
+    b
+}
+
+/// 200 nodes' history replayed at steady state: two years of six-hour periods, 30 days of
+/// quarters and two days of minutes in the file, then twelve hours of heartbeats through the
+/// minutes' closing, the coarser tiers' filling and expiry. Prints the file's size and the
+/// bytes written per minute. `VK_HUB_REPLAY_HOURS` sets the hours replayed.
+#[test]
+#[ignore = "a benchmark: run with --ignored --nocapture"]
+fn replay_200_nodes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const NODES: usize = 200;
+    let hours: u32 = std::env::var("VK_HUB_REPLAY_HOURS")
+        .ok()
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(12);
+    let path = crate::testtmp::root().join("history-replay.db");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let written = Arc::new(AtomicU64::new(0));
+    let store = Store::with_backend(Counted {
+        file: redb::backends::FileBackend::new(file).unwrap(),
+        written: written.clone(),
+    });
+    let ids: Vec<String> = (0..NODES).map(|n| format!("{n:032x}")).collect();
+    let mut seed = 1;
+    // Now, at the start of a six-hour period.
+    let t0 = minute_of(now_ms()) / 360 * 360;
+    let start_ms = u64::from(t0) * MINUTE_MS;
+    let started = Instant::now();
+    // Each tier full, of realistic sums: a quarter of 15 minutes, six hours of 24 quarters.
+    for (tier, minutes, quarters) in [(&SIX_HOURS, 15, 24), (&QUARTERS, 15, 1), (&MINUTES, 1, 1)] {
+        for p in 0..tier.keep / tier.minutes {
+            let start = t0 - tier.keep + p * tier.minutes;
+            let rows: Vec<(String, Bucket)> = (ids.iter().enumerate())
+                .map(|(n, id)| {
+                    let mut quarter = Bucket::default();
+                    for _ in 0..minutes {
+                        quarter.absorb(&realistic_minute(n, &mut seed));
+                    }
+                    let mut sum = Bucket::default();
+                    for _ in 0..quarters {
+                        sum.absorb(&quarter);
+                    }
+                    (id.clone(), sum)
+                })
+                .collect();
+            store.prefill(tier, start, &rows);
+        }
+    }
+    let size = || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let mib = |b: u64| b as f64 / f64::from(1 << 20);
+    eprintln!(
+        "prefilled {NODES} nodes in {:.0?}: {:.1} MiB, {:.2} MiB a node",
+        started.elapsed(),
+        mib(size()),
+        mib(size()) / NODES as f64
+    );
+
+    let (history, batches) = History::queued(store, start_ms, 8).unwrap();
+    let before = written.load(Ordering::Relaxed);
+    let started = Instant::now();
+    let mut slowest = Duration::ZERO;
+    let minutes = hours * 60;
+    for m in 0..u64::from(minutes) {
+        for beat in 1..=12 {
+            let at = start_ms + m * MINUTE_MS + beat * 5000;
+            for (n, id) in ids.iter().enumerate() {
+                history.add(id, &realistic(n, &mut seed), at);
+            }
+        }
+        history.close(
+            start_ms + (m + 1) * MINUTE_MS + GRACE.as_millis() as u64,
+            GRACE,
+        );
+        for batch in batches.try_iter() {
+            let write = Instant::now();
+            history.store().write(&batch).unwrap();
+            slowest = slowest.max(write.elapsed());
+        }
+    }
+    let per_minute = (written.load(Ordering::Relaxed) - before) / u64::from(minutes);
+    eprintln!(
+        "replayed {hours} h in {:.0?}: {:.2} MiB written a minute, slowest minute {slowest:.0?}; \
+         file {:.1} MiB, {:.2} MiB a node",
+        started.elapsed(),
+        mib(per_minute),
+        mib(size()),
+        mib(size()) / NODES as f64
+    );
+    let now = t0 + minutes;
+    for (name, tier, span) in [
+        ("24h", &MINUTES, 24 * 60),
+        ("30d", &QUARTERS, 30 * 24 * 60),
+        ("1y", &SIX_HOURS, 365 * 24 * 60),
+    ] {
+        let read = Instant::now();
+        let rows = history
+            .store()
+            .range(&ids[7], tier, now - span, now)
+            .unwrap();
+        eprintln!("read {name}: {} rows in {:.1?}", rows.len(), read.elapsed());
+    }
+}

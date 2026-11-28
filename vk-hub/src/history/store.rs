@@ -172,6 +172,38 @@ impl Store {
         next_minute(&txn.open_table(PROGRESS)?)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_backend(backend: impl redb::StorageBackend) -> Store {
+        let db = Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .create_with_backend(backend)
+            .unwrap();
+        Store::init(db).unwrap()
+    }
+
+    /// Put `rows` as `tier`'s at `start`, and mark the tier taken up to their period's end.
+    #[cfg(test)]
+    pub(crate) fn prefill(&self, tier: &Tier, start: u32, rows: &[(String, Bucket)]) {
+        let mut txn = self.db.begin_write().unwrap();
+        txn.set_durability(Durability::None).unwrap();
+        {
+            let mut progress = txn.open_table(PROGRESS).unwrap();
+            let mut nodes = txn.open_table(NODES).unwrap();
+            let mut table = txn.open_table(tier.table).unwrap();
+            for (id, bucket) in rows {
+                let node = number(&mut nodes, &mut progress, id).unwrap();
+                nodes.insert(id.as_str(), (node, start)).unwrap();
+                table
+                    .insert((start, node), bucket.encode().as_slice())
+                    .unwrap();
+            }
+            progress
+                .insert(tier.table.name(), start + tier.minutes)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
     /// The node IDs with a number.
     #[cfg(test)]
     pub(crate) fn nodes(&self) -> Vec<String> {
