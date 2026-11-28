@@ -198,6 +198,12 @@ check_profile() {
     release | bench) reject "the $1 profile is optimized and disabled here; use ./build.sh when shipping" ;;
   esac
 }
+# .cargo/config.toml builds for musl, which is what ships; a glibc build would pass where
+# the shipped binary fails, or the reverse.
+check_target() {
+  [ "$1" = x86_64-unknown-linux-musl ] ||
+    reject "--target $1: binaries ship for x86_64-unknown-linux-musl, the default target here"
+}
 # Insert before a bare `--` to pass the argument to Cargo, not the invoked program.
 insert_cargo_arg() {
   local out=() arg spliced=""
@@ -231,6 +237,11 @@ check_cargo_args() {
         check_profile "${argv[$((i + 1))]}"
         ;;
       --profile=*) check_profile "${arg#--profile=}" ;;
+      --target)
+        [ $((i + 1)) -lt ${#argv[@]} ] || usage
+        check_target "${argv[$((i + 1))]}"
+        ;;
+      --target=*) check_target "${arg#--target=}" ;;
       --lib | --doc | --bin | --bin=* | --test | --test=* | --example | --example=* | \
         --all-targets | --bins | --tests | --benches | --examples)
         has_target=1
