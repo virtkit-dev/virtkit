@@ -1310,6 +1310,128 @@ fn a_job_waiting_three_minutes_waits_a_minute_in_each() {
 }
 
 #[test]
+fn the_waits_since_start_only_grow_and_sum_the_minutes() {
+    let (history, batches) = history(8);
+    let job = work("runner/gl/42", &["ci"], false);
+    let base = Instant::now();
+    let mut last = waits::Totals::default();
+    // Counted every 7 s: lacking memory, then waiting its turn, then placed after 130 s.
+    for n in 0..=20u64 {
+        let at = n * 7_000;
+        let (waiting, ended) = match at < 133_000 {
+            true => {
+                let reason = if at < 70_000 {
+                    Reason::Memory
+                } else {
+                    Reason::Turn
+                };
+                let waiter = Waiter {
+                    id: "job".to_string(),
+                    work: job.clone(),
+                    reason: Some(reason),
+                    waited: Duration::from_millis(at),
+                };
+                (vec![waiter], vec![])
+            }
+            false => {
+                let end = Ended {
+                    id: "job".to_string(),
+                    work: None,
+                    placed: true,
+                    waited: Duration::from_secs(130),
+                    at: base + Duration::from_secs(130),
+                };
+                (vec![], vec![end])
+            }
+        };
+        history.waiting(base + Duration::from_millis(at), T0 + at, &waiting, &ended);
+        let totals = history.wait_totals();
+        for (now, before) in totals.waits.lanes.iter().zip(&last.waits.lanes) {
+            assert_eq!(now.lane, before.lane);
+            let (k, b) = (&now.kinds.jobs, &before.kinds.jobs);
+            assert!(k.ms.iter().zip(b.ms).all(|(k, b)| *k >= b));
+            assert!(k.waited.iter().zip(b.waited).all(|(k, b)| *k >= b));
+            assert!(k.placed >= b.placed && k.timed_out >= b.timed_out);
+        }
+        last = totals;
+    }
+    history.close(T0 + 4 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let mut minutes = Waits::default();
+    for (_, _, w) in waits_of(history.store(), &MINUTES, 0, 4) {
+        minutes.absorb(&w);
+    }
+    let [lane] = &last.waits.lanes[..] else {
+        panic!("{last:?}");
+    };
+    let mut k = lane.kinds.jobs.clone();
+    assert_eq!(k.ms[Reason::Memory as usize], 70_000);
+    assert_eq!(k.ms[Reason::Turn as usize], 60_000);
+    assert_eq!((k.placed, k.ended_count()), (1, 1));
+    assert_eq!(last.ended_ms, [[130_000, 0]]);
+    // The minutes keep the longest wait as well.
+    k.longest_ms = minutes.lanes[0].kinds.jobs.longest_ms;
+    assert_eq!(k, minutes.lanes[0].kinds.jobs);
+}
+
+#[test]
+fn the_waits_since_start_go_by_the_monotonic_clock() {
+    let (history, _batches) = history(8);
+    let job = work("default", &[], false);
+    let waiter = Waiter {
+        id: "job".to_string(),
+        work: job.clone(),
+        reason: Some(Reason::Memory),
+        waited: Duration::ZERO,
+    };
+    let base = Instant::now();
+    history.waiting(base, T0, std::slice::from_ref(&waiter), &[]);
+    // The wall clock steps an hour forward between two counts 7 s apart.
+    let next = base + Duration::from_secs(7);
+    history.waiting(next, T0 + 3_607_000, &[waiter], &[]);
+    let totals = history.wait_totals();
+    assert_eq!(
+        totals.waits.lanes[0].kinds.jobs.ms[Reason::Memory as usize],
+        7_000
+    );
+}
+
+#[test]
+fn the_waits_since_start_count_a_long_gap_whole() {
+    let (history, _batches) = history(8);
+    let job = work("default", &[], false);
+    let waiter = |waited_ms| Waiter {
+        id: "job".to_string(),
+        work: job.clone(),
+        reason: Some(Reason::Memory),
+        waited: Duration::from_millis(waited_ms),
+    };
+    let base = Instant::now();
+    history.waiting(base, T0, &[waiter(0)], &[]);
+    // Counted again 12 minutes on: the minutes kept open hold the last 7 of them alone.
+    let gap = 12 * MINUTE_MS;
+    let end = Ended {
+        id: "job".to_string(),
+        work: None,
+        placed: true,
+        waited: Duration::from_millis(gap),
+        at: base + Duration::from_millis(gap),
+    };
+    history.waiting(base + Duration::from_millis(gap), T0 + gap, &[], &[end]);
+    let totals = history.wait_totals();
+    let jobs = &totals.waits.lanes[0].kinds.jobs;
+    assert_eq!((jobs.ms[Reason::Memory as usize], jobs.placed), (gap, 1));
+    let mut open = Waits::default();
+    for (_, w) in history.open_waits() {
+        open.absorb(&w);
+    }
+    assert_eq!(
+        open.lanes[0].kinds.jobs.ms[Reason::Memory as usize],
+        7 * MINUTE_MS
+    );
+}
+
+#[test]
 fn a_coarser_period_s_waits_are_the_sum_of_its_minutes() {
     let store = Store::memory();
     let t0 = minute_of(T0);

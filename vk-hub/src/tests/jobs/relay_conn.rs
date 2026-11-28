@@ -302,6 +302,10 @@ async fn a_relay_s_session_authenticates_its_connection() {
     let (status, body) = h2.capacity(json!({}), &signed).await;
     assert_eq!((status, code(&body)), (403, ErrorCode::Forbidden));
 
+    // The fleet's metrics are a metrics key's alone.
+    let (status, body) = h2.send("GET", "/v1/metrics", &[], None).await.unwrap();
+    assert_eq!((status, code(&body)), (403, ErrorCode::Forbidden));
+
     let (status, body) = h2.capacity(json!({"wait_secs": 1}), &[]).await;
     assert_eq!((status, code(&body)), (400, ErrorCode::Invalid));
     let mut queued = relay_reservation_body(1, 0);

@@ -5509,7 +5509,7 @@ async fn an_operator_creates_an_api_key_shown_once() {
         ("name=k&pools=ci&ttl=90", "a key needs at least one scope"),
         (
             "name=k&pools=ci&scope=all&ttl=90",
-            "&quot;all&quot;: expected jobs or capacity",
+            "&quot;all&quot;: expected jobs, capacity or metrics",
         ),
         (
             "name=k&pools=ci&scope=jobs&max_mem=lots&ttl=90",

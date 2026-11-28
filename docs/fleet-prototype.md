@@ -1373,12 +1373,13 @@ directory its workspace is at. Nothing acts on a node's workloads; local mode ac
 
 The hub implements its side of [GitLab dispatch](gitlab-dispatch.md).
 
-**API keys.** `vk-hub keys create --name <name> --pool <pool> [--pool …] [--scope jobs|capacity]
-[--max-mem <size>] [--max-cpus <n>] [--max-disk <size>] [--ttl 90d]` prints a key, `vkk_` and
-64 hex digits, once; the hub keeps its sha256 only. A key lives at most 365 days and works
-until it expires or is revoked. Its name is unique among the keys that work. Scope `jobs` is
-the client API but job submission, which only an enrolled relay makes; `capacity` is `POST
-/v1/capacity` alone. Its pools — `*` for any — and
+**API keys.** `vk-hub keys create --name <name> [--pool <pool> …]
+[--scope jobs|capacity|metrics] [--max-mem <size>] [--max-cpus <n>] [--max-disk <size>] [--ttl
+90d]` prints a key, `vkk_` and 64 hex digits, once; the hub keeps its sha256 only. A key lives at
+most 365 days and works until it expires or is revoked. Its name is unique among the keys that
+work. Scope `jobs` is the client API but job submission, which only an enrolled relay makes;
+`capacity` is `POST /v1/capacity` alone; `metrics` is `GET /v1/metrics` alone ([Metrics](#metrics)).
+A key of scope `metrics` alone needs no pool; any other needs at least one. Its pools — `*` for any — and
 largest envelope bound every placement it names: anything outside them is 403 `forbidden`. `keys
 list` shows each key's name, first 8 characters, scopes, pools, largest envelope, when and by
 whom it was created, and whether it works; `keys revoke <name>` revokes the working key of that
@@ -1392,6 +1393,53 @@ UI's `/keys` and `/gitlab` (see [Web UI](#web-ui)). Creating, revoking and remov
 a key is audited as `key <name>`, and its jobs and reservations are its own: another key's are
 404. Revoking a key strands its jobs under way: their client can no longer follow or settle them
 with it.
+
+### Metrics
+
+`GET /v1/metrics` on the node listener serves the fleet's metrics in Prometheus' text format
+0.0.4, to a request carrying `Authorization: Bearer <key>` with an API key of scope `metrics`. A
+missing or unknown key is 401; any other key, or a relay, is 403. Create one with `vk-hub keys
+create --name prometheus --scope metrics`, or on the web UI's `/keys`, and scrape the hub as its
+nodes reach it:
+
+```yaml
+scrape_configs:
+  - job_name: vk-hub
+    scheme: https
+    metrics_path: /v1/metrics
+    tls_config: { ca_file: /etc/prometheus/vk-hub-ca.pem }  # if tls_cert is not publicly trusted
+    authorization: { credentials_file: /etc/prometheus/vk-hub.key }
+    static_configs: [{ targets: ["hub.example.com:8443"] }]
+```
+
+A node's series carry its ID as `node`; `vk_node_info{node,hostname}` names it and
+`vk_node_pool{node,pool}` lists its pools (one with an empty `pool` for a node in none), to join
+on `node` — `… and on(node) vk_node_pool{pool="ci"}` for one pool's nodes. Every enrolled node
+has `vk_node_up` (connected and heard from), `vk_node_eligible` (its state and acquisition let
+it take placed jobs, connected or not), `vk_node_usage_reporting`, and from its inventory
+`vk_node_cpus`, `vk_node_memory_total_bytes` and `vk_node_network_speed_bytes_per_second{interface}`. While its usage counters are current — its latest
+came within three heartbeat intervals — it also has the counters of its latest heartbeat, as its
+kernel counts them since it booted (a reboot resets them, as Prometheus expects of a counter):
+`vk_node_cpu_seconds_total{mode}` (user, nice, system, idle, iowait, irq, softirq, steal; guest
+time is in user and nice; a mode's time that goes back, as `iowait` may, stays at its highest
+until the next boot), `vk_node_pressure_stall_seconds_total{resource,level}`,
+`vk_node_disk_{read,written}_bytes_total`, `vk_node_disk_{reads,writes}_completed_total` and
+`vk_node_disk_io_time_seconds_total` by `device` (`major:minor`), and
+`vk_node_network_{receive,transmit}_{bytes,packets,drops,errors}_total` by `interface`; and its
+gauges `vk_node_memory_available_bytes`, `vk_node_admission_memory_{committed,budget}_bytes`,
+`vk_node_admission_vcpus_{committed,budget}` and `vk_node_jobs_{running,waiting}`.
+
+Placement waits are counted since the hub started, which `vk_hub_start_time_seconds` gives, as
+the *Utilization* page counts them, by `lane`, `scope` (`any`, `pools`, `none` or `other`),
+`pools` (comma-separated) and `work` (`job` or `request`). The first 32 combinations of lane,
+scope and pools keep series of their own; later ones share `lane="other"`:
+`vk_placement_wait_seconds_total{reason}` (`memory`, `vcpus`, `disk`, `no_node`, `limit`, `turn`,
+`other`), `vk_placement_waits_ended_total{outcome}` (`placed` or `timed_out`) and the histogram
+`vk_placement_wait_duration_seconds` of the waits that ended, with the *Utilization* page's
+classes as buckets. A hub without a usage history has none. Job sizing is not exported: its
+classes, a project's job on a GitLab, are unbounded.
+
+A scrape reads the nodes' rows and what the hub holds in memory, never the usage history.
 
 **GitLab relays.** `vk-gitlab` enrolls with the hub as a relay, with `vk-gitlab join`
 ([design](gitlab-relay-enrollment.md)). `vk-hub token create --kind
@@ -1450,8 +1498,8 @@ not refused by a later rejection; queued and running jobs stay as they are.
 sets the pools a node is in, at most 256, audited and logged; both warn of runner lanes left
 without a node. `vk-hub nodes` lists each node's pools in its POOLS column.
 
-**The client API** is served on the node listener under `/v1/capacity`, `/v1/reservations` and
-`/v1/jobs`, over HTTP/1.1, and over a relay's HTTP/2 connection. The key, a relay's signed
+**The client API** is served on the node listener under `/v1/capacity`, `/v1/reservations`,
+`/v1/jobs` and `/v1/metrics`, over HTTP/1.1, and over a relay's HTTP/2 connection. The key, a relay's signed
 time, or its connection's session is checked before the body is read. A body is at most
 64 KiB, a job submission 576 KiB, its spec 512 KiB (413 `too_large`), and has 30 seconds to
 arrive. A connection counts among the 256 unauthenticated ones until a key checks, or a relay's

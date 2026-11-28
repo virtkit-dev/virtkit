@@ -48,6 +48,8 @@ pub enum Scope {
     Jobs,
     /// Only `POST /v1/capacity`: watching the fleet's room, holding nothing.
     Capacity,
+    /// Only `GET /v1/metrics`: reading the fleet's metrics, placing nothing.
+    Metrics,
 }
 
 impl Scope {
@@ -55,6 +57,7 @@ impl Scope {
         match self {
             Scope::Jobs => "jobs",
             Scope::Capacity => "capacity",
+            Scope::Metrics => "metrics",
         }
     }
 
@@ -62,6 +65,7 @@ impl Scope {
         match s {
             "jobs" => Some(Scope::Jobs),
             "capacity" => Some(Scope::Capacity),
+            "metrics" => Some(Scope::Metrics),
             _ => None,
         }
     }
@@ -310,7 +314,8 @@ impl Db {
         if policy.scopes.is_empty() {
             return Err(refused("a key needs at least one scope"));
         }
-        if policy.pools.is_empty() {
+        // A key that only reads metrics places nothing.
+        if policy.pools.is_empty() && policy.scopes.iter().any(|s| *s != Scope::Metrics) {
             return Err(refused(format!(
                 "a key needs at least one pool, or {ANY_POOL} for any"
             )));

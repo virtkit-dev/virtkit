@@ -213,7 +213,13 @@ impl Waits {
     /// The entry of `lane`'s work that may go to `scope` and `pools`; past [`MAX_LANES`], the
     /// one of the lanes past it.
     pub(crate) fn entry(&mut self, lane: &str, scope: Scope, pools: &[String]) -> &mut Kinds {
-        let at = match (self.lanes.iter())
+        let at = self.slot(lane, scope, pools);
+        &mut self.lanes[at].kinds
+    }
+
+    /// Where [`Waits::entry`] is, added if absent.
+    fn slot(&mut self, lane: &str, scope: Scope, pools: &[String]) -> usize {
+        match (self.lanes.iter())
             .position(|l| l.lane.as_deref() == Some(lane) && l.scope == scope && l.pools == pools)
         {
             Some(at) => at,
@@ -227,8 +233,7 @@ impl Waits {
                 self.lanes.len() - 1
             }
             None => self.rest(),
-        };
-        &mut self.lanes[at].kinds
+        }
     }
 
     /// Where the entry of the lanes past [`MAX_LANES`] is, added if absent.
@@ -254,6 +259,40 @@ impl Waits {
             };
             kinds.absorb(&l.kinds);
         }
+    }
+}
+
+/// Every lane's waits since the hub started, for the metrics endpoint, each interval counted
+/// whole, however many minutes the history drops. An entry keeps its place once it has one, so
+/// each of its sums only grows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    pub(crate) waits: Waits,
+    /// How long the ended waits lasted in all, in milliseconds, by entry of `waits`, then
+    /// queued jobs' and runners' requests'.
+    pub(crate) ended_ms: Vec<[u64; 2]>,
+}
+
+impl Totals {
+    /// What `work` waiting came to, and the milliseconds its ended waits lasted.
+    pub(crate) fn kind(&mut self, work: &super::Work) -> (&mut Kind, &mut u64) {
+        let at = self.waits.slot(&work.lane, work.scope, &work.pools);
+        if self.ended_ms.len() < self.waits.lanes.len() {
+            self.ended_ms.resize(self.waits.lanes.len(), [0; 2]);
+        }
+        let kinds = &mut self.waits.lanes[at].kinds;
+        let (kind, i) = match work.request {
+            false => (&mut kinds.jobs, 0),
+            true => (&mut kinds.requests, 1),
+        };
+        (kind, &mut self.ended_ms[at][i])
+    }
+
+    /// Count a wait of `work` of `ms` ended.
+    pub(crate) fn ended(&mut self, work: &super::Work, ms: u64, placed: bool) {
+        let (kind, sum) = self.kind(work);
+        kind.ended(ms, placed);
+        plus(sum, ms);
     }
 }
 

@@ -26,10 +26,10 @@ use tokio::time::Instant;
 use vk_hub_proto::client::{
     AUTHORIZATION, CAPACITY_PATH, CLIENTS_PATH, CancelRequest, CapacityRequest, ClientError,
     ClientHello, ErrorCode, INSTANCE_HEADER, JOBS_PATH, JobState, JobSubmission,
-    MAX_CLIENT_RUNNERS, MAX_INSTANCE_LEN, MAX_OUTPUT_READ, MAX_WAIT_SECS, OUTPUT_COMPLETE_HEADER,
-    OUTPUT_LENGTH_HEADER, OUTPUT_OFFSET_HEADER, OutcomeRequest, Placement, RELAY_HEADER,
-    RESERVATIONS_PATH, RenewRequest, ReservationGrant, ReservationRequest, ReservationTicket,
-    valid_instance,
+    MAX_CLIENT_RUNNERS, MAX_INSTANCE_LEN, MAX_OUTPUT_READ, MAX_WAIT_SECS, METRICS_PATH,
+    OUTPUT_COMPLETE_HEADER, OUTPUT_LENGTH_HEADER, OUTPUT_OFFSET_HEADER, OutcomeRequest, Placement,
+    RELAY_HEADER, RESERVATIONS_PATH, RenewRequest, ReservationGrant, ReservationRequest,
+    ReservationTicket, valid_instance,
 };
 use vk_hub_proto::job::{JobSpec, MAX_JOB_SPEC};
 use vk_hub_proto::{PUBLIC_KEY_LEN, SIGNATURE_LEN, from_hex_lower};
@@ -125,6 +125,7 @@ pub fn is_client_path(path: &str) -> bool {
         || path == JOBS_PATH
         || path.starts_with(&format!("{JOBS_PATH}/"))
         || path == CLIENTS_PATH
+        || path == METRICS_PATH
 }
 
 /// The client instance `headers` name, if well-formed.
@@ -345,7 +346,15 @@ async fn route(
     } else {
         [Scope::Jobs].as_slice()
     };
-    if !wanted.iter().any(|s| principal.has(*s)) {
+    // The fleet's metrics name every node and pool: only a key granted them reads them, never
+    // a relay, which holds every other scope.
+    let allowed = match path == METRICS_PATH {
+        true => {
+            matches!(&principal.kind, PrincipalKind::Key(row) if row.scopes.contains(&Scope::Metrics))
+        }
+        false => wanted.iter().any(|s| principal.has(*s)),
+    };
+    if !allowed {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             ErrorCode::Forbidden,
@@ -451,6 +460,7 @@ async fn route(
             Ok(empty(StatusCode::NO_CONTENT))
         }
         (Method::POST, ["v1", "clients"]) => hello(&body, hub, principal).await,
+        (Method::GET, ["v1", "metrics"]) => Ok(crate::metrics::response(hub).await?),
         _ => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             ErrorCode::NotFound,

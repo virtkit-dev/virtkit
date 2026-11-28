@@ -38,6 +38,7 @@ mod history;
 mod jobs;
 mod local;
 mod media;
+mod metrics;
 mod ops;
 mod outputs;
 mod policy;
@@ -722,12 +723,13 @@ enum KeysCmd {
         /// What the key is for, unique among the keys that work: letters, digits, '.', '_', '-'
         #[arg(long)]
         name: String,
-        /// jobs (reserve capacity, place and follow jobs) or capacity (only ask for room);
-        /// repeat for both
+        /// jobs (reserve capacity, place and follow jobs), capacity (only ask for room) or
+        /// metrics (only read the fleet's metrics); repeat for several
         #[arg(long = "scope", value_name = "SCOPE", default_value = "jobs", value_parser = parse_scope)]
         scopes: Vec<store::Scope>,
-        /// A pool its jobs may be placed in, or * for any; repeat for several
-        #[arg(long = "pool", value_name = "POOL", required = true)]
+        /// A pool its jobs may be placed in, or * for any; repeat for several. Needed unless
+        /// the key only reads metrics
+        #[arg(long = "pool", value_name = "POOL")]
         pools: Vec<String>,
         /// The most memory one of its jobs may ask for: <n>M, <n>G or <n>T
         #[arg(long, value_name = "SIZE", value_parser = parse_mem_size)]
@@ -1083,7 +1085,7 @@ enum TokenKeysCmd {
 }
 
 pub(crate) fn parse_scope(s: &str) -> Result<store::Scope, String> {
-    store::Scope::parse(s).ok_or_else(|| format!("{s:?}: expected jobs or capacity"))
+    store::Scope::parse(s).ok_or_else(|| format!("{s:?}: expected jobs, capacity or metrics"))
 }
 
 /// A size in bytes: a number with a binary unit, `K`, `M`, `G` or `T`.
@@ -2912,7 +2914,10 @@ fn render_keys(keys: &[store::KeyRow], now: u64) -> String {
                 k.name.clone(),
                 format!("vkk_{}…", k.prefix),
                 scopes.join(","),
-                k.pools.join(","),
+                match k.pools.join(",") {
+                    p if p.is_empty() => "-".to_string(),
+                    p => p,
+                },
                 k.max_envelope
                     .map_or_else(|| "-".to_string(), store::envelope_text),
                 utc(k.created_at),

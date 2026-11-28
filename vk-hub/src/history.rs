@@ -111,8 +111,12 @@ struct Open {
     standings: BTreeMap<u32, HashMap<String, Enrolled>>,
     /// The waits of each minute still open, by minute.
     waits: BTreeMap<u32, Waits>,
+    /// The waits since the hub started, counted as those of the minutes are.
+    totals: waits::Totals,
     /// When the waits were last counted, on the hub's wall clock in milliseconds.
     waited_to: Option<u64>,
+    /// When the waits were last counted, on the hub's monotonic clock.
+    waited_at: Option<Instant>,
     /// The work waiting then, by ID, as it was counted.
     waiting: HashMap<String, Counted>,
     /// The CI jobs running on the nodes.
@@ -129,6 +133,8 @@ struct Counted {
     reason: Reason,
     /// Counted up to then, on the hub's wall clock in milliseconds.
     to_ms: u64,
+    /// The same, on the hub's monotonic clock, which [`History::wait_totals`] count by.
+    at: Instant,
     /// Whether its wait's end is counted: a later one is not.
     ended: bool,
 }
@@ -276,7 +282,9 @@ impl History {
                 gone: false,
                 standings: BTreeMap::new(),
                 waits: BTreeMap::new(),
+                totals: waits::Totals::default(),
                 waited_to: None,
+                waited_at: None,
                 waiting: HashMap::new(),
                 jobs: sizing::Jobs::default(),
                 finished: BTreeMap::new(),
@@ -350,10 +358,21 @@ impl History {
         let previous = open.waited_to;
         let now_ms = now_ms.max(previous.unwrap_or(0));
         open.waited_to = Some(now_ms);
+        let previous_at = open.waited_at.replace(now);
         // Minutes past the most kept open would be dropped: they are not counted into.
         let minute = minute_of(now_ms);
         let floor = u64::from(open.first.max(minute.saturating_sub(QUEUE as u32 - 1))) * MINUTE_MS;
-        let charge = |waits: &mut BTreeMap<u32, Waits>, c: &Counted, to: u64| {
+        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        // Up to `to`, `to_at` on the monotonic clock.
+        let charge = |waits: &mut BTreeMap<u32, Waits>,
+                      totals: &mut waits::Totals,
+                      c: &Counted,
+                      to: u64,
+                      to_at: Instant| {
+            // The total since the hub started takes the whole interval, minutes dropped or
+            // not, by the monotonic clock: a step of the wall clock adds nothing.
+            let ms = &mut totals.kind(&c.work).0.ms[c.reason as usize];
+            *ms = ms.saturating_add(millis(to_at.saturating_duration_since(c.at)));
             let mut from = c.to_ms.max(floor);
             while from < to {
                 let m = minute_of(from);
@@ -363,7 +382,6 @@ impl History {
                 from = end;
             }
         };
-        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         // Each wait's first end, and where on the wall clock it fell.
         let mut ends: HashMap<&str, (&Ended, u64)> = HashMap::new();
         for e in ended {
@@ -384,11 +402,12 @@ impl History {
                 .or_else(|| by_id.get(id).map(|w| &w.work))
                 .or(e.work.as_ref());
             // In the minute it ended, or the first still counted into.
-            if let Some(work) = work
-                && now_ms >= floor
-            {
-                let m = minute_of((*at).max(floor));
-                kind(&mut open.waits, m, work).ended(millis(e.waited), e.placed);
+            if let Some(work) = work {
+                open.totals.ended(work, millis(e.waited), e.placed);
+                if now_ms >= floor {
+                    let m = minute_of((*at).max(floor));
+                    kind(&mut open.waits, m, work).ended(millis(e.waited), e.placed);
+                }
             }
             done.insert(*id);
         }
@@ -399,7 +418,7 @@ impl History {
             let mut ended = done.contains(w.id.as_str());
             let reason = match open.waiting.remove(&w.id) {
                 Some(c) => {
-                    charge(&mut open.waits, &c, now_ms);
+                    charge(&mut open.waits, &mut open.totals, &c, now_ms, now);
                     ended |= c.ended;
                     match w.reason {
                         Some(reason) => reason,
@@ -411,15 +430,17 @@ impl History {
                 }
                 None => {
                     let reason = w.reason.unwrap_or(Reason::Other);
-                    if let Some(previous) = previous {
+                    if let (Some(previous), Some(previous_at)) = (previous, previous_at) {
                         let since = now_ms.saturating_sub(waited).max(previous);
+                        let since_at = now.checked_sub(w.waited).unwrap_or(now).max(previous_at);
                         let c = Counted {
                             work: w.work.clone(),
                             reason,
                             to_ms: since,
+                            at: since_at,
                             ended,
                         };
-                        charge(&mut open.waits, &c, now_ms);
+                        charge(&mut open.waits, &mut open.totals, &c, now_ms, now);
                     }
                     reason
                 }
@@ -432,14 +453,16 @@ impl History {
                 work,
                 reason,
                 to_ms: now_ms,
+                at: now,
                 ended,
             };
             counted.insert(w.id.clone(), c);
         }
         // Gone since: waited until its wait ended, or now.
         for (id, c) in std::mem::replace(&mut open.waiting, counted) {
-            let to = ends.get(id.as_str()).map_or(now_ms, |(_, at)| *at);
-            charge(&mut open.waits, &c, to);
+            let (to, to_at) =
+                (ends.get(id.as_str())).map_or((now_ms, now), |(e, at)| (*at, e.at.min(now)));
+            charge(&mut open.waits, &mut open.totals, &c, to, to_at);
         }
         // Minutes not closed for long are dropped, as their standings are.
         while open.waits.len() > QUEUE {
@@ -736,6 +759,11 @@ impl History {
             rows: out,
             waits,
         }
+    }
+
+    /// The waits since the hub started, as counted so far.
+    pub(crate) fn wait_totals(&self) -> waits::Totals {
+        self.lock().totals.clone()
     }
 
     /// The waits of the minutes still open, by minute, as they would close now.

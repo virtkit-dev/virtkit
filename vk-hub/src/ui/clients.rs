@@ -1546,7 +1546,10 @@ fn key_row(h: &mut Html, v: &KeyView, views: &[KeyView], now: u64) {
         .raw("…</code></td><td>")
         .text(scopes.join(", "))
         .raw("</td><td>")
-        .text(pools.join(", "))
+        .text(match pools.join(", ") {
+            p if p.is_empty() => pages::dash(),
+            p => p,
+        })
         .raw("</td><td>")
         .text(
             k.max_envelope
@@ -1619,10 +1622,11 @@ fn create_form(h: &mut Html, auth: &Auth) {
         .raw("spellcheck=\"false\" required placeholder=\"deploy\">")
         .raw("<label for=\"key-pools\">Pools</label>")
         .raw("<input id=\"key-pools\" type=\"text\" name=\"pools\" autocomplete=\"off\" ")
-        .raw("spellcheck=\"false\" required placeholder=\"ci, build or *\">")
+        .raw("spellcheck=\"false\" placeholder=\"ci, build or *\">")
         .raw("<fieldset><legend>Scopes</legend><label><input type=\"checkbox\" name=\"scope\" ")
         .raw("value=\"jobs\" checked> jobs</label><label><input type=\"checkbox\" ")
-        .raw("name=\"scope\" value=\"capacity\"> capacity</label></fieldset>")
+        .raw("name=\"scope\" value=\"capacity\"> capacity</label><label><input ")
+        .raw("type=\"checkbox\" name=\"scope\" value=\"metrics\"> metrics</label></fieldset>")
         .raw("<label for=\"key-mem\">Largest memory</label>")
         .raw("<input id=\"key-mem\" type=\"text\" name=\"max_mem\" autocomplete=\"off\" ")
         .raw("placeholder=\"any, or 16G\">")
@@ -1643,8 +1647,9 @@ fn create_form(h: &mut Html, auth: &Auth) {
     h.raw("</select><button class=\"primary\">Create</button></form>")
         .raw("<p class=\"sub\">This works like <code>vk-hub keys create</code>. Scope ")
         .raw("<code>jobs</code> gives the client API except job submission, which needs an ")
-        .raw("enrolled relay. Scope <code>capacity</code> only asks for room. Separate pools ")
-        .raw("with commas, or use <code>*</code> for any. Give a job's largest memory and disk ")
+        .raw("enrolled relay. Scope <code>capacity</code> only asks for room. Scope ")
+        .raw("<code>metrics</code> only reads the fleet's metrics, for Prometheus, and needs ")
+        .raw("no pool. Separate pools with commas, or use <code>*</code> for any. Give a job's largest memory and disk ")
         .raw("as <code>&lt;n&gt;K|M|G|T</code>. Memory must be at least <code>1M</code>. A ")
         .raw("limit left empty is unbounded. The key is shown a single time.</p></section>");
 }

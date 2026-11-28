@@ -1,0 +1,607 @@
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use vk_hub_proto::{
+    Admission, CpuTicks, DiskCounters, Hardware, Inventory, Nic, NicCounters, Pressure, Usage,
+};
+
+use super::*;
+use crate::history::Work;
+use crate::usage::{Gauges, Usages};
+
+/// A sample line: its name, its labels as written, its value.
+type Line = (String, String, f64);
+
+/// The samples of `text`, checked against the text format as far as this endpoint writes it:
+/// each family's help, then its type, then its samples, the family named in [`FAMILIES`];
+/// counters end in `_total`; label values escaped.
+fn parse(text: &str) -> Vec<Line> {
+    let mut family: Option<&Family> = None;
+    let mut seen = Vec::new();
+    let mut lines = Vec::new();
+    let mut it = text.lines();
+    while let Some(line) = it.next() {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let name = rest.split(' ').next().unwrap();
+            let f = *FAMILIES.iter().find(|f| f.name == name).unwrap();
+            assert!(!seen.contains(&name), "{name} twice");
+            seen.push(name);
+            let ty = it.next().unwrap();
+            assert_eq!(ty, format!("# TYPE {name} {}", f.kind));
+            if f.kind == COUNTER {
+                assert!(name.ends_with("_total"), "{name}");
+            }
+            family = Some(f);
+            continue;
+        }
+        let f = family.expect("a sample before any family");
+        let (series, value) = line.rsplit_once(' ').unwrap();
+        let (name, labels) = match series.split_once('{') {
+            Some((name, labels)) => (name, labels.strip_suffix('}').unwrap()),
+            None => (series, ""),
+        };
+        let suffixes: &[&str] = match f.kind {
+            HISTOGRAM => &["_bucket", "_sum", "_count"],
+            _ => &[""],
+        };
+        assert!(
+            suffixes.iter().any(|s| name == format!("{}{s}", f.name)),
+            "{name} under {}",
+            f.name
+        );
+        assert!(
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+        );
+        check_labels(labels);
+        lines.push((name.to_string(), labels.to_string(), value.parse().unwrap()));
+    }
+    lines
+}
+
+/// Each label is `name="value"`, the value's `\`, `"` and newline escaped.
+fn check_labels(mut labels: &str) {
+    while !labels.is_empty() {
+        let (name, rest) = labels.split_once("=\"").unwrap();
+        assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let mut chars = rest.char_indices();
+        let end = loop {
+            match chars.next().unwrap() {
+                (_, '\\') => assert!(matches!(chars.next().unwrap().1, '\\' | '"' | 'n')),
+                (_, '\n') => panic!("a raw newline"),
+                (i, '"') => break i,
+                _ => {}
+            }
+        };
+        labels = rest[end + 1..]
+            .strip_prefix(',')
+            .unwrap_or(&rest[end + 1..]);
+    }
+}
+
+fn usage(ticks: u64) -> Usage {
+    Usage {
+        boot_id: "boot".into(),
+        boottime_ms: ticks * 10,
+        cpu: Some(CpuTicks {
+            user: ticks,
+            nice: 1,
+            system: ticks / 2,
+            idle: ticks * 3,
+            iowait: 5,
+            irq: 0,
+            softirq: 2,
+            steal: 0,
+            guest: 7,
+            guest_nice: 0,
+        }),
+        pressure: Some(Pressure {
+            cpu_some_us: ticks * 1000,
+            memory_some_us: 1_500_000,
+            memory_full_us: 0,
+            io_some_us: 250_000,
+            io_full_us: 0,
+        }),
+        disks: Some(vec![DiskCounters {
+            device: "259:0".into(),
+            reads: ticks,
+            read_sectors: ticks * 8,
+            writes: 3,
+            write_sectors: 16,
+            io_ms: 1500,
+        }]),
+        nics: Some(vec![NicCounters {
+            name: "eno1".into(),
+            rx_bytes: ticks * 100,
+            rx_packets: ticks,
+            rx_errors: 0,
+            rx_drops: 1,
+            tx_bytes: 4096,
+            tx_packets: 4,
+            tx_errors: 0,
+            tx_drops: 0,
+        }]),
+    }
+}
+
+fn admission() -> Admission {
+    Admission {
+        committed_mib: 4096,
+        budget_mib: Some(12_288),
+        running: 2,
+        waiting: 1,
+        committed_cpus: Some(6),
+        cpu_budget: Some(8),
+    }
+}
+
+fn row(hostname: &str, pools: &[&str], inventory: bool) -> NodeRow {
+    NodeRow {
+        hostname: hostname.into(),
+        pools: pools.iter().map(|p| p.to_string()).collect(),
+        inventory: inventory.then(|| Inventory {
+            hardware: Hardware {
+                cpus: 4,
+                mem_total_mib: Some(16_384),
+                ..Hardware::default()
+            },
+            nics: Some(vec![Nic {
+                name: "eno1".into(),
+                speed_mbps: Some(1000),
+            }]),
+            ..Inventory::default()
+        }),
+        ..NodeRow::default()
+    }
+}
+
+fn work(lane: &str, pools: &[&str], request: bool) -> Work {
+    Work {
+        lane: lane.into(),
+        scope: if pools.is_empty() {
+            Scope::Any
+        } else {
+            Scope::Pools
+        },
+        pools: pools.iter().map(|p| p.to_string()).collect(),
+        request,
+    }
+}
+
+const GOLDEN: &str = r#"# HELP vk_hub_start_time_seconds When the hub started, in seconds since the epoch: its placement wait counters start then.
+# TYPE vk_hub_start_time_seconds gauge
+vk_hub_start_time_seconds 1700000000
+# HELP vk_node_info Each enrolled node, by ID, with its hostname; always 1.
+# TYPE vk_node_info gauge
+vk_node_info{node="n1",hostname="web\"1\\x"} 1
+vk_node_info{node="n2",hostname="idle"} 1
+# HELP vk_node_pool Each pool of each enrolled node, an empty one for a node in none; always 1.
+# TYPE vk_node_pool gauge
+vk_node_pool{node="n1",pool="ci"} 1
+vk_node_pool{node="n1",pool="gpu"} 1
+vk_node_pool{node="n2",pool=""} 1
+# HELP vk_node_up Whether the node is connected to the hub and heard from.
+# TYPE vk_node_up gauge
+vk_node_up{node="n1"} 1
+vk_node_up{node="n2"} 0
+# HELP vk_node_usage_reporting Whether the node's usage counters are current: its latest came with one of its last few heartbeats.
+# TYPE vk_node_usage_reporting gauge
+vk_node_usage_reporting{node="n1"} 1
+vk_node_usage_reporting{node="n2"} 0
+# HELP vk_node_eligible Whether the node can take placed jobs, as far as its own state goes.
+# TYPE vk_node_eligible gauge
+vk_node_eligible{node="n1"} 1
+vk_node_eligible{node="n2"} 0
+# HELP vk_node_cpus The node's CPUs.
+# TYPE vk_node_cpus gauge
+vk_node_cpus{node="n1"} 4
+# HELP vk_node_memory_total_bytes The node's memory.
+# TYPE vk_node_memory_total_bytes gauge
+vk_node_memory_total_bytes{node="n1"} 17179869184
+# HELP vk_node_cpu_seconds_total CPU time of all the node's CPUs since it booted, by mode. Guest time counts in user and nice.
+# TYPE vk_node_cpu_seconds_total counter
+vk_node_cpu_seconds_total{node="n1",mode="user"} 12.5
+vk_node_cpu_seconds_total{node="n1",mode="nice"} 0.01
+vk_node_cpu_seconds_total{node="n1",mode="system"} 6.25
+vk_node_cpu_seconds_total{node="n1",mode="idle"} 37.5
+vk_node_cpu_seconds_total{node="n1",mode="iowait"} 0.05
+vk_node_cpu_seconds_total{node="n1",mode="irq"} 0
+vk_node_cpu_seconds_total{node="n1",mode="softirq"} 0.02
+vk_node_cpu_seconds_total{node="n1",mode="steal"} 0
+# HELP vk_node_pressure_stall_seconds_total Time some or all non-idle tasks stalled on a resource since the node booted.
+# TYPE vk_node_pressure_stall_seconds_total counter
+vk_node_pressure_stall_seconds_total{node="n1",resource="cpu",level="some"} 1.25
+vk_node_pressure_stall_seconds_total{node="n1",resource="memory",level="some"} 1.5
+vk_node_pressure_stall_seconds_total{node="n1",resource="memory",level="full"} 0
+vk_node_pressure_stall_seconds_total{node="n1",resource="io",level="some"} 0.25
+vk_node_pressure_stall_seconds_total{node="n1",resource="io",level="full"} 0
+# HELP vk_node_memory_available_bytes The node's memory available, as its kernel estimates it.
+# TYPE vk_node_memory_available_bytes gauge
+vk_node_memory_available_bytes{node="n1"} 8589934592
+# HELP vk_node_admission_memory_committed_bytes Memory the node's admitted jobs hold.
+# TYPE vk_node_admission_memory_committed_bytes gauge
+vk_node_admission_memory_committed_bytes{node="n1"} 4294967296
+# HELP vk_node_admission_memory_budget_bytes Memory the node admits jobs up to, where it has a budget.
+# TYPE vk_node_admission_memory_budget_bytes gauge
+vk_node_admission_memory_budget_bytes{node="n1"} 12884901888
+# HELP vk_node_admission_vcpus_committed vCPUs the node's admitted jobs hold.
+# TYPE vk_node_admission_vcpus_committed gauge
+vk_node_admission_vcpus_committed{node="n1"} 6
+# HELP vk_node_admission_vcpus_budget vCPUs the node admits jobs up to, where it has a budget.
+# TYPE vk_node_admission_vcpus_budget gauge
+vk_node_admission_vcpus_budget{node="n1"} 8
+# HELP vk_node_jobs_running Jobs admitted on the node.
+# TYPE vk_node_jobs_running gauge
+vk_node_jobs_running{node="n1"} 2
+# HELP vk_node_jobs_waiting Jobs waiting for admission on the node.
+# TYPE vk_node_jobs_waiting gauge
+vk_node_jobs_waiting{node="n1"} 1
+# HELP vk_node_disk_read_bytes_total Bytes read from a device backing the node's storage since it booted.
+# TYPE vk_node_disk_read_bytes_total counter
+vk_node_disk_read_bytes_total{node="n1",device="259:0"} 5120000
+# HELP vk_node_disk_written_bytes_total Bytes written to a device backing the node's storage since it booted.
+# TYPE vk_node_disk_written_bytes_total counter
+vk_node_disk_written_bytes_total{node="n1",device="259:0"} 8192
+# HELP vk_node_disk_reads_completed_total Reads completed on a device backing the node's storage since it booted.
+# TYPE vk_node_disk_reads_completed_total counter
+vk_node_disk_reads_completed_total{node="n1",device="259:0"} 1250
+# HELP vk_node_disk_writes_completed_total Writes completed on a device backing the node's storage since it booted.
+# TYPE vk_node_disk_writes_completed_total counter
+vk_node_disk_writes_completed_total{node="n1",device="259:0"} 3
+# HELP vk_node_disk_io_time_seconds_total Time a device backing the node's storage had I/O in flight since the node booted.
+# TYPE vk_node_disk_io_time_seconds_total counter
+vk_node_disk_io_time_seconds_total{node="n1",device="259:0"} 1.5
+# HELP vk_node_network_speed_bytes_per_second A physical NIC's link speed.
+# TYPE vk_node_network_speed_bytes_per_second gauge
+vk_node_network_speed_bytes_per_second{node="n1",interface="eno1"} 125000000
+# HELP vk_node_network_receive_bytes_total Bytes a physical NIC of the node received since it booted.
+# TYPE vk_node_network_receive_bytes_total counter
+vk_node_network_receive_bytes_total{node="n1",interface="eno1"} 125000
+# HELP vk_node_network_transmit_bytes_total Bytes a physical NIC of the node sent since it booted.
+# TYPE vk_node_network_transmit_bytes_total counter
+vk_node_network_transmit_bytes_total{node="n1",interface="eno1"} 4096
+# HELP vk_node_network_receive_packets_total Packets a physical NIC of the node received since it booted.
+# TYPE vk_node_network_receive_packets_total counter
+vk_node_network_receive_packets_total{node="n1",interface="eno1"} 1250
+# HELP vk_node_network_transmit_packets_total Packets a physical NIC of the node sent since it booted.
+# TYPE vk_node_network_transmit_packets_total counter
+vk_node_network_transmit_packets_total{node="n1",interface="eno1"} 4
+# HELP vk_node_network_receive_drops_total Packets a physical NIC of the node dropped receiving since it booted.
+# TYPE vk_node_network_receive_drops_total counter
+vk_node_network_receive_drops_total{node="n1",interface="eno1"} 1
+# HELP vk_node_network_transmit_drops_total Packets a physical NIC of the node dropped sending since it booted.
+# TYPE vk_node_network_transmit_drops_total counter
+vk_node_network_transmit_drops_total{node="n1",interface="eno1"} 0
+# HELP vk_node_network_receive_errors_total Receive errors of a physical NIC of the node since it booted.
+# TYPE vk_node_network_receive_errors_total counter
+vk_node_network_receive_errors_total{node="n1",interface="eno1"} 0
+# HELP vk_node_network_transmit_errors_total Transmit errors of a physical NIC of the node since it booted.
+# TYPE vk_node_network_transmit_errors_total counter
+vk_node_network_transmit_errors_total{node="n1",interface="eno1"} 0
+"#;
+
+#[test]
+fn nodes_render_as_the_text_format_wants() {
+    let n1 = row("web\"1\\x\n", &["ci", "gpu"], true);
+    let n2 = row("idle", &[], false);
+    let current = Current {
+        counters: Some(usage(1250)),
+        mem_available_mib: Some(8192),
+        admission: Some(admission()),
+    };
+    let nodes = [
+        Node {
+            id: "n1",
+            row: &n1,
+            up: true,
+            eligible: true,
+            current: Some(&current),
+        },
+        Node {
+            id: "n2",
+            row: &n2,
+            up: false,
+            eligible: false,
+            current: None,
+        },
+    ];
+    let text = render(1_700_000_000, &nodes, None);
+    assert_eq!(text, GOLDEN, "{text}");
+    parse(&text);
+}
+
+#[test]
+fn label_values_and_help_are_escaped() {
+    let mut out = String::new();
+    escape(&mut out, "a\\b\"c\nd", true);
+    assert_eq!(out, r#"a\\b\"c\nd"#);
+    let mut out = String::new();
+    escape(&mut out, "a\\b\"c\nd", false);
+    assert_eq!(out, r#"a\\b"c\nd"#);
+    // A node naming itself so still yields one well-formed line.
+    let n = row("a\"b\\c\u{202e}", &["p\"q"], false);
+    let nodes = [Node {
+        id: "n",
+        row: &n,
+        up: true,
+        eligible: true,
+        current: None,
+    }];
+    let text = render(0, &nodes, None);
+    assert!(
+        text.contains(r#"vk_node_info{node="n",hostname="a\"b\\c"} 1"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"vk_node_pool{node="n",pool="p\"q"} 1"#),
+        "{text}"
+    );
+    parse(&text);
+}
+
+/// The value of every series of `text`, by name and labels.
+fn values(text: &str) -> BTreeMap<(String, String), f64> {
+    parse(text)
+        .into_iter()
+        .map(|(name, labels, v)| ((name, labels), v))
+        .collect()
+}
+
+/// Every counter, and every histogram's series, in `after` is no less than in `before`.
+fn grew(before: &str, after: &str) {
+    let before = values(before);
+    let after = values(after);
+    let monotonic = |name: &str| {
+        FAMILIES
+            .iter()
+            .any(|f| f.kind != GAUGE && name.starts_with(f.name))
+    };
+    let mut counted = 0;
+    for ((name, labels), v) in &before {
+        if !monotonic(name) {
+            continue;
+        }
+        let now = after[&(name.clone(), labels.clone())];
+        assert!(now >= *v, "{name}{{{labels}}} went from {v} to {now}");
+        counted += 1;
+    }
+    assert!(counted > 0);
+}
+
+#[test]
+fn counters_only_grow_from_heartbeat_to_heartbeat() {
+    let usages = Usages::default();
+    let n = row("n", &["ci"], true);
+    let every = Duration::from_secs(10);
+    let start = Instant::now();
+    let mut texts = Vec::new();
+    for i in 0..4u64 {
+        let at = start + every * i as u32;
+        let gauges = Gauges {
+            mem_available_mib: Some(8192 - i),
+            admission: Some(admission()),
+        };
+        usages.record("n", usage(1000 + 1000 * i), gauges, at, every);
+        let current = usages.current(at, every * 3);
+        let nodes = [Node {
+            id: "n",
+            row: &n,
+            up: true,
+            eligible: true,
+            current: current.get("n"),
+        }];
+        texts.push(render(0, &nodes, None));
+    }
+    for pair in texts.windows(2) {
+        grew(&pair[0], &pair[1]);
+    }
+    assert!(texts[3].contains(r#"vk_node_cpu_seconds_total{node="n",mode="user"} 40"#));
+    // A heartbeat that arrives early is not taken: its counters are not shown either.
+    let at = start + every * 3 + Duration::from_secs(1);
+    let early = Usage {
+        boottime_ms: usage(4000).boottime_ms + 1000,
+        ..usage(9000)
+    };
+    usages.record("n", early, Gauges::default(), at, every);
+    let current = usages.current(at, every * 3);
+    assert_eq!(current["n"].counters, Some(usage(4000)));
+    // iowait may go back on a boot: it stays at its highest until another boot.
+    let iowait = |boot: &str, ticks: u64, iowait: u64| {
+        let mut u = usage(ticks);
+        u.boot_id = boot.into();
+        u.cpu.as_mut().unwrap().iowait = iowait;
+        u
+    };
+    let shown = |at: Instant| {
+        let current = usages.current(at, every * 3);
+        current["n"]
+            .counters
+            .as_ref()
+            .unwrap()
+            .cpu
+            .as_ref()
+            .unwrap()
+            .iowait
+    };
+    for (i, (boot, iowait_now, shown_now)) in [
+        ("boot", 4, 5),
+        ("boot", 9, 9),
+        ("boot", 7, 9),
+        ("again", 1, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = start + every * (4 + i as u32);
+        let ticks = 5000 + 1000 * i as u64;
+        usages.record(
+            "n",
+            iowait(boot, ticks, iowait_now),
+            Gauges::default(),
+            at,
+            every,
+        );
+        assert_eq!(shown(at), shown_now, "{boot} {iowait_now}");
+    }
+    // A node unheard from for three heartbeats shows none.
+    let late = start + every * 7 + every * 3 + Duration::from_secs(1);
+    assert!(usages.current(late, every * 3).is_empty());
+    // Back on the same boot after an hour's silence, once its last hour is gone: iowait still
+    // carries on from its highest.
+    let back = late + Duration::from_secs(7200);
+    usages.record("other", usage(1), Gauges::default(), back, every);
+    usages.record(
+        "n",
+        iowait("again", 99_000, 0),
+        Gauges::default(),
+        back,
+        every,
+    );
+    assert_eq!(shown(back), 1);
+    usages.forget("n");
+    usages.record(
+        "n",
+        iowait("again", 99_100, 0),
+        Gauges::default(),
+        back,
+        every,
+    );
+    assert_eq!(shown(back), 0);
+}
+
+#[test]
+fn names_alike_once_made_safe_make_no_series() {
+    let mut n = row("n", &[], true);
+    let inventory = n.inventory.as_mut().unwrap();
+    inventory.nics = Some(vec![
+        Nic {
+            name: "eth0".into(),
+            speed_mbps: Some(1000),
+        },
+        Nic {
+            name: "eth\u{7}0".into(),
+            speed_mbps: Some(10),
+        },
+        Nic {
+            name: "eno2".into(),
+            speed_mbps: Some(100),
+        },
+    ]);
+    let mut counters = usage(100);
+    let nics = counters.nics.as_mut().unwrap();
+    nics.push(NicCounters {
+        name: "eno1\u{200b}".into(),
+        ..NicCounters::default()
+    });
+    let current = Current {
+        counters: Some(counters),
+        ..Current::default()
+    };
+    let nodes = [Node {
+        id: "n",
+        row: &n,
+        up: true,
+        eligible: true,
+        current: Some(&current),
+    }];
+    let text = render(0, &nodes, None);
+    let lines = parse(&text);
+    let mut seen = std::collections::HashSet::new();
+    for (name, labels, _) in &lines {
+        assert!(seen.insert((name, labels)), "{name}{{{labels}}} twice");
+    }
+    assert!(!text.contains("eth0") && !text.contains("eno1"), "{text}");
+    assert!(
+        text.contains(
+            r#"vk_node_network_speed_bytes_per_second{node="n",interface="eno2"} 12500000"#
+        )
+    );
+}
+
+#[test]
+fn wait_histograms_are_cumulative_and_waits_only_grow() {
+    let mut totals = Totals::default();
+    let job = work("runner/gl/42", &["ci"], false);
+    let request = work("default", &[], true);
+    let mut texts = Vec::new();
+    for (ms, placed) in [
+        (5_000, true),
+        (45_000, true),
+        (8_000_000, false),
+        (300_000, true),
+    ] {
+        totals.ended(&job, ms, placed);
+        totals.kind(&request).0.ms[Reason::Limit as usize] += ms;
+        texts.push(render(0, &[], Some(&totals)));
+    }
+    for pair in texts.windows(2) {
+        grew(&pair[0], &pair[1]);
+    }
+    let text = texts.last().unwrap();
+    let lines = parse(text);
+    let mut buckets: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    let mut counts: HashMap<String, f64> = HashMap::new();
+    for (name, labels, v) in &lines {
+        match name.as_str() {
+            "vk_placement_wait_duration_seconds_bucket" => {
+                let (series, le) = labels.rsplit_once(",le=").unwrap();
+                let le = le.trim_matches('"');
+                let le = if le == "+Inf" {
+                    f64::INFINITY
+                } else {
+                    le.parse().unwrap()
+                };
+                buckets
+                    .entry(series.to_string())
+                    .or_default()
+                    .push((le, *v));
+            }
+            "vk_placement_wait_duration_seconds_count" => {
+                counts.insert(labels.clone(), *v);
+            }
+            _ => {}
+        }
+    }
+    // Both lanes' queued jobs and requests.
+    assert_eq!(buckets.len(), 4);
+    for (series, b) in &buckets {
+        assert_eq!(b.len(), WAITED.len() + 1);
+        assert!(
+            b.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1),
+            "{b:?}"
+        );
+        assert_eq!(b.last().unwrap(), &(f64::INFINITY, counts[series]));
+    }
+    let job_labels = r#"lane="runner/gl/42",scope="pools",pools="ci",work="job""#;
+    let bucket = |le: &str| {
+        lines
+            .iter()
+            .find(|(n, l, _)| {
+                n == "vk_placement_wait_duration_seconds_bucket"
+                    && *l == format!("{job_labels},le=\"{le}\"")
+            })
+            .unwrap()
+            .2
+    };
+    assert_eq!(
+        [
+            bucket("10"),
+            bucket("60"),
+            bucket("300"),
+            bucket("7200"),
+            bucket("+Inf")
+        ],
+        [1.0, 2.0, 3.0, 3.0, 4.0]
+    );
+    for (suffix, value) in [("_sum", "8350"), ("_count", "4")] {
+        let line = format!("vk_placement_wait_duration_seconds{suffix}{{{job_labels}}} {value}\n");
+        assert!(text.contains(&line), "{line} in {text}");
+    }
+    for (outcome, n) in [("placed", 3), ("timed_out", 1)] {
+        let line =
+            format!("vk_placement_waits_ended_total{{{job_labels},outcome=\"{outcome}\"}} {n}\n");
+        assert!(text.contains(&line), "{line} in {text}");
+    }
+    let limit = r#"vk_placement_wait_seconds_total{lane="default",scope="any",pools="",work="request",reason="limit"} 8350"#;
+    assert!(text.contains(limit), "{text}");
+}

@@ -97,6 +97,9 @@ pub(crate) struct Usages(Mutex<Nodes>);
 #[derive(Default)]
 struct Nodes {
     by_id: HashMap<String, Series>,
+    /// Each node's boot and each CPU counter's highest on it, kept past the window until the
+    /// node is forgotten: a node back after a silence on the same boot carries on from there.
+    cpu_high: HashMap<String, (String, CpuTicks)>,
     /// When nodes with nothing left in the window were last dropped.
     swept: Option<Instant>,
 }
@@ -117,11 +120,21 @@ impl Usages {
         every: Duration,
     ) -> Option<Sample> {
         let mut nodes = self.lock();
+        let cpu = usage.cpu.clone().map(|c| (usage.boot_id.clone(), c));
         let sample = nodes
             .by_id
             .entry(node_id.to_string())
             .or_default()
             .push(usage, gauges, at, every);
+        if sample.is_some()
+            && let Some((boot, cpu)) = cpu
+        {
+            let high = match nodes.cpu_high.remove(node_id) {
+                Some((b, high)) if b == boot => highest(&high, &cpu),
+                _ => cpu,
+            };
+            nodes.cpu_high.insert(node_id.to_string(), (boot, high));
+        }
         if nodes
             .swept
             .is_none_or(|t| at.saturating_duration_since(t) >= SWEEP)
@@ -157,6 +170,35 @@ impl Usages {
             .map(|s| s.at)
     }
 
+    /// The latest counters and gauges of every node whose latest sample came at most `fresh`
+    /// before `now`. A CPU counter is its highest on the boot: `/proc/stat`'s `iowait` may go
+    /// back.
+    pub(crate) fn current(&self, now: Instant, fresh: Duration) -> HashMap<String, Current> {
+        let nodes = self.lock();
+        (nodes.by_id.iter())
+            .filter_map(|(id, s)| {
+                let last = s.samples.back()?;
+                if now.saturating_duration_since(last.at) > fresh {
+                    return None;
+                }
+                let mut counters = s.baseline.clone();
+                if let Some(u) = counters.as_mut()
+                    && let Some(c) = u.cpu.as_mut()
+                    && let Some((boot, high)) = nodes.cpu_high.get(id)
+                    && *boot == u.boot_id
+                {
+                    *c = highest(c, high);
+                }
+                let current = Current {
+                    counters,
+                    mem_available_mib: last.mem_available_mib,
+                    admission: last.admission.clone(),
+                };
+                Some((id.clone(), current))
+            })
+            .collect()
+    }
+
     /// Note what node `node_id`'s `inventory` says of its CPUs, memory and NICs, for the
     /// samples taken after it.
     pub(crate) fn inventory(&self, node_id: &str, inventory: &Inventory) {
@@ -171,7 +213,9 @@ impl Usages {
     }
 
     pub(crate) fn forget(&self, node_id: &str) {
-        self.lock().by_id.remove(node_id);
+        let mut nodes = self.lock();
+        nodes.by_id.remove(node_id);
+        nodes.cpu_high.remove(node_id);
     }
 
     /// A panic while it was held leaves at worst a sample not added or not yet trimmed, so
@@ -179,6 +223,15 @@ impl Usages {
     fn lock(&self) -> std::sync::MutexGuard<'_, Nodes> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// A node's latest counters, as its heartbeat gave them, and gauges.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Current {
+    /// The counters of the latest sample.
+    pub(crate) counters: Option<Usage>,
+    pub(crate) mem_available_mib: Option<u64>,
+    pub(crate) admission: Option<Admission>,
 }
 
 /// A heartbeat's gauges, sampled with its counters.
@@ -279,6 +332,22 @@ impl Series {
             self.samples.pop_front();
         }
         Some(sample)
+    }
+}
+
+/// Each of the counters of `a` and `b` at its higher.
+fn highest(a: &CpuTicks, b: &CpuTicks) -> CpuTicks {
+    CpuTicks {
+        user: a.user.max(b.user),
+        nice: a.nice.max(b.nice),
+        system: a.system.max(b.system),
+        idle: a.idle.max(b.idle),
+        iowait: a.iowait.max(b.iowait),
+        irq: a.irq.max(b.irq),
+        softirq: a.softirq.max(b.softirq),
+        steal: a.steal.max(b.steal),
+        guest: a.guest.max(b.guest),
+        guest_nice: a.guest_nice.max(b.guest_nice),
     }
 }
 

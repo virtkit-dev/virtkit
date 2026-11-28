@@ -314,6 +314,7 @@ relays update`, its running jobs resumed by the release
 | `POST /v1/jobs/<id>/cancel` | `CancelRequest` | 202 `JobView` |
 | `POST /v1/jobs/<id>/settle` | — | 204 |
 | `POST /v1/clients` | `ClientHello` | 204 (API keys of other clients; a relay is refused) |
+| `GET /v1/metrics` | — | 200 the fleet's metrics for Prometheus (API keys of scope `metrics`; see `docs/fleet-prototype.md`, "Metrics") |
 
 **Notices, not long polls.** A relay at 5 follows a ticket or a job by fetching it when a
 notice names it, once when it starts following it, once on each new session (which may have

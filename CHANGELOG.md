@@ -26,6 +26,8 @@ All notable changes to virtkit will be documented in this file.
 - Operators can purge a removed node's usage history, taking it out of the fleet's figures.
 - The *Utilization* page compares the memory CI jobs reserved with what they held on the host,
   by project and job, over the last 7 or 30 days, for the whole fleet or one pool.
+- Prometheus can scrape the fleet's resource usage, job admission and placement waits from the
+  hub, with an API key of the new `metrics` scope.
 
 ### Changed
 

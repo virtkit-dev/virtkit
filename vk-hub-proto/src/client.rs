@@ -38,6 +38,7 @@
 //! | `POST` [`JOBS_PATH`]`/<id>/cancel` | [`CancelRequest`] | 202 [`JobView`] |
 //! | `POST` [`JOBS_PATH`]`/<id>/settle` | — | 204 |
 //! | `POST` [`CLIENTS_PATH`] | [`ClientHello`] | 204 |
+//! | `GET` [`METRICS_PATH`] | — | 200 the fleet's metrics, in Prometheus' text format |
 //!
 //! A relay at version [`CONNECTION`](crate::gitlab::CONNECTION) sends its requests unsigned
 //! on the HTTP/2 connection its session authenticates, and never long-polls there.
@@ -62,6 +63,8 @@ pub const TICKETS_PATH: &str = "/v1/reservations/tickets";
 /// Followed by `/<id>` for one job.
 pub const JOBS_PATH: &str = "/v1/jobs";
 pub const CLIENTS_PATH: &str = "/v1/clients";
+/// For Prometheus to scrape, with a key of scope `metrics`.
+pub const METRICS_PATH: &str = "/v1/metrics";
 
 /// The header an API key rides in, as `Bearer <key>`.
 pub const AUTHORIZATION: &str = "authorization";

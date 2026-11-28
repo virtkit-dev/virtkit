@@ -1447,6 +1447,70 @@ async fn a_relay_never_connected_cannot_acquire() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn metrics_need_a_key_of_scope_metrics() {
+    let dir = scratch("metrics");
+    let (addr, hub) = start_jobs(&dir, Duration::from_secs(60)).await;
+    let resp = api(addr, "GET", "/v1/metrics", None, None).await;
+    assert_eq!((resp.status, resp.code()), (401, ErrorCode::Unauthorized));
+    let resp = api(addr, "GET", "/v1/metrics", Some("vkk_00"), None).await;
+    assert_eq!(resp.status, 401);
+    for scopes in [[Scope::Jobs], [Scope::Capacity]] {
+        let key = api_key(&hub, "other", &scopes, now_secs(), Duration::from_secs(60));
+        let resp = api(addr, "GET", "/v1/metrics", Some(&key), None).await;
+        assert_eq!((resp.status, resp.code()), (403, ErrorCode::Forbidden));
+        hub.db.revoke_api_key("other", "uid 0", now_secs()).unwrap();
+    }
+    // Nor a relay, signing its request.
+    let relay = jobs_key(&hub);
+    let resp = api(addr, "GET", "/v1/metrics", Some(&relay), None).await;
+    assert_eq!((resp.status, resp.code()), (403, ErrorCode::Forbidden));
+    // A key that only reads metrics needs no pool, and does nothing else.
+    let policy = KeyPolicy {
+        scopes: vec![Scope::Metrics],
+        ..KeyPolicy::default()
+    };
+    let (key, _) = (hub.db)
+        .create_api_key(
+            "prometheus",
+            &policy,
+            Duration::from_secs(60),
+            "uid 0",
+            now_secs(),
+        )
+        .unwrap();
+    let resp = api(addr, "GET", "/v1/metrics", Some(&key), None).await;
+    assert_eq!(resp.status, 200, "{resp:?}");
+    assert_eq!(
+        resp.header("content-type"),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let ask = Some(json!({"placement": placement()}));
+    let resp = api(addr, "POST", "/v1/capacity", Some(&key), ask).await;
+    assert_eq!((resp.status, resp.code()), (403, ErrorCode::Forbidden));
+    let resp = api(addr, "POST", "/v1/metrics", Some(&key), None).await;
+    assert_eq!(resp.status, 404);
+    // Every other key needs a pool.
+    let policy = KeyPolicy {
+        scopes: vec![Scope::Metrics, Scope::Capacity],
+        ..KeyPolicy::default()
+    };
+    let refused = (hub.db)
+        .create_api_key(
+            "both",
+            &policy,
+            Duration::from_secs(60),
+            "uid 0",
+            now_secs(),
+        )
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("at least one pool"),
+        "{refused}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn api_keys_are_checked_on_every_request() {
     let dir = scratch("keys");
     let (addr, hub) = start_jobs(&dir, Duration::from_secs(60)).await;
@@ -5272,8 +5336,8 @@ fn keys_and_sizes_parse_on_the_command_line() {
         }),
         "16384 MiB, any CPUs, any disk"
     );
-    // A pool is required; a lifetime past a year is refused.
-    assert!(Cli::try_parse_from(["vk-hub", "keys", "create", "--name", "x"]).is_err());
+    // The pool a key needs is the hub's to require; a lifetime past a year is refused.
+    assert!(Cli::try_parse_from(["vk-hub", "keys", "create", "--name", "x"]).is_ok());
     assert!(
         Cli::try_parse_from([
             "vk-hub", "keys", "create", "--name", "x", "--pool", "ci", "--ttl", "400d"
