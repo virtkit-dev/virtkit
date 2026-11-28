@@ -8,6 +8,7 @@
 # 4. Each node's Usage page charts its CPU, memory and network over the last hour, and the
 #    disk under a node service's job storage.
 # 5. Once a minute has closed, its 24h range charts the node's usage history.
+# 6. The fleet's Utilization page charts both nodes over 24h and ranks them.
 #
 # Run:  VK=./dist/vk tests/fleet-monitoring-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent and the `vk-hub` beside it, KVM with nesting,
@@ -101,5 +102,22 @@ wait_for 150 charted "$history" "$n1" '<h2>Last 24 hours</h2>' "${charts[@]}" \
   fail "node $n1's 24h range charts too little"
 }
 hub_ui "/node/$n1?$history" | grep -o '<figcaption>[^<]*</figcaption>' | sed "s/^/$n1 24h: /"
+
+echo "== the Utilization page sums and ranks both nodes =="
+# utilized: the fleet's 24h figures, with a row leading to each node's own.
+utilized() {
+  local page p
+  page=$(hub_ui "/utilization?range=24h") || return 1
+  for p in '<span class="k">CPU busy</span><span class="v">' 'online <b>' \
+    "href=\"/node/$kvm?tab=usage&amp;range=24h\"" "href=\"/node/$n1?tab=usage&amp;range=24h\""; do
+    grep -qF -- "$p" <<<"$page" || return 1
+  done
+}
+wait_for 60 utilized || {
+  hub_ui "/utilization?range=24h" | grep -o '<span class="[kv]">[^<]*\|<tr><td><a href="[^"]*"' || true
+  fail "the Utilization page does not show both nodes"
+}
+hub_ui "/utilization?range=24h" | grep -o '<span class="[kv]">[^<]*' | sed 's/<span class="[kv]">//' |
+  paste - - | sed 's/^/fleet 24h: /'
 
 echo "PASS: heartbeats, workloads, usage and its history reach the hub"
