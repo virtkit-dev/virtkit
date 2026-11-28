@@ -1819,7 +1819,11 @@ budget was known. The CPU chart keeps apart the CPUs online and those of nodes a
 placed jobs. Just after each minute ends the hub records each enrolled node's pools, CPUs and
 whether it could take placed jobs, a silent node's too, and a pool counts a node only for the
 time it was in it. The hour and day give the fleet's busiest minute; the week and month the 95th
-percentile of its 15-minute means, the year of its six-hour means.
+percentile of its 15-minute means, the year of its six-hour means. Below the charts a table
+ranks the enrolled nodes in the pool now or in it during the range (`&sort=busy`, `peak`,
+`free`, `stall`, `coverage` or `node`), each row leading to the node's *Usage* tab over the same
+range; nodes that reported under half their time, or nothing, come last. A removed node's usage
+still counts in the figures until it expires.
 
 Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
 valid for an hour, ten minutes, a day or seven days. A plain POST to `/tokens` uses the same

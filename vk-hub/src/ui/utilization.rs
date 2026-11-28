@@ -11,7 +11,7 @@ use hyper::Response;
 use super::html::Html;
 use super::usage::{Line, Plot, Range, STALE, Scale, Unit, significant, value_text};
 use super::{Auth, Body, blocking, decode_form, field, page};
-use crate::history::fleet::{Fleet, Grid, Sums};
+use crate::history::fleet::{Fleet, Grid, NodeUse, Sums};
 use crate::history::store::MINUTES;
 use crate::history::{Enrolled, MINUTE_MS, minute_of};
 use crate::server::Hub;
@@ -20,29 +20,82 @@ use crate::server::Hub;
 pub(super) const PATH: &str = "/utilization";
 pub(super) const EVENT: &str = "utilization";
 
-/// What the page shows: a range, and a pool or the whole fleet.
+/// What the page shows: a range, a pool or the whole fleet, and the nodes' order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Query {
     pub(super) range: Range,
     pub(super) pool: Option<String>,
+    pub(super) sort: Sort,
+}
+
+/// What the nodes are ranked by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Sort {
+    /// CPU busy on average, highest first.
+    #[default]
+    Busy,
+    /// CPU busy at its peak, highest first.
+    Peak,
+    /// The least memory available, lowest first.
+    Free,
+    /// The most time stalled on any of CPU, memory and I/O, highest first.
+    Stall,
+    /// Coverage, lowest first.
+    Coverage,
+    /// Name.
+    Node,
+}
+
+impl Sort {
+    const ALL: [Sort; 6] = [
+        Sort::Busy,
+        Sort::Peak,
+        Sort::Free,
+        Sort::Stall,
+        Sort::Coverage,
+        Sort::Node,
+    ];
+
+    fn param(self) -> &'static str {
+        match self {
+            Sort::Busy => "busy",
+            Sort::Peak => "peak",
+            Sort::Free => "free",
+            Sort::Stall => "stall",
+            Sort::Coverage => "coverage",
+            Sort::Node => "node",
+        }
+    }
 }
 
 impl Query {
     /// The query `query` names; `None` for a value it does not know.
     pub(super) fn of(query: Option<&str>) -> Option<Query> {
         let form = decode_form(query.unwrap_or("").as_bytes());
+        // A value given that does not decode names nothing.
+        let given = (query.unwrap_or("").split('&'))
+            .filter_map(|kv| kv.split('=').next())
+            .filter(|k| ["range", "pool", "sort"].contains(k));
+        for key in given {
+            field(&form, key)?;
+        }
         let pool = match field(&form, "pool") {
             None | Some("") => None,
             Some(p) if crate::store::valid_name(p) => Some(p.to_string()),
             Some(_) => return None,
         };
+        let sort = match field(&form, "sort") {
+            None => Sort::default(),
+            Some(v) => Sort::ALL.into_iter().find(|s| s.param() == v)?,
+        };
         Some(Query {
             range: Range::of(field(&form, "range"))?,
             pool,
+            sort,
         })
     }
 
-    /// Its query string, without the `?`; empty for the whole fleet's last hour.
+    /// Its query string, without the `?`, its defaults left out.
     pub(super) fn string(&self) -> String {
         let mut parts = Vec::new();
         if self.range != Range::Hour {
@@ -50,6 +103,9 @@ impl Query {
         }
         if let Some(pool) = &self.pool {
             parts.push(format!("pool={pool}"));
+        }
+        if self.sort != Sort::default() {
+            parts.push(format!("sort={}", self.sort.param()));
         }
         parts.join("&")
     }
@@ -79,6 +135,18 @@ pub(super) struct View {
     /// The nodes in the pool now, and how many of them reported in the last minute.
     enrolled: usize,
     reporting: usize,
+    /// Every node enrolled.
+    roster: Vec<Member>,
+}
+
+/// A node enrolled, as the ranking names it.
+struct Member {
+    id: String,
+    hostname: String,
+    pools: Vec<String>,
+    cpus: Option<u32>,
+    /// Whether it is in the pool shown now.
+    in_pool: bool,
 }
 
 impl View {
@@ -115,8 +183,8 @@ impl View {
                         let enrolled = (rows.iter())
                             .map(|(id, r)| (id.clone(), Enrolled::of(r)))
                             .collect();
-                        for (minute, _, b) in history.open_rows(&enrolled, now_ms) {
-                            fleet.add(grid, minute, 1, &b, pool);
+                        for (minute, id, b) in history.open_rows(&enrolled, now_ms) {
+                            fleet.add(grid, minute, 1, &id, &b, pool);
                         }
                         Some(Arc::new(fleet))
                     }
@@ -150,6 +218,15 @@ impl View {
         pools.extend(fleet.iter().flat_map(|f| f.pools.iter().cloned()));
         pools.sort();
         pools.dedup();
+        let roster = (rows.iter())
+            .map(|(id, r)| Member {
+                id: id.clone(),
+                hostname: r.hostname.clone(),
+                pools: r.pools.clone(),
+                cpus: r.inventory.as_ref().map(|i| i.hardware.cpus),
+                in_pool: pool.is_none_or(|p| r.pools.iter().any(|q| q == p)),
+            })
+            .collect();
         Ok(View {
             query,
             pools,
@@ -160,6 +237,7 @@ impl View {
             fleet,
             enrolled: in_pool.len(),
             reporting,
+            roster,
         })
     }
 }
@@ -173,7 +251,7 @@ pub(super) async fn get(
     let Some(query) = Query::of(query) else {
         return Ok(super::message(
             hyper::StatusCode::NOT_FOUND,
-            "There is no such range or pool.",
+            "No such range, pool or order.",
         ));
     };
     let hub = hub.clone();
@@ -268,15 +346,20 @@ pub(super) fn fragment(v: &View) -> Html {
     let range = v.query.range;
     filters(&mut h, v);
     h.raw("<section><h2>").raw(range.heading()).raw("</h2>");
+    let none = Fleet::default();
     let Some(fleet) = &v.fleet else {
-        h.raw("<p class=\"empty\">Usage history is unavailable.</p></section>");
+        h.raw("<p class=\"empty\">Usage history is unavailable.</p>");
+        ranking(&mut h, v, &none);
+        h.raw("</section>");
         return h;
     };
     let t = &fleet.total;
     if t.enrolled_ms == 0 && t.reported_ms == 0 {
         h.raw("<p class=\"empty\">No usage recorded in the ")
             .text(range.heading().to_lowercase())
-            .raw(".</p></section>");
+            .raw(".</p>");
+        ranking(&mut h, v, fleet);
+        h.raw("</section>");
         return h;
     }
     // Averages over the range are over the time it has rows for.
@@ -399,7 +482,9 @@ pub(super) fn fragment(v: &View) -> Html {
         ],
         note,
     );
-    h.raw("</div></section>");
+    h.raw("</div>");
+    ranking(&mut h, v, fleet);
+    h.raw("</section>");
     h
 }
 
@@ -490,4 +575,122 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
         reported.as_deref(),
     );
     h.raw("</div>");
+}
+
+/// The least coverage of a node ranked with the first group.
+const THIN: f64 = 0.5;
+
+/// The enrolled nodes in the pool now or counted in it over the range, ranked by the query's
+/// order, each leading to its own *Usage* tab over the same range.
+fn ranking(h: &mut Html, v: &View, fleet: &Fleet) {
+    let empty = NodeUse::default();
+    let mut rows: Vec<(&Member, &NodeUse)> = (v.roster.iter())
+        .filter_map(|m| {
+            let used = fleet.nodes.get(&m.id);
+            (m.in_pool || used.is_some()).then(|| (m, used.unwrap_or(&empty)))
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let stall = |n: &NodeUse| -> Option<[f64; 3]> {
+        let ms = n.sums.stall_ms.checked_mul(1000).filter(|&ms| ms > 0)?;
+        Some(n.sums.stall_us.map(|us| us as f64 / ms as f64))
+    };
+    let short = matches!(v.query.range, Range::Hour | Range::Day);
+    let peak = |n: &NodeUse| if short { n.peak_minute } else { n.p95 };
+    // Each order's key, its unknowns last.
+    let key = |n: &NodeUse| -> Option<f64> {
+        match v.query.sort {
+            Sort::Busy => n.sums.busy().map(|b| -b),
+            Sort::Peak => peak(n).map(|p| -p),
+            Sort::Free => n.sums.least_available.map(|l| l as f64),
+            Sort::Stall => stall(n).map(|s| -s.into_iter().fold(0.0, f64::max)),
+            Sort::Coverage => n.sums.coverage(),
+            Sort::Node => Some(0.0),
+        }
+    };
+    let thin = |n: &NodeUse| n.sums.coverage().is_none_or(|c| c < THIN);
+    rows.sort_by(|(am, a), (bm, b)| {
+        let known = |n| key(n).map_or((1, 0.0), |k| (0, k));
+        (thin(a), known(a).0)
+            .cmp(&(thin(b), known(b).0))
+            .then(known(a).1.total_cmp(&known(b).1))
+            .then(am.hostname.cmp(&bm.hostname))
+    });
+    let header = |h: &mut Html, sort: Sort, label: &str, num: bool| {
+        let q = Query {
+            sort,
+            ..v.query.clone()
+        };
+        h.raw(if num { "<th class=\"num\">" } else { "<th>" })
+            .raw("<a href=\"")
+            .text(q.href())
+            .raw("\"")
+            .raw(if sort == v.query.sort {
+                " aria-current=\"true\""
+            } else {
+                ""
+            })
+            .raw(">")
+            .text(label)
+            .raw("</a></th>");
+    };
+    h.raw("<h3>Nodes</h3><table class=\"grid\"><thead><tr>");
+    header(h, Sort::Node, "Node", false);
+    h.raw("<th>Pools now</th><th class=\"num\">CPUs now</th>");
+    header(h, Sort::Busy, "CPU busy", true);
+    header(
+        h,
+        Sort::Peak,
+        match v.query.range {
+            Range::Hour | Range::Day => "Busiest minute",
+            Range::Week | Range::Month => "p95 of 15-min means",
+            Range::Year => "p95 of 6-hour means",
+        },
+        true,
+    );
+    header(h, Sort::Free, "Lowest available memory", true);
+    header(h, Sort::Stall, "Stalled: CPU / memory / I/O", true);
+    header(h, Sort::Coverage, "Coverage", true);
+    h.raw("</tr></thead><tbody>");
+    let or_dash = |v: Option<String>| v.unwrap_or_else(|| "–".to_string());
+    let mut said_thin = false;
+    for (m, n) in rows {
+        if thin(n) && !said_thin {
+            said_thin = true;
+            h.raw(
+                "<tr><th colspan=\"8\" class=\"sub\">Under half of their time reported</th></tr>",
+            );
+        }
+        h.raw("<tr><td><a href=\"/node/")
+            .text(&m.id)
+            .raw("?")
+            .text(super::usage::query(v.query.range))
+            .raw("\">")
+            .node(&m.hostname)
+            .raw("</a></td><td>")
+            .text(m.pools.join(", "))
+            .raw("</td><td class=\"num\">")
+            .text(or_dash(m.cpus.filter(|&c| c > 0).map(|c| c.to_string())))
+            .raw("</td><td class=\"num\">")
+            .text(or_dash(n.sums.busy().map(pct)))
+            .raw("</td><td class=\"num\">")
+            .text(or_dash(peak(n).map(pct)))
+            .raw("</td><td class=\"num\">")
+            .text(or_dash(
+                (n.sums.least_available).map(|l| value_text(l as f64 / 1024.0, "GiB")),
+            ))
+            .raw("</td><td class=\"num\">")
+            .text(or_dash(stall(n).map(|s| {
+                let [cpu, mem, io] = s.map(|s| value_text(s * 100.0, ""));
+                format!("{cpu} / {mem} / {io} %")
+            })))
+            .raw("</td><td class=\"num")
+            .raw(if thin(n) { " bad" } else { "" })
+            .raw("\">")
+            .text(or_dash(n.sums.coverage().map(pct)))
+            .raw("</td></tr>");
+    }
+    h.raw("</tbody></table>");
 }

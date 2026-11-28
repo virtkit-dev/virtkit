@@ -3045,7 +3045,7 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_utilization_page_charts_the_fleet_or_a_pool() {
-    let (addr, hub, [_, b], cookie) = utilization_hub().await;
+    let (addr, hub, [a, b], cookie) = utilization_hub().await;
     let day = get(addr, "/utilization?range=24h", Some(&cookie)).await;
     assert_eq!(day.status, 200, "{}", day.body);
     for want in [
@@ -3072,15 +3072,60 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
     ] {
         assert!(day.body.contains(want), "{want}: {}", day.body);
     }
+    // The nodes ranked, busiest first, each leading to its own usage over the range.
+    let row =
+        |id: &str, name: &str, pools: &str, busy: &str, peak: &str, free: u32, cover: &str| {
+            format!(
+                "<tr><td><a href=\"/node/{id}?tab=usage&amp;range=24h\">{name}</a></td>\
+             <td>{pools}</td><td class=\"num\">–</td><td class=\"num\">{busy}</td>\
+             <td class=\"num\">{peak}</td><td class=\"num\">{free} GiB</td>\
+             <td class=\"num\">–</td><td class=\"num\">{cover}</td></tr>"
+            )
+        };
+    let a_row = row(&a, "ci-a", "linux", "50 %", "50 %", 8, "100 %");
+    let b_row = row(&b, "ci-b", "big, linux", "25 %", "25 %", 16, "80 %");
+    assert!(
+        day.body.contains(&format!("{a_row}{b_row}")),
+        "{}",
+        day.body
+    );
+    assert!(
+        day.body.contains(
+            "<th class=\"num\"><a href=\"/utilization?range=24h\" aria-current=\"true\">CPU busy</a></th>"
+        ),
+        "{}",
+        day.body
+    );
+    for (sort, first, second) in [
+        ("free", &a_row, &b_row),
+        ("coverage", &b_row, &a_row),
+        ("node", &a_row, &b_row),
+    ] {
+        let page = get(
+            addr,
+            &format!("/utilization?range=24h&sort={sort}"),
+            Some(&cookie),
+        )
+        .await;
+        let want = format!("{first}{second}");
+        assert!(page.body.contains(&want), "{sort}: {}", page.body);
+    }
+    for bad in ["sort=size", "sort=%FF", "range=%FF"] {
+        let page = get(addr, &format!("/utilization?{bad}"), Some(&cookie)).await;
+        assert_eq!(page.status, 404, "{bad}");
+    }
     let big = get(addr, "/utilization?range=7d&pool=big", Some(&cookie)).await;
     for want in [
         "<a href=\"/utilization?range=7d&amp;pool=big\" aria-current=\"page\">pool big</a>",
         "<span class=\"k\">CPU busy</span><span class=\"v\">25 %</span>",
         "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 / 1</span>",
         "<h2>Last 7 days</h2>",
+        "<th class=\"num\"><a href=\"/utilization?range=7d&amp;pool=big&amp;sort=peak\">p95 of 15-min means</a></th>",
     ] {
         assert!(big.body.contains(want), "{want}: {}", big.body);
     }
+    // `a` was never in it.
+    assert!(!big.body.contains("ci-a"), "{}", big.body);
     // The hour from the minutes closed: (4 × 60 + 4 × 36) busy of (8 × 60 + 16 × 36).
     let hour = get(addr, "/utilization", Some(&cookie)).await;
     for want in [

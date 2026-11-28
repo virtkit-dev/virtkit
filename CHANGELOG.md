@@ -17,6 +17,8 @@ All notable changes to virtkit will be documented in this file.
 - The hub's *Fleet → Utilization* page shows CPU, memory, job storage and network use,
   running and waiting jobs, and how much of the nodes' time was reported, for the whole fleet
   or one pool, over the same ranges as a node's *Usage* tab.
+- The *Utilization* page compares the nodes, each leading to its *Usage* tab over the same
+  range.
 
 ### Changed
 

@@ -359,9 +359,10 @@ impl History {
             return Ok(sums.clone());
         }
         let mut sums = fleet::Fleet::new(grid);
-        (self.store).scan(tier, grid.from, grid.to, |start, len, _, b| {
-            sums.add(grid, start, len, b, pool);
+        (self.store).scan(tier, grid.from, grid.to, |start, len, id, b| {
+            sums.add(grid, start, len, id, b, pool);
         })?;
+        sums.finish();
         let sums = Arc::new(sums);
         let mut fleets = lock();
         fleets.retain(|_, (w, _)| *w == writes);

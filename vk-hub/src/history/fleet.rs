@@ -181,6 +181,34 @@ pub(crate) struct Fleet {
     periods: BTreeMap<u32, Sums>,
     /// Every pool a bucket read stood in, counted or not.
     pub(crate) pools: BTreeSet<String>,
+    /// Usage by node ID, of the buckets counted.
+    pub(crate) nodes: BTreeMap<String, NodeUse>,
+}
+
+/// A node's usage over a range.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NodeUse {
+    pub(crate) sums: Sums,
+    /// The busiest minute's share of CPU time busy.
+    pub(crate) peak_minute: Option<f64>,
+    /// The 95th percentile of its periods' shares of CPU time busy, once
+    /// [`Fleet::finish`]ed, over periods longer than a minute.
+    pub(crate) p95: Option<f64>,
+    /// The whole period being summed: its start, and its busy and reported core-milliseconds.
+    period: Option<(u32, u64, u64)>,
+    /// One share of CPU time busy per whole period with CPU measured.
+    means: Vec<f64>,
+}
+
+impl NodeUse {
+    /// End the period being summed.
+    fn close_period(&mut self) {
+        if let Some((_, busy, total)) = self.period.take()
+            && total > 0
+        {
+            self.means.push(ratio(busy, total));
+        }
+    }
 }
 
 /// The 95th percentile of `values`, nearest rank.
@@ -198,9 +226,17 @@ impl Fleet {
         }
     }
 
-    /// Add `b`, a node's bucket of `len` minutes from `start`, on `grid`, if it counts in
+    /// Add `b`, node `id`'s bucket of `len` minutes from `start`, on `grid`, if it counts in
     /// `pool`, or the whole fleet's (`None`).
-    pub(crate) fn add(&mut self, grid: Grid, start: u32, len: u32, b: &Bucket, pool: Option<&str>) {
+    pub(crate) fn add(
+        &mut self,
+        grid: Grid,
+        start: u32,
+        len: u32,
+        id: &str,
+        b: &Bucket,
+        pool: Option<&str>,
+    ) {
         let pools = b.standing.as_ref().and_then(|s| s.pools.as_ref());
         for p in pools.into_iter().flatten() {
             if !self.pools.contains(p) {
@@ -211,10 +247,31 @@ impl Fleet {
             return;
         }
         self.total.add(b);
+        let node = match self.nodes.get_mut(id) {
+            Some(n) => n,
+            None => self.nodes.entry(id.to_string()).or_default(),
+        };
+        node.sums.add(b);
+        if let Some(c) = b.cpu.filter(|c| c.ms > 0) {
+            let peak = f64::from(c.peak_minute) / 10_000.0;
+            node.peak_minute = Some(node.peak_minute.map_or(peak, |p| p.max(peak)));
+        }
         self.since = Some(self.since.map_or(start, |s| s.min(start)));
-        // A period of the grid's whole within the range, of rows as long or shorter.
+        // A period of the grid's whole within the range, of rows as long or shorter. Rows
+        // come by period, so a node's period ends with the first row of a later one.
         let period = start - start % grid.period;
-        if len <= grid.period && period >= grid.from && period + grid.period <= grid.to {
+        let whole = len <= grid.period && period >= grid.from && period + grid.period <= grid.to;
+        if whole && grid.period > 1 {
+            if node.period.is_some_and(|(p, ..)| p != period) {
+                node.close_period();
+            }
+            let (_, busy, total) = node.period.get_or_insert((period, 0, 0));
+            if let Some(c) = b.cpu {
+                *busy = busy.saturating_add(c.busy);
+                *total = total.saturating_add(c.total);
+            }
+        }
+        if whole {
             self.periods.entry(period).or_default().add(b);
         }
         let i = (start.saturating_sub(grid.first()) / grid.width) as usize;
@@ -222,6 +279,14 @@ impl Fleet {
             sums.add(b);
             let (from, to) = span.unwrap_or((start, start + len));
             *span = Some((from.min(start), to.max(start + len)));
+        }
+    }
+
+    /// Work out each node's 95th percentile, once every bucket is added.
+    pub(crate) fn finish(&mut self) {
+        for node in self.nodes.values_mut() {
+            node.close_period();
+            node.p95 = p95(std::mem::take(&mut node.means));
         }
     }
 
@@ -296,7 +361,7 @@ mod tests {
     fn sum(rows: &[(u32, Bucket)], pool: Option<&str>, grid: Grid) -> Fleet {
         let mut f = Fleet::new(grid);
         for (m, b) in rows {
-            f.add(grid, *m, 1, b, pool);
+            f.add(grid, *m, 1, "n", b, pool);
         }
         f
     }
@@ -481,9 +546,23 @@ mod tests {
             (2, minute(4, 1, &[], true)),
             (2, minute(4, 1, &[], true)),
         ];
-        let f = sum(&r, None, GRID);
+        let mut f = Fleet::new(GRID);
+        for (i, (m, b)) in r.iter().enumerate() {
+            f.add(GRID, *m, 1, ["a", "b"][i % 2], b, None);
+        }
         assert_eq!(f.busiest(), Some(0.5));
         assert_eq!(f.p95(), Some(0.5));
+        // Each node's own: fully busy in its busiest minute.
+        let nodes: Vec<_> = (f.nodes.iter())
+            .map(|(id, n)| (id.as_str(), n.peak_minute, n.sums.busy()))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                ("a", Some(1.0), Some(5.0 / 12.0)),
+                ("b", Some(1.0), Some(5.0 / 12.0))
+            ]
+        );
         assert_eq!(p95((1..=100).map(f64::from).collect()), Some(95.0));
         assert_eq!(p95(vec![]), None);
         // Over quarter hours, minutes count in theirs only when it is whole in the range.
@@ -499,10 +578,30 @@ mod tests {
                 grid,
                 m,
                 1,
+                "n",
                 &minute(4, if m < 15 { 1 } else { 4 }, &[], true),
                 None,
             );
         }
+        f.finish();
         assert_eq!((f.busiest(), f.p95()), (Some(0.25), Some(0.25)));
+        assert_eq!(f.nodes["n"].p95, Some(0.25));
+        // A node's quarter in two parts, idle 14 minutes, busy one, is one quarter.
+        let grid = Grid {
+            from: 0,
+            to: 30,
+            width: 15,
+            period: 15,
+        };
+        let mut idle = Bucket::default();
+        for _ in 0..14 {
+            idle.absorb(&minute(4, 0, &["p"], true));
+        }
+        let busy = minute(4, 4, &["p", "q"], true);
+        let mut f = Fleet::new(grid);
+        f.add(grid, 0, 15, "n", &idle, Some("p"));
+        f.add(grid, 0, 15, "n", &busy, Some("p"));
+        f.finish();
+        assert_eq!(f.nodes["n"].p95, Some(1.0 / 15.0));
     }
 }
