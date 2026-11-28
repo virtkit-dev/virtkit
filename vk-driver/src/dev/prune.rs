@@ -35,7 +35,7 @@ pub(crate) struct Options {
 
 impl Options {
     /// Selected flags in long form, each prefixed with a space for the reset hint.
-    pub(super) fn flags(&self) -> String {
+    pub(crate) fn flags(&self) -> String {
         [
             (self.images, " --images"),
             (self.storage, " --storage"),
@@ -448,7 +448,7 @@ fn env_of_state(dir: &Path) -> Env {
     }
 }
 
-pub(super) fn run(plan: &Plan, opts: &Options) -> Result<String> {
+pub(crate) fn run(plan: &Plan, opts: &Options) -> Result<String> {
     run_env(&env_of_plan(plan)?, opts, default_confirm)
 }
 

@@ -25,6 +25,7 @@ mod check;
 mod cicheck;
 mod console;
 mod dev;
+mod devcli;
 mod devlist;
 mod devstate;
 mod dockerhash;
@@ -1262,7 +1263,7 @@ enum Cmd {
     /// mounts and publishes, who you are inside it, where its state directory lives. Every
     /// key is checked; one virtkit does not know is an error rather than a silent omission.
     #[command(display_order = 11)]
-    Dev(crate::dev::cli::Dev),
+    Dev(crate::devcli::Dev),
     /// SSH into a VM booted with `run --ssh-client`
     ///
     /// Runs the system ssh against the client setup in the VM's state dir — that run's
@@ -6128,7 +6129,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 Err(e) => fail(&e, 1),
             }
         }
-        Cmd::Dev(dev) => crate::dev::cli::run(dev, &ctx.cfg, cli.config.as_deref()).await,
+        Cmd::Dev(dev) => crate::devcli::run(dev, &ctx.cfg, cli.config.as_deref()).await,
         Cmd::Publish {
             action: Some(action),
             ..
@@ -9830,5 +9831,56 @@ mod tests {
         ]));
         // `--workspace up` names a directory, not the action.
         assert!(!wants_detach(&["vk", "dev", "--workspace", "up", "status"]));
+    }
+
+    #[test]
+    fn defaults_match_the_cli() {
+        // `RunArgs::default()` exists so a caller that is not a command line still gets the
+        // CLI's behaviour. Read the defaults back off the parser, and cover *every* one of
+        // them: what this protects can only drift through a default nobody compared.
+        let d = run::RunArgs::default();
+        let mine: std::collections::BTreeMap<&str, String> = [
+            ("boot_timeout", d.boot_timeout_secs.to_string()),
+            ("vm_name", d.vm_name.clone()),
+            ("ssh_user", d.ssh_user.clone()),
+            ("ssh_alias", d.ssh_alias.clone()),
+            ("source", "auto".to_string()),
+            ("kernel", "default".to_string()),
+            ("init", "default".to_string()),
+            ("build_net", "all".to_string()),
+            ("workdir_cache", "auto".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        // For a default that belongs to how the command line reports or selects rather
+        // than to what a run is. Every one of `vk run`'s is a run setting today.
+        const NOT_A_RUN_SETTING: &[&str] = &[];
+
+        let cmd = <Cli as clap::CommandFactory>::command();
+        let run = cmd
+            .get_subcommands()
+            .find(|c| c.get_name() == "run")
+            .expect("a run subcommand");
+        for arg in run.get_arguments() {
+            let Some(value) = arg.get_default_values().first() else {
+                continue;
+            };
+            let id = arg.get_id().as_str();
+            let value = value.to_string_lossy();
+            match mine.get(id) {
+                Some(ours) => assert_eq!(*ours, value, "`vk run --{id}` defaults to {value}"),
+                None => assert!(
+                    NOT_A_RUN_SETTING.contains(&id),
+                    "`vk run --{id}` has a default ({value}) that RunArgs::default() does \
+                     not mirror: add it above, or to NOT_A_RUN_SETTING"
+                ),
+            }
+        }
+    }
+
+    /// The command a guest build's reaper runs is a hidden `vk` command.
+    #[test]
+    fn the_guest_build_reaper_is_a_vk_command() {
+        assert!(Cli::try_parse_from(["vk", guestbuild::REAP_CMD, "1"]).is_ok());
     }
 }

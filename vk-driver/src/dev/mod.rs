@@ -16,7 +16,6 @@
 //! it were.
 
 mod boot;
-pub mod cli;
 pub mod config;
 pub mod devcontainer;
 pub mod editor;
@@ -44,6 +43,7 @@ use crate::dev::config::Freshness;
 pub(crate) use crate::devlist as list;
 pub(crate) use crate::devstate::{Identity, lock_holder};
 pub use crate::term::{ask_on_terminal, on_terminal};
+pub(crate) use boot::STOP_TIMEOUT_SECS;
 pub use boot::{boot, build, task_args};
 pub(crate) use hooks::{Where, run_hook};
 pub use identity::plan_diff;

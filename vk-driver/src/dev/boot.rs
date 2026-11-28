@@ -23,7 +23,7 @@ use super::{GENERATION_MARKER, INFLIGHT_POLL, Identity, Overrides, TRANSITION_WA
 use crate::term::{ask_on_terminal, on_terminal};
 
 /// Shared stop timeout for refresh and the default `vk dev stop --timeout`, in seconds.
-pub(super) const STOP_TIMEOUT_SECS: u64 = 10;
+pub(crate) const STOP_TIMEOUT_SECS: u64 = 10;
 
 /// Restart stop timeout in seconds; tests wait only one second for an unresponsive stand-in.
 const SWAP_STOP_SECS: u64 = if cfg!(test) { 1 } else { STOP_TIMEOUT_SECS };

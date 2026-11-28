@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 
-use super::{config, init, plan, schema};
+use crate::dev::{config, init, plan, schema};
 use crate::{
     build, console_log_path, consolelog, dev, exec, exit_code, fail, show_console_log, sshclient,
     write_report,
@@ -143,7 +143,7 @@ enum DevAction {
         #[command(flatten)]
         targets: Targets,
         /// seconds to wait per environment stop or per socket operation when stopping a service
-        #[arg(long, default_value_t = super::boot::STOP_TIMEOUT_SECS)]
+        #[arg(long, default_value_t = crate::dev::STOP_TIMEOUT_SECS)]
         timeout: u64,
     },
     /// Run a command in the environment, bringing it up first
@@ -428,7 +428,7 @@ enum DevAction {
         )]
         state_dir: Option<PathBuf>,
         /// seconds to wait per environment stop or per socket operation when stopping a service
-        #[arg(long, default_value_t = super::boot::STOP_TIMEOUT_SECS)]
+        #[arg(long, default_value_t = crate::dev::STOP_TIMEOUT_SECS)]
         timeout: u64,
     },
     /// List this workspace's dev environments, or use `--all` for host-wide state
@@ -497,7 +497,7 @@ enum DevAction {
         #[arg(value_name = "NAME")]
         name: Option<String>,
         #[command(flatten)]
-        options: super::prune::Options,
+        options: crate::dev::prune::Options,
     },
     /// Print what the config resolves to, without doing any of it
     ///
@@ -850,7 +850,7 @@ async fn dev_action(
                         "vk: note: to prune a recorded dev environment, use `vk reset {name}{}`",
                         options.flags()
                     );
-                    match super::prune::run_in(&dirs[0], &options) {
+                    match crate::dev::prune::run_in(&dirs[0], &options) {
                         Ok(report) => write_report(&report),
                         Err(e) => fail(&e, 1),
                     }
@@ -890,7 +890,7 @@ async fn dev_action(
             }
         }
         // Only a bare `prune` gets here: a named one returned before the plan.
-        DevAction::Prune { options, .. } => match super::prune::run(&plan, &options) {
+        DevAction::Prune { options, .. } => match crate::dev::prune::run(&plan, &options) {
             Ok(report) => write_report(&report),
             Err(e) => fail(&e, 1),
         },
@@ -1593,13 +1593,13 @@ fn refuse_outside(name: &str, global: &str) -> ExitCode {
 /// take them. What is resolved here is what they act on: a name is not looked up
 /// again, so one given to another environment meanwhile does not redirect them.
 fn in_scope(workspace: &Path, names: &[String], global: &str) -> Result<Vec<PathBuf>, ExitCode> {
-    let scope = super::targets::Scope {
-        envs: super::targets::recorded(workspace).map_err(|e| fail(&e, 1))?,
+    let scope = crate::dev::targets::Scope {
+        envs: crate::dev::targets::recorded(workspace).map_err(|e| fail(&e, 1))?,
         ..Default::default()
     };
-    match super::targets::pick_envs(&scope, names, &super::targets::known_anywhere) {
+    match crate::dev::targets::pick_envs(&scope, names, &crate::dev::targets::known_anywhere) {
         Ok(envs) => Ok(envs.into_iter().map(|e| e.dir).collect()),
-        Err(e) => Err(match e.downcast_ref::<super::targets::Outside>() {
+        Err(e) => Err(match e.downcast_ref::<crate::dev::targets::Outside>() {
             Some(o) => refuse_outside(&o.0, global),
             None => fail(&e, 2),
         }),
@@ -1656,11 +1656,11 @@ async fn act_on(
     plan: &plan::Plan,
     g: &Globals<'_>,
 ) -> ExitCode {
-    use super::targets::Pick;
+    use crate::dev::targets::Pick;
     let (scope, picks) = match picks(verb, targets, plan, g) {
         Ok(p) => p,
         Err(e) => {
-            return match e.downcast_ref::<super::targets::Outside>() {
+            return match e.downcast_ref::<crate::dev::targets::Outside>() {
                 Some(o) => refuse_outside(&o.0, verb.global()),
                 None => fail(&e, 2),
             };
@@ -1707,8 +1707,8 @@ fn picks(
     targets: &Targets,
     plan: &plan::Plan,
     g: &Globals<'_>,
-) -> anyhow::Result<(super::targets::Scope, Vec<super::targets::Pick>)> {
-    use super::targets::{Env, catalog, pick, scope};
+) -> anyhow::Result<(crate::dev::targets::Scope, Vec<crate::dev::targets::Pick>)> {
+    use crate::dev::targets::{Env, catalog, pick, scope};
     let scope = scope(plan)?;
     let catalog_of = |env: &Env| {
         let own = own_config(env, scope.current.as_ref(), g)?;
@@ -1723,7 +1723,7 @@ fn picks(
         &targets.services,
         &targets.vms,
         matches!(verb, Verb::Up { .. }),
-        &super::targets::known_anywhere,
+        &crate::dev::targets::known_anywhere,
         &catalog_of,
     )?;
     Ok((scope, picks))
@@ -1734,8 +1734,8 @@ fn picks(
 /// that config's. `None` for the environment this command is about, and for one that
 /// recorded no config.
 fn own_config(
-    env: &super::targets::Env,
-    current: Option<&super::targets::Env>,
+    env: &crate::dev::targets::Env,
+    current: Option<&crate::dev::targets::Env>,
     g: &Globals<'_>,
 ) -> anyhow::Result<Option<config::Loaded>> {
     use anyhow::Context;
@@ -1835,7 +1835,7 @@ fn restart_env(
 /// `verb` on an environment of this workspace.
 fn env_verb(
     verb: Verb,
-    env: &super::targets::Env,
+    env: &crate::dev::targets::Env,
     timeout: u64,
     g: &Globals<'_>,
 ) -> anyhow::Result<String> {
@@ -1859,7 +1859,7 @@ fn env_verb(
 /// first, a stop leaves it up. Each stop socket operation has its own `timeout`.
 async fn service_verb(
     verb: Verb,
-    env: &super::targets::Env,
+    env: &crate::dev::targets::Env,
     service: &str,
     timeout: u64,
     g: &Globals<'_>,
@@ -1867,7 +1867,7 @@ async fn service_verb(
     use vk_core::fleetctl::Request;
     let plan = plan::resolve(g.loaded, &env.environment)?;
     let shown = format!("{}/{service}", env.name);
-    let up = super::targets::running(&env.dir);
+    let up = crate::dev::targets::running(&env.dir);
     let unit = service.to_string();
     let stop = Request::Stop { unit: unit.clone() };
     let start = |cached| match cached {
@@ -2252,7 +2252,7 @@ mod tests {
         )
         .unwrap();
         let output = crate::dev::testutil::child_test(
-            "dev::cli::tests::a_bare_list_follows_the_config_and_all_lists_the_host",
+            "devcli::tests::a_bare_list_follows_the_config_and_all_lists_the_host",
         )
         .env(CHILD, "1")
         .env("XDG_STATE_HOME", tmp.0.join("state"))
@@ -2262,7 +2262,7 @@ mod tests {
         .output()
         .unwrap();
         crate::dev::testutil::ran_alone(
-            "dev::cli::tests::a_bare_list_follows_the_config_and_all_lists_the_host",
+            "devcli::tests::a_bare_list_follows_the_config_and_all_lists_the_host",
             &output,
         );
     }
@@ -2373,15 +2373,17 @@ mod tests {
             "schema = 1\n[dev]\nimage = \"x\"\nworkspace = \"/w\"\n",
         )
         .unwrap();
-        let output = crate::dev::testutil::child_test("dev::cli::tests::bare_gc_removes_this_workspaces_environment_and_a_named_gc_stays_in_it")
-            .env(CHILD, "1")
-            .env("XDG_STATE_HOME", tmp.0.join("state"))
-            .env("XDG_DATA_HOME", tmp.0.join("data"))
-            .current_dir(&cwd)
-            .output()
-            .unwrap();
+        let output = crate::dev::testutil::child_test(
+            "devcli::tests::bare_gc_removes_this_workspaces_environment_and_a_named_gc_stays_in_it",
+        )
+        .env(CHILD, "1")
+        .env("XDG_STATE_HOME", tmp.0.join("state"))
+        .env("XDG_DATA_HOME", tmp.0.join("data"))
+        .current_dir(&cwd)
+        .output()
+        .unwrap();
         crate::dev::testutil::ran_alone(
-            "dev::cli::tests::bare_gc_removes_this_workspaces_environment_and_a_named_gc_stays_in_it",
+            "devcli::tests::bare_gc_removes_this_workspaces_environment_and_a_named_gc_stays_in_it",
             &output,
         );
     }
@@ -2440,18 +2442,17 @@ mod tests {
         booted(&base.join("elsewhere"), &tmp.0, "dev");
         std::os::unix::fs::symlink(base.join("known"), base.join("linked")).unwrap();
         std::fs::create_dir_all(state.join("virtkit/outside")).unwrap();
-        let output = crate::dev::testutil::child_test(
-            "dev::cli::tests::a_named_stop_stays_in_its_workspace",
-        )
-        .env(CHILD, "1")
-        .env("XDG_STATE_HOME", &state)
-        .env("XDG_DATA_HOME", tmp.0.join("data"))
-        .env_remove(config::WORKSPACE_ENV)
-        .current_dir(&cwd)
-        .output()
-        .unwrap();
+        let output =
+            crate::dev::testutil::child_test("devcli::tests::a_named_stop_stays_in_its_workspace")
+                .env(CHILD, "1")
+                .env("XDG_STATE_HOME", &state)
+                .env("XDG_DATA_HOME", tmp.0.join("data"))
+                .env_remove(config::WORKSPACE_ENV)
+                .current_dir(&cwd)
+                .output()
+                .unwrap();
         crate::dev::testutil::ran_alone(
-            "dev::cli::tests::a_named_stop_stays_in_its_workspace",
+            "devcli::tests::a_named_stop_stays_in_its_workspace",
             &output,
         );
         assert!(base.join("known").is_dir());
@@ -2583,7 +2584,7 @@ mod tests {
             ..Targets::default()
         };
         let (scope, picked) = picks(Verb::Stop, &targets, &plan, &g).unwrap();
-        let [super::super::targets::Pick::Service(env, service)] = picked.as_slice() else {
+        let [crate::dev::targets::Pick::Service(env, service)] = picked.as_slice() else {
             panic!("{picked:?}");
         };
         assert_eq!((env.name.as_str(), service.as_str()), ("shop-test", "db"));
@@ -2612,7 +2613,7 @@ mod tests {
         recorded(&base.join("shop-test"), &loaded.files.config);
         let (_, picked) = picks(Verb::Stop, &targets, &plan, &g).unwrap();
         assert!(
-            matches!(picked.as_slice(), [super::super::targets::Pick::Env(_)]),
+            matches!(picked.as_slice(), [crate::dev::targets::Pick::Env(_)]),
             "{picked:?}"
         );
         // A stop of the environment needs only its state dir: the config it was booted with,

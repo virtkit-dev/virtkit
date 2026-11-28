@@ -1379,9 +1379,6 @@ mod tests {
     /// take the job's lock.
     #[test]
     fn a_killed_builds_context_is_reaped() {
-        use clap::Parser;
-        // The command the reaper runs is a hidden `vk` command.
-        assert!(crate::Cli::try_parse_from(["vk", REAP_CMD, "1"]).is_ok());
         let dir = tmpdir("reap");
         let job_dir = dir.join("jobs/11");
         std::fs::create_dir_all(&job_dir).unwrap();

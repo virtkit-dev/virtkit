@@ -7748,51 +7748,6 @@ mod tests {
         assert!(err.contains("writing the egress allowlist"), "{err}");
     }
 
-    #[test]
-    fn defaults_match_the_cli() {
-        // `RunArgs::default()` exists so a caller that is not a command line still gets the
-        // CLI's behaviour. Read the defaults back off the parser, and cover *every* one of
-        // them: what this protects can only drift through a default nobody compared.
-        let d = RunArgs::default();
-        let mine: std::collections::BTreeMap<&str, String> = [
-            ("boot_timeout", d.boot_timeout_secs.to_string()),
-            ("vm_name", d.vm_name.clone()),
-            ("ssh_user", d.ssh_user.clone()),
-            ("ssh_alias", d.ssh_alias.clone()),
-            ("source", "auto".to_string()),
-            ("kernel", "default".to_string()),
-            ("init", "default".to_string()),
-            ("build_net", "all".to_string()),
-            ("workdir_cache", "auto".to_string()),
-        ]
-        .into_iter()
-        .collect();
-        // For a default that belongs to how the command line reports or selects rather
-        // than to what a run is. Every one of `vk run`'s is a run setting today.
-        const NOT_A_RUN_SETTING: &[&str] = &[];
-
-        let cmd = <crate::Cli as clap::CommandFactory>::command();
-        let run = cmd
-            .get_subcommands()
-            .find(|c| c.get_name() == "run")
-            .expect("a run subcommand");
-        for arg in run.get_arguments() {
-            let Some(value) = arg.get_default_values().first() else {
-                continue;
-            };
-            let id = arg.get_id().as_str();
-            let value = value.to_string_lossy();
-            match mine.get(id) {
-                Some(ours) => assert_eq!(*ours, value, "`vk run --{id}` defaults to {value}"),
-                None => assert!(
-                    NOT_A_RUN_SETTING.contains(&id),
-                    "`vk run --{id}` has a default ({value}) that RunArgs::default() does \
-                     not mirror: add it above, or to NOT_A_RUN_SETTING"
-                ),
-            }
-        }
-    }
-
     #[tokio::test]
     async fn the_ssh_probe_accepts_only_a_real_server_greeting() {
         let hold = Duration::from_millis(300);
