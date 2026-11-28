@@ -19,6 +19,7 @@ members = [
     "bench",
     "vk-testkit",
     "vk-testtmp",
+    "vk-testchild",
 ]
 # third_party/libkrun is upstream libkrun's own cargo workspace (the 2.0 development branch),
 # vendored and locally patched (see third_party/libkrun/VENDOR.md). vk-driver depends on its

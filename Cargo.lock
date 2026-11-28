@@ -4205,6 +4205,7 @@ dependencies = [
  "vk-registry",
  "vk-runnerctl",
  "vk-selfupdate",
+ "vk-testchild",
  "vk-testtmp",
  "zstd",
 ]
@@ -4398,6 +4399,13 @@ dependencies = [
  "sha2",
  "tokio",
  "vk-fs",
+]
+
+[[package]]
+name = "vk-testchild"
+version = "0.118.2"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

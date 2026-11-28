@@ -96,7 +96,7 @@ mod task;
 mod term;
 mod termclean;
 #[cfg(test)]
-mod testchild;
+use vk_testchild as testchild;
 #[cfg(test)]
 use vk_testtmp as testtmp;
 mod tidy;

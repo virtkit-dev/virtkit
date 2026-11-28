@@ -1,0 +1,11 @@
+[package]
+name = "vk-testchild"
+description = "Test child processes: killed with their process group, and one test rerun alone"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true

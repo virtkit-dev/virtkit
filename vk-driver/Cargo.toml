@@ -84,6 +84,8 @@ features = ["blk", "net", "snapshot", "tpm", "uefi-vars"]
 [dev-dependencies]
 # Private scratch directories for the unit tests.
 vk-testtmp = { path = "../vk-testtmp" }
+# Test child processes killed with their group, and tests rerun in a child of their own.
+vk-testchild = { path = "../vk-testchild" }
 # ext4 fix-ups only tests use (`set_uuid`, `has_journal`).
 vk-disk = { path = "../vk-disk", features = ["test-util"] }
 # Writes the BCJ-filtered xz payloads the kernel extraction tests decode.

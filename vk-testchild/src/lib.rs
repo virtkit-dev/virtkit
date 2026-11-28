@@ -5,19 +5,28 @@
 //! The watchdog leads a separate group so it survives a runner timeout that kills the test's
 //! group. It runs alongside the fixtures to preserve their process trees, memory readings
 //! and command lines.
+//!
+//! [`child_test`] reruns one test in a process of its own, and [`child_marker`] keeps the
+//! branch such a child takes from running anywhere else.
+
+mod marker;
+
+pub use marker::{child_marker, child_test, env_guard, in_child, mark_child, ran_alone, runs_only};
 
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
 /// Owns a watchdog-led process group for commands added with [`Lifeline::join`].
-pub(crate) struct Lifeline {
+pub struct Lifeline {
     watchdog: Child,
     /// The pipe's only write end. CLOEXEC, so no exec'd child keeps the watchdog waiting.
     _alive: std::io::PipeWriter,
 }
 
 impl Lifeline {
-    pub(crate) fn new() -> Self {
+    /// Spawn the watchdog. Not a `Default`: it starts a process.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         let (read, alive) = std::io::pipe().expect("a pipe for a test child's watchdog");
         // `kill 0` is the shell's own group: the children joined to it, and itself.
         let watchdog = Command::new("sh")
@@ -35,7 +44,7 @@ impl Lifeline {
     }
 
     /// Start `cmd` in the watchdog's group. Calling `setsid` or changing groups escapes cleanup.
-    pub(crate) fn join<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
+    pub fn join<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
         cmd.process_group(self.pgid())
     }
 
@@ -45,7 +54,7 @@ impl Lifeline {
 
     /// SIGKILL the whole group now. The watchdog is reaped only on drop, so until then its
     /// pid names this group and no other.
-    pub(crate) fn kill(&self) {
+    pub fn kill(&self) {
         // SAFETY: kill only delivers a signal.
         unsafe { libc::kill(-self.pgid(), libc::SIGKILL) };
     }
@@ -59,13 +68,13 @@ impl Drop for Lifeline {
 }
 
 /// Kills the child's [`Lifeline`] group and reaps the child on drop.
-pub(crate) struct Kept {
+pub struct Kept {
     child: Child,
     line: Lifeline,
 }
 
 impl Kept {
-    pub(crate) fn spawn(cmd: &mut Command) -> Self {
+    pub fn spawn(cmd: &mut Command) -> Self {
         let line = Lifeline::new();
         let child = line.join(cmd).spawn().expect("spawning a test child");
         Self { child, line }
@@ -104,7 +113,7 @@ fn process_lifeline() -> &'static (std::io::PipeReader, std::io::PipeWriter) {
 
 /// Pass the open lifeline reader to [`GROUP_WATCHDOG_SH`] when the code under test sets
 /// the command's process group.
-pub(crate) fn inherit_lifeline(cmd: &mut Command) -> &mut Command {
+pub fn inherit_lifeline(cmd: &mut Command) -> &mut Command {
     use std::os::fd::AsRawFd;
     let fd = process_lifeline().0.as_raw_fd();
     // SAFETY: fcntl is async-signal-safe. The static keeps fd open, and clearing CLOEXEC
@@ -127,7 +136,7 @@ pub(crate) fn inherit_lifeline(cmd: &mut Command) -> &mut Command {
 /// [`inherit_lifeline`] passes an open reader, so a late read sees EOF even if the writer
 /// has already exited. A missing descriptor variable aborts the script. Redirecting the
 /// watchdog's output lets readers see EOF when the script exits.
-pub(crate) const GROUP_WATCHDOG_SH: &str = ": \"${VK_TEST_LIFELINE_FD:?not run through \
+pub const GROUP_WATCHDOG_SH: &str = ": \"${VK_TEST_LIFELINE_FD:?not run through \
      inherit_lifeline}\"\n{ read _ <&\"$VK_TEST_LIFELINE_FD\"; kill -s KILL 0; } \
      >/dev/null 2>&1 &\n";
 
@@ -218,13 +227,13 @@ mod tests {
     }
 
     const STAND_IN: &str = "VK_TEST_LIFELINE_STAND_IN";
-    const STAND_IN_TEST: &str = "testchild::tests::stand_in_test_process";
+    const STAND_IN_TEST: &str = "tests::stand_in_test_process";
 
     /// Run [`stand_in_test_process`] in `mode` and return it with its background `sleep`'s
     /// pid. The guard cleans up on failure. Its piped stdin gates the late-watchdog test.
     fn stand_in(mode: &str) -> (Kept, i32) {
         let (read, write) = std::io::pipe().unwrap();
-        let mut cmd = crate::dev::testutil::child_test(STAND_IN_TEST);
+        let mut cmd = crate::child_test(STAND_IN_TEST);
         cmd.env(STAND_IN, mode)
             .stdin(Stdio::piped())
             .stdout(write)
@@ -268,10 +277,10 @@ mod tests {
     /// pid and wait for SIGKILL. `kept` guards the shell with [`Kept`]. In `inherited` the
     /// shell leads its own group and starts [`GROUP_WATCHDOG_SH`] when stdin closes.
     ///
-    /// [`child_test`]: crate::dev::testutil::child_test
+    /// [`child_test`]: crate::child_test
     #[test]
     fn stand_in_test_process() {
-        let Some(mode) = crate::dev::testutil::child_marker(STAND_IN) else {
+        let Some(mode) = crate::child_marker(STAND_IN) else {
             return;
         };
         // Held, never dropped: this process is killed before it could reap either.

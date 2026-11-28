@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 18 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 19 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -123,6 +123,9 @@ The edition 2024 workspace in `Cargo.toml` has 18 members, including the benchma
   HTTP transport can clone. Test-only, never shipped.
 - **`vk-testtmp/`** — the unit tests' private scratch directories under the system temp
   directory, removed on drop and at process exit. A dev-dependency only.
+- **`vk-testchild/`** — the unit tests' child processes: fixtures whose whole process group is
+  killed on drop or when the test process dies, and one test rerun alone in a child marked so
+  its branch runs nowhere else. A dev-dependency only.
 
 libkrun is vendored (its own cargo workspace, locally patched) under
 `third_party/libkrun` — see its `VENDOR.md` for the patch list. Its `devices` crate depends on
