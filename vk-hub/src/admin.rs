@@ -1079,7 +1079,7 @@ pub(crate) fn dispatch(body: &[u8], hub: &Hub, uid: u32) -> Result<serde_json::V
             token,
             settings,
         } => serde_json::to_value(crate::relays::add_runner(
-            hub, &actor, &id, &name, token, settings,
+            hub, &actor, &id, &name, token, settings, None,
         )?)?,
         Call::RemoveRelayRunner { id, name } => {
             serde_json::to_value(crate::relays::remove_runner(hub, &actor, &id, &name, None)?)?

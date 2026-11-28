@@ -1114,6 +1114,67 @@ fn projects_from(
     }
 }
 
+/// What a page adding a runner to instance `gitlab` offers of its lane: the nodes and the
+/// instance's projects to pick from.
+pub(super) struct RunnerLaneChoices {
+    gitlab: String,
+    nodes: Vec<KnownNode>,
+    projects: Vec<ProjectView>,
+}
+
+impl RunnerLaneChoices {
+    /// Reads the database: call off the runtime.
+    pub(super) fn read(hub: &Hub, gitlab: &str) -> Result<Self> {
+        Ok(RunnerLaneChoices {
+            gitlab: gitlab.to_owned(),
+            nodes: known_nodes(hub)?,
+            projects: hub.db.gitlab_projects(Some(gitlab))?,
+        })
+    }
+}
+
+/// A lane for a runner of instance `gitlab` not added yet, its GitLab ID 0
+/// ([`crate::store::RelayCommandRow::lane`]).
+fn new_runner_lane(gitlab: &str) -> Lane {
+    Lane::new(&LaneId::Runner {
+        gitlab: gitlab.to_owned(),
+        id: 0,
+    })
+}
+
+/// Whether the lane's pickers post field `name`, which a refused form keeps.
+pub(super) fn runner_lane_field(name: &str) -> bool {
+    matches!(name, "pools" | "projects" | "project" | "project_new")
+        || name.starts_with("branches.")
+}
+
+/// The pickers of a runner's lane on the page adding the runner, showing what `form` ticked:
+/// where its work runs and its projects, posted as the lane's edit form posts them.
+pub(super) fn runner_lane_pickers(
+    h: &mut Html,
+    choices: &RunnerLaneChoices,
+    form: &[(String, String)],
+) {
+    let mut lane = new_runner_lane(&choices.gitlab);
+    lane.pools = pools_from(form);
+    // As ticked, whether the policy takes it or not: the refusal says why.
+    lane.projects = projects_from(&choices.gitlab, None, form).unwrap_or(None);
+    targets_picker(h, &choices.nodes, &lane);
+    projects_picker(h, &choices.gitlab, &lane, &choices.projects);
+}
+
+/// The lane `form` asks for a runner of instance `gitlab` added: `None` when it selects no
+/// pool or node, as such a lane gives the runner no work.
+pub(super) fn runner_lane_from(gitlab: &str, form: &[(String, String)]) -> Result<Option<Lane>> {
+    let mut lane = new_runner_lane(gitlab);
+    lane.pools = pools_from(form);
+    if lane.pools.is_empty() {
+        return Ok(None);
+    }
+    lane.projects = projects_from(gitlab, None, form)?;
+    Ok(Some(lane))
+}
+
 /// The policy `op` makes of `current` with `form`'s fields, not yet validated.
 fn propose(current: &Policy, op: &str, form: &[(String, String)], held: bool) -> Result<Policy> {
     let value = |name| field(form, name).unwrap_or("");

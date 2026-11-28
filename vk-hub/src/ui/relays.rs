@@ -5,7 +5,8 @@
 //! Runners added on the hub, as `vk-hub relays runners add|remove` adds and removes them:
 //! `/relay/<id>/add-runner` is an operator's form, a plain POST to the relay's action whose
 //! refusal shows the form again with what was filled in but the token, which is never sent
-//! back. *Remove*, on a runner's row, asks first.
+//! back. The form also asks for the runner's lane, which the hub adds once the relay reports
+//! the runner's GitLab ID. *Remove*, on a runner's row, asks first.
 
 use anyhow::Result;
 use hyper::body::Incoming;
@@ -16,8 +17,10 @@ use vk_hub_proto::gitlab::{Operation, RunnerFailure, RunnerToken};
 
 use super::fleet::{self, FleetSite};
 use super::html::Html;
+use super::lanes::{self, RunnerLaneChoices};
 use super::pages::csrf_field;
 use super::{Auth, Body, Ui, actions, blocking, field, page, updates};
+use crate::policy::Lane;
 use crate::relays::{self as ops, RelayView, RunnerOrigin, RunnerSettings};
 use crate::server::Hub;
 use crate::store::{NotEnrolled, Program, RelayCommandRow, Role};
@@ -172,6 +175,8 @@ struct RunnerFields {
     envelope: String,
     limit: String,
     request_concurrency: String,
+    /// The lane's fields as posted ([`lanes::runner_lane_field`]).
+    lane: Vec<(String, String)>,
 }
 
 impl Default for RunnerFields {
@@ -182,6 +187,7 @@ impl Default for RunnerFields {
             envelope: crate::DEFAULT_ENVELOPE.into(),
             limit: String::new(),
             request_concurrency: "1".into(),
+            lane: Vec::new(),
         }
     }
 }
@@ -194,7 +200,31 @@ impl RunnerFields {
             envelope: get("envelope"),
             limit: get("limit"),
             request_concurrency: get("request_concurrency"),
+            lane: (form.iter())
+                .filter(|(k, _)| lanes::runner_lane_field(k))
+                .cloned()
+                .collect(),
         }
+    }
+
+    /// Validate the requested lane before the runner has a GitLab ID. A nonempty target
+    /// requires an approved instance, even if approval changed after the form was shown.
+    fn lane(&self, gitlab: Option<&str>) -> Result<Option<Lane>, String> {
+        let Some(gitlab) = gitlab else {
+            if self
+                .lane
+                .iter()
+                .any(|(k, v)| k == "pools" && !v.trim().is_empty())
+            {
+                return Err("the relay's GitLab instance is no longer approved".into());
+            }
+            return Ok(None);
+        };
+        let lane = lanes::runner_lane_from(gitlab, &self.lane).map_err(|e| format!("{e:#}"))?;
+        if let Some(lane) = &lane {
+            lane.validate_before_id().map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(lane)
     }
 
     /// The settings, parsed as the CLI parses its flags; checked by [`ops::add_runner`].
@@ -225,8 +255,7 @@ pub(super) async fn add_runner_page(id: &str, auth: &Auth, ui: &Ui) -> Result<Re
             "Only operators add runners.",
         ));
     }
-    let (hub, wanted) = (ui.hub.clone(), id.to_string());
-    let Some(relay) = blocking(move || ops::detail(&hub, &wanted)).await? else {
+    let Some((relay, choices)) = read_relay(ui, id).await? else {
         return Ok(super::message(
             StatusCode::NOT_FOUND,
             "There is no such relay.",
@@ -236,17 +265,44 @@ pub(super) async fn add_runner_page(id: &str, auth: &Auth, ui: &Ui) -> Result<Re
         StatusCode::OK,
         auth,
         &relay,
+        choices.as_ref(),
         &RunnerFields::default(),
         None,
     ))
 }
 
+/// Relay `id`, and what the add-runner form offers of its runner's lane: nothing when the
+/// relay takes no runner or its instance is not approved.
+async fn read_relay(ui: &Ui, id: &str) -> Result<Option<(RelayView, Option<RunnerLaneChoices>)>> {
+    let (hub, wanted) = (ui.hub.clone(), id.to_string());
+    blocking(move || {
+        let Some(relay) = ops::detail(&hub, &wanted)? else {
+            return Ok(None);
+        };
+        let choices = match gitlab_of(&relay) {
+            Some(gitlab) if ops::add_runner_refusal(&relay.row).is_none() => {
+                Some(RunnerLaneChoices::read(&hub, gitlab)?)
+            }
+            _ => None,
+        };
+        Ok(Some((relay, choices)))
+    })
+    .await
+}
+
+/// The name on the hub of the GitLab instance `relay` is bound to, if approved.
+fn gitlab_of(relay: &RelayView) -> Option<&str> {
+    relay.server.as_ref().and_then(|s| s.name.as_deref())
+}
+
 /// The add-runner page for `relay`, filled in with `fields`, saying why `refused` if it was.
-/// A relay that takes no runner gets why, and no form.
+/// A relay that takes no runner gets why, and no form. The runner's lane is asked for with it
+/// when the relay's GitLab instance is approved; the VM and request settings are folded.
 fn runner_form(
     status: StatusCode,
     auth: &Auth,
     relay: &RelayView,
+    choices: Option<&RunnerLaneChoices>,
     fields: &RunnerFields,
     refused: Option<&str>,
 ) -> Response<Body> {
@@ -273,10 +329,31 @@ fn runner_form(
         csrf_field(&mut h, auth);
         h.raw("<input type=\"hidden\" name=\"op\" value=\"")
             .raw(ADD_RUNNER)
-            .raw("\"><label for=\"runner-token\">Token</label>")
+            .raw("\"><fieldset class=\"pick\"><legend>Runner</legend><div class=\"row\">")
+            .raw("<label for=\"runner-token\">Token</label>")
             .raw("<input id=\"runner-token\" type=\"password\" name=\"token\" ")
             .raw("autocomplete=\"off\" spellcheck=\"false\" required placeholder=\"glrt-…\">");
         input(&mut h, "Name", "name", &fields.name, "ci-1");
+        h.raw("</div><p class=\"sub\">Create the runner in GitLab first, then paste its ")
+            .raw("token (<code>glrt-…</code>). The name, on the relay, is letters, digits, ")
+            .raw("<code>-</code>, <code>_</code> and <code>.</code>.</p></fieldset>");
+        match choices {
+            Some(choices) => {
+                lanes::runner_lane_pickers(&mut h, choices, &fields.lane);
+                h.raw("<p class=\"sub\">Its lane is added once GitLab gives the runner's ID; ")
+                    .raw("edit it on <a href=\"")
+                    .raw(lanes::PATH)
+                    .raw("\">Lanes</a>. Ticking no pool or node adds none: its jobs wait ")
+                    .raw("until one is mapped there.</p>");
+            }
+            None => {
+                h.raw("<p class=\"sub\">The relay's GitLab instance is not approved yet: map ")
+                    .raw("the runner on <a href=\"")
+                    .raw(lanes::PATH)
+                    .raw("\">Lanes</a> once it is added.</p>");
+            }
+        }
+        h.raw("<details><summary>VM and requests</summary><div>");
         input(
             &mut h,
             "Envelope",
@@ -292,15 +369,11 @@ fn runner_form(
             &fields.request_concurrency,
             "1",
         );
-        h.raw("<button class=\"primary\">Add runner</button></form>")
-            .raw("<p class=\"sub\">Create the runner in GitLab first, then paste its token ")
-            .raw("(<code>glrt-…</code>). The name is letters, digits, <code>-</code>, ")
-            .raw("<code>_</code> and <code>.</code>. The envelope ")
-            .raw("is each job's VM: <code>mem=&lt;size&gt;,cpus=&lt;n&gt;,disk=&lt;size&gt;")
-            .raw("</code>. The limit caps its jobs running at once. Its jobs run once a lane ")
-            .raw("maps the runner, and selects where they run, on <a href=\"")
-            .raw(super::lanes::PATH)
-            .raw("\">Lanes</a>.</p></section>");
+        h.raw("<p class=\"sub\">The envelope is each job's VM: <code>mem=&lt;size&gt;,")
+            .raw("cpus=&lt;n&gt;,disk=&lt;size&gt;</code>. The limit caps its jobs running at ")
+            .raw("once; request concurrency, its requests for jobs to GitLab at once.</p>")
+            .raw("</div></details><div class=\"actions\"><button class=\"primary\">Add runner")
+            .raw("</button></div></form></section>");
     }
     h.raw("<p><a href=\"")
         .text(back(relay))
@@ -357,24 +430,18 @@ async fn add_runner(
 ) -> Result<Response<Body>> {
     let fields = RunnerFields::of(form);
     let token = RunnerToken::new(field(form, "token").unwrap_or("").trim());
-    let (hub, wanted) = (ui.hub.clone(), id.to_string());
-    let Some(relay) = blocking(move || ops::detail(&hub, &wanted)).await? else {
+    let Some((relay, choices)) = read_relay(ui, id).await? else {
         return Ok(super::message(
             StatusCode::NOT_FOUND,
             "There is no such relay.",
         ));
     };
-    let settings = match fields.settings() {
-        Ok(settings) => settings,
-        Err(why) => {
-            return Ok(runner_form(
-                StatusCode::BAD_REQUEST,
-                auth,
-                &relay,
-                &fields,
-                Some(&why),
-            ));
-        }
+    let refuse =
+        |status, why: &str| runner_form(status, auth, &relay, choices.as_ref(), &fields, Some(why));
+    let asked = (fields.settings()).and_then(|s| Ok((s, fields.lane(gitlab_of(&relay))?)));
+    let (settings, lane) = match asked {
+        Ok(asked) => asked,
+        Err(why) => return Ok(refuse(StatusCode::BAD_REQUEST, &why)),
     };
     let (hub, principal, wanted, name) = (
         ui.hub.clone(),
@@ -384,7 +451,7 @@ async fn add_runner(
     );
     let issued = blocking(move || {
         Ok(ops::add_runner(
-            &hub, &principal, &wanted, &name, token, settings,
+            &hub, &principal, &wanted, &name, token, settings, lane,
         ))
     })
     .await?;
@@ -404,13 +471,7 @@ async fn add_runner(
         )),
         Err(e) => {
             let said = vk_hub_proto::display_safe(&format!("{e:#}"));
-            Ok(runner_form(
-                StatusCode::CONFLICT,
-                auth,
-                &relay,
-                &fields,
-                Some(&said),
-            ))
+            Ok(refuse(StatusCode::CONFLICT, &said))
         }
     }
 }

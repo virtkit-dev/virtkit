@@ -44,6 +44,7 @@ use vk_hub_proto::gitlab::{
 use vk_hub_proto::{CommandAck, HubMsg, Outcome, RefusalCode};
 
 use crate::jobs::TicketNotice;
+use crate::policy::Lane;
 use crate::server::{Ending, Exported, HEARTBEAT, Hub, MISSED_HEARTBEATS, Reach, RelayConn};
 use crate::session::{
     HANDSHAKE_STEP, Peer, PeerKind, RELAY_HTTP1, RELAY_HTTP2, Refusal, Ws, turn_away,
@@ -539,7 +540,7 @@ async fn settle_lost_commands(
 }
 
 /// Take the GitLab IDs of the runners the relay added from its new inventory, for the adds it
-/// acked done before.
+/// acked done before, and add the lanes asked for with them.
 async fn record_added_runners(hub: &Hub, relay: &Peer) -> Result<()> {
     let db = hub.db.clone();
     let id = relay.id.clone();
@@ -549,6 +550,8 @@ async fn record_added_runners(hub: &Hub, relay: &Peer) -> Result<()> {
     if taken {
         hub.changed(&relay.id);
         hub.clients_changed();
+        // The lanes page, and the scheduler, follow a lane added.
+        hub.touch();
     }
     Ok(())
 }
@@ -977,7 +980,8 @@ fn taking_runners(
 }
 
 /// Add runner `name` to relay `id` with the runner authentication token `token`, GitLab
-/// created, and `settings`. The token goes to the relay and nowhere else.
+/// created, and `settings`; with `lane`, the lane it gets once its GitLab ID is known
+/// ([`crate::store::RelayCommandRow::lane`]). The token goes to the relay and nowhere else.
 pub fn add_runner(
     hub: &Hub,
     actor: &str,
@@ -985,6 +989,7 @@ pub fn add_runner(
     name: &str,
     token: RunnerToken,
     settings: RunnerSettings,
+    lane: Option<Lane>,
 ) -> Result<Command> {
     check_runner(name, &token, &settings)?;
     let row = taking_runners(hub, id, add_runner_refusal)?;
@@ -1003,11 +1008,17 @@ pub fn add_runner(
         request_concurrency: settings.request_concurrency,
     };
     let now = crate::now_secs();
-    let command = hub
-        .db
-        .issue_relay_command(id, op, COMMAND_TTL, actor, now, |c| {
+    let command = hub.db.issue_relay_command_with_lane(
+        id,
+        op,
+        lane.as_ref(),
+        COMMAND_TTL,
+        actor,
+        now,
+        |c| {
             hub.runner_tokens.hold(&c.id, token, c.expires_at, now);
-        })?;
+        },
+    )?;
     issued(hub, actor, id, &command);
     Ok(command)
 }

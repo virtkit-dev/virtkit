@@ -10746,6 +10746,137 @@ async fn relays_and_their_runners_follow_their_server() {
     }
 }
 
+/// The add-runner form asks for the runner's lane, offering the relay's GitLab projects; the
+/// lane, validated on submit and kept with the add command, joins the policy, audited, once the
+/// relay reports the runner's GitLab ID. A refused form keeps its picks; one ticking no pool
+/// asks for no lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_added_on_the_hub_gets_the_lane_its_form_asks_for() {
+    use crate::store::RelayWrite;
+    use vk_hub_proto::gitlab::{ALLOW_RUNNERS, Runner, RunnerSource};
+    use vk_hub_proto::{CommandAck, Outcome};
+    let (addr, hub, origin) = start_fleet().await;
+    let url = "https://gitlab.example.com";
+    let now = crate::now_secs();
+    hub.db.add_gitlab("gl", url, "u", now).unwrap();
+    let project = crate::store::ProjectRef {
+        id: 42,
+        path: Some("acme/web".into()),
+    };
+    hub.db
+        .decide_projects("gl", &[project], crate::store::Decision::Approve, "u", now)
+        .unwrap();
+    let relay = bound_relay(&hub, "aa", url);
+    let mut inventory = hub.db.relay(&relay).unwrap().unwrap().inventory.unwrap();
+    inventory.allow = vec![ALLOW_RUNNERS.into()];
+    hub.db
+        .record_relay(&relay, RelayWrite::Inventory(inventory.clone()), now)
+        .unwrap();
+    assert!(
+        hub.db
+            .record_relay_session(&relay, "i", vk_hub_proto::gitlab::LANES, now, || true)
+            .unwrap()
+    );
+    let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let page = get(addr, &format!("/relay/{relay}/add-runner"), Some(&operator))
+        .await
+        .body;
+    for want in [
+        "<legend>Where its work runs</legend>",
+        "<legend>Projects</legend>",
+        "name=\"project\" value=\"42\"",
+        "<details><summary>VM and requests</summary>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let action = format!("/relay/{relay}/action");
+    let base = format!(
+        "_csrf={csrf}&op=add-runner&token=glrt-secret&envelope=mem%3D4G&limit=&request_concurrency=1"
+    );
+    // A lane the policy would refuse: refused before anything is issued, the picks kept.
+    let bad = format!("{base}&name=ci-1&pools=..&projects=listed&project=42");
+    let reply = post_action(addr, &origin, &operator, &action, &bad, false).await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    for want in [
+        "Refused: invalid pool",
+        "name=\"pools\" value=\"..\" data-nodes=\"\" checked>",
+        "name=\"project\" value=\"42\" checked>",
+        "name=\"projects\" value=\"listed\" checked>",
+    ] {
+        assert!(reply.body.contains(want), "{want}: {}", reply.body);
+    }
+    assert!(!reply.body.contains("glrt-secret"), "{}", reply.body);
+    assert!(hub.db.relay_commands(&relay).unwrap().is_empty());
+    // No pool ticked: no lane asked for.
+    let none = format!("{base}&name=ci-0&projects=listed&project=42");
+    let reply = post_action(addr, &origin, &operator, &action, &none, false).await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    let rows = hub.db.relay_commands(&relay).unwrap();
+    assert!(rows.last().unwrap().lane.is_none());
+    let ok = format!(
+        "{base}&name=ci-1&pools=ci&projects=listed&project=42&branches.42=main%0D%0Arelease%2F*"
+    );
+    let reply = post_action(addr, &origin, &operator, &action, &ok, false).await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    let added = hub.db.relay_commands(&relay).unwrap().pop().unwrap();
+    let mut want = crate::policy::Lane::new(&crate::policy::LaneId::Runner {
+        gitlab: "gl".into(),
+        id: 0,
+    });
+    want.pools = vec!["ci".into()];
+    want.projects = Some(vec![crate::policy::LaneProject {
+        gitlab: "gl".into(),
+        id: 42,
+        branches: Some(vec!["main".into(), "release/*".into()]),
+    }]);
+    let stored: crate::policy::Lane = serde_json::from_value(added.lane.clone().unwrap()).unwrap();
+    assert_eq!(stored, want);
+    assert!(
+        hub.db
+            .capacity_policy()
+            .unwrap()
+            .runner("gl", 485)
+            .is_none()
+    );
+
+    // Acked before the inventory names it, then named: the lane joins the policy.
+    let ack = CommandAck {
+        id: added.command.id.clone(),
+        outcome: Outcome::Done,
+    };
+    assert!(hub.db.record_relay_ack(&relay, &ack, now).unwrap());
+    assert!(
+        hub.db
+            .capacity_policy()
+            .unwrap()
+            .runner("gl", 485)
+            .is_none()
+    );
+    inventory.runners = vec![Runner {
+        name: "ci-1".into(),
+        runner_id: Some(485),
+        verified: true,
+        source: RunnerSource::Hub,
+        command: Some(added.command.id.clone()),
+        ..Runner::default()
+    }];
+    hub.db
+        .record_relay(&relay, RelayWrite::Inventory(inventory.clone()), now)
+        .unwrap();
+    assert!(hub.db.record_added_runners(&relay, now).unwrap());
+    let policy = hub.db.capacity_policy().unwrap();
+    let lane = policy.runner("gl", 485).expect("its lane");
+    assert_eq!((&lane.pools, &lane.projects), (&want.pools, &want.projects));
+    let audits = hub.db.audits(None, 20).unwrap();
+    assert!(
+        audits.iter().any(|a| a.actor == "hub"
+            && a.event.contains("lanes: runner gl/485")
+            && a.event
+                .contains(&format!("added by command {}", added.command.id))),
+        "{audits:?}"
+    );
+}
+
 /// An operator adds a runner to a relay that takes runners from GitLab's Overview: a form with
 /// the CLI's defaults, refused with the hub's reason and never sending the token back. The
 /// relay's row shows its last runner command while pending or failed, or after adding a runner
@@ -10895,6 +11026,7 @@ async fn an_operator_adds_and_removes_a_relay_s_runners() {
                 limit: None,
                 request_concurrency: 1,
             },
+            None,
         )
         .unwrap()
     };

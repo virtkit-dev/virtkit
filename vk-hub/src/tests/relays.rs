@@ -734,6 +734,7 @@ async fn a_relay_reporting_a_pool_keeps_its_session_but_is_added_no_runner() {
         "big",
         gl::RunnerToken::new("glrt-secret"),
         settings,
+        None,
     )
     .unwrap_err();
     assert!(
@@ -775,6 +776,7 @@ async fn a_relay_is_sent_its_runner_commands_and_the_hub_keeps_no_token() {
             name,
             RunnerToken::new("glrt-secret"),
             settings.clone(),
+            None,
         )
     };
     let err_of = |r: anyhow::Result<gl::Command>| format!("{:#}", r.unwrap_err());

@@ -11,10 +11,14 @@ use serde::{Deserialize, Serialize};
 use vk_hub_proto::gitlab::{Command, Inventory, Operation, Report, RunnerFailure, RunnerSource};
 use vk_hub_proto::{CommandAck, Outcome, UpdatePhase};
 
-use super::relays::{RELAYS, RelayRow};
+use super::approvals::REJECTED_GITLABS;
+use super::gitlabs::GITLABS;
+use super::policy::add_runner_lane;
+use super::relays::{RELAYS, RelayRow, Servers};
 use super::{
     COMMAND_KEEP, Db, NotEnrolled, append_audit, decode, display_safe_outcome, encode, outcome_text,
 };
+use crate::policy::Lane;
 
 /// Key: `<relay ID>/<command ID>`. Value: JSON [`RelayCommandRow`].
 pub(super) const RELAY_COMMANDS: TableDefinition<&str, &[u8]> =
@@ -35,6 +39,11 @@ pub struct RelayCommandRow {
     /// gave it when the relay acked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<u64>,
+    /// Requested [`Lane`] for an [`Operation::AddRunner`], with runner ID 0 until GitLab
+    /// supplies it. [`add_runner_lane`] decodes the JSON then, so a lane from a newer
+    /// hub leaves the command row readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<serde_json::Value>,
 }
 
 impl RelayCommandRow {
@@ -158,6 +167,26 @@ impl Db {
         now: u64,
         issued: impl FnOnce(&Command),
     ) -> Result<Command> {
+        self.issue_relay_command_with_lane(id, op, None, ttl, actor, now, issued)
+    }
+
+    /// Issue a relay command with an optional lane for [`Operation::AddRunner`]. See
+    /// [`RelayCommandRow::lane`] for when the hub applies it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_relay_command_with_lane(
+        &self,
+        id: &str,
+        op: Operation,
+        lane: Option<&Lane>,
+        ttl: Duration,
+        actor: &str,
+        now: u64,
+        issued: impl FnOnce(&Command),
+    ) -> Result<Command> {
+        if lane.is_some() && !matches!(op, Operation::AddRunner { .. }) {
+            bail!("only a runner added carries a lane");
+        }
+        let lane = lane.map(serde_json::to_value).transpose()?;
         let txn = self.db.begin_write().context("starting a write")?;
         let Some(relay) = txn
             .open_table(RELAYS)?
@@ -202,6 +231,7 @@ impl Db {
                 outcome: None,
                 outcome_at: None,
                 runner_id: None,
+                lane,
             };
             let key = format!("{id}/{}", command.id);
             table.insert(key.as_str(), encode(&row)?.as_slice())?;
@@ -241,19 +271,20 @@ impl Db {
     }
 
     /// Store and audit relay `id`'s outcome for command `ack.id`, with an added runner's
-    /// GitLab ID from its inventory. Return `false` for duplicates, unknown commands and
-    /// acknowledgements after a final outcome, except [`RunnerFailure::TokenLost`]:
-    /// the relay's ack overrides the hub's conclusion.
+    /// GitLab ID from its inventory and the lane asked for with it ([`add_runner_lane`]).
+    /// Return `false` for duplicates, unknown commands and acknowledgements after a final
+    /// outcome, except [`RunnerFailure::TokenLost`]: the relay's ack overrides the hub's
+    /// conclusion.
     pub fn record_relay_ack(&self, id: &str, ack: &CommandAck, now: u64) -> Result<bool> {
         let key = format!("{id}/{}", ack.id);
         let outcome = display_safe_outcome(ack.outcome.clone());
         let txn = self.db.begin_write().context("starting a write")?;
-        let inventory = txn
+        let relay = txn
             .open_table(RELAYS)?
             .get(id)?
             .map(|g| decode::<RelayRow>(g.value()))
-            .transpose()?
-            .and_then(|r| r.inventory);
+            .transpose()?;
+        let inventory = relay.as_ref().and_then(|r| r.inventory.clone());
         let news = {
             let mut table = txn.open_table(RELAY_COMMANDS)?;
             let row = table
@@ -282,17 +313,18 @@ impl Db {
             txn.abort().context("dropping a write")?;
             return Ok(false);
         };
-        let command = row.command;
         let mut event = format!(
             "command {} ({}): {}",
-            command.id,
-            relay_operation_name(&command.op),
+            row.command.id,
+            relay_operation_name(&row.command.op),
             outcome_text(&outcome)
         );
         if let Some(runner_id) = row.runner_id {
             event.push_str(&format!(", GitLab runner {runner_id}"));
         }
         append_audit(&txn, Some(id), "relay", &event, now)?;
+        let bound = bound_gitlab(&txn, relay.as_ref())?;
+        apply_lane(&txn, bound.as_deref(), &row, now)?;
         txn.commit().context("recording an ack")?;
         Ok(true)
     }
@@ -374,15 +406,16 @@ impl Db {
     }
 
     /// Record and audit GitLab IDs from relay `id`'s inventory for adds acknowledged done
-    /// before the inventory named them. Return whether any ID was recorded.
+    /// before the inventory named them, adding the lanes asked for with them. Return whether
+    /// any ID was recorded.
     pub fn record_added_runners(&self, id: &str, now: u64) -> Result<bool> {
         let txn = self.db.begin_write().context("starting a write")?;
-        let inventory = txn
+        let relay = txn
             .open_table(RELAYS)?
             .get(id)?
             .map(|g| decode::<RelayRow>(g.value()))
-            .transpose()?
-            .and_then(|r| r.inventory);
+            .transpose()?;
+        let inventory = relay.as_ref().and_then(|r| r.inventory.clone());
         let mut taken = Vec::new();
         {
             let mut table = txn.open_table(RELAY_COMMANDS)?;
@@ -407,6 +440,7 @@ impl Db {
             txn.abort().context("dropping a write")?;
             return Ok(false);
         }
+        let bound = bound_gitlab(&txn, relay.as_ref())?;
         for (_, row) in &taken {
             let event = format!(
                 "command {} ({}): GitLab runner {}",
@@ -415,6 +449,7 @@ impl Db {
                 row.runner_id.unwrap_or_default()
             );
             append_audit(&txn, Some(id), "relay", &event, now)?;
+            apply_lane(&txn, bound.as_deref(), row, now)?;
         }
         txn.commit().context("recording added runners")?;
         Ok(true)
@@ -428,6 +463,32 @@ impl Db {
             .iter()
             .any(|r| r.updates_to(sha256, now)))
     }
+}
+
+/// The name of the approved instance `relay` is bound to now, if any.
+fn bound_gitlab(txn: &redb::WriteTransaction, relay: Option<&RelayRow>) -> Result<Option<String>> {
+    let Some(relay) = relay else {
+        return Ok(None);
+    };
+    let servers = Servers::read_from(
+        &txn.open_table(GITLABS)?,
+        &txn.open_table(REJECTED_GITLABS)?,
+    )?;
+    Ok(servers.relay_status(relay).and_then(|s| s.name))
+}
+
+/// Add the lane `row` asked for, once its runner's GitLab ID is known, for `bound`, the
+/// instance the relay is bound to now ([`add_runner_lane`]).
+fn apply_lane(
+    txn: &redb::WriteTransaction,
+    bound: Option<&str>,
+    row: &RelayCommandRow,
+    now: u64,
+) -> Result<()> {
+    let (Some(runner_id), Some(lane)) = (row.runner_id, &row.lane) else {
+        return Ok(());
+    };
+    add_runner_lane(txn, lane, bound, runner_id, &row.command.id, now)
 }
 
 /// The GitLab ID of the runner `inventory` says command `command` added.
@@ -469,6 +530,185 @@ mod tests {
     }
 
     const DAY: Duration = Duration::from_secs(86_400);
+
+    /// Apply the lane once, whether inventory arrives before or after the ack, including
+    /// a late ack after [`RunnerFailure::TokenLost`]. Skipping a lane still records the
+    /// runner ID and the reason. Unknown lane fields leave the command row readable.
+    #[test]
+    fn an_added_runner_s_lane_joins_the_policy_once_its_id_is_known() {
+        use vk_hub_proto::gitlab::{Runner, RunnerPlacement, RunnerToken};
+
+        use crate::policy::{Lane, LaneId};
+        use crate::store::RelayWrite;
+
+        let db = Db::open_memory().unwrap();
+        let url = "https://gitlab.example.com";
+        db.add_gitlab("gl", url, "u", 1).unwrap();
+        let id = relay(&db);
+        let mut inventory = Inventory {
+            server: vk_hub_proto::gitlab::Server {
+                url: url.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db.record_relay(&id, RelayWrite::Inventory(inventory.clone()), 1)
+            .unwrap();
+        let lane = |gitlab: &str, pool: &str| Lane {
+            pools: vec![pool.into()],
+            ..Lane::new(&LaneId::Runner {
+                gitlab: gitlab.into(),
+                id: 0,
+            })
+        };
+        let add = |name: &str, lane: &Lane| {
+            let op = Operation::AddRunner {
+                name: name.into(),
+                token: RunnerToken::default(),
+                placement: RunnerPlacement::default(),
+                limit: None,
+                request_concurrency: 1,
+            };
+            db.issue_relay_command_with_lane(&id, op, Some(lane), DAY, "alice", 2, |_| {})
+                .unwrap()
+        };
+        let report = |inventory: &mut Inventory, name: &str, gl_id: u64, command: &Command| {
+            inventory.runners.push(Runner {
+                name: name.into(),
+                runner_id: Some(gl_id),
+                source: RunnerSource::Hub,
+                command: Some(command.id.clone()),
+                ..Runner::default()
+            });
+            db.record_relay(&id, RelayWrite::Inventory(inventory.clone()), 3)
+                .unwrap();
+        };
+        let put = |row: &RelayCommandRow| {
+            let txn = db.db.begin_write().unwrap();
+            let key = format!("{id}/{}", row.command.id);
+            (txn.open_table(RELAY_COMMANDS).unwrap())
+                .insert(key.as_str(), encode(row).unwrap().as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+        };
+        let done = |command: &Command| CommandAck {
+            id: command.id.clone(),
+            outcome: Outcome::Done,
+        };
+        let pools = |gl_id: u64| {
+            (db.capacity_policy().unwrap().runner("gl", gl_id)).map(|l| l.pools.clone())
+        };
+        let audited = |what: &str| {
+            (db.audits(None, 100).unwrap().iter())
+                .any(|a| a.actor == "hub" && a.event.contains(what))
+        };
+
+        // Only an add carries a lane.
+        assert!(
+            db.issue_relay_command_with_lane(
+                &id,
+                update(&"cd".repeat(32)),
+                Some(&lane("gl", "ci")),
+                DAY,
+                "alice",
+                2,
+                |_| {}
+            )
+            .is_err()
+        );
+
+        // Named by the inventory when acked: added with the ack, once.
+        let a = add("a", &lane("gl", "ci"));
+        report(&mut inventory, "a", 7, &a);
+        assert!(db.record_relay_ack(&id, &done(&a), 4).unwrap());
+        assert_eq!(pools(7), Some(vec!["ci".to_string()]));
+        assert!(audited("lanes: runner gl/7") && audited(&format!("added by command {}", a.id)));
+        assert!(!db.record_added_runners(&id, 5).unwrap());
+        assert!(!db.record_relay_ack(&id, &done(&a), 5).unwrap());
+
+        // A runner with a lane already keeps it.
+        let mut policy = db.capacity_policy().unwrap();
+        let digest = policy.digest().unwrap();
+        policy.lanes.push(Lane {
+            pools: vec!["kept".into()],
+            ..Lane::new(&LaneId::Runner {
+                gitlab: "gl".into(),
+                id: 8,
+            })
+        });
+        assert!(
+            db.replace_capacity_policy_if(&policy, &digest, "u", 5)
+                .unwrap()
+        );
+        let b = add("b", &lane("gl", "ci"));
+        assert!(db.record_relay_ack(&id, &done(&b), 6).unwrap());
+        report(&mut inventory, "b", 8, &b);
+        assert!(db.record_added_runners(&id, 6).unwrap());
+        assert_eq!(pools(8), Some(vec!["kept".to_string()]));
+        assert!(
+            audited("lane of runner gl/8, added by command ")
+                && audited("not added: the runner has a lane")
+        );
+
+        // Asked for another instance than the relay's now: not added.
+        let c = add("c", &lane("other", "ci"));
+        report(&mut inventory, "c", 9, &c);
+        assert!(db.record_relay_ack(&id, &done(&c), 7).unwrap());
+        assert!(db.capacity_policy().unwrap().runner("other", 9).is_none());
+        assert!(audited("not added: the relay is now bound to gl"));
+
+        // Refused by the policy, here for a lane stored with no weight: audited, the ID
+        // recorded all the same.
+        let d = add("d", &lane("gl", "ci"));
+        let mut row = db.relay_commands(&id).unwrap().pop().unwrap();
+        assert_eq!(row.command.id, d.id);
+        let mut bad = lane("gl", "ci");
+        bad.weight = 0;
+        row.lane = Some(serde_json::to_value(&bad).unwrap());
+        put(&row);
+        report(&mut inventory, "d", 11, &d);
+        assert!(db.record_relay_ack(&id, &done(&d), 8).unwrap());
+        assert!(db.capacity_policy().unwrap().runner("gl", 11).is_none());
+        assert!(audited(&format!(
+            "lane of runner gl/11, added by command {}, not added: ",
+            d.id
+        )));
+        let row = db.relay_commands(&id).unwrap().pop().unwrap();
+        assert_eq!(row.runner_id, Some(11));
+
+        // Failed for a lost token, then acked after all: added.
+        let e = add("e", &lane("gl", "late"));
+        let first = Report::default();
+        assert!(
+            db.settle_lost_relay_commands(&id, &first, 9, |_| false, || true)
+                .unwrap()
+        );
+        report(&mut inventory, "e", 12, &e);
+        assert!(db.record_relay_ack(&id, &done(&e), 10).unwrap());
+        assert_eq!(pools(12), Some(vec!["late".to_string()]));
+
+        // A lane with fields this hub lacks: the row reads, the lane is not added.
+        let f = add("f", &lane("gl", "ci"));
+        let mut value =
+            serde_json::to_value(db.relay_commands(&id).unwrap().pop().unwrap()).unwrap();
+        value["lane"]["future"] = serde_json::Value::Bool(true);
+        let row: RelayCommandRow = serde_json::from_value(value).unwrap();
+        put(&row);
+        report(&mut inventory, "f", 13, &f);
+        assert!(db.record_relay_ack(&id, &done(&f), 11).unwrap());
+        assert!(db.capacity_policy().unwrap().runner("gl", 13).is_none());
+        assert!(audited("lane of runner ?/13") && audited("not added: unreadable lane: "));
+
+        // An unreadable policy is left as it is.
+        db.set_raw_capacity_policy(b"not a policy");
+        let g = add("g", &lane("gl", "ci"));
+        report(&mut inventory, "g", 14, &g);
+        assert!(db.record_relay_ack(&id, &done(&g), 12).unwrap());
+        assert!(
+            audited("lane of runner gl/14")
+                && audited("not added: the capacity policy is unreadable")
+        );
+    }
 
     /// An update is issued once at a time, delivered until the relay settles it, its download
     /// allowed meanwhile, and audited at each step; one the relay no longer reports is failed

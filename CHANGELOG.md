@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Operators adding a runner in the hub can choose where its jobs run and which projects it
+  accepts. The hub applies the lane when the relay reports the runner's GitLab ID. The VM
+  envelope, job limit and request concurrency are collapsed under “VM and requests”.
+
 ### Changed
 
 - The hub's lane editor shows eligible nodes above separate tables for pools and individual

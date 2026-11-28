@@ -643,6 +643,92 @@ impl Db {
     }
 }
 
+/// Add the requested runner lane and audit the result in the same transaction. A policy
+/// held after conversion stays held. Skip and audit an unreadable lane, a non-runner lane,
+/// a missing or changed instance binding, or an existing lane for this runner. An
+/// unreadable policy or failed validation, including policy-wide checks such as the lane
+/// count, also skips the lane.
+pub(super) fn add_runner_lane(
+    txn: &redb::WriteTransaction,
+    lane: &serde_json::Value,
+    bound: Option<&str>,
+    id: u64,
+    command: &str,
+    now: u64,
+) -> Result<()> {
+    let lane = serde_json::from_value::<Lane>(lane.clone());
+    let gitlab = (lane.as_ref().ok())
+        .and_then(|l| l.runner.as_ref())
+        .map_or("?", |r| r.gitlab.as_str());
+    let name = format!("lane of runner {gitlab}/{id}, added by command {command}");
+    let event = match insert_runner_lane(txn, lane.as_ref(), bound, id)? {
+        LaneInsert::Added(changed) => format!("{changed} ({name})"),
+        LaneInsert::Skipped(why) => format!("{name}, not added: {why}"),
+    };
+    append_audit(txn, None, "hub", &event, now)
+}
+
+/// What [`insert_runner_lane`] did.
+enum LaneInsert {
+    /// Added, as the policy change's audit says.
+    Added(String),
+    /// Not added, for this reason.
+    Skipped(String),
+}
+
+/// [`add_runner_lane`]'s write.
+fn insert_runner_lane(
+    txn: &redb::WriteTransaction,
+    lane: Result<&Lane, &serde_json::Error>,
+    bound: Option<&str>,
+    id: u64,
+) -> Result<LaneInsert> {
+    let skipped = |why: String| Ok(LaneInsert::Skipped(why));
+    let mut lane = match lane {
+        Ok(lane) => lane.clone(),
+        Err(e) => return skipped(format!("unreadable lane: {e}")),
+    };
+    let Some(runner) = lane.runner.as_mut() else {
+        return skipped("not a runner's lane".into());
+    };
+    runner.id = id;
+    let gitlab = runner.gitlab.clone();
+    match bound {
+        None => return skipped("the relay is no longer bound to an approved instance".into()),
+        Some(bound) if bound != gitlab => {
+            return skipped(format!("the relay is now bound to {bound}"));
+        }
+        Some(_) => {}
+    }
+    let mut table = txn.open_table(CAPACITY_POLICY)?;
+    let (digest, current) = match table.get("policy")? {
+        Some(row) => (
+            digest_bytes(row.value()),
+            decode::<Policy>(row.value()).ok(),
+        ),
+        None => {
+            let policy = Policy::default();
+            (policy.digest()?, Some(policy))
+        }
+    };
+    let Some(current) = current else {
+        return skipped("the capacity policy is unreadable".into());
+    };
+    if current.runner(&gitlab, id).is_some() {
+        return skipped("the runner has a lane".into());
+    }
+    let mut next = current.clone();
+    next.lanes.push(lane);
+    if let Err(e) = next.validate() {
+        return skipped(e.to_string());
+    }
+    let to = next.digest()?;
+    table.insert("policy", encode(&next)?.as_slice())?;
+    Ok(LaneInsert::Added(policy_audit(
+        &current, &next, &digest, &to,
+    )))
+}
+
 /// The policy `table` stores, if readable.
 fn current_lanes(table: &redb::Table<&str, &[u8]>) -> Result<Option<Policy>> {
     Ok(table

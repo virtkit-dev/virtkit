@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::client::Placement;
 
@@ -558,6 +558,20 @@ impl Policy {
 
 fn valid_text(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_TEXT && !s.chars().any(char::is_control)
+}
+
+impl Lane {
+    /// Check a runner lane whose runner's GitLab ID is not known yet, as [`Policy::validate`]
+    /// checks a lane.
+    pub fn validate_before_id(&self) -> Result<()> {
+        let mut lane = self.clone();
+        let Some(runner) = lane.runner.as_mut() else {
+            bail!("not a runner's lane");
+        };
+        runner.id = 1;
+        let id = lane.id().context("not a runner's lane")?;
+        validate_lane(&lane, &id)
+    }
 }
 
 fn validate_lane(lane: &Lane, id: &LaneId) -> Result<()> {
