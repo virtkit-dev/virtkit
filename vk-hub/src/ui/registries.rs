@@ -659,8 +659,9 @@ fn status(h: &mut Html, v: &RegistryView, now: u64) {
             kv(
                 h,
                 "Store size",
-                &match &v.row.heartbeat {
-                    Some(hb) => format!("{} free of {size}", pages::bytes(hb.store_free_bytes)),
+                &match v.row.heartbeat.as_ref().map(|hb| hb.store_free()) {
+                    Some(Some(free)) => format!("{} free of {size}", pages::bytes(free)),
+                    Some(None) => format!("{size}, free space unknown"),
                     None => size,
                 },
             );
@@ -997,8 +998,18 @@ fn usage(h: &mut Html, v: &RegistryView) {
     );
     kv(h, "Counted", &crate::utc(u.at));
     end_section(h);
-    if !u.flat.is_empty() {
-        h.raw("<section><h2>Flat stores</h2><table class=\"grid\"><thead><tr>")
+    let unreadable = u.flat_unreadable == Some(true);
+    if !u.flat.is_empty() || unreadable || u.flat_more {
+        h.raw("<section><h2>Flat stores</h2>");
+        if unreadable {
+            h.raw("<p class=\"sub\">Some flat stores could not be counted and are not listed.</p>");
+        }
+        if u.flat_more {
+            h.raw("<p class=\"sub\">This registry has more flat stores than the ")
+                .text(u.flat.len().to_string())
+                .raw(" listed.</p>");
+        }
+        h.raw("<table class=\"grid\"><thead><tr>")
             .raw("<th>prefix</th><th>objects</th><th>size</th><th>cap</th></tr></thead><tbody>");
         for f in &u.flat {
             h.raw("<tr><td>")

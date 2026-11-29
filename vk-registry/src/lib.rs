@@ -568,23 +568,21 @@ impl Store {
         }
     }
 
-    /// The store's filesystem's size and free space, in bytes; zeros when it cannot be read.
-    pub(crate) fn space(&self) -> (u64, u64) {
+    /// Total and available bytes on the store's filesystem, or `None` if unreadable.
+    pub(crate) fn space(&self) -> Option<(u64, u64)> {
         use std::os::unix::ffi::OsStrExt;
-        let Ok(path) = std::ffi::CString::new(self.root.as_os_str().as_bytes()) else {
-            return (0, 0);
-        };
+        let path = std::ffi::CString::new(self.root.as_os_str().as_bytes()).ok()?;
         // SAFETY: `path` is NUL-terminated and outlives the call; `st` is a zeroed out-struct
         // statvfs fills.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
-            return (0, 0);
+            return None;
         }
         let frsize = st.f_frsize as u64;
-        (
+        Some((
             (st.f_blocks as u64).saturating_mul(frsize),
             (st.f_bavail as u64).saturating_mul(frsize),
-        )
+        ))
     }
 
     /// A slot for one file put, held while it streams; `None` while all [`FILE_PUTS`] are

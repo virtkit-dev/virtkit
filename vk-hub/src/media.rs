@@ -282,7 +282,8 @@ pub fn target(
         None => default_registry(hub)?,
     };
     let (row, url) = bound(hub, &id)?;
-    if let Some(free) = row.heartbeat.as_ref().map(|h| h.store_free_bytes)
+    // Skip the hub's space check when the registry could not read its filesystem.
+    if let Some(free) = row.heartbeat.as_ref().and_then(|h| h.store_free())
         && size.saturating_add(HEADROOM) > free
     {
         bail!(
@@ -2000,6 +2001,37 @@ mod tests {
             format!("{err:#}").contains("there is no registry"),
             "{err:#}"
         );
+    }
+
+    /// The hub rejects uploads for known insufficient space and skips the check for unknown space.
+    #[test]
+    fn an_upload_is_not_refused_for_free_space_unknown() {
+        let dir = std::env::temp_dir().join(format!("vk-hub-media-free-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = Hub::new(
+            std::sync::Arc::new(crate::store::Db::open_memory().unwrap()),
+            None,
+        )
+        .with_token_keys(dir.join("token-keys"), crate::tokens::DEFAULT_MAX_JOB_TOKEN);
+        let id = crate::tests::tokens::token_registry(&hub, "http://127.0.0.1:1", "aa");
+        let mut inventory = hub.db.registry(&id).unwrap().unwrap().inventory.unwrap();
+        inventory.files_put = true;
+        let write = |w| hub.db.record_registry(&id, w, crate::now_secs()).unwrap();
+        write(crate::store::RegistryWrite::Inventory(inventory));
+        let _session = hub.open_session(&id);
+        let heartbeat = |unreadable| {
+            crate::store::RegistryWrite::Heartbeat(vk_hub_proto::registry::Heartbeat {
+                store_free_bytes: 0,
+                store_unreadable: unreadable,
+                ..Default::default()
+            })
+        };
+        write(heartbeat(false));
+        let err = target(&hub, "uid 0", Some(&id), None, 1).err().unwrap();
+        assert!(format!("{err:#}").contains("0 bytes free"), "{err:#}");
+        write(heartbeat(true));
+        target(&hub, "uid 0", Some(&id), None, 1).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

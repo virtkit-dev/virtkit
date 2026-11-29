@@ -714,6 +714,38 @@ impl Hub {
         }
     }
 
+    /// Record a registry's store gauges over the `span` since its previous heartbeat, apart
+    /// from its host counters, if `session` is still current.
+    pub(crate) fn record_storage(
+        &self,
+        source: &crate::usage::Source,
+        session: u64,
+        storage: crate::usage::Storage,
+        span: Duration,
+    ) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let sample = crate::usage::Sample {
+            at: Instant::now(),
+            joined: true,
+            span,
+            cpu: None,
+            stall: None,
+            disks: Box::default(),
+            nics: Box::default(),
+            mem_available_mib: None,
+            mem_total_mib: None,
+            cpus: None,
+            admission: None,
+            storage: Some(storage),
+        };
+        let live = self.lock_live();
+        if live.get(&source.id).is_some_and(|l| l.session == session) {
+            history.add_storage(source, &sample, crate::history::now_ms());
+        }
+    }
+
     /// Record `source`'s host inventory on receipt if `session` is still current.
     pub(crate) fn host_inventory(
         &self,

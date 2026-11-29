@@ -483,6 +483,7 @@ async fn a_registry_s_heartbeats_record_its_host_usage() {
             }]),
         }),
         store_device: Some("8:1".into()),
+        store_size_bytes: 100,
         ..Inventory::default()
     };
     tell(&mut ws, &RegistryMsg::Inventory(inventory)).await;
@@ -490,6 +491,11 @@ async fn a_registry_s_heartbeats_record_its_host_usage() {
     for (i, n) in [0u64, 10].into_iter().enumerate() {
         let heartbeat = reg::Heartbeat {
             store_free_bytes: 42,
+            store_unreadable: false,
+            connections: 3,
+            max_connections: 8,
+            uploads: 1,
+            locks: 2,
             mem_available_mib: Some(6144),
             usage: Some(vk_hub_proto::Usage {
                 boot_id: "b".into(),
@@ -511,7 +517,6 @@ async fn a_registry_s_heartbeats_record_its_host_usage() {
                 }]),
                 ..Default::default()
             }),
-            ..reg::Heartbeat::default()
         };
         tell(&mut ws, &RegistryMsg::Heartbeat(heartbeat)).await;
     }
@@ -706,6 +711,486 @@ fn db_registry(hub: &Hub) -> String {
         panic!("expected an enrollment");
     };
     id
+}
+
+fn usage_at(at: u64) -> crate::store::RegistryWrite {
+    crate::store::RegistryWrite::Usage(reg::Usage {
+        at,
+        stored_bytes: at * 10,
+        ..reg::Usage::default()
+    })
+}
+
+fn gc_at(at: u64, dry_run: bool, command: Option<&str>) -> crate::store::RegistryWrite {
+    crate::store::RegistryWrite::Report(Report {
+        last_gc: Some(reg::GcRun {
+            at,
+            dry_run,
+            command: command.map(str::to_string),
+            bytes_freed: 7,
+            ..reg::GcRun::default()
+        }),
+        ..Report::default()
+    })
+}
+
+/// When each of registry `id`'s recorded counts was taken.
+fn counted(db: &crate::store::Db, id: &str) -> Vec<u64> {
+    let counts = db.registry_counts(id, 0, u64::MAX).unwrap();
+    counts.iter().map(|c| c.at).collect()
+}
+
+/// Registry `id`'s recorded gc runs, by start and command.
+fn collected(db: &crate::store::Db, id: &str) -> Vec<(u64, Option<String>)> {
+    let runs = db.registry_gc_runs(id, 0, u64::MAX).unwrap();
+    runs.into_iter().map(|g| (g.at, g.command)).collect()
+}
+
+/// Registry `id`'s last gc run that was not a dry run, as of `now`, by start and command.
+fn last_gc(db: &crate::store::Db, id: &str, now: u64) -> Option<(u64, Option<String>)> {
+    let gc = db.last_registry_gc(id, now).unwrap();
+    gc.map(|g| (g.at, g.command))
+}
+
+/// A count is recorded once by when it was taken, and a gc run that was not a dry run once
+/// by its start and command: reports received again or replayed out of order add nothing,
+/// two runs started in the same second are both kept, and an older count does not replace
+/// the row's latest.
+#[test]
+fn a_registry_s_counts_and_gc_runs_are_recorded_once() {
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    let write = |w| hub.db.record_registry(&id, w, 100_000).unwrap();
+    for at in [10, 10, 20, 10] {
+        write(usage_at(at));
+    }
+    assert_eq!(counted(&hub.db, &id), [10, 20]);
+    let row = hub.db.registry(&id).unwrap().unwrap();
+    assert_eq!(row.usage.map(|u| u.at), Some(20));
+
+    write(gc_at(99_000, false, None));
+    write(gc_at(99_000, false, None));
+    // A dry run in the same second is not recorded; a run by command in it is.
+    write(gc_at(99_000, true, Some("b")));
+    write(gc_at(99_000, false, Some("b")));
+    // Replayed: the run by command stays the last.
+    write(gc_at(99_000, false, None));
+    let b = Some("b".to_string());
+    assert_eq!(last_gc(&hub.db, &id, 100_000), Some((99_000, b.clone())));
+    // An older run first heard of.
+    write(gc_at(10, false, None));
+    assert_eq!(
+        collected(&hub.db, &id),
+        [(10, None), (99_000, None), (99_000, b.clone())]
+    );
+    assert_eq!(last_gc(&hub.db, &id, 100_000), Some((99_000, b)));
+    // A dry run after them leaves the last real one.
+    write(gc_at(99_500, true, None));
+    assert_eq!(last_gc(&hub.db, &id, 100_000).map(|g| g.0), Some(99_000));
+}
+
+/// A count or gc stamped well ahead of the hub's clock is recorded, but never taken for the
+/// latest over one that is not, and does not let an older one in again.
+#[test]
+fn a_registry_s_reports_from_the_future_are_kept_but_not_latest() {
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    let write = |w| hub.db.record_registry(&id, w, 100_000).unwrap();
+    // Within the skew allowed, then far ahead.
+    write(gc_at(100_200, false, None));
+    write(gc_at(200_000, false, None));
+    assert_eq!(last_gc(&hub.db, &id, 100_000).map(|g| g.0), Some(100_200));
+    write(gc_at(100_250, false, None));
+    write(gc_at(100_200, false, None));
+    assert_eq!(last_gc(&hub.db, &id, 100_000).map(|g| g.0), Some(100_250));
+    assert_eq!(
+        collected(&hub.db, &id)
+            .iter()
+            .map(|g| g.0)
+            .collect::<Vec<_>>(),
+        [100_200, 100_250, 200_000]
+    );
+    // Once the clock gets there, it is the latest.
+    assert_eq!(last_gc(&hub.db, &id, 200_000).map(|g| g.0), Some(200_000));
+
+    let latest = || hub.db.registry(&id).unwrap().unwrap().usage.map(|u| u.at);
+    write(usage_at(99_000));
+    write(usage_at(200_000));
+    assert_eq!(latest(), Some(99_000));
+    write(usage_at(99_500));
+    write(usage_at(99_000));
+    assert_eq!(latest(), Some(99_500));
+    assert_eq!(counted(&hub.db, &id), [99_000, 99_500, 200_000]);
+    // Read later, the latest count is the one the history ranks latest then, whatever the
+    // row received: every reader of the registry sees the same.
+    let as_of = |now| {
+        let row = hub.db.registry(&id).unwrap().unwrap();
+        let (row, _) = hub.db.registry_as_of(&id, row, now).unwrap();
+        row.usage.map(|u| (u.at, u.stored_bytes))
+    };
+    assert_eq!(as_of(100_000), Some((99_500, 995_000)));
+    assert_eq!(as_of(200_000), Some((200_000, 2_000_000)));
+    let count = |now| {
+        hub.db
+            .latest_registry_count(&id, now)
+            .unwrap()
+            .map(|c| c.at)
+    };
+    assert_eq!(
+        (count(100_000), count(200_000)),
+        (Some(99_500), Some(200_000))
+    );
+}
+
+/// Whichever count ranks latest when read, the row's usage is that count: its repositories
+/// and flat stores only if the row holds that count, its totals alone otherwise.
+#[test]
+fn a_registry_s_latest_count_reads_as_one_count() {
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    let count = |at, name: &str| {
+        crate::store::RegistryWrite::Usage(reg::Usage {
+            at,
+            stored_bytes: at,
+            repos: vec![reg::RepoUsage {
+                name: name.into(),
+                tags: 1,
+                bytes: 1,
+            }],
+            flat: vec![reg::FlatUsage {
+                prefix: name.into(),
+                ..reg::FlatUsage::default()
+            }],
+            flat_unreadable: Some(false),
+            ..reg::Usage::default()
+        })
+    };
+    // Far ahead on receipt, then one that is not: the row holds the second.
+    hub.db
+        .record_registry(&id, count(200_000, "ahead"), 100_000)
+        .unwrap();
+    hub.db
+        .record_registry(&id, count(99_000, "now"), 100_000)
+        .unwrap();
+    let as_of = |now| {
+        let row = hub.db.registry(&id).unwrap().unwrap();
+        let (row, latest) = hub.db.registry_as_of(&id, row, now).unwrap();
+        let u = row.usage.unwrap();
+        let names = |n: Vec<String>| n.join(",");
+        (
+            u.stored_bytes,
+            names(u.repos.into_iter().map(|r| r.name).collect()),
+            names(u.flat.into_iter().map(|f| f.prefix).collect()),
+            latest.map(|c| c.stored_bytes),
+        )
+    };
+    let now = |s: &str| s.to_string();
+    assert_eq!(
+        as_of(100_000),
+        (99_000, now("now"), now("now"), Some(99_000))
+    );
+    assert_eq!(as_of(200_000), (200_000, now(""), now(""), Some(200_000)));
+}
+
+/// A row read before an older registry replaced its count in the same second still reads
+/// as the replacement: its details never pair with the replacement's totals.
+#[test]
+fn a_count_replaced_after_its_row_was_read_reads_as_the_replacement() {
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    let count = |stored_bytes, name: &str| {
+        crate::store::RegistryWrite::Usage(reg::Usage {
+            at: 99_000,
+            stored_bytes,
+            repos: vec![reg::RepoUsage {
+                name: name.into(),
+                tags: 1,
+                bytes: 1,
+            }],
+            ..reg::Usage::default()
+        })
+    };
+    hub.db
+        .record_registry(&id, count(1, "first"), 99_000)
+        .unwrap();
+    let read_before = hub.db.registry(&id).unwrap().unwrap();
+    hub.db
+        .record_registry(&id, count(2, "second"), 99_000)
+        .unwrap();
+    let (row, latest) = hub.db.registry_as_of(&id, read_before, 99_000).unwrap();
+    let u = row.usage.unwrap();
+    assert_eq!((u.stored_bytes, u.repos[0].name.as_str()), (2, "second"));
+    assert_eq!(latest.map(|c| c.stored_bytes), Some(2));
+}
+
+/// A count stamped ahead of when it was received thins by its receipt, so counts of one
+/// period need not be next to each other: the period keeps one all the same.
+#[test]
+fn a_thinning_period_keeps_one_count_out_of_order_too() {
+    const DAY: u64 = 86_400;
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    let now = 2000 * DAY;
+    let t = now - 3 * DAY;
+    // In t's quarter hour; stamped in it but received an hour before; in it again.
+    for (at, received) in [(t, t), (t + 60, t - 3600), (t + 120, t + 120)] {
+        hub.db.record_registry(&id, usage_at(at), received).unwrap();
+    }
+    hub.db.prune_registry_history(now).unwrap();
+    assert_eq!(counted(&hub.db, &id), [t + 60, t + 120]);
+}
+
+/// Counts within a second stay apart when the registry stamps them finer; from an older one,
+/// which does not, the later replaces the earlier, in the history and in the row.
+#[test]
+fn a_registry_s_counts_within_a_second_stay_apart() {
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    let write = |w| hub.db.record_registry(&id, w, 1000).unwrap();
+    let usage = |at_ms: Option<u64>, tags| {
+        crate::store::RegistryWrite::Usage(reg::Usage {
+            at: 900,
+            at_ms,
+            tags,
+            ..reg::Usage::default()
+        })
+    };
+    write(usage(Some(900_100), 1));
+    write(usage(Some(900_600), 2));
+    let tags = || {
+        let counts = hub.db.registry_counts(&id, 0, u64::MAX).unwrap();
+        counts.iter().map(|c| c.tags).collect::<Vec<_>>()
+    };
+    assert_eq!(tags(), [1, 2]);
+    let row_tags = || hub.db.registry(&id).unwrap().unwrap().usage.map(|u| u.tags);
+    assert_eq!(row_tags(), Some(2));
+
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let old = db_registry(&hub);
+    let write = |w| hub.db.record_registry(&old, w, 1000).unwrap();
+    write(usage(None, 1));
+    write(usage(None, 3));
+    let counts = hub.db.registry_counts(&old, 0, u64::MAX).unwrap();
+    assert_eq!(counts.iter().map(|c| c.tags).collect::<Vec<_>>(), [3]);
+    let row = hub.db.registry(&old).unwrap().unwrap();
+    assert_eq!(row.usage.map(|u| u.tags), Some(3));
+}
+
+/// A replayed report preserves each recent non-dry GC run it carries.
+#[test]
+fn a_registry_s_recent_gc_runs_are_all_recorded() {
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    let run = |at| reg::GcRun {
+        at,
+        ..reg::GcRun::default()
+    };
+    let report = Report {
+        last_gc: Some(reg::GcRun {
+            dry_run: true,
+            ..run(40)
+        }),
+        recent_gc: vec![run(10), run(20), run(30)],
+        ..Report::default()
+    };
+    let write = |r: &Report| {
+        let w = crate::store::RegistryWrite::Report(r.clone());
+        hub.db.record_registry(&id, w, 1000).unwrap();
+    };
+    write(&report);
+    write(&report);
+    let ats: Vec<u64> = collected(&hub.db, &id).iter().map(|g| g.0).collect();
+    assert_eq!(ats, [10, 20, 30]);
+    assert_eq!(last_gc(&hub.db, &id, 1000).map(|g| g.0), Some(30));
+}
+
+/// A count that left flat stores out records no flat total, rather than a smaller one.
+#[test]
+fn a_registry_s_partial_flat_count_records_no_flat_total() {
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    let flat = vec![reg::FlatUsage {
+        prefix: "a".into(),
+        bytes: 5,
+        objects: 1,
+        cap: 10,
+    }];
+    // Counted whole; with a store it could not count; with more than it lists; from an older
+    // registry, which does not say.
+    let whole = Some(false);
+    for (at, flat_unreadable, flat_more) in [
+        (10, whole, false),
+        (20, Some(true), false),
+        (30, whole, true),
+        (40, None, false),
+    ] {
+        let usage = reg::Usage {
+            at,
+            flat: flat.clone(),
+            flat_unreadable,
+            flat_more,
+            ..reg::Usage::default()
+        };
+        let w = crate::store::RegistryWrite::Usage(usage);
+        hub.db.record_registry(&id, w, 1000).unwrap();
+    }
+    let counts = hub.db.registry_counts(&id, 0, u64::MAX).unwrap();
+    let flat: Vec<_> = counts.iter().map(|c| c.flat_bytes).collect();
+    assert_eq!(flat, [Some(5), None, None, None]);
+}
+
+/// What was recorded on receipt is there when the hub opens its database again.
+#[test]
+fn a_registry_s_counts_and_gc_runs_survive_a_restart() {
+    let dir = std::env::temp_dir().join(format!("vk-hub-counts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.redb");
+    let id = {
+        let hub = Hub::new(Arc::new(crate::store::Db::open(&path).unwrap()), None);
+        let id = db_registry(&hub);
+        let now = now_secs();
+        hub.db.record_registry(&id, usage_at(now - 5), now).unwrap();
+        hub.db
+            .record_registry(&id, gc_at(now - 60, false, Some("c")), now)
+            .unwrap();
+        id
+    };
+    let db = crate::store::Db::open(&path).unwrap();
+    assert_eq!(counted(&db, &id).len(), 1);
+    assert_eq!(collected(&db, &id).len(), 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Older hubs kept the latest count and non-dry gc run only in the registry's row: the first
+/// open by a hub with a history records them, and a later dry run leaves the run the last.
+#[test]
+fn a_registry_s_last_count_and_gc_before_an_upgrade_are_kept() {
+    let dir = std::env::temp_dir().join(format!("vk-hub-upgrade-gc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.redb");
+    let now = now_secs();
+    let id = {
+        let hub = Hub::new(Arc::new(crate::store::Db::open(&path).unwrap()), None);
+        let id = db_registry(&hub);
+        // As an older hub left it.
+        hub.db
+            .edit_registry(&id, |r| {
+                r.report = Some(Report {
+                    last_gc: Some(reg::GcRun {
+                        at: now - 3600,
+                        ..reg::GcRun::default()
+                    }),
+                    ..Report::default()
+                });
+                r.usage = Some(reg::Usage {
+                    at: now - 60,
+                    ..reg::Usage::default()
+                });
+            })
+            .unwrap();
+        hub.db.drop_registry_history().unwrap();
+        id
+    };
+    let db = crate::store::Db::open(&path).unwrap();
+    assert_eq!(collected(&db, &id), [(now - 3600, None)]);
+    assert_eq!(counted(&db, &id), [now - 60]);
+    db.record_registry(&id, gc_at(now - 60, true, None), now)
+        .unwrap();
+    assert_eq!(last_gc(&db, &id, now), Some((now - 3600, None)));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A count and a gc run stamped far ahead, received long enough ago to expire, stay gone when
+/// the hub opens its database again, though the row still holds them; the count shows nowhere.
+#[test]
+fn a_restart_does_not_bring_back_what_expired() {
+    const DAY: u64 = 86_400;
+    let dir = std::env::temp_dir().join(format!("vk-hub-expired-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.redb");
+    let now = now_secs();
+    let (ahead, then) = (now + 1000 * DAY, now - 800 * DAY);
+    let id = {
+        let hub = Hub::new(Arc::new(crate::store::Db::open(&path).unwrap()), None);
+        let id = db_registry(&hub);
+        hub.db.record_registry(&id, usage_at(ahead), then).unwrap();
+        (hub.db)
+            .record_registry(&id, gc_at(ahead, false, None), then)
+            .unwrap();
+        hub.db.prune_registry_history(now).unwrap();
+        id
+    };
+    let db = crate::store::Db::open(&path).unwrap();
+    assert!(counted(&db, &id).is_empty());
+    assert!(collected(&db, &id).is_empty());
+    let row = db.registry(&id).unwrap().unwrap();
+    assert!(row.usage.is_some());
+    let (row, latest) = db.registry_as_of(&id, row, now).unwrap();
+    assert_eq!((row.usage, latest), (None, None));
+    assert_eq!(last_gc(&db, &id, ahead), None);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A registry's counts thin with age, as the usage history's periods do, and go with it.
+#[test]
+fn a_registry_s_old_counts_thin_and_go_with_it() {
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    const DAY: u64 = 86_400;
+    let now = 2000 * DAY;
+    let write = |at| hub.db.record_registry(&id, usage_at(at), now).unwrap();
+    // Three years ago; 40 days ago, twice in a six-hour period; three days ago, twice in a
+    // quarter hour and once in the next; and a day ago, twice in a quarter hour.
+    let old = [
+        now - 1100 * DAY,
+        now - 40 * DAY,
+        now - 40 * DAY + 3600,
+        now - 3 * DAY,
+        now - 3 * DAY + 300,
+        now - 3 * DAY + 900,
+        now - DAY,
+        now - DAY + 300,
+    ];
+    for at in old {
+        write(at);
+    }
+    write(now);
+    // Thinned by the hub's hourly pass, whether or not counts still come.
+    hub.db.prune_registry_history(now).unwrap();
+    assert_eq!(
+        counted(&hub.db, &id),
+        [
+            now - 40 * DAY + 3600,
+            now - 3 * DAY + 300,
+            now - 3 * DAY + 900,
+            now - DAY,
+            now - DAY + 300,
+            now
+        ]
+    );
+    // Stamped far ahead by a clock since set right, but received long ago: they age by when
+    // they were received.
+    let ahead = now + 1000 * DAY;
+    let then = now - 800 * DAY;
+    hub.db.record_registry(&id, usage_at(ahead), then).unwrap();
+    (hub.db)
+        .record_registry(&id, gc_at(ahead, false, None), then)
+        .unwrap();
+    hub.db.prune_registry_history(now).unwrap();
+    assert_eq!(counted(&hub.db, &id).last(), Some(&now));
+    assert!(collected(&hub.db, &id).is_empty());
+    hub.db
+        .record_registry(&id, gc_at(now - 10, false, None), now)
+        .unwrap();
+    assert!(hub.db.remove_registry(&id, "uid 0", now).unwrap());
+    assert!(counted(&hub.db, &id).is_empty());
+    assert!(collected(&hub.db, &id).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

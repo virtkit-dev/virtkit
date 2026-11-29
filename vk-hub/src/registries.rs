@@ -24,7 +24,7 @@ use crate::store::{
     Expect, FlatEdit, NotEnrolled, Program, RegistryChange, RegistryCommandRow, RegistryRow,
     RegistryWrite, Release,
 };
-use crate::usage::{Gauges, Source};
+use crate::usage::{Gauges, Source, Storage};
 
 /// The gc windows `vk-hub registries gc` and `gc-schedule`, and the web UI's forms, default to.
 pub const GC_RETENTION_DAYS: u64 = 7;
@@ -140,6 +140,10 @@ async fn serve(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut deadline = tokio::time::Instant::now() + quiet;
     let mut steer = Steer::default();
+    // Store filesystem size from this session's latest inventory, or 0 before the first.
+    let mut store_size = 0;
+    // When this session's last heartbeat was received.
+    let mut gauged = None;
     loop {
         tokio::select! {
             () = ending.notify.notified() => {
@@ -190,10 +194,12 @@ async fn serve(
                         if let Some(host) = &i.host {
                             hub.host_inventory(&Source::registry(&registry.id), session, host);
                         }
+                        store_size = i.store_size_bytes;
                         inventory = true;
                         RegistryWrite::Inventory(i)
                     }
                     RegistryMsg::Heartbeat(mut h) => {
+                        let source = Source::registry(&registry.id);
                         // Strip cumulative counters from the stored heartbeat. Usage history
                         // records derived samples.
                         if let Some(usage) = h.usage.take() {
@@ -201,8 +207,22 @@ async fn serve(
                                 mem_available_mib: h.mem_available_mib,
                                 admission: None,
                             };
-                            let source = Source::registry(&registry.id);
                             hub.record_host_usage(&source, session, usage, gauges);
+                        }
+                        // Store gauges cover consecutive receipts within the session timeout,
+                        // even when host counters are absent.
+                        let now = tokio::time::Instant::now();
+                        let since = gauged.replace(now).map(|t| now.duration_since(t));
+                        if let Some(span) = since.filter(|s| *s <= quiet) {
+                            let storage = Storage {
+                                free_bytes: h.store_free(),
+                                size_bytes: store_size,
+                                connections: h.connections,
+                                max_connections: h.max_connections,
+                                uploads: h.uploads,
+                                locks: h.locks,
+                            };
+                            hub.record_storage(&source, session, storage, span);
                         }
                         RegistryWrite::Heartbeat(h)
                     }
@@ -406,16 +426,16 @@ pub struct RegistryView {
     pub connected: bool,
     #[serde(flatten)]
     pub row: RegistryRow,
+    /// Its latest store count, which the row's usage gives.
+    #[serde(skip)]
+    pub latest: Option<crate::store::StoreCount>,
 }
 
 /// Every registry, with whether it has a session now.
 pub fn views(hub: &Hub) -> Result<Vec<RegistryView>> {
-    let mut views: Vec<RegistryView> = hub
-        .db
-        .registries()?
-        .into_iter()
+    let mut views: Vec<RegistryView> = (hub.db.registries()?.into_iter())
         .map(|(id, row)| view(hub, id, row))
-        .collect();
+        .collect::<Result<_>>()?;
     views.sort_by(|a, b| a.row.hostname.cmp(&b.row.hostname).then(a.id.cmp(&b.id)));
     Ok(views)
 }
@@ -426,16 +446,38 @@ pub fn detail(hub: &Hub, id: &str) -> Result<Option<(RegistryView, Vec<RegistryC
         return Ok(None);
     };
     let commands = hub.db.registry_commands(id)?;
-    Ok(Some((view(hub, id.to_string(), row), commands)))
+    Ok(Some((view(hub, id.to_string(), row)?, commands)))
 }
 
-fn view(hub: &Hub, id: String, row: RegistryRow) -> RegistryView {
-    RegistryView {
+/// Registry `id`'s `row`, with its latest store count as the usage history ranks it now.
+fn view(hub: &Hub, id: String, row: RegistryRow) -> Result<RegistryView> {
+    let (row, latest) = hub.db.registry_as_of(&id, row, crate::now_secs())?;
+    Ok(RegistryView {
         connected: hub.reach(&id) == Reach::Connected,
         id,
         row,
+        latest,
+    })
+}
+
+/// Thin counts and expire counts and GC runs hourly, even for silent registries.
+pub async fn prune_history(hub: Arc<Hub>) {
+    let mut every = tokio::time::interval(PRUNE_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let db = hub.db.clone();
+        match tokio::task::spawn_blocking(move || db.prune_registry_history(crate::now_secs()))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("vk-hub: pruning the registries' history: {e:#}"),
+            Err(e) => eprintln!("vk-hub: pruning the registries' history: {e}"),
+        }
     }
 }
+
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 /// Change registry `id`'s desired state as `actor`, and have its session send it; `None` when
 /// it was already so.
@@ -830,16 +872,18 @@ pub fn cells(r: &RegistryView, now: u64) -> [String; 9] {
     ]
 }
 
-/// `STORE FREE`: free storage, including the total store size when reported.
+/// `STORE FREE` shows free space and, when available, total filesystem size. A reported
+/// read failure displays as `unknown`.
 pub fn free(r: &RegistryView) -> String {
     match (
-        r.row.heartbeat.as_ref().map(|h| h.store_free_bytes),
+        r.row.heartbeat.as_ref().map(|h| h.store_free()),
         r.row.inventory.as_ref(),
     ) {
-        (Some(free), Some(i)) if i.store_size_bytes > 0 => {
+        (Some(Some(free)), Some(i)) if i.store_size_bytes > 0 => {
             format!("{} of {}", gib(free), gib(i.store_size_bytes))
         }
-        (Some(free), _) => gib(free),
+        (Some(Some(free)), _) => gib(free),
+        (Some(None), _) => "unknown".to_string(),
         _ => "-".to_string(),
     }
 }

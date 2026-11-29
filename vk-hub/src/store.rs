@@ -58,6 +58,7 @@ mod observed;
 mod packed;
 mod policy;
 mod registries;
+mod registry_history;
 mod relay_commands;
 mod relays;
 mod settings;
@@ -106,6 +107,7 @@ pub use registries::{
     FlatEdit, RegistryChange, RegistryCommandRow, RegistryEnrollment, RegistryRow, RegistryWrite,
     normalize_registry_url, operation_name as registry_operation_name,
 };
+pub use registry_history::StoreCount;
 pub use relay_commands::{RelayCommandRow, relay_operation_name};
 pub use relays::{PendingGitlab, RelayEnrollment, RelayRow, RelayWrite};
 pub use settings::{
@@ -1025,6 +1027,11 @@ impl Db {
             .context("opening the registries table")?;
         txn.open_table(registries::REGISTRY_COMMANDS)
             .context("opening the registry commands table")?;
+        let backfill = registry_history::missing(&txn).context("listing the tables")?;
+        txn.open_table(registry_history::REGISTRY_COUNTS)
+            .context("opening the registry counts table")?;
+        txn.open_table(registry_history::REGISTRY_GC_RUNS)
+            .context("opening the registry gc runs table")?;
         txn.open_table(COMMANDS)
             .context("opening the commands table")?;
         txn.open_table(AUDIT).context("opening the audit table")?;
@@ -1105,6 +1112,8 @@ impl Db {
         approvals::migrate_bound_keys(&txn, crate::now_secs())
             .context("converting the API keys bound to GitLab instances")?;
         egress::share_history(&txn).context("gathering the history's egress reports")?;
+        registry_history::record_rows(&txn, backfill, crate::now_secs())
+            .context("recording the registries' latest counts and gc runs")?;
         policy::drop_headroom_labels(&txn, crate::now_secs())
             .context("dropping node labels from the capacity policy's headroom")?;
         policy::convert_stored(&txn, crate::now_secs())

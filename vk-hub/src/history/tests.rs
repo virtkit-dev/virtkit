@@ -52,6 +52,7 @@ fn sample(secs: u64) -> Sample {
             committed_cpus: None,
             cpu_budget: None,
         }),
+        storage: None,
     }
 }
 
@@ -1258,6 +1259,198 @@ fn a_registry_s_open_minutes_are_not_the_fleet_s() {
         1
     );
     assert_eq!(history.removed(|_| false).unwrap(), ["n"]);
+}
+
+/// A registry's store sample spanning `secs` seconds, with `free` GiB of 100 available,
+/// `connections` of 10 open, two uploads and one lock, and no host counters.
+fn store_sample(secs: u64, free: u64, connections: u32) -> Sample {
+    Sample {
+        cpu: None,
+        stall: None,
+        disks: Box::default(),
+        nics: Box::default(),
+        mem_available_mib: None,
+        mem_total_mib: None,
+        cpus: None,
+        admission: None,
+        storage: Some(crate::usage::Storage {
+            free_bytes: Some(free << 30),
+            size_bytes: 100 << 30,
+            connections,
+            max_connections: 10,
+            uploads: 2,
+            locks: 1,
+        }),
+        ..sample(secs)
+    }
+}
+
+/// Rollups keep weighted gauges, extrema and their limits. Empty minutes remain gaps.
+#[test]
+fn a_registry_s_store_rolls_up_with_its_extremes_and_limits() {
+    let (history, batches) = history(32);
+    let registry = Source::registry("r");
+    // Minute 0: 40 s with 50 GiB free and 2 connections, 20 s with 30 GiB free and 8.
+    history.add_storage(&registry, &store_sample(20, 50, 2), T0 + 20_000);
+    history.add_storage(&registry, &store_sample(20, 50, 2), T0 + 40_000);
+    history.add_storage(&registry, &store_sample(20, 30, 8), T0 + 60_000);
+    history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let t0 = minute_of(T0);
+    let rows = history
+        .store()
+        .range(&registry, &MINUTES, t0, t0 + 3)
+        .unwrap();
+    let starts: Vec<u32> = rows.iter().map(|(m, _, _)| m - t0).collect();
+    assert_eq!(starts, [0]);
+    let b = &rows[0].2;
+    // Store samples keep their own time, apart from the host's, and alone measure the
+    // registry, not its host.
+    assert_eq!(b.ms, 0);
+    assert!(b.measured() && !b.host_measured());
+    let s = b.storage.unwrap();
+    assert_eq!(s.ms, 60_000);
+    assert_eq!(
+        (s.free.ms, s.free.sum),
+        (60_000, (50 * 1024 * 40_000) + (30 * 1024 * 20_000))
+    );
+    assert_eq!((s.size.ms, s.size.sum), (60_000, 100 * 1024 * 60_000));
+    assert_eq!((s.least_free, s.least_free_of), (30 << 30, 100 << 30));
+    assert_eq!(s.connections, 2 * 40_000 + 8 * 20_000);
+    assert_eq!(s.max_connections, 10 * 60_000);
+    assert_eq!(
+        (s.most_connections, s.most_uploads, s.most_locks),
+        (8, 2, 1)
+    );
+    assert_eq!((s.peak_connections, s.peak_limit), (8, 10));
+
+    history.close(T0 + 16 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let quarter = history
+        .store()
+        .range(&registry, &QUARTERS, t0, t0 + 15)
+        .unwrap();
+    let [(_, 15, q)] = &quarter[..] else {
+        panic!("{quarter:?}");
+    };
+    let qs = q.storage.unwrap();
+    assert_eq!(
+        (qs.ms, qs.least_free, qs.peak_connections, qs.peak_limit),
+        (60_000, 30 << 30, 8, 10)
+    );
+}
+
+/// Missing host counters leave their interval open across store heartbeats. Each stream
+/// resumes independently.
+#[test]
+fn a_registry_s_store_samples_and_counters_keep_their_own_spans() {
+    let (history, batches) = history(32);
+    let registry = Source::registry("r");
+    let counters = |secs| Sample {
+        storage: None,
+        ..sample(secs)
+    };
+    history.add(&registry, &counters(10), T0 + 10_000);
+    // Three heartbeats with store gauges alone, then counters again, spanning the 40 s since
+    // the last.
+    for at in [20_000, 30_000, 40_000] {
+        history.add_storage(&registry, &store_sample(10, 50, 1), T0 + at);
+    }
+    history.add(&registry, &counters(40), T0 + 50_000);
+    history.add_storage(&registry, &store_sample(10, 50, 1), T0 + 50_000);
+    history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let t0 = minute_of(T0);
+    let rows = (history.store())
+        .range(&registry, &MINUTES, t0, t0 + 2)
+        .unwrap();
+    let [(_, 1, b)] = &rows[..] else {
+        panic!("{rows:?}");
+    };
+    assert!(b.host_measured());
+    // The counters cover 0..50 s, the store 10..50 s: nothing past the last receipt.
+    assert_eq!(b.cpu.unwrap().ms, 50_000);
+    assert_eq!(b.ms, 50_000);
+    assert_eq!(b.storage.unwrap().ms, 40_000);
+    // The store sample after the counters, which says nothing of the host's size, keeps it.
+    assert_eq!((b.cpus, b.mem_total_mib), (Some(4), Some(16_384)));
+}
+
+/// The hub times each store sample from heartbeat receipts, so its interval ends at receipt.
+#[test]
+fn a_registry_s_store_sample_ends_at_its_receipt() {
+    let (history, batches) = history(32);
+    let registry = Source::registry("r");
+    history.add_storage(&registry, &store_sample(10, 50, 1), T0 + 50_000);
+    // Received 15 s later, as a new session's first timed one.
+    history.add_storage(&registry, &store_sample(10, 50, 1), T0 + 65_000);
+    history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let t0 = minute_of(T0);
+    let rows = (history.store())
+        .range(&registry, &MINUTES, t0, t0 + 2)
+        .unwrap();
+    let ms: Vec<_> = (rows.iter())
+        .map(|(m, _, b)| (m - t0, b.storage.unwrap().ms))
+        .collect();
+    assert_eq!(ms, [(0, 15_000), (1, 5000)]);
+}
+
+/// Registry fields round-trip after the fields older readers consume.
+#[test]
+fn a_registry_s_store_families_round_trip_past_older_readers() {
+    let mut b = minute(60, 0.5, 2);
+    b.add(&store_sample(10, 20, 3), 0, 10_000);
+    let row = b.encode();
+    assert_eq!(Bucket::decode(&row).as_ref(), Some(&b));
+    let without = Bucket {
+        storage: None,
+        ..b.clone()
+    };
+    let older = without.encode();
+    // Both flag sets occupy two bytes. The rest of the old prefix is identical.
+    assert_eq!(row[0], older[0]);
+    assert_eq!(row[3..older.len()], older[3..]);
+    assert!(row.len() > older.len());
+    assert_eq!(Bucket::decode(&older), Some(without));
+}
+
+/// Free space the registry could not read leaves a gap, not a zero; what it read is rounded
+/// down to whole MiB for the mean and the least alike, so the mean is never below the least.
+/// The peak keeps the limit of its own sample.
+#[test]
+fn a_registry_s_unread_free_space_is_a_gap() {
+    let with = |free: Option<u64>, connections, limit| Sample {
+        storage: Some(crate::usage::Storage {
+            free_bytes: free,
+            size_bytes: 0,
+            connections,
+            max_connections: limit,
+            uploads: 0,
+            locks: 0,
+        }),
+        ..sample(10)
+    };
+    let mut b = Bucket::default();
+    b.add(&with(None, 1, 10), 0, 10_000);
+    let s = b.storage.unwrap();
+    assert_eq!((s.ms, s.free.ms, s.least_free), (10_000, 0, 0));
+    // 1.5 MiB, then 2.75 MiB free; 3 of 4 open, then 6 of 10.
+    let mut later = Bucket::default();
+    later.add(&with(Some(3 << 19), 3, 4), 0, 10_000);
+    later.add(&with(Some(11 << 18), 6, 10), 10_000, 20_000);
+    b.absorb(&later);
+    let s = b.storage.unwrap();
+    assert_eq!((s.ms, s.free.ms), (30_000, 20_000));
+    assert_eq!(s.least_free, 1 << 20);
+    let mean = bucket::ratio(s.free.sum, s.free.ms) * (1u64 << 20) as f64;
+    assert!(mean >= s.least_free as f64, "{mean}");
+    assert_eq!((s.peak_connections, s.peak_limit), (3, 4));
+    // An earlier bucket with nothing read does not take the least from one that read some.
+    let mut gap = Bucket::default();
+    gap.add(&with(None, 0, 0), 0, 10_000);
+    gap.absorb(&later);
+    assert_eq!(gap.storage.unwrap().least_free, 1 << 20);
 }
 
 #[test]

@@ -23,6 +23,10 @@
 //! ran out of time count once, with how long they lasted. Those minutes close with the
 //! nodes'.
 //!
+//! Registry heartbeats report free space, connections, uploads and locks.
+//! [`History::add_storage`] records the interval between consecutive receipts within the
+//! heartbeat timeout, independently of host counters.
+//!
 //! The hub also follows the CI jobs each node lists, with what each holds as the node
 //! measures it, and counts each that ended in the minute its end was seen ([`sizing`]), in
 //! the pools its node was in as last read.
@@ -241,6 +245,8 @@ struct Host {
     buckets: BTreeMap<u32, Bucket>,
     /// Where its latest sample's interval ends on the hub's wall clock, in milliseconds.
     end: Option<u64>,
+    /// The same, for a registry's store samples ([`History::add_storage`]).
+    storage_end: Option<u64>,
 }
 
 impl History {
@@ -298,6 +304,25 @@ impl History {
 
     /// Add `sample` of `source`, received at `at_ms` on the hub's wall clock.
     pub(crate) fn add(&self, source: &Source, sample: &Sample, at_ms: u64) {
+        self.place(source, sample, at_ms, |h| &mut h.end, true);
+    }
+
+    /// The hub times store samples independently of host counters. Each ends at receipt (`at_ms`).
+    pub(crate) fn add_storage(&self, source: &Source, sample: &Sample, at_ms: u64) {
+        self.place(source, sample, at_ms, |h| &mut h.storage_end, false);
+    }
+
+    /// Split the sample across minutes, excluding time already covered by the interval `end`
+    /// selects. With `follow`, align it with that interval if its projected end is within one
+    /// sample span of receipt.
+    fn place(
+        &self,
+        source: &Source,
+        sample: &Sample,
+        at_ms: u64,
+        end: impl FnOnce(&mut Host) -> &mut Option<u64>,
+        follow: bool,
+    ) {
         let span = u64::try_from(sample.span.as_millis()).unwrap_or(u64::MAX);
         let mut open = self.lock();
         let first = u64::from(open.first) * MINUTE_MS;
@@ -307,16 +332,17 @@ impl History {
         let Some(host) = open.hosts.get_mut(source) else {
             return;
         };
-        let previous = host.end.unwrap_or(0);
+        let last = end(host);
+        let previous = last.unwrap_or(0);
         if !sample.joined || span == 0 {
-            host.end = Some(at_ms.max(previous));
+            *last = Some(at_ms.max(previous));
             return;
         }
-        let end = match host.end.map(|e| e.saturating_add(span)) {
-            Some(e) if e.abs_diff(at_ms) <= span => e,
+        let end = match last.map(|e| e.saturating_add(span)) {
+            Some(e) if follow && e.abs_diff(at_ms) <= span => e,
             _ => at_ms,
         };
-        host.end = Some(end.max(previous));
+        *last = Some(end.max(previous));
         // What an interval placed before its receipt shares with the one before is left out:
         // that time is counted already.
         let start = end.saturating_sub(span);
@@ -539,7 +565,8 @@ impl History {
             }
             // A host silent this long has no interval left to follow on from.
             open.hosts.retain(|_, n| {
-                !n.buckets.is_empty() || n.end.is_some_and(|e| e.saturating_add(grace) >= now_ms)
+                let live = |e: Option<u64>| e.is_some_and(|e| e.saturating_add(grace) >= now_ms);
+                !n.buckets.is_empty() || live(n.end) || live(n.storage_end)
             });
             open.first = end;
             let later = open.waits.split_off(&end);

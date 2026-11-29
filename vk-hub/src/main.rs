@@ -2677,6 +2677,7 @@ async fn serve(mut cfg: HubConfig) -> Result<()> {
     tokio::spawn(jobs::pack(hub.clone()));
     tokio::spawn(clients::drive(hub.clone()));
     tokio::spawn(history::drive(hub.clone()));
+    tokio::spawn(registries::prune_history(hub.clone()));
     // Fatal, unlike the registry's optional admin socket: here it is the only way to issue
     // a token, so a hub without it could never enroll anything.
     let admin_socket = cfg.admin_socket();

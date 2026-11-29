@@ -483,7 +483,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
         h.raw("<p class=\"empty\">Usage history is unavailable.</p></section>");
         return;
     };
-    if !rows.iter().any(|(_, _, b)| b.measured()) {
+    if !rows.iter().any(|(_, _, b)| b.host_measured()) {
         h.raw("<p class=\"empty\">No usage recorded in the ")
             .text(range.heading().to_lowercase())
             .raw(".</p></section>");
@@ -495,7 +495,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
     let count = span.to.saturating_sub(first).div_ceil(width).max(1) as usize;
     let mut points = vec![Bucket::default(); count];
     let mut spans: Vec<Option<(u32, u32)>> = vec![None; count];
-    for (start, len, bucket) in rows.iter().filter(|(_, _, b)| b.measured()) {
+    for (start, len, bucket) in rows.iter().filter(|(_, _, b)| b.host_measured()) {
         let i = (start.saturating_sub(first) / width) as usize;
         if let (Some(p), Some(s)) = (points.get_mut(i), spans.get_mut(i)) {
             p.absorb(bucket);
@@ -1231,5 +1231,34 @@ mod tests {
         assert_eq!(d, "M0.0 1.0L1.0 2.0M3.0 3.0L4.0 4.0L5.0 5.0");
         let d = plot.path(&[Some(1.0), None, Some(2.0), None, Some(3.0), None], y);
         assert_eq!(d, "M0.0 1.0h0M2.0 2.0h0M4.0 3.0h0");
+    }
+
+    /// A registry that sends store samples but no host counters has no host usage to chart.
+    #[test]
+    fn store_samples_alone_record_no_host_usage() {
+        let store = Bucket {
+            storage: Some(crate::history::bucket::Storage {
+                ms: 60_000,
+                ..Default::default()
+            }),
+            ..Bucket::default()
+        };
+        let span = Span {
+            range: Range::Day,
+            from: 0,
+            to: 60,
+            now: 60.0,
+            rows: Some(std::sync::Arc::new(vec![(30, 1, store)])),
+        };
+        let host = Host {
+            cpus: None,
+            mem_total_mib: None,
+            disks: Vec::new(),
+            jobs: false,
+        };
+        let mut h = Html::new();
+        history_section(&mut h, &span, &host);
+        let text = h.into_string();
+        assert!(text.contains("No usage recorded"), "{text}");
     }
 }

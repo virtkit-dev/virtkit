@@ -344,7 +344,7 @@ pub(crate) async fn route(
         );
         return Ok(resp);
     };
-    let free = state.store.space().1;
+    let free = state.store.space().map_or(0, |s| s.1);
     let pending = match Pending::admit(&state.store.unclaimed_puts, size, free) {
         Ok(p) => p,
         Err(unclaimed) => return Ok(no_room(size, free.saturating_sub(unclaimed))),
@@ -358,7 +358,8 @@ pub(crate) async fn route(
     // ends.
     let store = state.store.clone();
     let (file, claimed) = tokio::task::spawn_blocking(move || {
-        let claimed = preallocate(&file, size).map(|done| done.then(|| store.space().1));
+        let claimed =
+            preallocate(&file, size).map(|done| done.then(|| store.space().map_or(0, |s| s.1)));
         (file, claimed)
     })
     .await

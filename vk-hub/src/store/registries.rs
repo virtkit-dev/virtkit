@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::registry::{
     ALLOW_FLAT, Command, DesiredState, FlatSetting, GcPolicy, Heartbeat, Inventory, Operation,
@@ -15,6 +15,7 @@ use vk_hub_proto::registry::{
 use vk_hub_proto::token::TokenKey;
 use vk_hub_proto::{CommandAck, Outcome, UpdatePhase};
 
+use super::registry_history;
 use super::{
     COMMAND_KEEP, Db, NotEnrolled, TokenKind, append_audit, decode, display_safe_outcome, encode,
     outcome_text, spend_token, token_key,
@@ -365,6 +366,7 @@ impl Db {
         let removed = txn.open_table(REGISTRIES)?.remove(id)?.is_some();
         if removed {
             super::namespaces::remove_namespaces_of(&txn, id)?;
+            registry_history::remove_of(&txn, id)?;
             let (start, end) = command_range(id);
             txn.open_table(REGISTRY_COMMANDS)?
                 .retain_in(start.as_str()..end.as_str(), |_, _| false)?;
@@ -401,15 +403,26 @@ impl Db {
         })
     }
 
+    /// Change registry `id`'s row as `change` does, as an older hub might have left it.
+    #[cfg(test)]
+    pub fn edit_registry(&self, id: &str, change: impl FnOnce(&mut RegistryRow)) -> Result<()> {
+        self.update_registry(0, id, Durability::Immediate, |row| {
+            change(row);
+            Ok(((), Vec::new()))
+        })
+    }
+
     /// Store what a registry's session reported, which the session made display-safe on
     /// receipt. A heartbeat is made durable only as a node's is (see
-    /// [`Db::heartbeat_syncs`]): losing the last few in a crash costs nothing.
+    /// [`Db::heartbeat_syncs`]): losing the last few in a crash costs nothing. Store counts
+    /// and non-dry GC runs are committed on receipt. The row keeps the count ranked latest
+    /// at receipt by [`super::registry_history::rank_ms`].
     pub fn record_registry(&self, id: &str, write: RegistryWrite, now: u64) -> Result<()> {
         let durability = match write {
             RegistryWrite::Heartbeat(_) if !self.heartbeat_syncs(now) => Durability::None,
             _ => Durability::Immediate,
         };
-        self.update_registry(now, id, durability, |row| {
+        self.update_registry_in(now, id, durability, |txn, row| {
             row.last_seen = Some(now);
             let mut events = Vec::new();
             match write {
@@ -454,8 +467,19 @@ impl Db {
                     row.heartbeat = Some(heartbeat);
                     row.heartbeat_at = Some(now);
                 }
-                RegistryWrite::Usage(usage) => row.usage = Some(usage),
-                RegistryWrite::Report(report) => row.report = Some(report),
+                RegistryWrite::Usage(usage) => {
+                    registry_history::record_count(txn, id, &usage, now)?;
+                    // One taken at the same time replaces it: from an older registry, the
+                    // later of two counts in a second.
+                    let rank = |u: &Usage| registry_history::rank_ms(u.when_ms(), now);
+                    if row.usage.as_ref().is_none_or(|u| rank(u) <= rank(&usage)) {
+                        row.usage = Some(usage);
+                    }
+                }
+                RegistryWrite::Report(report) => {
+                    registry_history::record_report(txn, id, &report, now)?;
+                    row.report = Some(report);
+                }
             }
             Ok(((), events))
         })
@@ -859,6 +883,17 @@ impl Db {
         durability: Durability,
         change: impl FnOnce(&mut RegistryRow) -> Result<(R, Vec<(String, String)>)>,
     ) -> Result<R> {
+        self.update_registry_in(now, id, durability, |_, row| change(row))
+    }
+
+    /// Like [`Db::update_registry`], but passes the transaction to `change`.
+    fn update_registry_in<R>(
+        &self,
+        now: u64,
+        id: &str,
+        durability: Durability,
+        change: impl FnOnce(&WriteTransaction, &mut RegistryRow) -> Result<(R, Vec<(String, String)>)>,
+    ) -> Result<R> {
         let mut txn = self.db.begin_write().context("starting a write")?;
         let out = {
             let mut table = txn.open_table(REGISTRIES)?;
@@ -866,7 +901,7 @@ impl Db {
                 Some(g) => decode::<RegistryRow>(g.value())?,
                 None => return Err(NotEnrolled(id.to_string()).into()),
             };
-            let (out, events) = change(&mut row)?;
+            let (out, events) = change(&txn, &mut row)?;
             table.insert(id, encode(&row)?.as_slice())?;
             for (actor, event) in events {
                 append_audit(&txn, Some(id), &actor, &event, now)?;

@@ -86,6 +86,23 @@ pub(crate) struct Sample {
     /// The host's CPUs as its inventory last said when the sample was taken.
     pub(crate) cpus: Option<u32>,
     pub(crate) admission: Option<Admission>,
+    /// A registry's store and load.
+    pub(crate) storage: Option<Storage>,
+}
+
+/// Registry heartbeat gauges with filesystem size from inventory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Storage {
+    /// Free bytes, if the registry could read its store's filesystem, and the latest
+    /// inventoried filesystem size in bytes (0 if unknown).
+    pub(crate) free_bytes: Option<u64>,
+    pub(crate) size_bytes: u64,
+    /// Open connections and the configured limit.
+    pub(crate) connections: u32,
+    pub(crate) max_connections: u32,
+    pub(crate) uploads: u32,
+    /// Build-once locks held.
+    pub(crate) locks: u32,
 }
 
 /// Shares of all the host's CPU time.
@@ -353,6 +370,7 @@ impl Series {
                     mem_total_mib: self.mem_total_mib,
                     cpus: self.cpus,
                     admission: gauges.admission,
+                    storage: None,
                 }
             }
             None => Sample {
@@ -367,6 +385,7 @@ impl Series {
                 mem_total_mib: self.mem_total_mib,
                 cpus: self.cpus,
                 admission: gauges.admission,
+                storage: None,
             },
         };
         let mut sample = sample;

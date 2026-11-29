@@ -436,6 +436,7 @@ mod tests {
             mem_total_mib: Some(total),
             cpus: None,
             admission: None,
+            storage: None,
         };
         b.add(&sample(64 * 1024), 0, 30_000);
         b.add(&sample(16 * 1024), 0, 30_000);
@@ -464,6 +465,7 @@ mod tests {
                 committed_cpus: Some(cpus),
                 cpu_budget: budget,
             }),
+            storage: None,
         };
         // Committed alike for both halves of the minute, a budget known for one.
         let mut b = Bucket::default();

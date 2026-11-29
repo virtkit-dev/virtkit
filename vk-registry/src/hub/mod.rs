@@ -1010,7 +1010,7 @@ impl Link {
             webdav: false,
             upstreams: self.ctx.upstreams.clone(),
             store: self.state.store.root.display().to_string(),
-            store_size_bytes: self.state.store.space().0,
+            store_size_bytes: self.state.store.space().map_or(0, |s| s.0),
             config_hash: self.ctx.config_hash.clone(),
             allow: self.ctx.settings.allow.clone(),
             requires_signed: self.policy.required(),
@@ -1046,12 +1046,14 @@ impl Link {
                     .count()
             })
             .unwrap_or(0);
+        let free = self.state.store.space().map(|s| s.1);
         Heartbeat {
             connections: u32::try_from(self.state.store.connections()).unwrap_or(u32::MAX),
             max_connections: u32::try_from(self.ctx.max_connections).unwrap_or(u32::MAX),
             uploads: u32::try_from(uploads).unwrap_or(u32::MAX),
             locks: u32::try_from(self.state.locks.held_count()).unwrap_or(u32::MAX),
-            store_free_bytes: self.state.store.space().1,
+            store_free_bytes: free.unwrap_or(0),
+            store_unreadable: free.is_none(),
             mem_available_mib: vk_peer::host::mem_available_mib(),
             usage: vk_peer::host::usage(
                 &vk_peer::host::device(&self.state.store.root)

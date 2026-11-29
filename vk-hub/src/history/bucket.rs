@@ -26,8 +26,10 @@ pub(crate) struct Bucket {
     /// Where the node stood in the fleet; `None` in rows written before the hub recorded
     /// it, and for minutes the hub could not read its nodes in.
     pub(crate) standing: Option<Standing>,
-    /// Milliseconds covered by any sample.
+    /// Milliseconds covered by any host sample; a registry's store samples keep their own.
     pub(crate) ms: u64,
+    /// A registry's store and load.
+    pub(crate) storage: Option<Storage>,
 }
 
 /// The most sets of pools a node's longer period keeps apart, each a part of its row of its
@@ -158,6 +160,44 @@ pub(crate) struct Nic {
     pub(crate) speed_mbps: Option<u32>,
 }
 
+/// Registry gauges weighted by sample duration, with extrema and their limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Storage {
+    pub(crate) ms: u64,
+    /// Free and total space in whole MiB, rounded down, weighted by milliseconds. Each
+    /// leaves out the samples it was unknown in.
+    pub(crate) free: Gauge,
+    pub(crate) size: Gauge,
+    /// Minimum free bytes and the filesystem size at that sample (0 if unknown). Round free
+    /// space down to whole MiB for both the minimum and the mean so the minimum cannot
+    /// exceed the mean. Both fields are zero without a free-space sample.
+    pub(crate) least_free: u64,
+    pub(crate) least_free_of: u64,
+    /// Open connections, connection limit, active uploads and held locks, weighted by milliseconds.
+    pub(crate) connections: u64,
+    pub(crate) max_connections: u64,
+    pub(crate) uploads: u64,
+    pub(crate) locks: u64,
+    /// The most of each in any sample.
+    pub(crate) most_connections: u32,
+    pub(crate) most_uploads: u32,
+    pub(crate) most_locks: u32,
+    /// Open connections and limit at the highest observed connections-to-limit ratio. Both
+    /// are zero if no sample had a positive limit.
+    pub(crate) peak_connections: u32,
+    pub(crate) peak_limit: u32,
+}
+
+impl Storage {
+    /// Does this sample exceed the peak fraction of the connection limit?
+    fn above_peak(&self, connections: u32, limit: u32) -> bool {
+        limit > 0
+            && (self.peak_limit == 0
+                || u64::from(connections) * u64::from(self.peak_limit)
+                    > u64::from(self.peak_connections) * u64::from(limit))
+    }
+}
+
 /// The basis points `share` makes.
 pub(crate) fn bp(share: f64) -> u16 {
     (share.clamp(0.0, 1.0) * 10_000.0).round() as u16
@@ -265,6 +305,40 @@ impl Bucket {
                 );
             }
         }
+        if let Some(st) = &sample.storage {
+            let b = self.storage.get_or_insert_default();
+            plus(&mut b.ms, ms);
+            if let Some(free) = st.free_bytes {
+                let free_mib = free >> 20;
+                if b.free.ms == 0 || free_mib << 20 < b.least_free {
+                    b.least_free = free_mib << 20;
+                    b.least_free_of = st.size_bytes;
+                }
+                plus(&mut b.free.ms, ms);
+                plus(&mut b.free.sum, free_mib.saturating_mul(ms));
+            }
+            if st.size_bytes > 0 {
+                plus(&mut b.size.ms, ms);
+                plus(&mut b.size.sum, (st.size_bytes >> 20).saturating_mul(ms));
+            }
+            plus(
+                &mut b.connections,
+                u64::from(st.connections).saturating_mul(ms),
+            );
+            plus(
+                &mut b.max_connections,
+                u64::from(st.max_connections).saturating_mul(ms),
+            );
+            plus(&mut b.uploads, u64::from(st.uploads).saturating_mul(ms));
+            plus(&mut b.locks, u64::from(st.locks).saturating_mul(ms));
+            b.most_connections = b.most_connections.max(st.connections);
+            b.most_uploads = b.most_uploads.max(st.uploads);
+            b.most_locks = b.most_locks.max(st.locks);
+            if b.above_peak(st.connections, st.max_connections) {
+                b.peak_connections = st.connections;
+                b.peak_limit = st.max_connections;
+            }
+        }
         for d in &sample.disks {
             let b = entry(
                 &mut self.disks,
@@ -303,12 +377,18 @@ impl Bucket {
             plus(&mut b.errors, part(f64::from(n.errors_per_s) * secs));
             b.speed_mbps = n.speed_mbps;
         }
-        self.cpus = sample.cpus;
-        self.mem_total_mib = sample.mem_total_mib;
+        // A store sample says nothing of the host's size.
+        self.cpus = sample.cpus.or(self.cpus);
+        self.mem_total_mib = sample.mem_total_mib.or(self.mem_total_mib);
     }
 
-    /// Whether any family was measured in the period.
+    /// Whether any family was measured in the period, a registry's store included.
     pub(crate) fn measured(&self) -> bool {
+        self.host_measured() || self.storage.is_some()
+    }
+
+    /// Whether the period contains host measurements. Store-only samples are excluded.
+    pub(crate) fn host_measured(&self) -> bool {
         self.cpu.is_some()
             || self.stall.is_some()
             || self.mem.is_some()
@@ -429,6 +509,33 @@ impl Bucket {
                 None => self.standing = Some(l.clone()),
             }
         }
+        if let Some(l) = later.storage {
+            match self.storage.as_mut() {
+                Some(b) => {
+                    plus(&mut b.ms, l.ms);
+                    if l.free.ms > 0 && (b.free.ms == 0 || l.least_free < b.least_free) {
+                        b.least_free = l.least_free;
+                        b.least_free_of = l.least_free_of;
+                    }
+                    plus(&mut b.free.ms, l.free.ms);
+                    plus(&mut b.free.sum, l.free.sum);
+                    plus(&mut b.size.ms, l.size.ms);
+                    plus(&mut b.size.sum, l.size.sum);
+                    plus(&mut b.connections, l.connections);
+                    plus(&mut b.max_connections, l.max_connections);
+                    plus(&mut b.uploads, l.uploads);
+                    plus(&mut b.locks, l.locks);
+                    b.most_connections = b.most_connections.max(l.most_connections);
+                    b.most_uploads = b.most_uploads.max(l.most_uploads);
+                    b.most_locks = b.most_locks.max(l.most_locks);
+                    if b.above_peak(l.peak_connections, l.peak_limit) {
+                        b.peak_connections = l.peak_connections;
+                        b.peak_limit = l.peak_limit;
+                    }
+                }
+                None => self.storage = Some(l),
+            }
+        }
         // The latest known CPU count and memory total, each on its own.
         self.cpus = later.cpus.or(self.cpus);
         self.mem_total_mib = later.mem_total_mib.or(self.mem_total_mib);
@@ -465,6 +572,7 @@ const CPUS_COMMITTED: u64 = 1 << 5;
 const CPU_BUDGET: u64 = 1 << 6;
 const STANDING: u64 = 1 << 7;
 const FLEET: u64 = 1 << 8;
+const STORAGE: u64 = 1 << 9;
 
 impl Bucket {
     /// The row this bucket is stored as: a version byte, then LEB128 integers, an optional one
@@ -488,6 +596,7 @@ impl Bucket {
             ),
             (self.standing.is_some(), STANDING),
             (true, FLEET),
+            (self.storage.is_some(), STORAGE),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -563,6 +672,27 @@ impl Bucket {
         }
         if let Some(a) = admission {
             w.ints(&[a.committed_in_budget, a.cpus_in_budget, a.cpu_budget_paired]);
+        }
+        // Append registry fields so older readers can skip them.
+        if let Some(s) = &self.storage {
+            w.ints(&[
+                s.ms,
+                s.free.ms,
+                s.free.sum,
+                s.size.ms,
+                s.size.sum,
+                s.least_free,
+                s.least_free_of,
+                s.connections,
+                s.max_connections,
+                s.uploads,
+                s.locks,
+                s.most_connections.into(),
+                s.most_uploads.into(),
+                s.most_locks.into(),
+                s.peak_connections.into(),
+                s.peak_limit.into(),
+            ]);
         }
         w.0
     }
@@ -703,6 +833,42 @@ impl Bucket {
                 .chain(b.nics.iter().map(|n| n.ms))
                 .max()
                 .unwrap_or(0);
+        }
+        if has(STORAGE) {
+            let [
+                ms,
+                free_ms,
+                free_sum,
+                size_ms,
+                size_sum,
+                least_free,
+                least_free_of,
+            ] = r.ints()?;
+            let [connections, max_connections, uploads, locks] = r.ints()?;
+            let [most_connections, most_uploads, most_locks] = r.ints()?;
+            let [peak_connections, peak_limit] = r.ints()?;
+            b.storage = Some(Storage {
+                ms,
+                free: Gauge {
+                    ms: free_ms,
+                    sum: free_sum,
+                },
+                size: Gauge {
+                    ms: size_ms,
+                    sum: size_sum,
+                },
+                least_free,
+                least_free_of,
+                connections,
+                max_connections,
+                uploads,
+                locks,
+                most_connections: u32::try_from(most_connections).ok()?,
+                most_uploads: u32::try_from(most_uploads).ok()?,
+                most_locks: u32::try_from(most_locks).ok()?,
+                peak_connections: u32::try_from(peak_connections).ok()?,
+                peak_limit: u32::try_from(peak_limit).ok()?,
+            });
         }
         Some(b)
     }
@@ -866,6 +1032,7 @@ mod tests {
             mem_total_mib: Some(1024),
             cpus: Some(4),
             admission: None,
+            storage: None,
         };
         let mut b = Bucket::default();
         b.add(&empty, 0, 10_000);

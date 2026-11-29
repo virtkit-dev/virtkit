@@ -267,8 +267,12 @@ pub struct Heartbeat {
     pub uploads: u32,
     /// Build-once locks held.
     pub locks: u32,
-    /// Free space on the store's filesystem.
+    /// Free space on the store's filesystem; 0 when [`Heartbeat::store_unreadable`].
     pub store_free_bytes: u64,
+    /// Whether reading the store's filesystem failed. Older registries omit this flag
+    /// and report zero free bytes on failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub store_unreadable: bool,
     /// The host's memory available, as its kernel estimates it; `None` when unreadable or from
     /// an older registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +281,14 @@ pub struct Heartbeat {
     /// store's device. `None` when unreadable or from an older registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::Usage>,
+}
+
+impl Heartbeat {
+    /// Reported free bytes, or `None` on a reported read failure. Older registries report
+    /// zero on failure.
+    pub fn store_free(&self) -> Option<u64> {
+        (!self.store_unreadable).then_some(self.store_free_bytes)
+    }
 }
 
 /// The most gc runs [`Report::recent_gc`] holds.
@@ -992,6 +1004,16 @@ mod tests {
                 ..Heartbeat::default()
             }),
             r#"{"type":"heartbeat","connections":0,"max_connections":0,"uploads":0,"locks":0,"store_free_bytes":10,"mem_available_mib":512,"usage":{"boot_id":"b","boottime_ms":9}}"#,
+        );
+        // A store it could not read, still 0 free to an older hub.
+        let unreadable = Heartbeat {
+            store_unreadable: true,
+            ..Heartbeat::default()
+        };
+        assert_eq!(unreadable.store_free(), None);
+        pinned(
+            &RegistryMsg::Heartbeat(unreadable),
+            r#"{"type":"heartbeat","connections":0,"max_connections":0,"uploads":0,"locks":0,"store_free_bytes":0,"store_unreadable":true}"#,
         );
         pinned(
             &RegistryMsg::Inventory(Inventory {
