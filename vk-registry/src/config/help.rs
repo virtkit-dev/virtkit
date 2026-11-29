@@ -222,13 +222,14 @@ const KEYS: &[Key] = &[
         table: Table::Hub,
         name: "min_retention_days",
         help: "the shortest retention the hub may schedule or run\n\
-               gc with; it may lengthen it, never shorten it\n\
-               [default: 7]",
+               gc with, or set on a prefix the config does not\n\
+               list [default: none]",
     },
     Key {
         table: Table::Hub,
         name: "min_grace_days",
-        help: "the same floor for gc's grace window [default: 1]",
+        help: "the same floor for gc's grace window; a grace of 0\n\
+               is refused whatever it says [default: 1]",
     },
     Key {
         table: Table::Hub,

@@ -978,10 +978,11 @@ them. `vk-registry gc --config` applies the configured windows to the store that
 names. A window replaces the store-wide retention while a pass removes tags by age at all,
 and a tag it governs is one the size limit may drop, as any tag only age keeps. With gc in
 `[hub] allow`, the hub may lengthen a configured window, and set windows on other prefixes no
-shorter than `[hub] min_retention_days` nor than a configured window covering them; anything
-else it asks is refused and reported as `prefix-retention`. Under a window the hub set, `keep`
-and `expires` hold as they do store-wide, against the size limit too: a hub cannot drop a tag
-pinned there, nor one before its date.
+shorter than the closest configured window covering them nor, when set, than
+`[hub] min_retention_days`. A shorter window on a configured prefix leaves the configured one
+in place; one below these floors elsewhere is refused and reported as `prefix-retention`. Under
+a window the hub set, `keep` and `expires` hold as they do store-wide, against the size limit
+too: a hub cannot drop a tag pinned there, nor one before its date.
 
 ## Guest credential proxy
 

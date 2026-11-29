@@ -122,9 +122,11 @@ pub struct HubSettings {
     pub require_signed: Option<bool>,
     /// Whether an update may install an older version.
     pub allow_downgrade: bool,
-    /// The shortest gc windows, in days, the hub may set or run gc with: it may lengthen
-    /// them, never shorten them.
-    pub min_retention_days: u64,
+    /// The shortest retention, in days, the hub may run or schedule gc with, or set on a
+    /// prefix the config does not list; `None` unless the config sets it. A config window
+    /// covering a prefix bounds the hub's under it either way.
+    pub min_retention_days: Option<u64>,
+    /// The same floor for gc's grace window. A grace of 0 is refused whatever it says.
     pub min_grace_days: u64,
     /// Take the tokens the hub signs, as well as the mode's own credentials.
     pub tokens: bool,
@@ -139,9 +141,6 @@ pub const DEFAULT_UPDATE_DRAIN_MINUTES: u64 = 60;
 /// `[hub] update_drain_minutes`'s ceiling: a day.
 const MAX_UPDATE_DRAIN_MINUTES: u64 = 24 * 60;
 
-/// `[hub] min_retention_days`'s default.
-const DEFAULT_MIN_RETENTION_DAYS: u64 = 7;
-
 impl Default for HubSettings {
     fn default() -> Self {
         HubSettings {
@@ -149,7 +148,7 @@ impl Default for HubSettings {
             release_keys: Vec::new(),
             require_signed: None,
             allow_downgrade: false,
-            min_retention_days: DEFAULT_MIN_RETENTION_DAYS,
+            min_retention_days: None,
             min_grace_days: crate::DEFAULT_GC_GRACE_DAYS,
             tokens: false,
             update_drain_minutes: DEFAULT_UPDATE_DRAIN_MINUTES,
@@ -168,14 +167,21 @@ impl HubSettings {
         self.allow.iter().any(|a| a == what)
     }
 
-    /// Whether the hub may run gc with these windows: `Err` with why not, when either is
+    /// Whether the hub may run gc with these windows: `Err` with why not, when either is 0 or
     /// below its floor.
     pub fn check_gc(&self, retention_days: u64, grace_days: u64) -> Result<(), String> {
-        if retention_days < self.min_retention_days {
+        if retention_days == 0 {
+            return Err("a retention must be at least 1 day".to_string());
+        }
+        if grace_days == 0 {
+            return Err("a grace must be at least 1 day, so pushes in flight are kept".to_string());
+        }
+        if let Some(min) = self.min_retention_days
+            && retention_days < min
+        {
             return Err(format!(
                 "a retention of {retention_days} days is below this registry's [hub] \
-                 min_retention_days = {}",
-                self.min_retention_days
+                 min_retention_days = {min}"
             ));
         }
         if grace_days < self.min_grace_days {
@@ -556,6 +562,10 @@ impl ServerConfig {
             tokens,
             update_drain_minutes,
         } = &self.hub;
+        // Hash an unset floor as the old default of 7, so such a registry keeps its hash, and
+        // append a set one apart, so setting it, even to 7, changes the hash.
+        let set_floor = *min_retention_days;
+        let min_retention_days = set_floor.unwrap_or(7);
         // Keep `webdav=true` in the hash input for registries that used the old default.
         let mut described = format!(
             "{mode} tls={tls} webdav=true upstreams={upstreams:?} max={}/{} hub=HubSettings {{ \
@@ -566,6 +576,9 @@ impl ServerConfig {
         );
         if *tokens {
             described.push_str(" tokens=true");
+        }
+        if let Some(d) = set_floor {
+            described.push_str(&format!(" min_retention_days={d}"));
         }
         // Only when set, so a registry that leaves it keeps the hash it had.
         if *update_drain_minutes != DEFAULT_UPDATE_DRAIN_MINUTES {
@@ -807,7 +820,7 @@ impl ServerConfig {
                 release_keys: h.release_keys,
                 require_signed: h.require_signed,
                 allow_downgrade: h.allow_downgrade,
-                min_retention_days: h.min_retention_days.unwrap_or(DEFAULT_MIN_RETENTION_DAYS),
+                min_retention_days: h.min_retention_days,
                 min_grace_days: h.min_grace_days.unwrap_or(crate::DEFAULT_GC_GRACE_DAYS),
                 tokens: h.tokens,
                 update_drain_minutes: h
@@ -1872,8 +1885,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `[hub]`'s gc floors default to 7 and 1 days, a file may raise them, and the hub's
-    /// windows are held to them.
+    /// `[hub]` sets no retention floor and a 1-day grace floor by default, a file may raise
+    /// them, and the hub's windows are held to them and refused at 0.
     #[test]
     fn hub_gc_floors_default_and_are_held_to() {
         let dir = std::env::temp_dir().join(format!("vk-regserve-floors-{}", std::process::id()));
@@ -1885,15 +1898,22 @@ mod tests {
             ServerConfig::load(&p, None, None).unwrap().hub
         };
         let default = hub("[hub]\nallow = [\"gc\"]\n");
-        assert_eq!((default.min_retention_days, default.min_grace_days), (7, 1));
+        assert_eq!(
+            (default.min_retention_days, default.min_grace_days),
+            (None, 1)
+        );
         assert_eq!(hub(""), HubSettings::default());
-        default.check_gc(7, 1).unwrap();
-        assert!(default.check_gc(6, 1).is_err());
+        default.check_gc(1, 1).unwrap();
+        assert!(default.check_gc(0, 1).is_err());
         assert!(default.check_gc(7, 0).is_err());
 
         let raised = hub("[hub]\nmin_retention_days = 30\nmin_grace_days = 3\n");
         assert!(raised.check_gc(29, 3).is_err());
         assert!(raised.check_gc(30, 2).is_err());
+        // A zero grace floor still requires at least one day of grace.
+        let lowered = hub("[hub]\nmin_grace_days = 0\n");
+        lowered.check_gc(1, 1).unwrap();
+        assert!(lowered.check_gc(1, 0).is_err());
         let policy = |every_secs| GcPolicy {
             every_secs,
             retention_days: 30,
@@ -2064,6 +2084,17 @@ mod tests {
         let mut cfg = ServerConfig::local("127.0.0.1:5000".parse().unwrap(), "/s".into());
         assert_eq!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
         cfg.hub.tokens = true;
+        assert_ne!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
+    }
+
+    /// A registry leaving `[hub] min_retention_days` unset keeps the config hash it had when it
+    /// defaulted to 7; setting it, even to 7, changes the hash.
+    #[test]
+    fn an_unset_retention_floor_keeps_the_config_hash() {
+        let mut cfg = ServerConfig::local("127.0.0.1:5000".parse().unwrap(), "/s".into());
+        assert_eq!(cfg.hub.min_retention_days, None);
+        assert_eq!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
+        cfg.hub.min_retention_days = Some(7);
         assert_ne!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
     }
 

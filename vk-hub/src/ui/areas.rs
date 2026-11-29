@@ -167,6 +167,7 @@ impl Draft {
 /// The shortest cleanup window a registry takes from the hub on an area's prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Floor {
+    /// 0 when the registry takes any window there.
     days: u64,
     /// Whether the registry's config sets this window on the area's prefix itself: the hub's
     /// may lengthen it, and a shorter one has no effect rather than being refused.
@@ -175,10 +176,10 @@ struct Floor {
 
 impl Floor {
     /// The floor `row` reports for the tags under `path`, as the registry computes it: its
-    /// config's window on that very prefix, or else the longer of the store-wide floor and its
-    /// config's window on the closest prefix covering it. `None` from a registry that does
-    /// not report one or all of its config's windows, or does not take the hub's windows at
-    /// all, and on a path starting with a placeholder.
+    /// config's window on that very prefix, or else the longer of the store-wide floor, 0 when
+    /// its config sets none, and its config's window on the closest prefix covering it. `None`
+    /// from a registry that does not report one or all of its config's windows, or does not
+    /// take the hub's windows at all, and on a path starting with a placeholder.
     fn of(row: &RegistryRow, path: &str) -> Option<Self> {
         let i = row.inventory.as_ref()?;
         if !takes_gc(i) || i.gc_prefixes_incomplete {
@@ -433,7 +434,7 @@ pub(super) fn editor(h: &mut Html, id: &str, row: &RegistryRow, d: &Draft, auth:
         .raw("min=\"1\" max=\"3650\" value=\"")
         .text(&d.retention_days)
         .raw("\"> idle days");
-    if let Some(f) = floor {
+    if let Some(f) = floor.filter(|f| f.days > 0) {
         h.raw(" <span class=\"sub\">");
         f.describe(h);
         h.raw("</span>");

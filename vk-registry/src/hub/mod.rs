@@ -420,8 +420,9 @@ fn restore_token_keys(dir: &Path, state: &ServerState, ctx: &Facts) {
 
 /// The retention windows under prefixes: the config's `[[gc.prefix]]`, lengthened by what
 /// `desired` asks when `[hub] allow` lists gc, and the hub's own on other prefixes when no
-/// shorter than the store-wide floor and than the config's window covering them. Whether
-/// anything the hub asked was refused.
+/// shorter than the store-wide floor, if the config sets one, nor than the config's closest
+/// window covering them. Whether anything the hub asked was refused: a shorter window on a
+/// prefix the config lists is not, it leaves the config's in place.
 fn prefix_windows(ctx: &Facts, desired: Option<&DesiredState>) -> (Vec<PrefixWindow>, bool) {
     let own: Vec<PrefixWindow> = ctx.gc_prefixes.iter().map(PrefixWindow::from).collect();
     let mut windows = own.clone();
@@ -439,11 +440,11 @@ fn prefix_windows(ctx: &Facts, desired: Option<&DesiredState>) -> (Vec<PrefixWin
     for r in asked {
         let window = days(r.retention_days);
         let own_prefix = ctx.gc_prefixes.iter().any(|p| p.path == r.prefix);
-        // Below its floor otherwise: the store-wide one, and the config's own window on a
-        // prefix covering this one, which a sub-prefix must not shorten.
+        // Below its floor otherwise: the store-wide one, if set, and the config's own window
+        // on a prefix covering this one, which a sub-prefix must not shorten.
         let floor = crate::prefix_window(&own, &r.prefix)
             .map_or(Duration::ZERO, |w| w.window)
-            .max(days(ctx.settings.min_retention_days));
+            .max(days(ctx.settings.min_retention_days.unwrap_or(0)));
         if !vk_hub_proto::token::valid_prefix(&r.prefix) || r.retention_days == 0 {
             refused = true;
         } else if own_prefix {
@@ -980,7 +981,7 @@ impl Link {
             files_put: true,
             s3: self.ctx.s3,
             flat: true,
-            min_retention_days: Some(self.ctx.settings.min_retention_days),
+            min_retention_days: Some(self.ctx.settings.min_retention_days.unwrap_or(0)),
             gc_prefixes: self
                 .ctx
                 .gc_prefixes
@@ -1219,7 +1220,7 @@ mod tests {
         let link = link("schedule", allowing_gc());
         for refused in [
             schedule(0, 30, 1),
-            schedule(3600, 6, 1),
+            schedule(3600, 0, 1),
             schedule(3600, 7, 0),
         ] {
             link.apply_desired(refused).unwrap();
@@ -1228,7 +1229,11 @@ mod tests {
             assert_eq!(report.refused, vec![ALLOW_GC.to_string()]);
             assert_eq!(link.gc_policy(), None);
         }
-        let taken = schedule(3600, 7, 1);
+        // No retention floor unless the config sets one.
+        let taken = DesiredState {
+            generation: u64::MAX,
+            ..schedule(3600, 1, 1)
+        };
         link.apply_desired(taken.clone()).unwrap();
         let report = link.report();
         assert_eq!(report.gc, taken.gc);
@@ -1239,7 +1244,7 @@ mod tests {
     #[tokio::test]
     async fn a_gc_command_below_the_floors_is_refused() {
         let settings = HubSettings {
-            min_retention_days: 30,
+            min_retention_days: Some(30),
             min_grace_days: 2,
             ..allowing_gc()
         };
@@ -1336,7 +1341,7 @@ mod tests {
             })
             .unwrap();
         assert!(first.state.store.read_only());
-        let refused = first.command(gc_command("r", 1)).unwrap();
+        let refused = first.command(gc_command("r", 0)).unwrap();
         assert!(matches!(refused.outcome, Outcome::Refused { .. }));
         // Accepted, then cut short by the restart.
         first
@@ -1603,7 +1608,11 @@ mod tests {
     #[test]
     fn prefix_windows_are_applied_reported_and_restored() {
         let root = enrolled("prefix-windows");
-        let ctx = facts(allowing_gc(), Vec::new());
+        let settings = HubSettings {
+            min_retention_days: Some(7),
+            ..allowing_gc()
+        };
+        let ctx = facts(settings, Vec::new());
         let state = server_state(&root);
         let link = open(&dir(&root), &state, &ctx).unwrap().unwrap();
         let windows = |state: &ServerState| -> Vec<(String, u64)> {
@@ -1796,7 +1805,7 @@ mod tests {
     fn the_inventory_reports_the_retention_floors() {
         let root = enrolled("floors");
         let settings = HubSettings {
-            min_retention_days: 30,
+            min_retention_days: Some(30),
             ..HubSettings::default()
         };
         let own = vec![GcPrefix {
@@ -1837,6 +1846,15 @@ mod tests {
             format!("p{}", MAX_NAMES - 1)
         );
         assert!(inventory.gc_prefixes_incomplete);
+        // No floor set reports 0, so the hub tells it from an older registry, which reports none.
+        let link = open(
+            &dir(&root),
+            &server_state(&root),
+            &facts(HubSettings::default(), Vec::new()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(link.inventory().min_retention_days, Some(0));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1855,9 +1873,19 @@ mod tests {
         assert_eq!((w.len(), days(&w[0]), refused), (1, 2, false));
         let (w, refused) = prefix_windows(&ctx, Some(&retention(&[("ci-pipeline", 5)])));
         assert_eq!((days(&w[0]), refused), (5, false));
-        let (w, refused) = prefix_windows(&ctx, Some(&retention(&[("images", 3)])));
+        // Any window when the config sets no store-wide floor, else at least that floor.
+        let (w, refused) = prefix_windows(&ctx, Some(&retention(&[("images", 1)])));
+        assert_eq!((w.len(), days(&w[1]), refused), (2, 1, false));
+        let floored = facts(
+            HubSettings {
+                min_retention_days: Some(7),
+                ..allowing_gc()
+            },
+            own.clone(),
+        );
+        let (w, refused) = prefix_windows(&floored, Some(&retention(&[("images", 3)])));
         assert_eq!((w.len(), refused), (1, true), "below min_retention_days");
-        let (w, refused) = prefix_windows(&ctx, Some(&retention(&[("images", 10)])));
+        let (w, refused) = prefix_windows(&floored, Some(&retention(&[("images", 10)])));
         assert_eq!((w.len(), days(&w[1]), refused), (2, 10, false));
         let (w, refused) = prefix_windows(&ctx, Some(&retention(&[("Bad", 10)])));
         assert_eq!((w.len(), refused), (1, true));

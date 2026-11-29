@@ -121,11 +121,12 @@ limits. The hub only narrows what the config allows. The config lists what the h
 or send (`[hub] allow = ["read-only", "gc", "update"]`;
 `delete-tag` and `delete-repo`, not implemented yet, are to be listed the same way); anything
 else is refused. gc deletes
-too, since retention decides when an idle tag stops being a root: the hub refuses a retention
-or grace of 0 days, and the registry keeps floors of its own (`[hub] min_retention_days`,
-default 7, and `min_grace_days`, default 1) that the hub's windows may lengthen, never
-shorten. These floors bound the store-wide window only: a manifest annotated with its own
-retention or expiry is outside them, since any account with push rights sets those.
+too, since retention decides when an idle tag stops being a root: the hub and the registry
+both refuse a retention or grace of 0 days, and the registry holds the hub's gc windows to
+floors of its own: `min_grace_days`, default 1, and `[hub] min_retention_days`, none unless
+set, for a registry that does not trust the hub with short retention (prefix windows: see
+*Retention by prefix*). Neither floor bounds a manifest annotated with its own retention or
+expiry, since any account with push rights sets those.
 
 **Losing the hub does not stop the registry.** It keeps serving content, checking tokens
 against the keys it pinned and the key table and revocation list it last received, and runs gc
@@ -286,9 +287,10 @@ then says its registry credential expired rather than trying anonymously.
   token-signing key reads and writes every repository. That is the trust the mode asks for,
   and nothing more follows from it: deletion (gc today; `delete-tag` and `delete-repo` once
   they exist) and updates are off unless `[hub] allow` lists them, gc's windows never go
-  below the registry's floors, and, when `[hub] release_keys` names any key, updates install
-  only releases signed by a key the hub does not hold. The hub's own refusal of 0-day windows
-  does not count here: a compromised hub skips it.
+  below the registry's floors (set `[hub] min_retention_days` to bound retention), and, when
+  `[hub] release_keys` names any key, updates install only releases signed by a key the hub
+  does not hold. The hub's own refusal of 0-day windows does not count here: a compromised
+  hub skips it.
 - The registry takes the hub's token-signing keys, first ones and rotated ones, only from the
   authenticated session; a stolen enrollment token is useless after first use.
 - The key table carries hashes only. A registry's disk holds no secret but its own identity
@@ -309,7 +311,7 @@ alone. Client changes are listed below.
 | 1. Registration and monitoring | `vk-hub token create --kind registry`, then `vk-registry join` on the registry host | nothing: same URL, same mode, same keys, same UI | `vk-registry leave`, then restart `serve`; the registry runs as before. `vk-hub registries remove <id>` drops it from the hub |
 | 2. Steering | list `read-only` and `gc` in `[hub] allow`; set a gc schedule on the hub, and drop `vk-registry gc` from cron | nothing, unless the hub makes the registry read-only | drop them from `[hub] allow`, restart `serve`, and put the cron entry back; what the hub asked is no longer applied |
 | 3. Updates | list `update` in `[hub] allow` and keys in `[hub] release_keys`; run `serve` under a supervisor that restarts it, from a binary in a directory the service user can write (either of `install-service`'s units: the `--system` one lets its account write the binary's directory when it owns it); sign `vk-registry` releases (`vk release-key sign --program vk-registry`) and add them to the hub | the registry hands over to the new version, refusing no connection; under `install-service`'s units the transfers open finish first (`[hub] update_drain_minutes`), elsewhere they are cut | drop `update` from `[hub] allow` and restart `serve`. A release that fails its trial is rolled back on its own; to go back after one succeeded, reinstall the previous binary, kept as `<root>/hub/releases/<sha256>` until the next update or `leave` |
-| 4. Hub tokens | define namespaces on the hub; `[hub] tokens = true` on the registry, `gc` in its `[hub] allow` for the hub's per-prefix windows, and `[[gc.prefix]] path = "ci-pipeline", retention_days = 2`, a window below `min_retention_days` the hub cannot set; `[registry] guest_credential = "job"` on nodes; for nodes ([4d](#4d-node-tokens)): grant nodes the prefixes they use (`--grant r:nodes`), and their own runner's jobs what they need (`--grant r:guests`), then name the registry to nodes from the hub and drop their local `[registry]` and its credential | jobs reach the registry with tokens scoped to their namespaces, guests through `registry.vk` including locks and files; nodes the hub names the registry to, with tokens of their own; other clients and their credentials keep working | `tokens = false`; nodes back to `guest_credential = "node"`, and to a local `[registry]` with a credential |
+| 4. Hub tokens | define namespaces on the hub; `[hub] tokens = true` on the registry, `gc` in its `[hub] allow` for the hub's per-prefix windows, and, if `[hub] min_retention_days` exceeds 2 days, `[[gc.prefix]] path = "ci-pipeline", retention_days = 2` set locally; `[registry] guest_credential = "job"` on nodes; for nodes ([4d](#4d-node-tokens)): grant nodes the prefixes they use (`--grant r:nodes`), and their own runner's jobs what they need (`--grant r:guests`), then name the registry to nodes from the hub and drop their local `[registry]` and its credential | jobs reach the registry with tokens scoped to their namespaces, guests through `registry.vk` including locks and files; nodes the hub names the registry to, with tokens of their own; other clients and their credentials keep working | `tokens = false`; nodes back to `guest_credential = "node"`, and to a local `[registry]` with a credential |
 | 5. Managed mode | `vk-hub registries import`, then `mode = "managed"` | people sign in through the hub; imported `vkr_` keys keep working, and new keys come from the hub | restore `mode = "accounts"`: `accounts.db` is archived, not deleted, but holds nothing created on the hub since the import |
 | 6. Locks on the hub | to be designed | — | — |
 
@@ -377,10 +379,10 @@ the newest one, and again after a restart:
   uploads, plain-file writes, deletions — after authentication, with 503 and `Retry-After`, while
   reads, sign-ins, key and caption management, the lock service and the pull-through relay's
   caching go on;
-- `gc` (`vk-hub registries gc-schedule <id> --every 1d [--retention-days 30] [--grace-days 1]
+- `gc` (`vk-hub registries gc-schedule <id> --every 1d [--retention-days 7] [--grace-days 1]
   | --off`, at most every 10 minutes): the registry runs gc itself on that schedule, as
-  `vk-registry gc` does. It refuses windows below its floors (`[hub] min_retention_days`, 7
-  by default, and `min_grace_days`, 1);
+  `vk-registry gc` does. It refuses windows below its floors (`[hub] min_retention_days`,
+  none unless set, and `min_grace_days`, 1);
 - `flat` binds prefixes below `files/` to flat stores. Set the cap, eviction target and
   durability with `vk-hub registries flat <id> set <prefix> --cap 200G [--evict-to-percent 90]
   [--durable]`. Remove a binding with `vk-hub registries flat <id> remove <prefix>`.
@@ -801,10 +803,10 @@ though within them it can claim protection.
   Artifacts stay for what GitLab must hold: reports, downloads, `expire_in`.
 - **Lifetime.** The hub does not see when a pipeline ends, so expiry is by time: the
   namespace's retention, 2 days idle by default. A job that uses a capture or a cache keeps
-  it alive. The hub cannot set that window: `[hub] min_retention_days` (7 by default) bounds
-  what it sets, and it may only lengthen a window. The registry sets it, with
-  `[[gc.prefix]] path = "ci-pipeline", retention_days = 2`, and that prefix must follow the
-  namespace's path if the operator changes it.
+  it alive. The hub sends that window to the registry, which refuses it if its
+  `[hub] min_retention_days` is longer. Such a registry sets it in its own config,
+  `[[gc.prefix]] path = "ci-pipeline", retention_days = 2`, a prefix that must follow the
+  namespace's path if the operator changes it; the hub may then only lengthen it.
 - **Without the hub.** A node run by gitlab-runner, with no hub, keeps the same layout for
   captures under its own `[registry] repo`: `ci-pipeline/<gitlab>/<project id>/<pipeline
   id>`. It pushes with its own credential: there is no job token, so the registry enforces
@@ -923,13 +925,17 @@ retention_days = 2
 ```
 
 - A prefix's window applies to every tag under it. A window the config sets on a prefix may
-  be below `[hub] min_retention_days`, which bounds only what the hub sets.
+  be below `[hub] min_retention_days`, which bounds only what the hub sets, and only when set.
 - The hub may set a window on a prefix from a namespace's `retention`, and sends it only to
   a registry whose `[hub] allow` lists `gc`; the registry takes hub windows only then. The
-  hub may lengthen a window the config sets, never shorten it, and on any other prefix it
-  stays within the store-wide floors and above the config's window covering that prefix. A compromised hub thus cannot expire the `images`
-  namespace in a day.
-- Without a window of its own, a prefix takes the store-wide one.
+  hub may lengthen a window the config sets, never shorten it (a shorter one leaves it in
+  place), and on any other prefix its window must be no shorter than
+  `[hub] min_retention_days`, when set, nor than the closest config window covering that
+  prefix, or it is refused. A `[[gc.prefix]]` window of more than a day on `images`, or a
+  `[hub] min_retention_days` above a day, thus keeps a compromised hub from expiring the
+  `images` namespace in a day.
+- Without a window of its own, a prefix takes the closest window covering it, else the
+  store-wide one.
 
 ### Implementation order
 
@@ -1026,7 +1032,7 @@ prefix reaches a job as `build_prefix` only on a node announcing `job_build_cach
 ([build caches](build-cache-design.md)). A node announcing `job_media` gets a second token with
 each placed job, granting read on the `sha256` prefix, including `files/sha256`. Its grant
 comes from no namespace. It shares the job token's subject and lifetime, so subject revocation
-affects both. A window below the registry's `min_retention_days`,
+affects both. A window below the registry's `min_retention_days`, when it sets one,
 such as `ci-pipeline`'s 2 days, takes effect only on a registry whose `[[gc.prefix]]` allows
 it: the hub may only lengthen a registry's own window.
 

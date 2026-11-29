@@ -177,8 +177,8 @@ pub struct Inventory {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flat: bool,
     /// `[hub] min_retention_days`: the shortest cleanup window it takes from the hub on a
-    /// prefix its config does not list; a covering `[[gc.prefix]]` can raise it. `None` from an
-    /// older registry.
+    /// prefix its config does not list; a covering `[[gc.prefix]]` can raise it. `Some(0)` when
+    /// the config sets none, `None` from an older registry, which does not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_retention_days: Option<u64>,
     /// Its config's `[[gc.prefix]]` windows, at most [`MAX_NAMES`]: the hub's may lengthen

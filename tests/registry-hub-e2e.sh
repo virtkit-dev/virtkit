@@ -14,7 +14,8 @@
 #    `min_retention_days = 7` and a 2-day `[[gc.prefix]]`: a 3-day area window is refused and
 #    reported so, and the web UI's edit form and Cleanup cell say it is not applied; raised to
 #    8 days, the cell shows it once the registry applies it; an area on the config's prefix
-#    shows the config's window.
+#    shows the config's window. A third registry, which sets no minimum, applies a 1-day area
+#    window and the CI pipeline area's 2-day one without a word on the form.
 #
 # Run:  DIST=./dist tests/registry-hub-e2e.sh
 # Needs: dist/vk-hub and dist/vk-registry built from this tree (./build.sh), curl, python3.
@@ -183,7 +184,7 @@ for row in sys.stdin.read().split("<tr>"):
         print(" ".join(html.unescape(re.sub(r"<[^>]+>", " ", td)).split()))' "$1"
 }
 # applied <path> <days>: the cell shows the area's window, applied by the registry.
-applied() { c=$(cell "$1") && [[ $c == "after $2 idle days"* && $c != *"not applied"* ]]; }
+applied() { c=$(cell "$1") && [[ $c == "after $2 idle day"* && $c != *"not applied"* ]]; }
 refused() { access | grep -q 'The registry refused a cleanup window'; }
 wait_for 30 applied ci-pipeline/ 2 || fail "the CI pipeline area's window is not applied: $(cell ci-pipeline/)"
 ! refused || fail "the registry refused a window before any was set below its minimum"
@@ -207,4 +208,34 @@ echo "e2e-config: $(cell e2e-config)"
 [[ $(cell e2e-config) == "after 2 idle days registry's config"* ]] ||
   fail "the area on the config's prefix does not show the config's window"
 
-echo "PASS: a registry joins, reports, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config"
+
+echo "== 6b. a registry that sets no minimum takes any window =="
+REG3_PORT=$(port)
+mkdir -p "$WORK/store3"
+cat >"$WORK/registry3.toml" <<EOF
+addr = "127.0.0.1:$REG3_PORT"
+root = "$WORK/store3"
+
+[hub]
+allow = ["gc"]
+tokens = true
+EOF
+hub token create --kind registry |
+  "$DIST/vk-registry" join "http://127.0.0.1:$HUB_PORT" --token - \
+    --config "$WORK/registry3.toml" >"$WORK/id" || fail "join of the third registry"
+id=$(cat "$WORK/id")
+"$DIST/vk-registry" serve --config "$WORK/registry3.toml" >>"$WORK/registry.log" 2>&1 &
+pids+=($!)
+wait_for 30 connected || fail "the third registry did not connect"
+wait_for 30 applied ci-pipeline/ 2 ||
+  fail "the CI pipeline area's 2-day window is not applied without a minimum: $(cell ci-pipeline/)"
+hub namespaces add "$id" brief --path e2e-brief --grant r:nodes --retention-days 1
+wait_for 30 applied e2e-brief 1 || fail "the 1-day window is not shown applied: $(cell e2e-brief)"
+echo "e2e-brief: $(cell e2e-brief)"
+! refused || fail "a registry without a minimum refused a window"
+access "&edit=brief" >"$WORK/form.html"
+! grep -q 'This registry takes cleanup windows of' "$WORK/form.html" ||
+  fail "the edit form shows a minimum the registry does not set"
+! grep -q 'callout warn' "$WORK/form.html" || fail "the edit form warns about a 1-day window"
+
+echo "PASS: a registry joins, reports, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum"

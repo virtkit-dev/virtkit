@@ -10507,8 +10507,8 @@ async fn an_operator_adds_changes_and_removes_storage_areas() {
 
 /// The area form shows the shortest cleanup window the registry takes, and a window below it
 /// is saved with a warning: refused on a prefix of the hub's, without effect on one the
-/// registry's config sets. A registry that reports no floor, not all its config's windows, or
-/// takes no windows, shows none.
+/// registry's config sets. A registry that sets no floor, reports none, reports not all its
+/// config's windows, or takes no windows, shows none.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
     use crate::store::RegistryWrite;
@@ -10637,6 +10637,34 @@ async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
         reply.body
     );
 
+    // A registry that sets no floor, and no config window over the area: no hint, no warning.
+    hub.db
+        .record_registry(
+            &id,
+            RegistryWrite::Inventory(Inventory {
+                min_retention_days: Some(0),
+                ..inventory(ALLOW_GC, false)
+            }),
+            crate::now_secs(),
+        )
+        .unwrap();
+    let body = get(addr, &format!("{tab}&edit=short"), Some(&operator))
+        .await
+        .body;
+    assert!(!body.contains(hint), "{body}");
+    assert!(!body.contains("callout warn"), "{body}");
+    let reply = post_action(
+        addr,
+        &origin,
+        &operator,
+        &areas,
+        &put("brief", "brief/{gitlab}", "1"),
+        false,
+    )
+    .await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    assert_eq!(reply.header("location"), Some(tab.as_str()));
+
     // Missing some of the config's windows, the registry may take or refuse any: saved,
     // without a word.
     hub.db
@@ -10684,7 +10712,8 @@ async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
 
 /// The cell prefers the area's window when the registry takes it, then a covering config
 /// window, then the scheduled gc's retention. It flags a window not applied or not applied yet,
-/// config windows that differ under the area, and what the registry does not report.
+/// config windows that differ under the area, and what the registry does not report: an older
+/// registry reports no floor, a newer one 0 when its config sets none.
 #[test]
 fn the_cleanup_cell_says_what_cleans_an_area_up() {
     use crate::store::{NamespaceRow, RegistryRow};
@@ -10733,6 +10762,10 @@ fn the_cleanup_cell_says_what_cleans_an_area_up() {
         Some(report(Some(30), 1)),
     );
     let unscheduled = row(Some(inventory(ALLOW_GC, Some(7))), Some(report(None, 1)));
+    let no_floor = row(
+        Some(inventory(ALLOW_GC, Some(0))),
+        Some(report(Some(30), 1)),
+    );
     let no_gc = row(Some(inventory("read-only", Some(7))), Some(report(None, 1)));
     let older = |gc| {
         row(
@@ -10828,6 +10861,17 @@ fn the_cleanup_cell_says_what_cleans_an_area_up() {
             "area",
             None,
             "store-wide: after 30 idle days".to_string(),
+        ),
+        // With no floor set, a config window covering the area still bounds the hub's.
+        (&no_floor, "area", Some(1), "after 1 idle day".to_string()),
+        (
+            &no_floor,
+            "team/x",
+            Some(8),
+            format!(
+                "after 10 idle days{}",
+                sub(&format!("{config} · 8 idle days not applied"))
+            ),
         ),
         // Sent, but the registry has not reported applying it.
         (

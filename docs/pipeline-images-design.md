@@ -157,11 +157,12 @@ the nodes' credentials. Captures are in the same position.
 ## Lifetime
 
 The hub does not see a pipeline end, so expiry is by time: the window on the pipeline
-namespace's path. The registry has none by default, and a prefix without one takes the
-store-wide window. The operator sets it in the registry's config, `[[gc.prefix]] path =
-"ci-pipeline", retention_days = 2`, matching the namespace's path. The hub cannot shorten it:
-it may only lengthen a window the config sets, and a prefix the config leaves without one
-takes no hub window below `[hub] min_retention_days` (7 by default).
+namespace's path, which the hub sends to the registry from the namespace's retention; a prefix
+without a window, its own or a covering one, takes the store-wide window. A registry that sets
+`[hub] min_retention_days` refuses a shorter hub window on a prefix its config does not list,
+and the hub may only lengthen a window the config sets on the prefix itself: below that
+minimum, the operator sets it in the registry's config, `[[gc.prefix]] path = "ci-pipeline",
+retention_days = 2`, matching the namespace's path.
 
 A consumer resolving a reference keeps its tag alive (see above). One starting after expiry
 fails with a message naming the image and, from the reference's `job-<id>`, the producer job

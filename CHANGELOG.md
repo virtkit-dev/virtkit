@@ -7,10 +7,21 @@ All notable changes to virtkit will be documented in this file.
 ### Added
 
 - The hub's storage-area form shows the shortest cleanup window the registry takes for the
-  area, and warns when the area's is shorter, so it would not be applied. Registries running
-  this release or later report it.
+  area, when its config sets one, and warns when the area's is shorter, so it would not be
+  applied. Registries running this release or later report it.
 - The hub's Job access tab shows how long each storage area's idle tags are kept: the area's
   own window, the registry's, or the store-wide one, and flags a window not applied yet.
+
+### Changed
+
+- A registry enrolled with the hub no longer holds the cleanup windows the hub sets, on
+  storage areas and for scheduled or one-off gc, to a 7-day minimum unless its config sets
+  `[hub] min_retention_days`; its `[[gc.prefix]]` windows still bound the areas under them.
+  To keep that minimum, set `[hub] min_retention_days = 7` before restarting the upgraded
+  registry, which applies the windows the hub last set as it starts. The registry also
+  refuses a gc grace of 0 days, as the hub does.
+- The hub's gc commands and forms default to a 7-day retention instead of 30. Schedules
+  already set keep their retention.
 
 ### Fixed
 

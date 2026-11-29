@@ -26,7 +26,7 @@ use crate::store::{
 };
 
 /// The gc windows `vk-hub registries gc` and `gc-schedule`, and the web UI's forms, default to.
-pub const GC_RETENTION_DAYS: u64 = 30;
+pub const GC_RETENTION_DAYS: u64 = 7;
 pub const GC_GRACE_DAYS: u64 = 1;
 
 /// How long a command waits for its registry to take it.
@@ -496,7 +496,7 @@ pub fn gc_schedule(
 
 fn check_gc(retention_days: u64, grace_days: u64) -> Result<()> {
     if retention_days == 0 {
-        bail!("a retention of 0 days would drop every tag");
+        bail!("a retention must be at least 1 day");
     }
     if grace_days == 0 {
         bail!("a grace of 0 days would sweep pushes in flight");
