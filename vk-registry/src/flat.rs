@@ -150,11 +150,14 @@ pub(crate) struct Area {
     store: Mutex<Option<Arc<FlatStore>>>,
 }
 
-/// Usage and size cap for one bound prefix.
+/// Usage, size cap and settings for one bound prefix.
 #[derive(Debug)]
 pub struct AreaUsage {
     pub prefix: String,
     pub cap: u64,
+    /// As [`FlatBinding::evict_to`] and [`FlatBinding::durable`].
+    pub evict_to: f64,
+    pub durable: bool,
     /// `None` while the area does not exist.
     pub usage: Result<Option<Usage>>,
 }
@@ -235,6 +238,8 @@ impl Areas {
                 AreaUsage {
                     prefix: a.binding.prefix.clone(),
                     cap: a.cap(&store),
+                    evict_to: a.binding.evict_to,
+                    durable: a.binding.durable,
                     usage: store.and_then(|s| s.map(|s| s.usage()).transpose()),
                 }
             })

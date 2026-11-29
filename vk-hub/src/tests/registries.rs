@@ -1174,6 +1174,7 @@ fn a_registry_s_partial_flat_count_records_no_flat_total() {
         bytes: 5,
         objects: 1,
         cap: 10,
+        ..reg::FlatUsage::default()
     }];
     // Counted whole; with a store it could not count; with more than it lists; from an older
     // registry, which does not say.

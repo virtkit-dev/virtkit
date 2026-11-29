@@ -253,8 +253,12 @@ db is as of the import: users, keys and captions created on the hub since are no
 
 - Open **Fleet → Storage** and select a registry. Its **Overview** shows connection state,
   version, disk space, active connections and uploads, the last gc report and commands. It lists
-  usage by flat store and groups the largest repositories by storage area and project. Operators can change the gc
-  schedule and windows, read-only mode and flat stores there.
+  usage by flat store and groups the largest repositories by storage area and project.
+  The write, gc and flat-store controls show reported state, pending hub requests and
+  refusals. A requested flat store shows as active once a count started after the registry
+  saved the request confirms the binding and its settings. Operators can change the
+  write mode, request flat stores and schedule gc at intervals of 10 minutes or longer.
+  A one-off run preserves the schedule. The update control shows the reported version.
 - `vk-hub registries` (the list), `vk-hub registries show|remove`, `vk-hub registries
   read-only|gc-schedule|flat|gc|update`.
 - Rollouts cover registries: `vk-hub release` holds `vk-registry` binaries as it holds `vk`,

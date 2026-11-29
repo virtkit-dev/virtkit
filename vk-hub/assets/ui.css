@@ -416,6 +416,9 @@ button.primary:hover { filter: brightness(1.08); }
 button.secondary { background: transparent; }
 button.danger { color: var(--bad); border-color: var(--bad); background: transparent; }
 button.danger:hover { background: var(--bad-soft); }
+/* Compact buttons for table rows. */
+button.small { padding: 0.05rem 0.5rem; font-size: 0.85em; }
+table.grid td form.act { margin: 0; }
 /* What a confirmation deletes, whole however long. */
 p.names { overflow-wrap: anywhere; }
 input:not([type="hidden"], [type="checkbox"], [type="radio"]), select {
@@ -571,7 +574,7 @@ details.repos .members th:nth-child(4), details.repos .members td:nth-child(4) {
 details.repos .members td:first-child { overflow-wrap: anywhere; }
 
 /* A node's steering: intake and maintenance side by side, what cannot be undone apart. */
-.steer .groups { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: stretch; }
+.steer .groups { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: start; }
 .steer .group {
   flex: 1 1 20rem;
   border: 1px solid var(--line);
@@ -590,6 +593,19 @@ details.repos .members td:first-child { overflow-wrap: anywhere; }
 .steer form.act button { min-width: 9rem; }
 .steer .does { color: var(--muted); flex: 1 1 12rem; }
 .steer input[type="number"] { width: 6rem; }
+/* Registry state and action forms. */
+.steer .group h4 { margin: var(--s3) 0 var(--s1); font-size: 0.95em; color: var(--muted); }
+.steer .group h3 + h4 { margin-top: 0; }
+.steer details.change { margin: var(--s2) 0; }
+.steer details.change[open] > summary.button { background: var(--raised); }
+.steer details.change > form.act { padding: var(--s2) 0 0; }
+.steer label { overflow-wrap: anywhere; }
+.steer .version { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); align-items: center; }
+.steer .version .now, .steer .version form.act { margin: 0; }
+.steer .version select { max-width: 100%; }
+.steer ul.bound { list-style: none; margin: var(--s2) 0; padding: 0; }
+.steer ul.bound li { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); align-items: center; }
+.steer ul.bound form.act { margin: 0; }
 
 /* A narrow window: the bar stacks, wide tables scroll on their own. */
 @media (max-width: 760px) {
@@ -633,7 +649,7 @@ details.repos .members td:first-child { overflow-wrap: anywhere; }
     --busy: #1d4fb8;
     --busy-soft: #e5edfc;
   }
-  .topbar form, button, .steer, .filter { display: none; }
+  .topbar form, button, form.steer, .steer form, .steer details.change, .filter { display: none; }
   table.grid th { position: static; }
   table.grid { display: table; overflow: visible; }
   /* Whole names on paper: the fixed columns would not fit a page. */

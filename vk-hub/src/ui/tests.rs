@@ -3666,6 +3666,7 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
             objects: 1,
             bytes: GIB,
             cap: 10 * GIB,
+            ..reg::FlatUsage::default()
         }],
         flat_unreadable: Some(true),
         flat_more: true,
@@ -10293,7 +10294,7 @@ async fn an_operator_updates_a_registry_from_the_updates_page() {
     let page = get(addr, &format!("/registry/{signed}"), Some(&operator))
         .await
         .body;
-    assert!(page.contains("<h3>Update</h3>"), "{page}");
+    assert!(page.contains("<h3>Version</h3>"), "{page}");
     let detail = get(addr, &format!("/registry/{idle}"), Some(&operator))
         .await
         .body;
@@ -10973,6 +10974,358 @@ async fn deletes_are_offered_for_what_the_registry_reports() {
         "{}",
         reply.body
     );
+}
+
+/// Write controls offer the opposite of the requested or reported mode. The gc controls
+/// show the running schedule alongside pending or refused changes and preserve its interval
+/// on edits. Flat-store badges use the reported refusal, counted cap and request generation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registry_s_controls_say_what_it_does_now() {
+    use crate::store::RegistryWrite;
+    use crate::tests::tokens::{apply, token_registry};
+    use vk_hub_proto::registry::{ALLOW_FLAT, ALLOW_GC, FlatUsage, Inventory, Usage};
+    let (addr, hub, _keys) = start_fleet_keys("controls").await;
+    let origin = format!("http://{addr}");
+    let id = token_registry(&hub, "https://controls.example.com", "k1");
+    let inventory = Inventory {
+        hostname: "reg-1".into(),
+        tokens: true,
+        flat: true,
+        allow: vec![ALLOW_GC.into(), ALLOW_FLAT.into()],
+        ..Inventory::default()
+    };
+    hub.db
+        .record_registry(&id, RegistryWrite::Inventory(inventory), crate::now_secs())
+        .unwrap();
+    let detail = format!("/registry/{id}");
+    let action = format!("{detail}/action");
+    let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    for want in [
+        "<h3>Writes</h3><p class=\"now\">Writable</p>",
+        "<button>Make read-only</button>",
+        "Refuse pushes, uploads and deletions. Reads remain available.",
+        "Not scheduled from the hub",
+        "<summary class=\"button\">Schedule</summary>",
+        "<button>Run now</button>",
+        "Dry run: only show what gc would remove",
+        "No flat stores requested by the hub",
+        "When the store exceeds its size cap, the least recently used files are removed first.",
+        "The registry's <code>[hub] allow</code> doesn't list <code>read-only</code>.",
+        "Bind a store from a non-CI storage area's row on <a href=",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    for unwanted in ["own setting", "value=\"gc-off\""] {
+        assert!(!page.contains(unwanted), "{unwanted}: {page}");
+    }
+
+    let post = |form: String| {
+        let (origin, operator, action) = (origin.clone(), operator.clone(), action.clone());
+        async move {
+            let reply = post_action(addr, &origin, &operator, &action, &form, false).await;
+            assert_eq!(reply.status, 303, "{form}: {}", reply.body);
+        }
+    };
+    post(format!("_csrf={csrf}&op=read-only")).await;
+    post(format!(
+        "_csrf={csrf}&op=gc-schedule&every=90&every_unit=minutes&retention_days=7&grace_days=1"
+    ))
+    .await;
+    post(format!("_csrf={csrf}&op=flat-set&prefix=asked&cap=1G")).await;
+    let desired = hub.db.registry(&id).unwrap().unwrap().desired.unwrap();
+    assert_eq!(desired.gc.unwrap().every_secs, 5400);
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    let requests = |applied: u64| {
+        let made = hub
+            .db
+            .registry(&id)
+            .unwrap()
+            .unwrap()
+            .desired
+            .unwrap()
+            .generation;
+        format!("<th>Requests</th><td>{made} made, {applied} applied</td>")
+    };
+    assert!(page.contains(&requests(desired.generation - 3)), "{page}");
+    for want in [
+        "<h2>Hub requests</h2>",
+        "Writable. The hub asked for read-only; the registry hasn&#39;t applied it yet.",
+        "<button>Make writable</button>",
+        "<p class=\"now\">Not scheduled from the hub</p><p class=\"sub\">The registry hasn't \
+         applied the requested schedule yet. The hub asked for: Every 90 minutes",
+        "name=\"every\" min=\"1\" value=\"90\"",
+        "<option value=\"minutes\" selected>minutes</option>",
+        "<code>files/asked</code> <span class=\"badge busy\">Not applied yet</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(
+        !page.contains("<button>Make read-only</button>"),
+        "the queued request is offered: {page}"
+    );
+
+    // The registry accepts the write mode and schedule but refuses the flat store.
+    apply(&hub, &id);
+    let report = || hub.db.registry(&id).unwrap().unwrap().report.unwrap();
+    let record = |report| {
+        hub.db
+            .record_registry(&id, RegistryWrite::Report(report), crate::now_secs())
+            .unwrap();
+    };
+    let mut r = report();
+    r.read_only = true;
+    r.gc = hub.db.registry(&id).unwrap().unwrap().desired.unwrap().gc;
+    r.flat_refused = vec!["asked".into()];
+    record(r.clone());
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    assert!(page.contains(&requests(desired.generation)), "{page}");
+    for want in [
+        "Read-only, set from the hub",
+        "<button>Make writable</button>",
+        "Accept pushes again.",
+        "Every 90 minutes: removes tags unused for 7 days, and frees unused data 1 day after its \
+         last use",
+        "<summary class=\"button\">Change</summary>",
+        "value=\"gc-off\"",
+        "Stop scheduled gc. One-off runs stay available.",
+        "<code>files/asked</code> <span class=\"badge bad\">Refused</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    for unwanted in ["differs from what the hub asked", "own setting"] {
+        assert!(!page.contains(unwanted), "{unwanted}: {page}");
+    }
+    // A newer request is pending: the older refusal and mode say nothing of it.
+    post(format!("_csrf={csrf}&op=flat-set&prefix=asked&cap=2G")).await;
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    for want in [
+        "<p class=\"now\">Read-only</p>",
+        "<code>files/asked</code> <span class=\"badge busy\">Not applied yet</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+
+    // The registry refuses the next schedule: it then runs none, and says so.
+    post(format!(
+        "_csrf={csrf}&op=gc-schedule&every=2&every_unit=hours&retention_days=7&grace_days=1"
+    ))
+    .await;
+    apply(&hub, &id);
+    let generation = report().applied;
+    let mut r = report();
+    r.read_only = true;
+    r.gc = None;
+    r.refused = vec![ALLOW_GC.into()];
+    record(r);
+    let cap = |prefix: &str| {
+        let desired = hub.db.registry(&id).unwrap().unwrap().desired.unwrap();
+        (desired.flat.unwrap().into_iter())
+            .find(|s| s.prefix == prefix)
+            .map_or(0, |s| s.cap)
+    };
+    // Each store as counted: the hub's bound with its default settings, the config's flagged.
+    let usage = |applied, stores: &[(&str, u64)]| Usage {
+        applied,
+        flat: (stores.iter())
+            .map(|&(prefix, cap)| FlatUsage {
+                prefix: prefix.into(),
+                cap,
+                evict_to_percent: Some(90),
+                durable: Some(false),
+                config: Some(prefix == "own"),
+                ..FlatUsage::default()
+            })
+            .collect(),
+        flat_unreadable: Some(false),
+        ..Usage::default()
+    };
+    let count = |usage: Usage| {
+        hub.db
+            .record_registry(&id, RegistryWrite::Usage(usage), crate::now_secs())
+            .unwrap();
+    };
+    // An older count says nothing of the latest request, nor of a store since unbound.
+    let older = generation.map(|g| g - 1);
+    count(usage(
+        older,
+        &[("asked", cap("asked")), ("own", 1), ("gone", 1)],
+    ));
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    for want in [
+        "<p class=\"now\">Not scheduled from the hub</p>",
+        "The registry refused the requested schedule.",
+        "The hub asked for: Every 2 hours",
+        "<code>files/asked</code> <span class=\"badge ok\">Applied</span>",
+        "<code>files/own</code> <span class=\"badge ok\">Active</span> <span class=\"sub\">set \
+         in the registry's config",
+        "<code>files/gone</code> <span class=\"sub\">counted before the registry applied the \
+         hub's latest change",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    // A count since the request shows the store active when every setting matches.
+    count(usage(generation, &[("asked", cap("asked")), ("own", 1)]));
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    for want in [
+        "<code>files/asked</code> <span class=\"badge ok\">Active</span>",
+        "<code>files/own</code> <span class=\"badge ok\">Active</span> <span class=\"sub\">set \
+         in the registry's config",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let mut durable = usage(generation, &[("asked", cap("asked"))]);
+    durable.flat[0].durable = Some(true);
+    let mut evicts = usage(generation, &[("asked", cap("asked"))]);
+    evicts.flat[0].evict_to_percent = Some(80);
+    for differs in [usage(generation, &[("asked", 1)]), durable, evicts] {
+        count(differs);
+        let page = get(addr, &detail, Some(&operator)).await.body;
+        assert!(
+            page.contains("<code>files/asked</code> <span class=\"badge ok\">Applied</span>"),
+            "{page}"
+        );
+    }
+    // A request the registry could not bind leaves the stores bound before in place.
+    let mut r = report();
+    r.refused.push(ALLOW_FLAT.into());
+    r.flat_refused = vec!["asked".into()];
+    record(r);
+    count(usage(generation, &[("earlier", 1), ("own", 1)]));
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    for want in [
+        "<code>files/asked</code> <span class=\"badge bad\">Refused</span>",
+        "<code>files/earlier</code> <span class=\"badge bad\">Still bound</span> <span \
+         class=\"sub\">from an earlier request; the registry couldn't apply the latest",
+        "<code>files/own</code> <span class=\"badge ok\">Active</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    // Refused for overlapping the registry's own store, a prefix leaves the rest applied: a
+    // store since unbound is not still bound. A count since the request saw it bound, and
+    // says no more than that.
+    let mut r = report();
+    r.flat_refused = vec!["own/sub".into()];
+    record(r);
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    assert!(
+        page.contains(
+            "<code>files/earlier</code> <span class=\"sub\">bound at the registry's last \
+             count</span>"
+        ),
+        "{page}"
+    );
+    assert!(!page.contains("counted before the registry"), "{page}");
+    // A count from before the request predates the change.
+    count(usage(older, &[("earlier", 1), ("own", 1)]));
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    assert!(
+        page.contains(
+            "<code>files/earlier</code> <span class=\"sub\">counted before the registry \
+             applied the hub's latest change"
+        ),
+        "{page}"
+    );
+    // A count leaving out a store it could not read may leave out the registry's own one:
+    // whether the request was refused whole is unknown, and the page says nothing of it.
+    let mut partial = usage(generation, &[("earlier", 1)]);
+    partial.flat_unreadable = Some(true);
+    count(partial);
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    assert!(page.contains("<code>files/earlier</code> </li>"), "{page}");
+    // An older registry does not say who bound a store.
+    let mut older = usage(generation, &[("local", 1)]);
+    older.flat[0].config = None;
+    count(older);
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    assert!(
+        page.contains("<code>files/local</code> <span class=\"sub\">bound on the registry</span>"),
+        "{page}"
+    );
+    assert!(
+        !page.contains("files/local</code> <span class=\"badge"),
+        "{page}"
+    );
+    let mut r = report();
+    r.flat_refused.clear();
+    record(r);
+
+    // A pending flat-store request leaves the reported write mode unchanged, unattributed.
+    post(format!("_csrf={csrf}&op=flat-set&prefix=later&cap=1G")).await;
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    for want in [
+        "<p class=\"now\">Read-only</p>",
+        "<code>files/later</code> <span class=\"badge busy\">Not applied yet</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+}
+
+/// The gc form preserves second precision and accepts the legacy hours field. It rejects
+/// intervals under ten minutes, missing or unknown units, and overflow.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gc_form_keeps_and_checks_its_interval() {
+    use crate::store::RegistryWrite;
+    use crate::tests::tokens::token_registry;
+    use vk_hub_proto::registry::{ALLOW_GC, GcPolicy, Inventory};
+    let (addr, hub, _keys) = start_fleet_keys("gc-form").await;
+    let origin = format!("http://{addr}");
+    let id = token_registry(&hub, "https://gc-form.example.com", "f1");
+    let inventory = Inventory {
+        hostname: "reg-1".into(),
+        allow: vec![ALLOW_GC.into()],
+        ..Inventory::default()
+    };
+    hub.db
+        .record_registry(&id, RegistryWrite::Inventory(inventory), crate::now_secs())
+        .unwrap();
+    let detail = format!("/registry/{id}");
+    let action = format!("{detail}/action");
+    let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let post = |form: String| {
+        let (origin, operator, action) = (origin.clone(), operator.clone(), action.clone());
+        async move { post_action(addr, &origin, &operator, &action, &form, false).await }
+    };
+    let every = || {
+        let row = hub.db.registry(&id).unwrap().unwrap();
+        row.desired
+            .and_then(|d| d.gc)
+            .map(|gc: GcPolicy| gc.every_secs)
+    };
+    let schedule = |fields: &str| format!("_csrf={csrf}&op=gc-schedule&{fields}");
+    let reply = post(schedule(
+        "every=601&every_unit=seconds&retention_days=7&grace_days=1",
+    ))
+    .await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    let page = get(addr, &detail, Some(&operator)).await.body;
+    assert!(
+        page.contains("name=\"every\" min=\"1\" value=\"601\"")
+            && page.contains("<option value=\"seconds\" selected>seconds</option>"),
+        "{page}"
+    );
+    // Only the retention changes: the interval stays as it was.
+    let reply = post(schedule(
+        "every=601&every_unit=seconds&retention_days=9&grace_days=1",
+    ))
+    .await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    assert_eq!(every(), Some(601));
+    let reply = post(schedule("every_hours=3&retention_days=9&grace_days=1")).await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    assert_eq!(every(), Some(3 * 3600));
+    for (fields, why) in [
+        ("every=9&every_unit=minutes", "at most every 10 minutes"),
+        ("every=599&every_unit=seconds", "at most every 10 minutes"),
+        ("every=5", "hours, minutes or seconds"),
+        ("every=5&every_unit=days", "hours, minutes or seconds"),
+        ("every=18446744073709551615&every_unit=hours", "too long"),
+    ] {
+        let reply = post(schedule(&format!("{fields}&retention_days=9&grace_days=1"))).await;
+        assert_ne!(reply.status, 303, "{fields}");
+        assert!(reply.body.contains(why), "{fields}: {}", reply.body);
+    }
+    assert_eq!(every(), Some(3 * 3600));
 }
 
 /// Group by area, GitLab instance and project. Show relative paths, include file repositories
@@ -12233,6 +12586,7 @@ async fn a_storage_areas_row_shows_and_steers_its_flat_store() {
             objects: 3,
             bytes: 2048,
             cap: 50 << 30,
+            ..FlatUsage::default()
         }],
         ..Usage::default()
     };

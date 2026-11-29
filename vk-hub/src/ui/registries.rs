@@ -10,7 +10,8 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use vk_hub_proto::Outcome;
 use vk_hub_proto::registry::{
-    DeleteKind, FlatSetting, GcPolicy, RepoUsage, valid_flat_prefix, valid_repository,
+    DEFAULT_EVICT_TO_PERCENT, DeleteKind, FlatSetting, GcPolicy, RepoUsage, valid_flat_prefix,
+    valid_repository,
 };
 
 use super::fleet::FleetSite;
@@ -710,169 +711,475 @@ fn status(h: &mut Html, v: &RegistryView, now: u64) {
 fn steering(h: &mut Html, v: &RegistryView, releases: &[Release], auth: &Auth) {
     let report = v.row.report.as_ref();
     let desired = v.row.desired.as_ref();
-    section(h, "Steering");
-    kv(
-        h,
-        "Writes",
-        match report {
-            Some(r) if r.read_only => "refused: read-only",
-            Some(_) => "taken",
-            None => "not reported yet",
-        },
-    );
-    kv(
-        h,
-        "The hub asks",
-        &match desired.and_then(|d| d.read_only) {
-            Some(true) => "read-only".to_string(),
-            Some(false) => "writable".to_string(),
-            None => "nothing, so its config decides".to_string(),
-        },
-    );
-    kv(
-        h,
-        "Scheduled gc",
-        &match report.and_then(|r| r.gc) {
-            Some(gc) => policy_text(gc),
-            None => "none".to_string(),
-        },
-    );
-    if let Some(gc) = report.and_then(|r| r.last_gc.as_ref()) {
-        let mut text = match &gc.error {
-            Some(e) => format!("failed: {e}"),
-            None => format!(
-                "{}{} tags, {} manifests and {} blobs dropped, {} freed",
-                if gc.dry_run { "dry run: " } else { "" },
-                gc.tags_dropped,
-                gc.manifests_dropped,
-                gc.blobs_dropped,
-                pages::bytes(gc.bytes_freed)
-            ),
-        };
-        match &gc.command {
-            Some(c) => text.push_str(&format!(" (at {}, command {c})", crate::utc(gc.at))),
-            None => text.push_str(&format!(" (at {}, scheduled)", crate::utc(gc.at))),
+    let refused = report.map(|r| r.refused.as_slice()).unwrap_or_default();
+    let flat_refused = report
+        .map(|r| r.flat_refused.as_slice())
+        .unwrap_or_default();
+    if desired.is_some() || !refused.is_empty() || !flat_refused.is_empty() {
+        section(h, "Hub requests");
+        if !refused.is_empty() {
+            kv_node(h, "Refused", &refused.join(", "));
         }
-        if gc.blobs_leased > 0 {
-            text.push_str(&format!(
-                "; {} blobs kept because running builds read them",
-                gc.blobs_leased
-            ));
+        if !flat_refused.is_empty() {
+            kv_node(
+                h,
+                "Flat store requests refused",
+                &format!(
+                    "{} (overlap with [[flat]], missing flat in [hub] allow, an invalid list, \
+                     or a store that could not open)",
+                    flat_refused.join(", ")
+                ),
+            );
         }
-        kv_node(h, "Last gc", &text);
+        if let Some(d) = desired {
+            let applied = report.and_then(|r| r.applied);
+            kv(
+                h,
+                "Requests",
+                &format!(
+                    "{} made, {} applied",
+                    d.generation,
+                    applied.map_or("none".to_string(), |a| a.to_string())
+                ),
+            );
+        }
+        end_section(h);
     }
+    let operator = (auth.session.role >= Role::Operator).then_some(auth);
+    let c = Controls {
+        v,
+        auth: operator,
+        path: format!("{DETAIL_PREFIX}{}/action", v.id),
+    };
+    h.raw("<section class=\"steer\"><h2>Controls</h2><div class=\"groups\">");
+    c.writes(h);
+    c.gc(h);
+    c.flat(h);
+    h.raw("<div class=\"group\"><h3>Version</h3><div class=\"version\"><span class=\"now\">");
+    match v.row.inventory.as_ref().map(|i| i.version.trim()) {
+        Some(version) if !version.is_empty() => {
+            h.raw("Runs ").node(version);
+        }
+        _ => {
+            h.raw("Not reported yet");
+        }
+    }
+    h.raw("</span>");
+    if let Some(auth) = operator {
+        updates::form(h, &KIND, &peer(v.clone(), None), releases, Some(&auth.csrf));
+    }
+    h.raw("</div>");
     if let Some(u) = report.and_then(|r| r.update.as_ref()) {
-        let mut text = format!("{} {}", u.version, crate::store::update_phase_name(u.phase));
+        let mut text = format!(
+            "Update to {}: {}",
+            u.version,
+            crate::store::update_phase_name(u.phase)
+        );
         if let Some(m) = &u.message {
             text.push_str(&format!(": {m}"));
         }
-        kv_node(h, "Update", &text);
+        h.raw("<p class=\"sub\">").node(&text).raw("</p>");
     }
-    let flat = desired.and_then(|d| d.flat.as_deref()).unwrap_or_default();
-    if !flat.is_empty() {
-        let text: Vec<String> = flat.iter().map(flat_text).collect();
-        kv_node(h, "Flat stores requested by the hub", &text.join("; "));
-    }
-    if let Some(r) = report
-        && !r.refused.is_empty()
-    {
-        kv_node(h, "Refused", &r.refused.join(", "));
-    }
-    if let Some(r) = report
-        && !r.flat_refused.is_empty()
-    {
-        kv_node(
-            h,
-            "Flat store requests refused",
-            &format!(
-                "{} (overlap with [[flat]], missing flat in [hub] allow, an invalid list, \
-                 or a store that could not open)",
-                r.flat_refused.join(", ")
-            ),
-        );
-    }
-    if let Some(d) = desired {
-        let applied = report.and_then(|r| r.applied);
-        kv(
-            h,
-            "Generation",
-            &format!(
-                "{} asked, {} applied",
-                d.generation,
-                applied.map_or("none".to_string(), |a| a.to_string())
-            ),
-        );
-    }
-    end_section(h);
-    if auth.session.role < Role::Operator {
-        return;
-    }
-    let path = format!("{DETAIL_PREFIX}{}/action", v.id);
-    let form = |h: &mut Html, op: &str, label: &str, extra: &Html| {
+    h.raw("<p class=\"sub\"><a href=\"/updates\">Updates</a> lists every registry's version.</p>")
+        .raw("</div></div></section>");
+}
+
+/// Registry Overview controls. Only operators get forms that post to the action path.
+struct Controls<'a> {
+    v: &'a RegistryView,
+    auth: Option<&'a Auth>,
+    path: String,
+}
+
+impl Controls<'_> {
+    fn form(&self, h: &mut Html, op: &str, fields: &Html, label: &str, does: &str) {
+        let Some(auth) = self.auth else {
+            return;
+        };
         h.raw("<form class=\"act\" method=\"post\" action=\"")
-            .text(&path)
+            .text(&self.path)
             .raw("\">");
         pages::csrf_field(h, auth);
         h.raw("<input type=\"hidden\" name=\"op\" value=\"")
             .text(op)
             .raw("\">")
-            .html(extra)
+            .html(fields)
             .raw("<button>")
             .text(label)
-            .raw("</button></form>");
-    };
-    let none = Html::new();
-    h.raw("<section class=\"steer\"><h2>Actions</h2><div class=\"groups\"><div class=\"group\">")
-        .raw("<h3>Writes</h3>");
-    form(h, "read-only", "Make read-only", &none);
-    form(h, "writable", "Make writable", &none);
-    form(h, "read-only-default", "As its config has it", &none);
-    h.raw("</div><div class=\"group\"><h3>Garbage collection</h3>");
-    let mut windows = Html::new();
-    windows
-        .raw("<label>retention <input type=\"number\" name=\"retention_days\" min=\"1\" value=\"")
-        .text(ops::GC_RETENTION_DAYS)
-        .raw("\"> days</label><label>grace <input type=\"number\" name=\"grace_days\" ")
-        .raw("min=\"1\" value=\"")
-        .text(ops::GC_GRACE_DAYS)
-        .raw("\"> days</label>");
-    let mut schedule = Html::new();
-    schedule
-        .raw("<label>every <input type=\"number\" name=\"every_hours\" min=\"1\" value=\"24\">")
-        .raw(" hours</label>")
-        .html(&windows);
-    form(h, "gc-schedule", "Schedule gc", &schedule);
-    form(h, "gc-off", "Stop scheduled gc", &none);
-    let mut now = Html::new();
-    now.html(&windows)
-        .raw("<label><input type=\"checkbox\" name=\"dry_run\" value=\"1\"> dry run</label>");
-    form(h, "gc-now", "Run gc now", &now);
-    h.raw("</div><div class=\"group\"><h3>Flat stores</h3>");
-    let mut set = Html::new();
-    set.raw("<label>prefix files/<input name=\"prefix\" required></label>")
-        .raw("<label>cap <input name=\"cap\" placeholder=\"50G\" required></label>")
-        .raw("<label>evict to <input type=\"number\" name=\"evict_to_percent\" min=\"0\" ")
-        .raw("max=\"100\" value=\"90\">%</label>")
-        .raw("<label><input type=\"checkbox\" name=\"durable\" value=\"1\"> durable</label>");
-    form(h, "flat-set", "Bind", &set);
-    for s in desired.and_then(|d| d.flat.as_deref()).unwrap_or_default() {
-        let mut remove = Html::new();
-        remove
-            .raw("<input type=\"hidden\" name=\"prefix\" value=\"")
-            .text(&s.prefix)
-            .raw("\">");
-        form(h, "flat-remove", &format!("Unbind {}", s.prefix), &remove);
+            .raw("</button>");
+        if !does.is_empty() {
+            h.raw("<span class=\"does\">").text(does).raw("</span>");
+        }
+        h.raw("</form>");
     }
-    h.raw("<p class=\"sub\">Bind a store for a non-CI area from its row on <a href=\"")
-        .raw(DETAIL_PREFIX)
-        .text(&v.id)
-        .raw("?tab=access\">Job access</a>.</p>");
-    h.raw("</div><div class=\"group\"><h3>Update</h3>");
-    updates::form(h, &KIND, &peer(v.clone(), None), releases, Some(&auth.csrf));
-    h.raw(
-        "</div></div><p class=\"sub\">The registry applies only what its <code>[hub] allow</code> ",
-    )
-    .raw("lists. <a href=\"/updates\">Updates</a> lists every registry's version.</p></section>");
+
+    /// Flag settings missing from the registry's reported `[hub] allow` list.
+    fn allowed(&self, h: &mut Html, value: &str) {
+        if self
+            .v
+            .row
+            .inventory
+            .as_ref()
+            .is_some_and(|i| !i.allow.iter().any(|a| a == value))
+        {
+            h.raw("<p class=\"sub\">The registry's <code>[hub] allow</code> doesn't list <code>")
+                .text(value)
+                .raw("</code>.</p>");
+        }
+    }
+
+    fn writes(&self, h: &mut Html) {
+        let row = &self.v.row;
+        // Offer the opposite of the requested mode, even while pending. Fall back to the
+        // reported mode when the hub has no request.
+        let asked = row.desired.as_ref().and_then(|d| d.read_only);
+        let read_only = asked.unwrap_or(row.report.as_ref().is_some_and(|r| r.read_only));
+        h.raw("<div class=\"group\"><h3>Writes</h3><p class=\"now\">")
+            .text(writes_state(row))
+            .raw("</p>");
+        let none = Html::new();
+        if read_only {
+            self.form(
+                h,
+                "writable",
+                &none,
+                "Make writable",
+                "Accept pushes again.",
+            );
+        } else {
+            self.form(
+                h,
+                "read-only",
+                &none,
+                "Make read-only",
+                "Refuse pushes, uploads and deletions. Reads remain available.",
+            );
+        }
+        self.allowed(h, vk_hub_proto::registry::ALLOW_READ_ONLY);
+        h.raw("</div>");
+    }
+
+    fn gc(&self, h: &mut Html) {
+        let row = &self.v.row;
+        let asked = row.desired.as_ref().and_then(|d| d.gc);
+        h.raw("<div class=\"group\"><h3>Garbage collection</h3><h4>Schedule</h4>");
+        gc_state(h, row);
+        if self.auth.is_some() {
+            // Use the largest exact unit so editing retention or grace preserves the interval.
+            let (every, unit) = match asked.map(|gc| gc.every_secs) {
+                None => (24, "hours"),
+                Some(s) if s.is_multiple_of(3600) => (s / 3600, "hours"),
+                Some(s) if s.is_multiple_of(60) => (s / 60, "minutes"),
+                Some(s) => (s, "seconds"),
+            };
+            let units: &[&str] = match unit {
+                "seconds" => &["hours", "minutes", "seconds"],
+                _ => &["hours", "minutes"],
+            };
+            let (retention, grace) = asked
+                .map_or((ops::GC_RETENTION_DAYS, ops::GC_GRACE_DAYS), |gc| {
+                    (gc.retention_days, gc.grace_days)
+                });
+            let mut fields = Html::new();
+            fields
+                // The 10-minute floor depends on the unit chosen, so the handler checks it.
+                .raw("<label>Run every <input type=\"number\" name=\"every\" min=\"1\" ")
+                .raw("value=\"")
+                .text(every.to_string())
+                .raw("\"> <select name=\"every_unit\">");
+            for u in units {
+                fields
+                    .raw("<option value=\"")
+                    .raw(u)
+                    .raw(if *u == unit { "\" selected>" } else { "\">" })
+                    .raw(u)
+                    .raw("</option>");
+            }
+            fields
+                .raw("</select></label>")
+                .html(&windows(retention, grace));
+            h.raw("<details class=\"change\"><summary class=\"button\">")
+                .raw(if asked.is_some() {
+                    "Change"
+                } else {
+                    "Schedule"
+                })
+                .raw("</summary>");
+            self.form(h, "gc-schedule", &fields, "Save the schedule", "");
+            h.raw("</details>");
+            if asked.is_some() {
+                self.form(
+                    h,
+                    "gc-off",
+                    &Html::new(),
+                    "Stop",
+                    "Stop scheduled gc. One-off runs stay available.",
+                );
+            }
+        }
+        if let Some(gc) = row.report.as_ref().and_then(|r| r.last_gc.as_ref()) {
+            h.raw("<p class=\"sub\">Last run: ")
+                .node(&last_gc_text(gc))
+                .raw("</p>");
+        }
+        if self.auth.is_some() {
+            h.raw("<h4>Run once now</h4>");
+            let mut fields = windows(ops::GC_RETENTION_DAYS, ops::GC_GRACE_DAYS);
+            fields.raw(
+                "<label><input type=\"checkbox\" name=\"dry_run\" value=\"1\"> Dry run: only \
+                 show what gc would remove</label>",
+            );
+            self.form(h, "gc-now", &fields, "Run now", "");
+        }
+        self.allowed(h, vk_hub_proto::registry::ALLOW_GC);
+        h.raw("</div>");
+    }
+
+    fn flat(&self, h: &mut Html) {
+        let v = self.v;
+        let bound = (v.row.desired.as_ref())
+            .and_then(|d| d.flat.as_deref())
+            .unwrap_or_default();
+        h.raw("<div class=\"group\"><h3>Flat stores</h3><p class=\"sub\">A flat store keeps ")
+            .raw("files under <code>files/&lt;prefix&gt;</code>. When the store exceeds its size ")
+            .raw("cap, the least recently used files are removed first.</p>");
+        let report = v.row.report.as_ref();
+        let pending = pending(&v.row);
+        // A refusal belongs to the last applied request.
+        let refused = (report.filter(|_| !pending))
+            .map(|r| r.flat_refused.as_slice())
+            .unwrap_or_default();
+        // Without a hub request, any usage sample qualifies.
+        let generation = v.row.desired.as_ref().map(|d| d.generation);
+        let current = (v.row.usage.as_ref())
+            .filter(|u| generation.is_none_or(|g| u.applied.is_some_and(|a| a >= g)));
+        // Saving a request can precede binding. Confirm the hub binding and every requested
+        // setting against a count started after the save.
+        let active = |s: &FlatSetting| {
+            current.is_some_and(|u| {
+                (u.flat.iter()).any(|f| {
+                    f.prefix == s.prefix
+                        && f.config == Some(false)
+                        && f.cap == s.cap
+                        && f.evict_to_percent
+                            == Some(s.evict_to_percent.unwrap_or(DEFAULT_EVICT_TO_PERCENT))
+                        && f.durable == Some(s.durable.unwrap_or(false))
+                })
+            })
+        };
+        let counted: Vec<&vk_hub_proto::registry::FlatUsage> =
+            (v.row.usage.as_ref()).map_or(Vec::new(), |u| u.flat.iter().collect());
+        let others: Vec<&vk_hub_proto::registry::FlatUsage> = (counted.into_iter())
+            .filter(|f| !bound.iter().any(|s| s.prefix == f.prefix))
+            .collect();
+        // An invalid list or a store that fails to open preserves the previous bindings.
+        // A config overlap rejects only that prefix. An incomplete count can hide the
+        // overlapping config store, leaving the reason for refusal unknown.
+        let own = |prefix: &str| {
+            (v.row.usage.as_ref()).is_some_and(|u| {
+                (u.flat.iter()).any(|f| {
+                    f.config == Some(true)
+                        && vk_hub_proto::registry::flat_prefixes_overlap(&f.prefix, prefix)
+                })
+            })
+        };
+        let unexplained = v.row.takes_flat() && refused.iter().any(|p| !own(p));
+        let complete = (v.row.usage.as_ref()).is_some_and(|u| u.flat_complete());
+        let kept = unexplained && complete;
+        if bound.is_empty() {
+            h.raw("<p class=\"now\">No flat stores requested by the hub</p>");
+        }
+        if !bound.is_empty() || !others.is_empty() {
+            h.raw("<ul class=\"bound\">");
+            for s in bound {
+                h.raw("<li><code>files/")
+                    .node(&s.prefix)
+                    .raw("</code> ")
+                    .raw(if refused.contains(&s.prefix) {
+                        "<span class=\"badge bad\">Refused</span>"
+                    } else if active(s) {
+                        "<span class=\"badge ok\">Active</span>"
+                    } else if pending {
+                        "<span class=\"badge busy\">Not applied yet</span>"
+                    } else {
+                        "<span class=\"badge ok\">Applied</span>"
+                    })
+                    .raw(" <span class=\"sub\">")
+                    .text(flat_text(s))
+                    .raw("</span>");
+                let mut prefix = Html::new();
+                prefix
+                    .raw("<input type=\"hidden\" name=\"prefix\" value=\"")
+                    .text(&s.prefix)
+                    .raw("\">");
+                self.form(h, "flat-remove", &prefix, "Unbind", "");
+                h.raw("</li>");
+            }
+            for f in others {
+                h.raw("<li><code>files/").node(&f.prefix).raw("</code> ");
+                if f.config == Some(true) {
+                    h.raw("<span class=\"badge ok\">Active</span> <span class=\"sub\">")
+                        .raw("set in the registry's config</span>");
+                } else if f.config.is_none() {
+                    // An older registry does not say who bound it.
+                    h.raw("<span class=\"sub\">bound on the registry</span>");
+                } else if kept {
+                    h.raw("<span class=\"badge bad\">Still bound</span> <span class=\"sub\">")
+                        .raw("from an earlier request; the registry couldn't apply the ")
+                        .raw("latest</span>");
+                } else if !unexplained && current.is_none() {
+                    h.raw("<span class=\"sub\">counted before the registry applied the ")
+                        .raw("hub's latest change</span>");
+                } else if !unexplained {
+                    // A count since the latest change says the store was bound then, not why.
+                    h.raw("<span class=\"sub\">bound at the registry's last count</span>");
+                }
+                h.raw("</li>");
+            }
+            h.raw("</ul>");
+        }
+        if self.auth.is_some() {
+            let mut fields = Html::new();
+            fields
+                .raw("<label>Prefix files/<input name=\"prefix\" size=\"12\" required></label>")
+                .raw("<label>Size cap <input name=\"cap\" size=\"6\" placeholder=\"50G\" ")
+                .raw("required></label><label>Evict down to <input type=\"number\" ")
+                .raw("name=\"evict_to_percent\" min=\"0\" max=\"100\" value=\"90\"> % of ")
+                .raw("the cap</label><label><input type=\"checkbox\" name=\"durable\" ")
+                .raw("value=\"1\"> Durable: on disk before a write is confirmed</label>");
+            h.raw("<details class=\"change\"><summary class=\"button\">Bind a store</summary>");
+            self.form(h, "flat-set", &fields, "Bind", "");
+            h.raw("</details><p class=\"sub\">Bind a store from a non-CI storage area's row on ")
+                .raw("<a href=\"")
+                .raw(DETAIL_PREFIX)
+                .text(&v.id)
+                .raw("?tab=access\">Job access</a>.</p>");
+        }
+        self.allowed(h, vk_hub_proto::registry::ALLOW_FLAT);
+        h.raw("</div>");
+    }
+}
+
+/// The shortest interval between scheduled gc runs the hub asks for, in seconds.
+const GC_EVERY_MIN: u64 = 600;
+
+/// GC retention and grace periods in days.
+fn windows(retention: u64, grace: u64) -> Html {
+    let mut h = Html::new();
+    h.raw("<label>Remove tags unused for <input type=\"number\" name=\"retention_days\" ")
+        .raw("min=\"1\" value=\"")
+        .text(retention.to_string())
+        .raw("\"> days</label><label>Free unused data after <input type=\"number\" ")
+        .raw("name=\"grace_days\" min=\"1\" value=\"")
+        .text(grace.to_string())
+        .raw("\"> days</label>");
+    h
+}
+
+/// Whether the registry has yet to apply the hub's latest desired state.
+fn pending(row: &RegistryRow) -> bool {
+    let applied = row.report.as_ref().and_then(|r| r.applied);
+    row.desired
+        .as_ref()
+        .is_some_and(|d| applied.is_none_or(|a| a < d.generation))
+}
+
+/// Compare the reported write mode with the hub's request. Writable is the default.
+fn writes_state(row: &RegistryRow) -> String {
+    let asked = row.desired.as_ref().and_then(|d| d.read_only);
+    let mode = |read_only: bool| if read_only { "read-only" } else { "writable" };
+    let Some(r) = &row.report else {
+        return match asked {
+            Some(a) => format!("Not reported yet. The hub asked for {}.", mode(a)),
+            None => "Not reported yet".to_string(),
+        };
+    };
+    let now = if r.read_only { "Read-only" } else { "Writable" };
+    let wanted = asked == Some(true);
+    if pending(row) {
+        // A pending request cannot explain the reported mode.
+        return match asked {
+            Some(_) if wanted != r.read_only => format!(
+                "{now}. The hub asked for {}; the registry hasn't applied it yet.",
+                mode(wanted)
+            ),
+            _ => now.to_string(),
+        };
+    }
+    if (r.refused.iter()).any(|f| f == vk_hub_proto::registry::ALLOW_READ_ONLY) {
+        return format!("{now}. The registry refused the hub's request for read-only.");
+    }
+    match asked {
+        Some(a) if a == r.read_only => format!("{now}, set from the hub"),
+        None if !r.read_only => now.to_string(),
+        _ => format!("{now}, though the hub asked for {}", mode(wanted)),
+    }
+}
+
+/// The gc schedule the registry reports running, and how it relates to the hub's request.
+fn gc_state(h: &mut Html, row: &RegistryRow) {
+    let asked = row.desired.as_ref().and_then(|d| d.gc);
+    h.raw("<p class=\"now\">");
+    let Some(r) = &row.report else {
+        h.raw("Not reported yet</p>");
+        if let Some(gc) = asked {
+            h.raw("<p class=\"sub\">The hub asked for: ")
+                .text(policy_text(gc))
+                .raw("</p>");
+        }
+        return;
+    };
+    match r.gc {
+        Some(gc) => h.text(policy_text(gc)),
+        None => h.raw("Not scheduled from the hub"),
+    };
+    h.raw("</p>");
+    if asked == r.gc {
+        return;
+    }
+    let refused = (r.refused.iter()).any(|f| f == vk_hub_proto::registry::ALLOW_GC);
+    if pending(row) {
+        h.raw("<p class=\"sub\">The registry hasn't applied the requested schedule yet.");
+    } else if refused {
+        h.raw("<p class=\"sub\">The registry refused the requested schedule. Its ")
+            .raw("<code>[hub] allow</code> doesn't list <code>gc</code>, or the schedule is ")
+            .raw("outside its config's limits.");
+    } else {
+        h.raw("<p class=\"sub\">The schedule shown differs from what the hub asked.");
+    }
+    match asked {
+        Some(gc) => h
+            .raw(" The hub asked for: ")
+            .text(policy_text(gc))
+            .raw(".</p>"),
+        None => h.raw(" The hub requested no schedule.</p>"),
+    };
+}
+
+/// The GC outcome, time and triggering command or schedule.
+fn last_gc_text(gc: &vk_hub_proto::registry::GcRun) -> String {
+    let mut text = match &gc.error {
+        Some(e) => format!("failed: {e}"),
+        None => format!(
+            "{}{} tags, {} manifests and {} blobs dropped, {} freed",
+            if gc.dry_run { "dry run: " } else { "" },
+            gc.tags_dropped,
+            gc.manifests_dropped,
+            gc.blobs_dropped,
+            pages::bytes(gc.bytes_freed)
+        ),
+    };
+    match &gc.command {
+        Some(c) => text.push_str(&format!(" (at {}, command {c})", crate::utc(gc.at))),
+        None => text.push_str(&format!(" (at {}, scheduled)", crate::utc(gc.at))),
+    }
+    if gc.blobs_leased > 0 {
+        text.push_str(&format!(
+            "; {} blobs kept because running builds read them",
+            gc.blobs_leased
+        ));
+    }
+    text
 }
 
 /// Registry updates in [`updates`], using the lookup, checks and command issuance of
@@ -971,10 +1278,9 @@ pub(super) fn see_other(location: &str) -> Response<Body> {
 
 fn flat_text(s: &FlatSetting) -> String {
     format!(
-        "files/{}: {}, evicting to {}%{}",
-        s.prefix,
+        "cap {}, evicts down to {}%{}",
         pages::bytes(s.cap),
-        s.evict_to_percent.unwrap_or(90),
+        s.evict_to_percent.unwrap_or(DEFAULT_EVICT_TO_PERCENT),
         if s.durable == Some(true) {
             ", durable"
         } else {
@@ -984,11 +1290,20 @@ fn flat_text(s: &FlatSetting) -> String {
 }
 
 fn policy_text(gc: GcPolicy) -> String {
+    let days = |n: u64| format!("{n} day{}", if n == 1 { "" } else { "s" });
+    let every = match gc.every_secs {
+        3600 => "Every hour".to_string(),
+        s if s.is_multiple_of(3600) => format!("Every {} hours", s / 3600),
+        s if s.is_multiple_of(60) => format!("Every {} minutes", s / 60),
+        s => format!(
+            "Every {}",
+            crate::human_duration(std::time::Duration::from_secs(s))
+        ),
+    };
     format!(
-        "every {}, retention {} days, grace {} days",
-        crate::human_duration(std::time::Duration::from_secs(gc.every_secs)),
-        gc.retention_days,
-        gc.grace_days
+        "{every}: removes tags unused for {}, and frees unused data {} after its last use",
+        days(gc.retention_days),
+        days(gc.grace_days)
     )
 }
 
@@ -1018,7 +1333,7 @@ pub(super) fn delete_form(
             .text(back)
             .raw("\">");
     }
-    h.raw("<button class=\"danger\">")
+    h.raw("<button class=\"danger small\">")
         .text(label)
         .raw("</button></form>");
 }
@@ -1473,18 +1788,37 @@ fn act(form: &[(String, String)]) -> Result<Act, &'static str> {
         }),
         "gc-off" => Act::Schedule(None),
         "gc-schedule" => {
-            let (Some(hours), Some(retention_days), Some(grace_days)) = (
-                number("every_hours"),
-                number("retention_days"),
-                number("grace_days"),
-            ) else {
+            // A form from before minutes were offered sends `every_hours`.
+            let (every, unit) = match field(form, "every_hours") {
+                Some(_) => (number("every_hours"), Some(3600)),
+                None => (
+                    number("every"),
+                    match field(form, "every_unit") {
+                        Some("hours") => Some(3600),
+                        Some("minutes") => Some(60),
+                        Some("seconds") => Some(1),
+                        _ => None,
+                    },
+                ),
+            };
+            let Some(unit) = unit else {
+                return Err("Refused. Choose hours, minutes or seconds for the gc interval.");
+            };
+            let (Some(every), Some(retention_days), Some(grace_days)) =
+                (every, number("retention_days"), number("grace_days"))
+            else {
                 return Err(
                     "Refused. The interval, retention and grace must be whole numbers of \
                      at least 1.",
                 );
             };
+            let every_secs = match every.checked_mul(unit) {
+                Some(secs) if secs >= GC_EVERY_MIN => secs,
+                Some(_) => return Err("Refused. Run gc at most every 10 minutes."),
+                None => return Err("Refused. The interval is too long."),
+            };
             Act::Schedule(Some(GcPolicy {
-                every_secs: hours.saturating_mul(3600),
+                every_secs,
                 retention_days,
                 grace_days,
             }))

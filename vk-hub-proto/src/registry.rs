@@ -393,6 +393,9 @@ pub struct Usage {
     /// this field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repos_truncated: bool,
+    /// Saved desired-state generation at the start of the usage count. Older registries omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<u64>,
     /// Usage by flat store prefix, the config's and the hub's, excluded from the totals above.
     /// At most [`MAX_NAMES`] entries. Older registries omit this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -442,13 +445,23 @@ impl Usage {
     }
 }
 
-/// Object count, size and cap for a prefix below `files/`. Both sizes are in bytes.
+/// Object count, size and settings for a prefix below `files/`. Both sizes are in bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlatUsage {
     pub prefix: String,
     pub objects: u64,
     pub bytes: u64,
     pub cap: u64,
+    /// Bound eviction target, as [`FlatSetting::evict_to_percent`]. Older registries omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evict_to_percent: Option<u8>,
+    /// Whether the store is bound durable. Older registries omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable: Option<bool>,
+    /// True for a binding from the registry's config, false for a hub binding.
+    /// Older registries omit this field, leaving the binding source unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -576,13 +589,16 @@ pub struct FlatSetting {
     pub prefix: String,
     /// The store's size cap in bytes.
     pub cap: u64,
-    /// Evict down to this percentage of the cap; the registry's default (90) when `None`.
+    /// Evict down to this percentage of the cap; [`DEFAULT_EVICT_TO_PERCENT`] when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evict_to_percent: Option<u8>,
     /// Sync each object before acknowledging it; off when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable: Option<bool>,
 }
+
+/// The eviction target a registry applies when [`FlatSetting::evict_to_percent`] is `None`.
+pub const DEFAULT_EVICT_TO_PERCENT: u8 = 90;
 
 /// The most flat store bindings [`DesiredState::flat`] holds.
 pub const MAX_FLAT: usize = 64;
@@ -1215,6 +1231,7 @@ mod tests {
                     },
                 ],
                 repos_truncated: true,
+                applied: None,
                 flat: vec![],
                 flat_unreadable: None,
                 flat_more: false,
@@ -1224,11 +1241,30 @@ mod tests {
         pinned(
             &RegistryMsg::Usage(Usage {
                 at: 7,
+                applied: Some(3),
                 flat: vec![FlatUsage {
                     prefix: "sccache".into(),
                     objects: 2,
                     bytes: 30,
                     cap: 100,
+                    evict_to_percent: Some(90),
+                    durable: Some(false),
+                    config: Some(true),
+                }],
+                ..Usage::default()
+            }),
+            r#"{"type":"usage","at":7,"blobs":0,"stored_bytes":0,"referenced_bytes":0,"tags":0,"manifests":0,"applied":3,"flat":[{"prefix":"sccache","objects":2,"bytes":30,"cap":100,"evict_to_percent":90,"durable":false,"config":true}]}"#,
+        );
+        // 0.121.0 says nothing of who bound a store.
+        pinned(
+            &RegistryMsg::Usage(Usage {
+                at: 7,
+                flat: vec![FlatUsage {
+                    prefix: "sccache".into(),
+                    objects: 2,
+                    bytes: 30,
+                    cap: 100,
+                    ..FlatUsage::default()
                 }],
                 ..Usage::default()
             }),

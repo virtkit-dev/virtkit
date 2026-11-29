@@ -1055,14 +1055,18 @@ impl Link {
     /// Count the store again, as `vk-registry status` does.
     async fn refresh_usage(&self) {
         let store = self.state.store.clone();
+        // Sample the saved generation before counting. Flat bindings may still be changing.
+        let applied = self.persisted().applied.as_ref().map(|d| d.generation);
+        let own = self.ctx.flat.clone();
         match tokio::task::spawn_blocking(move || {
             store
                 .stats()
-                .map(|stats| usage_of(&stats, store.flat().usage()))
+                .map(|stats| usage_of(&stats, store.flat().usage(), &own))
         })
         .await
         {
             Ok(Ok(mut usage)) => {
+                usage.applied = applied;
                 let mut last = self.usage.lock().unwrap_or_else(|e| e.into_inner());
                 let at_ms = count_ms(now_ms(), last.as_ref().and_then(|u| u.at_ms));
                 (usage.at, usage.at_ms) = (at_ms / 1000, Some(at_ms));
@@ -1304,7 +1308,12 @@ fn evict_flat(store: &crate::Store) -> (u64, Vec<String>) {
     (freed, errors)
 }
 
-fn usage_of(s: &crate::StoreStats, flat: Vec<crate::flat::AreaUsage>) -> Usage {
+/// Build the hub's usage report. `own` lists flat stores bound by the registry's config.
+fn usage_of(
+    s: &crate::StoreStats,
+    flat: Vec<crate::flat::AreaUsage>,
+    own: &[crate::flat::FlatBinding],
+) -> Usage {
     let mut repos: Vec<_> = s
         .repos
         .iter()
@@ -1328,10 +1337,13 @@ fn usage_of(s: &crate::StoreStats, flat: Vec<crate::flat::AreaUsage>) -> Usage {
             Ok(u) => {
                 let u = u.unwrap_or_default();
                 Some(vk_hub_proto::registry::FlatUsage {
+                    config: Some(own.iter().any(|o| o.prefix == a.prefix)),
                     prefix: a.prefix,
                     objects: u.objects,
                     bytes: u.bytes,
                     cap: a.cap,
+                    evict_to_percent: Some((a.evict_to * 100.0).round() as u8),
+                    durable: Some(a.durable),
                 })
             }
             Err(e) => {
@@ -1353,6 +1365,8 @@ fn usage_of(s: &crate::StoreStats, flat: Vec<crate::flat::AreaUsage>) -> Usage {
         manifests: s.total_manifests as u64,
         repos,
         repos_truncated,
+        // The caller supplies the generation sampled before the count.
+        applied: None,
         flat,
         flat_unreadable,
         flat_more,
@@ -1689,6 +1703,13 @@ mod tests {
         );
         other.sync().unwrap();
         assert!(!other.contains(b"a").unwrap());
+        link.apply_desired(DesiredState {
+            generation: 5,
+            ..DesiredState::default()
+        })
+        .unwrap();
+        link.refresh_usage().await;
+        assert_eq!(link.usage().unwrap().applied, Some(5));
         // A redelivered delete is answered after a report carrying its counts.
         let (report, ack) = link.journaled("repo").unwrap();
         assert_eq!(ack.outcome, Outcome::Done);
@@ -1795,7 +1816,7 @@ mod tests {
             repos: vec![repo("a", 0, 1, 2), repo("b", 1, 1, 1)],
             ..crate::StoreStats::default()
         };
-        let u = usage_of(&stats, Vec::new());
+        let u = usage_of(&stats, Vec::new(), &[]);
         assert!(!u.repos_truncated);
         let a = u.repos.iter().find(|r| r.name == "a").unwrap();
         assert_eq!((a.tags, a.manifests, a.blobs), (0, Some(1), Some(2)));
@@ -1808,7 +1829,7 @@ mod tests {
                 .collect(),
             ..crate::StoreStats::default()
         };
-        let u = usage_of(&stats, Vec::new());
+        let u = usage_of(&stats, Vec::new(), &[]);
         assert!(!u.repos_truncated);
         assert_eq!(u.repos.len(), 1);
         assert_eq!(u.repos[0].name, "kept");
@@ -1818,9 +1839,38 @@ mod tests {
                 .collect(),
             ..crate::StoreStats::default()
         };
-        let u = usage_of(&stats, Vec::new());
+        let u = usage_of(&stats, Vec::new(), &[]);
         assert!(u.repos_truncated);
         assert_eq!(u.repos.len(), MAX_REPOS);
+    }
+
+    /// Each flat store is counted with the settings it is bound with, and whose binding it is.
+    #[test]
+    fn usage_names_each_flat_store_s_settings_and_binding() {
+        use crate::flat::{AreaUsage, FlatBinding};
+        let area = |prefix: &str, evict_to, durable| AreaUsage {
+            prefix: prefix.into(),
+            cap: 9,
+            evict_to,
+            durable,
+            usage: Ok(None),
+        };
+        let own = [FlatBinding::new("own", 9)];
+        let u = usage_of(
+            &crate::StoreStats::default(),
+            vec![area("own", 0.9, false), area("hub", 0.75, true)],
+            &own,
+        );
+        let settings: Vec<_> = (u.flat.iter())
+            .map(|f| (f.prefix.as_str(), f.evict_to_percent, f.durable, f.config))
+            .collect();
+        assert_eq!(
+            settings,
+            [
+                ("own", Some(90), Some(false), Some(true)),
+                ("hub", Some(75), Some(true), Some(false))
+            ]
+        );
     }
 
     #[test]
@@ -1838,6 +1888,8 @@ mod tests {
         let area = |prefix: &str, ok: bool| crate::flat::AreaUsage {
             prefix: prefix.into(),
             cap: 10,
+            evict_to: 0.9,
+            durable: false,
             usage: match ok {
                 true => Ok(Some(crate::flatstore::Usage {
                     objects: 1,
@@ -1847,15 +1899,15 @@ mod tests {
             },
         };
         let stats = crate::StoreStats::default();
-        let whole = usage_of(&stats, vec![area("a", true), area("b", true)]);
+        let whole = usage_of(&stats, vec![area("a", true), area("b", true)], &[]);
         assert_eq!((whole.flat.len(), whole.flat_complete()), (2, true));
-        let failed = usage_of(&stats, vec![area("a", true), area("b", false)]);
+        let failed = usage_of(&stats, vec![area("a", true), area("b", false)], &[]);
         let flags = (failed.flat_unreadable, failed.flat_more);
         assert_eq!((failed.flat.len(), flags), (1, (Some(true), false)));
         let many = (0..=MAX_NAMES)
             .map(|i| area(&i.to_string(), true))
             .collect();
-        let many = usage_of(&stats, many);
+        let many = usage_of(&stats, many, &[]);
         let flags = (many.flat_unreadable, many.flat_more);
         assert_eq!((many.flat.len(), flags), (MAX_NAMES, (Some(false), true)));
     }

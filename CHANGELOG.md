@@ -44,6 +44,9 @@ All notable changes to virtkit will be documented in this file.
   Expand a row to see which repositories contribute to its tag count and referenced size.
   The page hides confirmed-empty repositories. Operators can delete the listed members
   of a group in one command after confirming their names.
+- The registry Overview shows write mode, GC schedules and flat stores alongside hub requests,
+  and the running version beside updates. Operators can schedule GC in minutes or hours or
+  run it once without changing the schedule.
 
 ### Fixed
 

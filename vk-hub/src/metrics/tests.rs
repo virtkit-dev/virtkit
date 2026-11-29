@@ -352,6 +352,7 @@ fn registry_reports() -> (
                 objects: 4,
                 bytes: 50,
                 cap: 100,
+                ..reg::FlatUsage::default()
             }],
             flat_unreadable: Some(false),
             ..reg::Usage::default()
