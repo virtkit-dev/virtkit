@@ -123,6 +123,7 @@ pub(super) fn event_name(event: &str) -> Option<&'static str> {
         super::egress::EVENT => Some(super::egress::EVENT),
         super::lanes::EVENT => Some(super::lanes::EVENT),
         super::utilization::EVENT => Some(super::utilization::EVENT),
+        super::storage::EVENT => Some(super::storage::EVENT),
         _ if job_event(event).is_some() => Some(job_output::RECORD),
         _ if super::registries::event_id(event).is_some() => Some(super::registries::EVENT),
         _ => event
@@ -209,6 +210,14 @@ pub(super) fn source(
                         steer_token(auth).map(str::to_string),
                     ),
                 ),
+            });
+        }
+        super::storage::EVENT => {
+            let range = super::storage::stream_range(query)?;
+            return Some(Source::Own {
+                name: super::storage::EVENT,
+                changes: hub.subscribe(),
+                render: counted(hub, super::storage::live_render(hub, range)),
             });
         }
         "nodes" => {
@@ -409,6 +418,9 @@ pub(super) async fn get(
         return super::settings::get(auth, ui).await.map(Some);
     }
     if path == super::registries::PATH {
+        if let Some(to) = super::storage::moved(query) {
+            return Ok(Some(moved_permanently(&to)));
+        }
         return super::registries::list(auth, ui).await.map(Some);
     }
     if let Some(id) = super::registries::detail_target(path) {
@@ -434,9 +446,14 @@ pub(super) async fn get(
         return Ok(Some(super::utilization::grafana()));
     }
     if path == super::utilization::PATH {
-        return super::utilization::get(query, auth, &ui.hub)
-            .await
-            .map(Some);
+        return match super::utilization::Board::of(query) {
+            Some(super::utilization::Board::Compute) => {
+                super::utilization::get(query, auth, &ui.hub).await
+            }
+            Some(super::utilization::Board::Storage) => super::storage::get(query, auth, ui).await,
+            None => Ok(super::message(StatusCode::NOT_FOUND, "No such view.")),
+        }
+        .map(Some);
     }
     if let Some(id) = super::relays::add_runner_target(path) {
         return super::relays::add_runner_page(id, auth, ui).await.map(Some);

@@ -89,6 +89,7 @@ mod registries;
 mod relays;
 mod settings;
 mod sse;
+mod storage;
 mod target;
 mod tools;
 mod updates;

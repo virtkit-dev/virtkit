@@ -78,6 +78,14 @@ pub(crate) type Sizing = Arc<Sizes>;
 /// How many ranges read are kept at most.
 const RANGES: usize = 64;
 
+/// The registries, tier length, and the range's start and end in minutes
+/// ([`History::stores`]).
+type StoresKey = (Vec<String>, u32, u32, u32);
+
+/// What [`History::stores`] read: each registry's buckets over the range, with their start
+/// and length in minutes, for each registry asked of in turn.
+pub(crate) type Stores = Arc<Vec<Vec<(u32, u32, Bucket)>>>;
+
 /// A pool, or the whole fleet, the tier length read, the grid summed on and the minute read
 /// until.
 type FleetKey = (Option<String>, u32, fleet::Grid, u32);
@@ -93,13 +101,21 @@ pub(crate) struct History {
     fleets: Mutex<HashMap<FleetKey, (u64, Arc<fleet::Fleet>)>>,
     /// What [`History::sizing`] last summed, by its arguments, and the file's writes then.
     sizings: Mutex<HashMap<SizingKey, (u64, Sizing)>>,
+    /// What [`History::stores`] last read, by its arguments, and the file's writes then.
+    stores: Mutex<HashMap<StoresKey, (u64, Stores)>>,
     open: Mutex<Open>,
+    /// The store buckets of the minutes closed and queued but not written yet, by minute, so
+    /// [`History::open_stores`] still has them. Locked after `open` when both are.
+    closing: Arc<Mutex<Closing>>,
     queue: SyncSender<Batch>,
     /// The hosts whose history was purged: their rows are written no more, whenever their
     /// minutes were closed. Held across each write and each purge, so neither overtakes the
     /// other.
     purged: Arc<Mutex<HashSet<Source>>>,
 }
+
+/// Store buckets by minute and host, as they closed.
+type Closing = BTreeMap<u32, Vec<(Source, Bucket)>>;
 
 /// The minutes not yet closed.
 struct Open {
@@ -259,11 +275,12 @@ impl History {
         }
         let (history, batches) = History::queued(store, now_ms, QUEUE)?;
         let (store, purged) = (history.store.clone(), history.purged.clone());
+        let closing = history.closing.clone();
         std::thread::Builder::new()
             .name("vk-hub-history".into())
             .spawn(move || {
                 for batch in batches {
-                    if let Err(e) = write(&store, &purged, batch) {
+                    if let Err(e) = write(&store, &purged, &closing, batch) {
                         eprintln!("vk-hub: warning: writing the usage history: {e:#}");
                     }
                 }
@@ -281,6 +298,8 @@ impl History {
             ranges: Mutex::default(),
             fleets: Mutex::default(),
             sizings: Mutex::default(),
+            stores: Mutex::default(),
+            closing: Arc::default(),
             open: Mutex::new(Open {
                 hosts: HashMap::new(),
                 first,
@@ -554,9 +573,14 @@ impl History {
             if end <= open.first {
                 return;
             }
+            let mut closing = lock_closing(&self.closing);
             for (source, host) in &mut open.hosts {
                 let later = host.buckets.split_off(&end);
                 for (minute, bucket) in std::mem::replace(&mut host.buckets, later) {
+                    if bucket.storage.is_some() {
+                        let held = closing.entry(minute).or_default();
+                        held.push((source.clone(), bucket.clone()));
+                    }
                     closed
                         .entry(minute)
                         .or_default()
@@ -568,6 +592,7 @@ impl History {
                 let live = |e: Option<u64>| e.is_some_and(|e| e.saturating_add(grace) >= now_ms);
                 !n.buckets.is_empty() || live(n.end) || live(n.storage_end)
             });
+            drop(closing);
             open.first = end;
             let later = open.waits.split_off(&end);
             let waits = std::mem::replace(&mut open.waits, later);
@@ -616,7 +641,13 @@ impl History {
         let mut open = self.lock();
         let mut warnings = Vec::new();
         for batch in batches {
-            match self.queue.try_send(batch) {
+            let minute = batch.minute;
+            let sent = self.queue.try_send(batch);
+            if sent.is_err() {
+                // Never written: a gap, as it will read once the minute is on file.
+                lock_closing(&self.closing).remove(&minute);
+            }
+            match sent {
                 Ok(()) => open.dropping = false,
                 Err(TrySendError::Full(batch)) => {
                     if !open.dropping {
@@ -744,6 +775,37 @@ impl History {
         Ok(sizes)
     }
 
+    /// Read each registry's [`Store::range`]. One cache entry covers all requested
+    /// registries and can serve multiple viewers until the file changes.
+    pub(crate) fn stores(
+        &self,
+        ids: &[String],
+        tier: &store::Tier,
+        from: u32,
+        to: u32,
+    ) -> Result<Stores> {
+        let writes = self.store.writes();
+        let key = (ids.to_vec(), tier.minutes, from, to);
+        let lock = || self.stores.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((w, stored)) = lock().get(&key)
+            && *w == writes
+        {
+            return Ok(stored.clone());
+        }
+        let mut stored = Vec::with_capacity(ids.len());
+        for id in ids {
+            stored.push(self.store.range(&Source::registry(id), tier, from, to)?);
+        }
+        let stored = Arc::new(stored);
+        let mut stores = lock();
+        stores.retain(|_, (w, _)| *w == writes);
+        if stores.len() >= RANGES {
+            stores.clear();
+        }
+        stores.insert(key, (writes, stored.clone()));
+        Ok(stored)
+    }
+
     /// [`History::open`]'s buckets.
     #[cfg(test)]
     pub(crate) fn open_rows(
@@ -796,6 +858,40 @@ impl History {
         }
     }
 
+    /// Snapshot each source's unwritten store buckets in minute order, closing open buckets
+    /// in the copy. The returned cutoff is the first minute the snapshot may cover. All
+    /// earlier minutes are on file or permanently missing.
+    pub(crate) fn open_stores(&self, sources: &[Source]) -> (u32, Vec<Vec<(u32, Bucket)>>) {
+        let open = self.lock();
+        let closing = lock_closing(&self.closing);
+        let from = closing
+            .keys()
+            .next()
+            .map_or(open.first, |m| open.first.min(*m));
+        let buckets = (sources.iter())
+            .map(|source| {
+                let closed = (closing.iter()).flat_map(|(m, held)| {
+                    (held.iter())
+                        .filter(|(s, _)| s == source)
+                        .map(move |(_, b)| (*m, b))
+                });
+                let open = (open.hosts.get(source).into_iter())
+                    .flat_map(|h| h.buckets.iter())
+                    .filter(|(_, b)| b.storage.is_some())
+                    .map(|(m, b)| (*m, b));
+                closed
+                    .chain(open)
+                    .map(|(m, b)| {
+                        let mut b = b.clone();
+                        b.close_minute();
+                        (m, b)
+                    })
+                    .collect()
+            })
+            .collect();
+        (from, buckets)
+    }
+
     /// The waits since the hub started, as counted so far.
     pub(crate) fn wait_totals(&self) -> waits::Totals {
         self.lock().totals.clone()
@@ -833,6 +929,9 @@ impl History {
         purged.insert(source.clone());
         let mut open = self.lock();
         let open_too = open.hosts.remove(source).is_some();
+        for held in lock_closing(&self.closing).values_mut() {
+            held.retain(|(s, _)| s != source);
+        }
         if let Some(node_id) = source.node_id() {
             for enrolled in open.standings.values_mut() {
                 enrolled.remove(node_id);
@@ -848,7 +947,7 @@ impl History {
     /// Write `batch` as the thread writing the file does.
     #[cfg(test)]
     pub(crate) fn write(&self, batch: Batch) -> Result<()> {
-        write(&self.store, &self.purged, batch)
+        write(&self.store, &self.purged, &self.closing, batch)
     }
 
     /// The first minute since the epoch still open: those before it are closed.
@@ -870,14 +969,29 @@ fn kind<'a>(waits: &'a mut BTreeMap<u32, Waits>, minute: u32, work: &Work) -> &'
         .kind(work.request)
 }
 
-/// Exclude purged hosts' usage and job rows from the batch.
-fn write(store: &Store, purged: &Mutex<HashSet<Source>>, mut batch: Batch) -> Result<()> {
+/// Write `batch` without rows or jobs from purged hosts. On success or failure, discard
+/// closing buckets through the batch's minute.
+fn write(
+    store: &Store,
+    purged: &Mutex<HashSet<Source>>,
+    closing: &Mutex<Closing>,
+    mut batch: Batch,
+) -> Result<()> {
     let purged = lock(purged);
     batch.rows.retain(|(source, _)| !purged.contains(source));
     batch
         .jobs
         .retain(|(id, _)| !purged.contains(&Source::node(id)));
-    store.write(&batch)
+    let written = store.write(&batch);
+    let mut closing = lock_closing(closing);
+    let later = closing.split_off(&batch.minute.saturating_add(1));
+    *closing = later;
+    written
+}
+
+/// Recover the buffered buckets if a previous holder panicked.
+fn lock_closing(closing: &Mutex<Closing>) -> std::sync::MutexGuard<'_, Closing> {
+    closing.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A panic while it was held leaves the set as it was or with one more host, so poisoning is

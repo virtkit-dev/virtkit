@@ -107,7 +107,7 @@ pub use registries::{
     FlatEdit, RegistryChange, RegistryCommandRow, RegistryEnrollment, RegistryRow, RegistryWrite,
     normalize_registry_url, operation_name as registry_operation_name,
 };
-pub use registry_history::StoreCount;
+pub use registry_history::{DayBefore, StoreCount, rank as report_rank};
 pub use relay_commands::{RelayCommandRow, relay_operation_name};
 pub use relays::{PendingGitlab, RelayEnrollment, RelayRow, RelayWrite};
 pub use settings::{

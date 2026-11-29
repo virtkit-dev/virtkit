@@ -8,7 +8,8 @@
 # 4. Each node's Usage page charts its CPU, memory and network over the last hour, and the
 #    disk under a node service's job storage.
 # 5. Once a minute has closed, its 24h range charts the node's usage history.
-# 6. The Fleet dashboard charts both nodes over 24h and ranks them.
+# 6. The Fleet dashboard charts both nodes over 24h and ranks them, and switches between its
+#    Compute and Storage views over the same range.
 # 7. The Fleet dashboard shows waits by lane when no node can take a request.
 # 8. A CI job run on the host's node is listed under the page's job sizing once it ends.
 # 9. A key of scope metrics scrapes both nodes' metrics and the placement waits; others may
@@ -118,7 +119,9 @@ utilized() {
   local page p
   page=$(hub_ui "/dashboard?range=24h") || return 1
   for p in '<span class="k">CPU busy</span><span class="v">' 'online <b>' \
-    "href=\"/node/$kvm?tab=usage&amp;range=24h\"" "href=\"/node/$n1?tab=usage&amp;range=24h\""; do
+    "href=\"/node/$kvm?tab=usage&amp;range=24h\"" "href=\"/node/$n1?tab=usage&amp;range=24h\"" \
+    '<a href="/dashboard?range=24h" aria-current="page">Compute</a>' \
+    '<a href="/dashboard?view=storage&amp;range=24h">Storage</a>'; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
@@ -128,6 +131,9 @@ wait_for 60 utilized || {
 }
 hub_ui "/dashboard?range=24h" | grep -o '<span class="[kv]">[^<]*' | sed 's/<span class="[kv]">//' |
   paste - - | sed 's/^/fleet 24h: /'
+page=$(hub_ui "/dashboard?view=storage&range=24h") || fail "the Storage dashboard does not load"
+grep -qF '<a href="/dashboard?view=storage&amp;range=24h" aria-current="page">Storage</a>' <<<"$page" ||
+  fail "the Fleet dashboard does not switch to its Storage view over the same range"
 
 echo "== a request for room in a pool no node is in waits, and the page shows it =="
 # The key goes in a header file, off the command line.

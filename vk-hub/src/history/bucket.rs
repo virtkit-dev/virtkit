@@ -196,6 +196,11 @@ impl Storage {
                 || u64::from(connections) * u64::from(self.peak_limit)
                     > u64::from(self.peak_connections) * u64::from(limit))
     }
+
+    /// The share of its limit open at the peak, if any sample had a limit.
+    pub(crate) fn peak_occupancy(&self) -> Option<f64> {
+        (self.peak_limit > 0).then(|| ratio(self.peak_connections.into(), self.peak_limit.into()))
+    }
 }
 
 /// The basis points `share` makes.

@@ -1,4 +1,7 @@
-//! Fleet → *Dashboard* at [`PATH`]: the fleet's CPU, memory, job storage, network and jobs
+//! Fleet → *Dashboard* at [`PATH`], in views a [`Board`] names: *Compute*, the default, and
+//! *Storage* ([`super::storage`]).
+//!
+//! *Compute* charts the fleet's CPU, memory, job storage, network and jobs
 //! over a [`Range`], or a pool's, as the node *Usage* tab charts a node's
 //! ([`crate::history::fleet`]), with how much of the enrolled nodes' time was reported, and
 //! how long work that could go there waited to be placed, and why
@@ -34,6 +37,77 @@ pub(super) const GRAFANA_PATH: &str = "/dashboard/grafana-dashboard.json";
 pub(super) const GRAFANA: &str = include_str!("../../grafana/fleet-dashboard.json");
 
 const OLD_PATH: &str = "/utilization";
+
+/// A view of the dashboard, as its `view` query value names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Board {
+    /// The nodes' usage, and how long work waited for them.
+    #[default]
+    Compute,
+    /// The registries' stores and load.
+    Storage,
+}
+
+impl Board {
+    const ALL: [Board; 2] = [Board::Compute, Board::Storage];
+
+    fn param(self) -> &'static str {
+        match self {
+            Board::Compute => "compute",
+            Board::Storage => "storage",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Board::Compute => "Compute",
+            Board::Storage => "Storage",
+        }
+    }
+
+    /// A missing `view` selects the default. An unknown value returns `None`.
+    pub(super) fn of(query: Option<&str>) -> Option<Board> {
+        let form = decode_form(query.unwrap_or("").as_bytes());
+        match field(&form, "view") {
+            None => Some(Board::default()),
+            Some(v) => Board::ALL.into_iter().find(|b| b.param() == v),
+        }
+    }
+
+    /// Its address over `range`, the defaults left out.
+    pub(super) fn href(self, range: Range) -> String {
+        let mut parts = Vec::new();
+        if self != Board::default() {
+            parts.push(format!("view={}", self.param()));
+        }
+        if range != Range::Hour {
+            parts.push(format!("range={}", range.param()));
+        }
+        match parts.join("&") {
+            q if q.is_empty() => PATH.to_string(),
+            q => format!("{PATH}?{q}"),
+        }
+    }
+}
+
+/// Link to each view of the dashboard over `range`, marking `here` as current.
+pub(super) fn boards(h: &mut Html, here: Board, range: Range) {
+    h.raw("<nav class=\"tabs\" aria-label=\"Dashboard views\">");
+    for b in Board::ALL {
+        h.raw("<a href=\"")
+            .text(b.href(range))
+            .raw("\"")
+            .raw(if b == here {
+                " aria-current=\"page\""
+            } else {
+                ""
+            })
+            .raw(">")
+            .raw(b.label())
+            .raw("</a>");
+    }
+    h.raw("</nav>");
+}
 
 /// What the page shows: a range, a pool or the whole fleet, and the nodes' order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,6 +409,7 @@ pub(super) async fn get(
     let operator = csrf.is_some();
     let view = blocking(move || View::read(&hub, query, operator)).await?;
     let mut main = Html::new();
+    boards(&mut main, Board::Compute, view.query.range);
     if operator {
         // Outside the live fragment, so an update never clears what an action said.
         main.raw("<div id=\"flash\"></div>");

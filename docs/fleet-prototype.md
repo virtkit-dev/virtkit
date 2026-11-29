@@ -1783,7 +1783,8 @@ or `ui_tls_key` without `ui_addr` is an error. An `[oidc]` table adds sign-in th
 provider (see [Signing in](#signing-in)).
 
 The UI's top bar has six sections, each opening on its first tab, the current section's tabs in a
-row below: *Fleet* (*Dashboard*, the fleet's usage over time; *Compute*, the nodes table, at
+row below: *Fleet* (*Dashboard*, the fleet's usage over time, its nodes' in a *Compute* view and
+its registries' in a *Storage* one; *Compute*, the nodes table, at
 `/`; *Storage*, the registries; *Updates*, releases
 and the versions running; *Media*, install media; *Rollouts*, every rollout; *Settings*, the
 hub's settings for its nodes), *GitLab* (*Overview*, the servers and
@@ -1793,7 +1794,8 @@ A section's link counts what waits in its tabs, each tab its own. Connections' f
 addresses, `/clients[?tab=other]`, `/clients/capacity`, `/clients/tenants/<name>` and
 `/clients/projects/<instance>/<ID>`, redirect to their pages, as do `/capacity` and
 `/capacity/tenants/<name>` to *Lanes* and `/relays` to `/gitlab#adapters`. Both `/utilization`
-and `/utilization/grafana-dashboard.json` redirect to their counterparts under `/dashboard`.
+and `/utilization/grafana-dashboard.json` redirect to their counterparts under `/dashboard`, and
+`/registries?tab=dashboard[&range=…]` to the *Storage* view.
 
 A button or form the pages post through htmx that the hub does not answer — the connection
 refused or cut while the hub restarts or hands over to a release, or a 502, 503 or 504 from a
@@ -1868,8 +1870,9 @@ the busiest minute, the most memory in use and the most jobs waiting; disk and N
 the busiest minute and the drops and errors over the range, and 30d gives the p95 of the
 quarter-hour CPU means. A period with nothing recorded is a gap. 
 
-Fleet → *Dashboard* (`/dashboard[?range=…&pool=…]`) updates live over `/events/dashboard`
-with the same query. It charts CPU, memory, job storage, network throughput, and running and
+Fleet → *Dashboard* opens on its *Compute* view; `view=storage` picks its *Storage* view, and
+switching keeps the range. *Compute* (`/dashboard[?range=…&pool=…]`) updates live over
+`/events/dashboard` with the same query. It charts CPU, memory, job storage, network throughput, and running and
 waiting jobs
 for the fleet or one pool, over the same ranges, each chart with the share of the enrolled nodes'
 time reported. CPU utilization is the share of the CPU time reported that was busy, so a node
@@ -1884,6 +1887,32 @@ ranks the enrolled nodes in the pool now or in it during the range (`&sort=busy`
 range; nodes that reported under half their time, or nothing, come last. A removed node's usage
 still counts in the figures until it expires; operators can pick one listed below and, after a
 question, purge its usage history (`POST /dashboard`, `op=purge`, audited).
+
+*Storage* (`/dashboard?view=storage[&range=…]`) updates live over `/events/storage[?range=…]`.
+The tiles count connected registries with recent heartbeats and show the least free space
+and highest connection load among them, using percentages when available. For each registry,
+even offline, the storage change compares its latest count with its last count at least a
+day earlier. The tile shows the oldest baseline and labels the change “over 24 h” when
+the difference between each pair's whole-second timestamps is at most 25 hours. If some registries with counts lack a baseline, the
+tile shows how many contributed. If counts exist but none has a baseline, it says whether
+earlier counts exist. The change includes image blobs and flat stores, with a breakdown if
+any compared flat store held bytes. If either count lacks a flat-store total, the tile flags
+the omission and compares only image blobs for that registry. If no count has a baseline,
+the tile flags missing totals in the latest counts. Only registries from this release onward
+can report that they counted every flat store, as required for a total. Another tile shows
+the latest non-dry gc.
+
+Each registry has charts for free space, blob storage, connections, uploads, locks and bytes
+freed by gc. Gaps indicate missing measurements, a missing flat-store total among them; the
+stored-blob line breaks where counts are more than 20 minutes apart, or a point's width when
+longer. The hub records each count and each gc run other than a dry run once, as it receives
+them. A registry holds its last eight such runs, and up to eight counts not yet sent, while it
+is disconnected; past that, the oldest are lost. The hub ranks retained counts when it reads
+them: the newest count no more than five minutes ahead of the hub clock, or the newest count
+if all are further ahead. The dashboard and registry page use the same latest count. The
+registry page lists its repositories and flat stores while their details are available. The hub prunes history when the database opens and hourly thereafter.
+It keeps one count per quarter hour after two days, one per six hours after 30 days, and
+counts and gc runs for two years. A record stamped ahead of the hub clock ages from receipt.
 
 Beside the CPU chart, *Placement waits* stacks the job-minutes queued jobs waited in each
 period, by reason: the memory, vCPUs or job storage the nodes they could go to lacked (as the

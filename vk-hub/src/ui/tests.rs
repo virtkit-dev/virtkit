@@ -3289,6 +3289,263 @@ async fn the_dashboard_offers_its_grafana_dashboard() {
     assert_eq!(out.status, 401);
 }
 
+/// The Storage dashboard shows fleet totals and per-registry history and updates live.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_storage_dashboard_charts_each_registry_s_store() {
+    use crate::history::bucket::{Gauge, Storage};
+    use crate::history::{Batch, Bucket, History, Store};
+    use crate::store::RegistryWrite;
+    use vk_hub_proto::registry as reg;
+
+    const GIB: u64 = 1 << 30;
+    let now_ms = crate::history::now_ms();
+    let now = crate::history::minute_of(now_ms);
+    let store = Store::memory();
+    let source = |id: &str| crate::usage::Source::registry(id);
+    let db = Arc::new(Db::open_memory().unwrap());
+    let enrolling = Hub::new(db.clone(), None);
+    let id = crate::tests::tokens::url_registry(&enrolling, "https://reg.example.com", "k1");
+    let storage = Storage {
+        ms: 60_000,
+        free: Gauge {
+            ms: 60_000,
+            sum: 40 * 1024 * 60_000,
+        },
+        size: Gauge {
+            ms: 60_000,
+            sum: 100 * 1024 * 60_000,
+        },
+        least_free: 40 * GIB,
+        least_free_of: 100 * GIB,
+        connections: 3 * 60_000,
+        max_connections: 10 * 60_000,
+        uploads: 60_000,
+        locks: 2 * 60_000,
+        most_connections: 5,
+        most_uploads: 1,
+        most_locks: 2,
+        peak_connections: 5,
+        peak_limit: 10,
+    };
+    // Ten minutes of reports.
+    let rows: Vec<_> = (now - 30..now - 20)
+        .map(|m| {
+            let b = Bucket {
+                storage: Some(storage),
+                ..Bucket::default()
+            };
+            (m, b)
+        })
+        .collect();
+    for (minute, b) in rows {
+        let batch = Batch {
+            minute,
+            rows: vec![(source(&id), b)],
+            ..Batch::default()
+        };
+        store.write(&batch).unwrap();
+    }
+    let history = History::start(store, now_ms).unwrap();
+    let listener = crate::server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let hub = Arc::new(Hub::new(db, Some(origin.clone())).with_history(history));
+    tokio::spawn(serve(
+        listener,
+        None,
+        Arc::new(Ui::new(hub.clone(), &origin)),
+    ));
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let secs = crate::now_secs();
+    let count = |at, stored| {
+        RegistryWrite::Usage(reg::Usage {
+            at,
+            blobs: 4,
+            stored_bytes: stored * GIB,
+            referenced_bytes: GIB,
+            tags: 2,
+            manifests: 3,
+            flat_unreadable: Some(false),
+            ..Default::default()
+        })
+    };
+    // A count 25 hours ago, the latest 25 minutes ago, and a gc 22 minutes ago.
+    for write in [
+        RegistryWrite::Inventory(reg::Inventory {
+            hostname: "reg-1".into(),
+            store_size_bytes: 100 * GIB,
+            ..Default::default()
+        }),
+        RegistryWrite::Heartbeat(reg::Heartbeat {
+            connections: 3,
+            max_connections: 10,
+            uploads: 1,
+            locks: 2,
+            store_free_bytes: 40 * GIB,
+            ..Default::default()
+        }),
+        count(secs - 25 * 3600, 1),
+        count(secs - 25 * 60, 3),
+        RegistryWrite::Report(reg::Report {
+            last_gc: Some(reg::GcRun {
+                at: secs - 22 * 60,
+                bytes_freed: 512 << 20,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    ] {
+        hub.db.record_registry(&id, write, secs).unwrap();
+    }
+    let _session = hub.open_session(&id);
+
+    let list = get(addr, "/registries", Some(&cookie)).await;
+    assert!(
+        list.body
+            .contains("<a href=\"/dashboard?view=storage\">storage dashboard</a>"),
+        "{}",
+        list.body
+    );
+    assert!(!list.body.contains("Storage views"), "{}", list.body);
+    // The dashboard redirect preserves valid ranges and defaults to the last hour.
+    for (from, to) in [
+        ("/registries?tab=dashboard", "/dashboard?view=storage"),
+        (
+            "/registries?tab=dashboard&range=7d",
+            "/dashboard?view=storage&range=7d",
+        ),
+        (
+            "/registries?tab=dashboard&range=2d",
+            "/dashboard?view=storage",
+        ),
+    ] {
+        let reply = get(addr, from, Some(&cookie)).await;
+        assert_eq!(reply.status, 301, "{from}: {}", reply.body);
+        assert_eq!(reply.header("location"), Some(to), "{from}");
+    }
+    // Compute stays the default view, and each view links to the other over its range.
+    let compute = get(addr, "/dashboard?range=7d", Some(&cookie)).await;
+    assert!(
+        compute.body.contains(
+            "<nav class=\"tabs\" aria-label=\"Dashboard views\">\
+             <a href=\"/dashboard?range=7d\" aria-current=\"page\">Compute</a>\
+             <a href=\"/dashboard?view=storage&amp;range=7d\">Storage</a></nav>"
+        ),
+        "{}",
+        compute.body
+    );
+    assert_eq!(
+        get(addr, "/dashboard?view=bogus", Some(&cookie))
+            .await
+            .status,
+        404
+    );
+    let page = get(addr, "/dashboard?view=storage", Some(&cookie)).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    let tile = |k: &str, v: &str, s: &str| {
+        format!(
+            "<div class=\"tile\"><span class=\"k\">{k}</span><span class=\"v\">{v}</span>\
+             <span class=\"s\">{s}</span></div>"
+        )
+    };
+    for want in [
+        "<a href=\"/dashboard\" aria-current=\"page\">Dashboard</a>",
+        "<a href=\"/dashboard\">Compute</a>\
+         <a href=\"/dashboard?view=storage\" aria-current=\"page\">Storage</a>",
+        "sse-connect=\"/events/storage\"",
+        "<a href=\"/dashboard?view=storage&amp;range=7d\">7d</a>",
+        "<span class=\"k\">Registries reporting</span><span class=\"v\">1 / 1</span>",
+        &tile(
+            "Lowest free space",
+            "40 % free",
+            "40 GiB of 100 GiB on reg-1",
+        ),
+        &tile(
+            "Most connections",
+            "30 % of limit",
+            "3 / 10 on reg-1; 1 upload, 2 locks held",
+        ),
+        &tile(
+            "Stored, change over 24 h",
+            "+2 GiB",
+            "since 1d ago; 3 GiB at last count, 25m ago",
+        ),
+        &tile("Last gc", "22m ago", "freed 512 MiB on reg-1"),
+        &format!("<h3><a href=\"/registry/{id}\">reg-1</a></h3>"),
+        "<figcaption>Store free space (GiB)</figcaption>",
+        "free <b>40 GiB</b>",
+        "least free <b>40 GiB</b>",
+        "filesystem size <b>100 GiB</b>",
+        "40 % free now",
+        "<figcaption>Blobs stored (GiB)</figcaption>",
+        "stored <b>3 GiB</b>",
+        "referenced by tags <b>1 GiB</b>",
+        "4 blobs, 3 manifests and 2 tags at the last count, 25m ago.",
+        "A gap in a line means there are no measurements for that time.",
+        "<figcaption>Connections</figcaption>",
+        "open <b>3</b>",
+        "most open <b>5</b>",
+        "At the peak, 5 of 10 allowed connections were open (50 %).",
+        "<figcaption>Freed by gc (MiB)</figcaption>",
+        "1 gc run, 0 failed; 512 MiB freed.",
+        "freed <b>512 MiB</b>",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    // No flat store was counted.
+    assert!(!page.body.contains("flat stores"), "{}", page.body);
+    let week = get(addr, "/dashboard?view=storage&range=7d", Some(&cookie)).await;
+    assert_eq!(week.status, 200);
+    assert!(
+        week.body
+            .contains("sse-connect=\"/events/storage?range=7d\""),
+        "{}",
+        week.body
+    );
+    assert!(week.body.contains("<h2>Last 7 days</h2>"), "{}", week.body);
+    let wrong = get(addr, "/dashboard?view=storage&range=2d", Some(&cookie)).await;
+    assert_eq!(wrong.status, 404);
+
+    let mut live = Events::open(addr, "/events/storage", &cookie).await;
+    let first = live.next().await.unwrap();
+    assert!(first.starts_with("event: storage\ndata: "), "{first}");
+    assert!(first.contains("Store free space"), "{first}");
+
+    // A latest count that left flat stores out: its flat total is unknown, not smaller.
+    let partial = RegistryWrite::Usage(reg::Usage {
+        at: secs - 60,
+        stored_bytes: 3 * GIB,
+        flat: vec![reg::FlatUsage {
+            prefix: "sccache".into(),
+            objects: 1,
+            bytes: GIB,
+            cap: 10 * GIB,
+        }],
+        flat_unreadable: Some(true),
+        flat_more: true,
+        ..Default::default()
+    });
+    hub.db.record_registry(&id, partial, secs).unwrap();
+    let page = get(addr, "/dashboard?view=storage", Some(&cookie)).await;
+    for want in [
+        &tile(
+            "Stored, change over 24 h",
+            "+2 GiB",
+            "since 1d ago; 3 GiB at last count, 1m ago; some flat stores not counted",
+        ),
+        "The flat-store total is unknown at that count.",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    let detail = get(addr, &format!("/registry/{id}"), Some(&cookie)).await;
+    for want in [
+        "Some flat stores could not be counted and are not listed.",
+        "This registry has more flat stores than the 1 listed.",
+    ] {
+        assert!(detail.body.contains(want), "{want}: {}", detail.body);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fleet_section_opens_on_its_dashboard() {
     let (addr, _hub, _, cookie) = utilization_hub().await;
@@ -17098,7 +17355,7 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
     let page = get(addr, "/dashboard", Some(&cookie)).await;
     for want in [
         // Where the question shows, outside the live fragment.
-        "<main><div id=\"flash\"></div><div id=\"utilization\"",
+        "Storage</a></nav><div id=\"flash\"></div><div id=\"utilization\"",
         "<h2>Removed nodes</h2>",
         &format!("<td><code>{gone}</code></td>"),
         &format!("name=\"node\" value=\"{gone}\"><button class=\"danger\">Purge usage history"),

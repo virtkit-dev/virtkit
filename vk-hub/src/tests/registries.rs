@@ -1039,6 +1039,18 @@ fn a_registry_s_partial_flat_count_records_no_flat_total() {
     assert_eq!(flat, [Some(5), None, None, None]);
 }
 
+/// A heartbeat stamped ahead of the hub's clock, the clock having gone back, is fresh only as
+/// long as one stamped as far behind.
+#[test]
+fn a_heartbeat_from_ahead_of_the_clock_ages() {
+    use crate::registries::heard_within;
+    assert!(heard_within(Some(100), 130, 30));
+    assert!(!heard_within(Some(100), 131, 30));
+    assert!(heard_within(Some(130), 100, 30));
+    assert!(!heard_within(Some(10_000), 100, 30));
+    assert!(!heard_within(None, 100, 30));
+}
+
 /// What was recorded on receipt is there when the hub opens its database again.
 #[test]
 fn a_registry_s_counts_and_gc_runs_survive_a_restart() {
@@ -1191,6 +1203,32 @@ fn a_registry_s_old_counts_thin_and_go_with_it() {
     assert!(hub.db.remove_registry(&id, "uid 0", now).unwrap());
     assert!(counted(&hub.db, &id).is_empty());
     assert!(collected(&hub.db, &id).is_empty());
+}
+
+/// A change over a day is measured against a registry's latest count, from the last count a
+/// day or more before it; without one, it is told whether there is any earlier count.
+#[test]
+fn a_registry_s_change_is_measured_a_day_before_its_latest_count() {
+    use crate::store::DayBefore;
+    const DAY: u64 = 86_400;
+    let hub = Hub::new(Arc::new(crate::store::Db::open_memory().unwrap()), None);
+    let id = db_registry(&hub);
+    // An offline registry's last counts, three and two days ago.
+    let now = 10 * DAY;
+    for at in [now - 3 * DAY, now - 3 * DAY + 600, now - 2 * DAY] {
+        hub.db.record_registry(&id, usage_at(at), now).unwrap();
+    }
+    let latest = hub.db.latest_registry_count(&id, now).unwrap().unwrap();
+    assert_eq!(latest.at, now - 2 * DAY);
+    let before = |c| hub.db.registry_day_before(&id, c).unwrap();
+    let at = |d: DayBefore| match d {
+        DayBefore::Count(c) => Some(c.at),
+        _ => None,
+    };
+    assert_eq!(at(before(&latest)), Some(now - 3 * DAY));
+    let earliest = hub.db.registry_counts(&id, 0, u64::MAX).unwrap();
+    assert_eq!(before(&earliest[1]), DayBefore::TooRecent);
+    assert_eq!(before(&earliest[0]), DayBefore::None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

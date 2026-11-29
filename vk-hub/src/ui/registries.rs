@@ -125,6 +125,12 @@ pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
     let now = crate::now_secs();
     let mut main = Html::new();
     main.raw("<h1>Storage</h1>");
+    if !views.is_empty() {
+        main.raw("<p class=\"sub\">The <a href=\"")
+            .text(super::utilization::Board::Storage.href(super::usage::Range::Hour))
+            .raw("\">storage dashboard</a> charts their free space, stored blobs and load ")
+            .raw("over time.</p>");
+    }
     if views.is_empty() {
         main.raw("<p class=\"empty\">No registry has enrolled yet. To enroll one, an operator ")
             .raw("issues a registry token below, or with <code>vk-hub token create --kind ")

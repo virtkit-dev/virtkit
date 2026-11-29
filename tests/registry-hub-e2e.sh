@@ -5,8 +5,9 @@
 # 1. A registry token enrolls the registry (`vk-registry join`); `serve` reports in, its mode
 #    and keys untouched, and the hub lists it connected. A few heartbeats on, its page's Usage
 #    tab charts its host's CPU and memory, and its store disk and network where the host has
-#    them. The hub exports registry host metrics. Prometheus checks the Grafana registry selector
-#    query and panel queries against those metrics.
+#    them; the Storage dashboard shows its store, blobs and connections. The hub exports
+#    registry host metrics. Prometheus checks the Grafana registry selector query and panel
+#    queries against those metrics.
 # 2. The hub makes it read-only: a push is refused with 503 while reads go on; writable again,
 #    the push is taken.
 # 3. A command its `[hub] allow` does not list is refused, and reported refused.
@@ -19,7 +20,8 @@
 #    8 days, the cell shows it once the registry applies it; an area on the config's prefix
 #    shows the config's window. A third registry, which sets no minimum, applies a 1-day area
 #    window and the CI pipeline area's 2-day one without a word on the form, and a 6-hour one,
-#    whose tags idle past it a gc run from the hub drops, and only those.
+#    which a hub-triggered gc uses to drop only tags idle past six hours.
+#    The Storage dashboard shows that run.
 #
 # Run:  DIST=./dist tests/registry-hub-e2e.sh
 # Needs dist/vk-hub and dist/vk-registry from this tree (./build.sh), curl, python3 and jq.
@@ -144,6 +146,33 @@ for s in "vk_host_info{$reg,hostname=" "vk_host_up{$reg} 1" "vk_host_usage_repor
   grep -qF "$s" "$WORK/metrics.txt" || { grep -F "$reg" "$WORK/metrics.txt"; fail "no $s in the metrics"; }
 done
 grep -F 'vk_node_' "$WORK/metrics.txt" && fail "the registry's host is given as a node's"
+# Print the Storage dashboard's tiles.
+tiles() {
+  python3 -c 'import html,re,sys; print(" | ".join(" ".join(html.unescape(re.sub(r"<[^>]+>", " ", t)).split()) for t in re.findall(r"<div class=\"tile\">.*?</div>", sys.stdin.read())))' \
+    <"$WORK/storage.html"
+}
+# Wait for the dashboard tiles and charts to reflect the registry's reports.
+stored() {
+  ui "$UI/dashboard?view=storage" >"$WORK/storage.html" &&
+    grep -q '<span class="k">Registries reporting</span><span class="v">1 / 1</span>' "$WORK/storage.html" &&
+    grep -q '<span class="k">Lowest free space</span><span class="v">[0-9.]* % free</span><span class="s">[0-9.]* [KMGT]\?i\?B of [0-9.]* [KMGT]\?i\?B on ' "$WORK/storage.html" &&
+    grep -q '<span class="k">Most connections</span><span class="v">[0-9.]* % of limit</span><span class="s">[0-9]* / [1-9][0-9]* on ' "$WORK/storage.html" &&
+    grep -q '<span class="s">[0-9.]* [KMGT]\?i\?B at last count, ' "$WORK/storage.html" &&
+    grep -q '<figcaption>Store free space ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
+    grep -q 'free <b>[0-9.]* [KMGT]\?i\?B</b>' "$WORK/storage.html" &&
+    grep -q 'filesystem size <b>' "$WORK/storage.html" &&
+    grep -q '<figcaption>Blobs stored ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
+    grep -q 'stored <b>' "$WORK/storage.html" &&
+    grep -q '<figcaption>Connections</figcaption>' "$WORK/storage.html" &&
+    grep -q 'open <b>[0-9.]*</b>' "$WORK/storage.html" &&
+    grep -q 'At the peak, [0-9]* of [1-9][0-9]* allowed connections were open ([0-9.]* %).' "$WORK/storage.html"
+}
+wait_for 60 stored || {
+  python3 -c 'import html,re,sys; print(html.unescape(re.sub(r"<[^>]+>", " ", sys.stdin.read())))' \
+    <"$WORK/storage.html" | tr -s ' ' | tail -c 3000
+  fail "the Storage dashboard does not show the registry's store"
+}
+tiles
 echo "metrics: $(grep -c "$reg" "$WORK/metrics.txt") series of the registry's host"
 
 # The microVM cannot reach the hub on the host's loopback. The host refreshes a shared
@@ -410,5 +439,29 @@ hub registries gc "$id" --retention-days 7 --grace-days 1
 wait_for 30 eval '[ ! -e "$WORK/store3/repos/e2e-hourly/x/tags/t" ]' ||
   fail "gc did not drop the tag idle past the 6-hour window"
 [ -e "$WORK/store3/repos/e2e-brief/x/tags/t" ] || fail "gc dropped the tag within the 1-day window"
+# Check the latest gc tile and the registry's gc chart.
+# section <id>: print registry <id>'s charts on the Storage dashboard, up to the next registry's.
+section() {
+  python3 -c '
+import re, sys
+page = sys.stdin.read()
+start = page.find("<h3><a href=\"/registry/%s\">" % sys.argv[1])
+if start >= 0:
+    end = re.search(r"<h3>|</section>", page[start + 4:])
+    print(page[start:start + 4 + end.start()] if end else page[start:])' "$1" <"$WORK/storage.html"
+}
+collected() {
+  ui "$UI/dashboard?view=storage" >"$WORK/storage.html" &&
+    grep -q '<span class="k">Last gc</span><span class="v">\(just now\|[^<]* ago\)</span><span class="s">freed [0-9.]* [KMGT]\?i\?B on ' "$WORK/storage.html" &&
+    section "$id" >"$WORK/gc-section.html" &&
+    grep -q '<figcaption>Freed by gc ([KMGT]\?i\?B)</figcaption>' "$WORK/gc-section.html" &&
+    grep -q '1 gc run, 0 failed; [0-9.]* [KMGT]\?i\?B freed.' "$WORK/gc-section.html"
+}
+wait_for 30 collected || {
+  python3 -c 'import html,re,sys; print(html.unescape(re.sub(r"<[^>]+>", " ", sys.stdin.read())))' \
+    <"$WORK/storage.html" | tr -s ' ' | tail -c 3000
+  fail "the Storage dashboard does not show the gc run"
+}
+tiles
 
-echo "PASS: a registry joins, reports its host's usage, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too"
+echo "PASS: a registry joins, reports its host's usage and its store, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too; the Storage dashboard shows its gc run"

@@ -1294,6 +1294,9 @@ fn a_registry_s_store_rolls_up_with_its_extremes_and_limits() {
     history.add_storage(&registry, &store_sample(20, 50, 2), T0 + 20_000);
     history.add_storage(&registry, &store_sample(20, 50, 2), T0 + 40_000);
     history.add_storage(&registry, &store_sample(20, 30, 8), T0 + 60_000);
+    let (first, open) = history.open_stores(&[registry.clone(), Source::registry("none")]);
+    assert_eq!(first, minute_of(T0));
+    assert_eq!((open[0].len(), open[1].len()), (1, 0));
     history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);
     let t0 = minute_of(T0);
@@ -1338,6 +1341,37 @@ fn a_registry_s_store_rolls_up_with_its_extremes_and_limits() {
         (qs.ms, qs.least_free, qs.peak_connections, qs.peak_limit),
         (60_000, 30 << 30, 8, 10)
     );
+}
+
+/// A store minute closed but not written yet is still read with the open ones, until the file
+/// has it; one dropped from a full queue is a gap.
+#[test]
+fn a_closed_store_minute_is_read_until_it_is_written() {
+    let (history, batches) = history(1);
+    let registry = Source::registry("r");
+    let t0 = minute_of(T0);
+    history.add_storage(&registry, &store_sample(20, 50, 2), T0 + 30_000);
+    history.add_storage(&registry, &store_sample(20, 50, 2), T0 + MINUTE_MS + 30_000);
+    history.close(T0 + MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    let (from, held) = history.open_stores(std::slice::from_ref(&registry));
+    let minutes: Vec<u32> = held[0].iter().map(|(m, _)| m - t0).collect();
+    assert_eq!((from - t0, minutes), (0, vec![0, 1]));
+    for batch in batches.try_iter() {
+        history.write(batch).unwrap();
+    }
+    let (from, held) = history.open_stores(std::slice::from_ref(&registry));
+    let minutes: Vec<u32> = held[0].iter().map(|(m, _)| m - t0).collect();
+    assert_eq!((from - t0, minutes), (1, vec![1]));
+    // The queue holds one minute: the second of two closing at once is dropped, and not held.
+    history.add_storage(
+        &registry,
+        &store_sample(20, 50, 2),
+        T0 + 2 * MINUTE_MS + 30_000,
+    );
+    history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    let (from, held) = history.open_stores(std::slice::from_ref(&registry));
+    let minutes: Vec<u32> = held[0].iter().map(|(m, _)| m - t0).collect();
+    assert_eq!((from - t0, minutes), (1, vec![1]));
 }
 
 /// Missing host counters leave their interval open across store heartbeats. Each stream
@@ -1446,6 +1480,7 @@ fn a_registry_s_unread_free_space_is_a_gap() {
     let mean = bucket::ratio(s.free.sum, s.free.ms) * (1u64 << 20) as f64;
     assert!(mean >= s.least_free as f64, "{mean}");
     assert_eq!((s.peak_connections, s.peak_limit), (3, 4));
+    assert_eq!(s.peak_occupancy(), Some(0.75));
     // An earlier bucket with nothing read does not take the least from one that read some.
     let mut gap = Bucket::default();
     gap.add(&with(None, 0, 0), 0, 10_000);

@@ -26,6 +26,12 @@ use crate::store::{
 };
 use crate::usage::{Gauges, Source, Storage};
 
+/// A heartbeat is fresh within `window` seconds of `now` on the hub clock. A clock rollback
+/// gives a future timestamp the same age as one equally far in the past.
+pub(crate) fn heard_within(at: Option<u64>, now: u64, window: u64) -> bool {
+    at.is_some_and(|t| now.abs_diff(t) <= window)
+}
+
 /// The gc windows `vk-hub registries gc` and `gc-schedule`, and the web UI's forms, default to.
 pub const GC_RETENTION_DAYS: u64 = 7;
 pub const GC_GRACE_DAYS: u64 = 1;

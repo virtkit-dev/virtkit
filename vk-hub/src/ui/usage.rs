@@ -752,6 +752,25 @@ pub(super) fn rate_text(v: f64) -> String {
     value_text(v / per, unit)
 }
 
+/// Binary unit divisor and label for a byte count.
+pub(super) fn bytes_unit(v: f64) -> (f64, &'static str) {
+    [
+        (1u64 << 40, "TiB"),
+        (1 << 30, "GiB"),
+        (1 << 20, "MiB"),
+        (1 << 10, "KiB"),
+    ]
+    .into_iter()
+    .find(|&(per, _)| v >= per as f64)
+    .map_or((1.0, "B"), |(per, unit)| (per as f64, unit))
+}
+
+/// Format a signed byte count in binary units.
+pub(super) fn bytes_text(v: f64) -> String {
+    let (per, unit) = bytes_unit(v.abs());
+    value_text(v / per, unit)
+}
+
 /// The distinct names `names` gives across `samples`, newest first, at most `most` of them.
 fn latest_first<'a, I: Iterator<Item = &'a str>>(
     samples: &[&'a Sample],
@@ -822,6 +841,8 @@ pub(super) enum Unit {
     GiB,
     /// Bytes per second, read in the power of 1024 that suits the chart's highest value.
     BytesPerS,
+    /// Bytes in binary units chosen from the largest non-reference value.
+    Bytes,
     Count,
 }
 
@@ -895,6 +916,7 @@ impl Plot {
             .into_iter()
             .find(|&(per, _)| measured >= per as f64)
             .map_or((1.0, "B/s"), |(per, unit)| (per as f64, unit)),
+            Unit::Bytes => bytes_unit(measured),
         };
         let highest = highest_of(&mut lines.iter()) / per;
         let title = match unit {
@@ -1207,6 +1229,10 @@ mod tests {
         assert_eq!(link_text(25_000), "25 Gb/s");
         assert_eq!(link_text(2500), "2.5 Gb/s");
         assert_eq!(link_text(100), "100 Mb/s");
+        assert_eq!(bytes_text(0.0), "0 B");
+        assert_eq!(bytes_text(1536.0), "1.5 KiB");
+        assert_eq!(bytes_text(-3.0 * (1u64 << 30) as f64), "-3 GiB");
+        assert_eq!(bytes_text(2.5 * (1u64 << 40) as f64), "2.5 TiB");
     }
 
     #[test]

@@ -341,7 +341,17 @@ impl Db {
     }
 }
 
-#[cfg(test)]
+/// Where a change over a day is measured from, against a registry's latest count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DayBefore {
+    /// The last count taken at least a day before the latest.
+    Count(StoreCount),
+    /// Earlier counts, but none a day before the latest.
+    TooRecent,
+    /// No count before the latest.
+    None,
+}
+
 impl Db {
     /// Registry `id`'s counts taken from `from` until `to`, in seconds, oldest first.
     pub fn registry_counts(&self, id: &str, from: u64, to: u64) -> Result<Vec<StoreCount>> {
@@ -353,6 +363,24 @@ impl Db {
             out.push(decode(entry?.1.value())?);
         }
         Ok(out)
+    }
+
+    /// Where registry `id`'s change over a day is measured from, against its count `latest`.
+    pub fn registry_day_before(&self, id: &str, latest: &StoreCount) -> Result<DayBefore> {
+        let txn = self.db.begin_read().context("starting a read")?;
+        let table = txn.open_table(REGISTRY_COUNTS)?;
+        let day_before = latest.at_ms.saturating_sub(DAY_SECS * 1000);
+        if latest.at_ms >= DAY_SECS * 1000
+            && let Some(entry) = table.range((id, 0)..=(id, day_before))?.next_back()
+        {
+            return Ok(DayBefore::Count(decode(entry?.1.value())?));
+        }
+        Ok(
+            match table.range((id, 0)..(id, latest.at_ms))?.next_back() {
+                Some(_) => DayBefore::TooRecent,
+                None => DayBefore::None,
+            },
+        )
     }
 
     /// Registry `id`'s gc runs that were not dry runs, started from `from` until `to`, oldest
