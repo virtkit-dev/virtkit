@@ -2,8 +2,10 @@
 //! heartbeat's readings, with the workloads read alongside them. Everything comes from what
 //! the rest of `vk` already measures: the admission ledger, the scheduler's
 //! desired-concurrency file, the memory budget, the NUMA topology and `vk check` — except the
-//! load average, read from `/proc/loadavg`.
+//! load average, read from `/proc/loadavg`, and the usage counters and device-backed NICs
+//! ([`super::usage`]).
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -117,7 +119,7 @@ pub fn inventory(cfg: &Config) -> Inventory {
         }),
         // Its config takes the hub's settings under its own file, and its report says how.
         hub_settings: true,
-        nics: None,
+        nics: super::usage::nics(),
     }
 }
 
@@ -254,7 +256,7 @@ pub fn heartbeat(cfg: &Config, readings: &mut Readings) -> (Heartbeat, Listed) {
             .and_then(|t| load1_hundredths(&t)),
         // Set at send time from [`Readings::admission_read`].
         admission_age_ms: None,
-        usage: None,
+        usage: super::usage::usage(&storage_devices(cfg)),
     };
     (heartbeat, workloads)
 }
@@ -289,6 +291,21 @@ fn storage_roots(cfg: &Config) -> Vec<(StorageRole, PathBuf, Option<vk_hub_proto
         ));
     }
     roots
+}
+
+/// The block devices, `(major, minor)`, of the storage roots not on tmpfs.
+fn storage_devices(cfg: &Config) -> BTreeSet<(u32, u32)> {
+    storage_roots(cfg)
+        .into_iter()
+        .filter_map(|(_, path, _)| {
+            let at = existing_ancestor(&path)?;
+            if is_tmpfs(&at) {
+                return None;
+            }
+            let dev = std::fs::metadata(&at).ok()?.dev();
+            Some((libc::major(dev), libc::minor(dev)))
+        })
+        .collect()
 }
 
 /// The filesystem that holds `path`, or will once it exists. `None` when nothing on the way

@@ -53,6 +53,7 @@ mod session;
 mod state;
 pub mod tools;
 mod update;
+mod usage;
 
 pub use ci_user::{runner_mode, runner_mode_in};
 pub use inventory::egress_caps;
