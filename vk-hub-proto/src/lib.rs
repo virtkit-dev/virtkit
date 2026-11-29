@@ -1033,6 +1033,10 @@ pub struct Heartbeat {
     /// the report. A workload missing here could not be measured.
     #[serde(default)]
     pub workload_mem_bytes: BTreeMap<String, u64>,
+    /// The workloads' memory measured for this heartbeat alone; `None` when none was, and
+    /// from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_mem_measured: Option<MemMeasured>,
     /// The host's 1-minute load average (runnable and uninterruptible tasks), in hundredths.
     /// `None` when unreadable or omitted by an older node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1045,6 +1049,16 @@ pub struct Heartbeat {
     /// from an older node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+}
+
+/// One measurement of what a node's workloads hold on the host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemMeasured {
+    /// How often the node measures, in seconds.
+    pub every_secs: u32,
+    /// What each workload's process tree held, in bytes, by its ID, unsmoothed. Only the
+    /// workloads measured for this heartbeat.
+    pub bytes: BTreeMap<String, u64>,
 }
 
 /// A node's cumulative kernel counters. They do not compare across boots, and a disk's or
@@ -1165,6 +1179,10 @@ pub struct Report {
     /// VMs running but left out of `workloads`.
     #[serde(default)]
     pub workloads_omitted: u32,
+    /// Whether the node could not read its CI jobs: `workloads` lists those it last read
+    /// that still run, and a CI job left out may run too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workloads_partial: bool,
     /// The last applied desired state; `None` before the first. A hub with no desired state
     /// for the node adopts it to preserve the node's restrictions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1308,6 +1326,7 @@ impl Report {
         Report {
             workloads: self.workloads,
             workloads_omitted: self.workloads_omitted,
+            workloads_partial: self.workloads_partial,
             ..Report::default()
         }
     }
@@ -1923,6 +1942,7 @@ mod tests {
                 inodes: 1 << 20,
             }],
             workload_mem_bytes: BTreeMap::from([("ab".repeat(8), 1 << 30)]),
+            workload_mem_measured: None,
             load1_hundredths: Some(250),
             admission_age_ms: Some(1500),
             usage: None,
@@ -2512,6 +2532,7 @@ mod tests {
         Report {
             workloads: Some(vec![workload()]),
             workloads_omitted: 1,
+            workloads_partial: false,
             applied: Some(DesiredState {
                 generation: 4,
                 ceiling: Some(4),
@@ -3322,6 +3343,21 @@ mod tests {
                 .unwrap()
                 .ends_with(r#""workload_mem_bytes":{"abababababababab":5}}"#)
         );
+        let measured = Heartbeat {
+            workload_mem_measured: Some(MemMeasured {
+                every_secs: 30,
+                bytes: BTreeMap::from([("abababababababab".into(), 7)]),
+            }),
+            ..hb
+        };
+        let wire = serde_json::to_string(&measured).unwrap();
+        assert!(
+            wire.ends_with(
+                r#""workload_mem_measured":{"every_secs":30,"bytes":{"abababababababab":7}}}"#
+            ),
+            "{wire}"
+        );
+        assert_eq!(serde_json::from_str::<Heartbeat>(&wire).unwrap(), measured);
         let dev = Workload {
             kind: WorkloadKind::Dev,
             ssh_alias: Some("vk-w-1".into()),

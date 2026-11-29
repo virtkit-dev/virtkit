@@ -29,7 +29,7 @@ use super::Enrollment;
 use super::core::Core;
 use super::identity::Identity;
 use crate::config::Config;
-use crate::workloads::Listed;
+use crate::workloads::{Discovery, Listed};
 
 /// How long dialing, TLS and the WebSocket handshake may take together, and how long each
 /// handshake message may take to arrive.
@@ -445,9 +445,12 @@ impl Told {
     /// include only workloads and no acks; below the later versions, leave out what their hubs
     /// cannot read. Omit empty reports.
     fn news(&mut self, core: &Core, workloads: Option<&Listed>, version: u32) -> Vec<NodeMsg> {
+        // A list from a look that never read the CI jobs is none at all.
+        let workloads = workloads.filter(|w| w.jobs != Discovery::Unknown);
         let mut report = Report {
             workloads: workloads.map(|w| w.workloads.clone()),
             workloads_omitted: workloads.map_or(0, |w| w.omitted),
+            workloads_partial: workloads.is_some_and(|w| w.jobs == Discovery::Stale),
             ..core.report()
         };
         if version < STEERING {
@@ -808,6 +811,37 @@ mod tests {
         for older in [STEERING, JOBS, vk_hub_proto::TOOLS] {
             assert_eq!(told(older), Some(vk_hub_proto::RunnerMode::External));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list whose CI jobs were never read is sent as none; one of the jobs last read says
+    /// so.
+    #[test]
+    fn a_list_without_its_ci_jobs_is_not_taken_for_whole() {
+        let dir = std::env::temp_dir().join(format!("vk-node-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let issuer = super::super::state::Issuer {
+            hub: "https://hub".into(),
+            node_id: "ab".repeat(16),
+        };
+        let core = Core::open(&dir, issuer, super::super::core::Runner::None).unwrap();
+        let told = |jobs| {
+            let listed = Listed {
+                jobs,
+                ..Listed::default()
+            };
+            match Told::default()
+                .news(&core, Some(&listed), PROTOCOL.max)
+                .as_slice()
+            {
+                [NodeMsg::Report(r)] => (r.workloads.is_some(), r.workloads_partial),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(told(Discovery::Complete), (true, false));
+        assert_eq!(told(Discovery::Stale), (true, true));
+        assert_eq!(told(Discovery::Unknown), (false, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

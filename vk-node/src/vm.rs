@@ -4239,6 +4239,26 @@ pub fn live_supervisor_pid(ctx: &JobCtx) -> Option<i32> {
     live_supervisor_pid_in(&ctx.job_dir)
 }
 
+/// The supervisor of the job in `job_dir` while its pid still names the job dir; `None` for a
+/// job dir with no pidfile, or none at all. A pidfile that cannot be read is an error.
+pub(crate) fn live_supervisor_in(job_dir: &Path) -> Result<Option<i32>> {
+    let pidfile = JobCtx::supervisor_pidfile_in(job_dir);
+    let pid = match std::fs::read_to_string(&pidfile) {
+        Ok(text) => text.trim().parse().ok(),
+        // Not started yet, cleaned up, or not a job dir.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", pidfile.display())),
+    };
+    Ok(pid.filter(|&pid| pid_running(pid, job_dir)))
+}
+
 /// [`live_supervisor_pid`] of the job in `job_dir`.
 pub fn live_supervisor_pid_in(job_dir: &Path) -> Option<i32> {
     let pid = read_pidfile(&JobCtx::supervisor_pidfile_in(job_dir))?;
@@ -4249,21 +4269,26 @@ pub fn live_supervisor_pid_in(job_dir: &Path) -> Option<i32> {
 /// recorded supervisor, counted only while that pid still names the job dir
 /// ([`live_supervisor_pid_in`]). A job dir left behind by a failed cleanup counts only
 /// if its supervisor — and so its VM — is still up; dot-directories are shared state, not
-/// jobs. A directory that cannot be read is an error, never a list of none.
+/// jobs. A directory or a supervisor's pidfile that cannot be read is an error, never a job
+/// left out.
 pub fn live_job_supervisors(jobs_dir: &Path) -> Result<Vec<(PathBuf, i32)>> {
     let entries = match std::fs::read_dir(jobs_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", jobs_dir.display())),
     };
-    Ok(entries
-        .filter_map(Result::ok)
-        .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
-        .filter_map(|e| {
-            let dir = e.path();
-            live_supervisor_pid_in(&dir).map(|pid| (dir, pid))
-        })
-        .collect())
+    let mut out = Vec::new();
+    for e in entries {
+        let e = e.with_context(|| format!("reading {}", jobs_dir.display()))?;
+        if e.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let dir = e.path();
+        if let Some(pid) = live_supervisor_in(&dir)? {
+            out.push((dir, pid));
+        }
+    }
+    Ok(out)
 }
 
 /// Signal the job's supervisor and wait for it to go — everything it owns (the

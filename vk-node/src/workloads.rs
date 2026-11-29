@@ -37,13 +37,35 @@ use crate::vms::VmEntry;
 const START_SLACK: u64 = 2;
 
 /// A CI job whose supervisor is alive.
+#[derive(Clone)]
 struct Job {
     dir: PathBuf,
     supervisor: i32,
+    /// When the supervisor started, in ticks since boot; `None` where it cannot be read.
+    supervisor_start: Option<u64>,
     /// What `prepare` recorded of it; `None` for a job prepared by an older `vk`.
     record: Option<JobRecord>,
     /// When its supervisor started, from its pidfile.
     started_at: Option<u64>,
+}
+
+/// How far a look could read the CI jobs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Discovery {
+    #[default]
+    Complete,
+    /// Not read: those last read whose supervisor still runs stand in for them.
+    Stale,
+    /// Never read yet.
+    Unknown,
+}
+
+/// The process a workload's tree hangs from, and when it started in ticks since boot where
+/// known: a pid another process took since is not the same root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Root {
+    pub(crate) pid: i32,
+    pub(crate) start: Option<u64>,
 }
 
 /// What the workloads are made from.
@@ -61,6 +83,8 @@ struct Sources {
     /// environment through.
     ssh: HashSet<PathBuf>,
     jobs: Vec<Job>,
+    /// How far the CI jobs could be read.
+    discovery: Discovery,
     /// Each granted reservation in the admission ledger, in MiB, by job ID.
     reserved_mib: HashMap<OsString, u64>,
     /// Indexed names of live VMs, keyed by recorded state directory.
@@ -70,11 +94,13 @@ struct Sources {
 impl Sources {
     /// Read VMs from `registry` or the user's registry. `reserved_mib` is [`Lister`]'s last
     /// admission ledger snapshot. Report errors reading jobs, the dev state base and the
-    /// name index through their respective warning trackers.
+    /// name index through their respective warning trackers. When the CI jobs cannot be
+    /// read, those last read, `last`, whose supervisor still runs stand in for them.
     fn read(
         cfg: &Config,
         registry: Option<&Path>,
         reserved_mib: HashMap<OsString, u64>,
+        last: &mut Option<Vec<Job>>,
         jobs_said: &mut Once,
         dev_said: &mut Once,
         names_said: &mut Once,
@@ -104,9 +130,26 @@ impl Sources {
             dev_rows(&vms).map_err(|e| format!("virtkit: cannot find the dev environments: {e:#}"));
         dev_said.say(dev.as_ref().err().cloned());
         let dev = dev.unwrap_or_default();
-        let jobs = jobs(&cfg.state_dir().join("jobs"))
+        let read = jobs(&cfg.state_dir().join("jobs"))
             .map_err(|e| format!("virtkit: cannot list the CI jobs: {e:#}"));
-        jobs_said.say(jobs.as_ref().err().cloned());
+        jobs_said.say(read.as_ref().err().cloned());
+        let (jobs, discovery) = match (read, last.as_ref()) {
+            (Ok(read), _) => {
+                *last = Some(read.clone());
+                (read, Discovery::Complete)
+            }
+            (Err(_), Some(last)) => {
+                let running = |j: &&Job| {
+                    j.supervisor_start.is_some()
+                        && crate::usage::proc_starttime(j.supervisor) == j.supervisor_start
+                };
+                (
+                    last.iter().filter(running).cloned().collect(),
+                    Discovery::Stale,
+                )
+            }
+            (Err(_), None) => (Vec::new(), Discovery::Unknown),
+        };
         Sources {
             ssh: dev
                 .iter()
@@ -121,7 +164,8 @@ impl Sources {
                 .map(|e| e.state_dir.clone())
                 .collect(),
             dev,
-            jobs: jobs.unwrap_or_default(),
+            jobs,
+            discovery,
             reserved_mib,
             names,
             vms,
@@ -162,11 +206,22 @@ fn dev_rows(vms: &[VmEntry]) -> Result<Vec<Row>> {
     Ok(crate::devlist::running_rows(&base, &running))
 }
 
-/// The job dirs under `jobs_dir` with a live supervisor.
+/// The job dirs under `jobs_dir` with a live supervisor, each with when it started: read
+/// between two checks that the pid is still the job's, so it is never another process's.
 fn jobs(jobs_dir: &Path) -> Result<Vec<Job>> {
-    Ok(crate::vm::live_job_supervisors(jobs_dir)?
+    let mut found = Vec::new();
+    for (dir, supervisor) in crate::vm::live_job_supervisors(jobs_dir)? {
+        let start = crate::usage::proc_starttime(supervisor);
+        if crate::vm::live_supervisor_in(&dir)? == Some(supervisor)
+            && crate::usage::proc_starttime(supervisor) == start
+        {
+            found.push((dir, supervisor, start));
+        }
+    }
+    Ok(found
         .into_iter()
-        .map(|(dir, supervisor)| Job {
+        .map(|(dir, supervisor, supervisor_start)| Job {
+            supervisor_start,
             record: JobRecord::read(&dir),
             started_at: std::fs::metadata(crate::jobctx::JobCtx::supervisor_pidfile_in(&dir))
                 .and_then(|m| m.modified())
@@ -180,9 +235,9 @@ fn jobs(jobs_dir: &Path) -> Result<Vec<Job>> {
 }
 
 /// The workloads `sources` describe, each with the process whose tree it holds. Pure.
-fn workloads(sources: &Sources) -> Vec<(Workload, Option<i32>)> {
+fn workloads(sources: &Sources) -> Vec<(Workload, Option<Root>)> {
     let text = |p: &Path| p.display().to_string();
-    let mut out: Vec<(Workload, Option<i32>)> = Vec::new();
+    let mut out: Vec<(Workload, Option<Root>)> = Vec::new();
     for e in &sources.vms {
         let dev = sources.dev.iter().find(|row| row.dir == e.state_dir);
         // A reused pid is some other process's: neither named nor measured.
@@ -214,7 +269,11 @@ fn workloads(sources: &Sources) -> Vec<(Workload, Option<i32>)> {
             job_url: None,
             name: sources.names.get(&e.state_dir).cloned(),
         };
-        out.push((workload, pid.and_then(|p| i32::try_from(p).ok())));
+        let root = pid.and_then(|p| i32::try_from(p).ok()).map(|pid| Root {
+            pid,
+            start: e.pid_start_ticks,
+        });
+        out.push((workload, root));
     }
     for j in &sources.jobs {
         let record = j.record.as_ref();
@@ -246,21 +305,35 @@ fn workloads(sources: &Sources) -> Vec<(Workload, Option<i32>)> {
             job_url: record.and_then(|r| r.job_url.clone()),
             name: None,
         };
-        out.push((workload, Some(j.supervisor)));
+        let root = Root {
+            pid: j.supervisor,
+            start: j.supervisor_start,
+        };
+        out.push((workload, Some(root)));
     }
     out
 }
 
-/// The share of a workload's last figure its memory must move by before a new one is sent.
+/// The share of a workload's last figure a new measurement must move by to replace it.
 const SETTLE: u64 = 16;
 
 /// What each workload holds on the host, measured every `every` and when a workload first
-/// appears, and repeated from the last measurement in between — or past it, while a new
-/// measurement stays within a sixteenth of it.
+/// appears or its root changes, and repeated from the last measurement in between — or past
+/// it, while a new measurement stays within a sixteenth of it.
 struct Meter {
     every: Duration,
     at: Option<Instant>,
-    mem: BTreeMap<String, u64>,
+    /// The last figure of each workload, by ID, with the root it was measured from.
+    mem: BTreeMap<String, (Root, u64)>,
+}
+
+/// What a [`Meter`] gives for one look.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Readings {
+    /// Each workload's figure, by ID.
+    pub(crate) figures: BTreeMap<String, u64>,
+    /// What this look measured, as measured, by ID: empty when no measurement was due.
+    pub(crate) measured: BTreeMap<String, u64>,
 }
 
 impl Meter {
@@ -272,40 +345,49 @@ impl Meter {
         }
     }
 
-    /// The figures for `found` at `now`, taking each from `measure` — given the process a
+    /// The figures for `found` at `now`, taking each from `measure` — given the root a
     /// workload's tree hangs from — when one is due.
     fn readings(
         &mut self,
-        found: &[(Workload, Option<i32>)],
+        found: &[(Workload, Option<Root>)],
         now: Instant,
-        mut measure: impl FnMut(i32) -> Option<u64>,
-    ) -> BTreeMap<String, u64> {
+        mut measure: impl FnMut(Root) -> Option<u64>,
+    ) -> Readings {
         let due = self
             .at
             .is_none_or(|at| now.saturating_duration_since(at) >= self.every);
         let mut next = BTreeMap::new();
+        let mut measured = BTreeMap::new();
         for (w, root) in found {
-            let known = self.mem.get(&w.id).copied();
-            let value = match (root, known) {
-                // No process to hold anything — one found reused, say: no figure, due or not.
-                (None, _) => None,
-                (Some(_), Some(known)) if !due => Some(known),
-                (Some(root), _) => measure(*root).map(|v| match known {
-                    // Moved by less than a sixteenth: the last figure stands, so a VM whose
-                    // memory only jitters sends, and shows, the same figure.
-                    Some(k) if v.abs_diff(k) < k / SETTLE => k,
-                    _ => v,
+            // No process to hold anything — one found reused, say: no figure, due or not.
+            let Some(root) = *root else {
+                continue;
+            };
+            // A figure of another root is another VM's: a job dir taken by the next job.
+            let known = (self.mem.get(&w.id))
+                .filter(|(r, _)| *r == root)
+                .map(|(_, v)| *v);
+            let value = match known {
+                Some(known) if !due => Some(known),
+                _ => measure(root).map(|v| {
+                    measured.insert(w.id.clone(), v);
+                    match known {
+                        // Keep the figure shown steady across small changes.
+                        Some(k) if v.abs_diff(k) < k / SETTLE => k,
+                        _ => v,
+                    }
                 }),
             };
             if let Some(v) = value {
-                next.insert(w.id.clone(), v);
+                next.insert(w.id.clone(), (root, v));
             }
         }
         if due {
             self.at = Some(now);
         }
-        self.mem = next.clone();
-        next
+        let figures = next.iter().map(|(id, (_, v))| (id.clone(), *v)).collect();
+        self.mem = next;
+        Readings { figures, measured }
     }
 }
 
@@ -332,6 +414,8 @@ impl Once {
 pub struct Listed {
     pub workloads: Vec<Workload>,
     pub omitted: u32,
+    /// How far the CI jobs among them could be read.
+    pub(crate) jobs: Discovery,
 }
 
 /// What a look at the admission ledger found.
@@ -351,6 +435,8 @@ pub struct Lister {
     registry: Option<PathBuf>,
     /// The ledger's reservations as last read; `None` where it could not be.
     reserved_mib: Option<HashMap<OsString, u64>>,
+    /// The CI jobs as last read; `None` until they are.
+    jobs: Option<Vec<Job>>,
     ledger_said: Once,
     anomalies_said: Once,
     jobs_said: Once,
@@ -365,6 +451,7 @@ impl Lister {
             meter: Meter::new(mem_every),
             registry,
             reserved_mib: None,
+            jobs: None,
             ledger_said: Once::default(),
             anomalies_said: Once::default(),
             jobs_said: Once::default(),
@@ -378,12 +465,12 @@ impl Lister {
     /// leaves the CI jobs unreserved.
     fn list(&mut self, cfg: &Config) -> WorkloadList {
         self.read_ledger(cfg);
-        let (listed, mem_bytes) = self.look(cfg);
+        let (listed, readings) = self.look(cfg);
         WorkloadList {
             version: vk_hub_proto::WORKLOADS_VERSION,
             workloads: listed.workloads,
             omitted: listed.omitted,
-            mem_bytes,
+            mem_bytes: readings.figures,
         }
     }
 
@@ -412,12 +499,18 @@ impl Lister {
         }
     }
 
-    /// The workloads with the reservations last read, and what each holds by ID.
-    pub fn look(&mut self, cfg: &Config) -> (Listed, BTreeMap<String, u64>) {
+    /// How often the workloads' memory is measured.
+    pub(crate) fn mem_every(&self) -> Duration {
+        self.meter.every
+    }
+
+    /// The workloads with the reservations last read, and what each holds.
+    pub(crate) fn look(&mut self, cfg: &Config) -> (Listed, Readings) {
         let sources = Sources::read(
             cfg,
             self.registry.as_deref(),
             self.reserved_mib.clone().unwrap_or_default(),
+            &mut self.jobs,
             &mut self.jobs_said,
             &mut self.dev_said,
             &mut self.names_said,
@@ -426,15 +519,22 @@ impl Lister {
         // Read once for every tree measured, and only when one is: without the kernel's child
         // lists it is a scan of every process on the host.
         let mut links = None;
-        let mem_bytes = self.meter.readings(&found, Instant::now(), |root| {
+        let readings = self.meter.readings(&found, Instant::now(), |root| {
             let links = links.get_or_insert_with(crate::usage::Links::read);
-            crate::usage::tree_resident_in(root, links)
+            // Kept only if the root is still the process listed, after as before.
+            let same = || crate::usage::proc_starttime(root.pid) == root.start;
+            if root.start.is_some() && !same() {
+                return None;
+            }
+            let held = crate::usage::tree_resident_in(root.pid, links)?;
+            (root.start.is_none() || same()).then_some(held)
         });
         let listed = Listed {
             workloads: found.into_iter().map(|(w, _)| w).collect(),
             omitted,
+            jobs: sources.discovery,
         };
-        (listed, mem_bytes)
+        (listed, readings)
     }
 }
 
@@ -572,7 +672,7 @@ mod tests {
         assert_eq!(w.label.as_deref(), Some("alpine:3.20"));
         assert_eq!((w.cpus, w.mem_reserved_mib), (Some(2), Some(2048)));
         assert_eq!(w.started_at, Some(100));
-        assert_eq!(*root, i32::try_from(std::process::id()).ok());
+        assert_eq!(root.map(|r| r.pid), i32::try_from(std::process::id()).ok());
         // The stale entry went with the read.
         assert_eq!(std::fs::read_dir(tmp.0.join("vms")).unwrap().count(), 1);
     }
@@ -635,6 +735,7 @@ mod tests {
                 Job {
                     dir: recorded.clone(),
                     supervisor: 11,
+                    supervisor_start: None,
                     record: Some(JobRecord {
                         job_id: "4242".into(),
                         project: Some("acme/web".into()),
@@ -649,6 +750,7 @@ mod tests {
                 Job {
                     dir: bare.clone(),
                     supervisor: 12,
+                    supervisor_start: None,
                     record: None,
                     started_at: Some(5),
                 },
@@ -662,7 +764,7 @@ mod tests {
         assert_eq!(old.0.job_id.as_deref(), Some("77"));
         assert_eq!((old.0.project.as_ref(), old.0.cpus), (None, None));
         assert_eq!(old.0.mem_reserved_mib, None);
-        assert_eq!(old.1, Some(12));
+        assert_eq!(old.1.map(|r| r.pid), Some(12));
         let w = &new.0;
         assert_eq!(w.kind, WorkloadKind::CiJob);
         assert_eq!(w.id, crate::vms::slug(&recorded));
@@ -685,6 +787,7 @@ mod tests {
             jobs: vec![Job {
                 dir: recorded,
                 supervisor: 11,
+                supervisor_start: None,
                 record: Some(JobRecord {
                     job_id: "4242".into(),
                     project: None,
@@ -699,6 +802,61 @@ mod tests {
             ..Sources::default()
         });
         assert_eq!(unreserved[0].0.mem_reserved_mib, Some(8192));
+    }
+
+    /// A look that cannot read the CI jobs keeps those last read whose supervisor still
+    /// runs, and says so; before any were read, it says it knows of none.
+    #[test]
+    fn unreadable_jobs_stand_as_last_read() {
+        let tmp = scratch("unreadable-jobs");
+        // Not a directory: listing it fails.
+        std::fs::write(tmp.0.join("jobs"), "").unwrap();
+        let cfg = Config {
+            state_dir: Some(tmp.0.clone()),
+            ..Config::default()
+        };
+        // This process stands for a supervisor that runs on; one whose pid another process
+        // took since is gone.
+        let me = i32::try_from(std::process::id()).unwrap();
+        let running = Job {
+            dir: tmp.0.join("jobs/1"),
+            supervisor: me,
+            supervisor_start: crate::usage::proc_starttime(me),
+            record: None,
+            started_at: Some(7),
+        };
+        let gone = Job {
+            dir: tmp.0.join("jobs/2"),
+            supervisor_start: running.supervisor_start.map(|t| t + 1),
+            ..running.clone()
+        };
+        let (mut a, mut b, mut c) = (Once::default(), Once::default(), Once::default());
+        let mut read = |last: &mut Option<Vec<Job>>| {
+            let s = Sources::read(
+                &cfg,
+                Some(&tmp.0),
+                HashMap::new(),
+                last,
+                &mut a,
+                &mut b,
+                &mut c,
+            );
+            (
+                s.jobs.iter().map(|j| j.dir.clone()).collect::<Vec<_>>(),
+                s.discovery,
+            )
+        };
+        assert_eq!(read(&mut None), (Vec::new(), Discovery::Unknown));
+        let mut last = Some(vec![running.clone(), gone]);
+        assert_eq!(
+            read(&mut last),
+            (vec![running.dir.clone()], Discovery::Stale)
+        );
+        // Readable and empty: they are gone.
+        std::fs::remove_file(tmp.0.join("jobs")).unwrap();
+        std::fs::create_dir(tmp.0.join("jobs")).unwrap();
+        assert_eq!(read(&mut last), (Vec::new(), Discovery::Complete));
+        assert!(last.is_some_and(|l| l.is_empty()));
     }
 
     /// A job dir counts only while its supervisor runs and names it.
@@ -719,6 +877,13 @@ mod tests {
         .unwrap();
         assert!(jobs(&tmp.0).unwrap().is_empty());
         assert!(jobs(&tmp.0.join("missing")).unwrap().is_empty());
+        // A stray file is no job; a pidfile that cannot be read fails the look.
+        std::fs::write(tmp.0.join("stray"), "").unwrap();
+        assert!(jobs(&tmp.0).unwrap().is_empty());
+        let unreadable = tmp.0.join("4");
+        std::fs::create_dir_all(unreadable.join("supervisor.pid")).unwrap();
+        assert!(jobs(&tmp.0).is_err());
+        std::fs::remove_dir_all(&unreadable).unwrap();
 
         // A process whose arguments name the job dir, as a supervisor's do.
         let live = tmp.0.join("3");
@@ -763,7 +928,7 @@ mod tests {
         });
         assert_eq!((found[0].0.pid, found[0].1), (None, None));
         assert_eq!(found[1].0.pid, Some(live.pid));
-        assert_eq!(found[1].1, i32::try_from(live.pid).ok());
+        assert_eq!(found[1].1.map(|r| r.pid), i32::try_from(live.pid).ok());
         // Without its start in ticks, by the wall clock: this process started long after 100
         // and before now.
         let now = crate::vms::unix_now();
@@ -799,7 +964,12 @@ mod tests {
     }
 
     /// Include an indexed name in the budget fixtures.
-    fn vm(i: usize, kind: WorkloadKind) -> (Workload, Option<i32>) {
+    /// The root of pid `pid`, of a start unknown.
+    fn root(pid: i32) -> Root {
+        Root { pid, start: None }
+    }
+
+    fn vm(i: usize, kind: WorkloadKind) -> (Workload, Option<Root>) {
         let dir = PathBuf::from(format!("/s/{i}"));
         let mut w = workloads(&Sources {
             vms: vec![entry(&dir, i as u64)],
@@ -968,37 +1138,40 @@ mod tests {
         let mut meter = Meter::new(Duration::from_secs(30));
         let t0 = Instant::now();
         let calls = std::cell::Cell::new(0);
-        let mut measure = |root: i32| {
+        let mut measure = |root: Root| {
             calls.set(calls.get() + 1);
-            Some(u64::try_from(root).unwrap() * 10)
+            Some(u64::try_from(root.pid).unwrap() * 10)
         };
         let a = vm(1, WorkloadKind::Run);
         let mut b = vm(2, WorkloadKind::Run);
-        b.1 = Some(2);
+        b.1 = Some(root(2));
         let mut a1 = a.clone();
-        a1.1 = Some(1);
+        a1.1 = Some(root(1));
         let first = meter.readings(std::slice::from_ref(&a1), t0, &mut measure);
-        assert_eq!(first.get(&a1.0.id), Some(&10));
+        assert_eq!(first.figures.get(&a1.0.id), Some(&10));
+        assert_eq!(first.measured, first.figures);
         // Between: the new one alone is measured.
         let second = meter.readings(
             &[a1.clone(), b.clone()],
             t0 + Duration::from_secs(5),
             &mut measure,
         );
-        assert_eq!(second.len(), 2);
-        assert_eq!(second.get(&b.0.id), Some(&20));
-        let _ = meter.readings(
+        assert_eq!(second.figures.len(), 2);
+        assert_eq!(second.figures.get(&b.0.id), Some(&20));
+        assert_eq!(second.measured, BTreeMap::from([(b.0.id.clone(), 20)]));
+        let third = meter.readings(
             &[a1.clone(), b.clone()],
             t0 + Duration::from_secs(10),
             &mut measure,
         );
+        assert!(third.measured.is_empty());
         // Due again: both.
         let later = meter.readings(
             std::slice::from_ref(&b),
             t0 + Duration::from_secs(31),
             &mut measure,
         );
-        assert_eq!(later.len(), 1, "a is gone");
+        assert_eq!(later.figures.len(), 1, "a is gone");
         assert_eq!(calls.get(), 3);
     }
 
@@ -1009,16 +1182,47 @@ mod tests {
         let mut meter = Meter::new(Duration::from_secs(30));
         let t0 = Instant::now();
         let mut w = vm(1, WorkloadKind::Run);
-        w.1 = Some(1);
+        w.1 = Some(root(1));
         let first = meter.readings(std::slice::from_ref(&w), t0, |_| Some(10));
-        assert_eq!(first.get(&w.0.id), Some(&10));
+        assert_eq!(first.figures.get(&w.0.id), Some(&10));
         w.1 = None;
         let later = meter.readings(
             std::slice::from_ref(&w),
             t0 + Duration::from_secs(5),
             |_| panic!("nothing to measure"),
         );
-        assert!(later.is_empty(), "{later:?}");
+        assert_eq!(later, Readings::default());
+    }
+
+    /// A workload whose root changed — a job dir the next job took, whatever its pid — is
+    /// measured at once, its last figure, of the root before, dropped.
+    #[test]
+    fn a_workload_of_another_process_is_measured_anew() {
+        let mut meter = Meter::new(Duration::from_secs(30));
+        let t0 = Instant::now();
+        let mut w = vm(1, WorkloadKind::CiJob);
+        w.1 = Some(root(1));
+        meter.readings(std::slice::from_ref(&w), t0, |_| Some(1000));
+        w.1 = Some(root(2));
+        let later = meter.readings(
+            std::slice::from_ref(&w),
+            t0 + Duration::from_secs(5),
+            |_| Some(1010),
+        );
+        assert_eq!(later.figures[&w.0.id], 1010);
+        assert_eq!(later.measured[&w.0.id], 1010);
+        // The same pid, started anew.
+        w.1 = Some(Root {
+            pid: 2,
+            start: Some(9),
+        });
+        let again = meter.readings(
+            std::slice::from_ref(&w),
+            t0 + Duration::from_secs(6),
+            |_| Some(1020),
+        );
+        assert_eq!(again.figures[&w.0.id], 1020);
+        assert_eq!(again.measured[&w.0.id], 1020);
     }
 
     /// A new measurement within a sixteenth of the last figure leaves it standing; one past
@@ -1028,13 +1232,17 @@ mod tests {
         let mut meter = Meter::new(Duration::from_secs(1));
         let t0 = Instant::now();
         let mut w = vm(1, WorkloadKind::Run);
-        w.1 = Some(1);
+        w.1 = Some(root(1));
         let at = |secs| t0 + Duration::from_secs(secs);
         let read = |meter: &mut Meter, secs, v: u64| {
-            meter.readings(std::slice::from_ref(&w), at(secs), |_| Some(v))[&w.0.id]
+            meter
+                .readings(std::slice::from_ref(&w), at(secs), |_| Some(v))
+                .figures[&w.0.id]
         };
         assert_eq!(read(&mut meter, 0, 1600), 1600);
         assert_eq!(read(&mut meter, 2, 1690), 1600);
+        let r = meter.readings(std::slice::from_ref(&w), at(3), |_| Some(1650));
+        assert_eq!((r.figures[&w.0.id], r.measured[&w.0.id]), (1600, 1650));
         assert_eq!(read(&mut meter, 4, 1510), 1600);
         assert_eq!(read(&mut meter, 6, 1700), 1700);
     }
@@ -1045,14 +1253,15 @@ mod tests {
         let mut child =
             crate::testchild::Kept::spawn(std::process::Command::new("sleep").arg("30"));
         let mut w = vm(1, WorkloadKind::Run);
-        w.1 = i32::try_from(child.id()).ok();
+        w.1 = i32::try_from(child.id()).ok().map(root);
         let mut gone = vm(2, WorkloadKind::Run);
-        gone.1 = Some(i32::MAX);
+        gone.1 = Some(root(i32::MAX));
         let mut meter = Meter::new(Duration::from_secs(30));
         let links = crate::usage::Links::read();
         let mem = meter.readings(&[w.clone(), gone.clone()], Instant::now(), |root| {
-            crate::usage::tree_resident_in(root, &links)
+            crate::usage::tree_resident_in(root.pid, &links)
         });
+        let mem = mem.figures;
         let _ = child.kill();
         let _ = child.wait();
         assert!(mem.get(&w.0.id).is_some_and(|&b| b > 0), "{mem:?}");

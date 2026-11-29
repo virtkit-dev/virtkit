@@ -15,8 +15,8 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use vk_hub_proto::egress::{EgressCaps, HubPhase, NodeEgressCaps};
 use vk_hub_proto::{
-    Admission, Check, Filesystem, FsUsage, Hardware, Heartbeat, Inventory, MemoryNode, Runner,
-    StorageRole, Versions,
+    Admission, Check, Filesystem, FsUsage, Hardware, Heartbeat, Inventory, MemMeasured, MemoryNode,
+    Runner, StorageRole, Versions,
 };
 
 use crate::check::Feature;
@@ -230,7 +230,8 @@ pub fn heartbeat(cfg: &Config, readings: &mut Readings) -> (Heartbeat, Listed) {
         Ledger::Busy => {}
         Ledger::Unreadable => (readings.admission, readings.admission_read) = (None, None),
     }
-    let (workloads, workload_mem_bytes) = lister.look(cfg);
+    let every_secs = u32::try_from(lister.mem_every().as_secs()).unwrap_or(u32::MAX);
+    let (workloads, mem) = lister.look(cfg);
     let heartbeat = Heartbeat {
         admission: readings.admission.clone(),
         desired_concurrency: std::fs::read_to_string(crate::schedule::desired_file(cfg))
@@ -249,7 +250,11 @@ pub fn heartbeat(cfg: &Config, readings: &mut Readings) -> (Heartbeat, Listed) {
                 })
             })
             .collect(),
-        workload_mem_bytes,
+        workload_mem_bytes: mem.figures,
+        workload_mem_measured: (!mem.measured.is_empty()).then_some(MemMeasured {
+            every_secs,
+            bytes: mem.measured,
+        }),
         // Unreadable (no procfs): reported as none.
         load1_hundredths: std::fs::read_to_string("/proc/loadavg")
             .ok()

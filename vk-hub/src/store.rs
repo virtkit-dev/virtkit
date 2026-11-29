@@ -1425,8 +1425,9 @@ impl Db {
             Durability::None
         };
         let mut heartbeat = bound_heartbeat(heartbeat);
-        // Not kept on the row: counters only mean something between two heartbeats.
+        // Not kept on the row: counters and one heartbeat's measurements.
         heartbeat.usage = None;
+        heartbeat.workload_mem_measured = None;
         // Kept apart from the row, as a lookup for the listed workloads.
         let mem = std::mem::take(&mut heartbeat.workload_mem_bytes);
         self.update_txn(now, id, |row, txn| {
@@ -1527,6 +1528,7 @@ impl Db {
             }
         });
         report.workloads_omitted = 0;
+        report.workloads_partial = false;
         let report = display_safe_report(report);
         self.update_txn(now, id, |row, txn| {
             let fallback = self.fallback_in(txn)?;
@@ -3588,16 +3590,20 @@ fn display_safe_settings(settings: SettingsReport) -> SettingsReport {
 
 /// `heartbeat` cut to what an inventory may hold: [`MAX_INVENTORY_ITEMS`] filesystems, and
 /// the memory of at most [`vk_hub_proto::MAX_WORKLOADS`] workloads, each keyed by an ID of
-/// the shape `vk` gives one — anything else is dropped rather than stored for display. Its
-/// usage is bounded by [`bound_usage`].
+/// the shape `vk` gives one — anything else is dropped rather than stored for display — in
+/// each of its memory maps. Its usage is bounded by [`bound_usage`].
 fn bound_heartbeat(mut heartbeat: Heartbeat) -> Heartbeat {
     heartbeat.storage.truncate(MAX_INVENTORY_ITEMS);
-    let mem = std::mem::take(&mut heartbeat.workload_mem_bytes);
-    heartbeat.workload_mem_bytes = mem
-        .into_iter()
-        .filter(|(id, _)| vk_hub_proto::is_workload_id(id))
-        .take(vk_hub_proto::MAX_WORKLOADS)
-        .collect();
+    let bound = |mem: BTreeMap<String, u64>| {
+        mem.into_iter()
+            .filter(|(id, _)| vk_hub_proto::is_workload_id(id))
+            .take(vk_hub_proto::MAX_WORKLOADS)
+            .collect()
+    };
+    heartbeat.workload_mem_bytes = bound(std::mem::take(&mut heartbeat.workload_mem_bytes));
+    if let Some(m) = heartbeat.workload_mem_measured.as_mut() {
+        m.bytes = bound(std::mem::take(&mut m.bytes));
+    }
     if let Some(usage) = heartbeat.usage.as_mut() {
         bound_usage(usage);
     }
@@ -4254,7 +4260,11 @@ mod tests {
         db.record_heartbeat(
             &id,
             Heartbeat {
-                workload_mem_bytes: mem,
+                workload_mem_bytes: mem.clone(),
+                workload_mem_measured: Some(vk_hub_proto::MemMeasured {
+                    every_secs: 30,
+                    bytes: mem.clone(),
+                }),
                 ..Heartbeat::default()
             },
             4,
@@ -4263,9 +4273,17 @@ mod tests {
         let kept = db.workloads(&id).unwrap().unwrap().mem_bytes;
         assert_eq!(kept.len(), MAX_WORKLOADS);
         assert!(kept.keys().all(|k| k.len() == 16));
+        let measured = bound_heartbeat(Heartbeat {
+            workload_mem_measured: Some(vk_hub_proto::MemMeasured {
+                every_secs: 30,
+                bytes: mem,
+            }),
+            ..Heartbeat::default()
+        });
+        assert_eq!(measured.workload_mem_measured.unwrap().bytes, kept);
         // Not on the row, which every heartbeat rewrites.
-        let row = db.node(&id).unwrap().unwrap();
-        assert!(row.heartbeat.unwrap().workload_mem_bytes.is_empty());
+        let row = db.node(&id).unwrap().unwrap().heartbeat.unwrap();
+        assert!(row.workload_mem_bytes.is_empty() && row.workload_mem_measured.is_none());
         // A removed node takes its workloads with it.
         assert!(db.remove_node(&id, "uid 0", 5).unwrap());
         assert_eq!(db.workloads(&id).unwrap(), None);
