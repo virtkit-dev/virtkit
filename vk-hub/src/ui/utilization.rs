@@ -1,4 +1,4 @@
-//! Fleet → *Utilization* at [`PATH`]: the fleet's CPU, memory, job storage, network and jobs
+//! Fleet → *Dashboard* at [`PATH`]: the fleet's CPU, memory, job storage, network and jobs
 //! over a [`Range`], or a pool's, as the node *Usage* tab charts a node's
 //! ([`crate::history::fleet`]), with how much of the enrolled nodes' time was reported, and
 //! how long work that could go there waited to be placed, and why
@@ -26,12 +26,14 @@ use crate::server::Hub;
 use crate::store::Role;
 
 /// The page, and its stream's name under `/events/`.
-pub(super) const PATH: &str = "/utilization";
-pub(super) const EVENT: &str = "utilization";
+pub(super) const PATH: &str = "/dashboard";
+pub(super) const EVENT: &str = "dashboard";
 
 /// The Grafana dashboard charting the hub's metrics as the page charts its history.
-pub(super) const DASHBOARD_PATH: &str = "/utilization/grafana-dashboard.json";
-pub(super) const DASHBOARD: &str = include_str!("../../grafana/fleet-dashboard.json");
+pub(super) const GRAFANA_PATH: &str = "/dashboard/grafana-dashboard.json";
+pub(super) const GRAFANA: &str = include_str!("../../grafana/fleet-dashboard.json");
+
+const OLD_PATH: &str = "/utilization";
 
 /// What the page shows: a range, a pool or the whole fleet, and the nodes' order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +131,16 @@ impl Query {
             q if q.is_empty() => PATH.to_string(),
             q => format!("{PATH}?{q}"),
         }
+    }
+}
+
+/// Redirect old page and Grafana download links. The page retains valid range, pool and
+/// sort settings. An invalid value for any of those settings resets all three to defaults.
+pub(super) fn moved(path: &str, query: Option<&str>) -> Option<String> {
+    match path.strip_prefix(OLD_PATH)? {
+        "" => Some(Query::of(query).map_or_else(|| PATH.to_string(), |q| q.href())),
+        "/grafana-dashboard.json" => Some(GRAFANA_PATH.to_string()),
+        _ => None,
     }
 }
 
@@ -305,7 +317,7 @@ impl View {
     }
 }
 
-/// `GET /utilization[?range=…&pool=…]`.
+/// `GET /dashboard[?range=…&pool=…]`.
 pub(super) async fn get(
     query: Option<&str>,
     auth: &Auth,
@@ -322,7 +334,6 @@ pub(super) async fn get(
     let operator = csrf.is_some();
     let view = blocking(move || View::read(&hub, query, operator)).await?;
     let mut main = Html::new();
-    main.raw("<h1>Utilization</h1>");
     if operator {
         // Outside the live fragment, so an update never clears what an action said.
         main.raw("<div id=\"flash\"></div>");
@@ -339,14 +350,14 @@ pub(super) async fn get(
         .html(&fragment(&view, csrf))
         .raw("</div><p class=\"sub\">Prometheus can scrape these figures from the hub's ")
         .raw("<code>/v1/metrics</code> with an API key of scope <code>metrics</code>. <a href=\"")
-        .raw(DASHBOARD_PATH)
+        .raw(GRAFANA_PATH)
         .raw("\" download>Download the Grafana dashboard</a> to chart them.</p>");
-    Ok(page(super::fleet::layout("Utilization", PATH, auth, &main)))
+    Ok(page(super::fleet::layout("Dashboard", PATH, auth, &main)))
 }
 
-/// `GET /utilization/grafana-dashboard.json`: the dashboard, as a file to import.
-pub(super) fn dashboard() -> Response<Body> {
-    let mut resp = Response::new(Body::from(DASHBOARD.as_bytes()));
+/// `GET /dashboard/grafana-dashboard.json`: the Grafana dashboard, as a file to import.
+pub(super) fn grafana() -> Response<Body> {
+    let mut resp = Response::new(Body::from(GRAFANA.as_bytes()));
     let headers = resp.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -359,7 +370,7 @@ pub(super) fn dashboard() -> Response<Body> {
     resp
 }
 
-/// What `/events/utilization[?query]` renders: the page's fragment, with the purge forms of
+/// What `/events/dashboard[?query]` renders: the page's fragment, with the purge forms of
 /// an operator's session of CSRF token `csrf`.
 pub(super) fn live_render(
     hub: &Arc<Hub>,
@@ -1095,7 +1106,7 @@ fn removed(h: &mut Html, removed: &[String], csrf: &str) {
 
 const PURGE: &str = "purge";
 
-/// `POST /utilization`: purge a removed node's usage history, once the operator confirms.
+/// `POST /dashboard`: purge a removed node's usage history, once the operator confirms.
 pub(super) async fn action(
     req: Request<Incoming>,
     ui: &Ui,

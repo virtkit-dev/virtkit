@@ -1430,18 +1430,18 @@ gauges `vk_node_memory_available_bytes`, `vk_node_admission_memory_{committed,bu
 `vk_node_admission_vcpus_{committed,budget}` and `vk_node_jobs_{running,waiting}`.
 
 Placement waits are counted since the hub started, which `vk_hub_start_time_seconds` gives, as
-the *Utilization* page counts them, by `lane`, `scope` (`any`, `pools`, `none` or `other`),
+the Fleet *Dashboard* counts them, by `lane`, `scope` (`any`, `pools`, `none` or `other`),
 `pools` (comma-separated) and `work` (`job` or `request`). The first 32 combinations of lane,
 scope and pools keep series of their own; later ones share `lane="other"`:
 `vk_placement_wait_seconds_total{reason}` (`memory`, `vcpus`, `disk`, `no_node`, `limit`, `turn`,
 `other`), `vk_placement_waits_ended_total{outcome}` (`placed` or `timed_out`) and the histogram
-`vk_placement_wait_duration_seconds` of the waits that ended, with the *Utilization* page's
+`vk_placement_wait_duration_seconds` of the waits that ended, with the *Dashboard*'s
 classes as buckets. A hub without a usage history has none. Job sizing is not exported: its
 classes, a project's job on a GitLab, are unbounded.
 
 A scrape reads the nodes' rows and what the hub holds in memory, never the usage history.
 
-The *Utilization* page links a Grafana dashboard (`/utilization/grafana-dashboard.json`, also
+The Fleet *Dashboard* links a Grafana dashboard (`/dashboard/grafana-dashboard.json`, also
 `vk-hub/grafana/fleet-dashboard.json` in the source) charting these metrics as the page charts
 the history: the fleet's CPUs online, taking placed jobs and busy, memory, committed memory and
 vCPUs against their budgets, coverage, placement waits by reason, the wait p95 and waits by lane,
@@ -1783,7 +1783,8 @@ or `ui_tls_key` without `ui_addr` is an error. An `[oidc]` table adds sign-in th
 provider (see [Signing in](#signing-in)).
 
 The UI's top bar has six sections, each opening on its first tab, the current section's tabs in a
-row below: *Fleet* (*Compute*, the nodes table; *Storage*, the registries; *Updates*, releases
+row below: *Fleet* (*Dashboard*, the fleet's usage over time; *Compute*, the nodes table, at
+`/`; *Storage*, the registries; *Updates*, releases
 and the versions running; *Media*, install media; *Rollouts*, every rollout; *Settings*, the
 hub's settings for its nodes), *GitLab* (*Overview*, the servers and
 relays, then a tab per server), *Lanes*, *Jobs*, *Egress*, and *Administration* (*API keys*,
@@ -1791,7 +1792,8 @@ relays, then a tab per server), *Lanes*, *Jobs*, *Egress*, and *Administration* 
 A section's link counts what waits in its tabs, each tab its own. Connections' former
 addresses, `/clients[?tab=other]`, `/clients/capacity`, `/clients/tenants/<name>` and
 `/clients/projects/<instance>/<ID>`, redirect to their pages, as do `/capacity` and
-`/capacity/tenants/<name>` to *Lanes* and `/relays` to `/gitlab#adapters`.
+`/capacity/tenants/<name>` to *Lanes* and `/relays` to `/gitlab#adapters`. Both `/utilization`
+and `/utilization/grafana-dashboard.json` redirect to their counterparts under `/dashboard`.
 
 A button or form the pages post through htmx that the hub does not answer — the connection
 refused or cut while the hub restarts or hands over to a release, or a 502, 503 or 504 from a
@@ -1866,8 +1868,9 @@ the busiest minute, the most memory in use and the most jobs waiting; disk and N
 the busiest minute and the drops and errors over the range, and 30d gives the p95 of the
 quarter-hour CPU means. A period with nothing recorded is a gap. 
 
-Fleet → *Utilization* (`/utilization[?range=…&pool=…]`, live over `/events/utilization` with the
-same query) charts CPU, memory, job storage and network throughput, and running and waiting jobs
+Fleet → *Dashboard* (`/dashboard[?range=…&pool=…]`) updates live over `/events/dashboard`
+with the same query. It charts CPU, memory, job storage, network throughput, and running and
+waiting jobs
 for the fleet or one pool, over the same ranges, each chart with the share of the enrolled nodes'
 time reported. CPU utilization is the share of the CPU time reported that was busy, so a node
 weighs as much as its CPUs; vCPUs and memory committed compare with their budgets only while a
@@ -1880,7 +1883,7 @@ ranks the enrolled nodes in the pool now or in it during the range (`&sort=busy`
 `free`, `stall`, `coverage` or `node`), each row leading to the node's *Usage* tab over the same
 range; nodes that reported under half their time, or nothing, come last. A removed node's usage
 still counts in the figures until it expires; operators can pick one listed below and, after a
-question, purge its usage history (`POST /utilization`, `op=purge`, audited).
+question, purge its usage history (`POST /dashboard`, `op=purge`, audited).
 
 Beside the CPU chart, *Placement waits* stacks the job-minutes queued jobs waited in each
 period, by reason: the memory, vCPUs or job storage the nodes they could go to lacked (as the

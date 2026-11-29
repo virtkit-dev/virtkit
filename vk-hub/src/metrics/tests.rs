@@ -840,7 +840,7 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
             charted.insert(name);
         }
     }
-    // The views the Utilization page has.
+    // The views the Dashboard page has.
     for name in [
         "vk_node_info",
         "vk_node_up",

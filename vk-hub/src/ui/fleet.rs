@@ -416,8 +416,8 @@ pub(super) async fn get(
     if path == super::lanes::PATH {
         return super::lanes::get(query, auth, ui).await.map(Some);
     }
-    if path == super::utilization::DASHBOARD_PATH {
-        return Ok(Some(super::utilization::dashboard()));
+    if path == super::utilization::GRAFANA_PATH {
+        return Ok(Some(super::utilization::grafana()));
     }
     if path == super::utilization::PATH {
         return super::utilization::get(query, auth, &ui.hub)
@@ -478,7 +478,7 @@ pub(super) async fn get(
     Ok(None)
 }
 
-/// The current destination of a `path` from before navigation sections, if any.
+/// The redirect destination for an old page address, if any.
 pub(super) fn moved(path: &str, query: Option<&str>) -> Option<String> {
     if path == super::clients::PATH {
         return Some(super::clients::moved(query).to_string());
@@ -496,7 +496,9 @@ pub(super) fn moved(path: &str, query: Option<&str>) -> Option<String> {
     {
         return Some(format!("{UPDATES_PATH}{rest}"));
     }
-    super::lanes::moved(path).or_else(|| super::projects::moved(path))
+    super::lanes::moved(path)
+        .or_else(|| super::projects::moved(path))
+        .or_else(|| super::utilization::moved(path, query))
 }
 
 /// A permanent redirect to `to`, a path built from checked names.
@@ -1120,8 +1122,8 @@ fn nav(users: bool, gitlabs: &[String]) -> Vec<pages::Section> {
         Section {
             label: "Fleet",
             tabs: vec![
+                tab(super::utilization::PATH, "Dashboard"),
                 tab("/", "Compute"),
-                tab(super::utilization::PATH, "Utilization"),
                 Tab {
                     // A registry's page, `/registry/<id>`.
                     also: &["/registry"],

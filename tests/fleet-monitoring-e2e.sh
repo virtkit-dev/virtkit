@@ -8,11 +8,11 @@
 # 4. Each node's Usage page charts its CPU, memory and network over the last hour, and the
 #    disk under a node service's job storage.
 # 5. Once a minute has closed, its 24h range charts the node's usage history.
-# 6. The fleet's Utilization page charts both nodes over 24h and ranks them.
-# 7. A request for room no node can take waits, and the Utilization page shows it by lane.
+# 6. The Fleet dashboard charts both nodes over 24h and ranks them.
+# 7. The Fleet dashboard shows waits by lane when no node can take a request.
 # 8. A CI job run on the host's node is listed under the page's job sizing once it ends.
 # 9. A key of scope metrics scrapes both nodes' metrics and the placement waits; others may
-#    not. The Utilization page offers the Grafana dashboard.
+#    not. The Fleet dashboard offers the Grafana dashboard.
 # 10. A Prometheus scrapes the hub and evaluates the downloaded Grafana dashboard: its pool and
 #     node variables, and each panel's query over all nodes, one pool and one node.
 #
@@ -112,21 +112,21 @@ wait_for 150 charted "$history" "$n1" '<h2>Last 24 hours</h2>' "${charts[@]}" \
 }
 hub_ui "/node/$n1?$history" | grep -o '<figcaption>[^<]*</figcaption>' | sed "s/^/$n1 24h: /"
 
-echo "== the Utilization page sums and ranks both nodes =="
+echo "== the Fleet dashboard sums and ranks both nodes =="
 # utilized: the fleet's 24h figures, with a row leading to each node's own.
 utilized() {
   local page p
-  page=$(hub_ui "/utilization?range=24h") || return 1
+  page=$(hub_ui "/dashboard?range=24h") || return 1
   for p in '<span class="k">CPU busy</span><span class="v">' 'online <b>' \
     "href=\"/node/$kvm?tab=usage&amp;range=24h\"" "href=\"/node/$n1?tab=usage&amp;range=24h\""; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
 wait_for 60 utilized || {
-  hub_ui "/utilization?range=24h" | grep -o '<span class="[kv]">[^<]*\|<tr><td><a href="[^"]*"' || true
-  fail "the Utilization page does not show both nodes"
+  hub_ui "/dashboard?range=24h" | grep -o '<span class="[kv]">[^<]*\|<tr><td><a href="[^"]*"' || true
+  fail "the Fleet dashboard does not show both nodes"
 }
-hub_ui "/utilization?range=24h" | grep -o '<span class="[kv]">[^<]*' | sed 's/<span class="[kv]">//' |
+hub_ui "/dashboard?range=24h" | grep -o '<span class="[kv]">[^<]*' | sed 's/<span class="[kv]">//' |
   paste - - | sed 's/^/fleet 24h: /'
 
 echo "== a request for room in a pool no node is in waits, and the page shows it =="
@@ -142,17 +142,17 @@ code=$(curl -sS -o "$FLEET/reservation.json" -w '%{http_code}' --cacert "$FLEET/
 [ "$code" = 503 ] || { cat "$FLEET/reservation.json"; fail "the request was answered $code, not 503"; }
 waited() {
   local page p
-  page=$(hub_ui /utilization) || return 1
+  page=$(hub_ui /dashboard) || return 1
   for p in '<h3>Waiting by lane</h3>' '<tr><td>Other API keys</td>' \
     'runner requests for room <b>' '<figcaption>Placement waits per minute (job-min)</figcaption>'; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
 wait_for 30 waited || {
-  hub_ui /utilization | grep -o '<h3>[^<]*</h3>\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<tr><td>.*</tr>' || true
-  fail "the Utilization page does not show the request's wait"
+  hub_ui /dashboard | grep -o '<h3>[^<]*</h3>\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<tr><td>.*</tr>' || true
+  fail "the Fleet dashboard does not show the request's wait"
 }
-hub_ui /utilization | grep -o '<h3>Waiting by lane</h3>.*' | sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
+hub_ui /dashboard | grep -o '<h3>Waiting by lane</h3>.*' | sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
 
 echo "== a CI job run on the host's node is listed under job sizing once it ends =="
 # Journaled as the node journals a placed job, and run by its driver as the node runs it.
@@ -197,15 +197,15 @@ hub workloads --node "$kvm"
 wait "$driver" || { cat "$jdir/driver.log"; fail "the CI job's driver failed"; }
 # sized: the 7d page lists the job's class: one job, measured.
 sized() {
-  hub_ui "/utilization?range=7d" | grep -qF -- \
+  hub_ui "/dashboard?range=7d" | grep -qF -- \
     '<tr><td>acme/web</td><td>e2e-sizing</td><td class="num">1</td><td class="num">1</td>'
 }
 # Its minute closes four heartbeats after its end.
 wait_for 150 sized || {
-  hub_ui "/utilization?range=7d" | grep -o '<h2>Job sizing.*' | sed 's#</section>.*##' || true
-  fail "the Utilization page does not list the CI job"
+  hub_ui "/dashboard?range=7d" | grep -o '<h2>Job sizing.*' | sed 's#</section>.*##' || true
+  fail "the Fleet dashboard does not list the CI job"
 }
-hub_ui "/utilization?range=7d" | grep -o '<h2>Job sizing.*' |
+hub_ui "/dashboard?range=7d" | grep -o '<h2>Job sizing.*' |
   sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
 
 echo "== Prometheus scrapes both nodes' metrics with a key of scope metrics =="
@@ -254,9 +254,9 @@ grown() {
 }
 wait_for 30 grown || fail "the host's CPU time did not grow from scrape to scrape"
 grep -c '^vk_' "$FLEET/metrics.txt" | sed 's/$/ series/'
-page=$(hub_ui /utilization) && grep -qF 'href="/utilization/grafana-dashboard.json" download' <<<"$page" ||
-  fail "the Utilization page does not offer the Grafana dashboard"
-dashboard=$(hub_ui /utilization/grafana-dashboard.json) &&
+page=$(hub_ui /dashboard) && grep -qF 'href="/dashboard/grafana-dashboard.json" download' <<<"$page" ||
+  fail "the Fleet dashboard does not offer the Grafana dashboard"
+dashboard=$(hub_ui /dashboard/grafana-dashboard.json) &&
   grep -qF '"uid": "vk-hub-fleet"' <<<"$dashboard" || fail "the Grafana dashboard does not download"
 
 echo "== a Prometheus scrapes the hub and evaluates the Grafana dashboard =="

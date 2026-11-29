@@ -19,6 +19,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- The hub's Fleet section opens on Dashboard, its first tab. Old Utilization links
+  redirect to Dashboard. Compute keeps its address.
 - A registry enrolled with the hub no longer holds the cleanup windows the hub sets, on
   storage areas and for scheduled or one-off gc, to a 7-day minimum unless its config sets
   `[hub] min_retention_days`; its `[[gc.prefix]]` windows still bound the areas under them.

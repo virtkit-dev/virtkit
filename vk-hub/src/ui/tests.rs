@@ -3144,39 +3144,91 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_utilization_page_offers_its_grafana_dashboard() {
+async fn the_dashboard_offers_its_grafana_dashboard() {
     let (addr, _hub, _, cookie) = utilization_hub().await;
-    let page = get(addr, "/utilization", Some(&cookie)).await;
+    let page = get(addr, "/dashboard", Some(&cookie)).await;
     assert!(
-        (page.body).contains("<a href=\"/utilization/grafana-dashboard.json\" download>"),
+        (page.body).contains("<a href=\"/dashboard/grafana-dashboard.json\" download>"),
         "{}",
         page.body
     );
-    let file = get(addr, "/utilization/grafana-dashboard.json", Some(&cookie)).await;
+    let file = get(addr, "/dashboard/grafana-dashboard.json", Some(&cookie)).await;
     assert_eq!(file.status, 200, "{}", file.body);
     assert_eq!(file.header("content-type"), Some("application/json"));
     assert_eq!(
         file.header("content-disposition"),
         Some("attachment; filename=\"vk-hub-fleet-dashboard.json\"")
     );
-    assert_eq!(file.body, super::utilization::DASHBOARD);
+    assert_eq!(file.body, super::utilization::GRAFANA);
     assert_secure(&file);
-    let out = get(addr, "/utilization/grafana-dashboard.json", None).await;
+    let out = get(addr, "/dashboard/grafana-dashboard.json", None).await;
     assert_eq!(out.status, 401);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_utilization_page_charts_the_fleet_or_a_pool() {
+async fn the_fleet_section_opens_on_its_dashboard() {
+    let (addr, _hub, _, cookie) = utilization_hub().await;
+    let page = get(addr, "/dashboard", Some(&cookie)).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    for want in [
+        "<title>Dashboard · vk-hub</title>",
+        "<nav aria-label=\"Sections\"><a href=\"/dashboard\" aria-current=\"true\">Fleet</a>",
+        "<nav class=\"subnav\" aria-label=\"Fleet\">\
+         <a href=\"/dashboard\" aria-current=\"page\">Dashboard</a><a href=\"/\">Compute</a>",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    assert!(!page.body.contains("<h1>"), "{}", page.body);
+    // Compute keeps its address, still under Fleet.
+    let compute = get(addr, "/", Some(&cookie)).await.body;
+    assert!(
+        compute.contains("<a href=\"/dashboard\" aria-current=\"true\">Fleet</a>")
+            && compute.contains("<a href=\"/\" aria-current=\"page\">Compute</a>"),
+        "{compute}"
+    );
+    for (from, to) in [
+        ("/utilization", Some("/dashboard")),
+        (
+            "/utilization?range=7d&pool=big",
+            Some("/dashboard?range=7d&pool=big"),
+        ),
+        (
+            "/utilization?sort=peak&range=24h",
+            Some("/dashboard?range=24h&sort=peak"),
+        ),
+        ("/utilization?range=1h", Some("/dashboard")),
+        ("/utilization?range=bogus", Some("/dashboard")),
+        ("/utilization?pool=%3Cscript%3E", Some("/dashboard")),
+        (
+            "/utilization/grafana-dashboard.json",
+            Some("/dashboard/grafana-dashboard.json"),
+        ),
+        ("/utilization/bogus", None),
+        ("/utilizationx", None),
+    ] {
+        let reply = get(addr, from, Some(&cookie)).await;
+        match to {
+            Some(to) => {
+                assert_eq!(reply.status, 301, "{from}: {}", reply.body);
+                assert_eq!(reply.header("location"), Some(to), "{from}");
+            }
+            None => assert_eq!(reply.status, 404, "{from}: {}", reply.body),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dashboard_charts_the_fleet_or_a_pool() {
     let (addr, hub, [a, b], cookie) = utilization_hub().await;
-    let day = get(addr, "/utilization?range=24h", Some(&cookie)).await;
+    let day = get(addr, "/dashboard?range=24h", Some(&cookie)).await;
     assert_eq!(day.status, 200, "{}", day.body);
     for want in [
-        "<a href=\"/utilization\" aria-current=\"page\">Utilization</a>",
-        "<a href=\"/utilization?range=24h\" aria-current=\"page\">All nodes</a>",
-        "<a href=\"/utilization?range=24h&amp;pool=big\">pool big</a>",
-        "<a href=\"/utilization?range=24h&amp;pool=linux\">pool linux</a>",
-        "<a href=\"/utilization\">1h</a>",
-        "sse-connect=\"/events/utilization?range=24h\"",
+        "<a href=\"/dashboard\" aria-current=\"page\">Dashboard</a>",
+        "<a href=\"/dashboard?range=24h\" aria-current=\"page\">All nodes</a>",
+        "<a href=\"/dashboard?range=24h&amp;pool=big\">pool big</a>",
+        "<a href=\"/dashboard?range=24h&amp;pool=linux\">pool linux</a>",
+        "<a href=\"/dashboard\">1h</a>",
+        "sse-connect=\"/events/dashboard?range=24h\"",
         "<h2>Last 24 hours</h2>",
         // (4 × 120 + 4 × 96) busy of (8 × 120 + 16 × 96) CPU-minutes reported.
         "<span class=\"k\">CPU busy</span><span class=\"v\">35 %</span>\
@@ -3246,7 +3298,7 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
     );
     assert!(
         day.body.contains(
-            "<th class=\"num\"><a href=\"/utilization?range=24h\" aria-current=\"true\">CPU busy</a></th>"
+            "<th class=\"num\"><a href=\"/dashboard?range=24h\" aria-current=\"true\">CPU busy</a></th>"
         ),
         "{}",
         day.body
@@ -3258,7 +3310,7 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
     ] {
         let page = get(
             addr,
-            &format!("/utilization?range=24h&sort={sort}"),
+            &format!("/dashboard?range=24h&sort={sort}"),
             Some(&cookie),
         )
         .await;
@@ -3266,16 +3318,16 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
         assert!(page.body.contains(&want), "{sort}: {}", page.body);
     }
     for bad in ["sort=size", "sort=%FF", "range=%FF"] {
-        let page = get(addr, &format!("/utilization?{bad}"), Some(&cookie)).await;
+        let page = get(addr, &format!("/dashboard?{bad}"), Some(&cookie)).await;
         assert_eq!(page.status, 404, "{bad}");
     }
-    let big = get(addr, "/utilization?range=7d&pool=big", Some(&cookie)).await;
+    let big = get(addr, "/dashboard?range=7d&pool=big", Some(&cookie)).await;
     for want in [
-        "<a href=\"/utilization?range=7d&amp;pool=big\" aria-current=\"page\">pool big</a>",
+        "<a href=\"/dashboard?range=7d&amp;pool=big\" aria-current=\"page\">pool big</a>",
         "<span class=\"k\">CPU busy</span><span class=\"v\">25 %</span>",
         "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 / 1</span>",
         "<h2>Last 7 days</h2>",
-        "<th class=\"num\"><a href=\"/utilization?range=7d&amp;pool=big&amp;sort=peak\">p95 of 15-min means</a></th>",
+        "<th class=\"num\"><a href=\"/dashboard?range=7d&amp;pool=big&amp;sort=peak\">p95 of 15-min means</a></th>",
         // Only the work that could go to the pool.
         "<span class=\"s\">memory, vCPUs, job storage or a node; 0.167 job-h in all</span>",
         "<figcaption>Placement waits per 30 min (job-min)</figcaption>",
@@ -3283,7 +3335,7 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
     ] {
         assert!(big.body.contains(want), "{want}: {}", big.body);
     }
-    let linux = get(addr, "/utilization?range=24h&pool=linux", Some(&cookie)).await;
+    let linux = get(addr, "/dashboard?range=24h&pool=linux", Some(&cookie)).await;
     for want in [
         "<span class=\"k\">Placement wait p95</span><span class=\"v\">–</span>",
         "No placement wait time recorded.",
@@ -3297,24 +3349,24 @@ async fn the_utilization_page_charts_the_fleet_or_a_pool() {
         "{}",
         big.body
     );
-    let month = get(addr, "/utilization?range=30d", Some(&cookie)).await;
+    let month = get(addr, "/dashboard?range=30d", Some(&cookie)).await;
     assert!(
         month.body.contains("<h2>Job sizing, last 30 days</h2>") && month.body.contains(test),
         "{}",
         month.body
     );
     // The hour from the minutes closed: (4 × 60 + 4 × 36) busy of (8 × 60 + 16 × 36).
-    let hour = get(addr, "/utilization", Some(&cookie)).await;
+    let hour = get(addr, "/dashboard", Some(&cookie)).await;
     for want in [
         "<h2>Last hour</h2>",
         "<span class=\"k\">CPU busy</span><span class=\"v\">36 %</span>",
     ] {
         assert!(hour.body.contains(want), "{want}: {}", hour.body);
     }
-    let unknown = get(addr, "/utilization?pool=a%20b", Some(&cookie)).await;
+    let unknown = get(addr, "/dashboard?pool=a%20b", Some(&cookie)).await;
     assert_eq!(unknown.status, 404);
 
-    let mut live = Events::open(addr, "/events/utilization?range=24h&pool=linux", &cookie).await;
+    let mut live = Events::open(addr, "/events/dashboard?range=24h&pool=linux", &cookie).await;
     let first = live.next().await.unwrap();
     assert!(first.contains("<h2>Last 24 hours</h2>"), "{first}");
     assert!(first.contains("35 %"), "{first}");
@@ -3500,7 +3552,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
         "{}",
         none.body
     );
-    let fleet = get(addr, "/utilization?range=7d", Some(&cookie)).await;
+    let fleet = get(addr, "/dashboard?range=7d", Some(&cookie)).await;
     assert!(
         fleet
             .body
@@ -4559,8 +4611,8 @@ async fn releases_and_rollouts_are_shown_live() {
     assert_eq!(page.status, 200, "{}", page.body);
     assert_secure(&page);
     for want in [
-        "<nav class=\"subnav\" aria-label=\"Fleet\"><a href=\"/\">Compute</a>\
-         <a href=\"/utilization\">Utilization</a>\
+        "<nav class=\"subnav\" aria-label=\"Fleet\"><a href=\"/dashboard\">Dashboard</a>\
+         <a href=\"/\">Compute</a>\
          <a href=\"/registries\">Storage</a>\
          <a href=\"/updates\" aria-current=\"page\">Updates</a>\
          <a href=\"/media\">Media</a>\
@@ -4784,7 +4836,7 @@ async fn placed_jobs_are_a_tab_of_their_own() {
         let page = get(addr, "/updates", Some(&cookie)).await.body;
         assert!(
             page.contains(
-                "<nav aria-label=\"Sections\"><a href=\"/\" aria-current=\"true\">Fleet</a>\
+                "<nav aria-label=\"Sections\"><a href=\"/dashboard\" aria-current=\"true\">Fleet</a>\
                  <a href=\"/gitlab\">GitLab<span id=\"nav-count-gitlab\"></span></a>\
                  <a href=\"/lanes\">Lanes</a><a href=\"/jobs\">Jobs</a>\
                  <a href=\"/egress\">Egress<span id=\"nav-count-egress\"></span></a>\
@@ -16911,16 +16963,16 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
     history
         .store()
         .prefill(&SIX_HOURS, long_ago, &[(gone.clone(), Bucket::default())]);
-    let page = get(addr, "/utilization?range=1y", Some(&viewer)).await;
+    let page = get(addr, "/dashboard?range=1y", Some(&viewer)).await;
     assert!(!page.body.contains("Removed nodes"), "{}", page.body);
     assert!(!page.body.contains("id=\"flash\""), "{}", page.body);
 
     let origin = format!("http://{addr}");
     let (cookie, csrf) = sign_in(addr, &hub, Role::Operator).await;
-    let page = get(addr, "/utilization", Some(&cookie)).await;
+    let page = get(addr, "/dashboard", Some(&cookie)).await;
     for want in [
         // Where the question shows, outside the live fragment.
-        "<h1>Utilization</h1><div id=\"flash\"></div><div id=\"utilization\"",
+        "<main><div id=\"flash\"></div><div id=\"utilization\"",
         "<h2>Removed nodes</h2>",
         &format!("<td><code>{gone}</code></td>"),
         &format!("name=\"node\" value=\"{gone}\"><button class=\"danger\">Purge usage history"),
@@ -16928,10 +16980,10 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
         assert!(page.body.contains(want), "{want}: {}", page.body);
     }
     let form = format!("_csrf={csrf}&op=purge&node={gone}");
-    let reply = post_action(addr, &origin, &cookie, "/utilization", &form, true).await;
+    let reply = post_action(addr, &origin, &cookie, "/dashboard", &form, true).await;
     assert!(reply.body.contains("Purge this node"), "{}", reply.body);
     let answer = format!("{form}&nonce={}&confirm=yes", hidden(&reply.body, "nonce"));
-    let done = post_action(addr, &origin, &cookie, "/utilization", &answer, true).await;
+    let done = post_action(addr, &origin, &cookie, "/dashboard", &answer, true).await;
     assert!(
         done.body
             .contains(&format!("Purged the usage history of removed node {gone}.")),
@@ -16944,20 +16996,20 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
         &format!("purged the usage history of removed node {gone}"),
     )
     .await;
-    let page = get(addr, "/utilization", Some(&cookie)).await;
+    let page = get(addr, "/dashboard", Some(&cookie)).await;
     assert!(!page.body.contains("Removed nodes"), "{}", page.body);
 
     // An enrolled node's history stays.
     let a = hub.db.nodes().unwrap()[0].0.clone();
     let form = format!("_csrf={csrf}&op=purge&node={a}");
-    let reply = post_action(addr, &origin, &cookie, "/utilization", &form, true).await;
+    let reply = post_action(addr, &origin, &cookie, "/dashboard", &form, true).await;
     let answer = format!("{form}&nonce={}&confirm=yes", hidden(&reply.body, "nonce"));
-    let refused = post_action(addr, &origin, &cookie, "/utilization", &answer, true).await;
+    let refused = post_action(addr, &origin, &cookie, "/dashboard", &answer, true).await;
     assert_eq!(refused.status, 409, "{}", refused.body);
     assert!(history.store().nodes().unwrap().contains(&a));
     // A viewer may not.
     let (viewer, viewer_csrf) = sign_in(addr, &hub, Role::Viewer).await;
     let form = format!("_csrf={viewer_csrf}&op=purge&node={a}");
-    let reply = post_action(addr, &origin, &viewer, "/utilization", &form, true).await;
+    let reply = post_action(addr, &origin, &viewer, "/dashboard", &form, true).await;
     assert_eq!(reply.status, 403, "{}", reply.body);
 }
