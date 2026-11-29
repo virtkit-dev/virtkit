@@ -99,6 +99,26 @@ pub(crate) struct Sample {
     pub(crate) admission: Option<Admission>,
     /// A registry's store and load.
     pub(crate) storage: Option<Storage>,
+    /// The hub's own health: gauges at the sample's end, and counts over its interval.
+    pub(crate) health: Option<Health>,
+}
+
+/// The hub's health as its sampler takes it ([`crate::health`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Health {
+    /// Process CPU time over the interval (ms), and resident memory and its cgroup limit
+    /// at the end (bytes). Unavailable values are `None`.
+    pub(crate) cpu_ms: Option<u64>,
+    pub(crate) rss_bytes: Option<u64>,
+    pub(crate) mem_limit_bytes: Option<u64>,
+    pub(crate) storage: Option<crate::health::Storage>,
+    pub(crate) sessions: [u32; 3],
+    pub(crate) permits: [crate::health::Permits; crate::health::POOLS],
+    /// What it counted over the interval.
+    pub(crate) counted: crate::health::Snapshot,
+    /// Usage history writer lag at the end of the interval and minutes dropped during it.
+    pub(crate) lag_ms: u64,
+    pub(crate) dropped: u64,
 }
 
 /// Registry heartbeat gauges with filesystem size from inventory.
@@ -382,6 +402,7 @@ impl Series {
                     cpus: self.cpus,
                     admission: gauges.admission,
                     storage: None,
+                    health: None,
                 }
             }
             None => Sample {
@@ -397,6 +418,7 @@ impl Series {
                 cpus: self.cpus,
                 admission: gauges.admission,
                 storage: None,
+                health: None,
             },
         };
         let mut sample = sample;

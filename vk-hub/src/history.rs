@@ -24,9 +24,9 @@
 //! ran out of time count once, with how long they lasted. Those minutes close with the
 //! nodes'.
 //!
-//! Registry heartbeats report free space, connections, uploads and locks.
-//! [`History::add_storage`] records the interval between consecutive receipts within the
-//! heartbeat timeout, independently of host counters.
+//! Registry heartbeats report free space, connections, uploads and locks. The hub samples
+//! its own health ([`crate::health`]). [`History::add_gauges`] records both independently of
+//! host counters. Registry samples cover consecutive heartbeats within the session timeout.
 //!
 //! The hub also follows the CI jobs each node lists, with what each holds as the node
 //! measures it, and counts each that ended in the minute its end was seen ([`sizing`]), in
@@ -106,8 +106,8 @@ pub(crate) struct History {
     /// What [`History::stores`] last read, by its arguments, and the file's writes then.
     stores: Mutex<HashMap<StoresKey, (u64, Stores)>>,
     open: Mutex<Open>,
-    /// The store buckets of the minutes closed and queued but not written yet, by minute, so
-    /// [`History::open_stores`] still has them. Locked after `open` when both are.
+    /// Queued gauge buckets stay available to [`History::open_gauges`] until written or
+    /// dropped. Acquire `open` first when both locks are needed.
     closing: Arc<Mutex<Closing>>,
     queue: SyncSender<Batch>,
     /// The hosts whose history was purged: their rows are written no more, whenever their
@@ -150,7 +150,7 @@ impl Writer {
     }
 }
 
-/// Store buckets by minute and host, as they closed.
+/// Gauge buckets by minute and host, as they closed.
 type Closing = BTreeMap<u32, Vec<(Source, Bucket)>>;
 
 /// The minutes not yet closed.
@@ -297,8 +297,9 @@ struct Host {
     buckets: BTreeMap<u32, Bucket>,
     /// Where its latest sample's interval ends on the hub's wall clock, in milliseconds.
     end: Option<u64>,
-    /// The same, for a registry's store samples ([`History::add_storage`]).
-    storage_end: Option<u64>,
+    /// The same, for its gauge samples: a registry's store, or the hub's health
+    /// ([`History::add_gauges`]).
+    gauges_end: Option<u64>,
 }
 
 impl History {
@@ -363,9 +364,10 @@ impl History {
         self.place(source, sample, at_ms, |h| &mut h.end, true);
     }
 
-    /// The hub times store samples independently of host counters. Each ends at receipt (`at_ms`).
-    pub(crate) fn add_storage(&self, source: &Source, sample: &Sample, at_ms: u64) {
-        self.place(source, sample, at_ms, |h| &mut h.storage_end, false);
+    /// The hub times gauge samples, a registry's store or its own health, independently of
+    /// host counters. Each ends at receipt (`at_ms`).
+    pub(crate) fn add_gauges(&self, source: &Source, sample: &Sample, at_ms: u64) {
+        self.place(source, sample, at_ms, |h| &mut h.gauges_end, false);
     }
 
     /// Split the sample across minutes, excluding time already covered by the interval `end`
@@ -614,7 +616,7 @@ impl History {
             for (source, host) in &mut open.hosts {
                 let later = host.buckets.split_off(&end);
                 for (minute, bucket) in std::mem::replace(&mut host.buckets, later) {
-                    if bucket.storage.is_some() {
+                    if bucket.gauged() {
                         let held = closing.entry(minute).or_default();
                         held.push((source.clone(), bucket.clone()));
                     }
@@ -627,7 +629,7 @@ impl History {
             // A host silent this long has no interval left to follow on from.
             open.hosts.retain(|_, n| {
                 let live = |e: Option<u64>| e.is_some_and(|e| e.saturating_add(grace) >= now_ms);
-                !n.buckets.is_empty() || live(n.end) || live(n.storage_end)
+                !n.buckets.is_empty() || live(n.end) || live(n.gauges_end)
             });
             drop(closing);
             open.first = end;
@@ -906,10 +908,10 @@ impl History {
         }
     }
 
-    /// Snapshot each source's unwritten store buckets in minute order, closing open buckets
-    /// in the copy. The returned cutoff is the first minute the snapshot may cover. All
-    /// earlier minutes are on file or permanently missing.
-    pub(crate) fn open_stores(&self, sources: &[Source]) -> (u32, Vec<Vec<(u32, Bucket)>>) {
+    /// Return each source's unwritten gauge buckets in minute order, including queued minutes
+    /// and open minutes finalized as of now. The returned cutoff is the first minute they
+    /// may cover. All earlier minutes are on file or permanently missing.
+    pub(crate) fn open_gauges(&self, sources: &[Source]) -> (u32, Vec<Vec<(u32, Bucket)>>) {
         let open = self.lock();
         let closing = lock_closing(&self.closing);
         let from = closing
@@ -925,7 +927,7 @@ impl History {
                 });
                 let open = (open.hosts.get(source).into_iter())
                     .flat_map(|h| h.buckets.iter())
-                    .filter(|(_, b)| b.storage.is_some())
+                    .filter(|(_, b)| b.gauged())
                     .map(|(m, b)| (*m, b));
                 closed
                     .chain(open)

@@ -13,6 +13,9 @@
 //!
 //! Requests, refusals and placement passes update atomic [`Counters`] as they complete.
 //! A status read samples `/proc`, file metadata, sessions, semaphores and writer state.
+//! Every heartbeat interval the sampler records hub health through
+//! [`crate::history::History::add_gauges`], which also records registry store gauges.
+//! History weights gauges by elapsed time and sums counter increases over each interval.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -23,7 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::server::Hub;
-use crate::usage::{Gauges, Source};
+use crate::usage::{Gauges, Health, Sample, Source};
 
 /// The ID the hub's own host goes by, in the usage history and the metrics.
 pub(crate) const ID: &str = "hub";
@@ -127,6 +130,7 @@ pub async fn sample(hub: Arc<Hub>, paths: Paths) {
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut inventoried: Option<Instant> = None;
     let mut disks = BTreeSet::new();
+    let mut previous: Option<(Instant, Status)> = None;
     loop {
         every.tick().await;
         let host = match inventoried.is_none_or(|t| t.elapsed() >= INVENTORY_EVERY) {
@@ -169,6 +173,58 @@ pub async fn sample(hub: Arc<Hub>, paths: Paths) {
             Ok((None, _)) => {}
             Err(e) => eprintln!("vk-hub: reading the hub's host: {e}"),
         }
+        let h = hub.clone();
+        match tokio::task::spawn_blocking(move || status(&h)).await {
+            Ok(status) => {
+                let at = Instant::now();
+                let sample = health_sample(previous.as_ref(), &status, at);
+                if let Some(history) = &hub.history {
+                    history.add_gauges(&Source::hub(), &sample, crate::history::now_ms());
+                }
+                previous = Some((at, status));
+                hub.own.changed();
+            }
+            Err(e) => eprintln!("vk-hub: reading the hub's health: {e}"),
+        }
+    }
+}
+
+/// The first sample establishes a baseline. Later samples count changes since `previous`.
+fn health_sample(previous: Option<&(Instant, Status)>, status: &Status, at: Instant) -> Sample {
+    let span = previous.map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(*t));
+    let before = previous.map(|(_, s)| s);
+    let cpu_ms = match (before.and_then(|b| b.process), status.process) {
+        // `USER_HZ` is 100: a tick is 10 ms.
+        (Some(b), Some(p)) => Some(p.cpu_ticks.saturating_sub(b.cpu_ticks).saturating_mul(10)),
+        _ => None,
+    };
+    let writer = status.writer.unwrap_or_default();
+    let dropped_before = (before.and_then(|b| b.writer)).map_or(writer.dropped, |w| w.dropped);
+    let health = Health {
+        cpu_ms,
+        rss_bytes: status.process.map(|p| p.rss_bytes),
+        mem_limit_bytes: status.process.and_then(|p| p.mem_limit_bytes.flatten()),
+        storage: status.storage,
+        sessions: status.sessions,
+        permits: status.permits,
+        counted: before.map_or_else(Snapshot::default, |b| status.counters.since(&b.counters)),
+        lag_ms: u64::try_from(writer.lag.as_millis()).unwrap_or(u64::MAX),
+        dropped: writer.dropped.saturating_sub(dropped_before),
+    };
+    Sample {
+        at,
+        joined: previous.is_some() && !span.is_zero(),
+        span,
+        cpu: None,
+        stall: None,
+        disks: Box::default(),
+        nics: Box::default(),
+        mem_available_mib: None,
+        mem_total_mib: None,
+        cpus: None,
+        admission: None,
+        storage: None,
+        health: Some(health),
     }
 }
 
@@ -371,7 +427,8 @@ impl Counters {
     }
 }
 
-/// Counters since hub startup, read independently. Each histogram bucket holds its own count.
+/// Each counter is read independently. Counts start at hub startup, or cover an interval
+/// after [`Snapshot::since`]. Each histogram bucket counts only its own range.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     pub(crate) requests: [[u64; LATENCY_MS.len() + 1]; ROUTES],
@@ -380,6 +437,27 @@ pub(crate) struct Snapshot {
     pub(crate) refused: [u64; POOLS],
     pub(crate) passes: [u64; PASS_MS.len() + 1],
     pub(crate) pass_us: u64,
+}
+
+impl Snapshot {
+    /// Counter increases since `earlier`.
+    pub(crate) fn since(&self, earlier: &Snapshot) -> Snapshot {
+        let minus = |a: &[u64], b: &[u64], out: &mut [u64]| {
+            for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+                *o = a.saturating_sub(*b);
+            }
+        };
+        let mut d = Snapshot::default();
+        for r in 0..ROUTES {
+            minus(&self.requests[r], &earlier.requests[r], &mut d.requests[r]);
+        }
+        minus(&self.request_us, &earlier.request_us, &mut d.request_us);
+        minus(&self.errors, &earlier.errors, &mut d.errors);
+        minus(&self.refused, &earlier.refused, &mut d.refused);
+        minus(&self.passes, &earlier.passes, &mut d.passes);
+        d.pass_us = self.pass_us.saturating_sub(earlier.pass_us);
+        d
+    }
 }
 
 /// The hub's process: CPU time in ticks of `USER_HZ`, resident memory, and the memory limit
@@ -612,6 +690,47 @@ mod tests {
         assert_eq!(s.refused, [0, 0, 1, 0, 0]);
         assert_eq!(s.passes[2], 1);
         assert_eq!(s.pass_us, 3000);
+    }
+
+    /// A health sample counts what grew since the one before, its process's CPU time in
+    /// milliseconds; the first covers no interval and counts nothing.
+    #[test]
+    fn a_health_sample_counts_what_grew_since_the_one_before() {
+        let at = Instant::now();
+        let mut first = Status {
+            process: Some(Process {
+                cpu_ticks: 100,
+                rss_bytes: 1 << 20,
+                mem_limit_bytes: None,
+            }),
+            writer: Some(Writer {
+                dropped: 2,
+                ..Writer::default()
+            }),
+            ..Status::default()
+        };
+        first.counters.errors[1] = 3;
+        let s = health_sample(None, &first, at);
+        assert!(!s.joined);
+        let h = s.health.unwrap();
+        assert_eq!((h.cpu_ms, h.dropped), (None, 0));
+        assert_eq!(h.counted, Snapshot::default());
+        let mut second = first.clone();
+        second.process.as_mut().unwrap().cpu_ticks = 150;
+        second.counters.errors[1] = 5;
+        second.writer = Some(Writer {
+            lag: Duration::from_millis(1200),
+            queued: 1,
+            dropped: 3,
+        });
+        let later = at + Duration::from_secs(5);
+        let s = health_sample(Some(&(at, first)), &second, later);
+        assert!(s.joined);
+        assert_eq!(s.span, Duration::from_secs(5));
+        let h = s.health.unwrap();
+        assert_eq!((h.cpu_ms, h.lag_ms, h.dropped), (Some(500), 1200, 1));
+        assert_eq!(h.counted.errors, [0, 2, 0, 0, 0]);
+        assert_eq!(h.rss_bytes, Some(1 << 20));
     }
 
     #[test]

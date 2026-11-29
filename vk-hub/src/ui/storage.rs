@@ -96,7 +96,7 @@ impl View {
         // A closed bucket may still await its write. After a clock rollback, stop at the
         // current minute.
         let (open_from, mut open) = match (&hub.history, range) {
-            (Some(history), Range::Hour) => history.open_stores(&sources),
+            (Some(history), Range::Hour) => history.open_gauges(&sources),
             (Some(history), _) => (history.open_from(), Vec::new()),
             (None, _) => (from, Vec::new()),
         };

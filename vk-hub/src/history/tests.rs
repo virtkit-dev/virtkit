@@ -53,6 +53,7 @@ fn sample(secs: u64) -> Sample {
             cpu_budget: None,
         }),
         storage: None,
+        health: None,
     }
 }
 
@@ -1291,10 +1292,10 @@ fn a_registry_s_store_rolls_up_with_its_extremes_and_limits() {
     let (history, batches) = history(32);
     let registry = Source::registry("r");
     // Minute 0: 40 s with 50 GiB free and 2 connections, 20 s with 30 GiB free and 8.
-    history.add_storage(&registry, &store_sample(20, 50, 2), T0 + 20_000);
-    history.add_storage(&registry, &store_sample(20, 50, 2), T0 + 40_000);
-    history.add_storage(&registry, &store_sample(20, 30, 8), T0 + 60_000);
-    let (first, open) = history.open_stores(&[registry.clone(), Source::registry("none")]);
+    history.add_gauges(&registry, &store_sample(20, 50, 2), T0 + 20_000);
+    history.add_gauges(&registry, &store_sample(20, 50, 2), T0 + 40_000);
+    history.add_gauges(&registry, &store_sample(20, 30, 8), T0 + 60_000);
+    let (first, open) = history.open_gauges(&[registry.clone(), Source::registry("none")]);
     assert_eq!(first, minute_of(T0));
     assert_eq!((open[0].len(), open[1].len()), (1, 0));
     history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
@@ -1350,26 +1351,26 @@ fn a_closed_store_minute_is_read_until_it_is_written() {
     let (history, batches) = history(1);
     let registry = Source::registry("r");
     let t0 = minute_of(T0);
-    history.add_storage(&registry, &store_sample(20, 50, 2), T0 + 30_000);
-    history.add_storage(&registry, &store_sample(20, 50, 2), T0 + MINUTE_MS + 30_000);
+    history.add_gauges(&registry, &store_sample(20, 50, 2), T0 + 30_000);
+    history.add_gauges(&registry, &store_sample(20, 50, 2), T0 + MINUTE_MS + 30_000);
     history.close(T0 + MINUTE_MS + GRACE.as_millis() as u64, GRACE);
-    let (from, held) = history.open_stores(std::slice::from_ref(&registry));
+    let (from, held) = history.open_gauges(std::slice::from_ref(&registry));
     let minutes: Vec<u32> = held[0].iter().map(|(m, _)| m - t0).collect();
     assert_eq!((from - t0, minutes), (0, vec![0, 1]));
     for batch in batches.try_iter() {
         history.write(batch).unwrap();
     }
-    let (from, held) = history.open_stores(std::slice::from_ref(&registry));
+    let (from, held) = history.open_gauges(std::slice::from_ref(&registry));
     let minutes: Vec<u32> = held[0].iter().map(|(m, _)| m - t0).collect();
     assert_eq!((from - t0, minutes), (1, vec![1]));
     // The queue holds one minute: the second of two closing at once is dropped, and not held.
-    history.add_storage(
+    history.add_gauges(
         &registry,
         &store_sample(20, 50, 2),
         T0 + 2 * MINUTE_MS + 30_000,
     );
     history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
-    let (from, held) = history.open_stores(std::slice::from_ref(&registry));
+    let (from, held) = history.open_gauges(std::slice::from_ref(&registry));
     let minutes: Vec<u32> = held[0].iter().map(|(m, _)| m - t0).collect();
     assert_eq!((from - t0, minutes), (1, vec![1]));
 }
@@ -1388,10 +1389,10 @@ fn a_registry_s_store_samples_and_counters_keep_their_own_spans() {
     // Three heartbeats with store gauges alone, then counters again, spanning the 40 s since
     // the last.
     for at in [20_000, 30_000, 40_000] {
-        history.add_storage(&registry, &store_sample(10, 50, 1), T0 + at);
+        history.add_gauges(&registry, &store_sample(10, 50, 1), T0 + at);
     }
     history.add(&registry, &counters(40), T0 + 50_000);
-    history.add_storage(&registry, &store_sample(10, 50, 1), T0 + 50_000);
+    history.add_gauges(&registry, &store_sample(10, 50, 1), T0 + 50_000);
     history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);
     let t0 = minute_of(T0);
@@ -1415,9 +1416,9 @@ fn a_registry_s_store_samples_and_counters_keep_their_own_spans() {
 fn a_registry_s_store_sample_ends_at_its_receipt() {
     let (history, batches) = history(32);
     let registry = Source::registry("r");
-    history.add_storage(&registry, &store_sample(10, 50, 1), T0 + 50_000);
+    history.add_gauges(&registry, &store_sample(10, 50, 1), T0 + 50_000);
     // Received 15 s later, as a new session's first timed one.
-    history.add_storage(&registry, &store_sample(10, 50, 1), T0 + 65_000);
+    history.add_gauges(&registry, &store_sample(10, 50, 1), T0 + 65_000);
     history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);
     let t0 = minute_of(T0);
@@ -2109,4 +2110,90 @@ fn the_writer_s_lag_and_dropped_minutes_are_counted() {
     // The thread gone: every minute closed is dropped.
     history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     assert_eq!((status().queued, status().dropped), (0, 2));
+}
+
+/// Over `secs` seconds, 10 jobs requests each take at most 5 ms and two return server
+/// errors. The sample includes four placement passes, `rss_mib` MiB resident, `lag_ms` of
+/// writer lag and one dropped minute.
+fn health_sample(secs: u64, rss_mib: u64, lag_ms: u64) -> Sample {
+    let mut counted = crate::health::Snapshot::default();
+    counted.requests[1][0] = 10;
+    counted.errors[1] = 2;
+    counted.passes[0] = 4;
+    counted.refused[0] = 1;
+    Sample {
+        cpu: None,
+        stall: None,
+        disks: Box::default(),
+        nics: Box::default(),
+        mem_available_mib: None,
+        mem_total_mib: None,
+        cpus: None,
+        admission: None,
+        health: Some(crate::usage::Health {
+            cpu_ms: Some(secs * 100),
+            rss_bytes: Some(rss_mib << 20),
+            mem_limit_bytes: None,
+            storage: Some(crate::health::Storage {
+                db_bytes: Some(4 << 20),
+                history_bytes: Some(8 << 20),
+                free_bytes: Some(rss_mib << 30),
+                size_bytes: Some(100 << 30),
+            }),
+            sessions: [3, 1, 0],
+            permits: [crate::health::Permits { used: 2, limit: 8 }; crate::health::POOLS],
+            counted,
+            lag_ms,
+            dropped: 1,
+        }),
+        ..sample(secs)
+    }
+}
+
+/// The hub's health is kept under its own source as a registry's store is: gauges weighted by
+/// time with their extremes, counts summed, and its minutes read back from the file and still
+/// open alike; a longer period sums its minutes.
+#[test]
+fn the_hub_s_health_is_kept_minute_by_minute() {
+    let (history, batches) = history(32);
+    let hub = Source::hub();
+    // Minute 0: 30 s at 100 MiB, 30 s at 300 MiB; minute 1: 60 s at 200 MiB.
+    history.add_gauges(&hub, &health_sample(30, 100, 10), T0 + 30_000);
+    history.add_gauges(&hub, &health_sample(30, 300, 500), T0 + 60_000);
+    history.add_gauges(&hub, &health_sample(60, 200, 20), T0 + 120_000);
+    let (_, open) = history.open_gauges(std::slice::from_ref(&hub));
+    assert_eq!(open[0].len(), 2);
+    history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let t0 = minute_of(T0);
+    let rows = history.range(&hub, &MINUTES, t0, t0 + 2).unwrap();
+    let [(m0, 1, first), (m1, 1, second)] = &rows[..] else {
+        panic!("{rows:?}");
+    };
+    assert_eq!((*m0, *m1), (t0, t0 + 1));
+    assert_eq!(&open[0][0].1, first);
+    let h = first.health.as_ref().unwrap();
+    assert_eq!(h.ms, 60_000);
+    assert_eq!((h.cpu.ms, h.cpu.sum), (60_000, 6000));
+    assert_eq!(h.rss.sum / h.rss.ms, 200);
+    assert_eq!(h.most_rss, 300 << 20);
+    assert_eq!(h.least_free, 100 << 30);
+    assert_eq!(h.db.sum / h.db.ms, 4 << 10);
+    assert_eq!(h.sessions[0] / h.ms, 3);
+    assert_eq!((h.most_permits[0], h.limits[0]), (2, 8));
+    assert_eq!(
+        (h.requests[1][0], h.errors[1], h.passes[0], h.refused[0]),
+        (20, 4, 8, 2)
+    );
+    assert_eq!((h.most_lag_ms, h.dropped), (500, 2));
+    assert!(first.measured() && !first.host_measured());
+    let mut both = first.clone();
+    both.absorb(second);
+    let h = both.health.unwrap();
+    assert_eq!(
+        (h.ms, h.requests[1][0], h.most_lag_ms, h.most_rss),
+        (120_000, 30, 500, 300 << 20)
+    );
+    assert_eq!(h.least_free, 100 << 30);
+    assert_eq!(Bucket::decode(&first.encode()).as_ref(), Some(first));
 }

@@ -7,6 +7,7 @@
 //! the milliseconds they stood for, so a sum over the covered milliseconds of its family is
 //! the period's mean. A share is held in basis points. Sums saturate rather than wrap.
 
+use crate::health::{LATENCY_MS, PASS_MS, POOLS, ROUTES};
 use crate::usage::Sample;
 
 /// One node's usage over one period.
@@ -30,6 +31,8 @@ pub(crate) struct Bucket {
     pub(crate) ms: u64,
     /// A registry's store and load.
     pub(crate) storage: Option<Storage>,
+    /// The hub's own health.
+    pub(crate) health: Option<Health>,
 }
 
 /// The most sets of pools a node's longer period keeps apart, each a part of its row of its
@@ -203,6 +206,114 @@ impl Storage {
     }
 }
 
+/// Hub health over a period. Each gauge covers only the milliseconds with a known value.
+/// Selected gauges also retain extrema. Event counts are summed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Health {
+    pub(crate) ms: u64,
+    /// Its process's CPU time in milliseconds, over the milliseconds it was measured.
+    pub(crate) cpu: Gauge,
+    /// Resident memory and the limit on it, in whole MiB, and the most resident, in bytes.
+    pub(crate) rss: Gauge,
+    pub(crate) most_rss: u64,
+    pub(crate) limit: Gauge,
+    /// Database and usage history file sizes in whole KiB to retain sub-MiB sizes. Filesystem
+    /// size and free space are in whole MiB. Minimum free space is in bytes, rounded down
+    /// to a whole MiB.
+    pub(crate) db: Gauge,
+    pub(crate) history: Gauge,
+    pub(crate) free: Gauge,
+    pub(crate) least_free: u64,
+    pub(crate) size: Gauge,
+    /// Peer sessions by kind, weighted by milliseconds, and the most of each.
+    pub(crate) sessions: [u64; 3],
+    pub(crate) most_sessions: [u32; 3],
+    /// Permits taken in each pool, weighted by milliseconds, the most taken, and the pool's
+    /// limit as last sampled.
+    pub(crate) permits: [u64; POOLS],
+    pub(crate) most_permits: [u32; POOLS],
+    pub(crate) limits: [u32; POOLS],
+    /// Client API requests by route class and latency bucket, server errors by route class,
+    /// and refusals by permit pool.
+    pub(crate) requests: [[u64; LATENCY_MS.len() + 1]; ROUTES],
+    pub(crate) errors: [u64; ROUTES],
+    pub(crate) refused: [u64; POOLS],
+    /// Placement passes by duration bucket, and their summed duration in microseconds.
+    pub(crate) passes: [u64; PASS_MS.len() + 1],
+    pub(crate) pass_us: u64,
+    /// The most the usage history's writer was behind, in milliseconds, and the minutes it
+    /// dropped.
+    pub(crate) most_lag_ms: u64,
+    pub(crate) dropped: u64,
+}
+
+impl Health {
+    /// Merge a later period, taking its latest known permit limits.
+    fn absorb(&mut self, l: &Health) {
+        plus(&mut self.ms, l.ms);
+        for (g, l) in [
+            (&mut self.cpu, l.cpu),
+            (&mut self.rss, l.rss),
+            (&mut self.limit, l.limit),
+            (&mut self.db, l.db),
+            (&mut self.history, l.history),
+            (&mut self.size, l.size),
+        ] {
+            g.absorb(l);
+        }
+        if l.free.ms > 0 && (self.free.ms == 0 || l.least_free < self.least_free) {
+            self.least_free = l.least_free;
+        }
+        self.free.absorb(l.free);
+        self.most_rss = self.most_rss.max(l.most_rss);
+        add_all(&mut self.sessions, &l.sessions);
+        max_all(&mut self.most_sessions, &l.most_sessions);
+        add_all(&mut self.permits, &l.permits);
+        max_all(&mut self.most_permits, &l.most_permits);
+        if l.limits.iter().any(|&n| n > 0) {
+            self.limits = l.limits;
+        }
+        for (r, l) in self.requests.iter_mut().zip(&l.requests) {
+            add_all(r, l);
+        }
+        add_all(&mut self.errors, &l.errors);
+        add_all(&mut self.refused, &l.refused);
+        add_all(&mut self.passes, &l.passes);
+        plus(&mut self.pass_us, l.pass_us);
+        self.most_lag_ms = self.most_lag_ms.max(l.most_lag_ms);
+        plus(&mut self.dropped, l.dropped);
+    }
+}
+
+impl Gauge {
+    fn absorb(&mut self, l: Gauge) {
+        plus(&mut self.ms, l.ms);
+        plus(&mut self.sum, l.sum);
+    }
+
+    /// Add `value` standing for `ms` milliseconds, if known.
+    fn add(&mut self, value: Option<u64>, ms: u64) {
+        if let Some(v) = value {
+            plus(&mut self.ms, ms);
+            plus(&mut self.sum, v.saturating_mul(ms));
+        }
+    }
+}
+
+/// Add each of `more` to `sums`, saturating.
+fn add_all(sums: &mut [u64], more: &[u64]) {
+    for (s, m) in sums.iter_mut().zip(more) {
+        plus(s, *m);
+    }
+}
+
+/// Raise each of `most` to `more`'s.
+fn max_all(most: &mut [u32], more: &[u32]) {
+    for (m, n) in most.iter_mut().zip(more) {
+        *m = (*m).max(*n);
+    }
+}
+
 /// The basis points `share` makes.
 pub(crate) fn bp(share: f64) -> u16 {
     (share.clamp(0.0, 1.0) * 10_000.0).round() as u16
@@ -344,6 +455,56 @@ impl Bucket {
                 b.peak_limit = st.max_connections;
             }
         }
+        if let Some(hl) = &sample.health {
+            let b = self.health.get_or_insert_default();
+            plus(&mut b.ms, ms);
+            let count = |n: u64| part(n as f64);
+            if let Some(cpu_ms) = hl.cpu_ms {
+                plus(&mut b.cpu.ms, ms);
+                plus(&mut b.cpu.sum, count(cpu_ms));
+            }
+            let mib = |v: Option<u64>| v.map(|v| v >> 20);
+            b.rss.add(mib(hl.rss_bytes), ms);
+            b.most_rss = b.most_rss.max(hl.rss_bytes.unwrap_or(0));
+            b.limit.add(mib(hl.mem_limit_bytes), ms);
+            if let Some(st) = &hl.storage {
+                let kib = |v: Option<u64>| v.map(|v| v >> 10);
+                b.db.add(kib(st.db_bytes), ms);
+                b.history.add(kib(st.history_bytes), ms);
+                if let Some(free) = mib(st.free_bytes)
+                    && (b.free.ms == 0 || free << 20 < b.least_free)
+                {
+                    b.least_free = free << 20;
+                }
+                b.free.add(mib(st.free_bytes), ms);
+                b.size.add(mib(st.size_bytes), ms);
+            }
+            for (i, n) in hl.sessions.iter().enumerate() {
+                plus(&mut b.sessions[i], u64::from(*n).saturating_mul(ms));
+                b.most_sessions[i] = b.most_sessions[i].max(*n);
+            }
+            for (i, p) in hl.permits.iter().enumerate() {
+                plus(&mut b.permits[i], u64::from(p.used).saturating_mul(ms));
+                b.most_permits[i] = b.most_permits[i].max(p.used);
+                b.limits[i] = p.limit;
+            }
+            let c = &hl.counted;
+            for (r, counts) in c.requests.iter().enumerate() {
+                for (i, n) in counts.iter().enumerate() {
+                    plus(&mut b.requests[r][i], count(*n));
+                }
+                plus(&mut b.errors[r], count(c.errors[r]));
+            }
+            for (i, n) in c.refused.iter().enumerate() {
+                plus(&mut b.refused[i], count(*n));
+            }
+            for (i, n) in c.passes.iter().enumerate() {
+                plus(&mut b.passes[i], count(*n));
+            }
+            plus(&mut b.pass_us, count(c.pass_us));
+            b.most_lag_ms = b.most_lag_ms.max(hl.lag_ms);
+            plus(&mut b.dropped, count(hl.dropped));
+        }
         for d in &sample.disks {
             let b = entry(
                 &mut self.disks,
@@ -387,9 +548,15 @@ impl Bucket {
         self.mem_total_mib = sample.mem_total_mib.or(self.mem_total_mib);
     }
 
-    /// Whether any family was measured in the period, a registry's store included.
+    /// Whether any family was measured in the period, a registry's store and the hub's health
+    /// included.
     pub(crate) fn measured(&self) -> bool {
-        self.host_measured() || self.storage.is_some()
+        self.host_measured() || self.gauged()
+    }
+
+    /// Whether the period holds gauge samples: a registry's store, or the hub's health.
+    pub(crate) fn gauged(&self) -> bool {
+        self.storage.is_some() || self.health.is_some()
     }
 
     /// Whether the period contains host measurements. Store-only samples are excluded.
@@ -541,6 +708,12 @@ impl Bucket {
                 None => self.storage = Some(l),
             }
         }
+        if let Some(l) = &later.health {
+            match self.health.as_mut() {
+                Some(b) => b.absorb(l),
+                None => self.health = Some(l.clone()),
+            }
+        }
         // The latest known CPU count and memory total, each on its own.
         self.cpus = later.cpus.or(self.cpus);
         self.mem_total_mib = later.mem_total_mib.or(self.mem_total_mib);
@@ -578,6 +751,7 @@ const CPU_BUDGET: u64 = 1 << 6;
 const STANDING: u64 = 1 << 7;
 const FLEET: u64 = 1 << 8;
 const STORAGE: u64 = 1 << 9;
+const HEALTH: u64 = 1 << 10;
 
 impl Bucket {
     /// The row this bucket is stored as: a version byte, then LEB128 integers, an optional one
@@ -602,6 +776,7 @@ impl Bucket {
             (self.standing.is_some(), STANDING),
             (true, FLEET),
             (self.storage.is_some(), STORAGE),
+            (self.health.is_some(), HEALTH),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -698,6 +873,33 @@ impl Bucket {
                 s.peak_connections.into(),
                 s.peak_limit.into(),
             ]);
+        }
+        // Hub health follows registry storage. Length prefixes let readers handle changes
+        // in the number of routes, pools or histogram buckets.
+        if let Some(h) = &self.health {
+            w.int(h.ms);
+            for g in [h.cpu, h.rss, h.limit, h.db, h.history, h.free, h.size] {
+                w.ints(&[g.ms, g.sum]);
+            }
+            w.ints(&[
+                h.most_rss,
+                h.least_free,
+                h.pass_us,
+                h.most_lag_ms,
+                h.dropped,
+            ]);
+            w.list(&h.sessions);
+            w.list(&h.most_sessions.map(u64::from));
+            w.list(&h.permits);
+            w.list(&h.most_permits.map(u64::from));
+            w.list(&h.limits.map(u64::from));
+            w.int(h.requests.len() as u64);
+            for r in &h.requests {
+                w.list(r);
+            }
+            w.list(&h.errors);
+            w.list(&h.refused);
+            w.list(&h.passes);
         }
         w.0
     }
@@ -875,6 +1077,47 @@ impl Bucket {
                 peak_limit: u32::try_from(peak_limit).ok()?,
             });
         }
+        if has(HEALTH) {
+            let mut h = Health {
+                ms: r.int()?,
+                ..Health::default()
+            };
+            for g in [
+                &mut h.cpu,
+                &mut h.rss,
+                &mut h.limit,
+                &mut h.db,
+                &mut h.history,
+                &mut h.free,
+                &mut h.size,
+            ] {
+                let [ms, sum] = r.ints()?;
+                *g = Gauge { ms, sum };
+            }
+            [
+                h.most_rss,
+                h.least_free,
+                h.pass_us,
+                h.most_lag_ms,
+                h.dropped,
+            ] = r.ints()?;
+            h.sessions = r.list()?;
+            h.most_sessions = small(r.list()?)?;
+            h.permits = r.list()?;
+            h.most_permits = small(r.list()?)?;
+            h.limits = small(r.list()?)?;
+            let routes = r.count()?;
+            for i in 0..routes {
+                let counts = r.list()?;
+                if let Some(at) = h.requests.get_mut(i as usize) {
+                    *at = counts;
+                }
+            }
+            h.errors = r.list()?;
+            h.refused = r.list()?;
+            h.passes = r.list()?;
+            b.health = Some(h);
+        }
         Some(b)
     }
 }
@@ -945,6 +1188,21 @@ impl Writer {
         self.int(s.len() as u64);
         self.0.extend_from_slice(s.as_bytes());
     }
+
+    /// Write the length followed by the values.
+    pub(super) fn list(&mut self, vs: &[u64]) {
+        self.int(vs.len() as u64);
+        self.ints(vs);
+    }
+}
+
+/// Each of `vs` as a `u32`; `None` if one is larger.
+fn small<const N: usize>(vs: [u64; N]) -> Option<[u32; N]> {
+    let mut out = [0; N];
+    for (o, v) in out.iter_mut().zip(vs) {
+        *o = u32::try_from(v).ok()?;
+    }
+    Some(out)
 }
 
 pub(super) struct Reader<'a>(pub(super) &'a [u8]);
@@ -978,6 +1236,18 @@ impl Reader<'_> {
 
     pub(super) fn opt(&mut self) -> Option<Option<u64>> {
         Some(self.int()?.checked_sub(1))
+    }
+
+    /// Read a [`Writer::list`] into `N` slots. Skip excess values and zero-fill missing ones.
+    pub(super) fn list<const N: usize>(&mut self) -> Option<[u64; N]> {
+        let mut out = [0; N];
+        for i in 0..self.count()? {
+            let v = self.int()?;
+            if let Some(o) = out.get_mut(i as usize) {
+                *o = v;
+            }
+        }
+        Some(out)
     }
 
     pub(super) fn str(&mut self) -> Option<String> {
@@ -1038,6 +1308,7 @@ mod tests {
             cpus: Some(4),
             admission: None,
             storage: None,
+            health: None,
         };
         let mut b = Bucket::default();
         b.add(&empty, 0, 10_000);

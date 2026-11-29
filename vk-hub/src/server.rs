@@ -749,10 +749,11 @@ impl Hub {
             cpus: None,
             admission: None,
             storage: Some(storage),
+            health: None,
         };
         let live = self.lock_live();
         if live.get(&source.id).is_some_and(|l| l.session == session) {
-            history.add_storage(source, &sample, crate::history::now_ms());
+            history.add_gauges(source, &sample, crate::history::now_ms());
         }
     }
 
