@@ -124,6 +124,7 @@ pub(super) fn event_name(event: &str) -> Option<&'static str> {
         super::lanes::EVENT => Some(super::lanes::EVENT),
         super::utilization::EVENT => Some(super::utilization::EVENT),
         super::storage::EVENT => Some(super::storage::EVENT),
+        super::hub::EVENT => Some(super::hub::EVENT),
         _ if job_event(event).is_some() => Some(job_output::RECORD),
         _ if super::registries::event_id(event).is_some() => Some(super::registries::EVENT),
         _ => event
@@ -210,6 +211,14 @@ pub(super) fn source(
                         steer_token(auth).map(str::to_string),
                     ),
                 ),
+            });
+        }
+        super::hub::EVENT => {
+            let range = super::usage::of_query(query?)?;
+            return Some(Source::Own {
+                name: super::hub::EVENT,
+                changes: hub.own.subscribe(),
+                render: counted(hub, super::hub::live_render(hub, range)),
             });
         }
         super::storage::EVENT => {
@@ -416,6 +425,9 @@ pub(super) async fn get(
     }
     if path == super::settings::PATH {
         return super::settings::get(auth, ui).await.map(Some);
+    }
+    if path == super::hub::PATH {
+        return super::hub::get(query, auth, ui).await.map(Some);
     }
     if path == super::registries::PATH {
         if let Some(to) = super::storage::moved(query) {
@@ -1149,6 +1161,7 @@ fn nav(users: bool, gitlabs: &[String]) -> Vec<pages::Section> {
         admin.push(tab(super::users::PATH, "Users"));
     }
     admin.push(tab("/audit", "Audit"));
+    admin.push(tab(super::hub::PATH, "Hub"));
     vec![
         Section {
             label: "Fleet",

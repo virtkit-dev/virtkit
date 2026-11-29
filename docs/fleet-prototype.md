@@ -1439,6 +1439,12 @@ scope and pools keep series of their own; later ones share `lane="other"`:
 classes as buckets. A hub without a usage history has none. Job sizing is not exported: its
 classes, a project's job on a GitLab, are unbounded.
 
+Registries and the hub's own host give the same host series under `vk_host_*`, labelled
+`component` (`registry` or `hub`) and `id` (a registry's ID, or `hub`) rather than `node`:
+`vk_host_info{component,id,hostname}`, `vk_host_up` (always 1 for the hub),
+`vk_host_usage_reporting`, `vk_host_cpus`, `vk_host_memory_{total,available}_bytes`,
+`vk_host_network_speed_bytes_per_second`, and the counters above with `vk_host_` for `vk_node_`.
+
 A scrape reads the nodes' rows and what the hub holds in memory, never the usage history.
 
 The Fleet *Dashboard* links a Grafana dashboard (`/dashboard/grafana-dashboard.json`, also
@@ -1789,7 +1795,7 @@ its registries' in a *Storage* one; *Compute*, the nodes table, at
 and the versions running; *Media*, install media; *Rollouts*, every rollout; *Settings*, the
 hub's settings for its nodes), *GitLab* (*Overview*, the servers and
 relays, then a tab per server), *Lanes*, *Jobs*, *Egress*, and *Administration* (*API keys*,
-*Users* for operators, *Audit*).
+*Users* for operators, *Audit*, *Hub*).
 A section's link counts what waits in its tabs, each tab its own. Connections' former
 addresses, `/clients[?tab=other]`, `/clients/capacity`, `/clients/tenants/<name>` and
 `/clients/projects/<instance>/<ID>`, redirect to their pages, as do `/capacity` and
@@ -1869,6 +1875,12 @@ point is the mean of a few minutes to 18 hours, at most one per unit across the 
 the busiest minute, the most memory in use and the most jobs waiting; disk and NIC charts note
 the busiest minute and the drops and errors over the range, and 30d gives the p95 of the
 quarter-hour CPU means. A period with nothing recorded is a gap. 
+
+A registry's *Usage* tab (`/registry/<id>?tab=usage`) shows the same host charts and omits
+job charts. Administration → *Hub* (`/hub[?range=…]`, live over `/events/hub?tab=usage[&range=…]`)
+charts the hub host. Every heartbeat interval, `vk-hub serve` samples host counters, including
+I/O for the disk holding `data_dir`. As with nodes, the last hour comes from memory and longer
+ranges come from usage history.
 
 Fleet → *Dashboard* opens on its *Compute* view; `view=storage` picks its *Storage* view, and
 switching keeps the range. *Compute* (`/dashboard[?range=…&pool=…]`) updates live over

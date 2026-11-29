@@ -9,6 +9,9 @@ All notable changes to virtkit will be documented in this file.
 - The hub's Usage tab charts registry CPU, memory, store disk and network activity over the
   same ranges as a node, from the last hour onward. Registries report these metrics starting
   with this release.
+- Administration → Hub charts the hub host's CPU, memory, disk and network over the same
+  ranges as a node, from the last hour onward. Prometheus exposes these metrics alongside
+  registry host metrics.
 - The hub exposes registry host CPU, memory, disk and network usage in Prometheus.
   The Grafana dashboard's Registries row charts usage for any selection of registries, including all.
 - The hub's Fleet dashboard has Compute and Storage views. Storage shows how many registries

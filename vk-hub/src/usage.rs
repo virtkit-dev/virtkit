@@ -22,6 +22,8 @@ use crate::server::MISSED_HEARTBEATS;
 pub(crate) enum Kind {
     Node,
     Registry,
+    /// The hub's own host.
+    Hub,
 }
 
 impl Kind {
@@ -30,6 +32,7 @@ impl Kind {
         match self {
             Kind::Node => None,
             Kind::Registry => Some("registry"),
+            Kind::Hub => Some("hub"),
         }
     }
 }
@@ -53,6 +56,14 @@ impl Source {
         Source {
             kind: Kind::Registry,
             id: id.to_string(),
+        }
+    }
+
+    /// The hub's own host, the one source of its kind.
+    pub(crate) fn hub() -> Source {
+        Source {
+            kind: Kind::Hub,
+            id: crate::health::ID.to_string(),
         }
     }
 

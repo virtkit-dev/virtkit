@@ -7,6 +7,7 @@
 # 3. A node with no VMs reports none.
 # 4. Each node's Usage page charts its CPU, memory and network over the last hour, and the
 #    disk under a node service's job storage.
+#    Administration → Hub charts the hub's own host the same way.
 # 5. Once a minute has closed, its 24h range charts the node's usage history.
 # 6. The Fleet dashboard charts both nodes over 24h and ranks them, and switches between its
 #    Compute and Storage views over the same range.
@@ -103,7 +104,23 @@ for id in "$kvm" "$n1"; do
   hub_ui "/node/$id?tab=usage" | grep -o '<figcaption>[^<]*</figcaption>' | sed "s/^/$id: /"
 done
 
+echo "== the hub's page charts its own host =="
+# hub_charted: the hub's page charts its host's CPU and memory.
+hub_charted() {
+  local page p
+  page=$(hub_ui /hub) || return 1
+  for p in '<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (GiB)</figcaption>' 'in use <b>'; do
+    grep -qF -- "$p" <<<"$page" || return 1
+  done
+}
+wait_for 60 hub_charted || {
+  hub_ui /hub | grep -o '<figcaption>[^<]*</figcaption>\|<p class="empty">[^<]*' || true
+  fail "the hub's page does not chart its own host"
+}
+hub_ui /hub | grep -o '<figcaption>[^<]*</figcaption>' | sed 's/^/hub: /'
+
 echo "== the 24h range charts the history once a minute has closed =="
+
 # A minute closes four heartbeats after its end.
 history='tab=usage&range=24h'
 wait_for 150 charted "$history" "$n1" '<h2>Last 24 hours</h2>' "${charts[@]}" \
@@ -245,6 +262,11 @@ for id in "$n1" "$kvm"; do
   done
   grep -q "^vk_node_info{node=\"$id\",hostname=\"[^\"]*\"} 1\$" "$FLEET/metrics.txt" ||
     fail "node $id has no vk_node_info"
+done
+own='component="hub",id="hub"'
+for s in "vk_host_up{$own} 1" "vk_host_usage_reporting{$own} 1" "vk_host_cpus{$own} " \
+  "vk_host_cpu_seconds_total{$own,mode=\"user\"} " "vk_host_memory_available_bytes{$own} "; do
+  grep -qF -- "$s" "$FLEET/metrics.txt" || { grep -F "$own" "$FLEET/metrics.txt"; fail "no $s in the metrics"; }
 done
 grep -q '^vk_node_disk_read_bytes_total{node="'"$n1"'",device="[0-9]*:[0-9]*"} ' "$FLEET/metrics.txt" ||
   fail "n1's job storage has no disk counters"

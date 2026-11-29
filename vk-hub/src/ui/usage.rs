@@ -76,6 +76,21 @@ impl<'a> Host<'a> {
         }
     }
 
+    /// The hub's own, as its sampler last read it.
+    pub(super) fn hub(own: Option<&'a crate::health::OwnHost>) -> Host<'a> {
+        let Some(own) = own else {
+            return Host::default();
+        };
+        Host {
+            cpus: Some(own.host.cpus).filter(|&n| n > 0),
+            mem_total_mib: own.host.mem_total_mib,
+            disks: (own.device.iter())
+                .map(|d| (d.as_str(), "hub state"))
+                .collect(),
+            jobs: false,
+        }
+    }
+
     /// The title of disk `device`'s chart.
     fn disk_title(&self, device: &str) -> String {
         let roles: Vec<&str> = (self.disks.iter())

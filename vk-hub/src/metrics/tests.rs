@@ -1131,3 +1131,43 @@ async fn a_registry_s_count_is_the_latest_when_scraped() {
     }
     assert!(!text.contains(r#"prefix="second""#), "{text}");
 }
+
+/// The hub's own host is a host of component `hub` once its sampler has read it, its counters
+/// current from its latest sample; a hub that samples nothing gives none.
+#[tokio::test]
+async fn the_hub_s_own_host_is_a_host_of_its_own_component() {
+    use http_body_util::BodyExt;
+    let db = std::sync::Arc::new(crate::store::Db::open_memory().unwrap());
+    let hub = std::sync::Arc::new(crate::server::Hub::new(db, None));
+    let scrape = || async {
+        let reply = response(&hub).await.unwrap();
+        let body = reply.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(body.to_vec()).unwrap()
+    };
+    assert!(!scrape().await.contains("vk_host_"));
+    hub.own.set_host(crate::health::OwnHost {
+        hostname: "hub-1".into(),
+        host: vk_hub_proto::Host {
+            cpus: 2,
+            mem_total_mib: Some(1024),
+            nics: None,
+        },
+        device: Some("259:0".into()),
+    });
+    crate::health::record(&hub, usage(100), Some(512));
+    let text = scrape().await;
+    let base = r#"component="hub",id="hub""#;
+    for want in [
+        format!(r#"vk_host_info{{{base},hostname="hub-1"}} 1"#),
+        format!("vk_host_up{{{base}}} 1"),
+        format!("vk_host_usage_reporting{{{base}}} 1"),
+        format!("vk_host_cpus{{{base}}} 2"),
+        format!("vk_host_memory_available_bytes{{{base}}} 536870912"),
+        format!(r#"vk_host_cpu_seconds_total{{{base},mode="user"}} "#),
+        format!(r#"vk_host_disk_written_bytes_total{{{base},device="259:0"}} "#),
+    ] {
+        assert!(text.contains(&want), "{want}: {text}");
+    }
+    assert!(!text.contains("vk_node_"), "{text}");
+    parse(&text);
+}

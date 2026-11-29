@@ -2995,6 +2995,89 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
     assert_eq!(get(addr, &other, Some(&cookie)).await.status, 404);
 }
 
+/// Administration → Hub charts the hub's own host as a registry's Usage tab charts its host,
+/// its state's disk named, and follows it live.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hub_s_page_charts_its_own_host() {
+    let (addr, hub, _) = start_fleet().await;
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let page = get(addr, "/hub", Some(&cookie)).await;
+    assert_eq!(page.status, 200);
+    for want in [
+        "<a href=\"/hub\" aria-current=\"page\">Hub</a>",
+        "<p class=\"empty\">No usage reported in the last hour.",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    hub.own.set_host(crate::health::OwnHost {
+        hostname: "hub-1".into(),
+        host: vk_hub_proto::Host {
+            cpus: 4,
+            mem_total_mib: Some(8 * 1024),
+            nics: None,
+        },
+        device: Some("8:1".into()),
+    });
+    let source = crate::usage::Source::hub();
+    hub.usage.hardware(&source, 4, Some(8 * 1024), None);
+    let usage = |ms: u64, n: u64| vk_hub_proto::Usage {
+        boot_id: "b".into(),
+        boottime_ms: ms,
+        cpu: Some(vk_hub_proto::CpuTicks {
+            user: n,
+            idle: 3 * n,
+            ..Default::default()
+        }),
+        pressure: None,
+        disks: Some(vec![vk_hub_proto::DiskCounters {
+            device: "8:1".into(),
+            write_sectors: 2048 * n,
+            ..Default::default()
+        }]),
+        nics: None,
+    };
+    let gauges = crate::usage::Gauges {
+        mem_available_mib: Some(6 * 1024),
+        admission: None,
+    };
+    let now = std::time::Instant::now();
+    for (i, n) in [0, 5, 10].into_iter().enumerate() {
+        let at = now - Duration::from_secs(10 - 5 * i as u64);
+        let (u, g) = (usage(5000 * i as u64, n), gauges.clone());
+        hub.usage.record(&source, u, g, at, hub.heartbeat);
+    }
+    let page = get(addr, "/hub", Some(&cookie)).await;
+    for want in [
+        "<h1>Hub</h1><p class=\"sub\">Runs on hub-1.</p>",
+        "<a href=\"/hub?tab=usage&amp;range=24h\">24h</a>",
+        "sse-connect=\"/events/hub?tab=usage\"",
+        "<figcaption>CPU, 4 CPUs (%)</figcaption>",
+        "busy <b>25 %</b>",
+        "in use <b>2 GiB</b>",
+        "<figcaption>Disk 8:1, hub state (MiB/s)</figcaption>",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    assert!(!page.body.contains("<figcaption>Jobs"), "{}", page.body);
+    let mut live = Events::open(addr, "/events/hub?tab=usage", &cookie).await;
+    let first = live.next().await.unwrap();
+    assert!(first.starts_with("event: hub\ndata: "), "{first}");
+    assert!(first.contains("Disk 8:1, hub state"), "{first}");
+    // A sample wakes the page.
+    crate::health::record(&hub, usage(15_000, 15), Some(6 * 1024));
+    let next = live.next().await.unwrap();
+    assert!(next.starts_with("event: hub\ndata: "), "{next}");
+    let day = get(addr, "/hub?tab=usage&range=24h", Some(&cookie)).await;
+    assert!(
+        day.body
+            .contains("<p class=\"empty\">Usage history is unavailable.</p>"),
+        "{}",
+        day.body
+    );
+    assert_eq!(get(addr, "/hub?range=2h", Some(&cookie)).await.status, 404);
+    assert_eq!(get(addr, "/events/hub", Some(&cookie)).await.status, 404);
+}
+
 /// Registry Usage shows the node charts except for jobs and labels the store disk.
 /// Overview remains the default tab.
 #[tokio::test(flavor = "multi_thread")]

@@ -208,6 +208,8 @@ pub struct Hub {
     pub(crate) usage: crate::usage::Usages,
     /// Each node's usage history, when the hub keeps one.
     pub(crate) history: Option<Arc<crate::history::History>>,
+    /// The hub's own host, as its sampler last read it ([`crate::health`]).
+    pub(crate) own: crate::health::Own,
     /// When the hub started, in seconds since the epoch: the counters it keeps start then.
     pub(crate) started_at: u64,
 }
@@ -300,6 +302,7 @@ impl Hub {
             media_renames: Semaphore::new(1),
             usage: crate::usage::Usages::default(),
             history: None,
+            own: crate::health::Own::default(),
             started_at: crate::now_secs(),
         }
     }

@@ -8,9 +8,9 @@
 //! and what the hub holds in memory, never the usage history.
 //!
 //! A node's series are labelled by its ID alone; `vk_node_info` gives its hostname and
-//! `vk_node_pool` each of its pools, to join on `node`. Registries expose corresponding host
-//! metrics under `vk_host_*`, labelled by `component` and `id`. `vk_host_info` gives the
-//! hostname. `vk_registry_*` metrics carry the registry `id`. Heartbeat gauges use the node
+//! `vk_node_pool` each of its pools, to join on `node`. Registries, and the hub's own host,
+//! expose corresponding host metrics under `vk_host_*`, labelled by `component` and `id`.
+//! `vk_host_info` gives the hostname. `vk_registry_*` metrics carry the registry `id`. Heartbeat gauges use the node
 //! counter freshness window. Each scrape ranks store counts as the dashboard does. Per-prefix
 //! metrics require the retained flat-store details. GC metrics cover the latest non-dry run.
 //! Only API keys with the `metrics` scope can scrape. Relays hold every other scope.
@@ -200,17 +200,17 @@ const JOBS_WAITING: Family = family(
 const HOST_INFO: Family = family(
     "vk_host_info",
     GAUGE,
-    "Each host of a peer other than a node, by component and ID, with its hostname; always 1.",
+    "Each host other than a node's, a peer's or the hub's own, by component and ID, with its hostname; always 1.",
 );
 const HOST_UP: Family = family(
     "vk_host_up",
     GAUGE,
-    "Whether the peer is connected to the hub and heard from.",
+    "Whether the peer is connected to the hub and heard from; always 1 for the hub's own host.",
 );
 const HOST_REPORTING: Family = family(
     "vk_host_usage_reporting",
     GAUGE,
-    "Whether the host's usage counters are current: its latest came with one of its peer's last few heartbeats.",
+    "Whether the host's usage counters are current: its latest came within the last few heartbeat intervals.",
 );
 const HOST_CPUS: Family = family("vk_host_cpus", GAUGE, "The host's CPUs.");
 const HOST_MEM_TOTAL: Family = family("vk_host_memory_total_bytes", GAUGE, "The host's memory.");
@@ -233,27 +233,27 @@ const HOST: Counters = Counters {
     disk_read: &family(
         "vk_host_disk_read_bytes_total",
         COUNTER,
-        "Bytes read from a device backing the peer's storage since the host booted.",
+        "Bytes read from a device backing the component's storage since the host booted.",
     ),
     disk_written: &family(
         "vk_host_disk_written_bytes_total",
         COUNTER,
-        "Bytes written to a device backing the peer's storage since the host booted.",
+        "Bytes written to a device backing the component's storage since the host booted.",
     ),
     disk_reads: &family(
         "vk_host_disk_reads_completed_total",
         COUNTER,
-        "Reads completed on a device backing the peer's storage since the host booted.",
+        "Reads completed on a device backing the component's storage since the host booted.",
     ),
     disk_writes: &family(
         "vk_host_disk_writes_completed_total",
         COUNTER,
-        "Writes completed on a device backing the peer's storage since the host booted.",
+        "Writes completed on a device backing the component's storage since the host booted.",
     ),
     disk_busy: &family(
         "vk_host_disk_io_time_seconds_total",
         COUNTER,
-        "Time a device backing the peer's storage had I/O in flight since the host booted.",
+        "Time a device backing the component's storage had I/O in flight since the host booted.",
     ),
     rx: &family(
         "vk_host_network_receive_bytes_total",
@@ -624,9 +624,9 @@ pub(crate) struct Node<'a> {
     pub(crate) current: Option<&'a Current>,
 }
 
-/// Exported metrics for a non-node peer's host.
+/// What the endpoint shows of a host other than a node's: a peer's, or the hub's own.
 pub(crate) struct Host<'a> {
-    /// The kind of peer, as the `component` label names it.
+    /// What runs there, as the `component` label names it.
     pub(crate) component: &'static str,
     pub(crate) id: &'a str,
     pub(crate) hostname: &'a str,
@@ -987,7 +987,8 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
     })
     .await
     .context("reading the registries")??;
-    let hosts: Vec<Host> = (registries.iter())
+    let own = hub.own.host();
+    let mut hosts: Vec<Host> = (registries.iter())
         .map(|(id, row, count, gc)| Host {
             component: "registry",
             id,
@@ -1005,6 +1006,17 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
             }),
         })
         .collect();
+    if let Some(own) = &own {
+        hosts.push(Host {
+            component: "hub",
+            id: crate::health::ID,
+            hostname: &own.hostname,
+            up: true,
+            host: Some(&own.host),
+            current: current.get(&crate::usage::Source::hub()),
+            storage: None,
+        });
+    }
     let totals = hub.history.as_ref().map(|h| h.wait_totals());
     let text = render(hub.started_at, &nodes, &hosts, totals.as_ref());
     let mut resp = Response::new(full(text));
