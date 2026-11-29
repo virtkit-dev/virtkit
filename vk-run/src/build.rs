@@ -261,6 +261,18 @@ fn build_progress(opts: &Options) -> (Arc<Progress>, Option<crate::quiet::Held>)
     }
 }
 
+/// Dump the quiet build log on errors other than a cache miss (see [`not_cached`]).
+/// Returns true when the dump runs, even if the buffer is empty.
+fn show_held<T>(held: Option<&crate::quiet::Held>, result: &Result<T>) -> bool {
+    match (held, result) {
+        (Some(held), Err(e)) if !not_cached(e) => {
+            held.dump();
+            true
+        }
+        _ => false,
+    }
+}
+
 /// `--require-cached` refusal: the target needs stages whose final snapshots are
 /// not in the instruction cache. A typed error so the CLI can map it to a distinct
 /// exit code (3) — "not cached" is an expected branch for callers, not a failure.
@@ -981,7 +993,7 @@ fn build_backend(inputs: Vec<PlanInput>, opts: &Options, microvm: bool) -> Resul
             let host_total_mib = crate::usage::host_total_mib();
             let sizes = stage_sizes(&plan, &order, mv.mem_mib());
             let jobs = resolve_build_jobs(opts, &sizes, host_total_mib);
-            progress.note(&concurrency_line(
+            progress.status(&concurrency_line(
                 jobs,
                 mv.build_cpus(),
                 mv.mem(),
@@ -990,7 +1002,7 @@ fn build_backend(inputs: Vec<PlanInput>, opts: &Options, microvm: bool) -> Resul
             ));
             let gate_mib = gate_total_mib(host_total_mib);
             if let Some(line) = gate_note(jobs, gate_mib) {
-                progress.note(&line);
+                progress.status(&line);
             }
             let (committed, states) = drive_microvm(
                 &plan,
@@ -1052,11 +1064,7 @@ fn build_backend(inputs: Vec<PlanInput>, opts: &Options, microvm: bool) -> Resul
     })();
     // Leave the final dashboard frame on screen (FINISHED/FAILED) before any teardown log.
     progress.finish(result.is_ok());
-    if result.is_err()
-        && let Some(held) = &held
-    {
-        held.dump();
-    }
+    show_held(held.as_ref(), &result);
     timings.render();
     // What the build cost the host, next to where its time went. Every stage guest is a
     // child this process has already waited for (each stage ends by tearing its guest down),
@@ -1375,7 +1383,7 @@ pub fn build_units(units: Vec<BuildUnit>, opts: &Options) -> Result<HashMap<Stri
             .iter()
             .flat_map(|u| sized_stages(&u.plan, &u.order, &u.prefix))
             .collect();
-        progress.note(&concurrency_line(
+        progress.status(&concurrency_line(
             jobs,
             mv.build_cpus(),
             mv.mem(),
@@ -1384,7 +1392,7 @@ pub fn build_units(units: Vec<BuildUnit>, opts: &Options) -> Result<HashMap<Stri
         ));
         let gate_mib = gate_total_mib(host_total_mib);
         if let Some(line) = gate_note(jobs, gate_mib) {
-            progress.note(&line);
+            progress.status(&line);
         }
 
         // The dashboard: every unit's needed stages under one flat id space (prefixed per
@@ -1535,11 +1543,7 @@ pub fn build_units(units: Vec<BuildUnit>, opts: &Options) -> Result<HashMap<Stri
     })();
     // Leave the final dashboard frame on screen before any teardown log.
     progress.finish(result.is_ok());
-    if result.is_err()
-        && let Some(held) = &held
-    {
-        held.dump();
-    }
+    show_held(held.as_ref(), &result);
     timings.render();
     // Dropped before the meter is read, so the terminal cache-push drain its worker pool
     // joins is charged to the build like build_backend's is — there the pool goes out of
@@ -8386,6 +8390,23 @@ RUN ship
             .unwrap_err();
         let nc = err.downcast_ref::<NotCached>().expect("typed NotCached");
         assert_eq!(nc.stages, ["top"]);
+    }
+
+    #[test]
+    fn a_cache_miss_keeps_the_quiet_log_held() {
+        let held = crate::quiet::Held::default();
+        let miss: Result<()> = Err(anyhow::Error::new(NotCached {
+            stages: vec!["top".into()],
+        })
+        .context("building top"));
+        assert!(!show_held(Some(&held), &miss));
+        let failed: Result<()> = Err(anyhow::anyhow!("RUN exited 1"));
+        assert!(show_held(Some(&held), &failed));
+        assert!(!show_held(Some(&held), &Ok(())));
+        assert!(
+            !show_held(None, &failed),
+            "no held log outside a quiet build"
+        );
     }
 
     // Regression test for the dispatch/build-cap decoupling: the fully-cached fast path

@@ -32,6 +32,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- `vk dev task -q` no longer prints `#0 FAILED` when a cache miss triggers a fallback
+  build. Quiet builds omit concurrency and host-memory settings from their failure logs.
 - Long text can wrap in the hub's tables, and a GitLab server's certificate key breaks across
   lines. The Lanes, relays and storage-area tables scroll horizontally within their cards when
   names still do not fit.

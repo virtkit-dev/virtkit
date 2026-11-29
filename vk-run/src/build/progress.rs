@@ -171,6 +171,8 @@ pub struct Progress {
     backend: Backend,
     /// Send warnings directly to stderr for [`Progress::held`].
     warn_stderr: bool,
+    /// Suppress [`Progress::status`] lines in the held log.
+    quiet: bool,
     color: bool,
     start: Instant,
     meta: OnceLock<Meta>,
@@ -239,6 +241,7 @@ impl Progress {
     pub fn held(sink: super::ProgressSink) -> Arc<Self> {
         let mut p = Progress::new_backend(Backend::Routed(sink), false);
         p.warn_stderr = true;
+        p.quiet = true;
         Arc::new(p)
     }
 
@@ -268,6 +271,14 @@ impl Progress {
         }
     }
 
+    /// Emit a [`Progress::note`] about build settings. Quiet builds omit these
+    /// settings even from failure logs.
+    pub fn status(&self, line: &str) {
+        if !self.quiet {
+            self.note(line);
+        }
+    }
+
     /// Emit one warning into the build's log. Like [`Progress::note`], but for something the
     /// user is likely to be bitten by later in the build, so it is drawn to stand out rather
     /// than dimmed.
@@ -287,6 +298,7 @@ impl Progress {
         Progress {
             backend,
             warn_stderr: false,
+            quiet: false,
             color,
             start: Instant::now(),
             meta: OnceLock::new(),
@@ -2582,6 +2594,29 @@ mod tests {
         assert!(got.iter().any(|l| l.contains(" DONE ")), "{got:?}");
         assert!(got.iter().any(|l| l.contains("FAILED")), "{got:?}");
         assert!(!got.iter().any(|l| l.contains("careful")), "{got:?}");
+    }
+
+    #[test]
+    fn a_held_reporter_drops_status_but_keeps_notes() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = {
+            let lines = Arc::clone(&lines);
+            Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_string()))
+                as Arc<dyn Fn(&str) + Send + Sync>
+        };
+        let held = Progress::held(Arc::clone(&sink));
+        held.status("virtkit: build: up to 2 stage(s) at once");
+        held.note("virtkit: build: [a] peak guest memory");
+        let routed = Progress::routed(sink);
+        routed.status("virtkit: build: host memory 1 MiB");
+        let got = lines.lock().unwrap();
+        assert_eq!(
+            *got,
+            [
+                "virtkit: build: [a] peak guest memory",
+                "virtkit: build: host memory 1 MiB",
+            ],
+        );
     }
 
     /// A routed reporter whose lines go nowhere, for the heartbeat tests.
