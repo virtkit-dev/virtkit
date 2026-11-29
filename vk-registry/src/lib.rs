@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::ops::ControlFlow;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1987,6 +1988,8 @@ impl Store {
                 .into_iter()
                 .map(Last::Owner),
         );
+        // Remove children before parents so both can disappear in one pass.
+        last.extend(self.repo_tree_dirs().into_iter().map(Last::Dir));
         let last_done = spells.run(Phase::Last, &mut plan, &idle, last, |plan, _, item| {
             match item {
                 Last::Sidecar(sidecar) => {
@@ -2037,6 +2040,10 @@ impl Store {
                         remove(&owner)?;
                     }
                 }
+                // Writers hold the shared lock from directory creation through the first write.
+                // The exclusive lock keeps gc from removing a directory between those steps.
+                Last::Dir(dir) if !dry_run => self.remove_repo_dir_if_empty(&dir)?,
+                Last::Dir(_) => {}
             }
             Ok(())
         })?;
@@ -2790,6 +2797,56 @@ impl Store {
         (out, unseen)
     }
 
+    /// Collect directories below `repos/` deepest first, as name components relative to it,
+    /// including empty ancestors left by interrupted sweeps. Read up to [`MAX_NAME_SEGMENTS`]
+    /// name components and include their immediate children. Resolve every name from an open
+    /// parent without following symlinks, and skip the contents of layout directories.
+    fn repo_tree_dirs(&self) -> Vec<Vec<std::ffi::OsString>> {
+        let Ok(root) = vk_fs::open_dir_nofollow(&self.root.join("repos")) else {
+            return Vec::new();
+        };
+        let mut dirs = Vec::new();
+        let mut stack = vec![Vec::new()];
+        while let Some(comps) = stack.pop() {
+            let Ok(dir) = open_below(root.as_fd(), &comps) else {
+                continue;
+            };
+            let Ok(names) = vk_fs::dir_names(dir.as_fd()) else {
+                continue;
+            };
+            for name in names {
+                if vk_fs::open_dir_in(dir.as_fd(), &name).is_err() {
+                    continue;
+                }
+                let layout = name.to_str().is_some_and(|n| REPO_SUBDIRS.contains(&n));
+                let mut child = comps.clone();
+                child.push(name);
+                if !layout && comps.len() < MAX_NAME_SEGMENTS {
+                    stack.push(child.clone());
+                }
+                dirs.push(child);
+            }
+        }
+        dirs.sort_by_key(|comps| std::cmp::Reverse(comps.len()));
+        dirs
+    }
+
+    /// Remove the empty directory at `comps` below `repos/`. Skip missing or non-directory
+    /// components, symlinks and nonempty directories. Resolve each name from its open parent.
+    fn remove_repo_dir_if_empty(&self, comps: &[std::ffi::OsString]) -> Result<()> {
+        let Some((name, parents)) = comps.split_last() else {
+            return Ok(());
+        };
+        let Ok(root) = vk_fs::open_dir_nofollow(&self.root.join("repos")) else {
+            return Ok(());
+        };
+        let Ok(parent) = open_below(root.as_fd(), parents) else {
+            return Ok(());
+        };
+        vk_fs::remove_empty_dir_in(parent.as_fd(), name)?;
+        Ok(())
+    }
+
     /// Visit matching layout directories in `tree` until `visit` breaks. Return the first
     /// path the walk could not inspect before it stopped (see [`Store::repo_dirs_any`]).
     fn walk_repo_dirs(
@@ -3291,6 +3348,8 @@ enum Last {
     Marker(PathBuf, String),
     Upload(PathBuf),
     Owner(PathBuf),
+    /// Path components relative to `repos/`. Gc removes the directory if empty.
+    Dir(Vec<std::ffi::OsString>),
 }
 
 /// The exclusive spells of one [`Store::gc_with`] pass.
@@ -6219,6 +6278,18 @@ fn header_has(req: &Request<Incoming>, name: hyper::header::HeaderName, needle: 
         .get(name)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains(needle))
+}
+
+/// Open each component below `root` relative to its parent, refusing symlinks.
+fn open_below(
+    root: std::os::fd::BorrowedFd<'_>,
+    comps: &[std::ffi::OsString],
+) -> Result<std::os::fd::OwnedFd> {
+    let mut dir = root.try_clone_to_owned()?;
+    for name in comps {
+        dir = vk_fs::open_dir_in(dir.as_fd(), name)?;
+    }
+    Ok(dir)
 }
 
 /// Remove `path`, treating "it was not there" as success — one resolution, where an
@@ -12160,6 +12231,69 @@ mod tests {
         assert!(tag("images/kept"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gc prunes empty ancestors below `repos/` and preserves live repositories.
+    /// A dry run preserves every directory.
+    #[test]
+    fn gc_removes_the_directories_it_empties() {
+        let dir = testtmp::root().join("gc-empty-dirs");
+        let store = Store::new(dir.clone()).unwrap();
+        for repo in ["ci/gl/1/7/cache", "files/ci/gl/1/7/f", "ci/gl/live"] {
+            let blob = store.put_blob(repo.as_bytes()).unwrap();
+            store.record_blob(repo, &hex(&blob)).unwrap();
+            let body = format!(r#"{{"schemaVersion":2,"annotations":{{"r":"{repo}"}}}}"#);
+            store
+                .put_manifest(repo, "t", DEFAULT_MANIFEST_TYPE, body.as_bytes())
+                .unwrap();
+        }
+        backdate_all(&dir, SystemTime::now() - DAY * 100);
+        touch(&store.tag_path("ci/gl/live", "t"));
+        let repos = dir.join("repos");
+
+        let dry = store.gc(DAY * 30, DAY, true).unwrap();
+        assert_eq!(dry.tags_dropped, 2);
+        assert!(
+            repos.join("ci/gl/1/7/cache/tags").is_dir(),
+            "a dry run removes nothing"
+        );
+
+        let report = store.gc(DAY * 30, DAY, false).unwrap();
+        assert_eq!(report.tags_dropped, 2);
+        for gone in ["ci/gl/1", "files"] {
+            assert!(!repos.join(gone).exists(), "{gone} is left behind");
+        }
+        assert!(repos.join("ci/gl/live/tags/t").is_file());
+        assert!(repos.is_dir());
+        // An interrupted sweep can leave an empty tags directory or only its empty ancestors.
+        std::fs::create_dir_all(repos.join("old/tags")).unwrap();
+        std::fs::create_dir_all(repos.join("cut/short/here")).unwrap();
+        store.gc(DAY * 30, DAY, false).unwrap();
+        assert!(!repos.join("old").exists());
+        assert!(
+            !repos.join("cut").exists(),
+            "an interrupted pass's directories are left"
+        );
+        assert!(repos.join("ci/gl/live/tags/t").is_file());
+        // A symlink can replace a directory after gc checks the repository tree. Pruning must
+        // refuse it even if the replaced directory is `repos/` itself.
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(outside.join("empty/tags")).unwrap();
+        std::fs::create_dir_all(repos.join("swap/empty/tags")).unwrap();
+        let found = store.repo_tree_dirs();
+        assert_eq!(found.len(), 3 + 5, "{found:?}");
+        std::fs::rename(repos.join("swap"), dir.join("swapped")).unwrap();
+        std::os::unix::fs::symlink(&outside, repos.join("swap")).unwrap();
+        for comps in &found {
+            store.remove_repo_dir_if_empty(comps).unwrap();
+        }
+        assert!(outside.join("empty/tags").is_dir());
+        std::fs::remove_file(repos.join("swap")).unwrap();
+        std::fs::rename(&repos, dir.join("real-repos")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside/empty"), &repos).unwrap();
+        assert!(store.repo_tree_dirs().is_empty());
+        store.remove_repo_dir_if_empty(&["tags".into()]).unwrap();
+        assert!(outside.join("empty/tags").is_dir());
     }
 
     /// A 6-hour prefix window drops a tag idle for 7 hours and keeps one idle for 5; tags

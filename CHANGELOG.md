@@ -36,6 +36,8 @@ All notable changes to virtkit will be documented in this file.
 
 - Nodes with restricted CPU affinity report all online host CPUs to the hub and use that
   count for their vCPU budget and VM size limit.
+- Registry gc removes empty repository directories. Repositories whose last tag expired
+  disappear from the registry browser.
 
 ## [0.121.0] - 2026-11-29
 

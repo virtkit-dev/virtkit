@@ -21,8 +21,8 @@
 #    8 days, the cell shows it once the registry applies it; an area on the config's prefix
 #    shows the config's window. A third registry, which sets no minimum, applies a 1-day area
 #    window and the CI pipeline area's 2-day one without a word on the form, and a 6-hour one,
-#    which a hub-triggered gc uses to drop only tags idle past six hours.
-#    The Storage dashboard shows that run.
+#    which a hub-triggered gc uses to drop only tags idle past six hours. It prunes the
+#    empty repository directories. The Storage dashboard shows that run.
 #
 # Run:  DIST=./dist tests/registry-hub-e2e.sh
 # Needs dist/vk-hub and dist/vk-registry from this tree (./build.sh), curl, python3 and jq.
@@ -449,10 +449,47 @@ curl -sf -o /dev/null -X POST --data-binary '{}' \
   fail "pushing the empty config blob"
 tag e2e-hourly/x
 tag e2e-brief/x
+# Only e2e-hourly/gone holds this image. Age its blobs past the grace window so gc can
+# remove the whole repository.
+# put_blob <port> <repo> <content>: push <content> as a blob of <repo>, opening an upload and
+# finishing it with the content (a POST alone only opens one).
+put_blob() {
+  local location sha
+  sha=$(printf '%s' "$3" | sha256sum | awk '{print $1}')
+  location=$(curl -sf -o /dev/null -D - -X POST "http://127.0.0.1:$1/v2/$2/blobs/uploads/" |
+    tr -d '\r' | sed -n 's/^[Ll]ocation: //p') || return 1
+  [ -n "$location" ] || return 1
+  curl -sf -o /dev/null -X PUT --data-binary "$3" \
+    "http://127.0.0.1:$1$location?digest=sha256:$sha"
+}
+gone_config='{"e2e":"gone"}'
+gone_config_sha=$(printf '%s' "$gone_config" | sha256sum | awk '{print $1}')
+put_blob "$REG3_PORT" e2e-hourly/gone "$gone_config" || fail "pushing e2e-hourly/gone's config blob"
+gone_manifest='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:'$gone_config_sha'","size":'${#gone_config}'},"layers":[]}'
+code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+  -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' --data-binary "$gone_manifest" \
+  "http://127.0.0.1:$REG3_PORT/v2/e2e-hourly/gone/manifests/t")
+[ "$code" = 201 ] || fail "pushing e2e-hourly/gone:t answered $code"
+gone_manifest_sha=$(printf '%s' "$gone_manifest" | sha256sum | awk '{print $1}')
+touch -d '7 hours ago' "$WORK/store3/repos/e2e-hourly/gone/tags/t"
+# The registry keeps a blob it could compress under zstd/, any other under sha256/.
+for hex in "$gone_config_sha" "$gone_manifest_sha"; do
+  blob=
+  for f in "$WORK/store3/blobs/zstd/$hex" "$WORK/store3/blobs/sha256/$hex"; do
+    [ -f "$f" ] && blob=$f
+  done
+  [ -n "$blob" ] || fail "no blob $hex"
+  touch -d '2 days ago' "$blob"
+done
 hub registries gc "$id" --retention-days 7 --grace-days 1
 wait_for 30 eval '[ ! -e "$WORK/store3/repos/e2e-hourly/x/tags/t" ]' ||
   fail "gc did not drop the tag idle past the 6-hour window"
 [ -e "$WORK/store3/repos/e2e-brief/x/tags/t" ] || fail "gc dropped the tag within the 1-day window"
+wait_for 30 eval '[ ! -e "$WORK/store3/repos/e2e-hourly/gone" ]' ||
+  fail "gc left e2e-hourly/gone behind: $(find "$WORK/store3/repos/e2e-hourly/gone")"
+empty=$(find "$WORK/store3/repos" -mindepth 1 -type d -empty)
+[ -z "$empty" ] || fail "gc left empty directories: $empty"
+
 # Check the latest gc tile and the registry's gc chart.
 # section <id>: print registry <id>'s charts on the Storage dashboard, up to the next registry's.
 section() {
@@ -478,4 +515,4 @@ wait_for 30 collected || {
 }
 tiles
 
-echo "PASS: a registry joins, reports its host's usage and its store, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too; the Storage dashboard shows its gc run"
+echo "PASS: a registry joins, reports its host's usage and its store, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too, gc leaving no empty directory; the Storage dashboard shows its gc run"
