@@ -217,6 +217,7 @@ pub struct Hub {
 /// One node's open session.
 struct Live {
     session: u64,
+    kind: PeerKind,
     last_heard: Instant,
     /// When the relay heartbeat this session last stored was received, on tokio's clock as
     /// tickets' `claimed_at` is.
@@ -607,13 +608,19 @@ impl Hub {
     /// a second session is either its restart or its reconnect racing the old socket's
     /// teardown, and the newer one is the node's current state either way.
     pub(crate) fn open_session(&self, node_id: &str) -> (u64, Arc<Ending>) {
+        self.open_peer_session(node_id, PeerKind::Node)
+    }
+
+    /// [`Hub::open_session`] for peer `id` of `kind`.
+    pub(crate) fn open_peer_session(&self, id: &str, kind: PeerKind) -> (u64, Arc<Ending>) {
         let session = self.next_session.fetch_add(1, Ordering::Relaxed);
         let ending = Arc::new(Ending::default());
         let old = self.dispatch.with_session_change(|| {
             self.lock_live().insert(
-                node_id.to_string(),
+                id.to_string(),
                 Live {
                     session,
+                    kind,
                     last_heard: Instant::now(),
                     heartbeat_received: None,
                     ending: ending.clone(),
@@ -624,7 +631,7 @@ impl Hub {
             // `notify_one` stores a permit, so an old session between two awaits still sees it.
             old.ending.notify.notify_one();
         }
-        self.changed(node_id);
+        self.changed(id);
         (session, ending)
     }
 
@@ -870,6 +877,20 @@ impl Hub {
         }
     }
 
+    /// The sessions held, by kind: nodes', registries' and relays'.
+    pub(crate) fn sessions_by_kind(&self) -> [u32; 3] {
+        let mut by = [0u32; 3];
+        for live in self.lock_live().values() {
+            let at = match live.kind {
+                PeerKind::Node => 0,
+                PeerKind::Registry => 1,
+                PeerKind::Relay => 2,
+            };
+            by[at] = by[at].saturating_add(1);
+        }
+        by
+    }
+
     /// Whether `node_id` has a session whose node is still heard from.
     pub fn reach(&self, node_id: &str) -> Reach {
         match self.lock_live().get(node_id) {
@@ -962,12 +983,14 @@ pub(crate) type PreAuth = Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
 pub async fn serve(listener: TcpListener, tls: Option<TlsAcceptor>, hub: Arc<Hub>) -> Result<()> {
     let permits = hub.connections.clone();
     let gate = hub.handover.gate.clone();
+    let counted = hub.clone();
     accept(
         listener,
         tls,
         permits,
         gate,
         true,
+        move || counted.own.counters.refused(crate::health::Pool::PreAuth),
         move |io, peer, exported, permit, http| {
             serve_conn(io, hub.clone(), peer, exported, permit, http)
         },
@@ -1017,13 +1040,14 @@ async fn h2c_preface(stream: &tokio::net::TcpStream) -> Option<bool> {
 /// calling `conn`, holding a permit for the connection's lifetime unless `conn` gives it up
 /// ([`PreAuth`]), and telling it whether it speaks HTTP/2: over TLS when it negotiated
 /// [`gitlab::ALPN`], and over plain TCP, with `h2c`, when it opens with HTTP/2's preface.
-/// Close excess connections immediately.
+/// Close excess connections immediately, calling `full` for each.
 pub(crate) async fn accept<F, Fut>(
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
     permits: Arc<Semaphore>,
     gate: vk_peer::handoff::Gate,
     h2c: bool,
+    full: impl Fn(),
     conn: F,
 ) -> Result<()>
 where
@@ -1045,6 +1069,7 @@ where
         };
         // Queuing excess connections would still consume resources.
         let Ok(permit) = permits.clone().try_acquire_owned() else {
+            full();
             drop(stream);
             continue;
         };
@@ -1437,6 +1462,9 @@ async fn client(
     state: &ConnState,
 ) -> Response<Body> {
     let Ok(_in_flight) = hub.client_requests.try_acquire() else {
+        hub.own
+            .counters
+            .refused(crate::health::Pool::ClientRequests);
         return unavailable("too many client requests");
     };
     let claimed = match crate::client::authenticate(req.headers(), hub).await {
@@ -1451,6 +1479,9 @@ async fn client(
         Err(e) => return e.response(),
     };
     if !state.claim_client(hub) {
+        hub.own
+            .counters
+            .refused(crate::health::Pool::ClientConnections);
         return unavailable("too many client connections");
     }
     // An instance's description naming no instance in its header is recorded under the one
@@ -1515,6 +1546,9 @@ async fn relay_request(
                 return forbidden("this connection serves its relay's client API requests alone");
             }
             let Ok(_in_flight) = hub.client_requests.try_acquire() else {
+                hub.own
+                    .counters
+                    .refused(crate::health::Pool::ClientRequests);
                 return unavailable("too many client requests");
             };
             let principal = crate::store::ApiPrincipal {
@@ -1927,6 +1961,7 @@ async fn download(
         None => size,
     };
     let Ok(slot) = hub.downloads.clone().try_acquire_owned() else {
+        hub.own.counters.refused(crate::health::Pool::Downloads);
         return Ok(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many downloads at once; retry",
@@ -2087,6 +2122,7 @@ fn upgrade(
     // holds one of these instead, until the node is welcomed or turned away, each step
     // bounded.
     let Ok(permit) = hub.handshakes.clone().try_acquire_owned() else {
+        hub.own.counters.refused(crate::health::Pool::Handshakes);
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many handshakes in progress",
@@ -2144,6 +2180,7 @@ fn connect_session(
         );
     }
     let Ok(permit) = hub.handshakes.clone().try_acquire_owned() else {
+        hub.own.counters.refused(crate::health::Pool::Handshakes);
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many handshakes in progress",

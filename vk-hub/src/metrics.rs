@@ -14,6 +14,10 @@
 //! counter freshness window. Each scrape ranks store counts as the dashboard does. Per-prefix
 //! metrics require the retained flat-store details. GC metrics cover the latest non-dry run.
 //! Only API keys with the `metrics` scope can scrape. Relays hold every other scope.
+//!
+//! Each scrape reads hub health ([`crate::health`]) from memory, `/proc` and file metadata.
+//! The `vk_hub_*` series use fixed pool, route, peer kind and database labels as applicable.
+//! History writer lag and drops remain readable while a write is stalled.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -25,6 +29,7 @@ use hyper::{Response, StatusCode};
 use vk_hub_proto::registry::{self, GcRun, Heartbeat};
 use vk_hub_proto::{Usage, display_safe};
 
+use crate::health::{LATENCY_MS, PASS_MS, Pool, Route, SESSION_KINDS, Status};
 use crate::history::waits::{Reason, Scope, Totals, WAITED};
 use crate::server::{Body, Hub, MISSED_HEARTBEATS, Reach, full};
 use crate::store::NodeRow;
@@ -453,9 +458,106 @@ const WAIT_DURATION: Family = family(
     "How long each wait to be placed that ended since the hub started had lasted.",
 );
 
+const HUB_CPU: Family = family(
+    "vk_hub_process_cpu_seconds_total",
+    COUNTER,
+    "CPU time the hub's process used since it started.",
+);
+const HUB_RSS: Family = family(
+    "vk_hub_process_resident_memory_bytes",
+    GAUGE,
+    "Memory the hub's process holds resident.",
+);
+const HUB_MEM_LIMIT: Family = family(
+    "vk_hub_process_memory_limit_bytes",
+    GAUGE,
+    "The memory limit of the hub's cgroup, the lowest up its hierarchy; absent without one.",
+);
+const HUB_DATABASE: Family = family(
+    "vk_hub_database_size_bytes",
+    GAUGE,
+    "The size of the hub's database files: its state, and its usage history.",
+);
+const HUB_FS_FREE: Family = family(
+    "vk_hub_state_filesystem_free_bytes",
+    GAUGE,
+    "Space available to the hub on the filesystem holding its state, leaving out what the filesystem reserves for root.",
+);
+const HUB_FS_SIZE: Family = family(
+    "vk_hub_state_filesystem_size_bytes",
+    GAUGE,
+    "The size of the filesystem holding the hub's state.",
+);
+const HUB_SESSIONS: Family = family(
+    "vk_hub_sessions",
+    GAUGE,
+    "Peer sessions the hub holds, by kind of peer.",
+);
+const HUB_PERMITS: Family = family(
+    "vk_hub_permits_in_use",
+    GAUGE,
+    "Permits taken in each of the pools bounding the hub's connections and requests.",
+);
+const HUB_PERMITS_LIMIT: Family = family(
+    "vk_hub_permits_limit",
+    GAUGE,
+    "The permits each of the hub's pools holds.",
+);
+const HUB_REFUSED: Family = family(
+    "vk_hub_permits_refused_total",
+    COUNTER,
+    "Connections, sessions, downloads or requests a pool turned away full since the hub started.",
+);
+const HUB_API: Family = family(
+    "vk_hub_api_request_duration_seconds",
+    HISTOGRAM,
+    "How long the client API requests served since the hub started took to answer, by route class; a long poll counts in long_poll.",
+);
+const HUB_API_ERRORS: Family = family(
+    "vk_hub_api_server_errors_total",
+    COUNTER,
+    "Client API requests answered with a server error since the hub started, by route class.",
+);
+const HUB_PASS: Family = family(
+    "vk_hub_scheduler_pass_duration_seconds",
+    HISTOGRAM,
+    "How long each placement pass took since the hub started.",
+);
+const HUB_HISTORY_LAG: Family = family(
+    "vk_hub_history_write_lag_seconds",
+    GAUGE,
+    "How long the oldest closed minute waiting for the usage history's writer has waited; 0 when none waits.",
+);
+const HUB_HISTORY_QUEUED: Family = family(
+    "vk_hub_history_queued_minutes",
+    GAUGE,
+    "Closed minutes waiting for the usage history's writer.",
+);
+const HUB_HISTORY_DROPPED: Family = family(
+    "vk_hub_history_dropped_minutes_total",
+    COUNTER,
+    "Minutes left out of the usage history since the hub started: its writer was behind or gone, or the write failed.",
+);
+
 /// Every family the endpoint may give, in its order.
-pub(crate) const FAMILIES: [&Family; 75] = [
+pub(crate) const FAMILIES: [&Family; 91] = [
     &HUB_START,
+    &HUB_CPU,
+    &HUB_RSS,
+    &HUB_MEM_LIMIT,
+    &HUB_DATABASE,
+    &HUB_FS_FREE,
+    &HUB_FS_SIZE,
+    &HUB_SESSIONS,
+    &HUB_PERMITS,
+    &HUB_PERMITS_LIMIT,
+    &HUB_REFUSED,
+    &HUB_API,
+    &HUB_API_ERRORS,
+    &HUB_PASS,
+    &HUB_HISTORY_LAG,
+    &HUB_HISTORY_QUEUED,
+    &HUB_HISTORY_DROPPED,
     &NODE_INFO,
     &NODE_POOL,
     &NODE_UP,
@@ -654,14 +756,29 @@ pub(crate) struct Storage<'a> {
 }
 
 /// Render the hub's start time, node and peer host metrics, and placement waits.
+#[cfg(test)]
 pub(crate) fn render(
     started_at: u64,
     nodes: &[Node],
     hosts: &[Host],
     waits: Option<&Totals>,
 ) -> String {
+    render_all(started_at, None, nodes, hosts, waits)
+}
+
+/// [`render`], with the hub's own `health`.
+pub(crate) fn render_all(
+    started_at: u64,
+    health: Option<&Status>,
+    nodes: &[Node],
+    hosts: &[Host],
+    waits: Option<&Totals>,
+) -> String {
     let mut out = Out::new();
     out.add(&HUB_START, &[], started_at);
+    if let Some(health) = health {
+        hub_health(&mut out, health);
+    }
     for n in nodes {
         node(&mut out, n);
     }
@@ -949,6 +1066,80 @@ fn placement(out: &mut Out, totals: &Totals) {
     }
 }
 
+/// The hub's own `health`.
+fn hub_health(out: &mut Out, health: &Status) {
+    if let Some(p) = &health.process {
+        out.add(&HUB_CPU, &[], p.cpu_ticks as f64 / USER_HZ);
+        out.add(&HUB_RSS, &[], p.rss_bytes);
+        if let Some(limit) = p.mem_limit_bytes.flatten() {
+            out.add(&HUB_MEM_LIMIT, &[], limit);
+        }
+    }
+    if let Some(st) = &health.storage {
+        for (database, bytes) in [("state", st.db_bytes), ("history", st.history_bytes)] {
+            if let Some(bytes) = bytes {
+                out.add(&HUB_DATABASE, &[("database", database)], bytes);
+            }
+        }
+        if let Some(free) = st.free_bytes {
+            out.add(&HUB_FS_FREE, &[], free);
+        }
+        if let Some(size) = st.size_bytes {
+            out.add(&HUB_FS_SIZE, &[], size);
+        }
+    }
+    for (kind, n) in SESSION_KINDS.iter().zip(health.sessions) {
+        out.add(&HUB_SESSIONS, &[("kind", kind)], n);
+    }
+    let c = &health.counters;
+    for ((pool, permits), refused) in Pool::ALL.iter().zip(health.permits).zip(c.refused) {
+        let labels = [("pool", pool.label())];
+        out.add(&HUB_PERMITS, &labels, permits.used);
+        out.add(&HUB_PERMITS_LIMIT, &labels, permits.limit);
+        out.add(&HUB_REFUSED, &labels, refused);
+    }
+    for (r, route) in Route::ALL.iter().enumerate() {
+        let base = [("route", route.label())];
+        histogram(
+            out,
+            &HUB_API,
+            &base,
+            &LATENCY_MS,
+            &c.requests[r],
+            c.request_us[r],
+        );
+        out.add(&HUB_API_ERRORS, &base, c.errors[r]);
+    }
+    histogram(out, &HUB_PASS, &[], &PASS_MS, &c.passes, c.pass_us);
+    if let Some(w) = &health.writer {
+        out.add(&HUB_HISTORY_LAG, &[], w.lag.as_secs_f64());
+        out.add(&HUB_HISTORY_QUEUED, &[], w.queued);
+        out.add(&HUB_HISTORY_DROPPED, &[], w.dropped);
+    }
+}
+
+/// Render per-bucket counts cumulatively through `+Inf`, converting millisecond bounds and
+/// the microsecond sum to seconds.
+fn histogram(
+    out: &mut Out,
+    f: &Family,
+    base: &[(&str, &str)],
+    bounds: &[u64],
+    counts: &[u64],
+    sum_us: u64,
+) {
+    let mut seen = 0u64;
+    for (i, n) in counts.iter().enumerate() {
+        seen = seen.saturating_add(*n);
+        let le = bounds
+            .get(i)
+            .map_or_else(|| "+Inf".into(), |ms| (*ms as f64 / 1e3).to_string());
+        out.sample(f, "_bucket", &with(base, "le", &le), seen);
+    }
+    out.sample(f, "_sum", base, sum_us as f64 / 1e6);
+    out.sample(f, "_count", base, seen);
+}
+
 /// How long a node's latest usage counters stay current: as long as the hub waits for its
 /// heartbeats before it breaks its usage's lines.
 fn fresh(hub: &Hub) -> Duration {
@@ -1018,7 +1209,17 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
         });
     }
     let totals = hub.history.as_ref().map(|h| h.wait_totals());
-    let text = render(hub.started_at, &nodes, &hosts, totals.as_ref());
+    let h = hub.clone();
+    let health = tokio::task::spawn_blocking(move || crate::health::status(&h))
+        .await
+        .context("reading the hub's health")?;
+    let text = render_all(
+        hub.started_at,
+        Some(&health),
+        &nodes,
+        &hosts,
+        totals.as_ref(),
+    );
     let mut resp = Response::new(full(text));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut()

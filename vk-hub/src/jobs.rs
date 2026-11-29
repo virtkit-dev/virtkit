@@ -4146,9 +4146,11 @@ pub async fn drive(hub: Arc<Hub>) {
         // done with before it does.
         if !hub.handover.placing_paused() {
             let _turn = hub.handover.turn().await;
+            let started = std::time::Instant::now();
             if let Err(e) = step(&hub).await {
                 eprintln!("vk-hub: placing jobs: {e:#}");
             }
+            hub.own.counters.pass(started.elapsed());
         }
         tokio::select! {
             _ = changed.changed() => {}

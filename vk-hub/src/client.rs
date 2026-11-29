@@ -327,9 +327,65 @@ pub async fn serve(admitted: Admitted, hub: &Arc<Hub>) -> Response<Body> {
         body,
         principal,
     } = admitted;
-    route(&parts, body, hub, &principal)
+    let class = route_class(&parts, &body);
+    let started = std::time::Instant::now();
+    let resp = route(&parts, body, hub, &principal)
         .await
-        .unwrap_or_else(|e| e.response())
+        .unwrap_or_else(|e| e.response());
+    (hub.own.counters).request(class, started.elapsed(), resp.status());
+    resp
+}
+
+/// Count requests that ask to wait in the query or `body` separately because their latency
+/// includes the wait.
+fn route_class(parts: &hyper::http::request::Parts, body: &[u8]) -> crate::health::Route {
+    use crate::health::Route;
+    let path = parts.uri.path();
+    let query = parts.uri.query().unwrap_or_default();
+    let under =
+        |base: &str| path == base || path.strip_prefix(base).is_some_and(|r| r.starts_with('/'));
+    if query_number(query, "wait")
+        .ok()
+        .flatten()
+        .is_some_and(|w| w > 0)
+        || waits_in_body(parts, body)
+    {
+        Route::LongPoll
+    } else if path == METRICS_PATH {
+        Route::Metrics
+    } else if under(JOBS_PATH) {
+        Route::Jobs
+    } else if under(RESERVATIONS_PATH) || path == CAPACITY_PATH || path == CLIENTS_PATH {
+        Route::Reservations
+    } else {
+        Route::Other
+    }
+}
+
+/// Whether `body` asks a capacity request to wait for a change, or a reservation outside
+/// the queue to wait for a node.
+fn waits_in_body(parts: &hyper::http::request::Parts, body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Wait {
+        #[serde(default)]
+        after: Option<u64>,
+        #[serde(default)]
+        queue: bool,
+        #[serde(default)]
+        wait_secs: u32,
+    }
+    let path = parts.uri.path();
+    if parts.method != Method::POST || (path != CAPACITY_PATH && path != RESERVATIONS_PATH) {
+        return false;
+    }
+    let Ok(w) = serde_json::from_slice::<Wait>(body) else {
+        return false;
+    };
+    w.wait_secs > 0
+        && match path == CAPACITY_PATH {
+            true => w.after.is_some(),
+            false => !w.queue,
+        }
 }
 
 async fn route(
@@ -1460,4 +1516,57 @@ fn empty(status: StatusCode) -> Response<Body> {
     let mut resp = Response::new(full(Bytes::new()));
     *resp.status_mut() = status;
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::health::Route;
+
+    #[test]
+    fn requests_are_counted_in_a_fixed_class() {
+        let with_body = |method: Method, uri: &str, body: &str| {
+            let (parts, ()) = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(())
+                .unwrap()
+                .into_parts();
+            route_class(&parts, body.as_bytes())
+        };
+        let class = |method: Method, uri: &str| with_body(method, uri, "");
+        assert_eq!(class(Method::POST, "/v1/jobs"), Route::Jobs);
+        assert_eq!(class(Method::GET, "/v1/jobs/ab/output"), Route::Jobs);
+        assert_eq!(class(Method::GET, "/v1/jobs/ab?wait=30"), Route::LongPoll);
+        assert_eq!(class(Method::GET, "/v1/jobs/ab?wait=0"), Route::Jobs);
+        assert_eq!(class(Method::POST, "/v1/capacity"), Route::Reservations);
+        assert_eq!(class(Method::POST, "/v1/clients"), Route::Reservations);
+        assert_eq!(
+            class(Method::GET, "/v1/reservations/tickets/ab?wait=5"),
+            Route::LongPoll
+        );
+        assert_eq!(
+            class(Method::DELETE, "/v1/reservations/ab"),
+            Route::Reservations
+        );
+        // A wait asked for in the body is a long poll too.
+        let capacity = |body| with_body(Method::POST, "/v1/capacity", body);
+        assert_eq!(capacity(r#"{"after":3,"wait_secs":30}"#), Route::LongPoll);
+        assert_eq!(capacity(r#"{"wait_secs":30}"#), Route::Reservations);
+        assert_eq!(
+            capacity(r#"{"after":3,"wait_secs":0}"#),
+            Route::Reservations
+        );
+        let reserve = |body| with_body(Method::POST, "/v1/reservations", body);
+        assert_eq!(reserve(r#"{"wait_secs":10}"#), Route::LongPoll);
+        assert_eq!(reserve(r#"{"wait_secs":0}"#), Route::Reservations);
+        assert_eq!(
+            reserve(r#"{"queue":true,"wait_secs":10}"#),
+            Route::Reservations
+        );
+        assert_eq!(reserve("not json"), Route::Reservations);
+        assert_eq!(class(Method::GET, "/v1/metrics"), Route::Metrics);
+        assert_eq!(class(Method::GET, "/v1/jobsx"), Route::Other);
+        assert_eq!(class(Method::GET, "/v1/nothing"), Route::Other);
+    }
 }

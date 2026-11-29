@@ -13,8 +13,8 @@
 #    Compute and Storage views over the same range.
 # 7. The Fleet dashboard shows waits by lane when no node can take a request.
 # 8. A CI job run on the host's node is listed under the page's job sizing once it ends.
-# 9. A key of scope metrics scrapes both nodes' metrics and the placement waits; others may
-#    not. The Fleet dashboard offers the Grafana dashboard.
+# 9. A key of scope metrics scrapes both nodes' metrics, the placement waits and the hub's
+#    own health; others may not. The Fleet dashboard offers the Grafana dashboard.
 # 10. A Prometheus scrapes the hub and evaluates the downloaded Grafana dashboard: its pool and
 #     node variables, and each panel's query over all nodes, one pool and one node.
 #
@@ -268,6 +268,23 @@ for s in "vk_host_up{$own} 1" "vk_host_usage_reporting{$own} 1" "vk_host_cpus{$o
   "vk_host_cpu_seconds_total{$own,mode=\"user\"} " "vk_host_memory_available_bytes{$own} "; do
   grep -qF -- "$s" "$FLEET/metrics.txt" || { grep -F "$own" "$FLEET/metrics.txt"; fail "no $s in the metrics"; }
 done
+# Check the hub's process and files, two node sessions, permit pools, history writer and
+# completed API requests. This scrape is counted after its response is built.
+for s in "vk_hub_process_cpu_seconds_total " "vk_hub_process_resident_memory_bytes " \
+  'vk_hub_database_size_bytes{database="state"} ' 'vk_hub_database_size_bytes{database="history"} ' \
+  "vk_hub_state_filesystem_free_bytes " 'vk_hub_sessions{kind="node"} 2' \
+  'vk_hub_permits_limit{pool="client_requests"} ' 'vk_hub_permits_refused_total{pool="pre_auth"} ' \
+  'vk_hub_api_request_duration_seconds_bucket{route="metrics",le="+Inf"} ' \
+  'vk_hub_api_server_errors_total{route="reservations"} ' 'vk_hub_scheduler_pass_duration_seconds_count ' \
+  "vk_hub_history_write_lag_seconds " "vk_hub_history_queued_minutes " "vk_hub_history_dropped_minutes_total 0"; do
+  grep -qF -- "$s" "$FLEET/metrics.txt" || { grep '^vk_hub_' "$FLEET/metrics.txt"; fail "no $s in the metrics"; }
+done
+# The reservation waited for a node, so it counts as a long poll.
+[ "$(value 'vk_hub_api_request_duration_seconds_count{route="long_poll"}')" -ge 1 ] ||
+  fail "the reservation request is not counted as a long poll"
+[ "$(value 'vk_hub_api_server_errors_total{route="long_poll"}')" -ge 1 ] ||
+  fail "the reservation answered 503 is not counted as a server error"
+[ "$(value 'vk_hub_scheduler_pass_duration_seconds_count')" -ge 1 ] || fail "no placement pass is counted"
 grep -q '^vk_node_disk_read_bytes_total{node="'"$n1"'",device="[0-9]*:[0-9]*"} ' "$FLEET/metrics.txt" ||
   fail "n1's job storage has no disk counters"
 grep -q '^vk_placement_wait_seconds_total{lane="[^"]*",scope="[a-z]*",pools="[^"]*",work="request",reason="[a-z_]*"} [1-9]' \
@@ -340,6 +357,8 @@ node_var() {
 # disk: each answers, and those of node metrics with series. Placement waits, admission budgets
 # and link speeds may have none. This fleet has no registry. tests/registry-hub-e2e.sh
 # checks registry series. Check the node count in each selection.
+# need_series: the query in $q has series in $got.
+need_series() { [ "$(jq length <<<"$got")" -gt 0 ] || fail "no series for the dashboard's query: $q"; }
 exprs=$(jq -c '[.. | .expr? // empty]' <<<"$dashboard")
 [ "$(jq length <<<"$exprs")" -gt 0 ] || fail "the dashboard has no queries"
 counted=0 checked=0
@@ -352,8 +371,11 @@ while IFS= read -r expr; do
     q=${q//\$node/$n}
     q=${q//\$registry/.*}
     got=$(result "$q") || fail "Prometheus refuses the dashboard's query: $q"
-    case $q in *vk_placement_* | *admission_*_budget* | *_speed_* | *vk_host_* | *vk_registry_*) ;; *)
-      [ "$(jq length <<<"$got")" -gt 0 ] || fail "no series for the dashboard's query: $q" ;;
+    # The hub's own series all answer but its memory limit, which needs a cgroup limit.
+    case $q in *vk_hub_process_memory_limit_bytes*) ;;
+      *'component="hub"'* | *vk_hub_*) need_series ;;
+      *vk_placement_* | *admission_*_budget* | *_speed_* | *vk_host_* | *vk_registry_*) ;;
+      *) need_series ;;
     esac
     case $q in count\(\(vk_node_info*)
       [ "$(jq -r '.[0].value[1]' <<<"$got")" = "$nodes" ] ||

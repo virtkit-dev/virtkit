@@ -1021,7 +1021,13 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
         current: Some(&current),
         storage: Some(storage(&heartbeat, &count, &usage, &gc)),
     }];
-    let known = labels_of(&render(0, &nodes, &hosts, Some(&totals)));
+    let known = labels_of(&render_all(
+        0,
+        Some(&health()),
+        &nodes,
+        &hosts,
+        Some(&totals),
+    ));
 
     let exprs = queries(&dashboard);
     assert!(exprs.len() > 20, "{exprs:?}");
@@ -1070,6 +1076,23 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
         "vk_registry_last_gc_timestamp_seconds",
         "vk_registry_last_gc_freed_bytes",
         "vk_registry_last_gc_failed",
+        "vk_hub_process_cpu_seconds_total",
+        "vk_hub_process_resident_memory_bytes",
+        "vk_hub_process_memory_limit_bytes",
+        "vk_hub_database_size_bytes",
+        "vk_hub_state_filesystem_free_bytes",
+        "vk_hub_sessions",
+        "vk_hub_permits_in_use",
+        "vk_hub_permits_limit",
+        "vk_hub_permits_refused_total",
+        "vk_hub_api_request_duration_seconds_count",
+        "vk_hub_api_request_duration_seconds_bucket",
+        "vk_hub_api_server_errors_total",
+        "vk_hub_scheduler_pass_duration_seconds_bucket",
+        "vk_hub_history_write_lag_seconds",
+        "vk_hub_history_queued_minutes",
+        "vk_hub_history_dropped_minutes_total",
+        "vk_host_cpus",
     ] {
         assert!(charted.contains(name), "{name} is not charted");
     }
@@ -1169,5 +1192,116 @@ async fn the_hub_s_own_host_is_a_host_of_its_own_component() {
         assert!(text.contains(&want), "{want}: {text}");
     }
     assert!(!text.contains("vk_node_"), "{text}");
+    parse(&text);
+}
+
+/// A status with every part the hub's health has, each count distinct.
+fn health() -> crate::health::Status {
+    use crate::health::{Permits, Process, Snapshot, Storage, Writer};
+    let mut counters = Snapshot::default();
+    counters.requests[1][0] = 3;
+    counters.requests[1][12] = 1;
+    counters.request_us[1] = 31_000_000;
+    counters.errors[1] = 1;
+    counters.refused[4] = 2;
+    counters.passes[0] = 5;
+    counters.pass_us = 2500;
+    crate::health::Status {
+        process: Some(Process {
+            cpu_ticks: 250,
+            rss_bytes: 64 << 20,
+            mem_limit_bytes: Some(Some(1 << 30)),
+        }),
+        storage: Some(Storage {
+            db_bytes: Some(4096),
+            history_bytes: Some(8192),
+            free_bytes: Some(1 << 30),
+            size_bytes: Some(2 << 30),
+        }),
+        sessions: [2, 1, 0],
+        permits: [Permits { used: 1, limit: 4 }; crate::health::POOLS],
+        counters,
+        writer: Some(Writer {
+            lag: Duration::from_millis(1500),
+            queued: 2,
+            dropped: 3,
+        }),
+    }
+}
+
+/// The hub's health renders under `vk_hub_*`: its histograms cumulative, ending in `+Inf`
+/// with the count, and the writer's lag and drops beside the rest.
+#[test]
+fn the_hub_s_health_renders_as_the_text_format_wants() {
+    let text = render_all(0, Some(&health()), &[], &[], None);
+    for want in [
+        "vk_hub_process_cpu_seconds_total 2.5",
+        "vk_hub_process_resident_memory_bytes 67108864",
+        "vk_hub_process_memory_limit_bytes 1073741824",
+        r#"vk_hub_database_size_bytes{database="state"} 4096"#,
+        r#"vk_hub_database_size_bytes{database="history"} 8192"#,
+        "vk_hub_state_filesystem_free_bytes 1073741824",
+        "vk_hub_state_filesystem_size_bytes 2147483648",
+        r#"vk_hub_sessions{kind="node"} 2"#,
+        r#"vk_hub_sessions{kind="relay"} 0"#,
+        r#"vk_hub_permits_in_use{pool="pre_auth"} 1"#,
+        r#"vk_hub_permits_limit{pool="client_requests"} 4"#,
+        r#"vk_hub_permits_refused_total{pool="client_requests"} 2"#,
+        r#"vk_hub_api_request_duration_seconds_bucket{route="jobs",le="0.005"} 3"#,
+        r#"vk_hub_api_request_duration_seconds_bucket{route="jobs",le="30"} 3"#,
+        r#"vk_hub_api_request_duration_seconds_bucket{route="jobs",le="+Inf"} 4"#,
+        r#"vk_hub_api_request_duration_seconds_sum{route="jobs"} 31"#,
+        r#"vk_hub_api_request_duration_seconds_count{route="jobs"} 4"#,
+        r#"vk_hub_api_request_duration_seconds_count{route="long_poll"} 0"#,
+        r#"vk_hub_api_server_errors_total{route="jobs"} 1"#,
+        r#"vk_hub_scheduler_pass_duration_seconds_bucket{le="0.001"} 5"#,
+        "vk_hub_scheduler_pass_duration_seconds_sum 0.0025",
+        "vk_hub_scheduler_pass_duration_seconds_count 5",
+        "vk_hub_history_write_lag_seconds 1.5",
+        "vk_hub_history_queued_minutes 2",
+        "vk_hub_history_dropped_minutes_total 3",
+    ] {
+        assert!(text.lines().any(|l| l == want), "{want}: {text}");
+    }
+    parse(&text);
+    // Without a history, a limit or the files, those are left out.
+    let bare = crate::health::Status::default();
+    let text = render_all(0, Some(&bare), &[], &[], None);
+    for unwanted in [
+        "vk_hub_history_",
+        "vk_hub_process_",
+        "vk_hub_database_",
+        "filesystem",
+    ] {
+        assert!(!text.contains(unwanted), "{unwanted}: {text}");
+    }
+    parse(&text);
+}
+
+/// A scrape gives the hub's health; a serving hub's process and files too.
+#[tokio::test]
+async fn a_scrape_gives_the_hub_s_health() {
+    use http_body_util::BodyExt;
+    let db = std::sync::Arc::new(crate::store::Db::open_memory().unwrap());
+    let history =
+        crate::history::History::start(crate::history::Store::memory(), crate::history::now_ms())
+            .unwrap();
+    let hub = std::sync::Arc::new(crate::server::Hub::new(db, None).with_history(history));
+    hub.open_peer_session("r", crate::session::PeerKind::Registry);
+    hub.own.counters.refused(crate::health::Pool::Downloads);
+    let reply = response(&hub).await.unwrap();
+    let body = reply.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    for want in [
+        r#"vk_hub_sessions{kind="registry"} 1"#,
+        r#"vk_hub_permits_refused_total{pool="downloads"} 1"#,
+        r#"vk_hub_permits_limit{pool="downloads"} 64"#,
+        "vk_hub_history_write_lag_seconds 0",
+        "vk_hub_history_dropped_minutes_total 0",
+    ] {
+        assert!(text.lines().any(|l| l == want), "{want}: {text}");
+    }
+    // Only a hub sampling itself reads its process and files.
+    assert!(!text.contains("vk_hub_process_"), "{text}");
     parse(&text);
 }

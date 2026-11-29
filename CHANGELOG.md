@@ -12,6 +12,10 @@ All notable changes to virtkit will be documented in this file.
 - Administration → Hub charts the hub host's CPU, memory, disk and network over the same
   ranges as a node, from the last hour onward. Prometheus exposes these metrics alongside
   registry host metrics.
+- The hub exports health metrics to Prometheus. They cover process CPU and memory, database
+  sizes and free space, peer sessions, connection and request limits and refusals, client API
+  request rates, latency and server errors, placement pass duration, and usage history writer
+  lag and drops. The Grafana dashboard charts them in a new Hub row.
 - The hub exposes registry host CPU, memory, disk and network usage in Prometheus.
   The Grafana dashboard's Registries row charts usage for any selection of registries, including all.
 - The hub's Fleet dashboard has Compute and Storage views. Storage shows how many registries

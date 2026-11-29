@@ -103,7 +103,7 @@ async fn session(
         Ok(r) => r,
         Err(r) => return turn_away(ws, peer, r).await,
     };
-    let (session, ending) = hub.open_session(&relay.id);
+    let (session, ending) = hub.open_peer_session(&relay.id, crate::session::PeerKind::Relay);
     let welcomed = welcome(ws, &hub, &relay, session, conn).await;
     drop(permit);
     if let Err(r) = welcomed {

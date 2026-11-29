@@ -62,7 +62,7 @@ pub async fn run(
         Ok(r) => r,
         Err(r) => return turn_away(&mut ws, peer, r).await,
     };
-    let (session, ending) = hub.open_session(&registry.id);
+    let (session, ending) = hub.open_peer_session(&registry.id, crate::session::PeerKind::Registry);
     let welcomed = welcome(&mut ws, &hub, &registry, session).await;
     drop(permit);
     if let Err(r) = welcomed {

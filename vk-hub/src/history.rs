@@ -8,7 +8,8 @@
 //! batch, to a thread writing the history file ([`store`]). The queue to it is short: when the
 //! file falls behind, a whole minute is dropped and shows as a gap, so neither heartbeats nor
 //! admission ever wait on the disk. A stop loses the minutes still open and those the thread
-//! has not written yet.
+//! has not written yet. How long the oldest minute queued has waited, and the minutes dropped,
+//! are kept apart from all that ([`Writer`]), so they can be read while the thread is stuck.
 //!
 //! Just after each minute ends the hub also reads where each enrolled node stands, from its
 //! row: its pools, its CPUs and whether it can take placed work, a change in the seconds the
@@ -37,7 +38,8 @@ pub(crate) mod sizing;
 pub(crate) mod store;
 pub(crate) mod waits;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -112,6 +114,40 @@ pub(crate) struct History {
     /// minutes were closed. Held across each write and each purge, so neither overtakes the
     /// other.
     purged: Arc<Mutex<HashSet<Source>>>,
+    writer: Arc<Writer>,
+}
+
+/// How the thread writing the file keeps up: never locked across a write.
+#[derive(Default)]
+pub(crate) struct Writer {
+    /// When each minute queued and not written yet was queued, oldest first.
+    queued: Mutex<VecDeque<Instant>>,
+    /// Minutes never written since the hub started: dropped with the queue full or the thread
+    /// gone, or their write failed.
+    dropped: AtomicU64,
+}
+
+impl Writer {
+    /// Where it stands at `now`.
+    pub(crate) fn status(&self, now: Instant) -> crate::health::Writer {
+        let queued = self.lock();
+        crate::health::Writer {
+            lag: queued
+                .front()
+                .map_or(Duration::ZERO, |t| now.saturating_duration_since(*t)),
+            queued: u32::try_from(queued.len()).unwrap_or(u32::MAX),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    fn drop_one(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A panic while it was held leaves at worst one entry too many or too few.
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Instant>> {
+        self.queued.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Store buckets by minute and host, as they closed.
@@ -275,12 +311,12 @@ impl History {
         }
         let (history, batches) = History::queued(store, now_ms, QUEUE)?;
         let (store, purged) = (history.store.clone(), history.purged.clone());
-        let closing = history.closing.clone();
+        let (closing, writer) = (history.closing.clone(), history.writer.clone());
         std::thread::Builder::new()
             .name("vk-hub-history".into())
             .spawn(move || {
                 for batch in batches {
-                    if let Err(e) = write(&store, &purged, &closing, batch) {
+                    if let Err(e) = write(&store, &purged, &closing, &writer, batch) {
                         eprintln!("vk-hub: warning: writing the usage history: {e:#}");
                     }
                 }
@@ -317,6 +353,7 @@ impl History {
             }),
             queue: tx,
             purged: Arc::default(),
+            writer: Arc::default(),
         };
         Ok((Arc::new(history), rx))
     }
@@ -642,11 +679,17 @@ impl History {
         let mut warnings = Vec::new();
         for batch in batches {
             let minute = batch.minute;
+            // Record the enqueue time before the writer can receive the batch.
+            let mut queued = self.writer.lock();
+            queued.push_back(Instant::now());
             let sent = self.queue.try_send(batch);
             if sent.is_err() {
+                queued.pop_back();
+                self.writer.drop_one();
                 // Never written: a gap, as it will read once the minute is on file.
                 lock_closing(&self.closing).remove(&minute);
             }
+            drop(queued);
             match sent {
                 Ok(()) => open.dropping = false,
                 Err(TrySendError::Full(batch)) => {
@@ -677,6 +720,11 @@ impl History {
     #[cfg(test)]
     pub(crate) fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// How the thread writing the file keeps up.
+    pub(crate) fn writer(&self) -> &Writer {
+        &self.writer
     }
 
     /// [`Store::range`], read once for every page showing it until the file is written again.
@@ -947,7 +995,13 @@ impl History {
     /// Write `batch` as the thread writing the file does.
     #[cfg(test)]
     pub(crate) fn write(&self, batch: Batch) -> Result<()> {
-        write(&self.store, &self.purged, &self.closing, batch)
+        write(
+            &self.store,
+            &self.purged,
+            &self.closing,
+            &self.writer,
+            batch,
+        )
     }
 
     /// The first minute since the epoch still open: those before it are closed.
@@ -969,12 +1023,14 @@ fn kind<'a>(waits: &'a mut BTreeMap<u32, Waits>, minute: u32, work: &Work) -> &'
         .kind(work.request)
 }
 
-/// Write `batch` without rows or jobs from purged hosts. On success or failure, discard
-/// closing buckets through the batch's minute.
+/// Write `batch` without rows or jobs from purged hosts. On success or failure, remove
+/// the minute from the writer queue and discard closing buckets through that minute.
+/// Count a failed write as a dropped minute.
 fn write(
     store: &Store,
     purged: &Mutex<HashSet<Source>>,
     closing: &Mutex<Closing>,
+    writer: &Writer,
     mut batch: Batch,
 ) -> Result<()> {
     let purged = lock(purged);
@@ -983,6 +1039,10 @@ fn write(
         .jobs
         .retain(|(id, _)| !purged.contains(&Source::node(id)));
     let written = store.write(&batch);
+    writer.lock().pop_front();
+    if written.is_err() {
+        writer.drop_one();
+    }
     let mut closing = lock_closing(closing);
     let later = closing.split_off(&batch.minute.saturating_add(1));
     *closing = later;

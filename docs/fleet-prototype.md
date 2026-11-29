@@ -1445,15 +1445,39 @@ Registries and the hub's own host give the same host series under `vk_host_*`, l
 `vk_host_usage_reporting`, `vk_host_cpus`, `vk_host_memory_{total,available}_bytes`,
 `vk_host_network_speed_bytes_per_second`, and the counters above with `vk_host_` for `vk_node_`.
 
+The hub exports its own health under `vk_hub_*`. Counters start at hub startup.
+
+- `vk_hub_process_cpu_seconds_total` and `vk_hub_process_resident_memory_bytes` report process
+  CPU time and resident memory. `vk_hub_process_memory_limit_bytes` reports the lowest visible
+  memory limit set by the hub's cgroup or an ancestor, if any.
+- `vk_hub_database_size_bytes{database}` reports file sizes for `state` and `history`.
+  `vk_hub_state_filesystem_{free,size}_bytes` report available and total space on the
+  filesystem holding `data_dir`.
+- `vk_hub_sessions{kind}` counts `node`, `registry` and `relay` sessions.
+- `vk_hub_permits_in_use`, `vk_hub_permits_limit` and `vk_hub_permits_refused_total` report
+  occupancy, capacity and refusals for each `pool` (`pre_auth`, `handshakes`, `downloads`,
+  `client_connections`, `client_requests`).
+- `vk_hub_api_request_duration_seconds{route}` records admitted client API request durations
+  in a histogram. `vk_hub_api_server_errors_total{route}` counts their 5xx responses. Route
+  classes are `reservations`, `jobs`, `long_poll` for requests that ask to wait, `metrics`
+  and `other`. `vk_hub_scheduler_pass_duration_seconds` records placement durations in a histogram.
+- `vk_hub_history_write_lag_seconds` measures time since the oldest pending minute was queued.
+  `vk_hub_history_queued_minutes` and `vk_hub_history_dropped_minutes_total` report queue depth
+  and drops. These metrics remain readable while a history write is stalled.
+
 A scrape reads the nodes' rows and what the hub holds in memory, never the usage history.
 
 The Fleet *Dashboard* links a Grafana dashboard (`/dashboard/grafana-dashboard.json`, also
 `vk-hub/grafana/fleet-dashboard.json` in the source) charting these metrics as the page charts
 the history: the fleet's CPUs online, taking placed jobs and busy, memory, committed memory and
 vCPUs against their budgets, coverage, placement waits by reason, the wait p95 and waits by lane,
-and each node's CPU, memory, pressure, disk and network. Import it into Grafana, then pick the
-Prometheus *Data source* on the dashboard. *Pool* narrows every chart, placement waits to the
-work assigned to the pool; *Node* narrows the nodes' charts.
+and each node's CPU, memory, pressure, disk and network. Collapsed rows chart registry and hub health.
+The Hub row compares process CPU and memory with the host and shows state file sizes, free
+space, peer sessions, permit pool use and refusals, client API request rate, p95 latency and
+server errors, placement times and history writer health. Import it into Grafana, then pick the
+Prometheus *Data source* on the dashboard. *Pool* narrows the fleet and node charts, placement
+waits to the work assigned to the pool; *Node* narrows the nodes' charts, *Registry* the
+registries'. The Hub row has no selector.
 
 **GitLab relays.** `vk-gitlab` enrolls with the hub as a relay, with `vk-gitlab join`
 ([design](gitlab-relay-enrollment.md)). `vk-hub token create --kind

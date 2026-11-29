@@ -260,6 +260,8 @@ pub async fn serve(listener: TcpListener, tls: Option<TlsAcceptor>, ui: Arc<Ui>)
         permits,
         gate,
         false,
+        // The web UI's connections are not the hub's: their pool is not reported.
+        || {},
         move |io, peer, _, _, _| serve_conn(io, ui.clone(), peer),
     )
     .await

@@ -2679,7 +2679,12 @@ async fn serve(mut cfg: HubConfig) -> Result<()> {
     tokio::spawn(clients::drive(hub.clone()));
     tokio::spawn(history::drive(hub.clone()));
     tokio::spawn(registries::prune_history(hub.clone()));
-    tokio::spawn(health::sample(hub.clone(), cfg.data_dir.clone()));
+    let paths = health::Paths {
+        dir: cfg.data_dir.clone(),
+        db: cfg.db_path(),
+        history: cfg.history_path(),
+    };
+    tokio::spawn(health::sample(hub.clone(), paths));
     // Fatal, unlike the registry's optional admin socket: here it is the only way to issue
     // a token, so a hub without it could never enroll anything.
     let admin_socket = cfg.admin_socket();

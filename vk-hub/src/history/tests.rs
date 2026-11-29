@@ -2085,3 +2085,28 @@ fn a_job_counts_on_the_day_it_was_last_seen_running() {
     store.sizes(day, day + 1, |_, _, s| on += s.jobs).unwrap();
     assert_eq!((days.len(), on), (1, 1));
 }
+
+/// The writer's lag is the wait of the oldest minute queued; a minute the full queue turns
+/// away, or whose write fails, counts as dropped; a written one leaves the queue.
+#[test]
+fn the_writer_s_lag_and_dropped_minutes_are_counted() {
+    let (history, batches) = history(1);
+    let status = || history.writer().status(Instant::now());
+    assert_eq!(status(), crate::health::Writer::default());
+    history.add(&Source::node("n"), &sample(15), T0 + 30_000);
+    // Two minutes close: one is queued, the other dropped.
+    history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    let s = status();
+    assert_eq!((s.queued, s.dropped), (1, 1));
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(history.writer().status(Instant::now()).lag >= Duration::from_millis(5));
+    for batch in batches.try_iter() {
+        history.write(batch).unwrap();
+    }
+    let s = status();
+    assert_eq!((s.queued, s.lag, s.dropped), (0, Duration::ZERO, 1));
+    drop(batches);
+    // The thread gone: every minute closed is dropped.
+    history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    assert_eq!((status().queued, status().dropped), (0, 2));
+}
