@@ -592,6 +592,34 @@ async fn assets_are_served_for_good_under_their_hash() {
     assert_eq!(get(addr, "/assets/0000/ui.css", None).await.status, 401);
 }
 
+/// The classes pages give tables and cells for their layout have the rules they rely on.
+#[test]
+fn table_layout_classes_are_styled() {
+    let css = include_str!("../../assets/ui.css");
+    let styled = |selector: &str, declaration: &str| {
+        css.split('}').any(|block| {
+            block.split_once('{').is_some_and(|(selectors, body)| {
+                let selectors = selectors.rsplit("*/").next().unwrap_or_default();
+                selectors.split(',').any(|s| s.trim() == selector) && body.contains(declaration)
+            })
+        })
+    };
+    for (selector, declaration) in [
+        ("div.scroll", "overflow-x: auto"),
+        ("table.grid th", "white-space: nowrap"),
+        ("table.grid td.num", "white-space: nowrap"),
+        ("table.grid td.nowrap", "white-space: nowrap"),
+        ("table.grid th.wrap", "white-space: normal"),
+        ("table.grid time", "white-space: nowrap"),
+        ("table.grid code.digest", "word-break: break-all"),
+    ] {
+        assert!(
+            styled(selector, declaration),
+            "{selector} {{ {declaration} }}"
+        );
+    }
+}
+
 #[test]
 fn forms_and_cookies_parse() {
     assert_eq!(
@@ -2845,6 +2873,17 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
     };
     hub.usage.inventory(&node, &inventory);
     hub.db.record_inventory(&node, inventory, true, 2).unwrap();
+    // A size stays on one line, its unit with its value.
+    let page = get(addr, &format!("/node/{node}"), Some(&cookie))
+        .await
+        .body;
+    assert!(
+        page.contains(
+            "<tr><td>jobs</td><td>/var/lib/virtkit</td><td>259:0</td>\
+             <td class=\"nowrap\">1.0 TiB</td>"
+        ),
+        "{page}"
+    );
     let usage = |ms: u64, n: u64| vk_hub_proto::Usage {
         boot_id: "b".into(),
         boottime_ms: ms,
@@ -10135,6 +10174,8 @@ async fn a_registry_page_shows_its_job_access_and_settings_in_tabs() {
     for want in [
         "aria-current=\"page\">Job access</a>",
         "<h2>Storage areas</h2>",
+        // Keep horizontal scrolling inside the storage-area card.
+        "<div class=\"scroll\"><table class=\"grid\"><thead><tr><th>AREA</th>",
         "<strong>wab</strong>",
         "Projects under wab/, protected branches and tags only · can coordinate builds",
         "Projects under wab/</td>",
@@ -11818,7 +11859,10 @@ async fn relays_and_their_runners_follow_their_server() {
         "<strong>relay-1</strong> <code class=\"sub\">",
         "<span class=\"badge bad\">unreachable</span>",
         "https://gitlab.example.com <span class=\"badge warn\">pending</span>",
-        &format!("certificate key sha256 <code>{}</code>", "ab".repeat(32)),
+        &format!(
+            "certificate key sha256 <code class=\"digest\">{}</code>",
+            "ab".repeat(32)
+        ),
         "<td>0.96.0</td><td class=\"num\">2</td><td class=\"num\">6</td>",
         // Waiting for its server: the relay, then its runners.
         &format!("<div class=\"relay-head\" id=\"relay-{relay}\"><h3>relay-1 <code class=\"sub\">"),
@@ -12591,7 +12635,7 @@ async fn an_operator_decides_on_pending_gitlab_servers_and_projects() {
     for want in [
         count(1).as_str(),
         "<section><h2>Pending</h2><h3>GitLab servers</h3>",
-        "<tr><td>https://gitlab.example.com</td><td><code>cdcd",
+        "<tr><td>https://gitlab.example.com</td><td><code class=\"digest\">cdcd",
         "<td>relay-1 since <time",
         "<code>vk-hub gitlabs approve &lt;url&gt; --name &lt;name&gt;</code>",
     ] {
@@ -15778,6 +15822,8 @@ async fn the_lanes_page_shows_the_scheduler_live() {
     let (viewer, _) = sign_in(addr, &hub, Role::Viewer).await;
     let page = get(addr, "/lanes", Some(&viewer)).await.body;
     for want in [
+        "<h2>Lanes</h2><div class=\"scroll\"><table class=\"grid\">",
+        "<th class=\"num wrap\">max slots</th>",
         "<h2>Live</h2><div id=\"live\" hx-ext=\"sse\" sse-connect=\"/events/lanes\" \
          sse-swap=\"lanes\" sse-close=\"close\">",
         "deadline <strong>0</strong></span> → <span title=",

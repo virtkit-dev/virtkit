@@ -2152,7 +2152,7 @@ fn node_detail(d: &NodeDetail, now: u64, csrf: Option<&str>) -> Html {
                     .node(&fs.path)
                     .raw("</td><td>")
                     .node(&fs.device)
-                    .raw("</td><td>")
+                    .raw("</td><td class=\"nowrap\">")
                     .text(bytes(fs.size_bytes))
                     .raw("</td><td>")
                     .raw(if fs.tmpfs { "tmpfs" } else { "disk" })
@@ -2162,9 +2162,9 @@ fn node_detail(d: &NodeDetail, now: u64, csrf: Option<&str>) -> Html {
                         Some(SpeedClass::Slow) => "slow",
                         None => "-",
                     })
-                    .raw("</td><td>")
+                    .raw("</td><td class=\"nowrap\">")
                     .text(usage.map_or_else(dash, |u| bytes(u.free_bytes)))
-                    .raw("</td><td>")
+                    .raw("</td><td class=\"nowrap\">")
                     .text(usage.map_or_else(dash, |u| {
                         if u.inodes == 0 {
                             rough_count(u.free_inodes)

@@ -200,9 +200,18 @@ table.grid th, table.grid td {
   text-align: left;
   padding: var(--s2) var(--s3);
   border-bottom: 1px solid var(--line);
-  white-space: nowrap;
   vertical-align: middle;
 }
+/* Cell text wraps. Headers other than th.wrap, times, td.num and td.nowrap stay on one
+   line by default; a code.digest breaks anywhere. A table in div.scroll scrolls
+   horizontally within its section, its header no longer sticking to the viewport. */
+table.grid td { overflow-wrap: break-word; }
+table.grid th, table.grid td.num, table.grid td.nowrap, table.grid time { white-space: nowrap; }
+table.grid th.wrap { white-space: normal; }
+table.grid code.digest { word-break: break-all; }
+div.scroll { overflow-x: auto; margin: 0 0 var(--s4); }
+div.scroll > table.grid { margin: 0; }
+section > div.scroll:last-child { margin-bottom: 0; }
 table.grid th {
   position: sticky;
   top: 0;
@@ -252,7 +261,7 @@ table.grid.jobs col.mem { width: 7.5rem; }        /* PEAK MEMORY */
 table.grid.jobs col.cpu { width: 6.5rem; }        /* 12m30s */
 table.grid.jobs col.size { width: 9.5rem; }       /* 16 vCPUs, 32.0 GiB */
 /* Plain text, such as an older start time, and a long result end in "…" rather than spilling. */
-table.grid.jobs th, table.grid.jobs td { overflow: hidden; text-overflow: ellipsis; }
+table.grid.jobs th, table.grid.jobs td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 table.grid.jobs .badge {
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle;
 }

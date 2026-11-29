@@ -409,7 +409,7 @@ struct Tables<'a> {
 
 /// Both tables show cleanup. Only non-CI rows show flat stores and offer operators an edit link.
 fn areas_table(h: &mut Html, areas: &[&super::access::Area], t: &Tables, managed: bool) {
-    h.raw("<table class=\"grid\"><thead><tr>");
+    h.raw("<div class=\"scroll\"><table class=\"grid\"><thead><tr>");
     if managed {
         header_cells(h, &["AREA", "WHO CAN READ", "WHO CAN PUBLISH", "CLEANUP"]);
     } else {
@@ -465,7 +465,7 @@ fn areas_table(h: &mut Html, areas: &[&super::access::Area], t: &Tables, managed
         }
         h.raw("</td></tr>");
     }
-    h.raw("</tbody></table>");
+    h.raw("</tbody></table></div>");
 }
 
 fn lines(h: &mut Html, lines: &[String]) {

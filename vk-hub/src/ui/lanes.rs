@@ -346,9 +346,10 @@ fn lanes_table(h: &mut Html, shown: &Shown, policy: &Policy, steer: bool) {
         .flat_map(|n| &n.shared)
         .map(|(id, tenant)| (id, tenant.as_str()))
         .collect();
-    h.raw("<table class=\"grid\"><thead><tr><th>lane</th><th>class</th>")
-        .raw("<th class=\"num\">weight</th><th class=\"num\">max slots</th><th>runs on</th>")
-        .raw("<th>projects · branches</th><th class=\"num\">slots held</th>")
+    // The two-word numeric headers may wrap so the table fits a narrower window.
+    h.raw("<div class=\"scroll\"><table class=\"grid\"><thead><tr><th>lane</th><th>class</th>")
+        .raw("<th class=\"num\">weight</th><th class=\"num wrap\">max slots</th>")
+        .raw("<th>runs on</th><th>projects · branches</th><th class=\"num wrap\">slots held</th>")
         .raw("<th class=\"num\">waiting</th>");
     if steer {
         h.raw("<th></th>");
@@ -389,7 +390,7 @@ fn lanes_table(h: &mut Html, shown: &Shown, policy: &Policy, steer: bool) {
         }
         h.raw("</tr>");
     }
-    h.raw("</tbody></table>");
+    h.raw("</tbody></table></div>");
 }
 
 /// The runners seen without a lane, each to add one for, and the API keys without one, to add.
@@ -818,7 +819,7 @@ fn live_fragment(shown: &Shown, policy: &Policy, now: u64) -> Html {
     for (id, lane, weight) in lanes {
         h.raw("<tr><td>")
             .text(shown.known.label(id))
-            .raw("</td><td>")
+            .raw("</td><td class=\"nowrap\">")
             .text(share_text(lane.held, weight))
             .raw("</td><td><details data-keep=\"")
             .text(id.param())
@@ -1542,7 +1543,7 @@ mod tests {
             "deadline <strong>1</strong>",
             "normal <strong>1</strong>",
             ": Runner 42, normal step, held ÷ weight 5 ÷ 3 = 1.7.",
-            "<tr><td>Runner 42</td><td>6 ÷ 3 = 2.0</td><td><details data-keep=\"runner/gl/42\"><summary>1 waiting</summary>\
+            "<tr><td>Runner 42</td><td class=\"nowrap\">6 ÷ 3 = 2.0</td><td><details data-keep=\"runner/gl/42\"><summary>1 waiting</summary>\
              <ul><li>request · relay r1 · app-main · normal · 1024 MiB",
             "· 12 s · backoff</li>",
             "<a href=\"/jobs/j1\">queued job</a> · deadline",

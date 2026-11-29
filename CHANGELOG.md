@@ -12,6 +12,12 @@ All notable changes to virtkit will be documented in this file.
 - The hub's Job access tab shows how long each storage area's idle tags are kept: the area's
   own window, the registry's, or the store-wide one, and flags a window not applied yet.
 
+### Fixed
+
+- Long text can wrap in the hub's tables, and a GitLab server's certificate key breaks across
+  lines. The Lanes, relays and storage-area tables scroll horizontally within their cards when
+  names still do not fit.
+
 ## [0.120.0] - 2026-11-29
 
 ### Added

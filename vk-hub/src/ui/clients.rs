@@ -570,7 +570,7 @@ fn pending_section(h: &mut Html, shown: &Shown, server: Option<&str>, steer: boo
         for p in &shown.pending {
             h.raw("<tr><td>").text(&p.url).raw("</td><td>");
             match &p.spki_sha256 {
-                Some(spki) => h.raw("<code>").node(spki).raw("</code>"),
+                Some(spki) => h.raw("<code class=\"digest\">").node(spki).raw("</code>"),
                 None => h.raw("<span class=\"sub\">none reported</span>"),
             };
             if let Some(v) = &p.version {
@@ -887,7 +887,7 @@ fn bound(relays: &[RelayView], url: &str) -> bool {
 /// page when it has one, and the button removing it.
 fn relays_table(h: &mut Html, shown: &Shown, now: u64, steer: bool) {
     let relays = &shown.relays;
-    h.raw("<table class=\"grid\"><thead><tr><th>relay</th><th>state</th><th>last heard</th>")
+    h.raw("<div class=\"scroll\"><table class=\"grid\"><thead><tr><th>relay</th><th>state</th><th>last heard</th>")
         .raw("<th>server</th><th>GitLab</th><th>version</th><th class=\"num\">runners</th>")
         .raw("<th class=\"num\">concurrent</th>");
     if steer {
@@ -944,7 +944,7 @@ fn relays_table(h: &mut Html, shown: &Shown, now: u64, steer: bool) {
             Some(i) => {
                 h.external_link(Some(&i.server.url), &i.server.url);
                 if let Some(spki) = &i.server.spki_sha256 {
-                    h.raw("<br><span class=\"sub\">certificate key sha256 <code>")
+                    h.raw("<br><span class=\"sub\">certificate key sha256 <code class=\"digest\">")
                         .node(spki)
                         .raw("</code></span>");
                 }
@@ -984,7 +984,7 @@ fn relays_table(h: &mut Html, shown: &Shown, now: u64, steer: bool) {
         }
         h.raw("</tr>");
     }
-    h.raw("</tbody></table>");
+    h.raw("</tbody></table></div>");
 }
 
 /// Runner command `c` of relay `r` while it is under way or failed. Once done it is shown only
