@@ -81,7 +81,8 @@ pub const PROTOCOL: VersionRange = VersionRange { min: 1, max: 1 };
 pub const MAX_REPOS: usize = 256;
 
 /// The most entries a list of names keeps once made display-safe: an [`Inventory`]'s
-/// upstreams and `[hub] allow`, a [`Report`]'s refused fields.
+/// upstreams, `[hub] allow` and `[[gc.prefix]]` (also what a registry sends of the latter), a
+/// [`Report`]'s refused fields.
 pub const MAX_NAMES: usize = 64;
 
 /// The hub's answer to a registry's enrollment.
@@ -175,11 +176,25 @@ pub struct Inventory {
     /// as false when an older registry omits the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flat: bool,
+    /// `[hub] min_retention_days`: the shortest cleanup window it takes from the hub on a
+    /// prefix its config does not list; a covering `[[gc.prefix]]` can raise it. `None` from an
+    /// older registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_retention_days: Option<u64>,
+    /// Its config's `[[gc.prefix]]` windows, at most [`MAX_NAMES`]: the hub's may lengthen
+    /// one on its exact prefix, and may not go below the closest one covering its prefix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gc_prefixes: Vec<PrefixRetention>,
+    /// Whether [`Self::gc_prefixes`] lacks some of the config's windows, so it cannot tell
+    /// which applies on a prefix.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gc_prefixes_incomplete: bool,
 }
 
 impl Inventory {
-    /// Apply [`display_safe`] to strings, drop the sha256 unless [`valid_sha256`],
-    /// and truncate lists to [`MAX_NAMES`].
+    /// Apply [`display_safe`] to strings, drop the sha256 unless [`valid_sha256`] and the
+    /// windows on an invalid prefix, marking them incomplete, and truncate lists to
+    /// [`MAX_NAMES`].
     pub fn make_display_safe(&mut self) {
         for s in [
             &mut self.hostname,
@@ -194,6 +209,11 @@ impl Inventory {
         self.sha256 = self.sha256.take().filter(|s| valid_sha256(s));
         safe_names(&mut self.upstreams);
         safe_names(&mut self.allow);
+        let sent = self.gc_prefixes.len();
+        self.gc_prefixes
+            .retain(|p| crate::token::valid_prefix(&p.prefix));
+        self.gc_prefixes.truncate(MAX_NAMES);
+        self.gc_prefixes_incomplete |= self.gc_prefixes.len() < sent;
     }
 }
 
@@ -604,6 +624,37 @@ mod tests {
         );
     }
 
+    /// An inventory keeps only the config windows on valid prefixes, at most [`MAX_NAMES`],
+    /// and says so when it dropped any.
+    #[test]
+    fn inventory_windows_are_display_safe() {
+        let w = |p: &str| PrefixRetention {
+            prefix: p.into(),
+            retention_days: 1,
+        };
+        let valid = |n: usize| (0..n).map(|i| w(&format!("p{i}"))).collect::<Vec<_>>();
+        let mut inventory = Inventory {
+            gc_prefixes: valid(MAX_NAMES),
+            ..Inventory::default()
+        };
+        inventory.make_display_safe();
+        assert_eq!(inventory.gc_prefixes, valid(MAX_NAMES));
+        assert!(!inventory.gc_prefixes_incomplete);
+
+        inventory.gc_prefixes = [w("ci"), w("Bad\u{202e}"), w("files/x"), w("a//b")].into();
+        inventory.make_display_safe();
+        assert_eq!(inventory.gc_prefixes, [w("ci")]);
+        assert!(inventory.gc_prefixes_incomplete);
+
+        let mut inventory = Inventory {
+            gc_prefixes: valid(MAX_NAMES + 1),
+            ..Inventory::default()
+        };
+        inventory.make_display_safe();
+        assert_eq!(inventory.gc_prefixes, valid(MAX_NAMES));
+        assert!(inventory.gc_prefixes_incomplete);
+    }
+
     /// Flat bindings are servable prefixes apart from one another.
     #[test]
     fn flat_settings_are_checked() {
@@ -661,6 +712,9 @@ mod tests {
                 files_put: false,
                 s3: false,
                 flat: false,
+                min_retention_days: None,
+                gc_prefixes: vec![],
+                gc_prefixes_incomplete: false,
             }),
             r#"{"type":"inventory","hostname":"h","version":"0.89.0","sha256":"s","listen":"0.0.0.0:5000","tls":true,"mode":"accounts","webdav":false,"upstreams":["docker.io"],"store":"/srv","store_size_bytes":100,"config_hash":"c","allow":["gc"],"requires_signed":true}"#,
         );
@@ -730,6 +784,24 @@ mod tests {
                 ..Inventory::default()
             }),
             r#"{"type":"inventory","hostname":"h","version":"0.117.0","listen":"l","tls":false,"mode":"accounts","webdav":false,"store":"/srv","store_size_bytes":0,"config_hash":"c","requires_signed":false,"files_put":true,"s3":true}"#,
+        );
+        pinned(
+            &RegistryMsg::Inventory(Inventory {
+                hostname: "h".into(),
+                version: "0.121.0".into(),
+                listen: "l".into(),
+                mode: "accounts".into(),
+                store: "/srv".into(),
+                config_hash: "c".into(),
+                min_retention_days: Some(7),
+                gc_prefixes: vec![PrefixRetention {
+                    prefix: "ci".into(),
+                    retention_days: 3,
+                }],
+                gc_prefixes_incomplete: true,
+                ..Inventory::default()
+            }),
+            r#"{"type":"inventory","hostname":"h","version":"0.121.0","listen":"l","tls":false,"mode":"accounts","webdav":false,"store":"/srv","store_size_bytes":0,"config_hash":"c","requires_signed":false,"min_retention_days":7,"gc_prefixes":[{"prefix":"ci","retention_days":3}],"gc_prefixes_incomplete":true}"#,
         );
         pinned(
             &RegistryMsg::Heartbeat(Heartbeat {

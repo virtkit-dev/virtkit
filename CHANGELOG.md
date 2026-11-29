@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- The hub's storage-area form shows the shortest cleanup window the registry takes for the
+  area, and warns when the area's is shorter, so it would not be applied. Registries running
+  this release or later report it.
+
 ## [0.120.0] - 2026-11-29
 
 ### Added

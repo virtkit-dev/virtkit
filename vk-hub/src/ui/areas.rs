@@ -18,7 +18,7 @@ use crate::store::{
     CI_BUILD, CI_CACHE, CI_PIPELINE, Expect, NamespaceChanged, NamespaceRow, NotEnrolled,
     RegistryRow, Role,
 };
-use vk_hub_proto::registry::{FlatSetting, FlatUsage, flat_prefixes_overlap};
+use vk_hub_proto::registry::{ALLOW_GC, FlatSetting, FlatUsage, flat_prefixes_overlap};
 use vk_hub_proto::token::under;
 
 /// Allow for 32 access rules (job subjects up to 512 bytes) and 32 isolated ref globs
@@ -162,6 +162,67 @@ impl Draft {
     }
 }
 
+/// The shortest cleanup window a registry takes from the hub on an area's prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Floor {
+    days: u64,
+    /// Whether the registry's config sets this window on the area's prefix itself: the hub's
+    /// may lengthen it, and a shorter one has no effect rather than being refused.
+    own: bool,
+}
+
+impl Floor {
+    /// The floor `row` reports for the tags under `path`, as the registry computes it: its
+    /// config's window on that very prefix, or else the longer of the store-wide floor and its
+    /// config's window on the closest prefix covering it. `None` from a registry that does
+    /// not report one or all of its config's windows, or does not take the hub's windows at
+    /// all, and on a path starting with a placeholder.
+    fn of(row: &RegistryRow, path: &str) -> Option<Self> {
+        let i = row.inventory.as_ref()?;
+        if !i.allow.iter().any(|a| a == ALLOW_GC) || i.gc_prefixes_incomplete {
+            return None;
+        }
+        let min = i.min_retention_days?;
+        let prefix = crate::store::static_prefix(path)?;
+        let covering = i
+            .gc_prefixes
+            .iter()
+            .filter(|w| under(&w.prefix, &prefix))
+            .max_by_key(|w| w.prefix.len());
+        Some(match covering {
+            Some(w) if w.prefix == prefix => Floor {
+                days: w.retention_days,
+                own: true,
+            },
+            w => Floor {
+                days: min.max(w.map_or(0, |w| w.retention_days)),
+                own: false,
+            },
+        })
+    }
+
+    fn exceeds(self, days: u64) -> bool {
+        days < self.days
+    }
+
+    /// The sentence the area form explains it with.
+    fn describe(self, h: &mut Html) {
+        if self.own {
+            h.raw("The registry's config sets ")
+                .text(idle_days(self.days))
+                .raw(" for this prefix.");
+        } else {
+            h.raw("This registry takes cleanup windows of ")
+                .text(idle_days(self.days))
+                .raw(" or more.");
+        }
+    }
+}
+
+fn idle_days(n: u64) -> String {
+    format!("{n} idle day{}", if n == 1 { "" } else { "s" })
+}
+
 fn hidden(h: &mut Html, name: &'static str, value: &str) {
     h.raw("<input type=\"hidden\" name=\"")
         .raw(name)
@@ -170,8 +231,28 @@ fn hidden(h: &mut Html, name: &'static str, value: &str) {
         .raw("\">");
 }
 
-/// The form that adds or changes `d` on registry `id`.
-pub(super) fn editor(h: &mut Html, id: &str, d: &Draft, auth: &Auth) {
+/// The form that adds or changes `d` on registry `id`, `row`. Show the shortest cleanup window
+/// the registry takes for `d`, and warn when `d`'s is shorter.
+pub(super) fn editor(h: &mut Html, id: &str, row: &RegistryRow, d: &Draft, auth: &Auth) {
+    let floor = Floor::of(row, &d.path);
+    if let Some(f) = floor
+        && let Ok(days) = d.retention_days.parse::<u64>()
+        && f.exceeds(days)
+    {
+        h.raw("<p class=\"callout warn\"><strong>Cleanup after ")
+            .text(idle_days(days));
+        h.raw(if f.own {
+            " has no effect here.</strong> "
+        } else {
+            " is not applied.</strong> "
+        });
+        f.describe(h);
+        if !f.own {
+            h.raw(" For a shorter window, set <code>[[gc.prefix]]</code> in the registry's ")
+                .raw("config.");
+        }
+        h.raw("</p>");
+    }
     h.raw("<form class=\"wide\" method=\"post\" action=\"")
         .raw(DETAIL_PREFIX)
         .text(id)
@@ -197,7 +278,13 @@ pub(super) fn editor(h: &mut Html, id: &str, d: &Draft, auth: &Auth) {
         .raw("\"></label><label>Cleanup after <input type=\"number\" name=\"retention_days\" ")
         .raw("min=\"1\" max=\"3650\" value=\"")
         .text(&d.retention_days)
-        .raw("\"> idle days</label>")
+        .raw("\"> idle days");
+    if let Some(f) = floor {
+        h.raw(" <span class=\"sub\">");
+        f.describe(h);
+        h.raw("</span>");
+    }
+    h.raw("</label>")
         // HTML drops the first newline after <textarea>. Supply one to preserve a leading
         // newline in the value.
         .raw("<label>Access rules, one a line <textarea name=\"grants\" rows=\"4\" ")
@@ -275,7 +362,7 @@ pub(super) fn forms(
         h.raw("<section id=\"area\"><h2>Change ")
             .text(&ns.name)
             .raw("</h2>");
-        editor(h, &v.id, &Draft::of_row(ns), auth);
+        editor(h, &v.id, &v.row, &Draft::of_row(ns), auth);
         remove_form(h, &v.id, ns, auth);
         h.raw("<p><a href=\"")
             .text(tab_path(&v.id))
@@ -315,7 +402,7 @@ pub(super) fn forms(
     } else {
         Draft::blank()
     };
-    editor(h, &v.id, &d, auth);
+    editor(h, &v.id, &v.row, &d, auth);
     h.raw("</details>");
     if sccache && !preset {
         h.raw("<p class=\"sub\"><a href=\"")
@@ -371,9 +458,9 @@ pub(super) fn remove_form(h: &mut Html, id: &str, ns: &NamespaceRow, auth: &Auth
 }
 
 /// Redisplay the submitted Job access form with the reason for refusal.
-fn refused_page(id: &str, hostname: &str, d: &Draft, why: &str, auth: &Auth) -> Html {
+fn refused_page(id: &str, row: &RegistryRow, d: &Draft, why: &str, auth: &Auth) -> Html {
     let mut h = Html::new();
-    super::registries::heading(&mut h, id, hostname, Tab::Access);
+    super::registries::heading(&mut h, id, &row.hostname, Tab::Access);
     h.raw("<p class=\"callout warn\" role=\"alert\">")
         .text(why)
         .raw("</p><section><h2>");
@@ -383,7 +470,7 @@ fn refused_page(id: &str, hostname: &str, d: &Draft, why: &str, auth: &Auth) -> 
         h.raw("Change ").text(&d.name);
     }
     h.raw("</h2>");
-    editor(&mut h, id, d, auth);
+    editor(&mut h, id, row, d, auth);
     h.raw("<p><a href=\"")
         .text(tab_path(id))
         .raw("\">Back to Job access</a></p></section>");
@@ -429,8 +516,7 @@ pub(super) async fn action(
             let ns = match d.row(&principal, crate::now_secs()) {
                 Ok(ns) => ns,
                 Err(why) => {
-                    let main =
-                        refused_page(id, &row.hostname, &d, &format!("Refused: {why}"), &auth);
+                    let main = refused_page(id, &row, &d, &format!("Refused: {why}"), &auth);
                     return Ok(layout(
                         StatusCode::BAD_REQUEST,
                         &row.hostname,
@@ -440,6 +526,11 @@ pub(super) async fn action(
                     ));
                 }
             };
+            // Saved all the same, since the registry's config may change; reopen the edit form
+            // to show the warning.
+            let short = Floor::of(&row, &ns.path)
+                .zip(ns.retention_days)
+                .is_some_and(|(f, days)| f.exceeds(days));
             let (hub, wanted, draft) = (ui.hub.clone(), id.to_string(), d.clone());
             let stored = blocking(move || {
                 Ok(crate::registries::put_namespace_with(
@@ -453,13 +544,18 @@ pub(super) async fn action(
             })
             .await?;
             match stored {
+                Ok(_) if short => Ok(super::registries::see_other(&format!(
+                    "{}&edit={}#area",
+                    tab_path(id),
+                    super::jobs::percent_encode(&d.name)
+                ))),
                 Ok(_) => Ok(super::registries::see_other(&tab_path(id))),
                 Err(e) if e.is::<NotEnrolled>() => {
                     Ok(message(StatusCode::NOT_FOUND, "There is no such registry."))
                 }
                 Err(e) => {
                     let why = format!("Refused: {e:#}.");
-                    let main = refused_page(id, &row.hostname, &d, &why, &auth);
+                    let main = refused_page(id, &row, &d, &why, &auth);
                     Ok(layout(
                         StatusCode::CONFLICT,
                         &row.hostname,

@@ -10464,6 +10464,180 @@ async fn an_operator_adds_changes_and_removes_storage_areas() {
     audited(&hub, "removed namespace cache").await;
 }
 
+/// The area form shows the shortest cleanup window the registry takes, and a window below it
+/// is saved with a warning: refused on a prefix of the hub's, without effect on one the
+/// registry's config sets. A registry that reports no floor, not all its config's windows, or
+/// takes no windows, shows none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
+    use crate::store::RegistryWrite;
+    use crate::tests::tokens::token_registry;
+    use vk_hub_proto::registry::{ALLOW_GC, Inventory, PrefixRetention};
+    let (addr, hub, _keys) = start_fleet_keys("area-floor").await;
+    let origin = format!("http://{addr}");
+    let id = token_registry(&hub, "https://ok.example.com", "f1");
+    let tab = format!("/registry/{id}?tab=access");
+    let areas = format!("/registry/{id}/areas");
+    let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let hint = "This registry takes cleanup windows of";
+    let body = get(addr, &tab, Some(&operator)).await.body;
+    assert!(!body.contains(hint), "an older registry: {body}");
+
+    let inventory = |allow: &str, incomplete: bool| Inventory {
+        hostname: "reg-1".into(),
+        tokens: true,
+        allow: vec![allow.into()],
+        min_retention_days: Some(7),
+        gc_prefixes: vec![PrefixRetention {
+            prefix: "pinned".into(),
+            retention_days: 2,
+        }],
+        gc_prefixes_incomplete: incomplete,
+        ..Inventory::default()
+    };
+    hub.db
+        .record_registry(
+            &id,
+            RegistryWrite::Inventory(inventory(ALLOW_GC, false)),
+            crate::now_secs(),
+        )
+        .unwrap();
+    let body = get(addr, &tab, Some(&operator)).await.body;
+    assert!(
+        body.contains(
+            "<span class=\"sub\">This registry takes cleanup windows of 7 idle days or more.</span>"
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("callout warn"), "{body}");
+
+    let put = |name: &str, path: &str, days: &str| {
+        format!(
+            "_csrf={csrf}&op=put&new=1&name={name}&path={}&alias=&retention_days={days}\
+             &isolate=&grants=r%3A*",
+            form_value(path)
+        )
+    };
+    // Kept long enough: back to the tab.
+    let reply = post_action(
+        addr,
+        &origin,
+        &operator,
+        &areas,
+        &put("long", "long", "10"),
+        false,
+    )
+    .await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    assert_eq!(reply.header("location"), Some(tab.as_str()));
+    // Too short: saved, then shown on its edit form with the warning.
+    for (name, days, want) in [
+        (
+            "short",
+            "3",
+            "<strong>Cleanup after 3 idle days is not applied.</strong> This registry takes \
+             cleanup windows of 7 idle days or more. For a shorter window, set \
+             <code>[[gc.prefix]]</code>",
+        ),
+        (
+            "pinned",
+            "1",
+            "<strong>Cleanup after 1 idle day has no effect here.</strong> The registry's \
+             config sets 2 idle days for this prefix.",
+        ),
+    ] {
+        let path = format!("{name}/{{gitlab}}");
+        let reply = post_action(
+            addr,
+            &origin,
+            &operator,
+            &areas,
+            &put(name, &path, days),
+            false,
+        )
+        .await;
+        assert_eq!(reply.status, 303, "{}", reply.body);
+        let edit = format!("{tab}&edit={name}#area");
+        assert_eq!(reply.header("location"), Some(edit.as_str()));
+        let stored = hub.db.namespaces(&id).unwrap();
+        let ns = stored.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(ns.retention_days, Some(days.parse().unwrap()));
+        let body = get(addr, &format!("{tab}&edit={name}"), Some(&operator))
+            .await
+            .body;
+        assert!(body.contains(want), "{want}: {body}");
+    }
+    // The config's own window is the hint on its prefix.
+    let body = get(addr, &format!("{tab}&edit=pinned"), Some(&operator))
+        .await
+        .body;
+    assert!(
+        body.contains(
+            "<span class=\"sub\">The registry's config sets 2 idle days for this prefix.</span>"
+        ),
+        "{body}"
+    );
+    // A refused submission redisplays the warning too.
+    let reply = post_action(
+        addr,
+        &origin,
+        &operator,
+        &areas,
+        &put("short", "x", "3"),
+        false,
+    )
+    .await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(
+        reply
+            .body
+            .contains("Cleanup after 3 idle days is not applied."),
+        "{}",
+        reply.body
+    );
+
+    // Missing some of the config's windows, the registry may take or refuse any: saved,
+    // without a word.
+    hub.db
+        .record_registry(
+            &id,
+            RegistryWrite::Inventory(inventory(ALLOW_GC, true)),
+            crate::now_secs(),
+        )
+        .unwrap();
+    let reply = post_action(
+        addr,
+        &origin,
+        &operator,
+        &areas,
+        &put("other", "other/{gitlab}", "3"),
+        false,
+    )
+    .await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    assert_eq!(reply.header("location"), Some(tab.as_str()));
+    let body = get(addr, &format!("{tab}&edit=short"), Some(&operator))
+        .await
+        .body;
+    assert!(!body.contains(hint), "{body}");
+    assert!(!body.contains("callout warn"), "{body}");
+
+    // Without gc in `[hub] allow`, the tab's callout says it all.
+    hub.db
+        .record_registry(
+            &id,
+            RegistryWrite::Inventory(inventory("read-only", false)),
+            crate::now_secs(),
+        )
+        .unwrap();
+    let body = get(addr, &format!("{tab}&edit=short"), Some(&operator))
+        .await
+        .body;
+    assert!(!body.contains(hint), "{body}");
+    assert!(!body.contains("is not applied"), "{body}");
+    assert!(body.contains("Cleanup after inactivity is off"), "{body}");
+}
+
 /// Non-CI rows show exact and parent bindings, reported usage and refusals.
 /// Operators manage exact bindings from the row.
 #[tokio::test(flavor = "multi_thread")]

@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use vk_hub_proto::registry::{
     ALLOW_FLAT, ALLOW_GC, ALLOW_READ_ONLY, Command, DesiredState, FlatSetting, GcPolicy, GcRun,
-    Heartbeat, Inventory, MAX_REVOKED_SUBJECTS, Operation, REFUSED_PREFIX_RETENTION, Report, Usage,
+    Heartbeat, Inventory, MAX_NAMES, MAX_REVOKED_SUBJECTS, Operation, PrefixRetention,
+    REFUSED_PREFIX_RETENTION, Report, Usage,
 };
 use vk_hub_proto::{CommandAck, EnrollRequest, Outcome};
 use vk_peer::identity::Identity;
@@ -979,6 +980,18 @@ impl Link {
             files_put: true,
             s3: self.ctx.s3,
             flat: true,
+            min_retention_days: Some(self.ctx.settings.min_retention_days),
+            gc_prefixes: self
+                .ctx
+                .gc_prefixes
+                .iter()
+                .take(MAX_NAMES)
+                .map(|p| PrefixRetention {
+                    prefix: p.path.clone(),
+                    retention_days: p.retention_days,
+                })
+                .collect(),
+            gc_prefixes_incomplete: self.ctx.gc_prefixes.len() > MAX_NAMES,
         }
     }
 
@@ -1775,6 +1788,56 @@ mod tests {
             ),
             ..DesiredState::default()
         }
+    }
+
+    /// The inventory reports the cleanup windows the hub's must meet, at most [`MAX_NAMES`] of
+    /// the config's, and whether it left any out.
+    #[test]
+    fn the_inventory_reports_the_retention_floors() {
+        let root = enrolled("floors");
+        let settings = HubSettings {
+            min_retention_days: 30,
+            ..HubSettings::default()
+        };
+        let own = vec![GcPrefix {
+            path: "ci-pipeline".into(),
+            retention_days: 2,
+        }];
+        let link = open(
+            &dir(&root),
+            &server_state(&root),
+            &facts(settings.clone(), own),
+        )
+        .unwrap()
+        .unwrap();
+        let inventory = link.inventory();
+        assert_eq!(inventory.min_retention_days, Some(30));
+        assert_eq!(
+            inventory.gc_prefixes,
+            [PrefixRetention {
+                prefix: "ci-pipeline".into(),
+                retention_days: 2,
+            }]
+        );
+        assert!(!inventory.gc_prefixes_incomplete);
+
+        let own = (0..=MAX_NAMES)
+            .map(|i| GcPrefix {
+                path: format!("p{i}"),
+                retention_days: 2,
+            })
+            .collect();
+        let link = open(&dir(&root), &server_state(&root), &facts(settings, own))
+            .unwrap()
+            .unwrap();
+        let inventory = link.inventory();
+        assert_eq!(inventory.gc_prefixes.len(), MAX_NAMES);
+        assert_eq!(
+            inventory.gc_prefixes[MAX_NAMES - 1].prefix,
+            format!("p{}", MAX_NAMES - 1)
+        );
+        assert!(inventory.gc_prefixes_incomplete);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The hub lengthens the config's prefix windows, never shortens them, directly or

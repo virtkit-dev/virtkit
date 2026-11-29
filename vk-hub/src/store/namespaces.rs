@@ -416,16 +416,17 @@ impl NamespaceRow {
         vk_hub_proto::to_hex(&Sha256::digest(&bytes)[..16])
     }
 
-    /// The leading components of the path before any placeholder, which a retention covers;
-    /// `None` when the path starts with one.
+    /// [`static_prefix`] of the path.
     pub fn static_prefix(&self) -> Option<String> {
-        let fixed: Vec<&str> = self
-            .path
-            .split('/')
-            .take_while(|c| !c.contains('{'))
-            .collect();
-        (!fixed.is_empty()).then(|| fixed.join("/"))
+        static_prefix(&self.path)
     }
+}
+
+/// The leading components of `path` before any placeholder, which a retention covers; `None`
+/// when the path starts with one.
+pub fn static_prefix(path: &str) -> Option<String> {
+    let fixed: Vec<&str> = path.split('/').take_while(|c| !c.contains('{')).collect();
+    (!fixed.is_empty()).then(|| fixed.join("/"))
 }
 
 /// Why `ns` may not sit beside `others`, if it may not: a retention window covers its static
