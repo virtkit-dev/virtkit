@@ -10,9 +10,14 @@
 # 4. An update to a vk-registry release the hub holds: the registry downloads it, runs it on
 #    trial, and once back in session installs it over its own binary; then a second one.
 # 5. `vk-registry leave` forgets the hub; `vk-hub registries remove` the registry.
+# 6. Storage-area cleanup windows, on a second registry taking the hub's tokens and gc with
+#    `min_retention_days = 7` and a 2-day `[[gc.prefix]]`: a 3-day area window is refused and
+#    reported so, and the web UI's edit form and Cleanup cell say it is not applied; raised to
+#    8 days, the cell shows it once the registry applies it; an area on the config's prefix
+#    shows the config's window.
 #
 # Run:  DIST=./dist tests/registry-hub-e2e.sh
-# Needs: dist/vk-hub and dist/vk-registry built from this tree (./build.sh), curl.
+# Needs: dist/vk-hub and dist/vk-registry built from this tree (./build.sh), curl, python3.
 set -euo pipefail
 
 DIST=$(cd "${DIST:-./dist}" && pwd)
@@ -44,11 +49,15 @@ wait_for() {
 port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 
 HUB_PORT=$(port)
+UI_PORT=$(port)
+UI=http://127.0.0.1:$UI_PORT
 REG_PORT=$(port)
 mkdir -p "$WORK/hub" "$WORK/store" "$WORK/bin"
 cat >"$WORK/hub.toml" <<EOF
 addr = "127.0.0.1:$HUB_PORT"
 data_dir = "$WORK/hub"
+ui_addr = "127.0.0.1:$UI_PORT"
+ui_url = "$UI"
 EOF
 hub() { "$DIST/vk-hub" "$@" --config "$WORK/hub.toml"; }
 # The registry runs from a copy it may replace, as an installed one would.
@@ -131,4 +140,71 @@ wait_for 15 eval '[ -z "$(hub registries | awk -v id="$id" '\''$1 == id'\'')" ]'
   fail "the hub still lists the registry"
 [ "$(push)" = 202 ] || fail "the registry stopped serving when removed from the hub"
 
-echo "PASS: a registry joins, reports, is steered within [hub] allow, updates on trial, and leaves"
+echo "== 6. area cleanup windows against the registry's minimum and its config =="
+REG2_PORT=$(port)
+mkdir -p "$WORK/store2"
+cat >"$WORK/registry2.toml" <<EOF
+addr = "127.0.0.1:$REG2_PORT"
+root = "$WORK/store2"
+
+[hub]
+allow = ["gc"]
+tokens = true
+min_retention_days = 7
+
+# An exact prefix match lets the CI pipeline area keep its 2-day default below the minimum.
+[[gc.prefix]]
+path = "ci-pipeline"
+retention_days = 2
+
+[[gc.prefix]]
+path = "e2e-config"
+retention_days = 2
+EOF
+hub token create --kind registry |
+  "$DIST/vk-registry" join "http://127.0.0.1:$HUB_PORT" --token - \
+    --config "$WORK/registry2.toml" >"$WORK/id" || fail "join of the second registry"
+id=$(cat "$WORK/id")
+"$DIST/vk-registry" serve --config "$WORK/registry2.toml" >>"$WORK/registry.log" 2>&1 &
+pids+=($!)
+wait_for 30 connected || fail "the second registry did not connect"
+ui() { curl -sSf -b "$WORK/cookies" -c "$WORK/cookies" -H "Origin: $UI" "$@"; }
+link=$(hub ui login --role operator)
+ui -o /dev/null -H 'Sec-Fetch-Site: same-origin' --data-urlencode "t=${link##*t=}" "$UI/login" ||
+  fail "could not sign in to the web UI"
+access() { ui "$UI/registry/$id?tab=access${1:-}"; }
+# cell <path>: print the area's Cleanup cell from the Job access tab.
+cell() {
+  access | python3 -c '
+import html, re, sys
+for row in sys.stdin.read().split("<tr>"):
+    if re.search("<code>" + re.escape(sys.argv[1].rstrip("/")) + "(?=[/<])", row):
+        td = re.findall(r"<td>(.*?)</td>", row, re.S)[3]
+        print(" ".join(html.unescape(re.sub(r"<[^>]+>", " ", td)).split()))' "$1"
+}
+# applied <path> <days>: the cell shows the area's window, applied by the registry.
+applied() { c=$(cell "$1") && [[ $c == "after $2 idle days"* && $c != *"not applied"* ]]; }
+refused() { access | grep -q 'The registry refused a cleanup window'; }
+wait_for 30 applied ci-pipeline/ 2 || fail "the CI pipeline area's window is not applied: $(cell ci-pipeline/)"
+! refused || fail "the registry refused a window before any was set below its minimum"
+
+hub namespaces add "$id" short --path e2e-short --grant r:nodes --retention-days 3
+hub namespaces add "$id" own --path e2e-config --grant r:nodes
+wait_for 30 refused || fail "the registry did not report the 3-day window refused"
+access "&edit=short" >"$WORK/form.html"
+grep -q 'Cleanup after 3 idle days is not applied.' "$WORK/form.html" ||
+  fail "the edit form does not warn that 3 idle days is not applied"
+grep -q 'This registry takes cleanup windows of 7 idle days or more.' "$WORK/form.html" ||
+  fail "the edit form does not show the registry's minimum"
+echo "e2e-short: $(cell e2e-short)"
+cell e2e-short | grep -q '3 idle days not applied' || fail "the Cleanup cell does not say so"
+
+hub namespaces add "$id" short --path e2e-short --grant r:nodes --retention-days 8
+wait_for 30 applied e2e-short 8 || fail "the 8-day window is not shown applied: $(cell e2e-short)"
+echo "e2e-short: $(cell e2e-short)"
+wait_for 15 eval '! refused' || fail "the registry still reports a window refused"
+echo "e2e-config: $(cell e2e-config)"
+[[ $(cell e2e-config) == "after 2 idle days registry's config"* ]] ||
+  fail "the area on the config's prefix does not show the config's window"
+
+echo "PASS: a registry joins, reports, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config"
