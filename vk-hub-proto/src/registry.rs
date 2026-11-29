@@ -279,11 +279,19 @@ pub struct Heartbeat {
     pub usage: Option<crate::Usage>,
 }
 
+/// The most gc runs [`Report::recent_gc`] holds.
+pub const MAX_RECENT_GC: usize = 8;
+
 /// What a registry's store holds, as `vk-registry status` counts it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
-    /// When it was counted.
+    /// When it was counted, in seconds since the epoch.
     pub at: u64,
+    /// Count time in milliseconds since the epoch. Same-second counts advance by at least one
+    /// millisecond unless the clock falls a second or more behind the previous timestamp. Older
+    /// registries omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
     /// Blobs stored, and their bytes on disk.
     pub blobs: u64,
     pub stored_bytes: u64,
@@ -298,16 +306,41 @@ pub struct Usage {
     /// At most [`MAX_NAMES`] entries. Older registries omit this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flat: Vec<FlatUsage>,
+    /// Whether some flat stores could not be counted, so [`Usage::flat`] leaves them out.
+    /// `None` from older registries, which leave them out without saying so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_unreadable: Option<bool>,
+    /// Whether [`Usage::flat`] omits readable flat stores beyond [`MAX_NAMES`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flat_more: bool,
 }
 
 impl Usage {
-    /// Keep at most [`MAX_REPOS`] repositories and [`MAX_NAMES`] flat stores. Apply
-    /// [`display_safe`] to repository names and flat store prefixes.
+    /// When it was counted, in milliseconds: [`Usage::at_ms`], or the start of
+    /// [`Usage::at`]'s second from an older registry.
+    pub fn when_ms(&self) -> u64 {
+        self.at_ms.unwrap_or(self.at.saturating_mul(1000))
+    }
+
+    /// Whether [`Usage::flat`] lists every flat store: the registry says it could count each
+    /// and none was left out for the limit.
+    pub fn flat_complete(&self) -> bool {
+        self.flat_unreadable == Some(false) && !self.flat_more
+    }
+
+    /// Keep at most [`MAX_REPOS`] repositories and [`MAX_NAMES`] flat stores. Set
+    /// [`Usage::flat_more`] when truncating flat stores. Apply [`display_safe`] to
+    /// repository names and flat store prefixes. Take [`Usage::at`] from [`Usage::at_ms`]
+    /// when both are given, so they name the same second.
     pub fn make_display_safe(&mut self) {
+        if let Some(ms) = self.at_ms {
+            self.at = ms / 1000;
+        }
         self.repos.truncate(MAX_REPOS);
         for r in &mut self.repos {
             r.name = display_safe(&r.name);
         }
+        self.flat_more |= self.flat.len() > MAX_NAMES;
         self.flat.truncate(MAX_NAMES);
         for f in &mut self.flat {
             f.prefix = display_safe(&f.prefix);
@@ -345,6 +378,11 @@ pub struct Report {
     /// The last gc it ran, scheduled or commanded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_gc: Option<GcRun>,
+    /// The last [`MAX_RECENT_GC`] non-dry gc runs, oldest first, retained across hub disconnects;
+    /// a newer one pushes the oldest out, reported or not.
+    /// Older registries omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_gc: Vec<GcRun>,
     /// The update in progress, or the last one's end. A registry has nothing to drain: its
     /// phases run from [`UpdatePhase::Downloading`](crate::UpdatePhase::Downloading) on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,13 +399,16 @@ pub struct Report {
 }
 
 impl Report {
-    /// Apply [`display_safe`] to strings and truncate refused fields to [`MAX_NAMES`].
-    /// Drop the last gc's command unless [`valid_id`], and the update unless its
-    /// command is [`valid_id`] and its sha256 [`valid_sha256`].
+    /// Apply [`display_safe`] to strings and truncate refused fields to [`MAX_NAMES`] and the
+    /// recent gc runs to the latest [`MAX_RECENT_GC`]. Drop a gc run's command unless
+    /// [`valid_id`], and the update unless its command is [`valid_id`] and its sha256
+    /// [`valid_sha256`].
     pub fn make_display_safe(&mut self) {
         safe_names(&mut self.refused);
         safe_names(&mut self.flat_refused);
-        if let Some(gc) = &mut self.last_gc {
+        let extra = self.recent_gc.len().saturating_sub(MAX_RECENT_GC);
+        self.recent_gc.drain(..extra);
+        for gc in self.last_gc.iter_mut().chain(&mut self.recent_gc) {
             gc.command = gc.command.take().filter(|c| valid_id(c));
             gc.error = gc.error.as_deref().map(display_safe);
         }
@@ -973,6 +1014,7 @@ mod tests {
         pinned(
             &RegistryMsg::Usage(Usage {
                 at: 7,
+                at_ms: None,
                 blobs: 5,
                 stored_bytes: 50,
                 referenced_bytes: 40,
@@ -984,6 +1026,8 @@ mod tests {
                     bytes: 40,
                 }],
                 flat: vec![],
+                flat_unreadable: None,
+                flat_more: false,
             }),
             r#"{"type":"usage","at":7,"blobs":5,"stored_bytes":50,"referenced_bytes":40,"tags":3,"manifests":4,"repos":[{"name":"r","tags":3,"bytes":40}]}"#,
         );
@@ -1010,6 +1054,7 @@ mod tests {
                     grace_days: 1,
                 }),
                 last_gc: None,
+                recent_gc: vec![],
                 update: Some(UpdateProgress {
                     command: "c".into(),
                     version: "0.89.0".into(),
@@ -1040,6 +1085,62 @@ mod tests {
                 ..Report::default()
             }),
             r#"{"type":"report","read_only":false,"last_gc":{"command":"c","at":8,"dry_run":true,"tags_dropped":1,"manifests_dropped":2,"blobs_dropped":3,"bytes_freed":4,"uploads_dropped":5,"error":"e"},"refused":["gc"]}"#,
+        );
+        // Recent runs and a count's milliseconds, which older hubs ignore.
+        pinned(
+            &RegistryMsg::Report(Report {
+                recent_gc: vec![GcRun {
+                    at: 9,
+                    ..GcRun::default()
+                }],
+                ..Report::default()
+            }),
+            r#"{"type":"report","read_only":false,"recent_gc":[{"at":9,"dry_run":false,"tags_dropped":0,"manifests_dropped":0,"blobs_dropped":0,"bytes_freed":0,"uploads_dropped":0}]}"#,
+        );
+        let counted = Usage {
+            at: 7,
+            at_ms: Some(7_250),
+            ..Usage::default()
+        };
+        assert_eq!(counted.when_ms(), 7_250);
+        let mut many = Usage {
+            flat: vec![FlatUsage::default(); MAX_NAMES + 1],
+            ..Usage::default()
+        };
+        many.make_display_safe();
+        assert!(many.flat_more && !many.flat_complete());
+        assert_eq!(many.flat.len(), MAX_NAMES);
+        // From an older registry, whether flat stores were left out is unknown.
+        let older = Usage::default();
+        assert!(!older.flat_complete());
+        let counted_all = Usage {
+            flat_unreadable: Some(false),
+            ..Usage::default()
+        };
+        assert!(counted_all.flat_complete());
+        // The second and the millisecond agree once received.
+        let mut skewed = Usage {
+            at: 99,
+            at_ms: Some(7_250),
+            ..Usage::default()
+        };
+        skewed.make_display_safe();
+        assert_eq!((skewed.at, skewed.when_ms()), (7, 7_250));
+        assert_eq!(
+            Usage {
+                at_ms: None,
+                ..counted.clone()
+            }
+            .when_ms(),
+            7_000
+        );
+        pinned(
+            &RegistryMsg::Usage(Usage {
+                flat_unreadable: Some(true),
+                flat_more: true,
+                ..counted
+            }),
+            r#"{"type":"usage","at":7,"at_ms":7250,"blobs":0,"stored_bytes":0,"referenced_bytes":0,"tags":0,"manifests":0,"flat_unreadable":true,"flat_more":true}"#,
         );
         pinned(
             &RegistryMsg::Ack(CommandAck {
@@ -1269,6 +1370,25 @@ mod tests {
         let u = r.update.as_ref().unwrap();
         assert_eq!((u.version.as_str(), u.message.as_deref()), ("1", Some("m")));
         assert_eq!(r.refused, vec!["f".to_string(); MAX_NAMES]);
+
+        let run = |at| GcRun {
+            at,
+            command: Some("c".into()),
+            error: Some("e\n".into()),
+            ..GcRun::default()
+        };
+        let mut r = Report {
+            recent_gc: (0..MAX_RECENT_GC as u64 + 2).map(run).collect(),
+            ..Report::default()
+        };
+        r.make_display_safe();
+        assert_eq!(r.recent_gc.len(), MAX_RECENT_GC);
+        assert_eq!(r.recent_gc[0].at, 2);
+        assert!(
+            r.recent_gc
+                .iter()
+                .all(|g| g.command.is_none() && g.error.as_deref() == Some("e"))
+        );
 
         for bad in [update("c", sha()), update(ID, "s".into())] {
             let mut r = Report {

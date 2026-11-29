@@ -19,6 +19,7 @@ mod session;
 mod state;
 mod update;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +49,8 @@ const POLL: Duration = Duration::from_secs(60);
 
 /// How often the store is counted again for the hub.
 const USAGE_EVERY: Duration = Duration::from_secs(600);
+/// Maximum queued store counts. A new count displaces the oldest when full.
+const UNSENT_COUNTS: usize = 8;
 
 /// Hub enrollment lives at `<root>/hub` except where [`crate::cachehome::server_dir`]
 /// selects the default store's enrollment directory.
@@ -245,7 +248,10 @@ pub(crate) struct Link {
     /// Woken when the report changed.
     changed: Notify,
     policy: vk_peer::release_key::Policy,
+    /// The latest store count.
     usage: Mutex<Option<Usage>>,
+    /// Up to [`UNSENT_COUNTS`] pending counts, oldest first.
+    unsent: Mutex<VecDeque<Usage>>,
     /// Held while a gc runs, and by an update from recording its trial to its exec, so the
     /// registry never executes a release in the middle of a gc.
     gc_running: tokio::sync::Mutex<()>,
@@ -529,6 +535,7 @@ fn open(dir: &Path, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option<Link
         changed: Notify::new(),
         policy,
         usage: Mutex::new(None),
+        unsent: Mutex::new(VecDeque::new()),
         gc_running: tokio::sync::Mutex::new(()),
         handed_over: tokio::sync::watch::channel(false).0,
         flat_failed: Mutex::new(false),
@@ -746,6 +753,7 @@ impl Link {
             read_only: self.state.store.read_only(),
             gc: p.applied.as_ref().and_then(|d| self.taken_gc(d)),
             last_gc: p.last_gc.clone(),
+            recent_gc: p.recent_gc.clone(),
             update: p.update.clone(),
             refused,
             flat_refused,
@@ -807,7 +815,7 @@ impl Link {
                             Some(e) => Outcome::Failed { message: e.clone() },
                         };
                         if let Err(e) = link.update(|p| {
-                            p.last_gc = Some(run);
+                            p.ran_gc(run);
                             p.set_outcome(&id, outcome);
                         }) {
                             eprintln!("vk-registry: hub: {e:#}");
@@ -930,8 +938,16 @@ impl Link {
         })
         .await
         {
-            Ok(Ok(usage)) => {
-                *self.usage.lock().unwrap_or_else(|e| e.into_inner()) = Some(usage);
+            Ok(Ok(mut usage)) => {
+                let mut last = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+                let at_ms = count_ms(now_ms(), last.as_ref().and_then(|u| u.at_ms));
+                (usage.at, usage.at_ms) = (at_ms / 1000, Some(at_ms));
+                hold(
+                    &mut self.unsent.lock().unwrap_or_else(|e| e.into_inner()),
+                    usage.clone(),
+                );
+                *last = Some(usage);
+                drop(last);
                 self.changed.notify_one();
             }
             Ok(Err(e)) => eprintln!("vk-registry: hub: counting the store: {e:#}"),
@@ -963,6 +979,24 @@ impl Link {
 
     fn usage(&self) -> Option<Usage> {
         self.usage.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The oldest pending count, left queued until [`Link::count_sent`].
+    fn next_count(&self) -> Option<Usage> {
+        (self
+            .unsent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .front())
+        .cloned()
+    }
+
+    /// Dequeue `count` once it is sent.
+    fn count_sent(&self, count: &Usage) {
+        sent(
+            &mut self.unsent.lock().unwrap_or_else(|e| e.into_inner()),
+            count,
+        );
     }
 
     fn inventory(&self) -> Inventory {
@@ -1087,33 +1121,71 @@ fn usage_of(s: &crate::StoreStats, flat: Vec<crate::flat::AreaUsage>) -> Usage {
         .collect();
     repos.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
     repos.truncate(vk_hub_proto::registry::MAX_REPOS);
+    let areas = flat.len();
+    let mut flat: Vec<_> = flat
+        .into_iter()
+        .filter_map(|a| match a.usage {
+            Ok(u) => {
+                let u = u.unwrap_or_default();
+                Some(vk_hub_proto::registry::FlatUsage {
+                    prefix: a.prefix,
+                    objects: u.objects,
+                    bytes: u.bytes,
+                    cap: a.cap,
+                })
+            }
+            Err(e) => {
+                eprintln!("vk-registry: hub: counting flat {}: {e:#}", a.prefix);
+                None
+            }
+        })
+        .collect();
+    let flat_unreadable = Some(flat.len() < areas);
+    let flat_more = flat.len() > vk_hub_proto::registry::MAX_NAMES;
+    flat.truncate(vk_hub_proto::registry::MAX_NAMES);
     Usage {
         at: vk_peer::now_secs(),
+        at_ms: None,
         blobs: (s.identity_blobs + s.zstd_blobs) as u64,
         stored_bytes: s.identity_bytes + s.zstd_bytes,
         referenced_bytes: s.referenced_ondisk,
         tags: s.total_tags as u64,
         manifests: s.total_manifests as u64,
         repos,
-        flat: flat
-            .into_iter()
-            .filter_map(|a| match a.usage {
-                Ok(u) => {
-                    let u = u.unwrap_or_default();
-                    Some(vk_hub_proto::registry::FlatUsage {
-                        prefix: a.prefix,
-                        objects: u.objects,
-                        bytes: u.bytes,
-                        cap: a.cap,
-                    })
-                }
-                Err(e) => {
-                    eprintln!("vk-registry: hub: counting flat {}: {e:#}", a.prefix);
-                    None
-                }
-            })
-            .take(vk_hub_proto::registry::MAX_NAMES)
-            .collect(),
+        flat,
+        flat_unreadable,
+        flat_more,
+    }
+}
+
+/// Hold `count` for the session, dropping the oldest past [`UNSENT_COUNTS`].
+fn hold(unsent: &mut VecDeque<Usage>, count: Usage) {
+    if unsent.len() >= UNSENT_COUNTS {
+        unsent.pop_front();
+    }
+    unsent.push_back(count);
+}
+
+/// Dequeue `count` if it is still the oldest: overflow may have dropped it during its send.
+fn sent(unsent: &mut VecDeque<Usage>, count: &Usage) {
+    if unsent.front() == Some(count) {
+        unsent.pop_front();
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Advance the timestamp for same-second counts. Use wall time if it falls at least a second
+/// behind the previous timestamp.
+fn count_ms(now_ms: u64, previous: Option<u64>) -> u64 {
+    match previous {
+        Some(p) if now_ms <= p && p - now_ms < 1000 => p + 1,
+        _ => now_ms,
     }
 }
 
@@ -1137,7 +1209,7 @@ async fn scheduled_gc(link: Arc<Link>) {
             .await;
         if let Err(e) = link.update(|p| {
             p.scheduled_gc_at = Some(now);
-            p.last_gc = Some(run);
+            p.ran_gc(run);
         }) {
             eprintln!("vk-registry: hub: {e:#}");
         }
@@ -1284,6 +1356,80 @@ mod tests {
         }
         let ack = link.command(gc("c", 30, 2)).unwrap();
         assert_eq!(ack.outcome, Outcome::Accepted);
+    }
+
+    #[test]
+    fn a_count_says_when_it_leaves_flat_stores_out() {
+        let area = |prefix: &str, ok: bool| crate::flat::AreaUsage {
+            prefix: prefix.into(),
+            cap: 10,
+            usage: match ok {
+                true => Ok(Some(crate::flatstore::Usage {
+                    objects: 1,
+                    bytes: 2,
+                })),
+                false => Err(anyhow::anyhow!("unreadable")),
+            },
+        };
+        let stats = crate::StoreStats::default();
+        let whole = usage_of(&stats, vec![area("a", true), area("b", true)]);
+        assert_eq!((whole.flat.len(), whole.flat_complete()), (2, true));
+        let failed = usage_of(&stats, vec![area("a", true), area("b", false)]);
+        let flags = (failed.flat_unreadable, failed.flat_more);
+        assert_eq!((failed.flat.len(), flags), (1, (Some(true), false)));
+        let many = (0..=MAX_NAMES)
+            .map(|i| area(&i.to_string(), true))
+            .collect();
+        let many = usage_of(&stats, many);
+        let flags = (many.flat_unreadable, many.flat_more);
+        assert_eq!((many.flat.len(), flags), (MAX_NAMES, (Some(false), true)));
+    }
+
+    #[test]
+    fn counts_wait_for_the_session_up_to_a_limit() {
+        let count = |at| Usage {
+            at,
+            ..Usage::default()
+        };
+        let mut unsent = VecDeque::new();
+        for at in 0..UNSENT_COUNTS as u64 + 2 {
+            hold(&mut unsent, count(at));
+        }
+        let held: Vec<u64> = unsent.iter().map(|u| u.at).collect();
+        assert_eq!(held, (2..UNSENT_COUNTS as u64 + 2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn counts_leave_the_queue_only_once_sent() {
+        let count = |at| Usage {
+            at,
+            ..Usage::default()
+        };
+        let mut unsent = VecDeque::new();
+        for at in 0..3 {
+            hold(&mut unsent, count(at));
+        }
+        // Sending the oldest failed: all three stay for the next session.
+        assert_eq!(unsent.front(), Some(&count(0)));
+        sent(&mut unsent, &count(0));
+        let held = |unsent: &VecDeque<Usage>| unsent.iter().map(|u| u.at).collect::<Vec<_>>();
+        assert_eq!(held(&unsent), [1, 2]);
+        // Overflow dropped the count being sent: the next one stays queued.
+        for at in 3..UNSENT_COUNTS as u64 + 2 {
+            hold(&mut unsent, count(at));
+        }
+        sent(&mut unsent, &count(1));
+        assert_eq!(held(&unsent).first(), Some(&2));
+        assert_eq!(unsent.len(), UNSENT_COUNTS);
+    }
+
+    #[test]
+    fn counts_within_a_second_stay_apart() {
+        assert_eq!(count_ms(5_000, None), 5_000);
+        assert_eq!(count_ms(5_000, Some(4_000)), 5_000);
+        assert_eq!(count_ms(5_000, Some(5_000)), 5_001);
+        assert_eq!(count_ms(5_000, Some(5_400)), 5_401);
+        assert_eq!(count_ms(5_000, Some(6_000)), 5_000);
     }
 
     #[test]

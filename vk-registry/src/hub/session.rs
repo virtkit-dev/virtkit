@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
 use tokio_tungstenite::tungstenite::Message;
 use vk_hub_proto::RefusalCode;
-use vk_hub_proto::registry::{HubRegistryMsg, RegistryMsg};
+use vk_hub_proto::registry::{HubRegistryMsg, RegistryMsg, Usage};
 use vk_peer::session::{Permanent, Superseded, Ws};
 
 use super::Link;
@@ -132,16 +132,22 @@ async fn run(link: &Arc<Link>) -> Result<()> {
         beat,
     )
     .await?;
-    send(&mut ws, &RegistryMsg::Report(link.report()), beat).await?;
-    if let Some(usage) = link.usage() {
-        send(&mut ws, &RegistryMsg::Usage(usage), beat).await?;
+    // Keep the snapshots sent at connection time. Reading them again after the sends could hide
+    // an intervening change.
+    let mut sent_report = link.report();
+    send(&mut ws, &RegistryMsg::Report(sent_report.clone()), beat).await?;
+    // Replay the latest count if the queue is empty.
+    let mut sent_usage = None;
+    if link.next_count().is_none()
+        && let Some(u) = usage_news(&mut sent_usage, link.usage())
+    {
+        send(&mut ws, &RegistryMsg::Usage(u), beat).await?;
     }
+    send_counts(&mut ws, link, &mut sent_usage, beat).await?;
     let unrecorded = link.persisted().unrecorded();
     for ack in unrecorded {
         send(&mut ws, &RegistryMsg::Ack(ack), beat).await?;
     }
-    let mut sent_report = link.report();
-    let mut sent_usage_at = link.usage().map(|u| u.at);
     let mut heartbeat = tokio::time::interval(beat);
     let mut inventory = tokio::time::interval(INVENTORY_EVERY);
     let mut deadline = tokio::time::Instant::now() + quiet;
@@ -167,12 +173,7 @@ async fn run(link: &Arc<Link>) -> Result<()> {
                     send(&mut ws, &RegistryMsg::Report(report.clone()), beat).await?;
                     sent_report = report;
                 }
-                if let Some(u) = link.usage()
-                    && Some(u.at) != sent_usage_at
-                {
-                    sent_usage_at = Some(u.at);
-                    send(&mut ws, &RegistryMsg::Usage(u), beat).await?;
-                }
+                send_counts(&mut ws, link, &mut sent_usage, beat).await?;
                 let unrecorded = link.persisted().unrecorded();
                 for ack in unrecorded {
                     send(&mut ws, &RegistryMsg::Ack(ack), beat).await?;
@@ -224,4 +225,48 @@ async fn run(link: &Arc<Link>) -> Result<()> {
 
 async fn send(ws: &mut Ws, msg: &RegistryMsg, within: Duration) -> Result<()> {
     vk_peer::session::send(ws, msg, within).await
+}
+
+/// Drain pending counts oldest first. A failed send leaves the remaining counts queued
+/// for the next session unless newer counts displace them.
+async fn send_counts(
+    ws: &mut Ws,
+    link: &Link,
+    sent_usage: &mut Option<Usage>,
+    beat: Duration,
+) -> Result<()> {
+    while let Some(u) = link.next_count() {
+        if let Some(news) = usage_news(sent_usage, Some(u.clone())) {
+            send(ws, &RegistryMsg::Usage(news), beat).await?;
+        }
+        link.count_sent(&u);
+    }
+    Ok(())
+}
+
+/// Return and remember a changed count. Compare the whole count because same-second counts
+/// share `at`.
+fn usage_news(sent: &mut Option<Usage>, now: Option<Usage>) -> Option<Usage> {
+    let now = now.filter(|u| sent.as_ref() != Some(u))?;
+    *sent = Some(now.clone());
+    Some(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_goes_when_it_changes_within_a_second() {
+        let usage = |tags| Usage {
+            at: 7,
+            tags,
+            ..Usage::default()
+        };
+        let mut sent = Some(usage(2));
+        assert_eq!(usage_news(&mut sent, Some(usage(2))), None);
+        assert_eq!(usage_news(&mut sent, None), None);
+        assert_eq!(usage_news(&mut sent, Some(usage(1))), Some(usage(1)));
+        assert_eq!(sent, Some(usage(1)));
+    }
 }

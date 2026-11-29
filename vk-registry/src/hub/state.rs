@@ -1,6 +1,6 @@
 //! What a registry keeps of its hub's asks across restarts: the desired state it applied, a
 //! journal of the commands it was sent — so a command redelivered after a reconnect is
-//! answered with its outcome rather than run twice — the last gc it ran and the update in
+//! answered with its outcome rather than run twice — the last gc runs and the update in
 //! progress. One JSON file, `<root>/hub/state.json`, written whole; one that does not parse
 //! is set aside as `state.json.unreadable`, the latest only, for the registry to start afresh.
 
@@ -42,6 +42,10 @@ pub struct Persisted {
     pub journal: Vec<Entry>,
     #[serde(default)]
     pub last_gc: Option<GcRun>,
+    /// The latest gc runs that were not dry runs, oldest first, at most
+    /// [`vk_hub_proto::registry::MAX_RECENT_GC`]: reported until newer ones push them out.
+    #[serde(default)]
+    pub recent_gc: Vec<GcRun>,
     /// When the scheduled gc last ran.
     #[serde(default)]
     pub scheduled_gc_at: Option<u64>,
@@ -105,13 +109,38 @@ impl Ledger for Persisted {
 }
 
 impl Persisted {
+    /// Keep `run` as the last gc run, and among the recent ones unless it was a dry run.
+    pub fn ran_gc(&mut self, run: GcRun) {
+        if !run.dry_run {
+            self.recent_gc.push(run.clone());
+            let extra =
+                (self.recent_gc.len()).saturating_sub(vk_hub_proto::registry::MAX_RECENT_GC);
+            self.recent_gc.drain(..extra);
+        }
+        self.last_gc = Some(run);
+    }
+
+    /// Seed older state from its last non-dry run, if `last_gc` holds one, so the next gc
+    /// cannot displace it before the hub sees it.
+    fn seed_recent_gc(&mut self) {
+        if self.recent_gc.is_empty()
+            && let Some(run) = self.last_gc.as_ref().filter(|r| !r.dry_run)
+        {
+            self.recent_gc.push(run.clone());
+        }
+    }
+
     /// The state in `dir`, empty if absent. Parse failures include a [`serde_json::Error`]
     /// in the error chain, identified by [`Persisted::unparsable`].
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join(STATE_FILE);
         match vk_peer::net::read_nofollow(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("parsing {}", path.display())),
+            Ok(bytes) => {
+                let mut p: Persisted = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parsing {}", path.display()))?;
+                p.seed_recent_gc();
+                Ok(p)
+            }
             Err(e) if vk_peer::net::is_not_found(&e) => Ok(Persisted::default()),
             Err(e) => Err(e),
         }
@@ -281,6 +310,51 @@ mod tests {
             grace_days: 1,
             dry_run: false,
         }
+    }
+
+    /// A dry run replaces `last_gc`. Only non-dry runs can displace older runs from
+    /// `recent_gc`.
+    #[test]
+    fn recent_gc_runs_keep_the_latest_real_ones() {
+        let run = |at, dry_run| GcRun {
+            at,
+            dry_run,
+            ..GcRun::default()
+        };
+        let mut p = Persisted::default();
+        p.ran_gc(run(1, false));
+        p.ran_gc(run(2, true));
+        assert_eq!(p.last_gc, Some(run(2, true)));
+        assert_eq!(p.recent_gc, [run(1, false)]);
+        let max = vk_hub_proto::registry::MAX_RECENT_GC as u64;
+        for at in 3..3 + max {
+            p.ran_gc(run(at, false));
+        }
+        let ats: Vec<u64> = p.recent_gc.iter().map(|g| g.at).collect();
+        assert_eq!(ats, (3..3 + max).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_older_last_gc_starts_the_recent_runs() {
+        let dir = crate::testtmp::root().join("state-older-gc");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let older = |dry_run: bool| {
+            format!(
+                r#"{{"last_gc":{{"at":5,"dry_run":{dry_run},"tags_dropped":0,"manifests_dropped":0,"blobs_dropped":0,"bytes_freed":0,"uploads_dropped":0}}}}"#
+            )
+        };
+        std::fs::write(dir.join(STATE_FILE), older(false)).unwrap();
+        let mut p = Persisted::load(&dir).unwrap();
+        p.ran_gc(GcRun {
+            at: 6,
+            ..GcRun::default()
+        });
+        let ats: Vec<u64> = p.recent_gc.iter().map(|g| g.at).collect();
+        assert_eq!(ats, [5, 6]);
+        std::fs::write(dir.join(STATE_FILE), older(true)).unwrap();
+        assert!(Persisted::load(&dir).unwrap().recent_gc.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

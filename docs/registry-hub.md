@@ -89,12 +89,17 @@ has no jobs, runner or admission.
   lists and whether updates must be signed; later, as an optional field, TLS certificate
   expiry;
 - a report, when it changes: the desired state it applied and what it refused, its gc
-  schedule and last gc, the update under way;
+  schedule and last gc, its last eight non-dry gc runs (even an unreported run can
+  age out), the update under way;
 - a heartbeat every few seconds: connections against `max_connections`, uploads in flight,
   locks held, the store's free space; later, as optional fields, requests and bytes in and
   out and relay traffic to upstreams;
-- usage, every few minutes: `vk-registry status`'s figures (stored and referenced bytes, per
-  repository tags and size; stage data later, as an optional field);
+- usage, every ten minutes and after a scheduled or hub-requested gc: stored and referenced
+  bytes, tags and size per repository, and objects and size per flat store, as in
+  `vk-registry status`. Separate flags identify unreadable flat stores and lists truncated
+  at the reporting limit. Counts have millisecond timestamps. The registry queues up to
+  eight unsent counts and drops the oldest on overflow. Stage data is planned as an optional
+  field;
 - outcomes: each command's result, until the hub acknowledges it; the last gc's rides in the
   report.
 
