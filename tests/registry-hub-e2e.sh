@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# A registry the hub manages, end to end, on this host (no VM): a `vk-hub serve` and a
-# `vk-registry serve` on loopback.
+# Exercise a hub-managed registry with `vk-hub serve` and `vk-registry serve` on loopback.
+# With KVM, Prometheus runs in a microVM.
 #
 # 1. A registry token enrolls the registry (`vk-registry join`); `serve` reports in, its mode
 #    and keys untouched, and the hub lists it connected. A few heartbeats on, its page's Usage
 #    tab charts its host's CPU and memory, and its store disk and network where the host has
-#    them.
+#    them. The hub exports registry host metrics. Prometheus checks the Grafana registry selector
+#    query and panel queries against those metrics.
 # 2. The hub makes it read-only: a push is refused with 503 while reads go on; writable again,
 #    the push is taken.
 # 3. A command its `[hub] allow` does not list is refused, and reported refused.
@@ -21,7 +22,9 @@
 #    whose tags idle past it a gc run from the hub drops, and only those.
 #
 # Run:  DIST=./dist tests/registry-hub-e2e.sh
-# Needs: dist/vk-hub and dist/vk-registry built from this tree (./build.sh), curl, python3.
+# Needs dist/vk-hub and dist/vk-registry from this tree (./build.sh), curl, python3 and jq.
+# The dashboard queries also need vk ($VK or $DIST/vk), KVM and access to prom/prometheus.
+# Without KVM, E2E_REQUIRE_KVM=1 fails the test. Otherwise it skips the dashboard queries.
 set -euo pipefail
 
 DIST=$(cd "${DIST:-./dist}" && pwd)
@@ -31,6 +34,7 @@ done
 WORK=$(mktemp -d "${WORK_DIR:-$HOME}/vk-registry-hub-e2e.XXXXXX")
 pids=()
 cleanup() {
+  [ -z "${PROM_RUN:-}" ] || "$VK" stop "$PROM_RUN" >/dev/null 2>&1 || true
   for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
   rm -rf "$WORK"
@@ -127,6 +131,109 @@ wait_for 60 charted || {
 grep -o '<figcaption>[^<]*</figcaption>' "$WORK/usage.html" | sed 's/<[^>]*>//g'
 ui "$UI/registry/$id" | grep -q '<a href="/registry/[0-9a-f]*" aria-current="page">Overview</a>' ||
   fail "the registry's page does not open on its Overview"
+mkey=$(hub keys create --name e2e-metrics --scope metrics 2>/dev/null) || fail "could not issue a metrics key"
+scrape() { curl -sSf -H "Authorization: Bearer $mkey" "http://127.0.0.1:$HUB_PORT/v1/metrics" -o "$1"; }
+scrape "$WORK/metrics.txt" || fail "the hub's metrics were refused"
+reg="component=\"registry\",id=\"$id\""
+for s in "vk_host_info{$reg,hostname=" "vk_host_up{$reg} 1" "vk_host_usage_reporting{$reg} 1" \
+  "vk_host_cpus{$reg} " "vk_host_memory_total_bytes{$reg} " "vk_host_memory_available_bytes{$reg} " \
+  "vk_host_cpu_seconds_total{$reg,mode=\"user\"} " \
+  ${has_psi:+"vk_host_pressure_stall_seconds_total{$reg,"} \
+  ${has_disk:+"vk_host_disk_written_bytes_total{$reg,device=\"$store_dev\"} "} \
+  ${has_nic:+"vk_host_network_receive_bytes_total{$reg,interface="}; do
+  grep -qF "$s" "$WORK/metrics.txt" || { grep -F "$reg" "$WORK/metrics.txt"; fail "no $s in the metrics"; }
+done
+grep -F 'vk_node_' "$WORK/metrics.txt" && fail "the registry's host is given as a node's"
+echo "metrics: $(grep -c "$reg" "$WORK/metrics.txt") series of the registry's host"
+
+# The microVM cannot reach the hub on the host's loopback. The host refreshes a shared
+# metrics file every second, and Prometheus scrapes it over HTTP inside the VM.
+dashboard=$(cat "$(dirname "$0")/../vk-hub/grafana/fleet-dashboard.json")
+# The registry reports the first eight device-backed NICs by name, in byte order. Link speed requires
+# carrier and a positive speed from the driver.
+has_speed=$(for d in /sys/class/net/*/device; do basename "$(dirname "$d")"; done 2>/dev/null |
+  LC_ALL=C sort | head -n 8 | while read -r n; do
+    [ "$(cat "/sys/class/net/$n/carrier" 2>/dev/null)" = 1 ] &&
+      [ "$(cat "/sys/class/net/$n/speed" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null &&
+      { echo 1; break; }
+  done || true)
+echo "this host reports link speeds: $(yn "$has_speed")"
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+  VK=$(realpath "${VK:-$DIST/vk}") && [ -x "$VK" ] ||
+    fail "no ${VK:-$DIST/vk}, to run Prometheus in (build it: ./build.sh)"
+  PROM=$WORK/prometheus
+  mkdir -p "$PROM/etc" "$PROM/www"
+  cp "$WORK/metrics.txt" "$PROM/www/metrics.txt"
+  (while sleep 1; do
+    scrape "$PROM/.metrics" 2>/dev/null && mv "$PROM/.metrics" "$PROM/www/metrics.txt"
+  done) &
+  pids+=($!)
+  cat >"$PROM/etc/prometheus.yml" <<EOF
+global: {scrape_interval: 2s}
+scrape_configs:
+  - job_name: vk-hub
+    metrics_path: /metrics.txt
+    fallback_scrape_protocol: PrometheusText0.0.4
+    static_configs: [{targets: ["127.0.0.1:8080"]}]
+EOF
+  cat >"$PROM/compose.yml" <<EOF
+services:
+  prometheus:
+    image: docker.io/prom/prometheus:v3.5.0
+    entrypoint: ["sh", "-c"]
+    command: ["httpd -p 127.0.0.1:8080 -h /srv && exec prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus"]
+    volumes:
+      - ./etc:/etc/prometheus:ro
+      - ./www:/srv:ro
+    x-virtkit: {mem: 512M}
+EOF
+  PROM_RUN=$PROM/run
+  (cd "$PROM" && "$VK" run --compose compose.yml --primary prometheus --state-dir "$PROM_RUN" \
+    --detach --inactivity-timeout 0 >"$PROM/run.log" 2>&1) ||
+    { cat "$PROM/run.log"; fail "Prometheus did not boot"; }
+  # Print the instant query result and fail on a query error.
+  result() {
+    local r
+    r=$("$VK" exec "$PROM_RUN" -- wget -qO- --post-data "query=$(jq -rn --arg q "$1" '$q | @uri')" \
+      http://127.0.0.1:9090/api/v1/query </dev/null) &&
+      jq -e '.status == "success"' >/dev/null <<<"$r" && jq -c '.data.result' <<<"$r"
+  }
+  # Rates need two scrapes.
+  ready() {
+    [ "$(result "count(rate(vk_host_cpu_seconds_total{$reg}[1m]))" | jq -r '.[0].value[1]')" -gt 0 ]
+  }
+  wait_for 120 ready || { tail -n 20 "$PROM/run.log"; fail "Prometheus has no CPU rate of the registry"; }
+  q=$(jq -r '.templating.list[] | select(.name == "registry") | .query.query' <<<"$dashboard" |
+    sed 's/^query_result(\(.*\))$/\1/')
+  result "$q" | jq -e --arg id "$id" 'any(.[]; .metric.id == $id)' >/dev/null ||
+    fail "the dashboard's registry variable does not list the registry: $q"
+  # Require a series for each query whose metrics this host supplies.
+  checked=0 empty=0
+  while IFS= read -r expr; do
+    q=${expr//\$__rate_interval/1m}
+    q=${q//\$registry/$id}
+    case $q in
+      *vk_host_network_speed_*) need=$has_speed ;;
+      *vk_host_network_*) need=$has_nic ;;
+      *vk_host_disk_*) need=$has_disk ;;
+      *vk_host_pressure_*) need=$has_psi ;;
+      *) need=1 ;;
+    esac
+    got=$(result "$q") || fail "Prometheus refuses the dashboard's query: $q"
+    if [ "$(jq length <<<"$got")" = 0 ]; then
+      [ -z "$need" ] || fail "no series for the dashboard's query: $q"
+      echo "no series, as this host has nothing it charts: $q"
+      empty=$((empty + 1))
+    fi
+    checked=$((checked + 1))
+  done < <(jq -r '.. | .expr? // empty | select(test("vk_host_"))' <<<"$dashboard")
+  [ "$checked" -gt 0 ] || fail "the dashboard charts no registry host"
+  echo "$checked registry panel queries answered, $empty without series"
+elif [ "${E2E_REQUIRE_KVM:-}" = 1 ]; then
+  fail "no writable /dev/kvm to run Prometheus in (E2E_REQUIRE_KVM=1)"
+else
+  echo "SKIP: no writable /dev/kvm to run Prometheus in; the dashboard's queries are not evaluated"
+fi
 
 push() { curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$REG_PORT/v2/e2e/blobs/uploads/"; }
 echo "== 2. read-only from the hub refuses pushes, and writable takes them again =="

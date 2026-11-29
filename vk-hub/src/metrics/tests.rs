@@ -305,8 +305,68 @@ fn nodes_render_as_the_text_format_wants() {
             current: None,
         },
     ];
-    let text = render(1_700_000_000, &nodes, None);
+    let text = render(1_700_000_000, &nodes, &[], None);
     assert_eq!(text, GOLDEN, "{text}");
+    parse(&text);
+}
+
+/// Registry host metrics use `vk_host_*` with component and ID labels. `vk_node_*` is node-only.
+#[test]
+fn a_registry_s_host_renders_as_a_node_s_counters() {
+    let host = vk_hub_proto::Host {
+        cpus: 4,
+        mem_total_mib: Some(1024),
+        nics: Some(vec![vk_hub_proto::Nic {
+            name: "eno1".into(),
+            speed_mbps: Some(1000),
+        }]),
+    };
+    let current = Current {
+        counters: Some(usage(1250)),
+        mem_available_mib: Some(512),
+        admission: None,
+    };
+    let hosts = [
+        Host {
+            component: "registry",
+            id: "r1",
+            hostname: "store-1",
+            up: true,
+            host: Some(&host),
+            current: Some(&current),
+        },
+        Host {
+            component: "registry",
+            id: "r2",
+            hostname: "store-2",
+            up: false,
+            host: None,
+            current: None,
+        },
+    ];
+    let text = render(0, &[], &hosts, None);
+    let r1 = r#"component="registry",id="r1""#;
+    for want in [
+        format!(r#"vk_host_info{{{r1},hostname="store-1"}} 1"#),
+        r#"vk_host_info{component="registry",id="r2",hostname="store-2"} 1"#.to_string(),
+        format!("vk_host_up{{{r1}}} 1"),
+        r#"vk_host_up{component="registry",id="r2"} 0"#.to_string(),
+        format!("vk_host_usage_reporting{{{r1}}} 1"),
+        r#"vk_host_usage_reporting{component="registry",id="r2"} 0"#.to_string(),
+        format!("vk_host_cpus{{{r1}}} 4"),
+        format!("vk_host_memory_total_bytes{{{r1}}} 1073741824"),
+        format!("vk_host_memory_available_bytes{{{r1}}} 536870912"),
+        format!(r#"vk_host_cpu_seconds_total{{{r1},mode="user"}} "#),
+        format!(r#"vk_host_pressure_stall_seconds_total{{{r1},resource="io",level="full"}} "#),
+        format!(r#"vk_host_disk_written_bytes_total{{{r1},device="259:0"}} "#),
+        format!(r#"vk_host_disk_io_time_seconds_total{{{r1},device="259:0"}} 1.5"#),
+        format!(r#"vk_host_network_receive_bytes_total{{{r1},interface="eno1"}} 125000"#),
+        format!(r#"vk_host_network_speed_bytes_per_second{{{r1},interface="eno1"}} 125000000"#),
+    ] {
+        assert!(text.contains(&want), "{want}: {text}");
+    }
+    assert!(!text.contains("vk_node_"), "{text}");
+    assert!(!text.contains(r#"id="r2",mode"#), "{text}");
     parse(&text);
 }
 
@@ -327,7 +387,7 @@ fn label_values_and_help_are_escaped() {
         eligible: true,
         current: None,
     }];
-    let text = render(0, &nodes, None);
+    let text = render(0, &nodes, &[], None);
     assert!(
         text.contains(r#"vk_node_info{node="n",hostname="a\"b\\c"} 1"#),
         "{text}"
@@ -396,7 +456,7 @@ fn counters_only_grow_from_heartbeat_to_heartbeat() {
             eligible: true,
             current: current.get(&Source::node("n")),
         }];
-        texts.push(render(0, &nodes, None));
+        texts.push(render(0, &nodes, &[], None));
     }
     for pair in texts.windows(2) {
         grew(&pair[0], &pair[1]);
@@ -516,7 +576,7 @@ fn names_alike_once_made_safe_make_no_series() {
         eligible: true,
         current: Some(&current),
     }];
-    let text = render(0, &nodes, None);
+    let text = render(0, &nodes, &[], None);
     let lines = parse(&text);
     let mut seen = std::collections::HashSet::new();
     for (name, labels, _) in &lines {
@@ -544,7 +604,7 @@ fn wait_histograms_are_cumulative_and_waits_only_grow() {
     ] {
         totals.ended(&job, ms, placed);
         totals.kind(&request).0.ms[Reason::Limit as usize] += ms;
-        texts.push(render(0, &[], Some(&totals)));
+        texts.push(render(0, &[], &[], Some(&totals)));
     }
     for pair in texts.windows(2) {
         grew(&pair[0], &pair[1]);
@@ -833,7 +893,23 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
     }];
     let mut totals = Totals::default();
     totals.ended(&work("default", &["ci"], false), 1, true);
-    let known = labels_of(&render(0, &nodes, Some(&totals)));
+    let host = vk_hub_proto::Host {
+        cpus: 2,
+        mem_total_mib: Some(1),
+        nics: Some(vec![vk_hub_proto::Nic {
+            name: "eno1".into(),
+            speed_mbps: Some(1000),
+        }]),
+    };
+    let hosts = [Host {
+        component: "registry",
+        id: "r",
+        hostname: "store",
+        up: true,
+        host: Some(&host),
+        current: Some(&current),
+    }];
+    let known = labels_of(&render(0, &nodes, &hosts, Some(&totals)));
 
     let exprs = queries(&dashboard);
     assert!(exprs.len() > 20, "{exprs:?}");
@@ -865,6 +941,11 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
         "vk_placement_wait_duration_seconds_bucket",
         "vk_node_disk_read_bytes_total",
         "vk_node_network_transmit_bytes_total",
+        "vk_host_info",
+        "vk_host_cpu_seconds_total",
+        "vk_host_memory_available_bytes",
+        "vk_host_disk_written_bytes_total",
+        "vk_host_network_receive_bytes_total",
     ] {
         assert!(charted.contains(name), "{name} is not charted");
     }
@@ -879,5 +960,5 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
     );
     let mut names = Vec::new();
     strings_at(&dashboard["templating"], "name", &mut names);
-    assert_eq!(names, ["DS_PROMETHEUS", "pool", "node"]);
+    assert_eq!(names, ["DS_PROMETHEUS", "pool", "node", "registry"]);
 }

@@ -1,7 +1,7 @@
 {
   "title": "vk-hub fleet",
   "uid": "vk-hub-fleet",
-  "description": "Fleet CPU and memory use, job admission, placement waits and each node's resource use, from vk-hub's metrics endpoint.",
+  "description": "Fleet CPU and memory use, job admission, placement waits and each node's resource use, and the hosts of the hub's registries, from vk-hub's metrics endpoint.",
   "tags": [
     "vk-hub",
     "virtkit"
@@ -71,6 +71,35 @@
         },
         "definition": "query_result(max by (hostname, node) (vk_node_info and on(node) vk_node_pool{pool=~\"$pool\"}))",
         "regex": "/(?=.*\\bhostname=\"(?<text>[^\"]*)\")(?=.*\\bnode=\"(?<value>[^\"]*)\")/",
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      },
+      {
+        "name": "registry",
+        "label": "Registry",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "query_result(max by (hostname, id) (vk_host_info{component=\"registry\"}))",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "definition": "query_result(max by (hostname, id) (vk_host_info{component=\"registry\"}))",
+        "regex": "/(?=.*\\bhostname=\"(?<text>[^\"]*)\")(?=.*\\bid=\"(?<value>[^\"]*)\")/",
         "refresh": 2,
         "includeAll": true,
         "allValue": ".*",
@@ -1784,6 +1813,496 @@
           "legendFormat": "{{hostname}}",
           "refId": "A",
           "range": true
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "row",
+      "title": "Registries",
+      "collapsed": true,
+      "gridPos": {
+        "x": 0,
+        "y": 78,
+        "w": 24,
+        "h": 1
+      },
+      "panels": [
+        {
+          "id": 30,
+          "type": "timeseries",
+          "title": "CPU busy",
+          "description": "Share of each registry host's CPU time that was busy.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 79,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(sum by (component, id) (rate(vk_host_cpu_seconds_total{mode!~\"idle|iowait|steal\"}[$__rate_interval])) / sum by (component, id) (rate(vk_host_cpu_seconds_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 31,
+          "type": "timeseries",
+          "title": "Memory in use",
+          "description": "Each registry host's memory in use.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 79,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "min": 0,
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_host_memory_total_bytes - vk_host_memory_available_bytes) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 32,
+          "type": "timeseries",
+          "title": "Pressure stall",
+          "description": "Share of the time some tasks stalled on CPU, memory or I/O, on each registry host.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 87,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(sum by (component, id, resource) (rate(vk_host_pressure_stall_seconds_total{level=\"some\"}[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} {{resource}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 33,
+          "type": "timeseries",
+          "title": "Disk throughput",
+          "description": "Bytes read (above) and written (below) per second on each registry's store device.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 87,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "Bps",
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(sum by (component, id) (rate(vk_host_disk_read_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} read",
+              "refId": "A",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(-sum by (component, id) (rate(vk_host_disk_written_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} written",
+              "refId": "B",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 34,
+          "type": "timeseries",
+          "title": "Disk busy",
+          "description": "Share of the time each registry's store device had I/O in flight.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 95,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(rate(vk_host_disk_io_time_seconds_total[$__rate_interval])) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} {{device}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 35,
+          "type": "timeseries",
+          "title": "Network throughput",
+          "description": "Bytes received (above) and sent (below) per second by each registry host's device-backed NICs.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 95,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "Bps",
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(sum by (component, id) (rate(vk_host_network_receive_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} received",
+              "refId": "A",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(-sum by (component, id) (rate(vk_host_network_transmit_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} sent",
+              "refId": "B",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 36,
+          "type": "timeseries",
+          "title": "Network drops and errors",
+          "description": "Packets dropped and errors per second on each registry host's device-backed NICs.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 103,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "pps",
+              "min": 0,
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(sum by (component, id) (rate(vk_host_network_receive_drops_total[$__rate_interval]) + rate(vk_host_network_transmit_drops_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} drops",
+              "refId": "A",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(sum by (component, id) (rate(vk_host_network_receive_errors_total[$__rate_interval]) + rate(vk_host_network_transmit_errors_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} errors",
+              "refId": "B",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 37,
+          "type": "timeseries",
+          "title": "Link use",
+          "description": "Share of each NIC's link speed used, receiving or sending, whichever is higher.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 103,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "((rate(vk_host_network_receive_bytes_total[$__rate_interval]) > rate(vk_host_network_transmit_bytes_total[$__rate_interval]) or rate(vk_host_network_transmit_bytes_total[$__rate_interval])) / vk_host_network_speed_bytes_per_second) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} {{interface}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
         }
       ]
     }

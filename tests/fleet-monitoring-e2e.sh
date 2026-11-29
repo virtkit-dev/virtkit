@@ -310,7 +310,8 @@ node_var() {
   fail "the dashboard's node variable lists [$(node_var e2e-mon)] for pool e2e-mon, not n1"
 # Every panel's query, over all nodes, pool e2e-mon (n1 alone) and n1, whose job storage has a
 # disk: each answers, and those of node metrics with series. Placement waits, admission budgets
-# and link speeds, which virtual NICs do not have, may have none. The node count is checked.
+# and link speeds may have none. This fleet has no registry. tests/registry-hub-e2e.sh
+# checks registry series. Check the node count in each selection.
 exprs=$(jq -c '[.. | .expr? // empty]' <<<"$dashboard")
 [ "$(jq length <<<"$exprs")" -gt 0 ] || fail "the dashboard has no queries"
 counted=0 checked=0
@@ -321,8 +322,9 @@ while IFS= read -r expr; do
     q=${expr//\$__rate_interval/1m}
     q=${q//\$pool/$p}
     q=${q//\$node/$n}
+    q=${q//\$registry/.*}
     got=$(result "$q") || fail "Prometheus refuses the dashboard's query: $q"
-    case $q in *vk_placement_* | *admission_*_budget* | *_speed_*) ;; *)
+    case $q in *vk_placement_* | *admission_*_budget* | *_speed_* | *vk_host_*) ;; *)
       [ "$(jq length <<<"$got")" -gt 0 ] || fail "no series for the dashboard's query: $q" ;;
     esac
     case $q in count\(\(vk_node_info*)

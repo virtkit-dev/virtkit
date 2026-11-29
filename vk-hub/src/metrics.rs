@@ -4,11 +4,13 @@
 //! A node's counters come from its latest accepted heartbeat, as its kernel counts them since
 //! it booted, and are left out once [`MISSED_HEARTBEATS`] heartbeat intervals pass without
 //! one. A reboot resets them, as a hub restart resets the placement wait totals; Prometheus
-//! takes either as a counter reset. A scrape reads the enrolled nodes' rows and what the hub
-//! holds in memory, never the usage history.
+//! takes either as a counter reset. A scrape reads the enrolled nodes' and registries' rows
+//! and what the hub holds in memory, never the usage history.
 //!
 //! A node's series are labelled by its ID alone; `vk_node_info` gives its hostname and
-//! `vk_node_pool` each of its pools, to join on `node`. Only an API key of scope `metrics`
+//! `vk_node_pool` each of its pools, to join on `node`. Registries expose corresponding host
+//! metrics under `vk_host_*`, labelled by `component` and `id`. `vk_host_info` gives the
+//! hostname. Only an API key of scope `metrics`
 //! reads them: a relay, which may make every other request, may not.
 
 use std::fmt::Write as _;
@@ -192,6 +194,147 @@ const JOBS_WAITING: Family = family(
     GAUGE,
     "Jobs waiting for admission on the node.",
 );
+const HOST_INFO: Family = family(
+    "vk_host_info",
+    GAUGE,
+    "Each host of a peer other than a node, by component and ID, with its hostname; always 1.",
+);
+const HOST_UP: Family = family(
+    "vk_host_up",
+    GAUGE,
+    "Whether the peer is connected to the hub and heard from.",
+);
+const HOST_REPORTING: Family = family(
+    "vk_host_usage_reporting",
+    GAUGE,
+    "Whether the host's usage counters are current: its latest came with one of its peer's last few heartbeats.",
+);
+const HOST_CPUS: Family = family("vk_host_cpus", GAUGE, "The host's CPUs.");
+const HOST_MEM_TOTAL: Family = family("vk_host_memory_total_bytes", GAUGE, "The host's memory.");
+const HOST_MEM_AVAILABLE: Family = family(
+    "vk_host_memory_available_bytes",
+    GAUGE,
+    "The host's memory available, as its kernel estimates it.",
+);
+const HOST: Counters = Counters {
+    cpu: &family(
+        "vk_host_cpu_seconds_total",
+        COUNTER,
+        "CPU time of all the host's CPUs since it booted, by mode. Guest time counts in user and nice.",
+    ),
+    stall: &family(
+        "vk_host_pressure_stall_seconds_total",
+        COUNTER,
+        "Time some or all non-idle tasks stalled on a resource since the host booted.",
+    ),
+    disk_read: &family(
+        "vk_host_disk_read_bytes_total",
+        COUNTER,
+        "Bytes read from a device backing the peer's storage since the host booted.",
+    ),
+    disk_written: &family(
+        "vk_host_disk_written_bytes_total",
+        COUNTER,
+        "Bytes written to a device backing the peer's storage since the host booted.",
+    ),
+    disk_reads: &family(
+        "vk_host_disk_reads_completed_total",
+        COUNTER,
+        "Reads completed on a device backing the peer's storage since the host booted.",
+    ),
+    disk_writes: &family(
+        "vk_host_disk_writes_completed_total",
+        COUNTER,
+        "Writes completed on a device backing the peer's storage since the host booted.",
+    ),
+    disk_busy: &family(
+        "vk_host_disk_io_time_seconds_total",
+        COUNTER,
+        "Time a device backing the peer's storage had I/O in flight since the host booted.",
+    ),
+    rx: &family(
+        "vk_host_network_receive_bytes_total",
+        COUNTER,
+        "Bytes a device-backed NIC of the host received since it booted.",
+    ),
+    tx: &family(
+        "vk_host_network_transmit_bytes_total",
+        COUNTER,
+        "Bytes a device-backed NIC of the host sent since it booted.",
+    ),
+    rx_packets: &family(
+        "vk_host_network_receive_packets_total",
+        COUNTER,
+        "Packets a device-backed NIC of the host received since it booted.",
+    ),
+    tx_packets: &family(
+        "vk_host_network_transmit_packets_total",
+        COUNTER,
+        "Packets a device-backed NIC of the host sent since it booted.",
+    ),
+    rx_drops: &family(
+        "vk_host_network_receive_drops_total",
+        COUNTER,
+        "Packets a device-backed NIC of the host dropped receiving since it booted.",
+    ),
+    tx_drops: &family(
+        "vk_host_network_transmit_drops_total",
+        COUNTER,
+        "Packets a device-backed NIC of the host dropped sending since it booted.",
+    ),
+    rx_errors: &family(
+        "vk_host_network_receive_errors_total",
+        COUNTER,
+        "Receive errors of a device-backed NIC of the host since it booted.",
+    ),
+    tx_errors: &family(
+        "vk_host_network_transmit_errors_total",
+        COUNTER,
+        "Transmit errors of a device-backed NIC of the host since it booted.",
+    ),
+};
+const HOST_NIC_SPEED: Family = family(
+    "vk_host_network_speed_bytes_per_second",
+    GAUGE,
+    "A device-backed NIC's link speed.",
+);
+const NODE: Counters = Counters {
+    cpu: &NODE_CPU,
+    stall: &NODE_STALL,
+    disk_read: &DISK_READ,
+    disk_written: &DISK_WRITTEN,
+    disk_reads: &DISK_READS,
+    disk_writes: &DISK_WRITES,
+    disk_busy: &DISK_BUSY,
+    rx: &NIC_RX,
+    tx: &NIC_TX,
+    rx_packets: &NIC_RX_PACKETS,
+    tx_packets: &NIC_TX_PACKETS,
+    rx_drops: &NIC_RX_DROPS,
+    tx_drops: &NIC_TX_DROPS,
+    rx_errors: &NIC_RX_ERRORS,
+    tx_errors: &NIC_TX_ERRORS,
+};
+
+/// Metric families for node or peer host counters.
+struct Counters {
+    cpu: &'static Family,
+    stall: &'static Family,
+    disk_read: &'static Family,
+    disk_written: &'static Family,
+    disk_reads: &'static Family,
+    disk_writes: &'static Family,
+    disk_busy: &'static Family,
+    rx: &'static Family,
+    tx: &'static Family,
+    rx_packets: &'static Family,
+    tx_packets: &'static Family,
+    rx_drops: &'static Family,
+    tx_drops: &'static Family,
+    rx_errors: &'static Family,
+    tx_errors: &'static Family,
+}
+
 const WAIT_SECONDS: Family = family(
     "vk_placement_wait_seconds_total",
     COUNTER,
@@ -209,7 +352,7 @@ const WAIT_DURATION: Family = family(
 );
 
 /// Every family the endpoint may give, in its order.
-pub(crate) const FAMILIES: [&Family; 34] = [
+pub(crate) const FAMILIES: [&Family; 56] = [
     &HUB_START,
     &NODE_INFO,
     &NODE_POOL,
@@ -241,6 +384,28 @@ pub(crate) const FAMILIES: [&Family; 34] = [
     &NIC_TX_DROPS,
     &NIC_RX_ERRORS,
     &NIC_TX_ERRORS,
+    &HOST_INFO,
+    &HOST_UP,
+    &HOST_REPORTING,
+    &HOST_CPUS,
+    &HOST_MEM_TOTAL,
+    HOST.cpu,
+    HOST.stall,
+    &HOST_MEM_AVAILABLE,
+    HOST.disk_read,
+    HOST.disk_written,
+    HOST.disk_reads,
+    HOST.disk_writes,
+    HOST.disk_busy,
+    &HOST_NIC_SPEED,
+    HOST.rx,
+    HOST.tx,
+    HOST.rx_packets,
+    HOST.tx_packets,
+    HOST.rx_drops,
+    HOST.tx_drops,
+    HOST.rx_errors,
+    HOST.tx_errors,
     &WAIT_SECONDS,
     &WAITS_ENDED,
     &WAIT_DURATION,
@@ -338,13 +503,33 @@ pub(crate) struct Node<'a> {
     pub(crate) current: Option<&'a Current>,
 }
 
-/// The text of the metrics of a hub started at `started_at`, of its `nodes` and of its
-/// placement waits `waits`.
-pub(crate) fn render(started_at: u64, nodes: &[Node], waits: Option<&Totals>) -> String {
+/// Exported metrics for a non-node peer's host.
+pub(crate) struct Host<'a> {
+    /// The kind of peer, as the `component` label names it.
+    pub(crate) component: &'static str,
+    pub(crate) id: &'a str,
+    pub(crate) hostname: &'a str,
+    pub(crate) up: bool,
+    /// Host capacity and NICs from the peer's inventory.
+    pub(crate) host: Option<&'a vk_hub_proto::Host>,
+    /// Its latest counters and gauges, if current.
+    pub(crate) current: Option<&'a Current>,
+}
+
+/// Render the hub's start time, node and peer host metrics, and placement waits.
+pub(crate) fn render(
+    started_at: u64,
+    nodes: &[Node],
+    hosts: &[Host],
+    waits: Option<&Totals>,
+) -> String {
     let mut out = Out::new();
     out.add(&HUB_START, &[], started_at);
     for n in nodes {
         node(&mut out, n);
+    }
+    for h in hosts {
+        host(&mut out, h);
     }
     if let Some(waits) = waits {
         placement(&mut out, waits);
@@ -394,7 +579,7 @@ fn node(out: &mut Out, n: &Node) {
         return;
     };
     if let Some(usage) = &current.counters {
-        counters(out, id, usage);
+        counters(out, &NODE, &node, usage);
     }
     if let Some(mib) = current.mem_available_mib {
         out.add(&MEM_AVAILABLE, &node, mib.saturating_mul(MIB));
@@ -425,7 +610,40 @@ fn unique<T>(named: impl Iterator<Item = (T, String)>) -> Vec<(T, String)> {
         .collect()
 }
 
-fn counters(out: &mut Out, id: &str, usage: &Usage) {
+fn host(out: &mut Out, h: &Host) {
+    let base = [("component", h.component), ("id", h.id)];
+    let hostname = display_safe(h.hostname);
+    out.add(&HOST_INFO, &with(&base, "hostname", &hostname), 1);
+    out.add(&HOST_UP, &base, flag(h.up));
+    out.add(&HOST_REPORTING, &base, flag(h.current.is_some()));
+    if let Some(host) = h.host {
+        if host.cpus > 0 {
+            out.add(&HOST_CPUS, &base, host.cpus);
+        }
+        if let Some(mib) = host.mem_total_mib {
+            out.add(&HOST_MEM_TOTAL, &base, mib.saturating_mul(MIB));
+        }
+        let nics = (host.nics.iter().flatten()).take(vk_hub_proto::MAX_NICS);
+        for (nic, name) in unique(nics.map(|n| (n, display_safe(&n.name)))) {
+            if let Some(mbps) = nic.speed_mbps {
+                let labels = with(&base, "interface", &name);
+                out.add(&HOST_NIC_SPEED, &labels, u64::from(mbps) * 125_000);
+            }
+        }
+    }
+    let Some(current) = h.current else {
+        return;
+    };
+    if let Some(usage) = &current.counters {
+        counters(out, &HOST, &base, usage);
+    }
+    if let Some(mib) = current.mem_available_mib {
+        out.add(&HOST_MEM_AVAILABLE, &base, mib.saturating_mul(MIB));
+    }
+}
+
+/// Emit counters with host labels plus the CPU mode, pressure resource and level, device or interface.
+fn counters(out: &mut Out, f: &Counters, base: &[(&str, &str)], usage: &Usage) {
     if let Some(c) = &usage.cpu {
         for (mode, ticks) in [
             ("user", c.user),
@@ -438,7 +656,7 @@ fn counters(out: &mut Out, id: &str, usage: &Usage) {
             ("steal", c.steal),
         ] {
             let secs = ticks as f64 / USER_HZ;
-            out.add(&NODE_CPU, &[("node", id), ("mode", mode)], secs);
+            out.add(f.cpu, &with(base, "mode", mode), secs);
         }
     }
     if let Some(p) = &usage.pressure {
@@ -449,30 +667,30 @@ fn counters(out: &mut Out, id: &str, usage: &Usage) {
             ("io", "some", p.io_some_us),
             ("io", "full", p.io_full_us),
         ] {
-            let labels = [("node", id), ("resource", resource), ("level", level)];
-            out.add(&NODE_STALL, &labels, us as f64 / 1e6);
+            let labels = with(&with(base, "resource", resource), "level", level);
+            out.add(f.stall, &labels, us as f64 / 1e6);
         }
     }
     let disks = usage.disks.as_deref().unwrap_or_default();
     for (d, device) in unique(disks.iter().map(|d| (d, display_safe(&d.device)))) {
-        let labels = [("node", id), ("device", device.as_str())];
-        out.add(&DISK_READ, &labels, d.read_sectors.saturating_mul(512));
-        out.add(&DISK_WRITTEN, &labels, d.write_sectors.saturating_mul(512));
-        out.add(&DISK_READS, &labels, d.reads);
-        out.add(&DISK_WRITES, &labels, d.writes);
-        out.add(&DISK_BUSY, &labels, d.io_ms as f64 / 1e3);
+        let labels = with(base, "device", &device);
+        out.add(f.disk_read, &labels, d.read_sectors.saturating_mul(512));
+        out.add(f.disk_written, &labels, d.write_sectors.saturating_mul(512));
+        out.add(f.disk_reads, &labels, d.reads);
+        out.add(f.disk_writes, &labels, d.writes);
+        out.add(f.disk_busy, &labels, d.io_ms as f64 / 1e3);
     }
     let nics = usage.nics.as_deref().unwrap_or_default();
     for (n, name) in unique(nics.iter().map(|n| (n, display_safe(&n.name)))) {
-        let labels = [("node", id), ("interface", name.as_str())];
-        out.add(&NIC_RX, &labels, n.rx_bytes);
-        out.add(&NIC_TX, &labels, n.tx_bytes);
-        out.add(&NIC_RX_PACKETS, &labels, n.rx_packets);
-        out.add(&NIC_TX_PACKETS, &labels, n.tx_packets);
-        out.add(&NIC_RX_DROPS, &labels, n.rx_drops);
-        out.add(&NIC_TX_DROPS, &labels, n.tx_drops);
-        out.add(&NIC_RX_ERRORS, &labels, n.rx_errors);
-        out.add(&NIC_TX_ERRORS, &labels, n.tx_errors);
+        let labels = with(base, "interface", &name);
+        out.add(f.rx, &labels, n.rx_bytes);
+        out.add(f.tx, &labels, n.tx_bytes);
+        out.add(f.rx_packets, &labels, n.rx_packets);
+        out.add(f.tx_packets, &labels, n.tx_packets);
+        out.add(f.rx_drops, &labels, n.rx_drops);
+        out.add(f.tx_drops, &labels, n.tx_drops);
+        out.add(f.rx_errors, &labels, n.rx_errors);
+        out.add(f.tx_errors, &labels, n.tx_errors);
     }
 }
 
@@ -573,8 +791,22 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
             current: current.get(&crate::usage::Source::node(id)),
         })
         .collect();
+    let db = hub.db.clone();
+    let registries = tokio::task::spawn_blocking(move || db.registries())
+        .await
+        .context("reading the registries")??;
+    let hosts: Vec<Host> = (registries.iter())
+        .map(|(id, row)| Host {
+            component: "registry",
+            id,
+            hostname: &row.hostname,
+            up: matches!(hub.reach(id), Reach::Connected),
+            host: row.inventory.as_ref().and_then(|i| i.host.as_ref()),
+            current: current.get(&crate::usage::Source::registry(id)),
+        })
+        .collect();
     let totals = hub.history.as_ref().map(|h| h.wait_totals());
-    let text = render(hub.started_at, &nodes, totals.as_ref());
+    let text = render(hub.started_at, &nodes, &hosts, totals.as_ref());
     let mut resp = Response::new(full(text));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut()
