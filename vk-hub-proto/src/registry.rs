@@ -193,6 +193,13 @@ pub struct Inventory {
     /// reads only their days, rounded up.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hour_windows: bool,
+    /// The host it runs on, for its [`Heartbeat::usage`]; `None` from an older registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<crate::Host>,
+    /// The device ID, `major:minor`, of the store's filesystem; `None` on tmpfs, when
+    /// unreadable, or from an older registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_device: Option<String>,
 }
 
 impl Inventory {
@@ -209,6 +216,15 @@ impl Inventory {
             &mut self.config_hash,
         ] {
             *s = display_safe(s);
+        }
+        if let Some(device) = &mut self.store_device {
+            *device = display_safe(device);
+        }
+        if let Some(nics) = self.host.as_mut().and_then(|h| h.nics.as_mut()) {
+            nics.truncate(crate::MAX_NICS);
+            for n in nics {
+                n.name = display_safe(&n.name);
+            }
         }
         self.sha256 = self.sha256.take().filter(|s| valid_sha256(s));
         safe_names(&mut self.upstreams);
@@ -253,6 +269,14 @@ pub struct Heartbeat {
     pub locks: u32,
     /// Free space on the store's filesystem.
     pub store_free_bytes: u64,
+    /// The host's memory available, as its kernel estimates it; `None` when unreadable or from
+    /// an older registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_available_mib: Option<u64>,
+    /// Cumulative host counters for rates between heartbeats. Disk counters cover only the
+    /// store's device. `None` when unreadable or from an older registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::Usage>,
 }
 
 /// What a registry's store holds, as `vk-registry status` counts it.
@@ -812,6 +836,8 @@ mod tests {
                 gc_prefixes: vec![],
                 gc_prefixes_incomplete: false,
                 hour_windows: false,
+                host: None,
+                store_device: None,
             }),
             r#"{"type":"inventory","hostname":"h","version":"0.89.0","sha256":"s","listen":"0.0.0.0:5000","tls":true,"mode":"accounts","webdav":false,"upstreams":["docker.io"],"store":"/srv","store_size_bytes":100,"config_hash":"c","allow":["gc"],"requires_signed":true}"#,
         );
@@ -908,8 +934,41 @@ mod tests {
                 uploads: 1,
                 locks: 2,
                 store_free_bytes: 10,
+                ..Heartbeat::default()
             }),
             r#"{"type":"heartbeat","connections":3,"max_connections":1024,"uploads":1,"locks":2,"store_free_bytes":10}"#,
+        );
+        // The host's usage, which an older hub ignores.
+        pinned(
+            &RegistryMsg::Heartbeat(Heartbeat {
+                store_free_bytes: 10,
+                mem_available_mib: Some(512),
+                usage: Some(crate::Usage {
+                    boot_id: "b".into(),
+                    boottime_ms: 9,
+                    ..crate::Usage::default()
+                }),
+                ..Heartbeat::default()
+            }),
+            r#"{"type":"heartbeat","connections":0,"max_connections":0,"uploads":0,"locks":0,"store_free_bytes":10,"mem_available_mib":512,"usage":{"boot_id":"b","boottime_ms":9}}"#,
+        );
+        pinned(
+            &RegistryMsg::Inventory(Inventory {
+                hostname: "h".into(),
+                version: "0.122.0".into(),
+                store: "/srv".into(),
+                host: Some(crate::Host {
+                    cpus: 4,
+                    mem_total_mib: Some(1024),
+                    nics: Some(vec![crate::Nic {
+                        name: "eth0".into(),
+                        speed_mbps: Some(1000),
+                    }]),
+                }),
+                store_device: Some("8:1".into()),
+                ..Inventory::default()
+            }),
+            r#"{"type":"inventory","hostname":"h","version":"0.122.0","listen":"","tls":false,"mode":"","webdav":false,"store":"/srv","store_size_bytes":0,"config_hash":"","requires_signed":false,"host":{"cpus":4,"mem_total_mib":1024,"nics":[{"name":"eth0","speed_mbps":1000}]},"store_device":"8:1"}"#,
         );
         pinned(
             &RegistryMsg::Usage(Usage {

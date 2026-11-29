@@ -24,6 +24,7 @@ use crate::store::{
     Expect, FlatEdit, NotEnrolled, Program, RegistryChange, RegistryCommandRow, RegistryRow,
     RegistryWrite, Release,
 };
+use crate::usage::{Gauges, Source};
 
 /// The gc windows `vk-hub registries gc` and `gc-schedule`, and the web UI's forms, default to.
 pub const GC_RETENTION_DAYS: u64 = 7;
@@ -186,10 +187,25 @@ async fn serve(
                 let write = match msg {
                     RegistryMsg::Inventory(mut i) => {
                         i.make_display_safe();
+                        if let Some(host) = &i.host {
+                            hub.host_inventory(&Source::registry(&registry.id), session, host);
+                        }
                         inventory = true;
                         RegistryWrite::Inventory(i)
                     }
-                    RegistryMsg::Heartbeat(h) => RegistryWrite::Heartbeat(h),
+                    RegistryMsg::Heartbeat(mut h) => {
+                        // Strip cumulative counters from the stored heartbeat. Usage history
+                        // records derived samples.
+                        if let Some(usage) = h.usage.take() {
+                            let gauges = Gauges {
+                                mem_available_mib: h.mem_available_mib,
+                                admission: None,
+                            };
+                            let source = Source::registry(&registry.id);
+                            hub.record_host_usage(&source, session, usage, gauges);
+                        }
+                        RegistryWrite::Heartbeat(h)
+                    }
                     RegistryMsg::Usage(mut u) => {
                         u.make_display_safe();
                         RegistryWrite::Usage(u)
@@ -756,7 +772,7 @@ fn sync_after_namespaces(hub: &Hub, id: &str) {
 pub fn remove(hub: &Hub, actor: &str, id: &str) -> Result<bool> {
     let removed = hub.db.remove_registry(id, actor, crate::now_secs())?;
     if removed {
-        hub.revoke(id);
+        hub.revoke_registry(id);
         hub.touch();
         crate::settings::steer(hub);
     }

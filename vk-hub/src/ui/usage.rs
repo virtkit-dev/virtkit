@@ -1,6 +1,7 @@
-//! A node page's *Usage* tab: its CPU, memory, job storage, network and jobs over the last
-//! hour ([`crate::usage`]) or a longer [`Range`] ([`crate::history`]), as SVG charts drawn here
-//! and coloured by `ui.css`, so they follow the theme with no script.
+//! The *Usage* tab of a node's page, or of another host's: its CPU, memory, storage, network
+//! and, for a node, jobs over the last hour ([`crate::usage`]) or a longer [`Range`]
+//! ([`crate::history`]), as SVG charts drawn here and coloured by `ui.css`, so they follow the
+//! theme with no script.
 
 use std::time::{Duration, Instant};
 
@@ -23,16 +24,76 @@ const BOTTOM: f64 = 146.0;
 /// A latest sample older than this is said to be.
 pub(super) const STALE: Duration = Duration::from_secs(60);
 
+/// Host inventory supplies disk roles and hardware details missing from earlier samples.
+#[derive(Default)]
+pub(super) struct Host<'a> {
+    pub(super) cpus: Option<u32>,
+    pub(super) mem_total_mib: Option<u64>,
+    /// What each block device holds, by `major:minor`.
+    pub(super) disks: Vec<(&'a str, &'static str)>,
+    /// Nodes show committed memory, the memory budget and a jobs chart.
+    pub(super) jobs: bool,
+}
+
+impl<'a> Host<'a> {
+    /// A node's, by its `inventory`.
+    pub(super) fn node(inventory: Option<&'a Inventory>) -> Host<'a> {
+        let Some(i) = inventory else {
+            return Host {
+                jobs: true,
+                ..Host::default()
+            };
+        };
+        Host {
+            cpus: Some(i.hardware.cpus).filter(|&n| n > 0),
+            mem_total_mib: i.hardware.mem_total_mib,
+            disks: (i.storage.iter())
+                .map(|f| {
+                    let role = match f.role {
+                        StorageRole::Jobs => "jobs",
+                        StorageRole::Checkouts => "checkouts",
+                    };
+                    (f.device.as_str(), role)
+                })
+                .collect(),
+            jobs: true,
+        }
+    }
+
+    /// A registry's, by its `inventory`.
+    pub(super) fn registry(inventory: Option<&'a vk_hub_proto::registry::Inventory>) -> Host<'a> {
+        let Some(i) = inventory else {
+            return Host::default();
+        };
+        let host = i.host.as_ref();
+        Host {
+            cpus: host.map(|h| h.cpus).filter(|&n| n > 0),
+            mem_total_mib: host.and_then(|h| h.mem_total_mib),
+            disks: (i.store_device.iter())
+                .map(|d| (d.as_str(), "store"))
+                .collect(),
+            jobs: false,
+        }
+    }
+
+    /// The title of disk `device`'s chart.
+    fn disk_title(&self, device: &str) -> String {
+        let roles: Vec<&str> = (self.disks.iter())
+            .filter(|(d, _)| *d == device)
+            .map(|(_, role)| *role)
+            .collect();
+        if roles.is_empty() {
+            format!("Disk {device}")
+        } else {
+            format!("Disk {device}, {}", roles.join(" and "))
+        }
+    }
+}
+
 /// The tab's fragment: a chart for each of CPU, memory, the disks and NICs reported in the
 /// hour to `now` (those of the latest sample first, at most as many as one sample holds), and
-/// jobs; or a line saying there is nothing to chart. `inventory` stands in for what samples
-/// taken before the hub had one lack.
-pub(super) fn section(
-    h: &mut Html,
-    samples: &[Sample],
-    inventory: Option<&Inventory>,
-    now: Instant,
-) {
+/// a node's jobs; or a line saying there is nothing to chart.
+pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instant) {
     let age = |s: &Sample| now.saturating_duration_since(s.at);
     let samples: Vec<&Sample> = samples.iter().filter(|s| age(s) <= WINDOW).collect();
     h.raw("<section><h2>Last hour</h2>");
@@ -54,7 +115,7 @@ pub(super) fn section(
     h.raw("<div class=\"charts\">");
 
     let pct = |f: f32| f64::from(f) * 100.0;
-    let cpus = inventory.map(|i| i.hardware.cpus).filter(|&n| n > 0);
+    let cpus = host.cpus;
     plot.chart(
         h,
         &match cpus {
@@ -75,8 +136,7 @@ pub(super) fn section(
     );
 
     let gib = |mib: u64| mib as f64 / 1024.0;
-    let fallback_total = inventory.and_then(|i| i.hardware.mem_total_mib);
-    let total = |s: &Sample| s.mem_total_mib.or(fallback_total);
+    let total = |s: &Sample| s.mem_total_mib.or(host.mem_total_mib);
     let most = samples.iter().filter_map(|s| total(s)).max();
     let held = match most {
         Some(_) => Line::of("in use", "s1", &samples, |s| {
@@ -86,20 +146,23 @@ pub(super) fn section(
             s.mem_available_mib.map(gib)
         }),
     };
-    plot.chart(
-        h,
-        "Memory",
-        most.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t))),
-        Unit::GiB,
-        &[
-            held,
+    let mut lines = vec![held];
+    if host.jobs {
+        lines.extend([
             Line::of("committed", "s2", &samples, |s| {
                 s.admission.as_ref().map(|a| gib(a.committed_mib))
             }),
             Line::of("budget", "s3 ref", &samples, |s| {
                 s.admission.as_ref().and_then(|a| a.budget_mib).map(gib)
             }),
-        ],
+        ]);
+    }
+    plot.chart(
+        h,
+        "Memory",
+        most.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t))),
+        Unit::GiB,
+        &lines,
         None,
     );
 
@@ -111,20 +174,7 @@ pub(super) fn section(
     for device in devices {
         let disk =
             |s: &Sample| -> Option<Disk> { s.disks.iter().find(|d| &*d.device == device).cloned() };
-        let roles: Vec<&str> = inventory
-            .into_iter()
-            .flat_map(|i| &i.storage)
-            .filter(|f| f.device == device)
-            .map(|f| match f.role {
-                StorageRole::Jobs => "jobs",
-                StorageRole::Checkouts => "checkouts",
-            })
-            .collect();
-        let title = if roles.is_empty() {
-            format!("Disk {device}")
-        } else {
-            format!("Disk {device}, {}", roles.join(" and "))
-        };
+        let title = host.disk_title(device);
         let note = disk(latest).map(|d| {
             format!(
                 "Latest: {} reads/s, {} writes/s, busy {:.0} %",
@@ -153,11 +203,8 @@ pub(super) fn section(
     let names = latest_first(&samples, |s| s.nics.iter().map(|n| &*n.name), MAX_NICS);
     for name in names {
         let nic = |s: &Sample| -> Option<Nic> { s.nics.iter().find(|n| &*n.name == name).cloned() };
-        let fallback_speed = inventory
-            .and_then(|i| i.nics.as_ref())
-            .and_then(|nics| nics.iter().find(|n| n.name == name))
-            .and_then(|n| n.speed_mbps);
-        let speed = |n: &Nic| n.speed_mbps.or(fallback_speed);
+        // Leave a gap when the sample has no link speed, as when the NIC has no carrier.
+        let speed = |n: &Nic| n.speed_mbps;
         let title = match nic(latest).as_ref().and_then(speed) {
             Some(m) => format!("Network {name}, link {}", link_text(m)),
             None => format!("Network {name}"),
@@ -192,21 +239,23 @@ pub(super) fn section(
         );
     }
 
-    plot.chart(
-        h,
-        "Jobs",
-        Scale::Fit,
-        Unit::Count,
-        &[
-            Line::of("running", "s1", &samples, |s| {
-                s.admission.as_ref().map(|a| f64::from(a.running))
-            }),
-            Line::of("waiting", "s3", &samples, |s| {
-                s.admission.as_ref().map(|a| f64::from(a.waiting))
-            }),
-        ],
-        None,
-    );
+    if host.jobs {
+        plot.chart(
+            h,
+            "Jobs",
+            Scale::Fit,
+            Unit::Count,
+            &[
+                Line::of("running", "s1", &samples, |s| {
+                    s.admission.as_ref().map(|a| f64::from(a.running))
+                }),
+                Line::of("waiting", "s3", &samples, |s| {
+                    s.admission.as_ref().map(|a| f64::from(a.waiting))
+                }),
+            ],
+            None,
+        );
+    }
     h.raw(
         "</div><p class=\"sub\">A gap in a line is a time it was not measured, or a \
          restart.</p></section>",
@@ -220,15 +269,15 @@ pub(super) enum View {
 }
 
 impl View {
-    /// Node `node_id`'s usage over `range`, as of now.
+    /// `source`'s usage over `range`, as of now.
     pub(super) fn read(
         hub: &crate::server::Hub,
-        node_id: &str,
+        source: &Source,
         range: Range,
     ) -> anyhow::Result<View> {
-        Ok(match read_span(hub.history.as_deref(), node_id, range)? {
+        Ok(match read_span(hub.history.as_deref(), source, range)? {
             Some(span) => View::Span(span),
-            None => View::Hour(hub.usage.samples(&Source::node(node_id), Instant::now())),
+            None => View::Hour(hub.usage.samples(source, Instant::now())),
         })
     }
 
@@ -240,10 +289,10 @@ impl View {
     }
 
     /// The tab's fragment.
-    pub(super) fn section(&self, h: &mut Html, inventory: Option<&Inventory>) {
+    pub(super) fn section(&self, h: &mut Html, host: &Host) {
         match self {
-            View::Hour(samples) => section(h, samples, inventory, Instant::now()),
-            View::Span(span) => history_section(h, span, inventory),
+            View::Hour(samples) => section(h, samples, host, Instant::now()),
+            View::Span(span) => history_section(h, span, host),
         }
     }
 }
@@ -261,12 +310,12 @@ pub(super) fn of_query(query: &str) -> Option<Range> {
     Range::ALL.into_iter().find(|&r| query == self::query(r))
 }
 
-/// Links to the tab of node `id` over each range, marking `here` as current.
-pub(super) fn ranges(h: &mut Html, id: &str, here: Range) {
+/// Link to each usage range at `path` and mark `here` as current.
+pub(super) fn ranges(h: &mut Html, path: &str, here: Range) {
     h.raw("<nav class=\"ranges\" aria-label=\"Usage range\">");
     for r in Range::ALL {
-        h.raw("<a href=\"/node/")
-            .text(id)
+        h.raw("<a href=\"")
+            .text(path)
             .raw("?")
             .text(query(r))
             .raw("\"")
@@ -377,7 +426,7 @@ impl Range {
     }
 }
 
-/// A node's history over a range longer than the hour.
+/// A host's history over a range longer than the hour.
 pub(super) struct Span {
     range: Range,
     /// Minutes since the epoch: the range's start, and its end, the first minute not closed.
@@ -390,10 +439,10 @@ pub(super) struct Span {
     rows: Option<crate::history::Ranged>,
 }
 
-/// Node `node_id`'s history over `range`, if it is longer than the hour, as of now.
+/// Read `source`'s history through the latest closed minute for ranges longer than an hour.
 pub(super) fn read_span(
     history: Option<&crate::history::History>,
-    node_id: &str,
+    source: &Source,
     range: Range,
 ) -> anyhow::Result<Option<Span>> {
     let Some((minutes, tier, _)) = range.history() else {
@@ -411,7 +460,7 @@ pub(super) fn read_span(
     };
     let to = history.open_from();
     let from = (now as u32).saturating_sub(minutes);
-    let rows = history.range(&Source::node(node_id), tier, from, to)?;
+    let rows = history.range(source, tier, from, to)?;
     Ok(Some(Span {
         range,
         from,
@@ -424,7 +473,7 @@ pub(super) fn read_span(
 /// The tab's fragment over `span`: the charts [`section`] draws, each point the mean of its
 /// period, with the busiest minute, the most memory in use and the most jobs waiting beside
 /// the means.
-pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inventory>) {
+pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
     let range = span.range;
     h.raw("<section><h2>").raw(range.heading()).raw("</h2>");
     let Some((_, _, width)) = range.history() else {
@@ -460,7 +509,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inve
 
     let pct = |share: f64| share * 100.0;
     let cpus = latest(&|b| b.cpus.map(u64::from))
-        .or(inventory.map(|i| u64::from(i.hardware.cpus)))
+        .or(host.cpus.map(u64::from))
         .filter(|&n| n > 0);
     let p95 = (range == Range::Month).then(|| {
         let mut means: Vec<f64> = (rows.iter())
@@ -510,20 +559,18 @@ pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inve
     );
 
     let gib = |mib: f64| mib / 1024.0;
-    let total = latest(&|b| b.mem_total_mib).or(inventory.and_then(|i| i.hardware.mem_total_mib));
-    plot.chart(
-        h,
-        "Memory",
-        total.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t as f64))),
-        Unit::GiB,
-        &[
-            Line::from("in use", "s1", &points, |b| {
-                b.mem.filter(|m| m.ms > 0).map(|m| gib(ratio(m.used, m.ms)))
-            }),
-            Line::from("most in use", "s1 peak", &points, |b| {
-                let m = b.mem.filter(|m| m.ms > 0)?;
-                Some(gib(m.most_used as f64))
-            }),
+    let total = latest(&|b| b.mem_total_mib).or(host.mem_total_mib);
+    let mut lines = vec![
+        Line::from("in use", "s1", &points, |b| {
+            b.mem.filter(|m| m.ms > 0).map(|m| gib(ratio(m.used, m.ms)))
+        }),
+        Line::from("most in use", "s1 peak", &points, |b| {
+            let m = b.mem.filter(|m| m.ms > 0)?;
+            Some(gib(m.most_used as f64))
+        }),
+    ];
+    if host.jobs {
+        lines.extend([
             Line::from("committed", "s2", &points, |b| {
                 b.admission
                     .filter(|a| a.ms > 0)
@@ -533,7 +580,14 @@ pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inve
                 let g = b.admission?.budget.filter(|g| g.ms > 0)?;
                 Some(gib(ratio(g.sum, g.ms)))
             }),
-        ],
+        ]);
+    }
+    plot.chart(
+        h,
+        "Memory",
+        total.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t as f64))),
+        Unit::GiB,
+        &lines,
         None,
     );
 
@@ -549,20 +603,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inve
                 .filter(|d| d.ms > 0)
                 .cloned()
         };
-        let roles: Vec<&str> = inventory
-            .into_iter()
-            .flat_map(|i| &i.storage)
-            .filter(|f| f.device == device)
-            .map(|f| match f.role {
-                StorageRole::Jobs => "jobs",
-                StorageRole::Checkouts => "checkouts",
-            })
-            .collect();
-        let title = if roles.is_empty() {
-            format!("Disk {device}")
-        } else {
-            format!("Disk {device}, {}", roles.join(" and "))
-        };
+        let title = host.disk_title(device);
         let all = points.iter().filter_map(disk);
         let (busy_ms, ms, peak) = all.fold((0, 0, 0), |(busy, ms, peak), d| {
             (busy + d.busy_ms, ms + d.ms, peak.max(d.peak_minute))
@@ -649,30 +690,32 @@ pub(super) fn history_section(h: &mut Html, span: &Span, inventory: Option<&Inve
         );
     }
 
-    plot.chart(
-        h,
-        "Jobs",
-        Scale::Fit,
-        Unit::Count,
-        &[
-            Line::from("running", "s1", &points, |b| {
-                b.admission
-                    .filter(|a| a.ms > 0)
-                    .map(|a| ratio(a.running, a.ms))
-            }),
-            Line::from("waiting", "s3", &points, |b| {
-                b.admission
-                    .filter(|a| a.ms > 0)
-                    .map(|a| ratio(a.waiting, a.ms))
-            }),
-            Line::from("most waiting", "s3 peak", &points, |b| {
-                b.admission
-                    .filter(|a| a.ms > 0)
-                    .map(|a| f64::from(a.most_waiting))
-            }),
-        ],
-        None,
-    );
+    if host.jobs {
+        plot.chart(
+            h,
+            "Jobs",
+            Scale::Fit,
+            Unit::Count,
+            &[
+                Line::from("running", "s1", &points, |b| {
+                    b.admission
+                        .filter(|a| a.ms > 0)
+                        .map(|a| ratio(a.running, a.ms))
+                }),
+                Line::from("waiting", "s3", &points, |b| {
+                    b.admission
+                        .filter(|a| a.ms > 0)
+                        .map(|a| ratio(a.waiting, a.ms))
+                }),
+                Line::from("most waiting", "s3 peak", &points, |b| {
+                    b.admission
+                        .filter(|a| a.ms > 0)
+                        .map(|a| f64::from(a.most_waiting))
+                }),
+            ],
+            None,
+        );
+    }
     h.raw("</div></section>");
 }
 

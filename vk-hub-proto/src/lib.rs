@@ -861,6 +861,20 @@ pub struct Nic {
     pub speed_mbps: Option<u32>,
 }
 
+/// Host inventory for interpreting a non-node peer's [`Usage`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Host {
+    /// Reported online CPU count, or 0 if unavailable.
+    pub cpus: u32,
+    /// `None` when unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_total_mib: Option<u64>,
+    /// The device-backed network interfaces by name, up to [`MAX_NICS`]. `None` when
+    /// unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nics: Option<Vec<Nic>>,
+}
+
 /// The most entries a node reports in [`Inventory::nics`] and [`Usage::nics`].
 pub const MAX_NICS: usize = 8;
 

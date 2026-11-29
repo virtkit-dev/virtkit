@@ -124,8 +124,14 @@ async fn run(link: &Arc<Link>) -> Result<()> {
 
     let beat = Duration::from_secs(u64::from(heartbeat_secs.clamp(1, 300)));
     let quiet = beat * 3;
-    send(&mut ws, &RegistryMsg::Inventory(link.inventory()), beat).await?;
+    // Compare later inventories with the snapshot sent here.
     let mut sent_inventory = link.inventory();
+    send(
+        &mut ws,
+        &RegistryMsg::Inventory(sent_inventory.clone()),
+        beat,
+    )
+    .await?;
     send(&mut ws, &RegistryMsg::Report(link.report()), beat).await?;
     if let Some(usage) = link.usage() {
         send(&mut ws, &RegistryMsg::Usage(usage), beat).await?;

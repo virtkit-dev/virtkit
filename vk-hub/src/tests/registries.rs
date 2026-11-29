@@ -464,6 +464,95 @@ async fn pages_follow_registry_reports_not_heartbeats() {
         .unwrap();
 }
 
+/// The hub combines registry heartbeat counters with host inventory in the same usage series
+/// format as nodes. Removing the registry clears its last hour.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registry_s_heartbeats_record_its_host_usage() {
+    let (addr, hub) = start().await;
+    let key = keypair();
+    let id = enrolled_registry(addr, &hub, &key).await;
+    let mut ws = session(addr, &id, &key).await;
+    let source = crate::usage::Source::registry(&id);
+    let inventory = Inventory {
+        host: Some(vk_hub_proto::Host {
+            cpus: 4,
+            mem_total_mib: Some(8192),
+            nics: Some(vec![vk_hub_proto::Nic {
+                name: "eth0".into(),
+                speed_mbps: Some(1000),
+            }]),
+        }),
+        store_device: Some("8:1".into()),
+        ..Inventory::default()
+    };
+    tell(&mut ws, &RegistryMsg::Inventory(inventory)).await;
+    let every = u64::try_from(hub.heartbeat.as_millis()).unwrap();
+    for (i, n) in [0u64, 10].into_iter().enumerate() {
+        let heartbeat = reg::Heartbeat {
+            store_free_bytes: 42,
+            mem_available_mib: Some(6144),
+            usage: Some(vk_hub_proto::Usage {
+                boot_id: "b".into(),
+                boottime_ms: 1000 + every * i as u64,
+                cpu: Some(vk_hub_proto::CpuTicks {
+                    user: n,
+                    idle: 3 * n,
+                    ..Default::default()
+                }),
+                disks: Some(vec![vk_hub_proto::DiskCounters {
+                    device: "8:1".into(),
+                    write_sectors: 2048 * n,
+                    ..Default::default()
+                }]),
+                nics: Some(vec![vk_hub_proto::NicCounters {
+                    name: "eth0".into(),
+                    tx_bytes: 1000 * n,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..reg::Heartbeat::default()
+        };
+        tell(&mut ws, &RegistryMsg::Heartbeat(heartbeat)).await;
+    }
+    eventually(|| hub.usage.samples(&source, std::time::Instant::now()).len() == 2).await;
+    let samples = hub.usage.samples(&source, std::time::Instant::now());
+    let last = &samples[1];
+    assert!(last.joined);
+    assert_eq!(last.cpu.unwrap().busy, 0.25);
+    assert_eq!((last.cpus, last.mem_total_mib), (Some(4), Some(8192)));
+    assert_eq!(last.mem_available_mib, Some(6144));
+    assert_eq!(&*last.disks[0].device, "8:1");
+    assert_eq!(last.nics[0].speed_mbps, Some(1000));
+    // The node series stays empty. The registry row keeps its load fields without the counters.
+    let node = crate::usage::Source::node(&id);
+    assert!(
+        hub.usage
+            .samples(&node, std::time::Instant::now())
+            .is_empty()
+    );
+    eventually(|| {
+        hub.db.registry(&id).unwrap().is_some_and(|r| {
+            r.heartbeat
+                .is_some_and(|h| h.store_free_bytes == 42 && h.usage.is_none())
+        })
+    })
+    .await;
+    // Removing the registry leaves a node's usage under the same ID alone.
+    let usage = vk_hub_proto::Usage {
+        boot_id: "b".into(),
+        ..Default::default()
+    };
+    let gauges = crate::usage::Gauges::default();
+    let now = std::time::Instant::now();
+    hub.usage
+        .record(&node, usage, gauges, now, hub.heartbeat)
+        .unwrap();
+    assert!(registries::remove(&hub, "uid 0", &id).unwrap());
+    assert!(hub.usage.samples(&source, now).is_empty());
+    assert_eq!(hub.usage.samples(&node, now).len(), 1);
+}
+
 /// What an operator confirmed is sent only while the hub holds the release as shown and the
 /// registry runs the version shown.
 #[tokio::test(flavor = "multi_thread")]

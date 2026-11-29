@@ -998,6 +998,9 @@ impl Link {
                 .collect(),
             gc_prefixes_incomplete: self.ctx.gc_prefixes.len() > MAX_NAMES,
             hour_windows: true,
+            host: Some(vk_peer::host::host()),
+            store_device: vk_peer::host::device(&self.state.store.root)
+                .map(|(major, minor)| format!("{major}:{minor}")),
         }
     }
 
@@ -1015,6 +1018,12 @@ impl Link {
             uploads: u32::try_from(uploads).unwrap_or(u32::MAX),
             locks: u32::try_from(self.state.locks.held_count()).unwrap_or(u32::MAX),
             store_free_bytes: self.state.store.space().1,
+            mem_available_mib: vk_peer::host::mem_available_mib(),
+            usage: vk_peer::host::usage(
+                &vk_peer::host::device(&self.state.store.root)
+                    .into_iter()
+                    .collect(),
+            ),
         }
     }
 }

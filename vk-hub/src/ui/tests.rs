@@ -2995,6 +2995,127 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
     assert_eq!(get(addr, &other, Some(&cookie)).await.status, 404);
 }
 
+/// Registry Usage shows the node charts except for jobs and labels the store disk.
+/// Overview remains the default tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registry_s_usage_tab_charts_its_host() {
+    use crate::store::RegistryWrite;
+    let (addr, hub, _) = start_fleet().await;
+    let id = crate::tests::tokens::url_registry(&hub, "https://reg.example.com", "k1");
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let path = format!("/registry/{id}?tab=usage");
+    let page = get(addr, &path, Some(&cookie)).await;
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains("<p class=\"empty\">No usage reported in the last hour."),
+        "{}",
+        page.body
+    );
+    let host = vk_hub_proto::Host {
+        cpus: 4,
+        mem_total_mib: Some(8 * 1024),
+        nics: Some(vec![vk_hub_proto::Nic {
+            name: "eth0".into(),
+            speed_mbps: Some(1000),
+        }]),
+    };
+    let inventory = vk_hub_proto::registry::Inventory {
+        hostname: "reg-1".into(),
+        store_device: Some("8:1".into()),
+        host: Some(host),
+        ..Default::default()
+    };
+    let source = crate::usage::Source::registry(&id);
+    hub.usage.hardware(
+        &source,
+        4,
+        Some(8 * 1024),
+        inventory.host.as_ref().unwrap().nics.as_deref(),
+    );
+    hub.db
+        .record_registry(&id, RegistryWrite::Inventory(inventory), 2)
+        .unwrap();
+    let usage = |ms: u64, n: u64| vk_hub_proto::Usage {
+        boot_id: "b".into(),
+        boottime_ms: ms,
+        cpu: Some(vk_hub_proto::CpuTicks {
+            user: n,
+            idle: 3 * n,
+            ..Default::default()
+        }),
+        pressure: None,
+        disks: Some(vec![vk_hub_proto::DiskCounters {
+            device: "8:1".into(),
+            write_sectors: 2048 * n,
+            ..Default::default()
+        }]),
+        nics: Some(vec![vk_hub_proto::NicCounters {
+            name: "eth0".into(),
+            tx_bytes: n << 20,
+            ..Default::default()
+        }]),
+    };
+    let gauges = crate::usage::Gauges {
+        mem_available_mib: Some(6 * 1024),
+        admission: None,
+    };
+    let now = std::time::Instant::now();
+    for (i, n) in [0, 5, 10].into_iter().enumerate() {
+        let at = now - Duration::from_secs(10 - 5 * i as u64);
+        let (u, g) = (usage(5000 * i as u64, n), gauges.clone());
+        hub.usage.record(&source, u, g, at, hub.heartbeat);
+    }
+    let page = get(addr, &path, Some(&cookie)).await;
+    // Inventory supplies the CPU count, total memory and link speed.
+    for want in [
+        &format!("<a href=\"/registry/{id}?tab=usage\" aria-current=\"page\">Usage</a>"),
+        &format!("<a href=\"/registry/{id}?tab=usage&amp;range=24h\">24h</a>"),
+        &format!("sse-connect=\"/events/registry/{id}?tab=usage\""),
+        "<figcaption>CPU, 4 CPUs (%)</figcaption>",
+        "busy <b>25 %</b>",
+        "<figcaption>Memory (GiB)</figcaption>",
+        "in use <b>2 GiB</b>",
+        "<figcaption>Disk 8:1, store (MiB/s)</figcaption>",
+        "write <b>1 MiB/s</b>",
+        "<figcaption>Network eth0, link 1 Gb/s (MiB/s)</figcaption>",
+        "sent <b>1 MiB/s</b>",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    for unwanted in ["<figcaption>Jobs", "committed", "budget"] {
+        assert!(!page.body.contains(unwanted), "{unwanted}: {}", page.body);
+    }
+    let overview = get(addr, &format!("/registry/{id}"), Some(&cookie)).await;
+    assert!(
+        overview.body.contains(&format!(
+            "<a href=\"/registry/{id}\" aria-current=\"page\">Overview</a>"
+        )),
+        "{}",
+        overview.body
+    );
+
+    let mut live = Events::open(addr, &format!("/events/registry/{id}?tab=usage"), &cookie).await;
+    let first = live.next().await.unwrap();
+    assert!(first.starts_with("event: registry\ndata: "), "{first}");
+    assert!(first.contains("Disk 8:1, store"), "{first}");
+    let day = get(addr, &format!("{path}&range=24h"), Some(&cookie)).await;
+    assert!(
+        day.body
+            .contains("<p class=\"empty\">Usage history is unavailable.</p>"),
+        "{}",
+        day.body
+    );
+    for other in ["?tab=other", ""] {
+        let other = format!("/events/registry/{id}{other}");
+        assert_eq!(
+            get(addr, &other, Some(&cookie)).await.status,
+            404,
+            "{other}"
+        );
+    }
+}
+
 /// CI jobs that ended on node `b`: 20 of `acme/web`'s `test` on 2 vCPUs, reserving 4 GiB in
 /// pools `big` and `linux`, 19 peaking at half of it and one at all of it, 90 % measured; and
 /// 3 of `acme/api`'s `lint` on 1 vCPU, reserving 1 GiB in pool `linux`, 2 peaking at 95 %, 40 %

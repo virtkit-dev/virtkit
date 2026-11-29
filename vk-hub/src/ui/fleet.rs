@@ -124,6 +124,7 @@ pub(super) fn event_name(event: &str) -> Option<&'static str> {
         super::lanes::EVENT => Some(super::lanes::EVENT),
         super::utilization::EVENT => Some(super::utilization::EVENT),
         _ if job_event(event).is_some() => Some(job_output::RECORD),
+        _ if super::registries::event_id(event).is_some() => Some(super::registries::EVENT),
         _ => event
             .strip_prefix("node/")
             .filter(|id| vk_hub_proto::valid_id(id))
@@ -261,6 +262,19 @@ pub(super) fn source(
             name: super::clients::SERVER_EVENT,
             changes: hub.subscribe_server(),
             render: counted(hub, super::clients::server_render(hub, name, steer)),
+        });
+    }
+    if let Some(id) = super::registries::event_id(event) {
+        // A registry's page follows its *Usage* tab alone.
+        let range = super::usage::of_query(query?)?;
+        // Its heartbeats wake the stream as a node's do.
+        let changes = hub.subscribe_node(id);
+        let (h, id) = (hub.clone(), id.to_string());
+        let render: sse::Render = Arc::new(move || super::registries::render_usage(&h, &id, range));
+        return Some(Source::Own {
+            name: super::registries::EVENT,
+            changes,
+            render: counted(hub, render),
         });
     }
     let id = event
@@ -460,7 +474,7 @@ pub(super) async fn get(
                 let Some(row) = hub.db.node(&id)? else {
                     return anyhow::Ok(None);
                 };
-                let view = super::usage::View::read(&hub, &id, range)?;
+                let view = super::usage::View::read(&hub, &crate::usage::Source::node(&id), range)?;
                 anyhow::Ok(Some((view, id, row)))
             })
             .await?;
@@ -605,7 +619,7 @@ fn render_node(hub: &Hub, id: &str, csrf: Option<&str>) -> Result<String> {
 fn render_usage(hub: &Hub, id: &str, range: super::usage::Range) -> Result<String> {
     Ok(match hub.db.node(id)? {
         Some(row) => {
-            let view = super::usage::View::read(hub, id, range)?;
+            let view = super::usage::View::read(hub, &crate::usage::Source::node(id), range)?;
             usage_detail(&row, &view).into_string()
         }
         None => gone().into_string(),
@@ -1566,7 +1580,7 @@ fn node_heading(h: &mut Html, id: &str, hostname: &str, here: NodeTab) {
 fn node_usage(auth: &Auth, id: &str, row: &NodeRow, view: &super::usage::View) -> Html {
     let mut main = Html::new();
     node_heading(&mut main, id, &row.hostname, NodeTab::Usage);
-    super::usage::ranges(&mut main, id, view.range());
+    super::usage::ranges(&mut main, &format!("/node/{id}"), view.range());
     main.raw("<div id=\"detail\" hx-ext=\"sse\" sse-connect=\"/events/node/")
         .text(id)
         .raw("?")
@@ -1580,7 +1594,7 @@ fn node_usage(auth: &Auth, id: &str, row: &NodeRow, view: &super::usage::View) -
 /// A node's *Usage* tab below its name, tabs and ranges.
 fn usage_detail(row: &NodeRow, view: &super::usage::View) -> Html {
     let mut h = Html::new();
-    view.section(&mut h, row.inventory.as_ref());
+    view.section(&mut h, &super::usage::Host::node(row.inventory.as_ref()));
     h
 }
 

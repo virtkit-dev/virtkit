@@ -21,6 +21,7 @@ use crate::server::MISSED_HEARTBEATS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Kind {
     Node,
+    Registry,
 }
 
 impl Kind {
@@ -28,6 +29,7 @@ impl Kind {
     pub(crate) fn name(self) -> Option<&'static str> {
         match self {
             Kind::Node => None,
+            Kind::Registry => Some("registry"),
         }
     }
 }
@@ -43,6 +45,13 @@ impl Source {
     pub(crate) fn node(id: &str) -> Source {
         Source {
             kind: Kind::Node,
+            id: id.to_string(),
+        }
+    }
+
+    pub(crate) fn registry(id: &str) -> Source {
+        Source {
+            kind: Kind::Registry,
             id: id.to_string(),
         }
     }

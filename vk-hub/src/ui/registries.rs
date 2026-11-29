@@ -14,6 +14,7 @@ use vk_hub_proto::registry::{FlatSetting, GcPolicy};
 use super::fleet::FleetSite;
 use super::html::Html;
 use super::pages::{self, end_section, header_cells, kv, kv_node, section};
+use super::usage::{Host, Range, View};
 use super::{Auth, Body, Ui, actions, blocking, field, message, page, updates};
 use crate::egress::blocked::Instances;
 use crate::registries::{self as ops, RegistryView};
@@ -21,6 +22,7 @@ use crate::store::{
     FlatEdit, NamespaceRow, NotEnrolled, Program, RegistryCommandRow, RegistryRow, Release, Role,
     TokenKeyRow,
 };
+use crate::usage::Source;
 use vk_hub_proto::registry::Operation;
 
 /// The registries' list.
@@ -205,11 +207,14 @@ pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
     Ok(page(super::fleet::layout("Storage", PATH, auth, &main)))
 }
 
-/// A registry page's views: `/registry/<id>`, `?tab=access` and `?tab=settings`.
+/// A registry page's views: `/registry/<id>`, `?tab=usage`, `?tab=access` and
+/// `?tab=settings`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
-    /// What it reports, what the hub asks of it, its usage and commands.
+    /// What it reports, what the hub asks of it, its store's usage and commands.
     Overview,
+    /// Its host's CPU, memory, store disk and network over a range.
+    Usage,
     /// Its storage areas: who may read, publish and coordinate builds there.
     Access,
     /// Its address and signing keys.
@@ -217,14 +222,16 @@ pub(super) enum Tab {
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str, &'static str); 3] = [
+    const ALL: [(Tab, &'static str, &'static str); 4] = [
         (Tab::Overview, "", "Overview"),
+        (Tab::Usage, "?tab=usage", "Usage"),
         (Tab::Access, "?tab=access", "Job access"),
         (Tab::Settings, "?tab=settings", "Settings"),
     ];
 
     fn of(query: &[(String, String)]) -> Self {
         match field(query, "tab") {
+            Some("usage") => Tab::Usage,
             Some("access") => Tab::Access,
             Some("settings") => Tab::Settings,
             _ => Tab::Overview,
@@ -263,6 +270,9 @@ pub(super) async fn detail(
 ) -> Result<Response<Body>> {
     let query = super::decode_form(query.unwrap_or("").as_bytes());
     let tab = Tab::of(&query);
+    if tab == Tab::Usage {
+        return usage_tab(id, &query, auth, ui).await;
+    }
     let hub = ui.hub.clone();
     let wanted = id.to_string();
     let Some((view, commands, namespaces, keys, instances, releases, nodes)) =
@@ -314,6 +324,7 @@ pub(super) async fn detail(
             );
         }
         Tab::Settings => settings(&mut main, &view, &namespaces, &keys, now),
+        Tab::Usage => {}
     }
     let here = format!("{DETAIL_PREFIX}{id}");
     Ok(page(super::fleet::layout(
@@ -322,6 +333,79 @@ pub(super) async fn detail(
         auth,
         &main,
     )))
+}
+
+/// `/registry/<id>?tab=usage[&range=…]`: its host's usage, followed live.
+async fn usage_tab(
+    id: &str,
+    query: &[(String, String)],
+    auth: &Auth,
+    ui: &Ui,
+) -> Result<Response<Body>> {
+    let range = Range::of(field(query, "range")).unwrap_or(Range::Hour);
+    let hub = ui.hub.clone();
+    let wanted = id.to_string();
+    let read = blocking(move || {
+        let Some(row) = hub.db.registry(&wanted)? else {
+            return anyhow::Ok(None);
+        };
+        let view = View::read(&hub, &Source::registry(&wanted), range)?;
+        anyhow::Ok(Some((row, view)))
+    })
+    .await?;
+    let Some((row, view)) = read else {
+        return Ok(message(StatusCode::NOT_FOUND, "There is no such registry."));
+    };
+    let here = format!("{DETAIL_PREFIX}{id}");
+    let mut main = Html::new();
+    heading(&mut main, id, &row.hostname, Tab::Usage);
+    super::usage::ranges(&mut main, &here, view.range());
+    main.raw("<div id=\"detail\" hx-ext=\"sse\" sse-connect=\"/events/")
+        .text(EVENT)
+        .raw("/")
+        .text(id)
+        .raw("?")
+        .text(super::usage::query(view.range()))
+        .raw("\" sse-swap=\"")
+        .raw(EVENT)
+        .raw("\" sse-close=\"close\">")
+        .html(&usage_detail(&row, &view))
+        .raw("</div>");
+    Ok(page(super::fleet::layout(
+        &row.hostname,
+        &here,
+        auth,
+        &main,
+    )))
+}
+
+/// The event a registry's *Usage* tab follows, `/events/registry/<id>?<range's query>`.
+pub(super) const EVENT: &str = "registry";
+
+/// Extract the registry ID from a `registry/<id>` event path.
+pub(super) fn event_id(event: &str) -> Option<&str> {
+    event
+        .strip_prefix(EVENT)?
+        .strip_prefix('/')
+        .filter(|id| vk_hub_proto::valid_id(id))
+}
+
+/// Registry `id`'s *Usage* tab fragment over `range`, or the line saying it has gone.
+pub(super) fn render_usage(hub: &crate::server::Hub, id: &str, range: Range) -> Result<String> {
+    Ok(match hub.db.registry(id)? {
+        Some(row) => {
+            let view = View::read(hub, &Source::registry(id), range)?;
+            usage_detail(&row, &view).into_string()
+        }
+        None => "<p class=\"empty\">This registry has been removed from the hub.</p>".to_string(),
+    })
+}
+
+/// A registry's *Usage* tab below its name, tabs and ranges.
+fn usage_detail(row: &RegistryRow, view: &View) -> Html {
+    let mut h = Html::new();
+    view.section(&mut h, &Host::registry(row.inventory.as_ref()));
+    h
 }
 
 /// The Job access tab: the registry's storage areas, those the hub keeps for CI folded away,

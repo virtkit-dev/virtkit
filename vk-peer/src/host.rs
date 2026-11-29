@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use vk_hub_proto::{
-    CpuTicks, DiskCounters, MAX_NICS, MAX_USAGE_DISKS, Nic, NicCounters, Pressure, Usage,
+    CpuTicks, DiskCounters, Host, MAX_NICS, MAX_USAGE_DISKS, Nic, NicCounters, Pressure, Usage,
 };
 
 const NET: &str = "/sys/class/net";
@@ -31,6 +31,89 @@ pub fn usage(disks: &BTreeSet<(u32, u32)>) -> Option<Usage> {
             .then(|| read("/proc/net/dev").map(|t| nic_counters(&t, is_device_backed)))
             .flatten(),
     })
+}
+
+/// The host's CPUs, memory and device-backed NICs, for a peer's inventory.
+pub fn host() -> Host {
+    Host {
+        cpus: online_cpus(),
+        mem_total_mib: read("/proc/meminfo").and_then(|t| meminfo_mib(&t, "MemTotal:")),
+        nics: nics(),
+    }
+}
+
+/// The host's memory available in MiB, as its kernel estimates it; `None` when unreadable.
+pub fn mem_available_mib() -> Option<u64> {
+    meminfo_mib(&read("/proc/meminfo")?, "MemAvailable:")
+}
+
+/// The number of online CPUs on the host, or zero if unreadable. On musl,
+/// `sysconf(_SC_NPROCESSORS_ONLN)` counts CPUs in the calling thread's affinity mask.
+/// `available_parallelism` also accounts for cgroup quotas. Both can undercount the host.
+pub fn online_cpus() -> u32 {
+    read("/sys/devices/system/cpu/online")
+        .and_then(|t| cpu_list_len(&t))
+        .or_else(|| read("/proc/stat").map(|t| stat_cpus(&t)))
+        .unwrap_or(0)
+}
+
+/// Count CPUs in a kernel list such as `0-3,8,10-11`. Invalid numbers, reversed ranges
+/// and count overflow return `None`.
+fn cpu_list_len(list: &str) -> Option<u32> {
+    let mut n = 0u32;
+    for part in list.trim().split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (first, last): (u32, u32) = (first.parse().ok()?, last.parse().ok()?);
+        n = n.checked_add(last.checked_sub(first)?.checked_add(1)?)?;
+    }
+    Some(n)
+}
+
+/// Count online CPUs from the per-CPU `cpuN` lines in `/proc/stat`.
+fn stat_cpus(stat: &str) -> u32 {
+    let n = stat
+        .lines()
+        .filter_map(|l| l.strip_prefix("cpu"))
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .count();
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The filesystem device number (major, minor) for [`usage`]. Returns `None` for tmpfs
+/// or when `path` cannot be read.
+pub fn device(path: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    /// `statfs`' `f_type` for tmpfs.
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: buf is writable, and assume_init runs only after statfs succeeds.
+    let fs = unsafe {
+        if libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) != 0 {
+            return None;
+        }
+        buf.assume_init()
+    };
+    // `f_type` is signed on glibc and unsigned on musl; the magic fits either.
+    #[allow(clippy::unnecessary_cast)]
+    if fs.f_type as u64 == TMPFS_MAGIC {
+        return None;
+    }
+    let dev = std::fs::metadata(path).ok()?.dev();
+    Some((libc::major(dev), libc::minor(dev)))
+}
+
+/// Convert a `/proc/meminfo` field from kB to MiB.
+fn meminfo_mib(meminfo: &str, field: &str) -> Option<u64> {
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix(field))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kib / 1024)
 }
 
 /// The host's system-wide pressure stall totals; `None` when a PSI file is unreadable.
@@ -244,6 +327,18 @@ mod tests {
     }
 
     #[test]
+    fn cpus_are_counted_from_the_online_list_or_proc_stat() {
+        assert_eq!(cpu_list_len("0-47\n"), Some(48));
+        assert_eq!(cpu_list_len("0\n"), Some(1));
+        assert_eq!(cpu_list_len("0-3,8,10-11\n"), Some(7));
+        assert_eq!(cpu_list_len(""), None);
+        assert_eq!(cpu_list_len("3-1"), None);
+        assert_eq!(cpu_list_len("0-x"), None);
+        let stat = "cpu  1 2 3 4\ncpu0 1 2 3 4\ncpu2 1 2 3 4\nctxt 5\ncpufreq 0\n";
+        assert_eq!(stat_cpus(stat), 2);
+    }
+
+    #[test]
     fn pressure_is_each_files_total() {
         let cpu = "some avg10=1.00 avg60=0.50 avg300=0.10 total=111\n\
                    full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
@@ -359,6 +454,15 @@ docker0: 9 9 9 9 0 0 0 0 9 9 9 9 0 0 0 0
         assert_eq!(kept[0].name, "eth00");
     }
 
+    #[test]
+    fn meminfo_fields_read_in_mib() {
+        let meminfo = "MemTotal:       16384000 kB\nMemFree:  1 kB\nMemAvailable:    2048000 kB\n";
+        assert_eq!(meminfo_mib(meminfo, "MemTotal:"), Some(16_000));
+        assert_eq!(meminfo_mib(meminfo, "MemAvailable:"), Some(2000));
+        assert_eq!(meminfo_mib(meminfo, "Shmem:"), None);
+        assert_eq!(meminfo_mib("MemTotal: x kB\n", "MemTotal:"), None);
+    }
+
     /// Any Linux host has a boot ID, a boot clock and a `/proc/stat` CPU line; every other
     /// family may be missing.
     #[test]
@@ -368,5 +472,10 @@ docker0: 9 9 9 9 0 0 0 0 9 9 9 9 0 0 0 0
         assert!(usage.disks.unwrap_or_default().is_empty());
         assert!(usage.nics.unwrap_or_default().len() <= MAX_NICS);
         assert!(nics().unwrap_or_default().len() <= MAX_NICS);
+        let host = host();
+        assert!(host.cpus > 0 && host.mem_total_mib.is_some());
+        assert!(mem_available_mib().is_some());
+        // Reading the root filesystem's device number must not panic.
+        let _ = device(Path::new("/"));
     }
 }

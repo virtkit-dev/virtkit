@@ -3,7 +3,9 @@
 # `vk-registry serve` on loopback.
 #
 # 1. A registry token enrolls the registry (`vk-registry join`); `serve` reports in, its mode
-#    and keys untouched, and the hub lists it connected.
+#    and keys untouched, and the hub lists it connected. A few heartbeats on, its page's Usage
+#    tab charts its host's CPU and memory, and its store disk and network where the host has
+#    them.
 # 2. The hub makes it read-only: a push is refused with 503 while reads go on; writable again,
 #    the push is taken.
 # 3. A command its `[hub] allow` does not list is refused, and reported refused.
@@ -89,6 +91,42 @@ hub registries
 hub registries show "$id" | tee "$WORK/show"
 grep -q "shared-secret" "$WORK/show" || fail "the registry's mode is not shown"
 grep -q "read-only, update" "$WORK/show" || fail "what the hub may do is not shown"
+ui() { curl -sSf -b "$WORK/cookies" -c "$WORK/cookies" -H "Origin: $UI" "$@"; }
+link=$(hub ui login --role operator)
+ui -o /dev/null -H 'Sec-Fetch-Site: same-origin' --data-urlencode "t=${link##*t=}" "$UI/login" ||
+  fail "could not sign in to the web UI"
+# Check for a non-tmpfs store device in /proc/diskstats. A btrfs subvolume can have a
+# device number with no entry. Network counters require a device-backed NIC, and pressure
+# requires PSI.
+store_dev=$(stat -c '%Hd:%Ld' "$WORK/store")
+has_disk=$(awk -v d="$store_dev" '$1 ":" $2 == d { print 1; exit }' /proc/diskstats)
+[ "$(stat -f -c %T "$WORK/store")" != tmpfs ] || has_disk=
+has_nic=$(for d in /sys/class/net/*/device; do [ -e "$d" ] && { echo 1; break; }; done || true)
+has_psi=$(cat /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io >/dev/null 2>&1 && echo 1 || true)
+yn() { if [ -n "$1" ]; then echo yes; else echo no; fi; }
+echo "this host reports: store disk $(yn "$has_disk"), NICs $(yn "$has_nic"), pressure $(yn "$has_psi")"
+# Check CPU utilization, memory in use and the absence of jobs. Check store disk and NIC
+# rates when the host reports them.
+charted() {
+  ui "$UI/registry/$id?tab=usage" >"$WORK/usage.html" &&
+    grep -q '<figcaption>CPU, [0-9]* CPUs\? (%)</figcaption>' "$WORK/usage.html" &&
+    grep -q 'busy <b>' "$WORK/usage.html" &&
+    grep -q '<figcaption>Memory (GiB)</figcaption>' "$WORK/usage.html" &&
+    grep -q 'in use <b>' "$WORK/usage.html" &&
+    { [ -z "$has_disk" ] || { grep -q "<figcaption>Disk $store_dev, store (" "$WORK/usage.html" &&
+      grep -q 'write <b>' "$WORK/usage.html"; }; } &&
+    { [ -z "$has_nic" ] || { grep -q '<figcaption>Network [^<]*</figcaption>' "$WORK/usage.html" &&
+      grep -q 'received <b>' "$WORK/usage.html"; }; } &&
+    ! grep -q '<figcaption>Jobs' "$WORK/usage.html"
+}
+wait_for 60 charted || {
+  python3 -c 'import html,re,sys; print(html.unescape(re.sub(r"<[^>]+>", " ", sys.stdin.read())))' \
+    <"$WORK/usage.html" | tr -s ' ' | tail -c 3000
+  fail "the registry's Usage tab does not chart its host"
+}
+grep -o '<figcaption>[^<]*</figcaption>' "$WORK/usage.html" | sed 's/<[^>]*>//g'
+ui "$UI/registry/$id" | grep -q '<a href="/registry/[0-9a-f]*" aria-current="page">Overview</a>' ||
+  fail "the registry's page does not open on its Overview"
 
 push() { curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$REG_PORT/v2/e2e/blobs/uploads/"; }
 echo "== 2. read-only from the hub refuses pushes, and writable takes them again =="
@@ -170,10 +208,6 @@ id=$(cat "$WORK/id")
 "$DIST/vk-registry" serve --config "$WORK/registry2.toml" >>"$WORK/registry.log" 2>&1 &
 pids+=($!)
 wait_for 30 connected || fail "the second registry did not connect"
-ui() { curl -sSf -b "$WORK/cookies" -c "$WORK/cookies" -H "Origin: $UI" "$@"; }
-link=$(hub ui login --role operator)
-ui -o /dev/null -H 'Sec-Fetch-Site: same-origin' --data-urlencode "t=${link##*t=}" "$UI/login" ||
-  fail "could not sign in to the web UI"
 access() { ui "$UI/registry/$id?tab=access${1:-}"; }
 # cell <path>: print the area's Cleanup cell from the Job access tab.
 cell() {
@@ -270,4 +304,4 @@ wait_for 30 eval '[ ! -e "$WORK/store3/repos/e2e-hourly/x/tags/t" ]' ||
   fail "gc did not drop the tag idle past the 6-hour window"
 [ -e "$WORK/store3/repos/e2e-brief/x/tags/t" ] || fail "gc dropped the tag within the 1-day window"
 
-echo "PASS: a registry joins, reports, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too"
+echo "PASS: a registry joins, reports its host's usage, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too"

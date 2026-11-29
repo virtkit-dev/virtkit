@@ -1175,6 +1175,91 @@ fn a_purged_node_leaves_no_row_and_the_others_stay() {
     assert!(!store.purge(&Source::node("b")).unwrap());
 }
 
+/// Registries use the node history tiers and rollups. A registry and node with the same ID
+/// have distinct row numbers. Fleet totals and node lists exclude registries.
+#[test]
+fn a_registry_s_rows_roll_up_apart_from_the_fleet_s() {
+    let store = Store::memory();
+    let t0 = minute_of(T0);
+    let registry = Source::registry("n");
+    for m in 0..16 {
+        store
+            .write(&Batch {
+                minute: t0 + m,
+                rows: vec![
+                    (Source::node("n"), minute(60, 1.0, 8)),
+                    (registry.clone(), minute(60, 0.5, 2)),
+                ],
+                ..Batch::default()
+            })
+            .unwrap();
+    }
+    let busy = |rows: &[(u32, u32, Bucket)]| {
+        let c = rows[0].2.cpu.unwrap();
+        (rows.len(), bucket::ratio(c.busy, c.total))
+    };
+    let quarters = store.range(&registry, &QUARTERS, t0, t0 + 15).unwrap();
+    assert_eq!(busy(&quarters), (1, 0.5));
+    assert_eq!(quarters[0].1, QUARTERS.minutes);
+    let node = store
+        .range(&Source::node("n"), &QUARTERS, t0, t0 + 15)
+        .unwrap();
+    assert_eq!(busy(&node), (1, 1.0));
+    assert_eq!(store.nodes().unwrap(), ["n"]);
+    let mut scanned = Vec::new();
+    (store.scan(&QUARTERS, t0, t0 + 15, |_, _, row| {
+        if let store::Row::Node(id, b) = row {
+            scanned.push((id.to_string(), b.cpus));
+        }
+    }))
+    .unwrap();
+    assert_eq!(scanned, [("n".to_string(), Some(8))]);
+    assert!(store.purge(&registry).unwrap());
+    assert!(
+        store
+            .range(&registry, &MINUTES, t0, t0 + 16)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .range(&Source::node("n"), &MINUTES, t0, t0 + 16)
+            .unwrap()
+            .len(),
+        16
+    );
+    assert!(!store.purge(&registry).unwrap());
+}
+
+/// A registry's samples close with the nodes' minutes, but are not among the fleet's open
+/// minutes.
+#[test]
+fn a_registry_s_open_minutes_are_not_the_fleet_s() {
+    let (history, batches) = history(8);
+    let registry = Source::registry("r");
+    history.add(&Source::node("n"), &sample(20), T0 + 20_000);
+    history.add(&registry, &sample(20), T0 + 20_000);
+    let open = history.open_rows(&HashMap::new(), T0 + 30_000);
+    assert_eq!(
+        open.iter()
+            .map(|(_, id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["n"]
+    );
+    history.close(T0 + MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let t0 = minute_of(T0);
+    assert_eq!(
+        history
+            .store()
+            .range(&registry, &MINUTES, t0, t0 + 1)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(history.removed(|_| false).unwrap(), ["n"]);
+}
+
 #[test]
 fn a_purged_node_s_minutes_closed_before_are_not_written_after() {
     let (history, batches) = history(8);

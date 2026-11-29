@@ -4,6 +4,17 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- The hub's Usage tab charts registry CPU, memory, store disk and network activity over the
+  same ranges as a node, from the last hour onward. Registries report these metrics starting
+  with this release.
+
+### Fixed
+
+- Nodes with restricted CPU affinity report all online host CPUs to the hub and use that
+  count for their vCPU budget and VM size limit.
+
 ## [0.121.0] - 2026-11-29
 
 ### Added

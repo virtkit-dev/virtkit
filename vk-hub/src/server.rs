@@ -647,21 +647,33 @@ impl Hub {
     /// End `node_id`'s session, if it has one, as revoked. The caller has removed the node.
     /// Its last hour of usage goes too; its usage history stays until it expires.
     pub(crate) fn revoke(&self, node_id: &str) {
+        self.revoke_host(&crate::usage::Source::node(node_id));
+    }
+
+    /// After removal, revoke the registry's active session and discard its last hour of
+    /// samples. Stored usage history expires normally.
+    pub(crate) fn revoke_registry(&self, id: &str) {
+        self.revoke_host(&crate::usage::Source::registry(id));
+    }
+
+    fn revoke_host(&self, source: &crate::usage::Source) {
         let ended = {
             // Under the sessions' lock, so a heartbeat its session is taking cannot bring the
-            // usage back ([`Hub::record_usage`]).
+            // usage back ([`Hub::record_host_usage`]).
             let mut live = self.lock_live();
-            self.usage.forget(&crate::usage::Source::node(node_id));
-            if let Some(history) = &self.history {
+            self.usage.forget(source);
+            if let Some(node_id) = source.node_id()
+                && let Some(history) = &self.history
+            {
                 history.forget_jobs(node_id);
             }
-            live.remove(node_id)
+            live.remove(&source.id)
         };
         if let Some(live) = ended {
             live.ending.revoked.store(true, Ordering::Relaxed);
             live.ending.notify.notify_one();
         }
-        self.changed(node_id);
+        self.changed(&source.id);
     }
 
     /// Take the usage counters out of `heartbeat`, received now by `session` of `node_id`, and
@@ -672,24 +684,46 @@ impl Hub {
         session: u64,
         heartbeat: &mut vk_hub_proto::Heartbeat,
     ) {
-        let Some(mut usage) = heartbeat.usage.take() else {
+        let Some(usage) = heartbeat.usage.take() else {
             return;
         };
-        crate::store::bound_usage(&mut usage);
         let gauges = crate::usage::Gauges {
             mem_available_mib: heartbeat.mem_available_mib,
             admission: heartbeat.admission.clone(),
         };
-        let at = Instant::now();
         let source = crate::usage::Source::node(node_id);
+        self.record_host_usage(&source, session, usage, gauges);
+    }
+
+    /// Record `source`'s usage and gauges at receipt if `session` is still current.
+    pub(crate) fn record_host_usage(
+        &self,
+        source: &crate::usage::Source,
+        session: u64,
+        mut usage: vk_hub_proto::Usage,
+        gauges: crate::usage::Gauges,
+    ) {
+        crate::store::bound_usage(&mut usage);
+        let at = Instant::now();
         let live = self.lock_live();
-        if live.get(node_id).is_some_and(|l| l.session == session)
-            && let Some(sample) = self
-                .usage
-                .record(&source, usage, gauges, at, self.heartbeat)
+        if live.get(&source.id).is_some_and(|l| l.session == session)
+            && let Some(sample) = self.usage.record(source, usage, gauges, at, self.heartbeat)
             && let Some(history) = &self.history
         {
-            history.add(&source, &sample, crate::history::now_ms());
+            history.add(source, &sample, crate::history::now_ms());
+        }
+    }
+
+    /// Record `source`'s host inventory on receipt if `session` is still current.
+    pub(crate) fn host_inventory(
+        &self,
+        source: &crate::usage::Source,
+        session: u64,
+        host: &vk_hub_proto::Host,
+    ) {
+        let live = self.lock_live();
+        if live.get(&source.id).is_some_and(|l| l.session == session) {
+            (self.usage).hardware(source, host.cpus, host.mem_total_mib, host.nics.as_deref());
         }
     }
 
