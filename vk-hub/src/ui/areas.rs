@@ -18,7 +18,9 @@ use crate::store::{
     CI_BUILD, CI_CACHE, CI_PIPELINE, Expect, NamespaceChanged, NamespaceRow, NotEnrolled,
     RegistryRow, Role,
 };
-use vk_hub_proto::registry::{ALLOW_GC, FlatSetting, FlatUsage, flat_prefixes_overlap};
+use vk_hub_proto::registry::{
+    ALLOW_GC, FlatSetting, FlatUsage, Inventory, PrefixRetention, flat_prefixes_overlap,
+};
 use vk_hub_proto::token::under;
 
 /// Allow for 32 access rules (job subjects up to 512 bytes) and 32 isolated ref globs
@@ -179,17 +181,12 @@ impl Floor {
     /// all, and on a path starting with a placeholder.
     fn of(row: &RegistryRow, path: &str) -> Option<Self> {
         let i = row.inventory.as_ref()?;
-        if !i.allow.iter().any(|a| a == ALLOW_GC) || i.gc_prefixes_incomplete {
+        if !takes_gc(i) || i.gc_prefixes_incomplete {
             return None;
         }
         let min = i.min_retention_days?;
         let prefix = crate::store::static_prefix(path)?;
-        let covering = i
-            .gc_prefixes
-            .iter()
-            .filter(|w| under(&w.prefix, &prefix))
-            .max_by_key(|w| w.prefix.len());
-        Some(match covering {
+        Some(match covering(i, &prefix) {
             Some(w) if w.prefix == prefix => Floor {
                 days: w.retention_days,
                 own: true,
@@ -216,6 +213,163 @@ impl Floor {
                 .text(idle_days(self.days))
                 .raw(" or more.");
         }
+    }
+}
+
+/// Whether `[hub] allow` lets the hub set the gc schedule and prefix windows.
+fn takes_gc(i: &Inventory) -> bool {
+    i.allow.iter().any(|a| a == ALLOW_GC)
+}
+
+/// The most specific reported config window covering `prefix`.
+fn covering<'a>(i: &'a Inventory, prefix: &str) -> Option<&'a PrefixRetention> {
+    i.gc_prefixes
+        .iter()
+        .filter(|w| under(&w.prefix, prefix))
+        .max_by_key(|w| w.prefix.len())
+}
+
+/// Source of the window shown for an area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Window {
+    /// Set on the hub for this area.
+    Hub(u64),
+    /// The registry config's `[[gc.prefix]]` covering the area.
+    Config(u64),
+    /// The retention of the gc the hub schedules, for tags outside every prefix window.
+    StoreWide(u64),
+}
+
+impl Window {
+    fn days(self) -> u64 {
+        match self {
+            Window::Hub(d) | Window::Config(d) | Window::StoreWide(d) => d,
+        }
+    }
+}
+
+/// The cleanup shown for the tags at an area's static prefix, with its qualifications.
+struct Cleanup {
+    window: Option<Window>,
+    /// The area's window, when the registry is not sent it or does not take it.
+    unapplied: Option<u64>,
+    /// Whether the shown area window is sent but the registry has not reported applying it.
+    pending: bool,
+    /// Whether the registry reported its inventory and gc schedule.
+    reported: bool,
+    /// Whether the inventory reports a retention floor and every config window, or rules out
+    /// hub gc.
+    confirmed: bool,
+    /// Whether a reported config window strictly under the area's prefix differs from the shown
+    /// one, so some of its tags follow that one instead.
+    narrower: bool,
+    /// Whether the registry reports no gc on the hub's schedule: prefix windows apply only when
+    /// a gc runs, and the hub cannot tell whether one does.
+    unscheduled: bool,
+}
+
+impl Cleanup {
+    /// As the registry's gc decides it for a tag at the area's static prefix: the most specific
+    /// prefix window covering it, else the scheduled gc's retention ([`Floor::of`] for which of
+    /// the hub's windows it takes). Without a floor or every config window, the area's window
+    /// is shown as set, unconfirmed.
+    fn of(row: &RegistryRow, ns: &NamespaceRow) -> Self {
+        let scheduled = row.report.as_ref().map(|r| r.gc.map(|g| g.retention_days));
+        let store_wide = scheduled.flatten().map(Window::StoreWide);
+        let prefix = crate::store::static_prefix(&ns.path);
+        let inventory = row.inventory.as_ref();
+        // The hub sends windows only to a registry that takes its tokens and lets it set gc,
+        // and only on a static prefix.
+        let sendable = row.takes_tokens() && inventory.is_some_and(takes_gc) && prefix.is_some();
+        let hub = ns.retention_days.filter(|_| sendable);
+        // Whether the registry reports applying a desired state that carries the area's window.
+        let delivered = hub.is_some_and(|d| {
+            row.desired.as_ref().is_some_and(|s| {
+                row.applied() >= s.generation
+                    && s.prefix_retention.as_ref().is_some_and(|r| {
+                        r.iter()
+                            .any(|w| Some(&w.prefix) == prefix.as_ref() && w.retention_days == d)
+                    })
+            })
+        });
+        let confirmed = inventory.is_some_and(|i| {
+            !i.gc_prefixes_incomplete && (i.min_retention_days.is_some() || !takes_gc(i))
+        });
+        let (taken, config) = match inventory.filter(|_| confirmed) {
+            Some(i) => (
+                hub.filter(|&d| Floor::of(row, &ns.path).is_some_and(|f| !f.exceeds(d))),
+                prefix
+                    .as_ref()
+                    .and_then(|p| covering(i, p).map(|w| Window::Config(w.retention_days))),
+            ),
+            // Without a floor or every config window: as set, unconfirmed.
+            None => (hub, None),
+        };
+        let window = taken.map(Window::Hub).or(config).or(store_wide);
+        let narrower = inventory.zip(prefix.as_ref()).is_some_and(|(i, p)| {
+            i.gc_prefixes.iter().any(|w| {
+                w.prefix != *p
+                    && under(p, &w.prefix)
+                    && window.is_none_or(|s| s.days() != w.retention_days)
+            })
+        });
+        Cleanup {
+            window,
+            unapplied: ns.retention_days.filter(|_| taken.is_none()),
+            pending: taken.is_some() && !delivered,
+            reported: inventory.is_some() && row.report.is_some(),
+            confirmed,
+            narrower,
+            unscheduled: scheduled == Some(None),
+        }
+    }
+}
+
+/// The table cell saying when idle tags at `ns`'s static prefix on registry `row` are cleaned
+/// up.
+pub(super) fn cleanup_cell(h: &mut Html, row: &RegistryRow, ns: &NamespaceRow) {
+    let c = Cleanup::of(row, ns);
+    let mut notes = Vec::new();
+    match c.window {
+        Some(Window::Hub(d)) => {
+            h.text(format!("after {}", idle_days(d)));
+        }
+        Some(Window::Config(d)) => {
+            h.text(format!("after {}", idle_days(d)));
+            notes.push("registry's config".to_string());
+        }
+        Some(Window::StoreWide(d)) => {
+            h.text(format!("store-wide: after {}", idle_days(d)));
+        }
+        None if !c.reported => {
+            h.raw("not reported yet");
+        }
+        None if !c.confirmed => {
+            h.raw("unknown");
+        }
+        None => {
+            h.raw("none");
+        }
+    }
+    if c.pending {
+        notes.push("not applied yet".to_string());
+    }
+    if let Some(d) = c.unapplied {
+        notes.push(format!("{} not applied", idle_days(d)));
+    }
+    if c.narrower {
+        notes.push("some paths differ".to_string());
+    }
+    if !c.confirmed && c.window.is_some() {
+        notes.push("not confirmed by the registry".to_string());
+    }
+    if c.unscheduled && !matches!(c.window, Some(Window::StoreWide(_))) {
+        notes.push("gc not scheduled by the hub".to_string());
+    }
+    if !notes.is_empty() {
+        h.raw("<div class=\"sub\">")
+            .text(notes.join(" · "))
+            .raw("</div>");
     }
 }
 

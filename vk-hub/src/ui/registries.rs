@@ -354,10 +354,10 @@ fn access(
             .any(|f| f == vk_hub_proto::registry::REFUSED_PREFIX_RETENTION)
     });
     if cleanup && lacks_gc {
-        h.raw("<p class=\"callout warn\"><strong>Cleanup after inactivity is off for this ")
-            .raw("registry.</strong> Its <code>[hub] allow</code> does not list <code>gc</code>, ")
-            .raw("so it keeps its own cleanup windows. Add <code>gc</code> there, or set ")
-            .raw("<code>[[gc.prefix]]</code> in the registry's config.</p>");
+        h.raw("<p class=\"callout warn\"><strong>Cleanup windows set here are not applied on ")
+            .raw("this registry.</strong> Its <code>[hub] allow</code> does not list ")
+            .raw("<code>gc</code>, so only its config's windows count. Add <code>gc</code> there, ")
+            .raw("or set <code>[[gc.prefix]]</code> in the registry's config.</p>");
     } else if refused {
         h.raw("<p class=\"callout warn\"><strong>Cleanup after inactivity is not applied.")
             .raw("</strong> The registry refused a cleanup window that was shorter than its ")
@@ -371,7 +371,7 @@ fn access(
     let (managed, own): (Vec<_>, Vec<_>) = areas.iter().partition(|a| a.managed);
     h.raw("<section><h2>Storage areas</h2><p class=\"sub\">Each is a part of the registry. ")
         .raw("Jobs and nodes get access only where an access rule allows it.</p>");
-    let context = Own {
+    let context = Tables {
         v,
         namespaces,
         operator: operator.as_ref().map(|(auth, _)| *auth),
@@ -380,12 +380,12 @@ fn access(
         h.raw("<p class=\"empty\">None besides the ones kept for CI. ")
             .raw("An operator adds one here, or with <code>vk-hub namespaces add</code>.</p>");
     } else {
-        areas_table(h, &own, Some(&context));
+        areas_table(h, &own, &context, false);
     }
     if !managed.is_empty() {
         h.raw("<details class=\"fold\"><summary>Managed by CI <span class=\"sub\">· CI caches, ")
             .raw("per-pipeline storage and build caches</span></summary>");
-        areas_table(h, &managed, None);
+        areas_table(h, &managed, &context, true);
         h.raw("<p class=\"sub\">Use <code>vk-hub namespaces add</code> to set a CI area or ")
             .raw("<code>vk-hub namespaces remove</code> to remove it.</p>")
             .raw("</details>");
@@ -398,8 +398,8 @@ fn access(
         .raw("\">Access history in the audit log</a></p>");
 }
 
-/// Registry context for rows outside the CI-managed table.
-struct Own<'a> {
+/// Registry context for the storage-area tables.
+struct Tables<'a> {
     v: &'a RegistryView,
     /// The registry's areas as stored.
     namespaces: &'a [NamespaceRow],
@@ -407,22 +407,27 @@ struct Own<'a> {
     operator: Option<&'a Auth>,
 }
 
-/// Non-CI rows show a flat store and give operators an edit link.
-fn areas_table(h: &mut Html, areas: &[&super::access::Area], own: Option<&Own>) {
+/// Both tables show cleanup. Only non-CI rows show flat stores and offer operators an edit link.
+fn areas_table(h: &mut Html, areas: &[&super::access::Area], t: &Tables, managed: bool) {
     h.raw("<table class=\"grid\"><thead><tr>");
-    if own.is_some() {
+    if managed {
+        header_cells(h, &["AREA", "WHO CAN READ", "WHO CAN PUBLISH", "CLEANUP"]);
+    } else {
         header_cells(
             h,
-            &["AREA", "WHO CAN READ", "WHO CAN PUBLISH", "FLAT STORE"],
+            &[
+                "AREA",
+                "WHO CAN READ",
+                "WHO CAN PUBLISH",
+                "CLEANUP",
+                "FLAT STORE",
+            ],
         );
-    } else {
-        header_cells(h, &["AREA", "WHO CAN READ", "WHO CAN PUBLISH"]);
     }
     h.raw("</tr></thead><tbody>");
     for a in areas {
-        let editable = own
-            .filter(|o| o.operator.is_some())
-            .map(|o| o.v.id.as_str());
+        let ns = t.namespaces.iter().find(|n| n.name == a.name);
+        let editable = t.operator.filter(|_| !managed).map(|_| t.v.id.as_str());
         h.raw("<tr><td><strong>")
             .text(&a.label)
             .raw("</strong><div class=\"sub\"><code>")
@@ -441,20 +446,22 @@ fn areas_table(h: &mut Html, areas: &[&super::access::Area], own: Option<&Own>) 
                 .text(a.isolated.join(" "))
                 .raw("</div>");
         }
-        if let Some(o) = own
-            && let Some(ns) = o.namespaces.iter().find(|n| n.name == a.name)
-        {
-            super::areas::reached(h, o.v, ns);
+        if !managed && let Some(ns) = ns {
+            super::areas::reached(h, t.v, ns);
         }
         h.raw("</td><td>");
         lines(h, &a.readers);
         h.raw("</td><td>");
         lines(h, &a.publishers);
-        if let Some(o) = own
-            && let Some(ns) = o.namespaces.iter().find(|n| n.name == a.name)
-        {
+        h.raw("</td><td>");
+        if let Some(ns) = ns {
+            super::areas::cleanup_cell(h, &t.v.row, ns);
+        }
+        if !managed {
             h.raw("</td><td>");
-            super::areas::flat_cell(h, o.v, ns, o.namespaces, o.operator);
+            if let Some(ns) = ns {
+                super::areas::flat_cell(h, t.v, ns, t.namespaces, t.operator);
+            }
         }
         h.raw("</td></tr>");
     }

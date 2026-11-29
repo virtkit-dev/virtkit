@@ -10635,7 +10635,380 @@ async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
         .body;
     assert!(!body.contains(hint), "{body}");
     assert!(!body.contains("is not applied"), "{body}");
-    assert!(body.contains("Cleanup after inactivity is off"), "{body}");
+    assert!(
+        body.contains("Cleanup windows set here are not applied"),
+        "{body}"
+    );
+}
+
+/// The cell prefers the area's window when the registry takes it, then a covering config
+/// window, then the scheduled gc's retention. It flags a window not applied or not applied yet,
+/// config windows that differ under the area, and what the registry does not report.
+#[test]
+fn the_cleanup_cell_says_what_cleans_an_area_up() {
+    use crate::store::{NamespaceRow, RegistryRow};
+    use vk_hub_proto::registry::{
+        ALLOW_GC, DesiredState, GcPolicy, Inventory, PrefixRetention, Report,
+    };
+    let inventory = |allow: &str, min: Option<u64>| Inventory {
+        tokens: true,
+        allow: vec![allow.into()],
+        min_retention_days: min,
+        gc_prefixes: [("pinned", 30), ("team", 10), ("team/internal", 60)]
+            .map(|(prefix, retention_days)| PrefixRetention {
+                prefix: prefix.into(),
+                retention_days,
+            })
+            .into(),
+        ..Inventory::default()
+    };
+    let report = |retention_days: Option<u64>, applied: u64| Report {
+        applied: Some(applied),
+        gc: retention_days.map(|retention_days| GcPolicy {
+            every_secs: 86_400,
+            retention_days,
+            grace_days: 1,
+        }),
+        ..Report::default()
+    };
+    let row = |inventory: Option<Inventory>, report: Option<Report>| RegistryRow {
+        inventory,
+        report,
+        ..RegistryRow::default()
+    };
+    let current = row(
+        Some(inventory(ALLOW_GC, Some(7))),
+        Some(report(Some(30), 1)),
+    );
+    let pending = row(
+        Some(inventory(ALLOW_GC, Some(7))),
+        Some(report(Some(30), 0)),
+    );
+    let no_tokens = row(
+        Some(Inventory {
+            tokens: false,
+            ..inventory(ALLOW_GC, Some(7))
+        }),
+        Some(report(Some(30), 1)),
+    );
+    let unscheduled = row(Some(inventory(ALLOW_GC, Some(7))), Some(report(None, 1)));
+    let no_gc = row(Some(inventory("read-only", Some(7))), Some(report(None, 1)));
+    let older = |gc| {
+        row(
+            Some(Inventory {
+                tokens: true,
+                allow: vec![ALLOW_GC.into()],
+                ..Inventory::default()
+            }),
+            Some(report(gc, 1)),
+        )
+    };
+    let incomplete = |allow: &str, gc| {
+        row(
+            Some(Inventory {
+                gc_prefixes_incomplete: true,
+                ..inventory(allow, Some(7))
+            }),
+            Some(report(gc, 1)),
+        )
+    };
+    let unreported = row(None, None);
+    let sub = |s: &str| format!("<div class=\"sub\">{s}</div>");
+    let config = "registry&#39;s config";
+    let off = "gc not scheduled by the hub";
+    for (row, path, days, want) in [
+        (
+            &current,
+            "area/{gitlab}",
+            Some(14),
+            "after 14 idle days".to_string(),
+        ),
+        // The exact config prefix has a longer window.
+        (
+            &current,
+            "pinned/{gitlab}",
+            Some(5),
+            format!(
+                "after 30 idle days{}",
+                sub(&format!("{config} · 5 idle days not applied"))
+            ),
+        ),
+        // The hub can lengthen an exact config window.
+        (
+            &current,
+            "pinned",
+            Some(40),
+            "after 40 idle days".to_string(),
+        ),
+        // A child prefix cannot shorten its parent's config window.
+        (
+            &current,
+            "team/x",
+            Some(8),
+            format!(
+                "after 10 idle days{}",
+                sub(&format!("{config} · 8 idle days not applied"))
+            ),
+        ),
+        (
+            &current,
+            "team/x",
+            None,
+            format!("after 10 idle days{}", sub(config)),
+        ),
+        // A config window under the area's prefix wins for the tags there.
+        (
+            &current,
+            "team/{gitlab}",
+            Some(14),
+            format!("after 14 idle days{}", sub("some paths differ")),
+        ),
+        (
+            &current,
+            "team/{gitlab}",
+            None,
+            format!(
+                "after 10 idle days{}",
+                sub(&format!("{config} · some paths differ"))
+            ),
+        ),
+        // Below the store-wide floor, fall back to scheduled retention.
+        (
+            &current,
+            "area",
+            Some(3),
+            format!(
+                "store-wide: after 30 idle days{}",
+                sub("3 idle days not applied")
+            ),
+        ),
+        (
+            &current,
+            "area",
+            None,
+            "store-wide: after 30 idle days".to_string(),
+        ),
+        // Sent, but the registry has not reported applying it.
+        (
+            &pending,
+            "area",
+            Some(14),
+            format!("after 14 idle days{}", sub("not applied yet")),
+        ),
+        // Not sent to a registry that does not take the hub's tokens.
+        (
+            &no_tokens,
+            "area",
+            Some(14),
+            format!(
+                "store-wide: after 30 idle days{}",
+                sub("14 idle days not applied")
+            ),
+        ),
+        // Without a hub schedule, prefix windows wait for a gc the hub cannot see.
+        (
+            &unscheduled,
+            "area",
+            Some(14),
+            format!("after 14 idle days{}", sub(off)),
+        ),
+        (
+            &unscheduled,
+            "area",
+            Some(3),
+            format!("none{}", sub(&format!("3 idle days not applied · {off}"))),
+        ),
+        (&unscheduled, "area", None, format!("none{}", sub(off))),
+        // Without gc in `[hub] allow`, only config windows apply.
+        (
+            &no_gc,
+            "area",
+            Some(14),
+            format!("none{}", sub(&format!("14 idle days not applied · {off}"))),
+        ),
+        (
+            &no_gc,
+            "pinned/x",
+            Some(40),
+            format!(
+                "after 30 idle days{}",
+                sub(&format!("{config} · 40 idle days not applied · {off}"))
+            ),
+        ),
+        // An older registry reports no floor to confirm the displayed window.
+        (
+            &older(Some(30)),
+            "area",
+            Some(3),
+            format!("after 3 idle days{}", sub("not confirmed by the registry")),
+        ),
+        (
+            &older(Some(30)),
+            "area",
+            None,
+            format!(
+                "store-wide: after 30 idle days{}",
+                sub("not confirmed by the registry")
+            ),
+        ),
+        (
+            &older(None),
+            "area",
+            Some(3),
+            format!(
+                "after 3 idle days{}",
+                sub(&format!("not confirmed by the registry · {off}"))
+            ),
+        ),
+        (&older(None), "area", None, format!("unknown{}", sub(off))),
+        // Not all the config's windows reported: as set, not confirmed, even on a listed one.
+        (
+            &incomplete(ALLOW_GC, Some(30)),
+            "pinned/x",
+            Some(3),
+            format!("after 3 idle days{}", sub("not confirmed by the registry")),
+        ),
+        (
+            &incomplete(ALLOW_GC, Some(30)),
+            "area",
+            None,
+            format!(
+                "store-wide: after 30 idle days{}",
+                sub("not confirmed by the registry")
+            ),
+        ),
+        (
+            &incomplete(ALLOW_GC, None),
+            "area",
+            Some(14),
+            format!(
+                "after 14 idle days{}",
+                sub(&format!("not confirmed by the registry · {off}"))
+            ),
+        ),
+        (
+            &incomplete("read-only", None),
+            "area",
+            Some(14),
+            format!(
+                "unknown{}",
+                sub(&format!("14 idle days not applied · {off}"))
+            ),
+        ),
+        (
+            &unreported,
+            "area",
+            Some(3),
+            format!("not reported yet{}", sub("3 idle days not applied")),
+        ),
+        (&unreported, "area", None, "not reported yet".to_string()),
+    ] {
+        let ns = NamespaceRow {
+            name: "a".into(),
+            path: path.into(),
+            retention_days: days,
+            alias: None,
+            isolate: Vec::new(),
+            grants: Vec::new(),
+            node_grants: Vec::new(),
+            created_at: 0,
+            created_by: "test".into(),
+        };
+        // The hub's desired state carries the area's window, as generation 1.
+        let row = RegistryRow {
+            desired: Some(DesiredState {
+                generation: 1,
+                prefix_retention: Some(crate::store::prefix_retention(std::slice::from_ref(&ns))),
+                ..DesiredState::default()
+            }),
+            ..row.clone()
+        };
+        let mut h = super::html::Html::new();
+        super::areas::cleanup_cell(&mut h, &row, &ns);
+        assert_eq!(h.into_string(), want, "{path} {days:?} {row:?}");
+    }
+}
+
+/// Cleanup appears in both the regular and CI-managed storage-area tables.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_access_tab_shows_each_areas_cleanup() {
+    use crate::store::{NamespaceRow, NsGrant, RegistryWrite};
+    use crate::tests::tokens::token_registry;
+    use vk_hub_proto::registry::{ALLOW_GC, GcPolicy, Inventory, PrefixRetention, Report};
+    let (addr, hub, _keys) = start_fleet_keys("area-cleanup").await;
+    let id = token_registry(&hub, "https://ok.example.com", "c1");
+    let (operator, _csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let now = crate::now_secs();
+    let area = NamespaceRow {
+        name: "short".into(),
+        path: "short/{gitlab}".into(),
+        retention_days: Some(3),
+        alias: None,
+        isolate: Vec::new(),
+        grants: vec![NsGrant::parse("r:*").unwrap()],
+        node_grants: Vec::new(),
+        created_at: now,
+        created_by: "test".into(),
+    };
+    hub.db.put_namespace(&id, &area, "test", now).unwrap();
+    let inventory = Inventory {
+        hostname: "reg-1".into(),
+        tokens: true,
+        allow: vec![ALLOW_GC.into()],
+        min_retention_days: Some(7),
+        gc_prefixes: vec![PrefixRetention {
+            prefix: "ci-pipeline".into(),
+            retention_days: 2,
+        }],
+        ..Inventory::default()
+    };
+    hub.db
+        .record_registry(&id, RegistryWrite::Inventory(inventory), now)
+        .unwrap();
+    crate::tokens::sync_registry(&hub, &id).unwrap();
+    // The registry applied the windows the hub sent.
+    let report = Report {
+        applied: hub
+            .db
+            .registry(&id)
+            .unwrap()
+            .unwrap()
+            .desired
+            .map(|d| d.generation),
+        gc: Some(GcPolicy {
+            every_secs: 86_400,
+            retention_days: 30,
+            grace_days: 1,
+        }),
+        ..Report::default()
+    };
+    hub.db
+        .record_registry(&id, RegistryWrite::Report(report), now)
+        .unwrap();
+    let body = get(addr, &format!("/registry/{id}?tab=access"), Some(&operator))
+        .await
+        .body;
+    let (own, managed) = body.split_once("Managed by CI").unwrap();
+    assert!(own.contains("<th>CLEANUP</th><th>FLAT STORE</th>"), "{own}");
+    assert!(
+        own.contains(
+            "<td>store-wide: after 30 idle days<div class=\"sub\">3 idle days not applied</div>"
+        ),
+        "{own}"
+    );
+    assert!(managed.contains("<th>CLEANUP</th></tr>"), "{managed}");
+    // Per-pipeline storage and build caches keep their windows. CI caches use the schedule.
+    for (path, want) in [
+        ("ci-pipeline/", "<td>after 2 idle days</td>"),
+        ("ci-build/", "<td>after 14 idle days</td>"),
+        ("ci-cache/", "<td>store-wide: after 30 idle days</td>"),
+    ] {
+        let row = managed
+            .split("<tr>")
+            .find(|r| r.contains(&format!("<code>{path}")))
+            .unwrap_or_else(|| panic!("{path}: {managed}"));
+        assert!(row.contains(want), "{want}: {row}");
+    }
 }
 
 /// Non-CI rows show exact and parent bindings, reported usage and refusals.
