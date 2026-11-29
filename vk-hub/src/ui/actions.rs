@@ -147,12 +147,14 @@ pub(super) async fn vm_action(
         back: back.clone(),
         op: op.to_string(),
         what: match (w.kind, op) {
-            (_, "reboot") => "Reboot this VM? Its guest restarts on the same disks.",
+            (_, "reboot") => "Reboot this VM? Its guest restarts on the same disks.".into(),
             (WorkloadKind::Dev, _) => {
                 "Stop this environment? The guest powers off. The environment's state is kept \
                  for the next start."
+                    .into()
             }
-            _ => "Stop this VM? The guest powers off, and the VM is gone until you run it again.",
+            _ => "Stop this VM? The guest powers off, and the VM is gone until you run it again."
+                .into(),
         },
         detail: Html::new(),
         // The `vk run` it was asked about: its pid, and when it started, which tells two
@@ -278,11 +280,11 @@ pub(super) async fn dev_action(
                 "gc" => {
                     "Remove this environment's state, including its storage, keys and identity? \
                      The environment is not running. This cannot be undone."
+                        .into()
                 }
-                _ => {
-                    "Stop this environment? The guest powers off. The environment's state is \
+                _ => "Stop this environment? The guest powers off. The environment's state is \
                      kept for the next start."
-                }
+                    .into(),
             },
             op,
             detail: Html::new(),
@@ -425,7 +427,8 @@ pub(super) struct Ask {
     /// The page it is asked from.
     pub(super) back: String,
     pub(super) op: String,
-    pub(super) what: &'static str,
+    /// The question: markup when borrowed, plain text when built at the time.
+    pub(super) what: std::borrow::Cow<'static, str>,
     /// What it would do, in detail, shown below the question.
     pub(super) detail: Html,
     pub(super) asked: Asked,
@@ -645,7 +648,7 @@ fn confirm(
     if htmx {
         let mut h = Html::new();
         h.raw("<div id=\"flash\" hx-swap-oob=\"true\" class=\"error\">")
-            .raw(ask.what)
+            .html(&question(ask))
             .raw(" ")
             .html(&ask.detail)
             .html(&form)
@@ -655,7 +658,7 @@ fn confirm(
     // `back` is the hub's own path, built from checked IDs and names.
     let mut main = Html::new();
     main.raw("<h1>Confirm</h1><p>")
-        .raw(ask.what)
+        .html(&question(ask))
         .raw("</p>")
         .html(&ask.detail)
         .html(&form)
@@ -663,6 +666,16 @@ fn confirm(
         .text(&ask.back)
         .raw("\">Cancel</a></p>");
     Ok(super::page(layout("Confirm", &ask.back, auth, &main)))
+}
+
+/// `ask`'s question as markup.
+fn question(ask: &Ask) -> Html {
+    let mut h = Html::new();
+    match &ask.what {
+        std::borrow::Cow::Borrowed(markup) => h.raw(markup),
+        std::borrow::Cow::Owned(text) => h.text(text),
+    };
+    h
 }
 
 /// An htmx refusal swaps in only its reason. `retry.js` uses that line to distinguish

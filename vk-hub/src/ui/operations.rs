@@ -459,7 +459,8 @@ pub(super) async fn create_rollout(
         back: super::fleet::UPDATES_PATH.to_string(),
         op: "create".to_string(),
         what: "Start this rollout? Each wave's nodes drain, update and come back before the \
-               next wave starts.",
+               next wave starts."
+            .into(),
         detail: plan_detail(&plan, &release, &nodes),
         asked: asked(&plan, &release, &nodes),
     };

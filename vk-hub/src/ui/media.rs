@@ -682,7 +682,8 @@ pub(super) async fn action(
                 back: detail_path(sha256),
                 op: "remove".into(),
                 what: "Forget this medium and withdraw its approval? The registries keep their \
-                       copies; what was said of it here is lost.",
+                       copies; what was said of it here is lost."
+                    .into(),
                 detail,
                 asked: vec![("medium", m.revision()?)],
             };

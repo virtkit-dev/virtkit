@@ -96,7 +96,7 @@ pub use media::{
 pub(crate) use media::{MAX_LINE, MAX_LOCATIONS, MAX_MEDIA};
 pub use namespaces::{
     CI_BUILD, CI_CACHE, CI_PIPELINE, Expect, NamespaceChanged, NamespaceRow, Nodes, NsGrant,
-    PLACEHOLDERS, parse_grants, prefix_retention, resolve, resolve_guest, resolve_node,
+    PLACEHOLDERS, filled_by, parse_grants, prefix_retention, resolve, resolve_guest, resolve_node,
     retention_in, retention_text, static_prefix,
 };
 pub use observed::{

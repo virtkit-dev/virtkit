@@ -1012,6 +1012,8 @@ fn a_registry_s_latest_count_reads_as_one_count() {
                 name: name.into(),
                 tags: 1,
                 bytes: 1,
+                manifests: None,
+                blobs: None,
             }],
             flat: vec![reg::FlatUsage {
                 prefix: name.into(),
@@ -1062,6 +1064,8 @@ fn a_count_replaced_after_its_row_was_read_reads_as_the_replacement() {
                 name: name.into(),
                 tags: 1,
                 bytes: 1,
+                manifests: None,
+                blobs: None,
             }],
             ..reg::Usage::default()
         })

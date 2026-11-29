@@ -816,10 +816,12 @@ pub(super) async fn node_action(
                 "Reset this node? The node drains and stops processes left by its past jobs. \
                  It deletes their job directories and its idle host checkouts. It also evicts \
                  its idle cached images, which later jobs pull or build again."
+                    .into()
             } else {
                 "Reset this node? The node drains and stops processes left by its past jobs. \
                  It deletes their job directories and its idle host checkouts. It keeps its \
                  cached images."
+                    .into()
             },
             detail: Html::new(),
             asked: vec![("keep_images", if images { "no" } else { "yes" }.into())],
@@ -947,7 +949,8 @@ async fn remove_node(
         back,
         op: "remove".into(),
         what: "Remove this node? The hub unpins its key, ends its session and withdraws its \
-               registry access. The host can join again only as a new node, with a new token.",
+               registry access. The host can join again only as a new node, with a new token."
+            .into(),
         detail: Html::new(),
         asked: Vec::new(),
     };
@@ -1091,7 +1094,8 @@ async fn delete_rollout(
         path,
         back: ROLLOUTS_PATH.to_string(),
         op: "delete".into(),
-        what: "Delete this rollout? The rollout updated no node. Its audit log lines are kept.",
+        what: "Delete this rollout? The rollout updated no node. Its audit log lines are kept."
+            .into(),
         detail,
         asked: Vec::new(),
     };

@@ -38,6 +38,13 @@ All notable changes to virtkit will be documented in this file.
   Remove `delete` before rolling the registry back to 0.121.0. Delete history survives that
   rollback, and the registry retains outstanding outcomes across a hub rollback.
 
+### Changed
+
+- The hub's registry page groups reported repositories by storage area and project.
+  Expand a row to see which repositories contribute to its tag count and referenced size.
+  The page hides confirmed-empty repositories. Operators can delete the listed members
+  of a group in one command after confirming their names.
+
 ### Fixed
 
 - Nodes with restricted CPU affinity report all online host CPUs to the hub and use that

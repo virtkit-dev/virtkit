@@ -529,6 +529,47 @@ ol.layers > li + li { margin-top: var(--s3); }
 .rollout .state { margin-left: var(--s2); vertical-align: middle; }
 .rollout .actions { margin: var(--s2) 0; }
 
+/* Expandable registry repository groups by storage area and project. */
+.repo-groups {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin: 0 0 var(--s4);
+}
+.repo-groups .head, details.repos > summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 9rem 7rem 7rem;
+  gap: var(--s3);
+  align-items: baseline;
+  padding: var(--s2) var(--s3);
+}
+.repo-groups .head {
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 0.8em;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+.repo-groups .num { text-align: right; font-variant-numeric: tabular-nums; }
+details.repos { border-top: 1px solid var(--line); }
+details.repos > summary { cursor: pointer; list-style: none; }
+details.repos > summary::-webkit-details-marker { display: none; }
+details.repos > summary .name::before { content: "\25B8  "; color: var(--muted); }
+details.repos[open] > summary .name::before { content: "\25BE  "; }
+details.repos > summary:hover { background: var(--raised); }
+details.repos > summary .name { overflow-wrap: anywhere; }
+details.repos > summary code { color: var(--muted); font-size: 0.9em; }
+details.repos .members { padding: 0 var(--s3) var(--s3); }
+details.repos .members form.act { margin: 0 0 var(--s2); }
+/* Fixed column widths, so the columns of every group's table line up. */
+details.repos .members table.grid { margin: 0; width: 100%; table-layout: fixed; }
+details.repos .members th:nth-child(2), details.repos .members td:nth-child(2) { width: 6rem; }
+details.repos .members th:nth-child(3), details.repos .members td:nth-child(3) { width: 8rem; }
+details.repos .members th:nth-child(4), details.repos .members td:nth-child(4) { width: 6rem; }
+details.repos .members td:first-child { overflow-wrap: anywhere; }
+
 /* A node's steering: intake and maintenance side by side, what cannot be undone apart. */
 .steer .groups { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: stretch; }
 .steer .group {
@@ -564,6 +605,9 @@ ol.layers > li + li { margin-top: var(--s3); }
   table.grid.jobs { display: table; overflow: visible; }
   table.kv th { width: auto; white-space: normal; }
   .steer form.act button { min-width: 0; }
+  .repo-groups .head span:not(:first-child) { display: none; }
+  details.repos > summary { grid-template-columns: 1fr auto auto; }
+  details.repos > summary .name { grid-column: 1 / -1; }
   input[type="email"], input[type="text"] { min-width: 0; width: 100%; }
 }
 

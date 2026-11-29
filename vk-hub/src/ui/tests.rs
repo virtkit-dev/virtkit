@@ -10905,6 +10905,7 @@ async fn deletes_are_offered_for_what_the_registry_reports() {
         repos: ["team/app", &long, &cut]
             .map(|name| RepoUsage {
                 name: name.into(),
+                tags: 1,
                 ..RepoUsage::default()
             })
             .into(),
@@ -10955,7 +10956,7 @@ async fn deletes_are_offered_for_what_the_registry_reports() {
         .await
         .body;
     assert!(
-        stale.contains("team/app") && !offered(&stale, "team/app"),
+        stale.contains("<h2>Repositories</h2>") && !offered(&stale, "team/app"),
         "{stale}"
     );
     assert!(!offered(&stale, "local"), "{stale}");
@@ -10969,6 +10970,241 @@ async fn deletes_are_offered_for_what_the_registry_reports() {
     let reply = post_action(addr, &origin, &operator, &action, &ask, false).await;
     assert!(
         reply.body.contains(&format!("<strong>{long}</strong>")),
+        "{}",
+        reply.body
+    );
+}
+
+/// Group by area, GitLab instance and project. Show relative paths, include file repositories
+/// and count distinct pipelines wherever the pipeline ID appears. Reject malformed placeholder
+/// values. Hide confirmed-empty repositories and keep those with missing counts.
+/// A group delete requires a current, confirmed list of complete names.
+#[tokio::test(flavor = "multi_thread")]
+async fn repositories_are_grouped_and_a_group_is_deleted_at_once() {
+    use crate::store::{NamespaceRow, NsGrant, RegistryWrite};
+    use crate::tests::tokens::token_registry;
+    use vk_hub_proto::registry::{ALLOW_DELETE, Inventory, Operation, RepoUsage, Usage};
+    let (addr, hub, _keys) = start_fleet_keys("groups").await;
+    let origin = format!("http://{addr}");
+    let id = token_registry(&hub, "https://groups.example.com", "g1");
+    let now = crate::now_secs();
+    let inventory = Inventory {
+        hostname: "reg-1".into(),
+        tokens: true,
+        deletes: true,
+        allow: vec![ALLOW_DELETE.into()],
+        ..Inventory::default()
+    };
+    hub.db
+        .record_registry(&id, RegistryWrite::Inventory(inventory), now)
+        .unwrap();
+    hub.db
+        .add_gitlab("gl", "https://gitlab.example.com", "uid 0", now)
+        .unwrap();
+    for (name, path) in [
+        ("cache", "team/{project_id}/cache"),
+        ("images", "team/{project_id}/images"),
+        ("flip", "flip/{pipeline_id}/{project_id}"),
+    ] {
+        let ns = NamespaceRow {
+            name: name.into(),
+            path: path.into(),
+            retention_hours: None,
+            alias: None,
+            isolate: Vec::new(),
+            grants: vec![NsGrant::parse("rwl:gitlab gl, projects x/**").unwrap()],
+            node_grants: Vec::new(),
+            created_at: 0,
+            created_by: "uid 0".into(),
+        };
+        hub.db.put_namespace(&id, &ns, "uid 0", now).unwrap();
+    }
+    let repo = |name: &str, tags: u64, bytes: u64| RepoUsage {
+        name: name.into(),
+        tags,
+        bytes,
+        manifests: Some(0),
+        blobs: Some(0),
+    };
+    let long = format!("team/{}", "l".repeat(300));
+    let mut repos = vec![
+        repo("ci-build/gl/14/unprotected/all/build-cache", 9, 900),
+        repo(
+            "ci-build/gl/14/protected/ref-main-982786bd3f22691354ce8cf977cf260a/build-cache",
+            2,
+            100,
+        ),
+        repo("ci-pipeline/gl/14/100/builds/a", 1, 50),
+        repo("ci-pipeline/gl/14/100/builds/b", 1, 40),
+        repo("ci-pipeline/gl/14/101/builds/a", 2, 30),
+        repo("ci-pipeline/gl/140/7/app", 1, 20),
+        repo("ci-pipeline/gl/14/102/builds/a", 0, 0),
+        RepoUsage {
+            blobs: Some(3),
+            ..repo("ci-pipeline/gl/14/103/builds/a", 0, 0)
+        },
+        repo("files/ci-pipeline/gl/14/100/f", 1, 1),
+        repo("files/loose", 1, 1),
+        repo("ci-pipeline/gm/14/5/app", 1, 1),
+        repo("ci-pipeline/gl/14/main/x", 1, 1),
+        repo("ci-pipeline/gl/14/0/x", 1, 1),
+        repo("flip/7/42/a", 1, 1),
+        repo("flip/8/42/b", 1, 1),
+        // An older registry leaves out what an untagged repository holds.
+        RepoUsage {
+            name: "old/untagged".into(),
+            ..RepoUsage::default()
+        },
+        repo("team/42/cache/a", u64::MAX, 10),
+        repo("team/42/cache/b", 1, 10),
+        repo("team/42/images/app", 1, 10),
+        repo(&format!("{long}/x"), 1, 5),
+    ];
+    let record = |repos: Vec<RepoUsage>| {
+        let usage = Usage {
+            repos,
+            repos_truncated: true,
+            ..Usage::default()
+        };
+        hub.db
+            .record_registry(&id, RegistryWrite::Usage(usage), now)
+            .unwrap();
+    };
+    record(repos.clone());
+
+    let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let page = get(addr, &format!("/registry/{id}"), Some(&operator))
+        .await
+        .body;
+    for want in [
+        "<strong>Build caches · project 14</strong> <code>ci-build/gl/14</code></span>\
+         <span>2 repositories</span><span class=\"num\">11 tags</span>",
+        "<code>unprotected/all/build-cache</code>",
+        "<code>protected/ref-main-982786bd3f22691354ce8cf977cf260a/build-cache</code>",
+        "<strong>Pipeline storage · project 14</strong> <code>ci-pipeline/gl/14</code></span>\
+         <span>3 pipelines</span><span class=\"num\">5 tags</span>",
+        "<code>ci-pipeline/gm/14</code></span><span>1 pipeline</span>",
+        "<code>flip</code></span><span>2 pipelines</span>",
+        "<code>100/f · files</code>",
+        // A file repository outside every storage area keeps its marker.
+        "<code>loose · files</code>",
+        "<code>old</code></span><span>1 repository</span>",
+        "<code>team/42/cache</code></span><span>2 repositories</span><span class=\"num\">\
+         18446744073709551615 tags</span>",
+        "<code>team/42/images</code></span><span>1 repository</span>",
+        "<strong>ci-pipeline</strong> <code>ci-pipeline</code></span><span>2 repositories</span>",
+        "Delete 5 repositories",
+        "Delete 1 repository",
+        "<code>100/builds/a</code>",
+        "<code>103/builds/a</code>",
+        "Empty repositories are hidden.",
+        "The registry reports only its 256 largest repositories.",
+        // A long name shows whole.
+        &format!("<code>{}/x</code>", "l".repeat(300)),
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(
+        !page.contains("102/builds"),
+        "an empty repository is listed: {page}"
+    );
+    let build = page.find("ci-build/gl/14").unwrap();
+    assert!(build < page.find("ci-pipeline/gl/14").unwrap(), "{page}");
+
+    let action = format!("/registry/{id}/action");
+    let group = |key: &str| {
+        format!(
+            "_csrf={csrf}&op=delete&what=group&name={}",
+            super::jobs::percent_encode(key)
+        )
+    };
+    let pipelines = group("ci-pipeline:gl/14");
+    let reply = post_action(addr, &origin, &operator, &action, &pipelines, false).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    for want in [
+        "Delete these 5 repositories? The registry deletes their tags when it runs the command.",
+        "<li><code>ci-pipeline/gl/14/103/builds/a</code></li>",
+        "<li><code>files/ci-pipeline/gl/14/100/f</code></li>",
+        "Repositories outside that list are kept.",
+    ] {
+        assert!(reply.body.contains(want), "{want}: {}", reply.body);
+    }
+    // The group gains a repository between question and answer: the answer is refused.
+    let answer = posted_form(&reply.body, "delete", 0);
+    repos.push(repo("ci-pipeline/gl/14/104/builds/a", 1, 1));
+    record(repos.clone());
+    let reply = post_action(addr, &origin, &operator, &action, &answer, false).await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(hub.db.registry_commands(&id).unwrap().is_empty());
+
+    let reply = post_action(addr, &origin, &operator, &action, &pipelines, false).await;
+    let answer = posted_form(&reply.body, "delete", 0);
+    let reply = post_action(addr, &origin, &operator, &action, &answer, false).await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    let commands: Vec<Operation> = (hub.db.registry_commands(&id).unwrap().into_iter())
+        .map(|c| c.command.op)
+        .collect();
+    let [Operation::DeleteRepositories { names }] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+    let mut names = names.clone();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "ci-pipeline/gl/14/100/builds/a",
+            "ci-pipeline/gl/14/100/builds/b",
+            "ci-pipeline/gl/14/101/builds/a",
+            "ci-pipeline/gl/14/103/builds/a",
+            "ci-pipeline/gl/14/104/builds/a",
+            "files/ci-pipeline/gl/14/100/f",
+        ]
+    );
+    let reply = post_action(addr, &origin, &operator, &action, &answer, false).await;
+    assert_eq!(reply.status, 409, "answered twice: {}", reply.body);
+
+    // One area's group leaves the other area's repositories under the same project.
+    let reply = post_action(addr, &origin, &operator, &action, &group("cache:42"), false).await;
+    assert!(!reply.body.contains("team/42/images/app"), "{}", reply.body);
+    for missing in ["nowhere", ":nowhere", "cache:43"] {
+        let reply = post_action(addr, &origin, &operator, &action, &group(missing), false).await;
+        assert_ne!(reply.status, 200, "{missing}: {}", reply.body);
+    }
+    // A usage an older hub stored may hold names it cut short: none is deleted by them.
+    hub.db
+        .edit_registry(&id, |row| row.usage_names_whole = false)
+        .unwrap();
+    let reply = post_action(addr, &origin, &operator, &action, &group("cache:42"), false).await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(
+        reply.body.contains("no complete, valid repository names"),
+        "{}",
+        reply.body
+    );
+    // A count stamped ahead on receipt ranks latest once the clock reaches it. It lists no
+    // repository, so the page offers none to delete and neither does the confirmation,
+    // whatever the row still holds.
+    hub.db
+        .edit_registry(&id, |row| row.usage_names_whole = true)
+        .unwrap();
+    let ahead = Usage {
+        at: now - 60,
+        ..Usage::default()
+    };
+    hub.db
+        .record_registry(&id, RegistryWrite::Usage(ahead), now - 1000)
+        .unwrap();
+    record(repos.clone());
+    let row = hub.db.registry(&id).unwrap().unwrap();
+    assert!(!row.usage.unwrap().repos.is_empty());
+    let page = get(addr, &format!("/registry/{id}"), Some(&operator))
+        .await
+        .body;
+    assert!(!page.contains("Delete 1 repository"), "{page}");
+    let reply = post_action(addr, &origin, &operator, &action, &group("cache:42"), false).await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(
+        reply.body.contains("reports no repository"),
         "{}",
         reply.body
     );

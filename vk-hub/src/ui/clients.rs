@@ -1865,7 +1865,8 @@ async fn remove_server(
         op: "remove".to_string(),
         what: "Remove this GitLab server? Its projects' approvals are removed with it. If a \
                relay reports the server again, the server waits for approval. The server's \
-               name stays taken until its jobs leave the history.",
+               name stays taken until its jobs leave the history."
+            .into(),
         detail,
         asked: vec![
             ("server", name.clone()),
@@ -1957,7 +1958,8 @@ async fn remove_relay(
         what: "Remove this relay? The hub stops trusting the relay's key and ends its \
                session. The relay takes no more jobs, and can no longer follow or settle jobs \
                under way. To enroll it again, you need a new token and `vk-gitlab join \
-               --replace`.",
+               --replace`."
+            .into(),
         detail,
         asked: vec![("relay", id.clone())],
     };
@@ -2177,9 +2179,11 @@ async fn decide_projects(
                 what: if op == REJECT_PROJECTS {
                     "Reject these approved projects? Their next jobs are refused until an \
                      operator approves them again."
+                        .into()
                 } else {
                     "Forget these approved projects? Their next job waits for approval again, \
                      and is refused until an operator approves them."
+                        .into()
                 },
                 detail,
                 asked,
@@ -2358,15 +2362,18 @@ async fn revoke(
             (KeyOp::Revoke, _) => {
                 "Revoke this API key? The key stops working immediately. Whoever holds it can \
                  no longer reserve or place anything, nor follow or settle its jobs under way."
+                    .into()
             }
             (KeyOp::Remove, 1) => {
                 "Remove this API key, which no longer works? Its client instances are removed \
                  with it, and its name becomes free again. Its jobs stay in the history."
+                    .into()
             }
             (KeyOp::Remove, _) => {
                 "Remove these API keys, which no longer work? Their client instances are \
                  removed with them, and their name becomes free again. Their jobs stay in the \
                  history."
+                    .into()
             }
         },
         detail,

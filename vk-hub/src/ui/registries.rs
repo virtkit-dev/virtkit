@@ -10,7 +10,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use vk_hub_proto::Outcome;
 use vk_hub_proto::registry::{
-    DeleteKind, FlatSetting, GcPolicy, valid_flat_prefix, valid_repository,
+    DeleteKind, FlatSetting, GcPolicy, RepoUsage, valid_flat_prefix, valid_repository,
 };
 
 use super::fleet::FleetSite;
@@ -317,7 +317,7 @@ pub(super) async fn detail(
         Tab::Overview => {
             status(&mut main, &view, now);
             steering(&mut main, &view, &releases, auth);
-            usage(&mut main, &view, auth);
+            usage(&mut main, &view, &namespaces, auth);
             commands_table(&mut main, &view, &commands, now);
         }
         Tab::Access => {
@@ -992,7 +992,8 @@ fn policy_text(gc: GcPolicy) -> String {
     )
 }
 
-/// Confirm deletion of a `repository` or `flat` store and return to the optional `back` tab.
+/// Confirm deletion of a `repository`, a `group` of repositories or a `flat` store and return
+/// to the optional `back` tab.
 pub(super) fn delete_form(
     h: &mut Html,
     v: &RegistryView,
@@ -1046,7 +1047,7 @@ fn no_deletes(h: &mut Html, v: &RegistryView) {
     }
 }
 
-fn usage(h: &mut Html, v: &RegistryView, auth: &Auth) {
+fn usage(h: &mut Html, v: &RegistryView, namespaces: &[NamespaceRow], auth: &Auth) {
     let Some(u) = &v.row.usage else {
         return;
     };
@@ -1104,19 +1105,255 @@ fn usage(h: &mut Html, v: &RegistryView, auth: &Auth) {
         }
         h.raw("</section>");
     }
-    if u.repos.is_empty() {
+    let groups = repo_groups(&u.repos, namespaces);
+    let hidden = u.repos.iter().any(RepoUsage::is_empty);
+    if groups.is_empty() && !hidden {
         return;
     }
-    h.raw("<section><h2>Largest repositories</h2><table class=\"grid\"><thead><tr>")
-        .raw("<th>repository</th><th>tags</th><th>referenced</th>")
+    h.raw("<section><h2>Repositories</h2>");
+    if groups.is_empty() {
+        h.raw("<p class=\"empty\">No repositories with reported tags or data.</p>");
+    } else {
+        h.raw("<div class=\"repo-groups\"><div class=\"head\"><span>Area</span>")
+            .raw("<span>Contents</span><span class=\"num\">Tags</span>")
+            .raw("<span class=\"num\">Referenced</span></div>");
+        for g in &groups {
+            repo_group(h, v, auth, g, deletes);
+        }
+        h.raw("</div>");
+    }
+    if hidden {
+        h.raw("<p class=\"sub\">Empty repositories are hidden.</p>");
+    }
+    if u.repos_truncated {
+        h.raw("<p class=\"sub\">The registry reports only its ")
+            .text(vk_hub_proto::registry::MAX_REPOS.to_string())
+            .raw(" largest repositories.</p>");
+    }
+    if operator {
+        no_deletes(h, v);
+    }
+    h.raw("</section>");
+}
+
+/// A storage area, GitLab instance and project, or the first path component for an unmatched
+/// repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GroupKey {
+    /// The storage area; `None` for a repository no area's path matches.
+    area: Option<String>,
+    /// The area's `{gitlab}` and `{project_id}` values in that order, omitting absent placeholders.
+    /// An unmatched repository uses its first path component.
+    values: Vec<String>,
+}
+
+impl GroupKey {
+    /// The key as a form carries it: `<area>:<value>/<value>…`, the area empty for none.
+    /// Neither an area's name nor a repository name holds `:`, nor a value `/`.
+    fn form_value(&self) -> String {
+        format!(
+            "{}:{}",
+            self.area.as_deref().unwrap_or(""),
+            self.values.join("/")
+        )
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        let (area, values) = value.split_once(':')?;
+        Some(GroupKey {
+            area: (!area.is_empty()).then(|| area.to_string()),
+            values: match values {
+                "" => Vec::new(),
+                v => v.split('/').map(String::from).collect(),
+            },
+        })
+    }
+}
+
+/// One expandable group in the registry Overview.
+struct RepoGroup<'a> {
+    key: GroupKey,
+    /// Area label with the project ID when present, or the first path component for an unmatched
+    /// repository.
+    label: String,
+    /// Shared path through the fixed components, GitLab instance and project before the first
+    /// other placeholder (e.g. `ci-build/gl/14`). File repositories use this path below `files/`.
+    prefix: String,
+    /// The pipelines its repositories belong to, for an area whose path has a pipeline ID.
+    pipelines: Option<std::collections::BTreeSet<&'a str>>,
+    /// Reported repositories in descending size order, excluding confirmed-empty ones.
+    members: Vec<&'a RepoUsage>,
+    tags: u64,
+    bytes: u64,
+}
+
+impl RepoGroup<'_> {
+    /// `37 pipelines` for storage kept by pipeline, else `3 repositories`.
+    fn contents(&self) -> String {
+        let (n, one, many) = match &self.pipelines {
+            Some(pipelines) => (pipelines.len(), "pipeline", "pipelines"),
+            None => (self.members.len(), "repository", "repositories"),
+        };
+        format!("{n} {}", if n == 1 { one } else { many })
+    }
+
+    /// Complete, valid names in descending repository size, up to one command's name and byte limits.
+    fn deletable(&self) -> Vec<&str> {
+        use vk_hub_proto::registry::{MAX_DELETE_BYTES, MAX_DELETE_NAMES};
+        let mut bytes = 0;
+        (self.members.iter())
+            .map(|r| r.name.as_str())
+            .filter(|n| valid_repository(n))
+            .take(MAX_DELETE_NAMES)
+            .take_while(|n| {
+                bytes += n.len();
+                bytes <= MAX_DELETE_BYTES
+            })
+            .collect()
+    }
+}
+
+/// Match file repositories below `files/`. Prefer the most fixed components, then the most
+/// components overall. Unmatched repositories use the first component of their original name.
+fn group_of<'a>(
+    name: &'a str,
+    namespaces: &[NamespaceRow],
+) -> (GroupKey, String, String, Option<&'a str>) {
+    let below = name.strip_prefix("files/").unwrap_or(name);
+    let area = (namespaces.iter())
+        .filter_map(|ns| {
+            let values = crate::store::filled_by(&ns.path, below)?;
+            Some((ns, values))
+        })
+        .max_by_key(|(ns, _)| {
+            let fixed = ns.path.split('/').filter(|c| !c.starts_with('{')).count();
+            (fixed, ns.path.split('/').count())
+        });
+    let Some((ns, values)) = area else {
+        let first = name.split('/').next().unwrap_or(name);
+        let key = GroupKey {
+            area: None,
+            values: vec![first.to_string()],
+        };
+        return (key, first.to_string(), first.to_string(), None);
+    };
+    let value = |p: &str| values.iter().find(|(q, _)| *q == p).map(|(_, v)| *v);
+    let mut label = super::access::label(&ns.name);
+    if let Some(project) = value("{project_id}") {
+        label.push_str(&format!(" · project {project}"));
+    }
+    // The shared prefix ends at the first placeholder outside the group key.
+    let shared = (ns.path.split('/'))
+        .take_while(|c| !c.starts_with('{') || matches!(*c, "{gitlab}" | "{project_id}"))
+        .count();
+    let prefix = below.split('/').take(shared).collect::<Vec<_>>().join("/");
+    let key = GroupKey {
+        area: Some(ns.name.clone()),
+        values: ["{gitlab}", "{project_id}"]
+            .into_iter()
+            .filter_map(|p| value(p).map(String::from))
+            .collect(),
+    };
+    (key, label, prefix, value("{pipeline_id}"))
+}
+
+/// Group all but confirmed-empty repositories by [`group_of`], largest group first.
+fn repo_groups<'a>(repos: &'a [RepoUsage], namespaces: &[NamespaceRow]) -> Vec<RepoGroup<'a>> {
+    let mut groups: Vec<RepoGroup> = Vec::new();
+    for r in repos.iter().filter(|r| !r.is_empty()) {
+        let (key, label, prefix, pipeline) = group_of(&r.name, namespaces);
+        let at = match groups.iter().position(|g| g.key == key) {
+            Some(at) => at,
+            None => {
+                groups.push(RepoGroup {
+                    key,
+                    label,
+                    prefix,
+                    pipelines: None,
+                    members: Vec::new(),
+                    tags: 0,
+                    bytes: 0,
+                });
+                groups.len() - 1
+            }
+        };
+        let g = &mut groups[at];
+        if let Some(pipeline) = pipeline {
+            g.pipelines.get_or_insert_default().insert(pipeline);
+        }
+        g.members.push(r);
+        g.tags = g.tags.saturating_add(r.tags);
+        g.bytes = g.bytes.saturating_add(r.bytes);
+    }
+    groups.sort_by(|a, b| {
+        (b.bytes.cmp(&a.bytes))
+            .then_with(|| a.prefix.cmp(&b.prefix))
+            .then_with(|| a.key.area.cmp(&b.key.area))
+            .then_with(|| a.key.values.cmp(&b.key.values))
+    });
+    groups
+}
+
+/// Repository `name` as its group shows it: its path below the group's `prefix`, a file
+/// repository's marked as such, and `.` for the prefix itself.
+fn member_path(name: &str, prefix: &str) -> String {
+    let files = name.starts_with("files/");
+    // An unmatched file repository's prefix is `files` itself.
+    let below = match name.strip_prefix("files/") {
+        Some(below) if below.starts_with(prefix) && !prefix.is_empty() => below,
+        _ => name,
+    };
+    let rest = match below.strip_prefix(prefix) {
+        Some("") => ".",
+        Some(rest) if prefix.is_empty() => rest,
+        Some(rest) => rest.strip_prefix('/').unwrap_or(below),
+        None => below,
+    };
+    if files {
+        format!("{rest} · files")
+    } else {
+        rest.to_string()
+    }
+}
+
+/// Show group totals in the summary and repositories in the expanded view. When the registry
+/// allows deletes, operators can delete eligible repositories individually or as a group.
+fn repo_group(h: &mut Html, v: &RegistryView, auth: &Auth, g: &RepoGroup, deletes: bool) {
+    h.raw("<details class=\"repos\"><summary><span class=\"name\"><strong>")
+        .node(&g.label)
+        .raw("</strong> <code>")
+        .text(whole(&g.prefix, valid_repository))
+        .raw("</code></span><span>")
+        .text(g.contents())
+        .raw("</span><span class=\"num\">")
+        .text(format!(
+            "{} tag{}",
+            g.tags,
+            if g.tags == 1 { "" } else { "s" }
+        ))
+        .raw("</span><span class=\"num\">")
+        .text(pages::bytes(g.bytes))
+        .raw("</span></summary><div class=\"members\">");
+    let deletable = g.deletable();
+    if deletes && !deletable.is_empty() {
+        let label = match deletable.len() {
+            1 => "Delete 1 repository".to_string(),
+            n => format!("Delete {n} repositories"),
+        };
+        delete_form(h, v, auth, ("group", &g.key.form_value()), &label, None);
+    }
+    h.raw("<table class=\"grid repos\"><thead><tr><th>repository</th>")
+        .raw("<th class=\"num\">tags</th><th class=\"num\">referenced</th>")
         .raw(if deletes { "<th></th>" } else { "" })
         .raw("</tr></thead><tbody>");
-    for r in u.repos.iter().take(50) {
-        h.raw("<tr><td>")
-            .node(&r.name)
-            .raw("</td><td>")
+    for r in &g.members {
+        let name = whole(&r.name, valid_repository);
+        let shown = member_path(&name, &g.prefix);
+        h.raw("<tr><td><code>")
+            .text(shown)
+            .raw("</code></td><td class=\"num\">")
             .text(r.tags.to_string())
-            .raw("</td><td>")
+            .raw("</td><td class=\"num\">")
             .text(pages::bytes(r.bytes));
         if deletes {
             h.raw("</td><td>");
@@ -1127,11 +1364,7 @@ fn usage(h: &mut Html, v: &RegistryView, auth: &Auth) {
         }
         h.raw("</td></tr>");
     }
-    h.raw("</tbody></table>");
-    if operator {
-        no_deletes(h, v);
-    }
-    h.raw("</section>");
+    h.raw("</tbody></table></div></details>");
 }
 
 fn commands_table(h: &mut Html, v: &RegistryView, commands: &[RegistryCommandRow], now: u64) {
@@ -1353,6 +1586,7 @@ async fn delete(
 ) -> Result<Response<Body>> {
     let name = field(form, "name").unwrap_or("").to_string();
     let (what, question, shown) = match field(form, "what") {
+        Some("group") => return delete_group(ui, site, htmx, auth, form, id, name).await,
         Some("repository") => (
             ops::Deletion::Repository { name: name.clone() },
             "Delete this repository? The registry deletes its tags when it runs the command. \
@@ -1382,7 +1616,7 @@ async fn delete(
         path: format!("{DETAIL_PREFIX}{id}/action"),
         back: back.clone(),
         op: "delete".to_string(),
-        what: question,
+        what: question.into(),
         detail,
         asked: vec![
             ("what", field(form, "what").unwrap_or("").to_string()),
@@ -1411,6 +1645,137 @@ async fn delete(
             htmx,
             StatusCode::CONFLICT,
             &format!("Refused: {e:#}."),
+        )),
+    }
+}
+
+/// Bind confirmation to repository names regardless of their report order.
+fn names_digest(names: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    vk_hub_proto::to_hex(&Sha256::digest(sorted.join("\n").as_bytes()))
+}
+
+/// List the group's deletable repositories from the latest report. Refuse confirmation if
+/// the list's membership changes. Issue one command for the confirmed names.
+async fn delete_group(
+    ui: &Ui,
+    site: &FleetSite,
+    htmx: bool,
+    auth: &Auth,
+    form: &[(String, String)],
+    id: &str,
+    key: String,
+) -> Result<Response<Body>> {
+    let Some(wanted) = GroupKey::parse(&key) else {
+        return Ok(message(StatusCode::BAD_REQUEST, "No such action."));
+    };
+    let (hub, registry, looked_up) = (ui.hub.clone(), id.to_string(), wanted);
+    let found = blocking(move || {
+        let Some(row) = hub.db.registry(&registry)? else {
+            return Ok(None);
+        };
+        // The count the registry page shows: the latest as ranked now, not the row's.
+        let (row, _) = hub.db.registry_as_of(&registry, row, crate::now_secs())?;
+        let namespaces = hub.db.namespaces(&registry)?;
+        let Some(usage) = row.usage else {
+            return Ok(Some(None));
+        };
+        let group = repo_groups(&usage.repos, &namespaces)
+            .into_iter()
+            .find(|g| g.key == looked_up)
+            .map(|g| {
+                // A usage an older hub stored may hold names it cut short.
+                let names: Vec<String> = match row.usage_names_whole {
+                    true => g.deletable().into_iter().map(String::from).collect(),
+                    false => Vec::new(),
+                };
+                let kept = usage.repos_truncated || names.len() < g.members.len();
+                (g.label, g.prefix, names, kept)
+            });
+        Ok::<_, anyhow::Error>(Some(group))
+    })
+    .await?;
+    let Some(group) = found else {
+        return Ok(message(StatusCode::NOT_FOUND, "There is no such registry."));
+    };
+    let refused = |why: &str| Ok(actions::refused(htmx, StatusCode::CONFLICT, why));
+    let (label, prefix, members, kept) = match group {
+        None => {
+            return refused("Refused: the registry reports no repository with tags or data there.");
+        }
+        Some((_, _, names, _)) if names.is_empty() => {
+            return refused(
+                "Refused: this group has no complete, valid repository names to delete.",
+            );
+        }
+        Some(group) => group,
+    };
+    let back = format!("{DETAIL_PREFIX}{id}");
+    let count = members.len();
+    let mut detail = Html::new();
+    detail
+        .raw("<p class=\"names\"><strong>")
+        .node(&label)
+        .raw("</strong> <code>")
+        .text(whole(&prefix, valid_repository))
+        .raw("</code></p><ul class=\"names\">");
+    for name in &members {
+        detail.raw("<li><code>").text(name).raw("</code></li>");
+    }
+    detail.raw("</ul>");
+    if kept {
+        detail.raw("<p>Repositories outside that list are kept.</p>");
+    }
+    let what = match count {
+        1 => "Delete this repository? The registry deletes its tags when it runs the command. \
+              A later gc frees the blobs no other repository uses, once their grace period \
+              has passed."
+            .into(),
+        n => format!(
+            "Delete these {n} repositories? The registry deletes their tags when it runs the \
+             command. A later gc frees the blobs no other repository uses, once their grace \
+             period has passed."
+        )
+        .into(),
+    };
+    let ask = actions::Ask {
+        path: format!("{DETAIL_PREFIX}{id}/action"),
+        back: back.clone(),
+        op: "delete".to_string(),
+        what,
+        detail,
+        asked: vec![
+            ("what", "group".to_string()),
+            ("name", key),
+            ("members", names_digest(&members)),
+            ("back", field(form, "back").unwrap_or("").to_string()),
+        ],
+    };
+    if let Some(asked) = actions::ask_first(
+        &site.questions,
+        super::fleet::layout,
+        htmx,
+        auth,
+        form,
+        &ask,
+    )? {
+        return Ok(asked);
+    }
+    let (hub, principal, registry) = (ui.hub.clone(), auth.session.principal(), id.to_string());
+    let what = ops::Deletion::Repositories { names: members };
+    let issued = blocking(move || Ok(ops::delete(&hub, &principal, &registry, what))).await?;
+    match issued {
+        Ok(_) => Ok(see_other(&back)),
+        Err(e) if e.is::<NotEnrolled>() => Ok(message(
+            StatusCode::NOT_FOUND,
+            "There is no such registry: it left the hub, and nothing was deleted.",
+        )),
+        Err(e) => Ok(actions::refused(
+            htmx,
+            StatusCode::CONFLICT,
+            &format!("Refused, nothing was deleted: {e:#}."),
         )),
     }
 }

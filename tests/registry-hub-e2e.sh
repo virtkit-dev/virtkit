@@ -24,8 +24,9 @@
 #    which a hub-triggered gc uses to drop only tags idle past six hours. It prunes the
 #    empty repository directories. The Storage dashboard shows that run.
 # 7. A delete from the hub's web UI, confirmed first: refused where `[hub] allow` lacks delete;
-#    elsewhere a repository goes, not the one below it, and its blob with the next gc; a flat
-#    store's objects go, and the store takes puts again; no empty directory is left.
+#    elsewhere deleting a repository spares its child, and the next gc removes its blob.
+#    A group delete removes its members and spares other repositories. An emptied flat store
+#    accepts puts again. Deletion leaves no empty directories.
 #
 # Run:  DIST=./dist tests/registry-hub-e2e.sh
 # Needs dist/vk-hub and dist/vk-registry from this tree (./build.sh), curl, python3 and jq.
@@ -521,7 +522,7 @@ tiles
 echo "== 7. deleting a repository and a flat store's objects from the hub's web UI =="
 # ui_delete <registry> <what> <name> submits and confirms the UI delete, then prints its HTTP status.
 ui_delete() {
-  local csrf nonce
+  local csrf nonce members
   csrf=$(ui "$UI/registry/$1" | sed -n 's/.*name="_csrf" value="\([0-9a-f]*\)".*/\1/p' | head -n 1)
   [ -n "$csrf" ] || fail "the registry page has no form for an operator"
   ui -o "$WORK/confirm.html" --data-urlencode "_csrf=$csrf" --data-urlencode op=delete \
@@ -529,9 +530,12 @@ ui_delete() {
     fail "posting the delete of $3"
   nonce=$(sed -n 's/.*name="nonce" value="\([0-9a-f]*\)".*/\1/p' "$WORK/confirm.html" | head -n 1)
   [ -n "$nonce" ] || fail "deleting $3 was not asked first"
+  # A group's confirmation is bound to the repositories it lists.
+  members=$(sed -n 's/.*name="members" value="\([0-9a-f]*\)".*/\1/p' "$WORK/confirm.html" | head -n 1)
   curl -s -o "$WORK/deleted.html" -w '%{http_code}' -b "$WORK/cookies" -c "$WORK/cookies" \
     -H "Origin: $UI" --data-urlencode "_csrf=$csrf" --data-urlencode op=delete \
     --data-urlencode "what=$2" --data-urlencode "name=$3" --data-urlencode back= \
+    ${members:+--data-urlencode "members=$members"} \
     --data-urlencode "nonce=$nonce" --data-urlencode confirm=yes "$UI/registry/$1/action"
 }
 # The third registry's [hub] allow lacks delete: the hub refuses, and offers no button.
@@ -583,6 +587,8 @@ push4() {
 }
 push4 '{"e2e":"app"}' e2e-del/app
 push4 '{"e2e":"child"}' e2e-del/app/child
+push4 '{"e2e":"one"}' e2e-grp/one
+push4 '{"e2e":"two"}' e2e-grp/two/x
 # A dry-run gc refreshes the usage shown on the registry page.
 hub registries gc "$id" --dry-run
 listed() { ui "$UI/registry/$id" | grep -q 'name="name" value="e2e-del/app"'; }
@@ -624,6 +630,24 @@ grep -q '"kind": "flat"' "$WORK/store4/hub/deletes.json" ||
 ! grep -q 'delete_' "$WORK/store4/hub/state.json" ||
   fail "the state an older release rewrites holds deletes"
 
+# Deleting the group from the Overview must spare repositories outside it.
+ui "$UI/registry/$id" | grep -q '<code>e2e-grp</code></span><span>2 repositories</span>' ||
+  fail "the registry page does not group e2e-grp's repositories"
+[ "$(ui_delete "$id" group :e2e-grp)" = 303 ] ||
+  fail "deleting the group e2e-grp was refused: $(cat "$WORK/deleted.html")"
+grep -q 'Delete these 2 repositories? The registry deletes their tags when it runs the command.' \
+  "$WORK/confirm.html" && grep -q '<li><code>e2e-grp/two/x</code></li>' "$WORK/confirm.html" ||
+  fail "the group's delete was not asked with its list: $(cat "$WORK/confirm.html")"
+# One command deletes both.
+wait_for 30 deleted "2 repositories e2e-grp/[a-z/]*, e2e-grp/[a-z/]*" ||
+  fail "the hub does not show e2e-grp's repositories deleted"
+for r in e2e-grp/one e2e-grp/two/x; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$REG4_PORT/v2/$r/manifests/v1")
+  [ "$code" = 404 ] || fail "$r:v1 answered $code once its group was deleted"
+done
+curl -sf -o /dev/null "http://127.0.0.1:$REG4_PORT/v2/e2e-del/app/child/manifests/v1" ||
+  fail "deleting the group e2e-grp took a repository outside it"
+
 # The deleted repository's blob goes with the next gc past its grace, and no empty directory
 # is left.
 app_sha=$(printf '%s' '{"e2e":"app"}' | sha256sum | awk '{print $1}')
@@ -638,4 +662,4 @@ curl -sf -o /dev/null "http://127.0.0.1:$REG4_PORT/v2/e2e-del/app/child/manifest
 wait_for 30 eval '[ -z "$(find "$WORK/store4/repos" -mindepth 1 -type d -empty)" ]' ||
   fail "empty directories are left: $(find "$WORK/store4/repos" -mindepth 1 -type d -empty)"
 
-echo "PASS: a registry joins, reports its host's usage and its store, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too, gc leaving no empty directory; the Storage dashboard shows its gc run; the web UI deletes a repository and a flat store's objects once confirmed, only where [hub] allow lists delete"
+echo "PASS: a registry joins, reports its host's usage and its store, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too, gc leaving no empty directory; the Storage dashboard shows its gc run; the web UI groups repositories and deletes a repository, a group of them and a flat store's objects once confirmed, only where [hub] allow lists delete"

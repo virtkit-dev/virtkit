@@ -819,7 +819,8 @@ pub(super) async fn action(
                 op: "remove".to_string(),
                 what: "Remove this storage area? After removal, new tokens grant no access \
                        through it. Existing tokens keep their access until they expire. \
-                       Stored data stays on the registry.",
+                       Stored data stays on the registry."
+                    .into(),
                 detail,
                 asked: vec![("name", name.clone()), ("revision", revision.clone())],
             };

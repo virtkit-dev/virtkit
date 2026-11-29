@@ -513,6 +513,66 @@ fn may_meet(a: &str, b: &str) -> bool {
         })
 }
 
+/// Match an area template against the leading components of a repository name. Fixed
+/// components match exactly. Each placeholder must match its format and any earlier value.
+/// Return distinct placeholders in template order with their values, or `None` on mismatch.
+pub fn filled_by<'p, 'n>(path: &'p str, name: &'n str) -> Option<Vec<(&'p str, &'n str)>> {
+    let mut parts = name.split('/');
+    let mut values: Vec<(&'p str, &'n str)> = Vec::new();
+    for component in path.split('/') {
+        let part = parts.next()?;
+        if !PLACEHOLDERS.contains(&component) {
+            if component != part {
+                return None;
+            }
+            continue;
+        }
+        if !renders(component, part) {
+            return None;
+        }
+        match values.iter().find(|(p, _)| *p == component) {
+            Some((_, v)) if *v != part => return None,
+            Some(_) => {}
+            None => values.push((component, part)),
+        }
+    }
+    Some(values)
+}
+
+/// Whether `value` has the format [`render`] uses for `placeholder`.
+fn renders(placeholder: &str, value: &str) -> bool {
+    let decimal = |v: &str| v.parse::<u64>().is_ok_and(|n| n.to_string() == v);
+    match placeholder {
+        "{gitlab}" => super::gitlabs::valid_gitlab_name(value),
+        "{project_id}" => decimal(value),
+        "{pipeline_id}" => decimal(value) && value != "0",
+        "{protection}" => value == "protected" || value == "unprotected",
+        "{scope}" => value == SHARED_SCOPE || ref_scope(value),
+        _ => false,
+    }
+}
+
+/// Whether `value` has the shape [`scope`] gives a ref of its own: `ref-`, a slug of up to
+/// [`SCOPE_SLUG`] lowercase letters and digits in `-`-separated runs, `-` and [`SCOPE_HASH`]
+/// lowercase hex digits.
+fn ref_scope(value: &str) -> bool {
+    let Some((slug, hash)) = value
+        .strip_prefix("ref-")
+        .and_then(|rest| rest.rsplit_once('-'))
+    else {
+        return false;
+    };
+    let lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    hash.len() == SCOPE_HASH
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && (1..=SCOPE_SLUG).contains(&slug.len())
+        && slug
+            .split('-')
+            .all(|run| !run.is_empty() && run.bytes().all(lower_alnum))
+}
+
 /// Whether `placeholder` may fill as the fixed component `fixed` for some job; it errs toward
 /// yes: any value of the placeholder's shape counts.
 fn may_fill(placeholder: &str, fixed: &str) -> bool {
@@ -1231,6 +1291,50 @@ mod tests {
             ))
         );
         assert_eq!(render(&n, &on_ref("main", None)), None);
+    }
+
+    /// Rendered paths match, malformed values fail, and repeated placeholders must agree.
+    #[test]
+    fn a_repository_matches_the_paths_jobs_fill() {
+        let only = vec!["**".to_string()];
+        let path = "p/{gitlab}/{project_id}/{scope}/{pipeline_id}";
+        let n = NamespaceRow {
+            isolate: only.clone(),
+            ..ns("n", path, &["rwl:own project"], None)
+        };
+        for git_ref in ["main", "é/€", &"Ab-".repeat(40), "release/1.2_RC"] {
+            let c = on_ref(git_ref, Some(RefType::Branch));
+            let name = format!("{}/cache", render(&n, &c).unwrap());
+            let values = filled_by(path, &name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(values[0], ("{gitlab}", "gl"));
+            assert_eq!(values[1], ("{project_id}", "42"));
+            assert_eq!(values[2].1, scope(&only, &c).unwrap());
+            assert_eq!(values[3], ("{pipeline_id}", "7"));
+        }
+        let hash = "0".repeat(SCOPE_HASH);
+        assert!(filled_by(path, "p/gl/42/all/9").is_some());
+        for bad in [
+            "p/gl/42/all/0".to_string(),
+            "p/gl/42/all/07".into(),
+            "p/gl/042/all/7".into(),
+            "p/gl/42/all".into(),
+            "q/gl/42/all/7".into(),
+            "p/GL/42/all/7".into(),
+            "p/gl/42/ref-anything/7".into(),
+            format!("p/gl/42/ref--{hash}/7"),
+            format!("p/gl/42/ref-a--b-{hash}/7"),
+            format!("p/gl/42/ref-Main-{hash}/7"),
+            format!("p/gl/42/ref-{}-{hash}/7", "a".repeat(SCOPE_SLUG + 1)),
+            format!("p/gl/42/ref-main-{}/7", "0".repeat(SCOPE_HASH - 1)),
+        ] {
+            assert!(filled_by(path, &bad).is_none(), "{bad}");
+        }
+        let twice = "{project_id}/x/{project_id}";
+        assert_eq!(
+            filled_by(twice, "4/x/4/y"),
+            Some(vec![("{project_id}", "4")])
+        );
+        assert!(filled_by(twice, "4/x/5").is_none());
     }
 
     #[test]

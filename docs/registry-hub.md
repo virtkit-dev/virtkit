@@ -252,8 +252,8 @@ db is as of the import: users, keys and captions created on the hub since are no
 ## On the hub
 
 - Open **Fleet → Storage** and select a registry. Its **Overview** shows connection state,
-  version, disk space, active connections and uploads, usage for the largest repositories and
-  individual flat stores, the last gc report and commands. Operators can change the gc
+  version, disk space, active connections and uploads, the last gc report and commands. It lists
+  usage by flat store and groups the largest repositories by storage area and project. Operators can change the gc
   schedule and windows, read-only mode and flat stores there.
 - `vk-hub registries` (the list), `vk-hub registries show|remove`, `vk-hub registries
   read-only|gc-schedule|flat|gc|update`.
@@ -426,10 +426,20 @@ repository path and checks that every entry in its tags, manifests and blobs dir
 regular file before removing any.
 
 `vk-hub registries delete <id> --flat <prefix>` empties the flat store at `files/<prefix>`
-and keeps its binding. The registry page asks operators to confirm the full repository name
-or flat-store prefix before issuing the command. *Largest repositories* and *Flat stores*
-show delete buttons when the ranked count includes names preserved in full. *Job access*
-offers deletion for a reported flat store at the area's exact prefix.
+and keeps its binding. The registry page asks operators to confirm deletes from *Flat stores*,
+*Repositories*, or a flat store's *Job access* row. Job access offers deletion for a reported
+store at the area's exact prefix. The overview shows delete buttons only for complete, valid
+names in the ranked count. A count with totals alone provides no names to delete.
+
+The hub groups repositories by storage area and by GitLab instance and project when the
+area's path template contains those placeholders. It checks placeholder formats and strips
+`files/` before matching file repositories against the template. If several areas match,
+prefer the most fixed components, then the most components overall. Unmatched repositories
+are grouped by the first component of the original name. A group delete lists the full names
+that fit in one command. Changing that list requires fresh confirmation.
+The registry reports up to its 256 largest repositories with tags or data and indicates when
+there are more. After upgrading an older hub, wait for a fresh report before deleting from
+the overview.
 
 The registry must advertise delete support and list `delete` in `[hub] allow`. The hub
 refuses to issue a delete otherwise and withholds pending deletes from older registries

@@ -1312,9 +1312,14 @@ fn usage_of(s: &crate::StoreStats, flat: Vec<crate::flat::AreaUsage>) -> Usage {
             name: r.name.clone(),
             tags: r.tags as u64,
             bytes: r.logical_bytes,
+            manifests: Some(r.manifests as u64),
+            blobs: Some(r.members as u64),
         })
+        // Empty repositories must not displace entries in the size ranking.
+        .filter(|r: &vk_hub_proto::registry::RepoUsage| !r.is_empty())
         .collect();
     repos.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    let repos_truncated = repos.len() > vk_hub_proto::registry::MAX_REPOS;
     repos.truncate(vk_hub_proto::registry::MAX_REPOS);
     let areas = flat.len();
     let mut flat: Vec<_> = flat
@@ -1347,6 +1352,7 @@ fn usage_of(s: &crate::StoreStats, flat: Vec<crate::flat::AreaUsage>) -> Usage {
         tags: s.total_tags as u64,
         manifests: s.total_manifests as u64,
         repos,
+        repos_truncated,
         flat,
         flat_unreadable,
         flat_more,
@@ -1771,6 +1777,50 @@ mod tests {
             ..delete
         };
         assert_eq!(link.command(again).unwrap().outcome, Outcome::Accepted);
+    }
+
+    /// What an untagged repository holds is reported, empty ones are not, and a list cut
+    /// short says so.
+    #[test]
+    fn usage_lists_what_each_repository_holds() {
+        use vk_hub_proto::registry::MAX_REPOS;
+        let repo = |name: &str, tags, manifests, members| crate::RepoStat {
+            name: name.into(),
+            tags,
+            manifests,
+            members,
+            ..crate::RepoStat::default()
+        };
+        let stats = crate::StoreStats {
+            repos: vec![repo("a", 0, 1, 2), repo("b", 1, 1, 1)],
+            ..crate::StoreStats::default()
+        };
+        let u = usage_of(&stats, Vec::new());
+        assert!(!u.repos_truncated);
+        let a = u.repos.iter().find(|r| r.name == "a").unwrap();
+        assert_eq!((a.tags, a.manifests, a.blobs), (0, Some(1), Some(2)));
+        assert!(!a.is_empty());
+        // Empty repositories are left out before the cut, so they never push one out.
+        let stats = crate::StoreStats {
+            repos: (0..MAX_REPOS)
+                .map(|i| repo(&format!("e{i}"), 0, 0, 0))
+                .chain([repo("kept", 0, 1, 0)])
+                .collect(),
+            ..crate::StoreStats::default()
+        };
+        let u = usage_of(&stats, Vec::new());
+        assert!(!u.repos_truncated);
+        assert_eq!(u.repos.len(), 1);
+        assert_eq!(u.repos[0].name, "kept");
+        let stats = crate::StoreStats {
+            repos: (0..=MAX_REPOS)
+                .map(|i| repo(&format!("r{i}"), 1, 0, 0))
+                .collect(),
+            ..crate::StoreStats::default()
+        };
+        let u = usage_of(&stats, Vec::new());
+        assert!(u.repos_truncated);
+        assert_eq!(u.repos.len(), MAX_REPOS);
     }
 
     #[test]

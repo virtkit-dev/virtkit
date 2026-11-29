@@ -306,9 +306,11 @@ pub(super) async fn action(
             what: if role.is_some() {
                 "Lower this grant? Sessions with more rights than the new grant allows end \
                  immediately."
+                    .into()
             } else {
                 "Revoke this grant? People it admits can no longer use it to sign in. Their \
                  sessions with more rights than a new sign-in would get end immediately."
+                    .into()
             },
             detail,
             asked,

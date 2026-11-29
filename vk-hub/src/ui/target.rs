@@ -234,7 +234,8 @@ pub(super) async fn action(
             op: op.clone(),
             what: "Make this release the target? A rollout updates the nodes running an older \
                    version, one at a time, and nodes that fall behind later are updated on \
-                   their own.",
+                   their own."
+                .into(),
             detail,
             asked: vec![("release", release.clone())],
         };

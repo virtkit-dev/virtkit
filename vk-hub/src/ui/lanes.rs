@@ -1347,7 +1347,8 @@ pub(super) async fn action(
         back: PATH.to_owned(),
         op: op.clone(),
         what: "Change the capacity policy? Queued jobs it no longer allows wait, and \
-               waiting requests may be refused.",
+               waiting requests may be refused."
+            .into(),
         detail,
         asked: vec![
             ("expected", expected.clone()),

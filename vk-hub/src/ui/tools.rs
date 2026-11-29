@@ -1144,7 +1144,8 @@ pub(super) async fn remove(
         back: detail_path(sha256),
         op: "remove".into(),
         what: "Remove these CI tools from the hub? Nodes keep the tools they installed, but no \
-               node can build them again until they are added anew.",
+               node can build them again until they are added anew."
+            .into(),
         detail,
         asked: Vec::new(),
     };

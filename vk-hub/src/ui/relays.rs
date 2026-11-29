@@ -522,7 +522,8 @@ async fn remove_runner(
         back: back(&relay),
         op: REMOVE_RUNNER.to_string(),
         what: "Remove this runner? It stops taking new jobs and is removed after its running \
-               jobs end. It stays in GitLab; delete it there.",
+               jobs end. It stays in GitLab; delete it there."
+            .into(),
         detail,
         asked: vec![
             ("name", name.clone()),

@@ -448,7 +448,7 @@ pub(super) async fn update(
         path: peer.action.clone(),
         back: back.clone(),
         op: "update".to_string(),
-        what: kind.question,
+        what: kind.question.into(),
         detail: detail(kind, &peer, &release),
         asked: vec![
             ("release", release.sha256.clone()),

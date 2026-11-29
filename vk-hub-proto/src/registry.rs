@@ -386,9 +386,13 @@ pub struct Usage {
     pub referenced_bytes: u64,
     pub tags: u64,
     pub manifests: u64,
-    /// The largest repositories, at most [`MAX_REPOS`], by referenced size.
+    /// The largest repositories holding anything, at most [`MAX_REPOS`], by referenced size.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<RepoUsage>,
+    /// Whether the store holds such repositories beyond those in `repos`. Older registries omit
+    /// this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repos_truncated: bool,
     /// Usage by flat store prefix, the config's and the hub's, excluded from the totals above.
     /// At most [`MAX_NAMES`] entries. Older registries omit this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -425,6 +429,7 @@ impl Usage {
         if let Some(ms) = self.at_ms {
             self.at = ms / 1000;
         }
+        self.repos_truncated |= self.repos.len() > MAX_REPOS;
         self.repos.truncate(MAX_REPOS);
         for r in &mut self.repos {
             r.name = shown(&r.name, valid_repository);
@@ -452,6 +457,20 @@ pub struct RepoUsage {
     pub tags: u64,
     /// The bytes its tags reference, uncompressed and counted once.
     pub bytes: u64,
+    /// Manifest count, including untagged manifests. An untagged repository can retain manifests
+    /// and blobs until gc. Older registries omit both counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifests: Option<u64>,
+    /// Blobs recorded as belonging to this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blobs: Option<u64>,
+}
+
+impl RepoUsage {
+    /// Older registries omit manifest and blob counts. Only explicit zeroes establish emptiness.
+    pub fn is_empty(&self) -> bool {
+        self.tags == 0 && self.bytes == 0 && self.manifests == Some(0) && self.blobs == Some(0)
+    }
 }
 
 /// What a registry applied and what it is doing.
@@ -1179,16 +1198,28 @@ mod tests {
                 referenced_bytes: 40,
                 tags: 3,
                 manifests: 4,
-                repos: vec![RepoUsage {
-                    name: "r".into(),
-                    tags: 3,
-                    bytes: 40,
-                }],
+                repos: vec![
+                    RepoUsage {
+                        name: "r".into(),
+                        tags: 3,
+                        bytes: 40,
+                        manifests: None,
+                        blobs: None,
+                    },
+                    RepoUsage {
+                        name: "u".into(),
+                        tags: 0,
+                        bytes: 0,
+                        manifests: Some(1),
+                        blobs: Some(0),
+                    },
+                ],
+                repos_truncated: true,
                 flat: vec![],
                 flat_unreadable: None,
                 flat_more: false,
             }),
-            r#"{"type":"usage","at":7,"blobs":5,"stored_bytes":50,"referenced_bytes":40,"tags":3,"manifests":4,"repos":[{"name":"r","tags":3,"bytes":40}]}"#,
+            r#"{"type":"usage","at":7,"blobs":5,"stored_bytes":50,"referenced_bytes":40,"tags":3,"manifests":4,"repos":[{"name":"r","tags":3,"bytes":40},{"name":"u","tags":0,"bytes":0,"manifests":1,"blobs":0}],"repos_truncated":true}"#,
         );
         pinned(
             &RegistryMsg::Usage(Usage {
@@ -1536,6 +1567,7 @@ mod tests {
             name: "r\u{1b}".into(),
             tags: 1,
             bytes: 2,
+            ..RepoUsage::default()
         };
         let flat = FlatUsage {
             prefix: "f\u{1b}".into(),
@@ -1547,6 +1579,7 @@ mod tests {
             ..Usage::default()
         };
         u.make_display_safe();
+        assert!(u.repos_truncated);
         assert_eq!(u.repos.len(), MAX_REPOS);
         assert!(u.repos.iter().all(|r| r.name == "r…"));
         assert_eq!(u.flat.len(), MAX_NAMES);
@@ -1609,6 +1642,27 @@ mod tests {
             },
         });
         assert!(serde_json::to_vec(&command).unwrap().len() < crate::MAX_MESSAGE);
+    }
+
+    /// A repository is empty only when reported so: counts an older registry left out are
+    /// unknown, not zero.
+    #[test]
+    fn a_repository_is_empty_only_when_reported_so() {
+        let older: RepoUsage = serde_json::from_str(r#"{"name":"r","tags":0,"bytes":0}"#).unwrap();
+        assert!(!older.is_empty());
+        let empty = RepoUsage {
+            manifests: Some(0),
+            blobs: Some(0),
+            ..older.clone()
+        };
+        assert!(empty.is_empty());
+        assert!(
+            !RepoUsage {
+                blobs: Some(1),
+                ..empty
+            }
+            .is_empty()
+        );
     }
 
     #[test]

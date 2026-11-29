@@ -1212,7 +1212,8 @@ pub(super) async fn action(
         back: PATH.to_string(),
         op: PURGE.into(),
         what: "Purge this node's usage history? Its usage leaves the fleet's and its pools' \
-               figures over every range, for good.",
+               figures over every range, for good."
+            .into(),
         detail,
         asked: vec![("node", node.clone())],
     };
