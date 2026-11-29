@@ -263,6 +263,12 @@ echo "== a Prometheus scrapes the hub and evaluates the Grafana dashboard =="
 hub nodes pools "$n1" e2e-mon >/dev/null || fail "could not put n1 in a pool"
 (umask 022 && printf '%s' "$mkey" >"$FLEET/prometheus/key")
 ctl prometheus start
+# The image declares USER nobody and ships BusyBox's setpriv, which cannot switch users.
+prom_uid() { "$VK" exec "$RUN" --service prometheus -- sh -c \
+  'awk "/^Uid:/ { print \$2 }" /proc/$(pidof prometheus)/status' </dev/null; }
+wait_for 60 prom_uid >/dev/null || fail "Prometheus did not start"
+uid=$(prom_uid)
+[ "$uid" = 65534 ] || fail "Prometheus runs as uid $uid, not nobody"
 # prom <path> [<query>]: Prometheus' JSON answer at /api/v1/<path>, the query posted.
 prom() {
   "$VK" exec "$RUN" --service prometheus -- wget -qO- \

@@ -132,6 +132,7 @@ use anyhow::{Context, Result, bail};
 use log::{info, warn};
 
 use vk_core::addr::SocketAddr;
+use vk_core::exec::server::{ResolvedUser, drop_to, resolve_user};
 use vk_core::runcfg::{ImageInit, RunConfig};
 
 use crate::tools::{SharedRunner, ToolsScan};
@@ -982,8 +983,9 @@ fn exec_first(candidates: &[Vec<String>]) -> ! {
 /// any compose override), exec'd — NOT forked as `VIRTKIT_MODE=service` does — so an
 /// entrypoint that sets the machine up and then execs systemd hands PID 1 straight on.
 /// Service mode cannot do that: systemd refuses to run anywhere but PID 1, which the agent
-/// holds there. It runs as the image's `USER`, as service mode's `wrap_user` does, so one
-/// image does not change hands between the two boot axes. An entrypoint that execs an init
+/// holds there. The entrypoint keeps root unless the image's passwd lists the `USER` and its
+/// `setpriv` can switch to those IDs. In service mode, [`service_user`] and the child enforce
+/// `USER` even without `setpriv`. An entrypoint that execs an init
 /// still needs root, and an image declaring otherwise is broken under `docker run` too. A
 /// host share carries no id map, so a non-root uid cannot create files in one.
 ///
@@ -3562,7 +3564,7 @@ fn maybe_ssh_agent(cmdline: &HashMap<String, String>) {
 fn run_service(cmdline: &HashMap<String, String>, config: Option<&RunConfig>) -> Result<()> {
     let cfg = config.cloned().unwrap_or_default();
     let argv = service_argv(&cfg, Path::new("/sbin/init").exists());
-    let argv = wrap_user(argv, &cfg.user);
+    let user = service_user(&cfg.user);
     chdir_workdir(&cfg);
     info!(
         "vk-agent init: service as {}: {:?}",
@@ -3578,7 +3580,7 @@ fn run_service(cmdline: &HashMap<String, String>, config: Option<&RunConfig>) ->
     // handler, so `vk-agent poweroff` reports success but the hold, and every process in the
     // guest, lasts until host teardown.
     if cmdline.get("VIRTKIT_DEBUG").map(String::as_str) == Some("1") {
-        match fork_exec_wait(&argv) {
+        match fork_exec_wait(&argv, &user) {
             Ok(code) => {
                 warn!("vk-agent init: service exited rc={code} — holding (VIRTKIT_DEBUG)")
             }
@@ -3590,7 +3592,7 @@ fn run_service(cmdline: &HashMap<String, String>, config: Option<&RunConfig>) ->
     }
 
     // Fork the service as a child — the agent (PID 1) stays to reap orphans.
-    let service_pid = fork_exec(&argv)?;
+    let service_pid = fork_exec(&argv, &user)?;
     info!("vk-agent init: service pid {service_pid}");
     SERVICE_PID.store(service_pid, std::sync::atomic::Ordering::Relaxed);
 
@@ -3774,18 +3776,24 @@ fn chdir_workdir(cfg: &RunConfig) {
     }
 }
 
-/// Wrap argv to drop to `user` via setpriv (when non-root and setpriv is present).
-fn wrap_user(argv: Vec<String>, user: &str) -> Vec<String> {
-    if !user.is_empty() && user != "root" && which("setpriv") {
-        setpriv_wrap(argv, user, user)
-    } else {
-        argv
+/// The parent's resolution result, including the diagnostic the child can write after fork.
+type ServiceUser = std::result::Result<Option<ResolvedUser>, String>;
+
+/// Resolve the image's `USER` or compose `user:` override as for a served command, including
+/// an explicit group. An empty value or `root` keeps the current credentials. The child drops
+/// privileges without `setpriv`. An unresolved name fails startup as in `docker run`, leaving
+/// PID 1 to power off or hold the guest in debug mode.
+fn service_user(user: &str) -> ServiceUser {
+    if user.is_empty() || user == "root" {
+        return Ok(None);
     }
+    resolve_user(user)
+        .map(Some)
+        .map_err(|e| format!("vk-agent init: user {user} does not resolve: {e}"))
 }
 
-/// `argv` under `setpriv`, dropping to `reuid`/`regid` — the drop service mode and the
-/// entrypoint axis share. Either may be a name or a number, as `setpriv` takes both; the
-/// caller decides whether the drop is possible at all.
+/// Hand PID 1 to the entrypoint through `setpriv`. The caller verifies the drop and supplies
+/// numeric IDs from the image's passwd.
 fn setpriv_wrap(argv: Vec<String>, reuid: &str, regid: &str) -> Vec<String> {
     let mut v: Vec<String> = [
         "setpriv",
@@ -3801,6 +3809,34 @@ fn setpriv_wrap(argv: Vec<String>, reuid: &str, regid: &str) -> Vec<String> {
     .collect();
     v.extend(argv);
     v
+}
+
+/// Apply the service credentials in the child before calling [`exec_argv`]. A lookup or
+/// credential error exits 126 to prevent the command from running as root. Preparing argv
+/// and reporting a failed drop can allocate after fork.
+fn exec_as(argv: &[String], user: &ServiceUser) -> ! {
+    match user {
+        Ok(None) => {}
+        Ok(Some(user)) => {
+            if let Err(e) = drop_to(user) {
+                eprintln!(
+                    "vk-agent init: cannot become {}:{}: {e}",
+                    user.uid, user.gid
+                );
+                // SAFETY: _exit(2) ends the child without running the parent's destructors.
+                unsafe { libc::_exit(126) };
+            }
+        }
+        Err(msg) => {
+            // SAFETY: write(2) and _exit(2) are async-signal-safe after fork in a multithreaded test.
+            unsafe {
+                libc::write(2, msg.as_ptr().cast(), msg.len());
+                libc::write(2, c"\n".as_ptr().cast(), 1);
+                libc::_exit(126);
+            }
+        }
+    }
+    exec_argv(argv)
 }
 
 /// execvp(argv) — replaces this process (PATH-searched). Never returns on success.
@@ -3878,27 +3914,29 @@ fn fork_agent(args: &[String]) -> Result<libc::pid_t> {
 }
 
 /// fork() + exec `argv`; return the child pid in the parent without waiting.
-fn fork_exec(argv: &[String]) -> Result<libc::pid_t> {
-    // SAFETY: fork in a sync, single-threaded PID 1 (no tokio runtime here); the
-    // child only calls exec_argv before touching anything else.
+fn fork_exec(argv: &[String], user: &ServiceUser) -> Result<libc::pid_t> {
+    // SAFETY: PID 1 is single-threaded here (no Tokio runtime), so the child can allocate
+    // while preparing argv or reporting a failed credential change or exec.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         bail!("fork failed: {}", io::Error::last_os_error());
     }
     if pid == 0 {
-        exec_argv(argv); // never returns
+        exec_as(argv, user); // never returns
     }
     Ok(pid)
 }
 
-/// fork + exec `argv`, wait for it, return its exit code (service debug path).
-fn fork_exec_wait(argv: &[String]) -> Result<i32> {
+/// Run the debug-mode service as `user` and wait for its exit status.
+fn fork_exec_wait(argv: &[String], user: &ServiceUser) -> Result<i32> {
+    // SAFETY: as in `fork_exec`. Multithreaded tests must pass a resolution error so the
+    // child takes the async-signal-safe error path.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         bail!("fork failed: {}", io::Error::last_os_error());
     }
     if pid == 0 {
-        exec_argv(argv);
+        exec_as(argv, user);
     }
     loop {
         let mut status: libc::c_int = 0;
@@ -4881,13 +4919,19 @@ mod tests {
     }
 
     #[test]
-    fn service_user_wrapping() {
-        // root / empty -> argv unchanged
-        assert_eq!(
-            wrap_user(vec!["redis-server".into()], "root"),
-            vec!["redis-server".to_string()]
-        );
-        assert_eq!(wrap_user(vec!["x".into()], ""), vec!["x".to_string()]);
+    fn service_user_resolves_the_images_user() {
+        assert!(service_user("").unwrap().is_none());
+        assert!(service_user("root").unwrap().is_none());
+        // A numeric uid needs no passwd entry. An explicit group sets the gid.
+        let u = service_user("4321:765").unwrap().unwrap();
+        assert_eq!((u.uid, u.gid, u.groups), (4321, 765, vec![765]));
+        assert!(service_user("no-such-user-in-this-image").is_err());
+    }
+
+    #[test]
+    fn a_service_whose_user_does_not_resolve_exits_126() {
+        let user = service_user("no-such-user-in-this-image");
+        assert_eq!(fork_exec_wait(&["true".to_string()], &user).unwrap(), 126);
     }
 
     #[test]

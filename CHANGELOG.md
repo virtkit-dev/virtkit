@@ -40,6 +40,14 @@ All notable changes to virtkit will be documented in this file.
   job storage or node job limits. A job that reaches its placement deadline gives it in its
   error.
 
+### Fixed
+
+- Compose services run as their configured `USER`, including `user:group`. Images without
+  `setpriv` previously ran services as root. With `setpriv` present, a `user:group` value or
+  a BusyBox `setpriv` without user-switching support (as in `prom/prometheus`) could prevent
+  startup. Set `user: root` for services that relied on root access, for example to write to
+  a host share. An unknown user or group name prevents the service from starting.
+
 ## [0.118.3] - 2026-11-29
 
 ### Changed

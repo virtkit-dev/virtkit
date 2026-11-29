@@ -176,8 +176,6 @@ scrape_configs:
 EOF
   echo "  prometheus:"
   echo "    image: docker.io/prom/prometheus:v3.5.0"
-  # As root: the image's busybox setpriv cannot drop to its USER.
-  echo "    user: root"
   echo "    volumes:"
   echo "      - ./prometheus:/etc/prometheus:ro"
   echo "    x-virtkit: {mem: 512M}"
