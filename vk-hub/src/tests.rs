@@ -993,10 +993,22 @@ async fn every_heartbeat_counts_toward_usage_until_the_node_is_removed() {
         };
         send(&mut ws, &NodeMsg::Heartbeat(heartbeat)).await;
     }
-    eventually(|| hub.usage.samples(&node_id, std::time::Instant::now()).len() == 3).await;
+    eventually(|| {
+        hub.usage
+            .samples(
+                &crate::usage::Source::node(&node_id),
+                std::time::Instant::now(),
+            )
+            .len()
+            == 3
+    })
+    .await;
     let mem: Vec<_> = (hub
         .usage
-        .samples(&node_id, std::time::Instant::now())
+        .samples(
+            &crate::usage::Source::node(&node_id),
+            std::time::Instant::now(),
+        )
         .iter())
     .map(|s| s.mem_available_mib)
     .collect();
@@ -1015,7 +1027,10 @@ async fn every_heartbeat_counts_toward_usage_until_the_node_is_removed() {
     hub.revoke(&node_id);
     assert!(
         hub.usage
-            .samples(&node_id, std::time::Instant::now())
+            .samples(
+                &crate::usage::Source::node(&node_id),
+                std::time::Instant::now()
+            )
             .is_empty()
     );
 }

@@ -81,7 +81,7 @@ fn minutes(history: &History, node: &str, from: u32, to: u32) -> Vec<(u32, Bucke
 fn a_sample_across_a_minute_is_shared_in_proportion() {
     let (history, batches) = history(8);
     // 15 s ending 5 s into the second minute: 10 s in the first.
-    history.add("n", &sample(15), T0 + MINUTE_MS + 5000);
+    history.add(&Source::node("n"), &sample(15), T0 + MINUTE_MS + 5000);
     history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);
     let [(0, first), (1, second)] = &minutes(&history, "n", 0, 3)[..] else {
@@ -131,13 +131,13 @@ fn a_sample_without_rates_or_reaching_a_closed_minute_counts_only_after_it() {
     let mut first = sample(5);
     first.joined = false;
     first.span = Duration::ZERO;
-    history.add("n", &first, T0 + 5000);
-    history.add("n", &sample(10), T0 + 15_000);
+    history.add(&Source::node("n"), &first, T0 + 5000);
+    history.add(&Source::node("n"), &sample(10), T0 + 15_000);
     // Its first 5 s fall before the history started.
-    history.add("m", &sample(10), T0 + 5000);
+    history.add(&Source::node("m"), &sample(10), T0 + 5000);
     history.close(T0 + MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     // Arrives after the first minute closed: only its part in the second counts.
-    history.add("n", &sample(10), T0 + MINUTE_MS + 4000);
+    history.add(&Source::node("n"), &sample(10), T0 + MINUTE_MS + 4000);
     history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);
     let covered = |node| -> Vec<(u32, u64)> {
@@ -155,11 +155,11 @@ fn samples_arriving_together_follow_on_from_each_other() {
     let (history, batches) = history(8);
     // Taken 5 s apart by the node, received together just before the minute's end, then one
     // received on time.
-    history.add("n", &sample(5), T0 + 55_000);
-    history.add("n", &sample(5), T0 + 55_000);
-    history.add("n", &sample(5), T0 + 65_000);
+    history.add(&Source::node("n"), &sample(5), T0 + 55_000);
+    history.add(&Source::node("n"), &sample(5), T0 + 55_000);
+    history.add(&Source::node("n"), &sample(5), T0 + 65_000);
     // Long after: placed before its receipt again.
-    history.add("n", &sample(5), T0 + 90_000);
+    history.add(&Source::node("n"), &sample(5), T0 + 90_000);
     history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);
     let covered: Vec<(u32, u64)> = minutes(&history, "n", 0, 3)
@@ -175,7 +175,7 @@ fn a_sample_split_at_a_minute_keeps_its_whole_volume() {
     // One read in 4 s, 2 s on each side of the minute.
     let mut one = sample(4);
     one.disks[0].reads_per_s = 0.25;
-    history.add("n", &one, T0 + MINUTE_MS + 2000);
+    history.add(&Source::node("n"), &one, T0 + MINUTE_MS + 2000);
     history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);
     let reads: Vec<u64> = minutes(&history, "n", 0, 3)
@@ -189,8 +189,8 @@ fn a_sample_split_at_a_minute_keeps_its_whole_volume() {
 fn each_closed_minute_is_one_batch_of_every_node() {
     let (history, batches) = history(8);
     for at in [20_000, 40_000, 60_000, 80_000] {
-        history.add("a", &sample(20), T0 + at);
-        history.add("b", &sample(20), T0 + at);
+        history.add(&Source::node("a"), &sample(20), T0 + at);
+        history.add(&Source::node("b"), &sample(20), T0 + at);
     }
     // The second minute is not closed yet.
     history.close(T0 + MINUTE_MS + GRACE.as_millis() as u64, GRACE);
@@ -199,7 +199,7 @@ fn each_closed_minute_is_one_batch_of_every_node() {
         panic!("{queued:?}");
     };
     assert_eq!(batch.minute, minute_of(T0));
-    let mut ids: Vec<&str> = batch.rows.iter().map(|(id, _)| id.as_str()).collect();
+    let mut ids: Vec<&str> = batch.rows.iter().map(|(s, _)| s.id.as_str()).collect();
     ids.sort();
     assert_eq!(ids, ["a", "b"]);
     assert!(
@@ -221,11 +221,15 @@ fn each_closed_minute_is_one_batch_of_every_node() {
 fn a_full_queue_drops_a_minute_as_a_gap() {
     let (history, batches) = history(1);
     for minute in 0..3 {
-        history.add("n", &sample(20), T0 + minute * MINUTE_MS + 30_000);
+        history.add(
+            &Source::node("n"),
+            &sample(20),
+            T0 + minute * MINUTE_MS + 30_000,
+        );
         history.close(T0 + (minute + 1) * MINUTE_MS + 20_000, GRACE);
     }
     drain(&history, &batches);
-    history.add("n", &sample(20), T0 + 3 * MINUTE_MS + 30_000);
+    history.add(&Source::node("n"), &sample(20), T0 + 3 * MINUTE_MS + 30_000);
     history.close(T0 + 4 * MINUTE_MS + 20_000, GRACE);
     drain(&history, &batches);
     let kept: Vec<u32> = minutes(&history, "n", 0, 4)
@@ -241,7 +245,7 @@ fn minutes_are_kept_two_days() {
     let t0 = minute_of(T0);
     let row = |minute| Batch {
         minute,
-        rows: vec![("n".to_string(), Bucket::default())],
+        rows: vec![(Source::node("n"), Bucket::default())],
         ..Batch::default()
     };
     store.write(&row(t0)).unwrap();
@@ -328,8 +332,8 @@ fn write_minutes(store: &Store, from: u32, to: u32) {
         let b = minute(30, 0.25, 16);
         let rows = match m % 5 {
             // A gap in `b`.
-            0 => vec![("a".to_string(), a)],
-            _ => vec![("a".to_string(), a), ("b".to_string(), b)],
+            0 => vec![(Source::node("a"), a)],
+            _ => vec![(Source::node("a"), a), (Source::node("b"), b)],
         };
         store
             .write(&Batch {
@@ -455,7 +459,7 @@ fn a_hardware_change_leaves_the_history_before_it() {
     let store = Store::memory();
     let row = |m: u32, cpus: u32, total: u64| Batch {
         minute: minute_of(T0) + m,
-        rows: vec![("n".to_string(), {
+        rows: vec![(Source::node("n"), {
             let mut b = minute(60, 0.5, cpus);
             b.mem_total_mib = Some(total);
             b
@@ -498,7 +502,7 @@ fn a_coarser_bucket_keeps_every_device_seen() {
     };
     let row = |m: u32, b: Bucket| Batch {
         minute: minute_of(T0) + m,
-        rows: vec![("n".to_string(), b)],
+        rows: vec![(Source::node("n"), b)],
         ..Batch::default()
     };
     store.write(&row(0, with(0..8))).unwrap();
@@ -558,7 +562,7 @@ fn a_written_minute_is_final_after_a_restart_too() {
     for m in [5, 12] {
         let batch = Batch {
             minute: minute_of(T0) + m,
-            rows: vec![("a".to_string(), minute(60, 1.0, 64))],
+            rows: vec![(Source::node("a"), minute(60, 1.0, 64))],
             ..Batch::default()
         };
         store.write(&batch).unwrap();
@@ -575,7 +579,7 @@ fn an_unreadable_row_holds_its_period_back_until_it_reads_or_expires() {
     store.write_row(minute_of(T0) + 3, "a", &[9, 9]);
     let row = |m: u32| Batch {
         minute: minute_of(T0) + m,
-        rows: vec![("b".to_string(), minute(60, 0.5, 4))],
+        rows: vec![(Source::node("b"), minute(60, 0.5, 4))],
         ..Batch::default()
     };
     store.write(&row(15)).unwrap();
@@ -610,10 +614,10 @@ fn an_unreadable_row_holds_its_period_back_until_it_reads_or_expires() {
 #[test]
 fn intervals_never_overlap_however_they_arrive() {
     let (history, batches) = history(8);
-    history.add("n", &sample(5), T0 + 50_000);
+    history.add(&Source::node("n"), &sample(5), T0 + 50_000);
     // Three taken 5 s apart, received together.
     for _ in 0..3 {
-        history.add("n", &sample(5), T0 + 55_000);
+        history.add(&Source::node("n"), &sample(5), T0 + 55_000);
     }
     history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);
@@ -765,7 +769,7 @@ fn replay_200_nodes() {
     for (tier, minutes, quarters) in [(&SIX_HOURS, 15, 24), (&QUARTERS, 15, 1), (&MINUTES, 1, 1)] {
         for p in 0..tier.keep / tier.minutes {
             let start = t0 - tier.keep + p * tier.minutes;
-            let rows: Vec<(String, Bucket)> = (ids.iter().enumerate())
+            let rows: Vec<(Source, Bucket)> = (ids.iter().enumerate())
                 .map(|(n, id)| {
                     let mut quarter = Bucket::default();
                     for _ in 0..minutes {
@@ -775,7 +779,7 @@ fn replay_200_nodes() {
                     for _ in 0..quarters {
                         sum.absorb(&quarter);
                     }
-                    (id.clone(), sum)
+                    (Source::node(id), sum)
                 })
                 .collect();
             store.prefill(tier, start, &rows);
@@ -799,7 +803,7 @@ fn replay_200_nodes() {
         for beat in 1..=12 {
             let at = start_ms + m * MINUTE_MS + beat * 5000;
             for (n, id) in ids.iter().enumerate() {
-                history.add(id, &realistic(n, &mut seed), at);
+                history.add(&Source::node(id), &realistic(n, &mut seed), at);
             }
         }
         history.close(
@@ -830,7 +834,7 @@ fn replay_200_nodes() {
         let read = Instant::now();
         let rows = history
             .store()
-            .range(&ids[7], tier, now - span, now)
+            .range(&Source::node(&ids[7]), tier, now - span, now)
             .unwrap();
         eprintln!("read {name}: {} rows in {:.1?}", rows.len(), read.elapsed());
     }
@@ -874,12 +878,12 @@ fn each_closed_minute_records_where_each_enrolled_node_stood_at_its_end() {
     for at in [
         20_000, 40_000, 60_000, 80_000, 100_000, 120_000, 140_000, 160_000, 180_000,
     ] {
-        history.add("ready", &sample(20), T0 + at);
+        history.add(&Source::node("ready"), &sample(20), T0 + at);
     }
     for at in [20_000, 40_000, 60_000] {
-        history.add("drained", &sample(20), T0 + at);
+        history.add(&Source::node("drained"), &sample(20), T0 + at);
         // Removed: its usage counts, it stands nowhere.
-        history.add("gone", &sample(20), T0 + at);
+        history.add(&Source::node("gone"), &sample(20), T0 + at);
     }
     history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);
@@ -949,7 +953,7 @@ fn a_longer_period_keeps_each_set_of_pools_apart() {
         store
             .write(&Batch {
                 minute: t0 + m,
-                rows: vec![("n".to_string(), b)],
+                rows: vec![(Source::node("n"), b)],
                 ..Batch::default()
             })
             .unwrap();
@@ -1004,7 +1008,7 @@ fn a_longer_period_keeps_at_most_so_many_sets_of_pools_apart() {
         store
             .write(&Batch {
                 minute: t0 + m,
-                rows: vec![("n".to_string(), in_pools(&[&pool]))],
+                rows: vec![(Source::node("n"), in_pools(&[&pool]))],
                 ..Batch::default()
             })
             .unwrap();
@@ -1106,8 +1110,8 @@ fn the_open_minutes_read_as_they_would_close() {
         eligible: true,
         since_ms: 0,
     };
-    history.add("n", &sample(20), T0 + 20_000);
-    history.add("n", &sample(20), T0 + 70_000);
+    history.add(&Source::node("n"), &sample(20), T0 + 20_000);
+    history.add(&Source::node("n"), &sample(20), T0 + 70_000);
     // Read at the first minute's end, before the node moved.
     history.stand(t0, HashMap::from([("n".to_string(), enrolled(&["a"]))]));
     let now = HashMap::from([
@@ -1143,7 +1147,7 @@ fn a_node_back_in_its_first_pools_keeps_its_latest_cpu_count() {
         store
             .write(&Batch {
                 minute: t0 + m,
-                rows: vec![("n".to_string(), b)],
+                rows: vec![(Source::node("n"), b)],
                 ..Batch::default()
             })
             .unwrap();
@@ -1162,32 +1166,32 @@ fn a_purged_node_leaves_no_row_and_the_others_stay() {
     let quarters = |node| read(&store, node, &QUARTERS, 0, 15).len();
     assert_eq!((quarters("a"), quarters("b")), (1, 1));
     let writes = store.writes();
-    assert!(store.purge("b").unwrap());
+    assert!(store.purge(&Source::node("b")).unwrap());
     assert!(store.writes() > writes);
     assert_eq!(store.nodes().unwrap(), ["a"]);
     assert!(read(&store, "b", &MINUTES, 0, 16).is_empty());
     assert_eq!(read(&store, "a", &MINUTES, 0, 16).len(), 16);
     assert_eq!((quarters("a"), quarters("b")), (1, 0));
-    assert!(!store.purge("b").unwrap());
+    assert!(!store.purge(&Source::node("b")).unwrap());
 }
 
 #[test]
 fn a_purged_node_s_minutes_closed_before_are_not_written_after() {
     let (history, batches) = history(8);
-    history.add("gone", &sample(20), T0 + 20_000);
-    history.add("kept", &sample(20), T0 + 20_000);
+    history.add(&Source::node("gone"), &sample(20), T0 + 20_000);
+    history.add(&Source::node("kept"), &sample(20), T0 + 20_000);
     history.close(T0 + MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     // Its last minutes, closed and still open.
-    history.add("gone", &sample(20), T0 + MINUTE_MS + 20_000);
+    history.add(&Source::node("gone"), &sample(20), T0 + MINUTE_MS + 20_000);
     assert_eq!(history.removed(|id| id == "kept").unwrap(), ["gone"]);
-    assert!(history.purge("gone").unwrap());
+    assert!(history.purge(&Source::node("gone")).unwrap());
     history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     for batch in batches.try_iter() {
         history.write(batch).unwrap();
     }
     assert_eq!(history.store().nodes().unwrap(), ["kept"]);
     assert_eq!(history.removed(|_| false).unwrap(), ["kept"]);
-    assert!(!history.purge("gone").unwrap());
+    assert!(!history.purge(&Source::node("gone")).unwrap());
 }
 
 /// Work of lane `lane` that may go to `pools`, a request's if `request`.
@@ -1641,7 +1645,7 @@ fn a_purged_node_s_jobs_leave_job_sizing_written_or_not() {
         ..build_job()
     };
     history.listed("gone", &[next], true, T0 + MINUTE_MS + 3000);
-    history.purge("gone").unwrap();
+    history.purge(&Source::node("gone")).unwrap();
     history.listed("gone", &[], true, T0 + MINUTE_MS + 4000);
     history.close(T0 + 3 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
     drain(&history, &batches);

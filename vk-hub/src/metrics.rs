@@ -570,7 +570,7 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
             row,
             up: matches!(hub.reach(id), Reach::Connected),
             eligible: crate::history::Enrolled::of(row).eligible,
-            current: current.get(id),
+            current: current.get(&crate::usage::Source::node(id)),
         })
         .collect();
     let totals = hub.history.as_ref().map(|h| h.wait_totals());

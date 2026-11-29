@@ -1,8 +1,8 @@
-//! Each node's usage over the last hour, in memory and lost on restart: rates from the
-//! cumulative counters on its heartbeats, beside the memory and admission gauges they carry.
+//! Each host's last hour of usage lives in memory and is lost on restart. Samples pair rates
+//! from cumulative heartbeat counters with memory and admission gauges.
 //!
-//! The hub takes the counters as each heartbeat arrives, before it paces writes to the node's
-//! row. Rates divide by the node's own clock between two samples, so a heartbeat lost on the
+//! The hub takes the counters as each heartbeat arrives, before it paces writes to a node's
+//! row. Rates divide by the host's own clock between two samples, so a heartbeat lost on the
 //! way only widens the next sample; its counter deltas stay exact. Another boot, or a gap over
 //! [`MISSED_HEARTBEATS`] heartbeat intervals, starts a new baseline without rates. A counter
 //! that went back costs its CPU or pressure family, or its device, the rates of that one
@@ -16,6 +16,41 @@ use std::time::{Duration, Instant};
 use vk_hub_proto::{Admission, CpuTicks, DiskCounters, Inventory, NicCounters, Pressure, Usage};
 
 use crate::server::MISSED_HEARTBEATS;
+
+/// Host role in usage records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Kind {
+    Node,
+}
+
+impl Kind {
+    /// Non-node kind name in the history file. `None` selects the original node ID table.
+    pub(crate) fn name(self) -> Option<&'static str> {
+        match self {
+            Kind::Node => None,
+        }
+    }
+}
+
+/// Identifies a host's usage by its kind and the ID known to the hub.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Source {
+    pub(crate) kind: Kind,
+    pub(crate) id: String,
+}
+
+impl Source {
+    pub(crate) fn node(id: &str) -> Source {
+        Source {
+            kind: Kind::Node,
+            id: id.to_string(),
+        }
+    }
+
+    pub(crate) fn node_id(&self) -> Option<&str> {
+        (self.kind == Kind::Node).then_some(self.id.as_str())
+    }
+}
 
 /// How old a sample may be.
 pub(crate) const WINDOW: Duration = Duration::from_secs(3600);
@@ -90,57 +125,57 @@ pub(crate) struct Nic {
     pub(crate) speed_mbps: Option<u32>,
 }
 
-/// Every node's samples.
+/// Every host's samples.
 #[derive(Default)]
-pub(crate) struct Usages(Mutex<Nodes>);
+pub(crate) struct Usages(Mutex<Hosts>);
 
 #[derive(Default)]
-struct Nodes {
-    by_id: HashMap<String, Series>,
-    /// Each node's boot and each CPU counter's highest on it, kept past the window until the
-    /// node is forgotten: a node back after a silence on the same boot carries on from there.
-    cpu_high: HashMap<String, (String, CpuTicks)>,
-    /// When nodes with nothing left in the window were last dropped.
+struct Hosts {
+    by_source: HashMap<Source, Series>,
+    /// Per-boot CPU counter maxima survive gaps longer than the sample window. Forgetting
+    /// the host clears them.
+    cpu_high: HashMap<Source, (String, CpuTicks)>,
+    /// When the hub last checked for expired sample series.
     swept: Option<Instant>,
 }
 
-/// How often nodes with nothing left in the window are dropped: those that stopped reporting
-/// are only reached so.
+/// Minimum interval between sweeps. A heartbeat from any host can expire a silent host's
+/// sample series.
 const SWEEP: Duration = Duration::from_secs(60);
 
 impl Usages {
-    /// Take `usage` and its `gauges`, from a heartbeat of node `node_id` received at `at`; the
-    /// node heartbeats `every`. Returns the sample they made, if they made one.
+    /// Record a heartbeat received at `at` and return its sample, if any. `every` is the
+    /// host's heartbeat interval.
     pub(crate) fn record(
         &self,
-        node_id: &str,
+        source: &Source,
         usage: Usage,
         gauges: Gauges,
         at: Instant,
         every: Duration,
     ) -> Option<Sample> {
-        let mut nodes = self.lock();
+        let mut hosts = self.lock();
         let cpu = usage.cpu.clone().map(|c| (usage.boot_id.clone(), c));
-        let sample = nodes
-            .by_id
-            .entry(node_id.to_string())
+        let sample = hosts
+            .by_source
+            .entry(source.clone())
             .or_default()
             .push(usage, gauges, at, every);
         if sample.is_some()
             && let Some((boot, cpu)) = cpu
         {
-            let high = match nodes.cpu_high.remove(node_id) {
+            let high = match hosts.cpu_high.remove(source) {
                 Some((b, high)) if b == boot => highest(&high, &cpu),
                 _ => cpu,
             };
-            nodes.cpu_high.insert(node_id.to_string(), (boot, high));
+            hosts.cpu_high.insert(source.clone(), (boot, high));
         }
-        if nodes
+        if hosts
             .swept
             .is_none_or(|t| at.saturating_duration_since(t) >= SWEEP)
         {
-            nodes.swept = Some(at);
-            nodes.by_id.retain(|_, s| match s.samples.back() {
+            hosts.swept = Some(at);
+            hosts.by_source.retain(|_, s| match s.samples.back() {
                 Some(l) => at.saturating_duration_since(l.at) <= WINDOW,
                 // Only an inventory so far.
                 None => true,
@@ -149,11 +184,11 @@ impl Usages {
         sample
     }
 
-    /// Node `node_id`'s samples at most [`WINDOW`] old at `now`, oldest first.
-    pub(crate) fn samples(&self, node_id: &str, now: Instant) -> Vec<Sample> {
+    /// `source`'s samples at most [`WINDOW`] old at `now`, oldest first.
+    pub(crate) fn samples(&self, source: &Source, now: Instant) -> Vec<Sample> {
         self.lock()
-            .by_id
-            .get(node_id)
+            .by_source
+            .get(source)
             .map(|s| {
                 (s.samples.iter())
                     .filter(|s| now.saturating_duration_since(s.at) <= WINDOW)
@@ -163,19 +198,19 @@ impl Usages {
             .unwrap_or_default()
     }
 
-    /// When the hub received node `node_id`'s latest sample.
-    pub(crate) fn latest(&self, node_id: &str) -> Option<Instant> {
-        (self.lock().by_id.get(node_id))
+    /// When the hub received `source`'s latest sample.
+    pub(crate) fn latest(&self, source: &Source) -> Option<Instant> {
+        (self.lock().by_source.get(source))
             .and_then(|s| s.samples.back())
             .map(|s| s.at)
     }
 
-    /// The latest counters and gauges of every node whose latest sample came at most `fresh`
+    /// The latest counters and gauges of every host whose latest sample came at most `fresh`
     /// before `now`. A CPU counter is its highest on the boot: `/proc/stat`'s `iowait` may go
     /// back.
-    pub(crate) fn current(&self, now: Instant, fresh: Duration) -> HashMap<String, Current> {
-        let nodes = self.lock();
-        (nodes.by_id.iter())
+    pub(crate) fn current(&self, now: Instant, fresh: Duration) -> HashMap<Source, Current> {
+        let hosts = self.lock();
+        (hosts.by_source.iter())
             .filter_map(|(id, s)| {
                 let last = s.samples.back()?;
                 if now.saturating_duration_since(last.at) > fresh {
@@ -184,7 +219,7 @@ impl Usages {
                 let mut counters = s.baseline.clone();
                 if let Some(u) = counters.as_mut()
                     && let Some(c) = u.cpu.as_mut()
-                    && let Some((boot, high)) = nodes.cpu_high.get(id)
+                    && let Some((boot, high)) = hosts.cpu_high.get(id)
                     && *boot == u.boot_id
                 {
                     *c = highest(c, high);
@@ -202,30 +237,45 @@ impl Usages {
     /// Note what node `node_id`'s `inventory` says of its CPUs, memory and NICs, for the
     /// samples taken after it.
     pub(crate) fn inventory(&self, node_id: &str, inventory: &Inventory) {
-        let mut nodes = self.lock();
-        let series = nodes.by_id.entry(node_id.to_string()).or_default();
-        series.mem_total_mib = inventory.hardware.mem_total_mib;
-        series.cpus = Some(inventory.hardware.cpus).filter(|&n| n > 0);
-        series.speeds = (inventory.nics.iter().flatten())
+        let hw = &inventory.hardware;
+        let nics = inventory.nics.as_deref();
+        self.hardware(&Source::node(node_id), hw.cpus, hw.mem_total_mib, nics);
+    }
+
+    /// Apply inventory CPU count, total memory and NIC speeds to subsequent samples.
+    /// A CPU count of zero means unknown.
+    pub(crate) fn hardware(
+        &self,
+        source: &Source,
+        cpus: u32,
+        mem_total_mib: Option<u64>,
+        nics: Option<&[vk_hub_proto::Nic]>,
+    ) {
+        let mut hosts = self.lock();
+        let series = hosts.by_source.entry(source.clone()).or_default();
+        series.mem_total_mib = mem_total_mib;
+        series.cpus = Some(cpus).filter(|&n| n > 0);
+        series.speeds = (nics.iter().copied().flatten())
             .take(vk_hub_proto::MAX_NICS)
             .map(|n| (vk_hub_proto::display_safe(&n.name), n.speed_mbps))
             .collect();
     }
 
-    pub(crate) fn forget(&self, node_id: &str) {
-        let mut nodes = self.lock();
-        nodes.by_id.remove(node_id);
-        nodes.cpu_high.remove(node_id);
+    pub(crate) fn forget(&self, source: &Source) {
+        let mut hosts = self.lock();
+        hosts.by_source.remove(source);
+        hosts.cpu_high.remove(source);
     }
 
     /// A panic while it was held leaves at worst a sample not added or not yet trimmed, so
     /// poisoning is ignored.
-    fn lock(&self) -> std::sync::MutexGuard<'_, Nodes> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Hosts> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// A node's latest counters, as its heartbeat gave them, and gauges.
+/// A host's latest counters and gauges. Each CPU counter is the maximum the hub recorded
+/// for that boot.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Current {
     /// The counters of the latest sample.
@@ -241,7 +291,7 @@ pub(crate) struct Gauges {
     pub(crate) admission: Option<Admission>,
 }
 
-/// One node's samples and the baseline of its next interval.
+/// One host's samples and the baseline of its next interval.
 #[derive(Default)]
 struct Series {
     baseline: Option<Usage>,
@@ -729,11 +779,29 @@ mod tests {
             ..Default::default()
         };
         usages.inventory("n", &inventory(1024, 1000));
-        usages.record("n", usage(BOOT, 0, 0), gauges(1), ms(0), EVERY);
-        usages.record("n", usage(BOOT, 5000, 1), gauges(1), ms(5000), EVERY);
+        usages.record(
+            &Source::node("n"),
+            usage(BOOT, 0, 0),
+            gauges(1),
+            ms(0),
+            EVERY,
+        );
+        usages.record(
+            &Source::node("n"),
+            usage(BOOT, 5000, 1),
+            gauges(1),
+            ms(5000),
+            EVERY,
+        );
         usages.inventory("n", &inventory(2048, 10_000));
-        usages.record("n", usage(BOOT, 10_000, 2), gauges(1), ms(10_000), EVERY);
-        let samples = usages.samples("n", ms(10_000));
+        usages.record(
+            &Source::node("n"),
+            usage(BOOT, 10_000, 2),
+            gauges(1),
+            ms(10_000),
+            EVERY,
+        );
+        let samples = usages.samples(&Source::node("n"), ms(10_000));
         let totals: Vec<_> = samples.iter().map(|s| s.mem_total_mib).collect();
         assert_eq!(totals, [Some(1024), Some(1024), Some(2048)]);
         let speeds: Vec<_> = samples
@@ -765,19 +833,40 @@ mod tests {
     #[test]
     fn a_node_s_samples_are_dropped_when_forgotten_or_out_of_the_window() {
         let usages = Usages::default();
-        assert!(usages.samples("n", ms(0)).is_empty());
-        usages.record("n", usage(BOOT, 0, 0), gauges(3), ms(0), EVERY);
-        usages.record("m", usage(BOOT, 0, 0), gauges(4), ms(0), EVERY);
-        assert_eq!(usages.samples("n", ms(0))[0].mem_available_mib, Some(3));
-        usages.forget("n");
-        assert!(usages.samples("n", ms(0)).is_empty());
-        assert_eq!(usages.samples("m", ms(0)).len(), 1);
+        assert!(usages.samples(&Source::node("n"), ms(0)).is_empty());
+        usages.record(
+            &Source::node("n"),
+            usage(BOOT, 0, 0),
+            gauges(3),
+            ms(0),
+            EVERY,
+        );
+        usages.record(
+            &Source::node("m"),
+            usage(BOOT, 0, 0),
+            gauges(4),
+            ms(0),
+            EVERY,
+        );
+        assert_eq!(
+            usages.samples(&Source::node("n"), ms(0))[0].mem_available_mib,
+            Some(3)
+        );
+        usages.forget(&Source::node("n"));
+        assert!(usages.samples(&Source::node("n"), ms(0)).is_empty());
+        assert_eq!(usages.samples(&Source::node("m"), ms(0)).len(), 1);
         // A node that stopped reporting shows nothing an hour on, and is dropped soon after.
         let hour = WINDOW.as_millis() as u64;
-        assert_eq!(usages.samples("m", ms(hour)).len(), 1);
-        assert!(usages.samples("m", ms(hour + 1)).is_empty());
-        usages.record("n", usage(BOOT, 0, 0), gauges(3), ms(hour + 1), EVERY);
-        assert!(!usages.lock().by_id.contains_key("m"));
-        assert!(usages.lock().by_id.contains_key("n"));
+        assert_eq!(usages.samples(&Source::node("m"), ms(hour)).len(), 1);
+        assert!(usages.samples(&Source::node("m"), ms(hour + 1)).is_empty());
+        usages.record(
+            &Source::node("n"),
+            usage(BOOT, 0, 0),
+            gauges(3),
+            ms(hour + 1),
+            EVERY,
+        );
+        assert!(!usages.lock().by_source.contains_key(&Source::node("m")));
+        assert!(usages.lock().by_source.contains_key(&Source::node("n")));
     }
 }

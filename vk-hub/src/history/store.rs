@@ -1,5 +1,5 @@
 //! The usage history file: a [`redb`] database beside the hub's, of [`Bucket`] rows keyed by
-//! period and node, so each period's rows of every node are written together at the end of
+//! period and host, so each period's rows of every host are written together at the end of
 //! its tier's table, and of each period's [`Waits`] row in a table of their own.
 //!
 //! Three tiers: [`MINUTES`] for two days, [`QUARTERS`] of an hour for 30 days and
@@ -11,8 +11,10 @@
 //!
 //! Each closed minute is one durable commit, with quick repair so that opening the file after
 //! a crash does not walk it whole. A minute once written, or filled into a coarser tier, is
-//! final: the file records the next minute it takes. Nodes are numbered in the file, so a row's key is two integers; a node's
-//! number goes once its last row has expired.
+//! final: the file records the next minute it takes. Hosts are numbered in the file, so a row's
+//! key is two integers; a host's number goes once its last row has expired, and is never given
+//! again. Nodes are numbered in a table of their own, other hosts by [`Kind`] in another: the
+//! fleet's sums ([`Store::scan`]) read the nodes' rows alone.
 //!
 //! The CI jobs that ended are summed by day and node in a table of their own ([`sizing`]),
 //! each into the rows of the day it was last seen running as the minute its end was seen
@@ -31,12 +33,17 @@ use super::bucket::{Bucket, MAX_STANDINGS};
 use super::minute_of;
 use super::sizing::{self, Class, Finished, Sizes};
 use super::waits::Waits;
+#[cfg(doc)]
+use crate::usage::Kind;
+use crate::usage::Source;
 
 /// Key: node ID. Value: its number in the file, and the last minute since the epoch written
 /// for it.
 const NODES: TableDefinition<&str, (u32, u32)> = TableDefinition::new("nodes");
+/// Maps a non-node host's ([`Kind::name`], ID) to its number and last written minute.
+const COMPONENTS: TableDefinition<(&str, &str), (u32, u32)> = TableDefinition::new("components");
 /// Key: a tier's table name. Value: the next minute since the epoch it takes; a coarser tier's
-/// periods before it are filled. Key [`NEXT_NODE`]: the next node's number.
+/// periods before it are filled. Key [`NEXT_NODE`]: the next host's number, a node's or not.
 const PROGRESS: TableDefinition<&str, u32> = TableDefinition::new("progress");
 const NEXT_NODE: &str = "next node";
 /// Key: day since the epoch, node number, and [`sizing::key`]. Value: a [`Sizes`] row.
@@ -48,7 +55,7 @@ pub(crate) struct Tier {
     pub(crate) minutes: u32,
     /// How long its rows are kept, in minutes.
     pub(crate) keep: u32,
-    /// Key: (period start in minutes since the epoch, node number). Value: a [`Bucket`] row.
+    /// Key: (period start in minutes since the epoch, host number). Value: a [`Bucket`] row.
     table: TableDefinition<'static, (u32, u32), &'static [u8]>,
     /// Key: period start in minutes since the epoch. Value: a [`Waits`] row.
     waits: TableDefinition<'static, u32, &'static [u8]>,
@@ -90,13 +97,12 @@ pub(crate) enum Row<'a> {
     Waits(&'a Waits),
 }
 
-/// Every node's buckets of one closed minute, its waits, and the CI jobs that ended in it.
+/// Every host's buckets of one closed minute, its waits, and the CI jobs that ended in it.
 #[derive(Debug, Default)]
 pub(crate) struct Batch {
     /// Minutes since the epoch.
     pub(crate) minute: u32,
-    /// By node ID.
-    pub(crate) rows: Vec<(String, Bucket)>,
+    pub(crate) rows: Vec<(Source, Bucket)>,
     pub(crate) waits: Waits,
     /// By node ID.
     pub(crate) jobs: Vec<(String, Finished)>,
@@ -141,6 +147,8 @@ impl Store {
             .context("starting the history's first write")?;
         txn.open_table(NODES)
             .context("opening the history's nodes")?;
+        txn.open_table(COMPONENTS)
+            .context("opening the history's components")?;
         txn.open_table(PROGRESS)
             .context("opening the history's progress")?;
         txn.open_table(JOB_SIZES)
@@ -174,11 +182,16 @@ impl Store {
             }
             progress.insert(MINUTES.table.name(), batch.minute + 1)?;
             let mut nodes = txn.open_table(NODES)?;
+            let mut components = txn.open_table(COMPONENTS)?;
             let mut minutes = txn.open_table(MINUTES.table)?;
-            for (id, bucket) in &batch.rows {
-                let node = number(&mut nodes, &mut progress, id)?;
-                nodes.insert(id.as_str(), (node, batch.minute))?;
-                minutes.insert((batch.minute, node), bucket.encode().as_slice())?;
+            for (source, bucket) in &batch.rows {
+                let mut numbers = Numbers {
+                    nodes: &mut nodes,
+                    components: &mut components,
+                    progress: &mut progress,
+                };
+                let host = numbers.written(source, batch.minute)?;
+                minutes.insert((batch.minute, host), bucket.encode().as_slice())?;
             }
             if !batch.waits.is_empty() {
                 (txn.open_table(MINUTES.waits)?)
@@ -188,8 +201,12 @@ impl Store {
                 let mut sizes = txn.open_table(JOB_SIZES)?;
                 let mut counted = HashMap::new();
                 for (id, job) in &batch.jobs {
-                    let node = number(&mut nodes, &mut progress, id)?;
-                    nodes.insert(id.as_str(), (node, batch.minute))?;
+                    let mut numbers = Numbers {
+                        nodes: &mut nodes,
+                        components: &mut components,
+                        progress: &mut progress,
+                    };
+                    let node = numbers.written(&Source::node(id), batch.minute)?;
                     let day = minute_of(job.end_ms) / DAY;
                     let rows = match counted.entry((day, node)) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -231,18 +248,23 @@ impl Store {
 
     /// Put `rows` as `tier`'s at `start`, and mark the tier taken up to their period's end.
     #[cfg(test)]
-    pub(crate) fn prefill(&self, tier: &Tier, start: u32, rows: &[(String, Bucket)]) {
+    pub(crate) fn prefill(&self, tier: &Tier, start: u32, rows: &[(Source, Bucket)]) {
         let mut txn = self.db.begin_write().unwrap();
         txn.set_durability(Durability::None).unwrap();
         {
             let mut progress = txn.open_table(PROGRESS).unwrap();
             let mut nodes = txn.open_table(NODES).unwrap();
+            let mut components = txn.open_table(COMPONENTS).unwrap();
             let mut table = txn.open_table(tier.table).unwrap();
-            for (id, bucket) in rows {
-                let node = number(&mut nodes, &mut progress, id).unwrap();
-                nodes.insert(id.as_str(), (node, start)).unwrap();
+            for (source, bucket) in rows {
+                let mut numbers = Numbers {
+                    nodes: &mut nodes,
+                    components: &mut components,
+                    progress: &mut progress,
+                };
+                let host = numbers.written(source, start).unwrap();
                 table
-                    .insert((start, node), bucket.encode().as_slice())
+                    .insert((start, host), bucket.encode().as_slice())
                     .unwrap();
             }
             progress
@@ -262,18 +284,25 @@ impl Store {
         Ok(ids)
     }
 
-    /// Drop every row of node `node_id`, and its number; returns whether it had one.
-    pub(crate) fn purge(&self, node_id: &str) -> Result<bool> {
+    /// Drop every row of `source`, and its number; returns whether it had one.
+    pub(crate) fn purge(&self, source: &Source) -> Result<bool> {
         let txn = self.db.begin_write().context("starting a history write")?;
-        let Some((node, _)) = txn.open_table(NODES)?.remove(node_id)?.map(|n| n.value()) else {
+        let removed = match source.kind.name() {
+            None => (txn.open_table(NODES)?.remove(source.id.as_str())?).map(|n| n.value()),
+            Some(kind) => (txn
+                .open_table(COMPONENTS)?
+                .remove((kind, source.id.as_str()))?)
+            .map(|n| n.value()),
+        };
+        let Some((host, _)) = removed else {
             return Ok(false);
         };
         for tier in TIERS {
-            txn.open_table(tier.table)?.retain(|(_, n), _| n != node)?;
+            txn.open_table(tier.table)?.retain(|(_, n), _| n != host)?;
         }
         txn.open_table(JOB_SIZES)?
-            .retain(|(_, n, _), _| n != node)?;
-        txn.commit().context("purging a node's history")?;
+            .retain(|(_, n, _), _| n != host)?;
+        txn.commit().context("purging a host's history")?;
         self.writes
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(true)
@@ -355,18 +384,28 @@ impl Store {
         Ok(())
     }
 
-    /// Node `node_id`'s buckets overlapping minutes `from` to `to`, oldest first, with their
-    /// start and length in minutes: `tier`'s up to its next period to fill, then each finer
-    /// tier's for the rest.
+    /// `source`'s buckets overlapping minutes `from` to `to`, oldest first, with their start
+    /// and length in minutes: `tier`'s up to its next period to fill, then each finer tier's
+    /// for the rest.
     pub(crate) fn range(
         &self,
-        node_id: &str,
+        source: &Source,
         tier: &Tier,
         from: u32,
         to: u32,
     ) -> Result<Vec<(u32, u32, Bucket)>> {
         let txn = self.db.begin_read().context("starting a history read")?;
-        let Some((node, _)) = txn.open_table(NODES)?.get(node_id)?.map(|n| n.value()) else {
+        let numbered = match source.kind.name() {
+            None => txn
+                .open_table(NODES)?
+                .get(source.id.as_str())?
+                .map(|n| n.value()),
+            Some(kind) => (txn
+                .open_table(COMPONENTS)?
+                .get((kind, source.id.as_str()))?)
+            .map(|n| n.value()),
+        };
+        let Some((node, _)) = numbered else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
@@ -384,8 +423,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Hand `each` every node's buckets [`Store::range`] reads one node's from, by period then
-    /// node, with their start and length in minutes and their node's ID, a longer period kept
+    /// Visit the nodes' [`Store::range`] buckets by period then node, with their start and length
+    /// in minutes and the node ID. Include each bucket or, for a longer period kept
     /// in parts, each part; and the waits of those periods. All as of one read.
     pub(crate) fn scan(
         &self,
@@ -567,23 +606,40 @@ fn next_minute(progress: &impl ReadableTable<&'static str, u32>) -> Result<Optio
     Ok(next)
 }
 
-/// Node `id`'s number, given the next one if it has none.
-fn number(
-    nodes: &mut Table<&str, (u32, u32)>,
-    progress: &mut Table<&str, u32>,
-    id: &str,
-) -> Result<u32> {
-    if let Some(n) = nodes.get(id)? {
-        return Ok(n.value().0);
+/// The tables that number the hosts, open for a write.
+struct Numbers<'a, 't> {
+    nodes: &'a mut Table<'t, &'static str, (u32, u32)>,
+    components: &'a mut Table<'t, (&'static str, &'static str), (u32, u32)>,
+    progress: &'a mut Table<'t, &'static str, u32>,
+}
+
+impl Numbers<'_, '_> {
+    /// Record the last written `minute` and return the source's number, allocating one if needed.
+    fn written(&mut self, source: &Source, minute: u32) -> Result<u32> {
+        let id = source.id.as_str();
+        let had = match source.kind.name() {
+            None => self.nodes.get(id)?.map(|n| n.value().0),
+            Some(kind) => self.components.get((kind, id))?.map(|n| n.value().0),
+        };
+        let number = match had {
+            Some(n) => n,
+            None => {
+                let next = self.progress.get(NEXT_NODE)?.map_or(0, |n| n.value());
+                self.progress.insert(NEXT_NODE, next + 1)?;
+                next
+            }
+        };
+        match source.kind.name() {
+            None => self.nodes.insert(id, (number, minute))?,
+            Some(kind) => self.components.insert((kind, id), (number, minute))?,
+        };
+        Ok(number)
     }
-    let next = progress.get(NEXT_NODE)?.map_or(0, |n| n.value());
-    progress.insert(NEXT_NODE, next + 1)?;
-    Ok(next)
 }
 
 /// With every minute before `end` closed, fill each coarser tier with the periods ended by
-/// then, and drop the rows and node numbers older than their tiers keep. A finer row stays
-/// until its coarser period is filled.
+/// then. Drop expired rows and host numbers for both nodes and other hosts. Keep finer rows
+/// until their coarser period is filled.
 fn settle(txn: &WriteTransaction, end: u32) -> Result<()> {
     let mut progress = txn.open_table(PROGRESS)?;
     // A row goes once its period's end is older than the tier keeps.
@@ -607,6 +663,8 @@ fn settle(txn: &WriteTransaction, end: u32) -> Result<()> {
     let last = TIERS[TIERS.len() - 1];
     let cutoff = end.saturating_sub(last.keep + last.minutes);
     txn.open_table(NODES)?
+        .retain(|_, (_, written)| written >= cutoff)?;
+    txn.open_table(COMPONENTS)?
         .retain(|_, (_, written)| written >= cutoff)?;
     // The days before the last kept, today's being the one of the minute before `end`.
     let first = (end.saturating_sub(1) / DAY).saturating_sub(sizing::KEEP_DAYS - 1);
@@ -687,7 +745,7 @@ fn fill(
             let (minute, node) = key.value();
             let Some(parts) = Bucket::decode_parts(row.value()) else {
                 eprintln!(
-                    "vk-hub: warning: the usage history's {} row of node number {node} at \
+                    "vk-hub: warning: the usage history's {} row of host number {node} at \
                      minute {minute} is unreadable",
                     finer.table
                 );

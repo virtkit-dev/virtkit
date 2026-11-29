@@ -7,7 +7,7 @@ use vk_hub_proto::{
 
 use super::*;
 use crate::history::Work;
-use crate::usage::{Gauges, Usages};
+use crate::usage::{Gauges, Source, Usages};
 
 /// A sample line: its name, its labels as written, its value.
 type Line = (String, String, f64);
@@ -381,14 +381,20 @@ fn counters_only_grow_from_heartbeat_to_heartbeat() {
             mem_available_mib: Some(8192 - i),
             admission: Some(admission()),
         };
-        usages.record("n", usage(1000 + 1000 * i), gauges, at, every);
+        usages.record(
+            &Source::node("n"),
+            usage(1000 + 1000 * i),
+            gauges,
+            at,
+            every,
+        );
         let current = usages.current(at, every * 3);
         let nodes = [Node {
             id: "n",
             row: &n,
             up: true,
             eligible: true,
-            current: current.get("n"),
+            current: current.get(&Source::node("n")),
         }];
         texts.push(render(0, &nodes, None));
     }
@@ -402,9 +408,9 @@ fn counters_only_grow_from_heartbeat_to_heartbeat() {
         boottime_ms: usage(4000).boottime_ms + 1000,
         ..usage(9000)
     };
-    usages.record("n", early, Gauges::default(), at, every);
+    usages.record(&Source::node("n"), early, Gauges::default(), at, every);
     let current = usages.current(at, every * 3);
-    assert_eq!(current["n"].counters, Some(usage(4000)));
+    assert_eq!(current[&Source::node("n")].counters, Some(usage(4000)));
     // iowait may go back on a boot: it stays at its highest until another boot.
     let iowait = |boot: &str, ticks: u64, iowait: u64| {
         let mut u = usage(ticks);
@@ -414,7 +420,7 @@ fn counters_only_grow_from_heartbeat_to_heartbeat() {
     };
     let shown = |at: Instant| {
         let current = usages.current(at, every * 3);
-        current["n"]
+        current[&Source::node("n")]
             .counters
             .as_ref()
             .unwrap()
@@ -435,7 +441,7 @@ fn counters_only_grow_from_heartbeat_to_heartbeat() {
         let at = start + every * (4 + i as u32);
         let ticks = 5000 + 1000 * i as u64;
         usages.record(
-            "n",
+            &Source::node("n"),
             iowait(boot, ticks, iowait_now),
             Gauges::default(),
             at,
@@ -449,18 +455,24 @@ fn counters_only_grow_from_heartbeat_to_heartbeat() {
     // Back on the same boot after an hour's silence, once its last hour is gone: iowait still
     // carries on from its highest.
     let back = late + Duration::from_secs(7200);
-    usages.record("other", usage(1), Gauges::default(), back, every);
     usages.record(
-        "n",
+        &Source::node("other"),
+        usage(1),
+        Gauges::default(),
+        back,
+        every,
+    );
+    usages.record(
+        &Source::node("n"),
         iowait("again", 99_000, 0),
         Gauges::default(),
         back,
         every,
     );
     assert_eq!(shown(back), 1);
-    usages.forget("n");
+    usages.forget(&Source::node("n"));
     usages.record(
-        "n",
+        &Source::node("n"),
         iowait("again", 99_100, 0),
         Gauges::default(),
         back,

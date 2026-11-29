@@ -197,7 +197,8 @@ impl View {
             .collect();
         let reporting = (in_pool.iter())
             .filter(|(id, _)| {
-                (hub.usage.latest(id)).is_some_and(|at| now.saturating_duration_since(at) < STALE)
+                (hub.usage.latest(&crate::usage::Source::node(id)))
+                    .is_some_and(|at| now.saturating_duration_since(at) < STALE)
             })
             .count();
         let (grid, from_ms, to_ms, fleet) = match query.range.history() {
@@ -1163,7 +1164,7 @@ pub(super) async fn action(
         let event = format!("{principal} purged the usage history of removed node {id}");
         hub.db
             .audit_node(Some(&id), &principal, &event, crate::now_secs())?;
-        history.purge(&id)?;
+        history.purge(&crate::usage::Source::node(&id))?;
         eprintln!("vk-hub: {event}");
         hub.touch();
         anyhow::Ok(Ok(()))

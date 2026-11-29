@@ -1,10 +1,10 @@
-//! Each node's usage history, kept on disk past the hour [`crate::usage`] holds in memory.
+//! On-disk usage history for each [`Source`] beyond the hour [`crate::usage`] keeps in memory.
 //!
-//! The node's clock gives each sample's interval its length; the hub places it on its wall
-//! clock right after the node's previous interval, or right before its receipt when that is
+//! The host's clock gives each sample's interval its length; the hub places it on its wall
+//! clock right after the host's previous interval, or right before its receipt when that is
 //! more than an interval away, never over time an earlier interval covers, and shares it out
 //! among the minutes it spans in proportion to the time in each. A minute closes once no sample can still reach it: [`MISSED_HEARTBEATS`]
-//! heartbeats and one more after its end. Then every node's bucket of that minute goes, in one
+//! heartbeats and one more after its end. Then every host's bucket of that minute goes, in one
 //! batch, to a thread writing the history file ([`store`]). The queue to it is short: when the
 //! file falls behind, a whole minute is dropped and shows as a gap, so neither heartbeats nor
 //! admission ever wait on the disk. A stop loses the minutes still open and those the thread
@@ -48,15 +48,15 @@ use vk_hub_proto::{Acquisition, Workload};
 
 use crate::server::{Hub, MISSED_HEARTBEATS};
 use crate::store::NodeRow;
-use crate::usage::Sample;
+use crate::usage::{Sample, Source};
 
 pub(crate) const MINUTE_MS: u64 = 60_000;
 
-/// A node's buckets over a range, with their start and length in minutes ([`Store::range`]).
+/// A host's buckets over a range, with their start and length in minutes ([`Store::range`]).
 pub(crate) type Ranged = Arc<Vec<(u32, u32, Bucket)>>;
 
-/// Node ID, tier length, and the range's start and end in minutes.
-type RangeKey = (String, u32, u32, u32);
+/// The host, tier length, and the range's start and end in minutes.
+type RangeKey = (Source, u32, u32, u32);
 
 /// A pool, or the whole fleet, and the first and the end of the days read.
 type SizingKey = (Option<String>, u32, u32);
@@ -91,15 +91,15 @@ pub(crate) struct History {
     sizings: Mutex<HashMap<SizingKey, (u64, Sizing)>>,
     open: Mutex<Open>,
     queue: SyncSender<Batch>,
-    /// The nodes whose history was purged: their rows are written no more, whenever their
+    /// The hosts whose history was purged: their rows are written no more, whenever their
     /// minutes were closed. Held across each write and each purge, so neither overtakes the
     /// other.
-    purged: Arc<Mutex<HashSet<String>>>,
+    purged: Arc<Mutex<HashSet<Source>>>,
 }
 
 /// The minutes not yet closed.
 struct Open {
-    nodes: HashMap<String, Node>,
+    hosts: HashMap<Source, Host>,
     /// The first minute still open: a sample's part before it is dropped.
     first: u32,
     /// Whether the last closed minute was dropped, so a run of them is reported once.
@@ -236,7 +236,7 @@ impl Enrolled {
 }
 
 #[derive(Default)]
-struct Node {
+struct Host {
     /// By minute since the epoch.
     buckets: BTreeMap<u32, Bucket>,
     /// Where its latest sample's interval ends on the hub's wall clock, in milliseconds.
@@ -276,7 +276,7 @@ impl History {
             fleets: Mutex::default(),
             sizings: Mutex::default(),
             open: Mutex::new(Open {
-                nodes: HashMap::new(),
+                hosts: HashMap::new(),
                 first,
                 dropping: false,
                 gone: false,
@@ -296,27 +296,27 @@ impl History {
         Ok((Arc::new(history), rx))
     }
 
-    /// Add `sample` of node `node_id`, received at `at_ms` on the hub's wall clock.
-    pub(crate) fn add(&self, node_id: &str, sample: &Sample, at_ms: u64) {
+    /// Add `sample` of `source`, received at `at_ms` on the hub's wall clock.
+    pub(crate) fn add(&self, source: &Source, sample: &Sample, at_ms: u64) {
         let span = u64::try_from(sample.span.as_millis()).unwrap_or(u64::MAX);
         let mut open = self.lock();
         let first = u64::from(open.first) * MINUTE_MS;
-        if !open.nodes.contains_key(node_id) {
-            open.nodes.insert(node_id.to_string(), Node::default());
+        if !open.hosts.contains_key(source) {
+            open.hosts.insert(source.clone(), Host::default());
         }
-        let Some(node) = open.nodes.get_mut(node_id) else {
+        let Some(host) = open.hosts.get_mut(source) else {
             return;
         };
-        let previous = node.end.unwrap_or(0);
+        let previous = host.end.unwrap_or(0);
         if !sample.joined || span == 0 {
-            node.end = Some(at_ms.max(previous));
+            host.end = Some(at_ms.max(previous));
             return;
         }
-        let end = match node.end.map(|e| e.saturating_add(span)) {
+        let end = match host.end.map(|e| e.saturating_add(span)) {
             Some(e) if e.abs_diff(at_ms) <= span => e,
             _ => at_ms,
         };
-        node.end = Some(end.max(previous));
+        host.end = Some(end.max(previous));
         // What an interval placed before its receipt shares with the one before is left out:
         // that time is counted already.
         let start = end.saturating_sub(span);
@@ -324,7 +324,7 @@ impl History {
         while from < end {
             let minute = minute_of(from);
             let to = end.min((u64::from(minute) + 1) * MINUTE_MS);
-            let bucket = node.buckets.entry(minute).or_default();
+            let bucket = host.buckets.entry(minute).or_default();
             bucket.add(sample, from - start, to - start);
             from = to;
         }
@@ -522,20 +522,23 @@ impl History {
         let end = minute_of(now_ms.saturating_sub(grace));
         // What closes is taken out under the lock, and standings added after it: a heartbeat
         // adding its sample waits on neither.
-        let mut closed: BTreeMap<u32, BTreeMap<String, Bucket>> = BTreeMap::new();
+        let mut closed: BTreeMap<u32, BTreeMap<Source, Bucket>> = BTreeMap::new();
         let (standings, mut waits, mut finished) = {
             let mut open = self.lock();
             if end <= open.first {
                 return;
             }
-            for (id, node) in &mut open.nodes {
-                let later = node.buckets.split_off(&end);
-                for (minute, bucket) in std::mem::replace(&mut node.buckets, later) {
-                    closed.entry(minute).or_default().insert(id.clone(), bucket);
+            for (source, host) in &mut open.hosts {
+                let later = host.buckets.split_off(&end);
+                for (minute, bucket) in std::mem::replace(&mut host.buckets, later) {
+                    closed
+                        .entry(minute)
+                        .or_default()
+                        .insert(source.clone(), bucket);
                 }
             }
-            // A node silent this long has no interval left to follow on from.
-            open.nodes.retain(|_, n| {
+            // A host silent this long has no interval left to follow on from.
+            open.hosts.retain(|_, n| {
                 !n.buckets.is_empty() || n.end.is_some_and(|e| e.saturating_add(grace) >= now_ms)
             });
             open.first = end;
@@ -556,7 +559,7 @@ impl History {
         for (minute, enrolled) in &standings {
             let rows = closed.entry(*minute).or_default();
             for id in enrolled.keys() {
-                rows.entry(id.clone()).or_default();
+                rows.entry(Source::node(id)).or_default();
             }
         }
         closed.entry(end - 1).or_default();
@@ -564,13 +567,13 @@ impl History {
             let enrolled = standings.get(&minute);
             let rows = rows
                 .into_iter()
-                .filter_map(|(id, mut bucket)| {
+                .filter_map(|(source, mut bucket)| {
                     bucket.close_minute();
-                    if let Some(e) = enrolled.and_then(|e| e.get(&id)) {
+                    if let Some(e) = enrolled.zip(source.node_id()).and_then(|(e, id)| e.get(id)) {
                         bucket.standing = e.standing(minute, &bucket, u64::MAX);
                     }
                     // Not enrolled yet by the minute's end, and silent.
-                    (bucket.measured() || bucket.standing.is_some()).then_some((id, bucket))
+                    (bucket.measured() || bucket.standing.is_some()).then_some((source, bucket))
                 })
                 .collect();
             let waits = waits.remove(&minute).unwrap_or_default();
@@ -621,20 +624,20 @@ impl History {
     /// [`Store::range`], read once for every page showing it until the file is written again.
     pub(crate) fn range(
         &self,
-        node_id: &str,
+        source: &Source,
         tier: &store::Tier,
         from: u32,
         to: u32,
     ) -> Result<Ranged> {
         let writes = self.store.writes();
-        let key = (node_id.to_string(), tier.minutes, from, to);
+        let key = (source.clone(), tier.minutes, from, to);
         let lock = || self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((w, rows)) = lock().get(&key)
             && *w == writes
         {
             return Ok(rows.clone());
         }
-        let rows = Arc::new(self.store.range(node_id, tier, from, to)?);
+        let rows = Arc::new(self.store.range(source, tier, from, to)?);
         let mut ranges = lock();
         ranges.retain(|_, (w, _)| *w == writes);
         if ranges.len() >= RANGES {
@@ -724,15 +727,20 @@ impl History {
         self.open(enrolled, now_ms).rows
     }
 
-    /// The minutes still open to `now_ms`, as one read: every node's buckets as they would
+    /// Read the open minutes at `now_ms` together. Include only nodes' buckets as they would
     /// close then, a silent node's too, by minute, with the node's ID, standing as the hub read
     /// its row for that minute, or as `enrolled` says otherwise; and the waits.
     pub(crate) fn open(&self, enrolled: &HashMap<String, Enrolled>, now_ms: u64) -> OpenMinutes {
         // Copied under the lock, read after it: a heartbeat adding its sample waits on neither.
         let (first, buckets, standings, waits) = {
             let open = self.lock();
-            let buckets: Vec<(u32, String, Bucket)> = (open.nodes.iter())
-                .flat_map(|(id, n)| n.buckets.iter().map(|(m, b)| (*m, id.clone(), b.clone())))
+            let buckets: Vec<(u32, String, Bucket)> = (open.hosts.iter())
+                .filter_map(|(s, h)| Some((s.node_id()?, h)))
+                .flat_map(|(id, h)| {
+                    h.buckets
+                        .iter()
+                        .map(|(m, b)| (*m, id.to_string(), b.clone()))
+                })
                 .collect();
             let waits = open.waits.iter().map(|(m, w)| (*m, w.clone())).collect();
             (open.first, buckets, open.standings.clone(), waits)
@@ -777,28 +785,35 @@ impl History {
     /// says are not enrolled.
     pub(crate) fn removed(&self, enrolled: impl Fn(&str) -> bool) -> Result<Vec<String>> {
         let mut ids = self.store.nodes()?;
-        ids.extend(self.lock().nodes.keys().cloned());
+        ids.extend(
+            self.lock()
+                .hosts
+                .keys()
+                .filter_map(|s| Some(s.node_id()?.to_string())),
+        );
         let purged = lock(&self.purged);
-        ids.retain(|id| !enrolled(id) && !purged.contains(id));
+        ids.retain(|id| !enrolled(id) && !purged.contains(&Source::node(id)));
         ids.sort();
         ids.dedup();
         Ok(ids)
     }
 
-    /// Delete node `node_id`'s usage history, the minutes not yet written too. Returns whether
-    /// any was deleted.
-    pub(crate) fn purge(&self, node_id: &str) -> Result<bool> {
+    /// Purge stored and pending usage for `source`. Returns true if the source had a number
+    /// on disk or an entry in `open.hosts`.
+    pub(crate) fn purge(&self, source: &Source) -> Result<bool> {
         let mut purged = lock(&self.purged);
-        let on_file = self.store.purge(node_id)?;
-        purged.insert(node_id.to_string());
+        let on_file = self.store.purge(source)?;
+        purged.insert(source.clone());
         let mut open = self.lock();
-        let open_too = open.nodes.remove(node_id).is_some();
-        for enrolled in open.standings.values_mut() {
-            enrolled.remove(node_id);
-        }
-        open.jobs.forget(node_id);
-        for jobs in open.finished.values_mut() {
-            jobs.retain(|(id, _)| id != node_id);
+        let open_too = open.hosts.remove(source).is_some();
+        if let Some(node_id) = source.node_id() {
+            for enrolled in open.standings.values_mut() {
+                enrolled.remove(node_id);
+            }
+            open.jobs.forget(node_id);
+            for jobs in open.finished.values_mut() {
+                jobs.retain(|(id, _)| id != node_id);
+            }
         }
         Ok(on_file || open_too)
     }
@@ -828,17 +843,19 @@ fn kind<'a>(waits: &'a mut BTreeMap<u32, Waits>, minute: u32, work: &Work) -> &'
         .kind(work.request)
 }
 
-/// Write `batch` to `store` but for the rows of nodes `purged`.
-fn write(store: &Store, purged: &Mutex<HashSet<String>>, mut batch: Batch) -> Result<()> {
+/// Exclude purged hosts' usage and job rows from the batch.
+fn write(store: &Store, purged: &Mutex<HashSet<Source>>, mut batch: Batch) -> Result<()> {
     let purged = lock(purged);
-    batch.rows.retain(|(id, _)| !purged.contains(id));
-    batch.jobs.retain(|(id, _)| !purged.contains(id));
+    batch.rows.retain(|(source, _)| !purged.contains(source));
+    batch
+        .jobs
+        .retain(|(id, _)| !purged.contains(&Source::node(id)));
     store.write(&batch)
 }
 
-/// A panic while it was held leaves the set as it was or with one more ID, so poisoning is
+/// A panic while it was held leaves the set as it was or with one more host, so poisoning is
 /// ignored.
-fn lock(purged: &Mutex<HashSet<String>>) -> std::sync::MutexGuard<'_, HashSet<String>> {
+fn lock(purged: &Mutex<HashSet<Source>>) -> std::sync::MutexGuard<'_, HashSet<Source>> {
     purged.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

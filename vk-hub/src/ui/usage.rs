@@ -10,7 +10,7 @@ use super::html::Html;
 use crate::history::Bucket;
 use crate::history::bucket::ratio;
 use crate::history::store::{MINUTES, QUARTERS, SIX_HOURS, Tier};
-use crate::usage::{Disk, Nic, Sample, WINDOW};
+use crate::usage::{Disk, Nic, Sample, Source, WINDOW};
 
 /// SVG dimensions and plot bounds, in user units.
 const WIDTH: f64 = 600.0;
@@ -228,7 +228,7 @@ impl View {
     ) -> anyhow::Result<View> {
         Ok(match read_span(hub.history.as_deref(), node_id, range)? {
             Some(span) => View::Span(span),
-            None => View::Hour(hub.usage.samples(node_id, Instant::now())),
+            None => View::Hour(hub.usage.samples(&Source::node(node_id), Instant::now())),
         })
     }
 
@@ -411,7 +411,7 @@ pub(super) fn read_span(
     };
     let to = history.open_from();
     let from = (now as u32).saturating_sub(minutes);
-    let rows = history.range(node_id, tier, from, to)?;
+    let rows = history.range(&Source::node(node_id), tier, from, to)?;
     Ok(Some(Span {
         range,
         from,

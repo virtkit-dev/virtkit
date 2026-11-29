@@ -651,7 +651,7 @@ impl Hub {
             // Under the sessions' lock, so a heartbeat its session is taking cannot bring the
             // usage back ([`Hub::record_usage`]).
             let mut live = self.lock_live();
-            self.usage.forget(node_id);
+            self.usage.forget(&crate::usage::Source::node(node_id));
             if let Some(history) = &self.history {
                 history.forget_jobs(node_id);
             }
@@ -681,14 +681,15 @@ impl Hub {
             admission: heartbeat.admission.clone(),
         };
         let at = Instant::now();
+        let source = crate::usage::Source::node(node_id);
         let live = self.lock_live();
         if live.get(node_id).is_some_and(|l| l.session == session)
             && let Some(sample) = self
                 .usage
-                .record(node_id, usage, gauges, at, self.heartbeat)
+                .record(&source, usage, gauges, at, self.heartbeat)
             && let Some(history) = &self.history
         {
-            history.add(node_id, &sample, crate::history::now_ms());
+            history.add(&source, &sample, crate::history::now_ms());
         }
     }
 

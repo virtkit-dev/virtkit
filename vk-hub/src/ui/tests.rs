@@ -2919,7 +2919,7 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
     for (i, n) in [0, 5, 10].into_iter().enumerate() {
         let at = now - Duration::from_secs(10 - 5 * i as u64);
         hub.usage.record(
-            &node,
+            &crate::usage::Source::node(&node),
             usage(5000 * i as u64, n),
             gauges.clone(),
             at,
@@ -2965,7 +2965,7 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
     assert!(first.starts_with("event: node\ndata: "), "{first}");
     assert!(first.contains("running <b>2</b>"), "{first}");
     hub.usage.record(
-        &node,
+        &crate::usage::Source::node(&node),
         usage(15_000, 15),
         crate::usage::Gauges {
             admission: Some(vk_hub_proto::Admission {
@@ -3117,7 +3117,10 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
         }
         let batch = Batch {
             minute: m,
-            rows: vec![(a.clone(), minute(8, 4, &["linux"])), (b.clone(), b_row)],
+            rows: vec![
+                (crate::usage::Source::node(&a), minute(8, 4, &["linux"])),
+                (crate::usage::Source::node(&b), b_row),
+            ],
             waits,
             jobs: if m == to - 5 {
                 sized_jobs(&b, u64::from(m) * 60_000)
@@ -3459,7 +3462,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
         }
         let batch = Batch {
             minute: m,
-            rows: vec![(node.clone(), bucket)],
+            rows: vec![(crate::usage::Source::node(&node), bucket)],
             ..Batch::default()
         };
         store.write(&batch).unwrap();
@@ -3567,7 +3570,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
     assert!(first.contains("<h2>Last 24 hours</h2>"), "{first}");
     let batch = Batch {
         minute: to,
-        rows: vec![(node.clone(), minute(90))],
+        rows: vec![(crate::usage::Source::node(&node), minute(90))],
         ..Batch::default()
     };
     history.store().write(&batch).unwrap();
@@ -16960,9 +16963,11 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
     let gone = "ef".repeat(16);
     let history = hub.history.clone().unwrap();
     let long_ago = crate::history::minute_of(crate::history::now_ms()) / 360 * 360 - 300 * 1440;
-    history
-        .store()
-        .prefill(&SIX_HOURS, long_ago, &[(gone.clone(), Bucket::default())]);
+    history.store().prefill(
+        &SIX_HOURS,
+        long_ago,
+        &[(crate::usage::Source::node(&gone), Bucket::default())],
+    );
     let page = get(addr, "/dashboard?range=1y", Some(&viewer)).await;
     assert!(!page.body.contains("Removed nodes"), "{}", page.body);
     assert!(!page.body.contains("id=\"flash\""), "{}", page.body);
