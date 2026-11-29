@@ -310,9 +310,71 @@ fn nodes_render_as_the_text_format_wants() {
     parse(&text);
 }
 
+fn storage<'a>(
+    heartbeat: &'a vk_hub_proto::registry::Heartbeat,
+    count: &'a crate::store::StoreCount,
+    usage: &'a vk_hub_proto::registry::Usage,
+    gc: &'a vk_hub_proto::registry::GcRun,
+) -> Storage<'a> {
+    Storage {
+        heartbeat: Some(heartbeat),
+        size_bytes: Some(1000),
+        count: Some(count),
+        usage: Some(usage),
+        last_gc: Some(gc),
+    }
+}
+
+fn registry_reports() -> (
+    vk_hub_proto::registry::Heartbeat,
+    vk_hub_proto::registry::Usage,
+    vk_hub_proto::registry::GcRun,
+) {
+    use vk_hub_proto::registry as reg;
+    (
+        reg::Heartbeat {
+            connections: 3,
+            max_connections: 10,
+            uploads: 1,
+            locks: 2,
+            store_free_bytes: 400,
+            ..reg::Heartbeat::default()
+        },
+        reg::Usage {
+            at: 1,
+            blobs: 5,
+            stored_bytes: 300,
+            referenced_bytes: 200,
+            tags: 6,
+            manifests: 7,
+            flat: vec![reg::FlatUsage {
+                prefix: "sccache".into(),
+                objects: 4,
+                bytes: 50,
+                cap: 100,
+            }],
+            flat_unreadable: Some(false),
+            ..reg::Usage::default()
+        },
+        reg::GcRun {
+            at: 1_700_000_000,
+            bytes_freed: 90,
+            ..reg::GcRun::default()
+        },
+    )
+}
+
 /// Registry host metrics use `vk_host_*` with component and ID labels. `vk_node_*` is node-only.
 #[test]
 fn a_registry_s_host_renders_as_a_node_s_counters() {
+    let (heartbeat, reported, gc) = registry_reports();
+    let count = crate::store::StoreCount::of(&reported, 0);
+    // A count that could not read a flat store has no flat total.
+    let partial = vk_hub_proto::registry::Usage {
+        flat_unreadable: Some(true),
+        ..reported.clone()
+    };
+    let partial_count = crate::store::StoreCount::of(&partial, 0);
     let host = vk_hub_proto::Host {
         cpus: 4,
         mem_total_mib: Some(1024),
@@ -334,6 +396,16 @@ fn a_registry_s_host_renders_as_a_node_s_counters() {
             up: true,
             host: Some(&host),
             current: Some(&current),
+            storage: Some(storage(&heartbeat, &count, &reported, &gc)),
+        },
+        Host {
+            component: "registry",
+            id: "r3",
+            hostname: "store-3",
+            up: true,
+            host: None,
+            current: None,
+            storage: Some(storage(&heartbeat, &partial_count, &partial, &gc)),
         },
         Host {
             component: "registry",
@@ -342,6 +414,13 @@ fn a_registry_s_host_renders_as_a_node_s_counters() {
             up: false,
             host: None,
             current: None,
+            storage: Some(Storage {
+                heartbeat: None,
+                size_bytes: Some(0),
+                count: None,
+                usage: None,
+                last_gc: None,
+            }),
         },
     ];
     let text = render(0, &[], &hosts, None);
@@ -362,11 +441,41 @@ fn a_registry_s_host_renders_as_a_node_s_counters() {
         format!(r#"vk_host_disk_io_time_seconds_total{{{r1},device="259:0"}} 1.5"#),
         format!(r#"vk_host_network_receive_bytes_total{{{r1},interface="eno1"}} 125000"#),
         format!(r#"vk_host_network_speed_bytes_per_second{{{r1},interface="eno1"}} 125000000"#),
+        r#"vk_registry_store_size_bytes{id="r1"} 1000"#.to_string(),
+        r#"vk_registry_store_free_bytes{id="r1"} 400"#.to_string(),
+        r#"vk_registry_connections{id="r1"} 3"#.to_string(),
+        r#"vk_registry_connections_limit{id="r1"} 10"#.to_string(),
+        r#"vk_registry_uploads{id="r1"} 1"#.to_string(),
+        r#"vk_registry_locks{id="r1"} 2"#.to_string(),
+        r#"vk_registry_blobs{id="r1"} 5"#.to_string(),
+        r#"vk_registry_blob_stored_bytes{id="r1"} 300"#.to_string(),
+        r#"vk_registry_blob_referenced_bytes{id="r1"} 200"#.to_string(),
+        r#"vk_registry_tags{id="r1"} 6"#.to_string(),
+        r#"vk_registry_manifests{id="r1"} 7"#.to_string(),
+        r#"vk_registry_flat_bytes{id="r1",prefix="sccache"} 50"#.to_string(),
+        r#"vk_registry_flat_objects{id="r1",prefix="sccache"} 4"#.to_string(),
+        r#"vk_registry_flat_cap_bytes{id="r1",prefix="sccache"} 100"#.to_string(),
+        r#"vk_registry_flat_total_bytes{id="r1"} 50"#.to_string(),
+        r#"vk_registry_flat_total_objects{id="r1"} 4"#.to_string(),
+        r#"vk_registry_flat_bytes{id="r3",prefix="sccache"} 50"#.to_string(),
+        r#"vk_registry_last_gc_timestamp_seconds{id="r1"} 1700000000"#.to_string(),
+        r#"vk_registry_last_gc_freed_bytes{id="r1"} 90"#.to_string(),
+        r#"vk_registry_last_gc_failed{id="r1"} 0"#.to_string(),
     ] {
         assert!(text.contains(&want), "{want}: {text}");
     }
     assert!(!text.contains("vk_node_"), "{text}");
     assert!(!text.contains(r#"id="r2",mode"#), "{text}");
+    // Unknown size and missing reports produce no vk_registry_* series.
+    assert!(
+        !text.contains(r#"vk_registry_store_size_bytes{id="r2"}"#),
+        "{text}"
+    );
+    assert_eq!(text.matches(r#"{id="r2""#).count(), 0, "{text}");
+    assert!(
+        !text.contains(r#"vk_registry_flat_total_bytes{id="r3"}"#),
+        "{text}"
+    );
     parse(&text);
 }
 
@@ -901,6 +1010,8 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
             speed_mbps: Some(1000),
         }]),
     };
+    let (heartbeat, usage, gc) = registry_reports();
+    let count = crate::store::StoreCount::of(&usage, 0);
     let hosts = [Host {
         component: "registry",
         id: "r",
@@ -908,6 +1019,7 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
         up: true,
         host: Some(&host),
         current: Some(&current),
+        storage: Some(storage(&heartbeat, &count, &usage, &gc)),
     }];
     let known = labels_of(&render(0, &nodes, &hosts, Some(&totals)));
 
@@ -946,6 +1058,18 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
         "vk_host_memory_available_bytes",
         "vk_host_disk_written_bytes_total",
         "vk_host_network_receive_bytes_total",
+        "vk_registry_store_free_bytes",
+        "vk_registry_store_size_bytes",
+        "vk_registry_blob_stored_bytes",
+        "vk_registry_blob_referenced_bytes",
+        "vk_registry_flat_total_bytes",
+        "vk_registry_connections",
+        "vk_registry_connections_limit",
+        "vk_registry_uploads",
+        "vk_registry_locks",
+        "vk_registry_last_gc_timestamp_seconds",
+        "vk_registry_last_gc_freed_bytes",
+        "vk_registry_last_gc_failed",
     ] {
         assert!(charted.contains(name), "{name} is not charted");
     }
@@ -961,4 +1085,49 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
     let mut names = Vec::new();
     strings_at(&dashboard["templating"], "name", &mut names);
     assert_eq!(names, ["DS_PROMETHEUS", "pool", "node", "registry"]);
+}
+
+/// A scrape takes the latest count as ranked at read time, just like the dashboard.
+#[tokio::test]
+async fn a_registry_s_count_is_the_latest_when_scraped() {
+    use http_body_util::BodyExt;
+    use vk_hub_proto::registry as reg;
+    let db = std::sync::Arc::new(crate::store::Db::open_memory().unwrap());
+    let hub = std::sync::Arc::new(crate::server::Hub::new(db, None));
+    let id = crate::tests::tokens::url_registry(&hub, "https://reg.example.com", "k1");
+    let now = crate::now_secs();
+    // The first count is ahead of the hub clock on receipt. The second wins when it arrives,
+    // but the first has the later timestamp once the clock catches up.
+    // Each lists a flat store of its own.
+    for (at, received, stored_bytes, prefix) in [
+        (now - 30, now - 7200, 2, "first"),
+        (now - 4000, now - 3600, 1, "second"),
+    ] {
+        let usage = reg::Usage {
+            at,
+            stored_bytes,
+            flat: vec![reg::FlatUsage {
+                prefix: prefix.into(),
+                bytes: stored_bytes,
+                ..reg::FlatUsage::default()
+            }],
+            flat_unreadable: Some(false),
+            ..reg::Usage::default()
+        };
+        let write = crate::store::RegistryWrite::Usage(usage);
+        hub.db.record_registry(&id, write, received).unwrap();
+    }
+    let row = hub.db.registry(&id).unwrap().unwrap();
+    assert_eq!(row.usage.map(|u| u.stored_bytes), Some(1));
+    let reply = response(&hub).await.unwrap();
+    let body = reply.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    // The first count supplies the totals. The second count's prefix must be absent.
+    for want in [
+        format!(r#"vk_registry_blob_stored_bytes{{id="{id}"}} 2"#),
+        format!(r#"vk_registry_flat_total_bytes{{id="{id}"}} 2"#),
+    ] {
+        assert!(text.contains(&want), "{want}: {text}");
+    }
+    assert!(!text.contains(r#"prefix="second""#), "{text}");
 }

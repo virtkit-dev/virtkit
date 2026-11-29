@@ -1,7 +1,7 @@
 {
   "title": "vk-hub fleet",
   "uid": "vk-hub-fleet",
-  "description": "Fleet CPU and memory use, job admission, placement waits and each node's resource use, and the hosts of the hub's registries, from vk-hub's metrics endpoint.",
+  "description": "Fleet CPU and memory use, job admission, placement waits, per-node resource use and registry host and store metrics from vk-hub's metrics endpoint.",
   "tags": [
     "vk-hub",
     "virtkit"
@@ -2299,6 +2299,451 @@
               },
               "expr": "((rate(vk_host_network_receive_bytes_total[$__rate_interval]) > rate(vk_host_network_transmit_bytes_total[$__rate_interval]) or rate(vk_host_network_transmit_bytes_total[$__rate_interval])) / vk_host_network_speed_bytes_per_second) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
               "legendFormat": "{{hostname}} {{interface}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 38,
+          "type": "timeseries",
+          "title": "Store free space",
+          "description": "Space available to each registry on the filesystem holding its store, leaving out what the filesystem reserves for root, and the filesystem's size.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 111,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_store_free_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} free",
+              "refId": "A",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_store_size_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} size",
+              "refId": "B",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 39,
+          "type": "timeseries",
+          "title": "Store full",
+          "description": "Share of the filesystem holding each registry's store not available to the registry: space in use plus what the filesystem reserves for root. Free space is read every heartbeat and the filesystem's size every minute, so the share is held between 0 and 100% while one lags the other.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 111,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(clamp(1 - vk_registry_store_free_bytes / vk_registry_store_size_bytes, 0, 1)) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 40,
+          "type": "timeseries",
+          "title": "Blobs stored",
+          "description": "Image blob bytes on disk, those referenced by tags, and flat-store bytes, from each registry's latest count. The flat-store line has a gap where a count did not cover every flat store.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 119,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_blob_stored_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} stored",
+              "refId": "A",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_blob_referenced_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} referenced by tags",
+              "refId": "B",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_flat_total_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} flat stores",
+              "refId": "C",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 41,
+          "type": "timeseries",
+          "title": "Connections",
+          "description": "Open connections and their limit, uploads in progress and build-once locks held, per registry, at its latest heartbeat.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 119,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_connections) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} open",
+              "refId": "A",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_connections_limit) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} limit",
+              "refId": "B",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_uploads) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} uploads",
+              "refId": "C",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_locks) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}} locks held",
+              "refId": "D",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 42,
+          "type": "timeseries",
+          "title": "Since last gc",
+          "description": "Time since each registry's last gc that was not a dry run started, on the registry's clock; 0 while that is ahead of Prometheus'.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 127,
+            "w": 8,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(clamp_min(time() - vk_registry_last_gc_timestamp_seconds, 0)) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 43,
+          "type": "timeseries",
+          "title": "Freed by last gc",
+          "description": "What each registry's last gc that was not a dry run freed.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 8,
+            "y": 127,
+            "w": 8,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_last_gc_freed_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 44,
+          "type": "timeseries",
+          "title": "Last gc failed",
+          "description": "Whether each registry's last gc that was not a dry run failed: 1 if it did.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 16,
+            "y": 127,
+            "w": 8,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_registry_last_gc_failed) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
             }

@@ -10,8 +10,10 @@
 //! A node's series are labelled by its ID alone; `vk_node_info` gives its hostname and
 //! `vk_node_pool` each of its pools, to join on `node`. Registries expose corresponding host
 //! metrics under `vk_host_*`, labelled by `component` and `id`. `vk_host_info` gives the
-//! hostname. Only an API key of scope `metrics`
-//! reads them: a relay, which may make every other request, may not.
+//! hostname. `vk_registry_*` metrics carry the registry `id`. Heartbeat gauges use the node
+//! counter freshness window. Each scrape ranks store counts as the dashboard does. Per-prefix
+//! metrics require the retained flat-store details. GC metrics cover the latest non-dry run.
+//! Only API keys with the `metrics` scope can scrape. Relays hold every other scope.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
+use vk_hub_proto::registry::{self, GcRun, Heartbeat};
 use vk_hub_proto::{Usage, display_safe};
 
 use crate::history::waits::{Reason, Scope, Totals, WAITED};
@@ -298,6 +301,105 @@ const HOST_NIC_SPEED: Family = family(
     GAUGE,
     "A device-backed NIC's link speed.",
 );
+const STORE_SIZE: Family = family(
+    "vk_registry_store_size_bytes",
+    GAUGE,
+    "The size of the filesystem holding the registry's store.",
+);
+const STORE_FREE: Family = family(
+    "vk_registry_store_free_bytes",
+    GAUGE,
+    "Space on the filesystem holding the registry's store available to it, leaving out what \
+     the filesystem reserves for root.",
+);
+const CONNECTIONS: Family = family(
+    "vk_registry_connections",
+    GAUGE,
+    "Connections open to the registry.",
+);
+const CONNECTIONS_LIMIT: Family = family(
+    "vk_registry_connections_limit",
+    GAUGE,
+    "The most connections the registry takes.",
+);
+const UPLOADS: Family = family(
+    "vk_registry_uploads",
+    GAUGE,
+    "Uploads in progress on the registry.",
+);
+const LOCKS: Family = family(
+    "vk_registry_locks",
+    GAUGE,
+    "Build-once locks held on the registry.",
+);
+const BLOBS: Family = family(
+    "vk_registry_blobs",
+    GAUGE,
+    "Blobs in the registry's store, at its latest count.",
+);
+const BLOB_STORED: Family = family(
+    "vk_registry_blob_stored_bytes",
+    GAUGE,
+    "Bytes the registry's blobs take on disk, at its latest count.",
+);
+const BLOB_REFERENCED: Family = family(
+    "vk_registry_blob_referenced_bytes",
+    GAUGE,
+    "Stored blob bytes referenced by tags at the registry's latest count.",
+);
+const TAGS: Family = family(
+    "vk_registry_tags",
+    GAUGE,
+    "Tags in the registry, at its latest count.",
+);
+const MANIFESTS: Family = family(
+    "vk_registry_manifests",
+    GAUGE,
+    "Manifests in the registry, at its latest count.",
+);
+const FLAT_BYTES: Family = family(
+    "vk_registry_flat_bytes",
+    GAUGE,
+    "Bytes in each of the registry's flat stores, by prefix, at its latest count; a store it \
+     could not count or did not list is left out.",
+);
+const FLAT_TOTAL_BYTES: Family = family(
+    "vk_registry_flat_total_bytes",
+    GAUGE,
+    "Bytes in all of the registry's flat stores at its latest count; absent unless it counted \
+     every one.",
+);
+const FLAT_TOTAL_OBJECTS: Family = family(
+    "vk_registry_flat_total_objects",
+    GAUGE,
+    "Objects in all of the registry's flat stores at its latest count; absent unless it \
+     counted every one.",
+);
+const FLAT_OBJECTS: Family = family(
+    "vk_registry_flat_objects",
+    GAUGE,
+    "Objects in each of the registry's flat stores, by prefix, at its latest count.",
+);
+const FLAT_CAP: Family = family(
+    "vk_registry_flat_cap_bytes",
+    GAUGE,
+    "The size cap of each of the registry's flat stores, by prefix.",
+);
+const GC_TIME: Family = family(
+    "vk_registry_last_gc_timestamp_seconds",
+    GAUGE,
+    "When the registry's last gc that was not a dry run started.",
+);
+const GC_FREED: Family = family(
+    "vk_registry_last_gc_freed_bytes",
+    GAUGE,
+    "What the registry's last gc that was not a dry run freed.",
+);
+const GC_FAILED: Family = family(
+    "vk_registry_last_gc_failed",
+    GAUGE,
+    "Whether the registry's last gc that was not a dry run failed.",
+);
 const NODE: Counters = Counters {
     cpu: &NODE_CPU,
     stall: &NODE_STALL,
@@ -352,7 +454,7 @@ const WAIT_DURATION: Family = family(
 );
 
 /// Every family the endpoint may give, in its order.
-pub(crate) const FAMILIES: [&Family; 56] = [
+pub(crate) const FAMILIES: [&Family; 75] = [
     &HUB_START,
     &NODE_INFO,
     &NODE_POOL,
@@ -406,6 +508,25 @@ pub(crate) const FAMILIES: [&Family; 56] = [
     HOST.tx_drops,
     HOST.rx_errors,
     HOST.tx_errors,
+    &STORE_SIZE,
+    &STORE_FREE,
+    &CONNECTIONS,
+    &CONNECTIONS_LIMIT,
+    &UPLOADS,
+    &LOCKS,
+    &BLOBS,
+    &BLOB_STORED,
+    &BLOB_REFERENCED,
+    &TAGS,
+    &MANIFESTS,
+    &FLAT_BYTES,
+    &FLAT_OBJECTS,
+    &FLAT_CAP,
+    &FLAT_TOTAL_BYTES,
+    &FLAT_TOTAL_OBJECTS,
+    &GC_TIME,
+    &GC_FREED,
+    &GC_FAILED,
     &WAIT_SECONDS,
     &WAITS_ENDED,
     &WAIT_DURATION,
@@ -514,6 +635,22 @@ pub(crate) struct Host<'a> {
     pub(crate) host: Option<&'a vk_hub_proto::Host>,
     /// Its latest counters and gauges, if current.
     pub(crate) current: Option<&'a Current>,
+    /// A registry's store and load.
+    pub(crate) storage: Option<Storage<'a>>,
+}
+
+/// Registry load and storage reports.
+pub(crate) struct Storage<'a> {
+    /// Its latest heartbeat, if current.
+    pub(crate) heartbeat: Option<&'a Heartbeat>,
+    /// Size of the store's filesystem, from inventory.
+    pub(crate) size_bytes: Option<u64>,
+    /// The store count selected at scrape time.
+    pub(crate) count: Option<&'a crate::store::StoreCount>,
+    /// Details for that count, when retained.
+    pub(crate) usage: Option<&'a registry::Usage>,
+    /// Latest gc, excluding dry runs.
+    pub(crate) last_gc: Option<&'a GcRun>,
 }
 
 /// Render the hub's start time, node and peer host metrics, and placement waits.
@@ -615,6 +752,9 @@ fn host(out: &mut Out, h: &Host) {
     let hostname = display_safe(h.hostname);
     out.add(&HOST_INFO, &with(&base, "hostname", &hostname), 1);
     out.add(&HOST_UP, &base, flag(h.up));
+    if let Some(s) = &h.storage {
+        storage(out, h.id, s);
+    }
     out.add(&HOST_REPORTING, &base, flag(h.current.is_some()));
     if let Some(host) = h.host {
         if host.cpus > 0 {
@@ -639,6 +779,46 @@ fn host(out: &mut Out, h: &Host) {
     }
     if let Some(mib) = current.mem_available_mib {
         out.add(&HOST_MEM_AVAILABLE, &base, mib.saturating_mul(MIB));
+    }
+}
+
+fn storage(out: &mut Out, id: &str, s: &Storage) {
+    let base = [("id", id)];
+    if let Some(size) = s.size_bytes.filter(|&n| n > 0) {
+        out.add(&STORE_SIZE, &base, size);
+    }
+    if let Some(h) = s.heartbeat {
+        if let Some(free) = h.store_free() {
+            out.add(&STORE_FREE, &base, free);
+        }
+        out.add(&CONNECTIONS, &base, h.connections);
+        out.add(&CONNECTIONS_LIMIT, &base, h.max_connections);
+        out.add(&UPLOADS, &base, h.uploads);
+        out.add(&LOCKS, &base, h.locks);
+    }
+    if let Some(c) = s.count {
+        out.add(&BLOBS, &base, c.blobs);
+        out.add(&BLOB_STORED, &base, c.stored_bytes);
+        out.add(&BLOB_REFERENCED, &base, c.referenced_bytes);
+        out.add(&TAGS, &base, c.tags);
+        out.add(&MANIFESTS, &base, c.manifests);
+        if let (Some(bytes), Some(objects)) = (c.flat_bytes, c.flat_objects) {
+            out.add(&FLAT_TOTAL_BYTES, &base, bytes);
+            out.add(&FLAT_TOTAL_OBJECTS, &base, objects);
+        }
+    }
+    if let Some(u) = s.usage {
+        for (f, prefix) in unique(u.flat.iter().map(|f| (f, display_safe(&f.prefix)))) {
+            let labels = [("id", id), ("prefix", prefix.as_str())];
+            out.add(&FLAT_BYTES, &labels, f.bytes);
+            out.add(&FLAT_OBJECTS, &labels, f.objects);
+            out.add(&FLAT_CAP, &labels, f.cap);
+        }
+    }
+    if let Some(gc) = s.last_gc {
+        out.add(&GC_TIME, &base, gc.at);
+        out.add(&GC_FREED, &base, gc.bytes_freed);
+        out.add(&GC_FAILED, &base, flag(gc.error.is_some()));
     }
 }
 
@@ -792,17 +972,37 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
         })
         .collect();
     let db = hub.db.clone();
-    let registries = tokio::task::spawn_blocking(move || db.registries())
-        .await
-        .context("reading the registries")??;
+    // Registry load and node counters use the same freshness window.
+    let (now, stale) = (crate::now_secs(), fresh(hub).as_secs());
+    let registries = tokio::task::spawn_blocking(move || {
+        let rows = db.registries()?;
+        (rows.into_iter())
+            .map(|(id, row)| {
+                // The latest count at scrape time, as the dashboard ranks it.
+                let (row, count) = db.registry_as_of(&id, row, now)?;
+                let gc = db.last_registry_gc(&id, now)?;
+                Ok((id, row, count, gc))
+            })
+            .collect::<Result<Vec<_>>>()
+    })
+    .await
+    .context("reading the registries")??;
     let hosts: Vec<Host> = (registries.iter())
-        .map(|(id, row)| Host {
+        .map(|(id, row, count, gc)| Host {
             component: "registry",
             id,
             hostname: &row.hostname,
             up: matches!(hub.reach(id), Reach::Connected),
             host: row.inventory.as_ref().and_then(|i| i.host.as_ref()),
             current: current.get(&crate::usage::Source::registry(id)),
+            storage: Some(Storage {
+                heartbeat: (row.heartbeat.as_ref())
+                    .filter(|_| crate::registries::heard_within(row.heartbeat_at, now, stale)),
+                size_bytes: row.inventory.as_ref().map(|i| i.store_size_bytes),
+                count: count.as_ref(),
+                usage: row.usage.as_ref(),
+                last_gc: gc.as_ref(),
+            }),
         })
         .collect();
     let totals = hub.history.as_ref().map(|h| h.wait_totals());

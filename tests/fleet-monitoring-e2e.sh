@@ -330,7 +330,7 @@ while IFS= read -r expr; do
     q=${q//\$node/$n}
     q=${q//\$registry/.*}
     got=$(result "$q") || fail "Prometheus refuses the dashboard's query: $q"
-    case $q in *vk_placement_* | *admission_*_budget* | *_speed_* | *vk_host_*) ;; *)
+    case $q in *vk_placement_* | *admission_*_budget* | *_speed_* | *vk_host_* | *vk_registry_*) ;; *)
       [ "$(jq length <<<"$got")" -gt 0 ] || fail "no series for the dashboard's query: $q" ;;
     esac
     case $q in count\(\(vk_node_info*)

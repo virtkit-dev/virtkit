@@ -6,8 +6,8 @@
 #    and keys untouched, and the hub lists it connected. A few heartbeats on, its page's Usage
 #    tab charts its host's CPU and memory, and its store disk and network where the host has
 #    them; the Storage dashboard shows its store, blobs and connections. The hub exports
-#    registry host metrics. Prometheus checks the Grafana registry selector query and panel
-#    queries against those metrics.
+#    registry host and store metrics. Prometheus checks the Grafana registry selector query and
+#    panel queries against those metrics.
 # 2. The hub makes it read-only: a push is refused with 503 while reads go on; writable again,
 #    the push is taken.
 # 3. A command its `[hub] allow` does not list is refused, and reported refused.
@@ -146,6 +146,12 @@ for s in "vk_host_info{$reg,hostname=" "vk_host_up{$reg} 1" "vk_host_usage_repor
   grep -qF "$s" "$WORK/metrics.txt" || { grep -F "$reg" "$WORK/metrics.txt"; fail "no $s in the metrics"; }
 done
 grep -F 'vk_node_' "$WORK/metrics.txt" && fail "the registry's host is given as a node's"
+for s in "vk_registry_store_size_bytes{id=\"$id\"} " "vk_registry_store_free_bytes{id=\"$id\"} " \
+  "vk_registry_connections{id=\"$id\"} " "vk_registry_connections_limit{id=\"$id\"} " \
+  "vk_registry_uploads{id=\"$id\"} " "vk_registry_locks{id=\"$id\"} " "vk_registry_blobs{id=\"$id\"} " \
+  "vk_registry_blob_stored_bytes{id=\"$id\"} " "vk_registry_tags{id=\"$id\"} "; do
+  grep -qF "$s" "$WORK/metrics.txt" || { grep -F "$id" "$WORK/metrics.txt"; fail "no $s in the metrics"; }
+done
 # Print the Storage dashboard's tiles.
 tiles() {
   python3 -c 'import html,re,sys; print(" | ".join(" ".join(html.unescape(re.sub(r"<[^>]+>", " ", t)).split()) for t in re.findall(r"<div class=\"tile\">.*?</div>", sys.stdin.read())))' \
@@ -246,6 +252,8 @@ EOF
       *vk_host_network_*) need=$has_nic ;;
       *vk_host_disk_*) need=$has_disk ;;
       *vk_host_pressure_*) need=$has_psi ;;
+      # This registry has run no gc and has no flat store.
+      *vk_registry_last_gc_* | *vk_registry_flat_*) need= ;;
       *) need=1 ;;
     esac
     got=$(result "$q") || fail "Prometheus refuses the dashboard's query: $q"
@@ -255,7 +263,7 @@ EOF
       empty=$((empty + 1))
     fi
     checked=$((checked + 1))
-  done < <(jq -r '.. | .expr? // empty | select(test("vk_host_"))' <<<"$dashboard")
+  done < <(jq -r '.. | .expr? // empty | select(test("vk_host_|vk_registry_"))' <<<"$dashboard")
   [ "$checked" -gt 0 ] || fail "the dashboard charts no registry host"
   echo "$checked registry panel queries answered, $empty without series"
 elif [ "${E2E_REQUIRE_KVM:-}" = 1 ]; then

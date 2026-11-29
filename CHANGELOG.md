@@ -16,6 +16,10 @@ All notable changes to virtkit will be documented in this file.
   in image and flat-store bytes since counts at least a day earlier. Live charts show each
   registry's free space, blob storage, connections, uploads, locks and bytes freed by gc over
   the last hour or a longer range. Older registries also report free space and connections.
+- Prometheus reports registry filesystem space, stored and tag-referenced blob bytes,
+  counts of blobs, tags and manifests, flat-store usage, totals and limits, open connections
+  and their limit, uploads, locks and the latest non-dry gc. Grafana's Registries row charts
+  space, load and results from that gc.
 
 ### Fixed
 

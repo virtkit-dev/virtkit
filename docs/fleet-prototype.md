@@ -1907,10 +1907,10 @@ freed by gc. Gaps indicate missing measurements, a missing flat-store total amon
 stored-blob line breaks where counts are more than 20 minutes apart, or a point's width when
 longer. The hub records each count and each gc run other than a dry run once, as it receives
 them. A registry holds its last eight such runs, and up to eight counts not yet sent, while it
-is disconnected; past that, the oldest are lost. The hub ranks retained counts when it reads
-them: the newest count no more than five minutes ahead of the hub clock, or the newest count
-if all are further ahead. The dashboard and registry page use the same latest count. The
-registry page lists its repositories and flat stores while their details are available. The hub prunes history when the database opens and hourly thereafter.
+is disconnected; past that, the oldest are lost. At read time, the hub selects the newest retained count no more than five
+minutes ahead of its clock. If all counts are further ahead, it selects the newest. The
+dashboard, registry page and metrics use the same count. The registry page lists repositories
+and flat stores only while the hub retains their details for that count. The hub prunes history when the database opens and hourly thereafter.
 It keeps one count per quarter hour after two days, one per six hours after 30 days, and
 counts and gc runs for two years. A record stamped ahead of the hub clock ages from receipt.
 
