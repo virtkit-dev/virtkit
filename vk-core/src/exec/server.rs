@@ -887,6 +887,21 @@ pub fn resolve_user(spec: &str) -> std::io::Result<ResolvedUser> {
     })
 }
 
+/// Permanently switch to `user`. Set supplementary groups, GID, then UID
+/// while each change still has the required privilege. Safe between fork and exec.
+pub fn drop_to(user: &ResolvedUser) -> std::io::Result<()> {
+    // SAFETY: the group pointer and count come from the same borrowed slice.
+    unsafe {
+        if libc::setgroups(user.groups.len() as libc::size_t, user.groups.as_ptr()) != 0
+            || libc::setgid(user.gid) != 0
+            || libc::setuid(user.uid) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// How long a hung-up process group gets to leave before it is killed outright.
 const HANGUP_GRACE: Duration = Duration::from_secs(5);
 
@@ -965,23 +980,9 @@ fn apply_user(command: &mut Command, cmd: &CmdExec, user: SessionUser) {
             if let Some(home) = ru.home.as_ref().filter(|_| !has_env("HOME")) {
                 command.env("HOME", home);
             }
-            let (uid, gid, groups) = (ru.uid, ru.gid, ru.groups);
-            // pre_exec runs after fork, before exec: only async-signal-safe
-            // syscalls. setgroups before setgid before setuid, so the group
-            // changes still have the privilege they require.
+            // SAFETY: drop_to makes async-signal-safe syscalls only, as pre_exec requires.
             unsafe {
-                command.pre_exec(move || {
-                    if libc::setgroups(groups.len() as libc::size_t, groups.as_ptr()) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::setgid(gid) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::setuid(uid) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
+                command.pre_exec(move || drop_to(&ru));
             }
         }
         Err(e) => {
