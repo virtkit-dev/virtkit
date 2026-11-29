@@ -1002,6 +1002,16 @@ async fn a_relay_is_sent_its_runner_commands_and_the_hub_keeps_no_token() {
     }
 }
 
+/// `vk-hub namespaces add --retention` takes hours or days, in hours.
+#[test]
+fn an_area_s_retention_is_read_in_hours_or_days() {
+    assert_eq!(crate::parse_retention("6h"), Ok(6));
+    assert_eq!(crate::parse_retention("2d"), Ok(48));
+    for bad in ["6", "6m", "h", "-1h", "1.5d"] {
+        assert!(crate::parse_retention(bad).is_err(), "{bad}");
+    }
+}
+
 /// `vk-hub relays runners add`'s envelope takes any of its parts, the rest defaulting as a
 /// `[[runners]]` table's; its token is a file's first line.
 #[test]

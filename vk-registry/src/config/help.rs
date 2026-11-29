@@ -260,6 +260,11 @@ const KEYS: &[Key] = &[
                another prefix leaves them holding)",
     },
     Key {
+        table: Table::GcPrefix,
+        name: "retention_hours",
+        help: "the same window in hours, instead of retention_days",
+    },
+    Key {
         table: Table::Flat,
         name: "prefix",
         help: "a directory below files/ (an S3 bucket, or bucket/\n\
@@ -387,7 +392,7 @@ fn render() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FileConfig, FileFlat, FileHub, FileOidc, FileUpstream, GcPrefix};
+    use super::super::{FileConfig, FileFlat, FileGcPrefix, FileHub, FileOidc, FileUpstream};
     use super::*;
 
     /// The field names a table will accept, taken from the parser itself: with
@@ -428,7 +433,7 @@ mod tests {
         let oidc = toml::from_str::<FileOidc>("nope = 1\n").map(|_| ());
         let upstream = toml::from_str::<FileUpstream>("nope = 1\n").map(|_| ());
         let hub = toml::from_str::<FileHub>("nope = 1\n").map(|_| ());
-        let gc_prefix = toml::from_str::<GcPrefix>("nope = 1\n").map(|_| ());
+        let gc_prefix = toml::from_str::<FileGcPrefix>("nope = 1\n").map(|_| ());
         let flat = toml::from_str::<FileFlat>("nope = 1\n").map(|_| ());
         for (table, err) in [
             (Table::Top, top.unwrap_err()),

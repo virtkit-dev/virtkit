@@ -986,9 +986,13 @@ enum NamespacesCmd {
         /// The path template, as ci-pipeline/{gitlab}/{project_id}/{pipeline_id}
         #[arg(long)]
         path: String,
-        /// Drop tags idle under the path's leading fixed components for this many days, 1 to
-        /// 3650; the registry applies it only with gc in its [hub] allow, within its own floors
-        #[arg(long, value_name = "DAYS")]
+        /// Drop tags idle under the path's leading fixed components for longer than this, <n>h
+        /// or <n>d, up to 3650d, when the registry runs gc; it applies the window only with gc
+        /// in its [hub] allow, and within its own floors
+        #[arg(long, value_name = "WINDOW", value_parser = parse_retention)]
+        retention: Option<u64>,
+        /// The same window in days
+        #[arg(long, value_name = "DAYS", conflicts_with = "retention")]
         retention_days: Option<u64>,
         /// What jobs reach the path by on their guest registry proxy, as job/<ALIAS> under
         /// /v2/, /files/ and /s3/ and in lock names: one repository name component, as task-cache
@@ -1460,6 +1464,18 @@ fn parse_gc_every(s: &str) -> Result<Duration, String> {
         return Err(format!("{s:?}: a gc runs at most every 10 minutes"));
     }
     Ok(every)
+}
+
+/// A storage area's cleanup window, `<n>h` or `<n>d`, in hours.
+fn parse_retention(s: &str) -> Result<u64, String> {
+    let (n, scale) = match s.char_indices().next_back() {
+        Some((at, 'h')) => (&s[..at], 1),
+        Some((at, 'd')) => (&s[..at], 24),
+        _ => return Err(format!("{s:?}: expected <n>h or <n>d")),
+    };
+    let n: u64 = n.parse().map_err(|_| format!("{s:?}: expected a number"))?;
+    n.checked_mul(scale)
+        .ok_or_else(|| format!("{s:?} is too long"))
 }
 
 fn parse_role(s: &str) -> Result<store::Role, String> {
@@ -3332,8 +3348,8 @@ fn namespaces_blocking(client: &admin::Client, cmd: NamespacesCmd) -> Result<()>
         if let Some(a) = &ns.alias {
             out.push_str(&format!(" (alias {a})"));
         }
-        if let Some(d) = ns.retention_days {
-            out.push_str(&format!(" (retention {d} days)"));
+        if let Some(h) = ns.retention_hours {
+            out.push_str(&format!(" (retention {})", store::retention_text(h)));
         }
         out.push('\n');
         if !ns.isolate.is_empty() {
@@ -3367,6 +3383,7 @@ fn namespaces_blocking(client: &admin::Client, cmd: NamespacesCmd) -> Result<()>
             registry,
             name,
             path,
+            retention,
             retention_days,
             alias,
             isolate,
@@ -3377,7 +3394,7 @@ fn namespaces_blocking(client: &admin::Client, cmd: NamespacesCmd) -> Result<()>
                 admin::NamespaceInput {
                     name,
                     path,
-                    retention_days,
+                    retention_hours: retention.or(retention_days.map(|d| d.saturating_mul(24))),
                     alias,
                     isolate,
                     grants,

@@ -100,13 +100,44 @@ pub struct ServerConfig {
 }
 
 /// A `[[gc.prefix]]` entry: tags under `path` (or `files/<path>`) are dropped once idle
-/// for `retention_days`, whatever the store-wide window and its floors, since the
+/// for `retention_hours`, whatever the store-wide window and its floors, since the
 /// operator chose it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "FileGcPrefix")]
 pub struct GcPrefix {
     pub path: String,
-    pub retention_days: u64,
+    pub retention_hours: u64,
+}
+
+/// `[[gc.prefix]]` as written: its window in days or in hours.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileGcPrefix {
+    path: String,
+    retention_days: Option<u64>,
+    retention_hours: Option<u64>,
+}
+
+impl TryFrom<FileGcPrefix> for GcPrefix {
+    type Error = String;
+
+    fn try_from(f: FileGcPrefix) -> Result<Self, String> {
+        let retention_hours = match (f.retention_days, f.retention_hours) {
+            (Some(d), None) => d.saturating_mul(24),
+            (None, Some(h)) => h,
+            _ => {
+                return Err(format!(
+                    "[[gc.prefix]] path = {:?} needs exactly one of retention_days and \
+                     retention_hours",
+                    f.path
+                ));
+            }
+        };
+        Ok(GcPrefix {
+            path: f.path,
+            retention_hours,
+        })
+    }
 }
 
 /// The `[hub]` table: what the hub may do to a registry enrolled with it. Nothing, by
@@ -584,9 +615,22 @@ impl ServerConfig {
         if *update_drain_minutes != DEFAULT_UPDATE_DRAIN_MINUTES {
             described.push_str(&format!(" update_drain_minutes={update_drain_minutes}"));
         }
-        // Only when set, so a registry with no `[[gc.prefix]]` keeps the hash it had.
+        // Only when set, so a registry with no `[[gc.prefix]]` keeps the hash it had; a window
+        // of whole days, in days or hours, is hashed as it was before windows took hours.
         if !self.gc_prefixes.is_empty() {
-            described.push_str(&format!(" gc={:?}", self.gc_prefixes));
+            let windows: Vec<String> = self
+                .gc_prefixes
+                .iter()
+                .map(|p| match p.retention_hours {
+                    h if h.is_multiple_of(24) => format!(
+                        "GcPrefix {{ path: {:?}, retention_days: {} }}",
+                        p.path,
+                        h / 24
+                    ),
+                    h => format!("GcPrefix {{ path: {:?}, retention_hours: {h} }}", p.path),
+                })
+                .collect();
+            described.push_str(&format!(" gc=[{}]", windows.join(", ")));
         }
         // Only when turned off, so a registry that leaves it on keeps the hash it had.
         if !self.s3 {
@@ -1160,7 +1204,7 @@ fn parse_addr(addr: Option<String>) -> Result<Option<SocketAddr>> {
         .transpose()
 }
 
-/// Each `[[gc.prefix]]` names a repository prefix, once, with a window of a day or more.
+/// Each `[[gc.prefix]]` names a repository prefix, once, with a window of an hour or more.
 fn check_gc_prefixes(prefixes: &[GcPrefix]) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for p in prefixes {
@@ -1171,11 +1215,8 @@ fn check_gc_prefixes(prefixes: &[GcPrefix]) -> Result<()> {
                 p.path
             );
         }
-        if p.retention_days == 0 {
-            bail!(
-                "[[gc.prefix]] path = {:?} has a retention of 0 days",
-                p.path
-            );
+        if p.retention_hours == 0 {
+            bail!("[[gc.prefix]] path = {:?} has a retention of 0", p.path);
         }
         if !seen.insert(p.path.as_str()) {
             bail!("[[gc.prefix]] path = {:?} is listed twice", p.path);
@@ -1924,7 +1965,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `[[gc.prefix]]` takes repository prefixes, each once, with a window of a day or more;
+    /// `[[gc.prefix]]` takes repository prefixes, each once, with a window of an hour or more,
+    /// in days or in hours;
     /// `[hub] tokens` defaults off.
     #[test]
     fn gc_prefixes_and_hub_tokens_load() {
@@ -1945,11 +1987,23 @@ mod tests {
             cfg.gc_prefixes,
             vec![GcPrefix {
                 path: "ci-pipeline".into(),
-                retention_days: 2
+                retention_hours: 48
             }]
         );
         assert!(!load("").unwrap().hub.tokens);
+        assert_eq!(
+            load("[[gc.prefix]]\npath = \"ci\"\nretention_hours = 6\n")
+                .unwrap()
+                .gc_prefixes,
+            vec![GcPrefix {
+                path: "ci".into(),
+                retention_hours: 6
+            }]
+        );
         for bad in [
+            "[[gc.prefix]]\npath = \"a\"\n",
+            "[[gc.prefix]]\npath = \"a\"\nretention_days = 1\nretention_hours = 6\n",
+            "[[gc.prefix]]\npath = \"a\"\nretention_hours = 0\n",
             "[[gc.prefix]]\npath = \"Bad\"\nretention_days = 2\n",
             "[[gc.prefix]]\npath = \"files/x\"\nretention_days = 2\n",
             "[[gc.prefix]]\npath = \"a\"\nretention_days = 0\n",
@@ -2056,7 +2110,7 @@ mod tests {
             gc.windows,
             vec![crate::PrefixWindow::from(&GcPrefix {
                 path: "ci".into(),
-                retention_days: 2
+                retention_hours: 48
             })]
         );
         let other = dir.join("other");
@@ -2085,6 +2139,20 @@ mod tests {
         assert_eq!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
         cfg.hub.tokens = true;
         assert_ne!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
+    }
+
+    /// A `[[gc.prefix]]` window of whole days keeps the config hash it had before windows took
+    /// hours, however it is written; a partial day changes it.
+    #[test]
+    fn a_window_in_days_keeps_the_config_hash() {
+        let mut cfg = ServerConfig::local("127.0.0.1:5000".parse().unwrap(), "/s".into());
+        cfg.gc_prefixes = vec![GcPrefix {
+            path: "ci".into(),
+            retention_hours: 48,
+        }];
+        assert_eq!(cfg.hub_facts().config_hash, "5518337ce462a4f4");
+        cfg.gc_prefixes[0].retention_hours = 47;
+        assert_ne!(cfg.hub_facts().config_hash, "5518337ce462a4f4");
     }
 
     /// A registry leaving `[hub] min_retention_days` unset keeps the config hash it had when it

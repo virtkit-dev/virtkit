@@ -11,6 +11,11 @@ All notable changes to virtkit will be documented in this file.
   applied. Registries running this release or later report it.
 - The hub's Job access tab shows how long each storage area's idle tags are kept: the area's
   own window, the registry's, or the store-wide one, and flags a window not applied yet.
+- A storage area's cleanup after inactivity can be set in hours as well as days, in the hub's
+  form and with `vk-hub namespaces add --retention 6h`, and a registry's `[[gc.prefix]]` takes
+  `retention_hours`. The registry's gc drops tags idle past the window, so short windows want
+  a frequent gc schedule. Registries before this release round the window up to whole days,
+  as the hub's Cleanup column then shows, and take it in hours once upgraded.
 
 ### Changed
 

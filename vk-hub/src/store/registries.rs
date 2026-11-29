@@ -425,6 +425,28 @@ impl Db {
                             ),
                         ));
                     }
+                    // A registry that now reads windows in hours may hold one it read in
+                    // whole days: send the same state again, under a new generation.
+                    let partial_day = |d: &DesiredState| {
+                        d.prefix_retention
+                            .iter()
+                            .flatten()
+                            .any(|w| !w.retention_hours.is_multiple_of(24))
+                    };
+                    let applied = row.applied();
+                    if inventory.hour_windows
+                        && !row.inventory.as_ref().is_some_and(|i| i.hour_windows)
+                        && let Some(desired) = row.desired.as_mut().filter(|d| partial_day(d))
+                    {
+                        desired.generation = desired.generation.max(applied).saturating_add(1);
+                        events.push((
+                            "hub".to_string(),
+                            format!(
+                                "cleanup windows sent again in hours (generation {})",
+                                desired.generation
+                            ),
+                        ));
+                    }
                     row.hostname.clone_from(&inventory.hostname);
                     row.inventory = Some(inventory);
                 }

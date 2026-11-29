@@ -123,11 +123,11 @@ fn a_registry_taking_tokens_gets_keys_namespaces_and_retention() {
         vec![
             vk_hub_proto::registry::PrefixRetention {
                 prefix: "ci-build".into(),
-                retention_days: 14
+                retention_hours: 14 * 24
             },
             vk_hub_proto::registry::PrefixRetention {
                 prefix: "ci-pipeline".into(),
-                retention_days: 2
+                retention_hours: 2 * 24
             }
         ]
     );
@@ -497,7 +497,7 @@ fn retention_goes_only_to_a_registry_allowing_gc_and_follows_namespaces() {
     let images = crate::store::NamespaceRow {
         name: "images".into(),
         path: "images".into(),
-        retention_days: Some(30),
+        retention_hours: Some(6),
         alias: None,
         isolate: Vec::new(),
         grants: vec![crate::store::NsGrant::parse("r:*").unwrap()],
@@ -510,9 +510,73 @@ fn retention_goes_only_to_a_registry_allowing_gc_and_follows_namespaces() {
         .prefix_retention
         .unwrap()
         .into_iter()
-        .map(|r| format!("{}={}", r.prefix, r.retention_days))
+        .map(|r| format!("{}={}", r.prefix, r.retention_hours))
         .collect();
-    assert_eq!(windows, ["ci-build=14", "ci-pipeline=2", "images=30"]);
+    assert_eq!(windows, ["ci-build=336", "ci-pipeline=48", "images=6"]);
+    // A registry that read those windows in days, once it reads hours, is sent them again;
+    // later inventories change nothing.
+    let sent = desired().generation;
+    let hours = |hour_windows| RegistryInventory {
+        hour_windows,
+        ..inventory(vec![vk_hub_proto::registry::ALLOW_GC.into()])
+    };
+    for (hour_windows, generation) in [(false, sent), (true, sent + 1), (true, sent + 1)] {
+        hub.db
+            .record_registry(
+                &id,
+                RegistryWrite::Inventory(hours(hour_windows)),
+                now_secs(),
+            )
+            .unwrap();
+        crate::tokens::sync_registry(&hub, &id).unwrap();
+        assert_eq!(desired().generation, generation, "{hour_windows}");
+    }
+}
+
+/// The admin API takes an area's window in days from an older client and in hours from a
+/// newer one, and lists it both ways: days rounded up, and hours when not whole days.
+#[test]
+fn the_admin_api_takes_and_lists_windows_in_days_or_hours() {
+    let hub = test_hub();
+    let id = enrolled_registry(&hub, "aa");
+    let put = |window: serde_json::Value| {
+        let mut call = serde_json::json!({
+            "op": "put-namespace", "id": id, "name": "images", "path": "images",
+            "grants": ["r:*"],
+        });
+        call.as_object_mut()
+            .unwrap()
+            .extend(window.as_object().unwrap().clone());
+        let body = serde_json::json!({"v": 1, "call": call});
+        crate::admin::dispatch(&serde_json::to_vec(&body).unwrap(), &hub, 0).unwrap();
+        let listed = crate::admin::dispatch(
+            &serde_json::to_vec(&serde_json::json!({
+                "v": 1, "call": {"op": "list-namespaces", "id": id},
+            }))
+            .unwrap(),
+            &hub,
+            0,
+        )
+        .unwrap();
+        let stored = hub.db.namespaces(&id).unwrap();
+        let hours = stored
+            .iter()
+            .find(|n| n.name == "images")
+            .unwrap()
+            .retention_hours;
+        (hours, listed.to_string())
+    };
+    let (hours, listed) = put(serde_json::json!({"retention_days": 3}));
+    assert_eq!(hours, Some(72));
+    assert!(listed.contains(r#""retention_days":3"#), "{listed}");
+    assert!(!listed.contains("retention_hours"), "{listed}");
+    let (hours, listed) = put(serde_json::json!({"retention_days": 1, "retention_hours": 6}));
+    assert_eq!(hours, Some(6));
+    assert!(
+        listed.contains(r#""retention_days":1,"retention_hours":6"#),
+        "{listed}"
+    );
+    assert_eq!(put(serde_json::json!({})).0, None);
 }
 
 /// A CLI that knows no isolated refs leaves out `isolate` when it replaces a namespace: the
@@ -547,7 +611,7 @@ fn a_removed_registry_takes_its_namespaces() {
     let images = crate::store::NamespaceRow {
         name: "images".into(),
         path: "images".into(),
-        retention_days: None,
+        retention_hours: None,
         alias: None,
         isolate: Vec::new(),
         grants: vec![crate::store::NsGrant::parse("r:*").unwrap()],
@@ -711,7 +775,7 @@ fn grant(hub: &Hub, id: &str, name: &str, path: &str, grants: &[&str]) {
     let ns = crate::store::NamespaceRow {
         name: name.into(),
         path: path.into(),
-        retention_days: None,
+        retention_hours: None,
         alias: None,
         isolate: Vec::new(),
         grants,

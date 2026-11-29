@@ -52,7 +52,10 @@ pub(super) struct Draft {
     pub name: String,
     pub path: String,
     pub alias: String,
-    pub retention_days: String,
+    /// The cleanup window, a number of [`Draft::retention_unit`]s.
+    pub retention: String,
+    /// `hours` or `days`.
+    pub retention_unit: String,
     /// Ref globs, one a line.
     pub isolate: String,
     /// Access rules, `<rights>:<subject>` one a line.
@@ -74,6 +77,7 @@ impl Draft {
     pub(super) fn blank() -> Self {
         Draft {
             new: true,
+            retention_unit: "days".into(),
             ..Draft::default()
         }
     }
@@ -103,17 +107,31 @@ impl Draft {
             name: ns.name.clone(),
             path: ns.path.clone(),
             alias: ns.alias.clone().unwrap_or_default(),
-            retention_days: ns.retention_days.map(|d| d.to_string()).unwrap_or_default(),
+            retention: ns
+                .retention_hours
+                .map(|h| crate::store::retention_in(h).0.to_string())
+                .unwrap_or_default(),
+            retention_unit: format!(
+                "{}s",
+                crate::store::retention_in(ns.retention_hours.unwrap_or(0)).1
+            ),
             isolate: ns.isolate.join("\n"),
             grants: grants.join("\n"),
             revision: ns.revision(),
         }
     }
 
-    /// Require path, alias, retention, refs and rules even when empty. Treating a field
-    /// dropped by the decoder as empty could clear a stored value.
+    /// Require path, alias, retention and its unit, refs and rules even when empty. Treating a
+    /// field dropped by the decoder as empty could clear a stored value.
     fn of_form(form: &[(String, String)]) -> Option<Self> {
-        for name in ["path", "alias", "retention_days", "isolate", "grants"] {
+        for name in [
+            "path",
+            "alias",
+            "retention",
+            "retention_unit",
+            "isolate",
+            "grants",
+        ] {
             field(form, name)?;
         }
         let text = |name: &str| field(form, name).unwrap_or("").to_string();
@@ -122,27 +140,40 @@ impl Draft {
             name: text("name").trim().to_string(),
             path: text("path").trim().to_string(),
             alias: text("alias").trim().to_string(),
-            retention_days: text("retention_days").trim().to_string(),
+            retention: text("retention").trim().to_string(),
+            retention_unit: text("retention_unit"),
             isolate: text("isolate"),
             grants: text("grants"),
             revision: text("revision"),
         })
     }
 
+    /// The cleanup window in hours, `None` when unset, or why it is not one.
+    fn retention_hours(&self) -> Result<Option<u64>, String> {
+        if self.retention.is_empty() {
+            return Ok(None);
+        }
+        let scale = match self.retention_unit.as_str() {
+            "hours" => 1,
+            "days" => 24,
+            _ => return Err("Enter the cleanup window in hours or days.".to_string()),
+        };
+        self.retention
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(scale))
+            .map(Some)
+            .ok_or_else(|| "Enter a whole number of hours or days.".to_string())
+    }
+
     /// The area to store, made by `actor` at `now`, or why it may not be.
     fn row(&self, actor: &str, now: u64) -> Result<NamespaceRow, String> {
-        let retention_days = match self.retention_days.as_str() {
-            "" => None,
-            d => Some(
-                d.parse::<u64>()
-                    .map_err(|_| "The retention is a whole number of days.".to_string())?,
-            ),
-        };
+        let retention_hours = self.retention_hours()?;
         let (grants, node_grants) = crate::store::parse_grants(&lines(&self.grants))?;
         let ns = NamespaceRow {
             name: self.name.clone(),
             path: self.path.clone(),
-            retention_days,
+            retention_hours,
             alias: (!self.alias.is_empty()).then(|| self.alias.clone()),
             isolate: lines(&self.isolate),
             grants,
@@ -167,11 +198,13 @@ impl Draft {
 /// The shortest cleanup window a registry takes from the hub on an area's prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Floor {
-    /// 0 when the registry takes any window there.
-    days: u64,
+    /// In hours; 0 when the registry takes any window there.
+    hours: u64,
     /// Whether the registry's config sets this window on the area's prefix itself: the hub's
     /// may lengthen it, and a shorter one has no effect rather than being refused.
     own: bool,
+    /// Whether the registry reads the hub's windows in whole days only.
+    whole_days: bool,
 }
 
 impl Floor {
@@ -189,31 +222,55 @@ impl Floor {
         let prefix = crate::store::static_prefix(path)?;
         Some(match covering(i, &prefix) {
             Some(w) if w.prefix == prefix => Floor {
-                days: w.retention_days,
+                hours: w.retention_hours,
                 own: true,
+                whole_days: !i.hour_windows,
             },
             w => Floor {
-                days: min.max(w.map_or(0, |w| w.retention_days)),
+                hours: min
+                    .saturating_mul(24)
+                    .max(w.map_or(0, |w| w.retention_hours)),
                 own: false,
+                whole_days: !i.hour_windows,
             },
         })
     }
 
-    fn exceeds(self, days: u64) -> bool {
-        days < self.days
+    /// Whether the registry finds the window of `hours` the hub sends below it.
+    fn exceeds(self, hours: u64) -> bool {
+        let read = if self.whole_days {
+            whole_days(hours)
+        } else {
+            hours
+        };
+        read < self.hours
     }
 
     /// The sentence the area form explains it with.
     fn describe(self, h: &mut Html) {
         if self.own {
             h.raw("The registry's config sets ")
-                .text(idle_days(self.days))
+                .text(idle_window(self.hours))
                 .raw(" for this prefix.");
         } else {
             h.raw("This registry takes cleanup windows of ")
-                .text(idle_days(self.days))
+                .text(idle_window(self.hours))
                 .raw(" or more.");
         }
+    }
+}
+
+/// `hours` rounded up to whole days, as a registry reading only days takes the hub's window.
+fn whole_days(hours: u64) -> u64 {
+    hours.div_ceil(24).saturating_mul(24)
+}
+
+/// The window of `hours` the hub sends as registry `i` applies it.
+fn as_read_by(i: &Inventory, hours: u64) -> u64 {
+    if i.hour_windows {
+        hours
+    } else {
+        whole_days(hours)
     }
 }
 
@@ -230,7 +287,7 @@ fn covering<'a>(i: &'a Inventory, prefix: &str) -> Option<&'a PrefixRetention> {
         .max_by_key(|w| w.prefix.len())
 }
 
-/// Source of the window shown for an area.
+/// Source of the window shown for an area, in hours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Window {
     /// Set on the hub for this area.
@@ -242,7 +299,7 @@ enum Window {
 }
 
 impl Window {
-    fn days(self) -> u64 {
+    fn hours(self) -> u64 {
         match self {
             Window::Hub(d) | Window::Config(d) | Window::StoreWide(d) => d,
         }
@@ -252,8 +309,10 @@ impl Window {
 /// The cleanup shown for the tags at an area's static prefix, with its qualifications.
 struct Cleanup {
     window: Option<Window>,
-    /// The area's window, when the registry is not sent it or does not take it.
+    /// The area's window in hours, when the registry is not sent it or does not take it.
     unapplied: Option<u64>,
+    /// The area's window in hours, when the registry takes it rounded up to whole days.
+    rounded: Option<u64>,
     /// Whether the shown area window is sent but the registry has not reported applying it.
     pending: bool,
     /// Whether the registry reported its inventory and gc schedule.
@@ -275,21 +334,24 @@ impl Cleanup {
     /// the hub's windows it takes). Without a floor or every config window, the area's window
     /// is shown as set, unconfirmed.
     fn of(row: &RegistryRow, ns: &NamespaceRow) -> Self {
-        let scheduled = row.report.as_ref().map(|r| r.gc.map(|g| g.retention_days));
+        let scheduled = row
+            .report
+            .as_ref()
+            .map(|r| r.gc.map(|g| g.retention_days.saturating_mul(24)));
         let store_wide = scheduled.flatten().map(Window::StoreWide);
         let prefix = crate::store::static_prefix(&ns.path);
         let inventory = row.inventory.as_ref();
         // The hub sends windows only to a registry that takes its tokens and lets it set gc,
         // and only on a static prefix.
         let sendable = row.takes_tokens() && inventory.is_some_and(takes_gc) && prefix.is_some();
-        let hub = ns.retention_days.filter(|_| sendable);
+        let hub = ns.retention_hours.filter(|_| sendable);
         // Whether the registry reports applying a desired state that carries the area's window.
-        let delivered = hub.is_some_and(|d| {
+        let delivered = hub.is_some_and(|h| {
             row.desired.as_ref().is_some_and(|s| {
                 row.applied() >= s.generation
                     && s.prefix_retention.as_ref().is_some_and(|r| {
                         r.iter()
-                            .any(|w| Some(&w.prefix) == prefix.as_ref() && w.retention_days == d)
+                            .any(|w| Some(&w.prefix) == prefix.as_ref() && w.retention_hours == h)
                     })
             })
         });
@@ -298,25 +360,28 @@ impl Cleanup {
         });
         let (taken, config) = match inventory.filter(|_| confirmed) {
             Some(i) => (
-                hub.filter(|&d| Floor::of(row, &ns.path).is_some_and(|f| !f.exceeds(d))),
+                hub.filter(|&h| Floor::of(row, &ns.path).is_some_and(|f| !f.exceeds(h))),
                 prefix
                     .as_ref()
-                    .and_then(|p| covering(i, p).map(|w| Window::Config(w.retention_days))),
+                    .and_then(|p| covering(i, p).map(|w| Window::Config(w.retention_hours))),
             ),
             // Without a floor or every config window: as set, unconfirmed.
             None => (hub, None),
         };
-        let window = taken.map(Window::Hub).or(config).or(store_wide);
+        // As the registry reads it: a registry reading days only rounds hours up.
+        let read = taken.zip(inventory).map(|(h, i)| as_read_by(i, h));
+        let window = read.map(Window::Hub).or(config).or(store_wide);
         let narrower = inventory.zip(prefix.as_ref()).is_some_and(|(i, p)| {
             i.gc_prefixes.iter().any(|w| {
                 w.prefix != *p
                     && under(p, &w.prefix)
-                    && window.is_none_or(|s| s.days() != w.retention_days)
+                    && window.is_none_or(|s| s.hours() != w.retention_hours)
             })
         });
         Cleanup {
             window,
-            unapplied: ns.retention_days.filter(|_| taken.is_none()),
+            unapplied: ns.retention_hours.filter(|_| taken.is_none()),
+            rounded: taken.filter(|&h| read != Some(h)),
             pending: taken.is_some() && !delivered,
             reported: inventory.is_some() && row.report.is_some(),
             confirmed,
@@ -332,15 +397,15 @@ pub(super) fn cleanup_cell(h: &mut Html, row: &RegistryRow, ns: &NamespaceRow) {
     let c = Cleanup::of(row, ns);
     let mut notes = Vec::new();
     match c.window {
-        Some(Window::Hub(d)) => {
-            h.text(format!("after {}", idle_days(d)));
+        Some(Window::Hub(w)) => {
+            h.text(format!("after {}", idle_window(w)));
         }
-        Some(Window::Config(d)) => {
-            h.text(format!("after {}", idle_days(d)));
+        Some(Window::Config(w)) => {
+            h.text(format!("after {}", idle_window(w)));
             notes.push("registry's config".to_string());
         }
-        Some(Window::StoreWide(d)) => {
-            h.text(format!("store-wide: after {}", idle_days(d)));
+        Some(Window::StoreWide(w)) => {
+            h.text(format!("store-wide: after {}", idle_window(w)));
         }
         None if !c.reported => {
             h.raw("not reported yet");
@@ -355,8 +420,11 @@ pub(super) fn cleanup_cell(h: &mut Html, row: &RegistryRow, ns: &NamespaceRow) {
     if c.pending {
         notes.push("not applied yet".to_string());
     }
-    if let Some(d) = c.unapplied {
-        notes.push(format!("{} not applied", idle_days(d)));
+    if let Some(w) = c.unapplied {
+        notes.push(format!("{} not applied", idle_window(w)));
+    }
+    if let Some(w) = c.rounded {
+        notes.push(format!("{} rounded up by the registry", idle_window(w)));
     }
     if c.narrower {
         notes.push("some paths differ".to_string());
@@ -374,8 +442,10 @@ pub(super) fn cleanup_cell(h: &mut Html, row: &RegistryRow, ns: &NamespaceRow) {
     }
 }
 
-fn idle_days(n: u64) -> String {
-    format!("{n} idle day{}", if n == 1 { "" } else { "s" })
+/// A window of `hours`, in days when it is whole days: `6 idle hours`, `1 idle day`.
+fn idle_window(hours: u64) -> String {
+    let (n, unit) = crate::store::retention_in(hours);
+    format!("{n} idle {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 fn hidden(h: &mut Html, name: &'static str, value: &str) {
@@ -391,11 +461,11 @@ fn hidden(h: &mut Html, name: &'static str, value: &str) {
 pub(super) fn editor(h: &mut Html, id: &str, row: &RegistryRow, d: &Draft, auth: &Auth) {
     let floor = Floor::of(row, &d.path);
     if let Some(f) = floor
-        && let Ok(days) = d.retention_days.parse::<u64>()
-        && f.exceeds(days)
+        && let Ok(Some(hours)) = d.retention_hours()
+        && f.exceeds(hours)
     {
         h.raw("<p class=\"callout warn\"><strong>Cleanup after ")
-            .text(idle_days(days));
+            .text(idle_window(hours));
         h.raw(if f.own {
             " has no effect here.</strong> "
         } else {
@@ -430,11 +500,23 @@ pub(super) fn editor(h: &mut Html, id: &str, row: &RegistryRow, d: &Draft, auth:
         .raw("\"></label><label>Alias <input name=\"alias\" ")
         .raw("spellcheck=\"false\" autocomplete=\"off\" value=\"")
         .text(&d.alias)
-        .raw("\"></label><label>Cleanup after <input type=\"number\" name=\"retention_days\" ")
-        .raw("min=\"1\" max=\"3650\" value=\"")
-        .text(&d.retention_days)
-        .raw("\"> idle days");
-    if let Some(f) = floor.filter(|f| f.days > 0) {
+        .raw("\"></label><label>Cleanup after <input type=\"number\" name=\"retention\" ")
+        .raw("min=\"1\" value=\"")
+        .text(&d.retention)
+        .raw("\"> <select name=\"retention_unit\">");
+    for unit in ["hours", "days"] {
+        h.raw("<option value=\"")
+            .raw(unit)
+            .raw(if d.retention_unit == unit {
+                "\" selected>idle "
+            } else {
+                "\">idle "
+            })
+            .raw(unit)
+            .raw("</option>");
+    }
+    h.raw("</select>");
+    if let Some(f) = floor.filter(|f| f.hours > 0) {
         h.raw(" <span class=\"sub\">");
         f.describe(h);
         h.raw("</span>");
@@ -684,8 +766,8 @@ pub(super) async fn action(
             // Saved all the same, since the registry's config may change; reopen the edit form
             // to show the warning.
             let short = Floor::of(&row, &ns.path)
-                .zip(ns.retention_days)
-                .is_some_and(|(f, days)| f.exceeds(days));
+                .zip(ns.retention_hours)
+                .is_some_and(|(f, hours)| f.exceeds(hours));
             let (hub, wanted, draft) = (ui.hub.clone(), id.to_string(), d.clone());
             let stored = blocking(move || {
                 Ok(crate::registries::put_namespace_with(
@@ -1038,7 +1120,7 @@ mod tests {
         let ns = |path: &str| NamespaceRow {
             name: "a".into(),
             path: path.into(),
-            retention_days: None,
+            retention_hours: None,
             alias: None,
             isolate: Vec::new(),
             grants: Vec::new(),
@@ -1096,7 +1178,7 @@ mod tests {
         let ns = NamespaceRow {
             name: "cache".into(),
             path: "cache/{gitlab}/{project_id}/{scope}".into(),
-            retention_days: Some(7),
+            retention_hours: Some(7 * 24),
             alias: Some("cache".into()),
             isolate: vec!["main".into(), "release/*".into()],
             grants,
@@ -1106,7 +1188,27 @@ mod tests {
         };
         let d = Draft::of_row(&ns);
         assert_eq!(d.grants, "rw:own project");
+        assert_eq!(
+            (d.retention.as_str(), d.retention_unit.as_str()),
+            ("7", "days")
+        );
         assert_eq!(d.row("u", 1), Ok(ns.clone()));
+        // A window of hours reads back in hours, and whole days in days.
+        let hourly = NamespaceRow {
+            retention_hours: Some(30),
+            ..ns.clone()
+        };
+        let h = Draft::of_row(&hourly);
+        assert_eq!(
+            (h.retention.as_str(), h.retention_unit.as_str()),
+            ("30", "hours")
+        );
+        assert_eq!(h.row("u", 1), Ok(hourly));
+        let two_days = Draft {
+            retention: "48".into(),
+            ..h
+        };
+        assert_eq!(Draft::of_row(&two_days.row("u", 1).unwrap()).retention, "2");
         // This 512-byte subject fits exactly. Its CLI spelling exceeds the limit.
         // The edit form must preserve the rule.
         let longest = format!(
@@ -1146,10 +1248,25 @@ mod tests {
         for (bad, why) in [
             (
                 Draft {
-                    retention_days: "a week".into(),
+                    retention: "a week".into(),
                     ..Draft::of_row(&ns)
                 },
                 "whole number",
+            ),
+            (
+                Draft {
+                    retention_unit: "weeks".into(),
+                    ..Draft::of_row(&ns)
+                },
+                "in hours or days",
+            ),
+            (
+                Draft {
+                    retention: "0".into(),
+                    retention_unit: "hours".into(),
+                    ..Draft::of_row(&ns)
+                },
+                "at least 1 hour",
             ),
             (
                 Draft {

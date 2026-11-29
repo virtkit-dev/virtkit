@@ -382,7 +382,8 @@ the newest one, and again after a restart:
 - `gc` (`vk-hub registries gc-schedule <id> --every 1d [--retention-days 7] [--grace-days 1]
   | --off`, at most every 10 minutes): the registry runs gc itself on that schedule, as
   `vk-registry gc` does. It refuses windows below its floors (`[hub] min_retention_days`,
-  none unless set, and `min_grace_days`, 1);
+  none unless set, and `min_grace_days`, 1). gc drops only tags already idle past their
+  window when it runs, so a storage area's window of hours wants gc as often, as `--every 1h`;
 - `flat` binds prefixes below `files/` to flat stores. Set the cap, eviction target and
   durability with `vk-hub registries flat <id> set <prefix> --cap 200G [--evict-to-percent 90]
   [--durable]`. Remove a binding with `vk-hub registries flat <id> remove <prefix>`.
@@ -562,11 +563,17 @@ namespace ci-build     path = "ci-build/{gitlab}/{project_id}/{protection}/{scop
   and the image it guards live in the same namespace. Two projects share builds only through
   a namespace both may write and lock in. The same content built in two namespaces is built
   twice and stored once.
-- **Retention.** A namespace with a `retention` has its tags dropped once they sit idle that
-  long; a pull or a re-push counts as use, as it does for every tag. The window is a gc
+- **Retention.** A namespace with a `retention`, in hours or days, has its tags dropped by
+  gc once they sit idle longer than that; a pull or a re-push counts as use, as it does
+  for every tag. The window is a gc
   window on the static part of the namespace's path, before its first placeholder, which
   the registry also knows on its own (see *Retention by prefix* below), and the hub sends it
-  in desired state. The hub refuses a retention on a path with a fixed component after a
+  in desired state, in days rounded up and, when not whole days, in hours. For a registry that
+  does not report support for hours, GC uses the window rounded up to whole days. The hub
+  shows that window in the Cleanup column and resends the exact window after an upgrade. An
+  older hub reads an area's window of hours as whole days, rounded up, and keeps only those
+  when it rewrites the area. The hub refuses a retention on a
+  path with a fixed component after a
   placeholder, or whose static part reaches another namespace asking for a different window.
   Under a window the registry's own config sets, a manifest's `org.virtkit.retention=keep` is
   ignored and an `org.virtkit.expires` later than the window is cut to it, since any job with
@@ -921,7 +928,7 @@ hub:
 ```toml
 [[gc.prefix]]
 path = "ci-pipeline"
-retention_days = 2
+retention_days = 2   # or retention_hours = 48
 ```
 
 - A prefix's window applies to every tag under it. A window the config sets on a prefix may
@@ -990,7 +997,7 @@ records of its projects remain. Only relays submit GitLab jobs, each of its serv
 projects ([Placed jobs](fleet-prototype.md#placed-jobs)).
 
 **Namespaces.** `vk-hub namespaces list|show <registry> [<name>]`, `namespaces add <registry>
-<name> --path <template> [--retention-days <n>] [--isolate <glob>] [--isolate …] --grant
+<name> --path <template> [--retention <n>h|<n>d] [--isolate <glob>] [--isolate …] --grant
 <rights>:<subject> [--grant …]` (adding an existing name replaces it) and `namespaces remove
 <registry> <name>`, audited under the registry. A registry holds at most 64 namespaces, a
 token's grants. A path is a repository name whose components may be `{gitlab}`,
@@ -1018,7 +1025,7 @@ hold:
 | `ref <glob>` | that ref; with `w` or `l`, only beside `protected` |
 | `protected`, `unprotected` | that protection |
 
-A retention (1 to 3650 days) covers the path's leading fixed components, so the path has no
+A retention (an hour to 3650 days; `--retention-days <n>` sets it in days too) covers the path's leading fixed components, so the path has no
 fixed component after a placeholder, and it is refused where it would reach into another
 namespace asking for another window. A registry that first takes tokens gets `ci-cache`
 (`ci-cache/{gitlab}/{project_id}/{protection}`, `rw:own project`) and `ci-pipeline`
@@ -1119,7 +1126,7 @@ rules bound to none show `[every server]` while it has several. The areas kept f
 `ci-pipeline` and `ci-build`, are folded under *Managed by CI*. It says when cleanup after inactivity
 does not apply, because the registry's `[hub] allow` lacks `gc` or the registry refused a
 window, and links to the registry's audit log. Operators choose *Add a storage area* to enter
-its name, path, alias, cleanup days, access rules and refs to keep apart. Adds and edits use
+its name, path, alias, cleanup window in hours or days, access rules and refs to keep apart. Adds and edits use
 the syntax and checks of `namespaces add`. Each non-CI area's *Edit* link opens the forms to
 change or remove it. CI areas can only be managed from the CLI.
 

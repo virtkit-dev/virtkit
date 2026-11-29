@@ -15,7 +15,8 @@
 #    reported so, and the web UI's edit form and Cleanup cell say it is not applied; raised to
 #    8 days, the cell shows it once the registry applies it; an area on the config's prefix
 #    shows the config's window. A third registry, which sets no minimum, applies a 1-day area
-#    window and the CI pipeline area's 2-day one without a word on the form.
+#    window and the CI pipeline area's 2-day one without a word on the form, and a 6-hour one,
+#    whose tags idle past it a gc run from the hub drops, and only those.
 #
 # Run:  DIST=./dist tests/registry-hub-e2e.sh
 # Needs: dist/vk-hub and dist/vk-registry built from this tree (./build.sh), curl, python3.
@@ -183,8 +184,12 @@ for row in sys.stdin.read().split("<tr>"):
         td = re.findall(r"<td>(.*?)</td>", row, re.S)[3]
         print(" ".join(html.unescape(re.sub(r"<[^>]+>", " ", td)).split()))' "$1"
 }
-# applied <path> <days>: the cell shows the area's window, applied by the registry.
-applied() { c=$(cell "$1") && [[ $c == "after $2 idle day"* && $c != *"not applied"* ]]; }
+# applied <path> <n> [<unit>]: the cell shows the area's window, in days unless <unit> says
+# otherwise, as the registry confirms applying it.
+applied() {
+  c=$(cell "$1") && [[ $c == "after $2 idle ${3:-day}"* && $c != *"not applied"* &&
+    $c != *"not confirmed"* && $c != *"rounded up"* ]]
+}
 refused() { access | grep -q 'The registry refused a cleanup window'; }
 wait_for 30 applied ci-pipeline/ 2 || fail "the CI pipeline area's window is not applied: $(cell ci-pipeline/)"
 ! refused || fail "the registry refused a window before any was set below its minimum"
@@ -238,4 +243,31 @@ access "&edit=brief" >"$WORK/form.html"
   fail "the edit form shows a minimum the registry does not set"
 ! grep -q 'callout warn' "$WORK/form.html" || fail "the edit form warns about a 1-day window"
 
-echo "PASS: a registry joins, reports, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum"
+hub namespaces add "$id" hourly --path e2e-hourly --grant r:nodes --retention 6h |
+  grep -q '(retention 6 hours)' || fail "namespaces add does not show the 6-hour window"
+wait_for 30 applied e2e-hourly 6 hour || fail "the 6-hour window is not shown applied: $(cell e2e-hourly)"
+echo "e2e-hourly: $(cell e2e-hourly)"
+access "&edit=hourly" | grep -q '<option value="hours" selected>idle hours</option>' ||
+  fail "the edit form does not show the window in hours"
+# A tag under each window, both idle for 7 hours: past the 6-hour window only.
+# tag <repo>: push a manifest tagged t, and backdate the tag's last use.
+tag() {
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' \
+    --data-binary '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[]}' \
+    "http://127.0.0.1:$REG3_PORT/v2/$1/manifests/t")
+  [ "$code" = 201 ] || fail "pushing $1:t answered $code"
+  touch -d '7 hours ago' "$WORK/store3/repos/$1/tags/t" || fail "no tag file for $1:t"
+}
+curl -sf -o /dev/null -X POST --data-binary '{}' \
+  "http://127.0.0.1:$REG3_PORT/v2/e2e-hourly/x/blobs/uploads/?digest=sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a" ||
+  fail "pushing the empty config blob"
+tag e2e-hourly/x
+tag e2e-brief/x
+hub registries gc "$id" --retention-days 7 --grace-days 1
+wait_for 30 eval '[ ! -e "$WORK/store3/repos/e2e-hourly/x/tags/t" ]' ||
+  fail "gc did not drop the tag idle past the 6-hour window"
+[ -e "$WORK/store3/repos/e2e-brief/x/tags/t" ] || fail "gc dropped the tag within the 1-day window"
+
+echo "PASS: a registry joins, reports, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too"

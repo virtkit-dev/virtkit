@@ -189,6 +189,10 @@ pub struct Inventory {
     /// which applies on a prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gc_prefixes_incomplete: bool,
+    /// Whether it reads [`PrefixRetention`]'s windows in hours. An older registry omits it and
+    /// reads only their days, rounded up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hour_windows: bool,
 }
 
 impl Inventory {
@@ -477,7 +481,63 @@ pub const MAX_REVOKED_SUBJECTS: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefixRetention {
     pub prefix: String,
-    pub retention_days: u64,
+    #[serde(flatten, with = "retention_hours")]
+    pub retention_hours: u64,
+}
+
+/// A cleanup window in hours, as a field serde flattens into its struct: `retention_days`,
+/// rounded up so that a peer reading only days never cleans up sooner than asked, and, when
+/// the window is not whole days, `retention_hours`, which a peer that knows it prefers.
+/// An older peer that rewrites the window keeps only its days. [`retention_hours::opt`] for
+/// an optional window.
+pub mod retention_hours {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Wire {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retention_days: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retention_hours: Option<u64>,
+    }
+
+    impl Wire {
+        fn of(hours: Option<u64>) -> Self {
+            Wire {
+                retention_days: hours.map(|h| h.div_ceil(24)),
+                retention_hours: hours.filter(|h| !h.is_multiple_of(24)),
+            }
+        }
+
+        fn hours(self) -> Option<u64> {
+            self.retention_hours
+                .or(self.retention_days.map(|d| d.saturating_mul(24)))
+        }
+    }
+
+    pub fn serialize<S: Serializer>(hours: &u64, s: S) -> Result<S::Ok, S::Error> {
+        Wire::of(Some(*hours)).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        Wire::deserialize(d)?
+            .hours()
+            .ok_or_else(|| serde::de::Error::missing_field("retention_days"))
+    }
+
+    /// An optional window: neither field when `None`.
+    pub mod opt {
+        use super::Wire;
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        pub fn serialize<S: Serializer>(hours: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+            Wire::of(*hours).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+            Ok(Wire::deserialize(d)?.hours())
+        }
+    }
 }
 
 /// A gc schedule: every `every_secs`, with `vk-registry gc`'s windows. A registry refuses an
@@ -624,13 +684,49 @@ mod tests {
         );
     }
 
+    /// Whole days go on the wire as days alone; a partial day also in hours, its days rounded
+    /// up. Days alone read back, and hours win when both are sent.
+    #[test]
+    fn prefix_windows_carry_hours_and_days_rounded_up() {
+        let w = |retention_hours| PrefixRetention {
+            prefix: "ci".into(),
+            retention_hours,
+        };
+        pinned(&w(48), r#"{"prefix":"ci","retention_days":2}"#);
+        pinned(
+            &w(6),
+            r#"{"prefix":"ci","retention_days":1,"retention_hours":6}"#,
+        );
+        pinned(
+            &w(30),
+            r#"{"prefix":"ci","retention_days":2,"retention_hours":30}"#,
+        );
+        /// What an older peer reads a window as.
+        #[derive(Deserialize)]
+        struct Old {
+            retention_days: u64,
+        }
+        let old: Old = serde_json::from_value(serde_json::to_value(w(1)).unwrap()).unwrap();
+        assert_eq!(old.retention_days, 1);
+        let read = |json| serde_json::from_str::<PrefixRetention>(json);
+        assert_eq!(
+            read(r#"{"prefix":"ci","retention_days":2,"retention_hours":5}"#).unwrap(),
+            w(5)
+        );
+        assert_eq!(
+            read(r#"{"prefix":"ci","retention_hours":5}"#).unwrap(),
+            w(5)
+        );
+        assert!(read(r#"{"prefix":"ci"}"#).is_err());
+    }
+
     /// An inventory keeps only the config windows on valid prefixes, at most [`MAX_NAMES`],
     /// and says so when it dropped any.
     #[test]
     fn inventory_windows_are_display_safe() {
         let w = |p: &str| PrefixRetention {
             prefix: p.into(),
-            retention_days: 1,
+            retention_hours: 24,
         };
         let valid = |n: usize| (0..n).map(|i| w(&format!("p{i}"))).collect::<Vec<_>>();
         let mut inventory = Inventory {
@@ -715,6 +811,7 @@ mod tests {
                 min_retention_days: None,
                 gc_prefixes: vec![],
                 gc_prefixes_incomplete: false,
+                hour_windows: false,
             }),
             r#"{"type":"inventory","hostname":"h","version":"0.89.0","sha256":"s","listen":"0.0.0.0:5000","tls":true,"mode":"accounts","webdav":false,"upstreams":["docker.io"],"store":"/srv","store_size_bytes":100,"config_hash":"c","allow":["gc"],"requires_signed":true}"#,
         );
@@ -796,12 +893,13 @@ mod tests {
                 min_retention_days: Some(7),
                 gc_prefixes: vec![PrefixRetention {
                     prefix: "ci".into(),
-                    retention_days: 3,
+                    retention_hours: 72,
                 }],
                 gc_prefixes_incomplete: true,
+                hour_windows: true,
                 ..Inventory::default()
             }),
-            r#"{"type":"inventory","hostname":"h","version":"0.121.0","listen":"l","tls":false,"mode":"accounts","webdav":false,"store":"/srv","store_size_bytes":0,"config_hash":"c","requires_signed":false,"min_retention_days":7,"gc_prefixes":[{"prefix":"ci","retention_days":3}],"gc_prefixes_incomplete":true}"#,
+            r#"{"type":"inventory","hostname":"h","version":"0.121.0","listen":"l","tls":false,"mode":"accounts","webdav":false,"store":"/srv","store_size_bytes":0,"config_hash":"c","requires_signed":false,"min_retention_days":7,"gc_prefixes":[{"prefix":"ci","retention_days":3}],"gc_prefixes_incomplete":true,"hour_windows":true}"#,
         );
         pinned(
             &RegistryMsg::Heartbeat(Heartbeat {
@@ -943,7 +1041,7 @@ mod tests {
                 }]),
                 prefix_retention: Some(vec![PrefixRetention {
                     prefix: "team/a".into(),
-                    retention_days: 90,
+                    retention_hours: 90 * 24,
                 }]),
                 revoked_subjects: Some(vec!["node:n".into()]),
                 flat: None,

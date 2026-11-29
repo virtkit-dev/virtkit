@@ -45,8 +45,23 @@ const CI_BUILD_PLACEHOLDERS: [&str; 4] = ["{gitlab}", "{project_id}", "{protecti
 const MAX_NAMESPACES: usize = vk_hub_proto::token::MAX_GRANTS;
 /// The most grant lines a namespace has.
 const MAX_GRANTS: usize = 32;
-/// The longest retention a namespace may ask for: ten years.
-pub const MAX_RETENTION_DAYS: u64 = 3650;
+/// The longest retention a namespace may ask for, in hours: ten years.
+pub const MAX_RETENTION_HOURS: u64 = 3650 * 24;
+
+/// A retention of `hours` as a number and its unit: in days when it is whole days.
+pub fn retention_in(hours: u64) -> (u64, &'static str) {
+    if hours.is_multiple_of(24) {
+        (hours / 24, "day")
+    } else {
+        (hours, "hour")
+    }
+}
+
+/// A retention of `hours` ([`retention_in`]): `6 hours`, `1 day`.
+pub fn retention_text(hours: u64) -> String {
+    let (n, unit) = retention_in(hours);
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
 
 /// The placeholders a path may hold.
 pub const PLACEHOLDERS: [&str; 5] = [
@@ -73,9 +88,12 @@ pub struct NamespaceRow {
     pub name: String,
     /// The path template.
     pub path: String,
-    /// Idle tags under it go after this many days; `None` for the registry's own window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention_days: Option<u64>,
+    /// Idle tags under it go after this many hours; `None` for the registry's own window.
+    /// Stored as the registry is sent it ([`vk_hub_proto::registry::retention_hours`]), so a
+    /// row an older hub wrote in days reads back, and an older hub reads this one's in days,
+    /// rounded up, keeping only those if it rewrites the row.
+    #[serde(flatten, with = "vk_hub_proto::registry::retention_hours::opt")]
+    pub retention_hours: Option<u64>,
     /// What a job reaches the path by on its guest registry proxy, as `job/<alias>`: one
     /// repository name component, unique on the registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,10 +327,13 @@ impl NamespaceRow {
                 "{alias:?}: an alias is one repository name component, as task-cache"
             ));
         }
-        match self.retention_days {
-            Some(0) => return Err("a retention of 0 days would drop every tag".to_string()),
-            Some(d) if d > MAX_RETENTION_DAYS => {
-                return Err(format!("a retention is at most {MAX_RETENTION_DAYS} days"));
+        match self.retention_hours {
+            Some(0) => return Err("a retention must be at least 1 hour".to_string()),
+            Some(h) if h > MAX_RETENTION_HOURS => {
+                return Err(format!(
+                    "a retention is at most {} days",
+                    MAX_RETENTION_HOURS / 24
+                ));
             }
             Some(_) if self.fixed_after_placeholder() => {
                 return Err(format!(
@@ -433,8 +454,8 @@ pub fn static_prefix(path: &str) -> Option<String> {
 /// prefix whole, so it must not reach into another namespace that asks for another window.
 fn check_retention_overlap(ns: &NamespaceRow, others: &[NamespaceRow]) -> Result<(), String> {
     let covers = |a: &NamespaceRow, b: &NamespaceRow| {
-        a.retention_days.is_some()
-            && a.retention_days != b.retention_days
+        a.retention_hours.is_some()
+            && a.retention_hours != b.retention_hours
             && a.static_prefix()
                 .zip(b.static_prefix())
                 .is_some_and(|(pa, pb)| vk_hub_proto::token::under(&pa, &pb))
@@ -776,14 +797,14 @@ fn resolve_lines(ns: &[NamespaceRow], select: impl Fn(&Nodes) -> bool) -> Vec<Gr
 pub fn prefix_retention(ns: &[NamespaceRow]) -> Vec<PrefixRetention> {
     let mut out: Vec<PrefixRetention> = Vec::new();
     for n in ns {
-        let (Some(days), Some(prefix)) = (n.retention_days, n.static_prefix()) else {
+        let (Some(hours), Some(prefix)) = (n.retention_hours, n.static_prefix()) else {
             continue;
         };
         match out.iter_mut().find(|r| r.prefix == prefix) {
-            Some(r) => r.retention_days = r.retention_days.max(days),
+            Some(r) => r.retention_hours = r.retention_hours.max(hours),
             None => out.push(PrefixRetention {
                 prefix,
-                retention_days: days,
+                retention_hours: hours,
             }),
         }
     }
@@ -799,7 +820,7 @@ pub fn defaults(now: u64) -> Vec<NamespaceRow> {
         NamespaceRow {
             name: CI_CACHE.into(),
             path: "ci-cache/{gitlab}/{project_id}/{protection}".into(),
-            retention_days: None,
+            retention_hours: None,
             alias: None,
             isolate: Vec::new(),
             grants: vec![grant("rw:own project")],
@@ -810,7 +831,7 @@ pub fn defaults(now: u64) -> Vec<NamespaceRow> {
         NamespaceRow {
             name: CI_PIPELINE.into(),
             path: "ci-pipeline/{gitlab}/{project_id}/{pipeline_id}".into(),
-            retention_days: Some(2),
+            retention_hours: Some(2 * 24),
             alias: None,
             isolate: Vec::new(),
             grants: vec![grant("rwl:own project, own pipeline")],
@@ -821,7 +842,7 @@ pub fn defaults(now: u64) -> Vec<NamespaceRow> {
         NamespaceRow {
             name: CI_BUILD.into(),
             path: "ci-build/{gitlab}/{project_id}/{protection}/{scope}".into(),
-            retention_days: Some(14),
+            retention_hours: Some(14 * 24),
             alias: None,
             isolate: Vec::new(),
             grants: vec![grant("rwl:own project")],
@@ -980,8 +1001,10 @@ impl Db {
             ns.alias
                 .as_ref()
                 .map_or(String::new(), |a| format!(", alias {a},")),
-            ns.retention_days
-                .map_or(String::new(), |d| format!(", retention {d} days,")),
+            ns.retention_hours.map_or(String::new(), |h| format!(
+                ", retention {},",
+                retention_text(h)
+            )),
             if ns.isolate.is_empty() {
                 String::new()
             } else {
@@ -1118,7 +1141,7 @@ mod tests {
         NamespaceRow {
             name: name.into(),
             path: path.into(),
-            retention_days,
+            retention_hours: retention_days.map(|d| d * 24),
             alias: None,
             isolate: Vec::new(),
             grants,
@@ -1581,7 +1604,7 @@ mod tests {
             ns("x", "p/{pipeline_id}", &["rw:own pipeline"], None),
             ns("x", "{gitlab}/p", &["r:*"], None),
             ns("x", "p/{gitlab}/dev", &["r:*"], Some(3)),
-            ns("x", "p", &["r:*"], Some(MAX_RETENTION_DAYS + 1)),
+            ns("x", "p", &["r:*"], Some(MAX_RETENTION_HOURS / 24 + 1)),
             ns("x", "P/{project_id}", &["r:*"], None),
             ns("x", "p/{nope}", &["r:*"], None),
             ns("x", "files/a", &["r:*"], None),
@@ -1872,6 +1895,32 @@ mod tests {
         }
     }
 
+    /// A row an older hub stored in days reads back in hours; one in hours is stored with its
+    /// days rounded up, so an older hub reading it never cleans up sooner.
+    #[test]
+    fn a_retention_is_stored_in_days_and_hours() {
+        let old = r#"{"name":"a","path":"a","retention_days":3,"grants":[],"created_at":0,"created_by":"u"}"#;
+        let row: NamespaceRow = serde_json::from_str(old).unwrap();
+        assert_eq!(row.retention_hours, Some(72));
+        assert_eq!(serde_json::to_string(&row).unwrap(), old);
+        let hourly = NamespaceRow {
+            retention_hours: Some(30),
+            ..row
+        };
+        let json = serde_json::to_value(&hourly).unwrap();
+        assert_eq!(
+            (&json["retention_days"], &json["retention_hours"]),
+            (&serde_json::json!(2), &serde_json::json!(30))
+        );
+        assert_eq!(
+            serde_json::from_value::<NamespaceRow>(json).unwrap(),
+            hourly
+        );
+        assert_eq!(retention_text(30), "30 hours");
+        assert_eq!(retention_text(24), "1 day");
+        assert_eq!(retention_text(1), "1 hour");
+    }
+
     #[test]
     fn retention_covers_the_static_prefix() {
         let all = [
@@ -1885,11 +1934,11 @@ mod tests {
             vec![
                 PrefixRetention {
                     prefix: "ci-pipeline".into(),
-                    retention_days: 2
+                    retention_hours: 48
                 },
                 PrefixRetention {
                     prefix: "ci-pipeline/x".into(),
-                    retention_days: 5
+                    retention_hours: 120
                 },
             ]
         );

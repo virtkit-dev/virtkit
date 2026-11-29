@@ -454,7 +454,7 @@ impl From<&config::GcPrefix> for PrefixWindow {
     fn from(p: &config::GcPrefix) -> Self {
         PrefixWindow {
             prefix: p.path.clone(),
-            window: Duration::from_secs(p.retention_days.saturating_mul(86_400)),
+            window: Duration::from_secs(p.retention_hours.saturating_mul(3600)),
             keep_holds: false,
         }
     }
@@ -12161,6 +12161,45 @@ mod tests {
         assert!(tag("images/debian"));
         assert!(tag("images/kept"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 6-hour prefix window drops a tag idle for 7 hours and keeps one idle for 5; tags
+    /// outside the prefix follow the store-wide window.
+    #[test]
+    fn gc_applies_a_prefix_window_of_hours() {
+        let dir = std::env::temp_dir().join(format!("vk-regserve-gchours-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir.clone()).unwrap();
+        for (repo, hours) in [("ci/old", 7), ("ci/new", 5), ("images/old", 7)] {
+            store
+                .put_manifest(repo, "t", DEFAULT_MANIFEST_TYPE, br#"{"schemaVersion":2}"#)
+                .unwrap();
+            let tag = dir.join("repos").join(repo).join("tags").join("t");
+            std::fs::File::options()
+                .write(true)
+                .open(&tag)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(hours * 3600))
+                .unwrap();
+        }
+        store.set_prefix_windows(vec![PrefixWindow {
+            prefix: "ci".into(),
+            window: Duration::from_secs(6 * 3600),
+            keep_holds: true,
+        }]);
+        let report = store
+            .gc(
+                Duration::from_secs(7 * 86_400),
+                Duration::from_secs(86_400),
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.tags_dropped, 1);
+        let tag = |repo: &str| dir.join("repos").join(repo).join("tags/t").exists();
+        assert!(!tag("ci/old"));
+        assert!(tag("ci/new"));
+        assert!(tag("images/old"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

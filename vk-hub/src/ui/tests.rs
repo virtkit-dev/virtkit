@@ -10138,7 +10138,7 @@ async fn a_registry_page_shows_its_job_access_and_settings_in_tabs() {
     let wab = NamespaceRow {
         name: "wab".into(),
         path: "wab".into(),
-        retention_days: None,
+        retention_hours: None,
         alias: None,
         isolate: Vec::new(),
         grants: vec![
@@ -10288,9 +10288,16 @@ async fn an_operator_adds_changes_and_removes_storage_areas() {
     // The browser sends empty values for these editable fields.
     let put = |csrf: &str, fields: &[(&str, &str)]| {
         let mut form = format!("_csrf={csrf}&op=put");
-        for k in ["path", "alias", "retention_days", "isolate", "grants"] {
+        for (k, empty) in [
+            ("path", ""),
+            ("alias", ""),
+            ("retention", ""),
+            ("retention_unit", "days"),
+            ("isolate", ""),
+            ("grants", ""),
+        ] {
             if fields.iter().all(|(f, _)| *f != k) {
-                form.push_str(&format!("&{k}="));
+                form.push_str(&format!("&{k}={empty}"));
             }
         }
         for (k, v) in fields {
@@ -10450,7 +10457,7 @@ async fn an_operator_adds_changes_and_removes_storage_areas() {
         ("revision", revision.as_str()),
         ("path", "cache/{gitlab}/{project_id}/{protection}"),
         ("grants", "rw:own project"),
-        ("retention_days", "14"),
+        ("retention", "14"),
     ];
     let reply = post_action(
         addr,
@@ -10465,7 +10472,7 @@ async fn an_operator_adds_changes_and_removes_storage_areas() {
     let stored = hub.db.namespaces(&id).unwrap();
     let changed = stored.iter().find(|n| n.name == "cache").unwrap();
     assert_eq!((changed.grants.len(), changed.alias.as_deref()), (1, None));
-    assert_eq!(changed.retention_days, Some(14));
+    assert_eq!(changed.retention_hours, Some(14 * 24));
     // Reusing the old revision must fail.
     let reply = post_action(
         addr,
@@ -10531,7 +10538,7 @@ async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
         min_retention_days: Some(7),
         gc_prefixes: vec![PrefixRetention {
             prefix: "pinned".into(),
-            retention_days: 2,
+            retention_hours: 48,
         }],
         gc_prefixes_incomplete: incomplete,
         ..Inventory::default()
@@ -10552,13 +10559,14 @@ async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
     );
     assert!(!body.contains("callout warn"), "{body}");
 
-    let put = |name: &str, path: &str, days: &str| {
+    let put_in = |name: &str, path: &str, n: &str, unit: &str| {
         format!(
-            "_csrf={csrf}&op=put&new=1&name={name}&path={}&alias=&retention_days={days}\
-             &isolate=&grants=r%3A*",
+            "_csrf={csrf}&op=put&new=1&name={name}&path={}&alias=&retention={n}\
+             &retention_unit={unit}&isolate=&grants=r%3A*",
             form_value(path)
         )
     };
+    let put = |name: &str, path: &str, days: &str| put_in(name, path, days, "days");
     // Kept long enough: back to the tab.
     let reply = post_action(
         addr,
@@ -10572,17 +10580,29 @@ async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
     assert_eq!(reply.status, 303, "{}", reply.body);
     assert_eq!(reply.header("location"), Some(tab.as_str()));
     // Too short: saved, then shown on its edit form with the warning.
-    for (name, days, want) in [
+    for (name, n, unit, hours, want) in [
         (
             "short",
             "3",
+            "days",
+            72,
             "<strong>Cleanup after 3 idle days is not applied.</strong> This registry takes \
              cleanup windows of 7 idle days or more. For a shorter window, set \
              <code>[[gc.prefix]]</code>",
         ),
         (
+            "hourly",
+            "6",
+            "hours",
+            6,
+            "<strong>Cleanup after 6 idle hours is not applied.</strong> This registry takes \
+             cleanup windows of 7 idle days or more.",
+        ),
+        (
             "pinned",
             "1",
+            "days",
+            24,
             "<strong>Cleanup after 1 idle day has no effect here.</strong> The registry's \
              config sets 2 idle days for this prefix.",
         ),
@@ -10593,7 +10613,7 @@ async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
             &origin,
             &operator,
             &areas,
-            &put(name, &path, days),
+            &put_in(name, &path, n, unit),
             false,
         )
         .await;
@@ -10602,11 +10622,13 @@ async fn the_area_form_warns_below_the_registrys_cleanup_floor() {
         assert_eq!(reply.header("location"), Some(edit.as_str()));
         let stored = hub.db.namespaces(&id).unwrap();
         let ns = stored.iter().find(|n| n.name == name).unwrap();
-        assert_eq!(ns.retention_days, Some(days.parse().unwrap()));
+        assert_eq!(ns.retention_hours, Some(hours));
         let body = get(addr, &format!("{tab}&edit={name}"), Some(&operator))
             .await
             .body;
         assert!(body.contains(want), "{want}: {body}");
+        let selected = format!("<option value=\"{unit}\" selected>idle {unit}</option>");
+        assert!(body.contains(&selected), "{selected}: {body}");
     }
     // The config's own window is the hint on its prefix.
     let body = get(addr, &format!("{tab}&edit=pinned"), Some(&operator))
@@ -10725,11 +10747,12 @@ fn the_cleanup_cell_says_what_cleans_an_area_up() {
         allow: vec![allow.into()],
         min_retention_days: min,
         gc_prefixes: [("pinned", 30), ("team", 10), ("team/internal", 60)]
-            .map(|(prefix, retention_days)| PrefixRetention {
+            .map(|(prefix, days)| PrefixRetention {
                 prefix: prefix.into(),
-                retention_days,
+                retention_hours: days * 24,
             })
             .into(),
+        hour_windows: true,
         ..Inventory::default()
     };
     let report = |retention_days: Option<u64>, applied: u64| Report {
@@ -10991,7 +11014,7 @@ fn the_cleanup_cell_says_what_cleans_an_area_up() {
         let ns = NamespaceRow {
             name: "a".into(),
             path: path.into(),
-            retention_days: days,
+            retention_hours: days.map(|d| d * 24),
             alias: None,
             isolate: Vec::new(),
             grants: Vec::new(),
@@ -11012,6 +11035,60 @@ fn the_cleanup_cell_says_what_cleans_an_area_up() {
         super::areas::cleanup_cell(&mut h, &row, &ns);
         assert_eq!(h.into_string(), want, "{path} {days:?} {row:?}");
     }
+    // A window of hours, applied where the registry takes it, and not below its floor; a
+    // registry that reads days only takes it rounded up, which its floor is held against.
+    let days_only = |min| {
+        row(
+            Some(Inventory {
+                hour_windows: false,
+                ..inventory(ALLOW_GC, min)
+            }),
+            Some(report(Some(30), 1)),
+        )
+    };
+    let rounded = sub("6 idle hours rounded up by the registry");
+    for (row, want) in [
+        (&no_floor, "after 6 idle hours".to_string()),
+        (
+            &current,
+            format!(
+                "store-wide: after 30 idle days{}",
+                sub("6 idle hours not applied")
+            ),
+        ),
+        (&days_only(Some(0)), format!("after 1 idle day{rounded}")),
+        (&days_only(Some(1)), format!("after 1 idle day{rounded}")),
+        (
+            &older(Some(30)),
+            format!(
+                "after 1 idle day{}",
+                sub("6 idle hours rounded up by the registry · not confirmed by the registry")
+            ),
+        ),
+    ] {
+        let ns = NamespaceRow {
+            name: "a".into(),
+            path: "area".into(),
+            retention_hours: Some(6),
+            alias: None,
+            isolate: Vec::new(),
+            grants: Vec::new(),
+            node_grants: Vec::new(),
+            created_at: 0,
+            created_by: "test".into(),
+        };
+        let row = RegistryRow {
+            desired: Some(DesiredState {
+                generation: 1,
+                prefix_retention: Some(crate::store::prefix_retention(std::slice::from_ref(&ns))),
+                ..DesiredState::default()
+            }),
+            ..row.clone()
+        };
+        let mut h = super::html::Html::new();
+        super::areas::cleanup_cell(&mut h, &row, &ns);
+        assert_eq!(h.into_string(), want);
+    }
 }
 
 /// Cleanup appears in both the regular and CI-managed storage-area tables.
@@ -11027,7 +11104,7 @@ async fn the_access_tab_shows_each_areas_cleanup() {
     let area = NamespaceRow {
         name: "short".into(),
         path: "short/{gitlab}".into(),
-        retention_days: Some(3),
+        retention_hours: Some(3 * 24),
         alias: None,
         isolate: Vec::new(),
         grants: vec![NsGrant::parse("r:*").unwrap()],
@@ -11043,7 +11120,7 @@ async fn the_access_tab_shows_each_areas_cleanup() {
         min_retention_days: Some(7),
         gc_prefixes: vec![PrefixRetention {
             prefix: "ci-pipeline".into(),
-            retention_days: 2,
+            retention_hours: 48,
         }],
         ..Inventory::default()
     };
@@ -11118,7 +11195,7 @@ async fn a_storage_areas_row_shows_and_steers_its_flat_store() {
         let ns = NamespaceRow {
             name: name.into(),
             path: path.into(),
-            retention_days: None,
+            retention_hours: None,
             alias: None,
             isolate: Vec::new(),
             grants: crate::store::parse_grants(&["rw:own project"]).unwrap().0,
@@ -11316,7 +11393,7 @@ async fn an_operator_sets_up_an_sccache_cache() {
     }
     // Submit the preset unchanged.
     let form = format!(
-        "_csrf={csrf}&op=put&new=1&name=sccache&path={}&alias=sccache&retention_days=&isolate=&grants={}",
+        "_csrf={csrf}&op=put&new=1&name=sccache&path={}&alias=sccache&retention=&retention_unit=days&isolate=&grants={}",
         form_value("sccache/{gitlab}/{project_id}/{protection}"),
         form_value("rw:own project")
     );
@@ -11364,7 +11441,7 @@ async fn an_operator_sets_up_an_sccache_cache() {
     let read_only = crate::store::NamespaceRow {
         name: "ro".into(),
         path: "sccache/ro/{gitlab}/{project_id}".into(),
-        retention_days: None,
+        retention_hours: None,
         alias: Some("ro".into()),
         isolate: Vec::new(),
         grants: crate::store::parse_grants(&["r:own project"]).unwrap().0,

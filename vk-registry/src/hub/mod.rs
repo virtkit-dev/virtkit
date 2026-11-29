@@ -435,17 +435,21 @@ fn prefix_windows(ctx: &Facts, desired: Option<&DesiredState>) -> (Vec<PrefixWin
     if !ctx.settings.allows(ALLOW_GC) {
         return (windows, true);
     }
-    let days = |d: u64| Duration::from_secs(d.saturating_mul(86_400));
     let mut refused = false;
     for r in asked {
-        let window = days(r.retention_days);
+        let window = Duration::from_secs(r.retention_hours.saturating_mul(3600));
         let own_prefix = ctx.gc_prefixes.iter().any(|p| p.path == r.prefix);
         // Below its floor otherwise: the store-wide one, if set, and the config's own window
         // on a prefix covering this one, which a sub-prefix must not shorten.
         let floor = crate::prefix_window(&own, &r.prefix)
             .map_or(Duration::ZERO, |w| w.window)
-            .max(days(ctx.settings.min_retention_days.unwrap_or(0)));
-        if !vk_hub_proto::token::valid_prefix(&r.prefix) || r.retention_days == 0 {
+            .max(Duration::from_secs(
+                ctx.settings
+                    .min_retention_days
+                    .unwrap_or(0)
+                    .saturating_mul(86_400),
+            ));
+        if !vk_hub_proto::token::valid_prefix(&r.prefix) || r.retention_hours == 0 {
             refused = true;
         } else if own_prefix {
             // Lengthened, never shortened, and still the config's own.
@@ -989,10 +993,11 @@ impl Link {
                 .take(MAX_NAMES)
                 .map(|p| PrefixRetention {
                     prefix: p.path.clone(),
-                    retention_days: p.retention_days,
+                    retention_hours: p.retention_hours,
                 })
                 .collect(),
             gc_prefixes_incomplete: self.ctx.gc_prefixes.len() > MAX_NAMES,
+            hour_windows: true,
         }
     }
 
@@ -1791,7 +1796,7 @@ mod tests {
                     .iter()
                     .map(|(p, d)| vk_hub_proto::registry::PrefixRetention {
                         prefix: (*p).into(),
-                        retention_days: *d,
+                        retention_hours: d * 24,
                     })
                     .collect(),
             ),
@@ -1810,7 +1815,7 @@ mod tests {
         };
         let own = vec![GcPrefix {
             path: "ci-pipeline".into(),
-            retention_days: 2,
+            retention_hours: 6,
         }];
         let link = open(
             &dir(&root),
@@ -1825,15 +1830,16 @@ mod tests {
             inventory.gc_prefixes,
             [PrefixRetention {
                 prefix: "ci-pipeline".into(),
-                retention_days: 2,
+                retention_hours: 6,
             }]
         );
         assert!(!inventory.gc_prefixes_incomplete);
+        assert!(inventory.hour_windows);
 
         let own = (0..=MAX_NAMES)
             .map(|i| GcPrefix {
                 path: format!("p{i}"),
-                retention_days: 2,
+                retention_hours: 48,
             })
             .collect();
         let link = open(&dir(&root), &server_state(&root), &facts(settings, own))
@@ -1865,7 +1871,7 @@ mod tests {
     fn the_hub_lengthens_prefix_windows_within_the_floors() {
         let own = vec![GcPrefix {
             path: "ci-pipeline".into(),
-            retention_days: 2,
+            retention_hours: 48,
         }];
         let days = |w: &PrefixWindow| w.window.as_secs() / 86_400;
         let ctx = facts(allowing_gc(), own.clone());
@@ -1885,6 +1891,26 @@ mod tests {
         );
         let (w, refused) = prefix_windows(&floored, Some(&retention(&[("images", 3)])));
         assert_eq!((w.len(), refused), (1, true), "below min_retention_days");
+        // A window in hours is held to the same floors as one in days.
+        let hours = |prefix: &str, retention_hours| DesiredState {
+            generation: 1,
+            prefix_retention: Some(vec![PrefixRetention {
+                prefix: prefix.into(),
+                retention_hours,
+            }]),
+            ..DesiredState::default()
+        };
+        let (w, refused) = prefix_windows(&ctx, Some(&hours("images", 6)));
+        assert_eq!(
+            (w.len(), w[1].window, refused),
+            (2, Duration::from_secs(6 * 3600), false)
+        );
+        let (w, refused) = prefix_windows(&floored, Some(&hours("images", 7 * 24 - 1)));
+        assert_eq!((w.len(), refused), (1, true), "an hour below 7 days");
+        let (w, refused) = prefix_windows(&floored, Some(&hours("images", 7 * 24)));
+        assert_eq!((w.len(), refused), (2, false));
+        let (w, refused) = prefix_windows(&ctx, Some(&hours("images", 0)));
+        assert_eq!((w.len(), refused), (1, true));
         let (w, refused) = prefix_windows(&floored, Some(&retention(&[("images", 10)])));
         assert_eq!((w.len(), days(&w[1]), refused), (2, 10, false));
         let (w, refused) = prefix_windows(&ctx, Some(&retention(&[("Bad", 10)])));
@@ -1892,7 +1918,7 @@ mod tests {
         // A sub-prefix of the config's own window is held to it, not only to the floor.
         let images = vec![GcPrefix {
             path: "images".into(),
-            retention_days: 90,
+            retention_hours: 90 * 24,
         }];
         let ctx90 = facts(allowing_gc(), images);
         let (w, refused) = prefix_windows(&ctx90, Some(&retention(&[("images/x", 7)])));

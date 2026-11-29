@@ -214,7 +214,9 @@ enum Call {
         id: String,
         name: String,
         path: String,
-        retention_days: Option<u64>,
+        /// `retention_days` from an older client.
+        #[serde(flatten, with = "vk_hub_proto::registry::retention_hours::opt")]
+        retention_hours: Option<u64>,
         /// Absent from an older client: no alias.
         #[serde(default)]
         alias: Option<String>,
@@ -902,7 +904,7 @@ pub(crate) fn dispatch(body: &[u8], hub: &Hub, uid: u32) -> Result<serde_json::V
             id,
             name,
             path,
-            retention_days,
+            retention_hours,
             alias,
             isolate,
             grants,
@@ -913,7 +915,7 @@ pub(crate) fn dispatch(body: &[u8], hub: &Hub, uid: u32) -> Result<serde_json::V
             let ns = crate::store::NamespaceRow {
                 name,
                 path,
-                retention_days,
+                retention_hours,
                 alias,
                 isolate: isolate.unwrap_or_default(),
                 grants,
@@ -1315,7 +1317,7 @@ fn audit(hub: &Hub, node: Option<&str>, limit: usize) -> Result<Vec<AuditRow>> {
 pub struct NamespaceInput {
     pub name: String,
     pub path: String,
-    pub retention_days: Option<u64>,
+    pub retention_hours: Option<u64>,
     pub alias: Option<String>,
     pub isolate: Vec<String>,
     pub grants: Vec<String>,
@@ -1404,7 +1406,7 @@ impl Client {
             id: id.to_string(),
             name: ns.name,
             path: ns.path,
-            retention_days: ns.retention_days,
+            retention_hours: ns.retention_hours,
             alias: ns.alias,
             isolate: Some(ns.isolate),
             grants: ns.grants,

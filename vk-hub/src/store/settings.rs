@@ -620,7 +620,7 @@ mod tests {
         let pipeline = NamespaceRow {
             name: CI_PIPELINE.into(),
             path: "pipes/{gitlab}/{project_id}/{pipeline_id}".into(),
-            retention_days: None,
+            retention_hours: None,
             alias: None,
             isolate: Vec::new(),
             grants: vec![NsGrant::parse("r:*").unwrap()],

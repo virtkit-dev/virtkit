@@ -276,7 +276,7 @@ mod tests {
         NamespaceRow {
             name: name.into(),
             path: path.into(),
-            retention_days: None,
+            retention_hours: None,
             alias: None,
             isolate: Vec::new(),
             grants,

@@ -197,5 +197,3 @@ own blobs go with the pipeline.
 ## Open questions
 
 - Whether `--as` may be omitted, naming the image after the job.
-- A retention for pipeline images shorter than for captures: `[[gc.prefix]]` counts whole
-  days, so less than a day needs a finer unit.

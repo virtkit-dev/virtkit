@@ -971,7 +971,7 @@ credential does.
 ### Retention by prefix
 
 `[[gc.prefix]]` gives the tags under a prefix (`path`, `path/…` and `files/path/…`) an idle
-window of their own, `retention_days`, below the hub's floors if need be, since the operator
+window of their own, `retention_days` or `retention_hours`, below the hub's floors if need be, since the operator
 set it; the most specific prefix wins. Under such a window `org.virtkit.retention=keep` is
 ignored and `org.virtkit.expires` holds only within it, since whoever may push there chose
 them. `vk-registry gc --config` applies the configured windows to the store that config

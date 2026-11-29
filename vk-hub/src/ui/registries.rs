@@ -341,7 +341,7 @@ fn access(
             .raw("the hub's tokens. To turn access on, set <code>[hub] tokens = true</code> in ")
             .raw("the registry's config.</p>");
     }
-    let cleanup = namespaces.iter().any(|n| n.retention_days.is_some());
+    let cleanup = namespaces.iter().any(|n| n.retention_hours.is_some());
     // Only a registry that reported its inventory says what its `[hub] allow` lists.
     let lacks_gc = v.row.inventory.as_ref().is_some_and(|i| {
         !i.allow
