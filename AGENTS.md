@@ -118,8 +118,8 @@ The edition 2024 workspace in `Cargo.toml` has 30 members, including the benchma
   the hub manages a registry, and `vk-gitlab` when it enrolls as a relay. Types and pure
   functions only — no runtime, transport or crypto.
 - **`vk-peer/`** — what a peer of `vk-hub` needs to join it and hold a session: its ed25519
-  identity, enrollment, TLS and the session's opening handshake, release keys, and the
-  pieces of a self-update on trial (download under the peer's signature, publish by rename,
+  identity, enrollment, TLS, the opening handshake, host usage counters and NICs, release
+  keys, and trial self-updates (download with a peer-signed request, publish by rename,
   `fexecve` with `alarm(2)` armed). `vk node` uses it; each peer keeps its own messages and
   state.
 - **`vk-oidc/`** — the OIDC relying party `vk-registry` and `vk-hub` sign people in with:

@@ -3,7 +3,7 @@
 //! the rest of `vk` already measures: the admission ledger, the scheduler's
 //! desired-concurrency file, the memory budget, the NUMA topology and `vk check` — except the
 //! load average, read from `/proc/loadavg`, and the usage counters and device-backed NICs
-//! ([`super::usage`]).
+//! ([`vk_peer::host`]).
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
@@ -119,7 +119,7 @@ pub fn inventory(cfg: &Config) -> Inventory {
         }),
         // Its config takes the hub's settings under its own file, and its report says how.
         hub_settings: true,
-        nics: super::usage::nics(),
+        nics: vk_peer::host::nics(),
     }
 }
 
@@ -261,7 +261,7 @@ pub fn heartbeat(cfg: &Config, readings: &mut Readings) -> (Heartbeat, Listed) {
             .and_then(|t| load1_hundredths(&t)),
         // Set at send time from [`Readings::admission_read`].
         admission_age_ms: None,
-        usage: super::usage::usage(&storage_devices(cfg)),
+        usage: vk_peer::host::usage(&storage_devices(cfg)),
     };
     (heartbeat, workloads)
 }

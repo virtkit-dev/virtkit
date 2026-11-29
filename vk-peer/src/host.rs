@@ -1,7 +1,6 @@
-//! The heartbeat's usage counters and the inventory's NICs: the host's CPU ticks, pressure
-//! stall totals, its job storage's I/O and its device-backed NICs' traffic, read from `/proc`
-//! and `/sys`. Rates are the hub's to derive. A family this host cannot read is left out
-//! rather than failing the heartbeat.
+//! The inventory lists device-backed NICs. Heartbeats report CPU ticks, pressure stall
+//! totals, I/O for selected disks, and traffic on device-backed NICs from `/proc` and `/sys`.
+//! Unreadable counter families are omitted. The hub derives rates from successive samples.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -16,7 +15,7 @@ const NET: &str = "/sys/class/net";
 /// without a boot ID or boot clock: counters that cannot be placed in a boot do not compare.
 /// NIC counters are `None` without sysfs, as [`nics`] is: which NICs are device-backed is
 /// then unknown.
-pub(super) fn usage(disks: &BTreeSet<(u32, u32)>) -> Option<Usage> {
+pub fn usage(disks: &BTreeSet<(u32, u32)>) -> Option<Usage> {
     let boot_id = read("/proc/sys/kernel/random/boot_id")?.trim().to_string();
     if boot_id.is_empty() {
         return None;
@@ -44,7 +43,7 @@ fn read_pressure() -> Option<Pressure> {
 }
 
 /// The device-backed NICs, sorted by name, at most [`MAX_NICS`]; `None` without sysfs.
-pub(super) fn nics() -> Option<Vec<Nic>> {
+pub fn nics() -> Option<Vec<Nic>> {
     let mut names: Vec<String> = std::fs::read_dir(NET)
         .ok()?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
