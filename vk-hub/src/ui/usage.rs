@@ -819,6 +819,8 @@ pub(super) struct Line {
     /// Its classes in `ui.css`.
     class: &'static str,
     values: Vec<Option<f64>>,
+    /// Whether each value is only a bound the true one lies above.
+    above: Vec<bool>,
 }
 
 impl Line {
@@ -829,13 +831,29 @@ impl Line {
         points: &[T],
         value: impl Fn(&T) -> Option<f64>,
     ) -> Line {
+        Line::bounded(label, class, points, |p| value(p).map(|v| (v, false)))
+    }
+
+    /// Like [`Line::from`], but a true flag marks a lower bound. Plot it with a caret
+    /// and prefix the legend value with `>`.
+    pub(super) fn bounded<T>(
+        label: &'static str,
+        class: &'static str,
+        points: &[T],
+        value: impl Fn(&T) -> Option<(f64, bool)>,
+    ) -> Line {
+        let (values, above) = points
+            .iter()
+            .map(|p| match value(p).filter(|(v, _)| v.is_finite()) {
+                Some((v, above)) => (Some(v), above),
+                None => (None, false),
+            })
+            .unzip();
         Line {
             label,
             class,
-            values: points
-                .iter()
-                .map(|p| value(p).filter(|v| v.is_finite()))
-                .collect(),
+            values,
+            above,
         }
     }
 
@@ -859,6 +877,8 @@ pub(super) enum Unit {
     /// Bytes in binary units chosen from the largest non-reference value.
     Bytes,
     Count,
+    /// Unscaled values in this unit, formatted with [`significant`].
+    Of(&'static str),
 }
 
 /// How high a chart's axis goes.
@@ -923,6 +943,7 @@ impl Plot {
             Unit::Percent => (1.0, "%"),
             Unit::GiB => (1.0, "GiB"),
             Unit::Count => (1.0, ""),
+            Unit::Of(unit) => (1.0, unit),
             Unit::BytesPerS => [
                 (1u64 << 30, "GiB/s"),
                 (1 << 20, "MiB/s"),
@@ -955,6 +976,24 @@ impl Plot {
                 .raw("\" d=\"")
                 .text(d)
                 .raw("\"/>");
+            for ((&(x, _), v), _) in
+                (self.x.iter().zip(&line.values).zip(&line.above)).filter(|(_, above)| **above)
+            {
+                let Some(v) = v else { continue };
+                let y = y(*v);
+                h.raw("<path class=\"")
+                    .raw(line.class)
+                    .raw(" above\" d=\"")
+                    .text(format!(
+                        "M{:.1} {:.1}L{x:.1} {:.1}L{:.1} {:.1}",
+                        x - 3.0,
+                        y - 3.0,
+                        y - 7.0,
+                        x + 3.0,
+                        y - 3.0
+                    ))
+                    .raw("\"/>");
+            }
         }
         h.raw("</svg>");
         self.legend(h, lines, per, unit);
@@ -1114,8 +1153,17 @@ impl Plot {
                 .raw(line.class)
                 .raw("\"></i>")
                 .raw(line.label);
-            if let Some(Some(v)) = self.latest.and_then(|i| line.values.get(i)) {
-                h.raw(" <b>").text(value_text(v / per, unit)).raw("</b>");
+            if let Some(i) = self.latest
+                && let Some(Some(v)) = line.values.get(i)
+            {
+                let above = match line.above.get(i) {
+                    Some(true) => "> ",
+                    _ => "",
+                };
+                h.raw(" <b>")
+                    .text(above)
+                    .text(value_text(v / per, unit))
+                    .raw("</b>");
             }
             h.raw("</li>");
         }
@@ -1190,7 +1238,8 @@ pub(super) fn value_text(v: f64, unit: &str) -> String {
     }
 }
 
-/// `v` to three significant digits, whole from 100 up, trailing zeros dropped.
+/// `v` to three significant digits but at most six decimals, whole from 100 up, trailing
+/// zeros dropped.
 pub(super) fn significant(v: f64) -> String {
     if v == 0.0 || !v.is_finite() {
         return "0".to_string();

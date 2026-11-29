@@ -10,7 +10,8 @@
 #    Administration → Hub charts the hub's own host the same way.
 # 5. Once a minute has closed, its 24h range charts the node's usage history.
 # 6. The Fleet dashboard charts both nodes over 24h and ranks them, and switches between its
-#    Compute and Storage views over the same range.
+#    Compute and Storage views over the same range. Its Hub view shows the hub's health over
+#    the last hour and, from its usage history, 24h.
 # 7. The Fleet dashboard shows waits by lane when no node can take a request.
 # 8. A CI job run on the host's node is listed under the page's job sizing once it ends.
 # 9. A key of scope metrics scrapes both nodes' metrics, the placement waits and the hub's
@@ -151,6 +152,34 @@ hub_ui "/dashboard?range=24h" | grep -o '<span class="[kv]">[^<]*' | sed 's/<spa
 page=$(hub_ui "/dashboard?view=storage&range=24h") || fail "the Storage dashboard does not load"
 grep -qF '<a href="/dashboard?view=storage&amp;range=24h" aria-current="page">Storage</a>' <<<"$page" ||
   fail "the Fleet dashboard does not switch to its Storage view over the same range"
+
+echo "== the Fleet dashboard's Hub view shows the hub's health =="
+# hub_viewed <range>: the Hub view's tiles and charts over <range>, its sessions those of the
+# two nodes.
+hub_viewed() {
+  local page p
+  local here="/dashboard?view=hub&amp;range=$1"
+  [ "$1" != 1h ] || here=/dashboard?view=hub
+  page=$(hub_ui "/dashboard?view=hub&range=$1") || return 1
+  grep -q '<span class="k">Hub CPU</span><span class="v">[0-9.]* cores</span>' <<<"$page" || return 1
+  grep -q '<span class="k">Hub memory</span><span class="v">[0-9.]* [KMG]iB</span>' <<<"$page" || return 1
+  grep -q '<span class="k">Fullest limit</span><span class="v">[0-9.]* % in use</span>' <<<"$page" || return 1
+  for p in "<a href=\"$here\" aria-current=\"page\">Hub</a>" \
+    '<figcaption>Hub CPU (cores)</figcaption>' 'hub process <b>' '<figcaption>Hub memory (' \
+    '<figcaption>Free space for its state (' '<figcaption>State files (' 'database <b>' '<figcaption>Peer sessions</figcaption>' \
+    'nodes <b>2</b>' '<figcaption>API requests per minute</figcaption>' \
+    '<figcaption>Placement passes (ms)</figcaption>' '<figcaption>Usage history writer lag, peak (s)</figcaption>'; do
+    grep -qF -- "$p" <<<"$page" || return 1
+  done
+}
+for range in 1h 24h; do
+  wait_for 150 hub_viewed "$range" || {
+    hub_ui "/dashboard?view=hub&range=$range" | grep -o '<span class="[kvs]">[^<]*\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
+    fail "the Hub view over $range does not show the hub's health"
+  }
+done
+hub_ui "/dashboard?view=hub" | grep -o '<span class="[kv]">[^<]*' | sed 's/<span class="[kv]">//' |
+  paste - - | sed 's/^/hub: /'
 
 echo "== a request for room in a pool no node is in waits, and the page shows it =="
 # The key goes in a header file, off the command line.

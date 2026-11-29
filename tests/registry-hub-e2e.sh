@@ -5,7 +5,8 @@
 # 1. A registry token enrolls the registry (`vk-registry join`); `serve` reports in, its mode
 #    and keys untouched, and the hub lists it connected. A few heartbeats on, its page's Usage
 #    tab charts its host's CPU and memory, and its store disk and network where the host has
-#    them; the Storage dashboard shows its store, blobs and connections. The hub exports
+#    them; the Storage dashboard shows its store, blobs and connections, and the Hub view and
+#    the hub's metrics count its session. The hub exports
 #    registry host and store metrics. Prometheus checks the Grafana registry selector query and
 #    panel queries against those metrics.
 # 2. The hub makes it read-only: a push is refused with 503 while reads go on; writable again,
@@ -180,6 +181,11 @@ wait_for 60 stored || {
 }
 tiles
 echo "metrics: $(grep -c "$reg" "$WORK/metrics.txt") series of the registry's host"
+# The dashboard's Hub view counts the registry's session among the hub's.
+hub_view() { ui "$UI/dashboard?view=hub" | grep -qF 'registries <b>1</b>'; }
+wait_for 30 hub_view || fail "the Hub view does not count the registry's session"
+grep -q 'vk_hub_sessions{kind="registry"} 1' "$WORK/metrics.txt" ||
+  fail "the hub's metrics do not count the registry's session"
 
 # The microVM cannot reach the hub on the host's loopback. The host refreshes a shared
 # metrics file every second, and Prometheus scrapes it over HTTP inside the VM.

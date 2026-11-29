@@ -17,7 +17,7 @@
 //! [`crate::history::History::add_gauges`], which also records registry store gauges.
 //! History weights gauges by elapsed time and sums counter increases over each interval.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -41,7 +41,12 @@ pub(crate) struct Own {
     /// Where `vk-hub serve` keeps its state; unset in a hub that does not sample itself.
     paths: OnceLock<Paths>,
     pub(crate) counters: Counters,
+    /// Its health as sampled over the last [`RECENT`], oldest first.
+    recent: Mutex<VecDeque<(Instant, Status)>>,
 }
+
+/// How long the samples of the hub's health are kept in memory, for the dashboard's tiles.
+const RECENT: Duration = Duration::from_secs(6 * 60);
 
 impl Default for Own {
     fn default() -> Self {
@@ -50,6 +55,7 @@ impl Default for Own {
             changes: watch::Sender::new(0),
             paths: OnceLock::new(),
             counters: Counters::default(),
+            recent: Mutex::default(),
         }
     }
 }
@@ -87,6 +93,25 @@ impl Own {
     /// Where the hub keeps its state, once set.
     pub(crate) fn paths(&self) -> Option<&Paths> {
         self.paths.get()
+    }
+
+    /// Its health as sampled over the last few minutes, oldest first.
+    pub(crate) fn recent(&self) -> Vec<(Instant, Status)> {
+        self.lock_recent().iter().cloned().collect()
+    }
+
+    /// Keep `status`, sampled at `at`, dropping those too old.
+    pub(crate) fn sampled(&self, at: Instant, status: Status) {
+        let mut recent = self.lock_recent();
+        recent.push_back((at, status));
+        while (recent.front()).is_some_and(|(t, _)| at.saturating_duration_since(*t) > RECENT) {
+            recent.pop_front();
+        }
+    }
+
+    /// A panic while it was held leaves at worst one sample too many or too few.
+    fn lock_recent(&self) -> std::sync::MutexGuard<'_, VecDeque<(Instant, Status)>> {
+        self.recent.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Wake on the next sample of the hub's host.
@@ -181,12 +206,19 @@ pub async fn sample(hub: Arc<Hub>, paths: Paths) {
                 if let Some(history) = &hub.history {
                     history.add_gauges(&Source::hub(), &sample, crate::history::now_ms());
                 }
+                hub.own.sampled(at, status.clone());
                 previous = Some((at, status));
                 hub.own.changed();
             }
             Err(e) => eprintln!("vk-hub: reading the hub's health: {e}"),
         }
     }
+}
+
+/// [`health_sample`], for the dashboard's tests.
+#[cfg(test)]
+pub(crate) fn tests_sample(previous: &(Instant, Status), status: &Status, at: Instant) -> Sample {
+    health_sample(Some(previous), status, at)
 }
 
 /// The first sample establishes a baseline. Later samples count changes since `previous`.
@@ -282,6 +314,17 @@ impl Pool {
         }
     }
 
+    /// What it holds, as the web UI names it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Pool::PreAuth => "connections signing in",
+            Pool::Handshakes => "peers connecting",
+            Pool::Downloads => "downloads",
+            Pool::ClientConnections => "API connections",
+            Pool::ClientRequests => "API requests",
+        }
+    }
+
     /// How many it holds at most.
     pub(crate) fn limit(self) -> usize {
         use crate::server::{MAX_CLIENT_CONNS, MAX_CLIENT_REQUESTS, MAX_DOWNLOADS, MAX_PRE_AUTH};
@@ -336,6 +379,17 @@ impl Route {
             Route::Reservations => "reservations",
             Route::Jobs => "jobs",
             Route::LongPoll => "long_poll",
+            Route::Metrics => "metrics",
+            Route::Other => "other",
+        }
+    }
+
+    /// What it is, as the web UI names it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Route::Reservations => "reservations",
+            Route::Jobs => "jobs",
+            Route::LongPoll => "long polls",
             Route::Metrics => "metrics",
             Route::Other => "other",
         }

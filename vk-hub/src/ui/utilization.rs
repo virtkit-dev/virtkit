@@ -1,5 +1,5 @@
-//! Fleet → *Dashboard* at [`PATH`], in views a [`Board`] names: *Compute*, the default, and
-//! *Storage* ([`super::storage`]).
+//! Fleet → *Dashboard* at [`PATH`], in views a [`Board`] names: *Compute*, the default,
+//! *Storage* ([`super::storage`]) and *Hub* ([`super::hub_health`]).
 //!
 //! *Compute* charts the fleet's CPU, memory, job storage, network and jobs
 //! over a [`Range`], or a pool's, as the node *Usage* tab charts a node's
@@ -46,15 +46,18 @@ pub(super) enum Board {
     Compute,
     /// The registries' stores and load.
     Storage,
+    /// The hub's own health.
+    Hub,
 }
 
 impl Board {
-    const ALL: [Board; 2] = [Board::Compute, Board::Storage];
+    const ALL: [Board; 3] = [Board::Compute, Board::Storage, Board::Hub];
 
     fn param(self) -> &'static str {
         match self {
             Board::Compute => "compute",
             Board::Storage => "storage",
+            Board::Hub => "hub",
         }
     }
 
@@ -62,6 +65,7 @@ impl Board {
         match self {
             Board::Compute => "Compute",
             Board::Storage => "Storage",
+            Board::Hub => "Hub",
         }
     }
 

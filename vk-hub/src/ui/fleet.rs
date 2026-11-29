@@ -125,6 +125,7 @@ pub(super) fn event_name(event: &str) -> Option<&'static str> {
         super::utilization::EVENT => Some(super::utilization::EVENT),
         super::storage::EVENT => Some(super::storage::EVENT),
         super::hub::EVENT => Some(super::hub::EVENT),
+        super::hub_health::EVENT => Some(super::hub_health::EVENT),
         _ if job_event(event).is_some() => Some(job_output::RECORD),
         _ if super::registries::event_id(event).is_some() => Some(super::registries::EVENT),
         _ => event
@@ -219,6 +220,14 @@ pub(super) fn source(
                 name: super::hub::EVENT,
                 changes: hub.own.subscribe(),
                 render: counted(hub, super::hub::live_render(hub, range)),
+            });
+        }
+        super::hub_health::EVENT => {
+            let range = super::hub_health::stream_range(query)?;
+            return Some(Source::Own {
+                name: super::hub_health::EVENT,
+                changes: hub.own.subscribe(),
+                render: counted(hub, super::hub_health::live_render(hub, range)),
             });
         }
         super::storage::EVENT => {
@@ -463,6 +472,7 @@ pub(super) async fn get(
                 super::utilization::get(query, auth, &ui.hub).await
             }
             Some(super::utilization::Board::Storage) => super::storage::get(query, auth, ui).await,
+            Some(super::utilization::Board::Hub) => super::hub_health::get(query, auth, ui).await,
             None => Ok(super::message(StatusCode::NOT_FOUND, "No such view.")),
         }
         .map(Some);

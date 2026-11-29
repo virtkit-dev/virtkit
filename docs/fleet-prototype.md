@@ -1813,8 +1813,8 @@ or `ui_tls_key` without `ui_addr` is an error. An `[oidc]` table adds sign-in th
 provider (see [Signing in](#signing-in)).
 
 The UI's top bar has six sections, each opening on its first tab, the current section's tabs in a
-row below: *Fleet* (*Dashboard*, the fleet's usage over time, its nodes' in a *Compute* view and
-its registries' in a *Storage* one; *Compute*, the nodes table, at
+row below: *Fleet* (*Dashboard*, with *Compute* for node usage, *Storage* for registry usage
+and *Hub* for hub health over time; *Compute*, the nodes table, at
 `/`; *Storage*, the registries; *Updates*, releases
 and the versions running; *Media*, install media; *Rollouts*, every rollout; *Settings*, the
 hub's settings for its nodes), *GitLab* (*Overview*, the servers and
@@ -1906,8 +1906,8 @@ charts the hub host. Every heartbeat interval, `vk-hub serve` samples host count
 I/O for the disk holding `data_dir`. As with nodes, the last hour comes from memory and longer
 ranges come from usage history.
 
-Fleet → *Dashboard* opens on its *Compute* view; `view=storage` picks its *Storage* view, and
-switching keeps the range. *Compute* (`/dashboard[?range=…&pool=…]`) updates live over
+Fleet → *Dashboard* opens on *Compute*. Use `view=storage` or `view=hub` to select *Storage*
+or *Hub*. Switching views keeps the range. *Compute* (`/dashboard[?range=…&pool=…]`) updates live over
 `/events/dashboard` with the same query. It charts CPU, memory, job storage, network throughput, and running and
 waiting jobs
 for the fleet or one pool, over the same ranges, each chart with the share of the enrolled nodes'
@@ -1949,6 +1949,24 @@ dashboard, registry page and metrics use the same count. The registry page lists
 and flat stores only while the hub retains their details for that count. The hub prunes history when the database opens and hourly thereafter.
 It keeps one count per quarter hour after two days, one per six hours after 30 days, and
 counts and gc runs for two years. A record stamped ahead of the hub clock ages from receipt.
+
+*Hub* (`/dashboard?view=hub[&range=…]`) updates over `/events/hub-health[?range=…]` as the
+hub samples its health each heartbeat interval. Tiles use recent samples in memory to show
+process CPU in cores alongside the host's CPU count, free space on the state filesystem,
+database and history file sizes, and the connection or request limit closest to capacity.
+The memory tile shows the hub process's resident memory and its share of the cgroup limit
+when known. The memory chart shows mean and peak resident memory and the mean reported limit
+for each point. The five-minute latency tile shows client API p95, excluding long polls: a
+request with a positive `wait` query parameter, a capacity request waiting for a change, or a
+reservation outside the queue with a positive `wait_secs`. The errors tile adds client API server
+errors to the API connections and requests turned away at a full limit.
+
+Usage history adds charts over the selected range, including peer sessions by kind, request
+rates and latency by route class, mean and p95 placement pass durations, peak history writer
+lag and the number of dropped minutes. A p95 within the histogram bounds uses its bucket's
+upper bound. On overflow, the latency tile shows `>` and the charts mark the last finite
+bound with a caret. The legend shows `>` when its displayed point overflows.
+Without usage history, only the tiles are available.
 
 Beside the CPU chart, *Placement waits* stacks the job-minutes queued jobs waited in each
 period, by reason: the memory, vCPUs or job storage the nodes they could go to lacked (as the

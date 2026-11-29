@@ -3078,6 +3078,68 @@ async fn the_hub_s_page_charts_its_own_host() {
     assert_eq!(get(addr, "/events/hub", Some(&cookie)).await.status, 404);
 }
 
+/// The dashboard's Hub view keeps the range when switched to, follows the hub's samples live,
+/// and says so when the hub keeps no usage history.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dashboard_s_hub_view_follows_the_hub_s_samples() {
+    let (addr, hub, _) = start_fleet().await;
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let page = get(addr, "/dashboard?range=24h", Some(&cookie)).await;
+    assert!(
+        page.body
+            .contains("<a href=\"/dashboard?view=hub&amp;range=24h\">Hub</a>"),
+        "{}",
+        page.body
+    );
+    let page = get(addr, "/dashboard?view=hub&range=24h", Some(&cookie)).await;
+    assert_eq!(page.status, 200);
+    for want in [
+        "<a href=\"/dashboard?view=hub&amp;range=24h\" aria-current=\"page\">Hub</a>",
+        "sse-connect=\"/events/hub-health?range=24h\"",
+        "<span class=\"k\">Hub CPU</span><span class=\"v\">–</span>",
+        "Usage history is unavailable: the hub's health is not charted.",
+        "<a href=\"/hub\">Hub</a>",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    let mut live = Events::open(addr, "/events/hub-health", &cookie).await;
+    let first = live.next().await.unwrap();
+    assert!(first.starts_with("event: hub-health\ndata: "), "{first}");
+    let status = crate::health::status(&hub);
+    hub.own.sampled(std::time::Instant::now(), status.clone());
+    hub.own
+        .sampled(std::time::Instant::now() + Duration::from_secs(5), status);
+    crate::health::record(
+        &hub,
+        vk_hub_proto::Usage {
+            boot_id: "b".into(),
+            boottime_ms: 1,
+            cpu: None,
+            pressure: None,
+            disks: None,
+            nics: None,
+        },
+        None,
+    );
+    let next = live.next().await.unwrap();
+    assert!(
+        next.contains("<span class=\"k\">Fullest limit</span><span class=\"v\">0 % in use"),
+        "{next}"
+    );
+    assert_eq!(
+        get(addr, "/dashboard?view=hub&range=2h", Some(&cookie))
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        get(addr, "/events/hub-health?range=2h", Some(&cookie))
+            .await
+            .status,
+        404
+    );
+}
+
 /// Registry Usage shows the node charts except for jobs and labels the store disk.
 /// Overview remains the default tab.
 #[tokio::test(flavor = "multi_thread")]
@@ -3512,7 +3574,8 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
         compute.body.contains(
             "<nav class=\"tabs\" aria-label=\"Dashboard views\">\
              <a href=\"/dashboard?range=7d\" aria-current=\"page\">Compute</a>\
-             <a href=\"/dashboard?view=storage&amp;range=7d\">Storage</a></nav>"
+             <a href=\"/dashboard?view=storage&amp;range=7d\">Storage</a>\
+             <a href=\"/dashboard?view=hub&amp;range=7d\">Hub</a></nav>"
         ),
         "{}",
         compute.body
@@ -17438,7 +17501,7 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
     let page = get(addr, "/dashboard", Some(&cookie)).await;
     for want in [
         // Where the question shows, outside the live fragment.
-        "Storage</a></nav><div id=\"flash\"></div><div id=\"utilization\"",
+        "Hub</a></nav><div id=\"flash\"></div><div id=\"utilization\"",
         "<h2>Removed nodes</h2>",
         &format!("<td><code>{gone}</code></td>"),
         &format!("name=\"node\" value=\"{gone}\"><button class=\"danger\">Purge usage history"),

@@ -74,6 +74,7 @@ mod egress;
 mod fleet;
 pub mod html;
 mod hub;
+mod hub_health;
 mod job_network;
 mod job_output;
 mod jobs;

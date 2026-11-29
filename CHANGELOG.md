@@ -18,6 +18,10 @@ All notable changes to virtkit will be documented in this file.
   lag and drops. The Grafana dashboard charts them in a new Hub row.
 - The hub exposes registry host CPU, memory, disk and network usage in Prometheus.
   The Grafana dashboard's Registries row charts usage for any selection of registries, including all.
+- The Fleet dashboard's Hub view shows process CPU and memory, free space for hub state,
+  connection and request limit use, and recent client API latency and errors. With usage
+  history, it charts these measures, peer sessions, request rates, placement times and
+  history writer lag over the last hour or a longer range.
 - The hub's Fleet dashboard has Compute and Storage views. Storage shows how many registries
   are reporting, the least free space, the highest connection load, the latest gc, and changes
   in image and flat-store bytes since counts at least a day earlier. Live charts show each

@@ -622,6 +622,7 @@ ul.legend i.peak { opacity: 0.5; }
 .chart .s2 { stroke: var(--warn); background: var(--warn); }
 .chart .s3 { stroke: var(--bad); background: var(--bad); }
 .chart .s4 { stroke: var(--muted); background: var(--muted); }
+.chart .s5 { stroke: var(--ok); background: var(--ok); }
 figure.chart path.area { stroke: none; }
 .chart .w1 { fill: var(--bad); background: var(--bad); }
 .chart .w2 { fill: var(--warn); background: var(--warn); }
