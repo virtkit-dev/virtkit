@@ -1389,6 +1389,20 @@ enum RegistriesCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Delete a repository, or every object of a flat store, from the registry
+    ///
+    /// Needs `delete` in the registry's `[hub] allow`. A later gc on the registry frees the
+    /// repository's blobs that no other repository uses, once their grace period has passed.
+    /// A flat store stays bound.
+    Delete {
+        id: String,
+        /// The repository, as the registry's usage lists it; not those below it
+        #[arg(long, required_unless_present = "flat", conflicts_with = "flat")]
+        repository: Option<String>,
+        /// The flat store bound at files/<PREFIX>
+        #[arg(long, value_name = "PREFIX")]
+        flat: Option<String>,
+    },
     /// Update the registry to a vk-registry release the hub holds
     ///
     /// Needs `update` in the registry's `[hub] allow`. The registry checks the release's
@@ -4284,6 +4298,19 @@ fn registries_blocking(client: &admin::Client, cmd: Option<RegistriesCmd>) -> Re
             let command = client.registry_gc(&id, retention_days, grace_days, dry_run)?;
             eprintln!("vk-hub: registry {id}: issued command {}", command.id);
         }
+        Some(RegistriesCmd::Delete {
+            id,
+            repository,
+            flat,
+        }) => {
+            let what = match (repository, flat) {
+                (Some(name), _) => registries::Deletion::Repository { name },
+                (None, Some(prefix)) => registries::Deletion::Flat { prefix },
+                (None, None) => bail!("name a --repository or a --flat store"),
+            };
+            let command = client.delete_from_registry(&id, what)?;
+            eprintln!("vk-hub: registry {id}: issued command {}", command.id);
+        }
         Some(RegistriesCmd::Update { id, release }) => {
             let command = client.update_registry(&id, &release)?;
             eprintln!("vk-hub: registry {id}: issued command {}", command.id);
@@ -4459,16 +4486,30 @@ fn render_registry(
         field("applied", format!("generation {applied}"));
     }
     for c in commands {
+        let mut outcome = match &c.outcome {
+            Some(o) => store::outcome_text(o),
+            None if c.command.expires_at <= now => "expired, never taken".to_string(),
+            None => "not taken yet".to_string(),
+        };
+        if let Some(d) = &c.deleted
+            && c.outcome == Some(vk_hub_proto::Outcome::Done)
+        {
+            outcome.push_str(&match d.kind {
+                vk_hub_proto::registry::DeleteKind::Flat => format!(
+                    ", {} objects removed, {} bytes freed",
+                    d.removed, d.bytes_freed
+                ),
+                vk_hub_proto::registry::DeleteKind::Repository => format!(
+                    ", {} tags removed; a later gc frees the blobs no other repository uses",
+                    d.removed
+                ),
+            });
+        }
         out.push_str(&format!(
-            "command {} {} at {}: {}\n",
+            "command {} {} at {}: {outcome}\n",
             c.command.id,
             store::registry_operation_name(&c.command.op),
             utc(c.issued_at),
-            match &c.outcome {
-                Some(o) => store::outcome_text(o),
-                None if c.command.expires_at <= now => "expired, never taken".to_string(),
-                None => "not taken yet".to_string(),
-            }
         ));
     }
     out

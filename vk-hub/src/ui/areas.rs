@@ -20,6 +20,7 @@ use crate::store::{
 };
 use vk_hub_proto::registry::{
     ALLOW_GC, FlatSetting, FlatUsage, Inventory, PrefixRetention, flat_prefixes_overlap,
+    valid_flat_prefix,
 };
 use vk_hub_proto::token::under;
 
@@ -922,6 +923,12 @@ impl<'a> Flat<'a> {
     }
 }
 
+/// The store the registry last reported at exactly the area's fixed prefix.
+fn reported_here<'a>(row: &'a RegistryRow, ns: &NamespaceRow) -> Option<&'a FlatUsage> {
+    let prefix = ns.static_prefix()?;
+    usage(row, &prefix).filter(|u| u.prefix == prefix && valid_flat_prefix(&u.prefix))
+}
+
 /// Last reported usage of a store at or above `prefix`.
 fn usage<'a>(row: &'a RegistryRow, prefix: &str) -> Option<&'a FlatUsage> {
     row.usage
@@ -1106,6 +1113,20 @@ pub(super) fn flat_cell(
                 .raw("<code>flat</code> in its <code>[hub] allow</code>.</div>");
         }
         _ => {}
+    }
+    // Offered for the store the registry reports at exactly this prefix, whoever bound it:
+    // what exists there, not what the hub asked for.
+    if let Some(u) = reported_here(&v.row, ns)
+        && v.row.takes_deletes()
+    {
+        super::registries::delete_form(
+            h,
+            v,
+            auth,
+            ("flat", &u.prefix),
+            "Delete its objects",
+            Some("access"),
+        );
     }
 }
 

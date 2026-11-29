@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::registry::{
-    ALLOW_FLAT, Command, DesiredState, FlatSetting, GcPolicy, Heartbeat, Inventory, Operation,
-    PrefixRetention, Report, Usage,
+    ALLOW_DELETE, ALLOW_FLAT, Command, DeleteRun, DesiredState, FlatSetting, GcPolicy, Heartbeat,
+    Inventory, Operation, PrefixRetention, Report, Usage,
 };
 use vk_hub_proto::token::TokenKey;
 use vk_hub_proto::{CommandAck, Outcome, UpdatePhase};
@@ -24,9 +24,22 @@ use super::{
 /// Key: registry ID. Value: JSON [`RegistryRow`].
 pub(super) const REGISTRIES: TableDefinition<&str, &[u8]> = TableDefinition::new("registries");
 
-/// Key: `<registry ID>/<command ID>`. Value: JSON [`RegistryCommandRow`].
+/// Key: `<registry ID>/<command ID>`. Value: JSON [`RegistryCommandRow`]. No delete: hubs
+/// before deletes decode every row here to list, issue or remove a command or a release.
 pub(super) const REGISTRY_COMMANDS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("registry_commands");
+
+/// [`REGISTRY_COMMANDS`] for deletes, which those hubs never open.
+pub(super) const REGISTRY_DELETES: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("registry_deletes");
+
+/// The table command `op` is kept in.
+fn commands_table(op: &Operation) -> TableDefinition<'static, &'static str, &'static [u8]> {
+    match op.delete_kind() {
+        Some(_) => REGISTRY_DELETES,
+        None => REGISTRY_COMMANDS,
+    }
+}
 
 /// A registry as the hub knows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +62,11 @@ pub struct RegistryRow {
     pub heartbeat_at: Option<u64>,
     #[serde(default)]
     pub usage: Option<Usage>,
+    /// Whether `usage` keeps every valid name whole, as hubs since deletes store it. Older
+    /// hubs cut names to their display length unmarked, so a name in a usage they stored may
+    /// be another repository's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_names_whole: bool,
     #[serde(default)]
     pub report: Option<Report>,
     /// What the hub wants of it; `None` until an operator sets anything.
@@ -122,6 +140,9 @@ pub fn normalize_registry_url(url: &str) -> Option<String> {
     (!rest.contains('/')).then_some(normal)
 }
 
+/// How long the hub waits for a delete the registry took to end.
+pub const DELETE_OUTCOME_WAIT: u64 = 86_400;
+
 /// A command issued to a registry, and what the registry last said it came to.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegistryCommandRow {
@@ -135,12 +156,20 @@ pub struct RegistryCommandRow {
     pub outcome: Option<Outcome>,
     #[serde(default)]
     pub outcome_at: Option<u64>,
+    /// What a delete removed, as the registry first reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<DeleteRun>,
 }
 
 impl RegistryCommandRow {
     /// Still to be delivered or finished.
     fn pending(&self) -> bool {
         matches!(self.outcome, None | Some(Outcome::Accepted))
+    }
+
+    /// Resending an acknowledged delete could repeat it if the registry lost its journal.
+    fn redeliverable(&self) -> bool {
+        self.command.op.delete_kind().is_none() || self.outcome.is_none()
     }
 
     /// Still to deliver or finish, and not past an expiry the registry never answered.
@@ -173,9 +202,21 @@ impl RegistryCommandRow {
         }
     }
 
+    /// A delete under way for longer than [`DELETE_OUTCOME_WAIT`]: the registry may have lost
+    /// it, so it is shown with its outcome unknown and ages out as if settled then. A final
+    /// outcome reported later is still recorded.
+    pub fn outcome_unknown(&self, now: u64) -> bool {
+        self.command.op.delete_kind().is_some()
+            && self.outcome == Some(Outcome::Accepted)
+            && now.saturating_sub(self.outcome_at.unwrap_or(self.issued_at)) > DELETE_OUTCOME_WAIT
+    }
+
     /// Settled more than `keep` before `now`.
     fn settled_before(&self, now: u64, keep: u64) -> bool {
         let settled_at = match &self.outcome {
+            Some(Outcome::Accepted) if self.outcome_unknown(now) => {
+                (self.outcome_at.unwrap_or(self.issued_at)).saturating_add(DELETE_OUTCOME_WAIT)
+            }
             Some(Outcome::Accepted) => return false,
             Some(_) => self.outcome_at.unwrap_or(self.issued_at),
             None => self.command.expires_at,
@@ -225,6 +266,24 @@ impl RegistryRow {
             .as_ref()
             .is_some_and(|i| i.flat && i.allow.iter().any(|a| a == ALLOW_FLAT))
     }
+
+    /// Whether the registry advertises delete support and lists `delete` in `[hub] allow`.
+    pub fn takes_deletes(&self) -> bool {
+        self.inventory
+            .as_ref()
+            .is_some_and(|i| i.deletes && i.allow.iter().any(|a| a == ALLOW_DELETE))
+    }
+}
+
+/// What became of a registry's acknowledgment of a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckStored {
+    /// Its outcome is stored now.
+    Now,
+    /// Stored before, or after the command's final outcome, which it does not replace.
+    Already,
+    /// The hub keeps no such command: never issued, or aged out of the history.
+    Unknown,
 }
 
 /// What a registry's session writes.
@@ -246,6 +305,21 @@ pub fn operation_name(op: &Operation) -> String {
         Operation::Gc { dry_run: true, .. } => "gc (dry run)".to_string(),
         Operation::Gc { .. } => "gc".to_string(),
         Operation::Update { version, .. } => format!("update to vk-registry {version}"),
+        Operation::DeleteRepository { name } => format!("delete repository {name}"),
+        Operation::DeleteRepositories { names } => {
+            const NAMED: usize = 3;
+            let mut text = format!(
+                "delete {} repositor{} {}",
+                names.len(),
+                if names.len() == 1 { "y" } else { "ies" },
+                names[..names.len().min(NAMED)].join(", ")
+            );
+            if names.len() > NAMED {
+                text.push_str(&format!(" and {} more", names.len() - NAMED));
+            }
+            text
+        }
+        Operation::DeleteFlat { prefix } => format!("delete flat store files/{prefix}"),
     }
 }
 
@@ -368,8 +442,10 @@ impl Db {
             super::namespaces::remove_namespaces_of(&txn, id)?;
             registry_history::remove_of(&txn, id)?;
             let (start, end) = command_range(id);
-            txn.open_table(REGISTRY_COMMANDS)?
-                .retain_in(start.as_str()..end.as_str(), |_, _| false)?;
+            for table in [REGISTRY_COMMANDS, REGISTRY_DELETES] {
+                txn.open_table(table)?
+                    .retain_in(start.as_str()..end.as_str(), |_, _| false)?;
+            }
             append_audit(
                 &txn,
                 Some(id),
@@ -418,6 +494,10 @@ impl Db {
     /// and non-dry GC runs are committed on receipt. The row keeps the count ranked latest
     /// at receipt by [`super::registry_history::rank_ms`].
     pub fn record_registry(&self, id: &str, write: RegistryWrite, now: u64) -> Result<()> {
+        let deletes = match &write {
+            RegistryWrite::Report(r) => Some(r.deletes.clone()),
+            _ => None,
+        };
         let durability = match write {
             RegistryWrite::Heartbeat(_) if !self.heartbeat_syncs(now) => Durability::None,
             _ => Durability::Immediate,
@@ -474,6 +554,7 @@ impl Db {
                     let rank = |u: &Usage| registry_history::rank_ms(u.when_ms(), now);
                     if row.usage.as_ref().is_none_or(|u| rank(u) <= rank(&usage)) {
                         row.usage = Some(usage);
+                        row.usage_names_whole = true;
                     }
                 }
                 RegistryWrite::Report(report) => {
@@ -482,7 +563,46 @@ impl Db {
                 }
             }
             Ok(((), events))
-        })
+        })?;
+        if let Some(runs) = deletes {
+            self.record_registry_deletes(id, &runs)?;
+        }
+        Ok(())
+    }
+
+    /// Keep what each of registry `id`'s deletes removed on its command, as first reported,
+    /// so it outlasts the registry's reports. A run whose kind is not its command's is
+    /// ignored.
+    fn record_registry_deletes(&self, id: &str, runs: &[DeleteRun]) -> Result<()> {
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write().context("starting a write")?;
+        let mut news = false;
+        {
+            let mut table = txn.open_table(REGISTRY_DELETES)?;
+            for run in runs {
+                let key = format!("{id}/{}", run.command);
+                let row = table
+                    .get(key.as_str())?
+                    .map(|g| decode::<RegistryCommandRow>(g.value()))
+                    .transpose()?;
+                if let Some(mut row) = row
+                    && row.deleted.is_none()
+                    && row.command.op.delete_kind() == Some(run.kind)
+                {
+                    row.deleted = Some(run.clone());
+                    table.insert(key.as_str(), encode(&row)?.as_slice())?;
+                    news = true;
+                }
+            }
+        }
+        if news {
+            txn.commit().context("recording what deletes removed")?;
+        } else {
+            txn.abort().context("dropping a write")?;
+        }
+        Ok(())
     }
 
     /// Change registry `id`'s desired state, audited as `actor`'s; the new state, under a
@@ -706,24 +826,26 @@ impl Db {
             op,
         };
         {
-            let mut table = txn.open_table(REGISTRY_COMMANDS)?;
             let (start, end) = command_range(id);
-            table.retain_in(start.as_str()..end.as_str(), |_, value| {
-                decode::<RegistryCommandRow>(value)
-                    .map_or(true, |r| !r.settled_before(now, COMMAND_KEEP))
-            })?;
             let mut seq = 0;
-            for entry in table.range(start.as_str()..end.as_str())? {
-                let row = decode::<RegistryCommandRow>(entry?.1.value())?;
-                seq = seq.max(row.seq.saturating_add(1));
-                if matches!(command.op, Operation::Update { .. })
-                    && row.updating(registry.report.as_ref(), now)
-                {
-                    bail!(
-                        "registry {id} has an update in progress (command {}); wait for it \
-                         to end",
-                        row.command.id
-                    );
+            for table in [REGISTRY_COMMANDS, REGISTRY_DELETES] {
+                let mut table = txn.open_table(table)?;
+                table.retain_in(start.as_str()..end.as_str(), |_, value| {
+                    decode::<RegistryCommandRow>(value)
+                        .map_or(true, |r| !r.settled_before(now, COMMAND_KEEP))
+                })?;
+                for entry in table.range(start.as_str()..end.as_str())? {
+                    let row = decode::<RegistryCommandRow>(entry?.1.value())?;
+                    seq = seq.max(row.seq.saturating_add(1));
+                    if matches!(command.op, Operation::Update { .. })
+                        && row.updating(registry.report.as_ref(), now)
+                    {
+                        bail!(
+                            "registry {id} has an update in progress (command {}); wait for it \
+                             to end",
+                            row.command.id
+                        );
+                    }
                 }
             }
             let row = RegistryCommandRow {
@@ -732,9 +854,11 @@ impl Db {
                 seq,
                 outcome: None,
                 outcome_at: None,
+                deleted: None,
             };
             let key = format!("{id}/{}", command.id);
-            table.insert(key.as_str(), encode(&row)?.as_slice())?;
+            txn.open_table(commands_table(&command.op))?
+                .insert(key.as_str(), encode(&row)?.as_slice())?;
         }
         let event = format!(
             "{actor} issued {} to registry {id} (command {})",
@@ -746,12 +870,12 @@ impl Db {
         Ok(command)
     }
 
-    /// Registry `id`'s commands still to deliver or finish, in issue order.
+    /// Live commands in issue order, excluding deletes the registry has acknowledged.
     pub fn pending_registry_commands(&self, id: &str, now: u64) -> Result<Vec<Command>> {
         Ok(self
             .registry_commands(id)?
             .into_iter()
-            .filter(|r| r.live(now))
+            .filter(|r| r.live(now) && r.redeliverable())
             .map(|r| r.command)
             .collect())
     }
@@ -759,41 +883,49 @@ impl Db {
     /// Every command kept for registry `id`, oldest first.
     pub fn registry_commands(&self, id: &str) -> Result<Vec<RegistryCommandRow>> {
         let txn = self.db.begin_read().context("starting a read")?;
-        let table = txn.open_table(REGISTRY_COMMANDS)?;
         let (start, end) = command_range(id);
         let mut rows = Vec::new();
-        for entry in table.range(start.as_str()..end.as_str())? {
-            rows.push(decode::<RegistryCommandRow>(entry?.1.value())?);
+        for table in [REGISTRY_COMMANDS, REGISTRY_DELETES] {
+            let table = txn.open_table(table)?;
+            for entry in table.range(start.as_str()..end.as_str())? {
+                rows.push(decode::<RegistryCommandRow>(entry?.1.value())?);
+            }
         }
         rows.sort_by_key(|r| (r.seq, r.issued_at));
         Ok(rows)
     }
 
-    /// Store and audit registry `id`'s outcome for command `ack.id`. `false` for a duplicate,
-    /// an unknown command, or anything after a final outcome.
-    pub fn record_registry_ack(&self, id: &str, ack: &CommandAck, now: u64) -> Result<bool> {
+    /// Store and audit registry `id`'s outcome for command `ack.id`.
+    pub fn record_registry_ack(&self, id: &str, ack: &CommandAck, now: u64) -> Result<AckStored> {
         let key = format!("{id}/{}", ack.id);
         let outcome = display_safe_outcome(ack.outcome.clone());
         let txn = self.db.begin_write().context("starting a write")?;
-        let news = {
-            let mut table = txn.open_table(REGISTRY_COMMANDS)?;
+        let (mut news, mut known) = (None, false);
+        for table in [REGISTRY_COMMANDS, REGISTRY_DELETES] {
+            let mut table = txn.open_table(table)?;
             let row = table
                 .get(key.as_str())?
                 .map(|g| decode::<RegistryCommandRow>(g.value()))
                 .transpose()?;
-            match row {
+            news = match row {
                 Some(mut row) if row.pending() && row.outcome.as_ref() != Some(&outcome) => {
                     row.outcome = Some(outcome.clone());
                     row.outcome_at = Some(now);
                     table.insert(key.as_str(), encode(&row)?.as_slice())?;
                     Some(row.command)
                 }
-                _ => None,
-            }
-        };
+                Some(_) => None,
+                None => continue,
+            };
+            known = true;
+            break;
+        }
         let Some(command) = news else {
             txn.abort().context("dropping a write")?;
-            return Ok(false);
+            return Ok(match known {
+                true => AckStored::Already,
+                false => AckStored::Unknown,
+            });
         };
         let event = format!(
             "command {} ({}): {}",
@@ -803,7 +935,7 @@ impl Db {
         );
         append_audit(&txn, Some(id), "registry", &event, now)?;
         txn.commit().context("recording an ack")?;
-        Ok(true)
+        Ok(AckStored::Now)
     }
 
     /// Settle as failed registry `id`'s accepted updates that `report`, the first of a
@@ -917,7 +1049,245 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
-    use super::same_registry_url;
+    use super::*;
+    use vk_hub_proto::registry::DeleteKind;
+
+    /// A command row as 0.121.0, the last hub without deletes, decodes one.
+    mod v0_121 {
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        pub enum Operation {
+            Gc {
+                retention_days: u64,
+                grace_days: u64,
+                #[serde(default)]
+                dry_run: bool,
+            },
+            Update {
+                version: String,
+                sha256: String,
+                size: u64,
+                #[serde(default)]
+                signature: Option<String>,
+            },
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        pub struct Command {
+            pub id: String,
+            pub expires_at: u64,
+            pub op: Operation,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        pub struct RegistryCommandRow {
+            pub command: Command,
+            pub issued_at: u64,
+            #[serde(default)]
+            pub seq: u64,
+            #[serde(default)]
+            pub outcome: Option<vk_hub_proto::Outcome>,
+            #[serde(default)]
+            pub outcome_at: Option<u64>,
+        }
+    }
+
+    /// Deletes are kept where a hub without them never reads, so rolled back to one it lists,
+    /// issues and removes commands as before; listed here, they come in issue order with the
+    /// others. What a delete removed stays with it once reported, unless reported for
+    /// another kind of delete.
+    #[test]
+    fn deletes_are_kept_apart_and_keep_what_they_removed() {
+        let dir = std::env::temp_dir().join(format!("vk-hub-reg-deletes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("hub.redb")).unwrap();
+        let ttl = Duration::from_secs(600);
+        let (token, _) = db
+            .create_token_for(TokenKind::Registry, ttl, None, "t", 1)
+            .unwrap();
+        let RegistryEnrollment::Enrolled { id } =
+            db.enroll_registry(&token, "aa", "reg", "p", 1).unwrap()
+        else {
+            panic!("not enrolled");
+        };
+        let gc = Operation::Gc {
+            retention_days: 7,
+            grace_days: 1,
+            dry_run: false,
+        };
+        let repository = Operation::DeleteRepository { name: "a/b".into() };
+        let first = db
+            .issue_registry_command(&id, gc.clone(), ttl, "t", 2)
+            .unwrap();
+        let delete = db
+            .issue_registry_command(&id, repository, ttl, "t", 3)
+            .unwrap();
+        let last = db.issue_registry_command(&id, gc, ttl, "t", 4).unwrap();
+        let many = Operation::DeleteRepositories {
+            names: vec!["a/c".into(), "a/d".into()],
+        };
+        let many = db.issue_registry_command(&id, many, ttl, "t", 5).unwrap();
+
+        let ids: Vec<String> = db
+            .registry_commands(&id)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.command.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                first.id.clone(),
+                delete.id.clone(),
+                last.id.clone(),
+                many.id.clone()
+            ]
+        );
+        {
+            let txn = db.db.begin_read().unwrap();
+            let table = txn.open_table(REGISTRY_COMMANDS).unwrap();
+            let mut old = 0;
+            for entry in table.iter().unwrap() {
+                serde_json::from_slice::<v0_121::RegistryCommandRow>(entry.unwrap().1.value())
+                    .unwrap();
+                old += 1;
+            }
+            assert_eq!(old, 2);
+        }
+
+        let run = |kind, removed| DeleteRun {
+            command: delete.id.clone(),
+            at: 5,
+            kind,
+            removed,
+            ..DeleteRun::default()
+        };
+        let report = |deletes| {
+            RegistryWrite::Report(Report {
+                deletes,
+                ..Report::default()
+            })
+        };
+        let deleted = || {
+            db.registry_commands(&id)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.command.id == delete.id)
+                .unwrap()
+                .deleted
+        };
+        db.record_registry(&id, report(vec![run(DeleteKind::Flat, 9)]), 5)
+            .unwrap();
+        assert_eq!(
+            deleted(),
+            None,
+            "a flat store's count went on a repository's delete"
+        );
+        db.record_registry(&id, report(vec![run(DeleteKind::Repository, 2)]), 6)
+            .unwrap();
+        db.record_registry(&id, report(vec![run(DeleteKind::Repository, 3)]), 7)
+            .unwrap();
+        db.record_registry(&id, report(vec![]), 8).unwrap();
+        assert_eq!(deleted(), Some(run(DeleteKind::Repository, 2)));
+        // A delete the registry took is not delivered again; other commands are.
+        let pending = |now| -> Vec<String> {
+            db.pending_registry_commands(&id, now)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.id)
+                .collect()
+        };
+        assert!(pending(8).contains(&delete.id));
+        for c in [&first, &delete] {
+            let accepted = CommandAck {
+                id: c.id.clone(),
+                outcome: Outcome::Accepted,
+            };
+            assert_eq!(
+                db.record_registry_ack(&id, &accepted, 8).unwrap(),
+                AckStored::Now
+            );
+        }
+        let ids = pending(8);
+        assert!(ids.contains(&first.id) && ids.contains(&many.id), "{ids:?}");
+        assert!(!ids.contains(&delete.id), "{ids:?}");
+        let ack = CommandAck {
+            id: delete.id.clone(),
+            outcome: Outcome::Done,
+        };
+        let stored = |now| db.record_registry_ack(&id, &ack, now).unwrap();
+        assert_eq!(stored(9), AckStored::Now);
+        assert_eq!(stored(9), AckStored::Already);
+
+        assert!(db.remove_registry(&id, "t", 10).unwrap());
+        let txn = db.db.begin_read().unwrap();
+        let table = txn.open_table(REGISTRY_DELETES).unwrap();
+        assert!(table.iter().unwrap().next().is_none());
+        drop(table);
+        drop(txn);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A delete the registry took but never reported ending has its outcome unknown after a
+    /// while, takes a late outcome still, and ages out like a settled command.
+    #[test]
+    fn a_delete_never_reported_ending_ages_out() {
+        let dir = std::env::temp_dir().join(format!("vk-hub-reg-unknown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("hub.redb")).unwrap();
+        let ttl = Duration::from_secs(600);
+        let (token, _) = db
+            .create_token_for(TokenKind::Registry, ttl, None, "t", 1)
+            .unwrap();
+        let RegistryEnrollment::Enrolled { id } =
+            db.enroll_registry(&token, "aa", "reg", "p", 1).unwrap()
+        else {
+            panic!("not enrolled");
+        };
+        let issue = |now| {
+            let op = Operation::DeleteRepository { name: "a/b".into() };
+            db.issue_registry_command(&id, op, ttl, "t", now).unwrap()
+        };
+        let ack = |c: &Command, outcome, now| {
+            let ack = CommandAck {
+                id: c.id.clone(),
+                outcome,
+            };
+            db.record_registry_ack(&id, &ack, now).unwrap()
+        };
+        let row = |c: &Command| {
+            db.registry_commands(&id)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.command.id == c.id)
+        };
+        let late = issue(2);
+        let lost = issue(2);
+        assert_eq!(ack(&late, Outcome::Accepted, 3), AckStored::Now);
+        assert_eq!(ack(&lost, Outcome::Accepted, 3), AckStored::Now);
+        let wait = 3 + DELETE_OUTCOME_WAIT;
+        assert!(!row(&lost).unwrap().outcome_unknown(wait));
+        assert!(row(&lost).unwrap().outcome_unknown(wait + 1));
+        assert_eq!(ack(&late, Outcome::Done, wait + 2), AckStored::Now);
+        assert_eq!(row(&late).unwrap().outcome, Some(Outcome::Done));
+
+        issue(wait + COMMAND_KEEP);
+        assert!(row(&lost).is_some(), "gone before its keep");
+        issue(wait + COMMAND_KEEP + 1);
+        assert!(row(&lost).is_none(), "an unknown outcome kept forever");
+        // An outcome arriving after that is not stored, and says so.
+        let at = wait + COMMAND_KEEP + 2;
+        assert_eq!(ack(&lost, Outcome::Done, at), AckStored::Unknown);
+        assert!(row(&lost).is_none());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// One host and port is one registry whatever the scheme, an IPv6 literal's included.
     #[test]

@@ -9,7 +9,9 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use vk_hub_proto::Outcome;
-use vk_hub_proto::registry::{FlatSetting, GcPolicy};
+use vk_hub_proto::registry::{
+    DeleteKind, FlatSetting, GcPolicy, valid_flat_prefix, valid_repository,
+};
 
 use super::fleet::FleetSite;
 use super::html::Html;
@@ -315,7 +317,7 @@ pub(super) async fn detail(
         Tab::Overview => {
             status(&mut main, &view, now);
             steering(&mut main, &view, &releases, auth);
-            usage(&mut main, &view);
+            usage(&mut main, &view, auth);
             commands_table(&mut main, &view, &commands, now);
         }
         Tab::Access => {
@@ -936,7 +938,10 @@ fn peer(v: RegistryView, last: Option<RegistryCommandRow>) -> updates::Peer {
                 expires_at: c.command.expires_at,
                 outcome: c.outcome,
             }),
-            Operation::Gc { .. } => None,
+            Operation::Gc { .. }
+            | Operation::DeleteRepository { .. }
+            | Operation::DeleteRepositories { .. }
+            | Operation::DeleteFlat { .. } => None,
         }),
         id: v.id,
     }
@@ -987,10 +992,67 @@ fn policy_text(gc: GcPolicy) -> String {
     )
 }
 
-fn usage(h: &mut Html, v: &RegistryView) {
+/// Confirm deletion of a `repository` or `flat` store and return to the optional `back` tab.
+pub(super) fn delete_form(
+    h: &mut Html,
+    v: &RegistryView,
+    auth: &Auth,
+    (what, name): (&str, &str),
+    label: &str,
+    back: Option<&str>,
+) {
+    h.raw("<form class=\"act\" method=\"post\" action=\"")
+        .raw(DETAIL_PREFIX)
+        .text(&v.id)
+        .raw("/action\">");
+    pages::csrf_field(h, auth);
+    h.raw("<input type=\"hidden\" name=\"op\" value=\"delete\">")
+        .raw("<input type=\"hidden\" name=\"what\" value=\"")
+        .text(what)
+        .raw("\"><input type=\"hidden\" name=\"name\" value=\"")
+        .text(name)
+        .raw("\">");
+    if let Some(back) = back {
+        h.raw("<input type=\"hidden\" name=\"back\" value=\"")
+            .text(back)
+            .raw("\">");
+    }
+    h.raw("<button class=\"danger\">")
+        .text(label)
+        .raw("</button></form>");
+}
+
+/// `name` whole when `valid` takes it, so a long name shows as what would go; anything else
+/// [`display_safe`](vk_hub_proto::display_safe).
+fn whole(name: &str, valid: impl Fn(&str) -> bool) -> String {
+    if valid(name) {
+        name.to_string()
+    } else {
+        vk_hub_proto::display_safe(name)
+    }
+}
+
+/// Why an operator cannot delete from registry `v` here, when the registry says so.
+fn no_deletes(h: &mut Html, v: &RegistryView) {
+    match &v.row.inventory {
+        Some(i) if !i.deletes => {
+            h.raw("<p class=\"sub\">Update the registry to delete from here.</p>");
+        }
+        Some(_) if !v.row.takes_deletes() => {
+            h.raw("<p class=\"sub\">To delete from here, add <code>delete</code> to the ")
+                .raw("registry's <code>[hub] allow</code>.</p>");
+        }
+        _ => {}
+    }
+}
+
+fn usage(h: &mut Html, v: &RegistryView, auth: &Auth) {
     let Some(u) = &v.row.usage else {
         return;
     };
+    let operator = auth.session.role >= Role::Operator;
+    // A usage an older hub stored may hold names cut short: nothing is deleted by them.
+    let deletes = operator && v.row.takes_deletes() && v.row.usage_names_whole;
     section(h, "Usage");
     kv(h, "Stored", &pages::bytes(u.stored_bytes));
     kv(h, "Referenced by tags", &pages::bytes(u.referenced_bytes));
@@ -1016,7 +1078,9 @@ fn usage(h: &mut Html, v: &RegistryView) {
                 .raw(" listed.</p>");
         }
         h.raw("<table class=\"grid\"><thead><tr>")
-            .raw("<th>prefix</th><th>objects</th><th>size</th><th>cap</th></tr></thead><tbody>");
+            .raw("<th>prefix</th><th>objects</th><th>size</th><th>cap</th>")
+            .raw(if deletes { "<th></th>" } else { "" })
+            .raw("</tr></thead><tbody>");
         for f in &u.flat {
             h.raw("<tr><td>")
                 .node(&format!("files/{}", f.prefix))
@@ -1025,26 +1089,49 @@ fn usage(h: &mut Html, v: &RegistryView) {
                 .raw("</td><td>")
                 .text(pages::bytes(f.bytes))
                 .raw("</td><td>")
-                .text(pages::bytes(f.cap))
-                .raw("</td></tr>");
+                .text(pages::bytes(f.cap));
+            if deletes {
+                h.raw("</td><td>");
+                if valid_flat_prefix(&f.prefix) {
+                    delete_form(h, v, auth, ("flat", &f.prefix), "Delete", None);
+                }
+            }
+            h.raw("</td></tr>");
         }
-        h.raw("</tbody></table></section>");
+        h.raw("</tbody></table>");
+        if operator {
+            no_deletes(h, v);
+        }
+        h.raw("</section>");
     }
     if u.repos.is_empty() {
         return;
     }
     h.raw("<section><h2>Largest repositories</h2><table class=\"grid\"><thead><tr>")
-        .raw("<th>repository</th><th>tags</th><th>referenced</th></tr></thead><tbody>");
+        .raw("<th>repository</th><th>tags</th><th>referenced</th>")
+        .raw(if deletes { "<th></th>" } else { "" })
+        .raw("</tr></thead><tbody>");
     for r in u.repos.iter().take(50) {
         h.raw("<tr><td>")
             .node(&r.name)
             .raw("</td><td>")
             .text(r.tags.to_string())
             .raw("</td><td>")
-            .text(pages::bytes(r.bytes))
-            .raw("</td></tr>");
+            .text(pages::bytes(r.bytes));
+        if deletes {
+            h.raw("</td><td>");
+            // A name cut or cleaned for display fails this, and names no other repository.
+            if valid_repository(&r.name) {
+                delete_form(h, v, auth, ("repository", &r.name), "Delete", None);
+            }
+        }
+        h.raw("</td></tr>");
     }
-    h.raw("</tbody></table></section>");
+    h.raw("</tbody></table>");
+    if operator {
+        no_deletes(h, v);
+    }
+    h.raw("</section>");
 }
 
 fn commands_table(h: &mut Html, v: &RegistryView, commands: &[RegistryCommandRow], now: u64) {
@@ -1063,8 +1150,25 @@ fn commands_table(h: &mut Html, v: &RegistryView, commands: &[RegistryCommandRow
             match &c.outcome {
                 None if c.command.expires_at <= now => h.raw("expired, never taken"),
                 None => h.raw("not taken yet"),
+                Some(Outcome::Accepted) if c.outcome_unknown(now) => {
+                    h.raw("outcome unknown: the registry never reported how it ended")
+                }
                 Some(Outcome::Accepted) => h.raw("under way"),
-                Some(Outcome::Done) => h.raw("done"),
+                Some(Outcome::Done) => match &c.deleted {
+                    Some(d) if d.kind == DeleteKind::Flat => h.text(format!(
+                        "done: {} object{} deleted, {} freed",
+                        d.removed,
+                        if d.removed == 1 { "" } else { "s" },
+                        pages::bytes(d.bytes_freed)
+                    )),
+                    Some(d) => h.text(format!(
+                        "done: {} tag{} deleted; a later gc frees the blobs no other repository \
+                         uses",
+                        d.removed,
+                        if d.removed == 1 { "" } else { "s" },
+                    )),
+                    None => h.raw("done"),
+                },
                 Some(Outcome::Failed { message }) => h.raw("failed: ").node(message),
                 Some(Outcome::Refused { reason }) => h.raw("refused: ").node(reason),
                 Some(Outcome::Expired) => h.raw("expired"),
@@ -1187,6 +1291,9 @@ pub(super) async fn action(
     if field(&form, "op") == Some("update") {
         return updates::update(ui, site, htmx, &auth, &form, &KIND, id).await;
     }
+    if field(&form, "op") == Some("delete") {
+        return delete(ui, site, htmx, &auth, &form, id).await;
+    }
     let act = match act(&form) {
         Ok(act) => act,
         Err(why) => return Ok(message(StatusCode::BAD_REQUEST, why)),
@@ -1232,6 +1339,79 @@ pub(super) async fn action(
             Ok(message(StatusCode::NOT_FOUND, "There is no such registry."))
         }
         Err(e) => Ok(message(StatusCode::CONFLICT, &format!("Refused: {e:#}."))),
+    }
+}
+
+/// Confirm the operator's delete before issuing the command.
+async fn delete(
+    ui: &Ui,
+    site: &FleetSite,
+    htmx: bool,
+    auth: &Auth,
+    form: &[(String, String)],
+    id: &str,
+) -> Result<Response<Body>> {
+    let name = field(form, "name").unwrap_or("").to_string();
+    let (what, question, shown) = match field(form, "what") {
+        Some("repository") => (
+            ops::Deletion::Repository { name: name.clone() },
+            "Delete this repository? The registry deletes its tags when it runs the command. \
+             A later gc frees the blobs no other repository uses, once their grace period has \
+             passed. Repositories below it stay.",
+            whole(&name, valid_repository),
+        ),
+        Some("flat") => (
+            ops::Deletion::Flat {
+                prefix: name.clone(),
+            },
+            "Delete every object in this flat store? The store stays available for new objects.",
+            format!("files/{}", whole(&name, valid_flat_prefix)),
+        ),
+        _ => return Ok(message(StatusCode::BAD_REQUEST, "No such action.")),
+    };
+    let back = match field(form, "back") {
+        Some("access") => format!("{DETAIL_PREFIX}{id}?tab=access"),
+        _ => format!("{DETAIL_PREFIX}{id}"),
+    };
+    let mut detail = Html::new();
+    detail
+        .raw("<p class=\"names\"><strong>")
+        .text(shown)
+        .raw("</strong></p>");
+    let ask = actions::Ask {
+        path: format!("{DETAIL_PREFIX}{id}/action"),
+        back: back.clone(),
+        op: "delete".to_string(),
+        what: question,
+        detail,
+        asked: vec![
+            ("what", field(form, "what").unwrap_or("").to_string()),
+            ("name", name),
+            ("back", field(form, "back").unwrap_or("").to_string()),
+        ],
+    };
+    if let Some(asked) = actions::ask_first(
+        &site.questions,
+        super::fleet::layout,
+        htmx,
+        auth,
+        form,
+        &ask,
+    )? {
+        return Ok(asked);
+    }
+    let (hub, principal, registry) = (ui.hub.clone(), auth.session.principal(), id.to_string());
+    let issued = blocking(move || Ok(ops::delete(&hub, &principal, &registry, what))).await?;
+    match issued {
+        Ok(_) => Ok(see_other(&back)),
+        Err(e) if e.is::<NotEnrolled>() => {
+            Ok(message(StatusCode::NOT_FOUND, "There is no such registry."))
+        }
+        Err(e) => Ok(actions::refused(
+            htmx,
+            StatusCode::CONFLICT,
+            &format!("Refused: {e:#}."),
+        )),
     }
 }
 

@@ -21,8 +21,8 @@ use vk_hub_proto::{HubMsg, RefusalCode};
 use crate::server::{Ending, Exported, HEARTBEAT, Hub, MISSED_HEARTBEATS, Reach};
 use crate::session::{HANDSHAKE_STEP, Peer, PeerKind, Refusal, Ws, turn_away};
 use crate::store::{
-    Expect, FlatEdit, NotEnrolled, Program, RegistryChange, RegistryCommandRow, RegistryRow,
-    RegistryWrite, Release,
+    AckStored, Expect, FlatEdit, NotEnrolled, Program, RegistryChange, RegistryCommandRow,
+    RegistryRow, RegistryWrite, Release,
 };
 use crate::usage::{Gauges, Source, Storage};
 
@@ -297,6 +297,12 @@ impl Steer {
             ))
         })
         .await??;
+        // Older registries disconnect on unknown commands. Withhold deletes from them.
+        // Unacknowledged deletes can expire while the registry runs an older release.
+        let deletes = row
+            .as_ref()
+            .and_then(|r| r.inventory.as_ref())
+            .is_some_and(|i| i.deletes);
         if let Some(desired) = row.and_then(|r| r.desired)
             && applied < Some(desired.generation)
             && self.sent_generation != Some(desired.generation)
@@ -305,6 +311,9 @@ impl Steer {
             send(ws, &HubRegistryMsg::Desired(desired)).await?;
         }
         for command in pending {
+            if command.op.delete_kind().is_some() && !deletes {
+                continue;
+            }
             if self.sent_commands.insert(command.id.clone()) {
                 send(ws, &HubRegistryMsg::Command(command)).await?;
             }
@@ -344,7 +353,8 @@ async fn settle_unreported_updates(
     Ok(())
 }
 
-/// Record the registry's command outcome and reply with [`HubRegistryMsg::Recorded`].
+/// Acknowledge a stored outcome with [`HubRegistryMsg::Recorded`]. For an unknown command,
+/// version 2 sends [`HubRegistryMsg::Forgotten`]. Version 1 always sends `Recorded`.
 async fn acknowledge(
     ws: &mut Ws,
     hub: &Hub,
@@ -353,16 +363,22 @@ async fn acknowledge(
 ) -> Result<()> {
     let db = hub.db.clone();
     let id = registry.id.clone();
-    let recorded = ack.clone();
-    let news =
+    let answer = ack.clone();
+    let stored =
         tokio::task::spawn_blocking(move || db.record_registry_ack(&id, &ack, crate::now_secs()))
             .await??;
-    if news {
+    if stored == AckStored::Now {
         hub.changed(&registry.id);
         // A command's outcome: `/updates` shows an update's; any other's renders it alike.
         hub.touch();
     }
-    send(ws, &HubRegistryMsg::Recorded(recorded)).await
+    let reply = match stored {
+        AckStored::Unknown if registry.version >= vk_hub_proto::registry::DELETES => {
+            HubRegistryMsg::Forgotten(answer)
+        }
+        _ => HubRegistryMsg::Recorded(answer),
+    };
+    send(ws, &reply).await
 }
 
 /// Store `write`; `Some` carries why the session ends, the registry having been removed.
@@ -588,6 +604,89 @@ pub fn gc(
             dry_run,
         },
     )
+}
+
+/// What a delete command removes from a registry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Deletion {
+    /// A repository's tags; gc then frees the blobs no other repository uses.
+    Repository { name: String },
+    /// Several repositories' tags, in one command: as many as
+    /// [`delete_batch_fits`](vk_hub_proto::registry::delete_batch_fits) takes, each named once.
+    Repositories { names: Vec<String> },
+    /// Every object of the flat store bound at `files/<prefix>`.
+    Flat { prefix: String },
+}
+
+impl Deletion {
+    fn operation(self) -> Operation {
+        match self {
+            Deletion::Repository { name } => Operation::DeleteRepository { name },
+            Deletion::Repositories { names } => Operation::DeleteRepositories { names },
+            Deletion::Flat { prefix } => Operation::DeleteFlat { prefix },
+        }
+    }
+}
+
+/// Issue a delete if the registry's last inventory advertises support and permission.
+pub fn delete(hub: &Hub, actor: &str, id: &str, what: Deletion) -> Result<Command> {
+    let row = hub
+        .db
+        .registry(id)?
+        .ok_or_else(|| NotEnrolled(id.to_string()))?;
+    if let Some(why) = delete_refusal(&row) {
+        bail!("{why}");
+    }
+    match &what {
+        Deletion::Repository { name } if !vk_hub_proto::registry::valid_repository(name) => {
+            bail!("{name:?} is not a repository name")
+        }
+        Deletion::Repositories { names } => {
+            use vk_hub_proto::registry::{MAX_DELETE_BYTES, MAX_DELETE_NAMES, delete_batch_fits};
+            if !delete_batch_fits(names) {
+                bail!(
+                    "name 1 to {MAX_DELETE_NAMES} repositories, of at most {MAX_DELETE_BYTES} \
+                     bytes together"
+                )
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for name in names {
+                if !vk_hub_proto::registry::valid_repository(name) {
+                    bail!("{name:?} is not a repository name")
+                }
+                if !seen.insert(name) {
+                    bail!("{name} is named twice")
+                }
+            }
+        }
+        Deletion::Flat { prefix } if !vk_hub_proto::registry::valid_flat_prefix(prefix) => {
+            bail!("{prefix:?} is not a flat store prefix")
+        }
+        _ => {}
+    }
+    issue(hub, actor, id, what.operation())
+}
+
+/// Why registry `row` would refuse a delete command, going by what it last reported.
+pub fn delete_refusal(row: &RegistryRow) -> Option<String> {
+    let Some(inventory) = &row.inventory else {
+        return Some(format!("registry {} has not reported in yet", row.hostname));
+    };
+    if !inventory.deletes {
+        return Some(format!(
+            "registry {} runs a version that cannot delete; update it first",
+            row.hostname
+        ));
+    }
+    if !row.takes_deletes() {
+        return Some(format!(
+            "registry {} does not let the hub delete: its [hub] allow lacks {}",
+            row.hostname,
+            vk_hub_proto::registry::ALLOW_DELETE
+        ));
+    }
+    None
 }
 
 /// Whether registry `row` lets the hub update it, as it last reported: `None` until it reports

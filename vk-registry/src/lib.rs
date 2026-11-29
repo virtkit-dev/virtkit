@@ -1497,6 +1497,76 @@ impl Store {
         }
     }
 
+    /// Remove repository `name` exactly: its tags, manifest and blob membership records, then
+    /// the directories that leaves empty. Preserve child repositories and leave unreferenced
+    /// blobs for [`Store::gc`]. The exclusive store lock keeps deletion from interrupting a
+    /// push's metadata write. Add the tags removed to `tags`, also when it fails part way.
+    /// Return `false` if the repository does not exist.
+    ///
+    /// Resolve entries relative to open directories beneath the store root without following
+    /// symlinks. Check every layout entry is a regular file before removing any.
+    pub fn delete_repository(&self, name: &str, tags: &mut u64) -> Result<bool> {
+        if !valid_name(name) {
+            bail!("{name:?} names no repository");
+        }
+        let _lock = self.lock_exclusive()?;
+        let root = vk_fs::open_dir(&self.root)?;
+        let Some(repos) = subdir_in(root.as_fd(), "repos")? else {
+            return Ok(false);
+        };
+        let mut chain = vec![repos];
+        for c in name.split('/') {
+            let parent = chain.last().expect("repos/ is open").as_fd();
+            match subdir_in(parent, c).with_context(|| format!("opening repository {name}"))? {
+                Some(fd) => chain.push(fd),
+                None => return Ok(false),
+            }
+        }
+        let dir = chain.last().expect("the repository is open").as_fd();
+        let mut layout = Vec::new();
+        for sub in REPO_SUBDIRS {
+            let Some(fd) = subdir_in(dir, sub).with_context(|| format!("opening {name}/{sub}"))?
+            else {
+                continue;
+            };
+            let mut names = Vec::new();
+            for n in vk_fs::dir_names(fd.as_fd())? {
+                let file = n
+                    .to_str()
+                    .and_then(|n| objindex::stat_at(&fd, n).ok())
+                    .is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG);
+                if !file {
+                    bail!("{name}/{sub}/{n:?} is not a file; refusing to delete {name}");
+                }
+                // A tag holds a digest, which a write torn by a crash may not.
+                let tag = *sub == "tags" && tag_record_at(fd.as_fd(), &n);
+                names.push((n, tag));
+            }
+            layout.push((*sub, fd, names));
+        }
+        if layout.is_empty() {
+            return Ok(false);
+        }
+        for (sub, fd, names) in &layout {
+            for (n, tag) in names {
+                vk_fs::remove_file_in(fd.as_fd(), n)
+                    .with_context(|| format!("deleting {name}/{sub}/{n:?}"))?;
+                *tags += u64::from(*tag);
+            }
+            vk_fs::remove_empty_dir_in(dir, std::ffi::OsStr::new(sub))
+                .with_context(|| format!("deleting {name}/{sub}"))?;
+        }
+        for (i, c) in name.rsplit('/').enumerate() {
+            let parent = chain[chain.len() - 2 - i].as_fd();
+            if !vk_fs::remove_empty_dir_in(parent, std::ffi::OsStr::new(c))
+                .with_context(|| format!("removing {c} below repos/"))?
+            {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     /// `DELETE /v2/<name>/manifests/<reference>`: delete a tag as [`Store::delete_tag`]
     /// does, or a digest's tags and membership in `name`: its sidecar and any mount marker
     /// for an index child declaring a manifest media type. Other repositories' tags and
@@ -2968,7 +3038,7 @@ enum RepoTree {
 /// [`Store::repo_dirs_any`] stops at these, so they are also the names a repository path
 /// component may not have — a pre-existing limitation of this layout, now shared by
 /// `blobs` as it always was by `tags` and `manifests`.
-const REPO_SUBDIRS: &[&str] = &["tags", "manifests", "blobs"];
+const REPO_SUBDIRS: &[&str] = vk_hub_proto::registry::REPOSITORY_LAYOUT;
 
 /// The [`REPO_SUBDIRS`] that hold digest membership records.
 const MEMBER_SUBDIRS: &[&str] = &["manifests", "blobs"];
@@ -6280,6 +6350,22 @@ fn header_has(req: &Request<Incoming>, name: hyper::header::HeaderName, needle: 
         .is_some_and(|v| v.contains(needle))
 }
 
+/// Directory `name` in the open `dir`, or `None` if there is none. A symlink or any other
+/// file there is an error.
+fn subdir_in(dir: std::os::fd::BorrowedFd<'_>, name: &str) -> Result<Option<std::os::fd::OwnedFd>> {
+    match vk_fs::open_dir_in(dir, std::ffi::OsStr::new(name)) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e)
+            if e.root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.context(format!("{name} is not a directory"))),
+    }
+}
+
 /// Open each component below `root` relative to its parent, refusing symlinks.
 fn open_below(
     root: std::os::fd::BorrowedFd<'_>,
@@ -6432,6 +6518,32 @@ fn zstd_canonical_len(f: &mut std::fs::File) -> Result<u64> {
 /// the pid disambiguates across the concurrent servers sharing a store).
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the file `name` in the open `dir` holds a tag's digest, read without following a
+/// symlink.
+fn tag_record_at(dir: std::os::fd::BorrowedFd<'_>, name: &std::ffi::OsStr) -> bool {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(name.as_bytes()) else {
+        return false;
+    };
+    // SAFETY: the descriptor is live and the name is NUL-terminated and outlives the call.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `fd` is a fresh descriptor this call owns.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut contents = String::new();
+    file.take(256).read_to_string(&mut contents).is_ok() && tag_hex(&contents).is_some()
+}
+
 /// Write `data` to `path` atomically (temp sibling + rename), so a concurrent reader
 /// — or another server sharing this store — never observes a partial file.
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -6519,30 +6631,20 @@ pub(crate) fn sha256_hex_raw(data: &[u8]) -> String {
 /// `gc` marks from that walk. Bounding it here, where a name is accepted, is what keeps
 /// the walk's own bound unreachable: a name gc could not reach is a name whose blobs it
 /// would sweep. Far past any real name (`bundles/appbuilder` is two).
-pub(crate) const MAX_NAME_SEGMENTS: usize = 16;
+pub(crate) const MAX_NAME_SEGMENTS: usize = vk_hub_proto::registry::MAX_REPOSITORY_COMPONENTS;
 
 /// A repository name: one to [`MAX_NAME_SEGMENTS`] `/`-separated path components, each a
-/// non-empty run of `[A-Za-z0-9._-]` and not `.`/`..` — so it never escapes the store dir.
-/// Shared with `/browse`, whose repo segment is just as untrusted as the OCI API's
-/// `<name>`.
+/// non-empty run of `[A-Za-z0-9._-]` and not `.`/`..` — so it never escapes the store dir —
+/// in at most 4096 bytes. Shared with `/browse`, whose repo segment is just as untrusted as
+/// the OCI API's `<name>`, and with the hub, which checks a name before deleting it.
+///
+/// A component named like one of a repository's own subdirectories would be
+/// indistinguishable from the layout: `repos/a/blobs` would be both a repository and `a`'s
+/// membership directory, and the walk in `repo_dirs_any` — which stops at those names —
+/// would never reach its tags, so the gc mark would miss its roots and sweep its content.
+/// Such a name is refused instead of losing the data.
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.split('/').count() <= MAX_NAME_SEGMENTS
-        && name.split('/').all(|seg| {
-            !seg.is_empty()
-                && seg != "."
-                && seg != ".."
-                // A component named like one of a repository's own subdirectories would be
-                // indistinguishable from the layout: `repos/a/blobs` would be both a
-                // repository and `a`'s membership directory, and the walk in
-                // `repo_dirs_any` — which stops at those names — would never reach its
-                // tags, so the gc mark would miss its roots and sweep its content. Refuse
-                // the name instead of losing the data.
-                && !REPO_SUBDIRS.contains(&seg)
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        })
+    vk_hub_proto::registry::valid_repository(name)
 }
 
 /// `sha256:<64 lowercase hex>` — lowercase as the spec mandates, and as
@@ -12294,6 +12396,105 @@ mod tests {
         assert!(store.repo_tree_dirs().is_empty());
         store.remove_repo_dir_if_empty(&["tags".into()]).unwrap();
         assert!(outside.join("empty/tags").is_dir());
+    }
+
+    /// Deletion prunes empty directories and preserves child repositories. Gc reclaims
+    /// the deleted repository's unreferenced blobs after their grace period.
+    #[test]
+    fn a_deleted_repository_goes_and_gc_frees_its_blobs() {
+        let dir = testtmp::root().join("delete-repository");
+        let store = Store::new(dir.clone()).unwrap();
+        let mut blobs = Vec::new();
+        let delete = |name: &str| {
+            let mut tags = 0;
+            store
+                .delete_repository(name, &mut tags)
+                .map(|found| found.then_some(tags))
+        };
+        for (repo, tags) in [
+            ("x/a", &["t1", "t2", ".tmp.7.1"][..]),
+            ("x/a/b", &["t"][..]),
+            ("x/ab", &["t"][..]),
+        ] {
+            let blob = store.put_blob(repo.as_bytes()).unwrap();
+            store.record_blob(repo, &hex(&blob)).unwrap();
+            blobs.push(blob);
+            for tag in tags {
+                let body = format!(r#"{{"schemaVersion":2,"annotations":{{"r":"{repo}"}}}}"#);
+                store
+                    .put_manifest(repo, tag, DEFAULT_MANIFEST_TYPE, body.as_bytes())
+                    .unwrap();
+            }
+        }
+        let repos = dir.join("repos");
+        // A write torn by a crash holds no digest and is not counted; the tag .tmp.7.1 is,
+        // whatever its name.
+        std::fs::write(repos.join("x/a/tags/.tmp.9.3"), "sha256:12").unwrap();
+        assert_eq!(delete("x/a").unwrap(), Some(3));
+        for sub in REPO_SUBDIRS {
+            assert!(!repos.join("x/a").join(sub).exists(), "x/a/{sub} is left");
+        }
+        assert!(store.get_manifest("x/a/b", "t").unwrap().is_some());
+        assert!(store.get_manifest("x/ab", "t").unwrap().is_some());
+        assert_eq!(delete("x/a").unwrap(), None);
+        assert_eq!(delete("nowhere").unwrap(), None);
+        assert!(delete("../x").is_err());
+        assert!(delete("x/tags").is_err());
+        assert_eq!(delete("x/ab").unwrap(), Some(1));
+
+        backdate_all(&dir, SystemTime::now() - DAY * 100);
+        touch(&store.tag_path("x/a/b", "t"));
+        touch(&store.find_blob(&hex(&blobs[1])).unwrap().0);
+        store.gc(DAY * 30, DAY, false).unwrap();
+        assert!(!store.has_blob(&hex(&blobs[0])), "x/a's blob is left");
+        assert!(store.has_blob(&hex(&blobs[1])));
+
+        assert_eq!(delete("x/a/b").unwrap(), Some(1));
+        assert!(!repos.join("x").exists(), "empty directories are left");
+        assert!(repos.is_dir());
+    }
+
+    /// A symlink anywhere on the way, `repos/` included, refuses the delete and nothing it
+    /// leads to goes. So does anything but files in the layout, before anything is removed.
+    #[test]
+    fn a_repository_delete_stays_inside_the_store() {
+        let dir = testtmp::root().join("delete-repository-confined");
+        let outside = testtmp::root().join("delete-repository-outside");
+        let store = Store::new(dir.clone()).unwrap();
+        let delete = |name: &str| store.delete_repository(name, &mut 0);
+        for name in ["a/b", "c"] {
+            store
+                .put_manifest(name, "t", DEFAULT_MANIFEST_TYPE, b"{}")
+                .unwrap();
+        }
+        std::fs::create_dir_all(outside.join("tags")).unwrap();
+        std::fs::write(outside.join("tags/t"), "keep").unwrap();
+        let repos = dir.join("repos");
+        std::os::unix::fs::symlink(&outside, repos.join("link")).unwrap();
+        assert!(delete("link").is_err());
+        assert!(outside.join("tags/t").is_file());
+
+        std::fs::rename(&repos, dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), &repos).unwrap();
+        assert!(delete("c").is_err(), "a linked repos/ is followed");
+        assert!(dir.join("real/c/tags/t").is_file());
+        std::fs::remove_file(&repos).unwrap();
+        std::fs::rename(dir.join("real"), &repos).unwrap();
+
+        std::fs::create_dir(repos.join("a/b/tags/nested")).unwrap();
+        assert!(delete("a/b").is_err());
+        assert!(
+            repos.join("a/b/tags/t").is_file(),
+            "removed before refusing"
+        );
+        assert!(
+            repos.join("a/b/manifests").is_dir(),
+            "removed before refusing"
+        );
+        std::fs::remove_dir(repos.join("a/b/tags/nested")).unwrap();
+        std::os::unix::fs::symlink(outside.join("tags/t"), repos.join("a/b/tags/u")).unwrap();
+        assert!(delete("a/b").is_err());
+        assert!(outside.join("tags/t").is_file());
     }
 
     /// A 6-hour prefix window drops a tag idle for 7 hours and keeps one idle for 5; tags

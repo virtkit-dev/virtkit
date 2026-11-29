@@ -187,6 +187,10 @@ enum Call {
         id: String,
         release: String,
     },
+    DeleteFromRegistry {
+        id: String,
+        what: crate::registries::Deletion,
+    },
     /// `None` unbinds it.
     SetRegistryUrl {
         id: String,
@@ -874,6 +878,9 @@ pub(crate) fn dispatch(body: &[u8], hub: &Hub, uid: u32) -> Result<serde_json::V
         )?)?,
         Call::UpdateRegistry { id, release } => {
             serde_json::to_value(crate::registries::update(hub, &actor, &id, &release)?)?
+        }
+        Call::DeleteFromRegistry { id, what } => {
+            serde_json::to_value(crate::registries::delete(hub, &actor, &id, what)?)?
         }
         Call::SetRegistryUrl { id, url } => bind_registry(hub, &actor, &id, url, None)?,
         Call::BindRegistry { id, url, ca_pem } => bind_registry(hub, &actor, &id, url, ca_pem)?,
@@ -1663,6 +1670,17 @@ impl Client {
             retention_days,
             grace_days,
             dry_run,
+        })
+    }
+
+    pub fn delete_from_registry(
+        &self,
+        id: &str,
+        what: crate::registries::Deletion,
+    ) -> Result<RegistryCommand> {
+        self.call(Call::DeleteFromRegistry {
+            id: id.to_string(),
+            what,
         })
     }
 

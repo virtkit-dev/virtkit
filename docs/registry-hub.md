@@ -1,9 +1,8 @@
 # A registry the hub manages (design)
 
 Status: **in progress**. Implemented: migration steps 1 (registration and monitoring), 2 in
-part (gc schedule and windows, read-only, the `gc` command; not the
-`delete-tag` and `delete-repo` commands) and 3 in part (an update on trial to a release the hub
-holds, one registry at a time; rollouts do not cover registries yet) and 4 in part (namespaces
+part (gc schedule and windows, read-only, the `gc` command, repository and flat store
+deletes; not `delete-tag`) and 3 in part (an update on trial to a release the hub holds, one registry at a time; rollouts do not cover registries yet) and 4 in part (namespaces
 and job tokens, 4a and 4b; see [its own section](#step-4-namespaces-and-job-tokens)). The rest
 is proposed. Builds on [the fleet design](fleet-design.md).
 
@@ -115,7 +114,7 @@ has no jobs, runner or admission.
   - the token-signing keys, the revocation list, and the key table (see below);
   - each repository's caption;
 - commands, journaled before they run so each runs at most once, with an ID and an expiry:
-  - `gc [--dry-run]`; later (step 2), `delete-tag` and `delete-repo`;
+  - `gc [--dry-run]`, deleting a repository, and deleting a flat store's objects;
   - `update` to a release, run on trial and rolled back as a node's is. As for a node, that
     needs `vk-registry serve` under a supervisor that restarts it (systemd, say): a release
     that cannot reach the hub in time is ended by its alarm, and only a restart brings the
@@ -123,8 +122,7 @@ has no jobs, runner or admission.
 
 The registry's config controls the listener, TLS, store root, upstreams and connection
 limits. The hub only narrows what the config allows. The config lists what the hub may set
-or send (`[hub] allow = ["read-only", "gc", "update"]`;
-`delete-tag` and `delete-repo`, not implemented yet, are to be listed the same way); anything
+or send (`[hub] allow = ["read-only", "gc", "update", "flat", "delete"]`); anything
 else is refused. gc deletes
 too, since retention decides when an idle tag stops being a root: the hub and the registry
 both refuse a retention or grace of 0 days, and the registry holds the hub's gc windows to
@@ -233,7 +231,7 @@ means something.
 | `users` | the hub's users, from its OIDC sign-in |
 | `sessions` | stateless signed cookies |
 | `api_keys` | hub API keys, sent as the key table; `vkr_` keys imported once (see below) |
-| admins, on the Unix socket | hub roles: operator for gc, read-only, captions and enrollment tokens (the Registries page issues one), admin for deletions and updates |
+| admins, on the Unix socket | hub roles: operator for gc, read-only, captions, enrollment tokens (the Registries page issues one), deletions and updates |
 | `repo_captions` | the hub's, sent in desired state |
 | `vk-registry gc` by cron | gc scheduled in desired state, its reports on the hub |
 | failure memos and locks | unchanged for now: in memory on the registry, under the `lock` grant. They move to the hub later, as a step of their own after managed mode |
@@ -290,11 +288,11 @@ then says its registry credential expired rather than trying anonymously.
 
 - With hub tokens on (and in managed mode, for every credential), whoever holds the hub's
   token-signing key reads and writes every repository. That is the trust the mode asks for,
-  and nothing more follows from it: deletion (gc today; `delete-tag` and `delete-repo` once
-  they exist) and updates are off unless `[hub] allow` lists them, gc's windows never go
-  below the registry's floors (set `[hub] min_retention_days` to bound retention), and, when
-  `[hub] release_keys` names any key, updates install only releases signed by a key the hub
-  does not hold. The hub's own refusal of 0-day windows does not count here: a compromised
+  and nothing more follows from it: deletion (gc, repository and flat store deletes;
+  `delete-tag` once it exists) and updates are off unless `[hub] allow` lists them, gc's
+  windows never go below the registry's floors (set `[hub] min_retention_days` to bound
+  retention), and, when `[hub] release_keys` names any key, updates install only releases
+  signed by a key the hub does not hold. The hub's own refusal of 0-day windows does not count here: a compromised
   hub skips it.
 - The registry takes the hub's token-signing keys, first ones and rotated ones, only from the
   authenticated session; a stolen enrollment token is useless after first use.
@@ -321,8 +319,7 @@ alone. Client changes are listed below.
 | 6. Locks on the hub | to be designed | — | — |
 
 The reference below covers step 1 and the implemented parts of steps 2 and 3.
-`delete-tag` and `delete-repo` (step 2) and rollouts across registries (step 3) remain
-proposed. Step 4 is partly implemented ([its own
+`delete-tag` (step 2) and rollouts across registries (step 3) remain proposed. Step 4 is partly implemented ([its own
 section](#step-4-namespaces-and-job-tokens)), steps 5 and 6 are proposed; steps 1 to 3 do not
 depend on them, so a registry may stay at step 3.
 
@@ -363,7 +360,8 @@ the hub keeps the registry, disconnected, until `vk-hub registries remove <id>`.
 can also issue a registry token from the web UI's Registries page.
 
 The session opens with the handshake every peer shares (hello, challenge, auth bound to the
-TLS connection), then speaks `vk_hub_proto::registry`'s messages, version 1. `vk node` and
+TLS connection), then speaks `vk_hub_proto::registry`'s messages, version 1, or 2 between a
+hub and a registry that both have deletes. `vk node` and
 `vk-registry` share the client side in the `vk-peer` crate. The hub ends a session with a
 `Refused` message when the registry was removed or a newer session took over; a registry the
 hub no longer knows stops dialing and says to `leave` and `join` again.
@@ -412,14 +410,52 @@ the newest one, and again after a restart:
   `vk-registry status --config` and `gc --config` read the same saved request as `serve`.
 
 Commands are `gc` (`vk-hub registries gc <id> [--retention-days N] [--grace-days N]
-[--dry-run]`, under the same floors) and `update`, each journaled by the registry so one
+[--dry-run]`, under the same floors), deletes and `update`, each journaled by the registry so one
 redelivered after a reconnect is answered with its outcome rather than run again, and one a
 restart interrupted is reported failed. The registry applies a desired-state field or runs a
 command according to its local policy. Token keys and revocations require `[hub] tokens`.
-Prefix retention requires `gc`. A request for read-only mode, gc, updates or flat stores
-without the corresponding entry in `[hub] allow` is
+Prefix retention requires `gc`. A request for read-only mode, gc, updates, flat stores or
+deletes without the corresponding entry in `[hub] allow` is
 refused, and reported as refused. An enrolled registry with no `[hub]` table is watched and
 nothing more.
+
+**Deletes.** `vk-hub registries delete <id> --repository <name>` removes the repository's
+tags and its manifest and blob membership records. Child repositories stay intact. Gc can
+reclaim unused blobs after their grace period expires. Deletion refuses symlinks along the
+repository path and checks that every entry in its tags, manifests and blobs directories is a
+regular file before removing any.
+
+`vk-hub registries delete <id> --flat <prefix>` empties the flat store at `files/<prefix>`
+and keeps its binding. The registry page asks operators to confirm the full repository name
+or flat-store prefix before issuing the command. *Largest repositories* and *Flat stores*
+show delete buttons when the ranked count includes names preserved in full. *Job access*
+offers deletion for a reported flat store at the area's exact prefix.
+
+The registry must advertise delete support and list `delete` in `[hub] allow`. The hub
+refuses to issue a delete otherwise and withholds pending deletes from older registries
+that cannot read them. One command accepts up to 256 repository names totaling at most
+256 KiB. The registry reports tags or objects removed and, for flat stores, bytes freed.
+These counts include removals completed before a failure.
+
+The registry journals deletes in `<root>/hub/deletes.json`. A registry rollback can rewrite
+`state.json` without losing replay protection for deletes. The journal omits target lists,
+though a failure message can name repositories that failed. The hub stops resending a
+delete after its first acknowledgment.
+
+The registry accepts up to 64 deletes at a time, counting both running deletes and those
+awaiting a reply to their final outcome. This lets the registry report all their removal
+counts before sending the corresponding outcomes. If an accepted delete has no final
+outcome after a day, the hub shows its outcome as unknown. The hub still records a late
+outcome while it retains the command. Once the command ages out, the hub replies that it
+has forgotten it. Either reply ends reporting of that outcome and its counts.
+
+Before rolling a registry back to 0.121.0, remove `delete` from its `[hub] allow` list.
+That release rejects the setting at startup. It preserves the rest of the registry state and
+leaves `deletes.json` intact for the next upgrade. Pending deletes can expire while the hub
+withholds them from the older registry. An older hub can still manage its other commands,
+but cannot list or send deletes. On a version 1 session the registry withholds delete
+acknowledgments. It retains outstanding outcomes and counts until an upgraded hub records
+the outcome or replies that it has forgotten the command.
 
 **Updates.** `vk-hub release add <file> --version V --program vk-registry [--signature FILE]`
 holds a `vk-registry` binary as `vk-hub` holds `vk` ones; nodes never update to it, nor

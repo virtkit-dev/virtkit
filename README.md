@@ -1038,7 +1038,8 @@ local store. The central server and storage model are documented in
 
 A `vk-hub` can manage registries (experimental). `vk-registry join` enrolls one without
 changing its mode, database, keys or UI. The hub shows its health and usage and, within the
-registry's `[hub] allow`, makes it read-only, schedules or runs gc, and updates it on trial.
+registry's `[hub] allow`, makes it read-only, schedules or runs gc, deletes a repository or a
+flat store's objects, and updates it on trial.
 See [`docs/registry-hub.md`](docs/registry-hub.md).
 
 ## Binaries

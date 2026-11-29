@@ -108,7 +108,7 @@ async fn run(link: &Arc<Link>) -> Result<()> {
         incarnation: &link.incarnation,
         version: env!("CARGO_PKG_VERSION"),
     };
-    let (heartbeat_secs, _version) = vk_peer::session::handshake(
+    let (heartbeat_secs, version) = vk_peer::session::handshake(
         &mut ws,
         &hello,
         exported.as_ref(),
@@ -132,9 +132,11 @@ async fn run(link: &Arc<Link>) -> Result<()> {
         beat,
     )
     .await?;
+    // An older hub answers a delete's acknowledgment as recorded without storing it.
+    let stores_deletes = version >= vk_hub_proto::registry::DELETES;
     // Keep the snapshots sent at connection time. Reading them again after the sends could hide
-    // an intervening change.
-    let mut sent_report = link.report();
+    // an intervening change. Send the report before the acknowledgments from the same snapshot.
+    let (mut sent_report, unrecorded) = link.report_and_acks(stores_deletes);
     send(&mut ws, &RegistryMsg::Report(sent_report.clone()), beat).await?;
     // Replay the latest count if the queue is empty.
     let mut sent_usage = None;
@@ -144,7 +146,6 @@ async fn run(link: &Arc<Link>) -> Result<()> {
         send(&mut ws, &RegistryMsg::Usage(u), beat).await?;
     }
     send_counts(&mut ws, link, &mut sent_usage, beat).await?;
-    let unrecorded = link.persisted().unrecorded();
     for ack in unrecorded {
         send(&mut ws, &RegistryMsg::Ack(ack), beat).await?;
     }
@@ -168,13 +169,12 @@ async fn run(link: &Arc<Link>) -> Result<()> {
                 }
             }
             () = link.changed.notified() => {
-                let report = link.report();
+                let (report, unrecorded) = link.report_and_acks(stores_deletes);
                 if report != sent_report {
                     send(&mut ws, &RegistryMsg::Report(report.clone()), beat).await?;
                     sent_report = report;
                 }
                 send_counts(&mut ws, link, &mut sent_usage, beat).await?;
-                let unrecorded = link.persisted().unrecorded();
                 for ack in unrecorded {
                     send(&mut ws, &RegistryMsg::Ack(ack), beat).await?;
                 }
@@ -205,12 +205,23 @@ async fn run(link: &Arc<Link>) -> Result<()> {
                         if !vk_hub_proto::valid_id(&command.id) {
                             bail!("the hub sent a command with a malformed ID");
                         }
-                        let ack = link.command(command)?;
+                        let ack = match link.journaled(&command.id) {
+                            Some((report, ack)) => {
+                                if report != sent_report {
+                                    send(&mut ws, &RegistryMsg::Report(report.clone()), beat)
+                                        .await?;
+                                    sent_report = report;
+                                }
+                                ack
+                            }
+                            None => link.command(command)?,
+                        };
                         send(&mut ws, &RegistryMsg::Ack(ack), beat).await?;
                     }
-                    HubRegistryMsg::Recorded(ack) => {
+                    // A command the hub forgot has nowhere left to store its outcome.
+                    HubRegistryMsg::Recorded(ack) | HubRegistryMsg::Forgotten(ack) => {
                         // An ack stored twice costs no second save.
-                        if link.persisted().records(&ack) {
+                        if link.persisted().records(&ack, stores_deletes) {
                             link.update(|p| p.recorded(&ack))?;
                         }
                     }
@@ -256,6 +267,8 @@ fn usage_news(sent: &mut Option<Usage>, now: Option<Usage>) -> Option<Usage> {
 mod tests {
     use super::*;
 
+    /// A session's first count is the one it sent; a second count, even within the same
+    /// second, goes when it says something new.
     #[test]
     fn usage_goes_when_it_changes_within_a_second() {
         let usage = |tags| Usage {
@@ -263,7 +276,9 @@ mod tests {
             tags,
             ..Usage::default()
         };
-        let mut sent = Some(usage(2));
+        let mut sent = None;
+        assert_eq!(usage_news(&mut sent, None), None);
+        assert_eq!(usage_news(&mut sent, Some(usage(2))), Some(usage(2)));
         assert_eq!(usage_news(&mut sent, Some(usage(2))), None);
         assert_eq!(usage_news(&mut sent, None), None);
         assert_eq!(usage_news(&mut sent, Some(usage(1))), Some(usage(1)));

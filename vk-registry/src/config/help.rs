@@ -197,7 +197,8 @@ const KEYS: &[Key] = &[
                release it holds; run serve under a supervisor that\n\
                restarts it, as a release that cannot reach the hub\n\
                is ended), \"flat\" (bind prefixes to flat stores\n\
-               besides [[flat]]) [default: nothing, only watch]",
+               besides [[flat]]), \"delete\" (delete a repository, or\n\
+               a flat store's objects) [default: nothing, only watch]",
     },
     Key {
         table: Table::Hub,

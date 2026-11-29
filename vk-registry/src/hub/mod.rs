@@ -5,13 +5,14 @@
 //!
 //! The registry's mode, database, keys and UI are not touched: it serves exactly as it would
 //! without a hub, reachable or not. The hub may only do what `[hub] allow` lists — make the
-//! registry read-only, schedule or run gc, update it — and anything else it asks is refused
-//! and reported as refused.
+//! registry read-only, schedule or run gc, update it, bind flat stores, delete a repository or
+//! a flat store's objects — and anything else it asks is refused and reported as refused.
 //!
 //! Everything kept for the hub is under `<root>/hub/`, a `0700` directory: `key.pk8` (the
 //! registry's private key), `enrollment.json` (the hub's URL and the registry's ID), `ca.pem`
 //! (the CA the hub is verified against, when `join` was given one), `state.json` (what the
-//! hub asked, and the command journal; `state.json.unreadable` if it stopped parsing) and
+//! hub asked, and the command journal), `deletes.json` (the delete journal; either set aside as
+//! `<file>.unreadable` if it stopped parsing) and
 //! `releases/` (an update's release, and the binary it replaces). `vk-registry leave` deletes
 //! it.
 
@@ -28,9 +29,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use vk_hub_proto::registry::{
-    ALLOW_FLAT, ALLOW_GC, ALLOW_READ_ONLY, Command, DesiredState, FlatSetting, GcPolicy, GcRun,
-    Heartbeat, Inventory, MAX_NAMES, MAX_REVOKED_SUBJECTS, Operation, PrefixRetention,
-    REFUSED_PREFIX_RETENTION, Report, Usage,
+    ALLOW_FLAT, ALLOW_GC, ALLOW_READ_ONLY, Command, DeleteKind, DeleteRun, DesiredState,
+    FlatSetting, GcPolicy, GcRun, Heartbeat, Inventory, MAX_DELETE_BYTES, MAX_DELETE_NAMES,
+    MAX_DELETES, MAX_NAMES, MAX_REVOKED_SUBJECTS, Operation, PrefixRetention,
+    REFUSED_PREFIX_RETENTION, Report, Usage, delete_batch_fits,
 };
 use vk_hub_proto::{CommandAck, EnrollRequest, Outcome};
 use vk_peer::identity::Identity;
@@ -327,7 +329,8 @@ fn last_asked(dir: &Path) -> Option<(Enrollment, Option<DesiredState>)> {
             return None;
         }
     };
-    let applied = match Persisted::load(dir) {
+    // Not the delete journal: one that does not parse must not undo a read-only request.
+    let applied = match Persisted::load_state(dir) {
         Ok(p) => p
             .issuer
             .filter(|i| *i == (enrollment.hub.clone(), enrollment.registry_id.clone()))
@@ -502,11 +505,9 @@ fn open(dir: &Path, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option<Link
             if let Err(set) = Persisted::set_aside(dir) {
                 return Err(set.context(format!("{e:#}")));
             }
-            eprintln!(
-                "vk-registry: hub: {e:#}; set aside as state.json.unreadable, starting afresh"
-            );
-            // Saved below, which also makes the rename durable.
-            (Persisted::default(), true)
+            eprintln!("vk-registry: hub: {e:#}; set aside as .unreadable, starting afresh");
+            // Saved below, which also makes the rename durable. What still parses is kept.
+            (Persisted::load(dir)?, true)
         }
         Err(e) => return Err(e),
     };
@@ -714,8 +715,30 @@ impl Link {
     }
 
     /// What the registry reports.
+    #[cfg(test)]
     fn report(&self) -> Report {
+        self.report_of(&self.persisted())
+    }
+
+    /// Snapshot the report and outstanding acknowledgments under one lock, a delete's only
+    /// for a hub that `stores_deletes`.
+    fn report_and_acks(&self, stores_deletes: bool) -> (Report, Vec<CommandAck>) {
         let p = self.persisted();
+        (self.report_of(&p), p.unrecorded(stores_deletes))
+    }
+
+    /// The journaled answer to a redelivered command, with a report from the same snapshot to
+    /// send first, so the hub has a delete's counts before it records the outcome.
+    fn journaled(&self, id: &str) -> Option<(Report, CommandAck)> {
+        let p = self.persisted();
+        let ack = CommandAck {
+            id: id.to_string(),
+            outcome: p.outcome(id)?.clone(),
+        };
+        Some((self.report_of(&p), ack))
+    }
+
+    fn report_of(&self, p: &Persisted) -> Report {
         let mut refused = Vec::new();
         if let Some(d) = &p.applied {
             if d.read_only == Some(true) && !self.allows(ALLOW_READ_ONLY) {
@@ -757,6 +780,7 @@ impl Link {
             update: p.update.clone(),
             refused,
             flat_refused,
+            deletes: p.deletes.runs.clone(),
         }
     }
 
@@ -764,10 +788,10 @@ impl Link {
     /// or one `[hub] allow` does not list, a gc below the config's floors, and start the
     /// others. The ack to send now.
     fn command(self: &Arc<Self>, command: Command) -> Result<CommandAck> {
-        if let Some(entry) = self.persisted().entry(&command.id) {
+        if let Some(outcome) = self.persisted().outcome(&command.id) {
             return Ok(CommandAck {
-                id: entry.id.clone(),
-                outcome: entry.outcome.clone(),
+                id: command.id,
+                outcome: outcome.clone(),
             });
         }
         let now = vk_peer::now_secs();
@@ -794,6 +818,29 @@ impl Link {
                     Ok(outcome) => outcome,
                     Err(reason) => Outcome::Refused { reason },
                 },
+                Operation::DeleteRepository { .. }
+                | Operation::DeleteRepositories { .. }
+                | Operation::DeleteFlat { .. }
+                    if self.persisted().deletes_held() >= MAX_DELETES =>
+                {
+                    Outcome::Refused {
+                        reason: format!(
+                            "{MAX_DELETES} deletes are running or awaiting the hub's record of \
+                             their outcome"
+                        ),
+                    }
+                }
+                Operation::DeleteRepositories { names } if !delete_batch_fits(names) => {
+                    Outcome::Refused {
+                        reason: format!(
+                            "name 1 to {MAX_DELETE_NAMES} repositories, of at most \
+                             {MAX_DELETE_BYTES} bytes together"
+                        ),
+                    }
+                }
+                Operation::DeleteRepository { .. }
+                | Operation::DeleteRepositories { .. }
+                | Operation::DeleteFlat { .. } => Outcome::Accepted,
             }
         };
         let (id, op) = (command.id.clone(), command.op.clone());
@@ -823,9 +870,86 @@ impl Link {
                     });
                 }
                 Operation::Update { .. } => update::spawn(self.clone(), command),
+                op @ (Operation::DeleteRepository { .. }
+                | Operation::DeleteRepositories { .. }
+                | Operation::DeleteFlat { .. }) => {
+                    let (link, id) = (self.clone(), id.clone());
+                    tokio::spawn(async move { link.delete(id, op).await });
+                }
             }
         }
         Ok(CommandAck { id, outcome })
+    }
+
+    /// Record the outcome and what went, also when it failed part way, then refresh usage.
+    async fn delete(&self, id: String, op: Operation) {
+        let store = self.state.store.clone();
+        let Some(kind) = op.delete_kind() else {
+            return;
+        };
+        let what = match &op {
+            Operation::DeleteFlat { prefix } => format!("deleting flat store files/{prefix}"),
+            Operation::DeleteRepository { name } => format!("deleting repository {name}"),
+            Operation::DeleteRepositories { names } => {
+                format!("deleting {} repositories", names.len())
+            }
+            Operation::Gc { .. } | Operation::Update { .. } => String::new(),
+        };
+        let (done, removed) = tokio::task::spawn_blocking(move || {
+            let mut removed = Removed::default();
+            let done = delete(&store, &op, &mut removed);
+            (done, removed)
+        })
+        .await
+        .unwrap_or_else(|e| (Err(e.into()), Removed::default()));
+        let Removed {
+            counts: (removed, bytes_freed),
+            repositories,
+        } = removed;
+        let outcome = match &done {
+            Ok(()) => {
+                eprintln!(
+                    "vk-registry: hub: {what}: {removed} removed, {bytes_freed} bytes freed \
+                     (command {id})"
+                );
+                Outcome::Done
+            }
+            Err(e) => {
+                let mut message = format!("{e:#}");
+                if repositories > 1 {
+                    message.push_str(&format!(
+                        " (after deleting {repositories} repositories, {removed} tag(s))"
+                    ));
+                } else if removed > 0 {
+                    message.push_str(&match kind {
+                        DeleteKind::Repository => format!(" (after deleting {removed} tag(s))"),
+                        DeleteKind::Flat => {
+                            format!(" (after deleting {removed} object(s), {bytes_freed} bytes)")
+                        }
+                    });
+                }
+                eprintln!("vk-registry: hub: {what} failed (command {id}): {message}");
+                Outcome::Failed {
+                    message: cut(message, MAX_DELETE_MESSAGE),
+                }
+            }
+        };
+        if let Err(e) = self.update(|p| {
+            if done.is_ok() || removed > 0 || repositories > 0 {
+                p.add_delete(DeleteRun {
+                    command: id.clone(),
+                    at: vk_peer::now_secs(),
+                    kind,
+                    removed,
+                    repositories,
+                    bytes_freed,
+                });
+            }
+            p.set_outcome(&id, outcome);
+        }) {
+            eprintln!("vk-registry: hub: {e:#}");
+        }
+        self.refresh_usage().await;
     }
 
     /// Run gc on the store, as `vk-registry gc` does, for `command` or the schedule, and
@@ -1035,6 +1159,7 @@ impl Link {
             host: Some(vk_peer::host::host()),
             store_device: vk_peer::host::device(&self.state.store.root)
                 .map(|(major, minor)| format!("{major}:{minor}")),
+            deletes: true,
         }
     }
 
@@ -1061,6 +1186,74 @@ impl Link {
                     .collect(),
             ),
         }
+    }
+}
+
+/// What a delete removed, also when it failed part way.
+#[derive(Default)]
+struct Removed {
+    /// The tags or objects removed, and the bytes freed.
+    counts: (u64, u64),
+    /// The repositories deleted whole.
+    repositories: u64,
+}
+
+/// The most failures a [`Operation::DeleteRepositories`] outcome names.
+const FAILURES_NAMED: usize = 5;
+
+/// The longest message a failed delete's outcome keeps, in bytes, so its journal stays small.
+const MAX_DELETE_MESSAGE: usize = 1024;
+
+/// `text` cut to at most `max` bytes on a character boundary, ending in `…` when cut.
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max - '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push('…');
+    text
+}
+
+/// Run a delete, adding what it removed to `removed`, also when it fails part way. Deleting
+/// several repositories goes on past a failure, which then names the repositories left.
+fn delete(store: &crate::Store, op: &Operation, removed: &mut Removed) -> Result<()> {
+    let mut repository = |name: &str| -> Result<()> {
+        if !store.delete_repository(name, &mut removed.counts.0)? {
+            bail!("there is no repository {name}");
+        }
+        removed.repositories += 1;
+        Ok(())
+    };
+    match op {
+        Operation::DeleteRepository { name } => repository(name),
+        Operation::DeleteRepositories { names } => {
+            let failed: Vec<String> = names
+                .iter()
+                .filter_map(|name| repository(name).err().map(|e| format!("{name}: {e:#}")))
+                .collect();
+            if failed.is_empty() {
+                return Ok(());
+            }
+            let mut message = format!(
+                "{} of {} repositories not deleted: {}",
+                failed.len(),
+                names.len(),
+                failed[..failed.len().min(FAILURES_NAMED)].join("; ")
+            );
+            if failed.len() > FAILURES_NAMED {
+                message.push_str(&format!("; and {} more", failed.len() - FAILURES_NAMED));
+            }
+            bail!("{message}")
+        }
+        Operation::DeleteFlat { prefix } => match store.flat().clear(prefix, &mut removed.counts) {
+            Some(cleared) => cleared,
+            None => bail!("no flat store is bound at files/{prefix}"),
+        },
+        Operation::Gc { .. } | Operation::Update { .. } => bail!("not a delete"),
     }
 }
 
@@ -1360,6 +1553,236 @@ mod tests {
         assert_eq!(ack.outcome, Outcome::Accepted);
     }
 
+    /// A delete runs only with delete in `[hub] allow`. A repository's tags go, as do a flat
+    /// store's objects, and the report says what each removed; a prefix bound to no store
+    /// fails. Deleting several repositories goes past one that fails, and names it.
+    #[tokio::test]
+    async fn deletes_run_when_allowed_and_report_what_they_removed() {
+        use crate::flat::FlatBinding;
+        use vk_hub_proto::registry::ALLOW_DELETE;
+        let refusing = link("delete-refused", allowing_gc());
+        let delete = |id: &str, op: Operation| Command {
+            id: id.into(),
+            expires_at: u64::MAX,
+            op,
+        };
+        let repository = || Operation::DeleteRepository {
+            name: "team/app".into(),
+        };
+        let ack = refusing.command(delete("r", repository())).unwrap();
+        let Outcome::Refused { reason } = ack.outcome else {
+            panic!("{:?}", ack.outcome);
+        };
+        assert!(reason.contains("does not list delete"), "{reason}");
+
+        let root = enrolled("delete");
+        let settings = HubSettings {
+            allow: vec![ALLOW_DELETE.into()],
+            ..HubSettings::default()
+        };
+        let ctx = Facts {
+            flat: vec![FlatBinding::new("cache", 1 << 30)],
+            ..facts(settings, Vec::new())
+        };
+        let state = server_state(&root);
+        state
+            .store
+            .bind_flat(ctx.flat.clone(), crate::flat::Use::Serve)
+            .unwrap();
+        let link = Arc::new(open(&dir(&root), &state, &ctx).unwrap().unwrap());
+        assert!(link.inventory().deletes);
+        for repo in ["team/app", "team/odd", "team/b1", "team/b2"] {
+            state
+                .store
+                .put_manifest(repo, "v1", crate::DEFAULT_MANIFEST_TYPE, b"{}")
+                .unwrap();
+        }
+        std::fs::create_dir(root.join("repos/team/odd/tags/nested")).unwrap();
+        // Another instance of the area, as another process would hold.
+        let area = std::fs::canonicalize(&root).unwrap().join("flat/cache");
+        let other =
+            crate::flatstore::FlatStore::open(&area, crate::flatstore::Options::default()).unwrap();
+        for key in ["a", "b"] {
+            other.put(key.as_bytes(), &mut &b"four"[..]).unwrap();
+        }
+        let ended = |id: &str| {
+            let link = link.clone();
+            let id = id.to_string();
+            async move {
+                for _ in 0..200 {
+                    let outcome = link.persisted().outcome(&id).unwrap().clone();
+                    if outcome != Outcome::Accepted {
+                        return outcome;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("{id} did not end");
+            }
+        };
+        let flat = |prefix: &str| Operation::DeleteFlat {
+            prefix: prefix.into(),
+        };
+        let odd = Operation::DeleteRepository {
+            name: "team/odd".into(),
+        };
+        let many = Operation::DeleteRepositories {
+            names: ["team/b1", "team/none", "team/b2"].map(String::from).into(),
+        };
+        let too_many = Operation::DeleteRepositories {
+            names: vec!["team/b1".into(); MAX_DELETE_NAMES + 1],
+        };
+        let too_long = Operation::DeleteRepositories {
+            names: vec!["a".repeat(vk_hub_proto::registry::MAX_REPOSITORY_LEN); 65],
+        };
+        for (id, op) in [("big", too_many), ("long", too_long)] {
+            let Outcome::Refused { reason } = link.command(delete(id, op)).unwrap().outcome else {
+                panic!("too many repositories at once were taken");
+            };
+            assert!(reason.contains("name 1 to"), "{reason}");
+        }
+        for (id, op) in [
+            ("repo", repository()),
+            ("flat", flat("cache")),
+            ("none", flat("unbound")),
+            ("odd", odd),
+            ("many", many),
+        ] {
+            assert_eq!(
+                link.command(delete(id, op)).unwrap().outcome,
+                Outcome::Accepted
+            );
+        }
+        assert_eq!(ended("repo").await, Outcome::Done);
+        assert_eq!(ended("flat").await, Outcome::Done);
+        let Outcome::Failed { message } = ended("none").await else {
+            panic!("a store not bound was deleted");
+        };
+        assert!(message.contains("no flat store"), "{message}");
+        let Outcome::Failed { message } = ended("odd").await else {
+            panic!("a repository holding a directory was deleted");
+        };
+        assert!(message.contains("not a file"), "{message}");
+        let Outcome::Failed { message } = ended("many").await else {
+            panic!("a missing repository among several went unreported");
+        };
+        assert!(
+            message.contains("1 of 3 repositories not deleted: team/none: there is no")
+                && message.contains("after deleting 2 repositories, 2 tag(s)"),
+            "{message}"
+        );
+        for gone in ["team/b1", "team/b2"] {
+            assert!(state.store.get_manifest(gone, "v1").unwrap().is_none());
+        }
+        assert!(root.join("repos/team/odd/tags/v1").is_file());
+        assert!(
+            state
+                .store
+                .get_manifest("team/app", "v1")
+                .unwrap()
+                .is_none()
+        );
+        other.sync().unwrap();
+        assert!(!other.contains(b"a").unwrap());
+        // A redelivered delete is answered after a report carrying its counts.
+        let (report, ack) = link.journaled("repo").unwrap();
+        assert_eq!(ack.outcome, Outcome::Done);
+        assert!(report.deletes.iter().any(|d| d.command == "repo"));
+        assert!(link.journaled("unknown").is_none());
+        // The same snapshot includes the counts for these completed deletes.
+        let (report, acks) = link.report_and_acks(true);
+        for ack in acks.iter().filter(|a| a.outcome == Outcome::Done) {
+            assert!(
+                report.deletes.iter().any(|d| d.command == ack.id),
+                "{ack:?}"
+            );
+        }
+        let mut runs: Vec<_> = link
+            .report()
+            .deletes
+            .into_iter()
+            .map(|d| (d.command, d.removed, d.repositories, d.bytes_freed))
+            .collect();
+        runs.sort();
+        assert_eq!(
+            runs,
+            [
+                ("flat".into(), 2, 0, 8),
+                ("many".into(), 2, 2, 0),
+                ("repo".into(), 1, 1, 0)
+            ]
+        );
+    }
+
+    fn delete_flat() -> Operation {
+        Operation::DeleteFlat {
+            prefix: "cache".into(),
+        }
+    }
+
+    /// No more deletes are taken than a report carries the counts of: a place is freed when
+    /// the hub stores a delete's outcome, not by a refusal.
+    #[tokio::test]
+    async fn deletes_past_what_a_report_carries_are_refused() {
+        let link = link(
+            "delete-cap",
+            HubSettings {
+                allow: vec![vk_hub_proto::registry::ALLOW_DELETE.into()],
+                ..HubSettings::default()
+            },
+        );
+        link.update(|p| {
+            for i in 0..MAX_DELETES {
+                let id = format!("d{i}");
+                p.journal(&id, delete_flat(), u64::MAX, Outcome::Done, 0);
+                p.add_delete(DeleteRun {
+                    command: id,
+                    ..DeleteRun::default()
+                });
+            }
+        })
+        .unwrap();
+        let delete = Command {
+            id: "one-more".into(),
+            expires_at: u64::MAX,
+            op: delete_flat(),
+        };
+        let Outcome::Refused { reason } = link.command(delete.clone()).unwrap().outcome else {
+            panic!("a delete past the cap was taken");
+        };
+        assert!(reason.contains("64 deletes"), "{reason}");
+        assert!(link.persisted().outcome("one-more").is_some());
+        let refused = Command {
+            id: "refused".into(),
+            ..delete.clone()
+        };
+        assert!(matches!(
+            link.command(refused).unwrap().outcome,
+            Outcome::Refused { .. }
+        ));
+        link.update(|p| {
+            p.recorded(&CommandAck {
+                id: "d0".into(),
+                outcome: Outcome::Done,
+            })
+        })
+        .unwrap();
+        let again = Command {
+            id: "another".into(),
+            ..delete
+        };
+        assert_eq!(link.command(again).unwrap().outcome, Outcome::Accepted);
+    }
+
+    #[test]
+    fn a_long_message_is_cut_on_a_character() {
+        assert_eq!(cut("short".into(), 8), "short");
+        let cut = cut("aé".repeat(1000), MAX_DELETE_MESSAGE);
+        assert!(
+            cut.len() <= MAX_DELETE_MESSAGE && cut.ends_with('…'),
+            "{cut}"
+        );
+    }
+
     #[test]
     fn a_count_says_when_it_leaves_flat_stores_out() {
         let area = |prefix: &str, ok: bool| crate::flat::AreaUsage {
@@ -1633,6 +2056,11 @@ mod tests {
         assert!(!state.store.read_only(), "its config no longer allows it");
         restore_read_only(&dir(&root), &state, &settings);
         assert!(state.store.read_only());
+        // A delete journal that does not parse leaves the request standing.
+        std::fs::write(dir(&root).join("deletes.json"), b"{ not json").unwrap();
+        let state = server_state(&root);
+        restore_read_only(&dir(&root), &state, &settings);
+        assert!(state.store.read_only());
     }
 
     /// A link handed to the release saves nothing until taken back.
@@ -1674,7 +2102,7 @@ mod tests {
         assert!(link.apply_desired(desired).is_err());
         mode(0o700).unwrap();
         let p = link.persisted();
-        assert!(p.entry("g").is_none());
+        assert!(p.outcome("g").is_none());
         assert!(p.applied.is_none());
         assert!(!link.state.store.read_only());
     }
@@ -1753,10 +2181,7 @@ mod tests {
         update::failed(&link, &command, "exec failed").unwrap();
         let p = Persisted::load(&link.dir).unwrap();
         assert!(p.trial.is_none());
-        assert!(matches!(
-            p.entry("u").unwrap().outcome,
-            Outcome::Failed { .. }
-        ));
+        assert!(matches!(*p.outcome("u").unwrap(), Outcome::Failed { .. }));
         assert_eq!(p.update.unwrap().phase, vk_hub_proto::UpdatePhase::Failed);
         let kept: Vec<_> = std::fs::read_dir(&releases)
             .unwrap()

@@ -659,12 +659,21 @@ impl ServerConfig {
 
     /// `[hub] allow` names only what a hub can ask, and its release keys parse.
     fn check_hub(&self) -> Result<()> {
-        use vk_hub_proto::registry::{ALLOW_FLAT, ALLOW_GC, ALLOW_READ_ONLY, ALLOW_UPDATE};
+        use vk_hub_proto::registry::{
+            ALLOW_DELETE, ALLOW_FLAT, ALLOW_GC, ALLOW_READ_ONLY, ALLOW_UPDATE,
+        };
+        let known = [
+            ALLOW_READ_ONLY,
+            ALLOW_GC,
+            ALLOW_UPDATE,
+            ALLOW_FLAT,
+            ALLOW_DELETE,
+        ];
         for what in &self.hub.allow {
-            if ![ALLOW_READ_ONLY, ALLOW_GC, ALLOW_UPDATE, ALLOW_FLAT].contains(&what.as_str()) {
+            if !known.contains(&what.as_str()) {
                 bail!(
                     "[hub] allow: {what:?} is not something the hub asks; expected \
-                     {ALLOW_READ_ONLY}, {ALLOW_GC}, {ALLOW_UPDATE} or {ALLOW_FLAT}"
+                     {ALLOW_READ_ONLY}, {ALLOW_GC}, {ALLOW_UPDATE}, {ALLOW_FLAT} or {ALLOW_DELETE}"
                 );
             }
         }

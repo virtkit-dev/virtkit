@@ -73,7 +73,17 @@ async fn dial_registry(addr: SocketAddr) -> Client {
 
 /// Hello, challenge and auth as a registry; what the hub answered.
 async fn open_registry(ws: &mut Client, id: &str, key: &Ed25519KeyPair) -> HubMsg {
-    send(ws, &hello(id, &"1".repeat(32), reg::PROTOCOL)).await;
+    open_registry_at(ws, id, key, reg::PROTOCOL).await
+}
+
+/// [`open_registry`] as a registry speaking `offered`.
+async fn open_registry_at(
+    ws: &mut Client,
+    id: &str,
+    key: &Ed25519KeyPair,
+    offered: vk_hub_proto::VersionRange,
+) -> HubMsg {
+    send(ws, &hello(id, &"1".repeat(32), offered)).await;
     let HubMsg::Challenge {
         version,
         versions,
@@ -82,13 +92,13 @@ async fn open_registry(ws: &mut Client, id: &str, key: &Ed25519KeyPair) -> HubMs
     else {
         panic!("expected a challenge");
     };
-    assert_eq!((version, versions), (1, reg::PROTOCOL));
+    assert_eq!((version, versions), (offered.max, reg::PROTOCOL));
     let nonce = vk_hub_proto::from_hex(&nonce).unwrap();
     let signature = key.sign(&vk_hub_proto::auth_message(
         &nonce,
         id,
         &"1".repeat(32),
-        reg::PROTOCOL,
+        offered,
         versions,
         version,
         vk_hub_proto::Channel::Plaintext,
@@ -105,9 +115,19 @@ async fn open_registry(ws: &mut Client, id: &str, key: &Ed25519KeyPair) -> HubMs
 
 /// A registry's session, welcomed.
 async fn session(addr: SocketAddr, id: &str, key: &Ed25519KeyPair) -> Client {
+    session_at(addr, id, key, reg::PROTOCOL).await
+}
+
+/// [`session`] as a registry speaking `offered`.
+async fn session_at(
+    addr: SocketAddr,
+    id: &str,
+    key: &Ed25519KeyPair,
+    offered: vk_hub_proto::VersionRange,
+) -> Client {
     let mut ws = dial_registry(addr).await;
     assert!(matches!(
-        open_registry(&mut ws, id, key).await,
+        open_registry_at(&mut ws, id, key, offered).await,
         HubMsg::Welcome { .. }
     ));
     ws
@@ -702,6 +722,142 @@ async fn commands_wait_for_a_report_and_go_once_per_session() {
     assert_eq!(hear(&mut ws).await, HubRegistryMsg::Command(command));
 }
 
+/// An outcome for a command the hub does not keep is answered as forgotten, not recorded;
+/// as recorded to a registry at version 1, which knows no other answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outcome_for_a_command_the_hub_forgot_is_not_recorded() {
+    let (addr, hub) = start().await;
+    let key = keypair();
+    let id = enrolled_registry(addr, &hub, &key).await;
+    let stray = CommandAck {
+        id: "forgotten".into(),
+        outcome: Outcome::Done,
+    };
+    let mut ws = session(addr, &id, &key).await;
+    tell(&mut ws, &RegistryMsg::Ack(stray.clone())).await;
+    assert_eq!(
+        hear(&mut ws).await,
+        HubRegistryMsg::Forgotten(stray.clone())
+    );
+    assert!(hub.db.registry_commands(&id).unwrap().is_empty());
+    drop(ws);
+    let v1 = vk_hub_proto::VersionRange { min: 1, max: 1 };
+    let mut ws = session_at(addr, &id, &key, v1).await;
+    tell(&mut ws, &RegistryMsg::Ack(stray.clone())).await;
+    assert_eq!(hear(&mut ws).await, HubRegistryMsg::Recorded(stray));
+}
+
+/// A delete is issued only to a registry that says it takes deletes and lists delete in its
+/// `[hub] allow`, and goes only to a session whose registry says it takes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_goes_only_to_a_registry_that_takes_it() {
+    let (addr, hub) = start().await;
+    let key = keypair();
+    let id = enrolled_registry(addr, &hub, &key).await;
+    let mut ws = session(addr, &id, &key).await;
+    let repository = || registries::Deletion::Repository {
+        name: "team/app".into(),
+    };
+    let reported = |deletes: bool| {
+        let hub = hub.clone();
+        let id = id.clone();
+        move || {
+            hub.db
+                .registry(&id)
+                .unwrap()
+                .and_then(|r| r.inventory)
+                .is_some_and(|i| i.deletes == deletes)
+        }
+    };
+    let older = Inventory {
+        allow: vec![reg::ALLOW_DELETE.into()],
+        ..Inventory::default()
+    };
+    tell(&mut ws, &RegistryMsg::Inventory(older.clone())).await;
+    tell(&mut ws, &RegistryMsg::Report(Report::default())).await;
+    wait_until(reported(false)).await;
+    let refused = registries::delete(&hub, "uid 0", &id, repository()).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("cannot delete"),
+        "{refused:#}"
+    );
+
+    let unallowed = Inventory {
+        deletes: true,
+        ..Inventory::default()
+    };
+    tell(&mut ws, &RegistryMsg::Inventory(unallowed)).await;
+    wait_until(reported(true)).await;
+    let refused = registries::delete(&hub, "uid 0", &id, repository()).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("lacks delete"),
+        "{refused:#}"
+    );
+
+    let taking = Inventory {
+        deletes: true,
+        ..older.clone()
+    };
+    tell(&mut ws, &RegistryMsg::Inventory(taking.clone())).await;
+    wait_until(|| {
+        hub.db
+            .registry(&id)
+            .unwrap()
+            .is_some_and(|r| r.takes_deletes())
+    })
+    .await;
+    let bad = registries::Deletion::Flat {
+        prefix: "../x".into(),
+    };
+    assert!(registries::delete(&hub, "uid 0", &id, bad).is_err());
+    // Names the registry would refuse are refused here too.
+    for name in ["team/tags".to_string(), vec!["a"; 17].join("/")] {
+        let bad = registries::Deletion::Repository { name };
+        assert!(registries::delete(&hub, "uid 0", &id, bad).is_err());
+    }
+    let many = |names: Vec<String>| registries::Deletion::Repositories { names };
+    for names in [
+        vec![],
+        vec!["a/b".to_string(), "a/tags".to_string()],
+        vec!["a/b".to_string(), "a/b".to_string()],
+        (0..=reg::MAX_DELETE_NAMES)
+            .map(|i| format!("r/{i}"))
+            .collect(),
+    ] {
+        assert!(registries::delete(&hub, "uid 0", &id, many(names)).is_err());
+    }
+    let command = registries::delete(&hub, "uid 0", &id, repository()).unwrap();
+    assert_eq!(
+        command.op,
+        Operation::DeleteRepository {
+            name: "team/app".into()
+        }
+    );
+    assert_eq!(
+        hear(&mut ws).await,
+        HubRegistryMsg::Command(command.clone())
+    );
+    // Unacknowledged, it waits for a session whose registry takes it again.
+    drop(ws);
+    let mut ws = session(addr, &id, &key).await;
+    tell(&mut ws, &RegistryMsg::Inventory(older)).await;
+    tell(&mut ws, &RegistryMsg::Report(Report::default())).await;
+    quiet(&mut ws).await;
+    tell(&mut ws, &RegistryMsg::Inventory(taking)).await;
+    assert_eq!(hear(&mut ws).await, HubRegistryMsg::Command(command));
+}
+
+/// Wait up to ten seconds for `done`.
+async fn wait_until(mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out");
+}
+
 fn db_registry(hub: &Hub) -> String {
     let crate::store::RegistryEnrollment::Enrolled { id } = hub
         .db
@@ -1281,7 +1437,10 @@ async fn a_stuck_update_does_not_block_the_next() {
         id: first.id.clone(),
         outcome: Outcome::Accepted,
     };
-    assert!(hub.db.record_registry_ack(&id, &accepted, 100).unwrap());
+    assert_eq!(
+        hub.db.record_registry_ack(&id, &accepted, 100).unwrap(),
+        crate::store::AckStored::Now
+    );
     let report = |phase: Option<UpdatePhase>| Report {
         update: phase.map(|phase| UpdateProgress {
             command: first.id.clone(),

@@ -10840,6 +10840,140 @@ async fn a_registry_page_shows_its_job_access_and_settings_in_tabs() {
     }
 }
 
+/// An operator is offered a delete only for what the registry reports, under the exact name
+/// it reported: never a repository name cut for display, which would name another, nor a
+/// flat store the hub asked for but the registry does not keep.
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_are_offered_for_what_the_registry_reports() {
+    use crate::store::{FlatEdit, NamespaceRow, NsGrant, RegistryChange, RegistryWrite};
+    use crate::tests::tokens::{apply, token_registry};
+    use vk_hub_proto::registry::{
+        ALLOW_DELETE, ALLOW_FLAT, FlatSetting, FlatUsage, Inventory, RepoUsage, Usage,
+    };
+    let (addr, hub, _keys) = start_fleet_keys("deletes").await;
+    let id = token_registry(&hub, "https://del.example.com", "d1");
+    let now = crate::now_secs();
+    let inventory = Inventory {
+        hostname: "reg-1".into(),
+        tokens: true,
+        flat: true,
+        deletes: true,
+        allow: vec![ALLOW_FLAT.into(), ALLOW_DELETE.into()],
+        ..Inventory::default()
+    };
+    hub.db
+        .record_registry(&id, RegistryWrite::Inventory(inventory), now)
+        .unwrap();
+    hub.db
+        .add_gitlab("gl", "https://gitlab.example.com", "uid 0", now)
+        .unwrap();
+    for name in ["local", "bound"] {
+        let ns = NamespaceRow {
+            name: name.into(),
+            path: format!("{name}/{{project_id}}"),
+            retention_hours: None,
+            alias: None,
+            isolate: Vec::new(),
+            grants: vec![NsGrant::parse("rwl:gitlab gl, projects x/**").unwrap()],
+            node_grants: Vec::new(),
+            created_at: 0,
+            created_by: "uid 0".into(),
+        };
+        hub.db.put_namespace(&id, &ns, "uid 0", now).unwrap();
+    }
+    let bind = RegistryChange {
+        flat: Some(FlatEdit::Set(FlatSetting {
+            prefix: "bound".into(),
+            cap: 1 << 30,
+            evict_to_percent: None,
+            durable: None,
+        })),
+        ..RegistryChange::default()
+    };
+    hub.db
+        .set_registry_desired(&id, bind, "uid 0", now)
+        .unwrap();
+    apply(&hub, &id);
+    let mut report = hub.db.registry(&id).unwrap().unwrap().report.unwrap();
+    report.flat_refused = vec!["bound".into()];
+    hub.db
+        .record_registry(&id, RegistryWrite::Report(report), now)
+        .unwrap();
+    let long = format!("team/{}", "a".repeat(300));
+    let cut = vec!["b"; 17].join("/");
+    let mut usage = Usage {
+        repos: ["team/app", &long, &cut]
+            .map(|name| RepoUsage {
+                name: name.into(),
+                ..RepoUsage::default()
+            })
+            .into(),
+        flat: vec![FlatUsage {
+            prefix: "local".into(),
+            ..FlatUsage::default()
+        }],
+        ..Usage::default()
+    };
+    usage.make_display_safe();
+    hub.db
+        .record_registry(&id, RegistryWrite::Usage(usage), now)
+        .unwrap();
+
+    let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let overview = get(addr, &format!("/registry/{id}"), Some(&operator))
+        .await
+        .body;
+    let offered =
+        |page: &str, name: &str| page.contains(&format!("name=\"name\" value=\"{name}\""));
+    assert!(offered(&overview, "team/app"), "{overview}");
+    assert!(
+        offered(&overview, &long),
+        "a long name is not offered whole"
+    );
+    assert!(offered(&overview, "local"), "{overview}");
+    assert_eq!(
+        overview
+            .matches("name=\"what\" value=\"repository\"")
+            .count(),
+        2,
+        "a cut name is offered: {overview}"
+    );
+    let access = get(addr, &format!("/registry/{id}?tab=access"), Some(&operator))
+        .await
+        .body;
+    assert!(offered(&access, "local"), "{access}");
+    assert!(
+        !offered(&access, "bound"),
+        "a refused binding is offered: {access}"
+    );
+    // A usage an older hub stored, whose names it may have cut unmarked, offers no delete
+    // until the registry reports again.
+    hub.db
+        .edit_registry(&id, |row| row.usage_names_whole = false)
+        .unwrap();
+    let stale = get(addr, &format!("/registry/{id}"), Some(&operator))
+        .await
+        .body;
+    assert!(
+        stale.contains("team/app") && !offered(&stale, "team/app"),
+        "{stale}"
+    );
+    assert!(!offered(&stale, "local"), "{stale}");
+    // A long name is asked about whole.
+    let ask = format!(
+        "_csrf={csrf}&op=delete&what=repository&name={}",
+        form_value(&long)
+    );
+    let origin = format!("http://{addr}");
+    let action = format!("/registry/{id}/action");
+    let reply = post_action(addr, &origin, &operator, &action, &ask, false).await;
+    assert!(
+        reply.body.contains(&format!("<strong>{long}</strong>")),
+        "{}",
+        reply.body
+    );
+}
+
 /// A form value as a browser encodes it.
 fn form_value(s: &str) -> String {
     s.bytes()

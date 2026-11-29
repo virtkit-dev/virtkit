@@ -18,7 +18,8 @@
 //! headers. A release is signed over this module's [`release_message`], not a `vk` one's.
 //!
 //! Version 1 is the first; it follows the crate's rule: only optional fields are added within
-//! a version.
+//! a version. In version [`DELETES`] the hub stores delete outcomes, and answers an outcome
+//! for a command it no longer keeps with [`HubRegistryMsg::Forgotten`].
 
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +76,11 @@ pub struct FilePut {
 }
 
 /// The protocol versions of a registry's session.
-pub const PROTOCOL: VersionRange = VersionRange { min: 1, max: 1 };
+pub const PROTOCOL: VersionRange = VersionRange { min: 1, max: 2 };
+
+/// First version to distinguish a recorded delete outcome from [`HubRegistryMsg::Forgotten`].
+/// Older hubs acknowledge unknown commands as recorded, including deletes.
+pub const DELETES: u32 = 2;
 
 /// The most repositories a [`Usage`] lists: the largest ones.
 pub const MAX_REPOS: usize = 256;
@@ -104,7 +109,8 @@ pub enum RegistryMsg {
     Usage(Usage),
     /// What it applied and what it is doing: on connect and whenever it changes.
     Report(Report),
-    /// A command's outcome, repeated until the hub answers with [`HubRegistryMsg::Recorded`].
+    /// A command's outcome, repeated until the hub answers with [`HubRegistryMsg::Recorded`]
+    /// or [`HubRegistryMsg::Forgotten`].
     Ack(CommandAck),
 }
 
@@ -116,6 +122,10 @@ pub enum HubRegistryMsg {
     Command(Command),
     /// The hub has stored this outcome; the registry stops repeating it.
     Recorded(CommandAck),
+    /// The hub keeps no command by this ID — never issued, or aged out of its history — so
+    /// stored nothing of this outcome; the registry stops repeating it all the same. From
+    /// version [`DELETES`].
+    Forgotten(CommandAck),
     /// The session is ended — the registry was removed, or a newer session took over — and
     /// the connection closes after this. Frozen as [`HubMsg::Refused`](crate::HubMsg::Refused)
     /// is, with the same JSON, so a registry reads it before or after the welcome.
@@ -151,7 +161,7 @@ pub struct Inventory {
     /// A hash of the effective configuration, so drift between registries shows.
     pub config_hash: String,
     /// What its config lets the hub do (`[hub] allow`): [`ALLOW_READ_ONLY`], [`ALLOW_GC`],
-    /// [`ALLOW_UPDATE`].
+    /// [`ALLOW_UPDATE`], [`ALLOW_FLAT`], [`ALLOW_DELETE`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
     /// Whether an update must be signed by one of its own `[hub] release_keys`.
@@ -200,6 +210,10 @@ pub struct Inventory {
     /// unreadable, or from an older registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_device: Option<String>,
+    /// Supports [`Operation::DeleteRepository`], [`Operation::DeleteRepositories`] and
+    /// [`Operation::DeleteFlat`]. Older registries omit this field and disconnect on any of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deletes: bool,
 }
 
 impl Inventory {
@@ -252,6 +266,67 @@ pub const ALLOW_GC: &str = "gc";
 pub const ALLOW_UPDATE: &str = "update";
 /// `[hub] allow`'s value letting the hub bind prefixes to flat stores.
 pub const ALLOW_FLAT: &str = "flat";
+/// `[hub] allow`'s value letting the hub delete a repository or a flat store's contents.
+pub const ALLOW_DELETE: &str = "delete";
+
+/// Maximum number of deletes in a [`Report`].
+pub const MAX_DELETES: usize = 64;
+
+/// The most repositories one [`Operation::DeleteRepositories`] names.
+pub const MAX_DELETE_NAMES: usize = 256;
+
+/// The most bytes the names of one [`Operation::DeleteRepositories`] take together, so the
+/// command fits a session message whatever names it carries.
+pub const MAX_DELETE_BYTES: usize = 256 * 1024;
+
+/// Whether `names` fit one [`Operation::DeleteRepositories`]: one to [`MAX_DELETE_NAMES`] of
+/// them, [`MAX_DELETE_BYTES`] together.
+pub fn delete_batch_fits(names: &[String]) -> bool {
+    !names.is_empty()
+        && names.len() <= MAX_DELETE_NAMES
+        && names.iter().map(String::len).sum::<usize>() <= MAX_DELETE_BYTES
+}
+
+/// The names of a repository's own layout directories, which no component of a repository
+/// name may take.
+pub const REPOSITORY_LAYOUT: &[&str] = &["tags", "manifests", "blobs"];
+
+/// The most `/`-separated components a repository name has.
+pub const MAX_REPOSITORY_COMPONENTS: usize = 16;
+
+/// The longest repository name, in bytes.
+pub const MAX_REPOSITORY_LEN: usize = 4096;
+
+/// A repository name as a registry takes it: one to [`MAX_REPOSITORY_COMPONENTS`]
+/// `/`-separated components of `[A-Za-z0-9._-]`, at most [`MAX_REPOSITORY_LEN`] bytes. No
+/// component is empty, `.`, `..` or one of [`REPOSITORY_LAYOUT`].
+pub fn valid_repository(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_REPOSITORY_LEN
+        && name.split('/').count() <= MAX_REPOSITORY_COMPONENTS
+        && name.split('/').all(|c| {
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && !REPOSITORY_LAYOUT.contains(&c)
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
+/// `name` unchanged if `valid`, else [`display_safe`]. A changed name ends in `…`, which no
+/// valid name has, so a name cut or cleaned for display never passes for another one.
+fn shown(name: &str, valid: impl Fn(&str) -> bool) -> String {
+    if valid(name) {
+        return name.to_string();
+    }
+    let safe = display_safe(name);
+    if safe == name {
+        safe
+    } else {
+        format!("{safe}…")
+    }
+}
 
 /// The field a [`Report`] lists among those refused when the registry refused the hub's
 /// retention windows on prefixes.
@@ -341,21 +416,23 @@ impl Usage {
     }
 
     /// Keep at most [`MAX_REPOS`] repositories and [`MAX_NAMES`] flat stores. Set
-    /// [`Usage::flat_more`] when truncating flat stores. Apply [`display_safe`] to
-    /// repository names and flat store prefixes. Take [`Usage::at`] from [`Usage::at_ms`]
-    /// when both are given, so they name the same second.
+    /// [`Usage::flat_more`] when truncating flat stores. Keep a [`valid_repository`] name and a
+    /// [`valid_flat_prefix`] whole, and apply [`display_safe`] to any other, marking it with a
+    /// final `…` when that changes it: a name shown is either exactly what the registry
+    /// reported or valid for none. Take [`Usage::at`] from [`Usage::at_ms`] when both are
+    /// given, so they name the same second.
     pub fn make_display_safe(&mut self) {
         if let Some(ms) = self.at_ms {
             self.at = ms / 1000;
         }
         self.repos.truncate(MAX_REPOS);
         for r in &mut self.repos {
-            r.name = display_safe(&r.name);
+            r.name = shown(&r.name, valid_repository);
         }
         self.flat_more |= self.flat.len() > MAX_NAMES;
         self.flat.truncate(MAX_NAMES);
         for f in &mut self.flat {
-            f.prefix = display_safe(&f.prefix);
+            f.prefix = shown(&f.prefix, valid_flat_prefix);
         }
     }
 }
@@ -408,18 +485,24 @@ pub struct Report {
     /// refuses the whole request. An earlier binding can still serve a refused prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flat_refused: Vec<String>,
+    /// Counts for up to [`MAX_DELETES`] recent deletes awaiting acknowledgment, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deletes: Vec<DeleteRun>,
 }
 
 impl Report {
     /// Apply [`display_safe`] to strings and truncate refused fields to [`MAX_NAMES`] and the
     /// recent gc runs to the latest [`MAX_RECENT_GC`]. Drop a gc run's command unless
     /// [`valid_id`], and the update unless its command is [`valid_id`] and its sha256
-    /// [`valid_sha256`].
+    /// [`valid_sha256`]. Keep the last [`MAX_DELETES`] deletes with valid IDs.
     pub fn make_display_safe(&mut self) {
         safe_names(&mut self.refused);
         safe_names(&mut self.flat_refused);
         let extra = self.recent_gc.len().saturating_sub(MAX_RECENT_GC);
         self.recent_gc.drain(..extra);
+        self.deletes.retain(|d| valid_id(&d.command));
+        let extra = self.deletes.len().saturating_sub(MAX_DELETES);
+        self.deletes.drain(..extra);
         for gc in self.last_gc.iter_mut().chain(&mut self.recent_gc) {
             gc.command = gc.command.take().filter(|c| valid_id(c));
             gc.error = gc.error.as_deref().map(display_safe);
@@ -652,6 +735,34 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// What a delete command removed, also when it failed part way.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteRun {
+    /// The command's ID.
+    pub command: String,
+    pub at: u64,
+    /// What the command deleted from.
+    pub kind: DeleteKind,
+    /// A repository's tags, or a flat store's objects.
+    pub removed: u64,
+    /// Repositories deleted, by an [`Operation::DeleteRepositories`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repositories: u64,
+    /// Bytes freed by removing flat store objects. Zero for repositories, whose blobs gc reclaims.
+    pub bytes_freed: u64,
+}
+
+/// What a delete command deletes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteKind {
+    /// [`Operation::DeleteRepository`] or [`Operation::DeleteRepositories`].
+    #[default]
+    Repository,
+    /// [`Operation::DeleteFlat`].
+    Flat,
+}
+
 /// A command to a registry. Its ID is one [`valid_id`] takes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
@@ -680,6 +791,17 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// Delete repository `name`: its tags and its records of what it holds, not the
+    /// repositories below it. gc then frees the blobs no other repository uses. Only for an
+    /// [`Inventory::deletes`] registry.
+    DeleteRepository { name: String },
+    /// Delete each of `names` as [`Operation::DeleteRepository`] does, as many as
+    /// [`delete_batch_fits`] takes, reporting one outcome for them all. Only for an
+    /// [`Inventory::deletes`] registry.
+    DeleteRepositories { names: Vec<String> },
+    /// Delete every object of the flat store bound at `files/<prefix>`. The binding stays.
+    /// Only for an [`Inventory::deletes`] registry.
+    DeleteFlat { prefix: String },
 }
 
 impl Operation {
@@ -688,6 +810,20 @@ impl Operation {
         match self {
             Operation::Gc { .. } => ALLOW_GC,
             Operation::Update { .. } => ALLOW_UPDATE,
+            Operation::DeleteRepository { .. }
+            | Operation::DeleteRepositories { .. }
+            | Operation::DeleteFlat { .. } => ALLOW_DELETE,
+        }
+    }
+
+    /// What a delete deletes from; `None` for any other command.
+    pub fn delete_kind(&self) -> Option<DeleteKind> {
+        match self {
+            Operation::DeleteRepository { .. } | Operation::DeleteRepositories { .. } => {
+                Some(DeleteKind::Repository)
+            }
+            Operation::DeleteFlat { .. } => Some(DeleteKind::Flat),
+            Operation::Gc { .. } | Operation::Update { .. } => None,
         }
     }
 }
@@ -891,6 +1027,7 @@ mod tests {
                 hour_windows: false,
                 host: None,
                 store_device: None,
+                deletes: false,
             }),
             r#"{"type":"inventory","hostname":"h","version":"0.89.0","sha256":"s","listen":"0.0.0.0:5000","tls":true,"mode":"accounts","webdav":false,"upstreams":["docker.io"],"store":"/srv","store_size_bytes":100,"config_hash":"c","allow":["gc"],"requires_signed":true}"#,
         );
@@ -1086,8 +1223,23 @@ mod tests {
                 }),
                 refused: vec![],
                 flat_refused: vec![],
+                deletes: vec![],
             }),
             r#"{"type":"report","applied":4,"read_only":true,"gc":{"every_secs":86400,"retention_days":30,"grace_days":1},"update":{"command":"c","version":"0.89.0","sha256":"s","phase":"validating"}}"#,
+        );
+        pinned(
+            &RegistryMsg::Report(Report {
+                deletes: vec![DeleteRun {
+                    command: "c".into(),
+                    at: 5,
+                    kind: DeleteKind::Flat,
+                    removed: 2,
+                    repositories: 0,
+                    bytes_freed: 8,
+                }],
+                ..Report::default()
+            }),
+            r#"{"type":"report","read_only":false,"deletes":[{"command":"c","at":5,"kind":"flat","removed":2,"bytes_freed":8}]}"#,
         );
         pinned(
             &RegistryMsg::Report(Report {
@@ -1256,6 +1408,34 @@ mod tests {
             r#"{"type":"command","id":"c","expires_at":9,"op":{"kind":"update","version":"0.89.0","sha256":"s","size":6,"signature":"g"}}"#,
         );
         pinned(
+            &HubRegistryMsg::Command(Command {
+                id: "c".into(),
+                expires_at: 9,
+                op: Operation::DeleteRepository { name: "a/b".into() },
+            }),
+            r#"{"type":"command","id":"c","expires_at":9,"op":{"kind":"delete_repository","name":"a/b"}}"#,
+        );
+        pinned(
+            &HubRegistryMsg::Command(Command {
+                id: "c".into(),
+                expires_at: 9,
+                op: Operation::DeleteRepositories {
+                    names: vec!["a/b".into(), "a/c".into()],
+                },
+            }),
+            r#"{"type":"command","id":"c","expires_at":9,"op":{"kind":"delete_repositories","names":["a/b","a/c"]}}"#,
+        );
+        pinned(
+            &HubRegistryMsg::Command(Command {
+                id: "c".into(),
+                expires_at: 9,
+                op: Operation::DeleteFlat {
+                    prefix: "sccache".into(),
+                },
+            }),
+            r#"{"type":"command","id":"c","expires_at":9,"op":{"kind":"delete_flat","prefix":"sccache"}}"#,
+        );
+        pinned(
             &HubRegistryMsg::Recorded(CommandAck {
                 id: "c".into(),
                 outcome: Outcome::Failed {
@@ -1263,6 +1443,13 @@ mod tests {
                 },
             }),
             r#"{"type":"recorded","id":"c","outcome":{"state":"failed","message":"m"}}"#,
+        );
+        pinned(
+            &HubRegistryMsg::Forgotten(CommandAck {
+                id: "c".into(),
+                outcome: Outcome::Done,
+            }),
+            r#"{"type":"forgotten","id":"c","outcome":{"state":"done"}}"#,
         );
         pinned(
             &HubRegistryMsg::Refused {
@@ -1361,9 +1548,91 @@ mod tests {
         };
         u.make_display_safe();
         assert_eq!(u.repos.len(), MAX_REPOS);
-        assert!(u.repos.iter().all(|r| r.name == "r"));
+        assert!(u.repos.iter().all(|r| r.name == "r…"));
         assert_eq!(u.flat.len(), MAX_NAMES);
-        assert!(u.flat.iter().all(|f| f.prefix == "f"));
+        assert!(u.flat.iter().all(|f| f.prefix == "f…"));
+    }
+
+    /// A name cut for display is never taken for the shorter name it starts with; a valid
+    /// one is kept whole, however long.
+    #[test]
+    fn a_shown_name_is_the_reported_one_or_none() {
+        let long = format!("{}/x", "a".repeat(crate::MAX_DISPLAY + 10));
+        let too_long = vec!["a".repeat(250); 17].join("/");
+        let mut u = Usage {
+            repos: [
+                long.as_str(),
+                &too_long,
+                "a/b\u{200b}c",
+                "a/tags",
+                "ok/repo",
+            ]
+            .map(|name| RepoUsage {
+                name: name.into(),
+                ..RepoUsage::default()
+            })
+            .into(),
+            flat: ["sccache", "Upper"]
+                .map(|prefix| FlatUsage {
+                    prefix: prefix.into(),
+                    ..FlatUsage::default()
+                })
+                .into(),
+            ..Usage::default()
+        };
+        u.make_display_safe();
+        let names: Vec<&str> = u.repos.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names[0], long, "a valid name is cut");
+        assert!(names[1].ends_with('…') && !valid_repository(names[1]));
+        assert_eq!(names[2], "a/bc…");
+        assert_eq!(names[3], "a/tags", "an unchanged name is not marked");
+        assert!(!valid_repository(names[3]));
+        assert_eq!(names[4], "ok/repo");
+        assert_eq!(u.flat[0].prefix, "sccache");
+        assert_eq!(u.flat[1].prefix, "Upper");
+    }
+
+    /// A batch of the longest names fits a session message, at most what it may hold.
+    #[test]
+    fn a_delete_batch_fits_a_message() {
+        let name = "a".repeat(MAX_REPOSITORY_LEN);
+        let most = MAX_DELETE_BYTES / MAX_REPOSITORY_LEN;
+        assert!(delete_batch_fits(&vec![name.clone(); most]));
+        assert!(!delete_batch_fits(&vec![name.clone(); most + 1]));
+        assert!(!delete_batch_fits(&vec!["a".into(); MAX_DELETE_NAMES + 1]));
+        assert!(!delete_batch_fits(&[]));
+        let command = HubRegistryMsg::Command(Command {
+            id: "c".repeat(64),
+            expires_at: u64::MAX,
+            op: Operation::DeleteRepositories {
+                names: vec![name; most],
+            },
+        });
+        assert!(serde_json::to_vec(&command).unwrap().len() < crate::MAX_MESSAGE);
+    }
+
+    #[test]
+    fn a_repository_name_is_what_a_registry_stores() {
+        assert!(valid_repository("a/b.c/d_e-f"));
+        for bad in [
+            "",
+            "a//b",
+            "/a",
+            "a/",
+            ".",
+            "a/..",
+            "a/tags",
+            "blobs",
+            "a/manifests/b",
+            "a b",
+        ] {
+            assert!(!valid_repository(bad), "{bad:?}");
+        }
+        let deep = |n: usize| vec!["a"; n].join("/");
+        assert!(valid_repository(&deep(MAX_REPOSITORY_COMPONENTS)));
+        assert!(!valid_repository(&deep(MAX_REPOSITORY_COMPONENTS + 1)));
+        assert!(valid_repository(&"a".repeat(MAX_REPOSITORY_LEN)));
+        assert!(!valid_repository(&"a".repeat(MAX_REPOSITORY_LEN + 1)));
     }
 
     #[test]
@@ -1383,9 +1652,23 @@ mod tests {
             }),
             update: Some(update(ID, sha())),
             refused: vec!["f\n".into(); MAX_NAMES + 1],
+            deletes: (0..=MAX_DELETES as u64)
+                .map(|at| DeleteRun {
+                    command: ID.into(),
+                    at,
+                    ..DeleteRun::default()
+                })
+                .chain([DeleteRun {
+                    command: "c".into(),
+                    ..DeleteRun::default()
+                }])
+                .collect(),
             ..Report::default()
         };
         r.make_display_safe();
+        assert_eq!(r.deletes.len(), MAX_DELETES);
+        assert_eq!(r.deletes[0].at, 1, "the oldest goes");
+        assert!(r.deletes.iter().all(|d| d.command == ID));
         let gc = r.last_gc.as_ref().unwrap();
         assert_eq!(gc.command.as_deref(), Some(ID));
         assert_eq!(gc.error.as_deref(), Some("e"));
@@ -1442,5 +1725,17 @@ mod tests {
             dry_run: false,
         };
         assert_eq!(gc.allowed_by(), ALLOW_GC);
+        let flat = Operation::DeleteFlat { prefix: "p".into() };
+        assert_eq!(flat.allowed_by(), ALLOW_DELETE);
+        assert_eq!(flat.delete_kind(), Some(DeleteKind::Flat));
+        let repo = Operation::DeleteRepository { name: "r".into() };
+        assert_eq!(repo.allowed_by(), ALLOW_DELETE);
+        assert_eq!(repo.delete_kind(), Some(DeleteKind::Repository));
+        let repos = Operation::DeleteRepositories {
+            names: vec!["r".into()],
+        };
+        assert_eq!(repos.allowed_by(), ALLOW_DELETE);
+        assert_eq!(repos.delete_kind(), Some(DeleteKind::Repository));
+        assert_eq!(gc.delete_kind(), None);
     }
 }

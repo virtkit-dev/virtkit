@@ -23,6 +23,9 @@
 #    window and the CI pipeline area's 2-day one without a word on the form, and a 6-hour one,
 #    which a hub-triggered gc uses to drop only tags idle past six hours. It prunes the
 #    empty repository directories. The Storage dashboard shows that run.
+# 7. A delete from the hub's web UI, confirmed first: refused where `[hub] allow` lacks delete;
+#    elsewhere a repository goes, not the one below it, and its blob with the next gc; a flat
+#    store's objects go, and the store takes puts again; no empty directory is left.
 #
 # Run:  DIST=./dist tests/registry-hub-e2e.sh
 # Needs dist/vk-hub and dist/vk-registry from this tree (./build.sh), curl, python3 and jq.
@@ -515,4 +518,124 @@ wait_for 30 collected || {
 }
 tiles
 
-echo "PASS: a registry joins, reports its host's usage and its store, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too, gc leaving no empty directory; the Storage dashboard shows its gc run"
+echo "== 7. deleting a repository and a flat store's objects from the hub's web UI =="
+# ui_delete <registry> <what> <name> submits and confirms the UI delete, then prints its HTTP status.
+ui_delete() {
+  local csrf nonce
+  csrf=$(ui "$UI/registry/$1" | sed -n 's/.*name="_csrf" value="\([0-9a-f]*\)".*/\1/p' | head -n 1)
+  [ -n "$csrf" ] || fail "the registry page has no form for an operator"
+  ui -o "$WORK/confirm.html" --data-urlencode "_csrf=$csrf" --data-urlencode op=delete \
+    --data-urlencode "what=$2" --data-urlencode "name=$3" "$UI/registry/$1/action" ||
+    fail "posting the delete of $3"
+  nonce=$(sed -n 's/.*name="nonce" value="\([0-9a-f]*\)".*/\1/p' "$WORK/confirm.html" | head -n 1)
+  [ -n "$nonce" ] || fail "deleting $3 was not asked first"
+  curl -s -o "$WORK/deleted.html" -w '%{http_code}' -b "$WORK/cookies" -c "$WORK/cookies" \
+    -H "Origin: $UI" --data-urlencode "_csrf=$csrf" --data-urlencode op=delete \
+    --data-urlencode "what=$2" --data-urlencode "name=$3" --data-urlencode back= \
+    --data-urlencode "nonce=$nonce" --data-urlencode confirm=yes "$UI/registry/$1/action"
+}
+# The third registry's [hub] allow lacks delete: the hub refuses, and offers no button.
+[ "$(ui_delete "$id" repository e2e-brief/x)" = 409 ] ||
+  fail "a delete the registry does not allow was taken"
+grep -q "lacks delete" "$WORK/deleted.html" ||
+  fail "the refusal does not say why: $(cat "$WORK/deleted.html")"
+! ui "$UI/registry/$id" | grep -q 'name="what"' ||
+  fail "the page offers a delete the registry refuses"
+[ -e "$WORK/store3/repos/e2e-brief/x/tags/t" ] || fail "the refused delete removed the repository"
+
+REG4_PORT=$(port)
+mkdir -p "$WORK/store4"
+cat >"$WORK/registry4.toml" <<EOF
+addr = "127.0.0.1:$REG4_PORT"
+root = "$WORK/store4"
+
+[hub]
+allow = ["gc", "delete"]
+
+[[flat]]
+prefix = "e2e-flat"
+cap = "1G"
+EOF
+hub token create --kind registry |
+  "$DIST/vk-registry" join "http://127.0.0.1:$HUB_PORT" --token - \
+    --config "$WORK/registry4.toml" >"$WORK/id" || fail "join of the fourth registry"
+id=$(cat "$WORK/id")
+"$DIST/vk-registry" serve --config "$WORK/registry4.toml" >>"$WORK/registry.log" 2>&1 &
+pids+=($!)
+wait_for 30 connected || fail "the fourth registry did not connect"
+for k in a b c; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary "object $k" \
+    "http://127.0.0.1:$REG4_PORT/s3/e2e-flat/sub/$k")
+  [ "$code" = 200 ] || fail "putting a flat store object answered $code"
+done
+objects() { find "$WORK/store4/flat/e2e-flat/objects" -type f | wc -l; }
+[ "$(objects)" = 3 ] || fail "the flat store holds $(objects) objects, not 3"
+# push4 <config> <repo>: push an image of that config, tagged v1, to the fourth registry.
+push4() {
+  local sha manifest code
+  sha=$(printf '%s' "$1" | sha256sum | awk '{print $1}')
+  put_blob "$REG4_PORT" "$2" "$1" || fail "pushing $2's config"
+  manifest='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:'$sha'","size":'${#1}'},"layers":[]}'
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' --data-binary "$manifest" \
+    "http://127.0.0.1:$REG4_PORT/v2/$2/manifests/v1")
+  [ "$code" = 201 ] || fail "pushing $2:v1 answered $code"
+}
+push4 '{"e2e":"app"}' e2e-del/app
+push4 '{"e2e":"child"}' e2e-del/app/child
+# A dry-run gc refreshes the usage shown on the registry page.
+hub registries gc "$id" --dry-run
+listed() { ui "$UI/registry/$id" | grep -q 'name="name" value="e2e-del/app"'; }
+wait_for 30 listed || fail "the registry page offers no delete of e2e-del/app"
+ui "$UI/registry/$id" | grep -q 'name="name" value="e2e-flat"' ||
+  fail "the registry page offers no delete of the flat store"
+
+[ "$(ui_delete "$id" repository e2e-del/app)" = 303 ] ||
+  fail "deleting e2e-del/app was refused: $(cat "$WORK/deleted.html")"
+# deleted <what>: the hub shows the delete of <what> done.
+deleted() { hub registries show "$id" | grep -q "delete $1 at .*: done"; }
+wait_for 30 deleted "repository e2e-del/app" || fail "the hub does not show the repository deleted"
+hub registries show "$id" | grep "delete repository e2e-del/app"
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$REG4_PORT/v2/e2e-del/app/manifests/v1")
+[ "$code" = 404 ] || fail "e2e-del/app:v1 answered $code once deleted"
+curl -sf -o /dev/null "http://127.0.0.1:$REG4_PORT/v2/e2e-del/app/child/manifests/v1" ||
+  fail "deleting e2e-del/app took the repository below it"
+for sub in tags manifests blobs; do
+  [ ! -e "$WORK/store4/repos/e2e-del/app/$sub" ] || fail "e2e-del/app/$sub is left on disk"
+done
+
+[ "$(ui_delete "$id" flat e2e-flat)" = 303 ] ||
+  fail "deleting the flat store's objects was refused: $(cat "$WORK/deleted.html")"
+wait_for 30 deleted "flat store files/e2e-flat" || fail "the hub does not show the flat store emptied"
+hub registries show "$id" | grep "delete flat store files/e2e-flat" | tee "$WORK/flat-deleted"
+grep -q "3 objects removed, 24 bytes freed" "$WORK/flat-deleted" ||
+  fail "the outcome does not say what went"
+[ "$(objects)" = 0 ] || fail "the flat store still holds $(objects) objects"
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$REG4_PORT/s3/e2e-flat/sub/a")
+[ "$code" = 404 ] || fail "a deleted flat object answered $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary again \
+  "http://127.0.0.1:$REG4_PORT/s3/e2e-flat/sub/a")
+[ "$code" = 200 ] || fail "the emptied flat store refused a put ($code)"
+# Successful deletes omit their targets from the journal an older release leaves intact.
+grep -q '"kind": "flat"' "$WORK/store4/hub/deletes.json" ||
+  fail "the registry did not journal its deletes: $(cat "$WORK/store4/hub/deletes.json")"
+! grep -q 'e2e-del' "$WORK/store4/hub/deletes.json" ||
+  fail "the delete journal keeps the names deleted"
+! grep -q 'delete_' "$WORK/store4/hub/state.json" ||
+  fail "the state an older release rewrites holds deletes"
+
+# The deleted repository's blob goes with the next gc past its grace, and no empty directory
+# is left.
+app_sha=$(printf '%s' '{"e2e":"app"}' | sha256sum | awk '{print $1}')
+app_blob() { [ -e "$WORK/store4/blobs/sha256/$app_sha" ] || [ -e "$WORK/store4/blobs/zstd/$app_sha" ]; }
+app_blob || fail "no blob $app_sha"
+find "$WORK/store4/blobs" -type f -exec touch -d '2 days ago' {} +
+hub registries gc "$id" --retention-days 7 --grace-days 1
+wait_for 30 eval '! app_blob' ||
+  fail "gc kept the deleted repository's blob"
+curl -sf -o /dev/null "http://127.0.0.1:$REG4_PORT/v2/e2e-del/app/child/manifests/v1" ||
+  fail "gc took the repository below the deleted one"
+wait_for 30 eval '[ -z "$(find "$WORK/store4/repos" -mindepth 1 -type d -empty)" ]' ||
+  fail "empty directories are left: $(find "$WORK/store4/repos" -mindepth 1 -type d -empty)"
+
+echo "PASS: a registry joins, reports its host's usage and its store, is steered within [hub] allow, updates on trial, and leaves; area cleanup windows show its minimum, refusal and config, and any window applies without a minimum, in hours too, gc leaving no empty directory; the Storage dashboard shows its gc run; the web UI deletes a repository and a flat store's objects once confirmed, only where [hub] allow lists delete"

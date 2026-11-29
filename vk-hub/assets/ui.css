@@ -416,6 +416,8 @@ button.primary:hover { filter: brightness(1.08); }
 button.secondary { background: transparent; }
 button.danger { color: var(--bad); border-color: var(--bad); background: transparent; }
 button.danger:hover { background: var(--bad-soft); }
+/* What a confirmation deletes, whole however long. */
+p.names { overflow-wrap: anywhere; }
 input:not([type="hidden"], [type="checkbox"], [type="radio"]), select {
   padding: 0.3rem 0.5rem;
   border: 1px solid var(--line);

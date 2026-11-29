@@ -925,7 +925,7 @@ The registry sends up to 64 flat stores in `Usage.flat`. Older hubs ignore the f
 A registry may enroll with a `vk-hub` (`vk-registry join`), which then sees its inventory,
 load and usage and, within what `[hub] allow` lists, makes it read-only, schedules and runs
 its gc, binds prefixes to flat stores beside `[[flat]]`, which wins for any prefix it binds,
-above or below, and updates it on trial. The registry's authentication and its accounts database are
+above or below, deletes a repository or a flat store's objects, and updates it on trial. The registry's authentication and its accounts database are
 not involved: the session is an outbound WebSocket to the hub, authenticated with the
 registry's own ed25519 key, and everything kept for it is under `<root>/hub/` (for the default
 store, see "The default store"). Read-only is

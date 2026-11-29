@@ -282,10 +282,7 @@ mod tests {
         let p = Persisted::load(&dir).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
-        assert!(matches!(
-            p.entry("c").unwrap().outcome,
-            Outcome::Failed { .. }
-        ));
+        assert!(matches!(*p.outcome("c").unwrap(), Outcome::Failed { .. }));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -327,7 +324,7 @@ mod tests {
         let p = Persisted::load(&dir).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::Done);
-        assert_eq!(p.entry("c").unwrap().outcome, Outcome::Done);
+        assert_eq!(*p.outcome("c").unwrap(), Outcome::Done);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

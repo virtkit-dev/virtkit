@@ -264,6 +264,17 @@ impl Areas {
             })
             .collect()
     }
+
+    /// Clear the area bound at exactly `prefix` as [`FlatStore::clear`] does, adding to
+    /// `cleared`. An unbound prefix returns `None`; a bound area with no store yet has
+    /// nothing to clear.
+    pub fn clear(&self, prefix: &str, cleared: &mut (u64, u64)) -> Option<Result<()>> {
+        let area = self.areas.iter().find(|a| a.binding.prefix == prefix)?;
+        Some(area.store().and_then(|s| match s {
+            Some(s) => s.clear(cleared),
+            None => Ok(()),
+        }))
+    }
 }
 
 impl Area {

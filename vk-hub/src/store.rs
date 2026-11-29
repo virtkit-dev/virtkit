@@ -104,8 +104,8 @@ pub use observed::{
 };
 pub use policy::{ConversionNote, PolicyRefused, policy_changes};
 pub use registries::{
-    FlatEdit, RegistryChange, RegistryCommandRow, RegistryEnrollment, RegistryRow, RegistryWrite,
-    normalize_registry_url, operation_name as registry_operation_name,
+    AckStored, FlatEdit, RegistryChange, RegistryCommandRow, RegistryEnrollment, RegistryRow,
+    RegistryWrite, normalize_registry_url, operation_name as registry_operation_name,
 };
 pub use registry_history::{DayBefore, StoreCount, rank as report_rank};
 pub use relay_commands::{RelayCommandRow, relay_operation_name};
@@ -1032,6 +1032,8 @@ impl Db {
             .context("opening the registry counts table")?;
         txn.open_table(registry_history::REGISTRY_GC_RUNS)
             .context("opening the registry gc runs table")?;
+        txn.open_table(registries::REGISTRY_DELETES)
+            .context("opening the registry deletes table")?;
         txn.open_table(COMMANDS)
             .context("opening the commands table")?;
         txn.open_table(AUDIT).context("opening the audit table")?;

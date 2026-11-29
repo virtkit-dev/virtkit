@@ -31,6 +31,12 @@ All notable changes to virtkit will be documented in this file.
   counts of blobs, tags and manifests, flat-store usage, totals and limits, open connections
   and their limit, uploads, locks and the latest non-dry gc. Grafana's Registries row charts
   space, load and results from that gc.
+- Operators can delete a repository or empty a flat store with `vk-hub registries delete`.
+  The registry page asks for confirmation, including for flat stores under *Job access*.
+  Repository deletion removes tags and leaves unused blobs for gc. An emptied flat store
+  stays available. The registry needs this release or later and `delete` in `[hub] allow`.
+  Remove `delete` before rolling the registry back to 0.121.0. Delete history survives that
+  rollback, and the registry retains outstanding outcomes across a hub rollback.
 
 ### Fixed
 

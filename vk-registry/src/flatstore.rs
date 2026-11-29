@@ -59,7 +59,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, ensure};
 
 pub use crate::objindex::Meta;
-use crate::objindex::{Index, KeyHash, SHARDS, Stat, c_name, object_path, stat_at};
+use crate::objindex::{Index, KeyHash, SHARDS, Stat, c_name, object_path, parse_name, stat_at};
 
 /// Moves per trash directory before rotation. A pass also rotates its last directory.
 pub const TRASH_ROTATE: u64 = 1024;
@@ -998,6 +998,46 @@ impl FlatStore {
         Ok(done != Discarded::Gone)
     }
 
+    /// Remove every object the area holds, as listed from disk shard by shard, and add the
+    /// number removed and the bytes freed to `cleared`, also when it fails part way. Puts
+    /// made meanwhile may survive.
+    pub fn clear(&self, cleared: &mut (u64, u64)) -> Result<()> {
+        let inner = &self.inner;
+        // Serialize clear with this instance's eviction pass.
+        let _pass = inner
+            .evicting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for s in 0..SHARDS {
+            let hh = format!("{s:02x}");
+            let shard = open_dir_at(&inner.objects, &hh)
+                .with_context(|| format!("opening objects/{hh}"))?;
+            for name in names(&shard).with_context(|| format!("listing objects/{hh}"))? {
+                let Some(hash) = parse_name(name.as_bytes()) else {
+                    continue;
+                };
+                if let Discarded::Removed(size) =
+                    inner
+                        .run
+                        .discard(&inner.objects, &object_path(&hash), true)?
+                {
+                    cleared.0 += 1;
+                    cleared.1 += size;
+                }
+            }
+        }
+        inner.index.drain()?;
+        {
+            let mut t = inner
+                .run
+                .trash
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            inner.run.rotate(&mut t);
+        }
+        Ok(())
+    }
+
     /// The area's usage. Loads every shard and `stat`s every object not `stat`ed yet.
     pub fn usage(&self) -> Result<Usage> {
         self.inner.index.drain()?;
@@ -1275,6 +1315,58 @@ mod tests {
         a.sync().unwrap();
         assert_eq!(read(&a, "k").as_deref(), Some(&b"y"[..]));
         assert!(!a.delete(b"absent").unwrap());
+    }
+
+    /// Every object goes, whatever the index has loaded: the clear lists the disk. Another
+    /// instance sees its objects disappear on sync and can write new ones.
+    #[test]
+    fn a_clear_removes_every_object() {
+        let root = area("clear");
+        let (a, b) = (
+            quiet(&root, Options::default()),
+            quiet(&root, Options::default()),
+        );
+        let clear = |s: &FlatStore| {
+            let mut cleared = (0, 0);
+            s.clear(&mut cleared).map(|()| cleared)
+        };
+        for k in ["k1", "k2", "k3"] {
+            put(&b, k, b"four");
+        }
+        assert_eq!(a.loaded_shards(), 0);
+        assert_eq!(clear(&a).unwrap(), (3, 12));
+        assert!(files(&root.join("objects")).is_empty());
+        assert!(files(&root.join("runs")).is_empty());
+        b.sync().unwrap();
+        assert_eq!(read(&b, "k1"), None);
+        assert_eq!(b.usage().unwrap(), Usage::default());
+        assert_eq!(clear(&a).unwrap(), (0, 0));
+
+        put(&b, "k1", b"x");
+        a.sync().unwrap();
+        assert_eq!(read(&a, "k1").as_deref(), Some(&b"x"[..]));
+
+        // What went before a failure is counted.
+        for k in ["k2", "k3"] {
+            put(&b, k, b"four");
+        }
+        let objects = root.join("objects");
+        let held = |s: u8| {
+            let shard = objects.join(format!("{s:02x}"));
+            let sizes = files(&shard).into_iter();
+            sizes.map(move |f| std::fs::metadata(shard.join(f)).unwrap().len())
+        };
+        let broken = (0..=u8::MAX).rev().find(|&s| held(s).count() == 0).unwrap();
+        let before = (0..broken)
+            .flat_map(held)
+            .fold((0, 0), |(n, b), size| (n + 1, b + size));
+        assert!(before.0 > 0);
+        let shard = objects.join(format!("{broken:02x}"));
+        std::fs::remove_dir(&shard).unwrap();
+        std::fs::write(&shard, "").unwrap();
+        let mut cleared = (0, 0);
+        assert!(a.clear(&mut cleared).is_err());
+        assert_eq!(cleared, before);
     }
 
     #[test]
