@@ -2446,7 +2446,7 @@ async fn start_fleet_keys(tag: &str) -> (SocketAddr, Arc<Hub>, TempDir) {
 async fn an_operator_issues_an_enrollment_token_from_the_nodes_page() {
     let (addr, hub, origin) = start_fleet().await;
     let (viewer, viewer_csrf) = sign_in(addr, &hub, Role::Viewer).await;
-    let page = get(addr, "/", Some(&viewer)).await;
+    let page = get(addr, "/nodes", Some(&viewer)).await;
     assert!(
         page.body.contains("an operator issues a token"),
         "{}",
@@ -2458,7 +2458,7 @@ async fn an_operator_issues_an_enrollment_token_from_the_nodes_page() {
     assert_eq!(reply.status, 403, "{}", reply.body);
 
     let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
-    let page = get(addr, "/", Some(&operator)).await;
+    let page = get(addr, "/nodes", Some(&operator)).await;
     assert!(page.body.contains("action=\"/tokens\""), "{}", page.body);
     // Only a lifetime the form offers, and only with the session's CSRF token.
     for (form, status) in [
@@ -2546,7 +2546,7 @@ async fn a_hostile_node_is_shown_as_text() {
         .record_inventory(&node_id, inventory, true, 2)
         .unwrap();
     let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
-    for path in ["/".to_string(), format!("/node/{node_id}")] {
+    for path in ["/nodes".to_string(), format!("/node/{node_id}")] {
         let reply = get(addr, &path, Some(&cookie)).await;
         assert_eq!(reply.status, 200, "{path}: {}", reply.body);
         assert!(
@@ -3702,16 +3702,19 @@ async fn the_fleet_section_opens_on_its_dashboard() {
         "<title>Dashboard · vk-hub</title>",
         "<nav aria-label=\"Sections\"><a href=\"/dashboard\" aria-current=\"true\">Fleet</a>",
         "<nav class=\"subnav\" aria-label=\"Fleet\">\
-         <a href=\"/dashboard\" aria-current=\"page\">Dashboard</a><a href=\"/\">Compute</a>",
+         <a href=\"/dashboard\" aria-current=\"page\">Dashboard</a><a href=\"/nodes\">Compute</a>",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);
     }
     assert!(!page.body.contains("<h1>"), "{}", page.body);
-    // Compute keeps its address, still under Fleet.
-    let compute = get(addr, "/", Some(&cookie)).await.body;
+    // The fleet root redirects to the Dashboard. The nodes table selects Fleet → Compute.
+    let root = get(addr, "/", Some(&cookie)).await;
+    assert_eq!(root.status, 303, "{}", root.body);
+    assert_eq!(root.header("location"), Some("/dashboard"));
+    let compute = get(addr, "/nodes", Some(&cookie)).await.body;
     assert!(
         compute.contains("<a href=\"/dashboard\" aria-current=\"true\">Fleet</a>")
-            && compute.contains("<a href=\"/\" aria-current=\"page\">Compute</a>"),
+            && compute.contains("<a href=\"/nodes\" aria-current=\"page\">Compute</a>"),
         "{compute}"
     );
     for (from, to) in [
@@ -4129,7 +4132,7 @@ async fn the_fleet_s_pages_load_only_the_embedded_scripts() {
     let (cookie, _) = sign_in(addr, &hub, Role::Operator).await;
     let node = enrolled_node(&hub, "ci-1");
     for path in [
-        "/".to_string(),
+        "/nodes".to_string(),
         format!("/node/{node}"),
         "/audit".to_string(),
         "/users".to_string(),
@@ -4373,9 +4376,9 @@ async fn over_https_the_session_cookie_is_host_bound_and_secure() {
     );
     let pair = set.split(';').next().unwrap().to_string();
     let secret = pair.split_once('=').unwrap().1.to_string();
-    assert_eq!(get(addr, "/", Some(&pair)).await.status, 200);
+    assert_eq!(get(addr, "/nodes", Some(&pair)).await.status, 200);
     let planted = format!("{COOKIE}={}; {pair}", "cd".repeat(32));
-    assert_eq!(get(addr, "/", Some(&planted)).await.status, 200);
+    assert_eq!(get(addr, "/nodes", Some(&planted)).await.status, 200);
     let twice = format!("{SECURE_COOKIE}={}; {pair}", "cd".repeat(32));
     assert_eq!(get(addr, "/", Some(&twice)).await.status, 401);
     // The unprefixed name alone is no session here.
@@ -4997,7 +5000,7 @@ async fn a_node_is_removed_only_once_confirmed() {
     assert!(hub.db.node(&node).unwrap().is_some());
     let reply = post_action(addr, &origin, &cookie, &path, &answer, true).await;
     assert_eq!(reply.status, 200, "{}", reply.body);
-    assert_eq!(reply.header("hx-redirect"), Some("/"));
+    assert_eq!(reply.header("hx-redirect"), Some("/nodes"));
     assert!(hub.db.node(&node).unwrap().is_none());
     // Answered once.
     let reply = post_action(addr, &origin, &cookie, &path, &answer, true).await;
@@ -5009,7 +5012,7 @@ async fn a_node_is_removed_only_once_confirmed() {
     let answer = ask(addr, &origin, &cookie, &csrf, &path, "remove").await;
     let reply = post_action(addr, &origin, &cookie, &path, &answer, false).await;
     assert_eq!(reply.status, 303, "{}", reply.body);
-    assert_eq!(reply.header("location"), Some("/"));
+    assert_eq!(reply.header("location"), Some("/nodes"));
     assert!(hub.db.node(&node).unwrap().is_none());
     let answer = ask(addr, &origin, &cookie, &csrf, &path, "remove").await;
     let reply = post_action(addr, &origin, &cookie, &path, &answer, true).await;
@@ -5140,7 +5143,7 @@ async fn releases_and_rollouts_are_shown_live() {
     assert_secure(&page);
     for want in [
         "<nav class=\"subnav\" aria-label=\"Fleet\"><a href=\"/dashboard\">Dashboard</a>\
-         <a href=\"/\">Compute</a>\
+         <a href=\"/nodes\">Compute</a>\
          <a href=\"/registries\">Storage</a>\
          <a href=\"/updates\" aria-current=\"page\">Updates</a>\
          <a href=\"/media\">Media</a>\
@@ -8005,10 +8008,20 @@ async fn an_oidc_sign_in_opens_a_session_for_whom_a_grant_lets_in() {
         "{cookies:?}"
     );
     let pair = session.split(';').next().unwrap();
-    let home = request(
+    let landing = request(
         addr,
         "GET",
         "/",
+        &["Sec-Fetch-Site: same-origin", &format!("Cookie: {pair}")],
+        "",
+    )
+    .await;
+    assert_eq!(landing.status, 303, "{}", landing.body);
+    assert_eq!(landing.header("location"), Some("/dashboard"));
+    let home = request(
+        addr,
+        "GET",
+        "/dashboard",
         &["Sec-Fetch-Site: same-origin", &format!("Cookie: {pair}")],
         "",
     )
@@ -8175,7 +8188,7 @@ async fn the_default_role_lets_whoever_no_grant_names_view() {
         let home = request(
             addr,
             "GET",
-            "/",
+            "/nodes",
             &["Sec-Fetch-Site: same-origin", &format!("Cookie: {pair}")],
             "",
         )
@@ -8216,7 +8229,7 @@ async fn a_revoked_grant_ends_its_sessions() {
         request(
             addr,
             "GET",
-            "/",
+            "/nodes",
             &["Sec-Fetch-Site: same-origin", &format!("Cookie: {cookie}")],
             "",
         )
@@ -17253,7 +17266,7 @@ async fn the_lanes_page_shows_the_scheduler_live() {
         "deadline <strong>0</strong></span> → <span title=",
         "normal <strong>0</strong></span></p><p>No pick since the hub started.</p>\
          <p class=\"empty\">Nothing waits.</p></div>",
-        "<a href=\"/\">Nodes</a>",
+        "<a href=\"/nodes\">Nodes</a>",
         "<a href=\"/jobs\">Jobs</a>",
     ] {
         assert!(page.contains(want), "{want}: {page}");

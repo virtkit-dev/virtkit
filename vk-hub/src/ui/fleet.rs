@@ -43,6 +43,9 @@ const NODE_COMMANDS: usize = 20;
 /// Where the nodes page's form issues an enrollment token.
 pub(super) const TOKEN_PATH: &str = "/tokens";
 
+/// Fleet → *Compute*: the nodes table. `/` redirects to the Dashboard.
+pub(super) const NODES_PATH: &str = "/nodes";
+
 /// Token lifetimes offered by the form, in seconds. The first is the default, matching
 /// `vk-hub token create`; the CLI accepts any lifetime up to the store's limit.
 const TOKEN_TTLS: [(u64, &str); 4] = [
@@ -356,6 +359,15 @@ pub(super) async fn get(
     let hub = ui.hub.clone();
     let now = crate::now_secs();
     if path == "/" {
+        let mut resp = Response::new(Body::default());
+        *resp.status_mut() = StatusCode::SEE_OTHER;
+        resp.headers_mut().insert(
+            header::LOCATION,
+            HeaderValue::from_static(super::utilization::PATH),
+        );
+        return Ok(Some(resp));
+    }
+    if path == NODES_PATH {
         let views = blocking(move || crate::ops::node_views(&hub)).await?;
         return Ok(Some(page(nodes(auth, &views, now))));
     }
@@ -933,7 +945,7 @@ pub(super) async fn node_action(
     Ok(said_so(&said))
 }
 
-/// Remove node `id` once the operator confirms, then go to the nodes list (`/`): the node's page
+/// Remove node `id` once the operator confirms, then go to the nodes list: the node's page
 /// is gone.
 async fn remove_node(
     ui: &Ui,
@@ -968,7 +980,7 @@ async fn remove_node(
         ));
     }
     let mut resp = Response::new(Body::default());
-    let to = HeaderValue::from_static("/");
+    let to = HeaderValue::from_static(NODES_PATH);
     if htmx {
         resp.headers_mut().insert("hx-redirect", to);
     } else {
@@ -1181,7 +1193,11 @@ fn nav(users: bool, gitlabs: &[String]) -> Vec<pages::Section> {
             label: "Fleet",
             tabs: vec![
                 tab(super::utilization::PATH, "Dashboard"),
-                tab("/", "Compute"),
+                Tab {
+                    // A node's page, `/node/<id>`.
+                    also: &["/node"],
+                    ..tab(NODES_PATH, "Compute")
+                },
                 Tab {
                     // A registry's page, `/registry/<id>`.
                     also: &["/registry"],
@@ -1281,7 +1297,7 @@ fn counted_events(hub: &Arc<Hub>, events: sse::Events) -> sse::Events {
         .collect()
 }
 
-/// `/`: the nodes table.
+/// [`NODES_PATH`]: the nodes table.
 fn nodes(auth: &Auth, nodes: &[NodeView], now: u64) -> Html {
     let mut main = Html::new();
     main.raw("<h1>Nodes</h1>")
@@ -1291,7 +1307,7 @@ fn nodes(auth: &Auth, nodes: &[NodeView], now: u64) -> Html {
     if auth.session.role >= Role::Operator {
         token_form(&mut main, auth);
     }
-    layout("Nodes", "/", auth, &main)
+    layout("Nodes", NODES_PATH, auth, &main)
 }
 
 /// An operator's enrollment form, outside the live fragment. A plain POST returns the token
@@ -1395,8 +1411,8 @@ pub(super) async fn create_token(req: Request<Incoming>, ui: &Ui) -> Result<Resp
     main.raw(" --token -</code> as the user itself, then <code>vk node service install</code>. ")
         .raw("Because the token is read on stdin, it stays out of the shell's history and the ")
         .raw("process list.</p>")
-        .raw("<p><a href=\"/\">Back to the nodes</a></p>");
-    Ok(page(layout("Enrollment token", "/", &auth, &main)))
+        .raw("<p><a href=\"/nodes\">Back to the nodes</a></p>");
+    Ok(page(layout("Enrollment token", NODES_PATH, &auth, &main)))
 }
 
 /// The page showing a registry's enrollment token once, with how to redeem it.
@@ -1632,7 +1648,7 @@ fn node_usage(auth: &Auth, id: &str, row: &NodeRow, view: &super::usage::View) -
         .raw("\" sse-swap=\"node\" sse-close=\"close\">")
         .html(&usage_detail(row, view))
         .raw("</div>");
-    layout(&row.hostname, "/", auth, &main)
+    layout(&row.hostname, NODES_PATH, auth, &main)
 }
 
 /// A node's *Usage* tab below its name, tabs and ranges.
@@ -1660,7 +1676,7 @@ fn node(auth: &Auth, detail: &NodeDetail, now: u64) -> Html {
         .raw("\" sse-swap=\"node\" sse-close=\"close\">")
         .html(&node_detail(detail, now, csrf))
         .raw("</div>");
-    layout(&detail.view.hostname, "/", auth, &main)
+    layout(&detail.view.hostname, NODES_PATH, auth, &main)
 }
 
 /// The session's CSRF token for node actions, or `None` to omit unauthorized controls.

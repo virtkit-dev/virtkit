@@ -1815,7 +1815,7 @@ provider (see [Signing in](#signing-in)).
 The UI's top bar has six sections, each opening on its first tab, the current section's tabs in a
 row below: *Fleet* (*Dashboard*, with *Compute* for node usage, *Storage* for registry usage
 and *Hub* for hub health over time; *Compute*, the nodes table, at
-`/`; *Storage*, the registries; *Updates*, releases
+`/nodes`; *Storage*, the registries; *Updates*, releases
 and the versions running; *Media*, install media; *Rollouts*, every rollout; *Settings*, the
 hub's settings for its nodes), *GitLab* (*Overview*, the servers and
 relays, then a tab per server), *Lanes*, *Jobs*, *Egress*, and *Administration* (*API keys*,
@@ -1825,7 +1825,8 @@ addresses, `/clients[?tab=other]`, `/clients/capacity`, `/clients/tenants/<name>
 `/clients/projects/<instance>/<ID>`, redirect to their pages, as do `/capacity` and
 `/capacity/tenants/<name>` to *Lanes* and `/relays` to `/gitlab#adapters`. Both `/utilization`
 and `/utilization/grafana-dashboard.json` redirect to their counterparts under `/dashboard`, and
-`/registries?tab=dashboard[&range=…]` to the *Storage* view.
+`/registries?tab=dashboard[&range=…]` redirects to the *Storage* view. The fleet UI root `/`
+redirects to `/dashboard`.
 
 A button or form the pages post through htmx that the hub does not answer — the connection
 refused or cut while the hub restarts or hands over to a release, or a 502, 503 or 504 from a

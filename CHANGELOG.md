@@ -47,6 +47,8 @@ All notable changes to virtkit will be documented in this file.
 - The registry Overview shows write mode, GC schedules and flat stores alongside hub requests,
   and the running version beside updates. Operators can schedule GC in minutes or hours or
   run it once without changing the schedule.
+- The fleet web UI opens on the Dashboard, including after sign-in. The Compute tab lists
+  nodes at `/nodes`.
 
 ### Fixed
 

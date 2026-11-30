@@ -425,9 +425,10 @@ async fn route(req: Request<Incoming>, ui: &Ui) -> Result<Response<Body>> {
                         .unwrap_or_else(|| ui.signed_out_page(StatusCode::UNAUTHORIZED, why)));
                 }
             };
-            // A page's navigation, not a stream's fragments nor a moved page's redirect.
+            // Load fleet navigation for pages. Event streams and redirects do not render it.
             if let Site::Fleet(_) = &ui.site
                 && !path.starts_with("/events/")
+                && path != "/"
                 && fleet::moved(&path, req.uri().query()).is_none()
             {
                 // Unlike a post's, a page has nothing to carry on with without it.

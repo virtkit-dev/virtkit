@@ -314,7 +314,7 @@ pub(super) async fn get(query: Option<&str>, auth: &Auth, ui: &Ui) -> Result<Res
         .raw(EVENT)
         .raw("\" sse-close=\"close\">")
         .html(&live_fragment(&shown, policy, crate::now_secs()))
-        .raw("</div><p class=\"sub\">Load per node: <a href=\"/\">Nodes</a>. Delisted and ")
+        .raw("</div><p class=\"sub\">Load per node: <a href=\"/nodes\">Nodes</a>. Delisted and ")
         .raw("finished jobs: <a href=\"")
         .raw(super::jobs::PATH)
         .raw("\">Jobs</a>.</p></section>");
