@@ -41,6 +41,7 @@ All notable changes to virtkit will be documented in this file.
 ### Changed
 
 - Update the guest kernel to Linux 6.18.65 LTS.
+- Rust toolchain upgraded to 1.100.1.
 - The hub's registry page groups reported repositories by storage area and project.
   Expand a row to see which repositories contribute to its tag count and referenced size.
   The page hides confirmed-empty repositories. Operators can delete the listed members
