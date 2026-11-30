@@ -330,7 +330,36 @@ checkout = "overlay"
         Fixture(root)
     }
 
+    /// Planning puts a VM's sockets under XDG_STATE_HOME and refuses a base too long for
+    /// them. Points it at a short directory, whatever the caller's environment or another
+    /// test set, and holds the environment lock until it is put back.
+    struct ShortStateHome {
+        saved: Option<std::ffi::OsString>,
+        _env: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ShortStateHome {
+        fn new() -> ShortStateHome {
+            let env = crate::dev::testutil::env_guard();
+            let saved = std::env::var_os("XDG_STATE_HOME");
+            // SAFETY: serialized by env_guard, put back on drop.
+            unsafe { std::env::set_var("XDG_STATE_HOME", "/tmp/vk-task-tests") };
+            ShortStateHome { saved, _env: env }
+        }
+    }
+
+    impl Drop for ShortStateHome {
+        fn drop(&mut self) {
+            // SAFETY: still under env_guard, released after this.
+            match self.saved.take() {
+                Some(v) => unsafe { std::env::set_var("XDG_STATE_HOME", v) },
+                None => unsafe { std::env::remove_var("XDG_STATE_HOME") },
+            }
+        }
+    }
+
     fn placement_of(root: &Path, name: &str) -> Result<Placement> {
+        let _state = ShortStateHome::new();
         let loaded =
             crate::dev::config::load(crate::dev::config::discover(root, Some(root), None).unwrap())
                 .unwrap();
@@ -399,6 +428,7 @@ workspace = \"/w\"
             ),
         )
         .unwrap();
+        let _state = ShortStateHome::new();
         let loaded =
             crate::dev::config::load(crate::dev::config::discover(&f.0, Some(&f.0), None).unwrap())
                 .unwrap();
