@@ -761,7 +761,10 @@ mod tests {
     #[test]
     fn the_view_shows_the_hub_s_health() {
         use crate::health::{Permits, Process, Storage, Writer};
-        let now_ms = crate::history::now_ms();
+        // History discards time before its first minute. End the five-second sample
+        // halfway through that minute so the charts receive its full counts.
+        let minute_ms = crate::history::MINUTE_MS;
+        let now_ms = crate::history::now_ms() / minute_ms * minute_ms + minute_ms / 2;
         let history = crate::history::History::start(crate::history::Store::memory(), now_ms);
         let db = std::sync::Arc::new(crate::store::Db::open_memory().unwrap());
         let hub = Hub::new(db, None).with_history(history.unwrap());
