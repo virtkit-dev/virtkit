@@ -11,7 +11,9 @@ use anyhow::Result;
 use hyper::{Response, StatusCode};
 
 use super::html::Html;
-use super::usage::{Line, Plot, Range, Reach, Scale, Unit, bytes_text, significant, value_text};
+use super::usage::{
+    Chart, Line, Plot, Range, Reach, Scale, Unit, bytes_text, significant, value_text,
+};
 use super::utilization::Board;
 use super::{Auth, Body, Ui, blocking, decode_form, field, page};
 use crate::health::{LATENCY_MS, PASS_MS, Pool, Route, SESSION_KINDS, Status};
@@ -300,17 +302,20 @@ fn tiles(h: &mut Html, v: &View) {
         h.raw("</div>");
     };
     let dash = "–";
-    h.raw("<div class=\"tiles\">");
+    const CPU: &str = "Hub process CPU";
+    const MEMORY: &str = "Hub process memory";
+    const DISK: &str = "Hub state disk free";
+    const LIMIT: &str = "Hub limit nearest capacity";
+    const LATENCY: &str = "API response time · 95th percentile";
+    const FAILURES: &str = "API failures and refusals";
+    h.raw("<h3>Hub service now</h3><div class=\"tiles\">");
     let Some((at, now)) = &v.latest else {
-        for key in [
-            "Hub CPU",
-            "Hub memory",
-            "Free space for its state",
-            "Fullest limit",
-            "API latency p95, 5 min",
-            "API errors, 5 min",
-        ] {
+        for key in [CPU, MEMORY, DISK, LIMIT] {
             tile(h, key, dash, None);
+        }
+        h.raw("</div><h3>API activity · last 5 min</h3><div class=\"tiles\">");
+        for key in [LATENCY, FAILURES] {
+            tile(h, key, dash, Some("Collecting a second sample"));
         }
         h.raw("</div>");
         return;
@@ -321,58 +326,40 @@ fn tiles(h: &mut Html, v: &View) {
         let secs = at.saturating_duration_since(*t).as_secs_f64();
         (secs > 0.0).then(|| p.cpu_ticks.saturating_sub(b.cpu_ticks) as f64 / 100.0 / secs)
     });
-    let of = v.cpus.map(|n| plural(n.into(), "CPU") + " on its host");
-    match cores {
-        Some(c) => tile(
-            h,
-            "Hub CPU",
-            &format!("{} cores", significant(c)),
-            of.as_deref(),
+    let of = match v.cpus {
+        Some(n) => format!(
+            "Latest sample interval · host has {}",
+            plural(n.into(), "CPU")
         ),
-        None => tile(h, "Hub CPU", dash, of.as_deref()),
+        None => "Latest sample interval".to_string(),
+    };
+    match cores {
+        Some(c) => tile(h, CPU, &format!("{} cores", significant(c)), Some(&of)),
+        None => tile(h, CPU, dash, Some(&of)),
     }
 
     match now.process {
         Some(p) => {
             let sub = match p.mem_limit_bytes {
-                Some(Some(limit)) => format!(
-                    "{} of its {} limit",
-                    pct(ratio(p.rss_bytes, limit)),
-                    bytes_text(limit as f64)
-                ),
-                Some(None) => "no memory limit set".to_string(),
-                None => "no memory limit reported".to_string(),
+                Some(Some(limit)) => format!("Cgroup ceiling {}", bytes_text(limit as f64)),
+                Some(None) => "No cgroup limit set".to_string(),
+                None => "Limit unavailable".to_string(),
             };
-            tile(h, "Hub memory", &bytes_text(p.rss_bytes as f64), Some(&sub));
+            let rss = format!("{} resident", bytes_text(p.rss_bytes as f64));
+            tile(h, MEMORY, &rss, Some(&sub));
         }
-        None => tile(h, "Hub memory", dash, None),
+        None => tile(h, MEMORY, dash, None),
     }
 
     match now.storage.filter(|s| s.free_bytes.is_some()) {
         Some(s) => {
             let free = s.free_bytes.unwrap_or(0);
-            let mut sub = match s.size_bytes.filter(|&n| n > 0) {
-                Some(size) => format!("{} of {}", pct(ratio(free, size)), bytes_text(size as f64)),
-                None => String::new(),
-            };
-            let files = [("database", s.db_bytes), ("usage history", s.history_bytes)]
-                .into_iter()
-                .filter_map(|(what, n)| Some(format!("{what} {}", bytes_text(n? as f64))))
-                .collect::<Vec<_>>();
-            if !files.is_empty() {
-                if !sub.is_empty() {
-                    sub.push_str("; ");
-                }
-                sub.push_str(&files.join(", "));
-            }
-            tile(
-                h,
-                "Free space for its state",
-                &bytes_text(free as f64),
-                Some(&sub).filter(|s| !s.is_empty()).map(String::as_str),
-            );
+            let sub = (s.size_bytes.filter(|&n| n > 0))
+                .map(|size| format!("{} of {}", pct(ratio(free, size)), bytes_text(size as f64)));
+            let value = format!("{} free", bytes_text(free as f64));
+            tile(h, DISK, &value, sub.as_deref());
         }
-        None => tile(h, "Free space for its state", dash, None),
+        None => tile(h, DISK, dash, None),
     }
 
     let fullest = (Pool::ALL.iter().zip(now.permits))
@@ -383,44 +370,50 @@ fn tiles(h: &mut Html, v: &View) {
     match fullest {
         Some((pool, p)) => tile(
             h,
-            "Fullest limit",
-            &format!("{} in use", pct(ratio(p.used.into(), p.limit.into()))),
-            Some(&format!("{} / {} {}", p.used, p.limit, pool.name())),
+            LIMIT,
+            &format!("{} of {} in use", p.used, p.limit),
+            Some(&format!(
+                "{} · {}",
+                pool.name(),
+                pct(ratio(p.used.into(), p.limit.into()))
+            )),
         ),
-        None => tile(h, "Fullest limit", dash, None),
+        None => tile(h, LIMIT, "No limit reported", None),
     }
+    h.raw("</div>");
 
-    let since = v
-        .oldest
-        .as_ref()
-        .map(|(_, s)| now.counters.since(&s.counters));
-    match since.as_ref() {
+    let since = (v.oldest.as_ref()).map(|(t, s)| (at.saturating_duration_since(*t), s));
+    let window = match since {
+        Some((d, _)) if d + Duration::from_secs(5) < RECENT => {
+            format!("last {}", super::usage::duration_text(d.as_secs_f64()))
+        }
+        _ => "last 5 min".to_string(),
+    };
+    h.raw("<h3>API activity · ")
+        .text(&window)
+        .raw("</h3><div class=\"tiles\">");
+    match since.map(|(_, s)| now.counters.since(&s.counters)) {
         Some(c) => {
             let all = answered(&c.requests);
             let n: u64 = all.iter().sum();
             let value = match quantile(&all, &LATENCY_MS, 0.95) {
                 Some((ms, false)) => format!("≤ {}", ms_text(ms as f64)),
                 Some((ms, true)) => format!("> {}", ms_text(ms as f64)),
-                None => dash.to_string(),
+                None => "No eligible requests".to_string(),
             };
-            let sub = format!("{}, long polls left out", plural(n, "request"));
-            tile(h, "API latency p95, 5 min", &value, Some(&sub));
+            let sub = format!("{} · long polls excluded", plural(n, "request"));
+            tile(h, LATENCY, &value, Some(&sub));
             let errors: u64 = c.errors.iter().sum();
             let refused = api_refused(&c.refused);
             let sub = format!(
-                "{} answered with a server error; {} turned away at a full limit",
-                errors, refused
+                "{} · {refused} refused at capacity",
+                plural(errors, "server error")
             );
-            tile(
-                h,
-                "API errors, 5 min",
-                &(errors + refused).to_string(),
-                Some(&sub),
-            );
+            tile(h, FAILURES, &plural(errors + refused, "event"), Some(&sub));
         }
         None => {
-            tile(h, "API latency p95, 5 min", dash, None);
-            tile(h, "API errors, 5 min", dash, None);
+            tile(h, LATENCY, dash, Some("Collecting a second sample"));
+            tile(h, FAILURES, dash, Some("Collecting a second sample"));
         }
     }
     h.raw("</div>");
@@ -430,6 +423,9 @@ fn tiles(h: &mut Html, v: &View) {
 fn health(b: &Bucket) -> Option<&Health> {
     b.health.as_ref().filter(|h| h.ms > 0)
 }
+
+/// Series styles indexed by route class or permit pool.
+const ROUTE_CLASSES: [&str; 6] = ["s1", "s2", "s3", "s4", "s5", "s6"];
 
 /// The view's charts over the range.
 fn charts(h: &mut Html, v: &View) {
@@ -450,18 +446,19 @@ fn charts(h: &mut Html, v: &View) {
     let mib = (1u64 << 20) as f64;
     // Per minute of the time a point covers.
     let per_minute = |hl: &Health, n: u64| n as f64 / (hl.ms as f64 / MINUTE_MS as f64);
+    let when = |i: usize| super::usage::interval_text(v.first + i as u32 * v.width, v.width);
     h.raw("<div class=\"charts\">");
 
     // Plotting the host CPU count would flatten the process CPU line.
     let note = v
         .cpus
-        .map(|n| format!("Its host has {}.", plural(n.into(), "CPU")));
+        .map(|n| format!("Its host has {}.", plural(n.into(), "logical CPU")));
     plot.chart(
         h,
-        "Hub CPU",
+        "CPU used by the hub process",
         Scale::Fit,
         Unit::Of("cores"),
-        &[Line::from("hub process", "s1", &points, |b| {
+        &[Line::from("Mean cores used", "s1", &points, |b| {
             mean(health(b)?.cpu)
         })],
         note.as_deref(),
@@ -469,182 +466,230 @@ fn charts(h: &mut Html, v: &View) {
 
     plot.chart(
         h,
-        "Hub memory",
+        "Hub process resident memory",
         Scale::Fit,
         Unit::Bytes,
         &[
-            Line::from("mean resident", "s1", &points, |b| {
+            Line::from("Mean resident", "s1", &points, |b| {
                 mean(health(b)?.rss).map(|m| m * mib)
             }),
-            Line::from("peak resident", "s1 peak", &points, |b| {
+            Line::from("Peak resident", "s1 peak", &points, |b| {
                 let hl = health(b)?;
                 (hl.rss.ms > 0).then_some(hl.most_rss as f64)
             }),
-            Line::from("limit", "s4 ref", &points, |b| {
+            Line::from("Cgroup memory ceiling", "ref", &points, |b| {
                 mean(health(b)?.limit).map(|m| m * mib)
             }),
         ],
         None,
     );
 
-    let size = points
-        .iter()
-        .rev()
-        .find_map(|b| mean(health(b)?.size))
-        .map(|m| m * mib);
-    let note = size.map(|s| format!("The filesystem holds {}.", bytes_text(s)));
     plot.chart(
         h,
-        "Free space for its state",
+        "Hub state filesystem headroom",
         Scale::Fit,
         Unit::Bytes,
         &[
-            Line::from("free", "s1", &points, |b| {
+            Line::from("Mean free", "s1", &points, |b| {
                 mean(health(b)?.free).map(|m| m * mib)
             }),
-            Line::from("least free", "s1 peak", &points, |b| {
+            Line::from("Lowest free", "s1 peak", &points, |b| {
                 let hl = health(b)?;
                 (hl.free.ms > 0).then_some(hl.least_free as f64)
             }),
+            Line::from("Filesystem capacity", "ref", &points, |b| {
+                mean(health(b)?.size).map(|m| m * mib)
+            }),
         ],
-        note.as_deref(),
+        None,
     );
 
     // Their sizes are kept in KiB.
     plot.chart(
         h,
-        "State files",
+        "Hub database and history size",
         Scale::Fit,
         Unit::Bytes,
         &[
-            Line::from("database", "s2", &points, |b| {
+            Line::from("Hub database · interval mean", "s1", &points, |b| {
                 mean(health(b)?.db).map(|k| k * 1024.0)
             }),
-            Line::from("usage history", "s3", &points, |b| {
+            Line::from("Usage history · interval mean", "s2", &points, |b| {
                 mean(health(b)?.history).map(|k| k * 1024.0)
             }),
         ],
         None,
     );
 
-    let kinds: [&'static str; 3] = ["nodes", "registries", "relays"];
+    let kinds: [&'static str; 3] = [
+        "Peak connected nodes",
+        "Peak connected registries",
+        "Peak connected relays",
+    ];
     debug_assert_eq!(kinds.len(), SESSION_KINDS.len());
-    let classes = ["s1", "s2", "s3", "s4", "s5"];
+    let peaks = ["s1 peak", "s2 peak", "s3 peak"];
     let sessions: Vec<Line> = (0..kinds.len())
         .map(|k| {
-            Line::from(kinds[k], classes[k], &points, move |b| {
-                health(b).map(|hl| ratio(hl.sessions[k], hl.ms))
-            })
-        })
-        .collect();
-    plot.chart(h, "Peer sessions", Scale::Fit, Unit::Count, &sessions, None);
-
-    let limits: Vec<Line> = (Pool::ALL.iter().enumerate())
-        .map(|(i, pool)| {
-            Line::from(pool.name(), classes[i], &points, move |b| {
-                let hl = health(b)?;
-                (hl.limits[i] > 0)
-                    .then(|| ratio(hl.most_permits[i].into(), hl.limits[i].into()) * 100.0)
+            Line::from(kinds[k], peaks[k], &points, move |b| {
+                health(b).map(|hl| f64::from(hl.most_sessions[k]))
             })
         })
         .collect();
     plot.chart(
         h,
-        "Peak limit use",
-        Scale::AtLeast(10.0),
-        Unit::Percent,
-        &limits,
-        None,
-    );
-
-    let requests: Vec<Line> = (Route::ALL.iter().enumerate())
-        .map(|(r, route)| {
-            Line::from(route.name(), classes[r], &points, move |b| {
-                let hl = health(b)?;
-                Some(per_minute(hl, hl.requests[r].iter().sum()))
-            })
-        })
-        .collect();
-    plot.chart(
-        h,
-        "API requests per minute",
+        "Connected peers by type",
         Scale::Fit,
         Unit::Count,
-        &requests,
-        None,
+        &sessions,
+        Some("The most connected at once in each interval."),
     );
+
+    // History retains the latest limit, which may differ from the limit at peak use.
+    let latest = points.iter().rev().find_map(|b| {
+        let hl = health(b)?;
+        hl.limits.iter().any(|&n| n > 0).then_some(hl.limits)
+    });
+    let limits: Vec<Line> = (Pool::ALL.iter().enumerate())
+        .map(|(i, pool)| {
+            Line::from(pool.name(), ROUTE_CLASSES[i], &points, move |b| {
+                let hl = health(b)?;
+                Some(f64::from(hl.most_permits[i]))
+            })
+        })
+        .collect();
+    let note = latest.map(|l| {
+        let each: Vec<String> = (Pool::ALL.iter().zip(l))
+            .filter(|(_, n)| *n > 0)
+            .map(|(p, n)| format!("{} {n}", p.name()))
+            .collect();
+        format!("Latest limit: {}.", each.join(" · "))
+    });
+    plot.chart(
+        h,
+        "Peak concurrent use of each hub limit",
+        Scale::Fit,
+        Unit::Count,
+        &limits,
+        note.as_deref(),
+    );
+
+    let total = [Line::from("All requests", "s1", &points, |b| {
+        let hl = health(b)?;
+        let n: u64 = hl.requests.iter().flatten().sum();
+        Some(per_minute(hl, n))
+    })];
+    let details: Vec<Option<String>> = (points.iter().enumerate())
+        .map(|(i, b)| {
+            let hl = health(b)?;
+            let each: Vec<String> = (Route::ALL.iter().zip(&hl.requests))
+                .map(|(r, n)| (r, n.iter().sum::<u64>()))
+                .filter(|(_, n)| *n > 0)
+                .map(|(r, n)| format!("{} {n}", r.name()))
+                .collect();
+            (!each.is_empty()).then(|| format!("{}: {}", when(i), each.join(" · ")))
+        })
+        .collect();
+    let chart = Chart::new(
+        "API request rate",
+        Scale::Fit,
+        Unit::Of("requests/min"),
+        &total,
+    )
+    .note(Some(
+        "Long polls included; hover an interval for its routes.",
+    ))
+    .details(&details);
+    plot.draw(h, &chart);
 
     let latency: Vec<Line> = (Route::ALL.iter().enumerate())
         .filter(|(_, route)| **route != Route::LongPoll)
-        .zip(classes)
-        .map(|((r, route), class)| {
-            Line::bounded(route.name(), class, &points, move |b| {
+        .map(|(r, route)| {
+            Line::bounded(route.name(), ROUTE_CLASSES[r], &points, move |b| {
                 quantile(&health(b)?.requests[r], &LATENCY_MS, 0.95)
                     .map(|(ms, above)| (ms as f64, above))
             })
         })
         .collect();
-    plot.chart(
-        h,
-        "API latency p95, long polls left out",
+    let note = format!(
+        "Upper bound of the bucket each 95th percentile falls in, long polls excluded; a caret \
+         marks one above {}.",
+        ms_text(LATENCY_MS[LATENCY_MS.len() - 1] as f64)
+    );
+    let chart = Chart::new(
+        "API response time by route · 95th percentile",
         Scale::Fit,
         Unit::Of("ms"),
         &latency,
-        Some(&format!(
-            "Each point is the upper bound of the latency bucket its 95th percentile falls in; a \
-             caret marks one past the last bucket, above {}.",
-            ms_text(LATENCY_MS[LATENCY_MS.len() - 1] as f64)
-        )),
-    );
+    )
+    .note(Some(&note))
+    .empty("No requests other than long polls in this range.");
+    plot.draw(h, &chart);
 
+    let failures = [
+        Line::from("Server errors", "bad", &points, |b| {
+            let hl = health(b)?;
+            Some(hl.errors.iter().sum::<u64>() as f64)
+        }),
+        Line::from("Refused at capacity", "warn", &points, |b| {
+            Some(api_refused(&health(b)?.refused) as f64)
+        }),
+    ];
     let (errors, refused) = (points.iter().filter_map(health)).fold((0u64, 0u64), |(e, r), hl| {
         (
             e + hl.errors.iter().sum::<u64>(),
             r + api_refused(&hl.refused),
         )
     });
+    let details: Vec<Option<String>> = (points.iter().enumerate())
+        .map(|(i, b)| {
+            let hl = health(b)?;
+            let (e, r) = (hl.errors.iter().sum::<u64>(), api_refused(&hl.refused));
+            (e + r > 0).then(|| {
+                format!(
+                    "{}: {} · {r} refused at capacity",
+                    when(i),
+                    plural(e, "server error")
+                )
+            })
+        })
+        .collect();
     let note = format!(
-        "{} answered with a server error and {} turned away at a full limit in the {}.",
-        plural(errors, "request"),
-        refused,
-        v.range.heading().to_lowercase()
+        "Events in each {} interval: {} and {refused} refused at capacity in this range.",
+        match v.width {
+            w if w % 60 == 0 => format!("{}-hour", w / 60),
+            w => format!("{w}-minute"),
+        },
+        plural(errors, "server error")
     );
-    plot.chart(
-        h,
-        "API errors per minute",
-        Scale::AtLeast(1.0),
+    let chart = Chart::new(
+        "API failures and refusals",
+        Scale::Fit,
         Unit::Count,
-        &[
-            Line::from("server errors", "s3", &points, |b| {
-                let hl = health(b)?;
-                Some(per_minute(hl, hl.errors.iter().sum()))
-            }),
-            Line::from("turned away", "s2", &points, |b| {
-                let hl = health(b)?;
-                Some(per_minute(hl, api_refused(&hl.refused)))
-            }),
-        ],
-        Some(&note),
-    );
+        &failures,
+    )
+    .note(Some(&note))
+    .details(&details);
+    plot.stacked(h, &chart);
+    h.raw("</div><h4>Diagnostics</h4><div class=\"charts\">");
 
     plot.chart(
         h,
-        "Placement passes",
+        "Scheduler pass duration",
         Scale::Fit,
         Unit::Of("ms"),
         &[
-            Line::from("mean", "s1", &points, |b| {
+            Line::from("Mean pass time", "s1", &points, |b| {
                 let hl = health(b)?;
                 let n: u64 = hl.passes.iter().sum();
                 (n > 0).then(|| hl.pass_us as f64 / n as f64 / 1000.0)
             }),
-            Line::bounded("p95", "s2", &points, |b| {
+            Line::bounded("95th-percentile bound", "s2", &points, |b| {
                 quantile(&health(b)?.passes, &PASS_MS, 0.95).map(|(ms, above)| (ms as f64, above))
             }),
         ],
         Some(&format!(
-            "The p95 is the upper bound of the duration bucket it falls in; a caret marks one \
-             past the last bucket, above {}.",
+            "One placement pass of the scheduler, not a job's wait; a caret marks a 95th \
+             percentile above {}.",
             ms_text(PASS_MS[PASS_MS.len() - 1] as f64)
         )),
     );
@@ -652,26 +697,24 @@ fn charts(h: &mut Html, v: &View) {
     let dropped: u64 = (points.iter().filter_map(health))
         .map(|hl| hl.dropped)
         .sum();
-    let note = match dropped {
-        0 => format!(
-            "No minute was left out of the usage history in the {}.",
-            v.range.heading().to_lowercase()
-        ),
-        n => format!(
-            "{} left out of the usage history in the {}: they show as gaps.",
-            plural(n, "minute"),
-            v.range.heading().to_lowercase()
-        ),
-    };
+    let note = (dropped > 0).then(|| {
+        format!(
+            "{} of history missing in this range: they show as gaps.",
+            plural(dropped, "minute")
+        )
+    });
     plot.chart(
         h,
-        "Usage history writer lag, peak",
+        "History recording delay",
         Scale::AtLeast(1.0),
         Unit::Seconds,
-        &[Line::from("peak", "s1", &points, |b| {
-            Some(health(b)?.most_lag_ms as f64 / 1000.0)
-        })],
-        Some(&note),
+        &[Line::from(
+            "Longest delay in interval",
+            "s1 peak",
+            &points,
+            |b| Some(health(b)?.most_lag_ms as f64 / 1000.0),
+        )],
+        note.as_deref(),
     );
     h.raw("</div>");
 }
@@ -759,36 +802,44 @@ mod tests {
         history.add_gauges(&Source::hub(), &sample, now_ms);
         let html = fragment(&View::read(&hub, Range::Hour).unwrap()).into_string();
         for want in [
-            "<span class=\"k\">Hub CPU</span><span class=\"v\">0.1 cores</span>",
-            "<span class=\"v\">256 MiB</span><span class=\"s\">25 % of its 1 GiB limit</span>",
-            "<span class=\"v\">40 GiB</span><span class=\"s\">40 % of 100 GiB; database 3 MiB, usage history 5 MiB</span>",
-            "<span class=\"v\">75 % in use</span><span class=\"s\">3 / 4 API requests</span>",
-            "<span class=\"v\">≤ 25 ms</span><span class=\"s\">41 requests, long polls left out</span>",
-            "<span class=\"k\">API errors, 5 min</span><span class=\"v\">2</span>\
-             <span class=\"s\">2 answered with a server error; 0 turned away at a full limit</span>",
+            "<h3>Hub service now</h3>",
+            "<span class=\"k\">Hub process CPU</span><span class=\"v\">0.1 cores</span>",
+            "<span class=\"v\">256 MiB resident</span><span class=\"s\">Cgroup ceiling 1 GiB</span>",
+            "<span class=\"v\">40 GiB free</span><span class=\"s\">40 % of 100 GiB</span>",
+            "<span class=\"v\">3 of 4 in use</span><span class=\"s\">API requests · 75 %</span>",
+            "<h3>API activity · last 5 s</h3>",
+            "<span class=\"v\">≤ 25 ms</span><span class=\"s\">41 requests · long polls excluded</span>",
+            "<span class=\"k\">API failures and refusals</span><span class=\"v\">2 events</span>\
+             <span class=\"s\">2 server errors · 0 refused at capacity</span>",
             "reservations <b>&gt; 30000 ms</b>",
             " above\" d=\"M",
-            "caret marks one past the last bucket, above 30 s.",
-            "<figcaption>Hub CPU (cores)</figcaption>",
-            "<figcaption>Hub memory (MiB)</figcaption>",
-            "<figcaption>Free space for its state (GiB)</figcaption>",
-            "<figcaption>State files (MiB)</figcaption>",
-            "database <b>3 MiB</b>",
-            "<figcaption>Peer sessions</figcaption>",
-            "<figcaption>Peak limit use (%)</figcaption>",
-            "<figcaption>API requests per minute</figcaption>",
-            "<figcaption>API latency p95, long polls left out (ms)</figcaption>",
-            "<figcaption>API errors per minute</figcaption>",
-            "<figcaption>Placement passes (ms)</figcaption>",
-            "<figcaption>Usage history writer lag, peak (s)</figcaption>",
-            "No minute was left out of the usage history in the last hour.",
+            "a caret marks one above 30 s.",
+            "<h3>Hub service</h3>",
+            "<figcaption>CPU used by the hub process (cores)</figcaption>",
+            "<figcaption>Hub process resident memory (MiB)</figcaption>",
+            "<figcaption>Hub state filesystem headroom (GiB)</figcaption>",
+            "Filesystem capacity <b>100 GiB</b>",
+            "<figcaption>Hub database and history size (MiB)</figcaption>",
+            "Hub database · interval mean <b>3 MiB</b>",
+            "<figcaption>Connected peers by type</figcaption>",
+            "Peak connected nodes <b>4</b>",
+            "<figcaption>Peak concurrent use of each hub limit</figcaption>",
+            "Latest limit: ",
+            "<figcaption>API request rate (requests/min)</figcaption>",
+            "<figcaption>API response time by route · 95th percentile (ms)</figcaption>",
+            "<figcaption>API failures and refusals</figcaption>",
+            "<path class=\"area bad\"",
+            "<h4>Diagnostics</h4>",
+            "<figcaption>Scheduler pass duration (ms)</figcaption>",
+            "<figcaption>History recording delay (s)</figcaption>",
+            "<h3>Host resources · <a href=\"/hub?tab=usage\">Usage page</a></h3>",
         ] {
             assert!(html.contains(want), "{want}: {html}");
         }
         // A limit that cannot be read is not shown as none set.
         for (limit, want) in [
-            (Some(None), "no memory limit set"),
-            (None, "no memory limit reported"),
+            (Some(None), "No cgroup limit set"),
+            (None, "Limit unavailable"),
         ] {
             let mut s = status(200, 40, 2);
             s.process = s.process.map(|p| Process {
@@ -797,7 +848,8 @@ mod tests {
             });
             hub.own.sampled(t1 + Duration::from_secs(5), s);
             let html = fragment(&View::read(&hub, Range::Hour).unwrap()).into_string();
-            let want = format!("<span class=\"v\">256 MiB</span><span class=\"s\">{want}</span>");
+            let want =
+                format!("<span class=\"v\">256 MiB resident</span><span class=\"s\">{want}</span>");
             assert!(html.contains(&want), "{want}: {html}");
         }
     }

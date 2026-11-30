@@ -1994,18 +1994,22 @@ available.
 
 *Hub* (`/dashboard?view=hub[&range=…]`) updates over `/events/hub-health[?range=…]` as the
 hub samples its health each heartbeat interval. Tiles use recent samples in memory to show
-process CPU in cores alongside the host's CPU count, free space on the state filesystem,
-database and history file sizes, and the connection or request limit closest to capacity.
-The memory tile shows the hub process's resident memory and its share of the cgroup limit
-when known. The memory chart shows mean and peak resident memory and the mean reported limit
-for each point. The five-minute latency tile shows client API p95, excluding long polls: a
-request with a positive `wait` query parameter, a capacity request waiting for a change, or a
-reservation outside the queue with a positive `wait_secs`. The errors tile adds client API server
-errors to the API connections and requests turned away at a full limit.
+process CPU in cores, the host CPU count, free space on the state filesystem and the permit
+pool closest to capacity. The memory tile shows resident memory and the cgroup ceiling when
+known. The memory chart shows mean and peak resident memory and the mean reported ceiling.
 
-Usage history adds charts over the selected range, including peer sessions by kind, request
-rates and latency by route class, mean and p95 placement pass durations, peak history writer
-lag and the number of dropped minutes. A p95 within the histogram bounds uses its bucket's
+*API activity* uses two samples up to five minutes apart. The latency tile shows the client
+API's 95th percentile, excluding long polls. These include requests with a positive `wait`
+query parameter, and POSTs with positive `wait_secs` for capacity changes (`after` set) or
+unqueued reservations. The failures tile counts client API server errors and connections or
+requests refused at capacity.
+
+For each interval, the history charts show peak sampled peer counts by kind and permit use
+by pool. The latest reported limits appear separately. The total request rate includes long
+polls. Hover over an interval for request counts by route class. Route latency excludes long
+polls. Failures and refusals are stacked counts per interval. *Diagnostics* shows mean and
+p95 placement pass durations and the longest history writer delay, with dropped minutes when
+any are missing. Host charts match the hub's *Usage* tab. A p95 within the histogram bounds uses its bucket's
 upper bound. On overflow, the latency tile shows `>` and the charts mark the last finite
 bound with a caret. The legend shows `>` when its displayed point overflows.
 Without usage history, only the tiles and the last hour's host charts are available.

@@ -187,7 +187,7 @@ wait_for 60 stored || {
 tiles
 echo "metrics: $(grep -c "$reg" "$WORK/metrics.txt") series of the registry's host"
 # The dashboard's Hub view counts the registry's session among the hub's.
-hub_view() { ui "$UI/dashboard?view=hub" | grep -qF 'registries <b>1</b>'; }
+hub_view() { ui "$UI/dashboard?view=hub" | grep -qF 'Peak connected registries <b>1</b>'; }
 wait_for 30 hub_view || fail "the Hub view does not count the registry's session"
 grep -q 'vk_hub_sessions{kind="registry"} 1' "$WORK/metrics.txt" ||
   fail "the hub's metrics do not count the registry's session"

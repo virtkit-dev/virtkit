@@ -18,6 +18,11 @@ All notable changes to virtkit will be documented in this file.
   limits. It shows the oldest active placement wait and distinguishes runner failures from
   missing reports. Charts show peak queued jobs and runner requests separately and display
   wait ages in seconds, minutes or hours.
+- The Hub view separates current service health from recent API activity and shows the
+  process's cgroup memory ceiling. Charts show peak sampled peer counts and permit use,
+  with the latest limits listed separately. Hover over the total request rate for counts
+  by route class. Failures and refusals are counted per interval, so a single event remains
+  visible on long ranges.
 - The Fleet dashboard's Storage, Relays and Hub views show host CPU, memory, disk I/O and
   network traffic beneath each instance's service charts, with a link to its Usage page.
   Host usage stays visible even when the service has no reports.

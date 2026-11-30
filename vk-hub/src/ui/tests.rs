@@ -3143,7 +3143,7 @@ async fn the_dashboard_s_hub_view_follows_the_hub_s_samples() {
     for want in [
         "<a href=\"/dashboard?view=hub&amp;range=24h\" aria-current=\"page\">Hub</a>",
         "sse-connect=\"/events/hub-health?range=24h\"",
-        "<span class=\"k\">Hub CPU</span><span class=\"v\">–</span>",
+        "<span class=\"k\">Hub process CPU</span><span class=\"v\">–</span>",
         "Usage history is unavailable: the hub's health is not charted.",
         "<h3>Host resources · <a href=\"/hub?tab=usage&amp;range=24h\">Usage page</a></h3>",
         "Usage history is unavailable.",
@@ -3171,7 +3171,7 @@ async fn the_dashboard_s_hub_view_follows_the_hub_s_samples() {
     );
     let next = live.next().await.unwrap();
     assert!(
-        next.contains("<span class=\"k\">Fullest limit</span><span class=\"v\">0 % in use"),
+        next.contains("<span class=\"k\">Hub limit nearest capacity</span><span class=\"v\">0 of "),
         "{next}"
     );
     assert_eq!(

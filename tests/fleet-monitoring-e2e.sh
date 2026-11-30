@@ -213,14 +213,17 @@ hub_viewed() {
   local here="/dashboard?view=hub&amp;range=$1"
   [ "$1" != 1h ] || here=/dashboard?view=hub
   page=$(hub_ui "/dashboard?view=hub&range=$1") || return 1
-  grep -q '<span class="k">Hub CPU</span><span class="v">[0-9.]* cores</span>' <<<"$page" || return 1
-  grep -q '<span class="k">Hub memory</span><span class="v">[0-9.]* [KMG]iB</span>' <<<"$page" || return 1
-  grep -q '<span class="k">Fullest limit</span><span class="v">[0-9.]* % in use</span>' <<<"$page" || return 1
+  grep -q '<span class="k">Hub process CPU</span><span class="v">[0-9.]* cores</span>' <<<"$page" || return 1
+  grep -q '<span class="k">Hub process memory</span><span class="v">[0-9.]* [KMG]iB resident</span>' <<<"$page" || return 1
+  grep -q '<span class="k">Hub limit nearest capacity</span><span class="v">[0-9]* of [0-9]* in use</span>' <<<"$page" || return 1
   for p in "<a href=\"$here\" aria-current=\"page\">Hub</a>" \
-    '<figcaption>Hub CPU (cores)</figcaption>' 'hub process <b>' '<figcaption>Hub memory (' \
-    '<figcaption>Free space for its state (' '<figcaption>State files (' 'database <b>' '<figcaption>Peer sessions</figcaption>' \
-    'nodes <b>2</b>' '<figcaption>API requests per minute</figcaption>' \
-    '<figcaption>Placement passes (ms)</figcaption>' '<figcaption>Usage history writer lag, peak (s)</figcaption>'; do
+    '<figcaption>CPU used by the hub process (cores)</figcaption>' 'Mean cores used <b>' \
+    '<figcaption>Hub process resident memory (' '<figcaption>Hub state filesystem headroom (' \
+    '<figcaption>Hub database and history size (' 'Hub database · interval mean <b>' \
+    '<figcaption>Connected peers by type</figcaption>' 'Peak connected nodes <b>2</b>' \
+    '<figcaption>API request rate (requests/min)</figcaption>' \
+    '<figcaption>Scheduler pass duration (ms)</figcaption>' '<figcaption>History recording delay (' \
+    '<figcaption>Host CPU (%)</figcaption>'; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
