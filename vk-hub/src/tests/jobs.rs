@@ -296,12 +296,30 @@ pub(super) fn lane_42(policy: &mut crate::policy::Policy) -> &mut crate::policy:
         .unwrap()
 }
 
+/// Open a new session of relay `id` and record it, as the relay's welcome does.
+pub(super) fn open_relay_session(hub: &Hub, id: &str) -> u64 {
+    let (session, _) = hub.open_session(id);
+    let row = hub.db.relay(id).unwrap().unwrap();
+    let incarnation = row.incarnation.unwrap_or_else(|| "test".into());
+    hub.db
+        .record_relay_session(
+            id,
+            Some(session),
+            &incarnation,
+            row.protocol.unwrap_or(2),
+            now_secs(),
+            || true,
+        )
+        .unwrap();
+    session
+}
+
 /// Have relay `id` open a session at relay protocol 2 and send a heartbeat in it listing no
 /// admission, as a relay does on connecting.
 fn connect_relay(hub: &Hub, id: &str) {
     let (session, _) = hub.open_session(id);
     hub.db
-        .record_relay_session(id, "test", 2, now_secs(), || true)
+        .record_relay_session(id, Some(session), "test", 2, now_secs(), || true)
         .unwrap();
     let inventory = hub.db.relay(id).unwrap().unwrap().inventory.unwrap();
     let runners = inventory
@@ -1372,7 +1390,7 @@ async fn version_one_relay_can_settle_held_work_but_cannot_acquire() {
     let job = running_job(addr, &key, &mut node, 1).await;
     let canceled = running_job(addr, &key, &mut node, 2).await;
     hub.db
-        .record_relay_session(relay_id(&key), "legacy", 1, now_secs(), || true)
+        .record_relay_session(relay_id(&key), None, "legacy", 1, now_secs(), || true)
         .unwrap();
     for (what, resp) in acquisitions(addr, &key, 3).await {
         assert_eq!(

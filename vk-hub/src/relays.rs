@@ -148,9 +148,14 @@ async fn welcome(
     let (db, live) = (hub.db.clone(), hub.clone());
     let (id, incarnation, version) = (relay.id.clone(), relay.incarnation.clone(), relay.version);
     let recorded = tokio::task::spawn_blocking(move || {
-        db.record_relay_session(&id, &incarnation, version, crate::now_secs(), || {
-            live.is_current(&id, session)
-        })
+        db.record_relay_session(
+            &id,
+            Some(session),
+            &incarnation,
+            version,
+            crate::now_secs(),
+            || live.is_current(&id, session),
+        )
     })
     .await?;
     match recorded {
@@ -185,6 +190,7 @@ async fn serve(
     let mut deadline = tokio::time::Instant::now() + quiet;
     let mut told: Option<ServerStatus> = None;
     let mut steer = Steer {
+        session,
         version: relay.version,
         ..Steer::default()
     };
@@ -336,7 +342,7 @@ async fn serve(
                         RelayWrite::Report(r)
                     }
                     RelayMsg::Ack(ack) => {
-                        acknowledge(ws, hub, relay, ack).await?;
+                        acknowledge(ws, hub, relay, session, ack).await?;
                         continue;
                     }
                 };
@@ -479,6 +485,8 @@ async fn tell_status(
 /// What a session has sent its relay of the hub's commands.
 #[derive(Default)]
 struct Steer {
+    /// The hub's number for this session.
+    session: u64,
     /// The session's protocol version.
     version: u32,
     /// Whether its first report came, which settles the commands the hub lost track of.
@@ -499,14 +507,37 @@ impl Steer {
         let db = hub.db.clone();
         let id = relay.id.clone();
         let now = crate::now_secs();
-        let pending =
-            tokio::task::spawn_blocking(move || db.pending_relay_commands(&id, now)).await??;
-        for mut command in pending {
-            if command.op.min_version() > self.version || self.sent_commands.contains(&command.id) {
-                continue;
-            }
+        let pending = {
+            let (db, id) = (db.clone(), id.clone());
+            tokio::task::spawn_blocking(move || db.pending_relay_commands(&id, now)).await??
+        };
+        let ids: Vec<String> = pending
+            .into_iter()
+            .filter(|c| c.op.min_version() <= self.version && !self.sent_commands.contains(&c.id))
+            // Lost with a restart: settled at the first report.
+            .filter(|c| {
+                !matches!(c.op, Operation::AddRunner { .. })
+                    || hub.runner_tokens.get(&c.id, now).is_some()
+            })
+            .map(|c| c.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Taken as they stand when marked sent, in one write: an abort that expires one first
+        // has it sent expired, and one after knows it was sent.
+        let session = Some(self.session);
+        let (taken, refused) = tokio::task::spawn_blocking(move || {
+            db.take_relay_session_commands(&id, session, &ids, now)
+        })
+        .await??;
+        if refused {
+            hub.changed(&relay.id);
+            // `/updates` shows update outcomes.
+            hub.touch();
+        }
+        for mut command in taken {
             if let Operation::AddRunner { token, .. } = &mut command.op {
-                // Lost with a restart: settled at the first report.
                 let Some(held) = hub.runner_tokens.get(&command.id, now) else {
                     continue;
                 };
@@ -618,16 +649,28 @@ async fn record_added_runners(hub: &Hub, relay: &Peer) -> Result<()> {
     Ok(())
 }
 
-/// Record the relay's command outcome and reply with [`HubRelayMsg::Recorded`]. An answered
-/// add's token is dropped: the relay journaled the command, and answers it again from there.
-async fn acknowledge(ws: &mut Ws, hub: &Hub, relay: &Peer, ack: CommandAck) -> Result<()> {
+/// Record the relay's command outcome, sent in `session`, and reply with
+/// [`HubRelayMsg::Recorded`]; one from a superseded session is neither. An answered add's
+/// token is dropped: the relay journaled the command, and answers it again from there.
+async fn acknowledge(
+    ws: &mut Ws,
+    hub: &Hub,
+    relay: &Peer,
+    session: u64,
+    ack: CommandAck,
+) -> Result<()> {
     hub.runner_tokens.forget(&ack.id);
     let db = hub.db.clone();
     let id = relay.id.clone();
     let recorded = ack.clone();
-    let news =
-        tokio::task::spawn_blocking(move || db.record_relay_ack(&id, &ack, crate::now_secs()))
-            .await??;
+    let news = tokio::task::spawn_blocking(move || {
+        db.record_relay_session_ack(&id, Some(session), &ack, crate::now_secs())
+    })
+    .await??;
+    // Superseded: left unanswered, the relay sends it again in its current session.
+    let Some(news) = news else {
+        return Ok(());
+    };
     if news {
         hub.changed(&relay.id);
         // GitLab's Overview keeps pending or failed runner commands and missing-lane warnings;
@@ -917,17 +960,26 @@ fn issue_update(
         );
     }
     check_update(&row, release)?;
-    let op = Operation::Update {
+    let command = hub.db.issue_relay_command(
+        id,
+        update_operation(release),
+        COMMAND_TTL,
+        actor,
+        crate::now_secs(),
+        |_| {},
+    )?;
+    issued(hub, actor, id, &command);
+    Ok(command)
+}
+
+/// The command updating a relay to `release`.
+pub fn update_operation(release: &Release) -> Operation {
+    Operation::Update {
         version: release.row.version.clone(),
         sha256: release.sha256.clone(),
         size: release.row.size,
         signature: release.row.signature.clone(),
-    };
-    let command =
-        hub.db
-            .issue_relay_command(id, op, COMMAND_TTL, actor, crate::now_secs(), |_| {})?;
-    issued(hub, actor, id, &command);
-    Ok(command)
+    }
 }
 
 /// Log `command`, just issued, and have relay `id`'s session send it.

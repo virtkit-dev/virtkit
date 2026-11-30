@@ -403,6 +403,24 @@ enum Call {
     DeleteRollout {
         id: String,
     },
+    /// What a fleet update to the newest version held would do.
+    PreviewFleetUpdate,
+    /// Start a fleet update to `version`.
+    StartFleetUpdate {
+        version: String,
+    },
+    /// Every fleet update, summarized, as many as fit the reply.
+    ListFleetUpdates,
+    /// The fleet update under way, or else the latest: as many members as fit the reply, the
+    /// rest counted.
+    CurrentFleetUpdate,
+    /// Pause, resume or abort a fleet update, named by a prefix of its ID; without, the one
+    /// under way, or else the latest.
+    SteerFleetUpdate {
+        #[serde(default)]
+        id: Option<String>,
+        action: crate::fleet_update::Action,
+    },
     /// The latest `limit` audit lines, of one node or of all.
     Audit {
         node: Option<String>,
@@ -1188,6 +1206,17 @@ pub(crate) fn dispatch(body: &[u8], hub: &Hub, uid: u32) -> Result<serde_json::V
             };
             serde_json::to_value(deleted)?
         }
+        Call::PreviewFleetUpdate => serde_json::to_value(crate::fleet_update::preview(hub)?)?,
+        Call::StartFleetUpdate { version } => serde_json::to_value(
+            crate::fleet_update::start(hub, &actor, &version, None)?.fit(MAX_REPLY_VALUE),
+        )?,
+        Call::ListFleetUpdates => serde_json::to_value(fleet_updates(hub)?)?,
+        Call::CurrentFleetUpdate => serde_json::to_value(
+            crate::fleet_update::current(hub)?.map(|f| f.fit(MAX_REPLY_VALUE)),
+        )?,
+        Call::SteerFleetUpdate { id, action } => serde_json::to_value(
+            crate::fleet_update::steer(hub, &actor, id.as_deref(), action)?.fit(MAX_REPLY_VALUE),
+        )?,
         Call::Audit { node, limit } => serde_json::to_value(audit(hub, node.as_deref(), limit)?)?,
         Call::UiLogin { role, ttl_secs } => {
             let Some(base) = &hub.ui_url else {
@@ -1299,6 +1328,20 @@ pub(crate) fn dispatch(body: &[u8], hub: &Hub, uid: u32) -> Result<serde_json::V
         }
     };
     Ok(value)
+}
+
+/// Every fleet update, summarized, the one under way first: as many as fit the reply, since
+/// they are never removed.
+fn fleet_updates(hub: &Hub) -> Result<Vec<crate::fleet_update::Summary>> {
+    let mut bytes = 0usize;
+    Ok(crate::fleet_update::list(hub)?
+        .into_iter()
+        .take_while(|s| {
+            let size = serde_json::to_vec(s).map_or(usize::MAX, |j| j.len().saturating_add(1));
+            bytes = bytes.saturating_add(size);
+            bytes <= MAX_REPLY_VALUE
+        })
+        .collect())
 }
 
 /// The latest `limit` audit lines, of `node` or of all, oldest first: as many of them as fit
@@ -1925,6 +1968,38 @@ impl Client {
         self.call(Call::DeleteRollout { id: id.to_string() })
     }
 
+    pub fn preview_fleet_update(&self) -> Result<crate::fleet_update::Preview> {
+        self.call(Call::PreviewFleetUpdate)
+    }
+
+    pub fn start_fleet_update(&self, version: &str) -> Result<crate::fleet_update::FleetUpdate> {
+        self.call(Call::StartFleetUpdate {
+            version: version.to_string(),
+        })
+    }
+
+    /// Summaries: the plan holding updates comes first, followed by the rest, newest first.
+    pub fn fleet_updates(&self) -> Result<Vec<crate::fleet_update::Summary>> {
+        self.call(Call::ListFleetUpdates)
+    }
+
+    /// The plan holding updates, or else the latest.
+    pub fn fleet_update(&self) -> Result<Option<crate::fleet_update::FleetUpdate>> {
+        self.call(Call::CurrentFleetUpdate)
+    }
+
+    /// Return the plan after applying the action.
+    pub fn steer_fleet_update(
+        &self,
+        id: Option<&str>,
+        action: crate::fleet_update::Action,
+    ) -> Result<crate::fleet_update::FleetUpdate> {
+        self.call(Call::SteerFleetUpdate {
+            id: id.map(str::to_string),
+            action,
+        })
+    }
+
     /// Oldest first.
     pub fn audit(&self, node: Option<&str>, limit: usize) -> Result<Vec<AuditRow>> {
         self.call(Call::Audit {
@@ -2200,6 +2275,87 @@ mod tests {
             .collect();
         let all = serde_json::to_vec(&all).unwrap().len();
         assert!(all <= MAX_REPLY_VALUE, "{all}");
+    }
+
+    /// Completed plans contribute only summaries to the list and no members to the current plan.
+    #[test]
+    fn fleet_update_replies_fit_whatever_the_history() {
+        let db = Db::open_memory().unwrap();
+        let plan = |state: &str, created_at: u64, nodes: usize| {
+            let member = |i: usize| {
+                serde_json::json!({
+                    "id": format!("{i:064x}"), "hostname": "h".repeat(200), "from": "0.1.0",
+                    "status": {"status": "pending"},
+                })
+            };
+            serde_json::to_vec(&serde_json::json!({
+                "format": crate::fleet_update::FORMAT, "version": "0.2.0",
+                "created_at": created_at, "created_by": "uid 0", "releases": {},
+                "state": {"state": state}, "phase": "nodes", "phase_since": created_at,
+                "hub": {"id": "hub", "hostname": "this hub", "status": {"status": "pending"}},
+                "nodes": (0..nodes).map(member).collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        let done = plan("done", 2, 1000);
+        for i in 0..60 {
+            db.insert_raw_fleet_update(&format!("{i:032x}"), &done);
+        }
+        db.insert_raw_fleet_update(&"f".repeat(32), &plan("running", 1, 10));
+        let hub = Hub::new(Arc::new(db), None);
+        let all = fleet_updates(&hub).unwrap();
+        assert_eq!(all.len(), 61);
+        assert_eq!(all[0].id, "f".repeat(32));
+        let bytes = serde_json::to_vec(&all).unwrap().len();
+        assert!(bytes <= MAX_REPLY_VALUE, "{bytes}");
+        let current = crate::fleet_update::current(&hub).unwrap().unwrap();
+        assert_eq!(current.id, "f".repeat(32));
+        assert_eq!(current.row.nodes.len(), 10);
+    }
+
+    /// A plan too large for a reply comes with its failed members and counts of those left out.
+    #[test]
+    fn a_large_current_fleet_update_fits_a_reply() {
+        let db = Db::open_memory().unwrap();
+        let total = 70_000;
+        let nodes: Vec<_> = (0..total)
+            .map(|i| {
+                let status = if i == total - 1 {
+                    serde_json::json!({"status": "failed", "reason": "offline", "at": 1})
+                } else {
+                    serde_json::json!({"status": "pending"})
+                };
+                serde_json::json!({
+                    "id": format!("{i:064x}"), "hostname": "h".repeat(200), "from": "0.1.0",
+                    "status": status,
+                })
+            })
+            .collect();
+        let plan = serde_json::json!({
+            "format": crate::fleet_update::FORMAT, "version": "0.2.0", "created_at": 1,
+            "created_by": "uid 0", "releases": {}, "state": {"state": "running"},
+            "phase": "nodes", "phase_since": 1,
+            "hub": {"id": "hub", "hostname": "this hub", "status": {"status": "pending"}},
+            "nodes": nodes,
+        });
+        db.insert_raw_fleet_update(&"f".repeat(32), &serde_json::to_vec(&plan).unwrap());
+        let hub = Hub::new(Arc::new(db), None);
+        let reply = dispatch(br#"{"v":1,"call":{"op":"current-fleet-update"}}"#, &hub, 0).unwrap();
+        let bytes = serde_json::to_vec(&reply).unwrap().len();
+        assert!(bytes <= MAX_REPLY_VALUE, "{bytes}");
+        let f: crate::fleet_update::FleetUpdate = serde_json::from_value(reply).unwrap();
+        let kept = f.row.nodes.len();
+        assert!(kept > 0 && kept < total, "{kept}");
+        let failed = format!("{:064x}", total - 1);
+        assert!(f.row.nodes.iter().any(|m| m.id == failed));
+        let omitted: usize = f.omitted.iter().map(|o| o.count).sum();
+        assert_eq!(kept + omitted, total);
+        let text = crate::fleet_update::render(&f, 2);
+        assert!(
+            text.contains(&format!("and {omitted} more: {omitted} pending")),
+            "{}",
+            text.lines().last().unwrap_or_default()
+        );
     }
 
     fn scratch(tag: &str) -> PathBuf {

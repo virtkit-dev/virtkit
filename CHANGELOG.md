@@ -4,6 +4,22 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `vk-hub fleet-update` updates the hub, GitLab relays, registries and nodes in order to
+  the newest `MAJOR.MINOR.PATCH` version the hub holds. Each group must return on that
+  version or newer before the next starts. The plan survives restarts, waits for offline
+  peers and pauses on command failure. Operators can pause, resume or abort it. Running
+  and paused plans block competing updates, rollouts and target changes.
+
+### Changed
+
+- When a rollout uses one canary per hardware profile, the next pending node of that profile
+  replaces a skipped canary. This applies to manual and automatic rollouts. Rollouts and
+  automatic updates verify success from the node's current session.
+- Before each wave, a rollout rechecks successful updates; a node removed from the hub since
+  counts as failed. It skips nodes that have since moved to the release version or newer.
+
 ## [0.124.0] - 2026-11-30
 
 ### Changed

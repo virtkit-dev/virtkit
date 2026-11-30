@@ -1891,8 +1891,8 @@ async fn an_update_names_a_held_release_and_refuses_a_version_1_node() {
     .unwrap_err();
     assert!(format!("{err:#}").contains("names a release"), "{err:#}");
 
-    // A node not connected yet is taken at its word, and is sent it on connect, with the
-    // release's signature for the node to check.
+    // A node not connected yet is taken at its word, and is sent it once it says it runs an
+    // older vk, with the release's signature for the node to check.
     let command = ops::update(&hub, "uid 0", &node_id, &release.sha256[..8], true).unwrap();
     assert_eq!(
         command.op,
@@ -1925,6 +1925,9 @@ async fn an_update_names_a_held_release_and_refuses_a_version_1_node() {
         open(&mut ws, &node_id, &"31".repeat(16), &key).await,
         HubMsg::Welcome { .. }
     ));
+    let mut inventory = Inventory::default();
+    inventory.versions.vk = "0.83.0".into();
+    send(&mut ws, &NodeMsg::Inventory(inventory)).await;
     send(&mut ws, &applied(None)).await;
     let sent = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -2062,7 +2065,11 @@ async fn a_rollout_updates_wave_by_wave_and_pauses_on_a_failure() {
     // One rollout at a time.
     let err = ops::create_rollout(&hub, "uid 0", &plan).unwrap_err();
     assert!(format!("{err:#}").contains("still running"), "{err:#}");
-    let advance = || hub.db.advance_rollout(&rollout.id, now_secs(), 0).unwrap();
+    let advance = || {
+        hub.db
+            .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
+            .unwrap()
+    };
     // The canary: all share a profile, so one node, alone.
     let (_, issued) = advance();
     assert_eq!(issued.len(), 1);
@@ -2157,7 +2164,10 @@ async fn an_aborted_rollout_issues_nothing_more_and_frees_its_nodes() {
     ready_on(&hub, &b, &"00".repeat(32));
     let rollout =
         ops::create_rollout(&hub, "uid 0", &rollout_plan(&release.sha256, false, 0)).unwrap();
-    let (_, issued) = hub.db.advance_rollout(&rollout.id, now_secs(), 0).unwrap();
+    let (_, issued) = hub
+        .db
+        .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
+        .unwrap();
     assert_eq!(issued, std::slice::from_ref(&a));
     let aborted = ops::steer_rollout(
         &hub,
@@ -2173,7 +2183,10 @@ async fn an_aborted_rollout_issues_nothing_more_and_frees_its_nodes() {
     // The update under way finishes and is recorded; nothing more is issued.
     ack_only(&hub, &a, vk_hub_proto::Outcome::Done);
     ready_on(&hub, &a, &release.sha256);
-    let (changed, issued) = hub.db.advance_rollout(&rollout.id, now_secs(), 0).unwrap();
+    let (changed, issued) = hub
+        .db
+        .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
+        .unwrap();
     assert!(changed && issued.is_empty());
     let (_, row) = hub.db.resolve_rollout(&rollout.id).unwrap();
     assert!(matches!(
@@ -2196,7 +2209,10 @@ async fn an_aborted_rollouts_straggler_keeps_its_release_and_fails_uncounted() {
     ready_on(&hub, &a, &"00".repeat(32));
     let rollout =
         ops::create_rollout(&hub, "uid 0", &rollout_plan(&release.sha256, false, 0)).unwrap();
-    let (_, issued) = hub.db.advance_rollout(&rollout.id, now_secs(), 0).unwrap();
+    let (_, issued) = hub
+        .db
+        .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
+        .unwrap();
     assert_eq!(issued, std::slice::from_ref(&a));
     ops::steer_rollout(&hub, "uid 0", &rollout.id, rollout::RolloutAction::Abort).unwrap();
     // Aborted, but a node is still updating to the release.
@@ -2218,7 +2234,10 @@ async fn an_aborted_rollouts_straggler_keeps_its_release_and_fails_uncounted() {
             message: "rolled back: validation failed".into(),
         },
     );
-    let (changed, issued) = hub.db.advance_rollout(&rollout.id, now_secs(), 0).unwrap();
+    let (changed, issued) = hub
+        .db
+        .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
+        .unwrap();
     assert!(changed && issued.is_empty());
     let (_, row) = hub.db.resolve_rollout(&rollout.id).unwrap();
     assert!(matches!(
@@ -2282,7 +2301,10 @@ async fn a_canary_is_one_the_rollout_can_update() {
         node(&a)
     );
     assert_eq!(node(&b).wave, 0);
-    let (_, issued) = hub.db.advance_rollout(&rollout.id, now_secs(), 0).unwrap();
+    let (_, issued) = hub
+        .db
+        .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
+        .unwrap();
     assert_eq!(issued, std::slice::from_ref(&b));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -2298,7 +2320,10 @@ async fn a_rollout_skips_a_node_with_an_update_of_its_own() {
     ops::update(&hub, "uid 0", &a, &release.sha256, false).unwrap();
     let rollout =
         ops::create_rollout(&hub, "uid 0", &rollout_plan(&release.sha256, false, 0)).unwrap();
-    let (_, issued) = hub.db.advance_rollout(&rollout.id, now_secs(), 0).unwrap();
+    let (_, issued) = hub
+        .db
+        .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
+        .unwrap();
     assert!(issued.is_empty());
     let (_, row) = hub.db.resolve_rollout(&rollout.id).unwrap();
     assert!(
@@ -2327,7 +2352,10 @@ async fn a_rollout_survives_a_hub_restart() {
     }
     let rollout =
         ops::create_rollout(&hub, "uid 0", &rollout_plan(&release.sha256, false, 0)).unwrap();
-    let (_, issued) = hub.db.advance_rollout(&rollout.id, now_secs(), 0).unwrap();
+    let (_, issued) = hub
+        .db
+        .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
+        .unwrap();
     assert_eq!(issued, [ids[0].clone()]);
     drop(hub);
 
@@ -2338,7 +2366,7 @@ async fn a_rollout_survives_a_hub_restart() {
     let not_before = later + rollout::GIVE_UP_GRACE_SECS;
     assert_eq!(
         hub.db
-            .advance_rollout(&rollout.id, later, not_before)
+            .advance_rollout(&rollout.id, later, not_before, &|_: &str| true)
             .unwrap(),
         (false, vec![])
     );
@@ -2351,7 +2379,7 @@ async fn a_rollout_survives_a_hub_restart() {
     ready_on(&hub, &ids[0], &release.sha256);
     assert_eq!(
         hub.db
-            .advance_rollout(&rollout.id, now_secs(), 0)
+            .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
             .unwrap()
             .1,
         [ids[1].clone()]
@@ -2408,7 +2436,11 @@ async fn a_target_rolls_out_then_updates_each_node_behind_it_alone() {
     assert!(format!("{err:#}").contains("target"), "{err:#}");
     let connected = |_: &str| true;
     let advance_target = || hub.db.advance_target(now_secs(), 0, &connected).unwrap();
-    let advance = || hub.db.advance_rollout(&rollout.id, now_secs(), 0).unwrap();
+    let advance = || {
+        hub.db
+            .advance_rollout(&rollout.id, now_secs(), 0, &|_: &str| true)
+            .unwrap()
+    };
     let (_, issued) = advance();
     let first = issued[0].clone();
     let second = if first == a { b.clone() } else { a.clone() };

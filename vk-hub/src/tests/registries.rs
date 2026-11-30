@@ -1493,6 +1493,13 @@ async fn an_update_lost_by_the_registry_is_settled() {
     };
 
     let mut ws = session(addr, &id, &key).await;
+    let inventory = Inventory {
+        hostname: "reg-1".into(),
+        version: "0.89.0".into(),
+        allow: vec![reg::ALLOW_UPDATE.into()],
+        ..Inventory::default()
+    };
+    tell(&mut ws, &RegistryMsg::Inventory(inventory)).await;
     tell(&mut ws, &RegistryMsg::Report(Report::default())).await;
     assert_eq!(
         hear(&mut ws).await,

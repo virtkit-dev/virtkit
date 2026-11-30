@@ -49,6 +49,7 @@ mod clients;
 mod deploy;
 mod egress;
 mod egress_rules;
+mod fleet_update;
 mod gitlabs;
 mod jobs;
 mod keys;
@@ -78,6 +79,7 @@ pub use egress_rules::{
     DEFAULT_RULE, EgressRuleRow, RuleChange, RuleMode, RulesChanged, phase_text as rule_phase_text,
     resolve_egress,
 };
+pub use fleet_update::{actor as fleet_update_actor, drives, relay_unhealthy};
 pub use gitlabs::{GitlabRefused, GitlabRow, normalize_gitlab_url, valid_gitlab_name};
 pub use jobs::{
     DEFAULT_JOB_HISTORY, EgressRulesApplied, JobFilter, JobOutcome, JobPage, JobRow,
@@ -364,6 +366,19 @@ pub struct NodeRow {
     /// When the node last authenticated or sent anything.
     #[serde(default)]
     pub last_seen: Option<u64>,
+    /// When it last sent an inventory, a heartbeat or a report: unlike `last_seen`, not
+    /// refreshed by a handshake alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_at: Option<u64>,
+    /// The hub's ID of the node's latest session, and of the sessions its inventory and its
+    /// report came from: either from an earlier session predates what the node runs now
+    /// ([`Sessions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_session: Option<u64>,
     /// The IP address the node's latest session came from, as the hub saw it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<IpAddr>,
@@ -419,6 +434,15 @@ pub struct CommandRow {
     pub outcome: Option<Outcome>,
     #[serde(default)]
     pub outcome_at: Option<u64>,
+    /// For an update, the `vk` version the node reported when it was issued: it is delivered
+    /// only to a session that reports that version still, or one older than the update's
+    /// ([`Db::deliverable_commands`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_on: Option<String>,
+    /// Whether its outcome is the hub's say, not the node's: the node's own answer, should it
+    /// have taken the command after all, replaces it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hub: bool,
 }
 
 impl CommandRow {
@@ -450,6 +474,93 @@ impl CommandRow {
         };
         now.saturating_sub(settled_at) > keep
     }
+}
+
+/// Identify the live session for update verification. Each peer row records the session in
+/// the write that admits it. Inventory and reports carry that session ID, as do relay and
+/// registry heartbeats. Evidence counts only when its tag and the row match the live session.
+pub trait Sessions {
+    /// Whether peer `id` is in session and heard from lately.
+    fn connected(&self, id: &str) -> bool;
+    /// Whether peer `id` is connected in `recorded`, the session its row records.
+    fn current(&self, id: &str, recorded: Option<u64>) -> bool;
+}
+
+/// Sessions the hub did not number, as tests write them: a peer `self` calls connected is
+/// current in whichever session its row records.
+impl<F: Fn(&str) -> bool> Sessions for F {
+    fn connected(&self, id: &str) -> bool {
+        self(id)
+    }
+
+    fn current(&self, id: &str, _: Option<u64>) -> bool {
+        self(id)
+    }
+}
+
+/// What becomes of an unanswered update to `version` of `program`, issued over `issued_on`
+/// (`None`: unknown, from an older hub or before the peer reported one), for a session that reports running `running`
+/// (`None`: not yet).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Send,
+    /// Kept until the session says what its peer runs.
+    Hold,
+    /// Withheld: the peer runs another version than the one the update was issued over, or,
+    /// that one unknown, a version not shown to precede the target.
+    Withhold(String),
+}
+
+/// See [`Delivery`]. Nodes, relays and registries all go by it.
+pub(crate) fn update_delivery(
+    version: &str,
+    issued_on: Option<&str>,
+    running: Option<&str>,
+    program: &str,
+) -> Delivery {
+    let Some(running) = running else {
+        return Delivery::Hold;
+    };
+    let behind = crate::target::order(running, version) == Some(std::cmp::Ordering::Less);
+    match issued_on {
+        _ if behind => Delivery::Send,
+        Some(issued_on) if running == issued_on => Delivery::Send,
+        Some(issued_on) => Delivery::Withhold(format!(
+            "not delivered: it runs {program} {running} now, not the {program} {issued_on} it \
+             was issued over"
+        )),
+        None => Delivery::Withhold(format!(
+            "not delivered: it runs {program} {running} now, not a version before {version}"
+        )),
+    }
+}
+
+/// Numbered writes must match the row's recorded session. Tests may write without a session.
+pub(crate) fn of_session(recorded: Option<u64>, session: Option<u64>) -> bool {
+    session.is_none_or(|s| recorded == Some(s))
+}
+
+/// Whether evidence tagged with each of `tags` is that of peer `id`'s live session, the one
+/// its row records as `recorded`.
+pub(crate) fn of_live_session(
+    sessions: &dyn Sessions,
+    id: &str,
+    recorded: Option<u64>,
+    tags: &[Option<u64>],
+) -> bool {
+    sessions.current(id, recorded) && tags.iter().all(|t| *t == recorded)
+}
+
+/// Whether node `row`'s inventory and, unless it is monitored only, its report are of its live
+/// session.
+pub(crate) fn node_current(sessions: &dyn Sessions, id: &str, row: &NodeRow) -> bool {
+    let monitored_only = row.protocol.is_some_and(|v| v < STEERING);
+    let report = if monitored_only {
+        row.session
+    } else {
+        row.report_session
+    };
+    of_live_session(sessions, id, row.session, &[row.inventory_session, report])
 }
 
 /// What a node last said runs on it.
@@ -1093,6 +1204,8 @@ impl Db {
             .context("opening the relays table")?;
         txn.open_table(relay_commands::RELAY_COMMANDS)
             .context("opening the relay commands table")?;
+        txn.open_table(fleet_update::FLEET_UPDATES)
+            .context("opening the fleet updates table")?;
         txn.open_table(approvals::GITLAB_PROJECTS)
             .context("opening the GitLab projects table")?;
         txn.open_table(approvals::REJECTED_GITLABS)
@@ -1320,9 +1433,8 @@ impl Db {
         nodes_in(&txn)
     }
 
-    /// Record an authenticated session's `incarnation`, protocol `version` and peer `address` only if
-    /// `current` holds inside the write, preserving a newer session's values if superseded.
-    /// Return whether the session was recorded.
+    /// [`Db::record_node_session`] of no session the hub numbered.
+    #[cfg(test)]
     pub fn record_session(
         &self,
         id: &str,
@@ -1332,9 +1444,27 @@ impl Db {
         now: u64,
         current: impl FnOnce() -> bool,
     ) -> Result<bool> {
+        self.record_node_session(id, None, incarnation, version, address, now, current)
+    }
+
+    /// Record the hub's `session`, with its `incarnation`, protocol `version` and peer
+    /// `address`, only if `current` holds inside the write, preserving a newer session's values
+    /// if superseded. Return whether the session was recorded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_node_session(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        incarnation: &str,
+        version: u32,
+        address: Option<IpAddr>,
+        now: u64,
+        current: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         self.update_txn(now, id, |row, _| {
             let current = current();
             if current {
+                row.session = session;
                 row.incarnation = Some(incarnation.to_string());
                 row.protocol = Some(version);
                 row.address = address;
@@ -1370,9 +1500,8 @@ impl Db {
         Ok(removed)
     }
 
-    /// Store an inventory and return whether it renamed the node. A nonempty hostname
-    /// replaces the enrollment's. Write durably if `durable`, unless the inventory is
-    /// unchanged: then only refresh `last_seen`, without a durable write.
+    /// [`Db::record_session_inventory`] of no session the hub numbered.
+    #[cfg(test)]
     pub fn record_inventory(
         &self,
         id: &str,
@@ -1380,9 +1509,27 @@ impl Db {
         durable: bool,
         now: u64,
     ) -> Result<bool> {
+        self.record_session_inventory(id, None, inventory, durable, now)
+    }
+
+    /// Store an inventory `session` sent and return whether it renamed the node; one from a
+    /// session superseded since is dropped ([`of_session`]). A nonempty hostname replaces the
+    /// enrollment's. Write durably if `durable`, unless the inventory is
+    /// unchanged: then only refresh `last_seen`, without a durable write.
+    pub fn record_session_inventory(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        inventory: Inventory,
+        durable: bool,
+        now: u64,
+    ) -> Result<bool> {
         let inventory = display_safe_inventory(inventory);
         let tools = inventory.versions.tools.clone();
         let (renamed, new_files) = self.update_txn(now, id, |row, txn| {
+            if !of_session(row.session, session) {
+                return Ok(((false, false), Vec::new(), Durability::None));
+            }
             let changed = row.inventory.as_ref() != Some(&inventory);
             let renamed = !inventory.hostname.is_empty() && row.hostname != inventory.hostname;
             if renamed {
@@ -1401,7 +1548,9 @@ impl Db {
                     && before.is_none_or(|b| (&b.sha256, &b.files) != (&t.sha256, &t.files))
             });
             row.inventory = Some(inventory);
+            row.inventory_session = session.or(row.session);
             row.last_seen = Some(now);
+            row.heard_at = Some(now);
             if changed {
                 if let Some(generation) = steer_fallback(row, self.fallback_in(txn)?.as_ref()) {
                     events.push(("hub".to_string(), fallback_event(row, generation)));
@@ -1430,7 +1579,21 @@ impl Db {
         Ok(renamed)
     }
 
+    /// [`Db::record_session_heartbeat`] of no session the hub numbered.
+    #[cfg(test)]
     pub fn record_heartbeat(&self, id: &str, heartbeat: Heartbeat, now: u64) -> Result<()> {
+        self.record_session_heartbeat(id, None, heartbeat, now)
+    }
+
+    /// Store node `id`'s heartbeat from `session`, unless superseded since ([`of_session`]):
+    /// a late one from an earlier session would replace the newer one and refresh `last_seen`.
+    pub fn record_session_heartbeat(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        heartbeat: Heartbeat,
+        now: u64,
+    ) -> Result<()> {
         let durability = if self.heartbeat_syncs(now) {
             Durability::Immediate
         } else {
@@ -1443,9 +1606,13 @@ impl Db {
         // Kept apart from the row, as a lookup for the listed workloads.
         let mem = std::mem::take(&mut heartbeat.workload_mem_bytes);
         self.update_txn(now, id, |row, txn| {
+            if !of_session(row.session, session) {
+                return Ok(((), Vec::new(), Durability::None));
+            }
             row.heartbeat = Some(heartbeat);
             row.heartbeat_at = Some(now);
             row.last_seen = Some(now);
+            row.heard_at = Some(now);
             // Written only when it moved: a node repeats its figures between measurements.
             let mut table = txn.open_table(WORKLOAD_MEM)?;
             // One that does not decode is as good as none: this one replaces it.
@@ -1517,9 +1684,16 @@ impl Db {
             .collect()
     }
 
-    /// Store node `id`'s report durably when changed, with workloads stored separately and
-    /// preserved when absent from the report. Audit changes to state, applied generation and
-    /// what the node cannot carry out.
+    /// [`Db::record_session_report`] of no session the hub numbered.
+    #[cfg(test)]
+    pub fn record_report(&self, id: &str, report: Report, now: u64) -> Result<()> {
+        self.record_session_report(id, None, report, now)
+    }
+
+    /// Store node `id`'s report from `session` durably when changed, unless superseded since
+    /// ([`of_session`]), with workloads stored separately and preserved when absent from the
+    /// report. Audit changes to state, applied
+    /// generation and what the node cannot carry out.
     ///
     /// After a hub restore, a node may report a newer generation. Reissue desired state one
     /// generation above the node's, since it ignores generations at or below the one applied.
@@ -1528,7 +1702,13 @@ impl Db {
     /// applied instead, so the node keeps the restrictions it was given. Changes an operator
     /// made in that state before the node reported what it applied are applied onto the node's,
     /// past its generation, rather than onto the defaults they were made on.
-    pub fn record_report(&self, id: &str, mut report: Report, now: u64) -> Result<()> {
+    pub fn record_session_report(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        mut report: Report,
+        now: u64,
+    ) -> Result<()> {
         let workloads = report.workloads.take().map(|listed| {
             // Bounded again, as the node bounds them: what it sends is not trusted to be.
             let (kept, cut) =
@@ -1543,6 +1723,9 @@ impl Db {
         report.workloads_partial = false;
         let report = display_safe_report(report);
         self.update_txn(now, id, |row, txn| {
+            if !of_session(row.session, session) {
+                return Ok(((), Vec::new(), Durability::None));
+            }
             let fallback = self.fallback_in(txn)?;
             let durability = if row.report.as_ref() == Some(&report) {
                 Durability::None
@@ -1640,6 +1823,7 @@ impl Db {
                 _ => {}
             }
             row.report = Some(report);
+            row.report_session = session.or(row.session);
             if let Some(generation) = steer_fallback(row, fallback.as_ref()) {
                 events.push(("hub".to_string(), fallback_event(row, generation)));
             }
@@ -1650,6 +1834,7 @@ impl Db {
                 events.push(("hub".to_string(), settings::settings_event(generation)));
             }
             row.last_seen = Some(now);
+            row.heard_at = Some(now);
             // Kept apart from the row, which carries their count.
             if let Some(workloads) = workloads {
                 let total = u32::try_from(workloads.listed.len())
@@ -1674,8 +1859,8 @@ impl Db {
     /// applying, so it is newer to the node whatever the hub has forgotten; one that changes
     /// nothing is not stored. While the hub knows nothing the node applied, a change made on
     /// the defaults is recorded as set, even to a default value, so that
-    /// [`Db::record_report`] applies it onto the node's state once reported. Returns the new
-    /// desired state, or `None` when it was already so. A node only monitored is refused
+    /// [`Db::record_session_report`] applies it onto the node's state once reported. Returns
+    /// the new desired state, or `None` when it was already so. A node only monitored is refused
     /// ([`MonitoringOnly`]).
     pub fn set_desired(
         &self,
@@ -1739,6 +1924,9 @@ impl Db {
         now: u64,
     ) -> Result<Command> {
         let txn = self.db.begin_write().context("starting a write")?;
+        if matches!(op, Operation::Update { .. }) {
+            fleet_update::refuse_held(&txn)?;
+        }
         if matches!(op, Operation::Update { .. })
             && let Some((rollout, state)) = rollout_holding(&txn, id)?
         {
@@ -1760,6 +1948,88 @@ impl Db {
         Ok(rows.into_iter().map(|r| r.command).collect())
     }
 
+    /// Node `id`'s commands to send `session` now, oldest first: [`Db::pending_commands`],
+    /// less the updates it has yet to report its inventory for. An unanswered update is refused
+    /// here, never sent, as [`update_delivery`] says. Whether any was refused so.
+    pub fn deliverable_commands(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        now: u64,
+    ) -> Result<(Vec<Command>, bool)> {
+        let txn = self.db.begin_write().context("starting a write")?;
+        let Some(node) = txn
+            .open_table(NODES)?
+            .get(id)?
+            .map(|g| decode::<NodeRow>(g.value()))
+            .transpose()?
+        else {
+            txn.abort().context("ending a read")?;
+            return Ok((Vec::new(), false));
+        };
+        // The version this session reported, once it has.
+        let running = node
+            .inventory
+            .as_ref()
+            .filter(|_| of_session(node.inventory_session, session))
+            .map(|i| i.versions.vk.clone());
+        let mut rows = Vec::new();
+        {
+            let table = txn.open_table(COMMANDS)?;
+            let (start, end) = command_range(id);
+            for entry in table.range(start.as_str()..end.as_str())? {
+                let (key, value) = entry?;
+                rows.push((
+                    key.value().to_string(),
+                    decode::<CommandRow>(value.value())?,
+                ));
+            }
+        }
+        rows.retain(|(_, r)| r.live(now));
+        rows.sort_by_key(|(_, r)| (r.seq, r.issued_at));
+        let mut out = Vec::new();
+        let mut refused = false;
+        for (key, mut row) in rows {
+            let (Operation::Update { version, .. }, None) = (&row.command.op, &row.outcome) else {
+                out.push(row.command);
+                continue;
+            };
+            let reason = match update_delivery(
+                version,
+                row.issued_on.as_deref(),
+                running.as_deref(),
+                "vk",
+            ) {
+                Delivery::Send => {
+                    out.push(row.command);
+                    continue;
+                }
+                Delivery::Hold => continue,
+                Delivery::Withhold(reason) => reason,
+            };
+            let outcome = display_safe_outcome(Outcome::Refused { reason });
+            let event = format!(
+                "command {} ({}): {}",
+                row.command.id,
+                operation_name(&row.command.op),
+                outcome_text(&outcome)
+            );
+            row.outcome = Some(outcome);
+            row.outcome_at = Some(now);
+            row.by_hub = true;
+            txn.open_table(COMMANDS)?
+                .insert(key.as_str(), encode(&row)?.as_slice())?;
+            append_audit(&txn, Some(id), "hub", &event, now)?;
+            refused = true;
+        }
+        if refused {
+            txn.commit().context("refusing an update")?;
+        } else {
+            txn.abort().context("ending a read")?;
+        }
+        Ok((out, refused))
+    }
+
     /// Every command of node `id`, oldest first.
     pub fn node_commands(&self, id: &str) -> Result<Vec<CommandRow>> {
         let txn = self.db.begin_read().context("starting a read")?;
@@ -1774,13 +2044,38 @@ impl Db {
         Ok(out)
     }
 
-    /// Store and audit node `id`'s outcome for command `ack.id`. Return `false` for duplicate
-    /// outcomes, unknown commands or any ack after a final outcome: a late `accepted` must
-    /// not reopen a finished command.
+    /// [`Db::record_session_ack`] of no session the hub numbered.
+    #[cfg(test)]
     pub fn record_ack(&self, id: &str, ack: &CommandAck, now: u64) -> Result<bool> {
+        Ok(self
+            .record_session_ack(id, None, ack, now)?
+            .unwrap_or(false))
+    }
+
+    /// Store and audit node `id`'s outcome for command `ack.id`. Return `None` for a superseded
+    /// session ([`of_session`]) so the node can resend the ack in its current session. Return
+    /// `Some(false)` for duplicates, unknown commands and acks after the node's final outcome.
+    /// A late ack can override the hub's outcome ([`CommandRow::by_hub`]).
+    pub fn record_session_ack(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        ack: &CommandAck,
+        now: u64,
+    ) -> Result<Option<bool>> {
         let key = format!("{id}/{}", ack.id);
         let outcome = display_safe_outcome(ack.outcome.clone());
         let txn = self.db.begin_write().context("starting a write")?;
+        let recorded = txn
+            .open_table(NODES)?
+            .get(id)?
+            .map(|g| decode::<NodeRow>(g.value()))
+            .transpose()?
+            .and_then(|r| r.session);
+        if !of_session(recorded, session) {
+            txn.abort().context("dropping a write")?;
+            return Ok(None);
+        }
         let news = {
             let mut table = txn.open_table(COMMANDS)?;
             let row = table
@@ -1788,10 +2083,14 @@ impl Db {
                 .map(|g| decode::<CommandRow>(g.value()))
                 .transpose()?;
             match row {
-                // A final outcome stays: nothing the node sends after it replaces it.
-                Some(mut row) if row.pending() && row.outcome.as_ref() != Some(&outcome) => {
+                // A late acceptance can replace the hub's refusal but cannot reopen a command
+                // the node finished.
+                Some(mut row)
+                    if (row.pending() || row.by_hub) && row.outcome.as_ref() != Some(&outcome) =>
+                {
                     row.outcome = Some(outcome.clone());
                     row.outcome_at = Some(now);
+                    row.by_hub = false;
                     table.insert(key.as_str(), encode(&row)?.as_slice())?;
                     Some(row.command)
                 }
@@ -1801,7 +2100,7 @@ impl Db {
         // Acks are not paced: one that changes nothing must not cost a commit.
         let Some(command) = news else {
             txn.abort().context("dropping a write")?;
-            return Ok(false);
+            return Ok(Some(false));
         };
         let event = format!(
             "command {} ({}): {}",
@@ -1811,7 +2110,7 @@ impl Db {
         );
         append_audit(&txn, Some(id), "node", &event, now)?;
         txn.commit().context("recording an ack")?;
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Record release `sha256`, whose binary is already in place, audited as `actor`'s. A
@@ -1933,6 +2232,9 @@ impl Db {
             if let Some(why) = target::keeps(&txn, sha256)? {
                 bail!("{why}");
             }
+            if let Some(why) = fleet_update::keeps(&txn, sha256)? {
+                bail!("{why}");
+            }
             for entry in txn.open_table(ROLLOUTS)?.iter()? {
                 let (id, value) = entry?;
                 let row = decode::<RolloutRow>(value.value())?;
@@ -1968,6 +2270,7 @@ impl Db {
     /// two rollouts at once would update the same nodes against each other.
     pub fn create_rollout(&self, id: &str, row: &RolloutRow, actor: &str) -> Result<()> {
         let txn = self.db.begin_write().context("starting a write")?;
+        fleet_update::refuse_held(&txn)?;
         insert_rollout(&txn, id, row, actor)?;
         txn.commit().context("recording a rollout")
     }
@@ -2018,12 +2321,15 @@ impl Db {
 
     /// Advance rollout `id` by one [`crate::rollout::step`], committing commands, state and
     /// audit lines atomically. Do not judge timeouts before `not_before`. Return whether
-    /// anything changed and which nodes received update commands.
+    /// anything changed and which nodes received update commands. Only what a node's live
+    /// session in `sessions` reported shows it updated. The rollout of a fleet update of a
+    /// later format is left to the newer hub that drives it.
     pub fn advance_rollout(
         &self,
         id: &str,
         now: u64,
         not_before: u64,
+        sessions: &dyn Sessions,
     ) -> Result<(bool, Vec<String>)> {
         let txn = self.db.begin_write().context("starting a write")?;
         let Some(mut row) = txn
@@ -2034,10 +2340,15 @@ impl Db {
         else {
             return Ok((false, Vec::new()));
         };
+        if fleet_update::foreign_rollout(&txn, id)? {
+            txn.abort().context("ending a read")?;
+            return Ok((false, Vec::new()));
+        }
         let before = row.clone();
         let facts = node_facts(
             &txn,
             row.nodes.iter().map(|n| (n.id.as_str(), &n.status)),
+            sessions,
             now,
         )?;
         let effects = crate::rollout::step(&mut row, &facts, now, not_before);
@@ -2094,6 +2405,15 @@ impl Db {
         now: u64,
     ) -> Result<RolloutRow> {
         let txn = self.db.begin_write().context("starting a write")?;
+        if let Some(plan) = fleet_update::find_holder(&txn, |plan, held| {
+            (held.rollout.as_deref() == Some(id)).then_some(plan)
+        })? {
+            bail!(
+                "rollout {} is fleet update {}'s; pause, resume or abort that instead",
+                crate::rollout::short_id(id),
+                crate::rollout::short_id(&plan)
+            );
+        }
         let row = {
             let mut table = txn.open_table(ROLLOUTS)?;
             let Some(mut row) = table
@@ -2161,6 +2481,14 @@ impl Db {
                     "rollout {} has not been taken in by the target it was started for yet; \
                      try again in a few seconds",
                     crate::rollout::short_id(id)
+                );
+            }
+            if let Some(plan) = fleet_update::rollout_owner(&txn, id)? {
+                bail!(
+                    "rollout {} is fleet update {}'s, which has yet to take its outcome in; \
+                     try again once that fleet update ends",
+                    crate::rollout::short_id(id),
+                    crate::rollout::short_id(&plan)
                 );
             }
             table.remove(id)?;
@@ -2854,17 +3182,26 @@ fn insert_command(
         expires_at: now.saturating_add(ttl.as_secs()),
         op,
     };
+    let issued_on = match &command.op {
+        Operation::Update { .. } => node.inventory.as_ref().map(|i| i.versions.vk.clone()),
+        _ => None,
+    };
     let mut row = CommandRow {
         command: command.clone(),
         issued_at: now,
         seq: 0,
         outcome: None,
         outcome_at: None,
+        issued_on,
+        by_hub: false,
     };
+    let awaited = fleet_update::awaited(txn, id)?;
     let mut commands = txn.open_table(COMMANDS)?;
     let (start, end) = command_range(id);
     commands.retain_in(start.as_str()..end.as_str(), |_, value| {
-        decode::<CommandRow>(value).map_or(true, |r| !r.settled_before(now, COMMAND_KEEP))
+        decode::<CommandRow>(value).map_or(true, |r| {
+            awaited.contains(&r.command.id) || !r.settled_before(now, COMMAND_KEEP)
+        })
     })?;
     for entry in commands.range(start.as_str()..end.as_str())? {
         let seq = decode::<CommandRow>(entry?.1.value())?.seq;
@@ -2959,11 +3296,12 @@ fn rollout_holding(
 }
 
 /// Facts from `txn` at `now` for the supplied node IDs and their rollout or target-update
-/// statuses, excluding removed nodes. Used by [`crate::rollout::step`] or
-/// [`crate::rollout::judge`].
+/// statuses, excluding removed nodes, each stale unless of its live session in `sessions`.
+/// Used by [`crate::rollout::step`] or [`crate::rollout::judge`].
 fn node_facts<'a>(
     txn: &redb::WriteTransaction,
     nodes_of: impl IntoIterator<Item = (&'a str, &'a NodeStatus)>,
+    sessions: &dyn Sessions,
     now: u64,
 ) -> Result<std::collections::HashMap<String, Facts>> {
     let nodes = txn.open_table(NODES)?;
@@ -3006,6 +3344,8 @@ fn node_facts<'a>(
                     .filter(|u| Some(u.command.as_str()) == command)
                     .map(|u| u.phase),
                 own_update,
+                stale: !node_current(sessions, id, &node),
+                connected: sessions.connected(id),
                 ..Facts::of(&node)
             },
         );

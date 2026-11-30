@@ -101,7 +101,7 @@ async fn a_claimed_admission_keeps_its_lane_and_class_across_a_restart_and_chang
     db.set_capacity_policy(&policy, "tests", now_secs())
         .unwrap();
     let (addr, hub) = serve_hub(Arc::clone(&db), &dir, Duration::from_secs(30)).await;
-    hub.open_session(id);
+    open_relay_session(&hub, id);
     let _node = ready_node(addr, &hub, 8192).await;
     let waiting = queue_runner(addr, &key, 2, "test").await;
     // The stored heartbeat predates this session; omitting the claim cannot release it.
@@ -153,7 +153,7 @@ async fn closing_old_session_preserves_new_session_tickets() {
     let id = relay_id(&key);
     let old = hub.current_session(id).unwrap();
     let first = queue_runner(addr, &key, 1, "test").await;
-    let (new, _) = hub.open_session(id);
+    let new = open_relay_session(&hub, id);
     report(&hub, &key, &[]);
     let second = queue_runner(addr, &key, 2, "test").await;
     crate::jobs::relay_disconnected(&hub, id, old);

@@ -375,8 +375,9 @@ async fn welcome(
     let (id, incarnation, version) = (node.id.clone(), node.incarnation.clone(), node.version);
     let address = Some(peer.ip().to_canonical());
     let recorded = tokio::task::spawn_blocking(move || {
-        db.record_session(
+        db.record_node_session(
             &id,
+            Some(session),
             &incarnation,
             version,
             address,
@@ -422,7 +423,10 @@ async fn serve(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut deadline = tokio::time::Instant::now() + quiet;
     let mut pace = Pace::new(hub.heartbeat);
-    let mut steer = Steer::default();
+    let mut steer = Steer {
+        session,
+        ..Steer::default()
+    };
     let mut access = Access::new(node.version);
     let mut access_changed = hub.token_keys.subscribe_node_access();
     loop {
@@ -464,7 +468,7 @@ async fn serve(
                 ];
                 for write in held.into_iter().flatten() {
                     let report = matches!(write, Write::Report(_));
-                    if let Some(why) = store(ws, hub, node, write).await? {
+                    if let Some(why) = store(ws, hub, node, session, write).await? {
                         return Ok(why);
                     }
                     // A report held back may have moved the desired state past the node's.
@@ -532,7 +536,7 @@ async fn serve(
                         bail!("the node sent {reason}");
                     }
                     NodeMsg::Ack(ack) => {
-                        acknowledge(ws, hub, node, ack).await?;
+                        acknowledge(ws, hub, node, session, ack).await?;
                         None
                     }
                     NodeMsg::Job(_) if node.version < JOBS => {
@@ -567,7 +571,7 @@ async fn serve(
                     }
                 };
                 if let Some(write) = write
-                    && let Some(why) = store(ws, hub, node, write).await?
+                    && let Some(why) = store(ws, hub, node, session, write).await?
                 {
                     return Ok(why);
                 }
@@ -600,6 +604,8 @@ async fn next_job(
 /// node lacks. Sessions below [`STEERING`] never set [`Steer::applied`] and receive neither.
 #[derive(Default)]
 struct Steer {
+    /// The hub's number for this session.
+    session: u64,
     /// The generation the node last reported applying; `Some` once it has reported at all.
     applied: Option<Option<u64>>,
     sent_generation: Option<u64>,
@@ -614,10 +620,17 @@ impl Steer {
         };
         let db = hub.db.clone();
         let id = node.id.clone();
-        let (row, pending) = tokio::task::spawn_blocking(move || {
-            anyhow::Ok((db.node(&id)?, db.pending_commands(&id, crate::now_secs())?))
+        let session = Some(self.session);
+        let (row, (pending, refused)) = tokio::task::spawn_blocking(move || {
+            anyhow::Ok((
+                db.node(&id)?,
+                db.deliverable_commands(&id, session, crate::now_secs())?,
+            ))
         })
         .await??;
+        if refused {
+            hub.changed(&node.id);
+        }
         if let Some(desired) = row.and_then(|r| r.desired)
             && applied < Some(desired.generation)
             && self.sent_generation != Some(desired.generation)
@@ -824,18 +837,26 @@ impl Access {
     }
 }
 
-/// Record the node's command outcome and reply with [`HubMsg::Recorded`].
+/// Record the node's command outcome, sent in `session`, and reply with [`HubMsg::Recorded`];
+/// one from a superseded session is neither.
 async fn acknowledge(
     ws: &mut Ws,
     hub: &Hub,
     node: &Peer,
+    session: u64,
     ack: vk_hub_proto::CommandAck,
 ) -> Result<()> {
     let db = hub.db.clone();
     let id = node.id.clone();
     let recorded = ack.clone();
-    let news =
-        tokio::task::spawn_blocking(move || db.record_ack(&id, &ack, crate::now_secs())).await??;
+    let news = tokio::task::spawn_blocking(move || {
+        db.record_session_ack(&id, Some(session), &ack, crate::now_secs())
+    })
+    .await??;
+    // Superseded: left unanswered, the node sends it again in its current session.
+    let Some(news) = news else {
+        return Ok(());
+    };
     if news {
         hub.changed(&node.id);
     }
@@ -957,9 +978,16 @@ fn aged(mut heartbeat: Heartbeat, waited: Duration) -> Heartbeat {
     heartbeat
 }
 
-/// Write `write` for `node`. `Some` carries why the session ends: the node was removed since
-/// its last message, before its revocation reached the session loop, and has been told.
-async fn store(ws: &mut Ws, hub: &Hub, node: &Peer, write: Write) -> Result<Option<&'static str>> {
+/// Write `write` for `node`'s `session`. `Some` carries why the session ends: the node was
+/// removed since its last message, before its revocation reached the session loop, and has been
+/// told.
+async fn store(
+    ws: &mut Ws,
+    hub: &Hub,
+    node: &Peer,
+    session: u64,
+    write: Write,
+) -> Result<Option<&'static str>> {
     let db = hub.db.clone();
     let id = node.id.clone();
     let now = crate::now_secs();
@@ -967,11 +995,15 @@ async fn store(ws: &mut Ws, hub: &Hub, node: &Peer, write: Write) -> Result<Opti
     // The Egress page shows the nodes' caps from their inventories.
     let inventory = matches!(write, Write::Inventory(..));
     let written = tokio::task::spawn_blocking(move || match write {
-        Write::Inventory(inventory, durable) => db.record_inventory(&id, inventory, durable, now),
+        Write::Inventory(inventory, durable) => {
+            db.record_session_inventory(&id, Some(session), inventory, durable, now)
+        }
         Write::Heartbeat(heartbeat, arrived) => db
-            .record_heartbeat(&id, aged(heartbeat, arrived.elapsed()), now)
+            .record_session_heartbeat(&id, Some(session), aged(heartbeat, arrived.elapsed()), now)
             .map(|()| false),
-        Write::Report(report) => db.record_report(&id, report, now).map(|()| false),
+        Write::Report(report) => db
+            .record_session_report(&id, Some(session), report, now)
+            .map(|()| false),
     })
     .await?;
     match written {

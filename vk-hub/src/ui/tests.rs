@@ -13675,7 +13675,7 @@ async fn relays_and_their_runners_follow_their_server() {
     assert!(!event.contains("upgrade vk-gitlab"), "{event}");
     assert!(
         hub.db
-            .record_relay_session(&relay, "i", 1, now, || true)
+            .record_relay_session(&relay, None, "i", 1, now, || true)
             .unwrap()
     );
     hub.clients_changed();
@@ -13744,7 +13744,7 @@ async fn a_runner_added_on_the_hub_gets_the_lane_its_form_asks_for() {
         .unwrap();
     assert!(
         hub.db
-            .record_relay_session(&relay, "i", vk_hub_proto::gitlab::LANES, now, || true)
+            .record_relay_session(&relay, None, "i", vk_hub_proto::gitlab::LANES, now, || true)
             .unwrap()
     );
     let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
@@ -13893,7 +13893,7 @@ async fn an_operator_adds_and_removes_a_relay_s_runners() {
         .unwrap();
     assert!(
         hub.db
-            .record_relay_session(&relay, "i", 3, now, || true)
+            .record_relay_session(&relay, None, "i", 3, now, || true)
             .unwrap()
     );
     let update = "<p class=\"sub\">Update this relay to add runners here.</p>";
@@ -13905,7 +13905,7 @@ async fn an_operator_adds_and_removes_a_relay_s_runners() {
     for version in [4, 5] {
         assert!(
             hub.db
-                .record_relay_session(&relay, "i", version, now, || true)
+                .record_relay_session(&relay, None, "i", version, now, || true)
                 .unwrap()
         );
         let page = get(addr, "/gitlab", Some(&operator)).await.body;
@@ -13913,7 +13913,7 @@ async fn an_operator_adds_and_removes_a_relay_s_runners() {
     }
     assert!(
         hub.db
-            .record_relay_session(&relay, "i", vk_hub_proto::gitlab::LANES, now, || true)
+            .record_relay_session(&relay, None, "i", vk_hub_proto::gitlab::LANES, now, || true)
             .unwrap()
     );
     let page = get(addr, "/gitlab", Some(&operator)).await.body;

@@ -44,6 +44,21 @@ pub struct RelayCommandRow {
     /// hub leaves the command row readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<serde_json::Value>,
+    /// For an accepted command, how many reports its relay had sent by then
+    /// ([`RelayRow::reports`]); `None` under a hub that counted none, before the first counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_after: Option<u64>,
+    /// Whether a session has taken it to send: from then on the relay may have taken it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered: bool,
+    /// For an update, the `vk-gitlab` version the relay reported when it was issued
+    /// ([`super::update_delivery`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_on: Option<String>,
+    /// Whether its outcome is the hub's say, not the relay's: the relay's own answer, should it
+    /// have taken the command after all, replaces it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hub: bool,
 }
 
 impl RelayCommandRow {
@@ -65,26 +80,48 @@ impl RelayCommandRow {
             .is_some_and(|f| f == RunnerFailure::TokenLost)
     }
 
+    /// An update sent and not answered yet, whatever its expiry: the relay may have taken
+    /// it before an abort moved its expiry, and answers it when sent again.
+    fn unanswered_update(&self) -> bool {
+        self.delivered
+            && self.outcome.is_none()
+            && matches!(self.command.op, Operation::Update { .. })
+    }
+
     /// [`RelayCommandRow::live`], and an update to release `sha256`.
     pub(super) fn updates_to(&self, sha256: &str, now: u64) -> bool {
         self.live(now)
             && matches!(&self.command.op, Operation::Update { sha256: s, .. } if s == sha256)
     }
 
-    /// An update is under way if unaccepted and unexpired, or accepted and running in the
-    /// relay's last report: one it no longer reports after a restart does not block another.
-    fn updating(&self, report: Option<&Report>, now: u64) -> bool {
-        if !self.live(now) || !matches!(self.command.op, Operation::Update { .. }) {
+    /// An unanswered update remains under way until expiry, or until answered if sent.
+    /// An accepted update blocks another until a later report omits it or shows it has
+    /// stopped running, including after a restart.
+    pub(super) fn updating(&self, relay: &RelayRow, now: u64) -> bool {
+        if !matches!(self.command.op, Operation::Update { .. })
+            || !(self.live(now) || self.unanswered_update())
+        {
             return false;
         }
         match self.outcome {
-            Some(Outcome::Accepted) => report.and_then(|r| r.update.as_ref()).is_some_and(|u| {
-                u.command == self.command.id
-                    && matches!(
-                        u.phase,
-                        UpdatePhase::Draining | UpdatePhase::Downloading | UpdatePhase::Validating
-                    )
-            }),
+            // One accepted under a hub that kept no count waits for the relay's first report
+            // since.
+            Some(Outcome::Accepted) => {
+                self.accepted_after.unwrap_or(0) == relay.reports
+                    || relay
+                        .report
+                        .as_ref()
+                        .and_then(|r| r.update.as_ref())
+                        .is_some_and(|u| {
+                            u.command == self.command.id
+                                && matches!(
+                                    u.phase,
+                                    UpdatePhase::Draining
+                                        | UpdatePhase::Downloading
+                                        | UpdatePhase::Validating
+                                )
+                        })
+            }
             _ => true,
         }
     }
@@ -141,6 +178,155 @@ pub(super) fn command_range(id: &str) -> (String, String) {
     (format!("{id}/"), format!("{id}0"))
 }
 
+/// What [`expire_untaken`] did of a relay's or a registry's command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expired {
+    /// Answered or expired already: nothing.
+    Settled,
+    /// Never sent: it never will be.
+    Untaken,
+    /// Sent, and not answered yet: sent again, it is refused unless the peer took it.
+    Unanswered,
+}
+
+/// Expire an unanswered relay command now. One sent already may have been taken: it is under
+/// way until the relay answers it.
+pub(super) fn expire_untaken(txn: &redb::WriteTransaction, key: &str, now: u64) -> Result<Expired> {
+    let mut table = txn.open_table(RELAY_COMMANDS)?;
+    let Some(mut row) = table
+        .get(key)?
+        .map(|g| decode::<RelayCommandRow>(g.value()))
+        .transpose()?
+    else {
+        return Ok(Expired::Settled);
+    };
+    if row.outcome.is_some() {
+        return Ok(Expired::Settled);
+    }
+    let delivered = row.delivered;
+    if row.command.expires_at > now {
+        row.command.expires_at = now;
+        table.insert(key, encode(&row)?.as_slice())?;
+    } else if !delivered {
+        return Ok(Expired::Settled);
+    }
+    Ok(if delivered {
+        Expired::Unanswered
+    } else {
+        Expired::Untaken
+    })
+}
+
+/// Return live commands ([`RelayCommandRow::live`]) and previously sent, unanswered updates in
+/// requested order. Read and mark them sent in one write so a resend uses any expiry set
+/// by an abort. Apply [`super::update_delivery`] before sending an unanswered update.
+/// The two flags report whether any command was newly marked or any update refused.
+fn take_to_send(
+    txn: &redb::WriteTransaction,
+    id: &str,
+    session: Option<u64>,
+    ids: &[String],
+    now: u64,
+) -> Result<(Vec<Command>, bool, bool)> {
+    let running = txn
+        .open_table(RELAYS)?
+        .get(id)?
+        .map(|g| decode::<RelayRow>(g.value()))
+        .transpose()?
+        .filter(|r| super::of_session(r.inventory_session, session))
+        .and_then(|r| r.inventory)
+        .map(|i| i.version);
+    let mut table = txn.open_table(RELAY_COMMANDS)?;
+    let (mut out, mut marked, mut refused) = (Vec::new(), false, false);
+    for command in ids {
+        let key = format!("{id}/{command}");
+        let Some(mut row) = table
+            .get(key.as_str())?
+            .map(|g| decode::<RelayCommandRow>(g.value()))
+            .transpose()?
+        else {
+            continue;
+        };
+        if !(row.live(now) || row.unanswered_update()) {
+            continue;
+        }
+        if let (Operation::Update { version, .. }, None) = (&row.command.op, &row.outcome) {
+            let program = "vk-gitlab";
+            match super::update_delivery(
+                version,
+                row.issued_on.as_deref(),
+                running.as_deref(),
+                program,
+            ) {
+                super::Delivery::Send => {}
+                super::Delivery::Hold => continue,
+                super::Delivery::Withhold(reason) => {
+                    settle_by_hub(txn, id, &mut row, Outcome::Refused { reason }, now)?;
+                    table.insert(key.as_str(), encode(&row)?.as_slice())?;
+                    (marked, refused) = (true, true);
+                    continue;
+                }
+            }
+        }
+        if !row.delivered {
+            row.delivered = true;
+            table.insert(key.as_str(), encode(&row)?.as_slice())?;
+            marked = true;
+        }
+        out.push(row.command);
+    }
+    Ok((out, marked, refused))
+}
+
+/// Give relay `id`'s command `row` the hub's `outcome`, audited; the caller stores it.
+fn settle_by_hub(
+    txn: &redb::WriteTransaction,
+    id: &str,
+    row: &mut RelayCommandRow,
+    outcome: Outcome,
+    now: u64,
+) -> Result<()> {
+    let outcome = display_safe_outcome(outcome);
+    let event = format!(
+        "command {} ({}): {}",
+        row.command.id,
+        relay_operation_name(&row.command.op),
+        outcome_text(&outcome)
+    );
+    row.outcome = Some(outcome);
+    row.outcome_at = Some(now);
+    row.by_hub = true;
+    append_audit(txn, Some(id), "hub", &event, now)
+}
+
+/// Settle relay `id`'s updates sent and unanswered that its session on relay protocol `version`
+/// can neither be sent again nor answer: failed, as the hub's say. Whether any was.
+pub(super) fn settle_unanswerable(
+    txn: &redb::WriteTransaction,
+    id: &str,
+    version: u32,
+    now: u64,
+) -> Result<bool> {
+    let mut table = txn.open_table(RELAY_COMMANDS)?;
+    let (start, end) = command_range(id);
+    let mut lost = Vec::new();
+    for entry in table.range(start.as_str()..end.as_str())? {
+        let (key, value) = entry?;
+        let row = decode::<RelayCommandRow>(value.value())?;
+        if row.unanswered_update() && row.command.op.min_version() > version {
+            lost.push((key.value().to_string(), row));
+        }
+    }
+    for (key, row) in &mut lost {
+        let message = format!(
+            "lost: the relay came back on relay protocol {version}, which cannot answer it"
+        );
+        settle_by_hub(txn, id, row, Outcome::Failed { message }, now)?;
+        table.insert(key.as_str(), encode(row)?.as_slice())?;
+    }
+    Ok(!lost.is_empty())
+}
+
 /// Issue and audit a relay command in `txn`. See [`Db::issue_relay_command_with_lane`].
 pub(super) fn insert_relay_command(
     txn: &redb::WriteTransaction,
@@ -168,19 +354,24 @@ pub(super) fn insert_relay_command(
         expires_at: now.saturating_add(ttl.as_secs()),
         op: op.without_token(),
     };
+    let issued_on = match &command.op {
+        Operation::Update { .. } => relay.inventory.as_ref().map(|i| i.version.clone()),
+        _ => None,
+    };
     {
+        let awaited = super::fleet_update::awaited(txn, id)?;
         let mut table = txn.open_table(RELAY_COMMANDS)?;
         let (start, end) = command_range(id);
         table.retain_in(start.as_str()..end.as_str(), |_, value| {
-            decode::<RelayCommandRow>(value).map_or(true, |r| !r.settled_before(now, COMMAND_KEEP))
+            decode::<RelayCommandRow>(value).map_or(true, |r| {
+                awaited.contains(&r.command.id) || !r.settled_before(now, COMMAND_KEEP)
+            })
         })?;
         let mut seq = 0;
         for entry in table.range(start.as_str()..end.as_str())? {
             let row = decode::<RelayCommandRow>(entry?.1.value())?;
             seq = seq.max(row.seq.saturating_add(1));
-            if matches!(command.op, Operation::Update { .. })
-                && row.updating(relay.report.as_ref(), now)
-            {
+            if matches!(command.op, Operation::Update { .. }) && row.updating(&relay, now) {
                 bail!(
                     "relay {id} has an update in progress (command {}); wait for it to end",
                     row.command.id
@@ -198,6 +389,10 @@ pub(super) fn insert_relay_command(
             outcome_at: None,
             runner_id: None,
             lane,
+            accepted_after: None,
+            delivered: false,
+            issued_on,
+            by_hub: false,
         };
         let key = format!("{id}/{}", command.id);
         table.insert(key.as_str(), encode(&row)?.as_slice())?;
@@ -254,20 +449,49 @@ impl Db {
         issued: impl FnOnce(&Command),
     ) -> Result<Command> {
         let txn = self.db.begin_write().context("starting a write")?;
+        if matches!(op, Operation::Update { .. }) {
+            super::fleet_update::refuse_held(&txn)?;
+        }
         let command = insert_relay_command(&txn, id, op, lane, ttl, actor, now)?;
         issued(&command);
         txn.commit().context("issuing a command")?;
         Ok(command)
     }
 
-    /// Relay `id`'s commands still to deliver or finish, in issue order.
+    /// Relay `id`'s commands still to deliver or finish, and updates sent and unanswered, in
+    /// issue order.
     pub fn pending_relay_commands(&self, id: &str, now: u64) -> Result<Vec<Command>> {
         Ok(self
             .relay_commands(id)?
             .into_iter()
-            .filter(|r| r.live(now))
+            .filter(|r| r.live(now) || r.unanswered_update())
             .map(|r| r.command)
             .collect())
+    }
+
+    /// [`Db::take_relay_session_commands`] for no session the hub numbered.
+    #[cfg(test)]
+    pub fn take_relay_commands(&self, id: &str, ids: &[String], now: u64) -> Result<Vec<Command>> {
+        Ok(self.take_relay_session_commands(id, None, ids, now)?.0)
+    }
+
+    /// [`take_to_send`] in a write of its own: the commands to send, and whether any was
+    /// refused.
+    pub fn take_relay_session_commands(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        ids: &[String],
+        now: u64,
+    ) -> Result<(Vec<Command>, bool)> {
+        let txn = self.db.begin_write().context("starting a write")?;
+        let (out, marked, refused) = take_to_send(&txn, id, session, ids, now)?;
+        if marked {
+            txn.commit().context("taking commands to send")?;
+        } else {
+            txn.abort().context("ending a read")?;
+        }
+        Ok((out, refused))
     }
 
     /// Every command kept for relay `id`, oldest first.
@@ -286,9 +510,24 @@ impl Db {
     /// Store and audit relay `id`'s outcome for command `ack.id`, with an added runner's
     /// GitLab ID from its inventory and the lane asked for with it ([`add_runner_lane`]).
     /// Return `false` for duplicates, unknown commands and acknowledgements after a final
-    /// outcome, except [`RunnerFailure::TokenLost`]: the relay's ack overrides the hub's
-    /// conclusion.
+    /// outcome, except the hub's ([`RunnerFailure::TokenLost`], [`RelayCommandRow::by_hub`]):
+    /// the relay's ack overrides the hub's conclusion.
+    #[cfg(test)]
     pub fn record_relay_ack(&self, id: &str, ack: &CommandAck, now: u64) -> Result<bool> {
+        Ok(self
+            .record_relay_session_ack(id, None, ack, now)?
+            .unwrap_or(false))
+    }
+
+    /// [`Db::record_relay_ack`] of an ack sent in `session`: `None`, storing nothing, when a
+    /// newer session is recorded ([`super::of_session`]); the relay sends it again in that one.
+    pub fn record_relay_session_ack(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        ack: &CommandAck,
+        now: u64,
+    ) -> Result<Option<bool>> {
         let key = format!("{id}/{}", ack.id);
         let outcome = display_safe_outcome(ack.outcome.clone());
         let txn = self.db.begin_write().context("starting a write")?;
@@ -297,6 +536,10 @@ impl Db {
             .get(id)?
             .map(|g| decode::<RelayRow>(g.value()))
             .transpose()?;
+        if !super::of_session(relay.as_ref().and_then(|r| r.session), session) {
+            txn.abort().context("dropping a write")?;
+            return Ok(None);
+        }
         let inventory = relay.as_ref().and_then(|r| r.inventory.clone());
         let news = {
             let mut table = txn.open_table(RELAY_COMMANDS)?;
@@ -306,11 +549,15 @@ impl Db {
                 .transpose()?;
             match row {
                 Some(mut row)
-                    if (row.pending() || row.token_lost())
+                    if (row.pending() || row.token_lost() || row.by_hub)
                         && row.outcome.as_ref() != Some(&outcome) =>
                 {
                     row.outcome = Some(outcome.clone());
                     row.outcome_at = Some(now);
+                    row.by_hub = false;
+                    if outcome == Outcome::Accepted {
+                        row.accepted_after = relay.as_ref().map(|r| r.reports);
+                    }
                     if outcome == Outcome::Done
                         && matches!(row.command.op, Operation::AddRunner { .. })
                     {
@@ -324,7 +571,7 @@ impl Db {
         };
         let Some(row) = news else {
             txn.abort().context("dropping a write")?;
-            return Ok(false);
+            return Ok(Some(false));
         };
         let mut event = format!(
             "command {} ({}): {}",
@@ -339,7 +586,7 @@ impl Db {
         let bound = bound_gitlab(&txn, relay.as_ref())?;
         apply_lane(&txn, bound.as_deref(), &row, now)?;
         txn.commit().context("recording an ack")?;
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Settle what relay `id`'s session's first `report` shows the hub lost track of. An

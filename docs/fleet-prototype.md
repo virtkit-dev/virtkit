@@ -56,7 +56,7 @@ Restart and redeploy are not built.
 |---|---|---|
 | Hub recovery | Reissues its stored desired state above a newer node generation; adopts the node's applied state when it holds none | [Preserve node restrictions and resolve the recovery conflict explicitly](fleet-design.md#proposed-recovery-after-a-hub-restore) |
 | Update validation | `vk check`, an optional local validation command, then hub reconnection | [A pinned boot/exec/network/cleanup workload required for unattended rollouts](fleet-design.md#updates) |
-| Canary promotion | One canary per hardware profile, promoted once its update is done, the release reported running and the node back ready or drained | [Representative workload success and an observation window](fleet-design.md#updates) |
+| Canary promotion | One canary per hardware profile, promoted once its update is done, the release reported running and the node back ready or drained in its current session | [Representative workload success and an observation window](fleet-design.md#updates) |
 | Release trust | Signatures required by default only when keys are configured | [Pinned keys required for remote updates; explicit development opt-out](fleet-design.md#updates) |
 | Reset | Matches known executables and job paths in process arguments | [Explicit job process ownership, verified empty before scratch removal](fleet-design.md#resets) |
 | Stopping acquisition | `SIGQUIT` to a managed runner | [The runner also paused through the GitLab API](fleet-design.md#runner-concurrency) |
@@ -731,7 +731,8 @@ behave differently under one `vk`, and nothing a heartbeat moves.
 A node's update succeeds when its command is `done`, it reports the release's sha256 (its
 version, for a node that reports none), and it is back to work: `ready`, or `drained` — the
 state it was in when the update was issued, unless an operator drained or undrained it
-meanwhile. It has two windows. The drain has `--drain-timeout`, from the issue: it is the
+meanwhile. The hub waits for an offline node to reconnect and report in its current session.
+The update has two windows. The drain has `--drain-timeout`, measured from issue. This is the
 command's expiry, so a node that never takes the command refuses it as expired, and one still
 draining then calls the update off. The update proper has `--node-timeout`, from the node's
 report that its drain is over: the command carries it, and the node makes it its trial's
@@ -752,7 +753,14 @@ these, when it has been removed, when it is draining or in maintenance of its ow
 update an operator issued it before the rollout reached it is still under way, or when it has
 moved since the rollout was planned to a version at or past the release's, so the rollout never
 takes back a node updated by hand meanwhile; a node already on such a version when the rollout
-was planned is still sent the release, which its own downgrade check judges.
+was planned is still sent the release, which its own downgrade check judges. After a node reconnects,
+the hub waits for its version report before issuing an update. For a pending update with a
+recorded issue-time version, the hub also checks the version before delivery. It sends the
+update if the version is unchanged or below the release version. A later answer from the
+node overrides a refusal by the hub. Before each
+wave, the hub rechecks successful updates. It waits for offline nodes to reconnect and report.
+A different release, quarantine or removal from the hub counts as a failure. The next
+pending node of the same profile replaces a skipped canary.
 `rollout status [<id>]`, `pause`, `resume` and `abort` steer it; pausing or aborting issues
 nothing more, and updates under way finish and are still recorded. `rollout delete <id>`
 forgets an ended rollout, done or aborted, once no update it issued is under way; its audit
@@ -779,7 +787,8 @@ target once it is over: nodes on the target are not behind it. Versions are orde
 
 Afterwards the hub's rollout task, on each pass, updates one node behind the target at a time:
 one that reports an older version — joined since, skipped by the rollout, or taken back by hand
-— and is ready, connected and has no update under way, once no rollout is running, paused or
+— and is ready and connected, as it reported in its current session, and has no update under
+way, once no rollout is running, paused or
 still finishing an update it issued; the first by hostname goes first. The update is an ordinary
 one, issued as `auto-update` with the same windows and judged as a rollout judges its nodes:
 done once the node runs the release and is back. A node running a newer version is left alone;
@@ -806,6 +815,97 @@ target with their status, flagging those whose release keys refuse it and those 
 automatically. Operators can set a `MAJOR.MINOR.PATCH` `vk` target after confirmation, clear
 it, resume held updates and retry failed nodes. These operations use the command line's checks and are audited as the session's
 principal.
+
+### Updating everything
+
+`vk-hub fleet-update plan` shows the newest `MAJOR.MINOR.PATCH` version the hub holds, each
+member's version and connection status, and which members need an update. Each program that
+needs updating must have exactly one build at that version. The preview lists blockers,
+including `[hub] allow`, signing keys, relay protocols below 3, monitored-only or quarantined
+nodes, nodes whose version is not `MAJOR.MINOR.PATCH` (they refuse any other), external
+runners, the hub's `[update]` policy, and updates or rollouts already in progress.
+
+`vk-hub fleet-update start --version <X>` takes a fresh preview. Before committing the
+plan, the hub rechecks the newest version, selected builds, enrolled members and their
+versions. The saved plan includes offline members and excludes later enrollments. Each
+group must return on `X` or newer before the next starts. If a member falls behind before
+its turn and the plan has no release for it, the plan pauses.
+
+- The hub records an attempt ID before requesting its own update through `vk-hub update`'s
+  mechanism. After a restart it can retry the same ID. The updated hub must pass its trial,
+  install the release and run exactly `X`. After rollback, a plan-aware hub pauses the plan on
+  its next step.
+- GitLab relays, then registries, receive the same commands as `relays update` and `registries
+  update`, one peer at a time. The hub commits each command with the plan. After completion,
+  the hub needs a heartbeat from the peer's current session dated after command completion.
+  Resume preserves that cutoff, even for a command that completes after the plan gave up on
+  it. Peers already current need a heartbeat after their phase
+  started. At exactly `X`, a registry that started behind must report the assigned release's
+  digest if it reports a digest at all. A relay must have no newly unhealthy runners.
+- The node phase uses a rollout with one canary per hardware profile, then one node at a
+  time. A canary skipped when its turn comes is replaced by the next node of its profile. A
+  node on `X` or newer is never sent the release. A skipped node must be back on `X` or newer
+  before the plan can finish.
+- Before delivering an update, the hub waits for the current session's inventory. It sends
+  the update if the version is below `X`, or unchanged since the command was issued. Otherwise
+  it refuses delivery. A command with no issue-time version, from an older hub or issued before
+  the peer reported one, is sent only below `X`. A relay that returns on a protocol too old to acknowledge
+  an unanswered update has that update marked lost.
+- After a peer reconnects, verification waits for its current session's inventory and report.
+  Monitored-only nodes need only inventory. Relays and registries also need a heartbeat from
+  that session. The hub discards inventory, reports and command acknowledgments from
+  superseded peer sessions.
+
+Before advancing, the hub rechecks every member of the current phase. Removal pauses the plan.
+A member that goes offline, falls behind `X`, fails its build check or becomes unhealthy must
+qualify again. For a pending relay or registry, or a node already on `X` or newer, the wait
+starts when its turn begins. The limit is a day while offline or ten minutes while connected
+on `X` or newer and unhealthy. For an updated node or one awaiting dispatch in the current wave, the hub times the
+continuous wait for a current-session report, and for an updated node to be ready or
+drained again. The limit is ten minutes while connected or, for an updated node, a day while
+offline. For an updated node, reconnecting does not restart
+the clock. A refused or failed command pauses the plan. A relay or
+registry command also pauses it if unfinished after half an hour or if the peer is still
+unhealthy ten minutes after completion. No member is judged late in the first two minutes
+after the hub starts, while its peers reconnect.
+
+`vk-hub fleet-update` shows the plan holding updates, or else the latest, member by member;
+past the reply size limit it keeps failed members, then updating, then pending ones, and counts the rest.
+`fleet-update list` shows one line per plan up to the reply size limit.
+`fleet-update pause`, `resume` and `abort` also steer the plan's node rollout. By default they select the same plan. Resume
+adopts unfinished commands and retries failed members. Failed nodes get a new rollout
+after the current one ends. Abort stops dispatch, expires the relay and registry commands not
+yet taken, and leaves installed updates in place.
+Once pause or abort returns, a pending hub update can start only if the plan runs again.
+
+Running and paused plans hold updates. After abort, the plan keeps the hold while an update
+it issued may still run, even after a timeout. It retains the node rollout until it records
+the outcome of each in-flight node update. A delivered relay or registry command keeps the
+hold while it awaits an answer. If the peer sends no heartbeat, inventory, report or answer
+for more than half an hour, the plan releases that command's hold even if the peer stays
+connected or reconnects.
+An unaccepted command then expires. A command a plan still waits for is kept however long
+ago it expired. For manual `relays update` and `registries update`, an
+accepted command still blocks another update of that peer until it finishes or a later
+report shows it is no longer running.
+The hold blocks new update commands, rollouts, setting, clearing or retrying the target,
+removal of pinned releases and the start of another plan, and defers automatic node updates.
+An outstanding update blocks the start. After more than half an hour without a heartbeat,
+inventory, report or command answer from the peer, the hub disregards accepted updates and unanswered updates sent to a relay
+or registry. For relay and registry
+commands accepted before the hub counted reports, the first report establishes whether the
+update is still running. The audit log records plan steps and outcomes under `fleet update <id>`.
+A running or paused plan retains its node rollout.
+
+The hub shows a newer plan format as paused and blocks new update commands, rollouts and
+target changes. It protects the rollout ID and release digests it can read from every such
+plan, since it cannot tell which of them still hold.
+Only a hub that supports the format can advance, pause, resume or abort the plan.
+
+Abort the plan before manually downgrading to a hub without fleet-update support. Such a
+hub ignores the plan and allows manual updates, rollouts, target changes and automatic
+node updates. When a compatible hub opens the database again, it resumes any running plan
+using the members' current state.
 
 ## CI tools
 

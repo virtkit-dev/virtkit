@@ -148,6 +148,9 @@ pub struct Hub {
     releases: Option<std::path::PathBuf>,
     /// Held by a release's add or remove, from its file to its row.
     releases_lock: Mutex<()>,
+    /// Held while a fleet update is paused, resumed or aborted, and while it asks the hub to
+    /// update itself ([`Hub::fleet_control`]).
+    fleet_control: Mutex<()>,
     /// Where tools definitions are kept; `None` for a hub that holds none.
     tools: Option<std::path::PathBuf>,
     /// Held by a tools definition's add or remove, from its file to its row.
@@ -273,6 +276,7 @@ impl Hub {
             node_release_keys: Vec::new(),
             releases: None,
             releases_lock: Mutex::new(()),
+            fleet_control: Mutex::new(()),
             tools: None,
             tools_lock: Mutex::new(()),
             fetches: crate::fetch::Fetches::new(None),
@@ -594,6 +598,15 @@ impl Hub {
         self.releases
             .as_deref()
             .context("this hub keeps no releases")
+    }
+
+    /// An operator's pause, resume or abort of a fleet update, or its request that the hub
+    /// update itself, one at a time: once a pause or an abort returns, no hub update it did not
+    /// see under way starts. Poisoning is ignored, as for [`Hub::releases_lock`].
+    pub(crate) fn fleet_control(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.fleet_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// One release add or remove at a time. A panic while it was held left nothing it guards
@@ -937,6 +950,18 @@ impl Hub {
         self.live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl crate::store::Sessions for Hub {
+    fn connected(&self, id: &str) -> bool {
+        self.reach(id) == Reach::Connected
+    }
+
+    fn current(&self, id: &str, recorded: Option<u64>) -> bool {
+        self.lock_live()
+            .get(id)
+            .is_some_and(|l| Some(l.session) == recorded && l.last_heard.elapsed() <= self.quiet)
     }
 }
 

@@ -54,12 +54,26 @@ pub struct RegistryRow {
     pub protocol: Option<u32>,
     #[serde(default)]
     pub last_seen: Option<u64>,
+    /// When it last sent an inventory, a heartbeat or a report: unlike `last_seen`, not
+    /// refreshed by a handshake alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_at: Option<u64>,
     #[serde(default)]
     pub inventory: Option<Inventory>,
     #[serde(default)]
     pub heartbeat: Option<Heartbeat>,
     #[serde(default)]
     pub heartbeat_at: Option<u64>,
+    /// The hub's ID of the registry's latest session, and of the sessions its heartbeat, its
+    /// inventory and its report came from ([`super::Sessions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_session: Option<u64>,
     #[serde(default)]
     pub usage: Option<Usage>,
     /// Whether `usage` keeps every valid name whole, as hubs since deletes store it. Older
@@ -69,6 +83,10 @@ pub struct RegistryRow {
     pub usage_names_whole: bool,
     #[serde(default)]
     pub report: Option<Report>,
+    /// How many reports it has sent: tells a report sent after a command's acceptance from
+    /// one sent before.
+    #[serde(default)]
+    pub reports: u64,
     /// What the hub wants of it; `None` until an operator sets anything.
     #[serde(default)]
     pub desired: Option<DesiredState>,
@@ -159,6 +177,21 @@ pub struct RegistryCommandRow {
     /// What a delete removed, as the registry first reported it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted: Option<DeleteRun>,
+    /// For an accepted command, how many reports its registry had sent by then
+    /// ([`RegistryRow::reports`]); `None` under a hub that counted none, before the first counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_after: Option<u64>,
+    /// Whether a session has taken it to send: from then on the registry may have taken it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered: bool,
+    /// For an update, the `vk-registry` version the registry reported when it was issued
+    /// ([`super::update_delivery`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_on: Option<String>,
+    /// Whether its outcome is the hub's say, not the registry's: the registry's own answer,
+    /// should it have taken the command after all, replaces it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hub: bool,
 }
 
 impl RegistryCommandRow {
@@ -177,27 +210,48 @@ impl RegistryCommandRow {
         self.pending() && (self.outcome.is_some() || self.command.expires_at > now)
     }
 
+    /// An update sent and not answered yet, whatever its expiry: the registry may have taken
+    /// it before an abort moved its expiry, and answers it when sent again.
+    fn unanswered_update(&self) -> bool {
+        self.delivered
+            && self.outcome.is_none()
+            && matches!(self.command.op, Operation::Update { .. })
+    }
+
     /// [`RegistryCommandRow::live`], and an update to release `sha256`.
     pub(super) fn updates_to(&self, sha256: &str, now: u64) -> bool {
         self.live(now)
             && matches!(&self.command.op, Operation::Update { sha256: s, .. } if s == sha256)
     }
 
-    /// An update is under way if unaccepted and unexpired, or accepted and running in the
-    /// registry's last report. An accepted update no longer reported running after a restart
-    /// or lost tracking does not block another update.
-    fn updating(&self, report: Option<&Report>, now: u64) -> bool {
-        if !matches!(self.command.op, Operation::Update { .. }) || !self.live(now) {
+    /// An unanswered update remains under way until expiry, or until answered if sent.
+    /// An accepted update blocks another until a later report omits it or shows it has
+    /// stopped running, including after a restart.
+    pub(super) fn updating(&self, registry: &RegistryRow, now: u64) -> bool {
+        if !matches!(self.command.op, Operation::Update { .. })
+            || !(self.live(now) || self.unanswered_update())
+        {
             return false;
         }
         match self.outcome {
-            Some(Outcome::Accepted) => report.and_then(|r| r.update.as_ref()).is_some_and(|u| {
-                u.command == self.command.id
-                    && matches!(
-                        u.phase,
-                        UpdatePhase::Draining | UpdatePhase::Downloading | UpdatePhase::Validating
-                    )
-            }),
+            // One accepted under a hub that kept no count waits for the registry's first
+            // report since.
+            Some(Outcome::Accepted) => {
+                self.accepted_after.unwrap_or(0) == registry.reports
+                    || registry
+                        .report
+                        .as_ref()
+                        .and_then(|r| r.update.as_ref())
+                        .is_some_and(|u| {
+                            u.command == self.command.id
+                                && matches!(
+                                    u.phase,
+                                    UpdatePhase::Draining
+                                        | UpdatePhase::Downloading
+                                        | UpdatePhase::Validating
+                                )
+                        })
+            }
             _ => true,
         }
     }
@@ -284,6 +338,9 @@ pub enum AckStored {
     Already,
     /// The hub keeps no such command: never issued, or aged out of the history.
     Unknown,
+    /// Sent in a session superseded since, and not stored: the registry sends it again in its
+    /// current one.
+    Superseded,
 }
 
 /// What a registry's session writes.
@@ -297,6 +354,113 @@ pub enum RegistryWrite {
 /// `(start, end)` of registry `id`'s commands' keys.
 fn command_range(id: &str) -> (String, String) {
     (format!("{id}/"), format!("{id}0"))
+}
+
+/// Expire an unanswered registry command now. One sent already may have been taken: it is under
+/// way until the registry answers it.
+pub(super) fn expire_untaken(
+    txn: &redb::WriteTransaction,
+    key: &str,
+    now: u64,
+) -> Result<super::relay_commands::Expired> {
+    use super::relay_commands::Expired;
+    let mut table = txn.open_table(REGISTRY_COMMANDS)?;
+    let Some(mut row) = table
+        .get(key)?
+        .map(|g| decode::<RegistryCommandRow>(g.value()))
+        .transpose()?
+    else {
+        return Ok(Expired::Settled);
+    };
+    if row.outcome.is_some() {
+        return Ok(Expired::Settled);
+    }
+    let delivered = row.delivered;
+    if row.command.expires_at > now {
+        row.command.expires_at = now;
+        table.insert(key, encode(&row)?.as_slice())?;
+    } else if !delivered {
+        return Ok(Expired::Settled);
+    }
+    Ok(if delivered {
+        Expired::Unanswered
+    } else {
+        Expired::Untaken
+    })
+}
+
+/// Return live commands ([`RegistryCommandRow::live`]) and previously sent, unanswered updates in
+/// requested order. Read and mark them sent in one write so a resend uses any expiry set
+/// by an abort. Apply [`super::update_delivery`] before sending an unanswered update.
+/// The two flags report whether any command was newly marked or any update refused.
+fn take_to_send(
+    txn: &redb::WriteTransaction,
+    id: &str,
+    session: Option<u64>,
+    ids: &[String],
+    now: u64,
+) -> Result<(Vec<Command>, bool, bool)> {
+    let running = txn
+        .open_table(REGISTRIES)?
+        .get(id)?
+        .map(|g| decode::<RegistryRow>(g.value()))
+        .transpose()?
+        .filter(|r| super::of_session(r.inventory_session, session))
+        .and_then(|r| r.inventory)
+        .map(|i| i.version);
+    let (mut out, mut marked, mut refused) = (Vec::new(), false, false);
+    for command in ids {
+        let key = format!("{id}/{command}");
+        for table in [REGISTRY_COMMANDS, REGISTRY_DELETES] {
+            let mut table = txn.open_table(table)?;
+            let Some(mut row) = table
+                .get(key.as_str())?
+                .map(|g| decode::<RegistryCommandRow>(g.value()))
+                .transpose()?
+            else {
+                continue;
+            };
+            if !((row.live(now) || row.unanswered_update()) && row.redeliverable()) {
+                break;
+            }
+            if let (Operation::Update { version, .. }, None) = (&row.command.op, &row.outcome) {
+                let program = "vk-registry";
+                match super::update_delivery(
+                    version,
+                    row.issued_on.as_deref(),
+                    running.as_deref(),
+                    program,
+                ) {
+                    super::Delivery::Send => {}
+                    super::Delivery::Hold => break,
+                    super::Delivery::Withhold(reason) => {
+                        let outcome = display_safe_outcome(Outcome::Refused { reason });
+                        let event = format!(
+                            "command {} ({}): {}",
+                            row.command.id,
+                            operation_name(&row.command.op),
+                            outcome_text(&outcome)
+                        );
+                        row.outcome = Some(outcome);
+                        row.outcome_at = Some(now);
+                        row.by_hub = true;
+                        table.insert(key.as_str(), encode(&row)?.as_slice())?;
+                        append_audit(txn, Some(id), "hub", &event, now)?;
+                        (marked, refused) = (true, true);
+                        break;
+                    }
+                }
+            }
+            if !row.delivered {
+                row.delivered = true;
+                table.insert(key.as_str(), encode(&row)?.as_slice())?;
+                marked = true;
+            }
+            out.push(row.command);
+            break;
+        }
+    }
+    Ok((out, marked, refused))
 }
 
 /// [`Db::issue_registry_command`] inside `txn`.
@@ -321,21 +485,25 @@ pub(super) fn insert_registry_command(
         expires_at: now.saturating_add(ttl.as_secs()),
         op,
     };
+    let issued_on = match &command.op {
+        Operation::Update { .. } => registry.inventory.as_ref().map(|i| i.version.clone()),
+        _ => None,
+    };
     {
         let (start, end) = command_range(id);
         let mut seq = 0;
+        let awaited = super::fleet_update::awaited(txn, id)?;
         for table in [REGISTRY_COMMANDS, REGISTRY_DELETES] {
             let mut table = txn.open_table(table)?;
             table.retain_in(start.as_str()..end.as_str(), |_, value| {
-                decode::<RegistryCommandRow>(value)
-                    .map_or(true, |r| !r.settled_before(now, COMMAND_KEEP))
+                decode::<RegistryCommandRow>(value).map_or(true, |r| {
+                    awaited.contains(&r.command.id) || !r.settled_before(now, COMMAND_KEEP)
+                })
             })?;
             for entry in table.range(start.as_str()..end.as_str())? {
                 let row = decode::<RegistryCommandRow>(entry?.1.value())?;
                 seq = seq.max(row.seq.saturating_add(1));
-                if matches!(command.op, Operation::Update { .. })
-                    && row.updating(registry.report.as_ref(), now)
-                {
+                if matches!(command.op, Operation::Update { .. }) && row.updating(&registry, now) {
                     bail!(
                         "registry {id} has an update in progress (command {}); wait for it \
                          to end",
@@ -351,6 +519,10 @@ pub(super) fn insert_registry_command(
             outcome: None,
             outcome_at: None,
             deleted: None,
+            accepted_after: None,
+            delivered: false,
+            issued_on,
+            by_hub: false,
         };
         let key = format!("{id}/{}", command.id);
         txn.open_table(commands_table(&command.op))?
@@ -524,11 +696,12 @@ impl Db {
         Ok(removed)
     }
 
-    /// Record an authenticated session's `incarnation` and protocol `version` if `current`
+    /// Record the hub's `session`, with its `incarnation` and protocol `version`, if `current`
     /// holds inside the write; whether it was recorded.
     pub fn record_registry_session(
         &self,
         id: &str,
+        session: Option<u64>,
         incarnation: &str,
         version: u32,
         now: u64,
@@ -537,6 +710,7 @@ impl Db {
         self.update_registry(now, id, Durability::Immediate, |row| {
             let current = current();
             if current {
+                row.session = session;
                 row.incarnation = Some(incarnation.to_string());
                 row.protocol = Some(version);
                 row.last_seen = Some(now);
@@ -554,12 +728,49 @@ impl Db {
         })
     }
 
+    /// Change registry `id`'s update command `command` as `change` does, as an older hub might
+    /// have left it.
+    #[cfg(test)]
+    pub fn edit_registry_command(
+        &self,
+        id: &str,
+        command: &str,
+        change: impl FnOnce(&mut RegistryCommandRow),
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(REGISTRY_COMMANDS)?;
+            let key = format!("{id}/{command}");
+            let mut row = decode::<RegistryCommandRow>(
+                table.get(key.as_str())?.context("no such command")?.value(),
+            )?;
+            change(&mut row);
+            table.insert(key.as_str(), encode(&row)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Store what a registry's session reported, which the session made display-safe on
     /// receipt. A heartbeat is made durable only as a node's is (see
     /// [`Db::heartbeat_syncs`]): losing the last few in a crash costs nothing. Store counts
     /// and non-dry GC runs are committed on receipt. The row keeps the count ranked latest
     /// at receipt by [`super::registry_history::rank_ms`].
+    #[cfg(test)]
     pub fn record_registry(&self, id: &str, write: RegistryWrite, now: u64) -> Result<()> {
+        self.record_registry_from_session(id, write, now, None)
+            .map(drop)
+    }
+
+    /// [`Db::record_registry`] of what `session` sent, stored tagged with it unless a newer
+    /// session is recorded ([`super::of_session`]); whether it was stored.
+    pub fn record_registry_from_session(
+        &self,
+        id: &str,
+        write: RegistryWrite,
+        now: u64,
+        session: Option<u64>,
+    ) -> Result<bool> {
         let deletes = match &write {
             RegistryWrite::Report(r) => Some(r.deletes.clone()),
             _ => None,
@@ -568,8 +779,13 @@ impl Db {
             RegistryWrite::Heartbeat(_) if !self.heartbeat_syncs(now) => Durability::None,
             _ => Durability::Immediate,
         };
-        self.update_registry_in(now, id, durability, |txn, row| {
+        let stored = self.update_registry_in(now, id, durability, |txn, row| {
+            if !super::of_session(row.session, session) {
+                return Ok((false, Vec::new()));
+            }
+            let session = session.or(row.session);
             row.last_seen = Some(now);
+            row.heard_at = Some(now);
             let mut events = Vec::new();
             match write {
                 RegistryWrite::Inventory(inventory) => {
@@ -608,10 +824,12 @@ impl Db {
                     }
                     row.hostname.clone_from(&inventory.hostname);
                     row.inventory = Some(inventory);
+                    row.inventory_session = session;
                 }
                 RegistryWrite::Heartbeat(heartbeat) => {
                     row.heartbeat = Some(heartbeat);
                     row.heartbeat_at = Some(now);
+                    row.heartbeat_session = session;
                 }
                 RegistryWrite::Usage(usage) => {
                     registry_history::record_count(txn, id, &usage, now)?;
@@ -626,14 +844,19 @@ impl Db {
                 RegistryWrite::Report(report) => {
                     registry_history::record_report(txn, id, &report, now)?;
                     row.report = Some(report);
+                    row.report_session = session;
+                    row.reports = row.reports.wrapping_add(1);
                 }
             }
-            Ok(((), events))
+            Ok((true, events))
         })?;
+        if !stored {
+            return Ok(false);
+        }
         if let Some(runs) = deletes {
             self.record_registry_deletes(id, &runs)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Keep what each of registry `id`'s deletes removed on its command, as first reported,
@@ -878,19 +1101,53 @@ impl Db {
         now: u64,
     ) -> Result<Command> {
         let txn = self.db.begin_write().context("starting a write")?;
+        if matches!(op, Operation::Update { .. }) {
+            super::fleet_update::refuse_held(&txn)?;
+        }
         let command = insert_registry_command(&txn, id, op, ttl, actor, now)?;
         txn.commit().context("issuing a command")?;
         Ok(command)
     }
 
-    /// Live commands in issue order, excluding deletes the registry has acknowledged.
+    /// Live commands in issue order, and updates sent and unanswered, excluding deletes the
+    /// registry has acknowledged.
     pub fn pending_registry_commands(&self, id: &str, now: u64) -> Result<Vec<Command>> {
         Ok(self
             .registry_commands(id)?
             .into_iter()
-            .filter(|r| r.live(now) && r.redeliverable())
+            .filter(|r| (r.live(now) || r.unanswered_update()) && r.redeliverable())
             .map(|r| r.command)
             .collect())
+    }
+
+    /// [`Db::take_registry_session_commands`] for no session the hub numbered.
+    #[cfg(test)]
+    pub fn take_registry_commands(
+        &self,
+        id: &str,
+        ids: &[String],
+        now: u64,
+    ) -> Result<Vec<Command>> {
+        Ok(self.take_registry_session_commands(id, None, ids, now)?.0)
+    }
+
+    /// [`take_to_send`] in a write of its own: the commands to send, and whether any was
+    /// refused.
+    pub fn take_registry_session_commands(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        ids: &[String],
+        now: u64,
+    ) -> Result<(Vec<Command>, bool)> {
+        let txn = self.db.begin_write().context("starting a write")?;
+        let (out, marked, refused) = take_to_send(&txn, id, session, ids, now)?;
+        if marked {
+            txn.commit().context("taking commands to send")?;
+        } else {
+            txn.abort().context("ending a read")?;
+        }
+        Ok((out, refused))
     }
 
     /// Every command kept for registry `id`, oldest first.
@@ -908,11 +1165,34 @@ impl Db {
         Ok(rows)
     }
 
-    /// Store and audit registry `id`'s outcome for command `ack.id`.
+    /// [`Db::record_registry_session_ack`] of no session the hub numbered.
+    #[cfg(test)]
     pub fn record_registry_ack(&self, id: &str, ack: &CommandAck, now: u64) -> Result<AckStored> {
+        self.record_registry_session_ack(id, None, ack, now)
+    }
+
+    /// Store and audit registry `id`'s outcome for command `ack.id`, sent in `session`, unless
+    /// a newer session is recorded ([`super::of_session`]).
+    pub fn record_registry_session_ack(
+        &self,
+        id: &str,
+        session: Option<u64>,
+        ack: &CommandAck,
+        now: u64,
+    ) -> Result<AckStored> {
         let key = format!("{id}/{}", ack.id);
         let outcome = display_safe_outcome(ack.outcome.clone());
         let txn = self.db.begin_write().context("starting a write")?;
+        let registry = txn
+            .open_table(REGISTRIES)?
+            .get(id)?
+            .map(|g| decode::<RegistryRow>(g.value()))
+            .transpose()?;
+        if !super::of_session(registry.as_ref().and_then(|r| r.session), session) {
+            txn.abort().context("dropping a write")?;
+            return Ok(AckStored::Superseded);
+        }
+        let reports = registry.map(|r| r.reports);
         let (mut news, mut known) = (None, false);
         for table in [REGISTRY_COMMANDS, REGISTRY_DELETES] {
             let mut table = txn.open_table(table)?;
@@ -921,9 +1201,16 @@ impl Db {
                 .map(|g| decode::<RegistryCommandRow>(g.value()))
                 .transpose()?;
             news = match row {
-                Some(mut row) if row.pending() && row.outcome.as_ref() != Some(&outcome) => {
+                // A final outcome stays, unless the hub's.
+                Some(mut row)
+                    if (row.pending() || row.by_hub) && row.outcome.as_ref() != Some(&outcome) =>
+                {
                     row.outcome = Some(outcome.clone());
                     row.outcome_at = Some(now);
+                    row.by_hub = false;
+                    if outcome == Outcome::Accepted {
+                        row.accepted_after = reports;
+                    }
                     table.insert(key.as_str(), encode(&row)?.as_slice())?;
                     Some(row.command)
                 }

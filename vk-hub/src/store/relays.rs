@@ -33,6 +33,10 @@ pub struct RelayRow {
     pub protocol: Option<u32>,
     #[serde(default)]
     pub last_seen: Option<u64>,
+    /// When it last sent an inventory, a heartbeat or a report: unlike `last_seen`, not
+    /// refreshed by a handshake alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_at: Option<u64>,
     #[serde(default)]
     pub inventory: Option<Inventory>,
     #[serde(default)]
@@ -44,6 +48,18 @@ pub struct RelayRow {
     pub heartbeat_session: Option<u64>,
     #[serde(default)]
     pub report: Option<Report>,
+    /// The hub's ID of the relay's latest session, and of the sessions its inventory and its
+    /// report came from ([`super::Sessions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_session: Option<u64>,
+    /// How many reports it has sent: tells a report sent after a command's acceptance from
+    /// one sent before.
+    #[serde(default)]
+    pub reports: u64,
     /// The URL of the GitLab server it is bound to, as [`normalize_gitlab_url`] writes it,
     /// and since when: from its first inventory on.
     #[serde(default)]
@@ -338,29 +354,41 @@ impl Db {
         Ok(removed)
     }
 
-    /// Record an authenticated session's `incarnation` and protocol `version` if `current`
-    /// holds inside the write; whether it was recorded.
+    /// Record the hub's `session`, with its `incarnation` and protocol `version`, if `current`
+    /// holds inside the write; whether it was recorded. An update sent and unanswered that a
+    /// session on `version` can neither be sent again nor answer is settled in the same write
+    /// ([`super::relay_commands::settle_unanswerable`]).
     pub fn record_relay_session(
         &self,
         id: &str,
+        session: Option<u64>,
         incarnation: &str,
         version: u32,
         now: u64,
         current: impl FnOnce() -> bool,
     ) -> Result<bool> {
-        let recorded = self.update_relay(now, id, Durability::Immediate, |row| {
+        let txn = self.db.begin_write().context("starting a write")?;
+        {
+            let mut table = txn.open_table(RELAYS)?;
+            let mut row = match table.get(id)? {
+                Some(g) => decode::<RelayRow>(g.value())?,
+                None => return Err(NotEnrolled(id.to_string()).into()),
+            };
             if !current() {
-                return Ok(None);
+                return Ok(false);
             }
+            row.session = session;
             row.incarnation = Some(incarnation.to_string());
             row.protocol = Some(version);
             row.last_seen = Some(now);
             row.heartbeat = None;
             row.heartbeat_at = None;
             row.heartbeat_session = None;
-            Ok(Some(((), Vec::new())))
-        })?;
-        Ok(recorded.is_some())
+            table.insert(id, encode(&row)?.as_slice())?;
+        }
+        super::relay_commands::settle_unanswerable(&txn, id, version, now)?;
+        txn.commit().context("recording a relay's session")?;
+        Ok(true)
     }
 
     /// [`Db::record_relay_from_session`] outside any session.
@@ -370,8 +398,9 @@ impl Db {
             .map(drop)
     }
 
-    /// Store the relay's display-safe write if `current` holds inside the write; return
-    /// whether it was stored. Superseded writes are no-ops; heartbeats carry `session`.
+    /// Store the relay's display-safe write from `session` if `current` holds inside the write
+    /// and no newer session is recorded ([`super::of_session`]); return whether it was stored.
+    /// Superseded writes are no-ops; what is stored is tagged with `session`.
     /// The first inventory binds the relay to its server. The caller must check that
     /// [`normalize_gitlab_url`] accepts its URL. Heartbeats use the same durability policy
     /// as node heartbeats (see [`Db::heartbeat_syncs`]).
@@ -388,10 +417,12 @@ impl Db {
             _ => Durability::Immediate,
         };
         let stored = self.update_relay(now, id, durability, |row| {
-            if !current() {
+            if !current() || !super::of_session(row.session, session) {
                 return Ok(None);
             }
+            let session = session.or(row.session);
             row.last_seen = Some(now);
+            row.heard_at = Some(now);
             let mut events = Vec::new();
             match write {
                 RelayWrite::Inventory(inventory) => {
@@ -426,13 +457,18 @@ impl Db {
                     }
                     row.hostname.clone_from(&inventory.hostname);
                     row.inventory = Some(inventory);
+                    row.inventory_session = session;
                 }
                 RelayWrite::Heartbeat(heartbeat) => {
                     row.heartbeat = Some(heartbeat);
                     row.heartbeat_at = Some(now);
                     row.heartbeat_session = session;
                 }
-                RelayWrite::Report(report) => row.report = Some(report),
+                RelayWrite::Report(report) => {
+                    row.report = Some(report);
+                    row.report_session = session;
+                    row.reports = row.reports.wrapping_add(1);
+                }
             }
             Ok(Some(((), events)))
         })?;
@@ -703,6 +739,10 @@ mod tests {
                 ..Heartbeat::default()
             })
         };
+        assert!(
+            db.record_relay_session(&id, Some(7), "i", 2, 1, || true)
+                .unwrap()
+        );
         let before = db.relay(&id).unwrap().unwrap();
         assert!(
             !db.record_relay_from_session(&id, heartbeat(), 2, Some(7), || false)
@@ -717,11 +757,19 @@ mod tests {
         assert_eq!(row.heartbeat_session, Some(7));
         assert_eq!(row.heartbeat_at, Some(3));
         assert!(row.heartbeat.is_some());
-        assert!(db.record_relay_session(&id, "i", 2, 4, || true).unwrap());
+        assert!(
+            db.record_relay_session(&id, Some(8), "i", 2, 4, || true)
+                .unwrap()
+        );
         let row = db.relay(&id).unwrap().unwrap();
         assert_eq!(
             (row.heartbeat, row.heartbeat_at, row.heartbeat_session),
             (None, None, None)
+        );
+        // The superseded session stores nothing more.
+        assert!(
+            !db.record_relay_from_session(&id, heartbeat(), 5, Some(7), || true)
+                .unwrap()
         );
     }
 }

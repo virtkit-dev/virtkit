@@ -463,7 +463,6 @@ pub fn check(hub: &Hub, release: &Release) -> Result<()> {
     if update.under_way() {
         bail!("an update of the hub is under way already");
     }
-    let own = env!("CARGO_PKG_VERSION");
     let file = crate::releases::path(hub.releases_dir()?, &release.sha256);
     if !takes_over(&file)? {
         bail!(
@@ -472,6 +471,17 @@ pub fn check(hub: &Hub, release: &Release) -> Result<()> {
             release.row.version
         );
     }
+    check_policy(hub, release)
+}
+
+/// [`check`] short of reading the release and of an update under way: what `[update]` and
+/// the hub's version say of `release`, a `vk-hub` release.
+pub fn check_policy(hub: &Hub, release: &Release) -> Result<()> {
+    let update = self_update(hub)?;
+    if !update.allowed() {
+        bail!("the hub's [update] allow is not set: it does not update itself");
+    }
+    let own = env!("CARGO_PKG_VERSION");
     let outcome = trial::check::<State>(
         &Asked {
             version: &release.row.version,
@@ -646,7 +656,28 @@ pub fn exec_on_start(
 pub fn start(hub: &Arc<Hub>, actor: &str, release: &str) -> Result<String> {
     let held = hub.releases_lock();
     let release = hub.db.resolve_release(release)?;
-    begin(hub, actor, &release, held)
+    begin(hub, actor, &release, held, None)
+}
+
+/// Start the hub update under the attempt ID saved by the fleet plan. A retry returns
+/// immediately if this is still the hub's last recorded attempt.
+pub fn start_for_plan(hub: &Arc<Hub>, actor: &str, sha256: &str, attempt: &str) -> Result<()> {
+    if self_update(hub)?
+        .state()
+        .last
+        .is_some_and(|l| l.id == attempt)
+    {
+        return Ok(());
+    }
+    let held = hub.releases_lock();
+    let Some(row) = hub.db.release(sha256)? else {
+        bail!("there is no release {}", crate::store::short(sha256));
+    };
+    let release = Release {
+        sha256: sha256.to_string(),
+        row,
+    };
+    begin(hub, actor, &release, held, Some(attempt)).map(drop)
 }
 
 /// [`start`] with `shown`, the release an operator confirmed while the hub ran `running`:
@@ -667,20 +698,39 @@ pub fn start_as_shown(
     if running != Some(env!("CARGO_PKG_VERSION")) {
         bail!("the hub's version changed since it was shown; look again");
     }
-    begin(hub, actor, shown, held)
+    begin(hub, actor, shown, held, None)
 }
 
-/// Start updating to `release`, the releases lock `held` until its file is copied.
+/// Start updating to `release`, the releases lock `held` until its file is copied: under
+/// `attempt`, a fleet update's, or a new ID, refused while a fleet update holds updates.
 fn begin(
     hub: &Arc<Hub>,
     actor: &str,
     release: &Release,
     held: std::sync::MutexGuard<'_, ()>,
+    attempt: Option<&str>,
 ) -> Result<String> {
     check(hub, release)?;
     let update = self_update(hub)?.clone();
     if update.busy.swap(true, Ordering::SeqCst) {
         bail!("an update of the hub is under way already");
+    }
+    // Set busy before checking the plan. A fleet update checks busy inside its write transaction.
+    if attempt.is_none() {
+        let held = hub.db.fleet_update_holding().and_then(|held| match held {
+            Some((id, row)) => Err(anyhow!(
+                "fleet update {} to {} is {}, and updates the hub itself; abort it, or let it \
+                 finish, first",
+                crate::rollout::short_id(&id),
+                row.version,
+                row.state.name()
+            )),
+            None => Ok(()),
+        });
+        if let Err(e) = held {
+            update.busy.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
     }
     if let Err(e) = hub.handover.hold_long_calls() {
         update.busy.store(false, Ordering::SeqCst);
@@ -690,9 +740,14 @@ fn begin(
     let mut recorded = None;
     let mut held = Some(held);
     let started = (|| -> Result<(String, Trial, vk_peer::update::Binary)> {
-        let mut id = [0u8; 16];
-        vk_peer::fill_random(&mut id)?;
-        let id = vk_hub_proto::to_hex(&id);
+        let id = match attempt {
+            Some(id) => id.to_string(),
+            None => {
+                let mut id = [0u8; 16];
+                vk_peer::fill_random(&mut id)?;
+                vk_hub_proto::to_hex(&id)
+            }
+        };
         let now = crate::now_secs();
         update.change(|s| {
             s.last = Some(Requested {

@@ -1,7 +1,10 @@
 //! Rollouts: one release to many nodes, a wave at a time — one canary per hardware profile
 //! first when asked, then batches — each wave's nodes updated and back where they were before
-//! the next wave starts. A failure pauses the rollout for an operator to look at; past
-//! `max_failures` it aborts it instead.
+//! the next wave starts. Before each wave, recheck successful updates. Wait for each node to
+//! report the release and return to ready or drained in its current session. A different
+//! release, quarantine or removal from the hub counts as a failure. The next pending node of
+//! the same profile replaces a skipped canary. A failure pauses the rollout for review.
+//! Exceeding `max_failures` aborts it.
 //!
 //! A rollout is a row in the hub's database, and [`step`] is a pure function of that row and
 //! what the database says of its nodes: the hub's [`drive`] task applies it inside one write
@@ -28,7 +31,10 @@
 //! monitored only: it takes no command, so a rollout skips it rather than wait on it. A node
 //! that has moved since the rollout was planned to the release's version or past it, updated by
 //! hand meanwhile, is skipped when its wave comes rather than sent a release it would refuse,
-//! or be taken back by.
+//! or be taken back by. One back in session is issued its update only once that session has
+//! reported what it runs; one offline is issued it on what it last reported, and the hub
+//! refuses it, unsent, should the node return on another version not older than the release's
+//! ([`crate::store::Db::deliverable_commands`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -287,6 +293,11 @@ pub struct Facts {
     /// Whether it has an update of its own under way, not the rollout's: an operator's,
     /// issued before the rollout reached it.
     pub own_update: bool,
+    /// Whether its version or state may predate what it runs now: it is not in session, or
+    /// has not reported them in the session it is in ([`crate::store::Sessions`]).
+    pub stale: bool,
+    /// Whether it is in session, reported since or not.
+    pub connected: bool,
 }
 
 impl Facts {
@@ -345,7 +356,7 @@ fn on_target(row: &RolloutRow, f: &Facts) -> bool {
     f.runs(&row.release, &row.version)
 }
 
-fn current_wave(row: &RolloutRow) -> Option<u32> {
+pub(crate) fn current_wave(row: &RolloutRow) -> Option<u32> {
     row.nodes
         .iter()
         .filter(|n| n.status.open())
@@ -404,10 +415,16 @@ pub fn judge(
     // An operator may drain or undrain a node during its update, so it may end either way.
     let back = |f: &Facts| matches!(f.state, Some(NodeState::Ready | NodeState::Drained));
     // A failure says whether its update may have run: only a refusal or an expiry ran none.
+    // What it ran and its state count from its live session alone.
+    let now_reported = |f: &Facts| !f.stale;
     match f.and_then(|f| f.outcome.as_ref()) {
         _ if f.is_none() => Some(Err(("the node was removed from the hub".to_string(), true))),
-        Some(Outcome::Done) if f.is_some_and(|f| on_target(f) && back(f)) => Some(Ok(())),
-        Some(Outcome::Done) if f.is_some_and(|f| f.state == Some(NodeState::Quarantined)) => {
+        Some(Outcome::Done) if f.is_some_and(|f| now_reported(f) && on_target(f) && back(f)) => {
+            Some(Ok(()))
+        }
+        Some(Outcome::Done)
+            if f.is_some_and(|f| now_reported(f) && f.state == Some(NodeState::Quarantined)) =>
+        {
             Some(Err(("quarantined during its update".into(), true)))
         }
         Some(Outcome::Failed { message }) => Some(Err((message.clone(), true))),
@@ -494,31 +511,7 @@ pub fn step(
             }
         }
     }
-    for what in failed {
-        // An aborted rollout's stragglers are recorded, not counted against it.
-        if !row.state.active() {
-            continue;
-        }
-        row.failures = row.failures.saturating_add(1);
-        if row.failures > row.max_failures {
-            let reason = format!(
-                "{} failure(s), past --max-failures {}; the last: {what}",
-                row.failures, row.max_failures
-            );
-            effects.push(Effect::Audit {
-                node: None,
-                event: format!("aborted: {reason}"),
-            });
-            row.state = RolloutState::Aborted { reason };
-        } else if row.state == RolloutState::Running {
-            let reason = format!("a node failed: {what}");
-            effects.push(Effect::Audit {
-                node: None,
-                event: format!("paused: {reason}"),
-            });
-            row.state = RolloutState::Paused { reason };
-        }
-    }
+    count_failures(row, failed, &mut effects);
     if row.state != RolloutState::Running {
         return effects;
     }
@@ -545,6 +538,10 @@ pub fn step(
         {
             return effects;
         }
+        if !still_updated(row, &target, facts, now, &mut effects) {
+            return effects;
+        }
+        let mut waiting = false;
         for (index, node) in row.nodes.iter_mut().enumerate() {
             if !in_wave(node) || node.status != NodeStatus::Pending {
                 continue;
@@ -554,6 +551,12 @@ pub fn step(
                 Some(Facts {
                     protocol: Some(v), ..
                 }) if *v < vk_hub_proto::STEERING => Some(monitoring_only(*v)),
+                // Back in session, it is about to say what it runs: a release older than that
+                // is never issued.
+                Some(f) if f.stale && f.connected => {
+                    waiting = true;
+                    continue;
+                }
                 Some(f) if on_target(&target, f) => Some("already runs the release".to_string()),
                 Some(f) if let Some(vk) = caught_up(node.planned_vk.as_deref(), f, &version) => {
                     Some(format!(
@@ -586,8 +589,129 @@ pub fn step(
             // The store sets the node updating once it has the command's ID.
             effects.push(Effect::Issue { index, resume });
         }
-        if effects.iter().any(|e| matches!(e, Effect::Issue { .. })) {
+        if wave == 0 && row.canary_per_profile {
+            replace_skipped_canaries(row, &mut effects);
+        }
+        if waiting || effects.iter().any(|e| matches!(e, Effect::Issue { .. })) {
             return effects;
+        }
+    }
+}
+
+/// Count each of `failed` against `row`: pause it, or abort it past its `max_failures`. An
+/// aborted rollout's stragglers are recorded, not counted against it.
+fn count_failures(row: &mut RolloutRow, failed: Vec<String>, effects: &mut Vec<Effect>) {
+    for what in failed {
+        if !row.state.active() {
+            continue;
+        }
+        row.failures = row.failures.saturating_add(1);
+        if row.failures > row.max_failures {
+            let reason = format!(
+                "{} failure(s), past --max-failures {}; the last: {what}",
+                row.failures, row.max_failures
+            );
+            effects.push(Effect::Audit {
+                node: None,
+                event: format!("aborted: {reason}"),
+            });
+            row.state = RolloutState::Aborted { reason };
+        } else if row.state == RolloutState::Running {
+            let reason = format!("a node failed: {what}");
+            effects.push(Effect::Audit {
+                node: None,
+                event: format!("paused: {reason}"),
+            });
+            row.state = RolloutState::Paused { reason };
+        }
+    }
+}
+
+/// Recheck successful updates before starting another wave. A different release, quarantine or
+/// removal from the hub counts as a failure. Wait for offline nodes, fresh session reports, and
+/// nodes still draining or in maintenance.
+fn still_updated(
+    row: &mut RolloutRow,
+    target: &RolloutRow,
+    facts: &HashMap<String, Facts>,
+    now: u64,
+    effects: &mut Vec<Effect>,
+) -> bool {
+    let mut back = true;
+    let mut failed = Vec::new();
+    for node in &mut row.nodes {
+        if !matches!(node.status, NodeStatus::Succeeded { .. }) {
+            continue;
+        }
+        let reason = match facts.get(&node.id) {
+            // Removed since: nothing is left to show the release held on it.
+            None => "removed from the hub since its update".to_string(),
+            Some(f) if f.stale => {
+                back = false;
+                continue;
+            }
+            Some(f) if !on_target(target, f) => format!(
+                "runs vk {} since its update",
+                f.vk.as_deref().unwrap_or("of no version it reported")
+            ),
+            Some(f) if f.state == Some(NodeState::Quarantined) => {
+                "quarantined since its update".to_string()
+            }
+            Some(f) if matches!(f.state, Some(NodeState::Ready | NodeState::Drained)) => continue,
+            Some(_) => {
+                back = false;
+                continue;
+            }
+        };
+        let reason = vk_hub_proto::display_safe(&reason);
+        effects.push(Effect::Audit {
+            node: Some(node.id.clone()),
+            event: format!("failed to update to vk {}: {reason}", target.version),
+        });
+        failed.push(format!(
+            "{} ({}): {reason}",
+            node.hostname,
+            short_id(&node.id)
+        ));
+        node.status = NodeStatus::Failed {
+            reason,
+            at: now,
+            ran: true,
+        };
+    }
+    let none_failed = failed.is_empty();
+    count_failures(row, failed, effects);
+    back && none_failed
+}
+
+/// If every canary for a profile was skipped, move its first pending node into wave 0.
+fn replace_skipped_canaries(row: &mut RolloutRow, effects: &mut Vec<Effect>) {
+    let mut profiles: Vec<String> = Vec::new();
+    for n in row.nodes.iter().filter(|n| n.wave == 0) {
+        if !profiles.contains(&n.profile) {
+            profiles.push(n.profile.clone());
+        }
+    }
+    for profile in profiles {
+        let of = |n: &RolloutNode| n.profile == profile;
+        if row
+            .nodes
+            .iter()
+            .any(|n| n.wave == 0 && of(n) && !matches!(n.status, NodeStatus::Skipped { .. }))
+        {
+            continue;
+        }
+        if let Some(node) = row
+            .nodes
+            .iter_mut()
+            .find(|n| n.wave > 0 && of(n) && n.status == NodeStatus::Pending)
+        {
+            node.wave = 0;
+            effects.push(Effect::Audit {
+                node: Some(node.id.clone()),
+                event: "now the canary of its hardware profile: the one before it was skipped"
+                    .to_string(),
+            });
         }
     }
 }
@@ -715,7 +839,8 @@ pub fn short_id(id: &str) -> &str {
 /// How often the driver looks at its rollouts when nothing else wakes it.
 const TICK: Duration = Duration::from_secs(5);
 
-/// Drive every active rollout, then the target's automatic updates
+/// Drive the fleet update ([`crate::fleet_update`]), every active rollout, then the target's
+/// automatic updates
 /// ([`crate::target`]), then the automatic CI tools builds ([`crate::deploy`]), for as long as
 /// the hub runs: at start — so a restarted hub carries on —
 /// whenever a node reports or an operator acts, and every [`TICK`] regardless, for the
@@ -731,6 +856,14 @@ pub async fn drive(hub: Arc<Hub>) {
             let mut issued = Vec::new();
             let mut any = false;
             let hub = hub_for_target;
+            // Ahead of the rollouts, so that one it starts or resumes moves in the same pass.
+            match crate::fleet_update::advance(&hub, not_before) {
+                Ok((changed, peers)) => {
+                    any |= changed;
+                    issued.extend(peers);
+                }
+                Err(e) => eprintln!("vk-hub: advancing the fleet update: {e:#}"),
+            }
             for (id, row) in db.rollouts()? {
                 if row.state != RolloutState::Running
                     && !row
@@ -741,7 +874,7 @@ pub async fn drive(hub: Arc<Hub>) {
                     continue;
                 }
                 // One rollout that cannot advance holds none of the others back.
-                match db.advance_rollout(&id, crate::now_secs(), not_before) {
+                match db.advance_rollout(&id, crate::now_secs(), not_before, &*hub) {
                     Ok((changed, nodes)) => {
                         any |= changed;
                         issued.extend(nodes);
@@ -751,7 +884,7 @@ pub async fn drive(hub: Arc<Hub>) {
             }
             // After the rollouts, so a rollout that has just ended no longer holds it back.
             let connected = |id: &str| hub.reach(id) == crate::server::Reach::Connected;
-            match db.advance_target(crate::now_secs(), not_before, &connected) {
+            match db.advance_target(crate::now_secs(), not_before, &*hub) {
                 Ok((changed, node)) => {
                     any |= changed;
                     issued.extend(node);
@@ -828,6 +961,8 @@ mod tests {
             drainable: true,
             protocol: Some(vk_hub_proto::STEERING),
             own_update: false,
+            stale: false,
+            connected: true,
         }
     }
 
@@ -872,6 +1007,161 @@ mod tests {
                 };
             }
         }
+    }
+
+    /// A canary skipped hands its place to the next node of its profile: the rest of the
+    /// profile waits for that one.
+    #[test]
+    fn a_skipped_canary_is_replaced_by_another_of_its_profile() {
+        let mut r = row(plan(nodes(), 2, true), 0);
+        let mut facts: HashMap<String, Facts> = ["n1", "n2", "n3", "n4"]
+            .iter()
+            .map(|n| (n.to_string(), ready(false)))
+            .collect();
+        facts.get_mut("n1").unwrap().state = Some(NodeState::Quarantined);
+        let e = step(&mut r, &facts, 1, 0);
+        assert_eq!(issued(&e), [1]);
+        assert!(matches!(r.nodes[0].status, NodeStatus::Skipped { .. }));
+        assert_eq!((r.nodes[2].id.as_str(), r.nodes[2].wave), ("n3", 0));
+        apply(&mut r, &e, 1);
+        facts.insert(
+            "n2".into(),
+            Facts {
+                outcome: Some(Outcome::Done),
+                ..ready(true)
+            },
+        );
+        let e = step(&mut r, &facts, 2, 0);
+        assert_eq!(issued(&e), [2]);
+        apply(&mut r, &e, 2);
+        facts.insert(
+            "n3".into(),
+            Facts {
+                outcome: Some(Outcome::Done),
+                ..ready(true)
+            },
+        );
+        assert_eq!(issued(&step(&mut r, &facts, 3, 0)), [3]);
+    }
+
+    /// A canary done and showing the release releases the next wave only once what shows it is
+    /// of its live session: an offline or reconnected node's last report may predate a
+    /// rollback.
+    #[test]
+    fn a_canary_counts_only_on_what_its_live_session_reported() {
+        let mut r = row(plan(nodes(), 1, true), 0);
+        let mut facts: HashMap<String, Facts> = ["n1", "n2", "n3", "n4"]
+            .iter()
+            .map(|n| (n.to_string(), ready(false)))
+            .collect();
+        let e = step(&mut r, &facts, 1, 0);
+        assert_eq!(issued(&e), [0, 1]);
+        apply(&mut r, &e, 1);
+        for n in ["n1", "n2"] {
+            facts.insert(
+                n.into(),
+                Facts {
+                    outcome: Some(Outcome::Done),
+                    stale: true,
+                    ..ready(true)
+                },
+            );
+        }
+        assert!(issued(&step(&mut r, &facts, 2, 0)).is_empty());
+        assert!(matches!(r.nodes[0].status, NodeStatus::Updating { .. }));
+        for n in ["n1", "n2"] {
+            facts.get_mut(n).unwrap().stale = false;
+        }
+        assert_eq!(issued(&step(&mut r, &facts, 3, 0)), [2]);
+    }
+
+    /// A canary that succeeded and is back on another version by the time the next wave is due
+    /// failed after all: the wave waits for it while it has not said, and the failure counts
+    /// once it has.
+    #[test]
+    fn a_canary_rolled_back_before_the_next_wave_fails() {
+        let mut r = row(plan(nodes(), 1, true), 0);
+        let mut facts: HashMap<String, Facts> = ["n1", "n2", "n3", "n4"]
+            .iter()
+            .map(|n| (n.to_string(), ready(false)))
+            .collect();
+        let e = step(&mut r, &facts, 1, 0);
+        assert_eq!(issued(&e), [0, 1]);
+        apply(&mut r, &e, 1);
+        let done = |on| Facts {
+            outcome: Some(Outcome::Done),
+            ..ready(on)
+        };
+        facts.insert("n1".into(), done(true));
+        assert!(issued(&step(&mut r, &facts, 2, 0)).is_empty());
+        assert_eq!(r.nodes[0].status, NodeStatus::Succeeded { at: 2 });
+        // n1 reconnects on its old binary while n2 finishes.
+        facts.insert("n2".into(), done(true));
+        facts.insert(
+            "n1".into(),
+            Facts {
+                stale: true,
+                ..done(false)
+            },
+        );
+        assert!(issued(&step(&mut r, &facts, 3, 0)).is_empty());
+        assert_eq!(r.state, RolloutState::Running);
+        facts.get_mut("n1").unwrap().stale = false;
+        assert!(issued(&step(&mut r, &facts, 4, 0)).is_empty());
+        assert!(
+            matches!(&r.nodes[0].status, NodeStatus::Failed { reason, .. } if reason.contains("since its update")),
+            "{:?}",
+            r.nodes[0].status
+        );
+        assert_ne!(r.state, RolloutState::Running);
+    }
+
+    /// A canary removed from the hub once done is no longer there to show the release held: the
+    /// next wave does not start on its say, and the rollout pauses.
+    #[test]
+    fn a_canary_removed_before_the_next_wave_fails() {
+        let mut r = row(plan(nodes(), 1, true), 0);
+        let mut facts: HashMap<String, Facts> = ["n1", "n2", "n3", "n4"]
+            .iter()
+            .map(|n| (n.to_string(), ready(false)))
+            .collect();
+        let e = step(&mut r, &facts, 1, 0);
+        assert_eq!(issued(&e), [0, 1]);
+        apply(&mut r, &e, 1);
+        let done = Facts {
+            outcome: Some(Outcome::Done),
+            ..ready(true)
+        };
+        facts.insert("n1".into(), done.clone());
+        assert!(issued(&step(&mut r, &facts, 2, 0)).is_empty());
+        assert_eq!(r.nodes[0].status, NodeStatus::Succeeded { at: 2 });
+        // n1 unenrolled while n2 finishes.
+        facts.remove("n1");
+        facts.insert("n2".into(), done);
+        assert!(issued(&step(&mut r, &facts, 3, 0)).is_empty());
+        assert!(
+            matches!(&r.nodes[0].status, NodeStatus::Failed { reason, .. } if reason.contains("removed")),
+            "{:?}",
+            r.nodes[0].status
+        );
+        assert_ne!(r.state, RolloutState::Running);
+    }
+
+    /// A node back in session but yet to report what it runs is not given its update before it
+    /// has: it may have moved past the release meanwhile. One offline is given it, to take on
+    /// its return.
+    #[test]
+    fn a_node_is_issued_its_update_only_on_what_its_session_reported() {
+        let mut r = row(plan(nodes(), 1, false), 0);
+        let mut facts: HashMap<String, Facts> = ["n1", "n2", "n3", "n4"]
+            .iter()
+            .map(|n| (n.to_string(), ready(false)))
+            .collect();
+        facts.get_mut("n1").unwrap().stale = true;
+        assert!(issued(&step(&mut r, &facts, 1, 0)).is_empty());
+        assert_eq!(r.nodes[0].status, NodeStatus::Pending);
+        facts.get_mut("n1").unwrap().connected = false;
+        assert_eq!(issued(&step(&mut r, &facts, 2, 0)), [0]);
     }
 
     #[test]

@@ -109,9 +109,14 @@ async fn welcome(
         registry.version,
     );
     let recorded = tokio::task::spawn_blocking(move || {
-        db.record_registry_session(&id, &incarnation, version, crate::now_secs(), || {
-            live.is_current(&id, session)
-        })
+        db.record_registry_session(
+            &id,
+            Some(session),
+            &incarnation,
+            version,
+            crate::now_secs(),
+            || live.is_current(&id, session),
+        )
     })
     .await?;
     match recorded {
@@ -145,7 +150,10 @@ async fn serve(
     let mut ping = tokio::time::interval(hub.heartbeat);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut deadline = tokio::time::Instant::now() + quiet;
-    let mut steer = Steer::default();
+    let mut steer = Steer {
+        session,
+        ..Steer::default()
+    };
     // Store filesystem size from this session's latest inventory, or 0 before the first.
     let mut store_size = 0;
     // When this session's last heartbeat was received.
@@ -243,11 +251,11 @@ async fn serve(
                         RegistryWrite::Report(r)
                     }
                     RegistryMsg::Ack(ack) => {
-                        acknowledge(ws, hub, registry, ack).await?;
+                        acknowledge(ws, hub, registry, session, ack).await?;
                         continue;
                     }
                 };
-                if let Some(why) = store(ws, hub, registry, write).await? {
+                if let Some(why) = store(ws, hub, registry, session, write).await? {
                     return Ok(why);
                 }
                 if inventory {
@@ -278,6 +286,8 @@ async fn serve(
 /// once per session, after the first report.
 #[derive(Default)]
 struct Steer {
+    /// The hub's number for this session.
+    session: u64,
     applied: Option<Option<u64>>,
     sent_generation: Option<u64>,
     sent_commands: HashSet<String>,
@@ -310,13 +320,32 @@ impl Steer {
             self.sent_generation = Some(desired.generation);
             send(ws, &HubRegistryMsg::Desired(desired)).await?;
         }
-        for command in pending {
-            if command.op.delete_kind().is_some() && !deletes {
-                continue;
-            }
-            if self.sent_commands.insert(command.id.clone()) {
-                send(ws, &HubRegistryMsg::Command(command)).await?;
-            }
+        let ids: Vec<String> = pending
+            .into_iter()
+            .filter(|c| {
+                (c.op.delete_kind().is_none() || deletes) && !self.sent_commands.contains(&c.id)
+            })
+            .map(|c| c.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Taken as they stand when marked sent, in one write: an abort that expires one first
+        // has it sent expired, and one after knows it was sent.
+        let (db, id) = (hub.db.clone(), registry.id.clone());
+        let session = Some(self.session);
+        let (taken, refused) = tokio::task::spawn_blocking(move || {
+            db.take_registry_session_commands(&id, session, &ids, crate::now_secs())
+        })
+        .await??;
+        if refused {
+            hub.changed(&registry.id);
+            // `/updates` shows update outcomes.
+            hub.touch();
+        }
+        for command in taken {
+            self.sent_commands.insert(command.id.clone());
+            send(ws, &HubRegistryMsg::Command(command)).await?;
         }
         Ok(())
     }
@@ -353,26 +382,30 @@ async fn settle_unreported_updates(
     Ok(())
 }
 
-/// Acknowledge a stored outcome with [`HubRegistryMsg::Recorded`]. For an unknown command,
-/// version 2 sends [`HubRegistryMsg::Forgotten`]. Version 1 always sends `Recorded`.
+/// Acknowledge a stored outcome, sent in `session`, with [`HubRegistryMsg::Recorded`]. For an
+/// unknown command, version 2 sends [`HubRegistryMsg::Forgotten`]. Version 1 always sends
+/// `Recorded`. One from a superseded session is neither stored nor answered.
 async fn acknowledge(
     ws: &mut Ws,
     hub: &Hub,
     registry: &Peer,
+    session: u64,
     ack: vk_hub_proto::CommandAck,
 ) -> Result<()> {
     let db = hub.db.clone();
     let id = registry.id.clone();
     let answer = ack.clone();
-    let stored =
-        tokio::task::spawn_blocking(move || db.record_registry_ack(&id, &ack, crate::now_secs()))
-            .await??;
+    let stored = tokio::task::spawn_blocking(move || {
+        db.record_registry_session_ack(&id, Some(session), &ack, crate::now_secs())
+    })
+    .await??;
     if stored == AckStored::Now {
         hub.changed(&registry.id);
         // A command's outcome: `/updates` shows an update's; any other's renders it alike.
         hub.touch();
     }
     let reply = match stored {
+        AckStored::Superseded => return Ok(()),
         AckStored::Unknown if registry.version >= vk_hub_proto::registry::DELETES => {
             HubRegistryMsg::Forgotten(answer)
         }
@@ -381,11 +414,13 @@ async fn acknowledge(
     send(ws, &reply).await
 }
 
-/// Store `write`; `Some` carries why the session ends, the registry having been removed.
+/// Store `write`, sent in `session`; `Some` carries why the session ends, the registry having
+/// been removed.
 async fn store(
     ws: &mut Ws,
     hub: &Hub,
     registry: &Peer,
+    session: u64,
     write: RegistryWrite,
 ) -> Result<Option<&'static str>> {
     let db = hub.db.clone();
@@ -396,9 +431,14 @@ async fn store(
         write,
         RegistryWrite::Inventory(_) | RegistryWrite::Report(_)
     );
-    let written = tokio::task::spawn_blocking(move || db.record_registry(&id, write, now)).await?;
+    let written = tokio::task::spawn_blocking(move || {
+        db.record_registry_from_session(&id, write, now, Some(session))
+    })
+    .await?;
     match written {
-        Ok(()) => {
+        // Superseded by a newer session: nothing was stored.
+        Ok(false) => Ok(None),
+        Ok(true) => {
             hub.changed(&registry.id);
             if updates_shown {
                 hub.touch();
@@ -704,7 +744,7 @@ pub fn takes_updates(row: &RegistryRow) -> Option<bool> {
 /// Why registry `row` would refuse to update to `release`, going by what it last reported: its
 /// `[hub] allow` lacks `update`, or it takes only signed releases and this one is not. The
 /// registry checks again, with what the hub cannot see: its keys, its version and its binary.
-fn update_refusal(row: &RegistryRow, release: &Release) -> Option<String> {
+pub fn update_refusal(row: &RegistryRow, release: &Release) -> Option<String> {
     let allow = vk_hub_proto::registry::ALLOW_UPDATE;
     if takes_updates(row) == Some(false) {
         return Some(format!(
@@ -797,17 +837,17 @@ fn issue_update(
         );
     }
     check_update(&row, release)?;
-    issue(
-        hub,
-        actor,
-        id,
-        Operation::Update {
-            version: release.row.version.clone(),
-            sha256: release.sha256.clone(),
-            size: release.row.size,
-            signature: release.row.signature.clone(),
-        },
-    )
+    issue(hub, actor, id, update_operation(release))
+}
+
+/// The command updating a registry to `release`.
+pub fn update_operation(release: &Release) -> Operation {
+    Operation::Update {
+        version: release.row.version.clone(),
+        sha256: release.sha256.clone(),
+        size: release.row.size,
+        signature: release.row.signature.clone(),
+    }
 }
 
 fn issue(hub: &Hub, actor: &str, id: &str, op: Operation) -> Result<Command> {

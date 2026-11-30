@@ -34,6 +34,7 @@ mod config;
 mod deploy;
 mod egress;
 mod fetch;
+mod fleet_update;
 mod health;
 mod history;
 mod jobs;
@@ -178,6 +179,20 @@ enum Cmd {
         config: ConfigArg,
         #[command(subcommand)]
         cmd: MediaCmd,
+    },
+    /// Update everything to the newest version the hub holds: this hub, then its GitLab
+    /// relays, then its registries, then its nodes
+    ///
+    /// Each phase starts once every member of the one before runs the version and is back:
+    /// relays and registries one at a time, nodes as a rollout with a canary per hardware
+    /// profile, one at a time. A failure, a refusal or a member not back in time pauses it;
+    /// an offline member is waited for. Meanwhile no other update, rollout or target change is
+    /// taken. Without a subcommand, the latest fleet update.
+    FleetUpdate {
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(subcommand)]
+        cmd: Option<FleetUpdateCmd>,
     },
     /// Roll a release out to the fleet, a wave at a time
     Rollout {
@@ -583,6 +598,30 @@ impl MediumArgs {
 /// `--program`'s values: the programs the hub holds releases of.
 fn program_names() -> clap::builder::PossibleValuesParser {
     clap::builder::PossibleValuesParser::new(store::Program::ALL.map(store::Program::name))
+}
+
+#[derive(Subcommand)]
+enum FleetUpdateCmd {
+    /// Show what an update to the newest version held would do, and what stands in its way
+    Plan,
+    /// Start updating everything to a version the hub holds
+    Start {
+        /// The version: the newest the hub holds
+        #[arg(long)]
+        version: String,
+    },
+    /// List the fleet updates: the one under way first, then newest first
+    List,
+    /// Issue nothing more until resumed; updates under way end
+    Pause {
+        /// The fleet update's ID, or at least its first 4 hex digits; without, the one under
+        /// way, or else the latest
+        id: Option<String>,
+    },
+    /// Carry on, retrying the member it paused at
+    Resume { id: Option<String> },
+    /// End it for good; updates under way end, and what was updated stays
+    Abort { id: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -1784,6 +1823,10 @@ async fn run(cli: Cli) -> Result<()> {
             let client = admin_client(&HubConfig::load(config.config.as_deref())?)?;
             media_cmd(client, cmd).await
         }
+        Cmd::FleetUpdate { config, cmd } => {
+            let client = admin_client(&HubConfig::load(config.config.as_deref())?)?;
+            tokio::task::spawn_blocking(move || fleet_update_blocking(&client, cmd)).await?
+        }
         Cmd::Rollout { config, cmd } => {
             let client = admin_client(&HubConfig::load(config.config.as_deref())?)?;
             rollout_cmd(client, cmd).await
@@ -2275,6 +2318,44 @@ async fn rollout_cmd(client: admin::Client, cmd: RolloutCmd) -> Result<()> {
                 r.row.version
             );
         }
+    }
+    Ok(())
+}
+
+fn fleet_update_blocking(client: &admin::Client, cmd: Option<FleetUpdateCmd>) -> Result<()> {
+    use fleet_update::Action;
+    let steer = |id: Option<String>, action| -> Result<()> {
+        let f = client.steer_fleet_update(id.as_deref(), action)?;
+        eprintln!(
+            "vk-hub: fleet update {} is {}",
+            rollout::short_id(&f.id),
+            f.row.state.name()
+        );
+        Ok(())
+    };
+    match cmd {
+        None => match client.fleet_update()? {
+            Some(f) => print!("{}", fleet_update::render(&f, now_secs())),
+            None => eprintln!("vk-hub: no fleet update yet; `vk-hub fleet-update plan` shows one"),
+        },
+        Some(FleetUpdateCmd::Plan) => print!(
+            "{}",
+            fleet_update::render_preview(&client.preview_fleet_update()?)
+        ),
+        Some(FleetUpdateCmd::Start { version }) => {
+            let f = client.start_fleet_update(&version)?;
+            // The ID alone on stdout, so `$(vk-hub fleet-update start …)` captures it.
+            println!("{}", f.id);
+            eprint!("{}", fleet_update::render(&f, now_secs()));
+        }
+        Some(FleetUpdateCmd::List) => {
+            for f in client.fleet_updates()? {
+                println!("{}", fleet_update::line(&f));
+            }
+        }
+        Some(FleetUpdateCmd::Pause { id }) => steer(id, Action::Pause)?,
+        Some(FleetUpdateCmd::Resume { id }) => steer(id, Action::Resume)?,
+        Some(FleetUpdateCmd::Abort { id }) => steer(id, Action::Abort)?,
     }
     Ok(())
 }

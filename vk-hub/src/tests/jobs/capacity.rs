@@ -6,7 +6,7 @@ use vk_hub_proto::client::ReservationTicket;
 /// Have `key`'s relay connected, in a session, its heartbeat listing nothing it holds.
 pub(super) fn ready_relay(hub: &Hub, key: &str) {
     if hub.current_session(relay_id(key)).is_none() {
-        hub.open_session(relay_id(key));
+        open_relay_session(hub, relay_id(key));
     }
     heartbeat(hub, key, now_secs(), 0);
 }
@@ -601,7 +601,7 @@ async fn a_restarted_hub_keeps_claimed_admissions_and_forgets_grants() {
     accept_ticket(addr, &key, &granted, &mut node).await;
     // Restarted over the same database, as the relay reconnects.
     let (addr, hub) = serve_hub(db, &dir, Duration::from_secs(30)).await;
-    hub.open_session(relay_id(&key));
+    open_relay_session(&hub, relay_id(&key));
     // The grant is gone with the hub that made it.
     let reply = poll(addr, &key, &granted, 0).await;
     assert_eq!(
@@ -670,7 +670,7 @@ async fn only_a_heartbeat_of_the_relay_s_current_session_reclaims_a_claim() {
     assert_eq!(claim(addr, &key, &grant).await.status, 204);
     let old = hub.current_session(relay_id(&key));
     // The relay reconnects; a heartbeat of its old session, late, says nothing of it.
-    hub.open_session(relay_id(&key));
+    open_relay_session(&hub, relay_id(&key));
     heartbeat_in(&hub, &key, now_secs() + 60, old, &[], 0);
     crate::jobs::testing::step(&hub).await;
     assert_eq!(crate::jobs::testing::reservations(&hub), 1);

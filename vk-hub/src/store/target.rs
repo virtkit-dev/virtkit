@@ -8,8 +8,9 @@ use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use vk_hub_proto::{NodeState, Operation};
 
 use super::{
-    COMMANDS, CommandRow, Db, NODES, NodeRow, ROLLOUTS, append_audit, command_range, decode,
-    encode, insert_command, insert_rollout, node_facts, refuse_active_rollout, release_in, short,
+    COMMANDS, CommandRow, Db, NODES, NodeRow, ROLLOUTS, Sessions, append_audit, command_range,
+    decode, encode, insert_command, insert_rollout, node_current, node_facts,
+    refuse_active_rollout, release_in, short,
 };
 use crate::rollout::{self, NodeStatus, RolloutRow, Update};
 use crate::target::{ACTOR, TargetRow};
@@ -70,6 +71,7 @@ impl Db {
         actor: &str,
     ) -> Result<()> {
         let txn = self.db.begin_write().context("starting a write")?;
+        super::fleet_update::refuse_held(&txn)?;
         // Checked here, in the write: a release removed since it was looked up is gone.
         if release_in(&txn, &row.release)?.is_none() {
             bail!("there is no release {}", row.release);
@@ -109,9 +111,11 @@ impl Db {
     }
 
     /// Clear the target, audited as `actor`'s; the target cleared, or `None` when none was set.
-    /// An automatic update under way finishes; a rollout it started goes on.
+    /// An automatic update under way finishes; a rollout it started goes on. Refused while a
+    /// fleet update holds updates back.
     pub fn clear_target(&self, actor: &str, now: u64) -> Result<Option<TargetRow>> {
         let txn = self.db.begin_write().context("starting a write")?;
+        super::fleet_update::refuse_held(&txn)?;
         let removed = txn
             .open_table(TARGET)?
             .remove(KEY)?
@@ -133,7 +137,7 @@ impl Db {
 
     /// Allow failed target updates to be retried for IDs starting with `id`, or all with
     /// `None`, and lift any automatic-update hold, audited as `actor`. Return the nodes allowed
-    /// to retry and whether a hold was lifted.
+    /// to retry and whether a hold was lifted. Refused while a fleet update holds updates back.
     pub fn retry_target(
         &self,
         id: Option<&str>,
@@ -141,6 +145,7 @@ impl Db {
         now: u64,
     ) -> Result<(Vec<String>, bool)> {
         let txn = self.db.begin_write().context("starting a write")?;
+        super::fleet_update::refuse_held(&txn)?;
         let Some(mut row) = target_in(&txn)? else {
             bail!("no target is set");
         };
@@ -180,14 +185,15 @@ impl Db {
 
     /// Advance the target's automatic updates at `now`: judge the one under way, take in the
     /// failures of the rollout setting it started once that is over, and, with no update under
-    /// way and no rollout running or paused, issue one to a node behind it, ready, and
-    /// `connected`. Do not judge windows before `not_before`. Returns whether anything changed
-    /// and the node issued an update, if any.
+    /// way and no rollout running or paused, issue one to a node behind it, ready, and in
+    /// session, going by what its live session in `sessions` reported. Do not judge windows
+    /// before `not_before`. Returns whether anything changed and the node issued an update, if
+    /// any.
     pub fn advance_target(
         &self,
         now: u64,
         not_before: u64,
-        connected: &dyn Fn(&str) -> bool,
+        sessions: &dyn Sessions,
     ) -> Result<(bool, Option<String>)> {
         let txn = self.db.begin_write().context("starting a write")?;
         let Some(mut row) = target_in(&txn)? else {
@@ -201,7 +207,12 @@ impl Db {
             node_timeout_secs: rollout::NODE_TIMEOUT_SECS,
             drain_timeout_secs: rollout::DRAIN_TIMEOUT_SECS,
         };
-        let facts = node_facts(&txn, row.nodes.iter().map(|(id, s)| (id.as_str(), s)), now)?;
+        let facts = node_facts(
+            &txn,
+            row.nodes.iter().map(|(id, s)| (id.as_str(), s)),
+            sessions,
+            now,
+        )?;
         let mut audits = Vec::new();
         row.nodes.retain(|id, status| {
             // A node removed from the hub is forgotten here too; its removal is audited.
@@ -292,8 +303,10 @@ impl Db {
             append_audit(&txn, None, ACTOR, &event, now)?;
         }
         let mut issued = None;
+        // The fleet update schedules its own node rollout.
         let busy = row.held.is_some()
             || rollout_active
+            || super::fleet_update::holding(&txn)?.is_some()
             || row
                 .nodes
                 .values()
@@ -314,7 +327,7 @@ impl Db {
             let commands = txn.open_table(COMMANDS)?;
             let mut candidates = Vec::new();
             for (id, node) in &nodes {
-                let free = connected(id) && !updating(&commands, id, now)?;
+                let free = node_current(sessions, id, node) && !updating(&commands, id, now)?;
                 candidates.push((id.as_str(), node, free));
             }
             drop(commands);
