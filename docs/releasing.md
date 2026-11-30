@@ -37,7 +37,8 @@ that first: a new push to `release` cancels the re-run in turn.
 ## What the pipeline checks
 
 In `release.yml`, prepare runs first, then quality and build run in parallel. rebuild
-follows build, e2e follows both quality and build, and publish waits on all of them:
+follows build. The testkit job can build the shared test helper as soon as prepare
+finishes. The e2e suites wait for quality, build and testkit. Publish waits for all jobs.
 
 - **prepare** (seconds): the tag `v<Cargo.toml version>` does not exist yet, the
   CHANGELOG has a dated `## [X.Y.Z]` section and it is not empty, and `origin/main` is an
