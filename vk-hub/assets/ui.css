@@ -81,6 +81,8 @@ code, pre { font-family: var(--mono); font-size: 12.5px; }
 h1 { font-size: 1.4rem; font-weight: 650; margin: 0 0 var(--s4); letter-spacing: -0.01em; }
 h2 { font-size: 1.05rem; font-weight: 600; margin: 0 0 var(--s3); }
 h3 { font-size: 0.95rem; font-weight: 600; margin: var(--s4) 0 var(--s2); }
+h4 { font-size: 0.9rem; font-weight: 600; color: var(--muted); margin: var(--s3) 0 var(--s2); }
+h4 a { font-weight: 400; }
 p { margin: var(--s2) 0; }
 .sub, .empty { color: var(--muted); }
 .empty { font-style: italic; }

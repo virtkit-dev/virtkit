@@ -1,6 +1,7 @@
 //! Fleet → *Dashboard*'s *Storage* view, of the managed registries, at
 //! `/dashboard?view=storage`. Fleet-wide tiles summarize current usage. Each registry has
-//! charts for free space, blob storage, connections and gc over the selected [`Range`]. Free
+//! charts for free space, blob storage, connections and gc over the selected [`Range`],
+//! followed by the CPU, memory, disk I/O and network charts from its Usage tab. Free
 //! space and connections come from [`crate::history`]'s buckets, the hourly charts' open
 //! minutes included; blob storage and gc from the counts and runs the hub recorded as each
 //! registry reported them.
@@ -77,6 +78,8 @@ struct View {
     /// The registries' closed buckets, in their order, if the hub keeps a usage history.
     stored: Option<Stores>,
     registries: Vec<Registry>,
+    /// Host usage in `registries` order.
+    hosts: Vec<super::usage::View>,
 }
 
 impl View {
@@ -126,6 +129,14 @@ impl View {
             Some(h) => Some(h.stores(&sources, tier, from, open_from.min(end))?),
             None => None,
         };
+        let hosts = (sources.iter().enumerate())
+            .map(|(i, source)| {
+                let rows = stored
+                    .as_ref()
+                    .map(|s| s.get(i).cloned().unwrap_or_default());
+                super::usage::View::of_rows(hub, source, range, (from, open_from.min(end)), rows)
+            })
+            .collect();
         Ok(View {
             range,
             now_secs,
@@ -136,6 +147,7 @@ impl View {
             end,
             stored,
             registries,
+            hosts,
         })
     }
 
@@ -254,7 +266,9 @@ fn fragment(v: &View) -> Html {
     for i in 0..v.registries.len() {
         registry(&mut h, v, i);
     }
-    h.raw("<p class=\"sub\">A gap in a line means measurements may be missing there.</p>")
+    h.raw("<p class=\"sub\">")
+        .text(v.range.board_note())
+        .raw(" A gap in a line means measurements may be missing there.</p>")
         .raw("</section>");
     h
 }
@@ -552,7 +566,21 @@ fn registry(h: &mut Html, v: &View, i: usize) {
     if !r.view.connected {
         h.raw(" <span class=\"badge bad\">Offline</span>");
     }
-    h.raw("</h3>");
+    h.raw("</h3><h4>Store</h4>");
+    store(h, v, i);
+    h.raw("<h4>Host resources · <a href=\"")
+        .raw(super::registries::DETAIL_PREFIX)
+        .text(&r.view.id)
+        .raw("?")
+        .text(super::usage::query(v.range))
+        .raw("\">Usage page</a></h4>");
+    v.hosts[i].charts(h, &super::usage::Host::registry(row.inventory.as_ref()));
+}
+
+/// Registry `i`'s store charts over the range.
+fn store(h: &mut Html, v: &View, i: usize) {
+    let r = &v.registries[i];
+    let row = &r.view.row;
     let (points, spans) = v.points_of(i);
     if points.iter().all(|p| p.storage.is_none()) && r.counts.is_empty() && r.gc_runs.is_empty() {
         h.raw("<p class=\"empty\">Nothing reported in the ")

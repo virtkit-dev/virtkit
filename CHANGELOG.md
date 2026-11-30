@@ -6,6 +6,9 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- The Fleet dashboard's Storage, Relays and Hub views show host CPU, memory, disk I/O and
+  network traffic beneath each instance's service charts, with a link to its Usage page.
+  Host usage stays visible even when the service has no reports.
 - Host CPU, host memory, disk I/O and network traffic charts label means and extremes.
   Disk titles list known roles before the device number. Memory charts show physical
   capacity when known. Network charts show link speed below the plot so traffic sets the

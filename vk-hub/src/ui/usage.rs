@@ -126,17 +126,21 @@ impl<'a> Host<'a> {
 /// a node's jobs; or a line saying there is nothing to chart.
 pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instant) {
     h.raw("<section><h2>Last hour</h2>");
-    hour_charts(h, samples, host, now);
+    if hour_charts(h, samples, host, now) {
+        h.raw("<p class=\"sub\">")
+            .text(Range::Hour.interval_note())
+            .raw(" A gap in a line is a time it was not measured, or a restart.</p>");
+    }
     h.raw("</section>");
 }
 
-/// [`section`]'s charts, without its heading.
-pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: Instant) {
+/// Render the hourly charts without the section heading or footer. Return whether any were drawn.
+pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: Instant) -> bool {
     let age = |s: &Sample| now.saturating_duration_since(s.at);
     let samples: Vec<&Sample> = samples.iter().filter(|s| age(s) <= WINDOW).collect();
     let Some(latest) = samples.last() else {
         h.raw("<p class=\"empty\">No usage reported in the last hour.</p>");
-        return;
+        return false;
     };
     if age(latest) >= STALE {
         h.raw("<p class=\"sub\">Last reported ")
@@ -299,10 +303,8 @@ pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: In
             None,
         );
     }
-    h.raw(
-        "</div><p class=\"sub\">Each point is a sample. A gap in a line is a time it was not \
-         measured, or a restart.</p>",
-    );
+    h.raw("</div>");
+    true
 }
 
 /// Bytes in a MiB.
@@ -344,6 +346,36 @@ impl View {
             Some(span) => View::Span(span),
             None => View::Hour(hub.usage.samples(source, Instant::now())),
         })
+    }
+
+    /// Use live samples for the last hour. For longer ranges, reuse the dashboard's closed
+    /// rows for `source` in `[from, to)`. `None` means history is unavailable.
+    pub(super) fn of_rows(
+        hub: &crate::server::Hub,
+        source: &Source,
+        range: Range,
+        (from, to): (u32, u32),
+        rows: Option<Vec<(u32, u32, Bucket)>>,
+    ) -> View {
+        if range == Range::Hour {
+            return View::Hour(hub.usage.samples(source, Instant::now()));
+        }
+        View::Span(Span {
+            range,
+            from,
+            to,
+            now: crate::history::now_ms() as f64 / 60_000.0,
+            quiet: hub.heartbeat * crate::server::MISSED_HEARTBEATS,
+            rows: rows.map(std::sync::Arc::new),
+        })
+    }
+
+    /// Render this view without the Usage section's heading or footer.
+    pub(super) fn charts(&self, h: &mut Html, host: &Host) {
+        match self {
+            View::Hour(samples) => hour_charts(h, samples, host, Instant::now()),
+            View::Span(span) => span_charts(h, span, host),
+        };
     }
 
     pub(super) fn range(&self) -> Range {
@@ -471,6 +503,15 @@ impl Range {
         }
     }
 
+    /// Dashboard point intervals. In the hourly view, host charts use samples and service
+    /// charts use minutes.
+    pub(super) fn board_note(self) -> &'static str {
+        match self {
+            Range::Hour => "Each point of a host chart is a sample, of the others a minute.",
+            r => r.interval_note(),
+        }
+    }
+
     /// Its length in minutes.
     pub(super) fn minutes(self) -> u32 {
         const DAY: u32 = 24 * 60;
@@ -558,25 +599,29 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
     h.raw("<section><h2>")
         .raw(span.range.heading())
         .raw("</h2>");
-    span_charts(h, span, host);
+    if span_charts(h, span, host) {
+        h.raw("<p class=\"sub\">")
+            .text(span.range.interval_note())
+            .raw(" A gap in a line means measurements may be missing there.</p>");
+    }
     h.raw("</section>");
 }
 
-/// [`history_section`]'s charts, without its heading.
-pub(super) fn span_charts(h: &mut Html, span: &Span, host: &Host) {
+/// Render history charts without the section heading or footer. Return whether any were drawn.
+pub(super) fn span_charts(h: &mut Html, span: &Span, host: &Host) -> bool {
     let range = span.range;
     let Some((_, _, width)) = range.history() else {
-        return;
+        return false;
     };
     let Some(rows) = &span.rows else {
         h.raw("<p class=\"empty\">Usage history is unavailable.</p>");
-        return;
+        return false;
     };
     if !rows.iter().any(|(_, _, b)| b.host_measured()) {
         h.raw("<p class=\"empty\">No usage recorded in the ")
             .text(range.heading().to_lowercase())
             .raw(".</p>");
-        return;
+        return false;
     }
     // Points sum the rows of `width` minutes each, on multiples of it, so they keep their
     // periods as the range moves on.
@@ -845,9 +890,8 @@ pub(super) fn span_charts(h: &mut Html, span: &Span, host: &Host) {
             None,
         );
     }
-    h.raw("</div><p class=\"sub\">")
-        .text(range.interval_note())
-        .raw(" A gap in a line means measurements may be missing there.</p>");
+    h.raw("</div>");
+    true
 }
 
 /// The distinct names `names` gives across `points`, newest first, at most `most` of them.

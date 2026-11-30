@@ -1,7 +1,8 @@
 //! Fleet → *Dashboard* → *Relays* (`/dashboard?view=relays`).
 //! Tiles show reporting relays, jobs and requests against capacity, the longest hub wait,
 //! and runners reported unhealthy or token-refused. Each relay's charts show load, waits and
-//! the inventory limits in effect over the selected [`Range`]. Even on shared lanes, work
+//! the inventory limits in effect over the selected [`Range`], followed by the host charts
+//! from its Usage tab. Even on shared lanes, work
 //! counts toward the requesting relay.
 //! The hourly view includes open minutes. The hub skips intervals longer than the session
 //! timeout. Chart points aggregate rows, so a skipped interval can fall within one point.
@@ -66,6 +67,8 @@ struct View {
     /// The relays' closed buckets, in their order, if the hub keeps a usage history.
     stored: Option<Stores>,
     relays: Vec<Relay>,
+    /// Host usage in `relays` order.
+    hosts: Vec<super::usage::View>,
 }
 
 impl View {
@@ -103,6 +106,14 @@ impl View {
             Some(h) => Some(h.stores(&sources, tier, from, open_from.min(end))?),
             None => None,
         };
+        let hosts = (sources.iter().enumerate())
+            .map(|(i, source)| {
+                let rows = stored
+                    .as_ref()
+                    .map(|s| s.get(i).cloned().unwrap_or_default());
+                super::usage::View::of_rows(hub, source, range, (from, open_from.min(end)), rows)
+            })
+            .collect();
         Ok(View {
             range,
             now: now_ms as f64 / MINUTE_MS as f64,
@@ -112,6 +123,7 @@ impl View {
             end,
             stored,
             relays,
+            hosts,
         })
     }
 
@@ -208,15 +220,12 @@ fn fragment(v: &View) -> Html {
     }
     tiles(&mut h, v);
     h.raw("<section><h2>").raw(v.range.heading()).raw("</h2>");
-    if v.stored.is_none() {
-        h.raw("<p class=\"empty\">Usage history is unavailable: the relays' load is not ")
-            .raw("charted.</p>");
-    } else {
-        for i in 0..v.relays.len() {
-            relay(&mut h, v, i);
-        }
+    for i in 0..v.relays.len() {
+        relay(&mut h, v, i);
     }
-    h.raw("<p class=\"sub\">A gap in a line means measurements may be missing there.</p>")
+    h.raw("<p class=\"sub\">")
+        .text(v.range.board_note())
+        .raw(" A gap in a line means measurements may be missing there.</p>")
         .raw("</section>");
     h
 }
@@ -433,7 +442,24 @@ fn relay(h: &mut Html, v: &View, i: usize) {
     if !r.view.connected {
         h.raw(" <span class=\"badge bad\">Offline</span>");
     }
-    h.raw("</h3>");
+    h.raw("</h3><h4>GitLab work</h4>");
+    work(h, v, i);
+    h.raw("<h4>Host resources · <a href=\"")
+        .text(super::relays::detail_href(&r.view.id))
+        .raw("?")
+        .text(super::usage::query(v.range))
+        .raw("\">Usage page</a></h4>");
+    let inventory = r.view.row.inventory.as_ref();
+    v.hosts[i].charts(h, &super::usage::Host::relay(inventory));
+}
+
+/// Relay `i`'s load and waits over the range.
+fn work(h: &mut Html, v: &View, i: usize) {
+    if v.stored.is_none() {
+        h.raw("<p class=\"empty\">Usage history is unavailable: the relay's load is not ")
+            .raw("charted.</p>");
+        return;
+    }
     let (points, spans) = v.points_of(i);
     if points.iter().all(|p| load(p).is_none()) {
         h.raw("<p class=\"empty\">Nothing reported in the ")

@@ -1986,7 +1986,8 @@ requests and queued jobs, and the longest wait observed at a heartbeat. Work cou
 requesting relay even on shared lanes. Relays coalesce load changes into heartbeats. Each
 sample covers the interval until the next heartbeat if it arrives within the session timeout.
 The hub skips longer intervals. A chart point can combine measurements from either side of a
-skipped interval. Without usage history, only the tiles are available.
+skipped interval. Without usage history, only the tiles and the last hour's host charts are
+available.
 
 *Hub* (`/dashboard?view=hub[&range=…]`) updates over `/events/hub-health[?range=…]` as the
 hub samples its health each heartbeat interval. Tiles use recent samples in memory to show
@@ -2004,7 +2005,7 @@ rates and latency by route class, mean and p95 placement pass durations, peak hi
 lag and the number of dropped minutes. A p95 within the histogram bounds uses its bucket's
 upper bound. On overflow, the latency tile shows `>` and the charts mark the last finite
 bound with a caret. The legend shows `>` when its displayed point overflows.
-Without usage history, only the tiles are available.
+Without usage history, only the tiles and the last hour's host charts are available.
 
 *Job placement waits* counts jobs placed or timed out in the selected range and shows the mean
 and longest wait and the count for each outcome. *Runner requests for room* shows the same

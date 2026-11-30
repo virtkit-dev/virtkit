@@ -3110,7 +3110,10 @@ async fn the_dashboard_s_relays_view_follows_the_relays() {
     let next = live.next().await.unwrap();
     for want in [
         "<span class=\"k\">Relays reporting</span><span class=\"v\">0 / 1</span>",
-        "Usage history is unavailable: the relays' load is not charted.",
+        "Usage history is unavailable: the relay's load is not charted.",
+        // The hourly host section still shows its empty state when service history is unavailable.
+        "<h4>Host resources · <a href=\"/relay/",
+        "No usage reported in the last hour.",
     ] {
         assert!(next.contains(want), "{want}: {next}");
     }
@@ -3142,7 +3145,8 @@ async fn the_dashboard_s_hub_view_follows_the_hub_s_samples() {
         "sse-connect=\"/events/hub-health?range=24h\"",
         "<span class=\"k\">Hub CPU</span><span class=\"v\">–</span>",
         "Usage history is unavailable: the hub's health is not charted.",
-        "<a href=\"/hub\">Hub</a>",
+        "<h3>Host resources · <a href=\"/hub?tab=usage&amp;range=24h\">Usage page</a></h3>",
+        "Usage history is unavailable.",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);
     }
@@ -3772,6 +3776,8 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
         ),
         &tile("Last gc", "22m ago", "freed 512 MiB on reg-1"),
         &format!("<h3><a href=\"/registry/{id}\">reg-1</a></h3>"),
+        "<h4>Store</h4>",
+        "<h4>Host resources · <a href=\"/registry/",
         "<figcaption>Store free space (GiB)</figcaption>",
         "free <b>40 GiB</b>",
         "least free <b>40 GiB</b>",

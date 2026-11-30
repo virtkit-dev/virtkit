@@ -1,7 +1,8 @@
 //! Fleet dashboard Hub view at `/dashboard?view=hub`. Tiles use recent [`crate::health`]
 //! samples. The five-minute API error count includes server errors and refusals at the
 //! client connection and request limits. Charts use [`crate::history`] buckets for the
-//! selected [`Range`], including open minutes in the hourly view.
+//! selected [`Range`], including open minutes in the hourly view. The hub's Usage charts
+//! follow the service charts.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -57,6 +58,9 @@ struct View {
     oldest: Option<(Instant, Status)>,
     /// Its host's CPUs, if known.
     cpus: Option<u32>,
+    /// Latest host inventory and usage over the selected range.
+    own: Option<crate::health::OwnHost>,
+    host: super::usage::View,
 }
 
 impl View {
@@ -70,6 +74,8 @@ impl View {
         let first = from - from % width;
         let end = minute + 1;
         let source = Source::hub();
+        let mut closed = None;
+        let mut closed_to = from;
         let rows = match &hub.history {
             Some(history) => {
                 // Closed buckets only before the open snapshot's start, so none counts twice.
@@ -80,6 +86,8 @@ impl View {
                 let mut rows: Vec<(u32, u32, Bucket)> = history
                     .range(&source, tier, from, open_from.min(end))?
                     .to_vec();
+                closed_to = open_from.min(end);
+                closed = Some(rows.clone());
                 let open = open.into_iter().flatten();
                 rows.extend(open.map(|(m, b)| (m, 1, b)));
                 Some(rows)
@@ -95,7 +103,9 @@ impl View {
                 .filter(|(t, _)| t != at)
                 .cloned()
         });
-        let cpus = hub.own.host().map(|h| h.host.cpus).filter(|&n| n > 0);
+        let own = hub.own.host();
+        let cpus = own.as_ref().map(|h| h.host.cpus).filter(|&n| n > 0);
+        let host = super::usage::View::of_rows(hub, &source, range, (from, closed_to), closed);
         Ok(View {
             range,
             now: now_ms as f64 / MINUTE_MS as f64,
@@ -108,6 +118,8 @@ impl View {
             before,
             oldest,
             cpus,
+            own,
+            host,
         })
     }
 
@@ -194,12 +206,20 @@ fn fragment(v: &View) -> Html {
     }
     h.raw("</nav>");
     tiles(&mut h, v);
-    h.raw("<section><h2>").raw(v.range.heading()).raw("</h2>");
+    h.raw("<section><h2>")
+        .raw(v.range.heading())
+        .raw("</h2><h3>Hub service</h3>");
     charts(&mut h, v);
-    h.raw("<p class=\"sub\">A gap in a line means measurements may be missing there. ")
-        .raw("The hub's host has its own page, under Administration → <a href=\"")
+    h.raw("<h3>Host resources · <a href=\"")
         .raw(super::hub::PATH)
-        .raw("\">Hub</a>.</p></section>");
+        .raw("?")
+        .text(super::usage::query(v.range))
+        .raw("\">Usage page</a></h3>");
+    v.host
+        .charts(&mut h, &super::usage::Host::hub(v.own.as_ref()));
+    h.raw("<p class=\"sub\">")
+        .text(v.range.board_note())
+        .raw(" A gap in a line means measurements may be missing there.</p></section>");
     h
 }
 
