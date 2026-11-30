@@ -194,7 +194,6 @@ pub(super) async fn get(query: Option<&str>, auth: &Auth, ui: &Ui) -> Result<Res
     let hub = ui.hub.clone();
     let view = blocking(move || View::read(&hub, range)).await?;
     let mut main = Html::new();
-    super::utilization::boards(&mut main, Board::Storage, range);
     main.raw("<div id=\"storage\" hx-ext=\"sse\" sse-connect=\"/events/")
         .raw(EVENT);
     if range != Range::Hour {
@@ -205,6 +204,7 @@ pub(super) async fn get(query: Option<&str>, auth: &Auth, ui: &Ui) -> Result<Res
         .raw("\">")
         .html(&fragment(&view))
         .raw("</div>");
+    let main = super::utilization::board(Board::Storage, range, &main);
     Ok(page(super::fleet::layout(
         "Dashboard",
         super::utilization::PATH,

@@ -3720,7 +3720,7 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
     let compute = get(addr, "/dashboard?range=7d", Some(&cookie)).await;
     assert!(
         compute.body.contains(
-            "<nav class=\"tabs\" aria-label=\"Dashboard views\">\
+            "<div class=\"board\"><nav class=\"board-menu\" aria-label=\"Dashboard views\">\
              <a href=\"/dashboard?range=7d\" aria-current=\"page\">Compute</a>\
              <a href=\"/dashboard?view=storage&amp;range=7d\">Storage</a>\
              <a href=\"/dashboard?view=relays&amp;range=7d\">Relays</a>\
@@ -18394,7 +18394,7 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
     let page = get(addr, "/dashboard", Some(&cookie)).await;
     for want in [
         // Where the question shows, outside the live fragment.
-        "Hub</a></nav><div id=\"flash\"></div><div id=\"utilization\"",
+        "Hub</a></nav><div class=\"board-body\"><div id=\"flash\"></div><div id=\"utilization\"",
         "<h2>Removed nodes</h2>",
         &format!("<td><code>{gone}</code></td>"),
         &format!("name=\"node\" value=\"{gone}\"><button class=\"danger\">Purge usage history"),

@@ -119,8 +119,8 @@ p { margin: var(--s2) 0; }
 .who .until { color: var(--muted); font-size: 0.9em; }
 
 main { padding: var(--s5); max-width: 110rem; margin: 0 auto; }
-main > section, main > div > section, #detail > section, #update-peers > section,
-#update-tools > section, #clients > section, #gitlab-servers > section,
+main > section, main > div > section, .board-body > div > section, #detail > section,
+#update-peers > section, #update-tools > section, #clients > section, #gitlab-servers > section,
 #gitlab-server > section, #relays > section, .rollout {
   background: var(--surface);
   border: 1px solid var(--line);
@@ -171,6 +171,13 @@ nav.tabs a[aria-current="page"] {
   border-bottom: 2px solid var(--accent);
   margin-bottom: -1px;
 }
+
+/* Dashboard navigation */
+.board { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: var(--s5); align-items: start; }
+nav.board-menu { display: flex; flex-direction: column; gap: var(--s1); position: sticky; top: var(--s4); }
+nav.board-menu a { padding: var(--s2) var(--s3); border-radius: 6px; color: var(--muted); font-weight: 500; }
+nav.board-menu a:hover { background: var(--raised); color: var(--fg); text-decoration: none; }
+nav.board-menu a[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
 /* A note that needs acting on, beside what it is about. */
 .callout {
@@ -612,8 +619,16 @@ details.repos .members td:first-child { overflow-wrap: anywhere; }
   .topbar { padding: var(--s2) var(--s4); gap: var(--s2); }
   .who .until { display: none; }
   main { padding: var(--s3); }
-  main > section, main > div > section, #detail > section, #update-peers > section,
-  #update-tools > section, .rollout { padding: var(--s3); }
+  main > section, main > div > section, .board-body > div > section, #detail > section,
+  #update-peers > section, #update-tools > section, .rollout { padding: var(--s3); }
+  /* The scrollbar signals offscreen links. Padding keeps focus outlines visible. */
+  .board { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
+  nav.board-menu {
+    position: static; flex-direction: row; overflow-x: auto;
+    scrollbar-width: thin; scrollbar-color: var(--muted) transparent;
+    padding: 4px; margin: 0 -4px;
+  }
+  nav.board-menu a { flex: none; padding: var(--s1) var(--s3); }
   table.grid { display: block; overflow-x: auto; }
   /* The jobs table keeps its fixed layout; its section scrolls instead, as every grid does in
      a narrow window. */

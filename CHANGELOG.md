@@ -18,6 +18,11 @@ All notable changes to virtkit will be documented in this file.
   Grafana charts unsettled jobs and open requests against their limits, waiting work and its
   oldest wait, and unhealthy or token-refused runners for the selected relays.
 
+### Changed
+
+- The Fleet dashboard lists its views to the left of the charts. Narrow windows keep the
+  links in a row above the charts.
+
 ### Fixed
 
 - The Grafana dashboard’s new *Scrape job* and *Instance* selectors prevent query errors

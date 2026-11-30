@@ -99,9 +99,10 @@ impl Board {
     }
 }
 
-/// Link to each view of the dashboard over `range`, marking `here` as current.
-pub(super) fn boards(h: &mut Html, here: Board, range: Range) {
-    h.raw("<nav class=\"tabs\" aria-label=\"Dashboard views\">");
+/// Group the dashboard menu and view. Links preserve `range` and mark `here` as current.
+pub(super) fn board(here: Board, range: Range, body: &Html) -> Html {
+    let mut h = Html::new();
+    h.raw("<div class=\"board\"><nav class=\"board-menu\" aria-label=\"Dashboard views\">");
     for b in Board::ALL {
         h.raw("<a href=\"")
             .text(b.href(range))
@@ -115,7 +116,10 @@ pub(super) fn boards(h: &mut Html, here: Board, range: Range) {
             .raw(b.label())
             .raw("</a>");
     }
-    h.raw("</nav>");
+    h.raw("</nav><div class=\"board-body\">")
+        .html(body)
+        .raw("</div></div>");
+    h
 }
 
 /// What the page shows: a range, a pool or the whole fleet, and the nodes' order.
@@ -418,7 +422,6 @@ pub(super) async fn get(
     let operator = csrf.is_some();
     let view = blocking(move || View::read(&hub, query, operator)).await?;
     let mut main = Html::new();
-    boards(&mut main, Board::Compute, view.query.range);
     if operator {
         // Outside the live fragment, so an update never clears what an action said.
         main.raw("<div id=\"flash\"></div>");
@@ -437,6 +440,7 @@ pub(super) async fn get(
         .raw("<code>/v1/metrics</code> with an API key of scope <code>metrics</code>. <a href=\"")
         .raw(GRAFANA_PATH)
         .raw("\" download>Download the Grafana dashboard</a> to chart them.</p>");
+    let main = board(Board::Compute, view.query.range, &main);
     Ok(page(super::fleet::layout("Dashboard", PATH, auth, &main)))
 }
 
