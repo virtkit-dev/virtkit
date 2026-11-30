@@ -188,6 +188,11 @@ suite_of() { # <script name>
     *) echo runtime ;;
   esac
 }
+# Match the run loop's skip rules for auto-discovered scripts.
+skipped() { # <script name>
+  { [[ $1 == windows-* ]] && [ -z "${ISO_DIR:-}" ]; } ||
+    { [[ $1 == gitlab-* ]] && [ "${E2E_GITLAB:-}" != 1 ]; }
+}
 named=$#
 if [ "$named" -gt 0 ]; then
   scripts=("$@")
@@ -198,9 +203,14 @@ else
     scripts+=("$script")
   done
   if [ -n "$E2E_SUITE" ]; then
-    # A suite that lost all its scripts would otherwise pass on the smoke checks alone.
-    [ "${#scripts[@]}" -gt 0 ] || { echo "release-e2e: suite $E2E_SUITE has no scripts" >&2; exit 1; }
-    echo "release-e2e: suite $E2E_SUITE, ${#scripts[@]} scripts"
+    # Without this check, the smoke checks alone could pass the suite.
+    runnable=0
+    for script in "${scripts[@]}"; do
+      name=$(basename "$script")
+      [ "$name" = "$self" ] || skipped "$name" || runnable=$((runnable + 1))
+    done
+    [ "$runnable" -gt 0 ] || { echo "release-e2e: suite $E2E_SUITE has no script to run" >&2; exit 1; }
+    echo "release-e2e: suite $E2E_SUITE, $runnable scripts to run"
   fi
 fi
 
@@ -217,10 +227,6 @@ build_testkit() { # <repo>
   return "$rc"
 }
 export -f build_testkit
-skipped() { # <script name>
-  { [[ $1 == windows-* ]] && [ -z "${ISO_DIR:-}" ]; } ||
-    { [[ $1 == gitlab-* ]] && [ "${E2E_GITLAB:-}" != 1 ]; }
-}
 wants_testkit=
 for script in "${scripts[@]}"; do
   name=$(basename "$script")
