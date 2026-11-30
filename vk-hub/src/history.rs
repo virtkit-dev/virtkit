@@ -455,7 +455,7 @@ impl History {
                       to_at: Instant| {
             // The total since the hub started takes the whole interval, minutes dropped or
             // not, by the monotonic clock: a step of the wall clock adds nothing.
-            let ms = &mut totals.kind(&c.work).0.ms[c.reason as usize];
+            let ms = &mut totals.kind(&c.work).ms[c.reason as usize];
             *ms = ms.saturating_add(millis(to_at.saturating_duration_since(c.at)));
             let mut from = c.to_ms.max(floor);
             while from < to {

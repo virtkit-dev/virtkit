@@ -716,7 +716,7 @@ fn wait_histograms_are_cumulative_and_waits_only_grow() {
         (300_000, true),
     ] {
         totals.ended(&job, ms, placed);
-        totals.kind(&request).0.ms[Reason::Limit as usize] += ms;
+        totals.kind(&request).ms[Reason::Limit as usize] += ms;
         texts.push(render(0, &[], &[], Some(&totals)));
     }
     for pair in texts.windows(2) {

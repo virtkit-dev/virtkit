@@ -1621,8 +1621,13 @@ fn a_job_waiting_three_minutes_waits_a_minute_in_each() {
     let lane = last.lanes.iter().find(|l| l.pools == ["ci"]).unwrap();
     assert_eq!((lane.kinds.jobs.placed, lane.kinds.jobs.timed_out), (1, 0));
     assert_eq!(lane.kinds.jobs.longest_ms, 180_000);
+    // Each minute counts time spent waiting. Only the final minute records the full duration.
+    assert_eq!(lane.kinds.jobs.ended_ms(), Some((180_000.0, 180_000)));
+    let waiting = of(&read[2].2, "runner/gl/42").jobs;
+    assert_eq!((waiting.ended_ms(), waiting.ms[1]), (None, 60_000));
     let requests = of(&read[2].2, "default").requests;
     assert_eq!((requests.placed, requests.timed_out), (0, 1));
+    assert_eq!(requests.ended_ms(), Some((161_000.0, 161_000)));
     assert_eq!(of(&read[3].2, "default").requests.ended_count(), 0);
     let old = of(&read[0].2, "key/old").jobs;
     assert_eq!((old.ms[5], old.longest_ms), (7_000, 600_000));
@@ -1687,7 +1692,10 @@ fn the_waits_since_start_only_grow_and_sum_the_minutes() {
     assert_eq!(k.ms[Reason::Memory as usize], 70_000);
     assert_eq!(k.ms[Reason::Turn as usize], 60_000);
     assert_eq!((k.placed, k.ended_count()), (1, 1));
-    assert_eq!(last.ended_ms, [[130_000, 0]]);
+    assert_eq!(
+        (k.exact, k.exact_ms, k.longest_ended_ms),
+        (1, 130_000, 130_000)
+    );
     // The minutes keep the longest wait as well.
     k.longest_ms = minutes.lanes[0].kinds.jobs.longest_ms;
     assert_eq!(k, minutes.lanes[0].kinds.jobs);
@@ -2388,4 +2396,57 @@ fn a_clock_moved_back_writes_no_relay_minute_already_rolled_up() {
         .unwrap();
     let rows = store.range(&relay, &MINUTES, t0, t0 + 40).unwrap();
     assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// After a downgrade and upgrade, legacy minutes and rollups still contribute to wait
+/// counts. Only rows with the extension contribute exact durations.
+#[test]
+fn wait_lengths_outlast_a_hub_that_keeps_none() {
+    let store = Store::memory();
+    let t0 = minute_of(T0);
+    let write = |m: u32, ms: u64| {
+        let mut waits = Waits::default();
+        waits
+            .entry("default", waits::Scope::Any, &[])
+            .jobs
+            .ended(ms, true);
+        let batch = Batch {
+            minute: t0 + m,
+            waits,
+            ..Batch::default()
+        };
+        store.write(&batch).unwrap();
+    };
+    write(0, 10_000);
+    write(1, 30_000);
+    waits::as_0_122(|| {
+        write(2, 50_000);
+        let rows = waits_of(&store, &MINUTES, 0, 2);
+        assert_eq!(rows.len(), 2);
+        store.catch_up(t0 + 15).unwrap();
+        write(15, 70_000);
+    });
+    write(16, 90_000);
+    store.catch_up(t0 + 30).unwrap();
+    let kind = |rows: &[(u32, u32, Waits)]| {
+        let mut k = waits::Kind::default();
+        for (_, _, w) in rows {
+            k.absorb(&w.lanes[0].kinds.jobs);
+        }
+        k
+    };
+    let first = kind(&waits_of(&store, &QUARTERS, 0, 15));
+    assert_eq!(
+        (first.ended_count(), first.exact, first.ended_ms()),
+        (3, 0, None)
+    );
+    let second = kind(&waits_of(&store, &QUARTERS, 15, 30));
+    assert_eq!((second.ended_count(), second.exact), (2, 1));
+    assert_eq!((second.exact_ms, second.longest_ended_ms), (90_000, 90_000));
+    // All durations are known in the first full quarter after the upgrade.
+    write(30, 20_000);
+    write(31, 40_000);
+    store.catch_up(t0 + 45).unwrap();
+    let third = kind(&waits_of(&store, &QUARTERS, 30, 45));
+    assert_eq!(third.ended_ms(), Some((30_000.0, 40_000)));
 }

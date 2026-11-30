@@ -75,6 +75,11 @@ pub(crate) struct Kind {
     pub(crate) longest_ms: u64,
     /// Ended waits by class of [`WAITED`], the longer last.
     pub(crate) waited: [u64; WAITED.len() + 1],
+    /// Count of ended waits with known durations, their total and their maximum (milliseconds).
+    /// Legacy minutes and rollups count ended waits but omit these durations.
+    pub(crate) exact: u64,
+    pub(crate) exact_ms: u64,
+    pub(crate) longest_ended_ms: u64,
 }
 
 fn plus(sum: &mut u64, n: u64) {
@@ -92,6 +97,9 @@ impl Kind {
         for (sum, n) in self.waited.iter_mut().zip(other.waited) {
             plus(sum, n);
         }
+        plus(&mut self.exact, other.exact);
+        plus(&mut self.exact_ms, other.exact_ms);
+        self.longest_ended_ms = self.longest_ended_ms.max(other.longest_ended_ms);
     }
 
     /// Count a wait of `ms` ended.
@@ -107,6 +115,17 @@ impl Kind {
         self.longest_ms = self.longest_ms.max(ms);
         let at = WAITED.partition_point(|&secs| secs * 1000 < ms);
         plus(&mut self.waited[at], 1);
+        plus(&mut self.exact, 1);
+        plus(&mut self.exact_ms, ms);
+        self.longest_ended_ms = self.longest_ended_ms.max(ms);
+    }
+
+    /// Mean and maximum duration in milliseconds when at least one wait ended and all
+    /// durations are known.
+    #[cfg(test)]
+    pub(crate) fn ended_ms(&self) -> Option<(f64, u64)> {
+        let n = self.ended_count();
+        (n > 0 && self.exact == n).then(|| (self.exact_ms as f64 / n as f64, self.longest_ended_ms))
     }
 
     /// Milliseconds waited for any reason.
@@ -268,36 +287,43 @@ impl Waits {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Totals {
     pub(crate) waits: Waits,
-    /// How long the ended waits lasted in all, in milliseconds, by entry of `waits`, then
-    /// queued jobs' and runners' requests'.
-    pub(crate) ended_ms: Vec<[u64; 2]>,
 }
 
 impl Totals {
-    /// What `work` waiting came to, and the milliseconds its ended waits lasted.
-    pub(crate) fn kind(&mut self, work: &super::Work) -> (&mut Kind, &mut u64) {
+    /// Wait totals for this lane, scope, pools and work kind.
+    pub(crate) fn kind(&mut self, work: &super::Work) -> &mut Kind {
         let at = self.waits.slot(&work.lane, work.scope, &work.pools);
-        if self.ended_ms.len() < self.waits.lanes.len() {
-            self.ended_ms.resize(self.waits.lanes.len(), [0; 2]);
-        }
-        let kinds = &mut self.waits.lanes[at].kinds;
-        let (kind, i) = match work.request {
-            false => (&mut kinds.jobs, 0),
-            true => (&mut kinds.requests, 1),
-        };
-        (kind, &mut self.ended_ms[at][i])
+        self.waits.lanes[at].kinds.kind(work.request)
     }
 
     /// Count a wait of `work` of `ms` ended.
     pub(crate) fn ended(&mut self, work: &super::Work, ms: u64, placed: bool) {
-        let (kind, sum) = self.kind(work);
-        kind.ended(ms, placed);
-        plus(sum, ms);
+        self.kind(work).ended(ms, placed);
     }
 }
 
 /// The version of the row waits are stored as.
 const VERSION: u8 = 1;
+
+#[cfg(test)]
+thread_local! {
+    /// Write rows without the [`ENDED`] extension.
+    static LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Use the 0.122 row format for writes during `f`.
+#[cfg(test)]
+pub(crate) fn as_0_122<T>(f: impl FnOnce() -> T) -> T {
+    LEGACY.set(true);
+    let out = f();
+    LEGACY.set(false);
+    out
+}
+
+/// Extension tag for each kind's [`Kind::exact`], [`Kind::exact_ms`] and
+/// [`Kind::longest_ended_ms`]. Older hubs stop after the lanes, so appending the extension
+/// preserves the row version and lane encoding.
+const ENDED: u64 = 1;
 
 impl Waits {
     /// The row these waits are stored as: a version byte, then LEB128 integers, a string or
@@ -327,6 +353,20 @@ impl Waits {
                 w.ints(&k.waited);
             }
         }
+        // A tag and byte length let readers skip unknown extensions.
+        #[cfg(test)]
+        if LEGACY.get() {
+            return w.0;
+        }
+        let mut ended = Writer(Vec::new());
+        for l in &self.lanes {
+            for k in [&l.kinds.jobs, &l.kinds.requests] {
+                ended.ints(&[k.exact, k.exact_ms, k.longest_ended_ms]);
+            }
+        }
+        w.int(ENDED);
+        w.int(ended.0.len() as u64);
+        w.0.extend_from_slice(&ended.0);
         w.0
     }
 
@@ -371,7 +411,34 @@ impl Waits {
                 kinds,
             });
         }
+        // Keep the base lanes and discard all exact durations if an extension fails to decode.
+        if waits.extend(r).is_none() {
+            for l in &mut waits.lanes {
+                for k in [&mut l.kinds.jobs, &mut l.kinds.requests] {
+                    (k.exact, k.exact_ms, k.longest_ended_ms) = (0, 0, 0);
+                }
+            }
+        }
         Some(waits)
+    }
+
+    fn extend(&mut self, mut r: Reader<'_>) -> Option<()> {
+        while !r.0.is_empty() {
+            let tag = r.int()?;
+            let len = usize::try_from(r.count()?).ok()?;
+            let (body, rest) = r.0.split_at(len);
+            r.0 = rest;
+            if tag != ENDED {
+                continue;
+            }
+            let mut e = Reader(body);
+            for l in &mut self.lanes {
+                for k in [&mut l.kinds.jobs, &mut l.kinds.requests] {
+                    [k.exact, k.exact_ms, k.longest_ended_ms] = e.ints()?;
+                }
+            }
+        }
+        Some(())
     }
 }
 
@@ -402,9 +469,52 @@ mod tests {
         w.entry("default", Scope::Any, &[]).requests.ms[5] = 60_000;
         w.entry("default", Scope::Nothing, &[]).jobs.ms[3] = 1;
         assert_eq!(Waits::decode(&w.encode()), Some(w.clone()));
-        let row = w.encode();
-        assert_eq!(Waits::decode(&row[..row.len() - 1]), None);
         assert_eq!(Waits::decode(&[2]), None);
+        // Truncated lanes invalidate the row. A truncated extension still leaves usable lanes.
+        let old = as_0_122(|| w.encode());
+        assert_eq!(Waits::decode(&old[..old.len() - 1]), None);
+        let row = w.encode();
+        let cut = Waits::decode(&row[..row.len() - 1]).unwrap();
+        assert_eq!(cut, Waits::decode(&old).unwrap());
+    }
+
+    /// The legacy row is the prefix older hubs read. It contains no exact durations.
+    #[test]
+    fn a_hub_that_predates_wait_lengths_reads_the_lanes_alone() {
+        let mut w = Waits::default();
+        let k = w.entry("default", Scope::Any, &[]);
+        k.jobs.ended(90_000, true);
+        k.jobs.ended(30_000, false);
+        k.requests.ended(0, true);
+        let row = w.encode();
+        let old = as_0_122(|| w.encode());
+        assert!(row.starts_with(&old) && row.len() > old.len());
+        let read = Waits::decode(&old).unwrap();
+        let jobs = &read.lanes[0].kinds.jobs;
+        assert_eq!(
+            (jobs.ended_count(), jobs.exact, jobs.ended_ms()),
+            (2, 0, None)
+        );
+        let new = Waits::decode(&row).unwrap();
+        assert_eq!(new.lanes[0].kinds.jobs.ended_ms(), Some((60_000.0, 90_000)));
+        // Zero is a known duration.
+        assert_eq!(new.lanes[0].kinds.requests.ended_ms(), Some((0.0, 0)));
+        // A mixed period retains the newer waits' durations and both periods' counts.
+        let mut both = read.clone();
+        both.absorb(&new);
+        let jobs = &both.lanes[0].kinds.jobs;
+        assert_eq!(
+            (jobs.ended_count(), jobs.exact, jobs.ended_ms()),
+            (4, 2, None)
+        );
+        // Skip unknown tags. If an extension fails to decode, keep only the base lanes.
+        let mut unknown = old.clone();
+        unknown.extend_from_slice(&[9, 2, 0xff, 0xff]);
+        unknown.extend_from_slice(&row[old.len()..]);
+        assert_eq!(Waits::decode(&unknown), Some(w.clone()));
+        let mut bad = old.clone();
+        bad.extend_from_slice(&[ENDED as u8, 1, 0xff]);
+        assert_eq!(Waits::decode(&bad), Some(read));
     }
 
     #[test]

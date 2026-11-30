@@ -1121,7 +1121,7 @@ fn with<'a>(base: &[(&'a str, &'a str)], name: &'a str, value: &'a str) -> Vec<(
 }
 
 fn placement(out: &mut Out, totals: &Totals) {
-    for (at, l) in totals.waits.lanes.iter().enumerate() {
+    for l in &totals.waits.lanes {
         let lane = l
             .lane
             .as_deref()
@@ -1129,11 +1129,7 @@ fn placement(out: &mut Out, totals: &Totals) {
         let pools = (l.pools.iter().map(|p| display_safe(p)))
             .collect::<Vec<_>>()
             .join(",");
-        let ended = totals.ended_ms.get(at).copied().unwrap_or_default();
-        for (work, k, ended_ms) in [
-            ("job", &l.kinds.jobs, ended[0]),
-            ("request", &l.kinds.requests, ended[1]),
-        ] {
+        for (work, k) in [("job", &l.kinds.jobs), ("request", &l.kinds.requests)] {
             let base = [
                 ("lane", lane.as_str()),
                 ("scope", scope(l.scope)),
@@ -1159,7 +1155,7 @@ fn placement(out: &mut Out, totals: &Totals) {
                 let le = WAITED.get(i).map_or_else(|| "+Inf".into(), u64::to_string);
                 out.sample(&WAIT_DURATION, "_bucket", &with(&base, "le", &le), seen);
             }
-            out.sample(&WAIT_DURATION, "_sum", &base, ended_ms as f64 / 1e3);
+            out.sample(&WAIT_DURATION, "_sum", &base, k.exact_ms as f64 / 1e3);
             out.sample(&WAIT_DURATION, "_count", &base, seen);
         }
     }
