@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.122.0] - 2026-11-30
+
 ### Added
 
 - The hub's Usage tab charts registry CPU, memory, store disk and network activity over the
@@ -6217,7 +6219,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.121.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.122.0...HEAD
+[0.122.0]: https://github.com/virtkit-dev/virtkit/compare/v0.121.0...v0.122.0
 [0.121.0]: https://github.com/virtkit-dev/virtkit/compare/v0.120.0...v0.121.0
 [0.120.0]: https://github.com/virtkit-dev/virtkit/compare/v0.118.3...v0.120.0
 [0.118.3]: https://github.com/virtkit-dev/virtkit/compare/v0.118.2...v0.118.3
