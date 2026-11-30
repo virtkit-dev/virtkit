@@ -907,6 +907,16 @@ hub ignores the plan and allows manual updates, rollouts, target changes and aut
 node updates. When a compatible hub opens the database again, it resumes any running plan
 using the members' current state.
 
+The *Updates* tab shows live progress by phase while a fleet update runs, is paused or
+finishes work after an abort. Otherwise it previews the newest held `MAJOR.MINOR.PATCH`
+version. If any member is behind or has an unknown version, the preview shows counts by
+phase. Unknown versions count separately and block Start.
+
+Operators start an update with *Update everything to X*. When Start is disabled, the page
+lists the blockers. Start and Abort require confirmation. If the target version, selected
+release digests, membership or reported versions change after the preview, the hub rejects
+Start before asking for confirmation. Pause, Resume and Abort act on the displayed update.
+
 ## CI tools
 
 `vk-hub serve` holds a definition of its own, built into the binary from `vk-hub/ci-tools/`: a

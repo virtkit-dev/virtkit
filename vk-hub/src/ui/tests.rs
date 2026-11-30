@@ -5432,11 +5432,12 @@ async fn releases_and_rollouts_are_shown_live() {
     // Every part, without a control.
     let parts = events_until(&mut events, "event: update-tools\n").await;
     assert!(
-        parts[0].starts_with("event: update-peers\n")
-            && parts[1].starts_with("event: update-nodes\n"),
+        parts[0].starts_with("event: update-everything\n")
+            && parts[1].starts_with("event: update-peers\n")
+            && parts[2].starts_with("event: update-nodes\n"),
         "{parts:?}"
     );
-    assert!(parts[1].contains(">running<"), "{parts:?}");
+    assert!(parts[2].contains(">running<"), "{parts:?}");
     for part in std::iter::once(&first).chain(&parts) {
         assert!(!part.contains("hx-post"), "{part}");
         assert!(!part.contains("start-rollout"), "{part}");
@@ -18539,4 +18540,79 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
     let form = format!("_csrf={viewer_csrf}&op=purge&node={a}");
     let reply = post_action(addr, &origin, &viewer, "/dashboard", &form, true).await;
     assert_eq!(reply.status, 403, "{}", reply.body);
+}
+
+/// A stale Pause leaves the new update running. Start rejects a mismatched preview
+/// before asking for confirmation.
+#[tokio::test(flavor = "multi_thread")]
+async fn fleet_update_controls_act_on_what_was_shown() {
+    use crate::fleet_update::{Action, FORMAT, Member, MemberStatus, Phase, PlanRow, PlanState};
+    let (addr, hub, origin) = start_fleet().await;
+    let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let row = |at| PlanRow {
+        format: FORMAT,
+        version: "99.0.0".into(),
+        created_at: at,
+        created_by: "uid 0".into(),
+        releases: Default::default(),
+        state: PlanState::Running,
+        phase: Phase::Hub,
+        phase_since: at,
+        hub: Member {
+            id: "hub".into(),
+            hostname: "this hub".into(),
+            from: None,
+            status: MemberStatus::Pending,
+            turn_at: None,
+            unhealthy: Vec::new(),
+            done_at: None,
+            last_command: None,
+        },
+        relays: Vec::new(),
+        registries: Vec::new(),
+        nodes: Vec::new(),
+        rollout: None,
+    };
+    let (old, new) = ("a".repeat(32), "b".repeat(32));
+    hub.db
+        .create_fleet_update(&old, &row(1), "uid 0", || Ok(()))
+        .unwrap();
+    hub.db
+        .steer_fleet_update(&old, Action::Abort, "uid 0", 2)
+        .unwrap();
+    hub.db
+        .create_fleet_update(&new, &row(3), "uid 0", || Ok(()))
+        .unwrap();
+    let page = get(addr, "/updates", Some(&operator)).await;
+    assert!(
+        page.body.contains(&format!("name=\"id\" value=\"{new}\"")),
+        "{}",
+        page.body
+    );
+    let path = "/updates/everything";
+    let reply = post_action(
+        addr,
+        &origin,
+        &operator,
+        path,
+        &format!("_csrf={csrf}&op=pause&id={old}"),
+        true,
+    )
+    .await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert_eq!(
+        hub.db.fleet_updates().unwrap()[0].1.state,
+        PlanState::Running
+    );
+    let reply = post_action(
+        addr,
+        &origin,
+        &operator,
+        path,
+        &format!("_csrf={csrf}&op=start&version=99.0.0&plan=0123"),
+        true,
+    )
+    .await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(!reply.body.contains("name=\"confirm\""), "{}", reply.body);
 }

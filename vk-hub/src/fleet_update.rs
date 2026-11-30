@@ -1432,8 +1432,8 @@ fn is_failed(m: &Member) -> bool {
 mod plan;
 
 pub use plan::{
-    FleetUpdate, Preview, Summary, advance, current, line, list, preview, render, render_preview,
-    start, steer,
+    Candidate, FleetUpdate, Preview, Summary, advance, current, line, list, preview, render,
+    render_preview, start, steer,
 };
 
 #[cfg(test)]

@@ -11,6 +11,8 @@ All notable changes to virtkit will be documented in this file.
   version or newer before the next starts. The plan survives restarts, waits for offline
   peers and pauses on command failure. Operators can pause, resume or abort it. Running
   and paused plans block competing updates, rollouts and target changes.
+- The Updates page shows progress by phase and what blocks an update. Operators can start
+  an update to the newest held `MAJOR.MINOR.PATCH` version, pause it, resume it or abort it.
 
 ### Changed
 

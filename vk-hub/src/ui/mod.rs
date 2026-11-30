@@ -72,6 +72,7 @@ mod clients;
 mod dev;
 mod egress;
 mod fleet;
+mod fleet_update;
 pub mod html;
 mod hub;
 mod hub_health;
@@ -458,6 +459,8 @@ async fn route(req: Request<Incoming>, ui: &Ui) -> Result<Response<Body>> {
                     settings::action(req, ui).await
                 } else if path == target::PATH {
                     target::action(req, ui, site).await
+                } else if path == fleet_update::PATH {
+                    fleet_update::action(req, ui, site).await
                 } else if path == clients::PATH {
                     clients::action(req, ui, site).await
                 } else if path == lanes::PATH {

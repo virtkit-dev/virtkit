@@ -643,6 +643,10 @@ fn updates_events(hub: &Arc<Hub>, steer: bool) -> sse::Events {
     };
     let mut events: Vec<(&'static str, sse::Render)> = vec![
         (UPDATES_EVENT, first),
+        (
+            FLEET_EVENT,
+            part(|hub, _, steer, now| fleet_part(hub, steer, now)),
+        ),
         (PEERS_EVENT, part(peers_part)),
         (NODES_EVENT, part(nodes_part)),
         (TOOLS_EVENT, part(|hub, _, steer, _| tools_part(hub, steer))),
@@ -2667,6 +2671,7 @@ fn workloads(h: &mut Html, workloads: Option<&crate::store::Workloads>) {
 /// `/updates`' parts, rendered, each swapped in on its own ([`updates_events`]), and what an
 /// operator's forms offer.
 struct UpdatesParts {
+    fleet: Html,
     releases: Html,
     peers: Html,
     nodes: Html,
@@ -2680,6 +2685,7 @@ struct UpdatesParts {
 fn read_updates(hub: &Hub, steer: bool, now: u64) -> Result<UpdatesParts> {
     let held = Held::read(hub)?;
     Ok(UpdatesParts {
+        fleet: fleet_part(hub, steer, now)?,
         releases: releases_part(hub, &held.releases),
         peers: peers_part(hub, &held, steer, now)?,
         nodes: nodes_part(hub, &held, steer, now)?,
@@ -2689,9 +2695,8 @@ fn read_updates(hub: &Hub, steer: bool, now: u64) -> Result<UpdatesParts> {
     })
 }
 
-/// `/updates`: the releases the hub holds, then what runs them — the hub, its GitLab adapters,
-/// its registries and its nodes, each with its version and last update — and the CI tools
-/// definitions, kept live.
+/// `/updates` shows the [fleet update](`super::fleet_update`), held releases, versions and last
+/// updates for the hub, GitLab relays, registries and nodes, and CI tool definitions. All are live.
 ///
 /// The live parts are rendered once for every viewer and once for every operator
 /// ([`sse::feed`]), so they carry no session's CSRF token: an operator's page sets it on the
@@ -2709,6 +2714,7 @@ fn updates_page(auth: &Auth, parts: &UpdatesParts) -> Html {
     let mut main = Html::new();
     main.raw("<h1>Updates</h1>");
     live_open(&mut main, auth, UPDATES_EVENT);
+    swapped(&mut main, FLEET_EVENT, &parts.fleet);
     main.raw("<section><h2>Releases</h2>");
     if steer && let Some(source) = &parts.source {
         operations::fetch_form(&mut main, auth, source);
@@ -2798,8 +2804,9 @@ pub(super) const UPDATES_PATH: &str = "/updates";
 /// The rollouts' history.
 pub(super) const ROLLOUTS_PATH: &str = "/updates/rollouts";
 
-/// The events `/updates`' stream sends its parts as, in page order: the releases first.
+/// The releases event runs first to load the data shared by the peer, node and rollout forms.
 const UPDATES_EVENT: &str = "updates";
+const FLEET_EVENT: &str = "update-everything";
 const PEERS_EVENT: &str = "update-peers";
 const NODES_EVENT: &str = "update-nodes";
 const TOOLS_EVENT: &str = "update-tools";
@@ -2909,6 +2916,13 @@ fn nodes_part(hub: &Hub, held: &Held, steer: bool, now: u64) -> Result<Html> {
     for r in rollouts.iter().filter(|r| r.row.state.active()) {
         rollout(&mut h, r, &held.views, steer, now);
     }
+    Ok(h)
+}
+
+fn fleet_part(hub: &Hub, steer: bool, now: u64) -> Result<Html> {
+    let view = super::fleet_update::View::read(hub)?;
+    let mut h = Html::new();
+    super::fleet_update::part(&mut h, &view, steer, now);
     Ok(h)
 }
 
