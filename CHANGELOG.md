@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.122.1] - 2026-11-30
+
 ### Changed
 
 - The release gate runs its end-to-end tests as four parallel suites, so a release is
@@ -6224,7 +6226,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.122.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.122.1...HEAD
+[0.122.1]: https://github.com/virtkit-dev/virtkit/compare/v0.122.0...v0.122.1
 [0.122.0]: https://github.com/virtkit-dev/virtkit/compare/v0.121.0...v0.122.0
 [0.121.0]: https://github.com/virtkit-dev/virtkit/compare/v0.120.0...v0.121.0
 [0.120.0]: https://github.com/virtkit-dev/virtkit/compare/v0.118.3...v0.120.0
