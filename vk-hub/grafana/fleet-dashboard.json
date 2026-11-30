@@ -29,6 +29,46 @@
         "regex": ""
       },
       {
+        "name": "job",
+        "label": "Scrape job",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values(vk_hub_permits_limit, job)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "definition": "label_values(vk_hub_permits_limit, job)",
+        "regex": "",
+        "refresh": 2,
+        "includeAll": false,
+        "multi": false,
+        "current": {},
+        "sort": 1
+      },
+      {
+        "name": "instance",
+        "label": "Instance",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values(vk_hub_permits_limit{job=\"$job\"}, instance)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "definition": "label_values(vk_hub_permits_limit{job=\"$job\"}, instance)",
+        "regex": "",
+        "refresh": 2,
+        "includeAll": false,
+        "multi": false,
+        "current": {},
+        "sort": 1
+      },
+      {
         "name": "pool",
         "label": "Pool",
         "type": "query",
@@ -37,10 +77,10 @@
           "uid": "${DS_PROMETHEUS}"
         },
         "query": {
-          "query": "label_values(vk_node_pool, pool)",
+          "query": "label_values(vk_node_pool{job=\"$job\",instance=\"$instance\"}, pool)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "label_values(vk_node_pool, pool)",
+        "definition": "label_values(vk_node_pool{job=\"$job\",instance=\"$instance\"}, pool)",
         "regex": "",
         "refresh": 2,
         "includeAll": true,
@@ -66,10 +106,10 @@
           "uid": "${DS_PROMETHEUS}"
         },
         "query": {
-          "query": "query_result(max by (hostname, node) (vk_node_info and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "query": "query_result(max by (hostname, node) (vk_node_info{job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "query_result(max by (hostname, node) (vk_node_info and on(node) vk_node_pool{pool=~\"$pool\"}))",
+        "definition": "query_result(max by (hostname, node) (vk_node_info{job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
         "regex": "/(?=.*\\bhostname=\"(?<text>[^\"]*)\")(?=.*\\bnode=\"(?<value>[^\"]*)\")/",
         "refresh": 2,
         "includeAll": true,
@@ -95,10 +135,10 @@
           "uid": "${DS_PROMETHEUS}"
         },
         "query": {
-          "query": "query_result(max by (hostname, id) (vk_host_info{component=\"registry\"}))",
+          "query": "query_result(max by (hostname, id) (vk_host_info{component=\"registry\",job=\"$job\",instance=\"$instance\"}))",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "query_result(max by (hostname, id) (vk_host_info{component=\"registry\"}))",
+        "definition": "query_result(max by (hostname, id) (vk_host_info{component=\"registry\",job=\"$job\",instance=\"$instance\"}))",
         "regex": "/(?=.*\\bhostname=\"(?<text>[^\"]*)\")(?=.*\\bid=\"(?<value>[^\"]*)\")/",
         "refresh": 2,
         "includeAll": true,
@@ -124,10 +164,10 @@
           "uid": "${DS_PROMETHEUS}"
         },
         "query": {
-          "query": "query_result(max by (hostname, id) (vk_host_info{component=\"relay\"}))",
+          "query": "query_result(max by (hostname, id) (vk_host_info{component=\"relay\",job=\"$job\",instance=\"$instance\"}))",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "query_result(max by (hostname, id) (vk_host_info{component=\"relay\"}))",
+        "definition": "query_result(max by (hostname, id) (vk_host_info{component=\"relay\",job=\"$job\",instance=\"$instance\"}))",
         "regex": "/(?=.*\\bhostname=\"(?<text>[^\"]*)\")(?=.*\\bid=\"(?<value>[^\"]*)\")/",
         "refresh": 2,
         "includeAll": true,
@@ -202,7 +242,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_up) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_up{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -249,7 +289,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_usage_reporting) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})) / count((vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_usage_reporting{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})) / count((vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -296,7 +336,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total{mode!~\"idle|iowait|steal\"}[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})) / sum((sum by (node) (rate(vk_node_cpu_seconds_total[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total{mode!~\"idle|iowait|steal\",job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})) / sum((sum by (node) (rate(vk_node_cpu_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -343,7 +383,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_memory_total_bytes - vk_node_memory_available_bytes) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})) / sum((vk_node_memory_total_bytes and on(node) vk_node_memory_available_bytes) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_memory_total_bytes{job=\"$job\",instance=\"$instance\"} - vk_node_memory_available_bytes{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})) / sum((vk_node_memory_total_bytes{job=\"$job\",instance=\"$instance\"} and on(node) vk_node_memory_available_bytes{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -390,7 +430,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_jobs_running) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_jobs_running{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -437,7 +477,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_jobs_waiting) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_jobs_waiting{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -553,7 +593,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "CPUs online",
           "refId": "A",
           "range": true
@@ -563,7 +603,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total[$__rate_interval])) * on(node) vk_node_eligible) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])) * on(node) max by (node) (vk_node_eligible{job=\"$job\",instance=\"$instance\"})) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "CPUs taking placed jobs",
           "refId": "B",
           "range": true
@@ -573,7 +613,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total{mode!~\"idle|iowait|steal\"}[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total{mode!~\"idle|iowait|steal\",job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "CPUs busy",
           "refId": "C",
           "range": true
@@ -583,7 +623,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total{mode=\"steal\"}[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((sum by (node) (rate(vk_node_cpu_seconds_total{mode=\"steal\",job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "CPUs stolen",
           "refId": "D",
           "range": true
@@ -669,7 +709,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_memory_total_bytes and on(node) vk_node_memory_available_bytes) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_memory_total_bytes{job=\"$job\",instance=\"$instance\"} and on(node) vk_node_memory_available_bytes{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Memory",
           "refId": "A",
           "range": true
@@ -679,7 +719,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_memory_total_bytes - vk_node_memory_available_bytes) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_memory_total_bytes{job=\"$job\",instance=\"$instance\"} - vk_node_memory_available_bytes{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "In use",
           "refId": "B",
           "range": true
@@ -765,7 +805,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_admission_memory_committed_bytes and on(node) vk_node_admission_memory_budget_bytes) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_admission_memory_committed_bytes{job=\"$job\",instance=\"$instance\"} and on(node) vk_node_admission_memory_budget_bytes{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Committed",
           "refId": "A",
           "range": true
@@ -775,7 +815,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_admission_memory_budget_bytes and on(node) vk_node_admission_memory_committed_bytes) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_admission_memory_budget_bytes{job=\"$job\",instance=\"$instance\"} and on(node) vk_node_admission_memory_committed_bytes{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Budget",
           "refId": "B",
           "range": true
@@ -861,7 +901,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_admission_vcpus_committed and on(node) vk_node_admission_vcpus_budget) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_admission_vcpus_committed{job=\"$job\",instance=\"$instance\"} and on(node) vk_node_admission_vcpus_budget{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Committed",
           "refId": "A",
           "range": true
@@ -871,7 +911,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_admission_vcpus_budget and on(node) vk_node_admission_vcpus_committed) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_admission_vcpus_budget{job=\"$job\",instance=\"$instance\"} and on(node) vk_node_admission_vcpus_committed{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Budget",
           "refId": "B",
           "range": true
@@ -927,7 +967,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "count((vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "count((vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Enrolled",
           "refId": "A",
           "range": true
@@ -937,7 +977,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_up) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_up{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Up",
           "refId": "B",
           "range": true
@@ -947,7 +987,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_usage_reporting) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_usage_reporting{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Reporting",
           "refId": "C",
           "range": true
@@ -1003,7 +1043,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum by (reason) (rate(vk_placement_wait_seconds_total{work=\"job\",pools=~\"(.*,)?($pool)(,.*)?\"}[$__rate_interval]))",
+          "expr": "sum by (reason) (rate(vk_placement_wait_seconds_total{work=\"job\",pools=~\"(.*,)?($pool)(,.*)?\",job=\"$job\",instance=\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{reason}}",
           "refId": "A",
           "range": true
@@ -1059,7 +1099,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(vk_placement_wait_duration_seconds_bucket{work=\"job\",pools=~\"(.*,)?($pool)(,.*)?\"}[1h])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(vk_placement_wait_duration_seconds_bucket{work=\"job\",pools=~\"(.*,)?($pool)(,.*)?\",job=\"$job\",instance=\"$instance\"}[1h])))",
           "legendFormat": "p95",
           "refId": "A",
           "range": true
@@ -1115,7 +1155,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum by (outcome) (rate(vk_placement_waits_ended_total{work=\"job\",pools=~\"(.*,)?($pool)(,.*)?\"}[$__rate_interval])) * 60",
+          "expr": "sum by (outcome) (rate(vk_placement_waits_ended_total{work=\"job\",pools=~\"(.*,)?($pool)(,.*)?\",job=\"$job\",instance=\"$instance\"}[$__rate_interval])) * 60",
           "legendFormat": "{{outcome}}",
           "refId": "A",
           "range": true
@@ -1171,7 +1211,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_jobs_running) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_jobs_running{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Running",
           "refId": "A",
           "range": true
@@ -1181,7 +1221,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum((vk_node_jobs_waiting) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"}))",
+          "expr": "sum((vk_node_jobs_waiting{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"}))",
           "legendFormat": "Waiting",
           "refId": "B",
           "range": true
@@ -1237,7 +1277,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum by (lane, work) (rate(vk_placement_wait_seconds_total{pools=~\"(.*,)?($pool)(,.*)?\"}[$__rate_interval]))",
+          "expr": "sum by (lane, work) (rate(vk_placement_wait_seconds_total{pools=~\"(.*,)?($pool)(,.*)?\",job=\"$job\",instance=\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{lane}} {{work}}",
           "refId": "A",
           "range": true
@@ -1306,7 +1346,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(sum by (node) (rate(vk_node_cpu_seconds_total{mode!~\"idle|iowait|steal\"}[$__rate_interval])) / sum by (node) (rate(vk_node_cpu_seconds_total[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(sum by (node) (rate(vk_node_cpu_seconds_total{mode!~\"idle|iowait|steal\",job=\"$job\",instance=\"$instance\"}[$__rate_interval])) / sum by (node) (rate(vk_node_cpu_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}}",
           "refId": "A",
           "range": true
@@ -1362,7 +1402,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(vk_node_memory_total_bytes - vk_node_memory_available_bytes) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(vk_node_memory_total_bytes{job=\"$job\",instance=\"$instance\"} - vk_node_memory_available_bytes{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}}",
           "refId": "A",
           "range": true
@@ -1418,7 +1458,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(sum by (node, resource) (rate(vk_node_pressure_stall_seconds_total{level=\"some\"}[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(sum by (node, resource) (rate(vk_node_pressure_stall_seconds_total{level=\"some\",job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}} {{resource}}",
           "refId": "A",
           "range": true
@@ -1474,7 +1514,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(vk_node_admission_memory_committed_bytes) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(vk_node_admission_memory_committed_bytes{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}}",
           "refId": "A",
           "range": true
@@ -1529,7 +1569,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(sum by (node) (rate(vk_node_disk_read_bytes_total[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(sum by (node) (rate(vk_node_disk_read_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}} read",
           "refId": "A",
           "range": true
@@ -1539,7 +1579,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(-sum by (node) (rate(vk_node_disk_written_bytes_total[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(-sum by (node) (rate(vk_node_disk_written_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}} written",
           "refId": "B",
           "range": true
@@ -1595,7 +1635,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(rate(vk_node_disk_io_time_seconds_total[$__rate_interval])) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(rate(vk_node_disk_io_time_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}} {{device}}",
           "refId": "A",
           "range": true
@@ -1650,7 +1690,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(sum by (node) (rate(vk_node_network_receive_bytes_total[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(sum by (node) (rate(vk_node_network_receive_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}} received",
           "refId": "A",
           "range": true
@@ -1660,7 +1700,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(-sum by (node) (rate(vk_node_network_transmit_bytes_total[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(-sum by (node) (rate(vk_node_network_transmit_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}} sent",
           "refId": "B",
           "range": true
@@ -1716,7 +1756,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(sum by (node) (rate(vk_node_network_receive_drops_total[$__rate_interval]) + rate(vk_node_network_transmit_drops_total[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(sum by (node) (rate(vk_node_network_receive_drops_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) + rate(vk_node_network_transmit_drops_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}} drops",
           "refId": "A",
           "range": true
@@ -1726,7 +1766,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(sum by (node) (rate(vk_node_network_receive_errors_total[$__rate_interval]) + rate(vk_node_network_transmit_errors_total[$__rate_interval]))) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(sum by (node) (rate(vk_node_network_receive_errors_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) + rate(vk_node_network_transmit_errors_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}} errors",
           "refId": "B",
           "range": true
@@ -1782,7 +1822,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "((rate(vk_node_network_receive_bytes_total[$__rate_interval]) > rate(vk_node_network_transmit_bytes_total[$__rate_interval]) or rate(vk_node_network_transmit_bytes_total[$__rate_interval])) / vk_node_network_speed_bytes_per_second) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "((rate(vk_node_network_receive_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) > rate(vk_node_network_transmit_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) or rate(vk_node_network_transmit_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])) / vk_node_network_speed_bytes_per_second{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}} {{interface}}",
           "refId": "A",
           "range": true
@@ -1838,7 +1878,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(vk_node_jobs_running) * on(node) group_left(hostname) (vk_node_info{node=~\"$node\"} and on(node) vk_node_pool{pool=~\"$pool\"})",
+          "expr": "(vk_node_jobs_running{job=\"$job\",instance=\"$instance\"}) * on(node) group_left(hostname) max by (node, hostname) (vk_node_info{node=~\"$node\",job=\"$job\",instance=\"$instance\"} and on(node) vk_node_pool{pool=~\"$pool\",job=\"$job\",instance=\"$instance\"})",
           "legendFormat": "{{hostname}}",
           "refId": "A",
           "range": true
@@ -1906,7 +1946,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_cpu_seconds_total{mode!~\"idle|iowait|steal\"}[$__rate_interval])) / sum by (component, id) (rate(vk_host_cpu_seconds_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(sum by (component, id) (rate(vk_host_cpu_seconds_total{mode!~\"idle|iowait|steal\",job=\"$job\",instance=\"$instance\"}[$__rate_interval])) / sum by (component, id) (rate(vk_host_cpu_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
@@ -1962,7 +2002,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_host_memory_total_bytes - vk_host_memory_available_bytes) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_host_memory_total_bytes{job=\"$job\",instance=\"$instance\"} - vk_host_memory_available_bytes{job=\"$job\",instance=\"$instance\"}) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
@@ -2018,7 +2058,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id, resource) (rate(vk_host_pressure_stall_seconds_total{level=\"some\"}[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(sum by (component, id, resource) (rate(vk_host_pressure_stall_seconds_total{level=\"some\",job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} {{resource}}",
               "refId": "A",
               "range": true
@@ -2073,7 +2113,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_disk_read_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(sum by (component, id) (rate(vk_host_disk_read_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} read",
               "refId": "A",
               "range": true
@@ -2083,7 +2123,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(-sum by (component, id) (rate(vk_host_disk_written_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(-sum by (component, id) (rate(vk_host_disk_written_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} written",
               "refId": "B",
               "range": true
@@ -2139,7 +2179,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(rate(vk_host_disk_io_time_seconds_total[$__rate_interval])) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(rate(vk_host_disk_io_time_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} {{device}}",
               "refId": "A",
               "range": true
@@ -2194,7 +2234,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_network_receive_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(sum by (component, id) (rate(vk_host_network_receive_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} received",
               "refId": "A",
               "range": true
@@ -2204,7 +2244,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(-sum by (component, id) (rate(vk_host_network_transmit_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(-sum by (component, id) (rate(vk_host_network_transmit_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} sent",
               "refId": "B",
               "range": true
@@ -2260,7 +2300,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_network_receive_drops_total[$__rate_interval]) + rate(vk_host_network_transmit_drops_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(sum by (component, id) (rate(vk_host_network_receive_drops_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) + rate(vk_host_network_transmit_drops_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} drops",
               "refId": "A",
               "range": true
@@ -2270,7 +2310,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_network_receive_errors_total[$__rate_interval]) + rate(vk_host_network_transmit_errors_total[$__rate_interval]))) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(sum by (component, id) (rate(vk_host_network_receive_errors_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) + rate(vk_host_network_transmit_errors_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} errors",
               "refId": "B",
               "range": true
@@ -2326,7 +2366,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "((rate(vk_host_network_receive_bytes_total[$__rate_interval]) > rate(vk_host_network_transmit_bytes_total[$__rate_interval]) or rate(vk_host_network_transmit_bytes_total[$__rate_interval])) / vk_host_network_speed_bytes_per_second) * on(component, id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "((rate(vk_host_network_receive_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) > rate(vk_host_network_transmit_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) or rate(vk_host_network_transmit_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])) / vk_host_network_speed_bytes_per_second{job=\"$job\",instance=\"$instance\"}) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} {{interface}}",
               "refId": "A",
               "range": true
@@ -2381,7 +2421,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_store_free_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_store_free_bytes{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} free",
               "refId": "A",
               "range": true
@@ -2391,7 +2431,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_store_size_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_store_size_bytes{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} size",
               "refId": "B",
               "range": true
@@ -2446,7 +2486,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(clamp(1 - vk_registry_store_free_bytes / vk_registry_store_size_bytes, 0, 1)) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(clamp(1 - vk_registry_store_free_bytes{job=\"$job\",instance=\"$instance\"} / vk_registry_store_size_bytes{job=\"$job\",instance=\"$instance\"}, 0, 1)) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
@@ -2501,7 +2541,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_blob_stored_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_blob_stored_bytes{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} stored",
               "refId": "A",
               "range": true
@@ -2511,7 +2551,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_blob_referenced_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_blob_referenced_bytes{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} referenced by tags",
               "refId": "B",
               "range": true
@@ -2521,7 +2561,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_flat_total_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_flat_total_bytes{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} flat stores",
               "refId": "C",
               "range": true
@@ -2576,7 +2616,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_connections) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_connections{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} open",
               "refId": "A",
               "range": true
@@ -2586,7 +2626,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_connections_limit) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_connections_limit{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} limit",
               "refId": "B",
               "range": true
@@ -2596,7 +2636,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_uploads) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_uploads{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} uploads",
               "refId": "C",
               "range": true
@@ -2606,7 +2646,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_locks) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_locks{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} locks held",
               "refId": "D",
               "range": true
@@ -2661,7 +2701,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(clamp_min(time() - vk_registry_last_gc_timestamp_seconds, 0)) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(clamp_min(time() - vk_registry_last_gc_timestamp_seconds{job=\"$job\",instance=\"$instance\"}, 0)) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
@@ -2716,7 +2756,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_last_gc_freed_bytes) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_last_gc_freed_bytes{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
@@ -2771,7 +2811,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_registry_last_gc_failed) * on(id) group_left(hostname) vk_host_info{component=\"registry\",id=~\"$registry\"}",
+              "expr": "(vk_registry_last_gc_failed{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"registry\",id=~\"$registry\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
@@ -2841,7 +2881,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "rate(vk_hub_process_cpu_seconds_total[$__rate_interval])",
+              "expr": "rate(vk_hub_process_cpu_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])",
               "legendFormat": "hub process",
               "refId": "A",
               "range": true
@@ -2851,7 +2891,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "sum(rate(vk_host_cpu_seconds_total{component=\"hub\",mode!~\"idle|iowait|steal\"}[$__rate_interval]))",
+              "expr": "sum(rate(vk_host_cpu_seconds_total{component=\"hub\",mode!~\"idle|iowait|steal\",job=\"$job\",instance=\"$instance\"}[$__rate_interval]))",
               "legendFormat": "host busy",
               "refId": "B",
               "range": true
@@ -2861,7 +2901,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "max(vk_host_cpus{component=\"hub\"})",
+              "expr": "max(vk_host_cpus{component=\"hub\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "host CPUs",
               "refId": "C",
               "range": true
@@ -2917,7 +2957,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "vk_hub_process_resident_memory_bytes",
+              "expr": "vk_hub_process_resident_memory_bytes{job=\"$job\",instance=\"$instance\"}",
               "legendFormat": "hub process",
               "refId": "A",
               "range": true
@@ -2927,7 +2967,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "vk_hub_process_memory_limit_bytes",
+              "expr": "vk_hub_process_memory_limit_bytes{job=\"$job\",instance=\"$instance\"}",
               "legendFormat": "limit",
               "refId": "B",
               "range": true
@@ -2937,7 +2977,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "max(vk_host_memory_total_bytes{component=\"hub\"} - vk_host_memory_available_bytes{component=\"hub\"})",
+              "expr": "max(vk_host_memory_total_bytes{component=\"hub\",job=\"$job\",instance=\"$instance\"} - vk_host_memory_available_bytes{component=\"hub\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "host in use",
               "refId": "C",
               "range": true
@@ -2947,7 +2987,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "max(vk_host_memory_total_bytes{component=\"hub\"})",
+              "expr": "max(vk_host_memory_total_bytes{component=\"hub\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "host total",
               "refId": "D",
               "range": true
@@ -3003,7 +3043,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "vk_hub_database_size_bytes",
+              "expr": "vk_hub_database_size_bytes{job=\"$job\",instance=\"$instance\"}",
               "legendFormat": "{{database}}",
               "refId": "A",
               "range": true
@@ -3013,7 +3053,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "vk_hub_state_filesystem_free_bytes",
+              "expr": "vk_hub_state_filesystem_free_bytes{job=\"$job\",instance=\"$instance\"}",
               "legendFormat": "free",
               "refId": "B",
               "range": true
@@ -3023,7 +3063,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "vk_hub_state_filesystem_size_bytes",
+              "expr": "vk_hub_state_filesystem_size_bytes{job=\"$job\",instance=\"$instance\"}",
               "legendFormat": "filesystem size",
               "refId": "C",
               "range": true
@@ -3079,7 +3119,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "vk_hub_sessions",
+              "expr": "vk_hub_sessions{job=\"$job\",instance=\"$instance\"}",
               "legendFormat": "{{kind}}",
               "refId": "A",
               "range": true
@@ -3136,7 +3176,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "vk_hub_permits_in_use / vk_hub_permits_limit",
+              "expr": "vk_hub_permits_in_use{job=\"$job\",instance=\"$instance\"} / vk_hub_permits_limit{job=\"$job\",instance=\"$instance\"}",
               "legendFormat": "{{pool}}",
               "refId": "A",
               "range": true
@@ -3192,7 +3232,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "sum by (route) (rate(vk_hub_api_request_duration_seconds_count[$__rate_interval]))",
+              "expr": "sum by (route) (rate(vk_hub_api_request_duration_seconds_count{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))",
               "legendFormat": "{{route}}",
               "refId": "A",
               "range": true
@@ -3248,7 +3288,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "histogram_quantile(0.95, sum by (route, le) (rate(vk_hub_api_request_duration_seconds_bucket[$__rate_interval])))",
+              "expr": "histogram_quantile(0.95, sum by (route, le) (rate(vk_hub_api_request_duration_seconds_bucket{job=\"$job\",instance=\"$instance\"}[$__rate_interval])))",
               "legendFormat": "{{route}}",
               "refId": "A",
               "range": true
@@ -3304,7 +3344,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "sum by (route) (rate(vk_hub_api_server_errors_total[$__rate_interval]))",
+              "expr": "sum by (route) (rate(vk_hub_api_server_errors_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))",
               "legendFormat": "{{route}} server errors",
               "refId": "A",
               "range": true
@@ -3314,7 +3354,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "sum by (pool) (rate(vk_hub_permits_refused_total[$__rate_interval]))",
+              "expr": "sum by (pool) (rate(vk_hub_permits_refused_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))",
               "legendFormat": "{{pool}} refused",
               "refId": "B",
               "range": true
@@ -3370,7 +3410,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "rate(vk_hub_scheduler_pass_duration_seconds_sum[$__rate_interval]) / rate(vk_hub_scheduler_pass_duration_seconds_count[$__rate_interval])",
+              "expr": "rate(vk_hub_scheduler_pass_duration_seconds_sum{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) / rate(vk_hub_scheduler_pass_duration_seconds_count{job=\"$job\",instance=\"$instance\"}[$__rate_interval])",
               "legendFormat": "mean",
               "refId": "A",
               "range": true
@@ -3380,7 +3420,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "histogram_quantile(0.95, sum by (le) (rate(vk_hub_scheduler_pass_duration_seconds_bucket[$__rate_interval])))",
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(vk_hub_scheduler_pass_duration_seconds_bucket{job=\"$job\",instance=\"$instance\"}[$__rate_interval])))",
               "legendFormat": "p95",
               "refId": "B",
               "range": true
@@ -3436,7 +3476,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "vk_hub_history_write_lag_seconds",
+              "expr": "vk_hub_history_write_lag_seconds{job=\"$job\",instance=\"$instance\"}",
               "legendFormat": "lag (s)",
               "refId": "A",
               "range": true
@@ -3446,7 +3486,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "vk_hub_history_queued_minutes",
+              "expr": "vk_hub_history_queued_minutes{job=\"$job\",instance=\"$instance\"}",
               "legendFormat": "minutes waiting",
               "refId": "B",
               "range": true
@@ -3456,7 +3496,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "increase(vk_hub_history_dropped_minutes_total[$__rate_interval])",
+              "expr": "increase(vk_hub_history_dropped_minutes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])",
               "legendFormat": "minutes left out",
               "refId": "C",
               "range": true
@@ -3526,7 +3566,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_cpu_seconds_total{mode!~\"idle|iowait|steal\"}[$__rate_interval])) / sum by (component, id) (rate(vk_host_cpu_seconds_total[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(sum by (component, id) (rate(vk_host_cpu_seconds_total{mode!~\"idle|iowait|steal\",job=\"$job\",instance=\"$instance\"}[$__rate_interval])) / sum by (component, id) (rate(vk_host_cpu_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
@@ -3582,7 +3622,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_host_memory_total_bytes - vk_host_memory_available_bytes) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(vk_host_memory_total_bytes{job=\"$job\",instance=\"$instance\"} - vk_host_memory_available_bytes{job=\"$job\",instance=\"$instance\"}) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
@@ -3638,7 +3678,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id, resource) (rate(vk_host_pressure_stall_seconds_total{level=\"some\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(sum by (component, id, resource) (rate(vk_host_pressure_stall_seconds_total{level=\"some\",job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} {{resource}}",
               "refId": "A",
               "range": true
@@ -3693,7 +3733,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_disk_read_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(sum by (component, id) (rate(vk_host_disk_read_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} read",
               "refId": "A",
               "range": true
@@ -3703,7 +3743,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(-sum by (component, id) (rate(vk_host_disk_written_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(-sum by (component, id) (rate(vk_host_disk_written_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} written",
               "refId": "B",
               "range": true
@@ -3759,7 +3799,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(rate(vk_host_disk_io_time_seconds_total[$__rate_interval])) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(rate(vk_host_disk_io_time_seconds_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} {{device}}",
               "refId": "A",
               "range": true
@@ -3814,7 +3854,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_network_receive_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(sum by (component, id) (rate(vk_host_network_receive_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} received",
               "refId": "A",
               "range": true
@@ -3824,7 +3864,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(-sum by (component, id) (rate(vk_host_network_transmit_bytes_total[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(-sum by (component, id) (rate(vk_host_network_transmit_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} sent",
               "refId": "B",
               "range": true
@@ -3880,7 +3920,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_network_receive_drops_total[$__rate_interval]) + rate(vk_host_network_transmit_drops_total[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(sum by (component, id) (rate(vk_host_network_receive_drops_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) + rate(vk_host_network_transmit_drops_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} drops",
               "refId": "A",
               "range": true
@@ -3890,7 +3930,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(sum by (component, id) (rate(vk_host_network_receive_errors_total[$__rate_interval]) + rate(vk_host_network_transmit_errors_total[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(sum by (component, id) (rate(vk_host_network_receive_errors_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) + rate(vk_host_network_transmit_errors_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]))) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} errors",
               "refId": "B",
               "range": true
@@ -3946,7 +3986,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "((rate(vk_host_network_receive_bytes_total[$__rate_interval]) > rate(vk_host_network_transmit_bytes_total[$__rate_interval]) or rate(vk_host_network_transmit_bytes_total[$__rate_interval])) / vk_host_network_speed_bytes_per_second) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "((rate(vk_host_network_receive_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) > rate(vk_host_network_transmit_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) or rate(vk_host_network_transmit_bytes_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])) / vk_host_network_speed_bytes_per_second{job=\"$job\",instance=\"$instance\"}) * on(component, id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} {{interface}}",
               "refId": "A",
               "range": true
@@ -4000,7 +4040,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_relay_jobs_unsettled) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(vk_relay_jobs_unsettled{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} unsettled",
               "refId": "A",
               "range": true
@@ -4010,7 +4050,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_relay_jobs_limit) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(vk_relay_jobs_limit{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} concurrent",
               "refId": "B",
               "range": true
@@ -4064,7 +4104,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_relay_job_requests_open) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(vk_relay_job_requests_open{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} open",
               "refId": "A",
               "range": true
@@ -4074,7 +4114,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_relay_job_requests_limit) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(vk_relay_job_requests_limit{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} limit",
               "refId": "B",
               "range": true
@@ -4128,7 +4168,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(max by (id, work) (vk_relay_hub_waiting)) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(max by (id, work) (vk_relay_hub_waiting{job=\"$job\",instance=\"$instance\"})) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} {{work}}",
               "refId": "A",
               "range": true
@@ -4183,7 +4223,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(vk_relay_hub_oldest_wait_seconds) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(vk_relay_hub_oldest_wait_seconds{job=\"$job\",instance=\"$instance\"}) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}}",
               "refId": "A",
               "range": true
@@ -4237,7 +4277,7 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "(max by (id, state) (vk_relay_runners{state=~\"unhealthy|token_refused\"})) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "expr": "(max by (id, state) (vk_relay_runners{state=~\"unhealthy|token_refused\",job=\"$job\",instance=\"$instance\"})) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\",job=\"$job\",instance=\"$instance\"})",
               "legendFormat": "{{hostname}} {{state}}",
               "refId": "A",
               "range": true

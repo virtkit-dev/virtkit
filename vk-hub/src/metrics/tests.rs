@@ -961,6 +961,9 @@ fn strings_at<'a>(v: &'a serde_json::Value, key: &str, out: &mut Vec<&'a str>) {
     }
 }
 
+/// Label matchers for the selected scrape target.
+const SCRAPE_TARGET: &str = r#"job="$job",instance="$instance""#;
+
 /// The queries of `dashboard`: its panels' and its variables'.
 fn queries(dashboard: &serde_json::Value) -> Vec<String> {
     let mut panels = Vec::new();
@@ -976,8 +979,12 @@ fn queries(dashboard: &serde_json::Value) -> Vec<String> {
             match (query.strip_prefix("label_values(")).and_then(|q| q.strip_suffix(')')) {
                 // Values of a label of a metric: that label of it, matched.
                 Some(args) => {
-                    let (metric, label) = args.split_once(',').unwrap();
-                    exprs.push(format!("{metric}{{{}=~\".*\"}}", label.trim()));
+                    let (metric, label) = args.rsplit_once(',').unwrap();
+                    let matcher = format!("{}=~\".*\"", label.trim());
+                    exprs.push(match metric.strip_suffix('}') {
+                        Some(metric) => format!("{metric},{matcher}}}"),
+                        None => format!("{metric}{{{matcher}}}"),
+                    });
                 }
                 None => exprs.push(query.to_string()),
             }
@@ -1056,11 +1063,19 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
     assert!(exprs.len() > 20, "{exprs:?}");
     let mut charted = std::collections::HashSet::new();
     for expr in &exprs {
-        for (name, labels) in selectors(expr) {
+        let found = selectors(expr);
+        // Only the job and instance variables can list series across scrape targets.
+        let lists_targets = [r#"job=~".*""#, r#"instance=~".*""#].map(|m| expr.contains(m));
+        if lists_targets == [false, false] {
+            assert_eq!(expr.matches(SCRAPE_TARGET).count(), found.len(), "{expr}");
+        }
+        for (name, labels) in found {
             let Some(carried) = known.get(&name) else {
                 panic!("{name} in {expr}: not a series the hub gives");
             };
-            for label in &labels {
+            // Prometheus adds the job and instance labels at scrape time.
+            let hub_given = |l: &&String| !["job", "instance"].contains(&l.as_str());
+            for label in labels.iter().filter(hub_given) {
                 assert!(
                     carried.contains(label),
                     "{name}{{{label}}} in {expr}: no such label"
@@ -1139,7 +1154,15 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
     strings_at(&dashboard["templating"], "name", &mut names);
     assert_eq!(
         names,
-        ["DS_PROMETHEUS", "pool", "node", "registry", "relay"]
+        [
+            "DS_PROMETHEUS",
+            "job",
+            "instance",
+            "pool",
+            "node",
+            "registry",
+            "relay"
+        ]
     );
     let relays = (exprs.iter()).filter(|e| e.contains("$relay")).count();
     assert!(relays >= 8, "{exprs:?}");

@@ -172,20 +172,28 @@ EOF
   [ "${HUB_UI:-}" != 1 ] || fleet_publish ui 8444 UI_PORT
 }
 
-# fleet_prometheus: the compose service of a Prometheus scraping the hub every 5 s.
+# fleet_prometheus: two Prometheus scrape jobs target the same hub every 5 s to test duplicate series.
 fleet_prometheus() {
   mkdir -p "$FLEET/prometheus"
   cp "$FLEET/ca.pem" "$FLEET/prometheus/"
-  cat >"$FLEET/prometheus/prometheus.yml" <<EOF
-global: {scrape_interval: 5s}
-scrape_configs:
-  - job_name: vk-hub
+  {
+    echo "global: {scrape_interval: 5s}"
+    echo "scrape_configs:"
+    for job in vk-hub vk-hub-again; do
+      # The second job scrapes the hub twice, the targets told apart only by a cluster label.
+      targets='{targets: ["hub:8443"]}'
+      [ "$job" = vk-hub ] || targets='{targets: ["hub:8443"], labels: {cluster: a}},
+      {targets: ["hub:8443"], labels: {cluster: b}}'
+      cat <<EOF
+  - job_name: $job
     scheme: https
     metrics_path: /v1/metrics
     authorization: {credentials_file: /etc/prometheus/key}
     tls_config: {ca_file: /etc/prometheus/ca.pem}
-    static_configs: [{targets: ["hub:8443"]}]
+    static_configs: [$targets]
 EOF
+    done
+  } >"$FLEET/prometheus/prometheus.yml"
   echo "  prometheus:"
   echo "    image: docker.io/prom/prometheus:v3.5.0"
   echo "    volumes:"

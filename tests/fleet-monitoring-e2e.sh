@@ -452,25 +452,40 @@ result() {
   r=$(prom query "$1") && jq -e '.status == "success"' >/dev/null <<<"$r" &&
     jq -c '.data.result' <<<"$r"
 }
-# Rates need two scrapes of each node, and the pool its first scrape since.
+# Wait for all three targets to have two samples per node for rates and one for the pool.
 ready() {
-  [ "$(result 'count(count by (node) (rate(vk_node_cpu_seconds_total[1m])))' |
-    jq -r '.[0].value[1]')" = 2 ] &&
-    [ "$(result 'vk_node_pool{pool="e2e-mon"}' | jq length)" = 1 ]
+  [ "$(result 'count(count by (node, job, cluster) (rate(vk_node_cpu_seconds_total[1m])))' |
+    jq -r '.[0].value[1]')" = 6 ] &&
+    [ "$(result 'vk_node_pool{pool="e2e-mon"}' | jq length)" = 3 ]
 }
 wait_for 120 ready || { "$VK" exec "$RUN" -- tail -n 20 /run/vk/services/prometheus/log;
   prom query up || true; fail "Prometheus has no rates of both nodes, or not n1's pool"; }
 var() { jq -r --arg v "$1" ".templating.list[] | select(.name == \$v) | .$2" <<<"$dashboard"; }
-# The pool variable: label_values(<metric>, <label>).
-def=$(var pool query.query)
-[[ $def =~ ^label_values\(([a-z_]+),\ ([a-z_]+)\)$ ]] || fail "unexpected pool variable: $def"
-pools=$(prom "label/${BASH_REMATCH[2]}/values?match[]=${BASH_REMATCH[1]}" | jq -r '.data[]')
+# Substitute the selected job and instance in a dashboard query.
+targeted() { local q=${1//\$job/$job}; printf '%s' "${q//\$instance/$instance}"; }
+# List the values of a dashboard variable defined by label_values(<selector>, <label>).
+label_var() {
+  local def
+  def=$(var "$1" query.query)
+  [[ $def =~ ^label_values\((.+),\ ([a-z_]+)\)$ ]] || fail "unexpected $1 variable: $def"
+  prom "label/${BASH_REMATCH[2]}/values?match[]=$(targeted "${BASH_REMATCH[1]}" | jq -sRr @uri)" |
+    jq -r '.data[]'
+}
+# Use Grafana's defaults, the first scrape job and its first instance.
+job= instance=
+jobs=$(label_var job)
+[ "$jobs" = "$(printf '%s\n' vk-hub vk-hub-again)" ] ||
+  fail "the dashboard's job variable lists [$jobs], not both scrape jobs"
+job=vk-hub
+instance=$(label_var instance)
+[ "$instance" = hub:8443 ] || fail "the dashboard's instance variable lists [$instance], not hub:8443"
+pools=$(label_var pool)
 grep -qx e2e-mon <<<"$pools" || fail "the dashboard's pool variable lists [$pools], not e2e-mon"
 # node_var <pool>: the node IDs the node variable lists for <pool>, as Grafana takes them with
 # the variable's regex. jq drops an empty match, which a regex of lookaheads alone is.
 node_var() {
   local q
-  q=$(var node query.query | sed 's/^query_result(\(.*\))$/\1/')
+  q=$(targeted "$(var node query.query | sed 's/^query_result(\(.*\))$/\1/')")
   result "${q//\$pool/$1}" | jq -r --arg re "$(var node regex | sed 's|^/||; s|/$||')" \
     '.[].metric | "{hostname=\"\(.hostname)\", node=\"\(.node)\"} 1" |
       capture($re + ".*") | .value' | sort
@@ -482,7 +497,7 @@ node_var() {
 # Relay panel queries use the ID from Grafana's relay variable.
 relay_var() {
   local q
-  q=$(var relay query.query | sed 's/^query_result(\(.*\))$/\1/')
+  q=$(targeted "$(var relay query.query | sed 's/^query_result(\(.*\))$/\1/')")
   result "$q" | jq -r --arg re "$(var relay regex | sed 's|^/||; s|/$||')" \
     '.[].metric | "{hostname=\"\(.hostname)\", id=\"\(.id)\"} 1" | capture($re + ".*") | .value' |
     sort
@@ -502,7 +517,7 @@ while IFS= read -r expr; do
   expr=$(jq -r . <<<"$expr")
   for vars in ".*|.*|2" "e2e-mon|.*|1" ".*|$n1|1"; do
     IFS='|' read -r p n nodes <<<"$vars"
-    q=${expr//\$__rate_interval/1m}
+    q=$(targeted "${expr//\$__rate_interval/1m}")
     q=${q//\$pool/$p}
     q=${q//\$node/$n}
     q=${q//\$registry/.*}
@@ -518,15 +533,76 @@ while IFS= read -r expr; do
       *vk_placement_* | *admission_*_budget* | *_speed_* | *vk_host_* | *vk_registry_*) ;;
       *) need_series ;;
     esac
-    case $q in count\(\(vk_node_info*)
+    # Both scrape jobs report each node. Enrolled and online counts must count it once.
+    case $q in count\(\(vk_node_info* | sum\(\(vk_node_up\{*)
       [ "$(jq -r '.[0].value[1]' <<<"$got")" = "$nodes" ] ||
         fail "the dashboard counts $got nodes, not $nodes: $q"
       counted=$((counted + 1)) ;;
     esac
+    # An unknown scrape job must give an empty panel.
+    other=${q//job=\"$job\"/job=\"no-such-job\"}
+    [ "$(result "$other")" = "[]" ] || fail "the dashboard's query reads other scrape jobs: $q"
+    # Two targets sharing a job and instance must not break a join.
+    other=${q//job=\"$job\"/job=\"vk-hub-again\"}
+    result "$other" >/dev/null || fail "Prometheus refuses the query over two targets: $other"
     checked=$((checked + 1))
   done
 done < <(jq -c '.[]' <<<"$exprs")
 [ "$counted" -gt 0 ] || fail "the dashboard has no node count"
 echo "$checked dashboard queries answered"
+
+# Only the selected job sees the hostname change and the node go offline.
+# The jobs also report different running job counts and mean scheduler pass durations.
+# panel <prefix>: the dashboard's first query starting with <prefix>, for all pools and nodes.
+panel() {
+  local q
+  q=$(jq -r --arg p "$1" '[.. | .expr? // empty | select(startswith($p))][0] // empty' \
+    <<<"$dashboard")
+  [ -n "$q" ] || fail "the dashboard has no query starting $1"
+  q=$(targeted "${q//\$__rate_interval/3m}")
+  q=${q//\$pool/.*}
+  printf '%s' "${q//\$node/.*}"
+}
+online=$(panel 'sum((vk_node_up{')
+running=$(panel '(vk_node_jobs_running{')
+pass=$(panel 'rate(vk_hub_scheduler_pass_duration_seconds_sum{')
+jq -n --arg online "$online" --arg running "$running" --arg pass "$pass" '
+  def at($job): "job=\"\($job)\",instance=\"hub:8443\"";
+  def s($name; $labels; $job; $values): {series: "\($name){\($labels)\(at($job))}", values: $values};
+  {rule_files: [], evaluation_interval: "1m", tests: [{interval: "1m",
+    input_series: [
+      s("vk_node_info"; "node=\"n\",hostname=\"old\","; "vk-hub"; "1 1 stale"),
+      s("vk_node_info"; "node=\"n\",hostname=\"new\","; "vk-hub"; "_ _ 1 1"),
+      s("vk_node_info"; "node=\"n\",hostname=\"old\","; "vk-hub-again"; "1 1 1 1"),
+      s("vk_node_pool"; "node=\"n\",pool=\"p\","; "vk-hub"; "1 1 1 1"),
+      s("vk_node_pool"; "node=\"n\",pool=\"p\","; "vk-hub-again"; "1 1 1 1"),
+      s("vk_node_up"; "node=\"n\","; "vk-hub"; "1 1 0 0"),
+      s("vk_node_up"; "node=\"n\","; "vk-hub-again"; "1 1 1 1"),
+      s("vk_node_jobs_running"; "node=\"n\","; "vk-hub"; "2 2 2 2"),
+      s("vk_node_jobs_running"; "node=\"n\","; "vk-hub-again"; "3 3 3 3"),
+      s("vk_hub_scheduler_pass_duration_seconds_sum"; ""; "vk-hub"; "0 10 20 30"),
+      s("vk_hub_scheduler_pass_duration_seconds_count"; ""; "vk-hub"; "0 1 2 3"),
+      s("vk_hub_scheduler_pass_duration_seconds_sum"; ""; "vk-hub-again"; "0 10 20 30"),
+      s("vk_hub_scheduler_pass_duration_seconds_count"; ""; "vk-hub-again"; "0 100 200 300")],
+    promql_expr_test: [
+      {expr: $online, eval_time: "3m", exp_samples: [{labels: "{}", value: 0}]},
+      {expr: $running, eval_time: "3m", exp_samples: [
+        {labels: "{\(at("vk-hub")),node=\"n\",hostname=\"new\"}", value: 2}]},
+      {expr: $pass, eval_time: "3m", exp_samples: [{labels: "{\(at("vk-hub"))}", value: 10}]}]},
+    # Two targets share the job and instance, told apart by a cluster label: both count.
+    {interval: "1m",
+    input_series: [["a", 2], ["b", 3] | .[0] as $c | "cluster=\"\($c)\",node=\"n\"," as $l |
+      s("vk_node_info"; "\($l)hostname=\"h\","; "vk-hub"; "1 1"),
+      s("vk_node_pool"; "\($l)pool=\"p\","; "vk-hub"; "1 1"),
+      s("vk_node_up"; $l; "vk-hub"; "1 1"),
+      s("vk_node_jobs_running"; $l; "vk-hub"; "\(.[1]) \(.[1])")],
+    promql_expr_test: [
+      {expr: $online, eval_time: "1m", exp_samples: [{labels: "{}", value: 2}]},
+      {expr: $running, eval_time: "1m", exp_samples: [["a", 2], ["b", 3] | {
+        labels: "{\(at("vk-hub")),cluster=\"\(.[0])\",node=\"n\",hostname=\"h\"}",
+        value: .[1]}]}]}]}' \
+  >"$FLEET/prometheus/target-test.yml"
+"$VK" exec "$RUN" --service prometheus -- promtool test rules /etc/prometheus/target-test.yml \
+  </dev/null || fail "the dashboard's panels mishandle series of several scrape targets"
 
 echo "PASS: heartbeats, workloads, usage, its history, placement waits, job sizing and metrics reach the hub"

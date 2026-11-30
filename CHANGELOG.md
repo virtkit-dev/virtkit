@@ -18,6 +18,11 @@ All notable changes to virtkit will be documented in this file.
   Grafana charts unsettled jobs and open requests against their limits, waiting work and its
   oldest wait, and unhealthy or token-refused runners for the selected relays.
 
+### Fixed
+
+- The Grafana dashboard’s new *Scrape job* and *Instance* selectors prevent query errors
+  and double counting when scrapes of the same hub have distinct job and instance pairs.
+
 ## [0.122.2] - 2026-11-30
 
 ### Changed

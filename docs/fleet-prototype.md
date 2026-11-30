@@ -1490,9 +1490,11 @@ runners.
 The Hub row compares process CPU and memory with the host and shows state file sizes, free
 space, peer sessions, permit pool use and refusals, client API request rate, p95 latency and
 server errors, placement times and history writer health. Import it into Grafana, then pick the
-Prometheus *Data source* on the dashboard. *Pool* narrows the fleet and node charts, placement
-waits to the work assigned to the pool; *Node* narrows the nodes' charts, *Registry* the
-registries', *Relay* the relays'. The Hub row has no selector.
+Prometheus *Data source* on the dashboard. All panels use the selected *Scrape job* and
+*Instance*, defaulting to the first job and its first instance. If several targets share
+that pair, the panels include series from all of them. *Pool* filters fleet and node
+charts and limits placement waits to work assigned to the pool. *Node*, *Registry* and *Relay*
+filter their respective charts. The Hub row uses only the data source, job and instance.
 
 **GitLab relays.** `vk-gitlab` enrolls with the hub as a relay, with `vk-gitlab join`
 ([design](gitlab-relay-enrollment.md)). `vk-hub token create --kind

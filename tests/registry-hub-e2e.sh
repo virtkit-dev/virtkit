@@ -248,14 +248,16 @@ EOF
     [ "$(result "count(rate(vk_host_cpu_seconds_total{$reg}[1m]))" | jq -r '.[0].value[1]')" -gt 0 ]
   }
   wait_for 120 ready || { tail -n 20 "$PROM/run.log"; fail "Prometheus has no CPU rate of the registry"; }
-  q=$(jq -r '.templating.list[] | select(.name == "registry") | .query.query' <<<"$dashboard" |
-    sed 's/^query_result(\(.*\))$/\1/')
+  # Substitute this test's scrape job and instance in a dashboard query.
+  targeted() { local q=${1//\$job/vk-hub}; printf '%s' "${q//\$instance/127.0.0.1:8080}"; }
+  q=$(targeted "$(jq -r '.templating.list[] | select(.name == "registry") | .query.query' \
+    <<<"$dashboard" | sed 's/^query_result(\(.*\))$/\1/')")
   result "$q" | jq -e --arg id "$id" 'any(.[]; .metric.id == $id)' >/dev/null ||
     fail "the dashboard's registry variable does not list the registry: $q"
   # Require a series for each query whose metrics this host supplies.
   checked=0 empty=0
   while IFS= read -r expr; do
-    q=${expr//\$__rate_interval/1m}
+    q=$(targeted "${expr//\$__rate_interval/1m}")
     q=${q//\$registry/$id}
     case $q in
       *vk_host_network_speed_*) need=$has_speed ;;
