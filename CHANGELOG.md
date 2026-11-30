@@ -56,6 +56,8 @@ All notable changes to virtkit will be documented in this file.
   count for their vCPU budget and VM size limit.
 - Registry gc removes empty repository directories. Repositories whose last tag expired
   disappear from the registry browser.
+- Updated the elliptic-curve library behind `vk`'s SSH keys for a scalar multiplication bug
+  in its AVX-512 backend (RUSTSEC-2026-0620).
 
 ## [0.121.0] - 2026-11-29
 
