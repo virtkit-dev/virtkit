@@ -15,6 +15,11 @@
 #   RELEASE_TAG=v0.61.0 VK=dist/vk tests/release-e2e.sh     # what release.yml runs
 #   ISO_DIR=~/.cache/vk-windows VK=./dist/vk tests/release-e2e.sh   # the Windows tests too
 #   E2E_GITLAB=1 VK=./dist/vk tests/release-e2e.sh        # the GitLab suite too (gitlab-e2e.sh)
+#   E2E_SUITE=fleet VK=./dist/vk tests/release-e2e.sh     # the smoke checks + one suite
+#
+# E2E_SUITE selects fleet (the hub and its peers), storage (disks, virtio-fs and dirty
+# tracking), dev (vk dev, builds and caches) or runtime (all other scripts). New scripts
+# need no registration. By default all suites run. Named scripts override suite selection.
 #
 # Needs: KVM, network for the image pulls the scripts do, e2fsprogs, and GNU coreutils
 # (busybox `timeout` signals only its child, so a killed step would leak the microVMs it
@@ -34,6 +39,8 @@ self=$(basename "$0")
 long_timeout=${E2E_TIMEOUT:-7200}
 E2E_TIMEOUT=${E2E_TIMEOUT:-1800}
 E2E_BUDGET=${E2E_BUDGET:-0}
+E2E_SUITE=${E2E_SUITE:-}
+case $E2E_SUITE in '' | fleet | storage | dev | runtime) ;; *) echo "release-e2e: E2E_SUITE must be fleet, storage, dev or runtime" >&2; exit 2 ;; esac
 # 0 would mean "no limit" to timeout, which is the one thing this cap exists to prevent.
 case $E2E_TIMEOUT in *[!0-9]* | '' | 0) echo "release-e2e: E2E_TIMEOUT must be seconds, non-zero" >&2; exit 2 ;; esac
 case $E2E_BUDGET in *[!0-9]* | '') echo "release-e2e: E2E_BUDGET must be seconds (0: no cap)" >&2; exit 2 ;; esac
@@ -172,10 +179,29 @@ step "boot an image" check_boot
 step "guest exit status" check_exit_status
 # Every other script here is an end-to-end test of some part of vk; a new one gates the
 # next release with no registration step. Naming scripts narrows the run to those.
-if [ "$#" -gt 0 ]; then
+suite_of() { # <script name>
+  case $1 in
+    fleet-* | registry-hub-* | hub-media-* | node-job-* | gitlab-*) echo fleet ;;
+    dirty-tracking-* | reboot-flush-* | virtiofs-* | boot-disk-* | root-ro-* | fsx-*) echo storage ;;
+    dev-* | ci-service-* | concurrent-cache-* | service-ondemand-build-* | toolchain-* | \
+      s3-sccache-* | executor-tools-dir-* | gc-*) echo dev ;;
+    *) echo runtime ;;
+  esac
+}
+named=$#
+if [ "$named" -gt 0 ]; then
   scripts=("$@")
 else
-  scripts=("$here"/*.sh)
+  scripts=()
+  for script in "$here"/*.sh; do
+    [ -z "$E2E_SUITE" ] || [ "$(suite_of "$(basename "$script")")" = "$E2E_SUITE" ] || continue
+    scripts+=("$script")
+  done
+  if [ -n "$E2E_SUITE" ]; then
+    # A suite that lost all its scripts would otherwise pass on the smoke checks alone.
+    [ "${#scripts[@]}" -gt 0 ] || { echo "release-e2e: suite $E2E_SUITE has no scripts" >&2; exit 1; }
+    echo "release-e2e: suite $E2E_SUITE, ${#scripts[@]} scripts"
+  fi
 fi
 
 # Build vk-testkit once for scripts that run it in guests, before their images fill
@@ -191,9 +217,15 @@ build_testkit() { # <repo>
   return "$rc"
 }
 export -f build_testkit
+skipped() { # <script name>
+  { [[ $1 == windows-* ]] && [ -z "${ISO_DIR:-}" ]; } ||
+    { [[ $1 == gitlab-* ]] && [ "${E2E_GITLAB:-}" != 1 ]; }
+}
 wants_testkit=
 for script in "${scripts[@]}"; do
-  [ "$(basename "$script")" != "$self" ] || continue
+  name=$(basename "$script")
+  [ "$name" != "$self" ] || continue
+  [ "$named" -gt 0 ] || ! skipped "$name" || continue
   ! grep -q VK_TESTKIT "$script" || wants_testkit=1
 done
 if [ -z "${VK_TESTKIT:-}" ] && [ -n "$wants_testkit" ]; then

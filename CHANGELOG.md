@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The release gate runs its end-to-end tests as four parallel suites, so a release is
+  checked sooner and a flaky suite can be re-run alone. One flaky unit test is fixed.
+
 ## [0.122.0] - 2026-11-30
 
 ### Added

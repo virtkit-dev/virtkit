@@ -134,11 +134,17 @@ jobs:
   # sha256 sidecars and the tag's version before booting anything. The tests pull images
   # and boot microVMs, so the job needs the runner's KVM like the rebuild does, and
   # network. E2E_BUDGET keeps the run inside timeout-minutes, so a suite that overruns
-  # still prints its results table instead of being killed mid-script.
+  # still prints its results table instead of being killed mid-script. Separate jobs let
+  # Re-run failed jobs retry failed suites without repeating successful ones.
   e2e:
+    name: e2e (${{ matrix.suite }})
     needs: [prepare, quality, build]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [fleet, storage, dev, runtime]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -158,6 +164,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           E2E_BUDGET: 3000
+          E2E_SUITE: ${{ matrix.suite }}
         run: |
           chmod +x dist/vk dist/vk-agent dist/vk-registry dist/vk-hub dist/vk-gitlab dist/vk-runnerctl
           df -h /

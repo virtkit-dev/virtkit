@@ -51,7 +51,8 @@ follows build, e2e follows both quality and build, and publish waits on all of t
   assembled again and must give the same `vk`.
 - **e2e**: `tests/release-e2e.sh` on the built `vk` — the sha256 sidecars of every binary,
   the version against the tag, `vk check`, a plain boot, then every end-to-end script in
-  `tests/`.
+  `tests/` except the opt-in Windows and GitLab tests. The fleet, storage, dev and runtime
+  suites run in parallel. **Re-run failed jobs** retries failed suites independently.
 - **publish**: refuses if `main` moved since prepare; then fast-forwards `main`, pushes
   the tag, creates the release. Each step is idempotent, so a publish that failed half-way
   (a GitHub hiccup) is finished with **Re-run failed jobs** on that run — *not* "Re-run all
