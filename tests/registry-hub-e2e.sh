@@ -120,14 +120,15 @@ echo "this host reports: store disk $(yn "$has_disk"), NICs $(yn "$has_nic"), pr
 # rates when the host reports them.
 charted() {
   ui "$UI/registry/$id?tab=usage" >"$WORK/usage.html" &&
-    grep -q '<figcaption>CPU, [0-9]* CPUs\? (%)</figcaption>' "$WORK/usage.html" &&
-    grep -q 'busy <b>' "$WORK/usage.html" &&
-    grep -q '<figcaption>Memory (' "$WORK/usage.html" &&
-    grep -q 'in use <b>' "$WORK/usage.html" &&
-    { [ -z "$has_disk" ] || { grep -q "<figcaption>Disk $store_dev, store (" "$WORK/usage.html" &&
-      grep -q 'write <b>' "$WORK/usage.html"; }; } &&
-    { [ -z "$has_nic" ] || { grep -q '<figcaption>Network [^<]*</figcaption>' "$WORK/usage.html" &&
-      grep -q 'received <b>' "$WORK/usage.html"; }; } &&
+    grep -q '<figcaption>Host CPU (%)</figcaption>' "$WORK/usage.html" &&
+    grep -q '[0-9]* logical CPUs\?' "$WORK/usage.html" &&
+    grep -q 'CPU busy <b>' "$WORK/usage.html" &&
+    grep -q '<figcaption>Host memory (' "$WORK/usage.html" &&
+    grep -q 'Used <b>' "$WORK/usage.html" &&
+    { [ -z "$has_disk" ] || { grep -q "<figcaption>Disk I/O · store ($store_dev) (" "$WORK/usage.html" &&
+      grep -q 'Write <b>' "$WORK/usage.html"; }; } &&
+    { [ -z "$has_nic" ] || { grep -q '<figcaption>Network traffic · [^<]*</figcaption>' "$WORK/usage.html" &&
+      grep -q 'Received <b>' "$WORK/usage.html"; }; } &&
     ! grep -q '<figcaption>Jobs' "$WORK/usage.html"
 }
 wait_for 60 charted || {

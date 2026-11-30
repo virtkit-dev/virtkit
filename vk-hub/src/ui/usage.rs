@@ -114,9 +114,9 @@ impl<'a> Host<'a> {
             .map(|(_, role)| *role)
             .collect();
         if roles.is_empty() {
-            format!("Disk {device}")
+            format!("Disk I/O · {device}")
         } else {
-            format!("Disk {device}, {}", roles.join(" and "))
+            format!("Disk I/O · {} ({device})", roles.join(" and "))
         }
     }
 }
@@ -125,11 +125,17 @@ impl<'a> Host<'a> {
 /// hour to `now` (those of the latest sample first, at most as many as one sample holds), and
 /// a node's jobs; or a line saying there is nothing to chart.
 pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instant) {
+    h.raw("<section><h2>Last hour</h2>");
+    hour_charts(h, samples, host, now);
+    h.raw("</section>");
+}
+
+/// [`section`]'s charts, without its heading.
+pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: Instant) {
     let age = |s: &Sample| now.saturating_duration_since(s.at);
     let samples: Vec<&Sample> = samples.iter().filter(|s| age(s) <= WINDOW).collect();
-    h.raw("<section><h2>Last hour</h2>");
     let Some(latest) = samples.last() else {
-        h.raw("<p class=\"empty\">No usage reported in the last hour.</p></section>");
+        h.raw("<p class=\"empty\">No usage reported in the last hour.</p>");
         return;
     };
     if age(latest) >= STALE {
@@ -146,55 +152,62 @@ pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instan
     h.raw("<div class=\"charts\">");
 
     let pct = |f: f32| f64::from(f) * 100.0;
-    let cpus = host.cpus;
     plot.chart(
         h,
-        &match cpus {
-            Some(1) => "CPU, 1 CPU".to_string(),
-            Some(n) => format!("CPU, {n} CPUs"),
-            None => "CPU".to_string(),
-        },
+        "Host CPU",
         Scale::Fixed(100.0),
         Unit::Percent,
         &[
-            Line::of("busy", "s1", &samples, |s| s.cpu.map(|c| pct(c.busy))),
-            Line::of("steal", "s3", &samples, |s| s.cpu.map(|c| pct(c.steal))),
-            Line::of("time stalled", "s2", &samples, |s| {
+            Line::of("CPU busy", "s1", &samples, |s| s.cpu.map(|c| pct(c.busy))),
+            Line::of("CPU steal", "s2", &samples, |s| s.cpu.map(|c| pct(c.steal))),
+            Line::of("Time tasks waited for CPU", "s3", &samples, |s| {
                 s.stall.map(|p| pct(p.cpu_some))
             }),
         ],
-        None,
+        cpus_text(host.cpus).as_deref(),
     );
 
-    let gib = |mib: u64| mib as f64 * (1u64 << 20) as f64;
-    let total = |s: &Sample| s.mem_total_mib.or(host.mem_total_mib);
-    let most = samples.iter().filter_map(|s| total(s)).max();
-    let held = match most {
-        Some(_) => Line::of("in use", "s1", &samples, |s| {
-            Some(gib(total(s)?.saturating_sub(s.mem_available_mib?)))
+    let bytes = |mib: u64| mib as f64 * MIB;
+    let sampled = |s: &Sample| s.mem_total_mib;
+    let total = |s: &Sample| sampled(s).or(host.mem_total_mib);
+    let known = samples.iter().any(|s| total(s).is_some());
+    let mut lines = vec![match known {
+        true => Line::of("Used", "s1", &samples, |s| {
+            Some(bytes(total(s)?.saturating_sub(s.mem_available_mib?)))
         }),
-        None => Line::of("available", "s1", &samples, |s| {
-            s.mem_available_mib.map(gib)
+        false => Line::of("Available", "s1", &samples, |s| {
+            s.mem_available_mib.map(bytes)
         }),
-    };
-    let mut lines = vec![held];
+    }];
+    if known {
+        lines.push(Line::of("Physical memory", "ref", &samples, |s| {
+            total(s).map(bytes)
+        }));
+    }
     if host.jobs {
         lines.extend([
-            Line::of("committed", "s2", &samples, |s| {
-                s.admission.as_ref().map(|a| gib(a.committed_mib))
+            Line::of("Reserved for jobs", "s2", &samples, |s| {
+                s.admission.as_ref().map(|a| bytes(a.committed_mib))
             }),
-            Line::of("budget", "s3 ref", &samples, |s| {
-                s.admission.as_ref().and_then(|a| a.budget_mib).map(gib)
+            Line::of("Job memory budget", "ref ref2", &samples, |s| {
+                s.admission.as_ref().and_then(|a| a.budget_mib).map(bytes)
             }),
         ]);
     }
+    // Use inventory capacity when a sample omits physical memory.
+    let note = (known && !samples.iter().any(|s| sampled(s).is_some()))
+        .then_some("Physical memory as last reported.");
     plot.chart(
         h,
-        "Memory",
-        most.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t))),
+        if known {
+            "Host memory"
+        } else {
+            "Available host memory"
+        },
+        Scale::Fit,
         Unit::Bytes,
         &lines,
-        None,
+        note,
     );
 
     let devices = latest_first(
@@ -202,16 +215,19 @@ pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instan
         |s| s.disks.iter().map(|d| &*d.device),
         MAX_USAGE_DISKS,
     );
+    if devices.is_empty() {
+        none(h, "Disk I/O", "No disk I/O reported for this host.");
+    }
     for device in devices {
         let disk =
             |s: &Sample| -> Option<Disk> { s.disks.iter().find(|d| &*d.device == device).cloned() };
         let title = host.disk_title(device);
         let note = disk(latest).map(|d| {
             format!(
-                "Latest: {} reads/s, {} writes/s, busy {:.0} %",
+                "Latest: {} reads/s · {} writes/s · busy {}",
                 round(f64::from(d.reads_per_s)),
                 round(f64::from(d.writes_per_s)),
-                pct(d.busy)
+                percent_text(pct(d.busy))
             )
         });
         plot.chart(
@@ -220,10 +236,10 @@ pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instan
             Scale::Fit,
             Unit::BytesPerS,
             &[
-                Line::of("read", "s1", &samples, |s| {
+                Line::of("Read", "s1", &samples, |s| {
                     disk(s).map(|d| f64::from(d.read_bytes_per_s))
                 }),
-                Line::of("write", "s2", &samples, |s| {
+                Line::of("Write", "s2", &samples, |s| {
                     disk(s).map(|d| f64::from(d.write_bytes_per_s))
                 }),
             ],
@@ -232,55 +248,51 @@ pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instan
     }
 
     let names = latest_first(&samples, |s| s.nics.iter().map(|n| &*n.name), MAX_NICS);
+    if names.is_empty() {
+        none(h, "Network traffic", "No network interface reported.");
+    }
     for name in names {
         let nic = |s: &Sample| -> Option<Nic> { s.nics.iter().find(|n| &*n.name == name).cloned() };
-        // Leave a gap when the sample has no link speed, as when the NIC has no carrier.
-        let speed = |n: &Nic| n.speed_mbps;
-        let title = match nic(latest).as_ref().and_then(speed) {
-            Some(m) => format!("Network {name}, link {}", link_text(m)),
-            None => format!("Network {name}"),
-        };
-        let note = nic(latest).map(|n| {
-            format!(
-                "Latest: {} drops/s, {} errors/s",
+        let mut note: Vec<String> = Vec::new();
+        if let Some(m) = nic(latest).as_ref().and_then(|n| n.speed_mbps) {
+            note.push(format!("Link {}", link_text(m)));
+        }
+        if let Some(n) = nic(latest).filter(|n| n.drops_per_s > 0.0 || n.errors_per_s > 0.0) {
+            note.push(format!(
+                "latest: {} drops/s · {} errors/s",
                 round(f64::from(n.drops_per_s)),
                 round(f64::from(n.errors_per_s))
-            )
-        });
+            ));
+        }
+        let note = note.join(" · ");
         plot.chart(
             h,
-            &title,
+            &format!("Network traffic · {name}"),
             Scale::Fit,
             Unit::BytesPerS,
             &[
-                Line::of("received", "s1", &samples, |s| {
+                Line::of("Received", "s1", &samples, |s| {
                     nic(s).map(|n| f64::from(n.rx_bytes_per_s))
                 }),
-                Line::of("sent", "s2", &samples, |s| {
+                Line::of("Sent", "s2", &samples, |s| {
                     nic(s).map(|n| f64::from(n.tx_bytes_per_s))
                 }),
-                Line::of("link speed", "s3 ref", &samples, |s| {
-                    nic(s)
-                        .as_ref()
-                        .and_then(speed)
-                        .map(|m| f64::from(m) * 1e6 / 8.0)
-                }),
             ],
-            note.as_deref(),
+            Some(&note).filter(|n| !n.is_empty()).map(String::as_str),
         );
     }
 
     if host.jobs {
         plot.chart(
             h,
-            "Jobs",
+            "Jobs on this node",
             Scale::Fit,
             Unit::Count,
             &[
-                Line::of("running", "s1", &samples, |s| {
+                Line::of("Running", "s1", &samples, |s| {
                     s.admission.as_ref().map(|a| f64::from(a.running))
                 }),
-                Line::of("waiting", "s3", &samples, |s| {
+                Line::of("Waiting to start", "s2", &samples, |s| {
                     s.admission.as_ref().map(|a| f64::from(a.waiting))
                 }),
             ],
@@ -288,9 +300,29 @@ pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instan
         );
     }
     h.raw(
-        "</div><p class=\"sub\">A gap in a line is a time it was not measured, or a \
-         restart.</p></section>",
+        "</div><p class=\"sub\">Each point is a sample. A gap in a line is a time it was not \
+         measured, or a restart.</p>",
     );
+}
+
+/// Bytes in a MiB.
+const MIB: f64 = (1u64 << 20) as f64;
+
+/// Logical CPU count for the chart note, if known.
+fn cpus_text(cpus: Option<u32>) -> Option<String> {
+    match cpus? {
+        1 => Some("1 logical CPU".to_string()),
+        n => Some(format!("{n} logical CPUs")),
+    }
+}
+
+/// Render an empty chart with the reason its data is missing.
+fn none(h: &mut Html, title: &str, why: &str) {
+    h.raw("<figure class=\"chart\"><figcaption>")
+        .text(title)
+        .raw("</figcaption><p class=\"empty\">")
+        .text(why)
+        .raw("</p></figure>");
 }
 
 /// What the tab charts: the samples of the hour, or the history of a longer range.
@@ -428,6 +460,17 @@ impl Range {
         }
     }
 
+    /// Sample or aggregation interval represented by each point.
+    pub(super) fn interval_note(self) -> &'static str {
+        match self {
+            Range::Hour => "Each point is a sample.",
+            Range::Day => "Each point covers 3 minutes.",
+            Range::Week => "Each point covers 30 minutes.",
+            Range::Month => "Each point covers 90 minutes.",
+            Range::Year => "Each point covers 18 hours.",
+        }
+    }
+
     /// Its length in minutes.
     pub(super) fn minutes(self) -> u32 {
         const DAY: u32 = 24 * 60;
@@ -512,19 +555,27 @@ pub(super) fn read_span(
 /// period, with the busiest minute, the most memory in use and the most jobs waiting beside
 /// the means.
 pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
+    h.raw("<section><h2>")
+        .raw(span.range.heading())
+        .raw("</h2>");
+    span_charts(h, span, host);
+    h.raw("</section>");
+}
+
+/// [`history_section`]'s charts, without its heading.
+pub(super) fn span_charts(h: &mut Html, span: &Span, host: &Host) {
     let range = span.range;
-    h.raw("<section><h2>").raw(range.heading()).raw("</h2>");
     let Some((_, _, width)) = range.history() else {
         return;
     };
     let Some(rows) = &span.rows else {
-        h.raw("<p class=\"empty\">Usage history is unavailable.</p></section>");
+        h.raw("<p class=\"empty\">Usage history is unavailable.</p>");
         return;
     };
     if !rows.iter().any(|(_, _, b)| b.host_measured()) {
         h.raw("<p class=\"empty\">No usage recorded in the ")
             .text(range.heading().to_lowercase())
-            .raw(".</p></section>");
+            .raw(".</p>");
         return;
     }
     // Points sum the rows of `width` minutes each, on multiples of it, so they keep their
@@ -562,95 +613,122 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
     let pct = |share: f64| share * 100.0;
     let cpus = latest(&|b| b.cpus.map(u64::from))
         .or(host.cpus.map(u64::from))
+        .and_then(|n| u32::try_from(n).ok())
         .filter(|&n| n > 0);
-    let p95 = (range == Range::Month).then(|| {
+    let mut note: Vec<String> = cpus_text(cpus).into_iter().collect();
+    if range == Range::Month {
         let mut means: Vec<f64> = (rows.iter())
             .filter(|(_, len, _)| *len == QUARTERS.minutes)
             .filter_map(|(_, _, b)| b.cpu.filter(|c| c.total > 0))
             .map(|c| ratio(c.busy, c.total))
             .collect();
         means.sort_by(f64::total_cmp);
-        let at = (means.len() * 95).div_ceil(100).checked_sub(1)?;
-        Some(format!(
-            "p95 of 15-min means: busy {:.0} %",
-            pct(*means.get(at)?)
-        ))
-    });
+        if let Some(at) = (means.len() * 95).div_ceil(100).checked_sub(1)
+            && let Some(p) = means.get(at)
+        {
+            note.push(format!(
+                "95th percentile of 15-min means: {}",
+                percent_text(pct(*p))
+            ));
+        }
+    }
+    let note = note.join(" · ");
     plot_of(&|b| b.cpu.map(|c| c.ms)).chart(
         h,
-        &match cpus {
-            Some(1) => "CPU, 1 CPU".to_string(),
-            Some(n) => format!("CPU, {n} CPUs"),
-            None => "CPU".to_string(),
-        },
+        "Host CPU",
         Scale::Fixed(100.0),
         Unit::Percent,
         &[
-            Line::from("busy", "s1", &points, |b| {
+            Line::from("Mean busy", "s1", &points, |b| {
                 b.cpu
                     .filter(|c| c.total > 0)
                     .map(|c| pct(ratio(c.busy, c.total)))
             }),
-            Line::from("busiest minute", "s1 peak", &points, |b| {
+            Line::from("Busiest 1-min mean", "s1 peak", &points, |b| {
                 b.cpu
                     .filter(|c| c.ms > 0)
                     .map(|c| f64::from(c.peak_minute) / 100.0)
             }),
-            Line::from("steal", "s3", &points, |b| {
+            Line::from("Mean steal", "s2", &points, |b| {
                 b.cpu
                     .filter(|c| c.total > 0)
                     .map(|c| pct(ratio(c.steal, c.total)))
             }),
-            Line::from("time stalled", "s2", &points, |b| {
+            Line::from("Mean time tasks waited for CPU", "s3", &points, |b| {
                 b.stall
                     .filter(|s| s.ms > 0)
                     .map(|s| pct(ratio(s.us[0], s.ms.saturating_mul(1000))))
             })
             .joined_as(&stall),
         ],
-        p95.flatten().as_deref(),
+        Some(&note).filter(|n| !n.is_empty()).map(String::as_str),
     );
 
-    let gib = |mib: f64| mib * (1u64 << 20) as f64;
-    let total = latest(&|b| b.mem_total_mib).or(host.mem_total_mib);
+    let bytes = |mib: f64| mib * MIB;
+    let recorded = points.iter().any(|b| b.mem.is_some_and(|m| m.total > 0));
+    // Older rows measured memory without the host's total: average it over the rows that
+    // recorded one.
+    let mut total_ms = vec![0u64; count];
+    for (start, _, bucket) in rows.iter().filter(|(_, _, b)| b.host_measured()) {
+        let i = (start.saturating_sub(first) / width) as usize;
+        if let (Some(ms), Some(m)) = (total_ms.get_mut(i), bucket.mem.filter(|m| m.total > 0)) {
+            *ms = ms.saturating_add(m.ms);
+        }
+    }
+    let indices: Vec<usize> = (0..count).collect();
     let mut lines = vec![
-        Line::from("in use", "s1", &points, |b| {
-            b.mem.filter(|m| m.ms > 0).map(|m| gib(ratio(m.used, m.ms)))
+        Line::from("Mean used", "s1", &points, |b| {
+            b.mem
+                .filter(|m| m.ms > 0)
+                .map(|m| bytes(ratio(m.used, m.ms)))
         }),
-        Line::from("most in use", "s1 peak", &points, |b| {
+        Line::from("Peak used", "s1 peak", &points, |b| {
             let m = b.mem.filter(|m| m.ms > 0)?;
-            Some(gib(m.most_used as f64))
+            Some(bytes(m.most_used as f64))
+        }),
+        Line::from("Physical memory", "ref", &indices, |&i| {
+            let m = points[i].mem.filter(|m| m.ms > 0)?;
+            match recorded {
+                true => (m.total > 0).then(|| bytes(ratio(m.total, total_ms[i]))),
+                false => host.mem_total_mib.map(|t| bytes(t as f64)),
+            }
         }),
     ];
     if host.jobs {
         lines.extend([
-            Line::from("committed", "s2", &points, |b| {
+            Line::from("Mean reserved for jobs", "s2", &points, |b| {
                 b.admission
                     .filter(|a| a.ms > 0)
-                    .map(|a| gib(ratio(a.committed, a.ms)))
+                    .map(|a| bytes(ratio(a.committed, a.ms)))
             })
             .joined_as(&admission),
-            Line::from("budget", "s3 ref", &points, |b| {
+            Line::from("Job memory budget", "ref ref2", &points, |b| {
                 let g = b.admission?.budget.filter(|g| g.ms > 0)?;
-                Some(gib(ratio(g.sum, g.ms)))
+                Some(bytes(ratio(g.sum, g.ms)))
             })
             .joined_as(&admission),
         ]);
     }
+    let note =
+        (!recorded && host.mem_total_mib.is_some()).then_some("Physical memory as last reported.");
     plot_of(&|b| b.mem.map(|m| m.ms)).chart(
         h,
-        "Memory",
-        total.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t as f64))),
+        "Host memory",
+        Scale::Fit,
         Unit::Bytes,
         &lines,
-        None,
+        note,
     );
 
-    for device in newest_first(
+    let devices = newest_first(
         &points,
         |b| b.disks.iter().map(|d| d.device.as_str()),
         MAX_USAGE_DISKS,
-    ) {
+    );
+    if devices.is_empty() {
+        none(h, "Disk I/O", "No disk I/O reported for this host.");
+    }
+    for device in devices {
         let disk = |b: &Bucket| {
             b.disks
                 .iter()
@@ -664,9 +742,9 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
             (busy + d.busy_ms, ms + d.ms, peak.max(d.peak_minute))
         });
         let note = format!(
-            "Busy {:.0} % on average, {:.0} % in the busiest minute",
-            pct(ratio(busy_ms, ms)),
-            f64::from(peak) / 100.0
+            "Disk busy · mean {} · busiest minute {}",
+            percent_text(pct(ratio(busy_ms, ms))),
+            percent_text(f64::from(peak) / 100.0)
         );
         let per_s = |bytes: u64, ms: u64| ratio(bytes, ms) * 1000.0;
         plot_of(&|b| disk(b).map(|d| d.ms)).chart(
@@ -675,10 +753,10 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
             Scale::Fit,
             Unit::BytesPerS,
             &[
-                Line::from("read", "s1", &points, |b| {
+                Line::from("Mean read", "s1", &points, |b| {
                     disk(b).map(|d| per_s(d.read_bytes, d.ms))
                 }),
-                Line::from("write", "s2", &points, |b| {
+                Line::from("Mean write", "s2", &points, |b| {
                     disk(b).map(|d| per_s(d.write_bytes, d.ms))
                 }),
             ],
@@ -686,26 +764,21 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
         );
     }
 
-    for name in newest_first(
+    let names = newest_first(
         &points,
         |b| b.nics.iter().map(|n| n.name.as_str()),
         MAX_NICS,
-    ) {
+    );
+    if names.is_empty() {
+        none(h, "Network traffic", "No network interface reported.");
+    }
+    for name in names {
         let nic = |b: &Bucket| {
             b.nics
                 .iter()
                 .find(|n| n.name == name)
                 .filter(|n| n.ms > 0)
                 .cloned()
-        };
-        let speed = |n: &crate::history::bucket::Nic| n.speed_mbps;
-        let title = match points
-            .iter()
-            .rev()
-            .find_map(|b| nic(b).as_ref().and_then(speed))
-        {
-            Some(m) => format!("Network {name}, link {}", link_text(m)),
-            None => format!("Network {name}"),
         };
         let all = points.iter().filter_map(nic);
         let (rx, tx, drops, errors) = all.fold((0, 0, 0, 0), |(rx, tx, d, e), n| {
@@ -716,53 +789,54 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
                 e + n.errors,
             )
         });
-        let note = format!(
-            "Most in a minute: {} received; {} sent. {drops} drops, {errors} errors",
+        let mut note = Vec::new();
+        if let Some(m) = points.iter().rev().find_map(|b| nic(b)?.speed_mbps) {
+            note.push(format!("Link {}", link_text(m)));
+        }
+        note.push(format!(
+            "busiest minute received {} · busiest minute sent {}",
             rate_text(rx as f64),
             rate_text(tx as f64)
-        );
+        ));
+        if drops > 0 || errors > 0 {
+            note.push(format!("{drops} drops, {errors} errors in range"));
+        }
         let per_s = |bytes: u64, ms: u64| ratio(bytes, ms) * 1000.0;
         plot_of(&|b| nic(b).map(|n| n.ms)).chart(
             h,
-            &title,
+            &format!("Network traffic · {name}"),
             Scale::Fit,
             Unit::BytesPerS,
             &[
-                Line::from("received", "s1", &points, |b| {
+                Line::from("Mean received", "s1", &points, |b| {
                     nic(b).map(|n| per_s(n.rx_bytes, n.ms))
                 }),
-                Line::from("sent", "s2", &points, |b| {
+                Line::from("Mean sent", "s2", &points, |b| {
                     nic(b).map(|n| per_s(n.tx_bytes, n.ms))
                 }),
-                Line::from("link speed", "s3 ref", &points, |b| {
-                    nic(b)
-                        .as_ref()
-                        .and_then(speed)
-                        .map(|m| f64::from(m) * 1e6 / 8.0)
-                }),
             ],
-            Some(&note),
+            Some(&note.join(" · ")),
         );
     }
 
     if host.jobs {
         admission.chart(
             h,
-            "Jobs",
+            "Jobs on this node",
             Scale::Fit,
             Unit::Count,
             &[
-                Line::from("running", "s1", &points, |b| {
+                Line::from("Running · mean", "s1", &points, |b| {
                     b.admission
                         .filter(|a| a.ms > 0)
                         .map(|a| ratio(a.running, a.ms))
                 }),
-                Line::from("waiting", "s3", &points, |b| {
+                Line::from("Waiting to start · mean", "s2", &points, |b| {
                     b.admission
                         .filter(|a| a.ms > 0)
                         .map(|a| ratio(a.waiting, a.ms))
                 }),
-                Line::from("most waiting", "s3 peak", &points, |b| {
+                Line::from("Most waiting at once", "s2 peak", &points, |b| {
                     b.admission
                         .filter(|a| a.ms > 0)
                         .map(|a| f64::from(a.most_waiting))
@@ -771,7 +845,9 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
             None,
         );
     }
-    h.raw("</div></section>");
+    h.raw("</div><p class=\"sub\">")
+        .text(range.interval_note())
+        .raw(" A gap in a line means measurements may be missing there.</p>");
 }
 
 /// The distinct names `names` gives across `points`, newest first, at most `most` of them.
@@ -1601,9 +1677,11 @@ pub(super) fn interval_text(start: u32, width: u32) -> String {
     format!("{} {}–{} UTC", &from[..10], &from[11..16], &to[11..16])
 }
 
-/// A rate to show as a count per second.
+/// A rate to show as a count per second, `<0.1` for a positive one that rounds to zero.
 fn round(v: f64) -> String {
-    if v >= 10.0 || v == 0.0 {
+    if v > 0.0 && v < 0.05 {
+        "<0.1".to_string()
+    } else if v >= 10.0 || v == 0.0 {
         format!("{v:.0}")
     } else {
         format!("{v:.1}")
@@ -1805,6 +1883,53 @@ mod tests {
         };
         assert_eq!((cpu.matches('M').count(), cpu.contains('L')), (2, false));
         assert_eq!((mem.matches('M').count(), mem.contains('L')), (1, true));
+    }
+
+    /// A point merging minutes recorded before and after hosts reported their memory size
+    /// shows the size those after recorded, not a mean diluted by those before.
+    #[test]
+    fn physical_memory_averages_over_the_rows_that_recorded_it() {
+        let minute = |total: u64| Bucket {
+            ms: 60_000,
+            mem: Some(crate::history::bucket::Mem {
+                ms: 60_000,
+                used: 60_000 << 10,
+                total: 60_000 * total,
+                ..Default::default()
+            }),
+            ..Bucket::default()
+        };
+        let span = Span {
+            range: Range::Day,
+            from: 0,
+            to: 3,
+            now: 3.0,
+            quiet: Duration::from_secs(15),
+            rows: Some(std::sync::Arc::new(vec![
+                (0, 1, minute(0)),
+                (1, 1, minute(64 << 10)),
+                (2, 1, minute(64 << 10)),
+            ])),
+        };
+        let host = Host {
+            cpus: None,
+            mem_total_mib: None,
+            disks: Vec::new(),
+            jobs: false,
+        };
+        let mut h = Html::new();
+        history_section(&mut h, &span, &host);
+        let text = h.into_string();
+        assert!(text.contains("Physical memory <b>64 GiB</b>"), "{text}");
+    }
+
+    /// A positive rate too small for a decimal reads as one, not as none.
+    #[test]
+    fn a_small_rate_is_not_shown_as_zero() {
+        assert_eq!(round(0.0), "0");
+        assert_eq!(round(1.0 / 30.0), "<0.1");
+        assert_eq!(round(0.05), "0.1");
+        assert_eq!(round(12.4), "12");
     }
 
     /// An axis minimum is in the chart's own values, read in whatever unit the axis uses.

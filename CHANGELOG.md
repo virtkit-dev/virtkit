@@ -6,6 +6,10 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- Host CPU, host memory, disk I/O and network traffic charts label means and extremes.
+  Disk titles list known roles before the device number. Memory charts show physical
+  capacity when known. Network charts show link speed below the plot so traffic sets the
+  scale. Both disk and network charts say when the host reports no devices.
 - The Fleet dashboard's Compute view shows how many jobs and runner requests finished waiting
   for placement, with their mean and longest wait. These replace job-hours and the percentile
   bucket in the tile summary. Charts show wait durations and each reason's share of job waiting

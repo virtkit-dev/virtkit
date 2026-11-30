@@ -121,12 +121,12 @@ charted() {
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
-charts=('<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory ('
-  'in use <b>' '<figcaption>Network ' 'received <b>' '<path class="s1" d="M')
+charts=('<figcaption>Host CPU (%)</figcaption>' 'CPU busy <b>' '<figcaption>Host memory ('
+  'Used <b>' '<figcaption>Network traffic · ' 'Received <b>' '<path class="s1" d="M')
 for id in "$kvm" "$n1"; do
   extra=()
   # The node service's job storage is on its VM's disk; the test host's may be tmpfs.
-  [ "$id" = "$n1" ] && extra=('<figcaption>Disk ' 'read <b>')
+  [ "$id" = "$n1" ] && extra=('<figcaption>Disk I/O · ' 'Read <b>')
   wait_for 60 charted tab=usage "$id" "${charts[@]}" "${extra[@]}" || {
     hub_ui "/node/$id?tab=usage" | grep -o '<figcaption>[^<]*</figcaption>\|<li>.*</li>' || true
     fail "node $id's Usage page charts too little"
@@ -139,7 +139,7 @@ echo "== the hub's page charts its own host =="
 hub_charted() {
   local page p
   page=$(hub_ui /hub) || return 1
-  for p in '<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (' 'in use <b>'; do
+  for p in '<figcaption>Host CPU (%)</figcaption>' 'CPU busy <b>' '<figcaption>Host memory (' 'Used <b>'; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
@@ -150,10 +150,10 @@ wait_for 60 hub_charted || {
 hub_ui /hub | grep -o '<figcaption>[^<]*</figcaption>' | sed 's/^/hub: /'
 
 echo "== a GitLab relay's page charts its host =="
-relay_charts=('<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (' 'in use <b>')
+relay_charts=('<figcaption>Host CPU (%)</figcaption>' 'CPU busy <b>' '<figcaption>Host memory (' 'Used <b>')
 # The relay samples only device-backed NICs on the test host.
 if compgen -G '/sys/class/net/*/device' >/dev/null; then
-  relay_charts+=('<figcaption>Network ' 'received <b>')
+  relay_charts+=('<figcaption>Network traffic · ' 'Received <b>')
 fi
 relay_charted() {
   local page p
@@ -174,8 +174,10 @@ echo "== the 24h range charts the history once a minute has closed =="
 
 # A minute closes four heartbeats after its end.
 history='tab=usage&range=24h'
-wait_for 150 charted "$history" "$n1" '<h2>Last 24 hours</h2>' "${charts[@]}" \
-  'busiest minute <b>' || {
+history_charts=('<figcaption>Host CPU (%)</figcaption>' 'Mean busy <b>' 'Busiest 1-min mean <b>'
+  '<figcaption>Host memory (' 'Mean used <b>' '<figcaption>Network traffic · ' 'Mean received <b>'
+  '<path class="s1" d="M')
+wait_for 150 charted "$history" "$n1" '<h2>Last 24 hours</h2>' "${history_charts[@]}" || {
   hub_ui "/node/$n1?$history" | grep -o '<h2>[^<]*</h2>\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
   fail "node $n1's 24h range charts too little"
 }
