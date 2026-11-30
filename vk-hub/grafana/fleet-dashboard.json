@@ -3952,6 +3952,297 @@
               "range": true
             }
           ]
+        },
+        {
+          "id": 65,
+          "type": "timeseries",
+          "title": "Unsettled jobs",
+          "description": "Jobs each relay took from GitLab and has not settled, against its concurrent.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 113,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_relay_jobs_unsettled) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "legendFormat": "{{hostname}} unsettled",
+              "refId": "A",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_relay_jobs_limit) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "legendFormat": "{{hostname}} concurrent",
+              "refId": "B",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 66,
+          "type": "timeseries",
+          "title": "Open job requests",
+          "description": "Job requests each relay has in progress, from claiming the hub's grant until GitLab answers, against its runners' request_concurrency.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 113,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_relay_job_requests_open) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "legendFormat": "{{hostname}} open",
+              "refId": "A",
+              "range": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_relay_job_requests_limit) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "legendFormat": "{{hostname}} limit",
+              "refId": "B",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 67,
+          "type": "timeseries",
+          "title": "Waiting on the hub",
+          "description": "Each relay's requests for room and queued jobs waiting on the hub. Work counts under the relay that asked for it, never under every relay sharing its lane.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 121,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(max by (id, work) (vk_relay_hub_waiting)) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "legendFormat": "{{hostname}} {{work}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 68,
+          "type": "timeseries",
+          "title": "Longest wait on the hub",
+          "description": "How long each relay's oldest work waiting on the hub has waited.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 121,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              },
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(vk_relay_hub_oldest_wait_seconds) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "legendFormat": "{{hostname}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
+        },
+        {
+          "id": 69,
+          "type": "timeseries",
+          "title": "Runners unhealthy or refused",
+          "description": "Each relay's runners not polling because GitLab or the hub has been failing, because GitLab has yet to verify their token, or because GitLab refuses it.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 129,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "fillOpacity": 0,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "(max by (id, state) (vk_relay_runners{state=~\"unhealthy|token_refused\"})) * on(id) group_left(hostname) max by (component, id, hostname) (vk_host_info{component=\"relay\",id=~\"$relay\"})",
+              "legendFormat": "{{hostname}} {{state}}",
+              "refId": "A",
+              "range": true
+            }
+          ]
         }
       ]
     }

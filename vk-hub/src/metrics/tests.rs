@@ -398,6 +398,7 @@ fn a_registry_s_host_renders_as_a_node_s_counters() {
             host: Some(&host),
             current: Some(&current),
             storage: Some(storage(&heartbeat, &count, &reported, &gc)),
+            relay: None,
         },
         Host {
             component: "registry",
@@ -407,6 +408,7 @@ fn a_registry_s_host_renders_as_a_node_s_counters() {
             host: None,
             current: None,
             storage: Some(storage(&heartbeat, &partial_count, &partial, &gc)),
+            relay: None,
         },
         Host {
             component: "registry",
@@ -422,6 +424,7 @@ fn a_registry_s_host_renders_as_a_node_s_counters() {
                 usage: None,
                 last_gc: None,
             }),
+            relay: None,
         },
     ];
     let text = render(0, &[], &hosts, None);
@@ -1013,15 +1016,34 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
     };
     let (heartbeat, usage, gc) = registry_reports();
     let count = crate::store::StoreCount::of(&usage, 0);
-    let hosts = [Host {
-        component: "registry",
-        id: "r",
-        hostname: "store",
-        up: true,
-        host: Some(&host),
-        current: Some(&current),
-        storage: Some(storage(&heartbeat, &count, &usage, &gc)),
-    }];
+    let (inventory, relay_heartbeat, report) = relay_reports();
+    let hosts = [
+        Host {
+            component: "registry",
+            id: "r",
+            hostname: "store",
+            up: true,
+            host: Some(&host),
+            current: Some(&current),
+            storage: Some(storage(&heartbeat, &count, &usage, &gc)),
+            relay: None,
+        },
+        Host {
+            component: "relay",
+            id: "g",
+            hostname: "relay",
+            up: true,
+            host: Some(&host),
+            current: Some(&current),
+            storage: None,
+            relay: Some(RelayLoad {
+                inventory: Some(&inventory),
+                heartbeat: Some(&relay_heartbeat),
+                report: Some(&report),
+                waits: crate::jobs::RelayWaits::default(),
+            }),
+        },
+    ];
     let known = labels_of(&render_all(
         0,
         Some(&health()),
@@ -1094,6 +1116,13 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
         "vk_hub_history_queued_minutes",
         "vk_hub_history_dropped_minutes_total",
         "vk_host_cpus",
+        "vk_relay_jobs_unsettled",
+        "vk_relay_jobs_limit",
+        "vk_relay_job_requests_open",
+        "vk_relay_job_requests_limit",
+        "vk_relay_hub_waiting",
+        "vk_relay_hub_oldest_wait_seconds",
+        "vk_relay_runners",
     ] {
         assert!(charted.contains(name), "{name} is not charted");
     }
@@ -1248,10 +1277,105 @@ async fn a_relay_s_host_is_a_host_of_its_own_component() {
         format!(r#"vk_host_disk_written_bytes_total{{{base},device="259:0"}} "#),
         format!(r#"vk_host_info{{component="relay",id="{old}",hostname="relay-0"}} 1"#),
         format!(r#"vk_host_usage_reporting{{component="relay",id="{old}"}} 0"#),
+        // The newer relay has host usage but no heartbeat or waiting work.
+        format!(r#"vk_relay_hub_waiting{{id="{new}",work="request"}} 0"#),
     ] {
         assert!(text.contains(&want), "{want}: {text}");
     }
     assert!(!text.contains(&format!(r#"vk_host_cpus{{component="relay",id="{old}"}}"#)));
+    assert!(!text.contains(&format!(r#"vk_relay_jobs_unsettled{{id="{new}"}}"#)));
+    parse(&text);
+}
+
+fn relay_reports() -> (
+    vk_hub_proto::gitlab::Inventory,
+    vk_hub_proto::gitlab::Heartbeat,
+    vk_hub_proto::gitlab::Report,
+) {
+    use vk_hub_proto::gitlab::{Runner, RunnerLoad, RunnerReport, RunnerState};
+    let runner = |name: &str| Runner {
+        name: name.into(),
+        request_concurrency: 2,
+        ..Runner::default()
+    };
+    let report = |name: &str, state| RunnerReport {
+        name: name.into(),
+        state,
+        message: None,
+    };
+    (
+        vk_hub_proto::gitlab::Inventory {
+            concurrent: 4,
+            runners: vec![runner("a"), runner("b")],
+            ..Default::default()
+        },
+        vk_hub_proto::gitlab::Heartbeat {
+            runners: vec![RunnerLoad {
+                name: "a".into(),
+                jobs: 3,
+                requests: 1,
+                ..RunnerLoad::default()
+            }],
+            ..Default::default()
+        },
+        vk_hub_proto::gitlab::Report {
+            runners: vec![
+                report("a", RunnerState::Polling),
+                report("b", RunnerState::TokenRefused),
+            ],
+            ..Default::default()
+        },
+    )
+}
+
+/// Inventory limits and hub waits remain available without a fresh heartbeat.
+/// A fresh heartbeat enables load gauges and runner counts from the latest report.
+#[test]
+fn a_relay_s_load_renders_under_its_id() {
+    let (inventory, heartbeat, report) = relay_reports();
+    let waits = crate::jobs::RelayWaits {
+        requests: 2,
+        jobs: 1,
+        oldest_secs: Some(75),
+    };
+    let relay = |id, current: bool| Host {
+        component: "relay",
+        id,
+        hostname: "relay",
+        up: current,
+        host: None,
+        current: None,
+        storage: None,
+        relay: Some(RelayLoad {
+            inventory: Some(&inventory),
+            heartbeat: current.then_some(&heartbeat),
+            report: current.then_some(&report),
+            waits: if current { waits } else { Default::default() },
+        }),
+    };
+    let text = render(0, &[], &[relay("g", true), relay("s", false)], None);
+    for want in [
+        r#"vk_relay_jobs_unsettled{id="g"} 3"#,
+        r#"vk_relay_jobs_limit{id="g"} 4"#,
+        r#"vk_relay_job_requests_open{id="g"} 1"#,
+        r#"vk_relay_job_requests_limit{id="g"} 4"#,
+        r#"vk_relay_hub_waiting{id="g",work="request"} 2"#,
+        r#"vk_relay_hub_waiting{id="g",work="job"} 1"#,
+        r#"vk_relay_hub_oldest_wait_seconds{id="g"} 75"#,
+        r#"vk_relay_runners{id="g",state="polling"} 1"#,
+        r#"vk_relay_runners{id="g",state="token_refused"} 1"#,
+        r#"vk_relay_runners{id="g",state="unhealthy"} 0"#,
+        r#"vk_relay_jobs_limit{id="s"} 4"#,
+        r#"vk_relay_hub_oldest_wait_seconds{id="s"} 0"#,
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    for unwanted in [
+        r#"vk_relay_jobs_unsettled{id="s"}"#,
+        r#"vk_relay_runners{id="s""#,
+    ] {
+        assert!(!text.contains(unwanted), "{unwanted}: {text}");
+    }
     parse(&text);
 }
 

@@ -14,6 +14,9 @@
 //! `vk_host_info` gives the hostname. `vk_registry_*` metrics carry the registry `id`. Heartbeat gauges use the node
 //! counter freshness window. Each scrape ranks store counts as the dashboard does. Per-prefix
 //! metrics require the retained flat-store details. GC metrics cover the latest non-dry run.
+//! `vk_relay_*` metrics carry the relay `id`. Inventory supplies limits. A heartbeat within the
+//! node freshness window supplies load and enables runner counts from the latest report.
+//! Hub waits count each relay's own requests and queued jobs.
 //! Only API keys with the `metrics` scope can scrape. Relays hold every other scope.
 //!
 //! Each scrape reads hub health ([`crate::health`]) from memory, `/proc` and file metadata.
@@ -406,6 +409,41 @@ const GC_FAILED: Family = family(
     GAUGE,
     "Whether the registry's last gc that was not a dry run failed.",
 );
+const RELAY_JOBS: Family = family(
+    "vk_relay_jobs_unsettled",
+    GAUGE,
+    "Jobs the relay took from GitLab and has not settled.",
+);
+const RELAY_JOBS_LIMIT: Family = family(
+    "vk_relay_jobs_limit",
+    GAUGE,
+    "Jobs the relay's config lets it hold at once: its concurrent.",
+);
+const RELAY_REQUESTS: Family = family(
+    "vk_relay_job_requests_open",
+    GAUGE,
+    "Job requests the relay has in progress, from claiming the hub's grant until GitLab answers.",
+);
+const RELAY_REQUESTS_LIMIT: Family = family(
+    "vk_relay_job_requests_limit",
+    GAUGE,
+    "Requests for jobs the relay's runners may keep open at once: their request_concurrency summed.",
+);
+const RELAY_WAITING: Family = family(
+    "vk_relay_hub_waiting",
+    GAUGE,
+    "The relay's work waiting on the hub, by kind: requests for room, or queued jobs.",
+);
+const RELAY_OLDEST_WAIT: Family = family(
+    "vk_relay_hub_oldest_wait_seconds",
+    GAUGE,
+    "How long the relay's oldest work waiting on the hub has waited; 0 when none waits.",
+);
+const RELAY_RUNNERS: Family = family(
+    "vk_relay_runners",
+    GAUGE,
+    "The relay's runners by state, as it last reported them.",
+);
 const NODE: Counters = Counters {
     cpu: &NODE_CPU,
     stall: &NODE_STALL,
@@ -541,7 +579,7 @@ const HUB_HISTORY_DROPPED: Family = family(
 );
 
 /// Every family the endpoint may give, in its order.
-pub(crate) const FAMILIES: [&Family; 91] = [
+pub(crate) const FAMILIES: [&Family; 98] = [
     &HUB_START,
     &HUB_CPU,
     &HUB_RSS,
@@ -630,6 +668,13 @@ pub(crate) const FAMILIES: [&Family; 91] = [
     &GC_TIME,
     &GC_FREED,
     &GC_FAILED,
+    &RELAY_JOBS,
+    &RELAY_JOBS_LIMIT,
+    &RELAY_REQUESTS,
+    &RELAY_REQUESTS_LIMIT,
+    &RELAY_WAITING,
+    &RELAY_OLDEST_WAIT,
+    &RELAY_RUNNERS,
     &WAIT_SECONDS,
     &WAITS_ENDED,
     &WAIT_DURATION,
@@ -740,6 +785,16 @@ pub(crate) struct Host<'a> {
     pub(crate) current: Option<&'a Current>,
     /// A registry's store and load.
     pub(crate) storage: Option<Storage<'a>>,
+    /// A relay's load and its work waiting on the hub.
+    pub(crate) relay: Option<RelayLoad<'a>>,
+}
+
+pub(crate) struct RelayLoad<'a> {
+    pub(crate) inventory: Option<&'a vk_hub_proto::gitlab::Inventory>,
+    /// The heartbeat and latest report are included while the heartbeat is fresh.
+    pub(crate) heartbeat: Option<&'a vk_hub_proto::gitlab::Heartbeat>,
+    pub(crate) report: Option<&'a vk_hub_proto::gitlab::Report>,
+    pub(crate) waits: crate::jobs::RelayWaits,
 }
 
 /// Registry load and storage reports.
@@ -873,6 +928,9 @@ fn host(out: &mut Out, h: &Host) {
     if let Some(s) = &h.storage {
         storage(out, h.id, s);
     }
+    if let Some(r) = &h.relay {
+        relay(out, h.id, r);
+    }
     out.add(&HOST_REPORTING, &base, flag(h.current.is_some()));
     if let Some(host) = h.host {
         if host.cpus > 0 {
@@ -937,6 +995,46 @@ fn storage(out: &mut Out, id: &str, s: &Storage) {
         out.add(&GC_TIME, &base, gc.at);
         out.add(&GC_FREED, &base, gc.bytes_freed);
         out.add(&GC_FAILED, &base, flag(gc.error.is_some()));
+    }
+}
+
+fn relay(out: &mut Out, id: &str, r: &RelayLoad) {
+    let base = [("id", id)];
+    if let Some(i) = r.inventory {
+        out.add(&RELAY_JOBS_LIMIT, &base, i.concurrent);
+        let limit: u64 = (i.runners.iter())
+            .map(|r| u64::from(r.request_concurrency))
+            .sum();
+        out.add(&RELAY_REQUESTS_LIMIT, &base, limit);
+    }
+    if let Some(hb) = r.heartbeat {
+        let sum = |f: fn(&vk_hub_proto::gitlab::RunnerLoad) -> u32| -> u64 {
+            hb.runners.iter().map(|l| u64::from(f(l))).sum()
+        };
+        out.add(&RELAY_JOBS, &base, sum(|l| l.jobs));
+        out.add(&RELAY_REQUESTS, &base, sum(|l| l.requests));
+    }
+    out.add(
+        &RELAY_WAITING,
+        &with(&base, "work", "request"),
+        r.waits.requests,
+    );
+    out.add(&RELAY_WAITING, &with(&base, "work", "job"), r.waits.jobs);
+    out.add(&RELAY_OLDEST_WAIT, &base, r.waits.oldest_secs.unwrap_or(0));
+    if let Some(report) = r.report {
+        use vk_hub_proto::gitlab::RunnerState;
+        let states = [
+            (RunnerState::Polling, "polling"),
+            (RunnerState::WaitingCapacity, "waiting_capacity"),
+            (RunnerState::ServerPending, "server_pending"),
+            (RunnerState::Unhealthy, "unhealthy"),
+            (RunnerState::TokenRefused, "token_refused"),
+            (RunnerState::Other, "other"),
+        ];
+        for (state, name) in states {
+            let n = report.runners.iter().filter(|r| r.state == state).count();
+            out.add(&RELAY_RUNNERS, &with(&base, "state", name), n);
+        }
     }
 }
 
@@ -1164,7 +1262,7 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
         })
         .collect();
     let db = hub.db.clone();
-    // Registry load and node counters use the same freshness window.
+    // Registry and relay heartbeats use the node counter freshness window.
     let (now, stale) = (crate::now_secs(), fresh(hub).as_secs());
     let registries = tokio::task::spawn_blocking(move || {
         let rows = db.registries()?;
@@ -1183,6 +1281,7 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
     let relays = tokio::task::spawn_blocking(move || db.relays())
         .await
         .context("reading the relays")??;
+    let mut waits = crate::jobs::relay_waits(hub, None);
     let own = hub.own.host();
     let mut hosts: Vec<Host> = (registries.iter())
         .map(|(id, row, count, gc)| Host {
@@ -1192,6 +1291,7 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
             up: matches!(hub.reach(id), Reach::Connected),
             host: row.inventory.as_ref().and_then(|i| i.host.as_ref()),
             current: current.get(&crate::usage::Source::registry(id)),
+            relay: None,
             storage: Some(Storage {
                 heartbeat: (row.heartbeat.as_ref())
                     .filter(|_| crate::registries::heard_within(row.heartbeat_at, now, stale)),
@@ -1202,14 +1302,23 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
             }),
         })
         .collect();
-    hosts.extend(relays.iter().map(|(id, row)| Host {
-        component: "relay",
-        id,
-        hostname: &row.hostname,
-        up: matches!(hub.reach(id), Reach::Connected),
-        host: row.inventory.as_ref().and_then(|i| i.host.as_ref()),
-        current: current.get(&crate::usage::Source::relay(id)),
-        storage: None,
+    hosts.extend(relays.iter().map(|(id, row)| {
+        let fresh = crate::registries::heard_within(row.heartbeat_at, now, stale);
+        Host {
+            component: "relay",
+            id,
+            hostname: &row.hostname,
+            up: matches!(hub.reach(id), Reach::Connected),
+            host: row.inventory.as_ref().and_then(|i| i.host.as_ref()),
+            current: current.get(&crate::usage::Source::relay(id)),
+            storage: None,
+            relay: Some(RelayLoad {
+                inventory: row.inventory.as_ref(),
+                heartbeat: row.heartbeat.as_ref().filter(|_| fresh),
+                report: row.report.as_ref().filter(|_| fresh),
+                waits: waits.remove(id).unwrap_or_default(),
+            }),
+        }
     }));
     if let Some(own) = &own {
         hosts.push(Host {
@@ -1220,6 +1329,7 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
             host: Some(&own.host),
             current: current.get(&crate::usage::Source::hub()),
             storage: None,
+            relay: None,
         });
     }
     let totals = hub.history.as_ref().map(|h| h.wait_totals());

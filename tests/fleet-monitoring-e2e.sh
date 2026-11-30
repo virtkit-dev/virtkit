@@ -16,8 +16,8 @@
 #    charts relay load and waiting requests over 1h and 24h. Its live tiles count the runner
 #    whose token GitLab refused.
 # 8. A CI job run on the host's node is listed under the page's job sizing once it ends.
-# 9. A key of scope metrics scrapes both nodes' metrics, the relay's host, the placement waits
-#    and the hub's own health; others may not. The Fleet dashboard offers the Grafana dashboard.
+# 9. Only a metrics-scoped key can scrape both nodes, the relay's host and load, placement
+#    waits and hub health. The Fleet dashboard links to the Grafana dashboard.
 # 10. Prometheus evaluates the downloaded dashboard's pool and node variables and every panel
 #     query for all nodes, one pool and one node. Relay queries use the enrolled relay's ID.
 #
@@ -383,6 +383,17 @@ for s in "vk_host_up{$relay} 1" "vk_host_usage_reporting{$relay} 1" "vk_host_cpu
   "vk_host_cpu_seconds_total{$relay,mode=\"user\"} " "vk_host_memory_available_bytes{$relay} "; do
   grep -qF -- "$s" "$FLEET/metrics.txt" || { grep -F "$relay" "$FLEET/metrics.txt"; fail "no $s in the metrics"; }
 done
+# The relay is waiting for room and one runner's token was refused.
+relay="id=\"$RELAY_ID\""
+for s in "vk_relay_jobs_unsettled{$relay} 0" "vk_relay_jobs_limit{$relay} 3" \
+  "vk_relay_job_requests_open{$relay} 0" "vk_relay_job_requests_limit{$relay} 4" \
+  "vk_relay_hub_waiting{$relay,work=\"job\"} 0" "vk_relay_runners{$relay,state=\"token_refused\"} 1"; do
+  grep -qF -- "$s" "$FLEET/metrics.txt" || { grep '^vk_relay_' "$FLEET/metrics.txt"; fail "no $s in the metrics"; }
+done
+[ "$(value "vk_relay_hub_waiting{$relay,work=\"request\"}")" -ge 1 ] ||
+  { grep '^vk_relay_' "$FLEET/metrics.txt"; fail "the relay's waiting requests are not counted"; }
+[ "$(value "vk_relay_hub_oldest_wait_seconds{$relay}")" -ge 1 ] ||
+  { grep '^vk_relay_' "$FLEET/metrics.txt"; fail "the relay's oldest wait is not counted"; }
 # Check the hub's process and files, two node sessions, permit pools, history writer and
 # completed API requests. This scrape is counted after its response is built.
 for s in "vk_hub_process_cpu_seconds_total " "vk_hub_process_resident_memory_bytes " \
@@ -503,6 +514,7 @@ while IFS= read -r expr; do
       *'component="hub"'* | *vk_hub_*) need_series ;;
       *vk_host_cpu_seconds_total*'component="relay"'* | *vk_host_memory_*'component="relay"'*)
         need_series ;;
+      *vk_relay_*) need_series ;;
       *vk_placement_* | *admission_*_budget* | *_speed_* | *vk_host_* | *vk_registry_*) ;;
       *) need_series ;;
     esac

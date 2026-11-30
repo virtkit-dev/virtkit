@@ -1446,6 +1446,17 @@ labelled `component` (`registry`, `relay` or `hub`) and `id` (a registry's or re
 `vk_host_usage_reporting`, `vk_host_cpus`, `vk_host_memory_{total,available}_bytes`,
 `vk_host_network_speed_bytes_per_second`, and the counters above with `vk_host_` for `vk_node_`.
 
+Relay load metrics carry the relay's `id`. Join on `id` with
+`vk_host_info{component="relay"}` for the hostname. Inventory supplies `vk_relay_jobs_limit`
+(`concurrent`) and `vk_relay_job_requests_limit` (the sum of the runners' `request_concurrency`).
+A heartbeat within the node freshness window supplies `vk_relay_jobs_unsettled` and
+`vk_relay_job_requests_open`. Open requests include time spent claiming a hub grant before
+contacting GitLab. While the heartbeat is fresh, `vk_relay_runners{state}` counts runners in the
+latest report (`polling`, `waiting_capacity`, `server_pending`, `unhealthy`, `token_refused`,
+`other`). As in the Fleet *Dashboard*'s *Relays* view, `vk_relay_hub_waiting{work}` counts waiting
+requests (`request`) and queued jobs (`job`) by requesting relay. `vk_relay_hub_oldest_wait_seconds`
+is zero when the relay has no waiting work.
+
 The hub exports its own health under `vk_hub_*`. Counters start at hub startup.
 
 - `vk_hub_process_cpu_seconds_total` and `vk_hub_process_resident_memory_bytes` report process
@@ -1473,7 +1484,9 @@ The Fleet *Dashboard* links a Grafana dashboard (`/dashboard/grafana-dashboard.j
 the history: the fleet's CPUs online, taking placed jobs and busy, memory, committed memory and
 vCPUs against their budgets, coverage, placement waits by reason, the wait p95 and waits by lane,
 and each node's CPU, memory, pressure, disk and network. Collapsed rows chart registries, the
-hub's health and GitLab relays' hosts.
+hub's health and GitLab relays. Relay panels chart host usage, unsettled jobs and open requests
+against their limits, waiting work, the longest hub wait and counts of unhealthy and token-refused
+runners.
 The Hub row compares process CPU and memory with the host and shows state file sizes, free
 space, peer sessions, permit pool use and refusals, client API request rate, p95 latency and
 server errors, placement times and history writer health. Import it into Grafana, then pick the

@@ -14,6 +14,9 @@ All notable changes to virtkit will be documented in this file.
   requests against configured limits, the longest hub wait, and runners reporting failures or
   refused tokens. With usage history, it charts each relay's load and waits over the last hour
   or longer ranges.
+- Prometheus reports each GitLab relay's load, limits, hub waits and runner counts by state.
+  Grafana charts unsettled jobs and open requests against their limits, waiting work and its
+  oldest wait, and unhealthy or token-refused runners for the selected relays.
 
 ## [0.122.2] - 2026-11-30
 
