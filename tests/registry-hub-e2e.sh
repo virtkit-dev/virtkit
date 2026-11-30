@@ -166,18 +166,18 @@ tiles() {
 # Wait for the dashboard tiles and charts to reflect the registry's reports.
 stored() {
   ui "$UI/dashboard?view=storage" >"$WORK/storage.html" &&
-    grep -q '<span class="k">Registries reporting</span><span class="v">1 / 1</span>' "$WORK/storage.html" &&
-    grep -q '<span class="k">Lowest free space</span><span class="v">[0-9.]* % free</span><span class="s">[0-9.]* [KMGT]\?i\?B of [0-9.]* [KMGT]\?i\?B on ' "$WORK/storage.html" &&
-    grep -q '<span class="k">Most connections</span><span class="v">[0-9.]* % of limit</span><span class="s">[0-9]* / [1-9][0-9]* on ' "$WORK/storage.html" &&
+    grep -q '<span class="k">Registries reporting now</span><span class="v">1 of 1</span>' "$WORK/storage.html" &&
+    grep -q '<span class="k">Fullest registry store</span><span class="v">[^<]* % free</span><span class="s">[^<]* · [0-9.]* [KMGT]\?i\?B of [0-9.]* [KMGT]\?i\?B free' "$WORK/storage.html" &&
+    grep -q '<span class="k">Registry nearest its connection limit</span><span class="v">[0-9]* of [1-9][0-9]* open</span><span class="s">[^<]* · [^<]* % of limit' "$WORK/storage.html" &&
     grep -q '<span class="s">[0-9.]* [KMGT]\?i\?B at last count, ' "$WORK/storage.html" &&
-    grep -q '<figcaption>Store free space ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
-    grep -q 'free <b>[0-9.]* [KMGT]\?i\?B</b>' "$WORK/storage.html" &&
-    grep -q 'filesystem size <b>' "$WORK/storage.html" &&
-    grep -q '<figcaption>Blobs stored ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
-    grep -q 'stored <b>' "$WORK/storage.html" &&
-    grep -q '<figcaption>Connections</figcaption>' "$WORK/storage.html" &&
-    grep -q 'open <b>[0-9.]*</b>' "$WORK/storage.html" &&
-    grep -q 'At the peak, [0-9]* of [1-9][0-9]* allowed connections were open ([0-9.]* %).' "$WORK/storage.html"
+    grep -q '<figcaption>Registry filesystem headroom ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
+    grep -q 'Mean free <b>[0-9.]* [KMGT]\?i\?B</b>' "$WORK/storage.html" &&
+    grep -q 'Filesystem capacity <b>' "$WORK/storage.html" &&
+    grep -q '<figcaption>Registry data size ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
+    grep -q 'Image blobs stored <b>' "$WORK/storage.html" &&
+    grep -q '<figcaption>Registry connection load (%)</figcaption>' "$WORK/storage.html" &&
+    grep -q 'Mean open <b>[0-9.]*</b>' "$WORK/storage.html" &&
+    grep -q 'At peak utilization, [0-9]* of [1-9][0-9]* allowed connections were open ([^)]* %).' "$WORK/storage.html"
 }
 wait_for 60 stored || {
   python3 -c 'import html,re,sys; print(html.unescape(re.sub(r"<[^>]+>", " ", sys.stdin.read())))' \
@@ -511,9 +511,9 @@ if start >= 0:
 }
 collected() {
   ui "$UI/dashboard?view=storage" >"$WORK/storage.html" &&
-    grep -q '<span class="k">Last gc</span><span class="v">\(just now\|[^<]* ago\)</span><span class="s">freed [0-9.]* [KMGT]\?i\?B on ' "$WORK/storage.html" &&
+    grep -q '<span class="k">Latest garbage collection</span><span class="v">Freed [0-9.]* [KMGT]\?i\?B</span><span class="s">[^<]* · \(just now\|[^<]* ago\)</span>' "$WORK/storage.html" &&
     section "$id" >"$WORK/gc-section.html" &&
-    grep -q '<figcaption>Freed by gc ([KMGT]\?i\?B)</figcaption>' "$WORK/gc-section.html" &&
+    grep -q '<figcaption>Space reclaimed by garbage collection ([KMGT]\?i\?B)</figcaption>' "$WORK/gc-section.html" &&
     grep -q '1 run · 0 failed · [0-9.]* [KMGT]\?i\?B reclaimed' "$WORK/gc-section.html"
 }
 wait_for 30 collected || {

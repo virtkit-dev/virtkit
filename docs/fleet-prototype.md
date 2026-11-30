@@ -1946,10 +1946,10 @@ still counts in the figures until it expires; operators can pick one listed belo
 question, purge its usage history (`POST /dashboard`, `op=purge`, audited).
 
 *Storage* (`/dashboard?view=storage[&range=…]`) updates live over `/events/storage[?range=…]`.
-The tiles count connected registries with recent heartbeats and show the least free space
-and highest connection load among them, using percentages when available. For each registry,
+The tiles count connected registries with recent heartbeats and show the fullest store, by
+share of its filesystem when its size is known, and the highest connection load among them. For each registry,
 even offline, the storage change compares its latest count with its last count at least a
-day earlier. The tile shows the oldest baseline and labels the change “over 24 h” when
+day earlier. The tile shows the oldest baseline and labels the change “in 24 h” when
 the difference between each pair's whole-second timestamps is at most 25 hours. If some registries with counts lack a baseline, the
 tile shows how many contributed. If counts exist but none has a baseline, it says whether
 earlier counts exist. The change includes image blobs and flat stores, with a breakdown if
@@ -1959,8 +1959,10 @@ the tile flags missing totals in the latest counts. Only registries from this re
 can report that they counted every flat store, as required for a total. Another tile shows
 the latest non-dry gc.
 
-Each registry has charts for free space, blob storage, connections, uploads, locks and bytes
-freed by gc. Gaps indicate missing measurements, a missing flat-store total among them; the
+Each registry charts free space, blob storage, open connections, uploads, locks and bytes
+freed by gc. A separate chart shows the highest share of the connection limit used in each
+interval. Host CPU, memory, disk I/O and network charts follow. Missing measurements leave
+gaps, including when a flat-store total is unknown. The
 stored-blob line breaks where counts are more than 20 minutes apart, or a point's width when
 longer. The hub records each count and each gc run other than a dry run once, as it receives
 them. A registry holds its last eight such runs, and up to eight counts not yet sent, while it

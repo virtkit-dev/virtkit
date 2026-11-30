@@ -299,14 +299,17 @@ fn tiles(h: &mut Html, v: &View) {
     let dash = "–";
     let reporting: Vec<&Registry> = v.registries.iter().filter(|r| r.reporting).collect();
     h.raw("<div class=\"tiles\">");
+    let missing = v.registries.len() - reporting.len();
+    let missing = (missing > 0).then(|| format!("{missing} not reporting"));
     tile(
         h,
-        "Registries reporting",
-        &format!("{} / {}", reporting.len(), v.registries.len()),
-        None,
+        "Registries reporting now",
+        &format!("{} of {}", reporting.len(), v.registries.len()),
+        missing.as_deref(),
     );
 
-    // The least free space, as a share of its filesystem where its size is known.
+    // The fullest store: the least free space as a share of its filesystem, those of
+    // unknown size after the rest.
     let free = (reporting.iter())
         .filter_map(|r| {
             let free = r.view.row.heartbeat.as_ref()?.store_free()?;
@@ -314,30 +317,32 @@ fn tiles(h: &mut Html, v: &View) {
             Some((r, free, size))
         })
         .min_by(|a, b| share_or(a.1, a.2).total_cmp(&share_or(b.1, b.2)));
+    const LEAST: &str = "Fullest registry store";
     match free {
         Some((r, free, 0)) => tile(
             h,
-            "Lowest free space",
+            LEAST,
             &format!("{} free", bytes_text(free as f64)),
-            Some(&format!("on {}", r.view.row.hostname)),
+            Some(&format!("{} · capacity unknown", r.view.row.hostname)),
+        ),
+        Some((r, free, size)) if free > size => tile(
+            h,
+            LEAST,
+            &format!("{} free", bytes_text(free as f64)),
+            Some(&format!("{} · capacity needs refresh", r.view.row.hostname)),
         ),
         Some((r, free, size)) => tile(
             h,
-            "Lowest free space",
+            LEAST,
             &format!("{} free", free_share(free, size)),
             Some(&format!(
-                "{} {} {} on {}",
+                "{} · {} of {} free",
+                r.view.row.hostname,
                 bytes_text(free as f64),
-                if free > size {
-                    "free, above its last reported size of"
-                } else {
-                    "of"
-                },
-                bytes_text(size as f64),
-                r.view.row.hostname
+                bytes_text(size as f64)
             )),
         ),
-        None => tile(h, "Lowest free space", dash, None),
+        None => tile(h, LEAST, dash, None),
     }
 
     let busiest = (reporting.iter())
@@ -347,23 +352,26 @@ fn tiles(h: &mut Html, v: &View) {
                 .total_cmp(&ratio(b.connections.into(), b.max_connections.into()))
                 .then(a.connections.cmp(&b.connections))
         });
+    const NEAREST: &str = "Registry nearest its connection limit";
     match busiest {
         Some((r, hb)) => {
-            let value = match hb.max_connections {
-                0 => format!("{} open", hb.connections),
-                max => format!("{} of limit", pct(ratio(hb.connections.into(), max.into()))),
+            let (value, sub) = match hb.max_connections {
+                0 => (
+                    format!("{} open", hb.connections),
+                    format!("{} · limit unavailable", r.view.row.hostname),
+                ),
+                max => (
+                    format!("{} of {max} open", hb.connections),
+                    format!(
+                        "{} · {} of limit",
+                        r.view.row.hostname,
+                        pct(ratio(hb.connections.into(), max.into()))
+                    ),
+                ),
             };
-            let sub = format!(
-                "{} / {} on {}; {}, {} held",
-                hb.connections,
-                hb.max_connections,
-                r.view.row.hostname,
-                plural(hb.uploads.into(), "upload"),
-                plural(hb.locks.into(), "lock")
-            );
-            tile(h, "Most connections", &value, Some(&sub));
+            tile(h, NEAREST, &value, Some(&sub));
         }
-        None => tile(h, "Most connections", dash, None),
+        None => tile(h, NEAREST, dash, None),
     }
 
     let counted =
@@ -384,24 +392,24 @@ fn tiles(h: &mut Html, v: &View) {
             sub.push_str("; some flat stores not counted");
         }
     };
+    const CHANGE: &str = "Change in stored data";
     match change {
-        None => tile(h, "Stored, change over 24 h", dash, None),
+        None => tile(h, CHANGE, dash, None),
         Some(c) if c.compared == 0 => {
             let why = match c.too_recent {
-                0 => "not enough history yet",
+                0 => "awaiting a comparison count",
                 _ => "no count from a day before the last one",
             };
             let mut sub = format!("{}; {why}", at_last(c.stored, c.counted, c.oldest));
             partly(c.flat_partial, &mut sub);
-            tile(h, "Stored, change over 24 h", dash, Some(&sub));
+            tile(h, CHANGE, dash, Some(&sub));
         }
         Some(c) => {
             // Over 24 h only if every count compared with is about a day before the latest.
-            let key = match c.over_a_day {
-                true => "Stored, change over 24 h",
-                false => "Stored, change",
-            };
-            let value = signed_bytes(c.blobs_change + c.flat_change);
+            let mut value = signed_bytes(c.blobs_change + c.flat_change);
+            if c.over_a_day {
+                value.push_str(" in 24 h");
+            }
             let mut sub = format!("since {}; ", super::fleet::age(v.now_secs, c.since));
             if c.compared < c.counted {
                 sub.push_str(&format!("{} of {} registries; ", c.compared, c.counted));
@@ -415,31 +423,28 @@ fn tiles(h: &mut Html, v: &View) {
             }
             sub.push_str(&at_last(c.stored_compared, c.compared, c.oldest_compared));
             partly(c.flat_partial_compared, &mut sub);
-            tile(h, key, &value, Some(&sub));
+            tile(h, CHANGE, &value, Some(&sub));
         }
     }
 
+    const GC: &str = "Latest garbage collection";
     let last = (v.registries.iter())
         .filter_map(|r| Some((r, r.last_gc.as_ref()?)))
         .max_by_key(|(_, g)| report_rank(g.at, v.now_secs));
     match last {
         Some((r, gc)) => {
-            let sub = match &gc.error {
-                Some(_) => format!("failed on {}", r.view.row.hostname),
-                None => format!(
-                    "freed {} on {}",
-                    bytes_text(gc.bytes_freed as f64),
-                    r.view.row.hostname
-                ),
+            let value = match &gc.error {
+                Some(_) => "Failed".to_string(),
+                None => format!("Freed {}", bytes_text(gc.bytes_freed as f64)),
             };
-            tile(
-                h,
-                "Last gc",
-                &super::fleet::age(v.now_secs, gc.at),
-                Some(&sub),
+            let sub = format!(
+                "{} · {}",
+                r.view.row.hostname,
+                super::fleet::age(v.now_secs, gc.at)
             );
+            tile(h, GC, &value, Some(&sub));
         }
-        None => tile(h, "Last gc", dash, Some("none reported")),
+        None => tile(h, GC, "No run reported", None),
     }
     h.raw("</div>");
 }
@@ -614,17 +619,17 @@ fn store(h: &mut Html, v: &View, i: usize) {
         });
         plot.chart(
             h,
-            "Store free space",
+            "Registry filesystem headroom",
             Scale::Fit,
             Unit::Bytes,
             &[
-                Line::from("free", "s1", &points, |b| {
+                Line::from("Mean free", "s1", &points, |b| {
                     free(b).map(|s| ratio(s.free.sum, s.free.ms) * mib)
                 }),
-                Line::from("least free", "s1 peak", &points, |b| {
+                Line::from("Lowest free", "s1 peak", &points, |b| {
                     free(b).map(|s| s.least_free as f64)
                 }),
-                Line::from("filesystem size", "s4 ref", &points, |b| {
+                Line::from("Filesystem capacity", "ref", &points, |b| {
                     let s = storage(b)?;
                     (s.size.ms > 0).then(|| ratio(s.size.sum, s.size.ms) * mib)
                 }),
@@ -643,30 +648,55 @@ fn store(h: &mut Html, v: &View, i: usize) {
             .max_by(|a, b| a.0.total_cmp(&b.0));
         let note = peak.map(|(share, open, limit)| {
             format!(
-                "At the peak, {open} of {limit} allowed connections were open ({}).",
+                "At peak utilization, {open} of {limit} allowed connections were open ({}).",
                 pct(share)
             )
         });
+        let used = [Line::from(
+            "Peak connection limit used",
+            "s1 peak",
+            &points,
+            |b| storage(b)?.peak_occupancy().map(|s| s * 100.0),
+        )];
+        let details: Vec<Option<String>> = (points.iter())
+            .map(|b| {
+                let s = storage(b).filter(|s| s.peak_limit > 0)?;
+                Some(format!(
+                    "{} of {} open at peak",
+                    s.peak_connections, s.peak_limit
+                ))
+            })
+            .collect();
+        let chart = Chart::new(
+            "Registry connection load",
+            Scale::Fixed(100.0),
+            Unit::Percent,
+            &used,
+        )
+        .note(note.as_deref())
+        .empty("No connection limit reported in this range.")
+        .details(&details);
+        plot.draw(h, &chart);
         plot.chart(
             h,
-            "Connections",
+            "Open connections, uploads and locks",
             Scale::Fit,
             Unit::Count,
             &[
-                Line::from("open", "s1", &points, |b| {
+                Line::from("Mean open", "s1", &points, |b| {
                     storage(b).map(|s| ratio(s.connections, s.ms))
                 }),
-                Line::from("most open", "s1 peak", &points, |b| {
+                Line::from("Most open at once", "s1 peak", &points, |b| {
                     storage(b).map(|s| f64::from(s.most_connections))
                 }),
-                Line::from("uploads", "s2", &points, |b| {
+                Line::from("Mean uploads", "s2", &points, |b| {
                     storage(b).map(|s| ratio(s.uploads, s.ms))
                 }),
-                Line::from("locks held", "s3", &points, |b| {
+                Line::from("Mean locks held", "s3", &points, |b| {
                     storage(b).map(|s| ratio(s.locks, s.ms))
                 }),
             ],
-            note.as_deref(),
+            None,
         );
     }
 
@@ -719,7 +749,7 @@ fn counts_chart(
     let counts: Vec<StoreCount> = last.into_iter().flatten().collect();
     let note = latest.map(|c| {
         let mut note = format!(
-            "{}, {} and {} at the last count, {}.",
+            "Last count in each interval. {}, {} and {} at the last count, {}.",
             plural(c.blobs, "blob"),
             plural(c.manifests, "manifest"),
             plural(c.tags, "tag"),
@@ -731,20 +761,22 @@ fn counts_chart(
         note
     });
     let mut lines = vec![
-        Line::from("stored", "s1", &counts, |c| Some(c.stored_bytes as f64)),
-        Line::from("referenced by tags", "s2", &counts, |c| {
+        Line::from("Image blobs stored", "s1", &counts, |c| {
+            Some(c.stored_bytes as f64)
+        }),
+        Line::from("Blob bytes referenced by tags", "s2", &counts, |c| {
             Some(c.referenced_bytes as f64)
         }),
     ];
     // A count that left flat stores out is a gap in their line, not a drop.
     if counts.iter().any(|c| c.flat_bytes != Some(0)) {
-        lines.push(Line::from("flat stores", "s3", &counts, |c| {
+        lines.push(Line::from("Flat-store data", "s3", &counts, |c| {
             c.flat_bytes.map(|b| b as f64)
         }));
     }
     at_counts.chart(
         h,
-        "Blobs stored",
+        "Registry data size",
         Scale::Fit,
         Unit::Bytes,
         &lines,
@@ -797,13 +829,18 @@ fn gc_chart(h: &mut Html, v: &View, runs: &[GcRun]) {
     let note = (total.runs > 0).then(|| said(&total));
     let details: Vec<Option<String>> = points.iter().map(|p| p.as_ref().map(said)).collect();
     let indices: Vec<usize> = (0..points.len()).collect();
-    let layers = [Line::from("freed", "s3", &indices, |&i| {
+    let layers = [Line::from("Reclaimed", "s3", &indices, |&i| {
         points[i].map(|g| g.bytes_freed as f64)
     })];
-    let chart = Chart::new("Freed by gc", Scale::Fit, Unit::Bytes, &layers)
-        .note(note.as_deref())
-        .empty("No garbage collection reported in this range.")
-        .details(&details);
+    let chart = Chart::new(
+        "Space reclaimed by garbage collection",
+        Scale::Fit,
+        Unit::Bytes,
+        &layers,
+    )
+    .note(note.as_deref())
+    .empty("No garbage collection reported in this range.")
+    .details(&details);
     plot.stacked(h, &chart);
 }
 

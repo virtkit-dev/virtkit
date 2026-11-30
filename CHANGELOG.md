@@ -10,6 +10,10 @@ All notable changes to virtkit will be documented in this file.
   reported budgets, and shows the lowest available memory on any node. Its coverage chart
   shows the share of enrolled node-time reported. The current reporting count stays visible
   when usage history is unavailable. Expand *Job sizing* to see its separate time window.
+- The Storage view identifies the registry nearest its connection limit and shows the
+  latest garbage collection outcome. Its 0–100 % chart shows the highest share of the
+  connection limit used in each interval. A separate chart tracks open connections,
+  uploads and locks.
 - The Fleet dashboard's Storage, Relays and Hub views show host CPU, memory, disk I/O and
   network traffic beneath each instance's service charts, with a link to its Usage page.
   Host usage stays visible even when the service has no reports.

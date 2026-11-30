@@ -3838,43 +3838,50 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
          <a href=\"/dashboard?view=storage\" aria-current=\"page\">Storage</a>",
         "sse-connect=\"/events/storage\"",
         "<a href=\"/dashboard?view=storage&amp;range=7d\">7d</a>",
-        "<span class=\"k\">Registries reporting</span><span class=\"v\">1 / 1</span>",
+        "<span class=\"k\">Registries reporting now</span><span class=\"v\">1 of 1</span>",
         &tile(
-            "Lowest free space",
+            "Fullest registry store",
             "40 % free",
-            "40 GiB of 100 GiB on reg-1",
+            "reg-1 · 40 GiB of 100 GiB free",
         ),
         &tile(
-            "Most connections",
-            "30 % of limit",
-            "3 / 10 on reg-1; 1 upload, 2 locks held",
+            "Registry nearest its connection limit",
+            "3 of 10 open",
+            "reg-1 · 30 % of limit",
         ),
         &tile(
-            "Stored, change over 24 h",
-            "+2 GiB",
+            "Change in stored data",
+            "+2 GiB in 24 h",
             "since 1d ago; 3 GiB at last count, 25m ago",
         ),
-        &tile("Last gc", "22m ago", "freed 512 MiB on reg-1"),
+        &tile(
+            "Latest garbage collection",
+            "Freed 512 MiB",
+            "reg-1 · 22m ago",
+        ),
         &format!("<h3><a href=\"/registry/{id}\">reg-1</a></h3>"),
         "<h4>Store</h4>",
         "<h4>Host resources · <a href=\"/registry/",
-        "<figcaption>Store free space (GiB)</figcaption>",
-        "free <b>40 GiB</b>",
-        "least free <b>40 GiB</b>",
-        "filesystem size <b>100 GiB</b>",
+        "<figcaption>Registry filesystem headroom (GiB)</figcaption>",
+        "Mean free <b>40 GiB</b>",
+        "Lowest free <b>40 GiB</b>",
+        "Filesystem capacity <b>100 GiB</b>",
         "40 % free now",
-        "<figcaption>Blobs stored (GiB)</figcaption>",
-        "stored <b>3 GiB</b>",
-        "referenced by tags <b>1 GiB</b>",
-        "4 blobs, 3 manifests and 2 tags at the last count, 25m ago.",
+        "<figcaption>Registry data size (GiB)</figcaption>",
+        "Image blobs stored <b>3 GiB</b>",
+        "Blob bytes referenced by tags <b>1 GiB</b>",
+        "Last count in each interval. 4 blobs, 3 manifests and 2 tags at the last count, 25m ago.",
         "A gap in a line means measurements may be missing there.",
-        "<figcaption>Connections</figcaption>",
-        "open <b>3</b>",
-        "most open <b>5</b>",
-        "At the peak, 5 of 10 allowed connections were open (50 %).",
-        "<figcaption>Freed by gc (MiB)</figcaption>",
+        "<figcaption>Registry connection load (%)</figcaption>",
+        "Peak connection limit used <b>50 %</b>",
+        "<title>5 of 10 open at peak</title>",
+        "At peak utilization, 5 of 10 allowed connections were open (50 %).",
+        "<figcaption>Open connections, uploads and locks</figcaption>",
+        "Mean open <b>3</b>",
+        "Most open at once <b>5</b>",
+        "<figcaption>Space reclaimed by garbage collection (MiB)</figcaption>",
         "1 run · 0 failed · 512 MiB reclaimed",
-        "freed <b>512 MiB</b>",
+        "Reclaimed <b>512 MiB</b>",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);
     }
@@ -3895,7 +3902,7 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
     let mut live = Events::open(addr, "/events/storage", &cookie).await;
     let first = live.next().await.unwrap();
     assert!(first.starts_with("event: storage\ndata: "), "{first}");
-    assert!(first.contains("Store free space"), "{first}");
+    assert!(first.contains("Registry filesystem headroom"), "{first}");
 
     // A latest count that left flat stores out: its flat total is unknown, not smaller.
     let partial = RegistryWrite::Usage(reg::Usage {
@@ -3916,8 +3923,8 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
     let page = get(addr, "/dashboard?view=storage", Some(&cookie)).await;
     for want in [
         &tile(
-            "Stored, change over 24 h",
-            "+2 GiB",
+            "Change in stored data",
+            "+2 GiB in 24 h",
             "since 1d ago; 3 GiB at last count, 1m ago; some flat stores not counted",
         ),
         "The flat-store total is unknown at that count.",
