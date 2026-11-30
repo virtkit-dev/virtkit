@@ -45,7 +45,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -87,6 +87,9 @@ const OFFER_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long a renew waits for the node's answer.
 const RENEW_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request waits for another's write of the same admission's row before it is
+/// answered 503. A relay reports that an admission took a job while it submits that job.
+const ADMISSION_WRITE_WAIT: Duration = Duration::from_secs(5);
 
 /// How many job messages wait for one session to send them. Far past what a node is asked at
 /// once; a session that lets them pile up is not reading, and what does not fit is not sent.
@@ -187,6 +190,11 @@ pub const DEFAULT_EGRESS_WRITE_EVERY: Duration = Duration::from_secs(30);
 /// The hub's dispatch state.
 pub struct Dispatch {
     state: Mutex<State>,
+    /// Notified when the write of an admission's row ends.
+    admission_written: Condvar,
+    /// How many requests found an admission's write pending and waited for it.
+    #[cfg(test)]
+    admission_waits: std::sync::atomic::AtomicUsize,
     /// Bumped at every change a long poll or the placement loop waits for.
     changes: watch::Sender<u64>,
     /// Where jobs' output is kept; `None` on a hub that places no jobs.
@@ -826,6 +834,9 @@ impl Dispatch {
     pub fn new(output_dir: Option<PathBuf>, lost_after: Duration, history: Option<usize>) -> Self {
         Dispatch {
             changes: watch::Sender::new(0),
+            admission_written: Condvar::new(),
+            #[cfg(test)]
+            admission_waits: std::sync::atomic::AtomicUsize::new(0),
             output_dir,
             lost_after,
             history,
@@ -852,6 +863,30 @@ impl Dispatch {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The state once no write of admission `id`'s row is pending, or as it is after
+    /// [`ADMISSION_WRITE_WAIT`]. Blocks: not for an async task.
+    fn lock_after_admission_write(&self, id: &str) -> MutexGuard<'_, State> {
+        let state = self.lock();
+        if !state.pending_admissions.contains(id) {
+            return state;
+        }
+        #[cfg(test)]
+        self.admission_waits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.admission_written
+            .wait_timeout_while(state, ADMISSION_WRITE_WAIT, |state| {
+                state.pending_admissions.contains(id)
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+    }
+
+    /// The write of admission `id`'s row ended: requests waiting to write it go on.
+    fn admission_written(&self, state: &mut State, id: &str) {
+        state.pending_admissions.remove(id);
+        self.admission_written.notify_all();
     }
 
     fn bump(&self) {
@@ -3114,7 +3149,7 @@ fn claim_blocking(hub: &Hub, principal: &ApiPrincipal, reservation: &str) -> Res
     let persisted = hub.db.put_admission(&id, &stored);
     let mut state = hub.dispatch.lock();
     if let Err(error) = persisted {
-        state.pending_admissions.remove(&id);
+        hub.dispatch.admission_written(&mut state, &id);
         return Err(error.into());
     }
     let current = current();
@@ -3157,7 +3192,7 @@ fn claim_blocking(hub: &Hub, principal: &ApiPrincipal, reservation: &str) -> Res
         drop(state);
         let removed = hub.db.remove_admission(&id);
         let mut state = hub.dispatch.lock();
-        state.pending_admissions.remove(&id);
+        hub.dispatch.admission_written(&mut state, &id);
         if let Err(error) = removed {
             eprintln!("vk-hub: removing invalid claim {id}: {error:#}");
             state.admission_changes.push((id, None));
@@ -3166,7 +3201,7 @@ fn claim_blocking(hub: &Hub, principal: &ApiPrincipal, reservation: &str) -> Res
         hub.dispatch.bump();
         return Err(if current { gone(reservation) } else { ended() });
     }
-    state.pending_admissions.remove(&id);
+    hub.dispatch.admission_written(&mut state, &id);
     // Validated under this lock just above.
     let Some(ticket) = state.tickets.get_mut(&id) else {
         return Err(gone(reservation));
@@ -3288,11 +3323,20 @@ fn admission_took_job_blocking(
     principal: &ApiPrincipal,
     id: &str,
 ) -> Result<(), ApiError> {
-    let mut state = hub.dispatch.lock();
+    let mut state = hub.dispatch.lock_after_admission_write(id);
     let ticket = state.tickets.get(id).filter(|t| t.key == principal.id);
     let Some(ticket) = ticket else {
         return Ok(());
     };
+    // An outcome other than Job, written while this waited, ended a queued admission: its
+    // reservation is gone and the job cannot be submitted on it.
+    if ticket.queued && matches!(ticket.phase, TicketPhase::Finished(_)) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            "job does not match its admission",
+        ));
+    }
     let previous = ticket.phase.clone();
     let eligible = matches!(
         ticket.phase,
@@ -3315,7 +3359,7 @@ fn admission_took_job_blocking(
     let stored = match result {
         Ok(stored) => stored,
         Err(error) => {
-            state.pending_admissions.remove(id);
+            hub.dispatch.admission_written(&mut state, id);
             return Err(error.into());
         }
     };
@@ -3338,7 +3382,7 @@ fn admission_took_job_blocking(
             None => Ok(()),
         };
         let mut state = hub.dispatch.lock();
-        state.pending_admissions.remove(id);
+        hub.dispatch.admission_written(&mut state, id);
         restored?;
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -3346,7 +3390,7 @@ fn admission_took_job_blocking(
             "admission changed while saving",
         ));
     }
-    state.pending_admissions.remove(id);
+    hub.dispatch.admission_written(&mut state, id);
     // Found unchanged under this lock just above.
     let Some(ticket) = state.tickets.get_mut(id) else {
         return Err(not_found("no such admission"));
@@ -3377,7 +3421,7 @@ fn outcome_blocking(
     outcome: AdmissionOutcome,
 ) -> Result<(), ApiError> {
     let policy = hub.db.capacity_policy()?;
-    let mut state = hub.dispatch.lock();
+    let mut state = hub.dispatch.lock_after_admission_write(id);
     let ticket = state
         .tickets
         .get_mut(id)
@@ -3407,7 +3451,7 @@ fn outcome_blocking(
     drop(state);
     let result = hub.db.update_admission_outcome(id, outcome);
     let mut state = hub.dispatch.lock();
-    state.pending_admissions.remove(id);
+    hub.dispatch.admission_written(&mut state, id);
     result?;
     let ticket = state
         .tickets
@@ -5617,6 +5661,135 @@ mod tests {
         assert!(state.tickets.contains_key("live"));
         assert_eq!(state.admission_changes, vec![("old".into(), None)]);
         assert!(!evict_finished(&mut state, 2));
+    }
+
+    /// Until a request waits for an admission's pending write.
+    async fn wait_for_admission_waiter(hub: &Hub) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hub
+                .dispatch
+                .admission_waits
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A submission that waited for its queued admission's write is refused when that write
+    /// ended the admission with another outcome than Job.
+    #[tokio::test]
+    async fn a_submission_is_refused_when_its_admission_ended_while_it_waited() {
+        let hub = Arc::new(Hub::new(
+            Arc::new(crate::store::Db::open_memory().unwrap()),
+            None,
+        ));
+        let principal = ApiPrincipal {
+            id: "key".into(),
+            name: "key".into(),
+            instance: None,
+            kind: crate::store::PrincipalKind::Relay { session: None },
+        };
+        let claimed = TicketPhase::Claimed {
+            reservation: "reservation".into(),
+        };
+        hub.dispatch
+            .lock()
+            .tickets
+            .insert("ticket".into(), ticket(claimed, Instant::now()));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let db = hub.db.clone();
+        let writer = std::thread::spawn(move || db.hold_admission_writer(ready_tx, release_rx));
+        ready_rx.recv().unwrap();
+        let (worker_hub, worker_principal) = (hub.clone(), principal.clone());
+        let reported = tokio::spawn(async move {
+            outcome(
+                &worker_hub,
+                &worker_principal,
+                "ticket",
+                AdmissionOutcome::Empty,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !hub.dispatch.lock().pending_admissions.contains("ticket") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (worker_hub, worker_principal) = (hub.clone(), principal.clone());
+        let submitted = tokio::spawn(async move {
+            admission_took_job(&worker_hub, &worker_principal, "ticket").await
+        });
+        wait_for_admission_waiter(&hub).await;
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        reported.await.unwrap().unwrap();
+        let refused = submitted.await.unwrap().unwrap_err();
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    }
+
+    /// A relay reports that an admission took a job while it submits the job: whichever
+    /// request comes second waits for the first one's write, where it was answered 503.
+    #[tokio::test]
+    async fn a_submission_waits_for_the_write_of_its_admissions_outcome() {
+        let hub = Arc::new(Hub::new(
+            Arc::new(crate::store::Db::open_memory().unwrap()),
+            None,
+        ));
+        let principal = ApiPrincipal {
+            id: "key".into(),
+            name: "key".into(),
+            instance: None,
+            kind: crate::store::PrincipalKind::Relay { session: None },
+        };
+        let claimed = TicketPhase::Claimed {
+            reservation: "reservation".into(),
+        };
+        hub.dispatch
+            .lock()
+            .tickets
+            .insert("ticket".into(), ticket(claimed, Instant::now()));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let db = hub.db.clone();
+        let writer = std::thread::spawn(move || db.hold_admission_writer(ready_tx, release_rx));
+        ready_rx.recv().unwrap();
+        let (worker_hub, worker_principal) = (hub.clone(), principal.clone());
+        let reported = tokio::spawn(async move {
+            outcome(
+                &worker_hub,
+                &worker_principal,
+                "ticket",
+                AdmissionOutcome::Job,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !hub.dispatch.lock().pending_admissions.contains("ticket") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (worker_hub, worker_principal) = (hub.clone(), principal.clone());
+        let submitted = tokio::spawn(async move {
+            admission_took_job(&worker_hub, &worker_principal, "ticket").await
+        });
+        wait_for_admission_waiter(&hub).await;
+        assert!(!submitted.is_finished());
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        reported.await.unwrap().unwrap();
+        submitted.await.unwrap().unwrap();
+        let state = hub.dispatch.lock();
+        assert!(matches!(state.tickets["ticket"].phase, TicketPhase::Job));
+        assert!(state.pending_admissions.is_empty());
     }
 
     #[test]
