@@ -102,26 +102,37 @@ impl Board {
     }
 }
 
-/// Group the dashboard menu and view. Links preserve `range` and mark `here` as current.
-pub(super) fn board(here: Board, range: Range, body: &Html) -> Html {
+/// Render the toolbar above `body`. View links keep `range`. The caller builds range
+/// links so they can preserve view-specific filters.
+pub(super) fn board(
+    here: Board,
+    range: Range,
+    range_href: impl Fn(Range) -> String,
+    body: &Html,
+) -> Html {
     let mut h = Html::new();
-    h.raw("<div class=\"board\"><nav class=\"board-menu\" aria-label=\"Dashboard views\">");
-    for b in Board::ALL {
+    let link = |h: &mut Html, href: String, label: &'static str, current: bool| {
         h.raw("<a href=\"")
-            .text(b.href(range))
+            .text(href)
             .raw("\"")
-            .raw(if b == here {
+            .raw(if current {
                 " aria-current=\"page\""
             } else {
                 ""
             })
             .raw(">")
-            .raw(b.label())
+            .raw(label)
             .raw("</a>");
+    };
+    h.raw("<div class=\"board-bar\"><nav class=\"ranges\" aria-label=\"Dashboard views\">");
+    for b in Board::ALL {
+        link(&mut h, b.href(range), b.label(), b == here);
     }
-    h.raw("</nav><div class=\"board-body\">")
-        .html(body)
-        .raw("</div></div>");
+    h.raw("</nav><nav class=\"ranges\" aria-label=\"Usage range\">");
+    for r in Range::ALL {
+        link(&mut h, range_href(r), r.param(), r == range);
+    }
+    h.raw("</nav></div>").html(body);
     h
 }
 
@@ -443,7 +454,19 @@ pub(super) async fn get(
         .raw("<code>/v1/metrics</code> with an API key of scope <code>metrics</code>. <a href=\"")
         .raw(GRAFANA_PATH)
         .raw("\" download>Download the Grafana dashboard</a> to chart them.</p>");
-    let main = board(Board::Compute, view.query.range, &main);
+    let query = view.query.clone();
+    let main = board(
+        Board::Compute,
+        query.range,
+        |range| {
+            Query {
+                range,
+                ..query.clone()
+            }
+            .href()
+        },
+        &main,
+    );
     Ok(page(super::fleet::layout("Dashboard", PATH, auth, &main)))
 }
 
@@ -476,7 +499,7 @@ pub(super) fn live_render(
     })
 }
 
-/// Links to each pool and each range, marking the current ones.
+/// Links to each pool, marking the current one.
 fn filters(h: &mut Html, view: &View) {
     let link = |h: &mut Html, q: Query, label: &str, here: bool| {
         h.raw("<a href=\"")
@@ -510,15 +533,6 @@ fn filters(h: &mut Html, view: &View) {
         }
         h.raw("</nav>");
     }
-    h.raw("<nav class=\"ranges\" aria-label=\"Usage range\">");
-    for r in Range::ALL {
-        let q = Query {
-            range: r,
-            ..view.query.clone()
-        };
-        link(h, q, r.param(), r == view.query.range);
-    }
-    h.raw("</nav>");
 }
 
 /// GiB, or TiB from 1024 GiB on, of MiB `of`; `with` is read in the same unit.

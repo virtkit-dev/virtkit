@@ -182,7 +182,7 @@ pub(super) async fn get(query: Option<&str>, auth: &Auth, ui: &Ui) -> Result<Res
         .raw("\">")
         .html(&fragment(&view))
         .raw("</div>");
-    let main = super::utilization::board(Board::Relays, range, &main);
+    let main = super::utilization::board(Board::Relays, range, |r| Board::Relays.href(r), &main);
     Ok(page(super::fleet::layout(
         "Dashboard",
         super::utilization::PATH,
@@ -199,21 +199,6 @@ pub(super) fn live_render(hub: &Arc<Hub>, range: Range) -> super::sse::Render {
 
 fn fragment(v: &View) -> Html {
     let mut h = Html::new();
-    h.raw("<nav class=\"ranges\" aria-label=\"Usage range\">");
-    for r in Range::ALL {
-        h.raw("<a href=\"")
-            .text(Board::Relays.href(r))
-            .raw("\"")
-            .raw(if r == v.range {
-                " aria-current=\"page\""
-            } else {
-                ""
-            })
-            .raw(">")
-            .raw(r.param())
-            .raw("</a>");
-    }
-    h.raw("</nav>");
     if v.relays.is_empty() {
         h.raw("<p class=\"empty\">No GitLab relay has enrolled yet.</p>");
         return h;

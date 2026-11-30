@@ -3809,11 +3809,12 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
     let compute = get(addr, "/dashboard?range=7d", Some(&cookie)).await;
     assert!(
         compute.body.contains(
-            "<div class=\"board\"><nav class=\"board-menu\" aria-label=\"Dashboard views\">\
+            "<div class=\"board-bar\"><nav class=\"ranges\" aria-label=\"Dashboard views\">\
              <a href=\"/dashboard?range=7d\" aria-current=\"page\">Compute</a>\
              <a href=\"/dashboard?view=storage&amp;range=7d\">Storage</a>\
              <a href=\"/dashboard?view=relays&amp;range=7d\">Relays</a>\
-             <a href=\"/dashboard?view=hub&amp;range=7d\">Hub</a></nav>"
+             <a href=\"/dashboard?view=hub&amp;range=7d\">Hub</a></nav>\
+             <nav class=\"ranges\" aria-label=\"Usage range\"><a href=\"/dashboard\">1h</a>"
         ),
         "{}",
         compute.body
@@ -4103,6 +4104,9 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     let big = get(addr, "/dashboard?range=7d&pool=big", Some(&cookie)).await;
     for want in [
         "<a href=\"/dashboard?range=7d&amp;pool=big\" aria-current=\"page\">pool big</a>",
+        // Each range keeps the pool.
+        "<a href=\"/dashboard?pool=big\">1h</a>",
+        "<a href=\"/dashboard?range=7d&amp;pool=big\" aria-current=\"page\">7d</a>",
         "<span class=\"k\">Fleet CPU busy · range mean</span><span class=\"v\">25 %</span>",
         "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 of 1</span>",
         "<h2>Last 7 days</h2>",
@@ -4154,6 +4158,8 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     let first = live.next().await.unwrap();
     assert!(first.contains("<h2>Last 24 hours</h2>"), "{first}");
     assert!(first.contains("35 %"), "{first}");
+    // The range selector stays outside the live fragment.
+    assert!(!first.contains("Usage range"), "{first}");
     // A pool new since the page opened is offered.
     hub.db.set_pools(&b, &["gpu".into()], "uid 0", 2).unwrap();
     hub.changed(&b);
@@ -18500,7 +18506,7 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
     let page = get(addr, "/dashboard", Some(&cookie)).await;
     for want in [
         // Where the question shows, outside the live fragment.
-        "Hub</a></nav><div class=\"board-body\"><div id=\"flash\"></div><div id=\"utilization\"",
+        "1y</a></nav></div><div id=\"flash\"></div><div id=\"utilization\"",
         "<h2>Removed nodes</h2>",
         &format!("<td><code>{gone}</code></td>"),
         &format!("name=\"node\" value=\"{gone}\"><button class=\"danger\">Purge usage history"),

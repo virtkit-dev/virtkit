@@ -2038,7 +2038,8 @@ charts the hub host. Every heartbeat interval, `vk-hub serve` samples host count
 I/O for the disk holding `data_dir`. As with nodes, the last hour comes from memory and longer
 ranges come from usage history.
 
-Fleet → *Dashboard* opens on *Compute*. Use `view=storage`, `view=relays` or `view=hub` to
+Fleet → *Dashboard* opens on *Compute*. Use the top toolbar to choose the view and time range.
+Use `view=storage`, `view=relays` or `view=hub` to
 select *Storage*, *Relays* or *Hub*. Switching views keeps the range. *Compute* (`/dashboard[?range=…&pool=…]`) updates live over
 `/events/dashboard` with the same query. For the fleet or one pool, it charts reporting coverage
 as a share of enrolled node-time. The CPU, memory, disk I/O, network throughput and node job

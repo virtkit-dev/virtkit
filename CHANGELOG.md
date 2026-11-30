@@ -21,6 +21,7 @@ All notable changes to virtkit will be documented in this file.
   automatic updates verify success from the node's current session.
 - Before each wave, a rollout rechecks successful updates; a node removed from the hub since
   counts as failed. It skips nodes that have since moved to the release version or newer.
+- The Fleet dashboard’s left menu moves to a toolbar above the charts, alongside the time range.
 
 ## [0.124.0] - 2026-11-30
 

@@ -216,7 +216,7 @@ pub(super) async fn get(query: Option<&str>, auth: &Auth, ui: &Ui) -> Result<Res
         .raw("\">")
         .html(&fragment(&view))
         .raw("</div>");
-    let main = super::utilization::board(Board::Storage, range, &main);
+    let main = super::utilization::board(Board::Storage, range, |r| Board::Storage.href(r), &main);
     Ok(page(super::fleet::layout(
         "Dashboard",
         super::utilization::PATH,
@@ -238,21 +238,6 @@ pub(super) fn stream_range(query: Option<&str>) -> Option<Range> {
 
 fn fragment(v: &View) -> Html {
     let mut h = Html::new();
-    h.raw("<nav class=\"ranges\" aria-label=\"Usage range\">");
-    for r in Range::ALL {
-        h.raw("<a href=\"")
-            .text(Board::Storage.href(r))
-            .raw("\"")
-            .raw(if r == v.range {
-                " aria-current=\"page\""
-            } else {
-                ""
-            })
-            .raw(">")
-            .raw(r.param())
-            .raw("</a>");
-    }
-    h.raw("</nav>");
     if v.registries.is_empty() {
         h.raw("<p class=\"empty\">No registry has enrolled yet.</p>");
         return h;

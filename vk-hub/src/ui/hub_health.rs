@@ -175,7 +175,7 @@ pub(super) async fn get(query: Option<&str>, auth: &Auth, ui: &Ui) -> Result<Res
         .raw("\">")
         .html(&fragment(&view))
         .raw("</div>");
-    let main = super::utilization::board(Board::Hub, range, &main);
+    let main = super::utilization::board(Board::Hub, range, |r| Board::Hub.href(r), &main);
     Ok(page(super::fleet::layout(
         "Dashboard",
         super::utilization::PATH,
@@ -192,21 +192,6 @@ pub(super) fn live_render(hub: &Arc<Hub>, range: Range) -> super::sse::Render {
 
 fn fragment(v: &View) -> Html {
     let mut h = Html::new();
-    h.raw("<nav class=\"ranges\" aria-label=\"Usage range\">");
-    for r in Range::ALL {
-        h.raw("<a href=\"")
-            .text(Board::Hub.href(r))
-            .raw("\"")
-            .raw(if r == v.range {
-                " aria-current=\"page\""
-            } else {
-                ""
-            })
-            .raw(">")
-            .raw(r.param())
-            .raw("</a>");
-    }
-    h.raw("</nav>");
     tiles(&mut h, v);
     h.raw("<section><h2>")
         .raw(v.range.heading())
