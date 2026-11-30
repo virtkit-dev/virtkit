@@ -111,6 +111,34 @@ pub(crate) struct Sample {
     pub(crate) storage: Option<Storage>,
     /// The hub's own health: gauges at the sample's end, and counts over its interval.
     pub(crate) health: Option<Health>,
+    /// A GitLab relay's load and its work waiting on the hub.
+    pub(crate) relay: Option<RelayLoad>,
+}
+
+impl Sample {
+    /// [`Sample::span`] in milliseconds, rounded up. Ended at a wall clock millisecond, it
+    /// then reaches back at least to where the sample before ended, so short back-to-back
+    /// samples leave no gaps between them.
+    pub(crate) fn span_ms(&self) -> u64 {
+        u64::try_from(self.span.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    }
+}
+
+/// Relay load and hub waits at heartbeat receipt, with the limits for that sample.
+/// Limits are unknown until the session's first inventory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelayLoad {
+    /// Jobs taken from GitLab and not yet settled, and its `concurrent`.
+    pub(crate) jobs: u32,
+    pub(crate) concurrent: Option<u32>,
+    /// Job requests in progress, including admission claims, and the sum of runner request limits.
+    pub(crate) polls: u32,
+    pub(crate) poll_limit: Option<u32>,
+    /// Its requests waiting for room on the hub, its jobs queued there, and the longest either
+    /// has waited.
+    pub(crate) waiting: u32,
+    pub(crate) queued: u32,
+    pub(crate) oldest_wait_secs: Option<u64>,
 }
 
 /// The hub's health as its sampler takes it ([`crate::health`]).
@@ -413,6 +441,7 @@ impl Series {
                     admission: gauges.admission,
                     storage: None,
                     health: None,
+                    relay: None,
                 }
             }
             None => Sample {
@@ -429,6 +458,7 @@ impl Series {
                 admission: gauges.admission,
                 storage: None,
                 health: None,
+                relay: None,
             },
         };
         let mut sample = sample;

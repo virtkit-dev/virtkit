@@ -54,6 +54,7 @@ fn sample(secs: u64) -> Sample {
         }),
         storage: None,
         health: None,
+        relay: None,
     }
 }
 
@@ -2196,4 +2197,195 @@ fn the_hub_s_health_is_kept_minute_by_minute() {
     );
     assert_eq!(h.least_free, 100 << 30);
     assert_eq!(Bucket::decode(&first.encode()).as_ref(), Some(first));
+}
+
+/// A relay's load over `secs` seconds: `jobs` unsettled of 4 allowed, one request open of a
+/// limit `poll_limit`, if known, two requests and one job waiting on the hub, the oldest for
+/// `wait` seconds.
+fn relay_sample(secs: u64, jobs: u32, poll_limit: Option<u32>, wait: u64) -> Sample {
+    Sample {
+        cpu: None,
+        stall: None,
+        disks: Box::default(),
+        nics: Box::default(),
+        mem_available_mib: None,
+        mem_total_mib: None,
+        cpus: None,
+        admission: None,
+        relay: Some(crate::usage::RelayLoad {
+            jobs,
+            concurrent: Some(4),
+            polls: 1,
+            poll_limit,
+            waiting: 2,
+            queued: 1,
+            oldest_wait_secs: Some(wait),
+        }),
+        ..sample(secs)
+    }
+}
+
+/// Open and stored relay buckets agree on weighted counts, peaks and time with known limits.
+/// Longer ranges combine their minutes. Relay fields follow the older row payload.
+#[test]
+fn a_relay_s_load_is_kept_minute_by_minute() {
+    let (history, batches) = history(32);
+    let relay = Source::relay("r");
+    // The request limit is unknown for half the first minute and zero throughout the second.
+    history.add_gauges(&relay, &relay_sample(30, 1, Some(2), 5), T0 + 30_000);
+    history.add_gauges(&relay, &relay_sample(30, 3, None, 40), T0 + 60_000);
+    history.add_gauges(&relay, &relay_sample(60, 2, Some(0), 10), T0 + 120_000);
+    let (_, open) = history.open_gauges(std::slice::from_ref(&relay));
+    assert_eq!(open[0].len(), 2);
+    history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let t0 = minute_of(T0);
+    let rows = history.range(&relay, &MINUTES, t0, t0 + 2).unwrap();
+    let [(_, 1, first), (_, 1, second)] = &rows[..] else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(&open[0][0].1, first);
+    let r = first.relay.unwrap();
+    assert_eq!((r.ms, r.jobs / r.ms, r.most_jobs), (60_000, 2, 3));
+    assert_eq!(
+        (r.concurrent.ms, r.concurrent.sum / r.concurrent.ms),
+        (60_000, 4)
+    );
+    assert_eq!(
+        (r.poll_limit.ms, r.poll_limit.sum / r.poll_limit.ms),
+        (30_000, 2)
+    );
+    assert_eq!(
+        (r.waiting / r.ms, r.queued / r.ms, r.most_wait_secs),
+        (2, 1, 40)
+    );
+    assert!(first.gauged() && !first.host_measured());
+    let mut both = first.clone();
+    both.absorb(second);
+    let r = both.relay.unwrap();
+    assert_eq!((r.ms, r.most_jobs, r.most_wait_secs), (120_000, 3, 40));
+    // The zero limit for an empty runner list adds 60 seconds of known time to the denominator.
+    assert_eq!((r.poll_limit.ms, r.poll_limit.sum), (90_000, 60_000));
+    let row = first.encode();
+    assert_eq!(Bucket::decode(&row).as_ref(), Some(first));
+    let without = Bucket {
+        relay: None,
+        ..first.clone()
+    };
+    let older = without.encode();
+    assert_eq!(row[3..older.len()], older[3..]);
+    assert_eq!(Bucket::decode(&older), Some(without));
+}
+
+/// Load received every 250.5 ms, back to back on the hub's clock, covers every millisecond:
+/// spans not whole milliseconds leave no gaps between them.
+#[test]
+fn a_relay_s_frequent_load_covers_its_minutes_whole() {
+    let (history, batches) = history(32);
+    let relay = Source::relay("r");
+    let mut load = relay_sample(0, 1, Some(2), 5);
+    load.span = Duration::from_micros(250_500);
+    for k in 1..=500 {
+        history.add_gauges(&relay, &load, T0 + k * 2505 / 10);
+    }
+    history.close(T0 + 2 * MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let t0 = minute_of(T0);
+    let rows = history.range(&relay, &MINUTES, t0, t0 + 2).unwrap();
+    let ms: Vec<_> = rows.iter().map(|(_, _, b)| b.relay.unwrap().ms).collect();
+    assert_eq!(ms, [MINUTE_MS, MINUTE_MS]);
+}
+
+/// An older hub can compact host rows before a later hub rolls up the same periods' relay load.
+#[test]
+fn a_relay_s_load_outlasts_a_hub_that_keeps_none() {
+    let store = Store::memory();
+    let relay = Source::relay("r");
+    let t0 = minute_of(T0);
+    for m in 0..10 {
+        let load = bucket::RelayLoad {
+            ms: 60_000,
+            jobs: 2 * 60_000,
+            most_jobs: 2,
+            ..bucket::RelayLoad::default()
+        };
+        let bucket = Bucket {
+            relay: Some(load),
+            ..minute(60, 0.5, 4)
+        };
+        let rows = vec![(relay.clone(), bucket)];
+        let batch = Batch {
+            minute: t0 + m,
+            rows,
+            ..Batch::default()
+        };
+        store.write(&batch).unwrap();
+    }
+    let check = |tier: &Tier, len: u32| {
+        let rows = store.range(&relay, tier, t0, t0 + len).unwrap();
+        let [(start, minutes, b)] = &rows[..] else {
+            panic!("{rows:?}");
+        };
+        assert_eq!((*start, *minutes), (t0, len));
+        assert_eq!(b.cpu.unwrap().ms, 600_000);
+        let r = b.relay.unwrap();
+        assert_eq!((r.ms, r.jobs / r.ms, r.most_jobs), (600_000, 2, 2));
+    };
+    // Simulate a downgrade and upgrade at day 3, then again at day 40 after quarter-hour rows expire.
+    store.catch_up_without_relays(t0 + 3 * 24 * 60);
+    // Host data has reached the six-hour tier. Relay data is still in minute rows.
+    let rows = store.range(&relay, &SIX_HOURS, t0, t0 + 360).unwrap();
+    let (six, minutes): (Vec<_>, Vec<_>) = rows.iter().partition(|(_, len, _)| *len == 360);
+    let [(_, _, six)] = &six[..] else {
+        panic!("{rows:?}");
+    };
+    assert_eq!((six.cpu.unwrap().ms, six.relay), (600_000, None));
+    assert_eq!(minutes.len(), 10);
+    assert!(
+        minutes
+            .iter()
+            .all(|(_, _, b)| b.relay.is_some() && b.cpu.is_none())
+    );
+    store.catch_up(t0 + 3 * 24 * 60).unwrap();
+    check(&QUARTERS, 15);
+    check(&SIX_HOURS, 360);
+    store.catch_up_without_relays(t0 + 40 * 24 * 60);
+    store.catch_up(t0 + 40 * 24 * 60).unwrap();
+    assert!(
+        store
+            .range(&relay, &QUARTERS, t0, t0 + 15)
+            .unwrap()
+            .is_empty()
+    );
+    check(&SIX_HOURS, 360);
+}
+
+/// Relay roll-ups can pass host roll-ups held back by an unreadable row. A clock moved back
+/// behind them writes no minute the relay roll-up has already passed.
+#[test]
+fn a_clock_moved_back_writes_no_relay_minute_already_rolled_up() {
+    let store = Store::memory();
+    let t0 = minute_of(T0);
+    write_minutes(&store, 0, 10);
+    store.write_row(t0 + 3, "a", &[9, 9]);
+    store.catch_up(t0 + 40).unwrap();
+    assert!(read(&store, "a", &QUARTERS, 0, 15).is_empty());
+    assert_eq!(store.next_minute().unwrap(), Some(t0 + 30));
+    let relay = Source::relay("r");
+    let bucket = Bucket {
+        relay: Some(bucket::RelayLoad {
+            ms: 60_000,
+            ..bucket::RelayLoad::default()
+        }),
+        ..Bucket::default()
+    };
+    store
+        .write(&Batch {
+            minute: t0 + 20,
+            rows: vec![(relay.clone(), bucket)],
+            ..Batch::default()
+        })
+        .unwrap();
+    let rows = store.range(&relay, &MINUTES, t0, t0 + 40).unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
 }

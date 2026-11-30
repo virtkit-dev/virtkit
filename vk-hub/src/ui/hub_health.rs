@@ -10,14 +10,14 @@ use anyhow::Result;
 use hyper::{Response, StatusCode};
 
 use super::html::Html;
-use super::usage::{Line, Plot, Range, Scale, Unit, bytes_text, significant, value_text};
+use super::usage::{Line, Plot, Range, Reach, Scale, Unit, bytes_text, significant, value_text};
 use super::utilization::Board;
 use super::{Auth, Body, Ui, blocking, decode_form, field, page};
 use crate::health::{LATENCY_MS, PASS_MS, Pool, Route, SESSION_KINDS, Status};
 use crate::history::bucket::{Bucket, Health, ratio};
 use crate::history::store::MINUTES;
 use crate::history::{MINUTE_MS, minute_of};
-use crate::server::Hub;
+use crate::server::{Hub, MISSED_HEARTBEATS};
 use crate::usage::Source;
 
 /// The stream's name under `/events/`.
@@ -42,6 +42,8 @@ struct View {
     range: Range,
     /// Hub wall time in fractional minutes since the epoch.
     now: f64,
+    /// Maximum combined unmeasured time in the two rows at a chart point boundary.
+    quiet: std::time::Duration,
     /// First bucket, bucket width and exclusive end, in minutes.
     first: u32,
     width: u32,
@@ -97,6 +99,7 @@ impl View {
         Ok(View {
             range,
             now: now_ms as f64 / MINUTE_MS as f64,
+            quiet: hub.heartbeat * MISSED_HEARTBEATS,
             first,
             width,
             end,
@@ -116,12 +119,11 @@ impl View {
             .max(1) as usize
     }
 
-    /// The buckets summed into the chart's points, and the minutes each point's health
-    /// buckets span.
-    fn points_of(&self) -> (Vec<Bucket>, Vec<Option<(u32, u32)>>) {
+    /// Per-point sums and coverage of the hub's health samples.
+    fn points_of(&self) -> (Vec<Bucket>, Vec<Option<Reach>>) {
         let count = self.points();
         let mut points = vec![Bucket::default(); count];
-        let mut spans: Vec<Option<(u32, u32)>> = vec![None; count];
+        let mut spans: Vec<Option<Reach>> = vec![None; count];
         for (start, len, bucket) in self.rows.iter().flatten() {
             // An open minute older than the range, as after the clock jumped ahead, is not in it.
             let Some(i) = start
@@ -132,9 +134,8 @@ impl View {
             };
             if let (Some(p), Some(s)) = (points.get_mut(i), spans.get_mut(i)) {
                 p.absorb(bucket);
-                if bucket.health.is_some() {
-                    let (from, _) = s.unwrap_or((*start, 0));
-                    *s = Some((from, start + len));
+                if let Some(l) = &bucket.health {
+                    Reach::add(s, *start, *len, l.ms, self.now);
                 }
             }
         }
@@ -195,7 +196,7 @@ fn fragment(v: &View) -> Html {
     tiles(&mut h, v);
     h.raw("<section><h2>").raw(v.range.heading()).raw("</h2>");
     charts(&mut h, v);
-    h.raw("<p class=\"sub\">A gap in a line means there are no measurements for that time. ")
+    h.raw("<p class=\"sub\">A gap in a line means measurements may be missing there. ")
         .raw("The hub's host has its own page, under Administration → <a href=\"")
         .raw(super::hub::PATH)
         .raw("\">Hub</a>.</p></section>");
@@ -424,7 +425,7 @@ fn charts(h: &mut Html, v: &View) {
             .raw(".</p>");
         return;
     }
-    let plot = Plot::points(v.range, v.now, v.first, v.width, &spans);
+    let plot = Plot::reaching(v.range, v.now, v.first, v.width, &spans, v.quiet);
     let mean = |g: crate::history::bucket::Gauge| (g.ms > 0).then(|| ratio(g.sum, g.ms));
     let mib = (1u64 << 20) as f64;
     // Per minute of the time a point covers.

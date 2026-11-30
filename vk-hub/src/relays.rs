@@ -195,6 +195,9 @@ async fn serve(
     let mut changes = hub.dispatch.subscribe();
     let mut noticed = Told::default();
     let mut due = notices.then(tokio::time::Instant::now);
+    // Limits from the latest inventory, and the last heartbeat's load and receipt time.
+    let mut limits = None;
+    let mut loaded: Option<(tokio::time::Instant, crate::usage::RelayLoad)> = None;
     loop {
         tokio::select! {
             changed = changes.changed(), if notices && due.is_none() => {
@@ -286,6 +289,14 @@ async fn serve(
                         if let Some(host) = &i.host {
                             hub.host_inventory(&Source::relay(&relay.id), session, host);
                         }
+                        let polls = i.runners.iter().map(|r| r.request_concurrency);
+                        let l = (i.concurrent, polls.fold(0u32, u32::saturating_add));
+                        limits = Some(l);
+                        // Changed inventory follows the heartbeat for the same change. Its
+                        // limits apply from that heartbeat.
+                        if let Some((_, load)) = &mut loaded {
+                            (load.concurrent, load.poll_limit) = (Some(l.0), Some(l.1));
+                        }
                         inventory = true;
                         RelayWrite::Inventory(i)
                     }
@@ -300,6 +311,19 @@ async fn serve(
                             };
                             let source = Source::relay(&relay.id);
                             hub.record_host_usage(&source, session, usage, gauges);
+                        }
+                        // Relays coalesce load changes into heartbeats. Apply the previous
+                        // sample up to this heartbeat only within the session timeout.
+                        if hub.history.is_some() {
+                            let now = tokio::time::Instant::now();
+                            let load = relay_load(hub, &relay.id, &h, limits);
+                            if let Some((at, before)) = loaded.replace((now, load))
+                                && now.duration_since(at) <= quiet
+                            {
+                                let span = now.duration_since(at);
+                                let source = Source::relay(&relay.id);
+                                hub.record_relay_load(&source, session, before, span);
+                            }
                         }
                         RelayWrite::Heartbeat(h)
                     }
@@ -330,6 +354,30 @@ async fn serve(
                 }
             }
         }
+    }
+}
+
+/// Combine heartbeat load with the relay's inventory limits and its current waits on the hub.
+fn relay_load(
+    hub: &Hub,
+    id: &str,
+    heartbeat: &vk_hub_proto::gitlab::Heartbeat,
+    limits: Option<(u32, u32)>,
+) -> crate::usage::RelayLoad {
+    let sum = |f: fn(&vk_hub_proto::gitlab::RunnerLoad) -> u32| {
+        (heartbeat.runners.iter()).fold(0u32, |n, r| n.saturating_add(f(r)))
+    };
+    let waits = crate::jobs::relay_waits(hub, Some(id))
+        .remove(id)
+        .unwrap_or_default();
+    crate::usage::RelayLoad {
+        jobs: sum(|r| r.jobs),
+        concurrent: limits.map(|l| l.0),
+        polls: sum(|r| r.requests),
+        poll_limit: limits.map(|l| l.1),
+        waiting: waits.requests,
+        queued: waits.jobs,
+        oldest_wait_secs: waits.oldest_secs,
     }
 }
 

@@ -1289,3 +1289,36 @@ async fn a_short_entry_admits_what_leaves_its_room() {
     assert_eq!(grant.admission.as_deref(), Some(ticket.as_str()));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Each relay's work waiting on the hub counts under that relay alone, though the relays share
+/// a lane: its requests waiting for room, its queued jobs and the longest either has waited.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_s_waits_count_under_it_alone() {
+    let dir = scratch("relay-waits");
+    let (addr, hub) = start_jobs(&dir, Duration::from_secs(60)).await;
+    let (a, b) = (jobs_key(&hub), jobs_key(&hub));
+    ready_relay(&hub, &a);
+    ready_relay(&hub, &b);
+    queue(addr, &a, 1).await;
+    let job = api(
+        addr,
+        "POST",
+        "/v1/jobs",
+        Some(&a),
+        Some(job_body(2, None, 30)),
+    )
+    .await;
+    assert_eq!(job.status, 201, "{job:?}");
+    queue(addr, &b, 3).await;
+    let waits = crate::jobs::relay_waits(&hub, None);
+    let (wa, wb) = (waits[relay_id(&a)], waits[relay_id(&b)]);
+    assert_eq!((wa.requests, wa.jobs, wb.requests, wb.jobs), (1, 1, 1, 0));
+    assert!(wa.oldest_secs.is_some() && wb.oldest_secs.is_some());
+    let only = crate::jobs::relay_waits(&hub, Some(relay_id(&b)));
+    assert_eq!(only.into_keys().collect::<Vec<_>>(), [relay_id(&b)]);
+    // A step of the wall clock leaves the queued job's wait as it was.
+    crate::jobs::testing::step_wall_clock(&hub, 3600);
+    let stepped = crate::jobs::relay_waits(&hub, Some(relay_id(&a)))[relay_id(&a)];
+    assert!(stepped.oldest_secs.is_some_and(|s| s < 3600), "{stepped:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

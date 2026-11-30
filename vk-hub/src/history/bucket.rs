@@ -33,6 +33,8 @@ pub(crate) struct Bucket {
     pub(crate) storage: Option<Storage>,
     /// The hub's own health.
     pub(crate) health: Option<Health>,
+    /// A GitLab relay's load against its configured capacity, and its work waiting on the hub.
+    pub(crate) relay: Option<RelayLoad>,
 }
 
 /// The most sets of pools a node's longer period keeps apart, each a part of its row of its
@@ -206,6 +208,45 @@ impl Storage {
     }
 }
 
+/// A relay's load over a period. Counts are weighted by milliseconds; each configured limit
+/// covers only the milliseconds it was known, as the relay's inventory gave it then.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RelayLoad {
+    pub(crate) ms: u64,
+    /// Jobs taken from GitLab and not yet settled, and its `concurrent`.
+    pub(crate) jobs: u64,
+    pub(crate) most_jobs: u32,
+    pub(crate) concurrent: Gauge,
+    /// Job requests in progress, including admission claims, and the sum of runner request limits.
+    pub(crate) polls: u64,
+    pub(crate) most_polls: u32,
+    pub(crate) poll_limit: Gauge,
+    /// Its requests waiting for room on the hub and its jobs queued there.
+    pub(crate) waiting: u64,
+    pub(crate) most_waiting: u32,
+    pub(crate) queued: u64,
+    pub(crate) most_queued: u32,
+    /// The longest any of those had waited, in seconds.
+    pub(crate) most_wait_secs: u64,
+}
+
+impl RelayLoad {
+    fn absorb(&mut self, l: &RelayLoad) {
+        plus(&mut self.ms, l.ms);
+        plus(&mut self.jobs, l.jobs);
+        plus(&mut self.polls, l.polls);
+        plus(&mut self.waiting, l.waiting);
+        plus(&mut self.queued, l.queued);
+        self.concurrent.absorb(l.concurrent);
+        self.poll_limit.absorb(l.poll_limit);
+        self.most_jobs = self.most_jobs.max(l.most_jobs);
+        self.most_polls = self.most_polls.max(l.most_polls);
+        self.most_waiting = self.most_waiting.max(l.most_waiting);
+        self.most_queued = self.most_queued.max(l.most_queued);
+        self.most_wait_secs = self.most_wait_secs.max(l.most_wait_secs);
+    }
+}
+
 /// Hub health over a period. Each gauge covers only the milliseconds with a known value.
 /// Selected gauges also retain extrema. Event counts are summed.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -335,9 +376,7 @@ impl Bucket {
     /// Add the part from millisecond `from` to `to` of joined `sample`'s interval, the part
     /// that falls in this period.
     pub(crate) fn add(&mut self, sample: &Sample, from: u64, to: u64) {
-        let span = u64::try_from(sample.span.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
+        let span = sample.span_ms().max(1);
         let ms = to - from;
         let secs = span as f64 / 1000.0;
         let part = |total: f64| part(total, from, to, span);
@@ -505,6 +544,22 @@ impl Bucket {
             b.most_lag_ms = b.most_lag_ms.max(hl.lag_ms);
             plus(&mut b.dropped, count(hl.dropped));
         }
+        if let Some(r) = &sample.relay {
+            let b = self.relay.get_or_insert_default();
+            plus(&mut b.ms, ms);
+            let weigh = |n: u32| u64::from(n).saturating_mul(ms);
+            plus(&mut b.jobs, weigh(r.jobs));
+            plus(&mut b.polls, weigh(r.polls));
+            plus(&mut b.waiting, weigh(r.waiting));
+            plus(&mut b.queued, weigh(r.queued));
+            b.concurrent.add(r.concurrent.map(u64::from), ms);
+            b.poll_limit.add(r.poll_limit.map(u64::from), ms);
+            b.most_jobs = b.most_jobs.max(r.jobs);
+            b.most_polls = b.most_polls.max(r.polls);
+            b.most_waiting = b.most_waiting.max(r.waiting);
+            b.most_queued = b.most_queued.max(r.queued);
+            b.most_wait_secs = b.most_wait_secs.max(r.oldest_wait_secs.unwrap_or(0));
+        }
         for d in &sample.disks {
             let b = entry(
                 &mut self.disks,
@@ -554,9 +609,10 @@ impl Bucket {
         self.host_measured() || self.gauged()
     }
 
-    /// Whether the period holds gauge samples: a registry's store, or the hub's health.
+    /// Whether the period holds gauge samples: a registry's store, the hub's health, or a
+    /// relay's load.
     pub(crate) fn gauged(&self) -> bool {
-        self.storage.is_some() || self.health.is_some()
+        self.storage.is_some() || self.health.is_some() || self.relay.is_some()
     }
 
     /// Whether the period contains host measurements. Store-only samples are excluded.
@@ -714,6 +770,12 @@ impl Bucket {
                 None => self.health = Some(l.clone()),
             }
         }
+        if let Some(l) = &later.relay {
+            match self.relay.as_mut() {
+                Some(b) => b.absorb(l),
+                None => self.relay = Some(*l),
+            }
+        }
         // The latest known CPU count and memory total, each on its own.
         self.cpus = later.cpus.or(self.cpus);
         self.mem_total_mib = later.mem_total_mib.or(self.mem_total_mib);
@@ -752,6 +814,7 @@ const STANDING: u64 = 1 << 7;
 const FLEET: u64 = 1 << 8;
 const STORAGE: u64 = 1 << 9;
 const HEALTH: u64 = 1 << 10;
+const RELAY: u64 = 1 << 11;
 
 impl Bucket {
     /// The row this bucket is stored as: a version byte, then LEB128 integers, an optional one
@@ -777,6 +840,7 @@ impl Bucket {
             (true, FLEET),
             (self.storage.is_some(), STORAGE),
             (self.health.is_some(), HEALTH),
+            (self.relay.is_some(), RELAY),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -900,6 +964,25 @@ impl Bucket {
             w.list(&h.errors);
             w.list(&h.refused);
             w.list(&h.passes);
+        }
+        // A relay's load follows the hub's health.
+        if let Some(r) = &self.relay {
+            w.ints(&[
+                r.ms,
+                r.jobs,
+                r.most_jobs.into(),
+                r.concurrent.ms,
+                r.concurrent.sum,
+                r.polls,
+                r.most_polls.into(),
+                r.poll_limit.ms,
+                r.poll_limit.sum,
+                r.waiting,
+                r.most_waiting.into(),
+                r.queued,
+                r.most_queued.into(),
+                r.most_wait_secs,
+            ]);
         }
         w.0
     }
@@ -1118,6 +1201,31 @@ impl Bucket {
             h.passes = r.list()?;
             b.health = Some(h);
         }
+        if has(RELAY) {
+            let [ms, jobs, most_jobs, concurrent_ms, concurrent] = r.ints()?;
+            let [polls, most_polls, poll_limit_ms, poll_limit] = r.ints()?;
+            let [waiting, most_waiting, queued, most_queued, most_wait_secs] = r.ints()?;
+            b.relay = Some(RelayLoad {
+                ms,
+                jobs,
+                most_jobs: u32::try_from(most_jobs).ok()?,
+                concurrent: Gauge {
+                    ms: concurrent_ms,
+                    sum: concurrent,
+                },
+                polls,
+                most_polls: u32::try_from(most_polls).ok()?,
+                poll_limit: Gauge {
+                    ms: poll_limit_ms,
+                    sum: poll_limit,
+                },
+                waiting,
+                most_waiting: u32::try_from(most_waiting).ok()?,
+                queued,
+                most_queued: u32::try_from(most_queued).ok()?,
+                most_wait_secs,
+            });
+        }
         Some(b)
     }
 }
@@ -1309,6 +1417,7 @@ mod tests {
             admission: None,
             storage: None,
             health: None,
+            relay: None,
         };
         let mut b = Bucket::default();
         b.add(&empty, 0, 10_000);

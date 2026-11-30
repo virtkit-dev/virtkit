@@ -306,7 +306,9 @@ impl View {
         source: &Source,
         range: Range,
     ) -> anyhow::Result<View> {
-        Ok(match read_span(hub.history.as_deref(), source, range)? {
+        let quiet = hub.heartbeat * crate::server::MISSED_HEARTBEATS;
+        let span = read_span(hub.history.as_deref(), source, range, quiet)?;
+        Ok(match span {
             Some(span) => View::Span(span),
             None => View::Hour(hub.usage.samples(source, Instant::now())),
         })
@@ -465,6 +467,8 @@ pub(super) struct Span {
     to: u32,
     /// Now on the hub's wall clock, in minutes since the epoch: where the charts end.
     now: f64,
+    /// Maximum combined unmeasured time in the two rows at a chart point boundary.
+    quiet: Duration,
     /// The buckets read, with their start and length in minutes, oldest first; `None` when
     /// the hub keeps no history.
     rows: Option<crate::history::Ranged>,
@@ -475,6 +479,7 @@ pub(super) fn read_span(
     history: Option<&crate::history::History>,
     source: &Source,
     range: Range,
+    quiet: Duration,
 ) -> anyhow::Result<Option<Span>> {
     let Some((minutes, tier, _)) = range.history() else {
         return Ok(None);
@@ -486,6 +491,7 @@ pub(super) fn read_span(
             from: 0,
             to: 0,
             now,
+            quiet,
             rows: None,
         }));
     };
@@ -497,6 +503,7 @@ pub(super) fn read_span(
         from,
         to,
         now,
+        quiet,
         rows: Some(rows),
     }))
 }
@@ -521,20 +528,34 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
         return;
     }
     // Points sum the rows of `width` minutes each, on multiples of it, so they keep their
-    // periods as the range moves on; each spans its measured rows' first start to last end.
+    // periods as the range moves on.
     let first = span.from - span.from % width;
     let count = span.to.saturating_sub(first).div_ceil(width).max(1) as usize;
     let mut points = vec![Bucket::default(); count];
-    let mut spans: Vec<Option<(u32, u32)>> = vec![None; count];
-    for (start, len, bucket) in rows.iter().filter(|(_, _, b)| b.host_measured()) {
+    for (start, _, bucket) in rows.iter().filter(|(_, _, b)| b.host_measured()) {
         let i = (start.saturating_sub(first) / width) as usize;
-        if let (Some(p), Some(s)) = (points.get_mut(i), spans.get_mut(i)) {
+        if let Some(p) = points.get_mut(i) {
             p.absorb(bucket);
-            let (from, _) = s.unwrap_or((*start, 0));
-            *s = Some((from, start + len));
         }
     }
-    let plot = Plot::points(range, span.now, first, width, &spans);
+    // The plot of the measurement `ms` gives each row's time of: each point spans the first
+    // start to the last end of the rows that measured it, so a line breaks where its own
+    // measurement stops, even while others go on.
+    let plot_of = |ms: &dyn Fn(&Bucket) -> Option<u64>| {
+        let mut spans: Vec<Option<Reach>> = vec![None; count];
+        for (start, len, bucket) in rows.iter() {
+            let Some(ms) = ms(bucket).filter(|&ms| ms > 0) else {
+                continue;
+            };
+            let i = (start.saturating_sub(first) / width) as usize;
+            if let Some(s) = spans.get_mut(i) {
+                Reach::add(s, *start, *len, ms, span.now);
+            }
+        }
+        Plot::reaching(range, span.now, first, width, &spans, span.quiet)
+    };
+    let stall = plot_of(&|b| b.stall.map(|s| s.ms));
+    let admission = plot_of(&|b| b.admission.map(|a| a.ms));
     let latest = |f: &dyn Fn(&Bucket) -> Option<u64>| points.iter().rev().find_map(f);
     h.raw("<div class=\"charts\">");
 
@@ -555,7 +576,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
             pct(*means.get(at)?)
         ))
     });
-    plot.chart(
+    plot_of(&|b| b.cpu.map(|c| c.ms)).chart(
         h,
         &match cpus {
             Some(1) => "CPU, 1 CPU".to_string(),
@@ -584,7 +605,8 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
                 b.stall
                     .filter(|s| s.ms > 0)
                     .map(|s| pct(ratio(s.us[0], s.ms.saturating_mul(1000))))
-            }),
+            })
+            .joined_as(&stall),
         ],
         p95.flatten().as_deref(),
     );
@@ -606,14 +628,16 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
                 b.admission
                     .filter(|a| a.ms > 0)
                     .map(|a| gib(ratio(a.committed, a.ms)))
-            }),
+            })
+            .joined_as(&admission),
             Line::from("budget", "s3 ref", &points, |b| {
                 let g = b.admission?.budget.filter(|g| g.ms > 0)?;
                 Some(gib(ratio(g.sum, g.ms)))
-            }),
+            })
+            .joined_as(&admission),
         ]);
     }
-    plot.chart(
+    plot_of(&|b| b.mem.map(|m| m.ms)).chart(
         h,
         "Memory",
         total.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t as f64))),
@@ -645,7 +669,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
             f64::from(peak) / 100.0
         );
         let per_s = |bytes: u64, ms: u64| ratio(bytes, ms) * 1000.0;
-        plot.chart(
+        plot_of(&|b| disk(b).map(|d| d.ms)).chart(
             h,
             &title,
             Scale::Fit,
@@ -698,7 +722,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
             rate_text(tx as f64)
         );
         let per_s = |bytes: u64, ms: u64| ratio(bytes, ms) * 1000.0;
-        plot.chart(
+        plot_of(&|b| nic(b).map(|n| n.ms)).chart(
             h,
             &title,
             Scale::Fit,
@@ -722,7 +746,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
     }
 
     if host.jobs {
-        plot.chart(
+        admission.chart(
             h,
             "Jobs",
             Scale::Fit,
@@ -837,6 +861,9 @@ pub(super) struct Line {
     values: Vec<Option<f64>>,
     /// Whether each value is only a bound the true one lies above.
     above: Vec<bool>,
+    /// Whether a line runs to each value from the one before, where it differs from the
+    /// chart's plot.
+    joins: Option<Vec<bool>>,
 }
 
 impl Line {
@@ -870,7 +897,15 @@ impl Line {
             class,
             values,
             above,
+            joins: None,
         }
+    }
+
+    /// The line joined from point to point as `plot` joins them: for a measurement taken
+    /// apart from the chart's own.
+    pub(super) fn joined_as(self, plot: &Plot) -> Line {
+        let joins = Some(plot.x.iter().map(|&(_, joined)| joined).collect());
+        Line { joins, ..self }
     }
 
     fn of(
@@ -907,9 +942,47 @@ pub(super) enum Scale {
     Fit,
 }
 
+/// Start and end minutes of a point's measured rows, with unmeasured milliseconds in the
+/// first and last rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Reach {
+    from: u32,
+    to: u32,
+    head_ms: u64,
+    tail_ms: u64,
+}
+
+impl Reach {
+    /// Append a `len`-minute row with `ms` measured milliseconds. Count elapsed time only,
+    /// up to `now` in minutes since the epoch.
+    pub(super) fn add(reach: &mut Option<Reach>, start: u32, len: u32, ms: u64, now: f64) {
+        let to = start.saturating_add(len);
+        let now_ms = (now.max(0.0) * crate::history::MINUTE_MS as f64) as u64;
+        let unmeasured = (u64::from(to) * crate::history::MINUTE_MS)
+            .min(now_ms)
+            .saturating_sub(u64::from(start) * crate::history::MINUTE_MS)
+            .saturating_sub(ms);
+        *reach = Some(match *reach {
+            None => Reach {
+                from: start,
+                to,
+                head_ms: unmeasured,
+                tail_ms: unmeasured,
+            },
+            Some(r) => Reach {
+                to,
+                tail_ms: unmeasured,
+                ..r
+            },
+        });
+    }
+}
+
 impl Plot {
     /// The plot of points `width` minutes each from minute `first`, over `range` to `now` in
     /// minutes since the epoch, each spanning `spans` of its rows' first start and last end.
+    /// Join adjacent points only when rows on both sides reach their shared boundary.
+    /// Fleet sums do not show when each host went unmeasured.
     pub(super) fn points(
         range: Range,
         now: f64,
@@ -917,23 +990,50 @@ impl Plot {
         width: u32,
         spans: &[Option<(u32, u32)>],
     ) -> Plot {
+        let whole = |(from, to)| Reach {
+            from,
+            to,
+            head_ms: 0,
+            tail_ms: 0,
+        };
+        let reaches: Vec<_> = spans.iter().map(|s| s.map(whole)).collect();
+        Plot::reaching(range, now, first, width, &reaches, Duration::ZERO)
+    }
+
+    /// Like [`Plot::points`], but break the line when the two boundary rows together exceed
+    /// `quiet` in unmeasured time. Rows do not locate that time. A break can split continuous
+    /// measurements at a boundary, and a gap within one point stays hidden.
+    pub(super) fn reaching(
+        range: Range,
+        now: f64,
+        first: u32,
+        width: u32,
+        reaches: &[Option<Reach>],
+        quiet: Duration,
+    ) -> Plot {
         let minutes = f64::from(range.minutes());
         let x = |i: usize| {
             let mid = f64::from(first) + (i as f64 + 0.5) * f64::from(width);
             let from = now - minutes;
             (LEFT + (mid - from) / minutes * (RIGHT - LEFT)).clamp(LEFT, RIGHT)
         };
+        let quiet_ms = u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX);
         // A line runs on from a point only where its rows reach the next one's.
         let joined = |i: usize| {
             let boundary = first + i as u32 * width;
-            i > 0
-                && spans[i - 1].is_some_and(|(_, end)| end == boundary)
-                && spans[i].is_some_and(|(start, _)| start == boundary)
+            match (i.checked_sub(1).map(|p| reaches[p]), reaches[i]) {
+                (Some(Some(a)), Some(b)) => {
+                    a.to == boundary
+                        && b.from == boundary
+                        && a.tail_ms.saturating_add(b.head_ms) <= quiet_ms
+                }
+                _ => false,
+            }
         };
         Plot {
-            x: (0..spans.len()).map(|i| (x(i), joined(i))).collect(),
+            x: (0..reaches.len()).map(|i| (x(i), joined(i))).collect(),
             range,
-            latest: spans.iter().rposition(Option::is_some),
+            latest: reaches.iter().rposition(Option::is_some),
         }
     }
 
@@ -983,7 +1083,7 @@ impl Plot {
         let y = |v: f64| BOTTOM - (v / per / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
         self.open(h, &title, top, unit);
         for line in lines {
-            let d = self.path(&line.values, y);
+            let d = self.path(line, y);
             if d.is_empty() {
                 continue;
             }
@@ -1186,13 +1286,14 @@ impl Plot {
         h.raw("</ul>");
     }
 
-    /// SVG path data for `values`: a line from each point to the next, broken where a value is
-    /// missing or a sample does not follow on from the one before; a point alone is a dot.
-    fn path(&self, values: &[Option<f64>], y: impl Fn(f64) -> f64) -> String {
+    /// SVG path data for `line`: from each point to the next, broken where a value is missing
+    /// or a sample does not follow on from the one before; a point alone is a dot.
+    fn path(&self, line: &Line, y: impl Fn(f64) -> f64) -> String {
         let mut d = String::new();
         let mut run = 0;
         let mut previous = false;
-        for (&(x, joined), v) in self.x.iter().zip(values) {
+        for (i, (&(x, joined), v)) in self.x.iter().zip(&line.values).enumerate() {
+            let joined = line.joins.as_ref().map_or(joined, |j| j[i]);
             let Some(v) = v else {
                 if run == 1 {
                     d.push_str("h0");
@@ -1315,6 +1416,34 @@ mod tests {
         assert_eq!(bytes_text(2.5 * (1u64 << 40) as f64), "2.5 TiB");
     }
 
+    /// Adjacent minutes join when their combined unmeasured time is at most `quiet`.
+    /// Only elapsed time counts in the current minute.
+    #[test]
+    fn a_line_breaks_where_measurements_may_have_stopped() {
+        let quiet = Duration::from_secs(15);
+        let joins = |rows: &[(u32, u64)], now: f64| {
+            let mut reaches = vec![None; 3];
+            for &(minute, ms) in rows {
+                Reach::add(&mut reaches[(minute - 10) as usize], minute, 1, ms, now);
+            }
+            let plot = Plot::reaching(Range::Hour, now, 10, 1, &reaches, quiet);
+            plot.x.iter().map(|(_, joined)| *joined).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            joins(&[(10, 60_000), (11, 50_000), (12, 25_000)], 12.5),
+            [false, true, true]
+        );
+        // 50 s gone from minute 10's end and 10 s from minute 11's start, say.
+        assert_eq!(
+            joins(&[(10, 10_000), (11, 50_000), (12, 60_000)], 13.0),
+            [false, false, true]
+        );
+        assert_eq!(
+            joins(&[(10, 52_000), (11, 53_000), (12, 60_000)], 13.0),
+            [false, true, true]
+        );
+    }
+
     #[test]
     fn a_line_breaks_at_a_gap_and_a_point_alone_is_a_dot() {
         let plot = Plot {
@@ -1330,13 +1459,78 @@ mod tests {
             ],
         };
         let y = |v: f64| v;
+        let line = |values: &[Option<f64>]| Line::from("l", "s1", values, |v| *v);
         let d = plot.path(
-            &[Some(1.0), Some(2.0), None, Some(3.0), Some(4.0), Some(5.0)],
+            &line(&[Some(1.0), Some(2.0), None, Some(3.0), Some(4.0), Some(5.0)]),
             y,
         );
         assert_eq!(d, "M0.0 1.0L1.0 2.0M3.0 3.0L4.0 4.0L5.0 5.0");
-        let d = plot.path(&[Some(1.0), None, Some(2.0), None, Some(3.0), None], y);
+        let d = plot.path(
+            &line(&[Some(1.0), None, Some(2.0), None, Some(3.0), None]),
+            y,
+        );
         assert_eq!(d, "M0.0 1.0h0M2.0 2.0h0M4.0 3.0h0");
+        // A line joined as another plot joins its points.
+        let all = Plot {
+            x: (0..6).map(|i| (f64::from(i), true)).collect(),
+            ..plot
+        };
+        let d = all.path(&line(&[Some(1.0); 6]).joined_as(&plot), y);
+        assert_eq!(d, "M0.0 1.0L1.0 1.0L2.0 1.0M3.0 1.0L4.0 1.0L5.0 1.0");
+    }
+
+    /// A host's CPU line breaks where its CPU went unmeasured, while its memory, measured
+    /// throughout, runs on.
+    #[test]
+    fn a_line_breaks_where_its_own_measurement_stops() {
+        let minute = |cpu: bool| Bucket {
+            ms: 60_000,
+            cpus: Some(4),
+            cpu: cpu.then_some(crate::history::bucket::Cpu {
+                ms: 60_000,
+                total: 240_000,
+                busy: 120_000,
+                ..Default::default()
+            }),
+            mem: Some(crate::history::bucket::Mem {
+                ms: 60_000,
+                used: 60_000 << 10,
+                total: 60_000 << 11,
+                ..Default::default()
+            }),
+            ..Bucket::default()
+        };
+        let rows = [true, true, false, false, true, true];
+        let span = Span {
+            range: Range::Day,
+            from: 0,
+            to: 6,
+            now: 6.0,
+            quiet: Duration::from_secs(15),
+            rows: Some(std::sync::Arc::new(
+                (0..)
+                    .zip(rows)
+                    .map(|(m, cpu)| (m, 1, minute(cpu)))
+                    .collect(),
+            )),
+        };
+        let host = Host {
+            cpus: Some(4),
+            mem_total_mib: None,
+            disks: Vec::new(),
+            jobs: false,
+        };
+        let mut h = Html::new();
+        history_section(&mut h, &span, &host);
+        let text = h.into_string();
+        let paths: Vec<&str> = (text.split("<path class=\"s1\" d=\"").skip(1))
+            .map(|p| p.split('"').next().unwrap())
+            .collect();
+        let [cpu, mem] = &paths[..] else {
+            panic!("{text}");
+        };
+        assert_eq!((cpu.matches('M').count(), cpu.contains('L')), (2, false));
+        assert_eq!((mem.matches('M').count(), mem.contains('L')), (1, true));
     }
 
     /// A registry that sends store samples but no host counters has no host usage to chart.
@@ -1354,6 +1548,7 @@ mod tests {
             from: 0,
             to: 60,
             now: 60.0,
+            quiet: Duration::ZERO,
             rows: Some(std::sync::Arc::new(vec![(30, 1, store)])),
         };
         let host = Host {

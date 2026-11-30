@@ -8,7 +8,10 @@
 //!
 //! `vk-testkit virtiofs-burst <merged root> <share> <threads> <seconds> [<stall seconds>]` runs
 //! in a guest: see [`virtiofs_burst`].
+//!
+//! `vk-testkit fake-gitlab <port>` serves the relay test endpoints in [`fake_gitlab`].
 
+mod fake_gitlab;
 mod virtiofs_burst;
 
 use std::io::Write;
@@ -60,8 +63,13 @@ fn run(args: &[std::ffi::OsString]) -> Result<u8> {
                 stall,
             )
         }
+        [cmd, port] if cmd == "fake-gitlab" => {
+            let port = (port.to_str().and_then(|s| s.parse().ok())).context("not a port")?;
+            fake_gitlab::run(port)
+        }
         _ => bail!(
             "usage: vk-testkit git-repo <src> <repo> <branch>\n       \
+             vk-testkit fake-gitlab <port>\n       \
              vk-testkit virtiofs-burst <merged root> <share> <threads> <seconds> \
              [<stall seconds>]"
         ),

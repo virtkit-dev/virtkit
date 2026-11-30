@@ -129,6 +129,7 @@ pub(super) fn event_name(event: &str) -> Option<&'static str> {
         super::storage::EVENT => Some(super::storage::EVENT),
         super::hub::EVENT => Some(super::hub::EVENT),
         super::hub_health::EVENT => Some(super::hub_health::EVENT),
+        super::relay_load::EVENT => Some(super::relay_load::EVENT),
         _ if job_event(event).is_some() => Some(job_output::RECORD),
         _ if super::registries::event_id(event).is_some() => Some(super::registries::EVENT),
         _ if super::relays::event_id(event).is_some() => Some(super::relays::EVENT),
@@ -232,6 +233,14 @@ pub(super) fn source(
                 name: super::hub_health::EVENT,
                 changes: hub.own.subscribe(),
                 render: counted(hub, super::hub_health::live_render(hub, range)),
+            });
+        }
+        super::relay_load::EVENT => {
+            let range = super::relay_load::stream_range(query)?;
+            return Some(Source::Own {
+                name: super::relay_load::EVENT,
+                changes: hub.subscribe(),
+                render: counted(hub, super::relay_load::live_render(hub, range)),
             });
         }
         super::storage::EVENT => {
@@ -497,6 +506,9 @@ pub(super) async fn get(
                 super::utilization::get(query, auth, &ui.hub).await
             }
             Some(super::utilization::Board::Storage) => super::storage::get(query, auth, ui).await,
+            Some(super::utilization::Board::Relays) => {
+                super::relay_load::get(query, auth, ui).await
+            }
             Some(super::utilization::Board::Hub) => super::hub_health::get(query, auth, ui).await,
             None => Ok(super::message(StatusCode::NOT_FOUND, "No such view.")),
         }

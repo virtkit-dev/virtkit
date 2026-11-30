@@ -10,6 +10,10 @@ All notable changes to virtkit will be documented in this file.
   time ranges as nodes. The hub exports relay and registry host metrics to Prometheus.
   Grafana charts relay hosts in the Relays row. Older relays omit host usage and older hubs
   ignore it.
+- The Fleet dashboard's Relays view shows reporting GitLab relays, unsettled jobs and job
+  requests against configured limits, the longest hub wait, and runners reporting failures or
+  refused tokens. With usage history, it charts each relay's load and waits over the last hour
+  or longer ranges.
 
 ## [0.122.2] - 2026-11-30
 

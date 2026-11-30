@@ -3078,6 +3078,47 @@ async fn the_hub_s_page_charts_its_own_host() {
     assert_eq!(get(addr, "/events/hub", Some(&cookie)).await.status, 404);
 }
 
+/// The dashboard's Relays view keeps the range when switched to, follows the relays live, and
+/// says so when the hub keeps no usage history.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dashboard_s_relays_view_follows_the_relays() {
+    let (addr, hub, _) = start_fleet().await;
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let page = get(addr, "/dashboard?view=relays&range=24h", Some(&cookie)).await;
+    assert_eq!(page.status, 200);
+    for want in [
+        "<a href=\"/dashboard?view=relays&amp;range=24h\" aria-current=\"page\">Relays</a>",
+        "sse-connect=\"/events/relays-load?range=24h\"",
+        "<p class=\"empty\">No GitLab relay has enrolled yet.</p>",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    let mut live = Events::open(addr, "/events/relays-load", &cookie).await;
+    let first = live.next().await.unwrap();
+    assert!(first.starts_with("event: relays-load\ndata: "), "{first}");
+    let id = "c".repeat(32);
+    let row = crate::store::RelayRow {
+        hostname: "relay-1".into(),
+        ..Default::default()
+    };
+    hub.db
+        .set_raw_relay(&id, &serde_json::to_vec(&row).unwrap());
+    hub.touch();
+    let next = live.next().await.unwrap();
+    for want in [
+        "<span class=\"k\">Relays reporting</span><span class=\"v\">0 / 1</span>",
+        "Usage history is unavailable: the relays' load is not charted.",
+    ] {
+        assert!(next.contains(want), "{want}: {next}");
+    }
+    for bad in [
+        "/dashboard?view=relays&range=2h",
+        "/events/relays-load?range=2h",
+    ] {
+        assert_eq!(get(addr, bad, Some(&cookie)).await.status, 404, "{bad}");
+    }
+}
+
 /// The dashboard's Hub view keeps the range when switched to, follows the hub's samples live,
 /// and says so when the hub keeps no usage history.
 #[tokio::test(flavor = "multi_thread")]
@@ -3682,6 +3723,7 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
             "<nav class=\"tabs\" aria-label=\"Dashboard views\">\
              <a href=\"/dashboard?range=7d\" aria-current=\"page\">Compute</a>\
              <a href=\"/dashboard?view=storage&amp;range=7d\">Storage</a>\
+             <a href=\"/dashboard?view=relays&amp;range=7d\">Relays</a>\
              <a href=\"/dashboard?view=hub&amp;range=7d\">Hub</a></nav>"
         ),
         "{}",
@@ -3734,7 +3776,7 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
         "stored <b>3 GiB</b>",
         "referenced by tags <b>1 GiB</b>",
         "4 blobs, 3 manifests and 2 tags at the last count, 25m ago.",
-        "A gap in a line means there are no measurements for that time.",
+        "A gap in a line means measurements may be missing there.",
         "<figcaption>Connections</figcaption>",
         "open <b>3</b>",
         "most open <b>5</b>",
@@ -4072,6 +4114,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
         }],
         cpus: Some(8),
         mem_total_mib: Some(16 * 1024),
+        ms: 60_000,
         ..Bucket::default()
     };
     // Two hours, half busy, but for a quiet ten minutes an hour ago and the last six, when it

@@ -12,7 +12,7 @@ use hyper::{Response, StatusCode};
 use vk_hub_proto::registry::GcRun;
 
 use super::html::Html;
-use super::usage::{Line, Plot, Range, Scale, Unit, bytes_text, bytes_unit, value_text};
+use super::usage::{Line, Plot, Range, Reach, Scale, Unit, bytes_text, bytes_unit, value_text};
 use super::utilization::Board;
 use super::{Auth, Body, Ui, blocking, decode_form, field, page};
 use crate::history::Stores;
@@ -67,6 +67,8 @@ struct View {
     /// Hub wall time in seconds and fractional minutes since the epoch.
     now_secs: u64,
     now: f64,
+    /// Maximum combined unmeasured time in the two rows at a chart point boundary.
+    quiet: std::time::Duration,
     /// First bucket, bucket width and exclusive end, in minutes. The range includes the
     /// current minute.
     first: u32,
@@ -90,8 +92,7 @@ impl View {
         let first = from - from % width;
         let end = minute + 1;
         let views = crate::registries::views(hub)?;
-        let ids: Vec<String> = views.iter().map(|v| v.id.clone()).collect();
-        let sources: Vec<Source> = ids.iter().map(|id| Source::registry(id)).collect();
+        let sources: Vec<Source> = views.iter().map(|v| Source::registry(&v.id)).collect();
         // Read closed buckets only before the open snapshot's cutoff to avoid double counting.
         // A closed bucket may still await its write. After a clock rollback, stop at the
         // current minute.
@@ -122,13 +123,14 @@ impl View {
             });
         }
         let stored = match &hub.history {
-            Some(h) => Some(h.stores(&ids, tier, from, open_from.min(end))?),
+            Some(h) => Some(h.stores(&sources, tier, from, open_from.min(end))?),
             None => None,
         };
         Ok(View {
             range,
             now_secs,
             now: now_ms as f64 / MINUTE_MS as f64,
+            quiet: hub.heartbeat * MISSED_HEARTBEATS,
             first,
             width,
             end,
@@ -153,11 +155,11 @@ impl View {
     }
 
     /// Registry `i`'s buckets summed into the chart's points, aligned to multiples of `width`
-    /// minutes as on the host Usage tab, and the minutes each point's store buckets span.
-    fn points_of(&self, i: usize) -> (Vec<Bucket>, Vec<Option<(u32, u32)>>) {
+    /// minutes as on the host Usage tab, and what each point's store buckets reach.
+    fn points_of(&self, i: usize) -> (Vec<Bucket>, Vec<Option<Reach>>) {
         let count = self.points();
         let mut points = vec![Bucket::default(); count];
-        let mut spans: Vec<Option<(u32, u32)>> = vec![None; count];
+        let mut spans: Vec<Option<Reach>> = vec![None; count];
         for (start, len, bucket) in self.rows(i) {
             // An open minute older than the range, as after the clock jumped ahead, is not in it.
             let Some(i) = start
@@ -168,9 +170,8 @@ impl View {
             };
             if let (Some(p), Some(s)) = (points.get_mut(i), spans.get_mut(i)) {
                 p.absorb(bucket);
-                if bucket.storage.is_some() {
-                    let (from, _) = s.unwrap_or((*start, 0));
-                    *s = Some((from, start + len));
+                if let Some(l) = &bucket.storage {
+                    Reach::add(s, *start, *len, l.ms, self.now);
                 }
             }
         }
@@ -253,7 +254,7 @@ fn fragment(v: &View) -> Html {
     for i in 0..v.registries.len() {
         registry(&mut h, v, i);
     }
-    h.raw("<p class=\"sub\">A gap in a line means there are no measurements for that time.</p>")
+    h.raw("<p class=\"sub\">A gap in a line means measurements may be missing there.</p>")
         .raw("</section>");
     h
 }
@@ -559,7 +560,7 @@ fn registry(h: &mut Html, v: &View, i: usize) {
             .raw(".</p>");
         return;
     }
-    let plot = Plot::points(v.range, v.now, v.first, v.width, &spans);
+    let plot = Plot::reaching(v.range, v.now, v.first, v.width, &spans, v.quiet);
     let storage = |b: &Bucket| b.storage.filter(|s| s.ms > 0);
     let free = |b: &Bucket| storage(b).filter(|s| s.free.ms > 0);
     h.raw("<div class=\"charts\">");

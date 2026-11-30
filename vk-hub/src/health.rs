@@ -257,6 +257,7 @@ fn health_sample(previous: Option<&(Instant, Status)>, status: &Status, at: Inst
         admission: None,
         storage: None,
         health: Some(health),
+        relay: None,
     }
 }
 

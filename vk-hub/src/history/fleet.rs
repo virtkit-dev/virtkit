@@ -438,6 +438,7 @@ mod tests {
             admission: None,
             storage: None,
             health: None,
+            relay: None,
         };
         b.add(&sample(64 * 1024), 0, 30_000);
         b.add(&sample(16 * 1024), 0, 30_000);
@@ -468,6 +469,7 @@ mod tests {
             }),
             storage: None,
             health: None,
+            relay: None,
         };
         // Committed alike for both halves of the minute, a budget known for one.
         let mut b = Bucket::default();

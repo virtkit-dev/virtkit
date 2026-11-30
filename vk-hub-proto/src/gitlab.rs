@@ -404,7 +404,7 @@ pub enum RunnerState {
     WaitingCapacity,
     /// Not polling: its server is not approved on the hub.
     ServerPending,
-    /// Not polling: GitLab or the hub has been failing.
+    /// Not polling: GitLab or the hub has been failing, or GitLab has yet to verify its token.
     Unhealthy,
     /// Not polling: GitLab refused its token.
     TokenRefused,

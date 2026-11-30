@@ -739,10 +739,33 @@ impl Hub {
         storage: crate::usage::Storage,
         span: Duration,
     ) {
+        self.record_gauges(source, session, span, |s| s.storage = Some(storage));
+    }
+
+    /// Record a relay's load over the `span` since its previous heartbeat, apart from its host
+    /// counters, if `session` is still current.
+    pub(crate) fn record_relay_load(
+        &self,
+        source: &crate::usage::Source,
+        session: u64,
+        load: crate::usage::RelayLoad,
+        span: Duration,
+    ) {
+        self.record_gauges(source, session, span, |s| s.relay = Some(load));
+    }
+
+    /// Record the gauges `fill` sets over `span`, if `session` is still current.
+    fn record_gauges(
+        &self,
+        source: &crate::usage::Source,
+        session: u64,
+        span: Duration,
+        fill: impl FnOnce(&mut crate::usage::Sample),
+    ) {
         let Some(history) = &self.history else {
             return;
         };
-        let sample = crate::usage::Sample {
+        let mut sample = crate::usage::Sample {
             at: Instant::now(),
             joined: true,
             span,
@@ -754,9 +777,11 @@ impl Hub {
             mem_total_mib: None,
             cpus: None,
             admission: None,
-            storage: Some(storage),
+            storage: None,
             health: None,
+            relay: None,
         };
+        fill(&mut sample);
         let live = self.lock_live();
         if live.get(&source.id).is_some_and(|l| l.session == session) {
             history.add_gauges(source, &sample, crate::history::now_ms());

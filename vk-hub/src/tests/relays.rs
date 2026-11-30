@@ -1066,3 +1066,62 @@ fn a_runner_s_envelope_and_token_are_read_from_the_command_line() {
     assert!(crate::read_runner_token(&file).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Between consecutive heartbeats the hub records the earlier load against the inventory
+/// limits sent with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_s_load_holds_until_its_next_heartbeat() {
+    use crate::history::{History, Store};
+    use vk_hub_proto::gitlab::RunnerLoad;
+    let history = History::start(Store::memory(), crate::history::now_ms()).unwrap();
+    let kept = history.clone();
+    let (addr, hub) = serve_configured(None, move |hub| hub.with_history(kept)).await;
+    let key = keypair();
+    let id = enrolled_relay(addr, &hub, &key).await;
+    let mut ws = dial_relay(addr).await;
+    assert!(matches!(
+        open_relay(&mut ws, &id, &key).await,
+        HubMsg::Welcome { .. }
+    ));
+    let limited = |concurrent, request_concurrency| {
+        let mut i = inventory("https://gitlab.example.com");
+        i.concurrent = concurrent;
+        i.runners = vec![gl::Runner {
+            name: "ci".into(),
+            request_concurrency,
+            ..gl::Runner::default()
+        }];
+        RelayMsg::Inventory(i)
+    };
+    tell(&mut ws, &limited(4, 3)).await;
+    let beat = |jobs| Heartbeat {
+        runners: vec![RunnerLoad {
+            name: "ci".into(),
+            jobs,
+            ..RunnerLoad::default()
+        }],
+        ..Heartbeat::default()
+    };
+    let source = crate::usage::Source::relay(&id);
+    let recorded = || {
+        let (_, open) = history.open_gauges(std::slice::from_ref(&source));
+        let mut all = crate::history::Bucket::default();
+        for (_, b) in &open[0] {
+            all.absorb(b);
+        }
+        all.relay
+    };
+    // The first heartbeat records nothing: no time has passed under its load yet. A relay
+    // sends the inventory of the same change after it.
+    tell(&mut ws, &RelayMsg::Heartbeat(beat(2))).await;
+    tell(&mut ws, &limited(6, 5)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(recorded(), None);
+    tell(&mut ws, &RelayMsg::Heartbeat(beat(0))).await;
+    eventually(|| recorded().is_some()).await;
+    let r = recorded().unwrap();
+    // The 2 jobs of the first, over the time to the second, against the limits sent with it.
+    assert_eq!((r.most_jobs, r.jobs / r.ms.max(1)), (2, 2));
+    assert_eq!(r.concurrent.sum / r.concurrent.ms, 6);
+    assert_eq!(r.poll_limit.sum / r.poll_limit.ms, 5);
+}

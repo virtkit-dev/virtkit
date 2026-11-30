@@ -1913,8 +1913,8 @@ charts the hub host. Every heartbeat interval, `vk-hub serve` samples host count
 I/O for the disk holding `data_dir`. As with nodes, the last hour comes from memory and longer
 ranges come from usage history.
 
-Fleet → *Dashboard* opens on *Compute*. Use `view=storage` or `view=hub` to select *Storage*
-or *Hub*. Switching views keeps the range. *Compute* (`/dashboard[?range=…&pool=…]`) updates live over
+Fleet → *Dashboard* opens on *Compute*. Use `view=storage`, `view=relays` or `view=hub` to
+select *Storage*, *Relays* or *Hub*. Switching views keeps the range. *Compute* (`/dashboard[?range=…&pool=…]`) updates live over
 `/events/dashboard` with the same query. It charts CPU, memory, job storage, network throughput, and running and
 waiting jobs
 for the fleet or one pool, over the same ranges, each chart with the share of the enrolled nodes'
@@ -1956,6 +1956,22 @@ dashboard, registry page and metrics use the same count. The registry page lists
 and flat stores only while the hub retains their details for that count. The hub prunes history when the database opens and hourly thereafter.
 It keeps one count per quarter hour after two days, one per six hours after 30 days, and
 counts and gc runs for two years. A record stamped ahead of the hub clock ages from receipt.
+
+*Relays* (`/dashboard?view=relays[&range=…]`) updates live over `/events/relays-load[?range=…]`.
+The tiles count connected relays with recent heartbeats and runners they report as unhealthy or
+token-refused, and note runners awaiting server approval. They show unsettled jobs against relay
+`concurrent` limits and open job requests (including admission claims) against the sum of runner
+`request_concurrency` limits. When a metric has nonzero load, its tile names the relay using
+the largest share of its limit for that metric, breaking ties by load.
+The longest-wait tile shows the age of the oldest capacity request or queued job, its relay,
+and how many requests and jobs are waiting there.
+
+Usage history charts each relay's jobs and requests against its inventory limits, its waiting
+requests and queued jobs, and the longest wait observed at a heartbeat. Work counts toward the
+requesting relay even on shared lanes. Relays coalesce load changes into heartbeats. Each
+sample covers the interval until the next heartbeat if it arrives within the session timeout.
+The hub skips longer intervals. A chart point can combine measurements from either side of a
+skipped interval. Without usage history, only the tiles are available.
 
 *Hub* (`/dashboard?view=hub[&range=…]`) updates over `/events/hub-health[?range=…]` as the
 hub samples its health each heartbeat interval. Tiles use recent samples in memory to show

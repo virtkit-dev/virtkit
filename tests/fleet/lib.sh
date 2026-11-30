@@ -9,8 +9,8 @@
 # restarts. A node service's vk config can be set with node_config before it boots, and a
 # gitlab-runner stand-in is in its /seed (tests/fleet/node/gitlab-runner). `fleet_kvm_node`
 # runs one more node on the test host itself, enrolled through the hub's port published on
-# loopback, and `fleet_relay` a GitLab relay there, the same way. HUB_UI=1 also publishes the
-# hub's web UI on loopback; `hub_ui` reads its pages.
+# loopback. `fleet_relay` enrolls a relay through the same port. `fleet_fake_gitlab` serves its
+# GitLab API. HUB_UI=1 publishes the hub's web UI on loopback for `hub_ui`.
 #
 # Source it, then call fleet_up; everything is torn down on exit.
 #
@@ -55,6 +55,7 @@ HUB_BIN=vk-hub
 KVM_VK=$VK
 KVM_NODE_PID=
 RELAY_PID=
+FAKE_GITLAB_PID=
 
 fail() {
   echo "FAIL: $*"
@@ -88,6 +89,7 @@ fleet_down() {
     for _ in $(seq 20); do kill -0 "$RELAY_PID" 2>/dev/null || break; sleep 0.5; done
     kill -9 "$RELAY_PID" 2>/dev/null || true
   fi
+  [ -z "$FAKE_GITLAB_PID" ] || kill "$FAKE_GITLAB_PID" 2>/dev/null || true
   "$VK" publish stop "$RUN" >/dev/null 2>&1 || true
   # Every VM under the fleet's directory: the group, and any a test started beside it.
   "$VK" stop "$FLEET" >/dev/null 2>&1 || true
@@ -366,15 +368,32 @@ fleet_kvm_node() {
   kvm_node_run
 }
 
-# fleet_relay <GitLab URL> [<concurrent>] enrolls and starts a relay on the test host.
-# Its only runner, e2e, uses that URL. RELAY_ID holds the relay ID. Enrollment logs to
+# fleet_fake_gitlab <vk-testkit>: run the fake GitLab on a free loopback port on the test host.
+# GITLAB_URL holds its address.
+fleet_fake_gitlab() {
+  local port
+  for port in $(shuf -i 20000-60000 -n 20); do
+    "$1" fake-gitlab "$port" >"$FLEET/fake-gitlab.log" 2>&1 &
+    FAKE_GITLAB_PID=$!
+    GITLAB_URL=http://127.0.0.1:$port
+    # A bind failure makes the child exit.
+    sleep 0.5
+    kill -0 "$FAKE_GITLAB_PID" 2>/dev/null && return
+  done
+  cat "$FLEET/fake-gitlab.log"
+  fail "could not serve the fake GitLab on a loopback port"
+}
+
+# fleet_relay <GitLab URL> [<concurrent>]: enroll and run a relay on the test host.
+# Its e2e and refused runners share the URL and each allow two requests. The fake GitLab
+# rejects the refused runner's token. RELAY_ID holds the relay ID. Enrollment logs to
 # $FLEET/relay/join.log and the running relay logs to $FLEET/relay/relay.log.
 fleet_relay() {
   local d=$FLEET/relay
   VK_GITLAB=${VK_GITLAB:-$(dirname "$VK")/vk-gitlab}
   [ -x "$VK_GITLAB" ] || fail "no usable vk-gitlab at $VK_GITLAB (set VK_GITLAB)"
   mkdir -p "$d"
-  (umask 077 && printf 'glrt-e2e\n' >"$d/runner.token")
+  (umask 077 && printf 'glrt-e2e\n' >"$d/runner.token" && printf 'glrt-refused\n' >"$d/refused.token")
   cat >"$d/config.toml" <<EOF
 concurrent = ${2:-3}
 check_interval = 1
@@ -388,6 +407,12 @@ url = "$1"
 [[runners]]
 name = "e2e"
 token_file = "$d/runner.token"
+request_concurrency = 2
+envelope = { mem = "1G", cpus = 1, disk = "4G" }
+
+[[runners]]
+name = "refused"
+token_file = "$d/refused.token"
 request_concurrency = 2
 envelope = { mem = "1G", cpus = 1, disk = "4G" }
 EOF

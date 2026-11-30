@@ -501,6 +501,57 @@ fn arbitration_views(state: &State, now: Instant) -> HashMap<(String, u64), Arbi
     views
 }
 
+/// A relay's work waiting on the hub: its requests waiting for room, its jobs queued for a
+/// node, and how long the oldest of either has waited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelayWaits {
+    pub requests: u32,
+    pub jobs: u32,
+    pub oldest_secs: Option<u64>,
+}
+
+impl RelayWaits {
+    fn add(&mut self, request: bool, waited_secs: u64) {
+        let n = if request {
+            &mut self.requests
+        } else {
+            &mut self.jobs
+        };
+        *n = n.saturating_add(1);
+        self.oldest_secs = Some(self.oldest_secs.unwrap_or(0).max(waited_secs));
+    }
+}
+
+/// Current waits by requesting relay or API key, restricted to `only` when supplied.
+/// Grouping by client counts each request or job once even on shared lanes. Waits run on the
+/// monotonic clock, a job's since it was queued or recovered. One pass over at most
+/// [`MAX_RETAINED_TICKETS`] tickets and [`MAX_LIVE_JOBS`] live jobs.
+pub fn relay_waits(hub: &Hub, only: Option<&str>) -> HashMap<String, RelayWaits> {
+    let state = hub.dispatch.lock();
+    let now = Instant::now();
+    let wanted = |key: &str| only.is_none_or(|id| id == key);
+    let mut waits: HashMap<String, RelayWaits> = HashMap::new();
+    for ticket in state.tickets.values() {
+        if !matches!(ticket.phase, TicketPhase::Waiting) || !wanted(&ticket.key) {
+            continue;
+        }
+        let waited = now.duration_since(ticket.created).as_secs();
+        waits
+            .entry(ticket.key.clone())
+            .or_default()
+            .add(true, waited);
+    }
+    for job in state.jobs.values() {
+        let row = &job.row;
+        if row.state != JobState::Queued || row.cancel.is_some() || !wanted(&row.key) {
+            continue;
+        }
+        let waited = now.saturating_duration_since(job.queued).as_secs();
+        waits.entry(row.key.clone()).or_default().add(false, waited);
+    }
+    waits
+}
+
 /// The steps of a scheduling pass, in the order it serves them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
@@ -6926,6 +6977,14 @@ pub(crate) mod testing {
     /// Why arbitration last passed live job `id` over, as [`LiveJob::blocked`] says.
     pub fn job_blocked(hub: &Hub, id: &str) -> Option<&'static str> {
         hub.dispatch.lock().jobs.get(id).and_then(|j| j.blocked)
+    }
+
+    /// Move every live job's creation `secs` back on the wall clock, as a forward step of
+    /// the clock would.
+    pub fn step_wall_clock(hub: &Hub, secs: u64) {
+        for job in hub.dispatch.lock().jobs.values_mut() {
+            job.row.created_at = job.row.created_at.saturating_sub(secs);
+        }
     }
 
     /// How many reservations the hub holds.

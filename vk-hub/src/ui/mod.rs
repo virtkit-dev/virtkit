@@ -87,6 +87,7 @@ mod operations;
 mod pages;
 mod projects;
 mod registries;
+mod relay_load;
 mod relays;
 mod settings;
 mod sse;

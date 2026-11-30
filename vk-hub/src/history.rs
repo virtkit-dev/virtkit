@@ -24,9 +24,11 @@
 //! ran out of time count once, with how long they lasted. Those minutes close with the
 //! nodes'.
 //!
-//! Registry heartbeats report free space, connections, uploads and locks. The hub samples
-//! its own health ([`crate::health`]). [`History::add_gauges`] records both independently of
-//! host counters. Registry samples cover consecutive heartbeats within the session timeout.
+//! Registry heartbeats report free space, connections, uploads and locks, and relay heartbeats
+//! their jobs and job requests, to which the hub adds the relay's configured limits and its
+//! work waiting on the hub. The hub samples its own health ([`crate::health`]).
+//! [`History::add_gauges`] records all three independently of host counters. Registry and relay
+//! samples cover consecutive heartbeats within the session timeout.
 //!
 //! The hub also follows the CI jobs each node lists, with what each holds as the node
 //! measures it, and counts each that ended in the minute its end was seen ([`sizing`]), in
@@ -80,12 +82,10 @@ pub(crate) type Sizing = Arc<Sizes>;
 /// How many ranges read are kept at most.
 const RANGES: usize = 64;
 
-/// The registries, tier length, and the range's start and end in minutes
-/// ([`History::stores`]).
-type StoresKey = (Vec<String>, u32, u32, u32);
+/// The hosts, tier length, and the range's start and end in minutes ([`History::stores`]).
+type StoresKey = (Vec<Source>, u32, u32, u32);
 
-/// What [`History::stores`] read: each registry's buckets over the range, with their start
-/// and length in minutes, for each registry asked of in turn.
+/// Buckets in source order, with each bucket's start and length in minutes ([`History::stores`]).
 pub(crate) type Stores = Arc<Vec<Vec<(u32, u32, Bucket)>>>;
 
 /// A pool, or the whole fleet, the tier length read, the grid summed on and the minute read
@@ -364,8 +364,8 @@ impl History {
         self.place(source, sample, at_ms, |h| &mut h.end, true);
     }
 
-    /// The hub times gauge samples, a registry's store or its own health, independently of
-    /// host counters. Each ends at receipt (`at_ms`).
+    /// The hub times gauge samples, a registry's store, a relay's load or its own health,
+    /// independently of host counters. Each ends at receipt (`at_ms`).
     pub(crate) fn add_gauges(&self, source: &Source, sample: &Sample, at_ms: u64) {
         self.place(source, sample, at_ms, |h| &mut h.gauges_end, false);
     }
@@ -381,7 +381,7 @@ impl History {
         end: impl FnOnce(&mut Host) -> &mut Option<u64>,
         follow: bool,
     ) {
-        let span = u64::try_from(sample.span.as_millis()).unwrap_or(u64::MAX);
+        let span = sample.span_ms();
         let mut open = self.lock();
         let first = u64::from(open.first) * MINUTE_MS;
         if !open.hosts.contains_key(source) {
@@ -825,26 +825,26 @@ impl History {
         Ok(sizes)
     }
 
-    /// Read each registry's [`Store::range`]. One cache entry covers all requested
-    /// registries and can serve multiple viewers until the file changes.
+    /// Read [`Store::range`] for each registry or relay, reusing cached ranges while the
+    /// store's write count matches.
     pub(crate) fn stores(
         &self,
-        ids: &[String],
+        sources: &[Source],
         tier: &store::Tier,
         from: u32,
         to: u32,
     ) -> Result<Stores> {
         let writes = self.store.writes();
-        let key = (ids.to_vec(), tier.minutes, from, to);
+        let key = (sources.to_vec(), tier.minutes, from, to);
         let lock = || self.stores.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((w, stored)) = lock().get(&key)
             && *w == writes
         {
             return Ok(stored.clone());
         }
-        let mut stored = Vec::with_capacity(ids.len());
-        for id in ids {
-            stored.push(self.store.range(&Source::registry(id), tier, from, to)?);
+        let mut stored = Vec::with_capacity(sources.len());
+        for source in sources {
+            stored.push(self.store.range(source, tier, from, to)?);
         }
         let stored = Arc::new(stored);
         let mut stores = lock();

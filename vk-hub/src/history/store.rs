@@ -16,6 +16,9 @@
 //! again. Nodes are numbered in a table of their own, other hosts by [`Kind`] in another: the
 //! fleet's sums ([`Store::scan`]) read the nodes' rows alone.
 //!
+//! Relay load has separate tables and roll-up progress at each tier, with the same retention
+//! as host rows. Older hubs compact host rows and leave relay rows for a later hub.
+//!
 //! The CI jobs that ended are summed by day and node in a table of their own ([`sizing`]),
 //! each into the rows of the day it was last seen running as the minute its end was seen
 //! in is written, kept for [`sizing::KEEP_DAYS`].
@@ -59,6 +62,8 @@ pub(crate) struct Tier {
     table: TableDefinition<'static, (u32, u32), &'static [u8]>,
     /// Key: period start in minutes since the epoch. Value: a [`Waits`] row.
     waits: TableDefinition<'static, u32, &'static [u8]>,
+    /// Key as `table`'s. Value: a [`Bucket`] row of a relay's load alone.
+    relays: TableDefinition<'static, (u32, u32), &'static [u8]>,
 }
 
 /// Minutes in a day.
@@ -69,6 +74,7 @@ pub(crate) const MINUTES: Tier = Tier {
     keep: 2 * DAY,
     table: TableDefinition::new("minutes"),
     waits: TableDefinition::new("waits_minutes"),
+    relays: TableDefinition::new("relays_minutes"),
 };
 
 pub(crate) const QUARTERS: Tier = Tier {
@@ -76,6 +82,7 @@ pub(crate) const QUARTERS: Tier = Tier {
     keep: 30 * DAY,
     table: TableDefinition::new("quarters"),
     waits: TableDefinition::new("waits_quarters"),
+    relays: TableDefinition::new("relays_quarters"),
 };
 
 pub(crate) const SIX_HOURS: Tier = Tier {
@@ -83,10 +90,49 @@ pub(crate) const SIX_HOURS: Tier = Tier {
     keep: 730 * DAY,
     table: TableDefinition::new("six_hours"),
     waits: TableDefinition::new("waits_six_hours"),
+    relays: TableDefinition::new("relays_six_hours"),
 };
 
 /// Finest first.
 pub(crate) const TIERS: [&Tier; 3] = [&MINUTES, &QUARTERS, &SIX_HOURS];
+
+/// Each tier rolls up host rows with their waits, and relay load separately.
+#[derive(Clone, Copy)]
+enum Family {
+    Hosts,
+    Relays,
+}
+
+impl Family {
+    const ALL: [Family; 2] = [Family::Hosts, Family::Relays];
+
+    fn table(self, tier: &Tier) -> TableDefinition<'static, (u32, u32), &'static [u8]> {
+        match self {
+            Family::Hosts => tier.table,
+            Family::Relays => tier.relays,
+        }
+    }
+
+    fn waits(self, tier: &Tier) -> Option<TableDefinition<'static, u32, &'static [u8]>> {
+        match self {
+            Family::Hosts => Some(tier.waits),
+            Family::Relays => None,
+        }
+    }
+}
+
+/// `bucket` without its relay load, and that load as a bucket of its own.
+fn apart(bucket: &Bucket) -> (Bucket, Option<Bucket>) {
+    let relay = (bucket.relay).map(|r| Bucket {
+        relay: Some(r),
+        ..Bucket::default()
+    });
+    let host = Bucket {
+        relay: None,
+        ..bucket.clone()
+    };
+    (host, relay)
+}
 
 /// The history file's cache: reads of a node's range are point lookups, and writes append.
 const CACHE_BYTES: usize = 64 << 20;
@@ -158,6 +204,8 @@ impl Store {
                 .with_context(|| format!("opening the history table {}", tier.table))?;
             txn.open_table(tier.waits)
                 .with_context(|| format!("opening the history table {}", tier.waits))?;
+            txn.open_table(tier.relays)
+                .with_context(|| format!("opening the history table {}", tier.relays))?;
         }
         txn.commit().context("creating the history's tables")?;
         Ok(Store {
@@ -184,6 +232,7 @@ impl Store {
             let mut nodes = txn.open_table(NODES)?;
             let mut components = txn.open_table(COMPONENTS)?;
             let mut minutes = txn.open_table(MINUTES.table)?;
+            let mut relays = txn.open_table(MINUTES.relays)?;
             for (source, bucket) in &batch.rows {
                 let mut numbers = Numbers {
                     nodes: &mut nodes,
@@ -191,7 +240,13 @@ impl Store {
                     progress: &mut progress,
                 };
                 let host = numbers.written(source, batch.minute)?;
-                minutes.insert((batch.minute, host), bucket.encode().as_slice())?;
+                let (rest, relay) = apart(bucket);
+                if relay.is_none() || rest != Bucket::default() {
+                    minutes.insert((batch.minute, host), rest.encode().as_slice())?;
+                }
+                if let Some(relay) = relay {
+                    relays.insert((batch.minute, host), relay.encode().as_slice())?;
+                }
             }
             if !batch.waits.is_empty() {
                 (txn.open_table(MINUTES.waits)?)
@@ -256,6 +311,7 @@ impl Store {
             let mut nodes = txn.open_table(NODES).unwrap();
             let mut components = txn.open_table(COMPONENTS).unwrap();
             let mut table = txn.open_table(tier.table).unwrap();
+            let mut relays = txn.open_table(tier.relays).unwrap();
             for (source, bucket) in rows {
                 let mut numbers = Numbers {
                     nodes: &mut nodes,
@@ -263,13 +319,19 @@ impl Store {
                     progress: &mut progress,
                 };
                 let host = numbers.written(source, start).unwrap();
+                let (rest, relay) = apart(bucket);
                 table
-                    .insert((start, host), bucket.encode().as_slice())
+                    .insert((start, host), rest.encode().as_slice())
                     .unwrap();
+                if let Some(relay) = relay {
+                    relays
+                        .insert((start, host), relay.encode().as_slice())
+                        .unwrap();
+                }
             }
-            progress
-                .insert(tier.table.name(), start + tier.minutes)
-                .unwrap();
+            for family in Family::ALL {
+                (progress.insert(family.table(tier).name(), start + tier.minutes)).unwrap();
+            }
         }
         txn.commit().unwrap();
     }
@@ -299,6 +361,7 @@ impl Store {
         };
         for tier in TIERS {
             txn.open_table(tier.table)?.retain(|(_, n), _| n != host)?;
+            txn.open_table(tier.relays)?.retain(|(_, n), _| n != host)?;
         }
         txn.open_table(JOB_SIZES)?
             .retain(|(_, n, _), _| n != host)?;
@@ -342,9 +405,19 @@ impl Store {
     /// Fill the coarser tiers with what was written before minute `now`, and drop the rows
     /// too old by then: what a stop left undone.
     pub(crate) fn catch_up(&self, now: u32) -> Result<()> {
+        self.settle(now, &Family::ALL)
+    }
+
+    /// [`Store::catch_up`] as a hub that keeps no relay load does it.
+    #[cfg(test)]
+    pub(crate) fn catch_up_without_relays(&self, now: u32) {
+        self.settle(now, &[Family::Hosts]).unwrap();
+    }
+
+    fn settle(&self, now: u32, families: &[Family]) -> Result<()> {
         let mut txn = self.db.begin_write().context("starting a history write")?;
         txn.set_quick_repair(true);
-        settle(&txn, now)?;
+        settle(&txn, now, families)?;
         txn.commit().context("committing a history write")?;
         self.writes
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -408,18 +481,30 @@ impl Store {
         let Some((node, _)) = numbered else {
             return Ok(Vec::new());
         };
+        let progress = txn.open_table(PROGRESS)?;
         let mut out = Vec::new();
-        for (t, mut at, end) in spans(&txn.open_table(PROGRESS)?, tier, from, to)? {
-            let table = txn.open_table(t.table)?;
-            while at < end {
-                if let Some(row) = table.get((at, node))?
-                    && let Some(parts) = Bucket::decode_parts(row.value())
-                {
-                    out.push((at, t.minutes, whole(&parts)));
+        for family in Family::ALL {
+            for (t, mut at, end) in spans(&progress, family, tier, from, to)? {
+                let table = txn.open_table(family.table(t))?;
+                while at < end {
+                    if let Some(row) = table.get((at, node))?
+                        && let Some(parts) = Bucket::decode_parts(row.value())
+                    {
+                        out.push((at, t.minutes, whole(&parts)));
+                    }
+                    at += t.minutes;
                 }
-                at += t.minutes;
             }
         }
+        // A relay's load joins its host's row of the same period.
+        out.sort_by_key(|(at, minutes, _)| (*at, *minutes));
+        out.dedup_by(|(at, minutes, later), (was_at, was_minutes, kept)| {
+            let same = (at, minutes) == (was_at, was_minutes);
+            if same {
+                kept.absorb(later);
+            }
+            same
+        });
         Ok(out)
     }
 
@@ -439,7 +524,7 @@ impl Store {
             let (id, number) = node?;
             ids.insert(number.value().0, id.value().to_string());
         }
-        for (t, at, end) in spans(&txn.open_table(PROGRESS)?, tier, from, to)? {
+        for (t, at, end) in spans(&txn.open_table(PROGRESS)?, Family::Hosts, tier, from, to)? {
             if at >= end {
                 continue;
             }
@@ -531,6 +616,7 @@ impl Store {
 /// to fill, then each finer tier's for the rest.
 fn spans(
     progress: &impl ReadableTable<&'static str, u32>,
+    family: Family,
     tier: &Tier,
     from: u32,
     to: u32,
@@ -541,7 +627,7 @@ fn spans(
         let end = if t.minutes == MINUTES.minutes {
             to
         } else {
-            let next = progress.get(t.table.name())?.map(|n| n.value());
+            let next = progress.get(family.table(t).name())?.map(|n| n.value());
             next.unwrap_or(start).min(to)
         };
         // From the period that holds `start`, the first one overlapping.
@@ -599,8 +685,10 @@ fn add_part(parts: &mut Vec<Bucket>, part: &Bucket) {
 fn next_minute(progress: &impl ReadableTable<&'static str, u32>) -> Result<Option<u32>> {
     let mut next = None;
     for tier in TIERS {
-        if let Some(m) = progress.get(tier.table.name())? {
-            next = next.max(Some(m.value()));
+        for family in Family::ALL {
+            if let Some(m) = progress.get(family.table(tier).name())? {
+                next = next.max(Some(m.value()));
+            }
         }
     }
     Ok(next)
@@ -637,28 +725,40 @@ impl Numbers<'_, '_> {
     }
 }
 
-/// With every minute before `end` closed, fill each coarser tier with the periods ended by
-/// then. Drop expired rows and host numbers for both nodes and other hosts. Keep finer rows
-/// until their coarser period is filled.
-fn settle(txn: &WriteTransaction, end: u32) -> Result<()> {
+/// With every minute before `end` closed, fill each coarser tier of `families` with the
+/// periods ended by then. Drop expired rows and host numbers for both nodes and other hosts.
+/// Keep finer rows until their coarser period is filled.
+fn settle(txn: &WriteTransaction, end: u32, families: &[Family]) -> Result<()> {
     let mut progress = txn.open_table(PROGRESS)?;
     // A row goes once its period's end is older than the tier keeps.
     let cutoff = |tier: &Tier| end.saturating_sub(tier.keep + tier.minutes - 1);
-    let mut complete = end;
-    let mut cutoffs = Vec::new();
-    for pair in TIERS.windows(2) {
-        let [finer, coarser] = pair else {
-            continue;
-        };
-        complete = fill(txn, &mut progress, finer, coarser, complete, cutoff(finer))?;
-        cutoffs.push(cutoff(finer).min(complete));
-    }
-    cutoffs.push(cutoff(TIERS[TIERS.len() - 1]));
-    for (tier, cutoff) in TIERS.iter().zip(cutoffs) {
-        txn.open_table(tier.table)?
-            .retain_in(..(cutoff, 0), |_, _| false)?;
-        txn.open_table(tier.waits)?
-            .retain_in(..cutoff, |_, _| false)?;
+    for &family in families {
+        let mut complete = end;
+        let mut cutoffs = Vec::new();
+        for pair in TIERS.windows(2) {
+            let [finer, coarser] = pair else {
+                continue;
+            };
+            let expiring = cutoff(finer);
+            complete = fill(
+                txn,
+                &mut progress,
+                family,
+                finer,
+                coarser,
+                complete,
+                expiring,
+            )?;
+            cutoffs.push(cutoff(finer).min(complete));
+        }
+        cutoffs.push(cutoff(TIERS[TIERS.len() - 1]));
+        for (tier, cutoff) in TIERS.iter().zip(cutoffs) {
+            txn.open_table(family.table(tier))?
+                .retain_in(..(cutoff, 0), |_, _| false)?;
+            if let Some(waits) = family.waits(tier) {
+                txn.open_table(waits)?.retain_in(..cutoff, |_, _| false)?;
+            }
+        }
     }
     let last = TIERS[TIERS.len() - 1];
     let cutoff = end.saturating_sub(last.keep + last.minutes);
@@ -704,33 +804,42 @@ fn add_job(
     Ok(())
 }
 
-/// Write `coarser`'s buckets and waits of each period with `finer` rows that ends by minute
-/// `complete`, from the next period `progress` gives; returns the next period to fill.
+/// Resume at `progress` and roll up `family` through minute `complete`. Include waits for
+/// the host family. Return the start of the next period to fill.
 ///
 /// A period with an unreadable row is held back, and the rows after it with it, until its
 /// rows are due to go before minute `expiring`: then it is filled without that row.
 fn fill(
     txn: &WriteTransaction,
     progress: &mut Table<&str, u32>,
+    family: Family,
     finer: &Tier,
     coarser: &Tier,
     complete: u32,
     expiring: u32,
 ) -> Result<u32> {
-    let name = coarser.table.name();
+    let coarse = family.table(coarser);
+    let name = coarse.name();
     let width = coarser.minutes;
     let next = progress.get(name)?.map_or(0, |f| f.value());
     let mut start = next - next % width;
-    let from = txn.open_table(finer.table)?;
-    let mut to = txn.open_table(coarser.table)?;
-    let from_waits = txn.open_table(finer.waits)?;
-    let mut to_waits = txn.open_table(coarser.waits)?;
+    let from = txn.open_table(family.table(finer))?;
+    let mut to = txn.open_table(coarse)?;
+    let waits_of = |t: &Tier| family.waits(t).map(|w| txn.open_table(w)).transpose();
+    let (from_waits, mut to_waits) = (waits_of(finer)?, waits_of(coarser)?);
     'periods: loop {
         // The period of the first finer row from `start` on: those between have none.
         let node = from.range((start, 0)..)?.next().transpose()?;
-        let waits = from_waits.range(start..)?.next().transpose()?;
+        let waits = match &from_waits {
+            Some(w) => w
+                .range(start..)?
+                .next()
+                .transpose()?
+                .map(|(k, _)| k.value()),
+            None => None,
+        };
         let first = node.map(|(k, _)| k.value().0);
-        let Some(first) = first.into_iter().chain(waits.map(|(k, _)| k.value())).min() else {
+        let Some(first) = first.into_iter().chain(waits).min() else {
             start = start.max(complete - complete % width);
             break;
         };
@@ -747,7 +856,7 @@ fn fill(
                 eprintln!(
                     "vk-hub: warning: the usage history's {} row of host number {node} at \
                      minute {minute} is unreadable",
-                    finer.table
+                    family.table(finer)
                 );
                 if start + width <= expiring {
                     continue;
@@ -760,7 +869,11 @@ fn fill(
             }
         }
         let mut waits = Waits::default();
-        for row in from_waits.range(start..start + width)? {
+        let finer_waits = match &from_waits {
+            Some(w) => Some(w.range(start..start + width)?),
+            None => None,
+        };
+        for row in finer_waits.into_iter().flatten() {
             let (minute, row) = row?;
             let Some(w) = Waits::decode(row.value()) else {
                 eprintln!(
@@ -778,7 +891,9 @@ fn fill(
         for (node, parts) in sums {
             to.insert((start, node), Bucket::encode_parts(&parts).as_slice())?;
         }
-        if !waits.is_empty() {
+        if let Some(to_waits) = to_waits.as_mut()
+            && !waits.is_empty()
+        {
             to_waits.insert(start, waits.encode().as_slice())?;
         }
         start += width;

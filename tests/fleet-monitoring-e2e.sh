@@ -12,23 +12,40 @@
 # 6. The Fleet dashboard charts both nodes over 24h and ranks them, and switches between its
 #    Compute and Storage views over the same range. Its Hub view shows the hub's health over
 #    the last hour and, from its usage history, 24h.
-# 7. The Fleet dashboard shows waits by lane when no node can take a request.
+# 7. The Fleet dashboard shows waits by lane when no node can take a request. The Relays view
+#    charts relay load and waiting requests over 1h and 24h. Its live tiles count the runner
+#    whose token GitLab refused.
 # 8. A CI job run on the host's node is listed under the page's job sizing once it ends.
 # 9. A key of scope metrics scrapes both nodes' metrics, the relay's host, the placement waits
 #    and the hub's own health; others may not. The Fleet dashboard offers the Grafana dashboard.
 # 10. Prometheus evaluates the downloaded dashboard's pool and node variables and every panel
 #     query for all nodes, one pool and one node. Relay queries use the enrolled relay's ID.
 #
+# Set VK_TESTKIT to an existing vk-testkit binary for the fake GitLab. By default the test
+# builds it with `./dev.sh build -p vk-testkit`.
+#
 # Run:  VK=./dist/vk tests/fleet-monitoring-e2e.sh
 # Needs: `vk` with an embedded kernel and agent, `vk-hub` and `vk-gitlab` beside it, nested KVM,
 # openssl, curl, jq, and a registry to pull alpine and prom/prometheus; promtool, if on PATH,
 # checks the metrics.
 set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
 HUB_UI=1
 FLEET_PROMETHEUS=1
 . "$(dirname "$0")/fleet/lib.sh"
 command -v curl >/dev/null || { echo "need curl, for the hub's web UI"; exit 2; }
 command -v jq >/dev/null || { echo "need jq, for the Grafana dashboard's queries"; exit 2; }
+# Build the helper after the fleet library checks the host prerequisites.
+if [ -z "${VK_TESTKIT:-}" ]; then
+  # CI supplies VK as an artifact path; dev.sh locates vk through PATH.
+  bin=$(mktemp -d)
+  ln -s "$VK" "$bin/vk"
+  PATH="$bin:$PATH" "$here/dev.sh" build -p vk-testkit ||
+    { rm -rf "$bin"; fail "building vk-testkit (./dev.sh build -p vk-testkit)"; }
+  rm -rf "$bin"
+  VK_TESTKIT=$here/target/x86_64-unknown-linux-musl/debug/vk-testkit
+fi
+[ -x "$VK_TESTKIT" ] || fail "no vk-testkit at $VK_TESTKIT"
 
 echo "== boot a hub, a node service and a node on this host =="
 fleet_up n1
@@ -39,10 +56,18 @@ kvm=$(node_id kvm)
 wait_for 60 node_is "$n1" connected || fail "n1 did not connect"
 wait_for 60 node_is "$kvm" connected || fail "the host's node did not connect"
 hub nodes
-# The relay reports to the hub even when GitLab is unreachable.
-fleet_relay http://127.0.0.1:9
+# Approve the relay's GitLab and map its runner to an empty pool so requests wait on the hub.
+fleet_fake_gitlab "$VK_TESTKIT"
+fleet_relay "$GITLAB_URL"
 relay_up() { hub relays | grep "^$RELAY_ID .*connected" >/dev/null; }
 wait_for 60 relay_up || { hub relays; fail "the relay did not connect"; }
+hub gitlabs add e2e "$GITLAB_URL" >/dev/null || fail "could not approve the relay's GitLab"
+digest=$(hub capacity-policy show 2>&1 >/dev/null | sed -n 's/^Policy digest: //p')
+"$VK" exec "$RUN" -- sh -c "printf '%s' '{\"version\": 2, \"lanes\": [
+  {\"runner\": {\"gitlab\": \"e2e\", \"id\": 7}, \"pools\": [\"e2e-relay\"]},
+  {\"default\": true}]}' >/tmp/policy.json"
+hub capacity-policy set /tmp/policy.json --expected "$digest" >/dev/null ||
+  fail "could not map the relay's runner to a lane"
 
 # `<n>s ago`, in seconds; anything coarser is minutes or more.
 seen_secs() {
@@ -230,6 +255,37 @@ wait_for 30 waited || {
   fail "the Fleet dashboard does not show the request's wait"
 }
 hub_ui /dashboard | grep -o '<h3>Waiting by lane</h3>.*' | sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
+
+echo "== the Fleet dashboard's Relays view shows the relay's load and its waits =="
+# relays_viewed <range>: the Relays view's tiles and the relay's charts over <range>.
+relays_viewed() {
+  local page p
+  local here="/dashboard?view=relays&amp;range=$1"
+  [ "$1" != 1h ] || here=/dashboard?view=relays
+  page=$(hub_ui "/dashboard?view=relays&range=$1") || return 1
+  grep -q '<span class="k">Longest wait on the hub</span><span class="v">[0-9]* \(s\|min\)</span><span class="s">[^:]*: [12] job requests\? and 0 queued jobs waiting' <<<"$page" ||
+    return 1
+  for p in "<a href=\"$here\" aria-current=\"page\">Relays</a>" \
+    '<span class="k">Relays reporting</span><span class="v">1 / 1</span>' \
+    '<span class="k">Unsettled jobs</span><span class="v">0 of 3</span>' \
+    '<span class="k">Open job requests</span><span class="v">0 of 4</span>' \
+    '<span class="k">Runners unhealthy or refused</span><span class="v">1</span><span class="s">0 unhealthy, 1 with a token GitLab refuses' \
+    "<h3><a href=\"/relay/$RELAY_ID\">" '<figcaption>Unsettled jobs</figcaption>' 'concurrent <b>3</b>' \
+    '<figcaption>Open job requests</figcaption>' 'request concurrency <b>4</b>' \
+    '<figcaption>Waiting on the hub</figcaption>' '<figcaption>Longest wait on the hub (s)</figcaption>'; do
+    grep -qF -- "$p" <<<"$page" || return 1
+  done
+  grep -q 'job requests <b>[1-9]' <<<"$page"
+}
+for range in 1h 24h; do
+  wait_for 150 relays_viewed "$range" || {
+    hub_ui "/dashboard?view=relays&range=$range" | grep -o '<span class="[kvs]">[^<]*\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
+    hub relays show "$RELAY_ID" || true
+    fail "the Relays view over $range does not show the relay's load"
+  }
+done
+hub_ui "/dashboard?view=relays" | grep -o '<span class="[kvs]">[^<]*' | sed 's/<span class="[kvs]">//' |
+  paste - - - | sed 's/^/relays: /'
 
 echo "== a CI job run on the host's node is listed under job sizing once it ends =="
 # Journaled as the node journals a placed job, and run by its driver as the node runs it.
