@@ -141,6 +141,76 @@ pub(super) fn command_range(id: &str) -> (String, String) {
     (format!("{id}/"), format!("{id}0"))
 }
 
+/// Issue and audit a relay command in `txn`. See [`Db::issue_relay_command_with_lane`].
+pub(super) fn insert_relay_command(
+    txn: &redb::WriteTransaction,
+    id: &str,
+    op: Operation,
+    lane: Option<&Lane>,
+    ttl: Duration,
+    actor: &str,
+    now: u64,
+) -> Result<Command> {
+    if lane.is_some() && !matches!(op, Operation::AddRunner { .. }) {
+        bail!("only a runner added carries a lane");
+    }
+    let lane = lane.map(serde_json::to_value).transpose()?;
+    let Some(relay) = txn
+        .open_table(RELAYS)?
+        .get(id)?
+        .map(|g| decode::<RelayRow>(g.value()))
+        .transpose()?
+    else {
+        return Err(NotEnrolled(id.to_string()).into());
+    };
+    let command = Command {
+        id: crate::random_hex(vk_hub_proto::ID_BYTES)?,
+        expires_at: now.saturating_add(ttl.as_secs()),
+        op: op.without_token(),
+    };
+    {
+        let mut table = txn.open_table(RELAY_COMMANDS)?;
+        let (start, end) = command_range(id);
+        table.retain_in(start.as_str()..end.as_str(), |_, value| {
+            decode::<RelayCommandRow>(value).map_or(true, |r| !r.settled_before(now, COMMAND_KEEP))
+        })?;
+        let mut seq = 0;
+        for entry in table.range(start.as_str()..end.as_str())? {
+            let row = decode::<RelayCommandRow>(entry?.1.value())?;
+            seq = seq.max(row.seq.saturating_add(1));
+            if matches!(command.op, Operation::Update { .. })
+                && row.updating(relay.report.as_ref(), now)
+            {
+                bail!(
+                    "relay {id} has an update in progress (command {}); wait for it to end",
+                    row.command.id
+                );
+            }
+            if let Some(why) = row.blocks(&command.op, now) {
+                bail!("{why}");
+            }
+        }
+        let row = RelayCommandRow {
+            command: command.clone(),
+            issued_at: now,
+            seq,
+            outcome: None,
+            outcome_at: None,
+            runner_id: None,
+            lane,
+        };
+        let key = format!("{id}/{}", command.id);
+        table.insert(key.as_str(), encode(&row)?.as_slice())?;
+    }
+    let event = format!(
+        "{actor} issued {} to relay {id} (command {})",
+        relay_operation_name(&command.op),
+        command.id
+    );
+    append_audit(txn, Some(id), actor, &event, now)?;
+    Ok(command)
+}
+
 /// A short name for an operation, for the audit log and listings.
 pub fn relay_operation_name(op: &Operation) -> String {
     match op {
@@ -183,65 +253,8 @@ impl Db {
         now: u64,
         issued: impl FnOnce(&Command),
     ) -> Result<Command> {
-        if lane.is_some() && !matches!(op, Operation::AddRunner { .. }) {
-            bail!("only a runner added carries a lane");
-        }
-        let lane = lane.map(serde_json::to_value).transpose()?;
         let txn = self.db.begin_write().context("starting a write")?;
-        let Some(relay) = txn
-            .open_table(RELAYS)?
-            .get(id)?
-            .map(|g| decode::<RelayRow>(g.value()))
-            .transpose()?
-        else {
-            return Err(NotEnrolled(id.to_string()).into());
-        };
-        let command = Command {
-            id: crate::random_hex(vk_hub_proto::ID_BYTES)?,
-            expires_at: now.saturating_add(ttl.as_secs()),
-            op: op.without_token(),
-        };
-        {
-            let mut table = txn.open_table(RELAY_COMMANDS)?;
-            let (start, end) = command_range(id);
-            table.retain_in(start.as_str()..end.as_str(), |_, value| {
-                decode::<RelayCommandRow>(value)
-                    .map_or(true, |r| !r.settled_before(now, COMMAND_KEEP))
-            })?;
-            let mut seq = 0;
-            for entry in table.range(start.as_str()..end.as_str())? {
-                let row = decode::<RelayCommandRow>(entry?.1.value())?;
-                seq = seq.max(row.seq.saturating_add(1));
-                if matches!(command.op, Operation::Update { .. })
-                    && row.updating(relay.report.as_ref(), now)
-                {
-                    bail!(
-                        "relay {id} has an update in progress (command {}); wait for it to end",
-                        row.command.id
-                    );
-                }
-                if let Some(why) = row.blocks(&command.op, now) {
-                    bail!("{why}");
-                }
-            }
-            let row = RelayCommandRow {
-                command: command.clone(),
-                issued_at: now,
-                seq,
-                outcome: None,
-                outcome_at: None,
-                runner_id: None,
-                lane,
-            };
-            let key = format!("{id}/{}", command.id);
-            table.insert(key.as_str(), encode(&row)?.as_slice())?;
-        }
-        let event = format!(
-            "{actor} issued {} to relay {id} (command {})",
-            relay_operation_name(&command.op),
-            command.id
-        );
-        append_audit(&txn, Some(id), actor, &event, now)?;
+        let command = insert_relay_command(&txn, id, op, lane, ttl, actor, now)?;
         issued(&command);
         txn.commit().context("issuing a command")?;
         Ok(command)

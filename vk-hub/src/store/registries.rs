@@ -299,6 +299,72 @@ fn command_range(id: &str) -> (String, String) {
     (format!("{id}/"), format!("{id}0"))
 }
 
+/// [`Db::issue_registry_command`] inside `txn`.
+pub(super) fn insert_registry_command(
+    txn: &redb::WriteTransaction,
+    id: &str,
+    op: Operation,
+    ttl: Duration,
+    actor: &str,
+    now: u64,
+) -> Result<Command> {
+    let Some(registry) = txn
+        .open_table(REGISTRIES)?
+        .get(id)?
+        .map(|g| decode::<RegistryRow>(g.value()))
+        .transpose()?
+    else {
+        return Err(NotEnrolled(id.to_string()).into());
+    };
+    let command = Command {
+        id: crate::random_hex(vk_hub_proto::ID_BYTES)?,
+        expires_at: now.saturating_add(ttl.as_secs()),
+        op,
+    };
+    {
+        let (start, end) = command_range(id);
+        let mut seq = 0;
+        for table in [REGISTRY_COMMANDS, REGISTRY_DELETES] {
+            let mut table = txn.open_table(table)?;
+            table.retain_in(start.as_str()..end.as_str(), |_, value| {
+                decode::<RegistryCommandRow>(value)
+                    .map_or(true, |r| !r.settled_before(now, COMMAND_KEEP))
+            })?;
+            for entry in table.range(start.as_str()..end.as_str())? {
+                let row = decode::<RegistryCommandRow>(entry?.1.value())?;
+                seq = seq.max(row.seq.saturating_add(1));
+                if matches!(command.op, Operation::Update { .. })
+                    && row.updating(registry.report.as_ref(), now)
+                {
+                    bail!(
+                        "registry {id} has an update in progress (command {}); wait for it \
+                         to end",
+                        row.command.id
+                    );
+                }
+            }
+        }
+        let row = RegistryCommandRow {
+            command: command.clone(),
+            issued_at: now,
+            seq,
+            outcome: None,
+            outcome_at: None,
+            deleted: None,
+        };
+        let key = format!("{id}/{}", command.id);
+        txn.open_table(commands_table(&command.op))?
+            .insert(key.as_str(), encode(&row)?.as_slice())?;
+    }
+    let event = format!(
+        "{actor} issued {} to registry {id} (command {})",
+        operation_name(&command.op),
+        command.id
+    );
+    append_audit(txn, Some(id), actor, &event, now)?;
+    Ok(command)
+}
+
 /// A short name for an operation, for the audit log and listings.
 pub fn operation_name(op: &Operation) -> String {
     match op {
@@ -812,60 +878,7 @@ impl Db {
         now: u64,
     ) -> Result<Command> {
         let txn = self.db.begin_write().context("starting a write")?;
-        let Some(registry) = txn
-            .open_table(REGISTRIES)?
-            .get(id)?
-            .map(|g| decode::<RegistryRow>(g.value()))
-            .transpose()?
-        else {
-            return Err(NotEnrolled(id.to_string()).into());
-        };
-        let command = Command {
-            id: crate::random_hex(vk_hub_proto::ID_BYTES)?,
-            expires_at: now.saturating_add(ttl.as_secs()),
-            op,
-        };
-        {
-            let (start, end) = command_range(id);
-            let mut seq = 0;
-            for table in [REGISTRY_COMMANDS, REGISTRY_DELETES] {
-                let mut table = txn.open_table(table)?;
-                table.retain_in(start.as_str()..end.as_str(), |_, value| {
-                    decode::<RegistryCommandRow>(value)
-                        .map_or(true, |r| !r.settled_before(now, COMMAND_KEEP))
-                })?;
-                for entry in table.range(start.as_str()..end.as_str())? {
-                    let row = decode::<RegistryCommandRow>(entry?.1.value())?;
-                    seq = seq.max(row.seq.saturating_add(1));
-                    if matches!(command.op, Operation::Update { .. })
-                        && row.updating(registry.report.as_ref(), now)
-                    {
-                        bail!(
-                            "registry {id} has an update in progress (command {}); wait for it \
-                             to end",
-                            row.command.id
-                        );
-                    }
-                }
-            }
-            let row = RegistryCommandRow {
-                command: command.clone(),
-                issued_at: now,
-                seq,
-                outcome: None,
-                outcome_at: None,
-                deleted: None,
-            };
-            let key = format!("{id}/{}", command.id);
-            txn.open_table(commands_table(&command.op))?
-                .insert(key.as_str(), encode(&row)?.as_slice())?;
-        }
-        let event = format!(
-            "{actor} issued {} to registry {id} (command {})",
-            operation_name(&command.op),
-            command.id
-        );
-        append_audit(&txn, Some(id), actor, &event, now)?;
+        let command = insert_registry_command(&txn, id, op, ttl, actor, now)?;
         txn.commit().context("issuing a command")?;
         Ok(command)
     }
