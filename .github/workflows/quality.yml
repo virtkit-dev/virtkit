@@ -23,8 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Build toolchain image
-        run: docker build -t virtkit-build -f .devcontainer/Dockerfile .devcontainer
+      - name: Build the toolchain image
+        uses: ./.github/actions/build-image
 
       - name: rustfmt
         run: |
@@ -46,22 +46,37 @@ jobs:
             virtkit-build \
             cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # Run tests in parallel with lint and audit. CI builds wait for all three.
+  # In CI, quality runs alongside the build. Fleet end-to-end tests wait for both.
+  # `rest` covers new workspace crates automatically.
   test:
+    name: test (${{ matrix.group }})
     runs-on: ubuntu-26.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: hub
+            packages: -p vk-hub -p vk-hub-proto -p vk-peer -p vk-oidc
+          - group: peers
+            packages: -p vk-registry -p vk-gitlab -p vk-node -p vk-image
+          - group: rest
+            packages: >-
+              --workspace --exclude vk-hub --exclude vk-hub-proto --exclude vk-peer
+              --exclude vk-oidc --exclude vk-registry --exclude vk-gitlab --exclude vk-node
+              --exclude vk-image
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Build toolchain image
-        run: docker build -t virtkit-build -f .devcontainer/Dockerfile .devcontainer
+      - name: Build the toolchain image
+        uses: ./.github/actions/build-image
 
-      # Run the workspace suite as ./dev.sh test does locally. The image includes
+      # Run this group's tests as ./dev.sh test does locally. The image includes
       # qemu-img/qemu-io/e2fsck so qcow2 and ext4 cross-checks run. Coverage excludes
       # #[ignore]d tests and checks requiring root (the container uses the host uid).
-      # The built vk itself is attested by build.sh --bootstrap-check on release.
+      # The built vk itself is attested on release by the per-binary rebuild jobs.
       #
-      # Tests compile the workspace, so use the same writable cargo home as build.sh
+      # Tests compile their crates, so use the same writable cargo home as build.sh
       # and clippy. --locked prevents changes to the committed Cargo.lock. --init gives
       # the container a PID 1 that reaps orphans, as the dev VM and any normal system
       # do; without it cargo is PID 1 and adopted zombies pile up for the whole run.
@@ -73,7 +88,7 @@ jobs:
             -e CARGO_TARGET_DIR=/work/target \
             -v "$PWD":/work -w /work \
             virtkit-build \
-            cargo test --workspace --locked
+            cargo test ${{ matrix.packages }} --locked
 
   # third_party/libkrun is a separate Cargo workspace, outside the jobs above.
   # Lint with its default features and vk's; test with vk's. Read vk's features
@@ -88,8 +103,8 @@ jobs:
       - name: Enable KVM for the runner user
         uses: ./.github/actions/enable-kvm
 
-      - name: Build toolchain image
-        run: docker build -t virtkit-build -f .devcontainer/Dockerfile .devcontainer
+      - name: Build the toolchain image
+        uses: ./.github/actions/build-image
 
       - name: vk's libkrun features
         run: |
@@ -164,8 +179,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Build toolchain image
-        run: docker build -t virtkit-build -f .devcontainer/Dockerfile .devcontainer
+      - name: Build the toolchain image
+        uses: ./.github/actions/build-image
 
       # audit.sh runs cargo audit (baked into the image) and reads .cargo/audit.toml.
       # --deny warnings fails the job on any advisory. Invoked via `sh`: audit.sh is

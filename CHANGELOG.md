@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The release gate finishes sooner: its checks reuse the cached build image, the unit tests
+  run as parallel jobs and the end-to-end suites share one build of their test helper.
+
 ## [0.122.1] - 2026-11-30
 
 ### Changed
