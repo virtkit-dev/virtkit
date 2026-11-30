@@ -18,6 +18,14 @@
   --bad-soft: #fbe9e7;
   --busy: #1d4fb8;
   --busy-soft: #e5edfc;
+  /* Chart series, in a fixed order; status colours stay for problems. */
+  --c1: #257de0;
+  --c2: #6a4ce2;
+  --c3: #00a383;
+  --c4: #d9558a;
+  --c5: #e0631f;
+  --c6: #8a6d3b;
+  --cref: #7d8790;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --radius: 8px;
   --s1: 0.25rem;
@@ -46,6 +54,13 @@
     --bad-soft: #351a18;
     --busy: #8ab4f8;
     --busy-soft: #18253b;
+    --c1: #4f9bf0;
+    --c2: #9887ef;
+    --c3: #1fc29e;
+    --c4: #e86b9d;
+    --c5: #f08040;
+    --c6: #b8986a;
+    --cref: #8d97a1;
   }
 }
 
@@ -691,25 +706,30 @@ figure.chart figcaption { font-weight: 600; margin: 0 0 var(--s1); }
 figure.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
 figure.chart .axis line { stroke: var(--line); stroke-width: 1; }
 figure.chart .axis text { fill: var(--muted); font-size: 11px; }
-figure.chart path { fill: none; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
-figure.chart path.ref { stroke-dasharray: 5 4; stroke-width: 1.25; }
-figure.chart path.peak { stroke-width: 1; opacity: 0.5; }
-ul.legend i.peak { opacity: 0.5; }
-.chart .s1 { stroke: var(--accent); background: var(--accent); }
-.chart .s2 { stroke: var(--warn); background: var(--warn); }
-.chart .s3 { stroke: var(--bad); background: var(--bad); }
-.chart .s4 { stroke: var(--muted); background: var(--muted); }
-.chart .s5 { stroke: var(--ok); background: var(--ok); }
-figure.chart path.area { stroke: none; }
-.chart .w1 { fill: var(--bad); background: var(--bad); }
-.chart .w2 { fill: var(--warn); background: var(--warn); }
-.chart .w3 { fill: var(--accent); background: var(--accent); }
-.chart .w4 { fill: var(--muted); background: var(--muted); }
-.chart .w5 { fill: var(--ok); background: var(--ok); }
-.chart .w6 { fill: var(--busy); background: var(--busy); opacity: 0.45; }
-.chart .w7 { fill: var(--line); background: var(--line); }
+figure.chart path { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+/* Peak series use the same hue as their mean. Reference lines mark capacities and limits. */
+figure.chart path.peak { stroke-width: 1.75; stroke-dasharray: 0.1 4; }
+figure.chart path.ref { stroke: var(--cref); stroke-dasharray: 6 4; stroke-width: 1.25; }
+figure.chart path.above { stroke-dasharray: none; }
+.chart .s1 { --c: var(--c1); }
+.chart .s2 { --c: var(--c2); }
+.chart .s3 { --c: var(--c3); }
+.chart .s4 { --c: var(--c4); }
+.chart .s5 { --c: var(--c5); }
+.chart .s6 { --c: var(--c6); }
+.chart .s7, .chart .ref { --c: var(--cref); }
+.chart .warn { --c: var(--warn); }
+.chart .bad { --c: var(--bad); }
+figure.chart path.area { stroke: none; fill: var(--c); }
+figure.chart rect.hit { fill: transparent; }
+figure.chart rect.hit:hover { fill: var(--line); fill-opacity: 0.5; }
+figure.chart .empty { margin: var(--s4) 0; }
 ul.legend { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); list-style: none; margin: var(--s1) 0 0; padding: 0; color: var(--muted); font-size: 0.9em; }
-ul.legend i { display: inline-block; width: 0.9em; height: 0.25em; margin-right: var(--s1); vertical-align: middle; border-radius: 1px; }
+ul.legend i { display: inline-block; width: 1.2em; height: 0; margin-right: var(--s1); vertical-align: middle; border-top: 3px solid var(--c); }
+ul.legend i.area { height: 0.7em; border: none; background: var(--c); border-radius: 2px; }
+ul.legend i.peak { border-top-style: dotted; }
+ul.legend i.ref { border-top: 2px dashed var(--cref); }
+ul.legend li.at { color: var(--muted); }
 ul.legend b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
 figure.chart p.sub { margin: var(--s1) 0 0; font-size: 0.9em; }
 

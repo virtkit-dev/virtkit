@@ -121,7 +121,7 @@ charted() {
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
-charts=('<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (GiB)</figcaption>'
+charts=('<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory ('
   'in use <b>' '<figcaption>Network ' 'received <b>' '<path class="s1" d="M')
 for id in "$kvm" "$n1"; do
   extra=()
@@ -139,7 +139,7 @@ echo "== the hub's page charts its own host =="
 hub_charted() {
   local page p
   page=$(hub_ui /hub) || return 1
-  for p in '<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (GiB)</figcaption>' 'in use <b>'; do
+  for p in '<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (' 'in use <b>'; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
@@ -150,7 +150,7 @@ wait_for 60 hub_charted || {
 hub_ui /hub | grep -o '<figcaption>[^<]*</figcaption>' | sed 's/^/hub: /'
 
 echo "== a GitLab relay's page charts its host =="
-relay_charts=('<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (GiB)</figcaption>' 'in use <b>')
+relay_charts=('<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (' 'in use <b>')
 # The relay samples only device-backed NICs on the test host.
 if compgen -G '/sys/class/net/*/device' >/dev/null; then
   relay_charts+=('<figcaption>Network ' 'received <b>')

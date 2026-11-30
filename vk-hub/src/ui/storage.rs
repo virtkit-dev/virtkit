@@ -12,7 +12,7 @@ use hyper::{Response, StatusCode};
 use vk_hub_proto::registry::GcRun;
 
 use super::html::Html;
-use super::usage::{Line, Plot, Range, Reach, Scale, Unit, bytes_text, bytes_unit, value_text};
+use super::usage::{Chart, Line, Plot, Range, Reach, Scale, Unit, bytes_text, value_text};
 use super::utilization::Board;
 use super::{Auth, Body, Ui, blocking, decode_form, field, page};
 use crate::history::Stores;
@@ -749,11 +749,6 @@ fn gc_chart(h: &mut Html, v: &View, runs: &[GcRun]) {
         failed: t.failed + g.failed,
         bytes_freed: t.bytes_freed.saturating_add(g.bytes_freed),
     });
-    let most = (points.iter().flatten())
-        .map(|g| g.bytes_freed)
-        .max()
-        .unwrap_or(0);
-    let (per, unit) = bytes_unit(most as f64);
     // Each bar sums one point. The legend shows the latest point with a gc run.
     let spans: Vec<Option<(u32, u32)>> = (0..points.len())
         .map(|i| {
@@ -763,28 +758,25 @@ fn gc_chart(h: &mut Html, v: &View, runs: &[GcRun]) {
         .collect();
     let mut plot = Plot::points(v.range, v.now, v.first, v.width, &spans);
     plot.latest = points.iter().rposition(Option::is_some);
-    let note = match total.runs {
-        0 => format!(
-            "No gc run reported in the {}.",
-            v.range.heading().to_lowercase()
-        ),
-        runs => format!(
-            "{}, {} failed; {} freed.",
-            plural(runs, "gc run"),
-            total.failed,
-            bytes_text(total.bytes_freed as f64)
-        ),
+    let said = |g: &Gc| {
+        format!(
+            "{} · {} failed · {} reclaimed",
+            plural(g.runs, "run"),
+            g.failed,
+            bytes_text(g.bytes_freed as f64)
+        )
     };
+    let note = (total.runs > 0).then(|| said(&total));
+    let details: Vec<Option<String>> = points.iter().map(|p| p.as_ref().map(said)).collect();
     let indices: Vec<usize> = (0..points.len()).collect();
-    plot.stacked(
-        h,
-        "Freed by gc",
-        unit,
-        &[Line::from("freed", "w5", &indices, |&i| {
-            points[i].map(|g| g.bytes_freed as f64 / per)
-        })],
-        Some(&note),
-    );
+    let layers = [Line::from("freed", "s3", &indices, |&i| {
+        points[i].map(|g| g.bytes_freed as f64)
+    })];
+    let chart = Chart::new("Freed by gc", Scale::Fit, Unit::Bytes, &layers)
+        .note(note.as_deref())
+        .empty("No garbage collection reported in this range.")
+        .details(&details);
+    plot.stacked(h, &chart);
 }
 
 #[cfg(test)]

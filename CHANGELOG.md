@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Usage and dashboard charts show fractional counts such as 0.4, use whole-number count
+  ticks and plot percentages from 0 to 100 %. Solid averages, dotted peak lines and dashed
+  grey reference lines match their legends. Red and amber mark problems. Empty charts
+  display a message.
+
 ## [0.123.0] - 2026-11-30
 
 ### Added

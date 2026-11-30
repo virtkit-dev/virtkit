@@ -3782,7 +3782,7 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
         "most open <b>5</b>",
         "At the peak, 5 of 10 allowed connections were open (50 %).",
         "<figcaption>Freed by gc (MiB)</figcaption>",
-        "1 gc run, 0 failed; 512 MiB freed.",
+        "1 run · 0 failed · 512 MiB reclaimed",
         "freed <b>512 MiB</b>",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);
@@ -3930,7 +3930,7 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
          <span class=\"s\">20 placed · 1 timed out</span>",
         "<figcaption>Placement waits per 3 min (job-min)</figcaption>",
         "<figcaption>Waiting to be placed</figcaption>",
-        "<path class=\"area w1\"",
+        "<path class=\"area s1\"",
         "insufficient free memory <b>",
         "waiting its turn <b>",
         "<h3>Waiting by lane</h3>",

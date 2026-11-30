@@ -647,7 +647,7 @@ fn charts(h: &mut Html, v: &View) {
         h,
         "Usage history writer lag, peak",
         Scale::AtLeast(1.0),
-        Unit::Of("s"),
+        Unit::Seconds,
         &[Line::from("peak", "s1", &points, |b| {
             Some(health(b)?.most_lag_ms as f64 / 1000.0)
         })],

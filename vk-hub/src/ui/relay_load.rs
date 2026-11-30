@@ -518,7 +518,7 @@ fn relay(h: &mut Html, v: &View, i: usize) {
         h,
         "Longest wait on the hub",
         Scale::AtLeast(1.0),
-        Unit::Of("s"),
+        Unit::Seconds,
         &[Line::from("longest", "s1 peak", &points, |b| {
             load(b).map(|l| l.most_wait_secs as f64)
         })],

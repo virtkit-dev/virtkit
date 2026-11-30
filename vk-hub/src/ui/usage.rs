@@ -166,7 +166,7 @@ pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instan
         None,
     );
 
-    let gib = |mib: u64| mib as f64 / 1024.0;
+    let gib = |mib: u64| mib as f64 * (1u64 << 20) as f64;
     let total = |s: &Sample| s.mem_total_mib.or(host.mem_total_mib);
     let most = samples.iter().filter_map(|s| total(s)).max();
     let held = match most {
@@ -192,7 +192,7 @@ pub(super) fn section(h: &mut Html, samples: &[Sample], host: &Host, now: Instan
         h,
         "Memory",
         most.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t))),
-        Unit::GiB,
+        Unit::Bytes,
         &lines,
         None,
     );
@@ -611,7 +611,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
         p95.flatten().as_deref(),
     );
 
-    let gib = |mib: f64| mib / 1024.0;
+    let gib = |mib: f64| mib * (1u64 << 20) as f64;
     let total = latest(&|b| b.mem_total_mib).or(host.mem_total_mib);
     let mut lines = vec![
         Line::from("in use", "s1", &points, |b| {
@@ -641,7 +641,7 @@ pub(super) fn history_section(h: &mut Html, span: &Span, host: &Host) {
         h,
         "Memory",
         total.map_or(Scale::Fit, |t| Scale::AtLeast(gib(t as f64))),
-        Unit::GiB,
+        Unit::Bytes,
         &lines,
         None,
     );
@@ -856,7 +856,8 @@ pub(super) struct Plot {
 /// One line of a chart: its value at each sample, where it has one.
 pub(super) struct Line {
     label: &'static str,
-    /// Its classes in `ui.css`.
+    /// Its classes in `ui.css`: a series colour `s1`…`s7`, or `warn` or `bad` for a problem;
+    /// `peak` for an extreme, drawn dotted; `ref` for a capacity or limit, drawn dashed grey.
     class: &'static str,
     values: Vec<Option<f64>>,
     /// Whether each value is only a bound the true one lies above.
@@ -916,18 +917,25 @@ impl Line {
     ) -> Line {
         Line::from(label, class, samples, |s| value(s))
     }
+
+    fn any(&self) -> bool {
+        self.values.iter().any(Option::is_some)
+    }
 }
 
 /// What a chart's values are, and so how they read.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Unit {
+    /// A share in percent, on an axis from 0 to 100 %.
     Percent,
-    GiB,
     /// Bytes per second, read in the power of 1024 that suits the chart's highest value.
     BytesPerS,
     /// Bytes in binary units chosen from the largest non-reference value.
     Bytes,
+    /// Whole-number ticks and fractional means in the legend.
     Count,
+    /// A duration in seconds, read in seconds, minutes or hours.
+    Seconds,
     /// Unscaled values in this unit, formatted with [`significant`].
     Of(&'static str),
 }
@@ -940,6 +948,60 @@ pub(super) enum Scale {
     AtLeast(f64),
     /// To the highest value, rounded up.
     Fit,
+}
+
+impl Scale {
+    /// This scale on an axis read in units of `per`.
+    fn per(self, per: f64) -> Scale {
+        match self {
+            Scale::AtLeast(least) => Scale::AtLeast(least / per),
+            s => s,
+        }
+    }
+}
+
+/// Default message for a chart with no measured values.
+pub(super) const NOTHING: &str = "Nothing measured in this range.";
+
+/// Series, axis and annotations for a [`Plot`].
+pub(super) struct Chart<'a> {
+    title: &'a str,
+    scale: Scale,
+    unit: Unit,
+    lines: &'a [Line],
+    note: Option<&'a str>,
+    /// Replaces the plot when every series is empty.
+    empty: &'a str,
+    /// Optional hover text for each point.
+    details: &'a [Option<String>],
+}
+
+impl<'a> Chart<'a> {
+    pub(super) fn new(title: &'a str, scale: Scale, unit: Unit, lines: &'a [Line]) -> Self {
+        Chart {
+            title,
+            scale,
+            unit,
+            lines,
+            note: None,
+            empty: NOTHING,
+            details: &[],
+        }
+    }
+
+    /// With `note` under its legend.
+    pub(super) fn note(self, note: Option<&'a str>) -> Self {
+        Chart { note, ..self }
+    }
+
+    /// Override the empty-chart message.
+    pub(super) fn empty(self, empty: &'a str) -> Self {
+        Chart { empty, ..self }
+    }
+
+    pub(super) fn details(self, details: &'a [Option<String>]) -> Self {
+        Chart { details, ..self }
+    }
 }
 
 /// Start and end minutes of a point's measured rows, with unmeasured milliseconds in the
@@ -975,6 +1037,29 @@ impl Reach {
                 ..r
             },
         });
+    }
+}
+
+/// Divisor and axis label for a measured maximum in `unit`.
+fn axis_unit(unit: Unit, measured: f64) -> (f64, &'static str) {
+    match unit {
+        Unit::Percent => (1.0, "%"),
+        Unit::Count => (1.0, ""),
+        Unit::Of(unit) => (1.0, unit),
+        Unit::Seconds => match measured {
+            m if m >= 2.0 * 3600.0 => (3600.0, "h"),
+            m if m >= 120.0 => (60.0, "min"),
+            _ => (1.0, "s"),
+        },
+        Unit::BytesPerS => [
+            (1u64 << 30, "GiB/s"),
+            (1 << 20, "MiB/s"),
+            (1 << 10, "KiB/s"),
+        ]
+        .into_iter()
+        .find(|&(per, _)| measured >= per as f64)
+        .map_or((1.0, "B/s"), |(per, unit)| (per as f64, unit)),
+        Unit::Bytes => bytes_unit(measured),
     }
 }
 
@@ -1047,6 +1132,11 @@ impl Plot {
         lines: &[Line],
         note: Option<&str>,
     ) {
+        self.draw(h, &Chart::new(title, scale, unit, lines).note(note));
+    }
+
+    /// Draw `c` as lines.
+    pub(super) fn draw(&self, h: &mut Html, c: &Chart) {
         let highest_of = |lines: &mut dyn Iterator<Item = &Line>| {
             lines
                 .flat_map(|l| l.values.iter().flatten())
@@ -1054,35 +1144,18 @@ impl Plot {
         };
         // The unit suits what was measured; a reference such as a link's speed only raises
         // the axis.
-        let measured = highest_of(&mut lines.iter().filter(|l| !l.class.contains("ref")));
-        let (per, unit) = match unit {
-            Unit::Percent => (1.0, "%"),
-            Unit::GiB => (1.0, "GiB"),
-            Unit::Count => (1.0, ""),
-            Unit::Of(unit) => (1.0, unit),
-            Unit::BytesPerS => [
-                (1u64 << 30, "GiB/s"),
-                (1 << 20, "MiB/s"),
-                (1 << 10, "KiB/s"),
-            ]
-            .into_iter()
-            .find(|&(per, _)| measured >= per as f64)
-            .map_or((1.0, "B/s"), |(per, unit)| (per as f64, unit)),
-            Unit::Bytes => bytes_unit(measured),
-        };
-        let highest = highest_of(&mut lines.iter()) / per;
-        let title = match unit {
-            "" => title.to_string(),
-            unit => format!("{title} ({unit})"),
-        };
-        let top = match scale {
-            Scale::Fixed(top) => top,
-            Scale::AtLeast(least) => rounded_up(highest.max(least)),
-            Scale::Fit => rounded_up(highest),
-        };
+        let measured = highest_of(&mut c.lines.iter().filter(|l| !l.class.contains("ref")));
+        let (per, unit) = axis_unit(c.unit, measured);
+        let title = titled(c.title, unit);
+        if !c.lines.iter().any(Line::any) {
+            empty(h, &title, c.empty, c.note);
+            return;
+        }
+        let highest = highest_of(&mut c.lines.iter()) / per;
+        let top = self::top(c.scale.per(per), c.unit, highest);
         let y = |v: f64| BOTTOM - (v / per / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
-        self.open(h, &title, top, unit);
-        for line in lines {
+        self.open(h, &title, top, unit, c.unit == Unit::Count);
+        for line in c.lines {
             let d = self.path(line, y);
             if d.is_empty() {
                 continue;
@@ -1111,16 +1184,46 @@ impl Plot {
                     .raw("\"/>");
             }
         }
+        self.hits(h, c.details);
         h.raw("</svg>");
-        self.legend(h, lines, per, unit);
-        if let Some(note) = note {
+        self.legend(h, c.lines, (per, unit), c.unit, "");
+        if let Some(note) = c.note {
             h.raw("<p class=\"sub\">").text(note).raw("</p>");
         }
         h.raw("</figure>");
     }
 
-    /// Open a chart's figure titled `title`, with its axes up to `top` in `unit`.
-    fn open(&self, h: &mut Html, title: &str, top: f64, unit: &str) {
+    /// Half the widest step between points, with a minimum of one SVG unit.
+    fn half(&self) -> f64 {
+        (self.x.windows(2))
+            .map(|w| w[1].0 - w[0].0)
+            .fold(2.0, f64::max)
+            / 2.0
+    }
+
+    /// Add a hover target across each point with details.
+    fn hits(&self, h: &mut Html, details: &[Option<String>]) {
+        let half = self.half();
+        for (&(x, _), detail) in self.x.iter().zip(details) {
+            let Some(detail) = detail else { continue };
+            let from = (x - half).max(LEFT);
+            h.raw("<rect class=\"hit\" x=\"")
+                .text(format!("{from:.1}"))
+                .raw("\" y=\"")
+                .text(TOP)
+                .raw("\" width=\"")
+                .text(format!("{:.1}", (x + half).min(RIGHT) - from))
+                .raw("\" height=\"")
+                .text(BOTTOM - TOP)
+                .raw("\"><title>")
+                .text(detail)
+                .raw("</title></rect>");
+        }
+    }
+
+    /// Open a chart's figure titled `title`, with its axes up to `top` in `unit`, ticks at
+    /// whole numbers only if `whole`.
+    fn open(&self, h: &mut Html, title: &str, top: f64, unit: &str, whole: bool) {
         h.raw("<figure class=\"chart\"><figcaption>")
             .text(title)
             .raw("</figcaption><svg viewBox=\"0 0 ")
@@ -1134,7 +1237,13 @@ impl Plot {
             .raw("\">");
         // Axes: the value at the bottom, middle and top; the range's ticks evenly across.
         h.raw("<g class=\"axis\">");
-        for v in [0.0, top / 2.0, top] {
+        let middle = top / 2.0;
+        let ticks: &[f64] = if whole && middle.fract() != 0.0 {
+            &[0.0, top]
+        } else {
+            &[0.0, middle, top]
+        };
+        for &v in ticks {
             let at = BOTTOM - (v / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
             h.raw("<line x1=\"")
                 .text(LEFT)
@@ -1173,17 +1282,10 @@ impl Plot {
         h.raw("</g>");
     }
 
-    /// A chart of `layers` stacked, each over those before it, each value across its point's
-    /// width, counted in `unit`, with `note` under its legend: where a layer has no value, none
-    /// has.
-    pub(super) fn stacked(
-        &self,
-        h: &mut Html,
-        title: &str,
-        unit: &str,
-        layers: &[Line],
-        note: Option<&str>,
-    ) {
+    /// Draw `c`'s lines as layers stacked, each over those before it, each value across its
+    /// point's width: where a layer has no value, none has.
+    pub(super) fn stacked(&self, h: &mut Html, c: &Chart) {
+        let layers = c.lines;
         // Each layer's top: its value over those before it.
         let mut tops: Vec<Vec<Option<f64>>> = Vec::new();
         for layer in layers {
@@ -1197,18 +1299,16 @@ impl Plot {
             tops.push(top);
         }
         let highest = (tops.last().into_iter().flatten().flatten()).fold(0.0f64, |a, &b| a.max(b));
-        let top = rounded_up(highest);
-        let title = match unit {
-            "" => title.to_string(),
-            unit => format!("{title} ({unit})"),
-        };
-        self.open(h, &title, top, unit);
-        let y = |v: f64| BOTTOM - (v / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
-        // Half a point's width: half the widest step between points.
-        let half = (self.x.windows(2))
-            .map(|w| w[1].0 - w[0].0)
-            .fold(2.0, f64::max)
-            / 2.0;
+        let (per, unit) = axis_unit(c.unit, highest);
+        let title = titled(c.title, unit);
+        if !layers.iter().any(Line::any) {
+            empty(h, &title, c.empty, c.note);
+            return;
+        }
+        let top = self::top(c.scale.per(per), c.unit, highest / per);
+        self.open(h, &title, top, unit, c.unit == Unit::Count);
+        let y = |v: f64| BOTTOM - (v / per / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
+        let half = self.half();
         for (k, layer) in layers.iter().enumerate() {
             let upper = &tops[k];
             let lower = k.checked_sub(1).map(|b| &tops[b]);
@@ -1253,33 +1353,55 @@ impl Plot {
                 .text(d)
                 .raw("\"/>");
         }
+        self.hits(h, c.details);
         h.raw("</svg>");
-        self.legend(h, layers, 1.0, unit);
-        if let Some(note) = note {
+        self.legend(h, layers, (per, unit), c.unit, "area ");
+        if let Some(note) = c.note {
             h.raw("<p class=\"sub\">").text(note).raw("</p>");
         }
         h.raw("</figure>");
     }
 
-    /// The legend of `lines`, each with its latest value in `unit`, `per` of which make one.
-    fn legend(&self, h: &mut Html, lines: &[Line], per: f64, unit: &str) {
+    /// Match each swatch to the chart kind and series style. Show values at the latest
+    /// interval, formatted by unit. Scaled axis values use `per` units per `name`.
+    fn legend(
+        &self,
+        h: &mut Html,
+        lines: &[Line],
+        (per, name): (f64, &str),
+        unit: Unit,
+        kind: &'static str,
+    ) {
         h.raw("<ul class=\"legend\">");
+        let shown = |line: &Line| {
+            let i = self.latest?;
+            line.values.get(i).copied().flatten()
+        };
+        if lines.iter().any(|l| shown(l).is_some()) {
+            h.raw("<li class=\"at\">").raw(match self.range {
+                Range::Hour => "Latest:",
+                _ => "Latest interval:",
+            });
+            h.raw("</li>");
+        }
         for line in lines {
             h.raw("<li><i class=\"")
+                .raw(kind)
                 .raw(line.class)
                 .raw("\"></i>")
                 .raw(line.label);
-            if let Some(i) = self.latest
-                && let Some(Some(v)) = line.values.get(i)
-            {
-                let above = match line.above.get(i) {
+            if let Some(v) = shown(line) {
+                let above = match self.latest.and_then(|i| line.above.get(i)) {
                     Some(true) => "> ",
                     _ => "",
                 };
-                h.raw(" <b>")
-                    .text(above)
-                    .text(value_text(v / per, unit))
-                    .raw("</b>");
+                let text = match unit {
+                    Unit::Seconds => duration_text(v),
+                    Unit::Count => count_text(v),
+                    Unit::Percent => percent_text(v),
+                    _ => value_text(v / per, name),
+                };
+                h.raw(" <b>").text(above).text(text).raw("</b>");
             }
             h.raw("</li>");
         }
@@ -1320,6 +1442,44 @@ impl Plot {
     }
 }
 
+/// A chart's title, with the unit of its axis.
+fn titled(title: &str, unit: &str) -> String {
+    match unit {
+        "" => title.to_string(),
+        unit => format!("{title} ({unit})"),
+    }
+}
+
+/// A chart titled `title` with nothing to plot: `why` in place of its plot, and `note`.
+fn empty(h: &mut Html, title: &str, why: &str, note: Option<&str>) {
+    h.raw("<figure class=\"chart\"><figcaption>")
+        .text(title)
+        .raw("</figcaption><p class=\"empty\">")
+        .text(why)
+        .raw("</p>");
+    if let Some(note) = note {
+        h.raw("<p class=\"sub\">").text(note).raw("</p>");
+    }
+    h.raw("</figure>");
+}
+
+/// The top of an axis on `scale` for values up to `highest` in `unit`: a share's is 100 %, a
+/// count's at least 1.
+fn top(scale: Scale, unit: Unit, highest: f64) -> f64 {
+    if unit == Unit::Percent {
+        return 100.0;
+    }
+    let top = match scale {
+        Scale::Fixed(top) => top,
+        Scale::AtLeast(least) => rounded_up(highest.max(least)),
+        Scale::Fit => rounded_up(highest),
+    };
+    match unit {
+        Unit::Count => top.max(1.0),
+        _ => top,
+    }
+}
+
 /// The smallest of 1, 2 or 5 times a power of ten that is at least `v`; 1 for nothing above 0.
 fn rounded_up(v: f64) -> f64 {
     if v <= 0.0 || !v.is_finite() {
@@ -1342,16 +1502,79 @@ fn axis_value(v: f64, unit: &str) -> String {
     }
 }
 
-/// A legend's value, with its unit.
+/// A legend's value, with its unit: a count as [`count_text`], a share as [`percent_text`].
 pub(super) fn value_text(v: f64, unit: &str) -> String {
-    let n = match unit {
-        "" | "%" => format!("{v:.0}"),
-        _ => significant(v),
-    };
     match unit {
-        "" => n,
-        "%" => format!("{n} %"),
-        _ => format!("{n} {unit}"),
+        "" => count_text(v),
+        "%" => percent_text(v),
+        _ => format!("{} {unit}", significant(v)),
+    }
+}
+
+/// Round to a whole percent, using `<1 %` and `>99 %` near the endpoints.
+pub(super) fn percent_text(v: f64) -> String {
+    match v {
+        v if v <= 0.0 || !v.is_finite() => "0 %".to_string(),
+        v if v < 1.0 => "<1 %".to_string(),
+        v if v > 99.0 && v < 100.0 => ">99 %".to_string(),
+        v => format!("{v:.0} %"),
+    }
+}
+
+/// Group whole counts by thousands. Round fractional counts below 100 in magnitude to one
+/// decimal, with `<0.1` and `>-0.1` for small fractions outside the integer tolerance.
+pub(super) fn count_text(v: f64) -> String {
+    if v == 0.0 || !v.is_finite() {
+        return "0".to_string();
+    }
+    if (v - v.round()).abs() < 1e-9 || v.abs() >= 100.0 {
+        return grouped(v.round());
+    }
+    if v.abs() < 0.1 {
+        return if v > 0.0 { "<0.1" } else { ">-0.1" }.to_string();
+    }
+    format!("{v:.1}")
+}
+
+/// A whole number with its thousands set apart by commas.
+fn grouped(v: f64) -> String {
+    let digits = format!("{:.0}", v.abs());
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if v < 0.0 {
+        out.insert(0, '-');
+    }
+    out
+}
+
+/// A duration of `secs` seconds as people say it: `0 s`, `<1 s`, `8 s`, `1 min 30 s`,
+/// `2 h 15 min`.
+pub(super) fn duration_text(secs: f64) -> String {
+    if secs <= 0.0 || !secs.is_finite() {
+        return "0 s".to_string();
+    }
+    if secs < 1.0 {
+        return "<1 s".to_string();
+    }
+    let s = secs.round() as u64;
+    match s {
+        ..60 => format!("{s} s"),
+        60..3600 => match s % 60 {
+            0 => format!("{} min", s / 60),
+            r => format!("{} min {r} s", s / 60),
+        },
+        _ => {
+            let m = (s + 30) / 60;
+            match m % 60 {
+                0 => format!("{} h", m / 60),
+                r => format!("{} h {r} min", m / 60),
+            }
+        }
     }
 }
 
@@ -1414,6 +1637,49 @@ mod tests {
         assert_eq!(bytes_text(1536.0), "1.5 KiB");
         assert_eq!(bytes_text(-3.0 * (1u64 << 30) as f64), "-3 GiB");
         assert_eq!(bytes_text(2.5 * (1u64 << 40) as f64), "2.5 TiB");
+    }
+
+    #[test]
+    fn values_read_in_their_kind() {
+        assert_eq!(count_text(0.4), "0.4");
+        assert_eq!(count_text(0.04), "<0.1");
+        assert_eq!(count_text(3.0), "3");
+        assert_eq!(count_text(12_345.0), "12,345");
+        assert_eq!(count_text(0.0), "0");
+        assert_eq!(percent_text(0.3), "<1 %");
+        assert_eq!(percent_text(99.6), ">99 %");
+        assert_eq!(percent_text(34.4), "34 %");
+        assert_eq!(percent_text(100.0), "100 %");
+        assert_eq!(duration_text(0.0), "0 s");
+        assert_eq!(duration_text(0.2), "<1 s");
+        assert_eq!(duration_text(8.0), "8 s");
+        assert_eq!(duration_text(90.0), "1 min 30 s");
+        assert_eq!(duration_text(600.0), "10 min");
+        assert_eq!(duration_text(8100.0), "2 h 15 min");
+    }
+
+    #[test]
+    fn axes_suit_what_they_hold() {
+        assert_eq!(top(Scale::AtLeast(10.0), Unit::Percent, 3.0), 100.0);
+        assert_eq!(top(Scale::Fit, Unit::Count, 0.3), 1.0);
+        let plot = Plot {
+            range: Range::Hour,
+            latest: Some(1),
+            x: vec![(LEFT, false), (RIGHT, true)],
+        };
+        let mut h = Html::new();
+        let lines = [Line::from("waiting", "s1", &[0.4, 0.4], |v| Some(*v))];
+        plot.chart(&mut h, "Jobs", Scale::Fit, Unit::Count, &lines, None);
+        let text = h.into_string();
+        assert!(text.contains("waiting <b>0.4</b>"), "{text}");
+        // Ticks at 0 and 1 only: no half a job.
+        assert!(!text.contains(">0.5</text>"), "{text}");
+        let mut h = Html::new();
+        let none = [Line::from("waiting", "s1", &[0.0, 0.0], |_| None)];
+        let chart = Chart::new("Jobs", Scale::Fit, Unit::Count, &none).empty("No jobs.");
+        plot.draw(&mut h, &chart);
+        let text = h.into_string();
+        assert!(text.contains("<p class=\"empty\">No jobs.</p>") && !text.contains("<svg"));
     }
 
     /// Adjacent minutes join when their combined unmeasured time is at most `quiet`.
@@ -1531,6 +1797,29 @@ mod tests {
         };
         assert_eq!((cpu.matches('M').count(), cpu.contains('L')), (2, false));
         assert_eq!((mem.matches('M').count(), mem.contains('L')), (1, true));
+    }
+
+    /// An axis minimum is in the chart's own values, read in whatever unit the axis uses.
+    #[test]
+    fn a_minimum_scales_with_the_axis_unit() {
+        let plot = Plot {
+            x: vec![(LEFT, false), (RIGHT, true)],
+            range: Range::Hour,
+            latest: Some(1),
+        };
+        let gib = (1u64 << 30) as f64;
+        let lines = [Line::from("Used", "s1", &[gib, 2.0 * gib], |v| Some(*v))];
+        let mut h = Html::new();
+        plot.chart(
+            &mut h,
+            "Memory",
+            Scale::AtLeast(5.0 * gib),
+            Unit::Bytes,
+            &lines,
+            None,
+        );
+        let text = h.into_string();
+        assert!(text.contains(">5</text>"), "{text}");
     }
 
     /// A registry that sends store samples but no host counters has no host usage to chart.

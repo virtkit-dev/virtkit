@@ -122,7 +122,7 @@ charted() {
   ui "$UI/registry/$id?tab=usage" >"$WORK/usage.html" &&
     grep -q '<figcaption>CPU, [0-9]* CPUs\? (%)</figcaption>' "$WORK/usage.html" &&
     grep -q 'busy <b>' "$WORK/usage.html" &&
-    grep -q '<figcaption>Memory (GiB)</figcaption>' "$WORK/usage.html" &&
+    grep -q '<figcaption>Memory (' "$WORK/usage.html" &&
     grep -q 'in use <b>' "$WORK/usage.html" &&
     { [ -z "$has_disk" ] || { grep -q "<figcaption>Disk $store_dev, store (" "$WORK/usage.html" &&
       grep -q 'write <b>' "$WORK/usage.html"; }; } &&
@@ -513,7 +513,7 @@ collected() {
     grep -q '<span class="k">Last gc</span><span class="v">\(just now\|[^<]* ago\)</span><span class="s">freed [0-9.]* [KMGT]\?i\?B on ' "$WORK/storage.html" &&
     section "$id" >"$WORK/gc-section.html" &&
     grep -q '<figcaption>Freed by gc ([KMGT]\?i\?B)</figcaption>' "$WORK/gc-section.html" &&
-    grep -q '1 gc run, 0 failed; [0-9.]* [KMGT]\?i\?B freed.' "$WORK/gc-section.html"
+    grep -q '1 run · 0 failed · [0-9.]* [KMGT]\?i\?B reclaimed' "$WORK/gc-section.html"
 }
 wait_for 30 collected || {
   python3 -c 'import html,re,sys; print(html.unescape(re.sub(r"<[^>]+>", " ", sys.stdin.read())))' \

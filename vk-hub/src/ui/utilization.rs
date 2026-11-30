@@ -19,7 +19,7 @@ use hyper::{Request, Response, StatusCode};
 
 use super::fleet::FleetSite;
 use super::html::Html;
-use super::usage::{Line, Plot, Range, STALE, Scale, Unit, significant, value_text};
+use super::usage::{Chart, Line, Plot, Range, STALE, Scale, Unit, significant, value_text};
 use super::{Auth, Body, Ui, actions, blocking, decode_form, field, page};
 use crate::history::fleet::{Fleet, Grid, NodeUse, Sums};
 use crate::history::sizing::{PEAKS, Sizes};
@@ -657,12 +657,12 @@ fn usage(h: &mut Html, v: &View) {
         note,
     );
     waits_chart(h, v, fleet, &wait_plot, &wait_spans);
-    let gib = 1.0 / 1024.0;
+    let gib = (1u64 << 20) as f64;
     plot.chart(
         h,
         "Memory",
         Scale::Fit,
-        Unit::GiB,
+        Unit::Bytes,
         &[
             line("total", "s4", |s| s.mem_total, mem, gib),
             line("committed", "s2", |s| s.mem_committed, jobs, gib),
@@ -882,11 +882,13 @@ fn waits_chart(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Opti
         (false, Some(_)) => Some("Waits of the work its placement or lane assigns to the pool."),
         (false, None) => None,
     };
-    plot.stacked(h, &title, "job-min", &layers, note);
+    let unit = Unit::Of("job-min");
+    let chart = Chart::new(&title, Scale::Fit, unit, &layers).note(note);
+    plot.stacked(h, &chart);
 }
 
 /// Each reason's classes in `ui.css`, in [`Reason::ALL`]'s order.
-const CLASSES: [&str; Reason::ALL.len()] = ["w1", "w2", "w3", "w4", "w5", "w6", "w7"];
+const CLASSES: [&str; Reason::ALL.len()] = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"];
 
 /// The lanes whose queued jobs or runner requests waited, most waited first, each named as
 /// the *Lanes* page names it, leading an operator to its form there, with why its jobs waited
