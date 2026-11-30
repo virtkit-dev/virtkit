@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.123.0] - 2026-11-30
+
 ### Added
 
 - The GitLab relay list links to CPU, memory, state disk and network charts for the same
@@ -6263,7 +6265,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.122.2...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.123.0...HEAD
+[0.123.0]: https://github.com/virtkit-dev/virtkit/compare/v0.122.2...v0.123.0
 [0.122.2]: https://github.com/virtkit-dev/virtkit/compare/v0.122.1...v0.122.2
 [0.122.1]: https://github.com/virtkit-dev/virtkit/compare/v0.122.0...v0.122.1
 [0.122.0]: https://github.com/virtkit-dev/virtkit/compare/v0.121.0...v0.122.0
