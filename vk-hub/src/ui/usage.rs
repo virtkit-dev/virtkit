@@ -158,7 +158,7 @@ pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: In
     let pct = |f: f32| f64::from(f) * 100.0;
     plot.chart(
         h,
-        "Host CPU",
+        "CPU",
         Scale::Fixed(100.0),
         Unit::Percent,
         &[
@@ -204,7 +204,7 @@ pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: In
     plot.chart(
         h,
         if known {
-            "Host memory"
+            "Memory"
         } else {
             "Available host memory"
         },
@@ -253,7 +253,7 @@ pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: In
 
     let names = latest_first(&samples, |s| s.nics.iter().map(|n| &*n.name), MAX_NICS);
     if names.is_empty() {
-        none(h, "Network traffic", "No network interface reported.");
+        none(h, "Network", "No network interface reported.");
     }
     for name in names {
         let nic = |s: &Sample| -> Option<Nic> { s.nics.iter().find(|n| &*n.name == name).cloned() };
@@ -271,7 +271,7 @@ pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: In
         let note = note.join(" · ");
         plot.chart(
             h,
-            &format!("Network traffic · {name}"),
+            &format!("Network · {name}"),
             Scale::Fit,
             Unit::BytesPerS,
             &[
@@ -289,7 +289,7 @@ pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: In
     if host.jobs {
         plot.chart(
             h,
-            "Jobs on this node",
+            "Jobs",
             Scale::Fit,
             Unit::Count,
             &[
@@ -318,13 +318,9 @@ fn cpus_text(cpus: Option<u32>) -> Option<String> {
     }
 }
 
-/// Render an empty chart with the reason its data is missing.
+/// Show why device data is missing and reserve two legend rows for its series.
 fn none(h: &mut Html, title: &str, why: &str) {
-    h.raw("<figure class=\"chart\"><figcaption>")
-        .text(title)
-        .raw("</figcaption><p class=\"empty\">")
-        .text(why)
-        .raw("</p></figure>");
+    empty(h, title, why, None, 2);
 }
 
 /// What the tab charts: the samples of the hour, or the history of a longer range.
@@ -680,7 +676,7 @@ pub(super) fn span_charts(h: &mut Html, span: &Span, host: &Host) -> bool {
     let note = note.join(" · ");
     plot_of(&|b| b.cpu.map(|c| c.ms)).chart(
         h,
-        "Host CPU",
+        "CPU",
         Scale::Fixed(100.0),
         Unit::Percent,
         &[
@@ -756,14 +752,7 @@ pub(super) fn span_charts(h: &mut Html, span: &Span, host: &Host) -> bool {
     }
     let note =
         (!recorded && host.mem_total_mib.is_some()).then_some("Physical memory as last reported.");
-    plot_of(&|b| b.mem.map(|m| m.ms)).chart(
-        h,
-        "Host memory",
-        Scale::Fit,
-        Unit::Bytes,
-        &lines,
-        note,
-    );
+    plot_of(&|b| b.mem.map(|m| m.ms)).chart(h, "Memory", Scale::Fit, Unit::Bytes, &lines, note);
 
     let devices = newest_first(
         &points,
@@ -815,7 +804,7 @@ pub(super) fn span_charts(h: &mut Html, span: &Span, host: &Host) -> bool {
         MAX_NICS,
     );
     if names.is_empty() {
-        none(h, "Network traffic", "No network interface reported.");
+        none(h, "Network", "No network interface reported.");
     }
     for name in names {
         let nic = |b: &Bucket| {
@@ -849,7 +838,7 @@ pub(super) fn span_charts(h: &mut Html, span: &Span, host: &Host) -> bool {
         let per_s = |bytes: u64, ms: u64| ratio(bytes, ms) * 1000.0;
         plot_of(&|b| nic(b).map(|n| n.ms)).chart(
             h,
-            &format!("Network traffic · {name}"),
+            &format!("Network · {name}"),
             Scale::Fit,
             Unit::BytesPerS,
             &[
@@ -867,7 +856,7 @@ pub(super) fn span_charts(h: &mut Html, span: &Span, host: &Host) -> bool {
     if host.jobs {
         admission.chart(
             h,
-            "Jobs on this node",
+            "Jobs",
             Scale::Fit,
             Unit::Count,
             &[
@@ -1094,6 +1083,8 @@ pub(super) struct Chart<'a> {
     empty: &'a str,
     /// Optional hover text for each point.
     details: &'a [Option<String>],
+    /// Legend rows to reserve, for series that come and go.
+    rows: usize,
 }
 
 impl<'a> Chart<'a> {
@@ -1106,10 +1097,11 @@ impl<'a> Chart<'a> {
             note: None,
             empty: NOTHING,
             details: &[],
+            rows: 0,
         }
     }
 
-    /// With `note` under its legend.
+    /// With `note` as its caption's description.
     pub(super) fn note(self, note: Option<&'a str>) -> Self {
         Chart { note, ..self }
     }
@@ -1121,6 +1113,11 @@ impl<'a> Chart<'a> {
 
     pub(super) fn details(self, details: &'a [Option<String>]) -> Self {
         Chart { details, ..self }
+    }
+
+    /// Reserve legend rows for `rows` series however many have values.
+    pub(super) fn rows(self, rows: usize) -> Self {
+        Chart { rows, ..self }
     }
 }
 
@@ -1242,7 +1239,7 @@ impl Plot {
         }
     }
 
-    /// A chart of `lines` in `unit`, with `note` under its legend.
+    /// A chart of `lines` in `unit`, with `note` as its caption's description.
     pub(super) fn chart(
         &self,
         h: &mut Html,
@@ -1268,13 +1265,13 @@ impl Plot {
         let (per, unit) = axis_unit(c.unit, measured);
         let title = titled(c.title, unit);
         if !c.lines.iter().any(Line::any) {
-            empty(h, &title, c.empty, c.note);
+            empty(h, &title, c.empty, c.note, c.lines.len().max(c.rows));
             return;
         }
         let highest = highest_of(&mut c.lines.iter()) / per;
         let top = self::top(c.scale.per(per), c.unit, highest);
         let y = |v: f64| BOTTOM - (v / per / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
-        self.open(h, &title, top, unit, c.unit == Unit::Count);
+        self.open(h, &title, c.note, top, unit, c.unit == Unit::Count);
         for line in c.lines {
             let d = self.path(line, y);
             if d.is_empty() {
@@ -1306,10 +1303,7 @@ impl Plot {
         }
         self.hits(h, c.details);
         h.raw("</svg>");
-        self.legend(h, c.lines, (per, unit), c.unit, "");
-        if let Some(note) = c.note {
-            h.raw("<p class=\"sub\">").text(note).raw("</p>");
-        }
+        self.legend(h, c, (per, unit), "");
         h.raw("</figure>");
     }
 
@@ -1341,12 +1335,19 @@ impl Plot {
         }
     }
 
-    /// Open a chart's figure titled `title`, with its axes up to `top` in `unit`, ticks at
-    /// whole numbers only if `whole`.
-    fn open(&self, h: &mut Html, title: &str, top: f64, unit: &str, whole: bool) {
-        h.raw("<figure class=\"chart\"><figcaption>")
-            .text(title)
-            .raw("</figcaption><svg viewBox=\"0 0 ")
+    /// Open the figure and draw the axes. The value axis runs to `top` in `unit`.
+    /// With `whole`, omit fractional ticks.
+    fn open(
+        &self,
+        h: &mut Html,
+        title: &str,
+        note: Option<&str>,
+        top: f64,
+        unit: &str,
+        whole: bool,
+    ) {
+        caption(h, title, note);
+        h.raw("<svg viewBox=\"0 0 ")
             .text(WIDTH)
             .raw(" ")
             .text(HEIGHT)
@@ -1422,11 +1423,11 @@ impl Plot {
         let (per, unit) = axis_unit(c.unit, highest);
         let title = titled(c.title, unit);
         if !layers.iter().any(Line::any) {
-            empty(h, &title, c.empty, c.note);
+            empty(h, &title, c.empty, c.note, c.lines.len().max(c.rows));
             return;
         }
         let top = self::top(c.scale.per(per), c.unit, highest / per);
-        self.open(h, &title, top, unit, c.unit == Unit::Count);
+        self.open(h, &title, c.note, top, unit, c.unit == Unit::Count);
         let y = |v: f64| BOTTOM - (v / per / top).clamp(0.0, 1.0) * (BOTTOM - TOP);
         let half = self.half();
         for (k, layer) in layers.iter().enumerate() {
@@ -1475,41 +1476,39 @@ impl Plot {
         }
         self.hits(h, c.details);
         h.raw("</svg>");
-        self.legend(h, layers, (per, unit), c.unit, "area ");
-        if let Some(note) = c.note {
-            h.raw("<p class=\"sub\">").text(note).raw("</p>");
-        }
+        self.legend(h, c, (per, unit), "area ");
         h.raw("</figure>");
     }
 
     /// Match each swatch to the chart kind and series style. Show values at the latest
     /// interval, formatted by unit. Scaled axis values use `per` units per `name`.
-    fn legend(
-        &self,
-        h: &mut Html,
-        lines: &[Line],
-        (per, name): (f64, &str),
-        unit: Unit,
-        kind: &'static str,
-    ) {
+    fn legend(&self, h: &mut Html, c: &Chart, (per, name): (f64, &str), kind: &'static str) {
+        let (lines, unit) = (c.lines, c.unit);
         h.raw("<ul class=\"legend\">");
         let shown = |line: &Line| {
             let i = self.latest?;
             line.values.get(i).copied().flatten()
         };
-        if lines.iter().any(|l| shown(l).is_some()) {
-            h.raw("<li class=\"at\">").raw(match self.range {
-                Range::Hour => "Latest:",
-                _ => "Latest interval:",
-            });
-            h.raw("</li>");
-        }
+        // Reserve the heading row even when no series has a latest value.
+        h.raw(if lines.iter().any(|l| shown(l).is_some()) {
+            "<li class=\"at\">"
+        } else {
+            "<li class=\"at unset\">"
+        })
+        .raw(match self.range {
+            Range::Hour => "Latest:",
+            _ => "Latest interval:",
+        })
+        .raw("</li>");
         for line in lines {
             h.raw("<li><i class=\"")
                 .raw(kind)
                 .raw(line.class)
-                .raw("\"></i>")
-                .raw(line.label);
+                .raw("\"></i><span title=\"")
+                .text(line.label)
+                .raw("\">")
+                .text(line.label)
+                .raw("</span>");
             if let Some(v) = shown(line) {
                 let above = match self.latest.and_then(|i| line.above.get(i)) {
                     Some(true) => "> ",
@@ -1524,6 +1523,9 @@ impl Plot {
                 h.raw(" <b>").text(above).text(text).raw("</b>");
             }
             h.raw("</li>");
+        }
+        for _ in lines.len()..c.rows {
+            h.raw("<li class=\"unset\">&nbsp;</li>");
         }
         h.raw("</ul>");
     }
@@ -1570,17 +1572,53 @@ fn titled(title: &str, unit: &str) -> String {
     }
 }
 
-/// A chart titled `title` with nothing to plot: `why` in place of its plot, and `note`.
-fn empty(h: &mut Html, title: &str, why: &str, note: Option<&str>) {
-    h.raw("<figure class=\"chart\"><figcaption>")
+/// Without a note, the tooltip gives the full title. A note describes the focusable caption
+/// and pops up under it on hover or keyboard focus, headed by the full title.
+fn caption(h: &mut Html, title: &str, note: Option<&str>) {
+    h.raw("<figure class=\"chart\">");
+    let Some(note) = note else {
+        h.raw("<figcaption title=\"")
+            .text(title)
+            .raw("\">")
+            .text(title)
+            .raw("</figcaption>");
+        return;
+    };
+    // Stable across updates; numbered when a page repeats a chart.
+    let id = {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        (title, note).hash(&mut hash);
+        let id = format!("note-{:x}", hash.finish());
+        match h.as_str().matches(&format!("id=\"{id}")).count() {
+            0 => id,
+            n => format!("{id}-{}", n + 1),
+        }
+    };
+    h.raw("<figcaption class=\"noted\" tabindex=\"0\" aria-describedby=\"")
+        .text(&id)
+        .raw("\">")
         .text(title)
-        .raw("</figcaption><p class=\"empty\">")
+        .raw("</figcaption><span class=\"note\"><b aria-hidden=\"true\">")
+        .text(title)
+        .raw("</b><span id=\"")
+        .text(&id)
+        .raw("\">")
+        .text(note)
+        .raw("</span></span>");
+}
+
+/// Replace the plot with the reason data is missing. Reserve the legend heading and
+/// `series` rows, at least one for incoming data.
+fn empty(h: &mut Html, title: &str, why: &str, note: Option<&str>, series: usize) {
+    caption(h, title, note);
+    h.raw("<p class=\"empty\">")
         .text(why)
-        .raw("</p>");
-    if let Some(note) = note {
-        h.raw("<p class=\"sub\">").text(note).raw("</p>");
+        .raw("</p><ul class=\"legend unset\" aria-hidden=\"true\">");
+    for _ in 0..=series.max(1) {
+        h.raw("<li>&nbsp;</li>");
     }
-    h.raw("</figure>");
+    h.raw("</ul></figure>");
 }
 
 /// The top of an axis on `scale` for values up to `highest` in `unit`: a share's is 100 %, a
@@ -1801,7 +1839,7 @@ mod tests {
         let lines = [Line::from("waiting", "s1", &[0.4, 0.4], |v| Some(*v))];
         plot.chart(&mut h, "Jobs", Scale::Fit, Unit::Count, &lines, None);
         let text = h.into_string();
-        assert!(text.contains("waiting <b>0.4</b>"), "{text}");
+        assert!(text.contains("waiting</span> <b>0.4</b>"), "{text}");
         // Ticks at 0 and 1 only: no half a job.
         assert!(!text.contains(">0.5</text>"), "{text}");
         let mut h = Html::new();
@@ -1810,6 +1848,121 @@ mod tests {
         plot.draw(&mut h, &chart);
         let text = h.into_string();
         assert!(text.contains("<p class=\"empty\">No jobs.</p>") && !text.contains("<svg"));
+    }
+
+    /// A note describes the focusable caption and pops up under it, headed by the full title
+    /// a narrow chart may cut short; without a note, the tooltip keeps the whole title.
+    #[test]
+    fn a_chart_note_is_reachable_and_labels_keep_their_full_text() {
+        let plot = Plot {
+            range: Range::Hour,
+            latest: Some(1),
+            x: vec![(LEFT, false), (RIGHT, true)],
+        };
+        let mut h = Html::new();
+        let lines = [Line::from("Committed", "s1", &[1.0, 2.0], |v| Some(*v))];
+        plot.chart(
+            &mut h,
+            "Jobs",
+            Scale::Fit,
+            Unit::Count,
+            &lines,
+            Some("Mean."),
+        );
+        let text = h.into_string();
+        let id = text
+            .split("aria-describedby=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .unwrap_or_else(|| panic!("{text}"));
+        for want in [
+            "<figcaption class=\"noted\" tabindex=\"0\"".to_string(),
+            format!(
+                ">Jobs</figcaption><span class=\"note\"><b aria-hidden=\"true\">Jobs</b>\
+                 <span id=\"{id}\">Mean.</span></span>"
+            ),
+            "<span title=\"Committed\">Committed</span> <b>2</b>".to_string(),
+        ] {
+            assert!(text.contains(&want), "{want}: {text}");
+        }
+        let mut h = Html::new();
+        plot.chart(&mut h, "Jobs", Scale::Fit, Unit::Count, &lines, None);
+        let text = h.into_string();
+        assert!(
+            text.contains("<figcaption title=\"Jobs\">Jobs</figcaption>"),
+            "{text}"
+        );
+        assert!(!text.contains("tabindex"), "{text}");
+    }
+
+    /// A page repeating a chart, as with two relays, gives each note its own ID.
+    #[test]
+    fn a_repeated_chart_s_note_has_its_own_id() {
+        let plot = Plot {
+            range: Range::Hour,
+            latest: Some(1),
+            x: vec![(LEFT, false), (RIGHT, true)],
+        };
+        let lines = [Line::from("Queued", "s1", &[1.0, 2.0], |v| Some(*v))];
+        let mut h = Html::new();
+        for _ in 0..3 {
+            plot.chart(&mut h, "Peak", Scale::Fit, Unit::Count, &lines, Some("N."));
+        }
+        let text = h.into_string();
+        let ids: Vec<&str> = (text.split("aria-describedby=\"").skip(1))
+            .map(|r| r.split('"').next().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 3, "{text}");
+        for id in &ids {
+            let target = format!(" id=\"{id}\"");
+            assert_eq!(text.matches(&target).count(), 1, "{id}: {text}");
+        }
+    }
+
+    /// A chart whose series come and go reserves a legend row for each it may show.
+    #[test]
+    fn a_chart_reserves_legend_rows_for_series_it_may_show() {
+        let plot = Plot {
+            range: Range::Hour,
+            latest: Some(1),
+            x: vec![(LEFT, false), (RIGHT, true)],
+        };
+        let rows = |lines: &[Line]| {
+            let mut h = Html::new();
+            let chart = Chart::new("Reasons", Scale::Fixed(100.0), Unit::Percent, lines).rows(4);
+            plot.stacked(&mut h, &chart);
+            let text = h.into_string();
+            let legend = text.split("<ul class=\"legend").nth(1).unwrap().to_string();
+            legend.matches("<li").count()
+        };
+        let one = [Line::from("a", "s1", &[50.0, 50.0], |v| Some(*v))];
+        assert_eq!(rows(&[]), 5);
+        assert_eq!(rows(&one), 5);
+    }
+
+    /// An empty chart keeps a row for the legend's heading and each series.
+    #[test]
+    fn an_empty_chart_reserves_its_legend() {
+        let plot = Plot {
+            range: Range::Hour,
+            latest: None,
+            x: vec![(LEFT, false), (RIGHT, true)],
+        };
+        let none = |label| Line::from(label, "s1", &[0.0, 0.0], |_| None);
+        let lines = [none("a"), none("b")];
+        let mut h = Html::new();
+        plot.chart(&mut h, "Jobs", Scale::Fit, Unit::Count, &lines, None);
+        let text = h.into_string();
+        assert!(
+            text.contains(
+                "</p><ul class=\"legend unset\" aria-hidden=\"true\">\
+                 <li>&nbsp;</li><li>&nbsp;</li><li>&nbsp;</li></ul></figure>"
+            ),
+            "{text}"
+        );
+        let mut h = Html::new();
+        super::none(&mut h, "Network", "No network interface reported.");
+        assert_eq!(h.into_string().matches("<li>&nbsp;</li>").count(), 3);
     }
 
     /// Adjacent minutes join when their combined unmeasured time is at most `quiet`.
@@ -1964,7 +2117,10 @@ mod tests {
         let mut h = Html::new();
         history_section(&mut h, &span, &host);
         let text = h.into_string();
-        assert!(text.contains("Physical memory <b>64 GiB</b>"), "{text}");
+        assert!(
+            text.contains("Physical memory</span> <b>64 GiB</b>"),
+            "{text}"
+        );
     }
 
     /// A positive rate too small for a decimal reads as one, not as none.

@@ -126,6 +126,20 @@ pub(crate) struct Admission {
     pub(crate) committed_in_budget: u64,
     pub(crate) cpus_in_budget: u64,
     pub(crate) cpu_budget_paired: u64,
+    /// vCPUs committed against the host's CPUs, sample by sample; `None` in rows written
+    /// before the hub recorded it.
+    pub(crate) per_core: Option<PerCore>,
+}
+
+/// vCPUs committed and the host's CPUs over the same time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PerCore {
+    /// Milliseconds with a reported vCPU commitment, whether or not the host's CPUs were known.
+    pub(crate) ms: u64,
+    /// While the host's CPUs were also known: vCPU-milliseconds committed, and
+    /// core-milliseconds.
+    pub(crate) vcpus: u64,
+    pub(crate) core_ms: u64,
 }
 
 /// A gauge some samples lack, with the milliseconds it covers.
@@ -446,6 +460,14 @@ impl Bucket {
             gauge(&mut b.budget, a.budget_mib);
             gauge(&mut b.cpus_committed, a.committed_cpus.map(u64::from));
             gauge(&mut b.cpu_budget, a.cpu_budget.map(u64::from));
+            if let Some(vcpus) = a.committed_cpus {
+                let p = b.per_core.get_or_insert_default();
+                plus(&mut p.ms, ms);
+                if let Some(cores) = sample.cpus {
+                    plus(&mut p.vcpus, u64::from(vcpus).saturating_mul(ms));
+                    plus(&mut p.core_ms, u64::from(cores).saturating_mul(ms));
+                }
+            }
             if a.budget_mib.is_some() {
                 plus(
                     &mut b.committed_in_budget,
@@ -695,6 +717,12 @@ impl Bucket {
             plus(&mut b.committed_in_budget, l.committed_in_budget);
             plus(&mut b.cpus_in_budget, l.cpus_in_budget);
             plus(&mut b.cpu_budget_paired, l.cpu_budget_paired);
+            if let Some(l) = l.per_core {
+                let p = b.per_core.get_or_insert_default();
+                plus(&mut p.ms, l.ms);
+                plus(&mut p.vcpus, l.vcpus);
+                plus(&mut p.core_ms, l.core_ms);
+            }
         }
         for l in &later.disks {
             let b = entry(
@@ -815,6 +843,7 @@ const FLEET: u64 = 1 << 8;
 const STORAGE: u64 = 1 << 9;
 const HEALTH: u64 = 1 << 10;
 const RELAY: u64 = 1 << 11;
+const PER_CORE: u64 = 1 << 12;
 
 impl Bucket {
     /// The row this bucket is stored as: a version byte, then LEB128 integers, an optional one
@@ -841,6 +870,7 @@ impl Bucket {
             (self.storage.is_some(), STORAGE),
             (self.health.is_some(), HEALTH),
             (self.relay.is_some(), RELAY),
+            (admission.is_some_and(|a| a.per_core.is_some()), PER_CORE),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -983,6 +1013,10 @@ impl Bucket {
                 r.most_queued.into(),
                 r.most_wait_secs,
             ]);
+        }
+        // vCPUs per core follow a relay's load.
+        if let Some(p) = admission.and_then(|a| a.per_core) {
+            w.ints(&[p.ms, p.vcpus, p.core_ms]);
         }
         w.0
     }
@@ -1225,6 +1259,10 @@ impl Bucket {
                 most_queued: u32::try_from(most_queued).ok()?,
                 most_wait_secs,
             });
+        }
+        if has(PER_CORE) {
+            let [ms, vcpus, core_ms] = r.ints()?;
+            b.admission.as_mut()?.per_core = Some(PerCore { ms, vcpus, core_ms });
         }
         Some(b)
     }

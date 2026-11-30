@@ -695,9 +695,15 @@ nav.ranges { display: flex; flex-wrap: wrap; gap: var(--s1); margin: 0 0 var(--s
 nav.ranges a { padding: var(--s1) var(--s3); border: 1px solid var(--line); border-radius: 999px; color: var(--muted); }
 nav.ranges a[aria-current="page"] { color: var(--fg); font-weight: 600; border-color: var(--accent); }
 .charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr)); gap: var(--s4); }
-figure.chart { margin: 0; min-width: 0; }
-figure.chart figcaption { font-weight: 600; margin: 0 0 var(--s1); }
+/* One legend row per series keeps the height stable as values change. */
+figure.chart { position: relative; margin: 0; min-width: 0; padding: var(--s3); border: 1px solid var(--line); border-radius: var(--radius); }
+figure.chart figcaption { font-weight: 600; margin: 0 0 var(--s2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+figure.chart figcaption.noted { text-decoration: underline dotted var(--muted); text-underline-offset: 3px; cursor: help; }
 figure.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+/* A chart's note: hidden until its title is hovered or keyboard-focused, then over the plot. */
+figure.chart .note { position: absolute; z-index: 2; top: calc(var(--s3) + 1.6em); left: var(--s3); max-width: calc(100% - 2 * var(--s3)); padding: var(--s2) var(--s3); background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 4px 16px rgb(0 0 0 / 0.18); font-size: 0.9em; visibility: hidden; pointer-events: none; }
+figure.chart figcaption.noted:is(:hover, :focus-visible) + .note { visibility: visible; }
+figure.chart .note b { display: block; overflow-wrap: anywhere; }
 figure.chart .axis line { stroke: var(--line); stroke-width: 1; }
 figure.chart .axis text { fill: var(--muted); font-size: 11px; }
 figure.chart path { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
@@ -718,16 +724,19 @@ figure.chart path.above { stroke-dasharray: none; }
 figure.chart path.area { stroke: none; fill: var(--c); }
 figure.chart rect.hit { fill: transparent; }
 figure.chart rect.hit:hover { fill: var(--line); fill-opacity: 0.5; }
-figure.chart .empty { margin: var(--s4) 0; }
-ul.legend { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); list-style: none; margin: var(--s1) 0 0; padding: 0; color: var(--muted); font-size: 0.9em; }
-ul.legend i { display: inline-block; width: 1.2em; height: 0; margin-right: var(--s1); vertical-align: middle; border-top: 3px solid var(--c); }
+/* Match the plot's aspect ratio while there is no data. */
+figure.chart .empty { margin: 0; aspect-ratio: 600 / 170; display: flex; align-items: center; justify-content: center; text-align: center; }
+ul.legend { display: flex; flex-direction: column; gap: 2px; list-style: none; margin: var(--s2) 0 0; padding: 0; color: var(--muted); font-size: 0.9em; }
+ul.legend li { display: flex; align-items: center; min-width: 0; white-space: nowrap; }
+ul.legend li > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+ul.legend li.unset, ul.legend.unset { visibility: hidden; }
+ul.legend i { flex: none; display: inline-block; width: 1.2em; height: 0; margin-right: var(--s1); vertical-align: middle; border-top: 3px solid var(--c); }
 ul.legend i.area { height: 0.7em; border: none; background: var(--c); border-radius: 2px; }
 ul.legend i.peak { border-top-style: dotted; }
 ul.legend i.ref { border-top: 2px dashed var(--cref); }
 ul.legend i.ref2 { border-top-style: dotted; }
 ul.legend li.at { color: var(--muted); }
-ul.legend b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
-figure.chart p.sub { margin: var(--s1) 0 0; font-size: 0.9em; }
+ul.legend b { flex: none; margin-left: 0.4em; color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* The fleet's figures over a range. */
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr)); gap: var(--s3); margin: 0 0 var(--s4); }

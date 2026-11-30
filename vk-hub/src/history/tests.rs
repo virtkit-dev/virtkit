@@ -1451,6 +1451,26 @@ fn a_registry_s_store_families_round_trip_past_older_readers() {
     assert_eq!(Bucket::decode(&older), Some(without));
 }
 
+/// vCPUs paired with CPUs come last and flagged, so a reader before them reads the rest.
+#[test]
+fn vcpus_per_core_round_trip_past_older_readers() {
+    let mut b = minute(60, 0.5, 2);
+    let mut committed = sample(10);
+    committed.admission.as_mut().unwrap().committed_cpus = Some(3);
+    b.add(&committed, 0, 10_000);
+    assert!(b.admission.unwrap().per_core.is_some());
+    let row = b.encode();
+    assert_eq!(Bucket::decode(&row).as_ref(), Some(&b));
+    let mut without = b.clone();
+    without.admission.as_mut().unwrap().per_core = None;
+    let older = without.encode();
+    assert_eq!(row[3..older.len()], older[3..]);
+    // An older reader ignores the flag it does not know and the bytes after its fields.
+    let mut unflagged = row.clone();
+    unflagged[2] &= !(1 << 5);
+    assert_eq!(Bucket::decode(&unflagged), Some(without));
+}
+
 /// Free space the registry could not read leaves a gap, not a zero; what it read is rounded
 /// down to whole MiB for the mean and the least alike, so the mean is never below the least.
 /// The peak keeps the limit of its own sample.

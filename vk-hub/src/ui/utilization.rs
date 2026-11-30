@@ -281,6 +281,8 @@ struct Member {
     hostname: String,
     pools: Vec<String>,
     cpus: Option<u32>,
+    /// The node's last reported limit on total job vCPUs, if available.
+    cpu_budget: Option<u32>,
     /// Whether it is in the pool shown now.
     in_pool: bool,
 }
@@ -396,6 +398,9 @@ impl View {
                 hostname: r.hostname.clone(),
                 pools: r.pools.clone(),
                 cpus: r.inventory.as_ref().map(|i| i.hardware.cpus),
+                cpu_budget: (r.heartbeat.as_ref())
+                    .and_then(|h| h.admission.as_ref())
+                    .and_then(|a| a.cpu_budget),
                 in_pool: pool.is_none_or(|p| r.pools.iter().any(|q| q == p)),
             })
             .collect();
@@ -535,6 +540,46 @@ fn filters(h: &mut Html, view: &View) {
     }
 }
 
+/// Show mean reserved vCPUs per core and the reported limit per core. Include the
+/// covered and total core counts when only some known cores have a limit.
+fn per_core(
+    reserved: Option<f64>,
+    nodes: impl Iterator<Item = (Option<u32>, Option<u32>)>,
+) -> Option<String> {
+    let (mut cores, mut limited, mut limited_cores) = (0u64, 0u64, 0u64);
+    for (c, budget) in nodes {
+        let c = u64::from(c.unwrap_or(0));
+        cores += c;
+        if let Some(b) = budget
+            && c > 0
+        {
+            (limited, limited_cores) = (limited + u64::from(b), limited_cores + c);
+        }
+    }
+    let mut sub = Vec::new();
+    if let Some(n) = reserved {
+        sub.push(format!("{} per core", ratio_text(n)));
+    }
+    if limited_cores > 0 {
+        let limit = ratio_text(limited as f64 / limited_cores as f64);
+        sub.push(if limited_cores < cores {
+            format!("limit {limit} per core on {limited_cores} of {cores} cores")
+        } else {
+            format!("limit {limit} per core")
+        });
+    }
+    (!sub.is_empty()).then(|| sub.join(" · "))
+}
+
+/// Format up to two decimals without trailing zeros. Show positive values below 0.01 as `<0.01`.
+fn ratio_text(v: f64) -> String {
+    if v > 0.0 && v < 0.01 {
+        return "<0.01".to_string();
+    }
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// GiB, or TiB from 1024 GiB on, of MiB `of`; `with` is read in the same unit.
 fn pair(with: f64, of: f64) -> String {
     let (per, unit) = if of >= 1024.0 * 1024.0 {
@@ -650,7 +695,7 @@ fn usage(h: &mut Html, v: &View) {
         (s.enrolled_ms > 0).then(|| s.reported_ms as f64 / s.enrolled_ms as f64 * 100.0)
     })];
     let chart = Chart::new(
-        "What share of enrolled node-time was reported?",
+        "Node reporting",
         Scale::Fixed(100.0),
         Unit::Percent,
         &reported,
@@ -666,7 +711,7 @@ fn usage(h: &mut Html, v: &View) {
     coverage_plot.draw(h, &chart);
     plot.chart(
         h,
-        "Fleet CPU use and capacity",
+        "CPU",
         Scale::Fit,
         Unit::Of("cores"),
         &[
@@ -680,7 +725,7 @@ fn usage(h: &mut Html, v: &View) {
             ),
             line("Online cores", "ref", |s| s.online_core_ms, cpu, 1.0),
             line(
-                "Cores eligible for placement",
+                "Eligible cores",
                 "ref ref2",
                 |s| s.eligible_core_ms,
                 cpu,
@@ -693,7 +738,7 @@ fn usage(h: &mut Html, v: &View) {
     let gib = (1u64 << 20) as f64;
     plot.chart(
         h,
-        "Fleet memory use and reservations",
+        "Memory",
         Scale::Fit,
         Unit::Bytes,
         &[
@@ -706,7 +751,7 @@ fn usage(h: &mut Html, v: &View) {
     let disk: fn(&Sums) -> u64 = |s| s.disk_ms;
     plot.chart(
         h,
-        "Node disk I/O",
+        "Disk I/O",
         Scale::Fit,
         Unit::BytesPerS,
         &[
@@ -718,7 +763,7 @@ fn usage(h: &mut Html, v: &View) {
     let nic: fn(&Sums) -> u64 = |s| s.nic_ms;
     plot.chart(
         h,
-        "Node network traffic",
+        "Network",
         Scale::Fit,
         Unit::BytesPerS,
         &[
@@ -729,7 +774,7 @@ fn usage(h: &mut Html, v: &View) {
     );
     plot.chart(
         h,
-        "Jobs running or waiting to start on nodes",
+        "Jobs",
         Scale::Fit,
         Unit::Count,
         &[
@@ -777,28 +822,16 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
         peak.as_deref(),
     );
     let unavailable = Some("Budget unavailable");
-    let vcpus = if t.vcpu_budget > 0 {
-        (
-            format!(
-                "{} of {} vCPUs",
-                significant(avg(t.vcpus_budgeted)),
-                significant(avg(t.vcpu_budget))
-            ),
-            Some(format!(
-                "{} of reported budget",
-                pct(t.vcpus_budgeted as f64 / t.vcpu_budget as f64)
-            )),
-        )
-    } else if t.vcpus_ms > 0 {
-        (format!("{} vCPUs", significant(avg(t.vcpus))), None)
-    } else {
-        ("–".to_string(), None)
-    };
+    let vcpus = (t.vcpus_ms > 0).then(|| avg(t.vcpus));
+    let members = (v.roster.iter())
+        .filter(|m| m.in_pool)
+        .map(|m| (m.cpus, m.cpu_budget));
+    let sub = per_core(t.vcpus_per_core(), members);
     tile(
         h,
         "Job CPU reserved · range mean",
-        &vcpus.0,
-        vcpus.1.as_deref().or(unavailable),
+        &vcpus.map_or("–".to_string(), |n| format!("{} vCPUs", significant(n))),
+        sub.as_deref(),
     );
     if t.mem_budget > 0 {
         tile(
@@ -940,17 +973,12 @@ fn wait_charts(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Opti
     });
     for (title, kind, noun, empty) in [
         (
-            "How long did jobs wait for placement?",
+            "Job wait time",
             (|k: &Kinds| &k.jobs) as fn(&Kinds) -> &Kind,
             JOBS,
             "No job finished waiting in this range.",
         ),
-        (
-            "How long did runner requests wait for room?",
-            |k: &Kinds| &k.requests,
-            REQUESTS,
-            "",
-        ),
+        ("Runner request wait", |k: &Kinds| &k.requests, REQUESTS, ""),
     ] {
         if empty.is_empty() && kind(&fleet.waits).ended_count() == 0 {
             continue;
@@ -1035,15 +1063,11 @@ fn wait_charts(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Opti
         width_text(width),
         pool_note.unwrap_or("")
     );
-    let chart = Chart::new(
-        "Why did queued jobs wait?",
-        Scale::Fixed(100.0),
-        Unit::Percent,
-        &layers,
-    )
-    .note(Some(&note))
-    .empty("No queued job waited in this range.")
-    .details(&details);
+    let chart = Chart::new("Wait reasons", Scale::Fixed(100.0), Unit::Percent, &layers)
+        .note(Some(&note))
+        .empty("No queued job waited in this range.")
+        .details(&details)
+        .rows(Reason::ALL.len());
     plot.stacked(h, &chart);
 }
 
@@ -1433,4 +1457,35 @@ pub(super) async fn action(
     Ok(super::fleet::said_so(&format!(
         "Purged the usage history of removed node {node}."
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_vcpus_read_against_the_nodes_cores_and_their_limit() {
+        // Partial coverage is reported in cores.
+        let nodes = [(Some(8), Some(16)), (Some(4), None), (None, Some(4))];
+        assert_eq!(
+            per_core(Some(0.5), nodes.into_iter()).as_deref(),
+            Some("0.5 per core · limit 2 per core on 8 of 12 cores")
+        );
+        assert_eq!(
+            per_core(None, [(Some(4), Some(6)), (Some(4), Some(4))].into_iter()).as_deref(),
+            Some("limit 1.25 per core")
+        );
+        assert_eq!(
+            per_core(None, [(Some(4), None)].into_iter()).as_deref(),
+            None
+        );
+        assert_eq!(
+            per_core(Some(0.00486), [(Some(4), None)].into_iter()).as_deref(),
+            Some("<0.01 per core")
+        );
+        assert_eq!(
+            per_core(Some(1.0 / 3.0), [(Some(3), Some(4))].into_iter()).as_deref(),
+            Some("0.33 per core · limit 1.33 per core")
+        );
+    }
 }

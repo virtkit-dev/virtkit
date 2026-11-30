@@ -22,6 +22,9 @@ All notable changes to virtkit will be documented in this file.
 - Before each wave, a rollout rechecks successful updates; a node removed from the hub since
   counts as failed. It skips nodes that have since moved to the release version or newer.
 - The Fleet dashboard’s left menu moves to a toolbar above the charts, alongside the time range.
+- Dashboard and usage charts have shorter titles, individual frames, and one legend row per series.
+  Hover over or focus a title to read its note. The dashboard shows reserved job vCPUs per core
+  alongside the reported limit per core.
 
 ## [0.124.0] - 2026-11-30
 

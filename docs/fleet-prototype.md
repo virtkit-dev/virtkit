@@ -2044,8 +2044,13 @@ select *Storage*, *Relays* or *Hub*. Switching views keeps the range. *Compute* 
 `/events/dashboard` with the same query. For the fleet or one pool, it charts reporting coverage
 as a share of enrolled node-time. The CPU, memory, disk I/O, network throughput and node job
 charts also show coverage for the selected range. CPU utilization is the share of reported CPU time spent busy, so a node
-weighs as much as its CPUs; vCPUs and memory committed compare with their budgets only while a
-budget was known. The CPU chart keeps apart the CPUs online and those of nodes able to take
+weighs as much as its CPUs. For the fleet or selected pool, the dashboard shows mean reserved
+vCPUs per core over the time both reservations and cores were reported. For current pool members (all nodes in the fleet view), it
+divides the sum of the latest reported job vCPU budgets set by `cpu_overcommit` by the sum of
+inventory cores on nodes with both figures. If only some known cores have a budget, it shows
+how many are covered. The dashboard compares committed memory with its budget only while the
+budget was known. Hover over or focus a chart title to read its note.
+The CPU chart distinguishes online CPUs from those of nodes able to take
 placed jobs. Just after each minute ends the hub records each enrolled node's pools, CPUs and
 whether it could take placed jobs, a silent node's too, and a pool counts a node only for the
 time it was in it. The hour and day give the fleet's busiest minute; the week and month the 95th

@@ -604,7 +604,7 @@ fn store(h: &mut Html, v: &View, i: usize) {
         });
         plot.chart(
             h,
-            "Registry filesystem headroom",
+            "Free space",
             Scale::Fit,
             Unit::Bytes,
             &[
@@ -652,19 +652,14 @@ fn store(h: &mut Html, v: &View, i: usize) {
                 ))
             })
             .collect();
-        let chart = Chart::new(
-            "Registry connection load",
-            Scale::Fixed(100.0),
-            Unit::Percent,
-            &used,
-        )
-        .note(note.as_deref())
-        .empty("No connection limit reported in this range.")
-        .details(&details);
+        let chart = Chart::new("Connection load", Scale::Fixed(100.0), Unit::Percent, &used)
+            .note(note.as_deref())
+            .empty("No connection limit reported in this range.")
+            .details(&details);
         plot.draw(h, &chart);
         plot.chart(
             h,
-            "Open connections, uploads and locks",
+            "Connections",
             Scale::Fit,
             Unit::Count,
             &[
@@ -761,7 +756,7 @@ fn counts_chart(
     }
     at_counts.chart(
         h,
-        "Registry data size",
+        "Data size",
         Scale::Fit,
         Unit::Bytes,
         &lines,
@@ -817,15 +812,10 @@ fn gc_chart(h: &mut Html, v: &View, runs: &[GcRun]) {
     let layers = [Line::from("Reclaimed", "s3", &indices, |&i| {
         points[i].map(|g| g.bytes_freed as f64)
     })];
-    let chart = Chart::new(
-        "Space reclaimed by garbage collection",
-        Scale::Fit,
-        Unit::Bytes,
-        &layers,
-    )
-    .note(note.as_deref())
-    .empty("No garbage collection reported in this range.")
-    .details(&details);
+    let chart = Chart::new("GC reclaimed", Scale::Fit, Unit::Bytes, &layers)
+        .note(note.as_deref())
+        .empty("No garbage collection reported in this range.")
+        .details(&details);
     plot.stacked(h, &chart);
 }
 

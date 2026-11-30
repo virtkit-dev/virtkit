@@ -440,7 +440,7 @@ fn charts(h: &mut Html, v: &View) {
         .map(|n| format!("Its host has {}.", plural(n.into(), "logical CPU")));
     plot.chart(
         h,
-        "CPU used by the hub process",
+        "Hub CPU",
         Scale::Fit,
         Unit::Of("cores"),
         &[Line::from("Mean cores used", "s1", &points, |b| {
@@ -451,7 +451,7 @@ fn charts(h: &mut Html, v: &View) {
 
     plot.chart(
         h,
-        "Hub process resident memory",
+        "Hub memory",
         Scale::Fit,
         Unit::Bytes,
         &[
@@ -471,7 +471,7 @@ fn charts(h: &mut Html, v: &View) {
 
     plot.chart(
         h,
-        "Hub state filesystem headroom",
+        "Free space",
         Scale::Fit,
         Unit::Bytes,
         &[
@@ -492,7 +492,7 @@ fn charts(h: &mut Html, v: &View) {
     // Their sizes are kept in KiB.
     plot.chart(
         h,
-        "Hub database and history size",
+        "Database size",
         Scale::Fit,
         Unit::Bytes,
         &[
@@ -522,7 +522,7 @@ fn charts(h: &mut Html, v: &View) {
         .collect();
     plot.chart(
         h,
-        "Connected peers by type",
+        "Peak peers",
         Scale::Fit,
         Unit::Count,
         &sessions,
@@ -551,7 +551,7 @@ fn charts(h: &mut Html, v: &View) {
     });
     plot.chart(
         h,
-        "Peak concurrent use of each hub limit",
+        "Peak limit use",
         Scale::Fit,
         Unit::Count,
         &limits,
@@ -574,16 +574,11 @@ fn charts(h: &mut Html, v: &View) {
             (!each.is_empty()).then(|| format!("{}: {}", when(i), each.join(" · ")))
         })
         .collect();
-    let chart = Chart::new(
-        "API request rate",
-        Scale::Fit,
-        Unit::Of("requests/min"),
-        &total,
-    )
-    .note(Some(
-        "Long polls included; hover an interval for its routes.",
-    ))
-    .details(&details);
+    let chart = Chart::new("API requests", Scale::Fit, Unit::Of("requests/min"), &total)
+        .note(Some(
+            "Long polls included; hover an interval for its routes.",
+        ))
+        .details(&details);
     plot.draw(h, &chart);
 
     let latency: Vec<Line> = (Route::ALL.iter().enumerate())
@@ -600,14 +595,9 @@ fn charts(h: &mut Html, v: &View) {
          marks one above {}.",
         ms_text(LATENCY_MS[LATENCY_MS.len() - 1] as f64)
     );
-    let chart = Chart::new(
-        "API response time by route · 95th percentile",
-        Scale::Fit,
-        Unit::Of("ms"),
-        &latency,
-    )
-    .note(Some(&note))
-    .empty("No requests other than long polls in this range.");
+    let chart = Chart::new("API latency p95", Scale::Fit, Unit::Of("ms"), &latency)
+        .note(Some(&note))
+        .empty("No requests other than long polls in this range.");
     plot.draw(h, &chart);
 
     let failures = [
@@ -646,20 +636,15 @@ fn charts(h: &mut Html, v: &View) {
         },
         plural(errors, "server error")
     );
-    let chart = Chart::new(
-        "API failures and refusals",
-        Scale::Fit,
-        Unit::Count,
-        &failures,
-    )
-    .note(Some(&note))
-    .details(&details);
+    let chart = Chart::new("API failures", Scale::Fit, Unit::Count, &failures)
+        .note(Some(&note))
+        .details(&details);
     plot.stacked(h, &chart);
     h.raw("</div><h4>Diagnostics</h4><div class=\"charts\">");
 
     plot.chart(
         h,
-        "Scheduler pass duration",
+        "Scheduler pass",
         Scale::Fit,
         Unit::Of("ms"),
         &[
@@ -690,7 +675,7 @@ fn charts(h: &mut Html, v: &View) {
     });
     plot.chart(
         h,
-        "History recording delay",
+        "History delay",
         Scale::AtLeast(1.0),
         Unit::Seconds,
         &[Line::from(
@@ -799,27 +784,27 @@ mod tests {
             "<span class=\"v\">≤ 25 ms</span><span class=\"s\">41 requests · long polls excluded</span>",
             "<span class=\"k\">API failures and refusals</span><span class=\"v\">2 events</span>\
              <span class=\"s\">2 server errors · 0 refused at capacity</span>",
-            "reservations <b>&gt; 30000 ms</b>",
+            "reservations</span> <b>&gt; 30000 ms</b>",
             " above\" d=\"M",
             "a caret marks one above 30 s.",
             "<h3>Hub service</h3>",
-            "<figcaption>CPU used by the hub process (cores)</figcaption>",
-            "<figcaption>Hub process resident memory (MiB)</figcaption>",
-            "<figcaption>Hub state filesystem headroom (GiB)</figcaption>",
-            "Filesystem capacity <b>100 GiB</b>",
-            "<figcaption>Hub database and history size (MiB)</figcaption>",
-            "Hub database · interval mean <b>3 MiB</b>",
-            "<figcaption>Connected peers by type</figcaption>",
-            "Peak connected nodes <b>4</b>",
-            "<figcaption>Peak concurrent use of each hub limit</figcaption>",
+            ">Hub CPU (cores)</figcaption>",
+            ">Hub memory (MiB)</figcaption>",
+            ">Free space (GiB)</figcaption>",
+            "Filesystem capacity</span> <b>100 GiB</b>",
+            ">Database size (MiB)</figcaption>",
+            "Hub database · interval mean</span> <b>3 MiB</b>",
+            ">Peak peers</figcaption>",
+            "Peak connected nodes</span> <b>4</b>",
+            ">Peak limit use</figcaption>",
             "Latest limit: ",
-            "<figcaption>API request rate (requests/min)</figcaption>",
-            "<figcaption>API response time by route · 95th percentile (ms)</figcaption>",
-            "<figcaption>API failures and refusals</figcaption>",
+            ">API requests (requests/min)</figcaption>",
+            ">API latency p95 (ms)</figcaption>",
+            ">API failures</figcaption>",
             "<path class=\"area bad\"",
             "<h4>Diagnostics</h4>",
-            "<figcaption>Scheduler pass duration (ms)</figcaption>",
-            "<figcaption>History recording delay (s)</figcaption>",
+            ">Scheduler pass (ms)</figcaption>",
+            ">History delay (s)</figcaption>",
             "<h3>Host resources · <a href=\"/hub?tab=usage\">Usage page</a></h3>",
         ] {
             assert!(html.contains(want), "{want}: {html}");

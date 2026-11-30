@@ -120,23 +120,23 @@ echo "this host reports: store disk $(yn "$has_disk"), NICs $(yn "$has_nic"), pr
 # rates when the host reports them.
 charted() {
   ui "$UI/registry/$id?tab=usage" >"$WORK/usage.html" &&
-    grep -q '<figcaption>Host CPU (%)</figcaption>' "$WORK/usage.html" &&
+    grep -q '>CPU (%)</figcaption>' "$WORK/usage.html" &&
     grep -q '[0-9]* logical CPUs\?' "$WORK/usage.html" &&
-    grep -q 'CPU busy <b>' "$WORK/usage.html" &&
-    grep -q '<figcaption>Host memory (' "$WORK/usage.html" &&
-    grep -q 'Used <b>' "$WORK/usage.html" &&
-    { [ -z "$has_disk" ] || { grep -q "<figcaption>Disk I/O · store ($store_dev) (" "$WORK/usage.html" &&
-      grep -q 'Write <b>' "$WORK/usage.html"; }; } &&
-    { [ -z "$has_nic" ] || { grep -q '<figcaption>Network traffic · [^<]*</figcaption>' "$WORK/usage.html" &&
-      grep -q 'Received <b>' "$WORK/usage.html"; }; } &&
-    ! grep -q '<figcaption>Jobs' "$WORK/usage.html"
+    grep -q 'CPU busy</span> <b>' "$WORK/usage.html" &&
+    grep -q '>Memory (' "$WORK/usage.html" &&
+    grep -q 'Used</span> <b>' "$WORK/usage.html" &&
+    { [ -z "$has_disk" ] || { grep -q ">Disk I/O · store ($store_dev) (" "$WORK/usage.html" &&
+      grep -q 'Write</span> <b>' "$WORK/usage.html"; }; } &&
+    { [ -z "$has_nic" ] || { grep -q '>Network · [^<]*</figcaption>' "$WORK/usage.html" &&
+      grep -q 'Received</span> <b>' "$WORK/usage.html"; }; } &&
+    ! grep -q '>Jobs</figcaption>' "$WORK/usage.html"
 }
 wait_for 60 charted || {
   python3 -c 'import html,re,sys; print(html.unescape(re.sub(r"<[^>]+>", " ", sys.stdin.read())))' \
     <"$WORK/usage.html" | tr -s ' ' | tail -c 3000
   fail "the registry's Usage tab does not chart its host"
 }
-grep -o '<figcaption>[^<]*</figcaption>' "$WORK/usage.html" | sed 's/<[^>]*>//g'
+grep -o '<figcaption[^>]*>[^<]*</figcaption>' "$WORK/usage.html" | sed 's/<[^>]*>//g'
 ui "$UI/registry/$id" | grep -q '<a href="/registry/[0-9a-f]*" aria-current="page">Overview</a>' ||
   fail "the registry's page does not open on its Overview"
 mkey=$(hub keys create --name e2e-metrics --scope metrics 2>/dev/null) || fail "could not issue a metrics key"
@@ -170,13 +170,13 @@ stored() {
     grep -q '<span class="k">Fullest registry store</span><span class="v">[^<]* % free</span><span class="s">[^<]* · [0-9.]* [KMGT]\?i\?B of [0-9.]* [KMGT]\?i\?B free' "$WORK/storage.html" &&
     grep -q '<span class="k">Registry nearest its connection limit</span><span class="v">[0-9]* of [1-9][0-9]* open</span><span class="s">[^<]* · [^<]* % of limit' "$WORK/storage.html" &&
     grep -q '<span class="s">[0-9.]* [KMGT]\?i\?B at last count, ' "$WORK/storage.html" &&
-    grep -q '<figcaption>Registry filesystem headroom ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
-    grep -q 'Mean free <b>[0-9.]* [KMGT]\?i\?B</b>' "$WORK/storage.html" &&
-    grep -q 'Filesystem capacity <b>' "$WORK/storage.html" &&
-    grep -q '<figcaption>Registry data size ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
-    grep -q 'Image blobs stored <b>' "$WORK/storage.html" &&
-    grep -q '<figcaption>Registry connection load (%)</figcaption>' "$WORK/storage.html" &&
-    grep -q 'Mean open <b>[0-9.]*</b>' "$WORK/storage.html" &&
+    grep -q '>Free space ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
+    grep -q 'Mean free</span> <b>[0-9.]* [KMGT]\?i\?B</b>' "$WORK/storage.html" &&
+    grep -q 'Filesystem capacity</span> <b>' "$WORK/storage.html" &&
+    grep -q '>Data size ([KMGT]\?i\?B)</figcaption>' "$WORK/storage.html" &&
+    grep -q 'Image blobs stored</span> <b>' "$WORK/storage.html" &&
+    grep -q '>Connection load (%)</figcaption>' "$WORK/storage.html" &&
+    grep -q 'Mean open</span> <b>[0-9.]*</b>' "$WORK/storage.html" &&
     grep -q 'At peak utilization, [0-9]* of [1-9][0-9]* allowed connections were open ([^)]* %).' "$WORK/storage.html"
 }
 wait_for 60 stored || {
@@ -187,7 +187,7 @@ wait_for 60 stored || {
 tiles
 echo "metrics: $(grep -c "$reg" "$WORK/metrics.txt") series of the registry's host"
 # The dashboard's Hub view counts the registry's session among the hub's.
-hub_view() { ui "$UI/dashboard?view=hub" | grep -qF 'Peak connected registries <b>1</b>'; }
+hub_view() { ui "$UI/dashboard?view=hub" | grep -qF 'Peak connected registries</span> <b>1</b>'; }
 wait_for 30 hub_view || fail "the Hub view does not count the registry's session"
 grep -q 'vk_hub_sessions{kind="registry"} 1' "$WORK/metrics.txt" ||
   fail "the hub's metrics do not count the registry's session"
@@ -513,7 +513,7 @@ collected() {
   ui "$UI/dashboard?view=storage" >"$WORK/storage.html" &&
     grep -q '<span class="k">Latest garbage collection</span><span class="v">Freed [0-9.]* [KMGT]\?i\?B</span><span class="s">[^<]* · \(just now\|[^<]* ago\)</span>' "$WORK/storage.html" &&
     section "$id" >"$WORK/gc-section.html" &&
-    grep -q '<figcaption>Space reclaimed by garbage collection ([KMGT]\?i\?B)</figcaption>' "$WORK/gc-section.html" &&
+    grep -q '>GC reclaimed ([KMGT]\?i\?B)</figcaption>' "$WORK/gc-section.html" &&
     grep -q '1 run · 0 failed · [0-9.]* [KMGT]\?i\?B reclaimed' "$WORK/gc-section.html"
 }
 wait_for 30 collected || {

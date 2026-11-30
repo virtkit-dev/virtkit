@@ -26,10 +26,13 @@ pub(crate) struct Sums {
     pub(crate) eligible_core_ms: u64,
     pub(crate) busy_core_ms: u64,
     pub(crate) cpu_ms: u64,
-    /// vCPUs committed, by milliseconds, and node-milliseconds with them measured; and
-    /// committed and budgeted while both were known.
+    /// Committed vCPU-milliseconds and the node-milliseconds they cover; the vCPU-milliseconds
+    /// while the host's CPUs were known, and the core-milliseconds then. Budgeted totals
+    /// count only periods with both a commitment and a budget.
     pub(crate) vcpus: u64,
     pub(crate) vcpus_ms: u64,
+    pub(crate) vcpus_on_cores: u64,
+    pub(crate) vcpus_core_ms: u64,
     pub(crate) vcpus_budgeted: u64,
     pub(crate) vcpu_budget: u64,
     /// MiB by milliseconds: of the hosts, in use, committed; committed and budgeted while a
@@ -100,6 +103,31 @@ impl Sums {
             plus(&mut self.mem_budget, a.budget.map_or(0, |g| g.sum));
             plus(&mut self.vcpus, a.cpus_committed.map_or(0, |g| g.sum));
             plus(&mut self.vcpus_ms, a.cpus_committed.map_or(0, |g| g.ms));
+            if let Some(g) = a.cpus_committed {
+                match a.per_core {
+                    Some(p) if p.ms == g.ms => {
+                        plus(&mut self.vcpus_on_cores, p.vcpus);
+                        plus(&mut self.vcpus_core_ms, p.core_ms);
+                    }
+                    // Some of the period was written before the hub paired commitments
+                    // with CPUs sample by sample: the period's mean CPUs, or else its
+                    // latest inventory, stand for the CPUs throughout, so a CPU count that
+                    // changed within it skews the ratio.
+                    _ => {
+                        let cores = match b.cpu {
+                            Some(c) if c.ms > 0 => ratio(c.total, c.ms),
+                            _ => b.cpus.map_or(0.0, f64::from),
+                        };
+                        if cores > 0.0 {
+                            plus(&mut self.vcpus_on_cores, g.sum);
+                            plus(
+                                &mut self.vcpus_core_ms,
+                                (cores * g.ms as f64).round() as u64,
+                            );
+                        }
+                    }
+                }
+            }
             plus(&mut self.vcpus_budgeted, a.cpus_in_budget);
             plus(&mut self.vcpu_budget, a.cpu_budget_paired);
             plus(&mut self.running, a.running);
@@ -133,6 +161,11 @@ impl Sums {
     /// The share of the CPU time reported that was busy.
     pub(crate) fn busy(&self) -> Option<f64> {
         (self.online_core_ms > 0).then(|| ratio(self.busy_core_ms, self.online_core_ms))
+    }
+
+    /// Mean vCPUs committed per core over the time both were known.
+    pub(crate) fn vcpus_per_core(&self) -> Option<f64> {
+        (self.vcpus_core_ms > 0).then(|| ratio(self.vcpus_on_cores, self.vcpus_core_ms))
     }
 
     /// The share of the node time enrolled that was reported.
@@ -357,7 +390,7 @@ mod tests {
 
     use super::*;
     use crate::history::MINUTE_MS;
-    use crate::history::bucket::{Cpu, Mem, Nic, Standing};
+    use crate::history::bucket::{Admission, Cpu, Gauge, Mem, Nic, Standing};
 
     /// A minute of a node with `cpus` CPUs, `busy` of them busy, enrolled in `pools`, able to
     /// take placed work if `eligible`.
@@ -487,6 +520,89 @@ mod tests {
         );
         // Jobs add up.
         assert_eq!((t.running, t.waiting), (2 * MINUTE_MS, MINUTE_MS));
+    }
+
+    #[test]
+    fn vcpus_per_core_cover_only_the_time_they_were_reported() {
+        let committed = |vcpus: u64| Admission {
+            ms: MINUTE_MS,
+            cpus_committed: Some(Gauge {
+                ms: MINUTE_MS,
+                sum: vcpus * MINUTE_MS,
+            }),
+            ..Admission::default()
+        };
+        // 4 vCPUs on 8 measured cores, then a silent minute.
+        let reporting = Bucket {
+            admission: Some(committed(4)),
+            ..minute(8, 0, &[], true)
+        };
+        let quiet = Bucket {
+            standing: Some(silent(8, &[], true, 0)),
+            ..Bucket::default()
+        };
+        // Without CPU measurements, the 2 vCPUs use the inventory's 4 cores.
+        let unmeasured = Bucket {
+            ms: MINUTE_MS,
+            admission: Some(committed(2)),
+            cpus: Some(4),
+            ..Bucket::default()
+        };
+        // Without any CPU count, the 4 vCPUs count in neither part of the ratio.
+        let uncounted = Bucket {
+            ms: MINUTE_MS,
+            admission: Some(committed(4)),
+            ..Bucket::default()
+        };
+        let rows = [(0, reporting), (1, quiet), (0, unmeasured), (0, uncounted)];
+        let t = sum(&rows, None, GRID).total;
+        assert_eq!(t.vcpus, 10 * MINUTE_MS);
+        assert_eq!(t.vcpus_core_ms, 12 * MINUTE_MS);
+        assert_eq!(t.vcpus_per_core(), Some(0.5));
+        assert_eq!(Sums::default().vcpus_per_core(), None);
+    }
+
+    #[test]
+    fn vcpus_per_core_pair_each_sample_with_its_own_cpus() {
+        let sample = |cores: Option<u32>, vcpus: Option<u32>| crate::usage::Sample {
+            at: Instant::now(),
+            joined: true,
+            span: Duration::from_secs(30),
+            disks: Box::new([]),
+            nics: Box::new([]),
+            mem_available_mib: None,
+            mem_total_mib: None,
+            cpu: Some(crate::usage::Cpu::default()),
+            stall: None,
+            cpus: cores,
+            admission: Some(vk_hub_proto::Admission {
+                committed_cpus: vcpus,
+                ..vk_hub_proto::Admission::default()
+            }),
+            storage: None,
+            health: None,
+            relay: None,
+        };
+        // Half the minute on 4 cores with nothing committed, half on 8 with 4 vCPUs, then
+        // 4 vCPUs on an unknown CPU count: 0.5 per core, not 4 over the minute's mean 6.
+        let mut b = Bucket::default();
+        b.add(&sample(Some(4), None), 0, 30_000);
+        b.add(&sample(Some(8), Some(4)), 0, 30_000);
+        b.add(&sample(None, Some(4)), 0, 30_000);
+        b.close_minute();
+        let b = Bucket::decode(&b.encode()).unwrap();
+        let mut t = Sums::default();
+        t.add(&b);
+        assert_eq!(t.vcpus_per_core(), Some(0.5));
+
+        // A period partly written without the pairing falls back to its mean CPUs.
+        let mut older = b.clone();
+        older.admission.as_mut().unwrap().per_core = None;
+        let mut mixed = b.clone();
+        mixed.absorb(&older);
+        let mut t = Sums::default();
+        t.add(&mixed);
+        assert_eq!(t.vcpus_per_core(), Some(4.0 / 6.0));
     }
 
     #[test]

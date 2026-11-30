@@ -493,7 +493,7 @@ fn work(h: &mut Html, v: &View, i: usize) {
     // Configured limits share the count axis with measured load.
     plot.chart(
         h,
-        "GitLab jobs held by this relay",
+        "Held jobs",
         Scale::AtLeast(1.0),
         Unit::Count,
         &[
@@ -511,7 +511,7 @@ fn work(h: &mut Html, v: &View, i: usize) {
     );
     plot.chart(
         h,
-        "Job requests in progress",
+        "Job requests",
         Scale::AtLeast(1.0),
         Unit::Count,
         &[
@@ -548,7 +548,7 @@ fn work(h: &mut Html, v: &View, i: usize) {
     };
     plot.chart(
         h,
-        "Peak work waiting for placement",
+        "Peak waiting work",
         Scale::AtLeast(1.0),
         Unit::Count,
         &[
@@ -569,14 +569,9 @@ fn work(h: &mut Html, v: &View, i: usize) {
         &points,
         |b| load(b).filter(waited).map(|l| l.most_wait_secs as f64),
     )];
-    let chart = Chart::new(
-        "Oldest active wait observed",
-        Scale::AtLeast(1.0),
-        Unit::Seconds,
-        &oldest,
-    )
-    .note(Some(&note))
-    .empty("No wait observed in this range.");
+    let chart = Chart::new("Oldest wait", Scale::AtLeast(1.0), Unit::Seconds, &oldest)
+        .note(Some(&note))
+        .empty("No wait observed in this range.");
     plot.draw(h, &chart);
     h.raw("</div>");
 }
@@ -692,16 +687,16 @@ mod tests {
              awaiting approval</span>",
             &format!("<h3><a href=\"/relay/{a}\">relay-a</a></h3>"),
             &format!("<h3><a href=\"/relay/{b}\">relay-b</a> <span class=\"badge bad\">"),
-            "<figcaption>GitLab jobs held by this relay</figcaption>",
-            "Mean held <b>3</b>",
-            "Configured job slots <b>4</b>",
-            "<figcaption>Job requests in progress</figcaption>",
-            "Configured request slots <b>4</b>",
-            "<figcaption>Peak work waiting for placement</figcaption>",
-            "Runner requests <b>2</b>",
-            "Queued jobs <b>1</b>",
+            ">Held jobs</figcaption>",
+            "Mean held</span> <b>3</b>",
+            "Configured job slots</span> <b>4</b>",
+            ">Job requests</figcaption>",
+            "Configured request slots</span> <b>4</b>",
+            ">Peak waiting work</figcaption>",
+            "Runner requests</span> <b>2</b>",
+            "Queued jobs</span> <b>1</b>",
             "The longest wait observed in the last hour was 1 min 30 s.",
-            "<figcaption>Oldest active wait observed (s)</figcaption>",
+            ">Oldest wait (s)</figcaption>",
             "Nothing reported in the last hour.",
         ] {
             assert!(html.contains(want), "{want}: {html}");

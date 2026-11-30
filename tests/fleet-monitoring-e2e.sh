@@ -121,17 +121,17 @@ charted() {
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
-charts=('<figcaption>Host CPU (%)</figcaption>' 'CPU busy <b>' '<figcaption>Host memory ('
-  'Used <b>' '<figcaption>Network traffic · ' 'Received <b>' '<path class="s1" d="M')
+charts=('>CPU (%)</figcaption>' 'CPU busy</span> <b>' '>Memory ('
+  'Used</span> <b>' '>Network · ' 'Received</span> <b>' '<path class="s1" d="M')
 for id in "$kvm" "$n1"; do
   extra=()
   # The node service's job storage is on its VM's disk; the test host's may be tmpfs.
-  [ "$id" = "$n1" ] && extra=('<figcaption>Disk I/O · ' 'Read <b>')
+  [ "$id" = "$n1" ] && extra=('>Disk I/O · ' 'Read</span> <b>')
   wait_for 60 charted tab=usage "$id" "${charts[@]}" "${extra[@]}" || {
-    hub_ui "/node/$id?tab=usage" | grep -o '<figcaption>[^<]*</figcaption>\|<li>.*</li>' || true
+    hub_ui "/node/$id?tab=usage" | grep -o '<figcaption[^>]*>[^<]*</figcaption>\|<li>.*</li>' || true
     fail "node $id's Usage page charts too little"
   }
-  hub_ui "/node/$id?tab=usage" | grep -o '<figcaption>[^<]*</figcaption>' | sed "s/^/$id: /"
+  hub_ui "/node/$id?tab=usage" | grep -o '<figcaption[^>]*>[^<]*</figcaption>' | sed "s/^/$id: /"
 done
 
 echo "== the hub's page charts its own host =="
@@ -139,21 +139,21 @@ echo "== the hub's page charts its own host =="
 hub_charted() {
   local page p
   page=$(hub_ui /hub) || return 1
-  for p in '<figcaption>Host CPU (%)</figcaption>' 'CPU busy <b>' '<figcaption>Host memory (' 'Used <b>'; do
+  for p in '>CPU (%)</figcaption>' 'CPU busy</span> <b>' '>Memory (' 'Used</span> <b>'; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
 wait_for 60 hub_charted || {
-  hub_ui /hub | grep -o '<figcaption>[^<]*</figcaption>\|<p class="empty">[^<]*' || true
+  hub_ui /hub | grep -o '<figcaption[^>]*>[^<]*</figcaption>\|<p class="empty">[^<]*' || true
   fail "the hub's page does not chart its own host"
 }
-hub_ui /hub | grep -o '<figcaption>[^<]*</figcaption>' | sed 's/^/hub: /'
+hub_ui /hub | grep -o '<figcaption[^>]*>[^<]*</figcaption>' | sed 's/^/hub: /'
 
 echo "== a GitLab relay's page charts its host =="
-relay_charts=('<figcaption>Host CPU (%)</figcaption>' 'CPU busy <b>' '<figcaption>Host memory (' 'Used <b>')
+relay_charts=('>CPU (%)</figcaption>' 'CPU busy</span> <b>' '>Memory (' 'Used</span> <b>')
 # The relay samples only device-backed NICs on the test host.
 if compgen -G '/sys/class/net/*/device' >/dev/null; then
-  relay_charts+=('<figcaption>Network traffic · ' 'Received <b>')
+  relay_charts+=('>Network · ' 'Received</span> <b>')
 fi
 relay_charted() {
   local page p
@@ -163,10 +163,10 @@ relay_charted() {
   done
 }
 wait_for 60 relay_charted || {
-  hub_ui "/relay/$RELAY_ID" | grep -o '<figcaption>[^<]*</figcaption>\|<p class="empty">[^<]*' || true
+  hub_ui "/relay/$RELAY_ID" | grep -o '<figcaption[^>]*>[^<]*</figcaption>\|<p class="empty">[^<]*' || true
   fail "the relay's page does not chart its host"
 }
-hub_ui "/relay/$RELAY_ID" | grep -o '<figcaption>[^<]*</figcaption>' | sed 's/^/relay: /'
+hub_ui "/relay/$RELAY_ID" | grep -o '<figcaption[^>]*>[^<]*</figcaption>' | sed 's/^/relay: /'
 hub_ui /gitlab | grep -qF "<a href=\"/relay/$RELAY_ID\">Usage</a>" ||
   fail "the relays list does not link the relay's page"
 
@@ -174,21 +174,21 @@ echo "== the 24h range charts the history once a minute has closed =="
 
 # A minute closes four heartbeats after its end.
 history='tab=usage&range=24h'
-history_charts=('<figcaption>Host CPU (%)</figcaption>' 'Mean busy <b>' 'Busiest 1-min mean <b>'
-  '<figcaption>Host memory (' 'Mean used <b>' '<figcaption>Network traffic · ' 'Mean received <b>'
+history_charts=('>CPU (%)</figcaption>' 'Mean busy</span> <b>' 'Busiest 1-min mean</span> <b>'
+  '>Memory (' 'Mean used</span> <b>' '>Network · ' 'Mean received</span> <b>'
   '<path class="s1" d="M')
 wait_for 150 charted "$history" "$n1" '<h2>Last 24 hours</h2>' "${history_charts[@]}" || {
-  hub_ui "/node/$n1?$history" | grep -o '<h2>[^<]*</h2>\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
+  hub_ui "/node/$n1?$history" | grep -o '<h2>[^<]*</h2>\|<figcaption[^>]*>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
   fail "node $n1's 24h range charts too little"
 }
-hub_ui "/node/$n1?$history" | grep -o '<figcaption>[^<]*</figcaption>' | sed "s/^/$n1 24h: /"
+hub_ui "/node/$n1?$history" | grep -o '<figcaption[^>]*>[^<]*</figcaption>' | sed "s/^/$n1 24h: /"
 
 echo "== the Fleet dashboard sums and ranks both nodes =="
 # utilized: the fleet's 24h figures, with a row leading to each node's own.
 utilized() {
   local page p
   page=$(hub_ui "/dashboard?range=24h") || return 1
-  for p in '<span class="k">Fleet CPU busy · range mean</span><span class="v">' 'Online cores <b>' \
+  for p in '<span class="k">Fleet CPU busy · range mean</span><span class="v">' 'Online cores</span> <b>' \
     "href=\"/node/$kvm?tab=usage&amp;range=24h\"" "href=\"/node/$n1?tab=usage&amp;range=24h\"" \
     '<a href="/dashboard?range=24h" aria-current="page">Compute</a>' \
     '<a href="/dashboard?view=storage&amp;range=24h">Storage</a>'; do
@@ -217,19 +217,19 @@ hub_viewed() {
   grep -q '<span class="k">Hub process memory</span><span class="v">[0-9.]* [KMG]iB resident</span>' <<<"$page" || return 1
   grep -q '<span class="k">Hub limit nearest capacity</span><span class="v">[0-9]* of [0-9]* in use</span>' <<<"$page" || return 1
   for p in "<a href=\"$here\" aria-current=\"page\">Hub</a>" \
-    '<figcaption>CPU used by the hub process (cores)</figcaption>' 'Mean cores used <b>' \
-    '<figcaption>Hub process resident memory (' '<figcaption>Hub state filesystem headroom (' \
-    '<figcaption>Hub database and history size (' 'Hub database · interval mean <b>' \
-    '<figcaption>Connected peers by type</figcaption>' 'Peak connected nodes <b>2</b>' \
-    '<figcaption>API request rate (requests/min)</figcaption>' \
-    '<figcaption>Scheduler pass duration (ms)</figcaption>' '<figcaption>History recording delay (' \
-    '<figcaption>Host CPU (%)</figcaption>'; do
+    '>Hub CPU (cores)</figcaption>' 'Mean cores used</span> <b>' \
+    '>Hub memory (' '>Free space (' \
+    '>Database size (' 'Hub database · interval mean</span> <b>' \
+    '>Peak peers</figcaption>' 'Peak connected nodes</span> <b>2</b>' \
+    '>API requests (requests/min)</figcaption>' \
+    '>Scheduler pass (ms)</figcaption>' '>History delay (' \
+    '>CPU (%)</figcaption>'; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
 for range in 1h 24h; do
   wait_for 150 hub_viewed "$range" || {
-    hub_ui "/dashboard?view=hub&range=$range" | grep -o '<span class="[kvs]">[^<]*\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
+    hub_ui "/dashboard?view=hub&range=$range" | grep -o '<span class="[kvs]">[^<]*\|<figcaption[^>]*>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
     fail "the Hub view over $range does not show the hub's health"
   }
 done
@@ -252,12 +252,12 @@ waited() {
   page=$(hub_ui /dashboard) || return 1
   for p in '<h3>Placement waits by lane</h3>' '<tr><td>Other API keys</td>' \
     '<span class="k">Runner requests for room</span><span class="v">' \
-    '<figcaption>How long did runner requests wait for room? ('; do
+    '>Runner request wait ('; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
 wait_for 30 waited || {
-  hub_ui /dashboard | grep -o '<h3>[^<]*</h3>\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<tr><td>.*</tr>' || true
+  hub_ui /dashboard | grep -o '<h3>[^<]*</h3>\|<figcaption[^>]*>[^<]*</figcaption>\|<li>.*</li>\|<tr><td>.*</tr>' || true
   fail "the Fleet dashboard does not show the request's wait"
 }
 hub_ui /dashboard | grep -o '<h3>Placement waits by lane</h3>.*' | sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
@@ -276,16 +276,16 @@ relays_viewed() {
     '<span class="k">GitLab jobs held by relays</span><span class="v">0 of 3 slots</span>' \
     '<span class="k">Job requests in progress now</span><span class="v">0 of 4 request slots</span>' \
     '<span class="k">Runners reporting failures</span><span class="v">1 affected</span><span class="s">0 unhealthy · 1 token rejected' \
-    "<h3><a href=\"/relay/$RELAY_ID\">" '<figcaption>GitLab jobs held by this relay</figcaption>' 'Configured job slots <b>3</b>' \
-    '<figcaption>Job requests in progress</figcaption>' 'Configured request slots <b>4</b>' \
-    '<figcaption>Peak work waiting for placement</figcaption>' '<figcaption>Oldest active wait observed ('; do
+    "<h3><a href=\"/relay/$RELAY_ID\">" '>Held jobs</figcaption>' 'Configured job slots</span> <b>3</b>' \
+    '>Job requests</figcaption>' 'Configured request slots</span> <b>4</b>' \
+    '>Peak waiting work</figcaption>' '>Oldest wait ('; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
-  grep -q 'Runner requests <b>[1-9]' <<<"$page"
+  grep -q 'Runner requests</span> <b>[1-9]' <<<"$page"
 }
 for range in 1h 24h; do
   wait_for 150 relays_viewed "$range" || {
-    hub_ui "/dashboard?view=relays&range=$range" | grep -o '<span class="[kvs]">[^<]*\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
+    hub_ui "/dashboard?view=relays&range=$range" | grep -o '<span class="[kvs]">[^<]*\|<figcaption[^>]*>[^<]*</figcaption>\|<li>.*</li>\|<p class="empty">[^<]*' || true
     hub relays show "$RELAY_ID" || true
     fail "the Relays view over $range does not show the relay's load"
   }

@@ -2931,22 +2931,22 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
     for want in [
         &format!("<a href=\"/node/{node}?tab=usage\" aria-current=\"page\">Usage</a>"),
         &format!("sse-connect=\"/events/node/{node}?tab=usage\""),
-        "<figcaption>Host CPU (%)</figcaption>",
+        ">CPU (%)</figcaption>",
         "8 logical CPUs",
-        "CPU busy <b>30 %</b>",
-        "<figcaption>Host memory (GiB)</figcaption>",
-        "Used <b>4 GiB</b>",
-        "Physical memory <b>",
-        "Reserved for jobs <b>2 GiB</b>",
-        "Job memory budget <b>8 GiB</b>",
-        "<figcaption>Disk I/O · jobs (259:0) (MiB/s)</figcaption>",
-        "Read <b>1 MiB/s</b>",
-        "<figcaption>Network traffic · eno&lt;1&gt; (MiB/s)</figcaption>",
-        "Received <b>1 MiB/s</b>",
+        "CPU busy</span> <b>30 %</b>",
+        ">Memory (GiB)</figcaption>",
+        "Used</span> <b>4 GiB</b>",
+        "Physical memory</span> <b>",
+        "Reserved for jobs</span> <b>2 GiB</b>",
+        "Job memory budget</span> <b>8 GiB</b>",
+        ">Disk I/O · jobs (259:0) (MiB/s)</figcaption>",
+        "Read</span> <b>1 MiB/s</b>",
+        ">Network · eno&lt;1&gt; (MiB/s)</figcaption>",
+        "Received</span> <b>1 MiB/s</b>",
         "Link 10 Gb/s",
-        "<figcaption>Jobs on this node</figcaption>",
-        "Running <b>2</b>",
-        "Waiting to start <b>1</b>",
+        ">Jobs</figcaption>",
+        "Running</span> <b>2</b>",
+        "Waiting to start</span> <b>1</b>",
         "<path class=\"s1\" d=\"M",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);
@@ -2965,7 +2965,7 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
     let mut live = Events::open(addr, &format!("/events/node/{node}?tab=usage"), &cookie).await;
     let first = live.next().await.unwrap();
     assert!(first.starts_with("event: node\ndata: "), "{first}");
-    assert!(first.contains("Running <b>2</b>"), "{first}");
+    assert!(first.contains("Running</span> <b>2</b>"), "{first}");
     hub.usage.record(
         &crate::usage::Source::node(&node),
         usage(15_000, 15),
@@ -2980,7 +2980,7 @@ async fn a_node_s_usage_tab_charts_its_last_hour() {
         hub.heartbeat,
     );
     hub.changed(&node);
-    next_with(&mut live, "Running <b>3</b>").await;
+    next_with(&mut live, "Running</span> <b>3</b>").await;
     let day = get(
         addr,
         &format!("/node/{node}?tab=usage&range=24h"),
@@ -3053,15 +3053,15 @@ async fn the_hub_s_page_charts_its_own_host() {
         "<h1>Hub</h1><p class=\"sub\">Runs on hub-1.</p>",
         "<a href=\"/hub?tab=usage&amp;range=24h\">24h</a>",
         "sse-connect=\"/events/hub?tab=usage\"",
-        "<figcaption>Host CPU (%)</figcaption>",
+        ">CPU (%)</figcaption>",
         "4 logical CPUs",
-        "CPU busy <b>25 %</b>",
-        "Used <b>2 GiB</b>",
-        "<figcaption>Disk I/O · hub state (8:1) (MiB/s)</figcaption>",
+        "CPU busy</span> <b>25 %</b>",
+        "Used</span> <b>2 GiB</b>",
+        ">Disk I/O · hub state (8:1) (MiB/s)</figcaption>",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);
     }
-    assert!(!page.body.contains("<figcaption>Jobs"), "{}", page.body);
+    assert!(!page.body.contains(">Jobs</figcaption>"), "{}", page.body);
     let mut live = Events::open(addr, "/events/hub?tab=usage", &cookie).await;
     let first = live.next().await.unwrap();
     assert!(first.starts_with("event: hub\ndata: "), "{first}");
@@ -3255,15 +3255,15 @@ async fn a_relay_s_page_charts_its_host() {
         "<a href=\"/gitlab\">Runners</a>",
         &format!("<a href=\"/relay/{id}?tab=usage&amp;range=24h\">24h</a>"),
         &format!("sse-connect=\"/events/relay/{id}?tab=usage\""),
-        "<figcaption>Host CPU (%)</figcaption>",
+        ">CPU (%)</figcaption>",
         "2 logical CPUs",
-        "CPU busy <b>25 %</b>",
-        "Used <b>1 GiB</b>",
-        "<figcaption>Disk I/O · relay state (8:2) (MiB/s)</figcaption>",
+        "CPU busy</span> <b>25 %</b>",
+        "Used</span> <b>1 GiB</b>",
+        ">Disk I/O · relay state (8:2) (MiB/s)</figcaption>",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);
     }
-    for unwanted in ["<figcaption>Jobs", "Reserved for jobs", "budget"] {
+    for unwanted in [">Jobs</figcaption>", "Reserved for jobs", "budget"] {
         assert!(!page.body.contains(unwanted), "{unwanted}: {}", page.body);
     }
     let day = get(addr, &format!("{path}?tab=usage&range=24h"), Some(&cookie)).await;
@@ -3373,19 +3373,19 @@ async fn a_registry_s_usage_tab_charts_its_host() {
         &format!("<a href=\"/registry/{id}?tab=usage\" aria-current=\"page\">Usage</a>"),
         &format!("<a href=\"/registry/{id}?tab=usage&amp;range=24h\">24h</a>"),
         &format!("sse-connect=\"/events/registry/{id}?tab=usage\""),
-        "<figcaption>Host CPU (%)</figcaption>",
-        "CPU busy <b>25 %</b>",
-        "<figcaption>Host memory (GiB)</figcaption>",
-        "Used <b>2 GiB</b>",
-        "<figcaption>Disk I/O · store (8:1) (MiB/s)</figcaption>",
-        "Write <b>1 MiB/s</b>",
-        "<figcaption>Network traffic · eth0 (MiB/s)</figcaption>",
+        ">CPU (%)</figcaption>",
+        "CPU busy</span> <b>25 %</b>",
+        ">Memory (GiB)</figcaption>",
+        "Used</span> <b>2 GiB</b>",
+        ">Disk I/O · store (8:1) (MiB/s)</figcaption>",
+        "Write</span> <b>1 MiB/s</b>",
+        ">Network · eth0 (MiB/s)</figcaption>",
         "Link 1 Gb/s",
-        "Sent <b>1 MiB/s</b>",
+        "Sent</span> <b>1 MiB/s</b>",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);
     }
-    for unwanted in ["<figcaption>Jobs", "Reserved for jobs", "budget"] {
+    for unwanted in [">Jobs</figcaption>", "Reserved for jobs", "budget"] {
         assert!(!page.body.contains(unwanted), "{unwanted}: {}", page.body);
     }
     let overview = get(addr, &format!("/registry/{id}"), Some(&cookie)).await;
@@ -3639,14 +3639,14 @@ async fn the_dashboard_shows_an_outage_and_charts_only_what_was_measured() {
     let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
     let day = get(addr, "/dashboard?range=24h", Some(&cookie)).await.body;
     for want in [
-        "Reporting coverage <b>0 %</b>",
+        "Reporting coverage</span> <b>0 %</b>",
         "<span class=\"k\">Job CPU reserved · range mean</span><span class=\"v\">–</span>",
-        "Job memory reserved <b>",
+        "Job memory reserved</span> <b>",
         "<p class=\"empty\">No interval has the lengths of all its waits recorded.</p>",
     ] {
         assert!(day.contains(want), "{want}: {day}");
     }
-    assert!(!day.contains("Reserved vCPUs · mean <b>"), "{day}");
+    assert!(!day.contains("Reserved vCPUs · mean</span> <b>"), "{day}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3863,26 +3863,26 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
         &format!("<h3><a href=\"/registry/{id}\">reg-1</a></h3>"),
         "<h4>Store</h4>",
         "<h4>Host resources · <a href=\"/registry/",
-        "<figcaption>Registry filesystem headroom (GiB)</figcaption>",
-        "Mean free <b>40 GiB</b>",
-        "Lowest free <b>40 GiB</b>",
-        "Filesystem capacity <b>100 GiB</b>",
+        ">Free space (GiB)</figcaption>",
+        "Mean free</span> <b>40 GiB</b>",
+        "Lowest free</span> <b>40 GiB</b>",
+        "Filesystem capacity</span> <b>100 GiB</b>",
         "40 % free now",
-        "<figcaption>Registry data size (GiB)</figcaption>",
-        "Image blobs stored <b>3 GiB</b>",
-        "Blob bytes referenced by tags <b>1 GiB</b>",
+        ">Data size (GiB)</figcaption>",
+        "Image blobs stored</span> <b>3 GiB</b>",
+        "Blob bytes referenced by tags</span> <b>1 GiB</b>",
         "Last count in each interval. 4 blobs, 3 manifests and 2 tags at the last count, 25m ago.",
         "A gap in a line means measurements may be missing there.",
-        "<figcaption>Registry connection load (%)</figcaption>",
-        "Peak connection limit used <b>50 %</b>",
+        ">Connection load (%)</figcaption>",
+        "Peak connection limit used</span> <b>50 %</b>",
         "<title>5 of 10 open at peak</title>",
         "At peak utilization, 5 of 10 allowed connections were open (50 %).",
-        "<figcaption>Open connections, uploads and locks</figcaption>",
-        "Mean open <b>3</b>",
-        "Most open at once <b>5</b>",
-        "<figcaption>Space reclaimed by garbage collection (MiB)</figcaption>",
+        ">Connections</figcaption>",
+        "Mean open</span> <b>3</b>",
+        "Most open at once</span> <b>5</b>",
+        ">GC reclaimed (MiB)</figcaption>",
         "1 run · 0 failed · 512 MiB reclaimed",
-        "Reclaimed <b>512 MiB</b>",
+        "Reclaimed</span> <b>512 MiB</b>",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);
     }
@@ -3903,7 +3903,7 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
     let mut live = Events::open(addr, "/events/storage", &cookie).await;
     let first = live.next().await.unwrap();
     assert!(first.starts_with("event: storage\ndata: "), "{first}");
-    assert!(first.contains("Registry filesystem headroom"), "{first}");
+    assert!(first.contains(">Free space (GiB)<"), "{first}");
 
     // A latest count that left flat stores out: its flat total is unknown, not smaller.
     let partial = RegistryWrite::Usage(reg::Usage {
@@ -4016,24 +4016,24 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
          <span class=\"s\">2 missing recent usage</span>\
          <span class=\"s\">90 % of enrolled node-time reported</span>",
         "Lowest available on any node · 8 GiB",
-        "<figcaption>Fleet CPU use and capacity (cores)</figcaption>",
+        ">CPU (cores)</figcaption>",
         // The latest minutes: `a` alone reports.
-        "Online cores <b>8 cores</b>",
-        "Busy cores · mean <b>4 cores</b>",
-        "<figcaption>What share of enrolled node-time was reported? (%)</figcaption>",
-        "Reporting coverage <b>50 %</b>",
+        "Online cores</span> <b>8 cores</b>",
+        "Busy cores · mean</span> <b>4 cores</b>",
+        ">Node reporting (%)</figcaption>",
+        "Reporting coverage</span> <b>50 %</b>",
         "Interval means across the nodes that reported: 90 % of enrolled node-time.",
         // Ten job-minutes for memory, five more for a turn; 20 waits of 25 s, one long.
         "<div class=\"tile\" title=\"95th percentile: up to 30 s\"><span class=\"k\">Job \
          placement waits</span><span class=\"v\">21 jobs waited</span><span class=\"s\">mean 7 \
          min 32 s · max 2 h 30 min</span><span class=\"s\">20 placed · 1 timed out</span></div>",
         "<span class=\"k\">Runner requests for room</span><span class=\"v\">No waits ended</span>",
-        "<figcaption>How long did jobs wait for placement? (h)</figcaption>",
-        "Mean wait <b>",
-        "<figcaption>Why did queued jobs wait? (%)</figcaption>",
+        ">Job wait time (h)</figcaption>",
+        "Mean wait</span> <b>",
+        ">Wait reasons (%)</figcaption>",
         "<path class=\"area s1\"",
-        "Memory <b>",
-        "Waiting its turn <b>",
+        "Memory</span> <b>",
+        "Waiting its turn</span> <b>",
         "<h3>Placement waits by lane</h3>",
         "<td>21 jobs · mean 7 min 32 s · max 2 h 30 min</td>\
          <td><a href=\"/lanes#live\">Memory</a> · 100 %</td>\
@@ -4112,7 +4112,7 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         "<h2>Last 7 days</h2>",
         "<th class=\"num\"><a href=\"/dashboard?range=7d&amp;pool=big&amp;sort=peak\">95th percentile of 15-min means</a></th>",
         // Only the work that could go to the pool.
-        "<figcaption>Why did queued jobs wait? (%)</figcaption>",
+        ">Wait reasons (%)</figcaption>",
         "in each 30-minute interval",
         "Only work whose placement or lane names this pool, which may also count in other pools. \
          Work allowed on any node counts only under All nodes.",
@@ -4280,19 +4280,19 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
         &format!("<a href=\"/node/{node}?tab=usage\">1h</a>"),
         &format!("sse-connect=\"/events/node/{node}?tab=usage&amp;range=24h\""),
         "<h2>Last 24 hours</h2>",
-        "<figcaption>Host CPU (%)</figcaption>",
-        "Mean busy <b>50 %</b>",
-        "Busiest 1-min mean <b>50 %</b>",
-        "Mean used <b>4 GiB</b>",
-        "Peak used <b>12 GiB</b>",
-        "<figcaption>Disk I/O · 259:0 (MiB/s)</figcaption>",
-        "Mean read <b>1 MiB/s</b>",
+        ">CPU (%)</figcaption>",
+        "Mean busy</span> <b>50 %</b>",
+        "Busiest 1-min mean</span> <b>50 %</b>",
+        "Mean used</span> <b>4 GiB</b>",
+        "Peak used</span> <b>12 GiB</b>",
+        ">Disk I/O · 259:0 (MiB/s)</figcaption>",
+        "Mean read</span> <b>1 MiB/s</b>",
         "Disk busy · mean 10 % · busiest minute 10 %",
-        "<figcaption>Network traffic · eno1 (MiB/s)</figcaption>",
+        ">Network · eno1 (MiB/s)</figcaption>",
         "Link 1 Gb/s · busiest minute received 1 MiB/s · busiest minute sent 0 B/s · 208 drops, \
          0 errors in range",
-        "Running · mean <b>2</b>",
-        "Most waiting at once <b>3</b>",
+        "Running · mean</span> <b>2</b>",
+        "Most waiting at once</span> <b>3</b>",
         "-24 h",
     ] {
         assert!(day.body.contains(want), "{want}: {}", day.body);
@@ -4318,7 +4318,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
     for want in [
         "<h2>Last 30 days</h2>",
         "95th percentile of 15-min means: 50 %",
-        "Mean busy <b>50 %</b>",
+        "Mean busy</span> <b>50 %</b>",
         "-30 d",
     ] {
         assert!(month.body.contains(want), "{want}: {}", month.body);
@@ -4329,7 +4329,11 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
         Some(&cookie),
     )
     .await;
-    for want in ["<h2>Last year</h2>", "Mean busy <b>50 %</b>", "-6 mo"] {
+    for want in [
+        "<h2>Last year</h2>",
+        "Mean busy</span> <b>50 %</b>",
+        "-6 mo",
+    ] {
         assert!(year.body.contains(want), "{want}: {}", year.body);
     }
     let none = get(
@@ -4366,7 +4370,7 @@ async fn a_node_s_usage_tab_charts_its_history_over_longer_ranges() {
     // The minute closes.
     history.close(crate::history::now_ms() + 2 * 60_000, Duration::ZERO);
     hub.changed(&node);
-    next_with(&mut live, "Busiest 1-min mean <b>90 %</b>").await;
+    next_with(&mut live, "Busiest 1-min mean</span> <b>90 %</b>").await;
     let other = format!("/events/node/{node}?tab=usage&range=2d");
     assert_eq!(get(addr, &other, Some(&cookie)).await.status, 404);
 }
