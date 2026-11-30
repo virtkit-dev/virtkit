@@ -1593,6 +1593,14 @@ pub(super) fn significant(v: f64) -> String {
     }
 }
 
+/// The interval of `width` minutes from minute `start` since the epoch, in UTC.
+pub(super) fn interval_text(start: u32, width: u32) -> String {
+    let at = |m: u32| crate::utc(u64::from(m) * 60);
+    let (from, to) = (at(start), at(start + width));
+    // `YYYY-MM-DDTHH:MM:SSZ`: the date, then the time to the minute.
+    format!("{} {}–{} UTC", &from[..10], &from[11..16], &to[11..16])
+}
+
 /// A rate to show as a count per second.
 fn round(v: f64) -> String {
     if v >= 10.0 || v == 0.0 {

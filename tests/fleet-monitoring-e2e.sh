@@ -245,8 +245,9 @@ code=$(curl -sS -o "$FLEET/reservation.json" -w '%{http_code}' --cacert "$FLEET/
 waited() {
   local page p
   page=$(hub_ui /dashboard) || return 1
-  for p in '<h3>Waiting by lane</h3>' '<tr><td>Other API keys</td>' \
-    'runner requests for room <b>' '<figcaption>Placement waits per minute (job-min)</figcaption>'; do
+  for p in '<h3>Placement waits by lane</h3>' '<tr><td>Other API keys</td>' \
+    '<span class="k">Runner requests for room</span><span class="v">' \
+    '<figcaption>How long did runner requests wait for room? ('; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
 }
@@ -254,7 +255,7 @@ wait_for 30 waited || {
   hub_ui /dashboard | grep -o '<h3>[^<]*</h3>\|<figcaption>[^<]*</figcaption>\|<li>.*</li>\|<tr><td>.*</tr>' || true
   fail "the Fleet dashboard does not show the request's wait"
 }
-hub_ui /dashboard | grep -o '<h3>Waiting by lane</h3>.*' | sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
+hub_ui /dashboard | grep -o '<h3>Placement waits by lane</h3>.*' | sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
 
 echo "== the Fleet dashboard's Relays view shows the relay's load and its waits =="
 # relays_viewed <range>: the Relays view's tiles and the relay's charts over <range>.

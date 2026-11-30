@@ -19,7 +19,10 @@ use hyper::{Request, Response, StatusCode};
 
 use super::fleet::FleetSite;
 use super::html::Html;
-use super::usage::{Chart, Line, Plot, Range, STALE, Scale, Unit, significant, value_text};
+use super::usage::{
+    Chart, Line, Plot, Range, STALE, Scale, Unit, duration_text, interval_text, significant,
+    value_text,
+};
 use super::{Auth, Body, Ui, actions, blocking, decode_form, field, page};
 use crate::history::fleet::{Fleet, Grid, NodeUse, Sums};
 use crate::history::sizing::{PEAKS, Sizes};
@@ -610,12 +613,6 @@ fn usage(h: &mut Html, v: &View) {
         })
         .collect();
     let wait_plot = Plot::points(range, v.now, first, v.grid.width, &wait_spans);
-    // Each point's mean of the work of a kind waiting to be placed, where it has rows.
-    let waiting = |i: usize, kind: fn(&Kinds) -> &Kind| {
-        wait_spans[i]?;
-        let ms = point_ms[i];
-        (ms > 0).then(|| kind(&fleet.wait_points[i].0).total_ms() as f64 / ms as f64)
-    };
     let coverage = t
         .coverage()
         .map(|c| format!("Coverage: {} of enrolled node time reported.", pct(c)));
@@ -656,7 +653,7 @@ fn usage(h: &mut Html, v: &View) {
         ],
         note,
     );
-    waits_chart(h, v, fleet, &wait_plot, &wait_spans);
+    wait_charts(h, v, fleet, &wait_plot, &wait_spans);
     let gib = (1u64 << 20) as f64;
     plot.chart(
         h,
@@ -704,19 +701,6 @@ fn usage(h: &mut Html, v: &View) {
             line("waiting on a node to start", "s3", |s| s.waiting, jobs, 1.0),
         ],
         note,
-    );
-    wait_plot.chart(
-        h,
-        "Waiting to be placed",
-        Scale::Fit,
-        Unit::Count,
-        &[
-            Line::from("queued jobs", "s2", &indices, |i| waiting(*i, |k| &k.jobs)),
-            Line::from("runner requests for room", "s4", &indices, |i| {
-                waiting(*i, |k| &k.requests)
-            }),
-        ],
-        None,
     );
     h.raw("</div>");
     lanes(h, v, fleet);
@@ -801,24 +785,34 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
         },
         lowest.as_deref(),
     );
-    let jobs = &fleet.waits.jobs;
-    let all = format!(
-        "memory, vCPUs, job storage or a node; {} in all",
-        job_hours(jobs.total_ms())
-    );
-    tile(
-        h,
-        "Waited for capacity",
-        &job_hours(jobs.capacity_ms()),
-        Some(&all),
-    );
-    let ended = format!("{} placed · {} timed out", jobs.placed, jobs.timed_out);
-    tile(
-        h,
-        "Placement wait p95",
-        &jobs.p95().map_or("–".to_string(), wait_class),
-        Some(&ended),
-    );
+    for (key, k, noun) in [
+        ("Job placement waits", &fleet.waits.jobs, JOBS),
+        ("Runner requests for room", &fleet.waits.requests, REQUESTS),
+    ] {
+        let n = k.ended_count();
+        if n == 0 {
+            tile(h, key, "No waits ended", None);
+            continue;
+        }
+        let p95 = match k.p95() {
+            Some(Some(secs)) => format!("95th percentile: up to {}", duration_text(secs as f64)),
+            _ => format!(
+                "95th percentile: over {}",
+                duration_text(WAITED[WAITED.len() - 1] as f64)
+            ),
+        };
+        h.raw("<div class=\"tile\" title=\"")
+            .text(p95)
+            .raw("\"><span class=\"k\">")
+            .text(key)
+            .raw("</span><span class=\"v\">")
+            .text(format!("{} waited", counted(n, noun)))
+            .raw("</span><span class=\"s\">")
+            .text(lengths(k))
+            .raw("</span><span class=\"s\">")
+            .text(format!("{} placed · {} timed out", k.placed, k.timed_out))
+            .raw("</span></div>");
+    }
     let reported = t
         .coverage()
         .map(|c| format!("{} of node time reported", pct(c)));
@@ -831,59 +825,164 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
     h.raw("</div>");
 }
 
-/// `ms` of jobs waiting, in job-hours.
-fn job_hours(ms: u64) -> String {
-    value_text(ms as f64 / 3_600_000.0, "job-h")
-}
+/// Singular and plural labels, in that order.
+type Noun = (&'static str, &'static str);
+const JOBS: Noun = ("job", "jobs");
+const REQUESTS: Noun = ("request", "requests");
 
-/// `ms` of runner requests waiting, in request-hours.
-fn request_hours(ms: u64) -> String {
-    value_text(ms as f64 / 3_600_000.0, "request-h")
-}
-
-/// A class of waits by its bound in seconds ([`WAITED`]), `None` past the last.
-fn wait_class(bound: Option<u64>) -> String {
-    let text = |secs: u64| match secs {
-        ..60 => format!("{secs} s"),
-        60..3600 => format!("{} min", secs / 60),
-        _ => format!("{} h", secs / 3600),
-    };
-    match bound {
-        Some(secs) => format!("up to {}", text(secs)),
-        None => format!("over {}", text(WAITED[WAITED.len() - 1])),
+fn counted(n: u64, (one, many): Noun) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
     }
 }
 
-/// Queued job-minutes per point, stacked by why the jobs waited, on `plot`, whose points
-/// `spans` says have rows.
-fn waits_chart(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Option<(u32, u32)>]) {
+/// Mean and longest completed wait, or the count with known durations if any are missing.
+fn lengths(k: &Kind) -> String {
+    match k.ended_ms() {
+        Some((mean, max)) => format!(
+            "mean {} · max {}",
+            duration_text(mean / 1000.0),
+            duration_text(max as f64 / 1000.0)
+        ),
+        None => format!(
+            "exact durations available for {} of {} waits",
+            k.exact,
+            k.ended_count()
+        ),
+    }
+}
+
+/// Completed waits, e.g. `12 jobs · mean 8 s · max 42 s`. Returns `None` if no waits ended.
+fn ended(k: &Kind, noun: Noun) -> Option<String> {
+    let n = k.ended_count();
+    (n > 0).then(|| format!("{} · {}", counted(n, noun), lengths(k)))
+}
+
+/// Interval width in whole hours or minutes.
+fn width_text(width: u32) -> String {
+    match width {
+        w if w % 60 == 0 => format!("{}-hour", w / 60),
+        w => format!("{w}-minute"),
+    }
+}
+
+/// Mean and longest completed waits per interval, plus each reason's share of job waiting time.
+/// Runner requests get a chart if any finished waiting. `spans` identifies intervals with rows.
+fn wait_charts(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Option<(u32, u32)>]) {
+    let points: Vec<usize> = (0..fleet.points.len()).collect();
+    let width = v.grid.width;
+    let start = |i: usize| v.grid.first() + i as u32 * width;
+    let pool_note = v.query.pool.as_ref().map(|_| {
+        " Only work whose placement or lane names this pool, which may also count in \
+                 other pools. Work allowed on any node counts only under All nodes."
+    });
+    for (title, kind, noun, empty) in [
+        (
+            "How long did jobs wait for placement?",
+            (|k: &Kinds| &k.jobs) as fn(&Kinds) -> &Kind,
+            JOBS,
+            "No job finished waiting in this range.",
+        ),
+        (
+            "How long did runner requests wait for room?",
+            |k: &Kinds| &k.requests,
+            REQUESTS,
+            "",
+        ),
+    ] {
+        if empty.is_empty() && kind(&fleet.waits).ended_count() == 0 {
+            continue;
+        }
+        let at = |i: usize| spans[i].and(Some(kind(&fleet.wait_points[i].0)));
+        let lines = [
+            Line::from("Mean wait", "s1", &points, |&i| {
+                Some(at(i)?.ended_ms()?.0 / 1000.0)
+            }),
+            Line::from("Longest wait", "s1 peak", &points, |&i| {
+                Some(at(i)?.ended_ms()?.1 as f64 / 1000.0)
+            }),
+        ];
+        let details: Vec<Option<String>> = (points.iter())
+            .map(|&i| {
+                let text = ended(at(i)?, noun)?;
+                Some(format!("{}: {text}", interval_text(start(i), width)))
+            })
+            .collect();
+        let note = format!(
+            "{} placed or timed out in each {} interval, each wait from queueing to its end.{}",
+            if noun == JOBS {
+                "Jobs"
+            } else {
+                "Runner requests"
+            },
+            width_text(width),
+            pool_note.unwrap_or("")
+        );
+        // Older rows count completed waits without recording their durations.
+        let all = kind(&fleet.waits);
+        let empty = match all.ended_count() {
+            0 => empty,
+            _ if all.exact == 0 => "The lengths of these waits were not recorded.",
+            _ => "No interval has the lengths of all its waits recorded.",
+        };
+        let chart = Chart::new(title, Scale::Fit, Unit::Seconds, &lines)
+            .note(Some(&note))
+            .empty(empty)
+            .details(&details);
+        plot.draw(h, &chart);
+    }
+
     let shown: Vec<(usize, Reason)> = (Reason::ALL.into_iter().enumerate())
         .filter(|(i, _)| fleet.waits.jobs.ms[*i] > 0)
         .collect();
-    let points: Vec<usize> = (0..fleet.points.len()).collect();
+    let jobs = |i: usize| spans[i].and(Some(&fleet.wait_points[i].0.jobs));
     let layers: Vec<Line> = (shown.iter())
         .map(|&(r, reason)| {
-            Line::from(reason.label(), CLASSES[r], &points, |&i| {
-                spans[i]?;
-                Some(fleet.wait_points[i].0.jobs.ms[r] as f64 / MINUTE_MS as f64)
+            Line::from(reason.label(), CLASSES[r], &points, move |&i| {
+                let k = jobs(i)?;
+                let all = k.total_ms();
+                (all > 0).then(|| k.ms[r] as f64 / all as f64 * 100.0)
             })
         })
         .collect();
-    let title = format!(
-        "Placement waits per {}",
-        match v.grid.width {
-            w if w % 60 == 0 => format!("{} h", w / 60),
-            1 => "minute".to_string(),
-            w => format!("{w} min"),
-        }
+    let details: Vec<Option<String>> = (points.iter())
+        .map(|&i| {
+            let k = jobs(i)?;
+            let all = k.total_ms();
+            let when = interval_text(start(i), width);
+            if all == 0 {
+                return Some(format!("{when}: no queued-job waiting time"));
+            }
+            let parts: Vec<String> = (Reason::ALL.iter().zip(k.ms))
+                .filter(|(_, ms)| *ms > 0)
+                .map(|(r, ms)| {
+                    format!(
+                        "{} {} ({})",
+                        r.label(),
+                        super::usage::percent_text(ms as f64 / all as f64 * 100.0),
+                        duration_text(ms as f64 / 1000.0)
+                    )
+                })
+                .collect();
+            Some(format!("{when}: {}", parts.join(" · ")))
+        })
+        .collect();
+    let note = format!(
+        "Share of the time queued jobs spent waiting in each {} interval, jobs still waiting \
+         included.{}",
+        width_text(width),
+        pool_note.unwrap_or("")
     );
-    let note = match (shown.is_empty(), &v.query.pool) {
-        (true, _) => Some("No placement wait time recorded."),
-        (false, Some(_)) => Some("Waits of the work its placement or lane assigns to the pool."),
-        (false, None) => None,
-    };
-    let unit = Unit::Of("job-min");
-    let chart = Chart::new(&title, Scale::Fit, unit, &layers).note(note);
+    let chart = Chart::new(
+        "Why did queued jobs wait?",
+        Scale::Fixed(100.0),
+        Unit::Percent,
+        &layers,
+    )
+    .note(Some(&note))
+    .empty("No queued job waited in this range.")
+    .details(&details);
     plot.stacked(h, &chart);
 }
 
@@ -904,16 +1003,21 @@ fn lanes(h: &mut Html, v: &View, fleet: &Fleet) {
     if rows.is_empty() {
         return;
     }
-    rows.sort_by(|(a, x), (b, y)| {
-        (y.jobs.total_ms(), y.requests.total_ms())
-            .cmp(&(x.jobs.total_ms(), x.requests.total_ms()))
-            .then(a.cmp(b))
-    });
-    h.raw("<h3>Waiting by lane</h3><table class=\"grid\"><thead><tr><th>Lane</th>")
-        .raw("<th class=\"num\">Queued jobs waited</th><th>Main job wait reason</th>")
-        .raw("<th class=\"num\">Placed</th><th class=\"num\">Timed out</th>")
-        .raw("<th class=\"num\">Longest job wait</th>")
-        .raw("<th class=\"num\">Runner requests waited</th></tr></thead><tbody>");
+    let key = |k: &Kinds| {
+        (
+            k.jobs.timed_out,
+            k.jobs.longest_ended_ms,
+            k.jobs.total_ms(),
+            k.requests.total_ms(),
+        )
+    };
+    rows.sort_by(|(a, x), (b, y)| key(y).cmp(&key(x)).then(a.cmp(b)));
+    h.raw("<h3>Placement waits by lane</h3>")
+        .raw("<p class=\"sub\">Most job timeouts first, then the longest recorded job wait.</p>")
+        .raw("<table class=\"grid\"><thead><tr><th>Lane</th>")
+        .raw("<th>Jobs that waited</th><th>Main reason by waiting time</th>")
+        .raw("<th class=\"num\">Timed out</th>")
+        .raw("<th>Runner requests that waited</th></tr></thead><tbody>");
     for (lane, k) in rows {
         h.raw("<tr><td>");
         match lane.as_deref().and_then(crate::policy::LaneId::parse) {
@@ -940,35 +1044,29 @@ fn lanes(h: &mut Html, v: &View, fleet: &Fleet) {
         }
         let most = (Reason::ALL.into_iter().zip(k.jobs.ms))
             .filter(|(_, ms)| *ms > 0)
-            .max_by_key(|(_, ms)| *ms)
-            .map(|(r, _)| r);
-        h.raw("</td><td class=\"num\">")
-            .text(job_hours(k.jobs.total_ms()))
+            .max_by_key(|(_, ms)| *ms);
+        let none = || "None ended".to_string();
+        h.raw("</td><td>")
+            .text(ended(&k.jobs, JOBS).unwrap_or_else(none))
             .raw("</td><td>");
         match most {
-            Some(r) => {
+            Some((r, ms)) => {
+                let share = ms as f64 / k.jobs.total_ms() as f64 * 100.0;
                 h.raw("<a href=\"")
                     .raw(super::lanes::PATH)
                     .raw("#live\">")
                     .text(r.label())
-                    .raw("</a>");
+                    .raw("</a> · ")
+                    .text(super::usage::percent_text(share));
             }
             None => {
                 h.raw("–");
             }
         }
         h.raw("</td><td class=\"num\">")
-            .text(k.jobs.placed)
-            .raw("</td><td class=\"num\">")
             .text(k.jobs.timed_out)
-            .raw("</td><td class=\"num\">")
-            .text(if k.jobs.longest_ms > 0 {
-                crate::jobs::run_text(k.jobs.longest_ms)
-            } else {
-                "–".to_string()
-            })
-            .raw("</td><td class=\"num\">")
-            .text(request_hours(k.requests.total_ms()))
+            .raw("</td><td>")
+            .text(ended(&k.requests, REQUESTS).unwrap_or_else(none))
             .raw("</td></tr>");
     }
     h.raw("</tbody></table>");

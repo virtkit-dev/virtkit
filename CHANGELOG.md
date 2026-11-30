@@ -6,6 +6,11 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- The Fleet dashboard's Compute view shows how many jobs and runner requests finished waiting
+  for placement, with their mean and longest wait. These replace job-hours and the percentile
+  bucket in the tile summary. Charts show wait durations and each reason's share of job waiting
+  time. The lane table lists the most job timeouts first, then the longest known completed job
+  waits. Older waits still count when their durations are unknown.
 - Usage and dashboard charts show fractional counts such as 0.4, use whole-number count
   ticks and plot percentages from 0 to 100 %. Solid averages, dotted peak lines and dashed
   grey reference lines match their legends. Red and amber mark problems. Empty charts

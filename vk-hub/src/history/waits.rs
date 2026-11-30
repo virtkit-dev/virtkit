@@ -37,24 +37,16 @@ impl Reason {
         Reason::Other,
     ];
 
-    /// Whether work waiting for it waits for capacity the nodes lack.
-    pub(crate) fn capacity(self) -> bool {
-        matches!(
-            self,
-            Reason::Memory | Reason::Cpus | Reason::Disk | Reason::NoNode
-        )
-    }
-
     /// How a chart's legend names it.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Reason::Memory => "insufficient free memory",
-            Reason::Cpus => "insufficient free vCPUs",
-            Reason::Disk => "insufficient free job storage",
-            Reason::NoNode => "no node available",
-            Reason::Limit => "job limits",
-            Reason::Turn => "waiting its turn",
-            Reason::Other => "other",
+            Reason::Memory => "Memory",
+            Reason::Cpus => "vCPUs",
+            Reason::Disk => "Job disk space",
+            Reason::NoNode => "No eligible node",
+            Reason::Limit => "Job limits",
+            Reason::Turn => "Waiting its turn",
+            Reason::Other => "Other",
         }
     }
 }
@@ -122,7 +114,6 @@ impl Kind {
 
     /// Mean and maximum duration in milliseconds when at least one wait ended and all
     /// durations are known.
-    #[cfg(test)]
     pub(crate) fn ended_ms(&self) -> Option<(f64, u64)> {
         let n = self.ended_count();
         (n > 0 && self.exact == n).then(|| (self.exact_ms as f64 / n as f64, self.longest_ended_ms))
@@ -131,13 +122,6 @@ impl Kind {
     /// Milliseconds waited for any reason.
     pub(crate) fn total_ms(&self) -> u64 {
         self.ms.iter().fold(0, |a, &n| a.saturating_add(n))
-    }
-
-    /// Milliseconds waited for capacity the nodes lack ([`Reason::capacity`]).
-    pub(crate) fn capacity_ms(&self) -> u64 {
-        (Reason::ALL.iter().zip(self.ms))
-            .filter(|(r, _)| r.capacity())
-            .fold(0, |a, (_, n)| a.saturating_add(n))
     }
 
     /// How many waits ended.

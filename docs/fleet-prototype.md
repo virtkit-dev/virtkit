@@ -2006,21 +2006,31 @@ upper bound. On overflow, the latency tile shows `>` and the charts mark the las
 bound with a caret. The legend shows `>` when its displayed point overflows.
 Without usage history, only the tiles are available.
 
-Beside the CPU chart, *Placement waits* stacks the job-minutes queued jobs waited in each
-period, by reason: the memory, vCPUs or job storage the nodes they could go to lacked (as the
-*Lanes* page says while it happens), no node available, a lane, runner, relay or node job
-limit, their turn, or another. *Waited for capacity* totals the first four in job-hours.
-*Placement wait p95* is the upper bound of the class of the 95th percentile of the waits that
-ended in the range, once a node accepted the job or it ran out of time (up to 10 s, 30 s, 1, 2,
-5, 10, 20 or 30 min, 1 or 2 h, or over 2 h). *Waiting to be placed* charts the queued jobs and
-runners' requests for room (a runner asks before it knows of a job) apart from *Jobs*, whose
-waiting jobs wait for admission on their node. *Waiting by lane* names each lane as the *Lanes*
-page does (an operator's link leads to its form) with its job-hours waited, its main job wait
-reason (to the page's live view), placements, timeouts, longest job wait and its requests'
-request-hours. A pool's figures count the waits of the work its placement or lane assigns to
-that pool; the fleet's all of them. The hub counts waits after each placement pass into the
-same history (`usage.db`), per lane and where its work may go, at most 32 a period and the rest
-together.
+*Job placement waits* counts jobs placed or timed out in the selected range and shows the mean
+and longest wait and the count for each outcome. *Runner requests for room* shows the same
+figures for runners, which request room before they know of a job. Hover over either tile for
+the 95th percentile bucket (up to 10 s, 30 s, 1, 2, 5, 10, 20 or 30 min, 1 or 2 h, or over
+2 h). *How long did jobs wait for placement?* shows the mean and longest wait among jobs that
+finished waiting in each interval.
+
+*Why did queued jobs wait?* shows each reason's share of the interval's waiting time, including
+jobs still waiting. The reasons match the live *Lanes* view: too little memory, vCPU capacity
+or job disk space on eligible nodes, no eligible node, a lane, runner, relay or node job limit,
+waiting for a turn, or another reason. Hover over an interval for each reason's duration.
+
+*Placement waits by lane* lists lanes by job timeouts, then by longest known completed job wait.
+It shows jobs and runner requests that finished waiting, job timeouts, and the leading reason by
+job waiting time. The reason links to the live *Lanes* view. Lane names match that page and
+link to the lane form for operators.
+
+Each pool counts waits whose history entry names it. A wait can count in several pools. The
+fleet counts all waits, including work with no named pool. After each placement pass the hub
+records waits in `usage.db` by lane and placement scope. It keeps up to 32 entries per period
+and combines the rest under *Other lanes* without pool attribution. After the lane records,
+it stores the count, total duration and longest duration of waits with known lengths for jobs
+and requests in each entry. Older hubs back to 0.122 can read the lane records. Waits they
+record or roll up retain their counts. When any durations are missing, the dashboard shows
+how many are known.
 
 Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
 valid for an hour, ten minutes, a day or seven days. A plain POST to `/tokens` uses the same

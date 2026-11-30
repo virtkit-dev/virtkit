@@ -3924,21 +3924,21 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         "reporting <b>1</b>",
         "Coverage: 90 % of enrolled node time reported.",
         // Ten job-minutes for memory, five more for a turn; 20 waits of 25 s, one long.
-        "<span class=\"k\">Waited for capacity</span><span class=\"v\">0.167 job-h</span>\
-         <span class=\"s\">memory, vCPUs, job storage or a node; 0.25 job-h in all</span>",
-        "<span class=\"k\">Placement wait p95</span><span class=\"v\">up to 30 s</span>\
-         <span class=\"s\">20 placed · 1 timed out</span>",
-        "<figcaption>Placement waits per 3 min (job-min)</figcaption>",
-        "<figcaption>Waiting to be placed</figcaption>",
+        "<div class=\"tile\" title=\"95th percentile: up to 30 s\"><span class=\"k\">Job \
+         placement waits</span><span class=\"v\">21 jobs waited</span><span class=\"s\">mean 7 \
+         min 32 s · max 2 h 30 min</span><span class=\"s\">20 placed · 1 timed out</span></div>",
+        "<span class=\"k\">Runner requests for room</span><span class=\"v\">No waits ended</span>",
+        "<figcaption>How long did jobs wait for placement? (h)</figcaption>",
+        "Mean wait <b>",
+        "<figcaption>Why did queued jobs wait? (%)</figcaption>",
         "<path class=\"area s1\"",
-        "insufficient free memory <b>",
-        "waiting its turn <b>",
-        "<h3>Waiting by lane</h3>",
-        "</td><td class=\"num\">0.167 job-h</td>\
-         <td><a href=\"/lanes#live\">insufficient free memory</a></td>\
-         <td class=\"num\">20</td><td class=\"num\">1</td><td class=\"num\">2h30m</td>\
-         <td class=\"num\">0 request-h</td></tr>",
-        "<tr><td>Other API keys</td><td class=\"num\">0.0833 job-h</td>",
+        "Memory <b>",
+        "Waiting its turn <b>",
+        "<h3>Placement waits by lane</h3>",
+        "<td>21 jobs · mean 7 min 32 s · max 2 h 30 min</td>\
+         <td><a href=\"/lanes#live\">Memory</a> · 100 %</td>\
+         <td class=\"num\">1</td><td>None ended</td></tr>",
+        "<tr><td>Other API keys</td><td>None ended</td>",
     ] {
         assert!(day.body.contains(want), "{want}: {}", day.body);
     }
@@ -4009,16 +4009,18 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         "<h2>Last 7 days</h2>",
         "<th class=\"num\"><a href=\"/dashboard?range=7d&amp;pool=big&amp;sort=peak\">p95 of 15-min means</a></th>",
         // Only the work that could go to the pool.
-        "<span class=\"s\">memory, vCPUs, job storage or a node; 0.167 job-h in all</span>",
-        "<figcaption>Placement waits per 30 min (job-min)</figcaption>",
-        "Waits of the work its placement or lane assigns to the pool.",
+        "<figcaption>Why did queued jobs wait? (%)</figcaption>",
+        "in each 30-minute interval",
+        "Only work whose placement or lane names this pool, which may also count in other pools. \
+         Work allowed on any node counts only under All nodes.",
     ] {
         assert!(big.body.contains(want), "{want}: {}", big.body);
     }
     let linux = get(addr, "/dashboard?range=24h&pool=linux", Some(&cookie)).await;
     for want in [
-        "<span class=\"k\">Placement wait p95</span><span class=\"v\">–</span>",
-        "No placement wait time recorded.",
+        "<span class=\"k\">Job placement waits</span><span class=\"v\">No waits ended</span>",
+        "<p class=\"empty\">No job finished waiting in this range.</p>",
+        "<p class=\"empty\">No queued job waited in this range.</p>",
     ] {
         assert!(linux.body.contains(want), "{want}: {}", linux.body);
     }
