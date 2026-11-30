@@ -18,9 +18,11 @@
 # test; VK_GITLAB (default: the vk-gitlab beside VK), the relay `fleet_relay` runs; VK_HUB_V1,
 # an older vk-hub mounted beside it in the primary as vk-hub-v1 (HUB_BIN
 # picks which one hub_start and hub run); VK_NEXT, a vk mounted in the primary as
-# /usr/local/share/vk-next, for the hub to hold as a release; IMAGE, the node services' base
-# image (tests/fleet/node/Dockerfile otherwise); HUB_TOML, lines appended to the hub's
-# hub.toml; FLEET_TOOLS=1 leaves the hub's `tools` setting at its default, which has every
+# /usr/local/share/vk-next, for the hub to hold as a release; FLEET_SHARE, a directory mounted
+# at /usr/local/share/fleet in the primary; HUB_SUPERVISED=1 runs a replaceable copy at
+# /opt/vk-hub/vk-hub and restarts it on exit; HUB_MEM, the primary's memory (default 512M);
+# IMAGE, the node services' base image (tests/fleet/node/Dockerfile otherwise); HUB_TOML,
+# lines appended to hub.toml; FLEET_TOOLS=1 keeps the default `tools` setting, which has every
 # node build the hub's built-in CI tools, rather than `none`; FLEET_PROMETHEUS=1 adds a
 # `prometheus` service, started with `ctl prometheus start`, which scrapes the hub's metrics with
 # the key in $FLEET/prometheus/key; E2E_REQUIRE_KVM=1 fails, rather than skips, on a host without
@@ -113,6 +115,8 @@ fleet_certs() {
     'extendedKeyUsage=serverAuth' >"$FLEET/hub.ext"
   openssl x509 -req -in "$FLEET/hub.csr" -CA "$FLEET/ca.pem" -CAkey "$FLEET/ca.key" \
     -CAcreateserial -days 2 -extfile "$FLEET/hub.ext" -out "$d/cert.pem" 2>/dev/null
+  # Peers in the primary use this CA to enroll.
+  cp "$FLEET/ca.pem" "$d/ca.pem"
 }
 
 # fleet_up <node service>...: boot the group, the hub in its primary, and publish the hub on
@@ -139,7 +143,8 @@ EOF
     echo "      - ./hub:/etc/vk-hub:ro"
     [ -z "${VK_HUB_V1:-}" ] || echo "      - $VK_HUB_V1:/usr/local/bin/vk-hub-v1:ro"
     [ -z "${VK_NEXT:-}" ] || echo "      - $VK_NEXT:/usr/local/share/vk-next:ro"
-    echo "    x-virtkit: {mem: 512M}"
+    [ -z "${FLEET_SHARE:-}" ] || echo "      - $FLEET_SHARE:/usr/local/share/fleet:ro"
+    echo "    x-virtkit: {mem: ${HUB_MEM:-512M}}"
     local n
     for n in "$@"; do
       mkdir -p "$FLEET/seed/$n"
@@ -225,12 +230,26 @@ hub() {
 }
 
 hub_start() {
-  "$VK" exec -b "$RUN" -- sh -c \
-    "exec $HUB_BIN serve --config $HUB_CONFIG >>/var/log/vk-hub.log 2>&1"
+  if [ "${HUB_SUPERVISED:-}" = 1 ]; then
+    HUB_BIN=/opt/vk-hub/vk-hub
+    "$VK" exec "$RUN" -- sh -c "[ -x $HUB_BIN ] || { mkdir -p /opt/vk-hub &&
+      cp /usr/local/bin/vk-hub $HUB_BIN; }
+      printf '%s\n' 'while :; do $HUB_BIN serve --config $HUB_CONFIG >>/var/log/vk-hub.log 2>&1;
+        sleep 1; done' >/opt/vk-hub/supervise.sh"
+    "$VK" exec -b "$RUN" -- sh /opt/vk-hub/supervise.sh
+  else
+    "$VK" exec -b "$RUN" -- sh -c \
+      "exec $HUB_BIN serve --config $HUB_CONFIG >>/var/log/vk-hub.log 2>&1"
+  fi
   wait_for 30 hub nodes >/dev/null 2>&1 || fail "$HUB_BIN serve did not come up"
 }
 
 hub_kill() {
+  if [ "${HUB_SUPERVISED:-}" = 1 ]; then
+    # A trial binary keeps the hub's command line even when its executable name changes.
+    "$VK" exec "$RUN" -- pkill -9 -f "^$HUB_BIN serve"
+    return
+  fi
   "$VK" exec "$RUN" -- sh -c "kill -9 \$(pidof $HUB_BIN)"
   # kill returns before the process is gone, and until then its admin socket answers: a hub
   # started meanwhile refuses the data directory as served.

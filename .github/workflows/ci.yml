@@ -41,7 +41,7 @@ jobs:
   fleet-e2e:
     needs: [quality, build]
     runs-on: ubuntu-26.04
-    # The suite usually finishes within 15 minutes. Several scripts reaching their
+    # The suite usually finishes within 20 minutes. Several scripts reaching their
     # 900 s limits can exhaust the job timeout before cleanup. The mixed-version
     # test skips without protocol-v1 vk and vk-hub, the update test without VK_NEXT.
     timeout-minutes: 60
