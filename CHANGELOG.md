@@ -9,6 +9,12 @@ All notable changes to virtkit will be documented in this file.
 - The release gate finishes sooner: its checks reuse the cached build image, the unit tests
   run as parallel jobs and the end-to-end suites share one build of their test helper.
 
+### Fixed
+
+- The hub no longer answers a relay's job submission 503 "admission is being updated" while
+  it records the same admission's outcome. Most submissions on a busy hub were refused once,
+  retried a second later, and counted as API server errors on the Hub view.
+
 ## [0.122.1] - 2026-11-30
 
 ### Changed
