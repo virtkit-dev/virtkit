@@ -277,7 +277,9 @@ whether GitLab took its token; every heartbeat, each runner's job requests outst
 held, with the admission of each (`request_admissions`, `job_admissions`), and its last GitLab
 answer; and each runner's state (`polling`, `waiting_capacity`, `server_pending`,
 `unhealthy`, `token_refused`). A change to requests, jobs or states is sent at once, within
-250 ms, besides the periodic heartbeat. The hub answers with its status of the server. A runner
+250 ms, besides the periodic heartbeat. The inventory reports CPU count, total memory, NICs
+and the state directory's device. Periodic heartbeats carry counters for the hub's charts.
+A v0.122 hub ignores these fields. The hub answers with its status of the server. A runner
 asks GitLab for jobs only while that status is `approved`: not before the first status, nor
 while the server is pending, rejected or the relay `rebound`, nor once the hub refused the
 relay for good. Jobs it already holds run either way.

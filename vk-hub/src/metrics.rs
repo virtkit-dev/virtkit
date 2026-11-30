@@ -4,12 +4,13 @@
 //! A node's counters come from its latest accepted heartbeat, as its kernel counts them since
 //! it booted, and are left out once [`MISSED_HEARTBEATS`] heartbeat intervals pass without
 //! one. A reboot resets them, as a hub restart resets the placement wait totals; Prometheus
-//! takes either as a counter reset. A scrape reads the enrolled nodes' and registries' rows
-//! and what the hub holds in memory, never the usage history.
+//! takes either as a counter reset. A scrape reads the enrolled nodes', registries' and relays'
+//! rows and what the hub holds in memory, never the usage history.
 //!
 //! A node's series are labelled by its ID alone; `vk_node_info` gives its hostname and
-//! `vk_node_pool` each of its pools, to join on `node`. Registries, and the hub's own host,
-//! expose corresponding host metrics under `vk_host_*`, labelled by `component` and `id`.
+//! `vk_node_pool` each of its pools, to join on `node`. Registries, GitLab relays and the hub's
+//! own host expose corresponding host metrics under `vk_host_*`, labelled by `component` and
+//! `id`.
 //! `vk_host_info` gives the hostname. `vk_registry_*` metrics carry the registry `id`. Heartbeat gauges use the node
 //! counter freshness window. Each scrape ranks store counts as the dashboard does. Per-prefix
 //! metrics require the retained flat-store details. GC metrics cover the latest non-dry run.
@@ -1178,6 +1179,10 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
     })
     .await
     .context("reading the registries")??;
+    let db = hub.db.clone();
+    let relays = tokio::task::spawn_blocking(move || db.relays())
+        .await
+        .context("reading the relays")??;
     let own = hub.own.host();
     let mut hosts: Vec<Host> = (registries.iter())
         .map(|(id, row, count, gc)| Host {
@@ -1197,6 +1202,15 @@ pub(crate) async fn response(hub: &Arc<Hub>) -> Result<Response<Body>> {
             }),
         })
         .collect();
+    hosts.extend(relays.iter().map(|(id, row)| Host {
+        component: "relay",
+        id,
+        hostname: &row.hostname,
+        up: matches!(hub.reach(id), Reach::Connected),
+        host: row.inventory.as_ref().and_then(|i| i.host.as_ref()),
+        current: current.get(&crate::usage::Source::relay(id)),
+        storage: None,
+    }));
     if let Some(own) = &own {
         hosts.push(Host {
             component: "hub",

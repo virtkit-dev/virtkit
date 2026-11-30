@@ -24,6 +24,8 @@ pub(crate) enum Kind {
     Registry,
     /// The hub's own host.
     Hub,
+    /// A GitLab relay's host.
+    Relay,
 }
 
 impl Kind {
@@ -33,6 +35,7 @@ impl Kind {
             Kind::Node => None,
             Kind::Registry => Some("registry"),
             Kind::Hub => Some("hub"),
+            Kind::Relay => Some("relay"),
         }
     }
 }
@@ -55,6 +58,13 @@ impl Source {
     pub(crate) fn registry(id: &str) -> Source {
         Source {
             kind: Kind::Registry,
+            id: id.to_string(),
+        }
+    }
+
+    pub(crate) fn relay(id: &str) -> Source {
+        Source {
+            kind: Kind::Relay,
             id: id.to_string(),
         }
     }

@@ -17,7 +17,12 @@
 //! is approved goes on polling while it redials, and one the hub never approved, or no longer
 //! knows, does not poll at all. A runner asks the hub for jobs only once an inventory the
 //! session sent lists it verified: the hub refuses the others'.
+//!
+//! The opening inventory describes the relay host. Periodic heartbeats report its usage
+//! counters for the hub's charts.
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -131,6 +136,8 @@ pub struct Status {
     changed: Notify,
     /// The runners verified in the inventory a session last sent the hub.
     told_verified: watch::Sender<Vec<String>>,
+    /// The state directory selects the disk reported in host usage.
+    state_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Status {
@@ -161,12 +168,15 @@ impl Status {
                 allow: cfg.hub.allow.clone(),
                 // Checked when the config was read.
                 requires_signed: cfg.hub.release_policy().is_ok_and(|p| p.required()),
+                host: None,
+                state_device: None,
             },
             server: watch::channel(None).0,
             runners: Mutex::new(runners),
             spki: Mutex::new(None),
             changed: Notify::new(),
             told_verified: watch::channel(Vec::new()).0,
+            state_dir: cfg.state_dir.clone(),
         })
     }
 
@@ -341,6 +351,7 @@ impl Status {
                     last_status: r.last_answer.map(|(_, status)| status),
                 })
                 .collect(),
+            ..Heartbeat::default()
         }
     }
 }
@@ -413,6 +424,40 @@ fn refusal(code: RefusalCode, reason: &str) -> anyhow::Error {
     }
 }
 
+/// Host hardware and state disk for this session.
+struct HostReport {
+    host: vk_hub_proto::Host,
+    /// The state directory's device; `None` on tmpfs or when unreadable.
+    device: Option<(u32, u32)>,
+}
+
+impl HostReport {
+    fn read(state_dir: Option<&std::path::Path>) -> Self {
+        Self {
+            host: vk_peer::host::host(),
+            device: state_dir.and_then(vk_peer::host::device),
+        }
+    }
+
+    fn inventory(&self, inventory: Inventory) -> Inventory {
+        Inventory {
+            host: Some(self.host.clone()),
+            state_device: self.device.map(|(major, minor)| format!("{major}:{minor}")),
+            ..inventory
+        }
+    }
+
+    /// Sample only on periodic heartbeats so runner updates do not shorten rate intervals.
+    fn heartbeat(&self, heartbeat: Heartbeat) -> Heartbeat {
+        let disks: BTreeSet<(u32, u32)> = self.device.into_iter().collect();
+        Heartbeat {
+            mem_available_mib: vk_peer::host::mem_available_mib(),
+            usage: vk_peer::host::usage(&disks),
+            ..heartbeat
+        }
+    }
+}
+
 /// What each runner is doing, and the update.
 fn report(status: &Status, updater: &Updater) -> Report {
     Report {
@@ -470,7 +515,9 @@ async fn run(
         .map_err(|e| anyhow!("confirming the update: {e}"))?;
     let beat = Duration::from_secs(u64::from(heartbeat_secs.clamp(1, 300)));
     let quiet = beat * 3;
-    let mut sent_inventory = status.inventory();
+    let host = HostReport::read(status.state_dir.as_deref());
+    let inventory = || host.inventory(status.inventory());
+    let mut sent_inventory = inventory();
     send(&mut ws, &RelayMsg::Inventory(sent_inventory.clone()), beat).await?;
     status.sent(&sent_inventory);
     let mut sent_report = report(status, updater);
@@ -487,13 +534,14 @@ async fn run(
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
-                send(&mut ws, &RelayMsg::Heartbeat(status.heartbeat()), beat).await?;
+                let heartbeat = host.heartbeat(status.heartbeat());
+                send(&mut ws, &RelayMsg::Heartbeat(heartbeat), beat).await?;
             }
             () = status.changed.notified() => {
                 // Coalesce bursts of job and runner updates into one heartbeat; a runner
                 // newly verified waits for none, its job requests waiting on it.
                 let now = tokio::time::Instant::now();
-                let verified = verified(&status.inventory());
+                let verified = verified(&inventory());
                 let at = if verified.iter().any(|n| !status.told_verified(n)) {
                     now
                 } else {
@@ -504,7 +552,7 @@ async fn run(
             () = tokio::time::sleep_until(flush.unwrap_or(deadline)), if flush.is_some() => {
                 flush = None;
                 send(&mut ws, &RelayMsg::Heartbeat(status.heartbeat()), beat).await?;
-                let inventory = status.inventory();
+                let inventory = inventory();
                 if inventory != sent_inventory {
                     send(&mut ws, &RelayMsg::Inventory(inventory.clone()), beat).await?;
                     status.sent(&inventory);

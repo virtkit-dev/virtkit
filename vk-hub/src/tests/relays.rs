@@ -317,6 +317,34 @@ async fn a_relay_reports_and_hears_its_server_approved() {
             .is_some_and(|r| r.report.as_ref() == Some(&report) && r.heartbeat.is_some())
     })
     .await;
+    // The hub charts the counters and stores available memory with the heartbeat.
+    let usage = |ms: u64, n: u64| vk_hub_proto::Usage {
+        boot_id: "b".into(),
+        boottime_ms: ms,
+        cpu: Some(vk_hub_proto::CpuTicks {
+            user: n,
+            idle: 3 * n,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let every = u64::try_from(hub.heartbeat.as_millis()).unwrap();
+    for (ms, n) in [(1000, 10), (1000 + every, 20)] {
+        let beat = Heartbeat {
+            mem_available_mib: Some(512),
+            usage: Some(usage(ms, n)),
+            ..Heartbeat::default()
+        };
+        tell(&mut ws, &RelayMsg::Heartbeat(beat)).await;
+    }
+    let source = crate::usage::Source::relay(&id);
+    let charted = || {
+        (hub.usage.samples(&source, std::time::Instant::now()).iter())
+            .any(|s| s.cpu.is_some() && s.mem_available_mib == Some(512))
+    };
+    eventually(charted).await;
+    let stored = hub.db.relay(&id).unwrap().unwrap().heartbeat.unwrap();
+    assert_eq!((stored.usage, stored.mem_available_mib), (None, Some(512)));
     let views = relays::views(&hub).unwrap();
     assert!(views[0].connected);
     let pending = hub.db.pending_gitlabs().unwrap();
@@ -348,12 +376,17 @@ async fn a_relay_reports_and_hears_its_server_approved() {
     .await;
     assert_eq!(hear(&mut ws).await, status(ServerState::Rebound, None));
 
-    // Removed: its session ends, refused.
+    // Removal revokes the session and clears the last hour of samples.
     assert!(relays::remove(&hub, "uid 0", &id).unwrap());
     let HubRelayMsg::Refused { code, .. } = hear(&mut ws).await else {
         panic!("expected a refusal");
     };
     assert_eq!(code, RefusalCode::Revoked);
+    assert!(
+        (hub.usage)
+            .samples(&source, std::time::Instant::now())
+            .is_empty()
+    );
     let audit = hub.db.audits(Some(&id), 50).unwrap();
     for event in [
         "bound to GitLab https://gitlab.example.com",

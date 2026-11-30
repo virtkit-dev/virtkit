@@ -60,7 +60,10 @@ fn heartbeat_received(
     hub.db
         .record_relay_from_session(
             id,
-            crate::store::RelayWrite::Heartbeat(vk_hub_proto::gitlab::Heartbeat { runners }),
+            crate::store::RelayWrite::Heartbeat(vk_hub_proto::gitlab::Heartbeat {
+                runners,
+                ..vk_hub_proto::gitlab::Heartbeat::default()
+            }),
             at,
             session,
             || true,

@@ -52,6 +52,7 @@ use crate::session::{
 use crate::store::{
     NotEnrolled, Program, RelayCommandRow, RelayRow, RelayWrite, Release, normalize_gitlab_url,
 };
+use crate::usage::{Gauges, Source};
 
 /// How long a command waits for its relay to take it.
 pub(crate) const COMMAND_TTL: Duration = Duration::from_secs(86_400);
@@ -282,11 +283,24 @@ async fn serve(
                             bail!("{reason}");
                         }
                         i.make_display_safe();
+                        if let Some(host) = &i.host {
+                            hub.host_inventory(&Source::relay(&relay.id), session, host);
+                        }
                         inventory = true;
                         RelayWrite::Inventory(i)
                     }
                     RelayMsg::Heartbeat(mut h) => {
                         h.make_display_safe();
+                        // Strip cumulative counters from the stored heartbeat. Usage history
+                        // records derived samples.
+                        if let Some(usage) = h.usage.take() {
+                            let gauges = Gauges {
+                                mem_available_mib: h.mem_available_mib,
+                                admission: None,
+                            };
+                            let source = Source::relay(&relay.id);
+                            hub.record_host_usage(&source, session, usage, gauges);
+                        }
                         RelayWrite::Heartbeat(h)
                     }
                     RelayMsg::Report(mut r) => {
@@ -746,7 +760,7 @@ fn view(hub: &Hub, id: String, row: RelayRow, server: Option<ServerStatus>) -> R
 pub fn remove(hub: &Hub, actor: &str, id: &str) -> Result<bool> {
     let removed = hub.db.remove_relay(id, actor, crate::now_secs())?;
     if removed {
-        hub.revoke(id);
+        hub.revoke_relay(id);
         hub.touch();
         hub.clients_changed();
     }

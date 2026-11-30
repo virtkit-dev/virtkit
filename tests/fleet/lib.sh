@@ -9,12 +9,14 @@
 # restarts. A node service's vk config can be set with node_config before it boots, and a
 # gitlab-runner stand-in is in its /seed (tests/fleet/node/gitlab-runner). `fleet_kvm_node`
 # runs one more node on the test host itself, enrolled through the hub's port published on
-# loopback. HUB_UI=1 also publishes the hub's web UI on loopback; `hub_ui` reads its pages.
+# loopback, and `fleet_relay` a GitLab relay there, the same way. HUB_UI=1 also publishes the
+# hub's web UI on loopback; `hub_ui` reads its pages.
 #
 # Source it, then call fleet_up; everything is torn down on exit.
 #
 # Env: VK (default ./dist/vk) and VK_HUB (default: the vk-hub beside VK), the binaries under
-# test; VK_HUB_V1, an older vk-hub mounted beside it in the primary as vk-hub-v1 (HUB_BIN
+# test; VK_GITLAB (default: the vk-gitlab beside VK), the relay `fleet_relay` runs; VK_HUB_V1,
+# an older vk-hub mounted beside it in the primary as vk-hub-v1 (HUB_BIN
 # picks which one hub_start and hub run); VK_NEXT, a vk mounted in the primary as
 # /usr/local/share/vk-next, for the hub to hold as a release; IMAGE, the node services' base
 # image (tests/fleet/node/Dockerfile otherwise); HUB_TOML, lines appended to the hub's
@@ -52,6 +54,7 @@ UI_PORT=
 HUB_BIN=vk-hub
 KVM_VK=$VK
 KVM_NODE_PID=
+RELAY_PID=
 
 fail() {
   echo "FAIL: $*"
@@ -76,8 +79,15 @@ fleet_down() {
     "$VK" exec "$RUN" -- sh -c 'tail -n 40 /var/log/vk-hub.log; for s in /run/vk/services/*; do
       echo "-- ${s##*/}: $(cat "$s/state")"; tail -n 20 "$s/log"; done' 2>&1 || true
     [ -f "$FLEET/kvm/node.log" ] && { echo "-- kvm node"; tail -n 20 "$FLEET/kvm/node.log"; }
+    [ -f "$FLEET/relay/relay.log" ] && { echo "-- relay"; tail -n 20 "$FLEET/relay/relay.log"; }
   fi
   [ -z "$KVM_NODE_PID" ] || kill "$KVM_NODE_PID" 2>/dev/null || true
+  if [ -n "$RELAY_PID" ]; then
+    # Give the relay 10 s to exit after TERM.
+    kill "$RELAY_PID" 2>/dev/null || true
+    for _ in $(seq 20); do kill -0 "$RELAY_PID" 2>/dev/null || break; sleep 0.5; done
+    kill -9 "$RELAY_PID" 2>/dev/null || true
+  fi
   "$VK" publish stop "$RUN" >/dev/null 2>&1 || true
   # Every VM under the fleet's directory: the group, and any a test started beside it.
   "$VK" stop "$FLEET" >/dev/null 2>&1 || true
@@ -354,6 +364,40 @@ fleet_kvm_node() {
   KVM_VK=${1:-$VK}
   node_join kvm >/dev/null || fail "the test host's node could not join"
   kvm_node_run
+}
+
+# fleet_relay <GitLab URL> [<concurrent>] enrolls and starts a relay on the test host.
+# Its only runner, e2e, uses that URL. RELAY_ID holds the relay ID. Enrollment logs to
+# $FLEET/relay/join.log and the running relay logs to $FLEET/relay/relay.log.
+fleet_relay() {
+  local d=$FLEET/relay
+  VK_GITLAB=${VK_GITLAB:-$(dirname "$VK")/vk-gitlab}
+  [ -x "$VK_GITLAB" ] || fail "no usable vk-gitlab at $VK_GITLAB (set VK_GITLAB)"
+  mkdir -p "$d"
+  (umask 077 && printf 'glrt-e2e\n' >"$d/runner.token")
+  cat >"$d/config.toml" <<EOF
+concurrent = ${2:-3}
+check_interval = 1
+shutdown_timeout = 5
+state_dir = "$d/state"
+system_id_file = "$d/system-id"
+
+[gitlab]
+url = "$1"
+
+[[runners]]
+name = "e2e"
+token_file = "$d/runner.token"
+request_concurrency = 2
+envelope = { mem = "1G", cpus = 1, disk = "4G" }
+EOF
+  hub token create --kind gitlab 2>/dev/null |
+    "$VK_GITLAB" join "https://127.0.0.1:$HUB_PORT" --token - --ca "$FLEET/ca.pem" \
+      --config "$d/config.toml" >"$d/join.log" 2>&1 ||
+    { cat "$d/join.log"; fail "the relay could not join"; }
+  RELAY_ID=$(sed -n 's/.*"relay_id": *"\([0-9a-f]*\)".*/\1/p' "$d/state/hub/enrollment.json")
+  "$VK_GITLAB" run --config "$d/config.toml" >>"$d/relay.log" 2>&1 &
+  RELAY_PID=$!
 }
 
 # Run the test host's enrolled node, logging to kvm/node.log.

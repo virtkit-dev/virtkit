@@ -3140,6 +3140,113 @@ async fn the_dashboard_s_hub_view_follows_the_hub_s_samples() {
     );
 }
 
+/// The relay list links to registry-style host charts. The relay page labels its state disk
+/// and links back to its runners.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_s_page_charts_its_host() {
+    let (addr, hub, _) = start_fleet().await;
+    let id = "c".repeat(32);
+    let row = crate::store::RelayRow {
+        hostname: "relay-1".into(),
+        inventory: Some(vk_hub_proto::gitlab::Inventory {
+            version: "0.123.0".into(),
+            hostname: "relay-1".into(),
+            concurrent: 4,
+            host: Some(vk_hub_proto::Host {
+                cpus: 2,
+                mem_total_mib: Some(4 * 1024),
+                nics: None,
+            }),
+            state_device: Some("8:2".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    hub.db
+        .set_raw_relay(&id, &serde_json::to_vec(&row).unwrap());
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let path = format!("/relay/{id}");
+    let page = get(addr, &path, Some(&cookie)).await;
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains("<p class=\"empty\">No usage reported in the last hour."),
+        "{}",
+        page.body
+    );
+    let source = crate::usage::Source::relay(&id);
+    hub.usage.hardware(&source, 2, Some(4 * 1024), None);
+    let usage = |ms: u64, n: u64| vk_hub_proto::Usage {
+        boot_id: "b".into(),
+        boottime_ms: ms,
+        cpu: Some(vk_hub_proto::CpuTicks {
+            user: n,
+            idle: 3 * n,
+            ..Default::default()
+        }),
+        disks: Some(vec![vk_hub_proto::DiskCounters {
+            device: "8:2".into(),
+            write_sectors: 2048 * n,
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
+    let gauges = crate::usage::Gauges {
+        mem_available_mib: Some(3 * 1024),
+        admission: None,
+    };
+    let now = std::time::Instant::now();
+    for (i, n) in [0, 5, 10].into_iter().enumerate() {
+        let at = now - Duration::from_secs(10 - 5 * i as u64);
+        let (u, g) = (usage(5000 * i as u64, n), gauges.clone());
+        hub.usage.record(&source, u, g, at, hub.heartbeat);
+    }
+    let page = get(addr, &path, Some(&cookie)).await;
+    for want in [
+        "<h1>relay-1</h1>",
+        "<a href=\"/gitlab\">Runners</a>",
+        &format!("<a href=\"/relay/{id}?tab=usage&amp;range=24h\">24h</a>"),
+        &format!("sse-connect=\"/events/relay/{id}?tab=usage\""),
+        "<figcaption>CPU, 2 CPUs (%)</figcaption>",
+        "busy <b>25 %</b>",
+        "in use <b>1 GiB</b>",
+        "<figcaption>Disk 8:2, relay state (MiB/s)</figcaption>",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    for unwanted in ["<figcaption>Jobs", "committed", "budget"] {
+        assert!(!page.body.contains(unwanted), "{unwanted}: {}", page.body);
+    }
+    let day = get(addr, &format!("{path}?tab=usage&range=24h"), Some(&cookie)).await;
+    assert!(
+        day.body
+            .contains("<p class=\"empty\">Usage history is unavailable.</p>"),
+        "{}",
+        day.body
+    );
+    let mut live = Events::open(addr, &format!("/events/relay/{id}?tab=usage"), &cookie).await;
+    let first = live.next().await.unwrap();
+    assert!(first.starts_with("event: relay\ndata: "), "{first}");
+    assert!(first.contains("Disk 8:2, relay state"), "{first}");
+    let list = get(addr, "/gitlab", Some(&cookie)).await;
+    assert!(
+        list.body
+            .contains(&format!("<a href=\"/relay/{id}\">Usage</a>")),
+        "{}",
+        list.body
+    );
+    for other in [
+        format!("/relay/{}", "d".repeat(32)),
+        format!("{path}?range=2h"),
+    ] {
+        assert_eq!(
+            get(addr, &other, Some(&cookie)).await.status,
+            404,
+            "{other}"
+        );
+    }
+}
+
 /// Registry Usage shows the node charts except for jobs and labels the store disk.
 /// Overview remains the default tab.
 #[tokio::test(flavor = "multi_thread")]
@@ -13284,6 +13391,7 @@ async fn relays_and_their_runners_follow_their_server() {
                 last_answer_at: Some(now),
                 last_status: Some(204),
             }],
+            ..Heartbeat::default()
         }),
     ];
     for write in writes {
@@ -13303,7 +13411,10 @@ async fn relays_and_their_runners_follow_their_server() {
         "<td>0.96.0</td><td class=\"num\">2</td><td class=\"num\">6</td>",
         // Waiting for its server: the relay, then its runners.
         &format!("<div class=\"relay-head\" id=\"relay-{relay}\"><h3>relay-1 <code class=\"sub\">"),
-        "<span class=\"sub\">0.96.0 · 2 runners</span><span class=\"badge bad\">unreachable</span></div>",
+        &format!(
+            "<span class=\"sub\">0.96.0 · 2 runners · <a href=\"/relay/{relay}\">Usage</a></span>\
+             <span class=\"badge bad\">unreachable</span></div>"
+        ),
         "<thead><tr><th>runner</th><th>source</th><th>lane</th><th>placement</th>\
          <th>state</th><th class=\"num\">jobs</th><th>last GitLab answer</th></tr></thead>",
         // Its server not approved: neither mapped nor unmapped.
@@ -13882,7 +13993,9 @@ async fn an_operator_adds_and_removes_a_relay_s_runners() {
     for want in [
         "<summary>Details</summary>",
         &format!("<div class=\"relay-head\" id=\"relay-{relay}\"><h3>relay-1 "),
-        "<span class=\"sub\">0.96.0 · 2 runners</span>",
+        &format!(
+            "<span class=\"sub\">0.96.0 · 2 runners · <a href=\"/relay/{relay}\">Usage</a></span>"
+        ),
         &format!("unreachable</span>{link}<div class=\"sub\">Add runner <strong>ci-1</strong>: "),
         &want,
         &format!(

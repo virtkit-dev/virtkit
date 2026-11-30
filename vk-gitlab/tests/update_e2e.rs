@@ -27,7 +27,7 @@ const COMMAND_ID: &str = "0123456789abcdef0123456789abcdef";
 enum Seen {
     /// A session opened by the relay's process of this incarnation.
     Session(String),
-    Msg(RelayMsg),
+    Msg(Box<RelayMsg>),
 }
 
 /// The hub's side: a session per connection, which sends the update once, after the first
@@ -144,7 +144,7 @@ async fn session(
                     RelayMsg::Ack(ack) => Some(HubRelayMsg::Recorded(ack.clone())),
                     _ => None,
                 };
-                let _ = seen.send(Seen::Msg(msg));
+                let _ = seen.send(Seen::Msg(Box::new(msg)));
                 if let Some(reply) = reply
                     && ws.send(send(serde_json::to_string(&reply).unwrap())).await.is_err()
                 {
@@ -162,7 +162,9 @@ fn sha256(bytes: &[u8]) -> String {
 /// The next ack the hub saw, past every other message.
 async fn ack(seen: &mut mpsc::UnboundedReceiver<Seen>) -> CommandAck {
     loop {
-        if let Seen::Msg(RelayMsg::Ack(ack)) = seen.recv().await.unwrap() {
+        if let Seen::Msg(msg) = seen.recv().await.unwrap()
+            && let RelayMsg::Ack(ack) = *msg
+        {
             return ack;
         }
     }
@@ -295,9 +297,12 @@ async fn a_relay_executes_its_release_and_installs_it_once_back_in_session() {
     let ended = tokio::time::timeout(Duration::from_secs(30), async {
         let (mut done, mut reported) = (None, None);
         while done.is_none() || reported.is_none() {
-            match seen.recv().await.unwrap() {
-                Seen::Msg(RelayMsg::Ack(ack)) => done = Some(ack),
-                Seen::Msg(RelayMsg::Report(r)) if r.update.is_some() => reported = r.update,
+            let Seen::Msg(msg) = seen.recv().await.unwrap() else {
+                continue;
+            };
+            match *msg {
+                RelayMsg::Ack(ack) => done = Some(ack),
+                RelayMsg::Report(r) if r.update.is_some() => reported = r.update,
                 _ => {}
             }
         }

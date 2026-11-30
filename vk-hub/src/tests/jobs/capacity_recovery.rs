@@ -35,7 +35,10 @@ fn report(hub: &Hub, key: &str, requests: &[&str]) {
     hub.db
         .record_relay_from_session(
             relay_id(key),
-            crate::store::RelayWrite::Heartbeat(RelayHeartbeat { runners }),
+            crate::store::RelayWrite::Heartbeat(RelayHeartbeat {
+                runners,
+                ..RelayHeartbeat::default()
+            }),
             now_secs(),
             session,
             || true,

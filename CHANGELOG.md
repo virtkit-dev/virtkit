@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- The GitLab relay list links to CPU, memory, state disk and network charts for the same
+  time ranges as nodes. The hub exports relay and registry host metrics to Prometheus.
+  Grafana charts relay hosts in the Relays row. Older relays omit host usage and older hubs
+  ignore it.
+
 ## [0.122.2] - 2026-11-30
 
 ### Changed

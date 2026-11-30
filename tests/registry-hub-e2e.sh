@@ -273,7 +273,8 @@ EOF
       empty=$((empty + 1))
     fi
     checked=$((checked + 1))
-  done < <(jq -r '.. | .expr? // empty | select(test("vk_host_|vk_registry_"))' <<<"$dashboard")
+  done < <(jq -r '.. | .expr? // empty | select(test("vk_host_|vk_registry_")) |
+    select(test("component=\"relay\"") | not)' <<<"$dashboard")
   [ "$checked" -gt 0 ] || fail "the dashboard charts no registry host"
   echo "$checked registry panel queries answered, $empty without series"
 elif [ "${E2E_REQUIRE_KVM:-}" = 1 ]; then

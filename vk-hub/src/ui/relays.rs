@@ -7,6 +7,9 @@
 //! refusal shows the form again with what was filled in but the token, which is never sent
 //! back. The form also asks for the runner's lane, which the hub adds once the relay reports
 //! the runner's GitLab ID. *Remove*, on a runner's row, asks first.
+//!
+//! Like a registry's *Usage* tab, `/relay/<id>` charts CPU, memory, state disk and network.
+//! Live updates use `/events/relay/<id>?tab=usage[&range=…]`.
 
 use anyhow::Result;
 use hyper::body::Incoming;
@@ -19,11 +22,13 @@ use super::fleet::{self, FleetSite};
 use super::html::Html;
 use super::lanes::{self, RunnerLaneChoices};
 use super::pages::csrf_field;
+use super::usage::{Host, Range, View};
 use super::{Auth, Body, Ui, actions, blocking, field, page, updates};
 use crate::policy::Lane;
 use crate::relays::{self as ops, RelayView, RunnerOrigin, RunnerSettings};
 use crate::server::Hub;
-use crate::store::{NotEnrolled, Program, RelayCommandRow, Role};
+use crate::store::{NotEnrolled, Program, RelayCommandRow, RelayRow, Role};
+use crate::usage::Source;
 
 /// Where a relay's update is posted: this, its ID, then `/action`.
 const PREFIX: &str = "/relay/";
@@ -47,6 +52,102 @@ pub(super) fn add_runner_target(path: &str) -> Option<&str> {
     path.strip_prefix(PREFIX)?
         .strip_suffix(ADD_RUNNER_SUFFIX)
         .filter(|id| vk_hub_proto::valid_id(id))
+}
+
+/// Extract a valid relay ID from `/relay/<id>`.
+pub(super) fn detail_target(path: &str) -> Option<&str> {
+    path.strip_prefix(PREFIX)
+        .filter(|id| vk_hub_proto::valid_id(id))
+}
+
+pub(super) fn detail_href(id: &str) -> String {
+    format!("{PREFIX}{id}")
+}
+
+/// The event a relay's page follows, `/events/relay/<id>?<range's query>`.
+pub(super) const EVENT: &str = "relay";
+
+/// The relay ID of a `relay/<id>` event path.
+pub(super) fn event_id(event: &str) -> Option<&str> {
+    event
+        .strip_prefix(EVENT)?
+        .strip_prefix('/')
+        .filter(|id| vk_hub_proto::valid_id(id))
+}
+
+/// `GET /relay/<id>[?range=…]` links to the runners above the live host charts.
+pub(super) async fn detail(
+    id: &str,
+    query: Option<&str>,
+    auth: &Auth,
+    ui: &Ui,
+) -> Result<Response<Body>> {
+    let form = super::decode_form(query.unwrap_or("").as_bytes());
+    let Some(range) = Range::of(field(&form, "range")) else {
+        return Ok(super::message(StatusCode::NOT_FOUND, "No such range."));
+    };
+    let (hub, wanted) = (ui.hub.clone(), id.to_string());
+    let read = blocking(move || {
+        let Some(relay) = ops::detail(&hub, &wanted)? else {
+            return anyhow::Ok(None);
+        };
+        let view = View::read(&hub, &Source::relay(&wanted), range)?;
+        anyhow::Ok(Some((relay, view)))
+    })
+    .await?;
+    let Some((relay, view)) = read else {
+        return Ok(super::message(
+            StatusCode::NOT_FOUND,
+            "There is no such relay.",
+        ));
+    };
+    let here = detail_href(id);
+    let mut main = Html::new();
+    main.raw("<h1>").node(&relay.row.hostname).raw("</h1>");
+    main.raw("<p class=\"sub\">GitLab relay <code>")
+        .text(crate::rollout::short_id(id))
+        .raw("</code>");
+    if let Some(i) = &relay.row.inventory {
+        main.raw(" · ").node(&i.version);
+    }
+    main.raw(" · <a href=\"")
+        .text(back(&relay))
+        .raw("\">Runners</a></p>");
+    super::usage::ranges(&mut main, &here, view.range());
+    main.raw("<div id=\"detail\" hx-ext=\"sse\" sse-connect=\"/events/")
+        .raw(EVENT)
+        .raw("/")
+        .text(id)
+        .raw("?")
+        .text(super::usage::query(view.range()))
+        .raw("\" sse-swap=\"")
+        .raw(EVENT)
+        .raw("\" sse-close=\"close\">")
+        .html(&usage_detail(&relay.row, &view))
+        .raw("</div>");
+    Ok(page(fleet::layout(
+        &relay.row.hostname,
+        super::clients::GITLAB_PATH,
+        auth,
+        &main,
+    )))
+}
+
+/// Render usage for `range`, or a removal notice if the relay is gone.
+pub(super) fn render_usage(hub: &Hub, id: &str, range: Range) -> Result<String> {
+    Ok(match hub.db.relay(id)? {
+        Some(row) => {
+            let view = View::read(hub, &Source::relay(id), range)?;
+            usage_detail(&row, &view).into_string()
+        }
+        None => "<p class=\"empty\">This relay has been removed from the hub.</p>".to_string(),
+    })
+}
+
+fn usage_detail(row: &RelayRow, view: &View) -> Html {
+    let mut h = Html::new();
+    view.section(&mut h, &Host::relay(row.inventory.as_ref()));
+    h
 }
 
 /// The ops posted to `/relay/<id>/action` for runners.

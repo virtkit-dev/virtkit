@@ -700,6 +700,7 @@ mod tests {
                     requests: 1,
                     ..Default::default()
                 }],
+                ..Heartbeat::default()
             })
         };
         let before = db.relay(&id).unwrap().unwrap();

@@ -666,6 +666,12 @@ impl Hub {
         self.revoke_host(&crate::usage::Source::registry(id));
     }
 
+    /// After removal, revoke the relay's active session and discard its last hour of samples.
+    /// Stored usage history expires normally.
+    pub(crate) fn revoke_relay(&self, id: &str) {
+        self.revoke_host(&crate::usage::Source::relay(id));
+    }
+
     fn revoke_host(&self, source: &crate::usage::Source) {
         let ended = {
             // Under the sessions' lock, so a heartbeat its session is taking cannot bring the

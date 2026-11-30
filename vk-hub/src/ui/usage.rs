@@ -91,6 +91,22 @@ impl<'a> Host<'a> {
         }
     }
 
+    /// Chart labels from the relay inventory.
+    pub(super) fn relay(inventory: Option<&'a vk_hub_proto::gitlab::Inventory>) -> Host<'a> {
+        let Some(i) = inventory else {
+            return Host::default();
+        };
+        let host = i.host.as_ref();
+        Host {
+            cpus: host.map(|h| h.cpus).filter(|&n| n > 0),
+            mem_total_mib: host.and_then(|h| h.mem_total_mib),
+            disks: (i.state_device.iter())
+                .map(|d| (d.as_str(), "relay state"))
+                .collect(),
+            jobs: false,
+        }
+    }
+
     /// The title of disk `device`'s chart.
     fn disk_title(&self, device: &str) -> String {
         let roles: Vec<&str> = (self.disks.iter())

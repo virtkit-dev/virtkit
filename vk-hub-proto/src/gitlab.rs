@@ -52,7 +52,9 @@
 //! [`Operation::AddRunner`] requires [`LANES`] or later because older relays require a pool
 //! in its placement. Since 0.112 a placement carries no labels either, with no version
 //! change: the hub ignores labels an older relay reports, and an older relay reads a
-//! placement without them as one with none.
+//! placement without them as one with none. The inventory's `host` and `state_device` and
+//! the heartbeat's host usage are optional and need no version change. Older hubs ignore
+//! these fields. Older relays provide no host usage to chart.
 
 use serde::{Deserialize, Serialize};
 
@@ -197,6 +199,13 @@ pub struct Inventory {
     /// Whether an update must be signed by one of its own `[hub] release_keys`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_signed: bool,
+    /// The host it runs on, for its [`Heartbeat::usage`]; `None` from an older relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<crate::Host>,
+    /// The device ID, `major:minor`, of its state directory's filesystem; `None` on tmpfs,
+    /// when unreadable, or from an older relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_device: Option<String>,
 }
 
 /// The GitLab server a relay takes jobs from.
@@ -290,6 +299,15 @@ impl Inventory {
         self.server.url = display_safe(&self.server.url);
         self.server.spki_sha256 = self.server.spki_sha256.take().filter(|s| valid_sha256(s));
         self.server.version = self.server.version.as_deref().map(display_safe);
+        if let Some(device) = &mut self.state_device {
+            *device = display_safe(device);
+        }
+        if let Some(nics) = self.host.as_mut().and_then(|h| h.nics.as_mut()) {
+            nics.truncate(crate::MAX_NICS);
+            for n in nics {
+                n.name = display_safe(&n.name);
+            }
+        }
         self.runners.truncate(MAX_RUNNERS);
         for r in &mut self.runners {
             r.name = display_safe(&r.name);
@@ -305,6 +323,15 @@ pub struct Heartbeat {
     /// At most [`MAX_RUNNERS`].
     #[serde(default)]
     pub runners: Vec<RunnerLoad>,
+    /// The host's memory available, as its kernel estimates it; `None` when unreadable, in a
+    /// heartbeat sent between intervals, or from an older relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_available_mib: Option<u64>,
+    /// Cumulative host counters for rates between heartbeats. Disk counters cover only the
+    /// state directory's device. Absent between intervals, from older relays, or when the
+    /// boot ID or boot clock is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::Usage>,
 }
 
 /// One runner's load.
@@ -705,6 +732,35 @@ mod tests {
                 "ab".repeat(32)
             ),
         );
+        // The host's inventory and usage, which an older hub ignores.
+        pinned(
+            &RelayMsg::Inventory(Inventory {
+                version: "0.123.0".into(),
+                host: Some(crate::Host {
+                    cpus: 4,
+                    mem_total_mib: Some(1024),
+                    nics: Some(vec![crate::Nic {
+                        name: "eth0".into(),
+                        speed_mbps: Some(1000),
+                    }]),
+                }),
+                state_device: Some("8:1".into()),
+                ..Inventory::default()
+            }),
+            r#"{"type":"inventory","version":"0.123.0","hostname":"","system_id":"","concurrent":0,"server":{"url":""},"runners":[],"host":{"cpus":4,"mem_total_mib":1024,"nics":[{"name":"eth0","speed_mbps":1000}]},"state_device":"8:1"}"#,
+        );
+        pinned(
+            &RelayMsg::Heartbeat(Heartbeat {
+                mem_available_mib: Some(512),
+                usage: Some(crate::Usage {
+                    boot_id: "b".into(),
+                    boottime_ms: 9,
+                    ..crate::Usage::default()
+                }),
+                ..Heartbeat::default()
+            }),
+            r#"{"type":"heartbeat","runners":[],"mem_available_mib":512,"usage":{"boot_id":"b","boottime_ms":9}}"#,
+        );
         // Ignore runner pools from relays below `LANES` and labels from before 0.112.
         let older: Runner = serde_json::from_str(
             r#"{"name":"ci","runner_id":42,"placement":{"pool":"ci","labels":["large-memory"],"envelope":{"mem_mib":16384,"cpus":8,"disk_bytes":17179869184}},"limit":8,"request_concurrency":2,"verified":true}"#,
@@ -722,6 +778,7 @@ mod tests {
                     last_answer_at: Some(7),
                     last_status: Some(204),
                 }],
+                ..Heartbeat::default()
             }),
             r#"{"type":"heartbeat","runners":[{"name":"ci","requests":1,"jobs":3,"request_admissions":[],"job_admissions":[],"last_answer_at":7,"last_status":204}]}"#,
         );
@@ -1226,6 +1283,24 @@ mod tests {
         };
         i.make_display_safe();
         assert_eq!(i.server.spki_sha256, Some("ab".repeat(32)));
+
+        let nic = crate::Nic {
+            name: "eth\u{1b}0".into(),
+            speed_mbps: None,
+        };
+        let mut i = Inventory {
+            host: Some(crate::Host {
+                nics: Some(vec![nic; crate::MAX_NICS + 1]),
+                ..crate::Host::default()
+            }),
+            state_device: Some("8:\u{1b}1".into()),
+            ..Inventory::default()
+        };
+        i.make_display_safe();
+        let nics = i.host.and_then(|h| h.nics).unwrap();
+        assert_eq!(nics.len(), crate::MAX_NICS);
+        assert!(nics.iter().all(|n| !n.name.contains('\u{1b}')));
+        assert!(!i.state_device.unwrap().contains('\u{1b}'));
     }
 
     #[test]
@@ -1239,6 +1314,7 @@ mod tests {
                 job_admissions: vec!["b".repeat(32), "invalid".into(), "b".repeat(32)],
                 ..RunnerLoad::default()
             }],
+            ..Heartbeat::default()
         };
         heartbeat.make_display_safe();
         assert_eq!(
@@ -1272,6 +1348,7 @@ mod tests {
         };
         let msg = RelayMsg::Heartbeat(Heartbeat {
             runners: vec![load; MAX_RUNNERS],
+            ..Heartbeat::default()
         });
         assert!(serde_json::to_vec(&msg).unwrap().len() < crate::MAX_MESSAGE);
         assert_eq!(PROTOCOL.negotiate(RELAY_PROTOCOL), Some(LANES));
@@ -1311,6 +1388,7 @@ mod tests {
                 };
                 MAX_RUNNERS + 1
             ],
+            ..Heartbeat::default()
         };
         h.make_display_safe();
         assert_eq!(h.runners.len(), MAX_RUNNERS);

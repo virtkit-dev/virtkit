@@ -131,6 +131,7 @@ pub(super) fn event_name(event: &str) -> Option<&'static str> {
         super::hub_health::EVENT => Some(super::hub_health::EVENT),
         _ if job_event(event).is_some() => Some(job_output::RECORD),
         _ if super::registries::event_id(event).is_some() => Some(super::registries::EVENT),
+        _ if super::relays::event_id(event).is_some() => Some(super::relays::EVENT),
         _ => event
             .strip_prefix("node/")
             .filter(|id| vk_hub_proto::valid_id(id))
@@ -303,6 +304,18 @@ pub(super) fn source(
         let render: sse::Render = Arc::new(move || super::registries::render_usage(&h, &id, range));
         return Some(Source::Own {
             name: super::registries::EVENT,
+            changes,
+            render: counted(hub, render),
+        });
+    }
+    if let Some(id) = super::relays::event_id(event) {
+        let range = super::usage::of_query(query?)?;
+        // Relay heartbeats wake the same per-ID stream as node heartbeats.
+        let changes = hub.subscribe_node(id);
+        let (h, id) = (hub.clone(), id.to_string());
+        let render: sse::Render = Arc::new(move || super::relays::render_usage(&h, &id, range));
+        return Some(Source::Own {
+            name: super::relays::EVENT,
             changes,
             render: counted(hub, render),
         });
@@ -491,6 +504,9 @@ pub(super) async fn get(
     }
     if let Some(id) = super::relays::add_runner_target(path) {
         return super::relays::add_runner_page(id, auth, ui).await.map(Some);
+    }
+    if let Some(id) = super::relays::detail_target(path) {
+        return super::relays::detail(id, query, auth, ui).await.map(Some);
     }
     if let Some((gitlab, id)) = super::projects::target(path) {
         return super::projects::get(gitlab, id, auth, ui).await.map(Some);

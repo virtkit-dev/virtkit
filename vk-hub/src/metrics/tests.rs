@@ -1108,7 +1108,12 @@ fn the_grafana_dashboard_charts_only_what_the_endpoint_gives() {
     );
     let mut names = Vec::new();
     strings_at(&dashboard["templating"], "name", &mut names);
-    assert_eq!(names, ["DS_PROMETHEUS", "pool", "node", "registry"]);
+    assert_eq!(
+        names,
+        ["DS_PROMETHEUS", "pool", "node", "registry", "relay"]
+    );
+    let relays = (exprs.iter()).filter(|e| e.contains("$relay")).count();
+    assert!(relays >= 8, "{exprs:?}");
 }
 
 /// A scrape takes the latest count as ranked at read time, just like the dashboard.
@@ -1193,6 +1198,60 @@ async fn the_hub_s_own_host_is_a_host_of_its_own_component() {
         assert!(text.contains(&want), "{want}: {text}");
     }
     assert!(!text.contains("vk_node_"), "{text}");
+    parse(&text);
+}
+
+/// The `relay` series use inventory and the latest usage. Older relays still expose info and up.
+#[tokio::test]
+async fn a_relay_s_host_is_a_host_of_its_own_component() {
+    use http_body_util::BodyExt;
+    let db = std::sync::Arc::new(crate::store::Db::open_memory().unwrap());
+    let row = |hostname: &str, host: Option<vk_hub_proto::Host>| crate::store::RelayRow {
+        hostname: hostname.into(),
+        inventory: Some(vk_hub_proto::gitlab::Inventory {
+            host,
+            state_device: Some("259:0".into()),
+            ..vk_hub_proto::gitlab::Inventory::default()
+        }),
+        ..crate::store::RelayRow::default()
+    };
+    let host = vk_hub_proto::Host {
+        cpus: 4,
+        mem_total_mib: Some(2048),
+        nics: None,
+    };
+    let (new, old) = ("a".repeat(32), "b".repeat(32));
+    db.set_raw_relay(
+        &new,
+        &serde_json::to_vec(&row("relay-1", Some(host))).unwrap(),
+    );
+    db.set_raw_relay(&old, &serde_json::to_vec(&row("relay-0", None)).unwrap());
+    let hub = std::sync::Arc::new(crate::server::Hub::new(db, None));
+    let source = crate::usage::Source::relay(&new);
+    let gauges = || crate::usage::Gauges {
+        mem_available_mib: Some(1024),
+        admission: None,
+    };
+    (hub.usage).record(&source, usage(100), gauges(), Instant::now(), hub.heartbeat);
+    let reply = response(&hub).await.unwrap();
+    let body = reply.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    let base = format!(r#"component="relay",id="{new}""#);
+    for want in [
+        format!(r#"vk_host_info{{{base},hostname="relay-1"}} 1"#),
+        format!("vk_host_up{{{base}}} 0"),
+        format!("vk_host_usage_reporting{{{base}}} 1"),
+        format!("vk_host_cpus{{{base}}} 4"),
+        format!("vk_host_memory_total_bytes{{{base}}} 2147483648"),
+        format!("vk_host_memory_available_bytes{{{base}}} 1073741824"),
+        format!(r#"vk_host_cpu_seconds_total{{{base},mode="user"}} 1"#),
+        format!(r#"vk_host_disk_written_bytes_total{{{base},device="259:0"}} "#),
+        format!(r#"vk_host_info{{component="relay",id="{old}",hostname="relay-0"}} 1"#),
+        format!(r#"vk_host_usage_reporting{{component="relay",id="{old}"}} 0"#),
+    ] {
+        assert!(text.contains(&want), "{want}: {text}");
+    }
+    assert!(!text.contains(&format!(r#"vk_host_cpus{{component="relay",id="{old}"}}"#)));
     parse(&text);
 }
 

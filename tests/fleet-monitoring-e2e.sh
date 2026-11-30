@@ -7,20 +7,20 @@
 # 3. A node with no VMs reports none.
 # 4. Each node's Usage page charts its CPU, memory and network over the last hour, and the
 #    disk under a node service's job storage.
-#    Administration → Hub charts the hub's own host the same way.
+#    Administration → Hub and the GitLab relay page chart their respective hosts.
 # 5. Once a minute has closed, its 24h range charts the node's usage history.
 # 6. The Fleet dashboard charts both nodes over 24h and ranks them, and switches between its
 #    Compute and Storage views over the same range. Its Hub view shows the hub's health over
 #    the last hour and, from its usage history, 24h.
 # 7. The Fleet dashboard shows waits by lane when no node can take a request.
 # 8. A CI job run on the host's node is listed under the page's job sizing once it ends.
-# 9. A key of scope metrics scrapes both nodes' metrics, the placement waits and the hub's
-#    own health; others may not. The Fleet dashboard offers the Grafana dashboard.
-# 10. A Prometheus scrapes the hub and evaluates the downloaded Grafana dashboard: its pool and
-#     node variables, and each panel's query over all nodes, one pool and one node.
+# 9. A key of scope metrics scrapes both nodes' metrics, the relay's host, the placement waits
+#    and the hub's own health; others may not. The Fleet dashboard offers the Grafana dashboard.
+# 10. Prometheus evaluates the downloaded dashboard's pool and node variables and every panel
+#     query for all nodes, one pool and one node. Relay queries use the enrolled relay's ID.
 #
 # Run:  VK=./dist/vk tests/fleet-monitoring-e2e.sh
-# Needs: a `vk` with an embedded kernel/agent and the `vk-hub` beside it, KVM with nesting,
+# Needs: `vk` with an embedded kernel and agent, `vk-hub` and `vk-gitlab` beside it, nested KVM,
 # openssl, curl, jq, and a registry to pull alpine and prom/prometheus; promtool, if on PATH,
 # checks the metrics.
 set -euo pipefail
@@ -39,6 +39,10 @@ kvm=$(node_id kvm)
 wait_for 60 node_is "$n1" connected || fail "n1 did not connect"
 wait_for 60 node_is "$kvm" connected || fail "the host's node did not connect"
 hub nodes
+# The relay reports to the hub even when GitLab is unreachable.
+fleet_relay http://127.0.0.1:9
+relay_up() { hub relays | grep "^$RELAY_ID .*connected" >/dev/null; }
+wait_for 60 relay_up || { hub relays; fail "the relay did not connect"; }
 
 # `<n>s ago`, in seconds; anything coarser is minutes or more.
 seen_secs() {
@@ -119,6 +123,27 @@ wait_for 60 hub_charted || {
   fail "the hub's page does not chart its own host"
 }
 hub_ui /hub | grep -o '<figcaption>[^<]*</figcaption>' | sed 's/^/hub: /'
+
+echo "== a GitLab relay's page charts its host =="
+relay_charts=('<figcaption>CPU, ' 'busy <b>' '<figcaption>Memory (GiB)</figcaption>' 'in use <b>')
+# The relay samples only device-backed NICs on the test host.
+if compgen -G '/sys/class/net/*/device' >/dev/null; then
+  relay_charts+=('<figcaption>Network ' 'received <b>')
+fi
+relay_charted() {
+  local page p
+  page=$(hub_ui "/relay/$RELAY_ID") || return 1
+  for p in "${relay_charts[@]}"; do
+    grep -qF -- "$p" <<<"$page" || return 1
+  done
+}
+wait_for 60 relay_charted || {
+  hub_ui "/relay/$RELAY_ID" | grep -o '<figcaption>[^<]*</figcaption>\|<p class="empty">[^<]*' || true
+  fail "the relay's page does not chart its host"
+}
+hub_ui "/relay/$RELAY_ID" | grep -o '<figcaption>[^<]*</figcaption>' | sed 's/^/relay: /'
+hub_ui /gitlab | grep -qF "<a href=\"/relay/$RELAY_ID\">Usage</a>" ||
+  fail "the relays list does not link the relay's page"
 
 echo "== the 24h range charts the history once a minute has closed =="
 
@@ -297,6 +322,11 @@ for s in "vk_host_up{$own} 1" "vk_host_usage_reporting{$own} 1" "vk_host_cpus{$o
   "vk_host_cpu_seconds_total{$own,mode=\"user\"} " "vk_host_memory_available_bytes{$own} "; do
   grep -qF -- "$s" "$FLEET/metrics.txt" || { grep -F "$own" "$FLEET/metrics.txt"; fail "no $s in the metrics"; }
 done
+relay="component=\"relay\",id=\"$RELAY_ID\""
+for s in "vk_host_up{$relay} 1" "vk_host_usage_reporting{$relay} 1" "vk_host_cpus{$relay} " \
+  "vk_host_cpu_seconds_total{$relay,mode=\"user\"} " "vk_host_memory_available_bytes{$relay} "; do
+  grep -qF -- "$s" "$FLEET/metrics.txt" || { grep -F "$relay" "$FLEET/metrics.txt"; fail "no $s in the metrics"; }
+done
 # Check the hub's process and files, two node sessions, permit pools, history writer and
 # completed API requests. This scrape is counted after its response is built.
 for s in "vk_hub_process_cpu_seconds_total " "vk_hub_process_resident_memory_bytes " \
@@ -382,6 +412,16 @@ node_var() {
   fail "the dashboard's node variable lists [$(node_var '.*')], not both nodes"
 [ "$(node_var e2e-mon)" = "$n1" ] ||
   fail "the dashboard's node variable lists [$(node_var e2e-mon)] for pool e2e-mon, not n1"
+# Relay panel queries use the ID from Grafana's relay variable.
+relay_var() {
+  local q
+  q=$(var relay query.query | sed 's/^query_result(\(.*\))$/\1/')
+  result "$q" | jq -r --arg re "$(var relay regex | sed 's|^/||; s|/$||')" \
+    '.[].metric | "{hostname=\"\(.hostname)\", id=\"\(.id)\"} 1" | capture($re + ".*") | .value' |
+    sort
+}
+relays=$(relay_var)
+[ "$relays" = "$RELAY_ID" ] || fail "the dashboard's relay variable lists [$relays], not $RELAY_ID"
 # Every panel's query, over all nodes, pool e2e-mon (n1 alone) and n1, whose job storage has a
 # disk: each answers, and those of node metrics with series. Placement waits, admission budgets
 # and link speeds may have none. This fleet has no registry. tests/registry-hub-e2e.sh
@@ -399,10 +439,14 @@ while IFS= read -r expr; do
     q=${q//\$pool/$p}
     q=${q//\$node/$n}
     q=${q//\$registry/.*}
+    q=${q//\$relay/$relays}
     got=$(result "$q") || fail "Prometheus refuses the dashboard's query: $q"
-    # The hub's own series all answer but its memory limit, which needs a cgroup limit.
+    # The hub's own series all answer but its memory limit, which needs a cgroup limit. The
+    # relay's CPU and memory answer; its state disk may be on tmpfs, its NICs without a speed.
     case $q in *vk_hub_process_memory_limit_bytes*) ;;
       *'component="hub"'* | *vk_hub_*) need_series ;;
+      *vk_host_cpu_seconds_total*'component="relay"'* | *vk_host_memory_*'component="relay"'*)
+        need_series ;;
       *vk_placement_* | *admission_*_budget* | *_speed_* | *vk_host_* | *vk_registry_*) ;;
       *) need_series ;;
     esac

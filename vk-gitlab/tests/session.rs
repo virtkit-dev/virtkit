@@ -192,6 +192,7 @@ async fn a_session_reports_the_relay_and_takes_the_servers_status() {
         ("relay-host", "s_0123456789ab")
     );
     assert_eq!(inventory.concurrent, 3);
+    assert!(inventory.host.as_ref().is_some_and(|h| h.cpus > 0));
     let runner = &inventory.runners[0];
     assert_eq!((runner.name.as_str(), runner.limit), ("ci", Some(2)));
     assert!(!raw.contains("SECRET"), "{raw}");
@@ -222,13 +223,19 @@ async fn a_session_reports_the_relay_and_takes_the_servers_status() {
         panic!("not the report");
     };
     assert_eq!(report.runners[0].state, RunnerState::Polling);
-    let mut beats = 0;
-    while beats == 0 {
-        if let RelayMsg::Heartbeat(h) = serde_json::from_str(&next(&mut ws).await).unwrap() {
-            assert_eq!(h.runners[0].name, "ci");
-            beats += 1;
+    // A periodic heartbeat carries the host's usage.
+    within("a heartbeat with the host's usage", async {
+        loop {
+            if let RelayMsg::Heartbeat(h) = serde_json::from_str(&next(&mut ws).await).unwrap() {
+                assert_eq!(h.runners[0].name, "ci");
+                if h.usage.is_some() {
+                    assert!(h.mem_available_mib.is_some());
+                    break;
+                }
+            }
         }
-    }
+    })
+    .await;
 
     // The hub's notices are taken, and the session goes on.
     send(

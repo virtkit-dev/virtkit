@@ -912,7 +912,9 @@ fn relays_table(h: &mut Html, shown: &Shown, now: u64, steer: bool) {
         }
         h.raw(" <code class=\"sub\">")
             .text(crate::rollout::short_id(&r.id))
-            .raw("</code></td><td>")
+            .raw("</code> <a href=\"")
+            .text(super::relays::detail_href(&r.id))
+            .raw("\">Usage</a></td><td>")
             .raw(if r.connected {
                 "<span class=\"badge ok\">connected</span>"
             } else {
@@ -1086,7 +1088,9 @@ fn relay_blocks(h: &mut Html, shown: &Shown, relays: &[&RelayView], now: u64, st
         let count = inventory.map_or(0, |i| i.runners.len());
         h.text(count)
             .raw(if count == 1 { " runner" } else { " runners" })
-            .raw("</span>")
+            .raw(" · <a href=\"")
+            .text(super::relays::detail_href(&r.id))
+            .raw("\">Usage</a></span>")
             .raw(if r.connected {
                 "<span class=\"badge ok\">connected</span>"
             } else {

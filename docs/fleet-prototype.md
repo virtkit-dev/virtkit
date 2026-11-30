@@ -1439,8 +1439,9 @@ scope and pools keep series of their own; later ones share `lane="other"`:
 classes as buckets. A hub without a usage history has none. Job sizing is not exported: its
 classes, a project's job on a GitLab, are unbounded.
 
-Registries and the hub's own host give the same host series under `vk_host_*`, labelled
-`component` (`registry` or `hub`) and `id` (a registry's ID, or `hub`) rather than `node`:
+Registries, GitLab relays and the hub's own host give the same host series under `vk_host_*`,
+labelled `component` (`registry`, `relay` or `hub`) and `id` (a registry's or relay's ID, or
+`hub`) rather than `node`:
 `vk_host_info{component,id,hostname}`, `vk_host_up` (always 1 for the hub),
 `vk_host_usage_reporting`, `vk_host_cpus`, `vk_host_memory_{total,available}_bytes`,
 `vk_host_network_speed_bytes_per_second`, and the counters above with `vk_host_` for `vk_node_`.
@@ -1471,13 +1472,14 @@ The Fleet *Dashboard* links a Grafana dashboard (`/dashboard/grafana-dashboard.j
 `vk-hub/grafana/fleet-dashboard.json` in the source) charting these metrics as the page charts
 the history: the fleet's CPUs online, taking placed jobs and busy, memory, committed memory and
 vCPUs against their budgets, coverage, placement waits by reason, the wait p95 and waits by lane,
-and each node's CPU, memory, pressure, disk and network. Collapsed rows chart registry and hub health.
+and each node's CPU, memory, pressure, disk and network. Collapsed rows chart registries, the
+hub's health and GitLab relays' hosts.
 The Hub row compares process CPU and memory with the host and shows state file sizes, free
 space, peer sessions, permit pool use and refusals, client API request rate, p95 latency and
 server errors, placement times and history writer health. Import it into Grafana, then pick the
 Prometheus *Data source* on the dashboard. *Pool* narrows the fleet and node charts, placement
 waits to the work assigned to the pool; *Node* narrows the nodes' charts, *Registry* the
-registries'. The Hub row has no selector.
+registries', *Relay* the relays'. The Hub row has no selector.
 
 **GitLab relays.** `vk-gitlab` enrolls with the hub as a relay, with `vk-gitlab join`
 ([design](gitlab-relay-enrollment.md)). `vk-hub token create --kind
@@ -1902,7 +1904,11 @@ the busiest minute and the drops and errors over the range, and 30d gives the p9
 quarter-hour CPU means. A period with nothing recorded is a gap. 
 
 A registry's *Usage* tab (`/registry/<id>?tab=usage`) shows the same host charts and omits
-job charts. Administration → *Hub* (`/hub[?range=…]`, live over `/events/hub?tab=usage[&range=…]`)
+job charts. Each relay on *GitLab* links to the same charts at `/relay/<id>[?range=…]`, live
+at `/events/relay/<id>?tab=usage[&range=…]`. The disk chart shows I/O for the device holding
+the relay's state directory. A v0.122 relay omits host usage, and a v0.122 hub ignores it.
+
+Administration → *Hub* (`/hub[?range=…]`, live over `/events/hub?tab=usage[&range=…]`)
 charts the hub host. Every heartbeat interval, `vk-hub serve` samples host counters, including
 I/O for the disk holding `data_dir`. As with nodes, the last hour comes from memory and longer
 ranges come from usage history.
