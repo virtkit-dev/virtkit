@@ -14,6 +14,10 @@ All notable changes to virtkit will be documented in this file.
   latest garbage collection outcome. Its 0–100 % chart shows the highest share of the
   connection limit used in each interval. A separate chart tracks open connections,
   uploads and locks.
+- The Relays view shows total job and request slots when all reporting relays have known
+  limits. It shows the oldest active placement wait and distinguishes runner failures from
+  missing reports. Charts show peak queued jobs and runner requests separately and display
+  wait ages in seconds, minutes or hours.
 - The Fleet dashboard's Storage, Relays and Hub views show host CPU, memory, disk I/O and
   network traffic beneath each instance's service charts, with a link to its Usage page.
   Host usage stays visible even when the service has no reports.

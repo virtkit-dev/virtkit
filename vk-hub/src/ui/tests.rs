@@ -3109,7 +3109,7 @@ async fn the_dashboard_s_relays_view_follows_the_relays() {
     hub.touch();
     let next = live.next().await.unwrap();
     for want in [
-        "<span class=\"k\">Relays reporting</span><span class=\"v\">0 / 1</span>",
+        "<span class=\"k\">Relays reporting now</span><span class=\"v\">0 of 1</span>",
         "Usage history is unavailable: the relay's load is not charted.",
         // The hourly host section still shows its empty state when service history is unavailable.
         "<h4>Host resources · <a href=\"/relay/",

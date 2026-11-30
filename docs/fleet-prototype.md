@@ -1977,13 +1977,15 @@ counts and gc runs for two years. A record stamped ahead of the hub clock ages f
 The tiles count connected relays with recent heartbeats and runners they report as unhealthy or
 token-refused, and note runners awaiting server approval. They show unsettled jobs against relay
 `concurrent` limits and open job requests (including admission claims) against the sum of runner
-`request_concurrency` limits. When a metric has nonzero load, its tile names the relay using
-the largest share of its limit for that metric, breaking ties by load.
-The longest-wait tile shows the age of the oldest capacity request or queued job, its relay,
+`request_concurrency` limits. Each tile shows total slots only when all reporting relays have
+a known limit and counts those with unknown limits. When any relay is busy, the tile names
+the one using the largest share of its limit, breaking ties by load.
+The oldest-wait tile shows the age of the oldest capacity request or queued job, its relay,
 and how many requests and jobs are waiting there.
 
-Usage history charts each relay's jobs and requests against its inventory limits, its waiting
-requests and queued jobs, and the longest wait observed at a heartbeat. Work counts toward the
+Usage history charts jobs and requests against each relay's inventory limits. It shows
+separate interval peaks for queued jobs and runner requests, and the oldest wait observed at
+a heartbeat. Host CPU, memory, disk I/O and network charts follow. Work counts toward the
 requesting relay even on shared lanes. Relays coalesce load changes into heartbeats. Each
 sample covers the interval until the next heartbeat if it arrives within the session timeout.
 The hub skips longer intervals. A chart point can combine measurements from either side of a

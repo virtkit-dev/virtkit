@@ -15,7 +15,7 @@ use hyper::{Response, StatusCode};
 use vk_hub_proto::gitlab::RunnerState;
 
 use super::html::Html;
-use super::usage::{Line, Plot, Range, Reach, Scale, Unit};
+use super::usage::{Chart, Line, Plot, Range, Reach, Scale, Unit};
 use super::utilization::Board;
 use super::{Auth, Body, Ui, blocking, decode_form, field, page};
 use crate::history::Stores;
@@ -251,6 +251,8 @@ fn of(n: u64, limit: u64) -> String {
 struct Use<'a> {
     used: u64,
     limit: u64,
+    /// Reporting relays with no known limit for this metric.
+    unknown: usize,
     fullest: Option<(&'a Relay, u64, u64)>,
 }
 
@@ -259,6 +261,7 @@ impl<'a> Use<'a> {
         let mut sum = Use {
             used: 0,
             limit: 0,
+            unknown: 0,
             fullest: None,
         };
         let mut any = false;
@@ -269,6 +272,7 @@ impl<'a> Use<'a> {
             any = true;
             sum.used = sum.used.saturating_add(used);
             sum.limit = sum.limit.saturating_add(limit);
+            sum.unknown += usize::from(limit == 0);
             // Rank by share of capacity, then by load. A zero or unknown limit gives a
             // zero share, so a busy relay still outranks an idle one.
             let key = |(u, l): (u64, u64)| (if l == 0 { 0.0 } else { ratio(u, l) }, u);
@@ -282,16 +286,33 @@ impl<'a> Use<'a> {
         any.then_some(sum)
     }
 
-    /// The tile's line under its value: the relay nearest its limit, if any is busy.
-    fn sub(&self, what: &str) -> String {
-        match self.fullest.filter(|(_, used, _)| *used > 0) {
-            Some((r, used, limit)) => format!(
-                "allowed by the relays' configs; fullest {} with {} {what}",
-                r.view.row.hostname,
-                of(used, limit)
-            ),
-            None => "allowed by the relays' configs".to_string(),
+    /// Show total slots only when every contributing relay has a known limit.
+    fn value(&self, what: &str) -> String {
+        match (self.unknown, self.limit) {
+            (0, limit) if limit > 0 => format!("{} of {limit} {what}", self.used),
+            _ => self.used.to_string(),
         }
+    }
+
+    /// Name the busiest relay, if any, and count reporting relays with unknown limits.
+    fn sub(&self) -> String {
+        let mut sub = match self.fullest.filter(|(_, used, _)| *used > 0) {
+            Some((r, used, limit)) => {
+                format!(
+                    "Busiest relay · {}, {}",
+                    r.view.row.hostname,
+                    of(used, limit)
+                )
+            }
+            None => "No relay busy".to_string(),
+        };
+        if self.unknown > 0 {
+            sub.push_str(&format!(
+                " · {} with no known limit",
+                plural(self.unknown as u64, "relay")
+            ));
+        }
+        sub
     }
 }
 
@@ -312,12 +333,15 @@ fn heartbeat_load(r: &Relay, jobs: bool) -> Option<(u64, u64)> {
     Some((used, limit))
 }
 
-/// Display waits in seconds below two minutes, minutes below two hours, and hours thereafter.
 fn duration_text(secs: u64) -> String {
+    super::usage::duration_text(secs as f64)
+}
+
+/// An active wait's age in whole seconds, where 0 is under a second.
+fn age_text(secs: u64) -> String {
     match secs {
-        0..120 => format!("{secs} s"),
-        120..7200 => format!("{} min", secs / 60),
-        _ => format!("{} h", super::usage::significant(secs as f64 / 3600.0)),
+        0 => "<1 s".to_string(),
+        s => duration_text(s),
     }
 }
 
@@ -336,19 +360,21 @@ fn tiles(h: &mut Html, v: &View) {
     let dash = "–";
     let reporting: Vec<&Relay> = v.relays.iter().filter(|r| r.reporting).collect();
     h.raw("<div class=\"tiles\">");
+    let missing = v.relays.len() - reporting.len();
+    let missing = (missing > 0).then(|| format!("{missing} not reporting"));
     tile(
         h,
-        "Relays reporting",
-        &format!("{} / {}", reporting.len(), v.relays.len()),
-        None,
+        "Relays reporting now",
+        &format!("{} of {}", reporting.len(), v.relays.len()),
+        missing.as_deref(),
     );
 
     for (key, jobs, what) in [
-        ("Unsettled jobs", true, "jobs"),
-        ("Open job requests", false, "requests"),
+        ("GitLab jobs held by relays", true, "slots"),
+        ("Job requests in progress now", false, "request slots"),
     ] {
         match Use::of(&reporting, |r| heartbeat_load(r, jobs)) {
-            Some(u) => tile(h, key, &of(u.used, u.limit), Some(&u.sub(what))),
+            Some(u) => tile(h, key, &u.value(what), Some(&u.sub())),
             None => tile(h, key, dash, None),
         }
     }
@@ -359,23 +385,23 @@ fn tiles(h: &mut Html, v: &View) {
     match oldest {
         Some((r, secs)) => {
             let sub = format!(
-                "{}: {} and {} waiting",
+                "{} · {} and {} waiting",
                 r.view.row.hostname,
-                plural(r.waits.requests.into(), "job request"),
+                plural(r.waits.requests.into(), "request"),
                 plural(r.waits.jobs.into(), "queued job")
             );
             tile(
                 h,
-                "Longest wait on the hub",
-                &duration_text(secs),
+                "Oldest active placement wait",
+                &age_text(secs),
                 Some(&sub),
             );
         }
         None => tile(
             h,
-            "Longest wait on the hub",
-            dash,
-            Some("no relay's work is waiting"),
+            "Oldest active placement wait",
+            "Nothing currently waiting",
+            None,
         ),
     }
 
@@ -383,7 +409,9 @@ fn tiles(h: &mut Html, v: &View) {
     let mut refused = 0u64;
     let mut pending = 0u64;
     let mut hosts: Vec<&str> = Vec::new();
+    let mut reports = 0usize;
     for r in &reporting {
+        reports += usize::from(r.view.row.report.is_some());
         let runners = (r.view.row.report.iter()).flat_map(|p| &p.runners);
         let mut bad = false;
         for runner in runners {
@@ -403,21 +431,29 @@ fn tiles(h: &mut Html, v: &View) {
         }
     }
     let mut sub = match hosts.as_slice() {
-        [] => "no runner reports a failure".to_string(),
+        [] => "No runner reports a failure".to_string(),
         hosts => format!(
-            "{unhealthy} unhealthy, {refused} with a token GitLab refuses; on {}",
+            "{unhealthy} unhealthy · {refused} token rejected · on {}",
             hosts.join(", ")
         ),
     };
     if pending > 0 {
-        let _ = write!(sub, "; {pending} awaiting server approval");
+        let _ = write!(sub, " · {pending} awaiting approval");
     }
-    tile(
-        h,
-        "Runners unhealthy or refused",
-        &(unhealthy + refused).to_string(),
-        Some(&sub),
-    );
+    match reports {
+        0 => tile(
+            h,
+            "Runners reporting failures",
+            dash,
+            Some("No fresh runner reports"),
+        ),
+        _ => tile(
+            h,
+            "Runners reporting failures",
+            &format!("{} affected", unhealthy + refused),
+            Some(&sub),
+        ),
+    }
     h.raw("</div>");
 }
 
@@ -472,35 +508,35 @@ fn work(h: &mut Html, v: &View, i: usize) {
     // Configured limits share the count axis with measured load.
     plot.chart(
         h,
-        "Unsettled jobs",
+        "GitLab jobs held by this relay",
         Scale::AtLeast(1.0),
         Unit::Count,
         &[
-            Line::from("unsettled", "s1", &points, |b| {
+            Line::from("Mean held", "s1", &points, |b| {
                 load(b).map(|l| ratio(l.jobs, l.ms))
             }),
-            Line::from("most unsettled", "s1 peak", &points, |b| {
+            Line::from("Most held at once", "s1 peak", &points, |b| {
                 load(b).map(|l| f64::from(l.most_jobs))
             }),
-            Line::from("concurrent", "s4 ref", &points, |b| {
+            Line::from("Configured job slots", "ref", &points, |b| {
                 mean(load(b)?.concurrent)
             }),
         ],
-        Some("Jobs taken from GitLab and not yet settled, against the relay's concurrent."),
+        Some("Jobs taken from GitLab until they are settled, against its concurrent setting."),
     );
     plot.chart(
         h,
-        "Open job requests",
+        "Job requests in progress",
         Scale::AtLeast(1.0),
         Unit::Count,
         &[
-            Line::from("open", "s1", &points, |b| {
+            Line::from("Mean open", "s1", &points, |b| {
                 load(b).map(|l| ratio(l.polls, l.ms))
             }),
-            Line::from("most open", "s1 peak", &points, |b| {
+            Line::from("Most open at once", "s1 peak", &points, |b| {
                 load(b).map(|l| f64::from(l.most_polls))
             }),
-            Line::from("request concurrency", "s4 ref", &points, |b| {
+            Line::from("Configured request slots", "ref", &points, |b| {
                 mean(load(b)?.poll_limit)
             }),
         ],
@@ -527,29 +563,36 @@ fn work(h: &mut Html, v: &View, i: usize) {
     };
     plot.chart(
         h,
-        "Waiting on the hub",
+        "Peak work waiting for placement",
         Scale::AtLeast(1.0),
         Unit::Count,
         &[
-            Line::from("job requests", "s2", &points, |b| {
-                load(b).map(|l| ratio(l.waiting, l.ms))
+            Line::from("Queued jobs", "s1 peak", &points, |b| {
+                load(b).map(|l| f64::from(l.most_queued))
             }),
-            Line::from("queued jobs", "s3", &points, |b| {
-                load(b).map(|l| ratio(l.queued, l.ms))
+            Line::from("Runner requests", "s2 peak", &points, |b| {
+                load(b).map(|l| f64::from(l.most_waiting))
             }),
         ],
-        Some(&note),
+        Some("The most waiting at once in each interval."),
     );
-    plot.chart(
-        h,
-        "Longest wait on the hub",
+    // An interval without observed waits has no age to plot.
+    let waited = |l: &&RelayLoad| l.most_waiting > 0 || l.most_queued > 0;
+    let oldest = [Line::from(
+        "Maximum age seen in interval",
+        "s1 peak",
+        &points,
+        |b| load(b).filter(waited).map(|l| l.most_wait_secs as f64),
+    )];
+    let chart = Chart::new(
+        "Oldest active wait observed",
         Scale::AtLeast(1.0),
         Unit::Seconds,
-        &[Line::from("longest", "s1 peak", &points, |b| {
-            load(b).map(|l| l.most_wait_secs as f64)
-        })],
-        None,
-    );
+        &oldest,
+    )
+    .note(Some(&note))
+    .empty("No wait observed in this range.");
+    plot.draw(h, &chart);
     h.raw("</div>");
 }
 
@@ -651,27 +694,29 @@ mod tests {
         history.add_gauges(&Source::relay(&a), &sample, now_ms);
         let html = fragment(&View::read(&hub, Range::Hour).unwrap()).into_string();
         for want in [
-            "<span class=\"k\">Relays reporting</span><span class=\"v\">1 / 2</span>",
-            "<span class=\"k\">Unsettled jobs</span><span class=\"v\">3 of 4</span>\
-             <span class=\"s\">allowed by the relays&#39; configs; fullest relay-a with 3 of 4 \
-             jobs</span>",
-            "<span class=\"k\">Open job requests</span><span class=\"v\">1 of 4</span>",
-            "<span class=\"k\">Longest wait on the hub</span><span class=\"v\">–</span>",
-            "<span class=\"k\">Runners unhealthy or refused</span><span class=\"v\">1</span>\
-             <span class=\"s\">0 unhealthy, 1 with a token GitLab refuses; on relay-a; 1 \
-             awaiting server approval</span>",
+            "<span class=\"k\">Relays reporting now</span><span class=\"v\">1 of 2</span>\
+             <span class=\"s\">1 not reporting</span>",
+            "<span class=\"k\">GitLab jobs held by relays</span><span class=\"v\">3 of 4 \
+             slots</span><span class=\"s\">Busiest relay · relay-a, 3 of 4</span>",
+            "<span class=\"k\">Job requests in progress now</span><span class=\"v\">1 of 4 \
+             request slots</span>",
+            "<span class=\"k\">Oldest active placement wait</span><span class=\"v\">Nothing \
+             currently waiting</span>",
+            "<span class=\"k\">Runners reporting failures</span><span class=\"v\">1 \
+             affected</span><span class=\"s\">0 unhealthy · 1 token rejected · on relay-a · 1 \
+             awaiting approval</span>",
             &format!("<h3><a href=\"/relay/{a}\">relay-a</a></h3>"),
             &format!("<h3><a href=\"/relay/{b}\">relay-b</a> <span class=\"badge bad\">"),
-            "<figcaption>Unsettled jobs</figcaption>",
-            "unsettled <b>3</b>",
-            "concurrent <b>4</b>",
-            "<figcaption>Open job requests</figcaption>",
-            "request concurrency <b>4</b>",
-            "<figcaption>Waiting on the hub</figcaption>",
-            "job requests <b>2</b>",
-            "queued jobs <b>1</b>",
-            "The longest wait observed in the last hour was 90 s.",
-            "<figcaption>Longest wait on the hub (s)</figcaption>",
+            "<figcaption>GitLab jobs held by this relay</figcaption>",
+            "Mean held <b>3</b>",
+            "Configured job slots <b>4</b>",
+            "<figcaption>Job requests in progress</figcaption>",
+            "Configured request slots <b>4</b>",
+            "<figcaption>Peak work waiting for placement</figcaption>",
+            "Runner requests <b>2</b>",
+            "Queued jobs <b>1</b>",
+            "The longest wait observed in the last hour was 1 min 30 s.",
+            "<figcaption>Oldest active wait observed (s)</figcaption>",
             "Nothing reported in the last hour.",
         ] {
             assert!(html.contains(want), "{want}: {html}");
@@ -696,18 +741,21 @@ mod tests {
         for relays in [[&idle, &busy], [&busy, &idle]] {
             let u = Use::of(&relays, |r| heartbeat_load(r, true)).unwrap();
             assert_eq!(
-                u.sub("jobs"),
-                "allowed by the relays' configs; fullest busy with 2 jobs"
+                u.sub(),
+                "Busiest relay · busy, 2 · 1 relay with no known limit"
             );
+            assert_eq!(u.value("slots"), "2");
         }
     }
 
     #[test]
     fn waits_read_in_a_unit_that_suits_them() {
         assert_eq!(duration_text(0), "0 s");
-        assert_eq!(duration_text(119), "119 s");
+        assert_eq!(duration_text(119), "1 min 59 s");
         assert_eq!(duration_text(600), "10 min");
-        assert_eq!(duration_text(9000), "2.5 h");
+        assert_eq!(duration_text(9000), "2 h 30 min");
+        assert_eq!(age_text(0), "<1 s");
+        assert_eq!(age_text(90), "1 min 30 s");
     }
 
     /// A clock rollback caps the displayed range at the current minute.

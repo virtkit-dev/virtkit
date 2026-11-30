@@ -266,19 +266,19 @@ relays_viewed() {
   local here="/dashboard?view=relays&amp;range=$1"
   [ "$1" != 1h ] || here=/dashboard?view=relays
   page=$(hub_ui "/dashboard?view=relays&range=$1") || return 1
-  grep -q '<span class="k">Longest wait on the hub</span><span class="v">[0-9]* \(s\|min\)</span><span class="s">[^:]*: [12] job requests\? and 0 queued jobs waiting' <<<"$page" ||
+  grep -q '<span class="k">Oldest active placement wait</span><span class="v">[^<]*[0-9] [smh][^<]*</span><span class="s">[^·]* · [12] requests\? and 0 queued jobs waiting' <<<"$page" ||
     return 1
   for p in "<a href=\"$here\" aria-current=\"page\">Relays</a>" \
-    '<span class="k">Relays reporting</span><span class="v">1 / 1</span>' \
-    '<span class="k">Unsettled jobs</span><span class="v">0 of 3</span>' \
-    '<span class="k">Open job requests</span><span class="v">0 of 4</span>' \
-    '<span class="k">Runners unhealthy or refused</span><span class="v">1</span><span class="s">0 unhealthy, 1 with a token GitLab refuses' \
-    "<h3><a href=\"/relay/$RELAY_ID\">" '<figcaption>Unsettled jobs</figcaption>' 'concurrent <b>3</b>' \
-    '<figcaption>Open job requests</figcaption>' 'request concurrency <b>4</b>' \
-    '<figcaption>Waiting on the hub</figcaption>' '<figcaption>Longest wait on the hub (s)</figcaption>'; do
+    '<span class="k">Relays reporting now</span><span class="v">1 of 1</span>' \
+    '<span class="k">GitLab jobs held by relays</span><span class="v">0 of 3 slots</span>' \
+    '<span class="k">Job requests in progress now</span><span class="v">0 of 4 request slots</span>' \
+    '<span class="k">Runners reporting failures</span><span class="v">1 affected</span><span class="s">0 unhealthy · 1 token rejected' \
+    "<h3><a href=\"/relay/$RELAY_ID\">" '<figcaption>GitLab jobs held by this relay</figcaption>' 'Configured job slots <b>3</b>' \
+    '<figcaption>Job requests in progress</figcaption>' 'Configured request slots <b>4</b>' \
+    '<figcaption>Peak work waiting for placement</figcaption>' '<figcaption>Oldest active wait observed ('; do
     grep -qF -- "$p" <<<"$page" || return 1
   done
-  grep -q 'job requests <b>[1-9]' <<<"$page"
+  grep -q 'Runner requests <b>[1-9]' <<<"$page"
 }
 for range in 1h 24h; do
   wait_for 150 relays_viewed "$range" || {
