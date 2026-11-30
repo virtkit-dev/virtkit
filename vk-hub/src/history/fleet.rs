@@ -26,8 +26,10 @@ pub(crate) struct Sums {
     pub(crate) eligible_core_ms: u64,
     pub(crate) busy_core_ms: u64,
     pub(crate) cpu_ms: u64,
-    /// vCPUs committed, by milliseconds; and committed and budgeted while both were known.
+    /// vCPUs committed, by milliseconds, and node-milliseconds with them measured; and
+    /// committed and budgeted while both were known.
     pub(crate) vcpus: u64,
+    pub(crate) vcpus_ms: u64,
     pub(crate) vcpus_budgeted: u64,
     pub(crate) vcpu_budget: u64,
     /// MiB by milliseconds: of the hosts, in use, committed; committed and budgeted while a
@@ -97,6 +99,7 @@ impl Sums {
             plus(&mut self.mem_committed_budgeted, a.committed_in_budget);
             plus(&mut self.mem_budget, a.budget.map_or(0, |g| g.sum));
             plus(&mut self.vcpus, a.cpus_committed.map_or(0, |g| g.sum));
+            plus(&mut self.vcpus_ms, a.cpus_committed.map_or(0, |g| g.ms));
             plus(&mut self.vcpus_budgeted, a.cpus_in_budget);
             plus(&mut self.vcpu_budget, a.cpu_budget_paired);
             plus(&mut self.running, a.running);

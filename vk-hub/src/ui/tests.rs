@@ -3569,6 +3569,86 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
     (addr, hub, [a, b], cookie)
 }
 
+/// A node that stopped reporting shows as uncovered in the latest interval. Reservations
+/// without a vCPU count, and waits not all of known length, chart nothing rather than zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dashboard_shows_an_outage_and_charts_only_what_was_measured() {
+    use crate::history::bucket::{Admission, Cpu, Standing};
+    use crate::history::{Batch, Bucket, History, Store};
+
+    let db = Arc::new(Db::open_memory().unwrap());
+    let a = enrolled_node(&Hub::new(db.clone(), None), "ci-a");
+    let standing = Standing {
+        pools: Some(Vec::new()),
+        ms: 60_000,
+        known_ms: 60_000,
+        eligible_ms: 60_000,
+        core_ms: 4 * 60_000,
+        eligible_core_ms: 4 * 60_000,
+    };
+    let store = Store::memory();
+    let to = crate::history::minute_of(crate::history::now_ms());
+    for m in to - 60..to {
+        let row = match m < to - 10 {
+            true => Bucket {
+                cpu: Some(Cpu {
+                    ms: 60_000,
+                    total: 4 * 60_000,
+                    busy: 60_000,
+                    ..Cpu::default()
+                }),
+                admission: Some(Admission {
+                    ms: 60_000,
+                    committed: 1024 * 60_000,
+                    running: 60_000,
+                    ..Admission::default()
+                }),
+                standing: Some(standing.clone()),
+                ms: 60_000,
+                ..Bucket::default()
+            },
+            false => Bucket {
+                standing: Some(standing.clone()),
+                ..Bucket::default()
+            },
+        };
+        // Every minute a wait of known length ends beside one recorded without its length.
+        let mut waits = crate::history::Waits::default();
+        let any = waits.entry("default", crate::history::Scope::Any, &[]);
+        any.jobs.ended(5_000, true);
+        any.jobs.placed += 1;
+        any.jobs.waited[0] += 1;
+        let batch = Batch {
+            minute: m,
+            rows: vec![(crate::usage::Source::node(&a), row)],
+            waits,
+            jobs: Vec::new(),
+        };
+        store.write(&batch).unwrap();
+    }
+    let history = History::start(store, u64::from(to) * crate::history::MINUTE_MS).unwrap();
+    let listener = crate::server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let hub = Arc::new(Hub::new(db, Some(origin.clone())).with_history(history));
+    tokio::spawn(serve(
+        listener,
+        None,
+        Arc::new(Ui::new(hub.clone(), &origin)),
+    ));
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let day = get(addr, "/dashboard?range=24h", Some(&cookie)).await.body;
+    for want in [
+        "Reporting coverage <b>0 %</b>",
+        "<span class=\"k\">Job CPU reserved · range mean</span><span class=\"v\">–</span>",
+        "Job memory reserved <b>",
+        "<p class=\"empty\">No interval has the lengths of all its waits recorded.</p>",
+    ] {
+        assert!(day.contains(want), "{want}: {day}");
+    }
+    assert!(!day.contains("Reserved vCPUs · mean <b>"), "{day}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_dashboard_offers_its_grafana_dashboard() {
     let (addr, _hub, _, cookie) = utilization_hub().await;
@@ -3922,18 +4002,19 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         "sse-connect=\"/events/dashboard?range=24h\"",
         "<h2>Last 24 hours</h2>",
         // (4 × 120 + 4 × 96) busy of (8 × 120 + 16 × 96) CPU-minutes reported.
-        "<span class=\"k\">CPU busy</span><span class=\"v\">35 %</span>\
-         <span class=\"s\">busiest minute: 50 %</span>",
-        "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 / 2</span>\
-         <span class=\"s\">90 % of node time reported</span>",
-        "lowest available on one node: 8 GiB",
-        "<figcaption>CPU capacity and use (CPUs)</figcaption>",
+        "<span class=\"k\">Fleet CPU busy · range mean</span><span class=\"v\">35 %</span>\
+         <span class=\"s\">Busiest minute 50 %</span>",
+        "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 of 2</span>\
+         <span class=\"s\">2 missing recent usage</span>\
+         <span class=\"s\">90 % of enrolled node-time reported</span>",
+        "Lowest available on any node · 8 GiB",
+        "<figcaption>Fleet CPU use and capacity (cores)</figcaption>",
         // The latest minutes: `a` alone reports.
-        "online <b>8</b>",
-        "busy <b>4</b>",
-        "enrolled <b>2</b>",
-        "reporting <b>1</b>",
-        "Coverage: 90 % of enrolled node time reported.",
+        "Online cores <b>8 cores</b>",
+        "Busy cores · mean <b>4 cores</b>",
+        "<figcaption>What share of enrolled node-time was reported? (%)</figcaption>",
+        "Reporting coverage <b>50 %</b>",
+        "Interval means across the nodes that reported: 90 % of enrolled node-time.",
         // Ten job-minutes for memory, five more for a turn; 20 waits of 25 s, one long.
         "<div class=\"tile\" title=\"95th percentile: up to 30 s\"><span class=\"k\">Job \
          placement waits</span><span class=\"v\">21 jobs waited</span><span class=\"s\">mean 7 \
@@ -3964,7 +4045,7 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
             )
         };
     // The jobs that ended, the most memory reserved past their p95 peak first.
-    let sized = "<h2>Job sizing, last 7 days</h2>";
+    let sized = "<details class=\"fold\" data-keep=\"job-sizing\"><summary>Job sizing, last 7 days</summary>";
     let test = "<tr><td>acme/web</td><td>test</td><td class=\"num\">20</td>\
                 <td class=\"num\">20</td><td class=\"num\">2</td>\
                 <td class=\"num\">4 GiB</td><td class=\"num\">≤ 50 %</td>\
@@ -3989,7 +4070,7 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     );
     assert!(
         day.body.contains(
-            "<th class=\"num\"><a href=\"/dashboard?range=24h\" aria-current=\"true\">CPU busy</a></th>"
+            "<th class=\"num\"><a href=\"/dashboard?range=24h\" aria-current=\"true\">Mean CPU busy</a></th>"
         ),
         "{}",
         day.body
@@ -4015,10 +4096,10 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     let big = get(addr, "/dashboard?range=7d&pool=big", Some(&cookie)).await;
     for want in [
         "<a href=\"/dashboard?range=7d&amp;pool=big\" aria-current=\"page\">pool big</a>",
-        "<span class=\"k\">CPU busy</span><span class=\"v\">25 %</span>",
-        "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 / 1</span>",
+        "<span class=\"k\">Fleet CPU busy · range mean</span><span class=\"v\">25 %</span>",
+        "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 of 1</span>",
         "<h2>Last 7 days</h2>",
-        "<th class=\"num\"><a href=\"/dashboard?range=7d&amp;pool=big&amp;sort=peak\">p95 of 15-min means</a></th>",
+        "<th class=\"num\"><a href=\"/dashboard?range=7d&amp;pool=big&amp;sort=peak\">95th percentile of 15-min means</a></th>",
         // Only the work that could go to the pool.
         "<figcaption>Why did queued jobs wait? (%)</figcaption>",
         "in each 30-minute interval",
@@ -4044,7 +4125,10 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     );
     let month = get(addr, "/dashboard?range=30d", Some(&cookie)).await;
     assert!(
-        month.body.contains("<h2>Job sizing, last 30 days</h2>") && month.body.contains(test),
+        month
+            .body
+            .contains("<summary>Job sizing, last 30 days</summary>")
+            && month.body.contains(test),
         "{}",
         month.body
     );
@@ -4052,7 +4136,7 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     let hour = get(addr, "/dashboard", Some(&cookie)).await;
     for want in [
         "<h2>Last hour</h2>",
-        "<span class=\"k\">CPU busy</span><span class=\"v\">36 %</span>",
+        "<span class=\"k\">Fleet CPU busy · range mean</span><span class=\"v\">36 %</span>",
     ] {
         assert!(hour.body.contains(want), "{want}: {}", hour.body);
     }

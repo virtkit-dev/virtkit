@@ -188,7 +188,7 @@ echo "== the Fleet dashboard sums and ranks both nodes =="
 utilized() {
   local page p
   page=$(hub_ui "/dashboard?range=24h") || return 1
-  for p in '<span class="k">CPU busy</span><span class="v">' 'online <b>' \
+  for p in '<span class="k">Fleet CPU busy · range mean</span><span class="v">' 'Online cores <b>' \
     "href=\"/node/$kvm?tab=usage&amp;range=24h\"" "href=\"/node/$n1?tab=usage&amp;range=24h\"" \
     '<a href="/dashboard?range=24h" aria-current="page">Compute</a>' \
     '<a href="/dashboard?view=storage&amp;range=24h">Storage</a>'; do
@@ -338,10 +338,10 @@ sized() {
 }
 # Its minute closes four heartbeats after its end.
 wait_for 150 sized || {
-  hub_ui "/dashboard?range=7d" | grep -o '<h2>Job sizing.*' | sed 's#</section>.*##' || true
+  hub_ui "/dashboard?range=7d" | grep -o '<summary>Job sizing.*' | sed 's#</section>.*##' || true
   fail "the Fleet dashboard does not list the CI job"
 }
-hub_ui "/dashboard?range=7d" | grep -o '<h2>Job sizing.*' |
+hub_ui "/dashboard?range=7d" | grep -o '<summary>Job sizing.*' |
   sed 's#</table>.*##; s/<[^>]*>/ /g; s/  */ /g'
 
 echo "== Prometheus scrapes both nodes' metrics with a key of scope metrics =="

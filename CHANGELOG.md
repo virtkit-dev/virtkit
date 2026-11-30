@@ -6,6 +6,10 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- The Fleet dashboard's Compute view labels range means, compares job reservations with
+  reported budgets, and shows the lowest available memory on any node. Its coverage chart
+  shows the share of enrolled node-time reported. The current reporting count stays visible
+  when usage history is unavailable. Expand *Job sizing* to see its separate time window.
 - The Fleet dashboard's Storage, Relays and Hub views show host CPU, memory, disk I/O and
   network traffic beneath each instance's service charts, with a link to its Usage page.
   Host usage stays visible even when the service has no reports.

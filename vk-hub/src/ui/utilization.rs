@@ -20,8 +20,8 @@ use hyper::{Request, Response, StatusCode};
 use super::fleet::FleetSite;
 use super::html::Html;
 use super::usage::{
-    Chart, Line, Plot, Range, STALE, Scale, Unit, duration_text, interval_text, significant,
-    value_text,
+    Chart, Line, Plot, Range, STALE, Scale, Unit, bytes_text, duration_text, interval_text,
+    significant, value_text,
 };
 use super::{Auth, Body, Ui, actions, blocking, decode_form, field, page};
 use crate::history::fleet::{Fleet, Grid, NodeUse, Sums};
@@ -529,11 +529,14 @@ fn pair(with: f64, of: f64) -> String {
         (1024.0, "GiB")
     };
     format!(
-        "{} / {}",
+        "{} of {}",
         significant(with / per),
         value_text(of / per, unit)
     )
 }
+
+/// Bytes in a MiB.
+const MIB: f64 = (1u64 << 20) as f64;
 
 fn pct(share: f64) -> String {
     value_text(share * 100.0, "%")
@@ -558,7 +561,9 @@ fn usage(h: &mut Html, v: &View) {
     h.raw("<section><h2>").raw(range.heading()).raw("</h2>");
     let none = Fleet::default();
     let Some(fleet) = &v.fleet else {
-        h.raw("<p class=\"empty\">Usage history is unavailable.</p>");
+        h.raw("<div class=\"tiles\">");
+        reporting_tile(h, v, None);
+        h.raw("</div><p class=\"empty\">Usage history is unavailable.</p>");
         ranking(h, v, &none);
         h.raw("</section>");
         return;
@@ -613,43 +618,60 @@ fn usage(h: &mut Html, v: &View) {
         })
         .collect();
     let wait_plot = Plot::points(range, v.now, first, v.grid.width, &wait_spans);
-    let coverage = t
-        .coverage()
-        .map(|c| format!("Coverage: {} of enrolled node time reported.", pct(c)));
+    let coverage = t.coverage().map(|c| {
+        format!(
+            "Interval means across the nodes that reported: {} of enrolled node-time.",
+            pct(c)
+        )
+    });
     let note = coverage.as_deref();
-    let enrolled: fn(&Sums) -> u64 = |s| s.enrolled_ms;
     let cpu: fn(&Sums) -> u64 = |s| s.cpu_ms;
     let jobs: fn(&Sums) -> u64 = |s| s.jobs_ms;
     let mem: fn(&Sums) -> u64 = |s| s.mem_ms;
     h.raw("<div class=\"charts\">");
+    // Zero reporting is measurable whenever enrolled node-time is positive.
+    let reported = [Line::from("Reporting coverage", "s1", &indices, |&i| {
+        let (s, span) = &fleet.points[i];
+        span.as_ref()?;
+        (s.enrolled_ms > 0).then(|| s.reported_ms as f64 / s.enrolled_ms as f64 * 100.0)
+    })];
+    let chart = Chart::new(
+        "What share of enrolled node-time was reported?",
+        Scale::Fixed(100.0),
+        Unit::Percent,
+        &reported,
+    )
+    .note(Some(
+        "Node-time reported over node-time enrolled, in each interval.",
+    ))
+    .empty("No nodes enrolled in this range.");
+    // Its latest interval is the latest with nodes enrolled, even if none reported.
+    let mut coverage_plot = Plot::points(range, v.now, first, v.grid.width, &spans);
+    coverage_plot.latest =
+        (fleet.points.iter()).rposition(|(s, span)| span.is_some() && s.enrolled_ms > 0);
+    coverage_plot.draw(h, &chart);
     plot.chart(
         h,
-        "Nodes",
+        "Fleet CPU use and capacity",
         Scale::Fit,
-        Unit::Count,
+        Unit::Of("cores"),
         &[
-            line("enrolled", "s4", enrolled, enrolled, 1.0),
-            // None reporting is known as soon as some are enrolled.
-            line("reporting", "s1", |s| s.reported_ms, enrolled, 1.0),
-        ],
-        note,
-    );
-    plot.chart(
-        h,
-        "CPU capacity and use (CPUs)",
-        Scale::Fit,
-        Unit::Count,
-        &[
-            line("online", "s4", |s| s.online_core_ms, cpu, 1.0),
+            line("Busy cores · mean", "s1", |s| s.busy_core_ms, cpu, 1.0),
             line(
-                "eligible for placed jobs",
-                "s4 ref",
+                "Reserved vCPUs · mean",
+                "s2",
+                |s| s.vcpus,
+                |s| s.vcpus_ms,
+                1.0,
+            ),
+            line("Online cores", "ref", |s| s.online_core_ms, cpu, 1.0),
+            line(
+                "Cores eligible for placement",
+                "ref ref2",
                 |s| s.eligible_core_ms,
                 cpu,
                 1.0,
             ),
-            line("committed vCPUs", "s2", |s| s.vcpus, jobs, 1.0),
-            line("busy", "s1", |s| s.busy_core_ms, cpu, 1.0),
         ],
         note,
     );
@@ -657,48 +679,48 @@ fn usage(h: &mut Html, v: &View) {
     let gib = (1u64 << 20) as f64;
     plot.chart(
         h,
-        "Memory",
+        "Fleet memory use and reservations",
         Scale::Fit,
         Unit::Bytes,
         &[
-            line("total", "s4", |s| s.mem_total, mem, gib),
-            line("committed", "s2", |s| s.mem_committed, jobs, gib),
-            line("in use", "s1", |s| s.mem_used, mem, gib),
+            line("Host memory used", "s1", |s| s.mem_used, mem, gib),
+            line("Job memory reserved", "s2", |s| s.mem_committed, jobs, gib),
+            line("Reported host memory", "ref", |s| s.mem_total, mem, gib),
         ],
         note,
     );
     let disk: fn(&Sums) -> u64 = |s| s.disk_ms;
     plot.chart(
         h,
-        "Job storage",
+        "Node disk I/O",
         Scale::Fit,
         Unit::BytesPerS,
         &[
-            line("read", "s1", |s| s.read_bytes, disk, 1000.0),
-            line("write", "s2", |s| s.write_bytes, disk, 1000.0),
+            line("Read", "s1", |s| s.read_bytes, disk, 1000.0),
+            line("Write", "s2", |s| s.write_bytes, disk, 1000.0),
         ],
         note,
     );
     let nic: fn(&Sums) -> u64 = |s| s.nic_ms;
     plot.chart(
         h,
-        "Network",
+        "Node network traffic",
         Scale::Fit,
         Unit::BytesPerS,
         &[
-            line("received", "s1", |s| s.rx_bytes, nic, 1000.0),
-            line("sent", "s2", |s| s.tx_bytes, nic, 1000.0),
+            line("Received", "s1", |s| s.rx_bytes, nic, 1000.0),
+            line("Sent", "s2", |s| s.tx_bytes, nic, 1000.0),
         ],
         note,
     );
     plot.chart(
         h,
-        "Jobs",
+        "Jobs running or waiting to start on nodes",
         Scale::Fit,
         Unit::Count,
         &[
-            line("running", "s1", |s| s.running, jobs, 1.0),
-            line("waiting on a node to start", "s3", |s| s.waiting, jobs, 1.0),
+            line("Running · mean", "s1", |s| s.running, jobs, 1.0),
+            line("Waiting on node · mean", "s2", |s| s.waiting, jobs, 1.0),
         ],
         note,
     );
@@ -726,58 +748,72 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
     let peak = match v.query.range {
         Range::Hour | Range::Day => fleet
             .busiest()
-            .map(|b| format!("busiest minute: {}", pct(b))),
+            .map(|b| format!("Busiest minute {}", pct(b))),
         Range::Week | Range::Month => fleet
             .p95()
-            .map(|p| format!("p95 of 15-min means: {}", pct(p))),
+            .map(|p| format!("95th percentile of 15-min means {}", pct(p))),
         Range::Year => fleet
             .p95()
-            .map(|p| format!("p95 of 6-hour means: {}", pct(p))),
+            .map(|p| format!("95th percentile of 6-hour means {}", pct(p))),
     };
     tile(
         h,
-        "CPU busy",
+        "Fleet CPU busy · range mean",
         &t.busy().map_or("–".to_string(), pct),
         peak.as_deref(),
     );
+    let unavailable = Some("Budget unavailable");
     let vcpus = if t.vcpu_budget > 0 {
         (
             format!(
-                "{} / {}",
+                "{} of {} vCPUs",
                 significant(avg(t.vcpus_budgeted)),
                 significant(avg(t.vcpu_budget))
             ),
             Some(format!(
-                "{} of budget",
+                "{} of reported budget",
                 pct(t.vcpus_budgeted as f64 / t.vcpu_budget as f64)
             )),
         )
-    } else if t.jobs_ms > 0 {
-        (significant(avg(t.vcpus)), None)
+    } else if t.vcpus_ms > 0 {
+        (format!("{} vCPUs", significant(avg(t.vcpus))), None)
     } else {
         ("–".to_string(), None)
     };
-    tile(h, "vCPUs committed", &vcpus.0, vcpus.1.as_deref());
+    tile(
+        h,
+        "Job CPU reserved · range mean",
+        &vcpus.0,
+        vcpus.1.as_deref().or(unavailable),
+    );
     if t.mem_budget > 0 {
         tile(
             h,
-            "Memory committed",
+            "Job memory reserved · range mean",
             &pair(avg(t.mem_committed_budgeted), avg(t.mem_budget)),
             Some(&format!(
-                "{} of budget",
+                "{} of reported budget",
                 pct(t.mem_committed_budgeted as f64 / t.mem_budget as f64)
             )),
+        );
+    } else {
+        let reserved = (t.jobs_ms > 0).then(|| bytes_text(avg(t.mem_committed) * MIB));
+        tile(
+            h,
+            "Job memory reserved · range mean",
+            reserved.as_deref().unwrap_or("–"),
+            unavailable,
         );
     }
     let lowest = t.least_available.map(|l| {
         format!(
-            "lowest available on one node: {}",
-            value_text(l as f64 / 1024.0, "GiB")
+            "Lowest available on any node · {}",
+            bytes_text(l as f64 * MIB)
         )
     });
     tile(
         h,
-        "Memory in use",
+        "Host memory used · range mean",
         &if t.mem_total > 0 {
             pair(avg(t.mem_used), avg(t.mem_total))
         } else {
@@ -813,15 +849,26 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
             .text(format!("{} placed · {} timed out", k.placed, k.timed_out))
             .raw("</span></div>");
     }
-    let reported = t
-        .coverage()
-        .map(|c| format!("{} of node time reported", pct(c)));
-    tile(
-        h,
-        "Nodes reporting now",
-        &format!("{} / {}", v.reporting, v.enrolled),
-        reported.as_deref(),
-    );
+    reporting_tile(h, v, t.coverage());
+    h.raw("</div>");
+}
+
+/// Current reporting and enrolled node counts, with reporting coverage over the selected range if known.
+fn reporting_tile(h: &mut Html, v: &View, coverage: Option<f64>) {
+    h.raw("<div class=\"tile\"><span class=\"k\">Nodes reporting now</span><span class=\"v\">")
+        .text(format!("{} of {}", v.reporting, v.enrolled))
+        .raw("</span>");
+    let missing = v.enrolled.saturating_sub(v.reporting);
+    if missing > 0 {
+        h.raw("<span class=\"s\">")
+            .text(format!("{missing} missing recent usage"))
+            .raw("</span>");
+    }
+    if let Some(c) = coverage {
+        h.raw("<span class=\"s\">")
+            .text(format!("{} of enrolled node-time reported", pct(c)))
+            .raw("</span>");
+    }
     h.raw("</div>");
 }
 
@@ -1134,20 +1181,20 @@ fn ranking(h: &mut Html, v: &View, fleet: &Fleet) {
     h.raw("<h3>Nodes</h3><table class=\"grid\"><thead><tr>");
     header(h, Sort::Node, "Node", false);
     h.raw("<th>Pools now</th><th class=\"num\">CPUs now</th>");
-    header(h, Sort::Busy, "CPU busy", true);
+    header(h, Sort::Busy, "Mean CPU busy", true);
     header(
         h,
         Sort::Peak,
         match v.query.range {
             Range::Hour | Range::Day => "Busiest minute",
-            Range::Week | Range::Month => "p95 of 15-min means",
-            Range::Year => "p95 of 6-hour means",
+            Range::Week | Range::Month => "95th percentile of 15-min means",
+            Range::Year => "95th percentile of 6-hour means",
         },
         true,
     );
     header(h, Sort::Free, "Lowest available memory", true);
-    header(h, Sort::Stall, "Stalled: CPU / memory / I/O", true);
-    header(h, Sort::Coverage, "Coverage", true);
+    header(h, Sort::Stall, "Time stalled · CPU / memory / I/O", true);
+    header(h, Sort::Coverage, "Node-time reported", true);
     h.raw("</tr></thead><tbody>");
     let or_dash = |v: Option<String>| v.unwrap_or_else(|| "–".to_string());
     let mut said_thin = false;
@@ -1196,13 +1243,13 @@ const SIZED: usize = 100;
 /// The CI jobs that ended over the last `days`, by class, the most memory reserved above
 /// their measured peaks first.
 fn job_sizing(h: &mut Html, days: u32, sizing: &Sizing) {
-    h.raw("<section><h2>Job sizing, last ")
+    h.raw("<section><details class=\"fold\" data-keep=\"job-sizing\"><summary>Job sizing, last ")
         .text(days)
-        .raw(" days</h2>");
+        .raw(" days</summary>");
     if sizing.classes.is_empty() {
         h.raw("<p class=\"empty\">No CI job ended in the last ")
             .text(days)
-            .raw(" days.</p></section>");
+            .raw(" days.</p></details></section>");
         return;
     }
     let above = |s: &Sizes| s.measured_reserved_mib.saturating_sub(s.peak_mib);
@@ -1222,7 +1269,7 @@ fn job_sizing(h: &mut Html, days: u32, sizing: &Sizing) {
         .raw("<th class=\"num\">Mean vCPUs</th><th class=\"num\">Mean reserved</th>")
         .raw("<th class=\"num\">Peak / reserved, p95</th>")
         .raw("<th class=\"num\">Highest peak</th>")
-        .raw("<th class=\"num\">Reserved above peak, all jobs</th>")
+        .raw("<th class=\"num\">Sum of unused reservations across measured jobs</th>")
         .raw("<th class=\"num\">Run time measured</th></tr></thead><tbody>");
     let gib = |mib: f64| value_text(mib / 1024.0, "GiB");
     let dash = || "–".to_string();
@@ -1269,7 +1316,7 @@ fn job_sizing(h: &mut Html, days: u32, sizing: &Sizing) {
             .text(s.coverage().map_or_else(dash, pct))
             .raw("</td></tr>");
     }
-    h.raw("</tbody></table></section>");
+    h.raw("</tbody></table></details></section>");
 }
 
 /// The removed nodes with usage history, each with a form purging it.

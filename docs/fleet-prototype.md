@@ -1904,7 +1904,7 @@ actions. A node's *Usage* tab (`/node/<id>?tab=usage`, live over
 `/events/node/<id>?tab=usage`) charts its last hour: CPU busy, steal and CPU pressure stall;
 memory in use against admitted memory and its budget; read and write throughput of each disk
 under its job storage, with its operations per second and busy share; traffic of each
-device-backed NIC against its link speed, with drops and errors; and the jobs running and
+device-backed NIC, with its latest link speed if known and any current drops or errors; and the jobs running and
 waiting. The hub derives the rates from the cumulative counters on each heartbeat it receives,
 timed by the node's clock, and keeps them in memory only, so a restarted hub starts with an
 empty hour. A reboot, a gap over three heartbeat intervals or a counter going back breaks the
@@ -1930,10 +1930,9 @@ ranges come from usage history.
 
 Fleet → *Dashboard* opens on *Compute*. Use `view=storage`, `view=relays` or `view=hub` to
 select *Storage*, *Relays* or *Hub*. Switching views keeps the range. *Compute* (`/dashboard[?range=…&pool=…]`) updates live over
-`/events/dashboard` with the same query. It charts CPU, memory, job storage, network throughput, and running and
-waiting jobs
-for the fleet or one pool, over the same ranges, each chart with the share of the enrolled nodes'
-time reported. CPU utilization is the share of the CPU time reported that was busy, so a node
+`/events/dashboard` with the same query. For the fleet or one pool, it charts reporting coverage
+as a share of enrolled node-time. The CPU, memory, disk I/O, network throughput and node job
+charts also show coverage for the selected range. CPU utilization is the share of reported CPU time spent busy, so a node
 weighs as much as its CPUs; vCPUs and memory committed compare with their budgets only while a
 budget was known. The CPU chart keeps apart the CPUs online and those of nodes able to take
 placed jobs. Just after each minute ends the hub records each enrolled node's pools, CPUs and
