@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Listing a shared directory no longer gives the guest a handle on the directory above
+  the share, nor keeps the listed directories open on the host.
+
 ## [0.125.2] - 2026-12-01
 
 ### Changed

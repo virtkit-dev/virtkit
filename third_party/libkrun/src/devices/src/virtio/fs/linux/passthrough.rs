@@ -28,8 +28,6 @@ use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
 
-const CURRENT_DIR_CSTR: &[u8] = b".\0";
-const PARENT_DIR_CSTR: &[u8] = b"..\0";
 const EMPTY_CSTR: &[u8] = b"\0";
 const PROC_CSTR: &[u8] = b"/proc/self/fd\0";
 
@@ -706,7 +704,7 @@ impl PassthroughFs {
         mut add_entry: F,
     ) -> io::Result<()>
     where
-        F: FnMut(DirEntry) -> io::Result<usize>,
+        F: FnMut(DirEntry, &CStr) -> io::Result<usize>,
     {
         if size == 0 {
             return Ok(());
@@ -782,24 +780,17 @@ impl PassthroughFs {
             let namelen = dirent64.d_reclen as usize - size_of::<LinuxDirent64>();
             debug_assert!(namelen <= back.len(), "back is smaller than `namelen`");
 
-            let name = &back[..namelen];
-            let term = name
-                .iter()
-                .position(|&a| a == 0)
+            let name = CStr::from_bytes_until_nul(&back[..namelen])
                 .expect("LinuxDirent64 name not NUL-terminated");
-            let name = &name[..term];
-            let res = if name.starts_with(CURRENT_DIR_CSTR) || name.starts_with(PARENT_DIR_CSTR) {
-                // We don't want to report the "." and ".." entries. However, returning `Ok(0)` will
-                // break the loop so return `Ok` with a non-zero value instead.
-                Ok(1)
-            } else {
-                add_entry(DirEntry {
+            let res = add_entry(
+                DirEntry {
                     ino: dirent64.d_ino,
                     offset: dirent64.d_off as u64,
                     type_: u32::from(dirent64.d_ty),
-                    name,
-                })
-            };
+                    name: name.to_bytes(),
+                },
+                name,
+            );
 
             debug_assert!(
                 rem.len() >= dirent64.d_reclen as usize,
@@ -1310,12 +1301,14 @@ impl FileSystem for PassthroughFs {
         handle: Handle,
         size: u32,
         offset: u64,
-        add_entry: F,
+        mut add_entry: F,
     ) -> io::Result<()>
     where
         F: FnMut(DirEntry) -> io::Result<usize>,
     {
-        self.do_readdir(inode, handle, size, offset, add_entry)
+        self.do_readdir(inode, handle, size, offset, |dir_entry, _| {
+            add_entry(dir_entry)
+        })
     }
 
     fn readdirplus<F>(
@@ -1330,14 +1323,21 @@ impl FileSystem for PassthroughFs {
     where
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
-        self.do_readdir(inode, handle, size, offset, |dir_entry| {
-            // Safe because the kernel guarantees that the buffer is nul-terminated. Additionally,
-            // the kernel will pad the name with '\0' bytes up to 8-byte alignment and there's no
-            // way for us to know exactly how many padding bytes there are. This would cause
-            // `CStr::from_bytes_with_nul` to return an error because it would think there are
-            // interior '\0' bytes. We trust the kernel to provide us with properly formatted data
-            // so we'll just skip the checks here.
-            let name = unsafe { CStr::from_bytes_with_nul_unchecked(dir_entry.name) };
+        self.do_readdir(inode, handle, size, offset, |dir_entry, name| {
+            // `.` and `..` are listed without attributes: the guest counts no lookup for
+            // them, and `..` of the root is outside the share.
+            if dir_entry.name == b"." || dir_entry.name == b".." {
+                let entry = Entry {
+                    inode: 0,
+                    generation: 0,
+                    // Safe because an all-zero `stat64` is a valid value.
+                    attr: unsafe { mem::zeroed() },
+                    attr_flags: 0,
+                    attr_timeout: Duration::ZERO,
+                    entry_timeout: Duration::ZERO,
+                };
+                return add_entry(dir_entry, entry);
+            }
             let entry = self.lookup(ctx, inode, name)?;
 
             add_entry(dir_entry, entry)
@@ -2621,6 +2621,29 @@ mod tests {
         // init() registers the root inode that lookup() traverses from.
         fs.init(FsOptions::empty()).unwrap();
         (fs, root_dir)
+    }
+
+    /// READDIRPLUS lists `.` and `..` without looking them up: the guest counts no lookup
+    /// for them, and `..` of the root is the directory above the share.
+    #[test]
+    fn readdirplus_does_not_look_up_the_dot_entries() {
+        let (fs, root) = rooted_fs(Duration::ZERO);
+        std::fs::write(std::path::Path::new(&root).join("entry"), b"").unwrap();
+        let handle = fs.opendir(ctx(), fuse::ROOT_ID, 0).unwrap().0.unwrap();
+
+        let mut entries = Vec::new();
+        fs.readdirplus(ctx(), fuse::ROOT_ID, handle, 4096, 0, |d, e| {
+            entries.push((d.name.to_vec(), e.inode));
+            Ok(1)
+        })
+        .unwrap();
+        entries.sort();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0], (b".".to_vec(), 0));
+        assert_eq!(entries[1], (b"..".to_vec(), 0));
+        assert_eq!(entries[2].0, b"entry");
+        assert_ne!(entries[2].1, 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Looks up `count` new files of the share's root, `prefix` keeping their names apart.

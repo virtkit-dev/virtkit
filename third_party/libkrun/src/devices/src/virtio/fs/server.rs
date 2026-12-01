@@ -1048,7 +1048,8 @@ impl<F: FileSystem + Sync> Server<F> {
                 size,
                 offset,
                 |d, e| {
-                    // `readdirplus` looked this entry up, which took a reference on the inode.
+                    // `readdirplus` looked this entry up, which took a reference on the inode
+                    // (`.` and `..` come without one, as inode 0, which `forget` ignores).
                     // An entry that does not reach the guest is one the kernel never counted,
                     // so it will never FORGET it: release that reference here, or the inode --
                     // and whatever the filesystem pins with it -- is held for the life of the

@@ -1031,7 +1031,8 @@ pub trait FileSystem {
     ///
     /// Unlike `readdir`, the lookup count for `Inode`s associated with the returned directory
     /// entries **IS** affected by this method (since it returns an `Entry` for each `DirEntry`).
-    /// The count for each `Inode` should be increased by 1.
+    /// The count for each `Inode` should be increased by 1. An `Entry` whose inode is 0 comes
+    /// without attributes and counts no lookup: `.` and `..` are returned so.
     ///
     /// File systems that implement this method should enable the `FsOptions::DO_READDIRPLUS`
     /// feature when supported by the kernel. The kernel will not call this method unless that

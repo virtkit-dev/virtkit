@@ -102,10 +102,18 @@ reply. Its lookup took an inode reference the guest never counted, so no FORGET 
 and the O_PATH fd stayed open for the life of the mount (362 pinned inodes on a 37k-entry
 tree). Upstream virtiofsd does the same.
 
+`src/devices/src/virtio/fs/linux/passthrough.rs` — READDIRPLUS lists `.` and `..` with a
+zero node id, which a guest takes as an entry without attributes, instead of looking them
+up. The guest counts no
+lookup for these two, so each listing pinned the directory and its parent for the life of the
+mount, and `..` of a share's root handed the guest a node for the host directory above it.
+The filter meant to skip them compared NUL-terminated names against names already stripped.
+
 Covered by the passthrough `negative_lookup_*`, `no_sync_*`, `setupmapping_*`,
 `removemapping_*` and `lookup_marks_large_regular_files_for_dax` tests,
 `removemapping_keeps_the_mapping_but_checks_bounds`,
-`readdirplus_forgets_the_entry_that_did_not_fit`, and `unknown_ioctl_returns_enotty` (the
+`readdirplus_forgets_the_entry_that_did_not_fit`,
+`readdirplus_does_not_look_up_the_dot_entries`, and `unknown_ioctl_returns_enotty` (the
 1.19 tree's guard on an ENOTTY reply 2.0 already gives).
 
 Not carried over: the 1.19 tree's `Reader/Writer::from_volatile_slices` constructors and
