@@ -4398,8 +4398,12 @@ impl FramePool {
     /// Take a buffer back. One that cannot hold a full frame, or that arrives when the pool
     /// is full, is dropped: the pool refills itself from the next `take`.
     fn give(&self, buf: Vec<u8>) {
+        // Most buffers are small packets' own: they are freed without taking the lock.
+        if buf.capacity() < POOL_BUF {
+            return;
+        }
         let mut free = self.free.lock().unwrap();
-        if buf.capacity() >= POOL_BUF && free.len() < POOL_FRAMES {
+        if free.len() < POOL_FRAMES {
             free.push(buf);
         }
     }
