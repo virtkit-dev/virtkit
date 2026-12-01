@@ -1083,8 +1083,6 @@ pub(super) struct Chart<'a> {
     empty: &'a str,
     /// Optional hover text for each point.
     details: &'a [Option<String>],
-    /// Legend rows to reserve, for series that come and go.
-    rows: usize,
 }
 
 impl<'a> Chart<'a> {
@@ -1097,7 +1095,6 @@ impl<'a> Chart<'a> {
             note: None,
             empty: NOTHING,
             details: &[],
-            rows: 0,
         }
     }
 
@@ -1113,11 +1110,6 @@ impl<'a> Chart<'a> {
 
     pub(super) fn details(self, details: &'a [Option<String>]) -> Self {
         Chart { details, ..self }
-    }
-
-    /// Reserve legend rows for `rows` series however many have values.
-    pub(super) fn rows(self, rows: usize) -> Self {
-        Chart { rows, ..self }
     }
 }
 
@@ -1265,7 +1257,7 @@ impl Plot {
         let (per, unit) = axis_unit(c.unit, measured);
         let title = titled(c.title, unit);
         if !c.lines.iter().any(Line::any) {
-            empty(h, &title, c.empty, c.note, c.lines.len().max(c.rows));
+            empty(h, &title, c.empty, c.note, c.lines.len());
             return;
         }
         let highest = highest_of(&mut c.lines.iter()) / per;
@@ -1423,7 +1415,7 @@ impl Plot {
         let (per, unit) = axis_unit(c.unit, highest);
         let title = titled(c.title, unit);
         if !layers.iter().any(Line::any) {
-            empty(h, &title, c.empty, c.note, c.lines.len().max(c.rows));
+            empty(h, &title, c.empty, c.note, c.lines.len());
             return;
         }
         let top = self::top(c.scale.per(per), c.unit, highest / per);
@@ -1523,9 +1515,6 @@ impl Plot {
                 h.raw(" <b>").text(above).text(text).raw("</b>");
             }
             h.raw("</li>");
-        }
-        for _ in lines.len()..c.rows {
-            h.raw("<li class=\"unset\">&nbsp;</li>");
         }
         h.raw("</ul>");
     }
@@ -1917,27 +1906,6 @@ mod tests {
             let target = format!(" id=\"{id}\"");
             assert_eq!(text.matches(&target).count(), 1, "{id}: {text}");
         }
-    }
-
-    /// A chart whose series come and go reserves a legend row for each it may show.
-    #[test]
-    fn a_chart_reserves_legend_rows_for_series_it_may_show() {
-        let plot = Plot {
-            range: Range::Hour,
-            latest: Some(1),
-            x: vec![(LEFT, false), (RIGHT, true)],
-        };
-        let rows = |lines: &[Line]| {
-            let mut h = Html::new();
-            let chart = Chart::new("Reasons", Scale::Fixed(100.0), Unit::Percent, lines).rows(4);
-            plot.stacked(&mut h, &chart);
-            let text = h.into_string();
-            let legend = text.split("<ul class=\"legend").nth(1).unwrap().to_string();
-            legend.matches("<li").count()
-        };
-        let one = [Line::from("a", "s1", &[50.0, 50.0], |v| Some(*v))];
-        assert_eq!(rows(&[]), 5);
-        assert_eq!(rows(&one), 5);
     }
 
     /// An empty chart keeps a row for the legend's heading and each series.

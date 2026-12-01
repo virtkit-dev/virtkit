@@ -2144,11 +2144,6 @@ interval with complete durations. When the chart has data, hover over an interva
 completed waits to see its details. For partial coverage, the tooltip gives the number
 of recorded durations and the total. If all durations are missing, it says so.
 
-*Why did queued jobs wait?* shows each reason's share of the interval's waiting time, including
-jobs still waiting. The reasons match the live *Lanes* view: too little memory, vCPU capacity
-or job disk space on eligible nodes, no eligible node, a lane, runner, relay or node job limit,
-waiting for a turn, or another reason. Hover over an interval for each reason's duration.
-
 *Placement waits by lane* lists lanes by job timeouts, then by longest known completed job wait.
 It shows jobs and runner requests that finished waiting, job timeouts, and the leading reason by
 job waiting time. The reason links to the live *Lanes* view. Lane names match that page and

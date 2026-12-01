@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the dashboard's wait reasons chart. For lanes where job wait time was recorded,
+  *Placement waits by lane* still shows which reason accounted for the most waiting time.
+
 ## [0.125.1] - 2026-12-01
 
 ### Changed

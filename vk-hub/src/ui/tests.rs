@@ -4080,10 +4080,6 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         "<span class=\"k\">Runner request wait</span><span class=\"v\">None</span>",
         ">Job wait time (h)</figcaption>",
         "Mean wait</span> <b>",
-        ">Wait reasons (%)</figcaption>",
-        "<path class=\"area s1\"",
-        "Memory</span> <b>",
-        "Waiting its turn</span> <b>",
         "<h3>Placement waits by lane</h3>",
         "<td>21 jobs · mean 7 min 32 s · max 2 h 30 min</td>\
          <td><a href=\"/lanes#live\">Memory</a> · 100 %</td>\
@@ -4162,7 +4158,6 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         "<h2>Last 7 days</h2>",
         "<th class=\"num\"><a href=\"/dashboard?range=7d&amp;pool=big&amp;sort=peak\">95th percentile of 15-min means</a></th>",
         // Only the work that could go to the pool.
-        ">Wait reasons (%)</figcaption>",
         "in each 30-minute interval",
         "Only work whose placement or lane names this pool, which may also count in other pools. \
          Work allowed on any node counts only under All nodes.",
@@ -4197,7 +4192,6 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
          wait</span><span class=\"v\">2 waiting</span><span class=\"s\">oldest 4 min",
         "<span class=\"k\">Runner request wait</span><span class=\"v\">None</span>",
         "<p class=\"empty\">No job finished waiting in this range.</p>",
-        "<p class=\"empty\">No queued job waited in this range.</p>",
     ] {
         assert!(linux.body.contains(want), "{want}: {}", linux.body);
     }

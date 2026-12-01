@@ -1035,7 +1035,7 @@ fn width_text(width: u32) -> String {
     }
 }
 
-/// Mean and longest completed waits per interval, plus each reason's share of job waiting time.
+/// Mean and longest completed waits per interval.
 /// Runner requests get a chart if any finished waiting. `spans` identifies intervals with rows.
 fn wait_charts(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Option<(u32, u32)>]) {
     let points: Vec<usize> = (0..fleet.points.len()).collect();
@@ -1095,58 +1095,7 @@ fn wait_charts(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Opti
             .details(&details);
         plot.draw(h, &chart);
     }
-
-    let shown: Vec<(usize, Reason)> = (Reason::ALL.into_iter().enumerate())
-        .filter(|(i, _)| fleet.waits.jobs.ms[*i] > 0)
-        .collect();
-    let jobs = |i: usize| spans[i].and(Some(&fleet.wait_points[i].0.jobs));
-    let layers: Vec<Line> = (shown.iter())
-        .map(|&(r, reason)| {
-            Line::from(reason.label(), CLASSES[r], &points, move |&i| {
-                let k = jobs(i)?;
-                let all = k.total_ms();
-                (all > 0).then(|| k.ms[r] as f64 / all as f64 * 100.0)
-            })
-        })
-        .collect();
-    let details: Vec<Option<String>> = (points.iter())
-        .map(|&i| {
-            let k = jobs(i)?;
-            let all = k.total_ms();
-            let when = interval_text(start(i), width);
-            if all == 0 {
-                return Some(format!("{when}: no queued-job waiting time"));
-            }
-            let parts: Vec<String> = (Reason::ALL.iter().zip(k.ms))
-                .filter(|(_, ms)| *ms > 0)
-                .map(|(r, ms)| {
-                    format!(
-                        "{} {} ({})",
-                        r.label(),
-                        super::usage::percent_text(ms as f64 / all as f64 * 100.0),
-                        duration_text(ms as f64 / 1000.0)
-                    )
-                })
-                .collect();
-            Some(format!("{when}: {}", parts.join(" · ")))
-        })
-        .collect();
-    let note = format!(
-        "Share of the time queued jobs spent waiting in each {} interval, jobs still waiting \
-         included.{}",
-        width_text(width),
-        pool_note.unwrap_or("")
-    );
-    let chart = Chart::new("Wait reasons", Scale::Fixed(100.0), Unit::Percent, &layers)
-        .note(Some(&note))
-        .empty("No queued job waited in this range.")
-        .details(&details)
-        .rows(Reason::ALL.len());
-    plot.stacked(h, &chart);
 }
-
-/// Each reason's classes in `ui.css`, in [`Reason::ALL`]'s order.
-const CLASSES: [&str; Reason::ALL.len()] = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"];
 
 /// The lanes whose queued jobs or runner requests waited, most waited first, each named as
 /// the *Lanes* page names it, leading an operator to its form there, with why its jobs waited
