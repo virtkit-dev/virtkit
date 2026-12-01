@@ -600,6 +600,11 @@ variable part is decoded on the worker's stack when it fits 512 bytes, an inode 
 through a `/proc/self/fd` name formatted on the stack, and the virtual-entry overlay looks a
 name up without copying it into a key.
 
+`src/devices/src/virtio/descriptor_utils.rs` — the descriptor lists of `Reader` and
+`Writer` return to a per-thread pool when dropped, so a worker parsing one chain after
+another reuses them; splitting a list draws from the same pool. The pool keeps four lists,
+none longer than 1024 descriptors.
+
 ### Not carried from the 1.19 tree
 
 - Initrd placement below 4 GiB: upstream in 2.0.

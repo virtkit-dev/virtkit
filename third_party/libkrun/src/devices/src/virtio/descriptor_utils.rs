@@ -60,6 +60,57 @@ struct DescriptorChainConsumer<'a> {
     bytes_consumed: usize,
 }
 
+/// Emptied descriptor lists of this thread, so that a device worker parsing one chain after
+/// another does not allocate a list for each.
+mod pool {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    use vm_memory::VolatileSlice;
+
+    /// A reader, a writer and one split of each.
+    const MAX_LISTS: usize = 4;
+    /// Lists that grew past this many descriptors are freed instead.
+    const MAX_DESCRIPTORS: usize = 1024;
+
+    thread_local! {
+        static LISTS: RefCell<Vec<VecDeque<VolatileSlice<'static>>>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    /// An empty list, with the capacity of a recycled one when there is one.
+    pub(super) fn take<'a>() -> VecDeque<VolatileSlice<'a>> {
+        LISTS
+            .try_with(|lists| lists.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn give(mut list: VecDeque<VolatileSlice<'_>>) {
+        if list.capacity() == 0 || list.capacity() > MAX_DESCRIPTORS {
+            return;
+        }
+        list.clear();
+        // SAFETY: the list is empty, so it holds no slice whose lifetime could be extended;
+        // the two types differ only in that lifetime.
+        let list: VecDeque<VolatileSlice<'static>> = unsafe { std::mem::transmute(list) };
+        // The thread's storage is gone while it exits: the list is then freed.
+        let _ = LISTS.try_with(|lists| {
+            let mut lists = lists.borrow_mut();
+            if lists.len() < MAX_LISTS {
+                lists.push(list);
+            }
+        });
+    }
+}
+
+impl Drop for DescriptorChainConsumer<'_> {
+    fn drop(&mut self) {
+        pool::give(std::mem::take(&mut self.buffers));
+    }
+}
+
 impl<'a> DescriptorChainConsumer<'a> {
     fn available_bytes(&self) -> usize {
         // This is guaranteed not to overflow because the total length of the chain
@@ -180,7 +231,8 @@ impl<'a> DescriptorChainConsumer<'a> {
         });
 
         if let Some(at) = pos {
-            let mut other = self.buffers.split_off(at);
+            let mut other = pool::take();
+            other.extend(self.buffers.drain(at..));
 
             if rem > 0 {
                 // There must be at least one element in `other` because we checked
@@ -222,28 +274,26 @@ impl<'a> Reader<'a> {
     /// Construct a new Reader wrapper over `desc_chain`.
     pub fn new(mem: &'a GuestMemoryMmap, chain: DescriptorChain<'a>) -> Result<Reader<'a>> {
         let mut total_len: usize = 0;
-        let buffers = chain
-            .into_iter()
-            .readable()
-            .map(|desc| {
-                // Verify that summing the descriptor sizes does not overflow.
-                // This can happen if a driver tricks a device into reading more data than
-                // fits in a `usize`.
-                total_len = total_len
-                    .checked_add(desc.len as usize)
-                    .ok_or(Error::DescriptorChainOverflow)?;
+        let mut buffers = pool::take();
+        for desc in chain.into_iter().readable() {
+            // Verify that summing the descriptor sizes does not overflow.
+            // This can happen if a driver tricks a device into reading more data than
+            // fits in a `usize`.
+            total_len = total_len
+                .checked_add(desc.len as usize)
+                .ok_or(Error::DescriptorChainOverflow)?;
 
-                let region = mem.find_region(desc.addr).ok_or(Error::FindMemoryRegion)?;
-                let offset = desc
-                    .addr
-                    .checked_sub(region.start_addr().raw_value())
-                    .unwrap();
-                region
-                    .deref()
-                    .get_slice(offset.raw_value() as usize, desc.len as usize)
-                    .map_err(Error::VolatileMemoryError)
-            })
-            .collect::<Result<VecDeque<VolatileSlice<'a>>>>()?;
+            let region = mem.find_region(desc.addr).ok_or(Error::FindMemoryRegion)?;
+            let offset = desc
+                .addr
+                .checked_sub(region.start_addr().raw_value())
+                .unwrap();
+            let slice = region
+                .deref()
+                .get_slice(offset.raw_value() as usize, desc.len as usize)
+                .map_err(Error::VolatileMemoryError)?;
+            buffers.push_back(slice);
+        }
         Ok(Reader {
             buffer: DescriptorChainConsumer {
                 buffers,
@@ -374,28 +424,26 @@ impl<'a> Writer<'a> {
     /// Construct a new Writer wrapper over `desc_chain`.
     pub fn new(mem: &'a GuestMemoryMmap, chain: DescriptorChain<'a>) -> Result<Writer<'a>> {
         let mut total_len: usize = 0;
-        let buffers = chain
-            .into_iter()
-            .writable()
-            .map(|desc| {
-                // Verify that summing the descriptor sizes does not overflow.
-                // This can happen if a driver tricks a device into writing more data than
-                // fits in a `usize`.
-                total_len = total_len
-                    .checked_add(desc.len as usize)
-                    .ok_or(Error::DescriptorChainOverflow)?;
+        let mut buffers = pool::take();
+        for desc in chain.into_iter().writable() {
+            // Verify that summing the descriptor sizes does not overflow.
+            // This can happen if a driver tricks a device into writing more data than
+            // fits in a `usize`.
+            total_len = total_len
+                .checked_add(desc.len as usize)
+                .ok_or(Error::DescriptorChainOverflow)?;
 
-                let region = mem.find_region(desc.addr).ok_or(Error::FindMemoryRegion)?;
-                let offset = desc
-                    .addr
-                    .checked_sub(region.start_addr().raw_value())
-                    .unwrap();
-                region
-                    .deref()
-                    .get_slice(offset.raw_value() as usize, desc.len as usize)
-                    .map_err(Error::VolatileMemoryError)
-            })
-            .collect::<Result<VecDeque<VolatileSlice<'a>>>>()?;
+            let region = mem.find_region(desc.addr).ok_or(Error::FindMemoryRegion)?;
+            let offset = desc
+                .addr
+                .checked_sub(region.start_addr().raw_value())
+                .unwrap();
+            let slice = region
+                .deref()
+                .get_slice(offset.raw_value() as usize, desc.len as usize)
+                .map_err(Error::VolatileMemoryError)?;
+            buffers.push_back(slice);
+        }
 
         Ok(Writer {
             buffer: DescriptorChainConsumer {
