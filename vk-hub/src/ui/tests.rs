@@ -3569,6 +3569,51 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
     (addr, hub, [a, b], cookie)
 }
 
+/// Work waiting shows on a hub with no usage recorded yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dashboard_shows_waiting_work_before_any_usage() {
+    let db = Arc::new(Db::open_memory().unwrap());
+    let history =
+        crate::history::History::start(crate::history::Store::memory(), crate::history::now_ms())
+            .unwrap();
+    let listener = crate::server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let hub = Arc::new(Hub::new(db, Some(origin.clone())).with_history(history));
+    tokio::spawn(serve(
+        listener,
+        None,
+        Arc::new(Ui::new(hub.clone(), &origin)),
+    ));
+    let (cookie, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let waiter = crate::history::Waiter {
+        id: "a".to_string(),
+        work: crate::history::Work {
+            lane: "default".to_string(),
+            scope: crate::history::waits::Scope::Any,
+            pools: Vec::new(),
+            request: false,
+        },
+        reason: Some(crate::history::waits::Reason::Memory),
+        waited: Duration::from_secs(90),
+    };
+    (hub.history.as_ref().unwrap()).waiting(
+        std::time::Instant::now(),
+        crate::history::now_ms(),
+        &[waiter],
+        &[],
+    );
+    let day = get(addr, "/dashboard?range=24h", Some(&cookie)).await;
+    for want in [
+        "<span class=\"k\">Job wait</span><span class=\"v\">1 waiting</span>\
+         <span class=\"s\">oldest 1 min",
+        "<span class=\"k\">Runner request wait</span><span class=\"v\">None</span>",
+        "<p class=\"empty\">No usage recorded in the last 24 hours.</p>",
+    ] {
+        assert!(day.body.contains(want), "{want}: {}", day.body);
+    }
+}
+
 /// A node that stopped reporting shows as uncovered in the latest interval. Reservations
 /// without a vCPU count, and waits not all of known length, chart nothing rather than zero.
 #[tokio::test(flavor = "multi_thread")]
@@ -3640,9 +3685,14 @@ async fn the_dashboard_shows_an_outage_and_charts_only_what_was_measured() {
     let day = get(addr, "/dashboard?range=24h", Some(&cookie)).await.body;
     for want in [
         "Reporting coverage</span> <b>0 %</b>",
-        "<span class=\"k\">Job CPU reserved · range mean</span><span class=\"v\">–</span>",
+        "<div class=\"tile\" title=\"Reserved by jobs; mean over the range\"><span \
+         class=\"k\">CPU reserved</span><span class=\"v\">–</span>",
+        // Only waits with known durations contribute to the mean and max.
+        "waits; older ones have no exact duration\"><span class=\"k\">Job wait</span><span \
+         class=\"v\">5 s</span><span class=\"s\">max 5 s · ",
         "Job memory reserved</span> <b>",
         "<p class=\"empty\">No interval has the lengths of all its waits recorded.</p>",
+        " · durations recorded for ",
     ] {
         assert!(day.contains(want), "{want}: {day}");
     }
@@ -4010,7 +4060,7 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         "sse-connect=\"/events/dashboard?range=24h\"",
         "<h2>Last 24 hours</h2>",
         // (4 × 120 + 4 × 96) busy of (8 × 120 + 16 × 96) CPU-minutes reported.
-        "<span class=\"k\">Fleet CPU busy · range mean</span><span class=\"v\">35 %</span>\
+        "<span class=\"k\">CPU busy</span><span class=\"v\">35 %</span>\
          <span class=\"s\">Busiest minute 50 %</span>",
         "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 of 2</span>\
          <span class=\"s\">2 missing recent usage</span>\
@@ -4024,10 +4074,10 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         "Reporting coverage</span> <b>50 %</b>",
         "Interval means across the nodes that reported: 90 % of enrolled node-time.",
         // Ten job-minutes for memory, five more for a turn; 20 waits of 25 s, one long.
-        "<div class=\"tile\" title=\"95th percentile: up to 30 s\"><span class=\"k\">Job \
-         placement waits</span><span class=\"v\">21 jobs waited</span><span class=\"s\">mean 7 \
-         min 32 s · max 2 h 30 min</span><span class=\"s\">20 placed · 1 timed out</span></div>",
-        "<span class=\"k\">Runner requests for room</span><span class=\"v\">No waits ended</span>",
+        "<div class=\"tile\" title=\"Mean wait; 95th percentile up to 30 s\"><span \
+         class=\"k\">Job wait</span><span class=\"v\">7 min 32 s</span><span class=\"s\">max \
+         2 h 30 min · 21 jobs · <span class=\"bad\">1 timed out</span></span></div>",
+        "<span class=\"k\">Runner request wait</span><span class=\"v\">None</span>",
         ">Job wait time (h)</figcaption>",
         "Mean wait</span> <b>",
         ">Wait reasons (%)</figcaption>",
@@ -4107,7 +4157,7 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         // Each range keeps the pool.
         "<a href=\"/dashboard?pool=big\">1h</a>",
         "<a href=\"/dashboard?range=7d&amp;pool=big\" aria-current=\"page\">7d</a>",
-        "<span class=\"k\">Fleet CPU busy · range mean</span><span class=\"v\">25 %</span>",
+        "<span class=\"k\">CPU busy</span><span class=\"v\">25 %</span>",
         "<span class=\"k\">Nodes reporting now</span><span class=\"v\">0 of 1</span>",
         "<h2>Last 7 days</h2>",
         "<th class=\"num\"><a href=\"/dashboard?range=7d&amp;pool=big&amp;sort=peak\">95th percentile of 15-min means</a></th>",
@@ -4119,9 +4169,33 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     ] {
         assert!(big.body.contains(want), "{want}: {}", big.body);
     }
+    // With no completed waits, only this pool's queued work appears.
+    let waiter = |id: &str, pool: &str, request: bool, secs: u64| crate::history::Waiter {
+        id: id.to_string(),
+        work: crate::history::Work {
+            lane: "default".to_string(),
+            scope: crate::history::waits::Scope::Pools,
+            pools: vec![pool.to_string()],
+            request,
+        },
+        reason: Some(crate::history::waits::Reason::Memory),
+        waited: std::time::Duration::from_secs(secs),
+    };
+    hub.history.as_ref().unwrap().waiting(
+        std::time::Instant::now(),
+        crate::history::now_ms(),
+        &[
+            waiter("a", "linux", false, 240),
+            waiter("b", "linux", false, 30),
+            waiter("c", "big", true, 600),
+        ],
+        &[],
+    );
     let linux = get(addr, "/dashboard?range=24h&pool=linux", Some(&cookie)).await;
     for want in [
-        "<span class=\"k\">Job placement waits</span><span class=\"v\">No waits ended</span>",
+        "<div class=\"tile\" title=\"No waits ended in this range\"><span class=\"k\">Job \
+         wait</span><span class=\"v\">2 waiting</span><span class=\"s\">oldest 4 min",
+        "<span class=\"k\">Runner request wait</span><span class=\"v\">None</span>",
         "<p class=\"empty\">No job finished waiting in this range.</p>",
         "<p class=\"empty\">No queued job waited in this range.</p>",
     ] {
@@ -4147,7 +4221,7 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     let hour = get(addr, "/dashboard", Some(&cookie)).await;
     for want in [
         "<h2>Last hour</h2>",
-        "<span class=\"k\">Fleet CPU busy · range mean</span><span class=\"v\">36 %</span>",
+        "<span class=\"k\">CPU busy</span><span class=\"v\">36 %</span>",
     ] {
         assert!(hour.body.contains(want), "{want}: {}", hour.body);
     }

@@ -28,7 +28,7 @@ use crate::history::fleet::{Fleet, Grid, NodeUse, Sums};
 use crate::history::sizing::{PEAKS, Sizes};
 use crate::history::store::{DAY, MINUTES};
 use crate::history::waits::{Kind, Kinds, Reason, WAITED};
-use crate::history::{Enrolled, MINUTE_MS, Sizing, minute_of};
+use crate::history::{Enrolled, MINUTE_MS, Queue, Sizing, minute_of};
 use crate::server::Hub;
 use crate::store::Role;
 
@@ -258,6 +258,8 @@ pub(super) struct View {
     to_ms: u64,
     /// `None` when the hub keeps no history.
     fleet: Option<Arc<Fleet>>,
+    /// The jobs and runner requests waiting now in the pool shown.
+    queues: (Queue, Queue),
     /// The CI jobs that ended over the last [`View::sizing_days`]; `None` when the hub keeps
     /// no history.
     sizing: Option<Sizing>,
@@ -304,6 +306,10 @@ impl View {
                     .is_some_and(|at| now.saturating_duration_since(at) < STALE)
             })
             .count();
+        // Read before the ended waits so a wait ending in between counts at least once.
+        let queues = (hub.history.as_ref())
+            .map(|h| h.queues(pool, now))
+            .unwrap_or_default();
         let (grid, from_ms, to_ms, fleet) = match query.range.history() {
             // The minutes closed, and those still open as they would close now.
             None => {
@@ -412,6 +418,7 @@ impl View {
             from_ms,
             to_ms,
             fleet,
+            queues,
             sizing,
             sizing_days,
             enrolled: in_pool.len(),
@@ -629,7 +636,13 @@ fn usage(h: &mut Html, v: &View) {
     };
     let t = &fleet.total;
     if t.enrolled_ms == 0 && t.reported_ms == 0 && fleet.waits == Kinds::default() {
-        h.raw("<p class=\"empty\">No usage recorded in the ")
+        // Work can be waiting before any usage is recorded.
+        h.raw("<div class=\"tiles\">");
+        wait_tile(h, "Job wait", &fleet.waits.jobs, v.queues.0, JOBS);
+        let requests = &fleet.waits.requests;
+        wait_tile(h, "Runner request wait", requests, v.queues.1, REQUESTS);
+        reporting_tile(h, v, None);
+        h.raw("</div><p class=\"empty\">No usage recorded in the ")
             .text(range.heading().to_lowercase())
             .raw(".</p>");
         ranking(h, v, fleet);
@@ -792,17 +805,6 @@ fn usage(h: &mut Html, v: &View) {
 /// The figures over the whole range, `avg` the mean over its time of a sum.
 fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
     let t = &fleet.total;
-    let tile = |h: &mut Html, key: &str, value: &str, sub: Option<&str>| {
-        h.raw("<div class=\"tile\"><span class=\"k\">")
-            .text(key)
-            .raw("</span><span class=\"v\">")
-            .text(value)
-            .raw("</span>");
-        if let Some(sub) = sub {
-            h.raw("<span class=\"s\">").text(sub).raw("</span>");
-        }
-        h.raw("</div>");
-    };
     h.raw("<div class=\"tiles\">");
     let peak = match v.query.range {
         Range::Hour | Range::Day => fleet
@@ -815,11 +817,13 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
             .p95()
             .map(|p| format!("95th percentile of 6-hour means {}", pct(p))),
     };
+    const MEAN: Option<&str> = Some("Mean over the range");
     tile(
         h,
-        "Fleet CPU busy · range mean",
+        "CPU busy",
         &t.busy().map_or("–".to_string(), pct),
         peak.as_deref(),
+        MEAN,
     );
     let unavailable = Some("Budget unavailable");
     let vcpus = (t.vcpus_ms > 0).then(|| avg(t.vcpus));
@@ -827,29 +831,33 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
         .filter(|m| m.in_pool)
         .map(|m| (m.cpus, m.cpu_budget));
     let sub = per_core(t.vcpus_per_core(), members);
+    let reserved = Some("Reserved by jobs; mean over the range");
     tile(
         h,
-        "Job CPU reserved · range mean",
+        "CPU reserved",
         &vcpus.map_or("–".to_string(), |n| format!("{} vCPUs", significant(n))),
         sub.as_deref(),
+        reserved,
     );
     if t.mem_budget > 0 {
         tile(
             h,
-            "Job memory reserved · range mean",
+            "Memory reserved",
             &pair(avg(t.mem_committed_budgeted), avg(t.mem_budget)),
             Some(&format!(
                 "{} of reported budget",
                 pct(t.mem_committed_budgeted as f64 / t.mem_budget as f64)
             )),
+            reserved,
         );
     } else {
-        let reserved = (t.jobs_ms > 0).then(|| bytes_text(avg(t.mem_committed) * MIB));
+        let value = (t.jobs_ms > 0).then(|| bytes_text(avg(t.mem_committed) * MIB));
         tile(
             h,
-            "Job memory reserved · range mean",
-            reserved.as_deref().unwrap_or("–"),
+            "Memory reserved",
+            value.as_deref().unwrap_or("–"),
             unavailable,
+            reserved,
         );
     }
     let lowest = t.least_available.map(|l| {
@@ -860,43 +868,108 @@ fn tiles(h: &mut Html, v: &View, fleet: &Fleet, avg: impl Fn(u64) -> f64) {
     });
     tile(
         h,
-        "Host memory used · range mean",
+        "Host memory used",
         &if t.mem_total > 0 {
             pair(avg(t.mem_used), avg(t.mem_total))
         } else {
             "–".to_string()
         },
         lowest.as_deref(),
+        MEAN,
     );
-    for (key, k, noun) in [
-        ("Job placement waits", &fleet.waits.jobs, JOBS),
-        ("Runner requests for room", &fleet.waits.requests, REQUESTS),
-    ] {
-        let n = k.ended_count();
-        if n == 0 {
-            tile(h, key, "No waits ended", None);
-            continue;
-        }
-        let p95 = match k.p95() {
-            Some(Some(secs)) => format!("95th percentile: up to {}", duration_text(secs as f64)),
-            _ => format!(
-                "95th percentile: over {}",
-                duration_text(WAITED[WAITED.len() - 1] as f64)
-            ),
-        };
-        h.raw("<div class=\"tile\" title=\"")
-            .text(p95)
-            .raw("\"><span class=\"k\">")
-            .text(key)
-            .raw("</span><span class=\"v\">")
-            .text(format!("{} waited", counted(n, noun)))
-            .raw("</span><span class=\"s\">")
-            .text(lengths(k))
-            .raw("</span><span class=\"s\">")
-            .text(format!("{} placed · {} timed out", k.placed, k.timed_out))
-            .raw("</span></div>");
-    }
+    wait_tile(h, "Job wait", &fleet.waits.jobs, v.queues.0, JOBS);
+    wait_tile(
+        h,
+        "Runner request wait",
+        &fleet.waits.requests,
+        v.queues.1,
+        REQUESTS,
+    );
     reporting_tile(h, v, t.coverage());
+    h.raw("</div>");
+}
+
+fn tile(h: &mut Html, key: &str, value: &str, sub: Option<&str>, tip: Option<&str>) {
+    h.raw("<div class=\"tile\"");
+    if let Some(tip) = tip {
+        h.raw(" title=\"").text(tip).raw("\"");
+    }
+    h.raw("><span class=\"k\">")
+        .text(key)
+        .raw("</span><span class=\"v\">")
+        .text(value)
+        .raw("</span>");
+    if let Some(sub) = sub {
+        h.raw("<span class=\"s\">").text(sub).raw("</span>");
+    }
+    h.raw("</div>");
+}
+
+/// Show the mean recorded wait, or the count if all durations are missing.
+/// If no waits ended in the range, show the current queue.
+fn wait_tile(h: &mut Html, key: &str, k: &Kind, waiting: Queue, noun: Noun) {
+    let n = k.ended_count();
+    if n == 0 {
+        let tip = Some("No waits ended in this range");
+        match waiting.count {
+            0 => tile(h, key, "None", None, tip),
+            count => {
+                let oldest = format!(
+                    "oldest {}",
+                    duration_text(waiting.oldest_ms as f64 / 1000.0)
+                );
+                tile(h, key, &format!("{count} waiting"), Some(&oldest), tip);
+            }
+        }
+        return;
+    }
+    let mut tip = match k.p95() {
+        Some(Some(secs)) => format!("95th percentile up to {}", duration_text(secs as f64)),
+        _ => format!(
+            "95th percentile over {}",
+            duration_text(WAITED[WAITED.len() - 1] as f64)
+        ),
+    };
+    let mut parts = Vec::new();
+    let value = match k.exact {
+        0 => {
+            tip.push_str("; no exact durations recorded");
+            counted(n, noun)
+        }
+        exact => {
+            tip.insert_str(0, "Mean wait; ");
+            if exact < n {
+                tip.push_str(&format!(
+                    ". Mean and max of {exact} of {n} waits; older ones have no exact duration"
+                ));
+            }
+            parts.push(format!(
+                "max {}",
+                duration_text(k.longest_ended_ms as f64 / 1000.0)
+            ));
+            parts.push(counted(n, noun));
+            duration_text(k.exact_ms as f64 / exact as f64 / 1000.0)
+        }
+    };
+    h.raw("<div class=\"tile\" title=\"")
+        .text(tip)
+        .raw("\"><span class=\"k\">")
+        .text(key)
+        .raw("</span><span class=\"v\">")
+        .text(value)
+        .raw("</span>");
+    if !parts.is_empty() || k.timed_out > 0 {
+        h.raw("<span class=\"s\">").text(parts.join(" · "));
+        if k.timed_out > 0 {
+            if !parts.is_empty() {
+                h.raw(" · ");
+            }
+            h.raw("<span class=\"bad\">")
+                .text(k.timed_out)
+                .raw(" timed out</span>");
+        }
+        h.raw("</span>");
+    }
     h.raw("</div>");
 }
 
@@ -931,7 +1004,7 @@ fn counted(n: u64, (one, many): Noun) -> String {
     }
 }
 
-/// Mean and longest completed wait, or the count with known durations if any are missing.
+/// Mean and longest completed wait if all have durations, else how many have one, if any.
 fn lengths(k: &Kind) -> String {
     match k.ended_ms() {
         Some((mean, max)) => format!(
@@ -939,8 +1012,9 @@ fn lengths(k: &Kind) -> String {
             duration_text(mean / 1000.0),
             duration_text(max as f64 / 1000.0)
         ),
+        None if k.exact == 0 => "durations not recorded".to_string(),
         None => format!(
-            "exact durations available for {} of {} waits",
+            "durations recorded for {} of {} waits",
             k.exact,
             k.ended_count()
         ),

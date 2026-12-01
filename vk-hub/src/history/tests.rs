@@ -1744,6 +1744,57 @@ fn the_waits_since_start_go_by_the_monotonic_clock() {
 }
 
 #[test]
+fn the_queues_count_each_pool_s_waiting_work_and_age_its_oldest() {
+    let (history, _batches) = history(8);
+    let waiter = |id: &str, pools: &[&str], request: bool, secs: u64| Waiter {
+        id: id.to_string(),
+        work: work("default", pools, request),
+        reason: Some(Reason::Memory),
+        waited: Duration::from_secs(secs),
+    };
+    let base = Instant::now();
+    let end = |id: &str| Ended {
+        id: id.to_string(),
+        work: None,
+        placed: true,
+        waited: Duration::from_secs(1),
+        at: base,
+    };
+    history.waiting(
+        base,
+        T0,
+        &[
+            waiter("a", &["big", "big", "linux"], false, 30),
+            waiter("b", &["linux"], false, 50),
+            waiter("c", &["big"], true, 20),
+            // Ended, though still listed.
+            waiter("d", &["big"], false, 99),
+        ],
+        &[end("d")],
+    );
+    let later = base + Duration::from_secs(10);
+    let q = |count, oldest_ms| Queue { count, oldest_ms };
+    assert_eq!(history.queues(None, later), (q(2, 60_000), q(1, 30_000)));
+    assert_eq!(
+        history.queues(Some("big"), later),
+        (q(1, 40_000), q(1, 30_000))
+    );
+    assert_eq!(
+        history.queues(Some("linux"), later),
+        (q(2, 60_000), q(0, 0))
+    );
+    // A pool no longer waited for has none.
+    history.waiting(
+        later,
+        T0 + 10_000,
+        &[waiter("b", &["linux"], false, 60)],
+        &[],
+    );
+    assert_eq!(history.queues(Some("big"), later), (q(0, 0), q(0, 0)));
+    assert_eq!(history.queues(None, later), (q(1, 60_000), q(0, 0)));
+}
+
+#[test]
 fn the_waits_since_start_count_a_long_gap_whole() {
     let (history, _batches) = history(8);
     let job = work("default", &[], false);

@@ -175,6 +175,10 @@ struct Open {
     waited_at: Option<Instant>,
     /// The work waiting then, by ID, as it was counted.
     waiting: HashMap<String, Counted>,
+    /// The jobs and runner requests waiting then, each with its oldest wait.
+    queued: (Queue, Queue),
+    /// The same for the work that names each pool, by pool.
+    queued_pools: HashMap<String, (Queue, Queue)>,
     /// The CI jobs running on the nodes.
     jobs: sizing::Jobs,
     /// The jobs that ended in each minute still open, by minute, with their node's ID.
@@ -193,6 +197,13 @@ struct Counted {
     at: Instant,
     /// Whether its wait's end is counted: a later one is not.
     ended: bool,
+}
+
+/// Current count and oldest wait for one kind of work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Queue {
+    pub(crate) count: u64,
+    pub(crate) oldest_ms: u64,
 }
 
 /// Work that waits for a node: a lane's queued job or a runner's request for room.
@@ -348,6 +359,8 @@ impl History {
                 waited_to: None,
                 waited_at: None,
                 waiting: HashMap::new(),
+                queued: Default::default(),
+                queued_pools: HashMap::new(),
                 jobs: sizing::Jobs::default(),
                 finished: BTreeMap::new(),
                 pools: HashMap::new(),
@@ -495,6 +508,15 @@ impl History {
             }
             done.insert(*id);
         }
+        let add = |(jobs, requests): &mut (Queue, Queue), work: &Work, waited: u64| {
+            let q = if work.request { requests } else { jobs };
+            q.count += 1;
+            q.oldest_ms = q.oldest_ms.max(waited);
+        };
+        open.queued = Default::default();
+        open.queued_pools
+            .values_mut()
+            .for_each(|q| *q = Default::default());
         let mut counted = HashMap::with_capacity(waiting.len());
         for w in waiting {
             let waited = millis(w.waited);
@@ -533,6 +555,21 @@ impl History {
                 let kind = kind(&mut open.waits, minute, &work);
                 kind.longest_ms = kind.longest_ms.max(waited);
             }
+            if !ended {
+                add(&mut open.queued, &work, waited);
+                for (i, pool) in work.pools.iter().enumerate() {
+                    if work.pools[..i].contains(pool) {
+                        continue;
+                    }
+                    if let Some(q) = open.queued_pools.get_mut(pool.as_str()) {
+                        add(q, &work, waited);
+                    } else {
+                        let mut q = Default::default();
+                        add(&mut q, &work, waited);
+                        open.queued_pools.insert(pool.clone(), q);
+                    }
+                }
+            }
             let c = Counted {
                 work,
                 reason,
@@ -542,6 +579,9 @@ impl History {
             };
             counted.insert(w.id.clone(), c);
         }
+        // Pools no longer waited for are dropped; the others keep their keys.
+        open.queued_pools
+            .retain(|_, (j, r)| j.count > 0 || r.count > 0);
         // Gone since: waited until its wait ended, or now.
         for (id, c) in std::mem::replace(&mut open.waiting, counted) {
             let (to, to_at) =
@@ -940,6 +980,26 @@ impl History {
             })
             .collect();
         (from, buckets)
+    }
+
+    /// Queued jobs and runner requests, in that order, at the last observation.
+    /// `Some(pool)` selects work that names the pool. `None` includes all work.
+    /// Each oldest wait includes the time since its observation, up to `now`.
+    pub(crate) fn queues(&self, pool: Option<&str>, now: Instant) -> (Queue, Queue) {
+        let open = self.lock();
+        let (mut jobs, mut requests) = match pool {
+            Some(p) => open.queued_pools.get(p).copied().unwrap_or_default(),
+            None => open.queued,
+        };
+        let since = open.waited_at.map_or(0, |at| {
+            u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
+        });
+        for q in [&mut jobs, &mut requests] {
+            if q.count > 0 {
+                q.oldest_ms = q.oldest_ms.saturating_add(since);
+            }
+        }
+        (jobs, requests)
     }
 
     /// The waits since the hub started, as counted so far.

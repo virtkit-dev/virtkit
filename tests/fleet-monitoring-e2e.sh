@@ -188,7 +188,7 @@ echo "== the Fleet dashboard sums and ranks both nodes =="
 utilized() {
   local page p
   page=$(hub_ui "/dashboard?range=24h") || return 1
-  for p in '<span class="k">Fleet CPU busy · range mean</span><span class="v">' 'Online cores</span> <b>' \
+  for p in '<span class="k">CPU busy</span><span class="v">' 'Online cores</span> <b>' \
     "href=\"/node/$kvm?tab=usage&amp;range=24h\"" "href=\"/node/$n1?tab=usage&amp;range=24h\"" \
     '<a href="/dashboard?range=24h" aria-current="page">Compute</a>' \
     '<a href="/dashboard?view=storage&amp;range=24h">Storage</a>'; do
@@ -251,7 +251,7 @@ waited() {
   local page p
   page=$(hub_ui /dashboard) || return 1
   for p in '<h3>Placement waits by lane</h3>' '<tr><td>Other API keys</td>' \
-    '<span class="k">Runner requests for room</span><span class="v">' \
+    '<span class="k">Runner request wait</span><span class="v">' \
     '>Runner request wait ('; do
     grep -qF -- "$p" <<<"$page" || return 1
   done

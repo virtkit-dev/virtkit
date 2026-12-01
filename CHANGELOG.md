@@ -7,6 +7,9 @@ All notable changes to virtkit will be documented in this file.
 ### Changed
 
 - The *Updates* page states briefly how many members need the new version and the update order.
+- Dashboard tiles have shorter titles. Job and runner wait tiles show the mean wait first
+  when available, alongside the longest measured wait and any timeouts. If no waits ended
+  in the selected range, the tiles show how many jobs or runner requests are waiting now.
 
 ## [0.125.0] - 2026-12-01
 

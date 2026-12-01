@@ -291,7 +291,7 @@ fn tiles(h: &mut Html, v: &View) {
     const MEMORY: &str = "Hub process memory";
     const DISK: &str = "Hub state disk free";
     const LIMIT: &str = "Hub limit nearest capacity";
-    const LATENCY: &str = "API response time · 95th percentile";
+    const LATENCY: &str = "API response time";
     const FAILURES: &str = "API failures and refusals";
     h.raw("<h3>Hub service now</h3><div class=\"tiles\">");
     let Some((at, now)) = &v.latest else {
@@ -384,10 +384,19 @@ fn tiles(h: &mut Html, v: &View) {
             let value = match quantile(&all, &LATENCY_MS, 0.95) {
                 Some((ms, false)) => format!("≤ {}", ms_text(ms as f64)),
                 Some((ms, true)) => format!("> {}", ms_text(ms as f64)),
-                None => "No eligible requests".to_string(),
+                None => "No requests".to_string(),
             };
-            let sub = format!("{} · long polls excluded", plural(n, "request"));
-            tile(h, LATENCY, &value, Some(&sub));
+            h.raw("<div class=\"tile\" title=\"Long polls excluded\"><span class=\"k\">")
+                .text(LATENCY)
+                .raw("</span><span class=\"v\">")
+                .text(&value)
+                .raw("</span>");
+            if n > 0 {
+                h.raw("<span class=\"s\">")
+                    .text(format!("95th percentile · {}", plural(n, "request")))
+                    .raw("</span>");
+            }
+            h.raw("</div>");
             let errors: u64 = c.errors.iter().sum();
             let refused = api_refused(&c.refused);
             let sub = format!(
@@ -781,7 +790,9 @@ mod tests {
             "<span class=\"v\">40 GiB free</span><span class=\"s\">40 % of 100 GiB</span>",
             "<span class=\"v\">3 of 4 in use</span><span class=\"s\">API requests · 75 %</span>",
             "<h3>API activity · last 5 s</h3>",
-            "<span class=\"v\">≤ 25 ms</span><span class=\"s\">41 requests · long polls excluded</span>",
+            "<div class=\"tile\" title=\"Long polls excluded\"><span class=\"k\">API response \
+             time</span><span class=\"v\">≤ 25 ms</span><span class=\"s\">95th percentile · 41 \
+             requests</span></div>",
             "<span class=\"k\">API failures and refusals</span><span class=\"v\">2 events</span>\
              <span class=\"s\">2 server errors · 0 refused at capacity</span>",
             "reservations</span> <b>&gt; 30000 ms</b>",
@@ -825,5 +836,23 @@ mod tests {
                 format!("<span class=\"v\">256 MiB resident</span><span class=\"s\">{want}</span>");
             assert!(html.contains(&want), "{want}: {html}");
         }
+    }
+
+    #[test]
+    fn only_long_polls_leave_no_response_time() {
+        let db = std::sync::Arc::new(crate::store::Db::open_memory().unwrap());
+        let hub = Hub::new(db, None);
+        let status = |polls: u64| {
+            let mut s = Status::default();
+            s.counters.requests[Route::LongPoll as usize][3] = polls;
+            s
+        };
+        let t0 = Instant::now();
+        hub.own.sampled(t0, status(0));
+        hub.own.sampled(t0 + Duration::from_secs(5), status(9));
+        let html = fragment(&View::read(&hub, Range::Hour).unwrap()).into_string();
+        let want = "<div class=\"tile\" title=\"Long polls excluded\"><span class=\"k\">API \
+                    response time</span><span class=\"v\">No requests</span></div>";
+        assert!(html.contains(want), "{html}");
     }
 }

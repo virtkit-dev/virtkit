@@ -2115,7 +2115,8 @@ pool closest to capacity. The memory tile shows resident memory and the cgroup c
 known. The memory chart shows mean and peak resident memory and the mean reported ceiling.
 
 *API activity* uses two samples up to five minutes apart. The latency tile shows the client
-API's 95th percentile, excluding long polls. These include requests with a positive `wait`
+API's 95th percentile, excluding long polls, or *No requests* if none but long polls were
+answered. Long polls include requests with a positive `wait`
 query parameter, and POSTs with positive `wait_secs` for capacity changes (`after` set) or
 unqueued reservations. The failures tile counts client API server errors and connections or
 requests refused at capacity.
@@ -2130,12 +2131,18 @@ upper bound. On overflow, the latency tile shows `>` and the charts mark the las
 bound with a caret. The legend shows `>` when its displayed point overflows.
 Without usage history, only the tiles and the last hour's host charts are available.
 
-*Job placement waits* counts jobs placed or timed out in the selected range and shows the mean
-and longest wait and the count for each outcome. *Runner requests for room* shows the same
-figures for runners, which request room before they know of a job. Hover over either tile for
-the 95th percentile bucket (up to 10 s, 30 s, 1, 2, 5, 10, 20 or 30 min, 1 or 2 h, or over
-2 h). *How long did jobs wait for placement?* shows the mean and longest wait among jobs that
-finished waiting in each interval.
+*Job wait* counts jobs placed or timed out in the selected range and shows any timeouts.
+It leads with the mean recorded wait, or the count if no durations were recorded. The
+longest wait also uses only recorded durations. *Runner request wait* shows the same
+figures for runners, which request room before they know of a job. When waits ended,
+hover over either tile for the 95th percentile bucket (up to 10 s, 30 s, 1, 2, 5, 10,
+20 or 30 min, 1 or 2 h, or over 2 h). If no waits ended, the tile shows how many are
+waiting now and the age of the oldest wait, or *None* if the queue is empty.
+
+*Job wait time* plots the mean and longest wait for jobs that finished waiting in each
+interval with complete durations. When the chart has data, hover over an interval with
+completed waits to see its details. For partial coverage, the tooltip gives the number
+of recorded durations and the total. If all durations are missing, it says so.
 
 *Why did queued jobs wait?* shows each reason's share of the interval's waiting time, including
 jobs still waiting. The reasons match the live *Lanes* view: too little memory, vCPU capacity

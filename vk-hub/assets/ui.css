@@ -740,7 +740,8 @@ ul.legend b { flex: none; margin-left: 0.4em; color: var(--fg); font-weight: 600
 
 /* The fleet's figures over a range. */
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr)); gap: var(--s3); margin: 0 0 var(--s4); }
-.tile { display: grid; gap: var(--s1); padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: 6px; }
+.tile { display: grid; align-content: start; gap: var(--s1); padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: 6px; }
 .tile .k { color: var(--muted); font-size: 0.85em; }
 .tile .v { font-size: 1.35rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 .tile .s { color: var(--muted); font-size: 0.85em; }
+.tile .s .bad { white-space: nowrap; }
