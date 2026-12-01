@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.125.1] - 2026-12-01
+
 ### Changed
 
 - The *Updates* page states briefly how many members need the new version and the update order.
@@ -6334,7 +6336,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.125.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.125.1...HEAD
+[0.125.1]: https://github.com/virtkit-dev/virtkit/compare/v0.125.0...v0.125.1
 [0.125.0]: https://github.com/virtkit-dev/virtkit/compare/v0.124.0...v0.125.0
 [0.124.0]: https://github.com/virtkit-dev/virtkit/compare/v0.123.0...v0.124.0
 [0.123.0]: https://github.com/virtkit-dev/virtkit/compare/v0.122.2...v0.123.0
