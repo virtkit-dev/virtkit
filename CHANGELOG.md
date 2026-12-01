@@ -6,7 +6,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
-- `vk build` and `vk run` allocate fewer temporary buffers when preparing disk images.
+- `vk build` and `vk run` allocate fewer temporary buffers when preparing disk images
+  and serving guest I/O on shared directories.
 
 ### Fixed
 

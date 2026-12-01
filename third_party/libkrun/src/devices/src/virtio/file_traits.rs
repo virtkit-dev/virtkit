@@ -340,6 +340,12 @@ macro_rules! volatile_impl {
                 bufs: &[VolatileSlice],
                 offset: u64,
             ) -> Result<usize> {
+                // An empty slice stays vectored: pread64 fails where preadv64 reads nothing.
+                if let [slice] = bufs
+                    && !slice.is_empty()
+                {
+                    return self.read_at_volatile(*slice, offset);
+                }
                 let iovecs: Vec<libc::iovec> = bufs
                     .iter()
                     .map(|s| libc::iovec {
@@ -393,6 +399,12 @@ macro_rules! volatile_impl {
                 bufs: &[VolatileSlice],
                 offset: u64,
             ) -> Result<usize> {
+                // An empty slice stays vectored: pwrite64 fails where pwritev64 writes nothing.
+                if let [slice] = bufs
+                    && !slice.is_empty()
+                {
+                    return self.write_at_volatile(*slice, offset);
+                }
                 let iovecs: Vec<libc::iovec> = bufs
                     .iter()
                     .map(|s| libc::iovec {

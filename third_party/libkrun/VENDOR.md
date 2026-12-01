@@ -582,6 +582,15 @@ when it leaves its dentry and inode caches, so a long-lived guest with spare mem
 exhaust `RLIMIT_NOFILE`. The count lets virtkit request cache drops before that.
 Covered by `held_inodes_follow_lookups_forgets_and_teardown`.
 
+### Per-request allocations
+
+`src/devices/src/virtio/{descriptor_utils.rs,file_traits.rs}` — a transfer that fits the
+chain's first descriptor hands that one slice to its consumer instead of collecting a list,
+and a positional read or write of one non-empty slice is a plain `pread64`/`pwrite64`
+rather than a vectored call through an allocated `iovec` array. An empty slice stays
+vectored: `pread64` on a directory fails where `preadv64` reads nothing.
+Covered by `write_from_at_must_not_overread_past_count`.
+
 ### Not carried from the 1.19 tree
 
 - Initrd placement below 4 GiB: upstream in 2.0.

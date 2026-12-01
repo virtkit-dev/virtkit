@@ -87,34 +87,43 @@ impl<'a> DescriptorChainConsumer<'a> {
     where
         F: FnOnce(&[VolatileSlice]) -> io::Result<usize>,
     {
-        let mut buflen = 0;
-        let mut bufs = Vec::with_capacity(self.buffers.len());
-        for &vs in &self.buffers {
-            if buflen >= count {
-                break;
-            }
-
-            let rem = count - buflen;
-            // Clamp the final descriptor to the bytes still wanted. `consume`'s contract
-            // is that the combined length handed to `f` is <= `count`; pushing the whole
-            // descriptor let a vectored disk read (`write_from_at`) over-read past `count`
-            // into guest memory the guest never asked to be filled.
-            let vs = if rem < vs.len() {
-                vs.subslice(0, rem)
-                    .expect("rem < vs.len(), so the subslice is in bounds")
-            } else {
-                vs
-            };
-
-            buflen += vs.len();
-            bufs.push(vs);
-        }
-
-        if bufs.is_empty() {
+        let Some(first) = self.buffers.front() else {
+            return Ok(0);
+        };
+        if count == 0 {
             return Ok(0);
         }
 
-        let bytes_consumed = f(&bufs)?;
+        let bytes_consumed = if first.len() >= count || self.buffers.len() == 1 {
+            let slice = first
+                .subslice(0, count.min(first.len()))
+                .expect("length clamped to first descriptor");
+            f(std::slice::from_ref(&slice))?
+        } else {
+            let mut buflen = 0;
+            let mut bufs = Vec::with_capacity(self.buffers.len());
+            for &vs in &self.buffers {
+                if buflen >= count {
+                    break;
+                }
+
+                let rem = count - buflen;
+                // Clamp the final descriptor to the bytes still wanted. `consume`'s contract
+                // is that the combined length handed to `f` is <= `count`; pushing the whole
+                // descriptor let a vectored disk read (`write_from_at`) over-read past `count`
+                // into guest memory the guest never asked to be filled.
+                let vs = if rem < vs.len() {
+                    vs.subslice(0, rem)
+                        .expect("rem < vs.len(), so the subslice is in bounds")
+                } else {
+                    vs
+                };
+
+                buflen += vs.len();
+                bufs.push(vs);
+            }
+            f(&bufs)?
+        };
 
         // This can happen if a driver tricks a device into reading/writing more data than
         // fits in a `usize`.
