@@ -76,22 +76,14 @@ fn offer(h: &mut Html, p: &Preview, steer: bool) {
         .text(behind)
         .raw(" of ")
         .text(p.members().count())
-        .raw(" report a version older than or incomparable with ")
+        .raw(" need ")
         .text(version);
-    match unknown {
-        0 => {}
-        1 => {
-            h.raw(", and 1 has not reported its version");
-        }
-        n => {
-            h.raw(", and ")
-                .text(n)
-                .raw(" have not reported their version");
-        }
+    if unknown > 0 {
+        h.raw(" (").text(unknown).raw(" version unknown)");
     }
     h.raw(
-        ": the hub first, then GitLab relays, registries and nodes, each once the previous \
-         phase runs it or newer and is back.</p>",
+        ". Order: hub, GitLab relays, registries, nodes; each phase waits for the previous \
+         one.</p>",
     );
     counts(h, p);
     if !p.blockers.is_empty() {
@@ -482,7 +474,7 @@ mod tests {
         part(&mut h, &view, true, 0);
         let text = h.into_string();
         for want in [
-            "2 of 3 report a version older than or incomparable with 0.200.0",
+            "2 of 3 need 0.200.0.",
             "<td>Registries</td><td>1</td><td>1</td><td>0</td><td>1</td>",
             "name=\"plan\" value=\"f1f1\"",
             "<button class=\"primary\">Update everything to 0.200.0</button>",
@@ -525,7 +517,7 @@ mod tests {
         );
         let text = h.into_string();
         for want in [
-            "2 of 4 report a version older than or incomparable with 0.200.0, and 1 has not reported its version",
+            "2 of 4 need 0.200.0 (1 version unknown).",
             "<td>Nodes</td><td>2</td><td>1</td><td>1</td><td>0</td>",
         ] {
             assert!(text.contains(want), "{want}: {text}");

@@ -4,6 +4,10 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The *Updates* page states briefly how many members need the new version and the update order.
+
 ## [0.125.0] - 2026-12-01
 
 ### Added
