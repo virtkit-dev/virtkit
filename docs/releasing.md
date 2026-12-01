@@ -36,9 +36,8 @@ that first: a new push to `release` cancels the re-run in turn.
 
 ## What the pipeline checks
 
-In `release.yml`, prepare runs first, then quality and build run in parallel. rebuild
-follows build. The testkit job can build the shared test helper as soon as prepare
-finishes. The e2e suites wait for quality, build and testkit. Publish waits for all jobs.
+After prepare, quality, build, next-build and testkit run in parallel. rebuild follows
+build. The e2e suites wait for all four parallel jobs. Publish waits for every gate.
 
 - **prepare** (seconds): the tag `v<Cargo.toml version>` does not exist yet, the
   CHANGELOG has a dated `## [X.Y.Z]` section and it is not empty, and `origin/main` is an
@@ -47,6 +46,8 @@ finishes. The e2e suites wait for quality, build and testkit. Publish waits for 
 - **quality**: rustfmt, clippy, the test suite, cargo-audit — the same jobs CI runs.
 - **build**: the guest kernel, the UEFI firmware and each binary in parallel jobs, then
   the assembled `vk` that embeds the kernel, agent and firmware.
+- **next-build** compiles `vk`, `vk-hub`, `vk-gitlab` and `vk-registry` as the next minor
+  version with the same flags as build. Only the fleet suite downloads them.
 - **rebuild**: every binary rebuilt from scratch in a vk microVM booted by the assembled
   `vk`, one job each, and compared byte for byte with the Docker build; the bare `vk` is
   assembled again and must give the same `vk`.

@@ -2956,9 +2956,13 @@ removes its job dir (`fleet-steering`); hubs and nodes of protocol version 1 bes
 required, an update surviving a restart, a rollout a node per wave (`fleet-update`). The web
 UI and local mode have unit tests only.
 
-`fleet-mixed-versions` needs a `vk` and a `vk-hub` of 0.83.0 or 0.84.0 (`VK_V1`,
-`VK_HUB_V1`), and `fleet-update` a `vk` of a higher version, 0.85.0 or later, to update to
-(`VK_NEXT`); each skips without them, as both do in CI.
+`fleet-mixed-versions` skips in CI because `VK_V1` and `VK_HUB_V1` must name a
+protocol-v1 `vk` and `vk-hub` (0.83.0 or 0.84.0). `fleet-update` and `fleet-target`
+require `VK_NEXT` to name a newer `vk` and skip when it is unset. Trial updates
+require 0.85.0 or later.
+`fleet-update-everything` reads newer `vk`, `vk-hub`, `vk-gitlab` and `vk-registry`
+binaries from `VK_NEXT_DIR`. For a local debug build, it can raise the versions in
+copies instead. CI supplies the next minor version from `next-build.yml`.
 
 Without a writable `/dev/kvm` or nested virtualization a script skips; CI and
 `release-e2e.sh` set `E2E_REQUIRE_KVM=1`, which makes that a failure. The scripts also need

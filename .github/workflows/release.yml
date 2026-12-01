@@ -22,14 +22,13 @@ name: Release
 # has no CHANGELOG section, or does not contain main — in seconds, before anything compiles.
 # build runs in parallel with quality (lint + test + audit): the kernel, the firmware and each
 # binary in a job of their own, then the job that embeds the kernel, agent and firmware into
-# vk. Two gates then run in parallel on what build assembled: rebuild attests the released
-# bytes by rebuilding every binary from scratch in a vk microVM booted by that vk and requiring
-# an exact match, and e2e boots microVMs with it (tests/release-e2e.sh). publish runs once all
-# of them have passed. Each binary ships with its own .sha256 sidecar (vk.sha256,
-# vk-agent.sha256, vk-registry.sha256, vk-hub.sha256, vk-gitlab.sha256, vk-runnerctl.sha256,
-# vmlinux.sha256) so users can verify just the file they downloaded without fetching a
-# combined manifest. vk-bare.sha256, the digest of vk before its kernel, agent and firmware
-# were appended, ships too (vk-bare itself does not): build-info.txt's recipe checks it.
+# vk. In parallel, next-build compiles the fleet update targets as the next minor version.
+# rebuild compiles every binary from scratch in a microVM booted by the assembled vk
+# and checks for a byte-for-byte match. e2e boots microVMs with the same vk
+# (tests/release-e2e.sh). These gates run in parallel, and publish waits for both.
+# Each binary and vmlinux ships with its own .sha256 sidecar so users can verify a
+# single download. The release includes vk-bare.sha256 for the build-info.txt
+# recipe and omits vk-bare itself.
 # The repository's install.sh is published alongside them — it is the documented bootstrap
 # for a host with no vk, so it has to be fetchable from the release itself. It is uploaded
 # from the checkout rather than from dist/, so unlike every other asset it is outside the
@@ -122,6 +121,14 @@ jobs:
       artifact-prefix: release
       retention-days: 1
 
+  # Only the fleet suite downloads these binaries. Publish uses the regular build.
+  next-build:
+    needs: [prepare]
+    uses: ./.github/workflows/next-build.yml
+    with:
+      artifact-prefix: release
+      retention-days: 1
+
   # Gate: the reproducibility attestation, build.sh --bootstrap-check split per binary.
   rebuild:
     needs: [build]
@@ -165,9 +172,13 @@ jobs:
   # network. E2E_BUDGET keeps the run inside timeout-minutes, so a suite that overruns
   # still prints its results table instead of being killed mid-script. Separate jobs let
   # Re-run failed jobs retry failed suites without repeating successful ones.
+  # All suites wait for next-build. Only fleet requires it to succeed.
   e2e:
     name: e2e (${{ matrix.suite }})
-    needs: [prepare, quality, build, testkit]
+    needs: [prepare, quality, build, next-build, testkit]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.quality.result == 'success' &&
+      needs.build.result == 'success' && needs.testkit.result == 'success'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
@@ -188,6 +199,18 @@ jobs:
         with:
           name: release-testkit-${{ github.sha }}
           path: testkit
+
+      - name: Require the next build
+        if: matrix.suite == 'fleet' && needs.next-build.result != 'success'
+        run: |
+          echo "::error::next-build did not succeed (${{ needs.next-build.result }})"
+          exit 1
+
+      - name: Download and assemble the next binaries
+        if: matrix.suite == 'fleet'
+        uses: ./.github/actions/next-binaries
+        with:
+          artifact-prefix: release
 
       - name: Enable KVM for the runner user
         uses: ./.github/actions/enable-kvm
@@ -219,7 +242,7 @@ jobs:
   # release. A failure after the first write leaves main advanced with no release yet;
   # every step is idempotent, so re-running this job from the Actions UI finishes it.
   publish:
-    needs: [prepare, quality, build, rebuild, testkit, e2e]
+    needs: [prepare, quality, build, next-build, rebuild, testkit, e2e]
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     # git push and gh release create need write access to the repo's refs and releases.

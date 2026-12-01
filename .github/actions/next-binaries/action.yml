@@ -1,0 +1,47 @@
+name: Next binaries
+description: Download next-build.yml's binaries into next/, assemble its vk, and point the fleet tests at them.
+
+# Run after downloading dist/. Both vk binaries embed the same kernel, firmware and
+# vk-agent. fleet-update and fleet-target use VK_NEXT for the assembled vk, and
+# fleet-update-everything uses VK_NEXT_DIR for all four binaries.
+inputs:
+  artifact-prefix:
+    description: The artifact-prefix build.yml and next-build.yml were called with.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Download the next binaries
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: ${{ inputs.artifact-prefix }}-next-*-${{ github.sha }}
+        merge-multiple: true
+        path: next
+
+    - name: Download the kernel
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.artifact-prefix }}-kernel-${{ github.sha }}
+        path: next-parts
+
+    - name: Download the firmware
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.artifact-prefix }}-firmware-${{ github.sha }}
+        path: next-parts
+
+    - name: Assemble the next vk
+      shell: bash
+      run: |
+        # Name every checksum so a missing sidecar fails the check.
+        ( cd next && sha256sum -c vk-bare.sha256 vk-hub.sha256 vk-gitlab.sha256 vk-registry.sha256 )
+        ( cd next-parts && sha256sum -c vmlinux.sha256 CLOUDHV.fd.sha256 )
+        ( cd dist && sha256sum -c vk-agent.sha256 )
+        sh assemble.sh next/vk next/vk-bare vk-agent=dist/vk-agent vmlinux=next-parts/vmlinux \
+          CLOUDHV.fd=next-parts/CLOUDHV.fd CLOUDHV_VARS.fd=next-parts/CLOUDHV_VARS.fd \
+          CLOUDHV_VARS.ms.fd=next-parts/CLOUDHV_VARS.ms.fd
+        rm next/vk-bare next/*.sha256
+        chmod +x next/vk next/vk-hub next/vk-gitlab next/vk-registry
+        next/vk --version
+        echo "VK_NEXT_DIR=$PWD/next" >> "$GITHUB_ENV"
+        echo "VK_NEXT=$PWD/next/vk" >> "$GITHUB_ENV"

@@ -1,0 +1,63 @@
+name: Next build
+
+# CI and release build X.(Y+1).0 alongside X.Y.Z from the same commit with
+# the same build.sh flags. For tests/fleet-update*-e2e.sh and tests/fleet-target-e2e.sh,
+# .github/actions/next-binaries assembles vk with the regular kernel, vk-agent and
+# firmware. Only the regular build ships.
+
+on:
+  workflow_call:
+    inputs:
+      artifact-prefix:
+        type: string
+        required: true
+      retention-days:
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  binary:
+    name: next (${{ matrix.bin }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { bin: vk, file: vk-bare }
+          - { bin: vk-hub, file: vk-hub }
+          - { bin: vk-gitlab, file: vk-gitlab }
+          - { bin: vk-registry, file: vk-registry }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the toolchain image
+        uses: ./.github/actions/build-image
+
+      # cargo updates Cargo.lock to match: build.sh does not pass --locked.
+      - name: Raise the workspace version
+        shell: bash
+        run: |
+          v=$(awk '/^\[workspace\.package\]/ { p = 1; next }
+                    /^\[/ { p = 0 }
+                    p && sub(/^version = "/, "") { sub(/".*/, ""); print; exit }' Cargo.toml)
+          up=$(echo "$v" | awk -F. '{ print $1 "." $2 + 1 ".0" }')
+          sed -i "s/^version = \"$v\"\$/version = \"$up\"/" Cargo.toml
+          [ "$(grep -c "^version = \"$up\"\$" Cargo.toml)" = 1 ] ||
+            { echo "::error::cannot raise the workspace version $v"; exit 1; }
+          echo "building $v as $up"
+
+      - name: Build ${{ matrix.bin }}
+        run: ./build.sh --docker --only=${{ matrix.bin }}
+
+      - name: Upload ${{ matrix.file }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-next-${{ matrix.bin }}-${{ github.sha }}
+          path: |
+            dist/${{ matrix.file }}
+            dist/${{ matrix.file }}.sha256
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}

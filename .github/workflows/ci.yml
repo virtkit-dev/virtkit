@@ -6,15 +6,12 @@ name: CI
 # matches branches, not tags), and release.yml's own pushes of `main` and the tag
 # are made with the workflow token, which triggers no workflow at all.
 #
-# A build job runs alongside quality, so the two take as long as the longer one, and
-# uploads the binaries as a GitHub Actions artifact (retention: 1 day). This lets you grab a
-# build from any commit without waiting for a release. Like a release, every run builds the
-# guest kernel and the UEFI firmware from its own commit, each in a job of its own beside the
-# binaries', and embeds them.
+# Quality, build and next-build run in parallel. Build embeds the kernel and UEFI
+# firmware from the same commit, each built in its own job alongside the binaries.
+# Its binaries are available as a workflow artifact for one day.
 #
-# fleet-e2e then runs the fleet's end-to-end tests (tests/fleet-*.sh) against that
-# build once quality has passed too: a hub and its nodes booted as microVMs on the runner's
-# KVM.
+# fleet-e2e waits for all three jobs, then runs tests/fleet-*.sh with a hub and nodes
+# in KVM guests. The update tests install binaries built as the next minor version.
 
 on:
   push:
@@ -37,13 +34,18 @@ jobs:
       artifact-prefix: ci
       retention-days: 1
 
+  next-build:
+    uses: ./.github/workflows/next-build.yml
+    with:
+      artifact-prefix: ci
+      retention-days: 1
+
   # The scripts also run before every release, with the rest of tests/ (release.yml).
   fleet-e2e:
-    needs: [quality, build]
+    needs: [quality, build, next-build]
     runs-on: ubuntu-26.04
-    # The suite usually finishes within 20 minutes. Several scripts reaching their
-    # 900 s limits can exhaust the job timeout before cleanup. The mixed-version
-    # test skips without protocol-v1 vk and vk-hub, the update test without VK_NEXT.
+    # Several scripts hitting their 900 s limits can exhaust the job timeout before
+    # cleanup. The mixed-version test skips without protocol-v1 vk and vk-hub.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,6 +55,11 @@ jobs:
         with:
           name: ci-binaries-${{ github.sha }}
           path: dist
+
+      - name: Download and assemble the next binaries
+        uses: ./.github/actions/next-binaries
+        with:
+          artifact-prefix: ci
 
       - name: Enable KVM for the runner user
         uses: ./.github/actions/enable-kvm

@@ -318,7 +318,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   the GitHub release; see
   [`docs/releasing.md`](docs/releasing.md)), with reusable `quality.yml` (lint + test +
   audit), `build.yml` (the kernel, the firmware and each binary in parallel jobs, then the
-  job that assembles `vk`) and `rebuild.yml`. A release is attested by rebuilding each binary
+  job that assembles `vk`), `next-build.yml` (next-minor binaries for fleet update tests)
+  and `rebuild.yml`. A release is attested by rebuilding each binary
   from scratch in a `vk` microVM and checking it matches the Docker build byte for byte (the
   per-binary form of `build.sh --bootstrap-check`).
 - **End-to-end suite** (`tests/`): `VK=./dist/vk tests/release-e2e.sh` runs it against a
