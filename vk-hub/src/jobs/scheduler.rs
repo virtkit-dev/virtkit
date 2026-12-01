@@ -84,8 +84,10 @@ pub(crate) fn reason(blocked: Option<&str>, short: Option<Short>) -> crate::hist
             Short::Jobs => Reason::Limit,
             Short::Closed => Reason::NoNode,
         },
-        (Some(LANE_NODES | LANE_EMPTY), _) => Reason::NoNode,
-        (Some(LANE_FULL | RELAY_FULL | RUNNER_FULL | PRODUCTION_HEADROOM), _) => Reason::Limit,
+        (Some(LANE_NODES | LANE_EMPTY | DELISTED), _) => Reason::NoNode,
+        (Some(LANE_FULL | RELAY_FULL | RUNNER_FULL | PRODUCTION_HEADROOM | HELD), _) => {
+            Reason::Limit
+        }
         (None | Some(LANE_SHARE | TURN_OWED | BACKOFF | PROBE_BUDGET | PROBING), _) => Reason::Turn,
         (Some(_), _) => Reason::Other,
     }
@@ -1599,10 +1601,12 @@ mod tests {
             (None, Some(Short::Closed), Reason::NoNode),
             (Some(LANE_NODES), None, Reason::NoNode),
             (Some(LANE_EMPTY), None, Reason::NoNode),
+            (Some(DELISTED), None, Reason::NoNode),
             (Some(LANE_FULL), None, Reason::Limit),
             (Some(RELAY_FULL), None, Reason::Limit),
             (Some(RUNNER_FULL), None, Reason::Limit),
             (Some(PRODUCTION_HEADROOM), None, Reason::Limit),
+            (Some(HELD), None, Reason::Limit),
             (Some(LANE_SHARE), None, Reason::Turn),
             (Some(TURN_OWED), None, Reason::Turn),
             (Some(BACKOFF), None, Reason::Turn),
@@ -1611,8 +1615,7 @@ mod tests {
             (None, None, Reason::Turn),
             // Refused by the nodes with room: asked again after a pause.
             (Some(NO_FITTING_NODE), None, Reason::Other),
-            (Some(HELD), None, Reason::Other),
-            (Some(DELISTED), None, Reason::Other),
+            (Some("lane unavailable"), None, Reason::Other),
             // A policy reason wins over what the nodes lack.
             (Some(LANE_FULL), Some(Short::Memory), Reason::Limit),
         ] {

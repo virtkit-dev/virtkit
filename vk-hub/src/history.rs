@@ -217,13 +217,13 @@ pub(crate) struct Work {
     pub(crate) request: bool,
 }
 
-/// Work waiting, by an ID of its own, why, and for how long so far; why is `None` while it is
-/// offered to a node: it waits on for what it waited for before, where it was counted then.
+/// A wait's ID, current reason and elapsed time. [`Reason::Starting`] retains the last
+/// observed lane and pools because the offer came from there.
 #[derive(Clone, Debug)]
 pub(crate) struct Waiter {
     pub(crate) id: String,
     pub(crate) work: Work,
-    pub(crate) reason: Option<Reason>,
+    pub(crate) reason: Reason,
     pub(crate) waited: Duration,
 }
 
@@ -522,35 +522,29 @@ impl History {
             let waited = millis(w.waited);
             let mut work = w.work.clone();
             let mut ended = done.contains(w.id.as_str());
-            let reason = match open.waiting.remove(&w.id) {
+            match open.waiting.remove(&w.id) {
                 Some(c) => {
                     charge(&mut open.waits, &mut open.totals, &c, now_ms, now);
                     ended |= c.ended;
-                    match w.reason {
-                        Some(reason) => reason,
-                        None => {
-                            work = c.work;
-                            c.reason
-                        }
+                    if w.reason == Reason::Starting {
+                        work = c.work;
                     }
                 }
                 None => {
-                    let reason = w.reason.unwrap_or(Reason::Other);
                     if let (Some(previous), Some(previous_at)) = (previous, previous_at) {
                         let since = now_ms.saturating_sub(waited).max(previous);
                         let since_at = now.checked_sub(w.waited).unwrap_or(now).max(previous_at);
                         let c = Counted {
                             work: w.work.clone(),
-                            reason,
+                            reason: w.reason,
                             to_ms: since,
                             at: since_at,
                             ended,
                         };
                         charge(&mut open.waits, &mut open.totals, &c, now_ms, now);
                     }
-                    reason
                 }
-            };
+            }
             if now_ms >= floor {
                 let kind = kind(&mut open.waits, minute, &work);
                 kind.longest_ms = kind.longest_ms.max(waited);
@@ -572,7 +566,7 @@ impl History {
             }
             let c = Counted {
                 work,
-                reason,
+                reason: w.reason,
                 to_ms: now_ms,
                 at: now,
                 ended,

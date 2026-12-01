@@ -4724,8 +4724,8 @@ fn waiting(
     let mut out = Vec::new();
     for (id, t) in &state.tickets {
         let reason = match t.phase {
-            TicketPhase::Waiting => Some(scheduler::reason(t.blocked, t.short)),
-            TicketPhase::Offering { .. } => None,
+            TicketPhase::Waiting => scheduler::reason(t.blocked, t.short),
+            TicketPhase::Offering { .. } => crate::history::Reason::Starting,
             _ => continue,
         };
         out.push(crate::history::Waiter {
@@ -4737,10 +4737,8 @@ fn waiting(
     }
     for (id, j) in &state.jobs {
         let reason = match j.row.state {
-            JobState::Queued if j.row.cancel.is_none() => {
-                Some(scheduler::reason(j.blocked, j.short))
-            }
-            JobState::Starting => None,
+            JobState::Queued if j.row.cancel.is_none() => scheduler::reason(j.blocked, j.short),
+            JobState::Starting => crate::history::Reason::Starting,
             _ => continue,
         };
         out.push(crate::history::Waiter {

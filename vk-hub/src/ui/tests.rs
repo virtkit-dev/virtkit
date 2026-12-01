@@ -3519,9 +3519,9 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
                 ..Bucket::default()
             }
         };
-        // Each of the last ten minutes holds a job-minute of memory waits in pool big, two
-        // placements after 25 s, and half a job-minute waiting for a turn with no pool named;
-        // the last also a timeout.
+        // Each of the last ten minutes: 60 job-seconds waiting for memory and 90 starting in
+        // pool big, two placements after 25 s, and 30 job-seconds waiting for a turn with no
+        // named pool. The last minute includes a timeout. Runner 43 records Starting and Other.
         let mut waits = crate::history::Waits::default();
         if m >= to - 10 {
             let big = waits.entry(
@@ -3530,6 +3530,7 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
                 &["big".to_string()],
             );
             big.jobs.ms[Reason::Memory as usize] = 60_000;
+            big.jobs.ms[Reason::Starting as usize] = 90_000;
             big.jobs.ended(25_000, true);
             big.jobs.ended(25_000, true);
             if m == to - 1 {
@@ -3537,6 +3538,9 @@ async fn utilization_hub() -> (SocketAddr, Arc<Hub>, [String; 2], String) {
             }
             let any = waits.entry("default", crate::history::Scope::Any, &[]);
             any.jobs.ms[Reason::Turn as usize] = 30_000;
+            let started = waits.entry("runner/gl/43", crate::history::Scope::Any, &[]);
+            started.jobs.ms[Reason::Starting as usize] = 5_000;
+            started.jobs.ms[Reason::Other as usize] = 5_000;
         }
         let batch = Batch {
             minute: m,
@@ -3594,7 +3598,7 @@ async fn the_dashboard_shows_waiting_work_before_any_usage() {
             pools: Vec::new(),
             request: false,
         },
-        reason: Some(crate::history::waits::Reason::Memory),
+        reason: crate::history::waits::Reason::Memory,
         waited: Duration::from_secs(90),
     };
     (hub.history.as_ref().unwrap()).waiting(
@@ -4090,9 +4094,11 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
         "Mean wait</span> <b>",
         "<h3>Placement waits by lane</h3>",
         "<td>21 jobs · mean 7 min 32 s · max 2 h 30 min</td>\
-         <td><a href=\"/lanes#live\">Memory</a> · 100 %</td>\
+         <td><a href=\"/lanes#live\">Memory</a> · 40 %</td>\
          <td class=\"num\">1</td><td>None ended</td></tr>",
         "<tr><td>Other API keys</td><td>None ended</td>",
+        // Neither Starting nor Other identifies a blocker.
+        "<tr><td>Runner 43</td><td>None ended</td><td><span title=\"No recorded blocker\">–</span></td>",
     ] {
         assert!(day.body.contains(want), "{want}: {}", day.body);
     }
@@ -4181,7 +4187,7 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
             pools: vec![pool.to_string()],
             request,
         },
-        reason: Some(crate::history::waits::Reason::Memory),
+        reason: crate::history::waits::Reason::Memory,
         waited: std::time::Duration::from_secs(secs),
     };
     hub.history.as_ref().unwrap().waiting(

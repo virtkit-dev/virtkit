@@ -15,19 +15,21 @@ pub(crate) enum Reason {
     Memory,
     Cpus,
     Disk,
-    /// No node it may use takes placed work now, or work this large.
+    /// No eligible node accepts work now or can fit this work, or the lane no longer allows it.
     NoNode,
-    /// Its lane, relay, runner or the nodes held their most work, or the room left is kept
-    /// for production.
+    /// A lane, relay, runner or node reached its job limit, the remaining capacity is reserved
+    /// for production, or the capacity policy awaits activation.
     Limit,
     /// Other work went first, or its runner waits for its turn to ask.
     Turn,
     Other,
+    /// Offered to a node, or starting on one.
+    Starting,
 }
 
 impl Reason {
-    /// In the order rows hold them.
-    pub(crate) const ALL: [Reason; 7] = [
+    /// Storage order. [`Reason::Starting`] has its own extension.
+    pub(crate) const ALL: [Reason; 8] = [
         Reason::Memory,
         Reason::Cpus,
         Reason::Disk,
@@ -35,9 +37,15 @@ impl Reason {
         Reason::Limit,
         Reason::Turn,
         Reason::Other,
+        Reason::Starting,
     ];
 
-    /// How a chart's legend names it.
+    /// Whether this reason identifies a placement blocker.
+    pub(crate) fn blocks(self) -> bool {
+        !matches!(self, Reason::Other | Reason::Starting)
+    }
+
+    /// How the lane table names it.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Reason::Memory => "Memory",
@@ -47,6 +55,7 @@ impl Reason {
             Reason::Limit => "Job limits",
             Reason::Turn => "Waiting its turn",
             Reason::Other => "Other",
+            Reason::Starting => "Starting",
         }
     }
 }
@@ -291,7 +300,7 @@ const VERSION: u8 = 1;
 
 #[cfg(test)]
 thread_local! {
-    /// Write rows without the [`ENDED`] extension.
+    /// Write rows without extensions.
     static LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -308,6 +317,13 @@ pub(crate) fn as_0_122<T>(f: impl FnOnce() -> T) -> T {
 /// [`Kind::longest_ended_ms`]. Older hubs stop after the lanes, so appending the extension
 /// preserves the row version and lane encoding.
 const ENDED: u64 = 1;
+
+/// Starting milliseconds per work kind. Base lanes include them in [`Reason::Other`] for
+/// older hubs.
+const STARTING: u64 = 2;
+
+/// Number of reasons stored in the base lanes.
+const IN_LANES: usize = Reason::Starting as usize;
 
 impl Waits {
     /// The row these waits are stored as: a version byte, then LEB128 integers, a string or
@@ -330,8 +346,11 @@ impl Waits {
                 w.str(p);
             }
             for k in [&l.kinds.jobs, &l.kinds.requests] {
-                w.int(k.ms.len() as u64);
-                w.ints(&k.ms);
+                let mut ms = k.ms;
+                ms[Reason::Other as usize] =
+                    ms[Reason::Other as usize].saturating_add(ms[Reason::Starting as usize]);
+                w.int(IN_LANES as u64);
+                w.ints(&ms[..IN_LANES]);
                 w.ints(&[k.placed, k.timed_out, k.longest_ms]);
                 w.int(k.waited.len() as u64);
                 w.ints(&k.waited);
@@ -343,14 +362,18 @@ impl Waits {
             return w.0;
         }
         let mut ended = Writer(Vec::new());
+        let mut starting = Writer(Vec::new());
         for l in &self.lanes {
             for k in [&l.kinds.jobs, &l.kinds.requests] {
                 ended.ints(&[k.exact, k.exact_ms, k.longest_ended_ms]);
+                starting.int(k.ms[Reason::Starting as usize]);
             }
         }
-        w.int(ENDED);
-        w.int(ended.0.len() as u64);
-        w.0.extend_from_slice(&ended.0);
+        for (tag, body) in [(ENDED, ended), (STARTING, starting)] {
+            w.int(tag);
+            w.int(body.0.len() as u64);
+            w.0.extend_from_slice(&body.0);
+        }
         w.0
     }
 
@@ -384,7 +407,7 @@ impl Waits {
             let mut kinds = Kinds::default();
             for k in [&mut kinds.jobs, &mut kinds.requests] {
                 // Fewer than this reader knows read as none of the rest.
-                list(&mut r, &mut k.ms)?;
+                list(&mut r, &mut k.ms[..IN_LANES])?;
                 [k.placed, k.timed_out, k.longest_ms] = r.ints()?;
                 list(&mut r, &mut k.waited)?;
             }
@@ -395,31 +418,44 @@ impl Waits {
                 kinds,
             });
         }
-        // Keep the base lanes and discard all exact durations if an extension fails to decode.
-        if waits.extend(r).is_none() {
-            for l in &mut waits.lanes {
-                for k in [&mut l.kinds.jobs, &mut l.kinds.requests] {
-                    (k.exact, k.exact_ms, k.longest_ended_ms) = (0, 0, 0);
-                }
-            }
-        }
+        // Keep the base lanes and any extensions already decoded.
+        let _ = waits.extend(r);
         Some(waits)
     }
 
+    /// Apply a known extension when all expected values decode. Stop if its tag, length,
+    /// or declared body cannot be read.
     fn extend(&mut self, mut r: Reader<'_>) -> Option<()> {
+        let n = self.lanes.len() * 2;
         while !r.0.is_empty() {
             let tag = r.int()?;
             let len = usize::try_from(r.count()?).ok()?;
-            let (body, rest) = r.0.split_at(len);
+            let (body, rest) = r.0.split_at_checked(len)?;
             r.0 = rest;
-            if tag != ENDED {
-                continue;
-            }
             let mut e = Reader(body);
-            for l in &mut self.lanes {
-                for k in [&mut l.kinds.jobs, &mut l.kinds.requests] {
-                    [k.exact, k.exact_ms, k.longest_ended_ms] = e.ints()?;
+            let kinds =
+                (self.lanes.iter_mut()).flat_map(|l| [&mut l.kinds.jobs, &mut l.kinds.requests]);
+            match tag {
+                ENDED => {
+                    let Some(ended) = (0..n).map(|_| e.ints()).collect::<Option<Vec<_>>>() else {
+                        continue;
+                    };
+                    for (k, [exact, ms, longest]) in kinds.zip(ended) {
+                        (k.exact, k.exact_ms, k.longest_ended_ms) = (exact, ms, longest);
+                    }
                 }
+                STARTING => {
+                    let Some(starting) = (0..n).map(|_| e.int()).collect::<Option<Vec<_>>>() else {
+                        continue;
+                    };
+                    for (k, ms) in kinds.zip(starting) {
+                        let other = &mut k.ms[Reason::Other as usize];
+                        let ms = ms.min(*other);
+                        *other -= ms;
+                        k.ms[Reason::Starting as usize] = ms;
+                    }
+                }
+                _ => {}
             }
         }
         Some(())
@@ -447,19 +483,21 @@ mod tests {
     fn waits_round_trip_their_row() {
         let mut w = Waits::default();
         let k = w.entry("runner/gl/42", Scope::Pools, &["ci".to_string()]);
-        k.jobs.ms = [1, 2, 3, 4, 5, 6, 7];
+        k.jobs.ms = [1, 2, 3, 4, 5, 6, 7, 8];
         k.jobs.ended(61_000, true);
         k.requests.ended(9_000_000, false);
         w.entry("default", Scope::Any, &[]).requests.ms[5] = 60_000;
         w.entry("default", Scope::Nothing, &[]).jobs.ms[3] = 1;
         assert_eq!(Waits::decode(&w.encode()), Some(w.clone()));
         assert_eq!(Waits::decode(&[2]), None);
-        // Truncated lanes invalidate the row. A truncated extension still leaves usable lanes.
+        // Truncated lanes invalidate the row. A truncated extension preserves earlier ones.
         let old = as_0_122(|| w.encode());
         assert_eq!(Waits::decode(&old[..old.len() - 1]), None);
         let row = w.encode();
         let cut = Waits::decode(&row[..row.len() - 1]).unwrap();
-        assert_eq!(cut, Waits::decode(&old).unwrap());
+        let jobs = &cut.lanes[0].kinds.jobs;
+        assert_eq!(jobs.ended_ms(), Some((61_000.0, 61_000)));
+        assert_eq!(jobs.ms[Reason::Other as usize..], [15, 0]);
     }
 
     /// The legacy row is the prefix older hubs read. It contains no exact durations.
@@ -491,7 +529,7 @@ mod tests {
             (jobs.ended_count(), jobs.exact, jobs.ended_ms()),
             (4, 2, None)
         );
-        // Skip unknown tags. If an extension fails to decode, keep only the base lanes.
+        // Skip unknown tags and malformed extension payloads.
         let mut unknown = old.clone();
         unknown.extend_from_slice(&[9, 2, 0xff, 0xff]);
         unknown.extend_from_slice(&row[old.len()..]);
@@ -499,6 +537,47 @@ mod tests {
         let mut bad = old.clone();
         bad.extend_from_slice(&[ENDED as u8, 1, 0xff]);
         assert_eq!(Waits::decode(&bad), Some(read));
+    }
+
+    /// A 0.125.1 hub's row, as its encoder wrote it: one lane's jobs waited 1 s for memory
+    /// and 6 s for other reasons and one was placed after 6 s; its requests waited 2 s for
+    /// their turn and one timed out after 130 s.
+    const ROW_0_125: [u8; 79] = [
+        1, 1, 1, 7, 100, 101, 102, 97, 117, 108, 116, 0, 0, 7, 232, 7, 0, 0, 0, 0, 0, 240, 46, 1,
+        0, 240, 46, 11, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 208, 15, 0, 0, 1, 208,
+        247, 7, 11, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 12, 1, 240, 46, 240, 46, 1, 208, 247, 7,
+        208, 247, 7,
+    ];
+
+    /// Older hubs count startup time as Other. Their rows decode with zero Starting time.
+    #[test]
+    fn time_starting_reads_as_other_time_on_hubs_that_predate_it() {
+        let old = Waits::decode(&ROW_0_125).unwrap();
+        let (jobs, requests) = (&old.lanes[0].kinds.jobs, &old.lanes[0].kinds.requests);
+        let class = |k: &Kind, r: Reason| k.ms[r as usize];
+        assert_eq!(old.lanes[0].lane.as_deref(), Some("default"));
+        assert_eq!(
+            (class(jobs, Reason::Memory), class(jobs, Reason::Other)),
+            (1_000, 6_000)
+        );
+        assert_eq!(class(jobs, Reason::Starting), 0);
+        assert_eq!((jobs.placed, jobs.ended_ms()), (1, Some((6_000.0, 6_000))));
+        assert_eq!(class(requests, Reason::Turn), 2_000);
+        let ended = (requests.timed_out, requests.ended_ms());
+        assert_eq!(ended, (1, Some((130_000.0, 130_000))));
+        // Moving 5 s from Other to Starting preserves the old row as a prefix.
+        let mut w = old.clone();
+        let jobs = &mut w.lanes[0].kinds.jobs;
+        jobs.ms[Reason::Other as usize] = 1_000;
+        jobs.ms[Reason::Starting as usize] = 5_000;
+        let row = w.encode();
+        assert!(row.starts_with(&ROW_0_125) && row.len() > ROW_0_125.len());
+        assert_eq!(Waits::decode(&row), Some(w));
+        // A cut or damaged extension leaves the row as a 0.125.1 hub wrote it.
+        assert_eq!(Waits::decode(&row[..row.len() - 1]), Some(old.clone()));
+        let mut bad = ROW_0_125.to_vec();
+        bad.extend_from_slice(&[STARTING as u8, 1, 0xff]);
+        assert_eq!(Waits::decode(&bad), Some(old));
     }
 
     #[test]

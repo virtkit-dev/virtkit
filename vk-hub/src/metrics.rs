@@ -1100,6 +1100,7 @@ fn reason(reason: Reason) -> &'static str {
         Reason::Limit => "limit",
         Reason::Turn => "turn",
         Reason::Other => "other",
+        Reason::Starting => "starting",
     }
 }
 

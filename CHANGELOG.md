@@ -6,6 +6,10 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- Placement waits now show *Starting* for work offered to a node or starting there.
+  *No eligible node* includes jobs their lane no longer allows. *Job limits* includes
+  work awaiting capacity policy activation. *Placement waits by lane* shows what held
+  jobs back longest.
 - Hover, tap or focus a dashboard chart to see its legend over the plot. Select *Legends*
   in the toolbar to keep all legends visible. The browser remembers your choice.
 

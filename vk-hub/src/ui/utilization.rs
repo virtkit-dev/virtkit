@@ -1101,9 +1101,9 @@ fn wait_charts(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Opti
     }
 }
 
-/// The lanes whose queued jobs or runner requests waited, most waited first, each named as
-/// the *Lanes* page names it, leading an operator to its form there, with why its jobs waited
-/// most leading to the page's live view.
+/// The lanes whose queued jobs or runner requests waited, most timed-out jobs first, then by
+/// longest and total job wait, each named as on the *Lanes* page. Operators can follow lane
+/// names to their forms. The longest recorded job blocker links to the live view.
 fn lanes(h: &mut Html, v: &View, fleet: &Fleet) {
     let mut rows: Vec<_> = (fleet.lanes.iter())
         .filter(|(_, k)| {
@@ -1127,7 +1127,7 @@ fn lanes(h: &mut Html, v: &View, fleet: &Fleet) {
     h.raw("<h3>Placement waits by lane</h3>")
         .raw("<p class=\"sub\">Most job timeouts first, then the longest recorded job wait.</p>")
         .raw("<table class=\"grid\"><thead><tr><th>Lane</th>")
-        .raw("<th>Jobs that waited</th><th>Main reason by waiting time</th>")
+        .raw("<th>Jobs that waited</th><th title=\"Share of all job wait time\">Main blocker</th>")
         .raw("<th class=\"num\">Timed out</th>")
         .raw("<th>Runner requests that waited</th></tr></thead><tbody>");
     for (lane, k) in rows {
@@ -1155,7 +1155,7 @@ fn lanes(h: &mut Html, v: &View, fleet: &Fleet) {
             }
         }
         let most = (Reason::ALL.into_iter().zip(k.jobs.ms))
-            .filter(|(_, ms)| *ms > 0)
+            .filter(|(r, ms)| r.blocks() && *ms > 0)
             .max_by_key(|(_, ms)| *ms);
         let none = || "None ended".to_string();
         h.raw("</td><td>")
@@ -1172,7 +1172,7 @@ fn lanes(h: &mut Html, v: &View, fleet: &Fleet) {
                     .text(super::usage::percent_text(share));
             }
             None => {
-                h.raw("–");
+                h.raw("<span title=\"No recorded blocker\">–</span>");
             }
         }
         h.raw("</td><td class=\"num\">")

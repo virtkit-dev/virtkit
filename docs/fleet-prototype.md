@@ -1544,9 +1544,10 @@ the Fleet *Dashboard* counts them, by `lane`, `scope` (`any`, `pools`, `none` or
 `pools` (comma-separated) and `work` (`job` or `request`). The first 32 combinations of lane,
 scope and pools keep series of their own; later ones share `lane="other"`:
 `vk_placement_wait_seconds_total{reason}` (`memory`, `vcpus`, `disk`, `no_node`, `limit`, `turn`,
-`other`), `vk_placement_waits_ended_total{outcome}` (`placed` or `timed_out`) and the histogram
-`vk_placement_wait_duration_seconds` of the waits that ended, with the *Dashboard*'s
-classes as buckets. A hub without a usage history has none. Job sizing is not exported: its
+`starting` once offered to a node, or `other`), `vk_placement_waits_ended_total{outcome}`
+(`placed` or `timed_out`) and `vk_placement_wait_duration_seconds`, a histogram of completed
+waits with the *Dashboard*'s classes as buckets. Only hubs with usage history export these
+metrics. Job sizing is not exported because its
 classes, a project's job on a GitLab, are unbounded.
 
 Registries, GitLab relays and the hub's own host give the same host series under `vk_host_*`,
@@ -2147,8 +2148,10 @@ completed waits to see its details. For partial coverage, the tooltip gives the 
 of recorded durations and the total. If all durations are missing, it says so.
 
 *Placement waits by lane* lists lanes by job timeouts, then by longest known completed job wait.
-It shows jobs and runner requests that finished waiting, job timeouts, and the leading reason by
-job waiting time. The reason links to the live *Lanes* view. Lane names match that page and
+It shows jobs and runner requests that finished waiting, job timeouts, and the blocker that
+accounted for the most job wait time, such as memory or a job limit. Its percentage includes
+all job wait time in the denominator. Starting and unknown waits cannot be the main blocker.
+A dash means none was recorded. The blocker links to the live *Lanes* view. Lane names match that page and
 link to the lane form for operators.
 
 Each pool counts waits whose history entry names it. A wait can count in several pools. The
@@ -2156,9 +2159,9 @@ fleet counts all waits, including work with no named pool. After each placement 
 records waits in `usage.db` by lane and placement scope. It keeps up to 32 entries per period
 and combines the rest under *Other lanes* without pool attribution. After the lane records,
 it stores the count, total duration and longest duration of waits with known lengths for jobs
-and requests in each entry. Older hubs back to 0.122 can read the lane records. Waits they
-record or roll up retain their counts. When any durations are missing, the dashboard shows
-how many are known.
+and requests in each entry, then the time work spent starting on a node. Older hubs back to
+0.122 can read the lane records, with that time as other time. Waits they record or roll up
+retain their counts. When any durations are missing, the dashboard shows how many are known.
 
 Operators also issue enrollment tokens from the nodes page, like `vk-hub token create`,
 valid for an hour, ten minutes, a day or seven days. A plain POST to `/tokens` uses the same

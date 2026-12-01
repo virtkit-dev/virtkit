@@ -1573,8 +1573,8 @@ fn a_job_waiting_three_minutes_waits_a_minute_in_each() {
         base,
         T0,
         &[
-            waiter("old", &old, Some(Reason::Turn), 600_000),
-            waiter("job", &job, Some(Reason::Memory), 0),
+            waiter("old", &old, Reason::Turn, 600_000),
+            waiter("job", &job, Reason::Memory, 0),
         ],
         &[],
     );
@@ -1591,10 +1591,13 @@ fn a_job_waiting_three_minutes_waits_a_minute_in_each() {
             } else {
                 Reason::Cpus
             };
-            waiting.push(waiter("job", &job, Some(reason), at));
+            waiting.push(waiter("job", &job, reason, at));
         }
-        let offered = (at < 150_000).then_some(Reason::Limit);
-        waiting.push(waiter("request", &request, offered, at));
+        let reason = match at < 150_000 {
+            true => Reason::Limit,
+            false => Reason::Starting,
+        };
+        waiting.push(waiter("request", &request, reason, at));
         let end = |id: &str, placed, ms| Ended {
             id: id.to_string(),
             work: None,
@@ -1623,17 +1626,19 @@ fn a_job_waiting_three_minutes_waits_a_minute_in_each() {
         .map(|(m, _, w)| {
             let k = of(w, "runner/gl/42").jobs;
             let r = of(w, "default").requests;
-            (*m, k.ms[0], k.ms[1], r.ms[4])
+            let starting = r.ms[Reason::Starting as usize];
+            (*m, k.ms[0], k.ms[1], r.ms[4], starting)
         })
         .collect();
-    // Each count's time goes to why the work waited as of the one before.
+    // Each interval counts toward the previous sample's reason. The request starts accruing
+    // Starting time at the offer.
     assert_eq!(
         minutes,
         [
-            (0, 60_000, 0, 60_000),
-            (1, 45_000, 15_000, 60_000),
-            (2, 0, 60_000, 60_000),
-            (3, 0, 0, 2_000),
+            (0, 60_000, 0, 60_000, 0),
+            (1, 45_000, 15_000, 60_000, 0),
+            (2, 0, 60_000, 34_000, 26_000),
+            (3, 0, 0, 0, 2_000),
         ]
     );
     // Its pools are kept with it; its wait ended once, in the minute it was counted.
@@ -1651,6 +1656,51 @@ fn a_job_waiting_three_minutes_waits_a_minute_in_each() {
     assert_eq!(of(&read[3].2, "default").requests.ended_count(), 0);
     let old = of(&read[0].2, "key/old").jobs;
     assert_eq!((old.ms[5], old.longest_ms), (7_000, 600_000));
+}
+
+#[test]
+fn work_offered_stays_counted_where_it_waited_when_its_lane_moves() {
+    let (history, batches) = history(8);
+    let before = work("default", &["a"], false);
+    let after = work("default", &["b"], false);
+    let waiter = |work: &Work, reason, waited_ms| Waiter {
+        id: "job".to_string(),
+        work: work.clone(),
+        reason,
+        waited: Duration::from_millis(waited_ms),
+    };
+    // Counted every 7 s: lacking memory in pool a, offered to a node of it from 21 s on, its
+    // lane moved to pool b from 28 s on, and placed at 40 s, counted at 42 s.
+    let base = Instant::now();
+    for n in 0..=6u64 {
+        let at = n * 7_000;
+        let waiting = match at {
+            0..21_000 => vec![waiter(&before, Reason::Memory, at)],
+            21_000 => vec![waiter(&before, Reason::Starting, at)],
+            28_000..42_000 => vec![waiter(&after, Reason::Starting, at)],
+            _ => vec![],
+        };
+        let ended = match at {
+            42_000 => vec![Ended {
+                id: "job".to_string(),
+                work: None,
+                placed: true,
+                waited: Duration::from_millis(40_000),
+                at: base + Duration::from_millis(40_000),
+            }],
+            _ => vec![],
+        };
+        history.waiting(base + Duration::from_millis(at), T0 + at, &waiting, &ended);
+    }
+    history.close(T0 + MINUTE_MS + GRACE.as_millis() as u64, GRACE);
+    drain(&history, &batches);
+    let read = waits_of(history.store(), &MINUTES, 0, 1);
+    let lanes = &read[0].2.lanes;
+    assert!(lanes.iter().all(|l| l.pools != ["b"]), "{lanes:?}");
+    let jobs = &lanes.iter().find(|l| l.pools == ["a"]).unwrap().kinds.jobs;
+    let ms = |r: Reason| jobs.ms[r as usize];
+    assert_eq!((ms(Reason::Memory), ms(Reason::Starting)), (21_000, 19_000));
+    assert_eq!((jobs.placed, jobs.longest_ms), (1, 40_000));
 }
 
 #[test]
@@ -1672,7 +1722,7 @@ fn the_waits_since_start_only_grow_and_sum_the_minutes() {
                 let waiter = Waiter {
                     id: "job".to_string(),
                     work: job.clone(),
-                    reason: Some(reason),
+                    reason,
                     waited: Duration::from_millis(at),
                 };
                 (vec![waiter], vec![])
@@ -1728,7 +1778,7 @@ fn the_waits_since_start_go_by_the_monotonic_clock() {
     let waiter = Waiter {
         id: "job".to_string(),
         work: job.clone(),
-        reason: Some(Reason::Memory),
+        reason: Reason::Memory,
         waited: Duration::ZERO,
     };
     let base = Instant::now();
@@ -1749,7 +1799,7 @@ fn the_queues_count_each_pool_s_waiting_work_and_age_its_oldest() {
     let waiter = |id: &str, pools: &[&str], request: bool, secs: u64| Waiter {
         id: id.to_string(),
         work: work("default", pools, request),
-        reason: Some(Reason::Memory),
+        reason: Reason::Memory,
         waited: Duration::from_secs(secs),
     };
     let base = Instant::now();
@@ -1801,7 +1851,7 @@ fn the_waits_since_start_count_a_long_gap_whole() {
     let waiter = |waited_ms| Waiter {
         id: "job".to_string(),
         work: job.clone(),
-        reason: Some(Reason::Memory),
+        reason: Reason::Memory,
         waited: Duration::from_millis(waited_ms),
     };
     let base = Instant::now();
@@ -1886,7 +1936,7 @@ fn a_wall_clock_going_back_counts_no_time_twice_and_loses_no_end() {
     let waiter = |waited_ms| Waiter {
         id: "job".to_string(),
         work: job.clone(),
-        reason: Some(Reason::Memory),
+        reason: Reason::Memory,
         waited: Duration::from_millis(waited_ms),
     };
     let base = Instant::now();
