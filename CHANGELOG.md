@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.125.2] - 2026-12-01
+
 ### Changed
 
 - Placement waits now show *Starting* for work offered to a node or starting there.
@@ -6350,7 +6352,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.125.1...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.125.2...HEAD
+[0.125.2]: https://github.com/virtkit-dev/virtkit/compare/v0.125.1...v0.125.2
 [0.125.1]: https://github.com/virtkit-dev/virtkit/compare/v0.125.0...v0.125.1
 [0.125.0]: https://github.com/virtkit-dev/virtkit/compare/v0.124.0...v0.125.0
 [0.124.0]: https://github.com/virtkit-dev/virtkit/compare/v0.123.0...v0.124.0
