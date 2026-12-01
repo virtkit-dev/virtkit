@@ -192,11 +192,9 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
 
-        let mut buf = vec![0u8; namelen];
+        let buf = Body::read(&mut r, namelen)?;
 
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
-
-        let name = bytes_to_cstr(buf.as_ref())?;
+        let name = bytes_to_cstr(&buf)?;
         if let Err(e) = entry_name(name) {
             return reply_error(e, in_header.unique, w);
         }
@@ -302,9 +300,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let len = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; len];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = Body::read(&mut r, len)?;
 
         let mut components = buf.split_inclusive(|c| *c == b'\0');
 
@@ -313,7 +309,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
+        let extensions = get_extensions(options, name.len() + linkname.len(), &buf)?;
 
         // The target is the link's contents, not a name in this directory: it is never
         // resolved here, so it is not a component and is not checked as one.
@@ -346,15 +342,13 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(size_of::<MknodIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; remaining_len];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = Body::read(&mut r, remaining_len)?;
         let mut components = buf.split_inclusive(|c| *c == b'\0');
         let name = components.next().ok_or(Error::MissingParameter)?;
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+        let extensions = get_extensions(options, name.len(), &buf)?;
 
         let name = bytes_to_cstr(name)?;
         if let Err(e) = entry_name(name) {
@@ -385,15 +379,13 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(size_of::<MkdirIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; remaining_len];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = Body::read(&mut r, remaining_len)?;
         let mut components = buf.split_inclusive(|c| *c == b'\0');
         let name = components.next().ok_or(Error::MissingParameter)?;
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+        let extensions = get_extensions(options, name.len(), &buf)?;
 
         let name = bytes_to_cstr(name)?;
         if let Err(e) = entry_name(name) {
@@ -420,9 +412,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut name = vec![0; namelen];
-
-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = Body::read(&mut r, namelen)?;
 
         let name = bytes_to_cstr(&name)?;
         if let Err(e) = entry_name(name) {
@@ -441,9 +431,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut name = vec![0; namelen];
-
-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = Body::read(&mut r, namelen)?;
 
         let name = bytes_to_cstr(&name)?;
         if let Err(e) = entry_name(name) {
@@ -471,9 +459,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(msg_size))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; buflen];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = Body::read(&mut r, buflen)?;
 
         // We want to include the '\0' byte in the first slice.
         let split_pos = buf
@@ -523,9 +509,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(size_of::<LinkIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut name = vec![0; namelen];
-
-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = Body::read(&mut r, namelen)?;
 
         let name = bytes_to_cstr(&name)?;
         if let Err(e) = entry_name(name) {
@@ -745,9 +729,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(size_of::<SetxattrIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; len];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = Body::read(&mut r, len)?;
 
         // We want to include the '\0' byte in the first slice.
         let split_pos = buf
@@ -781,9 +763,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(size_of::<GetxattrIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut name = vec![0; namelen];
-
-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = Body::read(&mut r, namelen)?;
 
         if size > MAX_BUFFER_SIZE {
             return reply_error(
@@ -845,9 +825,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
 
-        let mut buf = vec![0; namelen];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = Body::read(&mut r, namelen)?;
 
         let name = bytes_to_cstr(&buf)?;
 
@@ -1179,15 +1157,13 @@ impl<F: FileSystem + Sync> Server<F> {
             .and_then(|l| l.checked_sub(size_of::<CreateIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
 
-        let mut buf = vec![0; namelen];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = Body::read(&mut r, namelen)?;
         let mut components = buf.split_inclusive(|c| *c == b'\0');
         let name = components.next().ok_or(Error::MissingParameter)?;
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+        let extensions = get_extensions(options, name.len(), &buf)?;
 
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
@@ -1564,6 +1540,51 @@ fn entry_name(name: &CStr) -> io::Result<()> {
         return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
     }
     Ok(())
+}
+
+/// The bytes of a request after its fixed part. They are mostly names, so the worker's
+/// stack holds up to 512 of them.
+struct Body {
+    inline: [u8; 512],
+    heap: Vec<u8>,
+    len: usize,
+}
+
+impl Body {
+    fn read(r: &mut Reader, len: usize) -> Result<Body> {
+        let mut body = Body {
+            inline: [0; 512],
+            heap: Vec::new(),
+            len,
+        };
+        if len > body.inline.len() {
+            body.heap = vec![0; len];
+        }
+        r.read_exact(&mut body).map_err(Error::DecodeMessage)?;
+        Ok(body)
+    }
+}
+
+impl std::ops::Deref for Body {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        if self.heap.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+}
+
+impl std::ops::DerefMut for Body {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.heap.is_empty() {
+            &mut self.inline[..self.len]
+        } else {
+            &mut self.heap
+        }
+    }
 }
 
 fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {

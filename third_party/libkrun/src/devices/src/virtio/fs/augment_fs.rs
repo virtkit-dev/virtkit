@@ -52,7 +52,8 @@ pub struct AugmentFs<T> {
     inner: T,
     /// Maps (parent_inode, name) → child inode number. One-shot entries
     /// are removed on first lookup so the file can only be opened once.
-    name_to_inode: RwLock<HashMap<(Inode, CString), Inode>>,
+    /// Keyed by parent first, so a lookup borrows the name it is given.
+    name_to_inode: RwLock<HashMap<Inode, HashMap<CString, Inode>>>,
     /// Maps virtual inode number → (mode, inode data). One-shot entries are
     /// removed from this map on release.
     inodes: RwLock<HashMap<Inode, VirtualEntry<'static>>>,
@@ -91,12 +92,15 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
         parent: Inode,
         entries: Vec<VirtualDirEntry<'static>>,
         inode_alloc: &InodeAllocator,
-        name_to_inode: &mut HashMap<(Inode, CString), Inode>,
+        name_to_inode: &mut HashMap<Inode, HashMap<CString, Inode>>,
         inodes: &mut HashMap<Inode, VirtualEntry<'static>>,
     ) {
         for entry in entries {
             let ino = inode_alloc.next();
-            name_to_inode.insert((parent, entry.name), ino);
+            name_to_inode
+                .entry(parent)
+                .or_default()
+                .insert(entry.name, ino);
 
             // Recurse into directory children before moving the node.
             if let VirtualEntryContent::Dir { children } = entry.entry.content {
@@ -158,8 +162,13 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        let key = (parent, CString::from(name));
-        let inode = self.name_to_inode.read().unwrap().get(&key).copied();
+        let inode = self
+            .name_to_inode
+            .read()
+            .unwrap()
+            .get(&parent)
+            .and_then(|names| names.get(name))
+            .copied();
         if let Some(inode) = inode {
             let inodes = self.inodes.read().unwrap();
             if let Some(vnode) = inodes.get(&inode) {
@@ -168,7 +177,9 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
 
                 if one_shot {
                     drop(inodes);
-                    self.name_to_inode.write().unwrap().remove(&key);
+                    if let Some(names) = self.name_to_inode.write().unwrap().get_mut(&parent) {
+                        names.remove(name);
+                    }
                 }
 
                 return Ok(Entry {
@@ -265,8 +276,13 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
-        let key = (parent, CString::from(name));
-        if self.name_to_inode.read().unwrap().contains_key(&key) {
+        let virtual_name = self
+            .name_to_inode
+            .read()
+            .unwrap()
+            .get(&parent)
+            .is_some_and(|names| names.contains_key(name));
+        if virtual_name {
             return Err(linux_errno::eexist());
         }
         self.inner.mkdir(ctx, parent, name, mode, umask, extensions)

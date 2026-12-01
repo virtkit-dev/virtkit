@@ -80,6 +80,24 @@ impl Drop for InodeData {
     }
 }
 
+/// A descriptor's name under `/proc/self/fd`, held on the stack.
+struct FdName([u8; 12]);
+
+impl FdName {
+    fn new(fd: RawFd) -> FdName {
+        use std::io::Write as _;
+
+        let mut name = [0; 12];
+        // A descriptor has at most ten digits, so the last byte stays NUL.
+        write!(&mut name[..11], "{fd}").expect("a descriptor fits in eleven bytes");
+        FdName(name)
+    }
+
+    fn as_ptr(&self) -> *const libc::c_char {
+        self.0.as_ptr().cast()
+    }
+}
+
 struct HandleData {
     inode: Inode,
     file: RwLock<File>,
@@ -631,8 +649,7 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let pathname = CString::new(format!("{}", data.file.as_raw_fd()))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let pathname = FdName::new(data.file.as_raw_fd());
 
         // When writeback caching is enabled, the kernel may send read requests even if the
         // userspace program opened the file write-only. So we need to ensure that we have opened
@@ -1548,7 +1565,7 @@ impl FileSystem for PassthroughFs {
 
         enum Data {
             Handle(RawFd),
-            ProcPath(CString),
+            ProcPath(FdName),
         }
 
         // If we have a handle then use it otherwise get a new fd from the inode.
@@ -1565,8 +1582,7 @@ impl FileSystem for PassthroughFs {
             let fd = hd.file.write().unwrap().as_raw_fd();
             Data::Handle(fd)
         } else {
-            let pathname = CString::new(format!("{}", inode_data.file.as_raw_fd()))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let pathname = FdName::new(inode_data.file.as_raw_fd());
             Data::ProcPath(pathname)
         };
 
@@ -1779,8 +1795,7 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let procname = CString::new(format!("{}", data.file.as_raw_fd()))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let procname = FdName::new(data.file.as_raw_fd());
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe {

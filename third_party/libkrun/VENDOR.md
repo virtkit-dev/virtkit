@@ -595,6 +595,11 @@ Covered by `write_from_at_must_not_overread_past_count`.
 `getdents64` buffer, kept only up to 64 KiB.
 Covered by `readdir_at_eof_does_not_replay_the_cached_buffer`.
 
+`src/devices/src/virtio/fs/{server.rs,augment_fs.rs,linux/passthrough.rs}` — a request's
+variable part is decoded on the worker's stack when it fits 512 bytes, an inode is reopened
+through a `/proc/self/fd` name formatted on the stack, and the virtual-entry overlay looks a
+name up without copying it into a key.
+
 ### Not carried from the 1.19 tree
 
 - Initrd placement below 4 GiB: upstream in 2.0.
