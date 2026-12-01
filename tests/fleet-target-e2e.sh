@@ -130,7 +130,7 @@ wait_for 60 node_reported "$b" || fail "node $b did not report in"
 wait_for 300 cell_is "$b" VK "$next" || { hub_audit "$b"; fail "b was not updated to vk $next"; }
 wait_for 60 cell_is "$b" STATE ready || fail "b is $(node_cell "$b" STATE) once updated"
 on b "$next" "$next_sha"
-audit_says "$b" "updated to the target vk $next" ||
+wait_for 30 audit_says "$b" "updated to the target vk $next" ||
   { hub_audit "$b"; fail "the audit log does not say the target's updates took b there"; }
 hub release target
 
