@@ -6,8 +6,8 @@
 // `data-dismiss` button, such as a question's Cancel, empties `#flash`; every message swapped
 // into `#flash` gets one, as the flash stays pinned to the window until dismissed. An opened
 // `<details data-keep>` stays open across live updates. Listening on the document, it serves
-// what is swapped in later too. Without this script the boxes are
-// checked one by one and a message stays until replaced.
+// what is swapped in later too. Without this script, boxes are checked individually,
+// messages stay until replaced and dashboard legends still appear on hover.
 // Loaded as a file: the policy allows no inline script, and nothing here evaluates code.
 (function () {
   "use strict";
@@ -111,4 +111,39 @@
   document.addEventListener("htmx:afterSwap", reopen);
   document.addEventListener("htmx:afterSettle", reopen);
   document.addEventListener("htmx:sseMessage", reopen);
+
+  // Remember the dashboard legend preference across views and visits.
+  var LEGENDS = "vk-hub.legends";
+  function legends(shown) {
+    if (shown) {
+      document.documentElement.setAttribute("data-legends", "shown");
+    } else {
+      document.documentElement.removeAttribute("data-legends");
+    }
+    var buttons = document.querySelectorAll("button[data-legends]");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].hidden = false;
+      buttons[i].setAttribute("aria-pressed", shown ? "true" : "false");
+    }
+  }
+  var stored = null;
+  try {
+    stored = window.localStorage.getItem(LEGENDS);
+  } catch (e) {}
+  legends(stored === "shown");
+  document.addEventListener("click", function (e) {
+    var button = e.target instanceof Element ? e.target.closest("button[data-legends]") : null;
+    if (button === null) {
+      return;
+    }
+    var shown = button.getAttribute("aria-pressed") !== "true";
+    legends(shown);
+    try {
+      if (shown) {
+        window.localStorage.setItem(LEGENDS, "shown");
+      } else {
+        window.localStorage.removeItem(LEGENDS);
+      }
+    } catch (e) {}
+  });
 })();

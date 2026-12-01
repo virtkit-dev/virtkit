@@ -2049,7 +2049,9 @@ vCPUs per core over the time both reservations and cores were reported. For curr
 divides the sum of the latest reported job vCPU budgets set by `cpu_overcommit` by the sum of
 inventory cores on nodes with both figures. If only some known cores have a budget, it shows
 how many are covered. The dashboard compares committed memory with its budget only while the
-budget was known. Hover over or focus a chart title to read its note.
+budget was known. Hover over or focus a chart title to read its note. In every dashboard view,
+hover, tap or focus a chart to see its legend. Select *Legends* in the toolbar to keep all
+legends visible. The browser remembers your choice.
 The CPU chart distinguishes online CPUs from those of nodes able to take
 placed jobs. Just after each minute ends the hub records each enrolled node's pools, CPUs and
 whether it could take placed jobs, a silent node's too, and a pool counts a node only for the

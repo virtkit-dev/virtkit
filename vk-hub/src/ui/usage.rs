@@ -1562,9 +1562,23 @@ fn titled(title: &str, unit: &str) -> String {
 }
 
 /// Without a note, the tooltip gives the full title. A note describes the focusable caption
-/// and pops up under it on hover or keyboard focus, headed by the full title.
+/// and appears below it on hover or keyboard focus, headed by the full title. Focusing a
+/// dashboard figure shows its legend. Stable IDs let live updates restore focus to the
+/// figure or its noted caption. Repeated titles get numbered IDs.
 fn caption(h: &mut Html, title: &str, note: Option<&str>) {
-    h.raw("<figure class=\"chart\">");
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        title.hash(&mut hash);
+        let key = format!("{:x}", hash.finish());
+        match h.as_str().matches(&format!("id=\"chart-{key}")).count() {
+            0 => key,
+            n => format!("{key}-{}", n + 1),
+        }
+    };
+    h.raw("<figure class=\"chart\" id=\"chart-")
+        .text(&key)
+        .raw("\" tabindex=\"0\">");
     let Some(note) = note else {
         h.raw("<figcaption title=\"")
             .text(title)
@@ -1573,25 +1587,16 @@ fn caption(h: &mut Html, title: &str, note: Option<&str>) {
             .raw("</figcaption>");
         return;
     };
-    // Stable across updates; numbered when a page repeats a chart.
-    let id = {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::hash::DefaultHasher::new();
-        (title, note).hash(&mut hash);
-        let id = format!("note-{:x}", hash.finish());
-        match h.as_str().matches(&format!("id=\"{id}")).count() {
-            0 => id,
-            n => format!("{id}-{}", n + 1),
-        }
-    };
-    h.raw("<figcaption class=\"noted\" tabindex=\"0\" aria-describedby=\"")
-        .text(&id)
+    h.raw("<figcaption class=\"noted\" id=\"caption-")
+        .text(&key)
+        .raw("\" tabindex=\"0\" aria-describedby=\"note-")
+        .text(&key)
         .raw("\">")
         .text(title)
         .raw("</figcaption><span class=\"note\"><b aria-hidden=\"true\">")
         .text(title)
-        .raw("</b><span id=\"")
-        .text(&id)
+        .raw("</b><span id=\"note-")
+        .text(&key)
         .raw("\">")
         .text(note)
         .raw("</span></span>");
@@ -1865,7 +1870,7 @@ mod tests {
             .and_then(|r| r.split('"').next())
             .unwrap_or_else(|| panic!("{text}"));
         for want in [
-            "<figcaption class=\"noted\" tabindex=\"0\"".to_string(),
+            "<figcaption class=\"noted\" id=\"caption-".to_string(),
             format!(
                 ">Jobs</figcaption><span class=\"note\"><b aria-hidden=\"true\">Jobs</b>\
                  <span id=\"{id}\">Mean.</span></span>"
@@ -1881,10 +1886,10 @@ mod tests {
             text.contains("<figcaption title=\"Jobs\">Jobs</figcaption>"),
             "{text}"
         );
-        assert!(!text.contains("tabindex"), "{text}");
+        assert_eq!(text.matches("tabindex").count(), 1, "{text}");
     }
 
-    /// A page repeating a chart, as with two relays, gives each note its own ID.
+    /// Repeated charts, as on a page with two relays, have distinct figure, caption and note IDs.
     #[test]
     fn a_repeated_chart_s_note_has_its_own_id() {
         let plot = Plot {
@@ -1902,7 +1907,12 @@ mod tests {
             .map(|r| r.split('"').next().unwrap())
             .collect();
         assert_eq!(ids.len(), 3, "{text}");
-        for id in &ids {
+        let figures = text.split("<figure class=\"chart\" id=\"").skip(1);
+        let charts: Vec<&str> = figures.map(|r| r.split('"').next().unwrap()).collect();
+        let captions = text.split("<figcaption class=\"noted\" id=\"").skip(1);
+        let captions: Vec<&str> = captions.map(|r| r.split('"').next().unwrap()).collect();
+        assert_eq!((charts.len(), captions.len()), (3, 3), "{text}");
+        for id in ids.iter().chain(&charts).chain(&captions) {
             let target = format!(" id=\"{id}\"");
             assert_eq!(text.matches(&target).count(), 1, "{id}: {text}");
         }

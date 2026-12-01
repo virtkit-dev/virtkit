@@ -136,8 +136,8 @@ p { margin: var(--s2) 0; }
 .who .until { color: var(--muted); font-size: 0.9em; }
 
 main { padding: var(--s5); max-width: 110rem; margin: 0 auto; }
-main > section, main > div > section, #detail > section,
-#update-peers > section, #update-tools > section, #clients > section, #gitlab-servers > section,
+main > section, main > div > section, main > .board > section, main > .board > div > section,
+#detail > section, #update-peers > section, #update-tools > section, #clients > section, #gitlab-servers > section,
 #gitlab-server > section, #relays > section, .rollout {
   background: var(--surface);
   border: 1px solid var(--line);
@@ -193,6 +193,8 @@ nav.tabs a[aria-current="page"] {
 .board-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); margin: 0 0 var(--s3); }
 .board-bar nav.ranges { margin: 0; }
 .board-bar nav.ranges + nav.ranges { border-left: 1px solid var(--line); padding-left: var(--s4); }
+.board-bar button.legends { margin-left: auto; padding: var(--s1) var(--s3); border-radius: 999px; background: transparent; color: var(--muted); }
+.board-bar button.legends[aria-pressed="true"] { color: var(--fg); font-weight: 600; border-color: var(--accent); }
 
 /* A note that needs acting on, beside what it is about. */
 .callout {
@@ -634,10 +636,12 @@ details.repos .members td:first-child { overflow-wrap: anywhere; }
   .topbar { padding: var(--s2) var(--s4); gap: var(--s2); }
   .who .until { display: none; }
   main { padding: var(--s3); }
-  main > section, main > div > section, #detail > section,
-  #update-peers > section, #update-tools > section, .rollout { padding: var(--s3); }
+  main > section, main > div > section, main > .board > section,
+  main > .board > div > section, #detail > section, #update-peers > section,
+  #update-tools > section, .rollout { padding: var(--s3); }
   .board-bar { flex-direction: column; align-items: flex-start; }
   .board-bar nav.ranges + nav.ranges { border-left: none; padding-left: 0; }
+  .board-bar button.legends { margin-left: 0; }
   table.grid { display: block; overflow-x: auto; }
   /* The jobs table keeps its fixed layout; its section scrolls instead, as every grid does in
      a narrow window. */
@@ -737,6 +741,15 @@ ul.legend i.ref { border-top: 2px dashed var(--cref); }
 ul.legend i.ref2 { border-top-style: dotted; }
 ul.legend li.at { color: var(--muted); }
 ul.legend b { flex: none; margin-left: 0.4em; color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+/* Compact legends overlay the plot on screen and stay in flow in print. Opacity keeps
+   available entries accessible to screen readers before hover or focus. A caption note
+   hides the overlay to prevent overlap. */
+@media screen {
+  :root:not([data-legends="shown"]) .board figure.chart ul.legend { position: absolute; z-index: 1; top: calc(var(--s3) + 1.6em); right: var(--s3); max-width: calc(100% - 2 * var(--s3)); margin: 0; padding: var(--s2) var(--s3); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 4px 16px rgb(0 0 0 / 0.18); opacity: 0; pointer-events: none; }
+  :root:not([data-legends="shown"]) .board figure.chart:is(:hover, :focus) ul.legend { opacity: 1; }
+  :root:not([data-legends="shown"]) .board figure.chart:has(figcaption.noted:is(:hover, :focus-visible)) ul.legend { opacity: 0; }
+  :root:not([data-legends="shown"]) .board figure.chart :is(ul.legend.unset, li.unset) { display: none; }
+}
 
 /* The fleet's figures over a range. */
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr)); gap: var(--s3); margin: 0 0 var(--s4); }

@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Hover, tap or focus a dashboard chart to see its legend over the plot. Select *Legends*
+  in the toolbar to keep all legends visible. The browser remembers your choice.
+
 ### Removed
 
 - Removed the dashboard's wait reasons chart. For lanes where job wait time was recorded,

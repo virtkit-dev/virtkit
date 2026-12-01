@@ -132,7 +132,11 @@ pub(super) fn board(
     for r in Range::ALL {
         link(&mut h, range_href(r), r.param(), r == range);
     }
-    h.raw("</nav></div>").html(body);
+    // The toggle needs JavaScript.
+    h.raw("</nav><button type=\"button\" class=\"legends\" data-legends aria-pressed=\"false\"")
+        .raw(" hidden>Legends</button></div><div class=\"board\">")
+        .html(body)
+        .raw("</div>");
     h
 }
 

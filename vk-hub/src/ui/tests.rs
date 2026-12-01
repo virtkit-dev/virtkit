@@ -3869,6 +3869,14 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
         "{}",
         compute.body
     );
+    assert!(
+        compute.body.contains(
+            "<button type=\"button\" class=\"legends\" data-legends aria-pressed=\"false\" \
+             hidden>Legends</button></div><div class=\"board\">"
+        ),
+        "{}",
+        compute.body
+    );
     assert_eq!(
         get(addr, "/dashboard?view=bogus", Some(&cookie))
             .await
@@ -4226,8 +4234,9 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     let first = live.next().await.unwrap();
     assert!(first.contains("<h2>Last 24 hours</h2>"), "{first}");
     assert!(first.contains("35 %"), "{first}");
-    // The range selector stays outside the live fragment.
+    // The toolbar stays outside the live fragment.
     assert!(!first.contains("Usage range"), "{first}");
+    assert!(!first.contains("data-legends"), "{first}");
     // A pool new since the page opened is offered.
     hub.db.set_pools(&b, &["gpu".into()], "uid 0", 2).unwrap();
     hub.changed(&b);
@@ -18578,7 +18587,8 @@ async fn an_operator_purges_a_removed_node_s_usage_history() {
     let page = get(addr, "/dashboard", Some(&cookie)).await;
     for want in [
         // Where the question shows, outside the live fragment.
-        "1y</a></nav></div><div id=\"flash\"></div><div id=\"utilization\"",
+        "hidden>Legends</button></div><div class=\"board\"><div id=\"flash\"></div>\
+         <div id=\"utilization\"",
         "<h2>Removed nodes</h2>",
         &format!("<td><code>{gone}</code></td>"),
         &format!("name=\"node\" value=\"{gone}\"><button class=\"danger\">Purge usage history"),
