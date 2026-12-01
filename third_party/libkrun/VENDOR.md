@@ -591,6 +591,10 @@ rather than a vectored call through an allocated `iovec` array. An empty slice s
 vectored: `pread64` on a directory fails where `preadv64` reads nothing.
 Covered by `write_from_at_must_not_overread_past_count`.
 
+`src/devices/src/virtio/fs/linux/passthrough.rs` — a directory read reuses its thread's
+`getdents64` buffer, kept only up to 64 KiB.
+Covered by `readdir_at_eof_does_not_replay_the_cached_buffer`.
+
 ### Not carried from the 1.19 tree
 
 - Initrd placement below 4 GiB: upstream in 2.0.

@@ -729,9 +729,24 @@ impl PassthroughFs {
                 .ok_or_else(ebadf)?
         };
 
-        let mut buf = vec![0; size as usize];
+        // Keep one directory buffer per worker. Oversized requests get a temporary buffer.
+        const MAX_CACHED: usize = 64 << 10;
+        thread_local! {
+            static DIR_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+        }
+        let size = size as usize;
+        let mut buf = if size <= MAX_CACHED {
+            DIR_BUF.take()
+        } else {
+            Vec::new()
+        };
+        if buf.len() < size {
+            // Grow to the request and no further, or the buffer outgrows what is kept.
+            buf.reserve_exact(size - buf.len());
+            buf.resize(size, 0);
+        }
 
-        {
+        let nread = {
             // Since we are going to work with the kernel offset, we have to acquire the file lock
             // for both the `lseek64` and `getdents64` syscalls to ensure that no other thread
             // changes the kernel offset while we are using it.
@@ -757,13 +772,12 @@ impl PassthroughFs {
             if res < 0 {
                 return Err(io::Error::last_os_error());
             }
-            buf.resize(res as usize, 0);
+            // The offset is no longer in use while we fill the FUSE reply.
+            drop(dir);
+            res as usize
+        };
 
-            // Explicitly drop the lock so that it's not held while we fill in the fuse buffer.
-            mem::drop(dir);
-        }
-
-        let mut rem = &buf[..];
+        let mut rem = &buf[..nread];
         while !rem.is_empty() {
             // We only use debug asserts here because these values are coming from the kernel and we
             // trust them implicitly.
@@ -804,6 +818,9 @@ impl PassthroughFs {
             }
         }
 
+        if buf.capacity() <= MAX_CACHED {
+            DIR_BUF.set(buf);
+        }
         Ok(())
     }
 
@@ -2621,6 +2638,25 @@ mod tests {
         // init() registers the root inode that lookup() traverses from.
         fs.init(FsOptions::empty()).unwrap();
         (fs, root_dir)
+    }
+
+    #[test]
+    fn readdir_at_eof_does_not_replay_the_cached_buffer() {
+        let (fs, root) = rooted_fs(Duration::ZERO);
+        std::fs::write(std::path::Path::new(&root).join("entry"), b"").unwrap();
+        let handle = fs.opendir(ctx(), fuse::ROOT_ID, 0).unwrap().0.unwrap();
+        let mut end = 0;
+        fs.do_readdir(fuse::ROOT_ID, handle, 4096, 0, |entry, _| {
+            end = entry.offset;
+            Ok(1)
+        })
+        .unwrap();
+        assert_ne!(end, 0);
+        fs.do_readdir(fuse::ROOT_ID, handle, 4096, end, |_, _| {
+            panic!("entry returned past the directory end")
+        })
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// READDIRPLUS lists `.` and `..` without looking them up: the guest counts no lookup
