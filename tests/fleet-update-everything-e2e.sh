@@ -10,8 +10,9 @@
 # per relay, registry and node across both runs.
 #
 # Run:  VK=./dist/vk tests/fleet-update-everything-e2e.sh
-# By default, tests/fleet/next-version.py uses Python 3 to raise the version on copies of
-# the test binaries. Set VK_NEXT_DIR to use a newer vk, vk-hub, vk-gitlab and vk-registry.
+# Point VK_NEXT_DIR at the newer vk, vk-hub, vk-gitlab and vk-registry. To build them
+# locally, follow tests/fleet-update-e2e.sh and save all four. CI uses .github/workflows/next-build.yml.
+# Without VK_NEXT_DIR, tests/fleet/next-version.py (Python 3) patches copies from ./build.sh --fast.
 # Needs: a `vk` with an embedded kernel/agent and vk-hub, vk-gitlab and vk-registry beside it,
 # KVM with nesting, openssl, and a registry to pull alpine.
 set -euo pipefail

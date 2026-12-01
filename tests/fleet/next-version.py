@@ -7,23 +7,24 @@ Read the version from `<from dir>/vk --version` and print the new version. Write
 copy to <to dir>. Keep the version the same length by incrementing the minor, then
 trying the patch, then choosing the lowest newer version that fits (0.9.9 becomes
 1.0.0). Compiled literals can be adjacent, so skip matches preceded by a digit and a
-dot or followed by a dot and a digit. An optimized build can also hold the version as
-two instruction immediates, its first and last 4 or 8 bytes, a few bytes apart in code:
-raise those pairs too. Check each copy's version mark and `--version`.
+dot or followed by a dot and a digit. Check each copy's version mark and `--version`.
 For `vk`, stop before the first embedded blob to preserve the payload digests
 (see vk-run/src/embed.rs).
+
+Use `./build.sh --fast`. Optimized code can retain the old version in instruction
+immediates after string replacement. Each `<name>.build` stamp must record the debug
+profile and a matching SHA-256. For vk, `vk-bare.build` covers the bytes before the
+payload. CI builds the next version from source (.github/workflows/next-build.yml).
 """
 
+import hashlib
 import itertools
 import os
 import re
-import struct
 import subprocess
 import sys
 
 TRAILER = re.compile(rb"VKPAYLOAD1 ([0-9a-f]{16}) ([0-9a-f]{16})\n\Z")
-# How far apart the two immediates of one copy of the version may be in code.
-PAIR_SPAN = 32
 
 
 def raised(version):
@@ -58,42 +59,28 @@ def executable_end(data):
     return min(offsets, default=at)
 
 
-def code_ranges(data):
-    """Return the file ranges of the executable segments of the ELF64 `data`."""
-    if data[:5] != b"\x7fELF\x02":
-        sys.exit("next-version: not an ELF64 binary")
-    phoff = struct.unpack_from("<Q", data, 0x20)[0]
-    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
-    ranges = []
-    for i in range(phnum):
-        kind, flags, offset = struct.unpack_from("<IIQ", data, phoff + i * phentsize)
-        filesz = struct.unpack_from("<Q", data, phoff + i * phentsize + 32)[0]
-        if kind == 1 and flags & 1:
-            ranges.append((offset, offset + filesz))
-    return ranges
-
-
-def raise_immediates(data, old, new):
-    """Raise in the code of `data` the copies of `old` split over two immediates: for a
-    width w with w < len(old) <= 2w, old[:w] and old[-w:] within PAIR_SPAN bytes.
-    """
-    data = bytearray(data)
-    for w in (4, 8):
-        if not w < len(old) <= 2 * w:
-            continue
-        pieces = [(old[:w].encode(), new[:w].encode()), (old[-w:].encode(), new[-w:].encode())]
-        if all(a == b for a, b in pieces):
-            continue
-        for start, end in code_ranges(data):
-            code = bytes(data[start:end])
-            at = [[m.start() for m in re.finditer(re.escape(a), code)] for a, _ in pieces]
-            for head in at[0]:
-                for tail in at[1]:
-                    if abs(tail - head) <= PAIR_SPAN:
-                        for i, (a, b) in zip((head, tail), pieces):
-                            if data[start + i : start + i + w] == a:
-                                data[start + i : start + i + w] = b
-    return bytes(data)
+def debug_build(src, name, code):
+    """Exit unless the build stamp records the debug profile and SHA-256 of code."""
+    stamp = os.path.join(src, ("vk-bare" if name == "vk" else name) + ".build")
+    try:
+        with open(stamp) as f:
+            pairs = re.findall(r"^(\w+):\s*(\S+)", f.read(), re.M)
+        fields = dict(pairs)
+    except FileNotFoundError:
+        why = "is missing"
+    else:
+        if len(fields) != len(pairs):
+            why = "repeats a field"
+        elif fields.get("profile") != "debug":
+            why = f"says profile {fields.get('profile')}, not debug"
+        elif fields.get("sha256") != hashlib.sha256(code).hexdigest():
+            why = f"does not match {name}"
+        else:
+            return
+    sys.exit(
+        f"next-version: {stamp} {why}; patch only a debug build (./build.sh --fast),"
+        " or set VK_NEXT_DIR to binaries built as the next version"
+    )
 
 
 def main():
@@ -112,7 +99,8 @@ def main():
         with open(os.path.join(src, name), "rb") as f:
             data = f.read()
         end = executable_end(data)
-        head = raise_immediates(pattern.sub(new.encode(), data[:end]), old, new)
+        debug_build(src, name, data[:end])
+        head = pattern.sub(new.encode(), data[:end])
         if f"\0{name} {new}\0".encode() not in head:
             sys.exit(f"next-version: {name} has no version mark of {old}")
         path = os.path.join(dst, name)
