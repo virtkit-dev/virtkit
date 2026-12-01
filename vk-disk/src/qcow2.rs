@@ -369,54 +369,61 @@ pub fn create_overlay(path: &Path, backing: &Path) -> Result<()> {
     let l1_size = size.div_ceil(CS * L2_ENTRIES).max(1);
     let l1_clusters = (l1_size * 8).div_ceil(CS);
     let meta_clusters = 3 + l1_clusters; // header + rct + rcb + L1
+    anyhow::ensure!(
+        meta_clusters * 2 <= CS,
+        "{} is too large to overlay",
+        backing.display()
+    );
     let rct_off = CS; // cluster 1
     let rcb_off = 2 * CS; // cluster 2
     let l1_off = 3 * CS; // cluster 3
 
     // cluster 0: header + a backing-file-format extension + end extension + backing name.
-    let mut c0 = vec![0u8; CS as usize];
-    c0[0..4].copy_from_slice(&MAGIC.to_be_bytes());
-    wbe32(&mut c0, 4, 3); // version 3
-    wbe32(&mut c0, 0x14, CB); // cluster_bits
-    wbe64(&mut c0, 0x18, size); // virtual size
-    wbe32(&mut c0, 0x24, l1_size as u32);
-    wbe64(&mut c0, 0x28, l1_off);
-    wbe64(&mut c0, 0x30, rct_off);
-    wbe32(&mut c0, 0x38, 1); // refcount_table_clusters
-    wbe32(&mut c0, 0x60, 4); // refcount_order (16-bit refcounts)
-    wbe32(&mut c0, 0x64, 112); // header_length (v3)
+    let mut buf = vec![0u8; CS as usize];
+    buf[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+    wbe32(&mut buf, 4, 3); // version 3
+    wbe32(&mut buf, 0x14, CB); // cluster_bits
+    wbe64(&mut buf, 0x18, size); // virtual size
+    wbe32(&mut buf, 0x24, l1_size as u32);
+    wbe64(&mut buf, 0x28, l1_off);
+    wbe64(&mut buf, 0x30, rct_off);
+    wbe32(&mut buf, 0x38, 1); // refcount_table_clusters
+    wbe32(&mut buf, 0x60, 4); // refcount_order (16-bit refcounts)
+    wbe32(&mut buf, 0x64, 112); // header_length (v3)
     // header extension: backing file format (magic 0xE2792ACA), then the end extension.
     let mut p = 112usize;
-    wbe32(&mut c0, p, 0xE279_2ACA);
-    wbe32(&mut c0, p + 4, bfmt.len() as u32);
-    c0[p + 8..p + 8 + bfmt.len()].copy_from_slice(bfmt.as_bytes());
+    wbe32(&mut buf, p, 0xE279_2ACA);
+    wbe32(&mut buf, p + 4, bfmt.len() as u32);
+    buf[p + 8..p + 8 + bfmt.len()].copy_from_slice(bfmt.as_bytes());
     p += 8 + bfmt.len().next_multiple_of(8);
     // end-of-extensions marker (magic 0, len 0) already zero at p; advance past it.
     p += 8;
     // backing file name string, 8-aligned.
     let name_off = p.next_multiple_of(8);
-    c0[name_off..name_off + backing_name.len()].copy_from_slice(backing_name);
-    wbe64(&mut c0, 0x08, name_off as u64); // backing_file_offset
-    wbe32(&mut c0, 0x10, backing_name.len() as u32); // backing_file_size
-
-    // cluster 1: refcount table — one entry pointing at the refcount block.
-    let mut rct = vec![0u8; CS as usize];
-    wbe64(&mut rct, 0, rcb_off);
-    // cluster 2: refcount block — every metadata cluster has refcount 1 (16-bit entries).
-    let mut rcb = vec![0u8; CS as usize];
-    for c in 0..meta_clusters as usize {
-        rcb[c * 2..c * 2 + 2].copy_from_slice(&1u16.to_be_bytes());
-    }
-    // clusters 3..: L1 table (zeroed — no L2 tables yet).
-    let l1 = vec![0u8; (l1_clusters * CS) as usize];
+    buf[name_off..name_off + backing_name.len()].copy_from_slice(backing_name);
+    wbe64(&mut buf, 0x08, name_off as u64); // backing_file_offset
+    wbe32(&mut buf, 0x10, backing_name.len() as u32); // backing_file_size
 
     let mut out = File::create(path).with_context(|| format!("creating {}", path.display()))?;
     use std::io::Write;
-    out.write_all(&c0)
-        .and_then(|()| out.write_all(&rct))
-        .and_then(|()| out.write_all(&rcb))
-        .and_then(|()| out.write_all(&l1))
-        .with_context(|| format!("writing {}", path.display()))
+    let mut write = |bytes: &[u8]| {
+        out.write_all(bytes)
+            .with_context(|| format!("writing {}", path.display()))
+    };
+    write(&buf)?;
+
+    // Refcount table, then the block counting the metadata clusters.
+    buf.fill(0);
+    wbe64(&mut buf, 0, rcb_off);
+    write(&buf)?;
+    buf[..8].fill(0);
+    for entry in buf[..meta_clusters as usize * 2].as_chunks_mut::<2>().0 {
+        entry.copy_from_slice(&1u16.to_be_bytes());
+    }
+    write(&buf)?;
+    // The empty L1 table occupies the zero-filled tail.
+    out.set_len(meta_clusters * CS)
+        .with_context(|| format!("sizing {}", path.display()))
 }
 
 /// Flatten the full logical content of a qcow2 (resolving its whole backing chain) into a
@@ -628,17 +635,19 @@ impl Qcow2Writer {
         let mut next = self.next;
         // L2 tables, after the data.
         let mut l1 = vec![0u8; (self.l1_size * 8) as usize];
-        for (idx, table) in &self.l2 {
-            let mut buf = vec![0u8; cs];
+        let mut buf = vec![0u8; cs];
+        for (idx, table) in self.l2 {
             for (i, &host) in table.iter().enumerate() {
-                if host != 0 {
-                    wbe64(&mut buf, i * 8, host | OFLAG_COPIED);
-                }
+                wbe64(
+                    &mut buf,
+                    i * 8,
+                    if host == 0 { 0 } else { host | OFLAG_COPIED },
+                );
             }
             self.file
                 .write_all_at(&buf, next)
                 .with_context(|| format!("writing an L2 table of {}", self.path.display()))?;
-            wbe64(&mut l1, (*idx as usize) * 8, next | OFLAG_COPIED);
+            wbe64(&mut l1, (idx as usize) * 8, next | OFLAG_COPIED);
             next += Self::CS;
         }
         // Refcount blocks, after the L2 tables. They count themselves too, so grow the
@@ -663,7 +672,7 @@ impl Qcow2Writer {
         for b in 0..blocks {
             let off = next + b * Self::CS;
             wbe64(&mut rct, (b * 8) as usize, off);
-            let mut buf = vec![0u8; cs];
+            buf.fill(0);
             let first = b * Self::RC_PER_BLOCK;
             let last = ((b + 1) * Self::RC_PER_BLOCK).min(total);
             for c in first..last {
@@ -681,7 +690,8 @@ impl Qcow2Writer {
             .write_all_at(&l1, 2 * Self::CS)
             .with_context(|| format!("writing the L1 table of {}", self.path.display()))?;
         // The header last: until now the file has no magic and opens as nothing.
-        let mut c0 = vec![0u8; cs];
+        let mut c0 = buf;
+        c0.fill(0);
         c0[0..4].copy_from_slice(&MAGIC.to_be_bytes());
         wbe32(&mut c0, 4, 3); // version 3
         wbe32(&mut c0, 0x14, Self::CB); // cluster_bits

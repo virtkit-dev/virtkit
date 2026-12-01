@@ -4,6 +4,10 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `vk build` and `vk run` allocate fewer temporary buffers when preparing disk images.
+
 ### Fixed
 
 - Listing a shared directory no longer gives the guest a handle on the directory above

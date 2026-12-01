@@ -1940,16 +1940,19 @@ fn dirent_len(name_len: usize) -> usize {
 /// Render the directory data; entries are packed greedily, never spanning a block;
 /// the last entry in each block has its rec_len stretched to the block end.
 fn dir_data(ino: u32, parent: u32, entries: &[(String, u32, u8)]) -> Vec<u8> {
-    let mut all: Vec<(u32, u8, &str)> = vec![(ino, FT_DIR, "."), (parent, FT_DIR, "..")];
-    for (name, cino, ft) in entries {
-        all.push((*cino, *ft, name));
-    }
+    let all = [(ino, FT_DIR, "."), (parent, FT_DIR, "..")]
+        .into_iter()
+        .chain(
+            entries
+                .iter()
+                .map(|(name, ino, ft)| (*ino, *ft, name.as_str())),
+        );
     let nblk = dir_blocks(entries) as usize;
     let mut buf = vec![0u8; nblk * BLOCK as usize];
     let mut blk = 0usize;
     let mut pos = 0usize;
     let mut last_off = 0usize;
-    for (e_ino, ft, name) in &all {
+    for (e_ino, ft, name) in all {
         let rl = dirent_len(name.len());
         if pos + rl > BLOCK as usize {
             let block_end = (blk + 1) * BLOCK as usize;
@@ -1958,10 +1961,10 @@ fn dir_data(ino: u32, parent: u32, entries: &[(String, u32, u8)]) -> Vec<u8> {
             pos = 0;
         }
         let off = blk * BLOCK as usize + pos;
-        le32(&mut buf, off, *e_ino);
+        le32(&mut buf, off, e_ino);
         le16(&mut buf, off + 4, rl as u16);
         buf[off + 6] = name.len() as u8;
-        buf[off + 7] = *ft;
+        buf[off + 7] = ft;
         buf[off + 8..off + 8 + name.len()].copy_from_slice(name.as_bytes());
         last_off = off;
         pos += rl;
