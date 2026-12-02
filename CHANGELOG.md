@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.125.5] - 2026-12-02
+
 ### Changed
 
 - A guest closing a file it opened read-only on a shared directory sends the host one
@@ -6381,6 +6383,7 @@ All notable changes to virtkit will be documented in this file.
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
 [Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.125.3...HEAD
+[0.125.5]: https://github.com/virtkit-dev/virtkit/compare/v0.125.4...v0.125.5
 [0.125.4]: https://github.com/virtkit-dev/virtkit/compare/v0.125.3...v0.125.4
 [0.125.3]: https://github.com/virtkit-dev/virtkit/compare/v0.125.2...v0.125.3
 [0.125.2]: https://github.com/virtkit-dev/virtkit/compare/v0.125.1...v0.125.2
