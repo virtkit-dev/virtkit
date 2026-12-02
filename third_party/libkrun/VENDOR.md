@@ -49,6 +49,11 @@ the slices handed to the callback total `<= count`, but it pushed the last descr
 so a vectored disk read (`Writer::write_from_at`) filled past `count` into guest memory the
 driver never asked for. Covered by `write_from_at_must_not_overread_past_count`.
 
+`src/devices/src/virtio/descriptor_utils.rs` — `split_at` inside a descriptor leaves the
+head its first bytes. Both halves got the bytes after the split point, so a reply header
+sharing a descriptor with its payload was written over the payload's start.
+Covered by `split_inside_a_descriptor_keeps_the_head`.
+
 ### virtio-fs passthrough (forward-ported from the 1.19 tree)
 
 `src/libkrun/src/vmm/linux/virtiofs_test.rs` + `src/devices/src/virtio/fs/worker.rs` —

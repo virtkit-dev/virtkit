@@ -239,7 +239,7 @@ impl<'a> DescriptorChainConsumer<'a> {
                 // its `size` value in the call to `position` above.
                 let front = other.pop_front().expect("empty VecDeque after split");
                 self.buffers
-                    .push_back(front.offset(rem).map_err(Error::VolatileMemoryError)?);
+                    .push_back(front.subslice(0, rem).map_err(Error::VolatileMemoryError)?);
                 other.push_front(front.offset(rem).map_err(Error::VolatileMemoryError)?);
             }
 
@@ -980,6 +980,34 @@ mod tests {
         let other = reader.split_at(24).expect("failed to split Reader");
         assert_eq!(reader.available_bytes(), 24);
         assert_eq!(other.available_bytes(), 104);
+    }
+
+    /// Both halves of a split inside a descriptor keep their own bytes of it.
+    #[test]
+    fn split_inside_a_descriptor_keeps_the_head() {
+        use DescriptorType::*;
+
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0x0), 0x10000)]).unwrap();
+        let chain = create_descriptor_chain(
+            &memory,
+            GuestAddress(0x0),
+            GuestAddress(0x100),
+            vec![(Writable, 16)],
+            0,
+        )
+        .expect("create_descriptor_chain failed");
+        let mut head = Writer::new(&memory, chain).expect("failed to create Writer");
+        let mut tail = head.split_at(8).expect("failed to split Writer");
+
+        tail.write_all(&[2; 8]).unwrap();
+        head.write_all(&[1; 8]).unwrap();
+
+        let mut written = [0; 16];
+        memory
+            .read_slice(&mut written, GuestAddress(0x100))
+            .unwrap();
+        assert_eq!(written[..8], [1; 8]);
+        assert_eq!(written[8..], [2; 8]);
     }
 
     #[test]
