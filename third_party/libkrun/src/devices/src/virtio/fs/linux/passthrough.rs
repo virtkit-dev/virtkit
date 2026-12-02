@@ -11,7 +11,7 @@ use std::io;
 use std::mem::{self, MaybeUninit, size_of};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -48,6 +48,50 @@ struct InodeData {
     dev: u64,
     mnt_id: u64,
     refcount: AtomicU64,
+    /// Whether closing a descriptor of this inode does anything on the host: `FLUSH_UNKNOWN`
+    /// until the first open that asks. The descriptor above pins the inode to its filesystem,
+    /// so the answer holds for as long as this does.
+    flush: AtomicU8,
+    /// The same of this inode's filesystem as a whole; only the share's root keeps it.
+    fs_flush: AtomicU8,
+}
+
+const FLUSH_UNKNOWN: u8 = 0;
+const FLUSH_NEEDED: u8 = 1;
+const FLUSH_IDLE: u8 = 2;
+
+/// Whether a filesystem has no flush of its own for its regular files, so that closing a
+/// descriptor of one only drops it. `magic` is the low 32 bits of `statfs`'s `f_type`. The
+/// list is of filesystems checked for it (ext2/3/4, XFS, btrfs, tmpfs); the others keep
+/// their flush, among them every network and stacked one, where a close reports write
+/// errors or reaches another filesystem's.
+fn fs_has_no_flush(magic: u32) -> bool {
+    const EXT: u32 = 0xEF53;
+    const XFS: u32 = 0x5846_5342;
+    const BTRFS: u32 = 0x9123_683E;
+    const TMPFS: u32 = 0x0102_1994;
+    matches!(magic, EXT | XFS | BTRFS | TMPFS)
+}
+
+/// [`fs_has_no_flush`] of the filesystem holding an open file; one that cannot be asked
+/// keeps its flush.
+fn fs_of_file_has_no_flush(file: &File) -> bool {
+    let mut fs = MaybeUninit::<libc::statfs64>::zeroed();
+    // Safe because the kernel only writes to `fs`, and we check the return value.
+    unsafe {
+        libc::fstatfs64(file.as_raw_fd(), fs.as_mut_ptr()) == 0
+            && fs_has_no_flush(fs.assume_init().f_type as u32)
+    }
+}
+
+/// Whether an open file is a regular one; a file that cannot be asked is not.
+fn is_regular(file: &File) -> bool {
+    let mut st = MaybeUninit::<libc::stat64>::zeroed();
+    // Safe because the kernel only writes to `st`, and we check the return value.
+    unsafe {
+        libc::fstat64(file.as_raw_fd(), st.as_mut_ptr()) == 0
+            && st.assume_init().st_mode & libc::S_IFMT == libc::S_IFREG
+    }
 }
 
 /// Live `InodeData` across every share of this process; see [`held_inodes`].
@@ -70,6 +114,23 @@ impl InodeData {
             dev,
             mnt_id,
             refcount: AtomicU64::new(refcount),
+            flush: AtomicU8::new(FLUSH_UNKNOWN),
+            fs_flush: AtomicU8::new(FLUSH_UNKNOWN),
+        }
+    }
+
+    /// Whether this inode's filesystem has no flush of its own, asking `probe` the first
+    /// time.
+    fn fs_flush(&self, probe: impl FnOnce() -> bool) -> bool {
+        match self.fs_flush.load(Ordering::Relaxed) {
+            FLUSH_IDLE => true,
+            FLUSH_NEEDED => false,
+            _ => {
+                let idle = probe();
+                let known = if idle { FLUSH_IDLE } else { FLUSH_NEEDED };
+                self.fs_flush.store(known, Ordering::Relaxed);
+                idle
+            }
         }
     }
 }
@@ -841,6 +902,49 @@ impl PassthroughFs {
         Ok(())
     }
 
+    /// Whether the guest may skip the FLUSH of each close of `file`, just opened on `inode`
+    /// with `flags`: an open that can only read, of a regular file whose close does nothing
+    /// on the host.
+    ///
+    /// Decided per open and not once for the share, as declining FLUSH would: a filesystem
+    /// mounted under the share later gets its own answer. Only for read-only opens, because
+    /// the guest then also skips writing out what it holds for the file on close, which is
+    /// what makes a shared mapping's changes reach the host when its descriptor closes.
+    fn reads_need_no_flush(&self, inode: Inode, flags: u32, file: &File) -> bool {
+        let flags = flags as i32;
+        // A `no_sync` share declines FLUSH altogether.
+        if self.cfg.no_sync
+            || flags & libc::O_ACCMODE != libc::O_RDONLY
+            || flags & (libc::O_TRUNC | libc::O_DIRECTORY) != 0
+        {
+            return false;
+        }
+        let (data, root) = {
+            let inodes = self.inodes.read().unwrap();
+            let Some(data) = inodes.get(&inode).cloned() else {
+                return false;
+            };
+            (data, inodes.get(&fuse::ROOT_ID).cloned())
+        };
+        match data.flush.load(Ordering::Relaxed) {
+            FLUSH_IDLE => true,
+            FLUSH_NEEDED => false,
+            _ => {
+                // The share's root stays held, and with it its mount: a file of that mount
+                // is on the root's filesystem, which is asked once and not per file (a
+                // `statfs` goes to the server on a network filesystem).
+                let on_roots = root
+                    .filter(|root| (root.dev, root.mnt_id) == (data.dev, data.mnt_id))
+                    .map(|root| root.fs_flush(|| fs_of_file_has_no_flush(file)));
+                let idle =
+                    is_regular(file) && on_roots.unwrap_or_else(|| fs_of_file_has_no_flush(file));
+                let known = if idle { FLUSH_IDLE } else { FLUSH_NEEDED };
+                data.flush.store(known, Ordering::Relaxed);
+                idle
+            }
+        }
+    }
+
     fn do_open(
         &self,
         inode: Inode,
@@ -862,8 +966,10 @@ impl PassthroughFs {
             } else {
                 None
             };
-            RwLock::new(self.open_inode(inode, flags as i32)?)
+            self.open_inode(inode, flags as i32)?
         };
+        let no_flush = self.reads_need_no_flush(inode, flags, &file);
+        let file = RwLock::new(file);
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
@@ -875,6 +981,7 @@ impl PassthroughFs {
         self.handles.write().unwrap().insert(handle, Arc::new(data));
 
         let mut opts = OpenOptions::empty();
+        opts.set(OpenOptions::NOFLUSH, no_flush);
         match self.cfg.cache_policy {
             // We only set the direct I/O option on files.
             CachePolicy::Never => opts.set(
@@ -2791,6 +2898,90 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn only_regular_files_on_filesystems_without_a_flush_close_idle() {
+        let (ext, xfs, btrfs, tmpfs) = (0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994);
+        let (nfs, fuse, overlay, f2fs) = (0x6969, 0x6573_5546, 0x794c_7630, 0xF2F5_2010);
+        for magic in [ext, xfs, btrfs, tmpfs] {
+            assert!(fs_has_no_flush(magic));
+        }
+        // btrfs's magic has its high bit set, and reads negative where `f_type` is a signed
+        // 32-bit field.
+        assert!(fs_has_no_flush(-0x6EDC_97C2_i32 as i64 as u32));
+        for magic in [nfs, fuse, overlay, f2fs, 0] {
+            assert!(!fs_has_no_flush(magic));
+        }
+
+        let (_fs, root) = rooted_fs(Duration::ZERO);
+        let path = std::path::Path::new(&root).join("f");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(is_regular(&File::open(&path).unwrap()));
+        assert!(!is_regular(&File::open(&root).unwrap()));
+        assert!(!is_regular(&File::open("/dev/null").unwrap()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Opens `name` of the share's root with `flags`; whether the reply lets the guest skip
+    /// the FLUSH of its closes.
+    fn open_skips_flush(fs: &PassthroughFs, name: &str, flags: i32) -> bool {
+        let entry = fs
+            .lookup(ctx(), fuse::ROOT_ID, &CString::new(name).unwrap())
+            .unwrap();
+        let (_, opts) = fs.open(ctx(), entry.inode, false, flags as u32).unwrap();
+        opts.contains(OpenOptions::NOFLUSH)
+    }
+
+    #[test]
+    fn a_read_only_open_skips_flush_where_the_host_close_is_idle() {
+        let (fs, root) = rooted_fs(Duration::ZERO);
+        let path = std::path::Path::new(&root).join("f");
+        std::fs::write(&path, b"x").unwrap();
+        // Whatever holds the temporary directory: the open must agree with it.
+        let idle = fs_of_file_has_no_flush(&File::open(&path).unwrap());
+
+        assert_eq!(open_skips_flush(&fs, "f", libc::O_RDONLY), idle);
+        // Again, from what the inode remembers.
+        assert_eq!(open_skips_flush(&fs, "f", libc::O_RDONLY), idle);
+        assert!(!open_skips_flush(&fs, "f", libc::O_WRONLY));
+        assert!(!open_skips_flush(&fs, "f", libc::O_RDWR));
+        assert!(!open_skips_flush(&fs, "f", libc::O_RDONLY | libc::O_TRUNC));
+        // Another file of the root's filesystem takes the root's answer.
+        std::fs::write(std::path::Path::new(&root).join("g"), b"x").unwrap();
+        assert_eq!(open_skips_flush(&fs, "g", libc::O_RDONLY), idle);
+
+        let (_, opts) = fs.opendir(ctx(), fuse::ROOT_ID, 0).unwrap();
+        assert!(!opts.contains(OpenOptions::NOFLUSH));
+        let (_, _, opts) = fs
+            .create(
+                ctx(),
+                fuse::ROOT_ID,
+                &CString::new("new").unwrap(),
+                0o644,
+                false,
+                libc::O_RDONLY as u32,
+                0,
+                Extensions::default(),
+            )
+            .unwrap();
+        assert!(!opts.contains(OpenOptions::NOFLUSH));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_share_that_declines_flush_never_asks_to_skip_it() {
+        let root_dir = tmp_root();
+        std::fs::write(std::path::Path::new(&root_dir).join("f"), b"x").unwrap();
+        let cfg = Config {
+            root_dir: root_dir.clone(),
+            no_sync: true,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        assert!(!open_skips_flush(&fs, "f", libc::O_RDONLY));
+        std::fs::remove_dir_all(root_dir).unwrap();
     }
 
     // A `no_sync` share declines flush/fsync/fsyncdir with ENOSYS, so the guest kernel marks

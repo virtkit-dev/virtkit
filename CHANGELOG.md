@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- A guest closing a file it opened read-only on a shared directory sends the host one
+  request less when the host keeps the file on ext4, XFS, btrfs or tmpfs.
+
 ## [0.125.4] - 2026-12-02
 
 ### Changed

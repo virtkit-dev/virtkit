@@ -603,6 +603,29 @@ found virtual and its workers poll for it, for vk to say so at boot.
 Covered by `the_poll_window_closes_on_far_kicks_and_reopens_on_a_near_one` and
 `a_poll_window_of_zero_stays_closed`.
 
+### virtio-fs flush on close
+
+`src/devices/src/virtio/fs/linux/passthrough.rs` + `fuse.rs` — an OPEN reply carries
+`FOPEN_NOFLUSH` for an open that can only read (`O_RDONLY` without `O_TRUNC`) a regular file
+on ext2/3/4, XFS, btrfs or tmpfs, so a guest that knows the flag (Linux 5.16) sends no FLUSH
+for the closes of that descriptor; the RELEASE of the last one stays. The FLUSH handler
+closes a duplicate of the host descriptor, which reaches no filesystem code where regular
+files have no flush of their own. Every other filesystem keeps its FLUSH, the network and
+stacked ones among them, where a close reports write errors or reaches another filesystem's
+flush. The answer is kept with the inode, not decided for the share as declining FLUSH would
+be (a `no_sync` share still does): a filesystem mounted under the share later gets its own.
+A file of the root's mount takes the root's answer, asked once; one of another mount costs a
+`statfs` at its first such open. Write opens keep FLUSH too: with the flag the guest also
+skips, on close, writing out what it holds for the file and reporting a failed write-out,
+which is what brings a shared mapping's changes to the host when its descriptor closes. That
+also means a read-only descriptor's close no longer writes out what another descriptor's
+mapping dirtied: the writer's own close, its unmapping and the guest's periodic write-out
+still do. The guest ignores the flag on a share with the writeback cache. Read-only, 1516
+opens of a tree sent no FLUSH, for one each before.
+Covered by `only_regular_files_on_filesystems_without_a_flush_close_idle`,
+`a_read_only_open_skips_flush_where_the_host_close_is_idle` and
+`a_share_that_declines_flush_never_asks_to_skip_it`.
+
 ### virtio-fs held-inode count
 
 `src/devices/src/virtio/fs/linux/passthrough.rs` + `src/libkrun/src/api/{device_builders.rs,
