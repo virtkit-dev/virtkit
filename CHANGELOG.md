@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.125.4] - 2026-12-02
+
 ### Changed
 
 - On an x86-64 Linux host that is itself a virtual machine with more than one CPU, small
@@ -6374,6 +6376,7 @@ All notable changes to virtkit will be documented in this file.
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
 [Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.125.3...HEAD
+[0.125.4]: https://github.com/virtkit-dev/virtkit/compare/v0.125.3...v0.125.4
 [0.125.3]: https://github.com/virtkit-dev/virtkit/compare/v0.125.2...v0.125.3
 [0.125.2]: https://github.com/virtkit-dev/virtkit/compare/v0.125.1...v0.125.2
 [0.125.1]: https://github.com/virtkit-dev/virtkit/compare/v0.125.0...v0.125.1
