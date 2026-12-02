@@ -896,6 +896,16 @@ fn nesting_enabled_in(sys_module: &Path) -> bool {
     })
 }
 
+/// What to tell the user when this host was found to be a virtual machine and its guests'
+/// shared directories are served accordingly; `None` on any other host, or when
+/// `VK_VIRTIOFS_POLL_US` decides.
+pub fn nested_host_note() -> Option<&'static str> {
+    krun::fs_nested_poll_window().map(|_| {
+        "nested virtualization detected: shared directories wait enabled \
+         (VK_VIRTIOFS_POLL_US=0 to disable)"
+    })
+}
+
 /// The VMM backend for a boot.
 pub fn selected() -> Box<dyn Vmm> {
     Box::new(Libkrun)

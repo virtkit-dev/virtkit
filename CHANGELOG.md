@@ -4,6 +4,15 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- On an x86-64 Linux host that is itself a virtual machine with more than one CPU, small
+  file operations on shared directories take about a fifth less time in our measurements,
+  for more host CPU while the guest does file I/O: `vk` briefly watches for the guest's next
+  request instead of sleeping at once. `vk run` and CI job logs say so at start.
+  `VK_VIRTIOFS_POLL_US` sets the longest it watches, in microseconds (at most 1000), on any
+  Linux host; 0 turns it off.
+
 ## [0.125.3] - 2026-12-02
 
 ### Changed

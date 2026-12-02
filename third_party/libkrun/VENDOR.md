@@ -578,6 +578,31 @@ An idle share costs one wakeup per 10s. Covered by
 `a_stall_the_recovery_does_not_clear_is_warned_once` and
 `describe_names_masks_pending_bits_and_routes`.
 
+### virtio-fs request polling
+
+`src/devices/src/virtio/fs/worker.rs` — a worker that served its request ring watches it for
+a while before asking the guest for a kick and sleeping: up to 100 µs on an x86-64 Linux
+host whose CPUID advertises a hypervisor and that has more than one CPU, not at all
+elsewhere. A hypervisor may hide that bit; `VK_VIRTIOFS_POLL_US` in the VMM's environment
+sets the longest window instead, in microseconds (at most 1000, 0 for none). A guest sending
+one request on the reply to the last pays a kick for each that finds the worker asleep: a VM
+exit, tens of microseconds under nested virtualization, and a wakeup of the worker. On such
+a host, 100 µs took a create/write/unlink microbenchmark from 35s to 28s over three runs
+each: a create from 533 to 461 µs, a 4 KiB write from 815 to 595 µs, an unlink from 275 to
+202 µs. The worker's CPU rose from a quarter of a core to nearly a whole one for the length
+of the burst, the VMM's total per operation staying level as the vCPUs' halt polling fell.
+The window adapts: a kick that even the longest window would have missed halves it, down to
+closed, and one it would have caught restores it, as does a request caught while watching. A
+kick is timed when the worker handles it, late by the worker's own wakeup, so a closed window
+opens for a try every 16 kicks; a kick whose request was already served is ignored. The
+worker watches an empty ring for at most 1ms after a kick: past that it sleeps as soon as the
+ring is empty, so watching adds at most that to what the hiprio queue and the stop request
+wait behind a busy ring. Linux only; the stall check's recovery never polls.
+`fs_nested_poll_window()` (`src/libkrun/src/api/`) tells the embedder when the host was
+found virtual and its workers poll for it, for vk to say so at boot.
+Covered by `the_poll_window_closes_on_far_kicks_and_reopens_on_a_near_one` and
+`a_poll_window_of_zero_stays_closed`.
+
 ### virtio-fs held-inode count
 
 `src/devices/src/virtio/fs/linux/passthrough.rs` + `src/libkrun/src/api/{device_builders.rs,

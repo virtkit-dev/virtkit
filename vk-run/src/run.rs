@@ -2865,6 +2865,12 @@ async fn build_and_boot(
     let vmm = crate::vmm::selected();
     let addr = crate::vmm::exec_addr(&vsock, VSOCK_PORT);
     crate::quiet::note!("virtkit: booting {} (cpus={cpus}, mem={mem})", vmm.name());
+    static NESTED: std::sync::Once = std::sync::Once::new();
+    NESTED.call_once(|| {
+        if let Some(note) = crate::vmm::nested_host_note() {
+            crate::quiet::note!("virtkit: {note}");
+        }
+    });
     // exec channel always; the switch NICs and the ssh-agent bridge only when set up above.
     let mut vsock_ports = vec![crate::vmm::VsockPort::exec(&vsock, VSOCK_PORT)];
     let nics = net_attach.map(|attach| attach.nics).unwrap_or_default();

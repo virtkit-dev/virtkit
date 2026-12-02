@@ -371,6 +371,9 @@ impl Driver {
             super::super::inventory::hostname(),
             meta.gitlab_id
         ));
+        if let Some(note) = crate::vmm::nested_host_note() {
+            t.print(&format!("  {note}"));
+        }
         for w in &settings.warnings {
             t.warning(w);
         }

@@ -46,6 +46,8 @@ pub use device_builders::RngDevice;
 pub use device_builders::VhostUserDevice;
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
 pub use device_builders::fs_held_inodes;
+#[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+pub use device_builders::fs_nested_poll_window;
 pub use device_builders::{
     AttachContext, AttachDevice, DeviceManager, DeviceRequirements, MmioDeviceManager,
     ResolvedShmRegion, TsiFlags, VsockDevice,

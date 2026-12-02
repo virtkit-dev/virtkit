@@ -41,7 +41,9 @@ use super::descriptor_utils;
 
 pub use self::defs::uapi::VIRTIO_ID_FS as TYPE_FS;
 pub use self::device::Fs;
+// Local patch, see VENDOR.md.
 pub use self::filesystem::ExportTable;
+pub use self::worker::nested_poll_window;
 
 mod defs {
     use super::super::QueueConfig;

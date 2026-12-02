@@ -133,6 +133,11 @@ pub struct FsWorker {
     stall_watch: [StallWatch; NUM_QUEUES],
     /// Test-only delay to make concurrent large requests exhaust the descriptor ring.
     full_ring_test: bool,
+    /// How long to watch the request ring before sleeping.
+    poll: PollWindow,
+    /// When the worker started the watch of the request ring that found nothing, before it
+    /// asked the guest for a kick. `None` when the next kick says nothing of that watch.
+    armed: Option<Instant>,
 }
 
 /// What a stall check reads of one queue: where the avail ring stands, and with `EVENT_IDX`
@@ -195,6 +200,124 @@ impl StallWatch {
 /// period; a lost kick or interrupt costs at most two periods instead of the guest's request
 /// blocking for good.
 const STALL_CHECK: Duration = Duration::from_secs(10);
+
+/// How long the worker watches the request ring, after serving it, for the guest's next
+/// request before it asks to be kicked again and sleeps.
+///
+/// A kick is a VM exit and a wakeup of this thread; a guest that sends its requests one
+/// after the other, each on the reply to the last, pays both for every one that finds the
+/// worker asleep. Under nested virtualization the exit costs tens of microseconds.
+/// Watching the ring costs host CPU instead, so the window adapts: it closes while the
+/// guest's requests come further apart than it could cover, and opens again when a kick
+/// shows one that it would have caught. That kick is timed when the worker handles it, late
+/// by its own wakeup, so a closed window also opens for a try now and then: a request caught
+/// there keeps it open.
+#[derive(Debug)]
+struct PollWindow {
+    /// The longest window, zero when polling is off.
+    max: Duration,
+    now: Duration,
+    /// Kicks since the window closed.
+    closed_for: u32,
+}
+
+impl PollWindow {
+    /// A window halved below this closes.
+    const MIN: Duration = Duration::from_micros(8);
+    /// `VK_VIRTIOFS_POLL_US` may not ask for more.
+    const LIMIT: Duration = Duration::from_millis(1);
+    /// How long after a kick the worker still watches an empty ring: past this it sleeps as
+    /// soon as the ring is empty, for its other events to get their turn.
+    const SLICE: Duration = Duration::from_millis(1);
+
+    /// A closed window opens again for a try every this many kicks.
+    const RETRY: u32 = 16;
+
+    /// The longest window on a host that is itself a virtual machine.
+    const NESTED: Duration = Duration::from_micros(100);
+
+    /// `VK_VIRTIOFS_POLL_US` gives the longest window in microseconds, 0 for none. Without
+    /// it the worker polls only on a host that is itself a virtual machine, where a kick
+    /// costs the most, and has a second CPU for the guest to run on meanwhile. Linux only,
+    /// where it was measured.
+    fn from_env() -> PollWindow {
+        let max = match Self::asked() {
+            _ if !cfg!(target_os = "linux") => Duration::ZERO,
+            Some(max) => max,
+            None => nested_poll_window().unwrap_or_default(),
+        };
+        PollWindow::new(max)
+    }
+
+    /// The longest window `VK_VIRTIOFS_POLL_US` asks for, if it does.
+    fn asked() -> Option<Duration> {
+        std::env::var("VK_VIRTIOFS_POLL_US")
+            .ok()
+            .and_then(|us| us.parse().ok())
+            .map(Duration::from_micros)
+    }
+
+    fn new(max: Duration) -> PollWindow {
+        let max = max.min(Self::LIMIT);
+        PollWindow {
+            max,
+            now: max,
+            closed_for: 0,
+        }
+    }
+
+    /// A kick was handled `after` the worker started the watch that missed its request. Had the longest
+    /// window caught that request, watch that long from now on; otherwise the guest was
+    /// away, and each such kick halves the window until it closes. Closed, it opens again
+    /// every `RETRY` kicks.
+    fn kicked(&mut self, after: Duration) {
+        if after < self.max {
+            self.caught();
+        } else if self.now.is_zero() {
+            self.closed_for += 1;
+            if self.closed_for == Self::RETRY {
+                self.caught();
+            }
+        } else {
+            self.now /= 2;
+            if self.now < Self::MIN {
+                self.now = Duration::ZERO;
+            }
+        }
+    }
+
+    /// The window caught a request, or would have.
+    fn caught(&mut self) {
+        self.now = self.max;
+        self.closed_for = 0;
+    }
+}
+
+/// The longest the workers of this process watch their request rings because the host was
+/// found to be a virtual machine; `None` when it was not, or when `VK_VIRTIOFS_POLL_US`
+/// decides instead.
+pub fn nested_poll_window() -> Option<Duration> {
+    (cfg!(target_os = "linux")
+        && PollWindow::asked().is_none()
+        && host_is_virtual()
+        && host_cpus() > 1)
+        .then_some(PollWindow::NESTED)
+}
+
+/// Whether this host runs under a hypervisor, by the bit CPUID reserves for one to say so.
+fn host_is_virtual() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// The CPUs this process may run on.
+fn host_cpus() -> usize {
+    thread::available_parallelism().map_or(1, |n| n.get())
+}
 
 /// Whether INIT offers FUSE_ALLOW_IDMAP. A mapped share does not: with it the guest kernel
 /// sends FUSE_INVALID_UIDGID for every request but the creating ones, which the soft map
@@ -310,6 +433,8 @@ impl FsWorker {
             label,
             stall_watch: Default::default(),
             full_ring_test: std::env::var_os("VK_TEST_VIRTIOFS_ENQUEUE_PC").is_some(),
+            poll: PollWindow::from_env(),
+            armed: None,
         })
     }
 
@@ -392,7 +517,19 @@ impl FsWorker {
         if let Err(e) = self.queue_evts[queue_index].read() {
             error!("Failed to get queue event: {e:?}");
         }
-        self.drain(queue_index);
+        if queue_index == REQ_INDEX && !self.poll.max.is_zero() {
+            // A kick for a request the last drain already served, having seen it as it
+            // asked for kicks again: nothing to serve, and nothing to learn from.
+            if self.queues[REQ_INDEX].is_empty(&self.mem) {
+                return;
+            }
+            if let Some(watching) = self.armed.take() {
+                self.poll.kicked(watching.elapsed());
+            }
+            self.armed = Some(self.drain_and_watch());
+        } else {
+            self.drain(queue_index);
+        }
     }
 
     /// Every `STALL_CHECK`: look for a notification that went missing, from rings that held
@@ -457,6 +594,10 @@ impl FsWorker {
                     self.interrupt.describe(),
                 );
                 self.drain(queue_index);
+                if queue_index == REQ_INDEX {
+                    // This drain asked for a kick of its own: the next one measures nothing.
+                    self.armed = None;
+                }
                 // `pop` refuses a chain with an invalid head, leaving `next_avail` where it was.
                 if let Ok(Some(after)) = self.queues[queue_index].avail_position(&self.mem)
                     && after.next_avail == avail.next_avail
@@ -518,6 +659,46 @@ impl FsWorker {
                 break;
             }
         }
+    }
+
+    /// Serve the request ring, then watch it for the guest's next request instead of asking
+    /// for a kick right away. Returns to the event loop once the ring stayed empty for the
+    /// window, or is empty past `PollWindow::SLICE`: the other queue and the stop request
+    /// wait there, as they do while a guest keeps the ring full. Returns when the last watch,
+    /// the one that found nothing, started.
+    fn drain_and_watch(&mut self) -> Instant {
+        let deadline = Instant::now() + PollWindow::SLICE;
+        loop {
+            self.queues[REQ_INDEX]
+                .disable_notification(&self.mem)
+                .unwrap();
+            self.process_queue(REQ_INDEX);
+
+            let start = Instant::now();
+            if self.watch(start, deadline) {
+                self.poll.caught();
+                continue;
+            }
+            if !self.queues[REQ_INDEX]
+                .enable_notification(&self.mem)
+                .unwrap()
+            {
+                return start;
+            }
+        }
+    }
+
+    /// Spin until the request ring holds a chain, for the current window from `start` and no
+    /// later than `deadline`. Whether one came.
+    fn watch(&self, start: Instant, deadline: Instant) -> bool {
+        let end = (start + self.poll.now).min(deadline);
+        while Instant::now() < end {
+            if !self.queues[REQ_INDEX].is_empty(&self.mem) {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        false
     }
 
     fn process_queue(&mut self, queue_index: usize) {
@@ -585,7 +766,62 @@ fn describe_used(used: &Result<Option<UsedPosition>, QueueError>) -> String {
 mod tests {
     use std::num::Wrapping;
 
-    use super::{AvailPosition, RingPositions, Stall, StallWatch, UsedPosition, offer_idmap};
+    use super::{
+        AvailPosition, PollWindow, RingPositions, Stall, StallWatch, UsedPosition, offer_idmap,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn the_poll_window_closes_on_far_kicks_and_reopens_on_a_near_one() {
+        let max = Duration::from_micros(100);
+        let far = Duration::from_millis(5);
+        let near = Duration::from_micros(30);
+        let mut window = PollWindow::new(max);
+        assert_eq!(window.now, max);
+
+        // Kicks the longest window would have missed: 50, 25, 12, then closed.
+        for _ in 0..4 {
+            window.kicked(far);
+        }
+        assert_eq!(window.now, Duration::ZERO);
+        window.kicked(far);
+        assert_eq!(window.now, Duration::ZERO);
+
+        window.kicked(near);
+        assert_eq!(window.now, max);
+
+        // Closed, it opens for a try every RETRY kicks, and a request caught there keeps it.
+        for _ in 0..4 {
+            window.kicked(far);
+        }
+        for _ in 1..PollWindow::RETRY {
+            window.kicked(far);
+            assert_eq!(window.now, Duration::ZERO);
+        }
+        window.kicked(far);
+        assert_eq!(window.now, max);
+        window.kicked(far);
+        assert_eq!(window.now, max / 2);
+        window.caught();
+        assert_eq!(window.now, max);
+
+        // Halved by a far kick, it is whole again once a request comes within the longest.
+        window.kicked(far);
+        assert_eq!(window.now, max / 2);
+        window.kicked(near);
+        assert_eq!(window.now, max);
+    }
+
+    #[test]
+    fn a_poll_window_of_zero_stays_closed() {
+        let mut window = PollWindow::new(Duration::ZERO);
+        window.kicked(Duration::ZERO);
+        assert_eq!(window.now, Duration::ZERO);
+        assert_eq!(
+            PollWindow::new(Duration::from_secs(1)).max,
+            PollWindow::LIMIT
+        );
+    }
 
     #[test]
     fn a_mapped_share_never_offers_allow_idmap() {
