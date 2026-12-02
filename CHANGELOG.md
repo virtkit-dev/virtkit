@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.125.3] - 2026-12-02
+
 ### Changed
 
 - `vk build` and `vk run` allocate fewer temporary buffers when preparing disk images
@@ -6362,7 +6364,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.125.2...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.125.3...HEAD
+[0.125.3]: https://github.com/virtkit-dev/virtkit/compare/v0.125.2...v0.125.3
 [0.125.2]: https://github.com/virtkit-dev/virtkit/compare/v0.125.1...v0.125.2
 [0.125.1]: https://github.com/virtkit-dev/virtkit/compare/v0.125.0...v0.125.1
 [0.125.0]: https://github.com/virtkit-dev/virtkit/compare/v0.124.0...v0.125.0
