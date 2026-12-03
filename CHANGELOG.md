@@ -11,6 +11,10 @@ All notable changes to virtkit will be documented in this file.
   browser.
   `vk check --feature dev-guest-endpoints` reports support.
 
+### Changed
+
+- Update the guest kernel to Linux 6.18.66 LTS.
+
 ## [0.125.5] - 2026-12-02
 
 ### Changed
