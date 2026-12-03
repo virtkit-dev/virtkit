@@ -558,6 +558,30 @@ allocating or booting. `--primary`, `--service NAME` and `--json` filter or form
 the output. `vk dev open NAME --print` prints the URL; without `--print`, it uses
 `xdg-open` when available and prints otherwise. It does not start the service.
 
+Inside the primary, `vk dev endpoints --from-host` lists the host addresses, URLs and
+publication status of the environment's recorded endpoints. It accepts `--primary`,
+`--service NAME` and `--json` and needs no config or workspace in the guest. A dev
+server can print the URL to open in the host's browser or link to a runner's published
+web UI.
+
+The run's service manager answers over its control port, even without compose services.
+Each call reads the host's saved declarations, loopback allocation and publisher records.
+Edits to the guest-writable workspace config take effect in the listing when the host
+records them. A matching publisher record must name the endpoint, listen on its declared
+address and forward through the primary to its target. Publication status reflects
+service publication and withdrawal between calls. It can include a matching publisher
+whose liveness the host could not confirm.
+
+An older manager drops the request. Older boots without compose services have no
+manager. On the host, `vk check --feature dev-guest-endpoints` checks the binary used
+for the next boot. Once it supports the feature, `vk dev refresh` restarts the
+environment with it.
+
+```sh
+vk dev endpoints --from-host --json \
+  | jq -r '.[] | select(.name == "runner.https" and .published) | .url'
+```
+
 Development egress defaults to unrestricted: the guest reaches what the host reaches,
 its LAN and VPN included. To hold it to an allowlist instead:
 
@@ -1121,7 +1145,7 @@ Use `vk dev COMMAND --help` for individual options.
 | `editor status`, `editor log`, `editor retry`, `editor reset` | Follow or retry editor reconciliation, or start the server over, without booting. |
 | `build` | Build the primary or `--service NAME` into cache. |
 | `service up/down/reboot NAME`, `service status [NAME]` | Start, stop or reboot a compose service, or show its status. |
-| `endpoints` | Show publication state; `--primary`, `--service`, `--json`. |
+| `endpoints` | Show publication state; `--primary`, `--service`, `--json`; `--from-host` in the primary. |
 | `open NAME` | Open an endpoint URL, or `--print` it. |
 | `task NAME -- ARG…` | Run a declared project task. |
 | `ssh -- ARG…`, `ssh-config` | Connect through or print the run's SSH setup; `--windows` for a Windows client. |

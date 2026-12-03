@@ -26,7 +26,8 @@
 #   9. an `ephemeral` task runs in a throwaway VM whose workspace overlay never reaches the
 #      host tree, and which is gone when it returns.
 #  10. a compose source brings the sibling services with it: `service up|down`, a service's
-#      endpoint, and the `disk` volume `storage list` names.
+#      endpoint, and the `disk` volume `storage list` names; the primary lists the endpoints
+#      as the host publishes them (`endpoints --from-host`).
 #
 # Everything this touches lives under one scratch directory: XDG_STATE_HOME is redirected
 # there for the whole run, so the host's own dev environments are never read or written.
@@ -252,6 +253,17 @@ said "$(vkd open web --print)" "$url" && ok "open --print prints the endpoint UR
 up2=$(vkd up 2>&1)
 grep -q "already running" <<<"$up2" && ok "a second up is a no-op" || { bad "a second up did not say 'already running'"; echo "$up2"; }
 grep -q "published$" <<<"$(vkd endpoints)" && ok "the endpoint survives a second up" || bad "the endpoint went away on the second up"
+# A primary without compose services asks its host too; this `vk` reaches the guest through
+# the workspace, as the compose case below mounts it.
+cp "$VK" "$WS/vk-guest"
+if guest_url=$(vkd exec -- ./vk-guest dev endpoints --from-host --json 2>"$WORK/from-host-image.txt" \
+  | endpoint_url web) && [ -n "$guest_url" ] && [ "$guest_url" = "$url" ]; then
+  ok "endpoints --from-host in a primary without services gives the host URL"
+else
+  bad "endpoints --from-host in a primary without services did not give $url"
+  cat "$WORK/from-host-image.txt"
+fi
+rm -f "$WS/vk-guest"
 
 echo
 echo "== 5. a changed host value is session-only =="
@@ -470,6 +482,8 @@ services:
   devcontainer:
     image: $IMAGE
     command: ["sleep", "infinity"]
+    volumes:
+      - \${VK_SELF}:/usr/local/bin/vk:ro
   runner:
     image: $IMAGE
     command: ["sleep", "infinity"]
@@ -515,10 +529,27 @@ if status_is "running \(pid [0-9]+\)"; then
   grep -qE "^runner\.web +runner +http://127\.0\.[0-9]+\.[0-9]+:$PORT2/ .*published\$" <<<"$eps" \
     && ok "endpoints --service shows the runner's endpoint published" \
     || { bad "the runner's endpoint was not published"; echo "$eps"; }
+  # The primary asks its host: the same rows, from outside the workspace and without a config.
+  host_json=$(vkd endpoints --json)
+  if guest_json=$(vkd exec --dir / -- vk dev endpoints --from-host --json 2>"$WORK/from-host.txt") \
+    && [ -n "$guest_json" ] && [ "$guest_json" = "$host_json" ]; then
+    ok "endpoints --from-host in the primary lists what the host lists"
+  else
+    bad "endpoints --from-host differs from the host's listing"
+    echo "$guest_json"
+    cat "$WORK/from-host.txt"
+  fi
+  [ "$(endpoint_url runner.web <<<"$guest_json")" = "$(endpoint_url runner.web <<<"$host_json")" ] \
+    && ok "the guest sees the runner's host URL" || bad "the guest did not see the runner's host URL"
   vkd service down runner >/dev/null 2>&1 \
     && ok "service down stopped the runner" || bad "service down runner failed"
   grep -q "not published" <<<"$(vkd endpoints --service runner)" \
     && ok "its endpoint is withdrawn with it" || bad "the endpoint outlived the service"
+  # Over ssh, which attaches without reconciling the endpoints as `exec` does: the withdrawal
+  # must show without another publish.
+  grep -q "not published" <<<"$(vkd ssh -- vk dev endpoints --from-host --service runner 2>&1)" \
+    && ok "the primary sees the withdrawal on its next listing" \
+    || bad "the primary still lists the runner's endpoint as published"
   vkd stop >/dev/null && ok "dev stop took the compose environment away" || bad "dev stop failed"
   status_is "not running" && ok "compose status: not running" || bad "the compose environment still runs"
 else

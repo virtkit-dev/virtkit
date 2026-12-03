@@ -427,6 +427,21 @@ fn sync_egress(plan: &Plan, booted: Option<&serde_json::Value>) -> Result<()> {
     Ok(())
 }
 
+/// Record all declarations, or just `service`'s, before publishing so the primary can
+/// already list them. On failure, warn and try to remove the stale record. Publication
+/// continues.
+pub(crate) fn record_declared(plan: &Plan, service: Option<&str>) {
+    use crate::devendpoints::{DECLARED_FILE, record_declared, record_declared_service};
+    let recorded = match service {
+        None => record_declared(&plan.state_dir, &plan.endpoints),
+        Some(s) => record_declared_service(&plan.state_dir, &plan.endpoints, s),
+    };
+    if let Err(e) = recorded {
+        eprintln!("virtkit: the primary cannot list the endpoints: {e:#}");
+        let _ = std::fs::remove_file(plan.state_dir.join(DECLARED_FILE));
+    }
+}
+
 /// Publish the config's endpoints. One that cannot be published is reported and the rest
 /// still are — the environment is up, and losing one optional endpoint should not read as a
 /// failed `up`; a required one is what the environment is for, so its failure is the
@@ -436,6 +451,7 @@ fn sync_egress(plan: &Plan, booted: Option<&serde_json::Value>) -> Result<()> {
 /// environment, is re-published. A required primary endpoint that
 /// cannot be published leaves the environment not ready.
 async fn publish_endpoints(plan: &Plan) -> Result<()> {
+    record_declared(plan, None);
     if plan.endpoints.is_empty() {
         return Ok(());
     }
@@ -827,6 +843,7 @@ pub async fn service_within(
     | vk_core::fleetctl::Request::StartCached { unit } = req
         && reply.ok
     {
+        record_declared(plan, Some(unit));
         let failed = publish_for(plan, &entry, Some(unit)).await?;
         if !failed.is_empty() {
             bail!(

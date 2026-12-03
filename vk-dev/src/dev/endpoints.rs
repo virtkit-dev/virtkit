@@ -26,7 +26,7 @@ use anyhow::{Context, Result, bail};
 use crate::dev::plan::{EndpointPlan, Plan};
 pub use crate::devendpoints::{
     Allocation, FILE, View, Which, address_of, authority, listen_on, load_allocation, project,
-    url_on,
+    project_views, url_on,
 };
 
 /// The allocation band: `127.0.<FIRST..=LAST>.x`, above the low blocks Debian and local

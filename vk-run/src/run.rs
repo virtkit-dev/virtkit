@@ -538,6 +538,10 @@ pub struct RunArgs {
     pub host_exec_env: Vec<String>,
     /// give a compose run's primary no `vk-agent exec --service` into its services
     pub no_service_exec: bool,
+    /// a `vk dev` primary's boot, whose state directory is this run's working directory: its
+    /// service manager, which it gets even without compose services, also lists the
+    /// environment's endpoints to the primary
+    pub dev_endpoints: bool,
     /// a `-f`/`--primary`/compose build may restore stages from the instruction
     /// cache but must not execute anything; a cache miss aborts (exit 3 at the CLI)
     pub require_cached: bool,
@@ -639,6 +643,7 @@ impl Default for RunArgs {
             compose_snapshot: None,
             host_exec_env: Vec::new(),
             no_service_exec: false,
+            dev_endpoints: false,
             require_cached: false,
             detach: false,
             inactivity_timeout_secs: None,
@@ -2437,7 +2442,9 @@ async fn build_and_boot(
     if args.host_exec || service_exec {
         cmdline.push_str(&format!(" VIRTKIT_HOST_EXEC_PORT={HOST_EXEC_PORT}"));
     }
-    if service_exec {
+    // The manager reads back what the host keeps in the state dir: the services' sockets,
+    // and a `vk dev` environment's endpoint records.
+    if service_exec || args.dev_endpoints {
         check_service_exec_state_dir(
             work,
             primary_volumes
@@ -2446,6 +2453,8 @@ async fn build_and_boot(
                 .chain(compose_units.iter().flat_map(|u| &u.volumes)),
             args.workdir.as_deref(),
         )?;
+    }
+    if service_exec {
         cmdline.push_str(&format!(" {}=1", vk_core::service_exec::CMDLINE_KEY));
         // The command re-exports the image's PATH: keep the agent on it, last, where the
         // agent puts it for everything else.
@@ -2555,8 +2564,9 @@ async fn build_and_boot(
     // Hand every declared unit to the manager, then boot the eager set through
     // it, dependencies first, once the switch listens. No readiness wait (the
     // compose contract): the run command retries its first connect. The same
-    // manager later serves the primary's control plane (start/stop on demand).
-    let manager = if planned.units.is_empty() {
+    // manager later serves the primary's control plane (start/stop on demand), which a
+    // `vk dev` primary also lists its endpoints over, services or none.
+    let manager = if planned.units.is_empty() && !args.dev_endpoints {
         None
     } else {
         Some(std::sync::Arc::new(crate::manager::Manager::new(
@@ -2570,6 +2580,7 @@ async fn build_and_boot(
                 // Only a pinned run files a registry entry, so only a pinned run has one to
                 // correct — see the `register` call below.
                 run: args.state_dir.as_ref().map(|_| registry_key(work)),
+                dev_state: args.dev_endpoints.then(|| work.to_path_buf()),
             },
             cfg.image_cache_idle(),
             Duration::from_secs(args.boot_timeout_secs),
@@ -2888,7 +2899,7 @@ async fn build_and_boot(
         vsock_ports.push(crate::vmm::VsockPort::exec(&vsock, SSH_VSOCK_PORT));
     }
     // Control plane (guest→host): the primary dials CONTROL_PORT to reach the
-    // service manager; only wired when compose services are declared.
+    // service manager; only wired when there is one (compose services, or a `vk dev` boot).
     if manager.is_some() {
         vsock_ports.push(crate::vmm::VsockPort::bridge(
             &vsock,
@@ -4209,6 +4220,7 @@ async fn compose_up(
             cache: state_dir.to_path_buf(),
             // A services-only run files no registry entry, so there is none to correct.
             run: None,
+            dev_state: None,
         },
         cfg.image_cache_idle(),
         Duration::from_secs(args.boot_timeout_secs),
@@ -4917,9 +4929,10 @@ fn check_service_exec_state_dir<'a>(
     volumes: impl IntoIterator<Item = &'a crate::compose::Volume> + Clone,
     workdir: Option<&'a Path>,
 ) -> Result<()> {
-    const WAY_OUT: &str = "the primary's service exec needs a state dir the guest \
-                           cannot write: pass a --state-dir outside every writable share, \
-                           or --no-service-exec to `vk run`";
+    const WAY_OUT: &str = "the primary's service exec, and a `vk dev` primary's endpoint \
+                           listing, need a state dir the guest cannot write: move the share \
+                           off the state dir, or pass a --state-dir outside every writable \
+                           share (for `vk run`, --no-service-exec drops service exec)";
     crate::sshclient::check_state_dir_is_host_only(
         work,
         volumes.clone(),
@@ -7127,6 +7140,7 @@ mod tests {
             crate::manager::ManagerDirs {
                 cache: PathBuf::from("/cache"),
                 run: None,
+                dev_state: None,
             },
             Duration::from_secs(1800),
             Duration::from_secs(1),

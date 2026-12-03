@@ -3933,6 +3933,12 @@ async fn cli_main(cli: Cli) -> ExitCode {
     if let Cmd::GuestBuildReap { name } = &cli.cmd {
         return guestbuild::reap(name);
     }
+    // The guest's endpoint listing is the host's to answer; no config of its own applies.
+    if let Cmd::Dev(dev) = &cli.cmd
+        && let Some(code) = devcli::from_host(dev).await
+    {
+        return code;
+    }
     if let Cmd::ServiceExec { dir, allow, argv } = &cli.cmd {
         let forms = allow.unwrap_or(hostexec::HostForms::EXEC);
         return vm::service_exec(dir, forms, cli.config.as_deref(), argv).await;
@@ -4641,6 +4647,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             compose_snapshot: None,
             host_exec_env: host_exec_env.clone(),
             no_service_exec: *no_service_exec,
+            dev_endpoints: false,
             require_cached: *require_cached,
             detach: *detach,
             inactivity_timeout_secs: *inactivity_timeout,

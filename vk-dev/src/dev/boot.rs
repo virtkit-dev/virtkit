@@ -1335,6 +1335,9 @@ async fn boot_anew(
     }
     let mut args = run_args(plan, wrapper, over, cfg, CheckoutMode::Shared)?;
     args.compose_snapshot = compose_snapshot(plan);
+    args.dev_endpoints = true;
+    // Record this boot's declarations before the primary can ask the manager for them.
+    super::session::record_declared(plan, None);
     args.state_lock = lock.clone();
     // Resolve `[dev.ssh]` here using the host agent and $HOME: forward the whole agent or
     // whitelisted keys and inject a matching guest ~/.ssh/config. Keep `run_args` pure so

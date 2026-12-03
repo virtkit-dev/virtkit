@@ -74,6 +74,8 @@ pub const COMPOSE_SNAPSHOT: &str = "compose-booted.json";
 /// mount nor, with service exec, a compose volume may name them.
 pub const DEV_CONTROL_ENTRIES: &[&str] = &[
     "endpoints.json",
+    // the declarations the run answers its primary's endpoint listing from
+    "endpoints-declared.json",
     "dev.json",
     "lifecycle",
     "host-exec-wrapper",

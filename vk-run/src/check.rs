@@ -52,6 +52,8 @@ pub enum Feature {
     Tap,
     /// this build can lend a guest shared caches (`vk run --shared-cache`)
     SharedCache,
+    /// this build answers a `vk dev` primary's `vk dev endpoints --from-host`
+    DevGuestEndpoints,
 }
 
 impl Feature {
@@ -71,6 +73,7 @@ impl Feature {
                 | Feature::Nics
                 | Feature::Tap
                 | Feature::SharedCache
+                | Feature::DevGuestEndpoints
         )
     }
 
@@ -102,6 +105,7 @@ impl Feature {
             Feature::Nics => "nics",
             Feature::Tap => "tap",
             Feature::SharedCache => "shared-cache",
+            Feature::DevGuestEndpoints => "dev-guest-endpoints",
         }
     }
 }
@@ -529,7 +533,18 @@ fn evaluate(cfg: &Config, feature: Feature) -> Outcome {
         Feature::Nics => nics(),
         Feature::Tap => tap(),
         Feature::SharedCache => shared_cache(),
+        Feature::DevGuestEndpoints => dev_guest_endpoints(),
     }
+}
+
+/// Named-only check for `vk dev endpoints --from-host`. Support is built into `vk`:
+/// the manager reads the environment's state, and the check needs no host probe or
+/// guest agent. Older binaries reject the feature name.
+fn dev_guest_endpoints() -> Outcome {
+    ok(
+        "a `vk dev` primary lists its endpoints with `vk dev endpoints --from-host`, which \
+        its run's service manager answers",
+    )
 }
 
 /// Whether this `vk` can hand PID 1 to an image's own entrypoint (`--init entrypoint`, or a
@@ -1431,6 +1446,7 @@ mod tests {
         assert!(!sweep.contains(&Feature::Publish));
         assert!(!sweep.contains(&Feature::Tap));
         assert!(!sweep.contains(&Feature::SharedCache));
+        assert!(!sweep.contains(&Feature::DevGuestEndpoints));
         for f in <Feature as clap::ValueEnum>::value_variants() {
             assert_eq!(sweep.contains(f), !f.on_request_only());
         }

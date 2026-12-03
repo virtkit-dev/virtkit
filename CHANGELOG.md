@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- In a `vk dev` primary, `vk dev endpoints --from-host` shows host addresses, URLs and
+  publication status. A dev server in the guest can print the URL to open in the host's
+  browser.
+  `vk check --feature dev-guest-endpoints` reports support.
+
 ## [0.125.5] - 2026-12-02
 
 ### Changed

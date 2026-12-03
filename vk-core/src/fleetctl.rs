@@ -2,8 +2,9 @@
 //! /run/vk/services filesystem bridge) and the host service manager speak this
 //! over vsock. The guest dials host:CONTROL_PORT; the manager (listening on the VM's
 //! per-port socket `<base>_<port>` for that port) starts/stops/queries the declared
-//! service VMs. One newline-delimited JSON request, one reply. Scoped to the
-//! VM by construction — only the VM's vsock reaches the control socket.
+//! service VMs and lists recorded host endpoints for a `vk dev` primary. Each
+//! newline-delimited JSON request gets one final reply and may receive progress first.
+//! Each guest reaches its own manager through its VM's vsock.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,9 @@ pub enum Request {
         unit: String,
         lines: usize,
     },
+    /// The endpoints of the `vk dev` environment the VM is the primary of, as its host
+    /// publishes them ([`Reply::endpoints`]). Older managers drop the connection on it.
+    Endpoints,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -61,6 +65,10 @@ pub struct Reply {
     /// A [`Request::StartCached`] cache miss (exit 3). Omitted from the reply when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_built: bool,
+    /// The answer to [`Request::Endpoints`]: `vk dev endpoints --json`'s rows. Omitted from
+    /// other replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<serde_json::Value>,
 }
 
 /// What `vk service` asks the manager, one variant per subcommand.
@@ -153,6 +161,7 @@ impl Reply {
             message: message.into(),
             units: Vec::new(),
             not_built: false,
+            endpoints: None,
         }
     }
     pub fn err(message: impl Into<String>) -> Self {
@@ -161,6 +170,7 @@ impl Reply {
             message: message.into(),
             units: Vec::new(),
             not_built: false,
+            endpoints: None,
         }
     }
     /// The refusal of a [`Request::StartCached`] whose image is not built.
@@ -170,12 +180,20 @@ impl Reply {
             ..Reply::err(message)
         }
     }
+    /// The answer to [`Request::Endpoints`].
+    pub fn endpoints(rows: serde_json::Value) -> Self {
+        Reply {
+            endpoints: Some(rows),
+            ..Reply::ok("")
+        }
+    }
     pub fn list(units: Vec<UnitStatus>) -> Self {
         Reply {
             ok: true,
             message: String::new(),
             units,
             not_built: false,
+            endpoints: None,
         }
     }
 }
@@ -335,6 +353,23 @@ where
 
 #[cfg(test)]
 mod tests {
+    // A reply from a manager that predates the endpoint listing still decodes, and an
+    // endpoint listing reply carries its rows while others omit them.
+    #[test]
+    fn replies_carry_endpoints_only_when_asked() {
+        let old: Reply = serde_json::from_str(r#"{"ok":true,"message":"","units":[]}"#).unwrap();
+        assert!(old.endpoints.is_none());
+        let plain = serde_json::to_string(&Reply::ok("up")).unwrap();
+        assert!(!plain.contains("endpoints"), "{plain}");
+        let rows = Reply::endpoints(serde_json::json!([{"name": "web"}]));
+        let back: Reply = serde_json::from_str(&serde_json::to_string(&rows).unwrap()).unwrap();
+        assert_eq!(back.endpoints, Some(serde_json::json!([{"name": "web"}])));
+        assert_eq!(
+            serde_json::to_string(&Request::Endpoints).unwrap(),
+            r#""Endpoints""#
+        );
+    }
+
     use super::*;
 
     /// The requests a manager from before [`Request::StartCached`] reads, as it declared them.

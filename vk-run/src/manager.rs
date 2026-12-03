@@ -56,6 +56,9 @@ pub struct ManagerDirs {
     /// this manager builds on demand can correct the image that entry names (`vms`). `None`
     /// for a run that files no entry: an unpinned run, or a services-only compose run.
     pub run: Option<PathBuf>,
+    /// the `vk dev` primary's state directory for [`Request::Endpoints`]. Other runs
+    /// leave this `None` and refuse the request.
+    pub dev_state: Option<PathBuf>,
 }
 
 /// The manager owns the declared service units. Because `units::boot_unit` is synchronous,
@@ -175,6 +178,20 @@ impl Manager {
             }
             Request::Reboot { unit } => self.reboot(&unit),
             Request::Logs { unit, lines } => self.logs(&unit, lines),
+            Request::Endpoints => self.endpoints(),
+        }
+    }
+
+    /// The endpoints of the `vk dev` environment, from its state directory alone.
+    fn endpoints(&self) -> Reply {
+        let Some(dir) = &self.dirs.dev_state else {
+            return Reply::err("this VM is not the primary of a `vk dev` environment");
+        };
+        match crate::devendpoints::recorded_views(dir)
+            .and_then(|views| serde_json::to_value(views).context("encoding the endpoints"))
+        {
+            Ok(rows) => Reply::endpoints(rows),
+            Err(e) => Reply::err(format!("{e:#}")),
         }
     }
 
@@ -957,6 +974,31 @@ mod tests {
         (guest, host)
     }
 
+    // Only the manager of a `vk dev` primary's run lists endpoints, and from its state
+    // directory alone.
+    #[test]
+    fn endpoints_are_listed_only_for_a_dev_primary() {
+        let mut mgr = manager_over_two_units();
+        let refused = mgr.handle(Request::Endpoints);
+        assert!(!refused.ok);
+        assert!(
+            refused.message.contains("not the primary"),
+            "{}",
+            refused.message
+        );
+        assert!(refused.endpoints.is_none());
+
+        let dir = scratch_dir("endpoints");
+        mgr.dirs.dev_state = Some(dir.clone());
+        let unrecorded = mgr.handle(Request::Endpoints);
+        assert!(!unrecorded.ok, "no declarations recorded yet");
+        crate::devendpoints::record_declared(&dir, &[]).unwrap();
+        let listed = mgr.handle(Request::Endpoints);
+        assert!(listed.ok, "{}", listed.message);
+        assert_eq!(listed.endpoints, Some(serde_json::json!([])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A list request over a fresh connection to `socket`, and its reply.
     async fn list_over(socket: &Path) -> Reply {
         let (rd, mut wr) = tokio::net::UnixStream::connect(socket)
@@ -1132,6 +1174,7 @@ mod tests {
             ManagerDirs {
                 cache: PathBuf::from("/cache"),
                 run: Some(PathBuf::from("/run/vm")),
+                dev_state: None,
             },
             std::time::Duration::from_secs(1800),
             boot_timeout,

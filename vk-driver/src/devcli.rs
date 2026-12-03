@@ -233,6 +233,9 @@ enum DevAction {
     ///
     /// An `auto` address is the stable loopback allocation this environment holds, shown
     /// once it exists. Reads only: nothing is allocated, published or booted.
+    ///
+    /// In an environment's primary, `--from-host` asks its host instead: the host's addresses
+    /// and publication state, read without a config or a workspace in the guest.
     Endpoints {
         /// only this compose service's endpoints
         #[arg(long, value_name = "NAME", conflicts_with = "primary")]
@@ -243,6 +246,9 @@ enum DevAction {
         /// print as JSON
         #[arg(long)]
         json: bool,
+        /// in a `vk dev` primary: the endpoints as its host publishes them
+        #[arg(long)]
+        from_host: bool,
     },
     /// Open an endpoint's URL in the desktop's browser (or print it)
     ///
@@ -1034,22 +1040,10 @@ async fn dev_action(
             service,
             primary,
             json,
+            from_host: _,
         } => {
-            use crate::dev::endpoints::Which;
-            let which = match (&service, primary) {
-                (Some(name), _) => Which::Service(name),
-                (None, true) => Which::Primary,
-                (None, false) => Which::All,
-            };
-            let views = crate::dev::endpoints::views(&plan, which);
-            if json {
-                match serde_json::to_string_pretty(&views) {
-                    Ok(text) => write_report(&(text + "\n")),
-                    Err(e) => fail(&anyhow::anyhow!(e), 1),
-                }
-            } else {
-                write_report(&crate::dev::endpoints::render(&views))
-            }
+            let views = crate::dev::endpoints::views(&plan, which(service.as_deref(), primary));
+            report_endpoints(&views, json)
         }
         DevAction::Open { name, print } => {
             let Some(view) = crate::dev::endpoints::views(&plan, crate::dev::endpoints::Which::All)
@@ -1965,6 +1959,83 @@ fn dev_after_fork() -> Ready {
     }
 }
 
+/// The endpoints `--service NAME` or `--primary` select.
+fn which(service: Option<&str>, primary: bool) -> crate::dev::endpoints::Which<'_> {
+    use crate::dev::endpoints::Which;
+    match (service, primary) {
+        (Some(name), _) => Which::Service(name),
+        (None, true) => Which::Primary,
+        (None, false) => Which::All,
+    }
+}
+
+/// `vk dev endpoints`' output: `views` as JSON or as the table.
+fn report_endpoints(views: &[crate::dev::endpoints::View], json: bool) -> ExitCode {
+    if json {
+        match serde_json::to_string_pretty(views) {
+            Ok(text) => write_report(&(text + "\n")),
+            Err(e) => fail(&anyhow::anyhow!(e), 1),
+        }
+    } else {
+        write_report(&crate::dev::endpoints::render(views))
+    }
+}
+
+/// Handle `vk dev endpoints --from-host` before `main` loads config so the guest's
+/// config cannot affect the answer. Return `None` for other `vk dev` commands.
+pub async fn from_host(dev: &Dev) -> Option<ExitCode> {
+    let DevAction::Endpoints {
+        service,
+        primary,
+        json,
+        from_host: true,
+    } = &dev.action
+    else {
+        return None;
+    };
+    Some(match endpoints_from_host().await {
+        Ok(views) => {
+            let selected =
+                crate::dev::endpoints::project_views(views, which(service.as_deref(), *primary));
+            report_endpoints(&selected, *json)
+        }
+        Err(e) => fail(&e, 1),
+    })
+}
+
+/// Fetch all endpoints from the run's service manager over the control channel used
+/// by `/run/vk/services`.
+async fn endpoints_from_host() -> anyhow::Result<Vec<crate::dev::endpoints::View>> {
+    use anyhow::Context as _;
+    use vk_core::fleetctl::{Client, NoManager, Request};
+    let reply = match Client::new().request(&Request::Endpoints).await {
+        Ok(reply) => reply,
+        Err(e) if e.downcast_ref::<NoManager>().is_some() => {
+            return Err(e.context(
+                "--from-host needs the primary of a `vk dev` environment booted by a `vk` that \
+                 supports it (`vk dev refresh` on the host restarts the environment with the \
+                 current `vk`)",
+            ));
+        }
+        // A manager that predates the listing drops the connection on a request it cannot
+        // decode.
+        Err(e) => {
+            return Err(e.context(
+                "the host's vk, or the one that booted this environment, may predate \
+                 `vk dev endpoints --from-host` (`vk dev refresh` on the host restarts it with \
+                 the current one)",
+            ));
+        }
+    };
+    if !reply.ok {
+        anyhow::bail!("{}", reply.message);
+    }
+    let rows = reply
+        .endpoints
+        .context("the service manager answered without the endpoints")?;
+    serde_json::from_value(rows).context("decoding the endpoints")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2675,6 +2746,7 @@ mod tests {
             message: "runner is up".into(),
             units: vec![unit("runner", "running", "127.0.0.2")],
             not_built: false,
+            endpoints: None,
         });
         let line = format!("{:<16} {:<9} {}\n", "runner", "running", "127.0.0.2");
         assert_eq!(out, format!("{line}runner is up\n"));
@@ -2686,6 +2758,7 @@ mod tests {
             message: "no such service".into(),
             units: vec![],
             not_built: false,
+            endpoints: None,
         });
         assert_eq!(out, "");
         assert_eq!(note.as_deref(), Some("no such service"));
@@ -2696,6 +2769,7 @@ mod tests {
             message: String::new(),
             units: vec![],
             not_built: false,
+            endpoints: None,
         });
         assert!(note.is_some());
     }
