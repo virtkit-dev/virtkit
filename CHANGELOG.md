@@ -24,6 +24,11 @@ All notable changes to virtkit will be documented in this file.
   and potentially more CPU on upload. Earlier releases can read the new blobs. Existing
   blobs keep their stored form.
 
+### Fixed
+
+- `vk` rejects cached images with an unsupported chunk format as soon as it opens them.
+  This prevents corrupt exports and read errors in the VM.
+
 ## [0.126.0] - 2026-12-03
 
 ### Added

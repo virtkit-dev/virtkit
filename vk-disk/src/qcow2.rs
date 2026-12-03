@@ -1054,6 +1054,13 @@ impl VkRoImg {
             let offset = u64::from_le_bytes(take(8)?.try_into().unwrap());
             let length = u32::from_le_bytes(take(4)?.try_into().unwrap());
             let codec = take(1)?[0];
+            // Treating an unknown codec as raw could expose compressed bytes as image data.
+            if !matches!(
+                codec,
+                crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD | crate::vk_ro_img::VK_RO_IMG_CODEC_RAW
+            ) {
+                bail!("{}: unknown chunk codec {codec}", path.display());
+            }
             let digest: [u8; 32] = take(32)?.try_into().unwrap();
             // Chunks are offset-sorted and non-overlapping, but NOT necessarily contiguous: a
             // diff push can drop a region that went fully back to zero since its parent
@@ -1131,7 +1138,7 @@ impl VkRoImg {
     }
 
     /// Read chunk `idx` from the cache directory into `buf` and check its length.
-    /// Decode zstd and read all other codecs as stored. Concurrent callers supply their
+    /// Decode zstd and read raw chunks as stored. Concurrent callers supply their
     /// own buffers, which are reused when large enough.
     fn load_chunk(&self, idx: usize, buf: &mut Vec<u8>) -> Result<()> {
         let chunk = &self.chunks[idx];
@@ -2614,9 +2621,24 @@ mod tests {
         (manifest, want)
     }
 
+    #[test]
+    fn a_view_naming_an_unknown_codec_is_refused() {
+        use crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT;
+        let dir = crate::testtmp::Scratch::dir(format!("vk-ro-img-codecs-{}", std::process::id()));
+        let data = vec![7u8; 4096];
+        let (manifest, _) = write_chunked_view(&dir, VK_RO_IMG_LAYOUT_FLAT, &[(data, 3)], 0);
+        let Err(err) = VkRoImg::open(&manifest) else {
+            panic!("a view naming codec 3 opened");
+        };
+        assert!(
+            format!("{err:#}").contains("unknown chunk codec 3"),
+            "{err:#}"
+        );
+    }
+
     /// Check parallel raw and qcow2 output and sequential raw output against the expected
-    /// image in both layouts. Mix chunk sizes and codecs, including an unknown codec
-    /// stored raw, and include a zero block in every chunk.
+    /// image in both layouts. Mix chunk sizes and codecs, and include a zero block in every
+    /// chunk.
     #[test]
     fn materializing_mixed_chunks_is_byte_exact_on_every_path() {
         const BLOCK: usize = 64 << 10;
@@ -2639,8 +2661,6 @@ mod tests {
                 data[zeros].fill(0);
                 let codec = match n % 4 {
                     0 | 1 => crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD,
-                    2 => crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
-                    _ if n == 7 => 9,
                     _ => crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
                 };
                 (data, codec)

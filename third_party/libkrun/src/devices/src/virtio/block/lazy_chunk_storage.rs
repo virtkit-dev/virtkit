@@ -540,6 +540,14 @@ impl LazyChunkStorage {
             let length = u32::from_le_bytes(u32buf);
             let mut codec = [0u8; 1];
             read_exact_or_eof(&mut f, &mut codec)?;
+            // Reject unknown codecs at open so the guest avoids an I/O error on first read.
+            let codec = codec[0];
+            if !matches!(codec, CODEC_ZSTD | CODEC_RAW) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(".vk_ro_img: unknown chunk codec {codec}"),
+                ));
+            }
             let mut digest = [0u8; 32];
             read_exact_or_eof(&mut f, &mut digest)?;
             // Chunks are offset-sorted and non-overlapping, but NOT necessarily contiguous: a
@@ -558,7 +566,7 @@ impl LazyChunkStorage {
             chunks.push(ChunkEntry {
                 offset,
                 length,
-                codec: codec[0],
+                codec,
                 digest,
             });
         }
@@ -617,12 +625,6 @@ impl LazyChunkStorage {
             )
         };
         let file = std::fs::File::open(&path).map_err(reading)?;
-        if chunk.codec != CODEC_ZSTD && chunk.codec != CODEC_RAW {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("chunk {}: unknown codec {}", path.display(), chunk.codec),
-            ));
-        }
         // One extra byte detects an overrun without buffering the rest of an oversized chunk.
         let limit = chunk.length as usize + 1;
         let mut buf = self.decoded.buffers.take(limit.min(MAX_CHUNK + 1));
@@ -1464,6 +1466,24 @@ mod tests {
         let mut out = vec![0u8; 100];
         let err = storage.read_range(0, &mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// The codec error must precede any chunk lookup.
+    #[test]
+    fn rejects_an_unknown_codec_when_opened() {
+        let fx = Fixture::new("unknown-codec");
+        let manifest = fx.dir.join("test.vk_ro_img");
+        write_manifest(
+            &manifest,
+            100,
+            LAYOUT_FLAT,
+            &fx.dir,
+            &[(0, 100, 3, fake_digest(1))],
+        );
+        let err =
+            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unknown chunk codec 3"), "{err}");
     }
 
     /// A chunk that decompresses to a different length than the manifest declared must be
