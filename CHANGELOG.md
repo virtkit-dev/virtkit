@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.126.0] - 2026-12-03
+
 ### Added
 
 - In a `vk dev` primary, `vk dev endpoints --from-host` shows host addresses, URLs and
@@ -6393,7 +6395,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.125.3...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.126.0...HEAD
+[0.126.0]: https://github.com/virtkit-dev/virtkit/compare/v0.125.5...v0.126.0
 [0.125.5]: https://github.com/virtkit-dev/virtkit/compare/v0.125.4...v0.125.5
 [0.125.4]: https://github.com/virtkit-dev/virtkit/compare/v0.125.3...v0.125.4
 [0.125.3]: https://github.com/virtkit-dev/virtkit/compare/v0.125.2...v0.125.3
