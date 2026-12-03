@@ -11,6 +11,7 @@ pub mod autogc;
 pub mod build;
 pub mod check;
 pub mod console;
+pub mod devendpoints;
 pub mod devlist;
 pub mod devstate;
 pub mod dockerhash;

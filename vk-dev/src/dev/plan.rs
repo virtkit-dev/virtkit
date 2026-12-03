@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
+pub use crate::devendpoints::EndpointPlan;
 pub use crate::devstate::{DEV_CONTROL_ENTRIES, EGRESS_FILE, dev_state_base};
 
 use crate::dev::config::{
@@ -109,38 +110,6 @@ impl MountPlan {
             (false, false) => {}
         }
         Ok(spec)
-    }
-}
-
-/// A guest port published on the host: the primary's once the environment is up, a
-/// service's while that service runs.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct EndpointPlan {
-    /// the publisher's name (`vk publish list`)
-    pub name: String,
-    /// the compose service that listens; `None` for the primary
-    pub service: Option<String>,
-    /// the host port
-    pub host_port: u16,
-    /// the host address as configured: an address, or `auto` for the stable loopback
-    /// allocation `devendpoints` makes when publishing (kept symbolic here so the plan's
-    /// identity does not move with the allocation)
-    pub address: String,
-    /// `tcp://<address>:<host_port>` as configured — `auto` stays `auto`
-    pub listen: String,
-    pub to: String,
-    /// for `vk dev open`: the URL's scheme …
-    pub scheme: Option<String>,
-    /// … and path
-    pub path: Option<String>,
-    /// the environment (or its service) is not ready until this is published
-    pub required: bool,
-}
-
-impl EndpointPlan {
-    /// Whether the host address is allocated rather than configured.
-    pub fn auto(&self) -> bool {
-        self.address == "auto"
     }
 }
 

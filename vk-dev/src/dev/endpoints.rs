@@ -22,41 +22,17 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 
 use crate::dev::plan::{EndpointPlan, Plan};
+pub use crate::devendpoints::{
+    Allocation, FILE, View, Which, address_of, authority, listen_on, load_allocation, project,
+    url_on,
+};
 
 /// The allocation band: `127.0.<FIRST..=LAST>.x`, above the low blocks Debian and local
 /// configuration commonly use.
 pub const BLOCK_FIRST: u8 = 20;
 pub const BLOCK_LAST: u8 = 250;
-
-/// `<state>/endpoints.json`
-pub const FILE: &str = "endpoints.json";
-
-/// What an environment remembers: its block, and the octet each service got.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Allocation {
-    pub block: u8,
-    /// service name → last octet; the primary is the empty key
-    #[serde(default)]
-    pub octets: BTreeMap<String, u8>,
-}
-
-impl Allocation {
-    /// The address `service` (the primary for `None`) was given, if it has one.
-    pub fn address(&self, service: Option<&str>) -> Option<Ipv4Addr> {
-        let octet = *self.octets.get(service.unwrap_or(""))?;
-        Some(Ipv4Addr::new(127, 0, self.block, octet))
-    }
-
-    /// The next free octet, 1 upwards.
-    fn next_octet(&self) -> Result<u8> {
-        (1..=254u8)
-            .find(|o| !self.octets.values().any(|v| v == o))
-            .context("no loopback octet left in this environment's block")
-    }
-}
 
 fn path(plan: &Plan) -> PathBuf {
     plan.state_dir.join(FILE)
@@ -76,15 +52,7 @@ fn state_base(plan: &Plan) -> Result<PathBuf> {
 /// An unreadable file is an error: treating it as absent would allocate a new block
 /// and change every published URL.
 pub fn load(plan: &Plan) -> Result<Option<Allocation>> {
-    let path = path(plan);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    serde_json::from_str(&text)
-        .map(Some)
-        .with_context(|| format!("parsing {}", path.display()))
+    load_allocation(&plan.state_dir)
 }
 
 /// Write the allocation through a private staging file in the state directory and publish
@@ -329,29 +297,6 @@ pub fn allocate(plan: &Plan, service: Option<&str>, live: bool) -> Result<Ipv4Ad
     Ok(addr)
 }
 
-/// One endpoint as it stands on this host.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct View {
-    pub name: String,
-    pub service: Option<String>,
-    /// `tcp://<address>:<port>`, or `None` for an auto address not allocated yet
-    pub listen: Option<String>,
-    pub to: String,
-    /// `<scheme>://<address>:<port><path>`, when the endpoint names a scheme and has an address
-    pub url: Option<String>,
-    pub required: bool,
-    pub published: bool,
-}
-
-/// The host address of `ep` as configured or remembered — never allocating.
-pub fn address_of(alloc: Option<&Allocation>, ep: &EndpointPlan) -> Option<String> {
-    if ep.auto() {
-        alloc?.address(ep.service.as_deref()).map(|a| a.to_string())
-    } else {
-        Some(ep.address.clone())
-    }
-}
-
 /// Refuse a configured host address that is not loopback. A published endpoint binds a guest
 /// port on the host, so a tracked config a clone brought must not reach it onto the LAN;
 /// `auto` and `127.0.0.0/8`/`::1` are the only addresses that stay on this machine.
@@ -368,44 +313,6 @@ pub fn require_bindable(name: &str, address: &str) -> Result<()> {
     Ok(())
 }
 
-/// `<address>:<port>`, bracketing an IPv6 literal so the result parses as a socket address
-/// and as a URL authority — a configured `::1` renders as `[::1]:<port>`, not the
-/// unparseable `::1:<port>`. Auto addresses are IPv4, so this only ever changes a
-/// configured loopback address a caller wrote as `::1`.
-pub fn authority(address: &str, port: u16) -> String {
-    if address.contains(':') && !address.starts_with('[') {
-        format!("[{address}]:{port}")
-    } else {
-        format!("{address}:{port}")
-    }
-}
-
-/// `tcp://<address>:<port>` for `ep` on `address`.
-pub fn listen_on(ep: &EndpointPlan, address: &str) -> String {
-    format!("tcp://{}", authority(address, ep.host_port))
-}
-
-/// The URL `ep` is reached at on `address`, if it names a scheme.
-pub fn url_on(ep: &EndpointPlan, address: &str) -> Option<String> {
-    let scheme = ep.scheme.as_deref()?;
-    Some(format!(
-        "{scheme}://{}{}",
-        authority(address, ep.host_port),
-        ep.path.as_deref().unwrap_or("")
-    ))
-}
-
-/// Which endpoints a caller is asking about.
-#[derive(Clone, Copy, Debug)]
-pub enum Which<'a> {
-    /// every endpoint the plan declares
-    All,
-    /// the primary's own — those no compose service claims
-    Primary,
-    /// one compose service's, whatever it is called
-    Service(&'a str),
-}
-
 /// The endpoints `which` selects, with each one's address and whether a publisher is live
 /// for it. Reads only.
 pub fn views(plan: &Plan, which: Which<'_>) -> Vec<View> {
@@ -420,26 +327,7 @@ pub fn views(plan: &Plan, which: Which<'_>) -> Vec<View> {
         .into_iter()
         .map(|(e, _)| e.name)
         .collect();
-    plan.endpoints
-        .iter()
-        .filter(|e| match which {
-            Which::All => true,
-            Which::Primary => e.service.is_none(),
-            Which::Service(name) => e.service.as_deref() == Some(name),
-        })
-        .map(|e| {
-            let address = address_of(alloc.as_ref(), e);
-            View {
-                name: e.name.clone(),
-                service: e.service.clone(),
-                listen: address.as_deref().map(|a| listen_on(e, a)),
-                url: address.as_deref().and_then(|a| url_on(e, a)),
-                to: e.to.clone(),
-                required: e.required,
-                published: live.contains(&e.name),
-            }
-        })
-        .collect()
+    project(&plan.endpoints, alloc.as_ref(), &live, which)
 }
 
 /// `vk dev endpoints` as text: one row per endpoint, in the same table the other dev
