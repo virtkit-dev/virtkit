@@ -80,7 +80,7 @@ hvf = { package = "krun-hvf", version = "=0.1.0-2.0.0-dev", path = "../hvf" }
 [target.'cfg(target_os = "linux")'.dependencies]
 rutabaga_gfx = { version = "0.1.85", features = ["virgl_renderer"], optional = true }
 caps = "0.5.5"
-kvm-bindings = { version = "0.14.1", features = ["fam-wrappers"] }
+kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25"
 
 [target.'cfg(any(target_arch = "aarch64", target_arch = "riscv64"))'.dependencies]

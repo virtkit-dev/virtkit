@@ -36,9 +36,14 @@ const MEMORY_PREFIX: &str = "memory-";
 /// The layout version of [`VmSnapshot`]; a restore refuses another.
 const VERSION: u32 = 1;
 
-/// The kvm-bindings release whose structures' serialized form the CPU state is: a restore
-/// refuses another (a test checks it against `Cargo.lock`).
-const KVM_BINDINGS: &str = "0.14.1";
+/// The kvm-bindings release used to serialize CPU state in new snapshots.
+/// A test checks this version against `Cargo.lock`.
+const KVM_BINDINGS: &str = "0.14.2";
+
+/// Restore also accepts these earlier releases with the same CPU state layout as [`KVM_BINDINGS`].
+/// 0.14.2 added x86 register IDs and raised the IRQ route limit. Its `serialize.rs` and
+/// generated bindings are identical to 0.14.1's.
+const SAME_LAYOUT: &[&str] = &["0.14.1"];
 
 /// Guest pages are dumped in this unit: an all-zero one stays a hole in the image.
 const PAGE: usize = 4096;
@@ -88,7 +93,9 @@ impl Origin {
                 "snapshot version {} (this build reads {VERSION})",
                 self.version
             )
-        } else if self.kvm_bindings != here.kvm_bindings {
+        } else if self.kvm_bindings != here.kvm_bindings
+            && !SAME_LAYOUT.contains(&self.kvm_bindings.as_str())
+        {
             format!(
                 "a snapshot of kvm-bindings {} (this build has {KVM_BINDINGS})",
                 self.kvm_bindings
@@ -752,6 +759,9 @@ mod tests {
         assert!(refused.unwrap().contains("snapshot version"));
         let refused = refusal(&|json| json["kvm_bindings"] = "0.1.0".into());
         assert!(refused.unwrap().contains("kvm-bindings 0.1.0"));
+        for same in SAME_LAYOUT {
+            assert_eq!(refusal(&|json| json["kvm_bindings"] = (*same).into()), None);
+        }
         let refused = refusal(&|json| {
             let signature = json["host_cpu"]["signature"].as_u64().unwrap();
             json["host_cpu"]["signature"] = (signature ^ 1).into();

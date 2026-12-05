@@ -917,6 +917,8 @@ that fails at any point leaves the previous one whole. `state.json` also records
 kvm-bindings release (whose serialized structs the CPU state is) and the host CPU (CPUID
 vendor, family/model/stepping and feature leaves), and a restore refuses a snapshot of
 another version, kvm-bindings or CPU model: a snapshot restores on the same host model only.
+Restore also accepts kvm-bindings releases listed in `SAME_LAYOUT` because they serialize
+CPU state identically.
 `VmmBuilder::restore_from(dir)` builds the VM as usual, then, with its vCPUs started paused,
 loads the memory (reading data extents, clearing what the build itself wrote where the image
 has holes), restores the legacy devices (refusing another serial port count) and the
