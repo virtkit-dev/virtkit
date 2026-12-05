@@ -693,7 +693,7 @@ pub mod tests {
     }
 
     fn installed() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
     }
 
     /// Only nothing staged is left in the releases directory: what is there is releases.

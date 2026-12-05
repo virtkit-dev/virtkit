@@ -25,6 +25,7 @@ members = [
     "vk-gitlab",
     "vk-runnerctl",
     "vk-selfupdate",
+    "vk-tls",
     "vk-tpm",
     "vk-uefi-vars",
     "bench",
@@ -116,8 +117,8 @@ tar = "0.4"
 # this git pin because it only checks packages from crates.io.
 #
 # oci-client needs a TLS feature to honor `extra_root_certificates`. The
-# provider-less feature uses the ring provider installed in main and shared with
-# russh. `rustls-tls` would also pull in aws-lc-rs and its aws-lc-sys C library.
+# provider-less feature uses the process default installed by vk-tls.
+# `rustls-tls` would also pull in aws-lc-rs and its aws-lc-sys C library.
 oci-client = { git = "https://github.com/oras-project/rust-oci-client", rev = "0690d8d970e5ef5f36e79aecf11c786312cf7de0", default-features = false, features = ["rustls-tls-no-provider"] }
 flate2 = "1"
 # docker-hash: content hashing of a (Dockerfile, stage) for image-tag resolution
@@ -199,11 +200,10 @@ bytes = "1.9"
 # via oci-client. No decompression feature: chunk downloads must see the zstd frame.
 #
 # `rustls-no-provider` compiles rustls without a built-in crypto provider (the plain
-# `rustls` feature would force aws-lc-rs); main installs the ring provider as the
+# `rustls` feature would force aws-lc-rs); main installs vk-tls's choice as the
 # process default. json/stream are pulled in by oci-client too, kept here explicitly.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "stream"] }
-# rustls with the ring provider only (default features would pull aws-lc-rs). Ties
-# the whole reqwest/oci-client TLS stack to ring; the provider is installed in main.
+# vk-tls uses ring on CPUs that cannot run graviola.
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
 # the `switch` subcommand: a userspace L2 gateway for microVMs. etherparse parses
 # and builds ethernet/ARP/IPv4/UDP (checksums); ipstack terminates arbitrary guest
@@ -215,9 +215,8 @@ ipstack = "1.0.2-dev"
 listenfd = "1"
 log = "0"
 rand = "0.10"
-# default-features off to use the `ring` backend (consistent with oci-client)
-# rather than russh's default aws-lc-rs, while keeping `rsa` so the SSH server can
-# accept clients' RSA keys.
+# Disable russh's default aws-lc-rs backend and reuse vk-tls's ring fallback.
+# Keep `rsa` so the SSH server accepts clients' RSA keys.
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
 russh-sftp = "3"
 # /run/vk control filesystem (`ctlfs`, vk-agent): pure-Rust FUSE, mounted by
@@ -231,12 +230,11 @@ tokio-vsock = "0.7"
 # the messagepack codec tokio-serde uses, to assert the on-wire Status layout
 rmp-serde = "1"
 # fleet identities: `vk node` signs with an ed25519 key and `vk-hub` verifies against the
-# pinned public half. Already in the tree as the one crypto backend rustls and russh use, so
-# nothing new is linked.
+# pinned public half. Already used by rustls and russh.
 ring = "0.17"
 # the hub↔node WebSocket (`vk node` ↔ `vk-hub`). Handshake only — no `connect` or TLS
 # features: the hub takes the socket from hyper's upgrade and the node dials through
-# tokio-rustls itself, so TLS stays on the ring-backed rustls above and no second TLS stack
+# tokio-rustls itself, so TLS stays on the rustls above and no second TLS stack
 # (or aws-lc-rs) comes in. Pure Rust; its handshake deps (http, httparse, sha1) are small
 # and mostly in the tree already.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
@@ -244,8 +242,11 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 # links, so the hub session trusts exactly what `vk`'s other HTTPS clients trust. Already in
 # the tree; pure Rust on Linux.
 rustls-platform-verifier = "0.7"
-# vk-gitlab reads its GitLab server's certificate for the SPKI digest a relay reports. The
-# parser rustls verifies with, already in the tree.
+# graviola prefers X25519MLKEM768. It builds without C and uses formally verified
+# assembly from s2n-bignum.
+graviola = "0.4.6"
+rustls-graviola = "0.4.6"
+# Certificate verification algorithms for vk-tls and the SPKI a relay reports.
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
 # musl builds use jemalloc instead of the default musl allocator (same approach as ripgrep)
 jemallocator = "0.5"

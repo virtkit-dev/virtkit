@@ -244,8 +244,9 @@ async fn run(config: PathBuf) -> Result<()> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     logging::init(cli.log_level);
-    // reqwest is built without a crypto provider; ring is the one this binary links.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    if vk_tls::install_default().is_err() {
+        log::warn!("Using the previously installed TLS provider");
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

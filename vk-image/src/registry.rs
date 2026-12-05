@@ -5140,7 +5140,7 @@ pub mod testutil {
         store: std::sync::Arc<vk_registry::Store>,
         auth: vk_registry::auth::Auth,
     ) -> String {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         spawn_registry(std::sync::Arc::new(vk_registry::ServerState {
             store,
             upstreams: vec![],
@@ -5245,7 +5245,7 @@ mod tests {
         // Renewed: the next request sends the new one, through the same config and through a
         // lock client made before.
         // A client needs the process's crypto provider; another test may have installed it.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let locks = Locks {
             rg: rg.clone(),
             base: lock_base(&rg).unwrap(),
@@ -5415,7 +5415,7 @@ mod tests {
 
     fn install_crypto() {
         // Another test may already have installed the same provider.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
     }
 
     /// A request to a port nothing listens on: refused, so lost in transit. The port is the
@@ -6954,7 +6954,7 @@ mod tests {
     /// short-circuits an empty batch without a request.
     #[test]
     fn exists_many_batches_against_a_real_registry() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("exists-batch");
         let store = vk_registry::Store::new(dir.join("store")).unwrap();
         let blob = store.put_blob(&[7u8; 64]).unwrap();
@@ -7003,7 +7003,7 @@ mod tests {
     /// stored as the raw file the registry serves at `/files/`, with its retention.
     #[test]
     fn a_raw_file_round_trips_through_a_real_registry() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("raw-file");
         let store = std::sync::Arc::new(vk_registry::Store::new(dir.join("store")).unwrap());
         let url = spawn_registry(std::sync::Arc::new(vk_registry::ServerState {
@@ -7107,7 +7107,7 @@ mod tests {
     fn a_forced_push_uploads_every_blob_a_bundle_is_made_of() {
         // reqwest here is built on `rustls-no-provider`, so a provider has to be installed
         // before any client is
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("push-retry");
         let store_root = dir.join("store");
         let bundle = dir.join("bundle");
@@ -7453,7 +7453,7 @@ mod tests {
 
     #[test]
     fn retired_bundles_are_rejected_before_transferring_layers() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("retired-bundle");
         let root = dir.join("store");
         let bundle = dir.join("bundle");
@@ -7584,7 +7584,7 @@ mod tests {
     /// restores from there.
     #[test]
     fn a_chunk_not_named_by_its_canonical_digest_fails_the_restore_unread() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("noncanonical-chunk");
         let root = dir.join("store");
         let store = std::sync::Arc::new(vk_registry::Store::new(root.clone()).unwrap());
@@ -7787,7 +7787,7 @@ mod tests {
         let err = chunk_layers(vec![layer(CHUNK_MEDIA_TYPE_RAW), layer(newer)]).unwrap_err();
         assert!(format!("{err:#}").contains("cannot read"), "{err:#}");
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("unknown-chunk");
         let root = dir.join("store");
         let store = Arc::new(vk_registry::Store::new(root.clone()).unwrap());
@@ -7923,7 +7923,7 @@ mod tests {
     #[test]
     fn restores_share_one_chunk_cache_with_older_vk() {
         use std::os::unix::fs::MetadataExt;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("chunk-cache");
         std::fs::create_dir_all(&dir).unwrap();
         // Incompressible, then runs: chunks the registry stores either way.
@@ -8115,7 +8115,7 @@ mod tests {
     #[test]
     fn a_repeated_chunk_is_downloaded_and_decoded_once() {
         use std::collections::{BTreeMap, BTreeSet};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("repeated-chunks");
         std::fs::create_dir_all(&dir).unwrap();
         // Repeat the same mix of incompressible bytes and runs to produce duplicate chunks.
@@ -8302,7 +8302,7 @@ mod tests {
 
     #[test]
     fn completed_stage_tags_alias_pinned_manifests_locally_and_over_http() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("completed-stage");
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.join("store");
@@ -8351,7 +8351,7 @@ mod tests {
 
     #[test]
     fn remote_pushes_return_a_digest_not_the_manifest_location() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("remote-push-digest");
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.join("store");
@@ -8390,7 +8390,7 @@ mod tests {
 
     #[test]
     fn remote_diff_push_returns_a_digest_not_the_manifest_location() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = retry_tmpdir("remote-diff-digest");
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.join("store");

@@ -92,7 +92,7 @@ fn multipart_body(boundary: &str, fields: &[(&str, &str)], file: (&str, &str, &[
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_round_trips_through_the_shared_store_and_dedups() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("main");
     let state = accounts_state(&dir);

@@ -8205,7 +8205,7 @@ async fn start_oidc_sign_in(
     grants: &[(&str, Role)],
     default_role: Option<Role>,
 ) -> (SocketAddr, Arc<Hub>, Arc<OidcSignIn>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let idp = vk_oidc::fake_idp::start(vk_oidc::fake_idp::Options {
         claims,
         ..Default::default()
@@ -9993,7 +9993,7 @@ async fn a_connection_accepted_before_the_hand_over_is_answered() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operator_fetches_a_release_from_github() {
     use crate::fetch::tests::{FakeRelease, fake_github, fake_vk};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let mut published = FakeRelease::new("v0.85.0", fake_vk("0.85.0"));
     let mut registry = fake_vk("0.85.0");
     registry.extend_from_slice(b"vk-registry\0");

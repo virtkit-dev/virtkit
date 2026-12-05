@@ -6,6 +6,11 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- TLS clients and servers in `vk`, `vk-registry`, `vk-hub` and `vk-gitlab` prefer
+  X25519MLKEM768, a hybrid post-quantum key exchange, on x86-64 CPUs from about Intel
+  Broadwell or AMD Zen on (AVX2, BMI2, ADX, AES-NI, SSE4.1…) and on AArch64 CPUs with
+  the crypto extensions. Other CPUs keep classical key exchange. X25519 remains
+  available to peers without hybrid support.
 - A safe Rust decoder now reads zstd-compressed image chunks, registry blobs, kernels and
   modules, `.tar.zst` sources of `ADD`, CI caches, atop recordings and the hub's job data.
   Legacy pre-1.0 frame formats are no longer supported. Image chunk benchmarks measured

@@ -748,14 +748,12 @@ impl FakeHub {
             .unwrap();
         let key =
             rustls::pki_types::PrivateKeyDer::from_pem_slice(&fixture("hub-key.pem")).unwrap();
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(vk_tls::provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
         config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         Self::start_on(hub, Some(Arc::new(Mutex::new(Arc::new(config))))).await
     }

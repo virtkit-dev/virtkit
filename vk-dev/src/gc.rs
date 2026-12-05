@@ -1035,7 +1035,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_shared_cache_loses_its_unused_s3_objects() {
         use crate::sharedcache::testutil::{ask, request};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let tmp = crate::testtmp::Scratch::dir("gc-shared-cache-s3");
         let dir = tmp.join("shared-cache");
         let cfg = crate::sharedcache::serve(&dir, &["objects".to_string()])

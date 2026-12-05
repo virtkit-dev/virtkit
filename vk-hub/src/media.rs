@@ -1274,13 +1274,11 @@ fn client_tls(ca_pem: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
     };
     let roots =
         vk_peer::net::roots_from_pem(pem.as_bytes(), std::path::Path::new("the registry's CA"))?;
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("building the TLS client config")?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(vk_tls::provider())
+        .with_safe_default_protocol_versions()
+        .context("building the TLS client config")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
 
@@ -1451,7 +1449,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_is_recorded_only_as_the_hub_saw_it() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let iso = iso();
         let size = iso.len() as u64;
         let honest = fake_target(fake_registry(Answer::Honest).await);
@@ -1688,7 +1686,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rename_moves_the_tag_it_still_owns() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let start = |oci: Oci| async move {
             let oci = Arc::new(Mutex::new(oci));
             (fake_target(fake_oci(oci.clone()).await), oci)
@@ -1754,7 +1752,7 @@ mod tests {
     /// registries that took it, says which did not, and retries those when asked again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rename_records_what_each_registry_took() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = std::env::temp_dir().join(format!("vk-hub-media-rename-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let hub = Arc::new(

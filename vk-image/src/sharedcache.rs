@@ -555,7 +555,7 @@ mod tests {
             vk_testchild::ran_alone(NAME, &output);
             return;
         };
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let socket = crate::regproxy::spawn(
             serve(&dir.join("task-cache"), &["task-cache".into()])
                 .await
@@ -575,7 +575,7 @@ mod tests {
     async fn two_runs_share_the_store_and_its_locks() {
         use sha2::Digest;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = crate::testtmp::Scratch::dir("sharedcache-serve");
         let root = dir.join("task-cache");
         let aliases = ["task-cache".to_string()];
@@ -698,7 +698,7 @@ mod tests {
     /// uploads, deletes and direct `/files/` access are refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sccache_reaches_an_areas_objects_over_s3() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = crate::testtmp::Scratch::dir("sharedcache-s3");
         let root = dir.join("task-cache");
         let aliases = ["sccache".to_string(), "task-cache".to_string()];

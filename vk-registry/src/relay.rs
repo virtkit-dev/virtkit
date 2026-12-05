@@ -530,7 +530,7 @@ mod tests {
 
     fn up(prefix: &str) -> Upstream {
         // reqwest (rustls-no-provider) needs a crypto provider before a client builds.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         Upstream {
             prefix: prefix.to_string(),
             base: format!("https://{prefix}"),

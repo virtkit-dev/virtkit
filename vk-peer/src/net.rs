@@ -140,11 +140,9 @@ pub fn roots_from_pem(pem: &[u8], origin: &Path) -> Result<rustls::RootCertStore
 pub fn client_tls(ca: Option<&Path>) -> Result<Arc<rustls::ClientConfig>> {
     // TLS 1.3 only: the auth signs the connection's exporter, which TLS 1.2 ties to the
     // handshake only with the extended master secret (RFC 7627).
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .context("building the TLS client config")?;
+    let builder = rustls::ClientConfig::builder_with_provider(vk_tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("building the TLS client config")?;
     let config = match ca {
         Some(path) => {
             let pem = read_nofollow(path)?;

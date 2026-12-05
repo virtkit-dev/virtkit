@@ -1615,7 +1615,7 @@ mod tests {
     fn test_client() -> reqwest::Client {
         // reqwest (rustls-no-provider) needs a crypto provider before a client builds;
         // each binary's `main` installs it for real runs.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         VK.http_client().unwrap()
     }
 

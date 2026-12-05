@@ -89,9 +89,8 @@ pub async fn join(
         );
     }
     let token = token.read()?;
-    // reqwest is built without a crypto provider; ring is the one this binary links.
-    // Installing it again is a no-op error, ignored.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Library callers may already have installed a process default for reqwest.
+    let _ = vk_tls::install_default();
     let ca_pem = match ca {
         Some(path) => {
             let pem = vk_peer::net::read_nofollow(path)?;

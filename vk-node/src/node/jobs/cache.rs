@@ -1091,7 +1091,7 @@ mod tests {
 
     fn test_store(url: &str) -> Store {
         // A client needs the process's crypto provider; another test may have installed it.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         Store {
             http: reqwest::Client::new(),
             cred: StoreCred::Job(crate::registry::Cred::None),

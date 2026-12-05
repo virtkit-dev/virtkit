@@ -75,7 +75,7 @@ const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_caches_digest_not_tag() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     // Upstream: a blob plus a manifest that references it, tagged `latest`.
     let up_dir = tmp("up");
@@ -182,7 +182,7 @@ async fn relay_caches_digest_not_tag() {
 async fn multi_lock_is_atomic_all_or_nothing() {
     use std::time::Duration;
     use vk_registry::LockClient;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("multilock");
     let state = Arc::new(ServerState {
         store: Arc::new(Store::new(dir.clone()).unwrap()),
@@ -255,7 +255,7 @@ async fn multi_lock_is_atomic_all_or_nothing() {
 async fn lock_client_authenticates_with_basic() {
     use std::time::Duration;
     use vk_registry::{ClientAuth, LockClient};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("lockauth");
     let state = Arc::new(ServerState {
         store: Arc::new(Store::new(dir.clone()).unwrap()),
@@ -300,7 +300,7 @@ async fn lock_client_authenticates_with_basic() {
 async fn lock_client_authenticates_with_bearer() {
     use std::time::Duration;
     use vk_registry::{ClientAuth, LockClient};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("lockbearer");
     let state = Arc::new(ServerState {
         store: Arc::new(Store::new(dir.clone()).unwrap()),
@@ -342,7 +342,7 @@ async fn lock_client_authenticates_with_bearer() {
 async fn lock_client_round_trips_against_the_server() {
     use std::time::Duration;
     use vk_registry::LockClient;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("client");
     let state = Arc::new(ServerState {
         store: Arc::new(Store::new(dir.clone()).unwrap()),
@@ -409,7 +409,7 @@ async fn lock_client_round_trips_against_the_server() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bearer_auth_gates_everything_including_the_probe() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("auth");
     let state = Arc::new(ServerState {
         store: Arc::new(Store::new(dir.clone()).unwrap()),
@@ -493,7 +493,7 @@ async fn bearer_auth_gates_everything_including_the_probe() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn basic_auth_gates_and_challenges() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("basicauth");
     let state = Arc::new(ServerState {
         store: Arc::new(Store::new(dir.clone()).unwrap()),
@@ -592,7 +592,7 @@ async fn relay_does_not_leak_upstream_credentials_to_the_client() {
     use hyper_util::rt::TokioIo;
     use sha2::{Digest, Sha256};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let blob = vec![7u8; 12_000];
     let hex: String = Sha256::digest(&blob)
@@ -757,7 +757,7 @@ async fn relay_does_not_leak_upstream_credentials_to_the_client() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_api_build_once_over_http() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("lock");
     let state = Arc::new(ServerState {
         store: Arc::new(Store::new(dir.clone()).unwrap()),
@@ -835,7 +835,7 @@ async fn lock_api_build_once_over_http() {
 /// credential at all), a `vkr_…` key is accepted, and a stale one is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accounts_auth_gates_everything_including_the_probe() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("accounts");
     let state = accounts_state(&dir);
     let db = accounts_db(&state);
@@ -1064,7 +1064,7 @@ async fn accounts_auth_gates_everything_including_the_probe() {
 /// it cannot act on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browse_belongs_to_accounts_mode_and_redirects_a_signed_out_browser() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     // shared-secret mode, wide open: /v2/ answers, /browse does not exist
     let open_dir = tmp("browse-open");
@@ -1280,7 +1280,7 @@ fn mirror_of(up_addr: std::net::SocketAddr, dir: &std::path::Path) -> Arc<Server
 async fn a_relayed_manifests_content_type_is_held_to_a_manifest_type() {
     use sha2::{Digest, Sha256};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let manifest = br#"{"schemaVersion":2,"layers":[]}"#.to_vec();
     let hex: String = Sha256::digest(&manifest)
@@ -1365,7 +1365,7 @@ async fn a_relayed_manifests_content_type_is_held_to_a_manifest_type() {
 /// `GET` of it relays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_manifest_delete_is_never_relayed() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let manifest = br#"{"schemaVersion":2,"layers":[]}"#.to_vec();
     let up_addr = fixed_upstream("application/vnd.oci.image.manifest.v1+json", manifest);
@@ -1531,7 +1531,7 @@ async fn an_oversized_token_response_is_an_upstream_error() {
 /// refused. It stays local; the `GET` a puller follows up with still relays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blob_head_is_never_relayed() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let up_dir = tmp("head-up");
     let up_store = Store::new(up_dir.clone()).unwrap();
@@ -1611,7 +1611,7 @@ async fn a_blob_head_is_never_relayed() {
 /// from the zstd frame's header rather than from a `stat` of the file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blob_head_agrees_with_the_get_for_a_compressed_blob() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("head-zstd");
     let store = Store::new(dir.clone()).unwrap();
@@ -1679,7 +1679,7 @@ async fn a_blob_head_agrees_with_the_get_for_a_compressed_blob() {
 /// has to match the bytes in every one of them, or a client hangs waiting for the rest.
 #[tokio::test]
 async fn a_blob_larger_than_one_chunk_streams_back_intact() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("stream-chunks");
     let store = Store::new(dir.clone()).unwrap();
@@ -1812,7 +1812,7 @@ async fn a_blob_larger_than_one_chunk_streams_back_intact() {
 /// blobs have one representation and omit `Vary`.
 #[tokio::test]
 async fn a_zstd_stored_blob_varies_on_accept_encoding() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("vary");
     let store = Store::new(dir.clone()).unwrap();
@@ -1876,7 +1876,7 @@ async fn a_zstd_stored_blob_varies_on_accept_encoding() {
 /// A 500's body carries no error chain (upstream URL, store paths).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_side_failure_does_not_tell_the_client_why() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("leak");
     // Bound but never listened on, so every relayed request is refused upstream and fails on
     // this side. Held through the assertions with SO_REUSEADDR off, so no other test can bind

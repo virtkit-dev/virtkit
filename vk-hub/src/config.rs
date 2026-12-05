@@ -725,14 +725,12 @@ pub(crate) fn acceptor(
     key: rustls::pki_types::PrivateKeyDer<'static>,
     alpn: &[&[u8]],
 ) -> Result<TlsAcceptor> {
-    let mut sc = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .context("building the TLS server config")?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .context("building the TLS server config")?;
+    let mut sc = rustls::ServerConfig::builder_with_provider(vk_tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("building the TLS server config")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("building the TLS server config")?;
     sc.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(TlsAcceptor::from(Arc::new(sc)))
 }

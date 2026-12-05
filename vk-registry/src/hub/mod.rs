@@ -2103,7 +2103,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_replace_puts_the_old_enrollment_back() {
         // As `main` does, for the enrollment's client.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let root = enrolled("replace");
         let dir = dir(&root);
         let key = std::fs::read(vk_peer::identity::key_path(&dir)).unwrap();

@@ -24,10 +24,11 @@ sha2.workspace = true
 # The fake release server the gate tests aim `resolve` at: the same hyper stack the
 # vk-registry server is built on, needed only to build the tests.
 [dev-dependencies]
+# The default TLS provider for the release client in tests.
+vk-tls = { path = "../vk-tls" }
 bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-rustls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
 vk-fs = { path = "../vk-fs" }

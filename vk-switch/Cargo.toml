@@ -24,6 +24,7 @@ vk-hub-proto = { path = "../vk-hub-proto" }
 vk-image = { path = "../vk-image" }
 
 [dev-dependencies]
-rustls.workspace = true
+# The default TLS provider for registry proxy tests.
+vk-tls = { path = "../vk-tls" }
 tokio = { workspace = true, features = ["test-util"] }
 vk-testtmp = { path = "../vk-testtmp" }

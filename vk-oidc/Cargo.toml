@@ -27,9 +27,10 @@ fake-idp = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "t
 
 # The fake provider is also built for this crate's own tests.
 [dev-dependencies]
+# The default TLS provider for the discovery client in tests.
+vk-tls = { path = "../vk-tls" }
 bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-rustls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

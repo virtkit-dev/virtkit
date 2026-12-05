@@ -180,7 +180,7 @@ async fn put(
 /// with the headers that keep uploaded content from rendering, and over S3.
 #[tokio::test]
 async fn a_written_object_reads_back_with_its_metadata() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("sequence");
     let state = open_state(&dir);
     let root = dir.join("store");
@@ -256,7 +256,7 @@ async fn a_written_object_reads_back_with_its_metadata() {
 /// body through first.
 #[tokio::test]
 async fn plain_files_refuse_what_they_do_not_serve() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("refusals");
     let state = open_state(&dir);
     let root = dir.join("store");
@@ -379,7 +379,7 @@ async fn plain_files_refuse_what_they_do_not_serve() {
 /// bodies.
 #[tokio::test]
 async fn an_object_over_the_cap_is_refused_and_leaves_no_staging_file() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("cap");
     let state = open_state(&dir);
     let root = dir.join("store");
@@ -411,7 +411,7 @@ async fn an_object_over_the_cap_is_refused_and_leaves_no_staging_file() {
 /// Verify 401 challenges in both auth modes and read-only file access.
 #[tokio::test]
 async fn plain_files_are_gated_like_every_other_family() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("authz");
 
     // Shared-secret mode with a token configured.
@@ -536,7 +536,7 @@ async fn plain_files_are_gated_like_every_other_family() {
 /// value.
 #[tokio::test]
 async fn a_get_refreshes_an_idle_objects_mtime_and_a_head_does_not() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("touch");
     let state = open_state(&dir);
     let root = dir.join("store");
@@ -626,7 +626,7 @@ async fn a_get_refreshes_an_idle_objects_mtime_and_a_head_does_not() {
 /// over, and a shared blob is what the two objects have in common.
 #[tokio::test]
 async fn an_idle_object_goes_with_the_gc_and_a_put_starts_over() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("gc");
     let state = open_state(&dir);
     let store = state.store.clone();
@@ -691,7 +691,7 @@ async fn an_idle_object_goes_with_the_gc_and_a_put_starts_over() {
 /// A top-level name is a directory, which takes no object.
 #[tokio::test]
 async fn a_put_at_a_top_level_name_is_refused() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("toplevel");
     let state = open_state(&dir);
     let root = dir.join("store").join("repos/files");
@@ -728,7 +728,7 @@ async fn a_put_at_a_top_level_name_is_refused() {
 /// object behind it.
 #[tokio::test]
 async fn a_write_below_an_object_is_refused_and_leaves_the_object_reachable() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("below-object");
     let state = open_state(&dir);
     let root = dir.join("store").join("repos/files");
@@ -777,7 +777,7 @@ async fn a_write_below_an_object_is_refused_and_leaves_the_object_reachable() {
 /// whole tree — over S3, at `/files/` and over `/v2/` alike.
 #[tokio::test]
 async fn a_nested_key_needs_a_grant_on_its_own_repository() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("nested-scope");
     let state = accounts_state(&dir);
     let db = accounts_db(&state);
@@ -863,7 +863,7 @@ async fn a_nested_key_needs_a_grant_on_its_own_repository() {
 /// the parent upload returns 409 and the child stays accessible.
 #[tokio::test]
 async fn a_put_overtaken_by_one_below_its_path_is_refused_when_it_lands() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("race");
     let state = open_state(&dir);
     let root = dir.join("store");
@@ -899,7 +899,7 @@ async fn a_put_overtaken_by_one_below_its_path_is_refused_when_it_lands() {
 /// A client that disconnects part way through a body leaves nothing in `uploads/`.
 #[tokio::test]
 async fn a_client_gone_mid_put_leaves_no_staging_file() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("gone");
     let state = open_state(&dir);
     let root = dir.join("store");
@@ -918,7 +918,7 @@ async fn a_client_gone_mid_put_leaves_no_staging_file() {
 /// `/files/` `DELETE` returns 409 and preserves the image.
 #[tokio::test]
 async fn a_tag_that_is_not_a_file_is_left_alone() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("foreign");
     let state = open_state(&dir);
     let store = state.store.clone();
@@ -1041,7 +1041,7 @@ fn flat_state(dir: &std::path::Path, cap: u64) -> Arc<ServerState> {
 /// and refuses uploads. Keys can share a path prefix, and other prefixes still use tags.
 #[tokio::test]
 async fn a_bound_prefix_keeps_its_objects_in_a_flat_store() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("flat");
     let root = dir.join("store");
     // Binding the prefix hides its existing tag from S3.
@@ -1180,7 +1180,7 @@ async fn a_bound_prefix_keeps_its_objects_in_a_flat_store() {
 /// A flat store over its cap loses its least recently used objects in the background.
 #[tokio::test]
 async fn a_flat_store_over_its_cap_evicts_the_oldest() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("flat-cap");
     let root = dir.join("store");
     let url = spawn(flat_state(&dir, 1 << 20));
@@ -1206,7 +1206,7 @@ async fn a_flat_store_over_its_cap_evicts_the_oldest() {
 /// Below a bound prefix, grants apply to an object's parent repository as they do to a tag.
 #[tokio::test]
 async fn a_flat_object_is_gated_by_its_parent_repository() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("flat-authz");
     std::fs::create_dir_all(&dir).unwrap();
     let secret = dir.join("oidc-secret");
@@ -1274,7 +1274,7 @@ async fn a_flat_object_is_gated_by_its_parent_repository() {
 /// tag routing and leaves the flat store on disk.
 #[tokio::test]
 async fn flat_stores_rebind_at_runtime() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("flat-rebind");
     let root = dir.join("store");
     let state = flat_state(&dir, 1 << 30);

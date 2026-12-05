@@ -361,9 +361,8 @@ fn read_file(path: &Path, what: &str) -> Result<Vec<u8>, ClientError> {
 
 impl GitLabClient {
     pub fn new(opts: ClientOptions) -> Result<Self, ClientError> {
-        // reqwest is built without a default crypto provider; ring is the one this binary
-        // links. Installing it again is a no-op error, ignored.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Library callers may already have installed a process default for reqwest.
+        let _ = vk_tls::install_default();
         let api = api_base_url(&opts.url)?;
         let user_agent = format!(
             "{} {} ({}; {}/{})",

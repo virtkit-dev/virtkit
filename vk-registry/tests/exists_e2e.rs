@@ -41,7 +41,7 @@ const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_probe_answers_every_tag_in_order() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("store");
     let store = Store::new(dir.clone()).unwrap();

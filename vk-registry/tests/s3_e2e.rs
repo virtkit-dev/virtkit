@@ -20,7 +20,7 @@ const AUD: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
 const BEARER: &str = "s3cret-bearer";
 
 fn tmp(tag: &str) -> std::path::PathBuf {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let p = std::env::temp_dir().join(format!(
         "vk-registry-s3-{tag}-{}-{:?}",
         std::process::id(),

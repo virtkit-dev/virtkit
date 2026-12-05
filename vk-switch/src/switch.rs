@@ -5440,7 +5440,7 @@ mod tests {
     /// A registry that answers one request with the body `registry`, for a proxy lending the
     /// Basic pair `robot:s3cret`: the listener, and the proxy's configuration.
     async fn registry_behind_a_proxy() -> (tokio::net::TcpListener, crate::regproxy::ProxyCfg) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let registry = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream = format!("http://{}", registry.local_addr().unwrap());
         let creds = crate::oci::Creds {

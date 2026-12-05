@@ -21,7 +21,7 @@ const AUD: &str = "9c2f4e1a7b3d5e60f1a2b3c4d5e6f708";
 
 fn tmp(tag: &str) -> std::path::PathBuf {
     // Already installed by another test of this binary, which is as good.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let p = std::env::temp_dir().join(format!(
         "vk-registry-files-put-{tag}-{}-{:?}",
         std::process::id(),

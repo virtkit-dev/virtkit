@@ -1,0 +1,17 @@
+[package]
+name = "vk-tls"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+# Shared rustls provider. Supported CPUs use graviola for hybrid X25519MLKEM768
+# key exchange. Other CPUs use ring.
+[dependencies]
+rustls.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+graviola.workspace = true
+rustls-graviola.workspace = true
+# Verify RSA-signed certificates that omit the signature algorithm parameters.
+rustls-webpki = { workspace = true, features = ["ring"] }

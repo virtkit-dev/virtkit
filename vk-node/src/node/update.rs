@@ -1341,13 +1341,11 @@ mod tests {
     /// A node of a hub listening on `addr`, over plain HTTP, its state in `dir`.
     fn node_of(dir: &Path, addr: std::net::SocketAddr) -> Node {
         let hub = format!("http://{addr}");
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
+        let tls = rustls::ClientConfig::builder_with_provider(vk_tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
         Node {
             dir: dir.to_path_buf(),
             enrollment: crate::node::Enrollment {

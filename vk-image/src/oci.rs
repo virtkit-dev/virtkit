@@ -1245,7 +1245,7 @@ mod tests {
     #[tokio::test]
     async fn a_pull_rides_out_a_registry_cutting_its_connections() {
         use sha2::{Digest, Sha256};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let mut layer = tar::Builder::new(Vec::new());
         let mut h = tar::Header::new_gnu();
         h.set_size(5);

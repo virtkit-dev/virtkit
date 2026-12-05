@@ -1684,7 +1684,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_connection_from_another_user_is_served_nothing() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let (proxy, served) = proxy_on_tcp_as(basic_cfg(up_addr), euid().wrapping_add(1));
         let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
@@ -1710,7 +1710,7 @@ mod tests {
     #[test]
     fn a_proxy_spawned_from_a_thread_is_serving_when_returned() {
         use std::io::{Read, Write};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let cfg = ProxyCfg::build("http://127.0.0.1:1".to_string(), Creds::anonymous()).unwrap();
         let socket = spawn_blocking(cfg).unwrap();
         let mut client =
@@ -1748,7 +1748,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn injects_basic_auth_and_forwards_path() {
         // reqwest (rustls-no-provider) needs a crypto provider before a client builds.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let (proxy, _served) = proxy_on_tcp(basic_cfg(up_addr));
 
@@ -1778,7 +1778,7 @@ mod tests {
     /// inject nothing at all for one, since it only ever knew about the Basic pair.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn injects_a_bearer_token_ahead_of_the_basic_pair() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let cfg = ProxyCfg::build(
             format!("http://{up_addr}"),
@@ -1809,7 +1809,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn refuses_paths_outside_v2() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let (proxy, _served) = proxy_on_tcp(basic_cfg(up_addr));
 
@@ -1871,7 +1871,7 @@ mod tests {
     /// forwarded, and neither the section's credential nor the node's own token ever is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_runner_job_gets_the_guests_token_as_it_stands() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let dir = std::env::temp_dir().join(format!("vk-regproxy-guests-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1913,7 +1913,7 @@ mod tests {
     /// The proxy never reads the registry section's credential.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_job_token_reaches_locks_and_files_too() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let cfg = ProxyCfg::for_job(&registry(up_addr), Some("vkt_job")).unwrap();
         assert_eq!(cfg.scope, Scope::Job);
@@ -1966,7 +1966,7 @@ mod tests {
     /// under `job/` is forwarded as it is, and an alias the job lacks is refused unforwarded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_job_reaches_its_areas_by_alias() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let cfg = ProxyCfg::for_job(&registry(up_addr), Some("vkt_job"))
             .unwrap()
@@ -2059,7 +2059,7 @@ mod tests {
     /// Invalid areas are skipped; valid areas are kept, taking the first for each alias.
     #[test]
     fn invalid_areas_are_skipped() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let job = || ProxyCfg::for_job(&registry("127.0.0.1:1".parse().unwrap()), Some("t"));
         for areas in [
             vec![area("Bad", "p")],
@@ -2102,7 +2102,7 @@ mod tests {
     /// path, and an encoded separator is refused before mapping.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_alias_does_not_escape_its_scope() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let cfg = ProxyCfg::for_job(&registry(up_addr), Some("vkt_job"))
             .unwrap()
@@ -2120,7 +2120,7 @@ mod tests {
     /// A job meant to have a token and given none gets a proxy that lends nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_job_without_a_token_gets_nothing() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let cfg = ProxyCfg::for_job(&registry(up_addr), None).unwrap();
         assert_eq!(cfg.scope, Scope::Deny);
@@ -2133,7 +2133,7 @@ mod tests {
 
     #[test]
     fn a_target_is_checked_once_resolved() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let cfg = |up: &str| ProxyCfg::build(up.to_string(), Creds::anonymous()).unwrap();
         let up = cfg("http://reg.example:5000");
         let ok = |t: &str| upstream_url(&up, t).map(|u| u.to_string());
@@ -2192,7 +2192,7 @@ mod tests {
 
     #[test]
     fn a_bad_upstream_fails_at_construction() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         for bad in [
             "reg.example:5000",
             "ftp://reg.example",
@@ -2212,7 +2212,7 @@ mod tests {
     async fn refuses_a_target_that_resolves_outside_v2() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let (proxy, _served) = proxy_on_tcp(basic_cfg(up_addr));
         for target in [
@@ -2245,7 +2245,7 @@ mod tests {
     async fn a_job_token_refuses_a_raw_target_resolving_elsewhere() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let (proxy, _served) =
             proxy_on_tcp(ProxyCfg::for_job(&registry(up_addr), Some("vkt_job")).unwrap());
@@ -2276,7 +2276,7 @@ mod tests {
     /// the registry.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_files_take_the_registrys_verbs_and_their_bodies() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = body_upstream();
         let (proxy, _served) =
             proxy_on_tcp(ProxyCfg::for_job(&registry(up_addr), Some("vkt_job")).unwrap());
@@ -2319,7 +2319,7 @@ mod tests {
     /// HEAD retains the upstream file length.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_streamed_put_keeps_its_length_and_a_head_its_size() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, took) = scripted_upstream(vec![
             answer(0, b""),
             Act::Write(
@@ -2500,7 +2500,7 @@ mod tests {
     /// restarts: the guest gets the answer once it comes, its body as sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_safe_to_repeat_is_sent_again_until_answered() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, took) = scripted_upstream(vec![Act::Close, answer(2, b"ok")]);
         let (proxy, _served) = proxy_on_tcp(basic_cfg(up_addr));
         let client = reqwest::Client::new();
@@ -2525,7 +2525,7 @@ mod tests {
     /// deletions are also sent once: repeating one finds nothing to delete.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_upload_chunk_or_a_deletion_is_sent_once() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let client = reqwest::Client::new();
         for (method, target, body) in [
             (reqwest::Method::PATCH, "/v2/app/blobs/uploads/u1", "chunk"),
@@ -2575,7 +2575,7 @@ mod tests {
     /// from one that sends it whole again; the guest gets every byte once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_blob_cut_short_resumes_where_it_stopped() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let blob = blob();
         let cut = answer(blob.len(), &blob[..30_000]);
         let mut ranged = format!(
@@ -2612,7 +2612,7 @@ mod tests {
     /// length also fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_a_digest_resumes_and_only_into_the_same_bytes() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let blob = blob();
         let cut = answer(blob.len(), &blob[..30_000]);
         let (up_addr, took) = scripted_upstream(vec![cut.clone(), answer(blob.len(), &blob)]);
@@ -2639,7 +2639,7 @@ mod tests {
     /// A request turned away is sent again until the registry takes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_turned_away_is_sent_again() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let busy = Act::Write(
             b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 4\r\n\
               Connection: close\r\n\r\nbusy"
@@ -2659,7 +2659,7 @@ mod tests {
     /// would otherwise be retried.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_body_past_what_is_held_is_sent_once_whole() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, took) = scripted_upstream(vec![Act::Close, answer(2, b"ok")]);
         let (proxy, _served) = proxy_on_tcp(basic_cfg(up_addr));
         let big: Vec<u8> = (0..MAX_HELD + 10).map(|i| (i % 253) as u8).collect();
@@ -2682,7 +2682,7 @@ mod tests {
     /// are not resumed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_digest_resumes_within_bounds() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let blob = blob();
         let cut = answer(blob.len(), &blob[..30_000]);
         let get = |proxy: SocketAddr, range: bool| async move {
@@ -2724,7 +2724,7 @@ mod tests {
     /// `--insecure` is plain HTTP, as everywhere else: it never turns certificate checks off.
     #[test]
     fn insecure_is_plain_http_and_never_unverified_tls() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let insecure = Creds {
             insecure: true,
             ..Creds::anonymous()
@@ -2755,7 +2755,7 @@ mod tests {
     /// request or from a registry's response.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn headers_a_connection_names_stay_on_it() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Up-Kept: 1\r\n\
                        X-Up-Dropped: 1\r\nKeep-Alive: timeout=5\r\n\
                        Connection: X-Up-Dropped, close\r\n\r\nok";
@@ -2800,7 +2800,7 @@ mod tests {
     /// objects and locks of its areas, by alias or by the real name the registry answers with.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_credential_lent_for_areas_reaches_them() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let cfg = areas_cfg(up_addr);
         assert_eq!(cfg.scope, Scope::Areas);
@@ -2913,7 +2913,7 @@ mod tests {
     /// repository it names: none of these reaches the registry.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_credential_lent_for_areas_stays_within_them() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let (proxy, _served) = proxy_on_tcp(areas_cfg(up_addr));
         let within = |tail: &str| format!("/v2/job/task-cache/ns{tail}");
@@ -3081,7 +3081,7 @@ mod tests {
     /// `Connection` keeps to its own connection. The credential is the proxy's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_credential_lent_for_areas_goes_with_the_headers_its_requests_use() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, took) = scripted_upstream(vec![answer(2, b"ok")]);
         let (proxy, _served) = proxy_on_tcp(areas_cfg(up_addr));
         let r = reqwest::Client::new()
@@ -3140,7 +3140,7 @@ mod tests {
     /// would drop a forwarded header, is refused before the request reaches the registry.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_s3_object_within_an_area_goes_with_its_requests_headers() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, took) = scripted_upstream(vec![answer(0, b"")]);
         let (proxy, _served) = proxy_on_tcp(areas_cfg(up_addr));
         let target = format!("http://{proxy}/s3/job/task-cache/a/b/c/key");
@@ -3238,7 +3238,7 @@ mod tests {
     /// target names no other authority, and a query lets no path outside through.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_raw_target_does_not_leave_the_areas() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
         let (proxy, _served) = proxy_on_tcp(areas_cfg(up_addr));
         for (method, target) in [
@@ -3372,7 +3372,7 @@ mod tests {
     /// what was asked.
     #[test]
     fn an_unusable_area_fails_at_construction() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let cfg = |areas: &[Area]| {
             ProxyCfg::for_areas("http://reg.example:5000", Creds::anonymous(), areas)
         };
@@ -3407,7 +3407,7 @@ mod tests {
     /// replace them.
     #[test]
     fn a_credential_lent_for_areas_keeps_them() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let cfg = areas_cfg("127.0.0.1:1".parse().unwrap()).with_areas(&[area("other", "other")]);
         assert_eq!(cfg.areas, [area("task-cache", "team/dev/task-cache")]);
         let url = |t: &str| upstream_url(&cfg, t).unwrap();
@@ -3429,7 +3429,7 @@ mod tests {
     /// where it points.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_credential_lent_for_areas_follows_no_redirect() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let redirect =
             b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /lock/status?name=other:k\r\n\
                          Content-Length: 0\r\nConnection: close\r\n\r\n";
@@ -3516,7 +3516,7 @@ mod tests {
     async fn a_task_cache_works_through_its_area() {
         use sha2::Digest;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let served = local_registry("regproxy-task-cache", "s3cret");
         let registry = served.addr;
         let cfg = ProxyCfg::for_areas(

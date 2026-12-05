@@ -6,7 +6,7 @@ use crate::fake_idp::{self, Options};
 const DEFAULT_TARGET: &str = "/browse";
 
 fn client_for(addr: SocketAddr) -> Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     Client::new(
         Config {
             issuer: format!("http://{addr}"),

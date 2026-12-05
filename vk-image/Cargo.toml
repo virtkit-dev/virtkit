@@ -10,7 +10,7 @@ publish = false
 [features]
 # Served registries and proxy requests (`registry::testutil`, `sharedcache::testutil`), and the
 # configured cache destination (`CacheDest::configured`), for vk-driver's tests.
-test-util = []
+test-util = ["dep:vk-tls"]
 
 [dependencies]
 anyhow.workspace = true
@@ -42,8 +42,12 @@ vk-host = { path = "../vk-host" }
 vk-hub-proto = { path = "../vk-hub-proto" }
 vk-peer = { path = "../vk-peer" }
 vk-registry = { path = "../vk-registry" }
+# Served registry fixtures exported by test-util.
+vk-tls = { path = "../vk-tls", optional = true }
 
 [dev-dependencies]
+# The default TLS provider for served registry fixtures.
+vk-tls = { path = "../vk-tls" }
 # The reference zstd codec, for test fixtures.
 zstd.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

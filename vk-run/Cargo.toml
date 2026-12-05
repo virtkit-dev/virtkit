@@ -25,7 +25,6 @@ log.workspace = true
 lzma-rust2.workspace = true
 oci-client.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -51,6 +50,8 @@ vk-testchild = { path = "../vk-testchild", optional = true }
 vk-vmm = { path = "../vk-vmm" }
 
 [dev-dependencies]
+# The default TLS provider for remote ADD tests.
+vk-tls = { path = "../vk-tls" }
 # The reference zstd encoder, for test fixtures.
 zstd.workspace = true
 # Match indicatif's line measurement in the progress tests.

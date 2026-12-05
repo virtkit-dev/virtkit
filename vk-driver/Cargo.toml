@@ -60,7 +60,8 @@ http-body-util.workspace = true
 http.workspace = true
 tower-service.workspace = true
 bytes.workspace = true
-rustls.workspace = true
+# The process default for registry and HTTP clients.
+vk-tls = { path = "../vk-tls" }
 # Shared formats: what `vk workloads` prints for its readers, and the hub↔node wire types.
 vk-hub-proto = { path = "../vk-hub-proto" }
 

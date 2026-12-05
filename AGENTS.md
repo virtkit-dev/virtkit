@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 30 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 31 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -122,6 +122,8 @@ The edition 2024 workspace in `Cargo.toml` has 30 members, including the benchma
   keys, and trial self-updates (download with a peer-signed request, publish by rename,
   `fexecve` with `alarm(2)` armed). `vk node` uses it; each peer keeps its own messages and
   state.
+- **`vk-tls/`** — the rustls provider shared by TLS clients and servers. It selects graviola
+  for hybrid post-quantum key exchange on CPUs that support it and ring elsewhere.
 - **`vk-oidc/`** — the OIDC relying party `vk-registry` and `vk-hub` sign people in with:
   discovery checked against the configured issuer, the authorization URL with `state` and
   PKCE, the code exchange and UserInfo, and the checks on an `[oidc]` table's issuer and
@@ -135,7 +137,7 @@ The edition 2024 workspace in `Cargo.toml` has 30 members, including the benchma
   `vk-hub serve` also serves a web UI of the fleet when `ui_addr` is set; `vk-hub local`
   serves the same UI for the VMs of the machine it runs on, read from `vk workloads --watch`.
   Both sign people in with single-use links and keep an audit log. Built like the
-  `vk-registry` server (hyper, rustls on ring); operators reach it through a private unix
+  `vk-registry` server (hyper and rustls); operators reach it through a private unix
   socket and the web UI. See `docs/fleet-design.md` and `docs/fleet-prototype.md`.
 - **`vk-gitlab/`** — the GitLab runner for a fleet (lib + bin, experimental): gitlab-runner's
   GitLab-facing side, reimplemented from gitlab-runner v19.5.0 (MIT, see `NOTICE`). It asks

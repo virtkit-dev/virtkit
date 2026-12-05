@@ -87,7 +87,7 @@ fn accounts_db(state: &ServerState) -> &Db {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accounts_mode_gates_v2_and_browse_by_scope() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("main");
     let state = accounts_state(&dir);
@@ -428,7 +428,7 @@ async fn accounts_mode_gates_v2_and_browse_by_scope() {
 /// a caption is text this server renders into a page other people read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_captions_are_admin_only_and_show_up_on_the_page() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("captions");
     let state = accounts_state(&dir);
@@ -623,7 +623,7 @@ async fn settings_captions_are_admin_only_and_show_up_on_the_page() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_keys_round_trips_create_and_revoke_with_csrf() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("keys");
     let state = accounts_state(&dir);
@@ -824,7 +824,7 @@ async fn settings_keys_round_trips_create_and_revoke_with_csrf() {
 /// to mint itself a key that can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_admin_session_cannot_mint_a_write_scoped_key() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("noadmin");
     let state = accounts_state(&dir);
@@ -893,7 +893,7 @@ async fn a_non_admin_session_cannot_mint_a_write_scoped_key() {
 /// *can* read, nor to smuggle them in by referencing them from a manifest of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scoped_key_cannot_read_another_teams_blobs_by_digest() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("scoped-blobs");
     let state = accounts_state(&dir);
@@ -1050,7 +1050,7 @@ async fn a_scoped_key_cannot_read_another_teams_blobs_by_digest() {
 /// in one is mountable into another by naming it, with no re-upload.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedup_still_works_within_a_keys_own_scope() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("scoped-dedup");
     let state = accounts_state(&dir);
@@ -1126,7 +1126,7 @@ async fn dedup_still_works_within_a_keys_own_scope() {
 /// membership record the *upload* path forgot to write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pushed_blob_is_readable_through_the_repo_it_was_pushed_to() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("pushed");
     let state = accounts_state(&dir);
@@ -1227,7 +1227,7 @@ async fn a_pushed_blob_is_readable_through_the_repo_it_was_pushed_to() {
 /// does — otherwise the enumeration this scoping exists to stop is available one URL over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browse_cannot_show_another_teams_manifest_by_digest() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("browse-scoped");
     let state = accounts_state(&dir);
@@ -1310,7 +1310,7 @@ async fn browse_cannot_show_another_teams_manifest_by_digest() {
 /// caller's behalf (the relay's manifest cache) becomes a way to read local content.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storing_a_manifest_grants_nothing_it_merely_references() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("manifest-grants");
     let store = Store::new(dir.join("store")).unwrap();
@@ -1349,7 +1349,7 @@ async fn storing_a_manifest_grants_nothing_it_merely_references() {
 /// exercised.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relayed_blob_becomes_a_member_of_the_repo_it_was_fetched_for() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     // Upstream: an ordinary shared-secret registry holding team-a's layer.
     let up_dir = tmp("relay-up");
@@ -1455,7 +1455,7 @@ async fn a_relayed_blob_becomes_a_member_of_the_repo_it_was_fetched_for() {
 /// switch to accounts mode the reference-derived graph the write rule refuses to build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_secret_mode_is_unchanged_by_repo_scoping() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("shared-secret");
     let store = Arc::new(Store::new(dir.join("store")).unwrap());
@@ -1525,7 +1525,7 @@ async fn shared_secret_mode_is_unchanged_by_repo_scoping() {
 /// repository holding the digest. Layer markers survive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_a_manifest_takes_write_and_drops_its_membership() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("manifest-delete");
     let state = accounts_state(&dir);
@@ -1664,7 +1664,7 @@ async fn deleting_a_manifest_takes_write_and_drops_its_membership() {
 /// bytes, but their tags are gone. Read-only stores refuse `DELETE` like other writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_a_manifest_on_an_open_server() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("manifest-delete-open");
     let store = Arc::new(Store::new(dir.join("store")).unwrap());
@@ -1757,7 +1757,7 @@ fn spawn_admin_socket(state: &Arc<ServerState>, dir: &std::path::Path) -> std::p
 /// as it runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_socket_changes_decide_the_next_request() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("adminsock");
     let state = accounts_state(&dir);
@@ -1873,7 +1873,7 @@ async fn admin_socket_changes_decide_the_next_request() {
 /// the channel is a unix socket in an owner-only directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_admin_operations_are_not_reachable_over_http() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("nohttp");
     let state = accounts_state(&dir);
@@ -1914,7 +1914,7 @@ async fn the_admin_operations_are_not_reachable_over_http() {
 /// in a unit test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_binds_the_admin_socket_the_cli_resolves() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("servecfg");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1966,7 +1966,7 @@ async fn serve_binds_the_admin_socket_the_cli_resolves() {
 /// A successful delete drops the tag pointer and redirects back to the repository's page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_tags_delete_is_admin_only_and_drops_the_pointer() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
 
     let dir = tmp("tag-delete");
     let state = accounts_state(&dir);
@@ -2129,7 +2129,7 @@ async fn settings_tags_delete_is_admin_only_and_drops_the_pointer() {
 /// Requests from the registry's own pages or clients without that header are served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cross_site_write_cannot_ride_a_session() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("crosssite");
     let state = accounts_state(&dir);
     let db = accounts_db(&state);
@@ -2176,7 +2176,7 @@ async fn a_cross_site_write_cannot_ride_a_session() {
 /// Open servers also reject cross-site browser writes, which need no credentials.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cross_site_write_is_refused_on_an_open_server() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("crosssite-open");
     let url = spawn(Arc::new(ServerState {
         store: Arc::new(Store::new(dir.join("store")).unwrap()),

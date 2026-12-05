@@ -893,13 +893,11 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let identity = Identity::load_or_create(&dir).unwrap();
             let tls = Arc::new(
-                rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
+                rustls::ClientConfig::builder_with_provider(vk_tls::provider())
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth(),
             );
             let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
             let sha256 = vk_hub_proto::to_hex(&Sha256::digest(&body));

@@ -20,6 +20,8 @@ log.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true
+# The provider for the TLS session with the hub.
+vk-tls = { path = "../vk-tls" }
 rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json.workspace = true

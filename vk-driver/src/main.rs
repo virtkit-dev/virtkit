@@ -3896,10 +3896,9 @@ fn switch_egress_from_flags(
 }
 
 async fn cli_main(cli: Cli) -> ExitCode {
-    // reqwest/rustls are compiled with no built-in crypto provider (rustls-no-provider,
-    // to keep aws-lc-rs out of the build); install ring — the backend russh already
-    // uses — as the process default before any TLS client is constructed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    if vk_tls::install_default().is_err() {
+        eprintln!("vk: warning: using the previously installed TLS provider");
+    }
 
     if let Cmd::HelpAll = &cli.cmd {
         // CommandFactory::command() names the command after the package

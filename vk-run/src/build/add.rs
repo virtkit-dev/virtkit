@@ -1357,7 +1357,7 @@ mod tests {
 
     #[test]
     fn a_download_is_kept_by_its_digest_and_staged_mode_0600() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let port = serve(vec![
             b"HTTP/1.1 302 Found\r\nLocation: /files/tool.bin\r\nContent-Length: 0\r\n\
               Connection: close\r\n\r\n"

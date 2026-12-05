@@ -604,9 +604,9 @@ fn resolve_root(root: Option<PathBuf>) -> Result<PathBuf> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // Install the rustls crypto backend both HTTPS clients here need — the relay's and
-    // `update`'s (the workspace builds reqwest with rustls-no-provider), matching vk-driver.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    if vk_tls::install_default().is_err() {
+        eprintln!("vk-registry: warning: using the previously installed TLS provider");
+    }
     let cli = Cli::parse();
     // `update` reads no store and owns its own exit codes, so it is handled before the
     // dispatch below rather than inside it.

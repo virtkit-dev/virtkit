@@ -1542,9 +1542,9 @@ fn parse_role(s: &str) -> Result<store::Role, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // The OIDC provider's and the release fetch's HTTPS clients take the process's
-    // default rustls provider. Installing fails only if one is already installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    if vk_tls::install_default().is_err() {
+        eprintln!("vk-hub: warning: using the previously installed TLS provider");
+    }
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

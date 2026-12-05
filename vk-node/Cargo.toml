@@ -50,6 +50,8 @@ vk-switch = { path = "../vk-switch" }
 vk-vmm = { path = "../vk-vmm" }
 
 [dev-dependencies]
+# The provider for test sessions and job cache clients.
+vk-tls = { path = "../vk-tls" }
 # ed25519 signatures the update tests check.
 ring.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

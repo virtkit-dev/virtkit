@@ -49,7 +49,7 @@ fn digest_of(bytes: &[u8]) -> String {
 
 /// Serve a fresh local store and return its parent directory and URL.
 fn serve(tag: &str) -> (std::path::PathBuf, String) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp(tag);
     let cfg = ServerConfig::local("127.0.0.1:5000".parse().unwrap(), dir.join("store"));
     let state = Arc::new(cfg.into_state().expect("a local config starts"));

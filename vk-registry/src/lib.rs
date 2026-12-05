@@ -7554,7 +7554,7 @@ mod tests {
         const TLS_CA: &[u8] = include_bytes!("testdata/tls-ca.pem");
         const TLS_CERT: &[u8] = include_bytes!("testdata/tls-cert.pem");
         const TLS_KEY: &[u8] = include_bytes!("testdata/tls-key.pem");
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let certs = CertificateDer::pem_slice_iter(TLS_CERT)
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
@@ -7648,7 +7648,7 @@ mod tests {
     #[tokio::test]
     async fn a_lock_request_waits_out_a_refusal() {
         // The lock client is a TLS client: run alone, no other test installed the provider.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let limits = ConnLimits {
             handshake: Duration::from_secs(5),
             headers: Duration::from_secs(5),
@@ -12203,7 +12203,7 @@ mod tests {
     /// however an upstream answers, the manifest put under a new tag and the old tag dropped.
     #[tokio::test]
     async fn a_hub_token_retags_a_stored_file() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         // An upstream tagging everything, which a tag's `HEAD` missing here is relayed to.
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();

@@ -116,7 +116,7 @@ impl Fixture {
 
     fn with(tag: &str, server_url: &str, timestamps: bool) -> Fixture {
         // `vk` installs it in main; reqwest needs it for any client.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = vk_tls::install_default();
         let dir = std::env::temp_dir().join(format!("vk-stages-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -101,7 +101,7 @@ fn shared_with(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_is_answered_by_its_grants_alone() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("grants");
     std::fs::create_dir_all(&dir).unwrap();
     let (state, signer) = shared(&dir);
@@ -203,7 +203,7 @@ async fn a_token_is_answered_by_its_grants_alone() {
 /// grants.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_reaches_only_its_grants_files() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("files");
     std::fs::create_dir_all(&dir).unwrap();
     let (state, signer) = shared(&dir);
@@ -264,7 +264,7 @@ async fn a_token_reaches_only_its_grants_files() {
 /// With tokens off, a `vkt_` credential is a credential the mode does not know: 401.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_tokens_off_a_token_is_an_unknown_bearer() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("off");
     std::fs::create_dir_all(&dir).unwrap();
     let (state, signer) = shared_with(
@@ -292,7 +292,7 @@ async fn with_tokens_off_a_token_is_an_unknown_bearer() {
 /// Basic secret refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_as_a_basic_user_is_not_taken() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("basic");
     std::fs::create_dir_all(&dir).unwrap();
     let (state, signer) = shared_with(
@@ -322,7 +322,7 @@ async fn a_token_as_a_basic_user_is_not_taken() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tokens_locks_and_memos_stay_within_its_grants_and_pipeline() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("locks");
     std::fs::create_dir_all(&dir).unwrap();
     let (state, signer) = shared(&dir);
@@ -452,7 +452,7 @@ async fn a_tokens_locks_and_memos_stay_within_its_grants_and_pipeline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accounts_mode_takes_a_token_and_keeps_it_off_the_pages() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("accounts");
     std::fs::create_dir_all(&dir).unwrap();
     let secret = dir.join("oidc-secret");
@@ -504,7 +504,7 @@ async fn accounts_mode_takes_a_token_and_keeps_it_off_the_pages() {
 /// the same key go on working.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoked_subject_s_token_is_refused() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("revoked");
     std::fs::create_dir_all(&dir).unwrap();
     let (state, signer) = shared(&dir);
@@ -543,7 +543,7 @@ async fn a_revoked_subject_s_token_is_refused() {
 /// find a layer held by another readable repository.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tokens_blob_probe_does_not_walk_the_rest_of_the_store() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = vk_tls::install_default();
     let dir = tmp("walk");
     std::fs::create_dir_all(&dir).unwrap();
     let (state, signer) = shared(&dir);

@@ -1282,6 +1282,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6544c0fd153728df3d9b4e9ff0137db211bd2922dc42fa818b86b19960ef12f"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.3",
+]
+
+[[package]]
 name = "group"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3086,6 +3096,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79daba81c4eb8e5ff0cd7288a6b04ea571a5a8ecbc04e2f5d3361955b0293893"
+dependencies = [
+ "graviola",
+ "rustls",
+]
+
+[[package]]
 name = "rustls-native-certs"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4200,7 +4220,6 @@ dependencies = [
  "clap",
  "libc",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -4221,6 +4240,7 @@ dependencies = [
  "vk-switch",
  "vk-testchild",
  "vk-testtmp",
+ "vk-tls",
  "vk-vmm",
 ]
 
@@ -4254,7 +4274,6 @@ dependencies = [
  "jemallocator",
  "libc",
  "log",
- "rustls",
  "serde_json",
  "tokio",
  "toml",
@@ -4276,6 +4295,7 @@ dependencies = [
  "vk-run",
  "vk-selfupdate",
  "vk-switch",
+ "vk-tls",
  "vk-vmm",
 ]
 
@@ -4315,6 +4335,7 @@ dependencies = [
  "vk-fs",
  "vk-hub-proto",
  "vk-peer",
+ "vk-tls",
 ]
 
 [[package]]
@@ -4377,6 +4398,7 @@ dependencies = [
  "vk-oidc",
  "vk-peer",
  "vk-selfupdate",
+ "vk-tls",
  "zstd",
  "zstd-codec",
  "zstd-codec-cpu",
@@ -4426,6 +4448,7 @@ dependencies = [
  "vk-registry",
  "vk-testchild",
  "vk-testtmp",
+ "vk-tls",
  "zstd",
 ]
 
@@ -4468,6 +4491,7 @@ dependencies = [
  "vk-switch",
  "vk-testchild",
  "vk-testtmp",
+ "vk-tls",
  "vk-vmm",
  "zstd-codec",
  "zstd-codec-cpu",
@@ -4485,10 +4509,10 @@ dependencies = [
  "libc",
  "rand",
  "reqwest",
- "rustls",
  "serde_json",
  "sha2",
  "tokio",
+ "vk-tls",
 ]
 
 [[package]]
@@ -4517,6 +4541,7 @@ dependencies = [
  "vk-fs",
  "vk-hub-proto",
  "vk-selfupdate",
+ "vk-tls",
 ]
 
 [[package]]
@@ -4550,6 +4575,7 @@ dependencies = [
  "vk-oidc",
  "vk-peer",
  "vk-selfupdate",
+ "vk-tls",
  "zstd",
  "zstd-codec",
  "zstd-codec-cpu",
@@ -4572,7 +4598,6 @@ dependencies = [
  "lzma-rust2",
  "oci-client",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -4596,6 +4621,7 @@ dependencies = [
  "vk-switch",
  "vk-testchild",
  "vk-testtmp",
+ "vk-tls",
  "vk-vmm",
  "zstd",
 ]
@@ -4623,12 +4649,12 @@ dependencies = [
  "indicatif",
  "libc",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
  "vk-fs",
+ "vk-tls",
 ]
 
 [[package]]
@@ -4640,7 +4666,6 @@ dependencies = [
  "ipstack",
  "libc",
  "log",
- "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -4650,6 +4675,7 @@ dependencies = [
  "vk-hub-proto",
  "vk-image",
  "vk-testtmp",
+ "vk-tls",
 ]
 
 [[package]]
@@ -4674,6 +4700,16 @@ name = "vk-testtmp"
 version = "0.126.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "vk-tls"
+version = "0.126.0"
+dependencies = [
+ "graviola",
+ "rustls",
+ "rustls-graviola",
+ "rustls-webpki",
 ]
 
 [[package]]
