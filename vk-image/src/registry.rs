@@ -69,6 +69,7 @@ const CHUNK_MEDIA_TYPE: &str = "application/vnd.wallix.microvm.ext4.chunk.zstd";
 const CHUNK_MEDIA_TYPE_RAW: &str = "application/vnd.wallix.microvm.ext4.chunk";
 const KERNEL_MEDIA_TYPE: &str = "application/vnd.wallix.microvm.kernel";
 const INITRD_MEDIA_TYPE: &str = "application/vnd.wallix.microvm.initrd";
+// Give new encodings a `.<suffix>` on `CHUNK_MEDIA_TYPE_RAW` so this reader rejects them.
 
 // Descriptor annotation keys carrying the placement of a chunk inside runner.ext4.
 const ANN_OFFSET: &str = "vnd.wallix.microvm.chunk.offset";
@@ -98,6 +99,36 @@ fn check_descriptors(manifest: &OciImageManifest) -> Result<()> {
             .with_context(|| format!("the manifest's {what} ({})", d.media_type))?;
     }
     Ok(())
+}
+
+/// Returns false for kernel, initrd and other non-chunk layers. An unknown
+/// dot-suffixed chunk type is an error because skipping it would leave a hole
+/// in the restored disk.
+fn is_chunk(layer: &OciDescriptor) -> Result<bool> {
+    let media = layer.media_type.as_str();
+    if matches!(media, CHUNK_MEDIA_TYPE | CHUNK_MEDIA_TYPE_RAW) {
+        return Ok(true);
+    }
+    let unknown =
+        (media.strip_prefix(CHUNK_MEDIA_TYPE_RAW)).is_some_and(|rest| rest.starts_with('.'));
+    if unknown {
+        bail!(
+            "chunk {} has media type {media}, which this vk cannot read; upgrade vk",
+            layer.digest
+        );
+    }
+    Ok(false)
+}
+
+/// Select disk chunks in manifest order.
+fn chunk_layers(layers: Vec<OciDescriptor>) -> Result<Vec<OciDescriptor>> {
+    let mut chunks = Vec::with_capacity(layers.len());
+    for layer in layers {
+        if is_chunk(&layer)? {
+            chunks.push(layer);
+        }
+    }
+    Ok(chunks)
 }
 
 /// The config blob (`CONFIG_MEDIA_TYPE`): just enough to reassemble the bundle and
@@ -730,25 +761,15 @@ async fn try_pull_ext4_lazy_async(
         OciManifest::ImageIndex(_) => bail!("{name}@{digest} is an image index, not a bundle"),
     };
     check_descriptors(&manifest).with_context(|| format!("{name}@{digest}"))?;
+    let layers = chunk_layers(manifest.layers).with_context(|| format!("{name}@{digest}"))?;
     let config = pull_blob_bytes(&client, &dref, &manifest.config, MAX_CONFIG_BLOB).await?;
     let config: BundleConfig =
         serde_json::from_slice(&config).context("parsing the bundle config blob")?;
     let total_size = config.total_size;
 
-    let chunk_layers: Vec<OciDescriptor> = manifest
-        .layers
-        .iter()
-        .filter(|l| {
-            matches!(
-                l.media_type.as_str(),
-                CHUNK_MEDIA_TYPE | CHUNK_MEDIA_TYPE_RAW
-            )
-        })
-        .cloned()
-        .collect();
     let layer_size = |l: &OciDescriptor| u64::try_from(l.size).unwrap_or(0);
     if let Some(m) = meter {
-        m.start(chunk_layers.iter().map(layer_size).sum());
+        m.start(layers.iter().map(layer_size).sum());
     }
 
     // The same shared local chunk cache `pull_into`'s eager path uses (same staging-bundle
@@ -764,8 +785,8 @@ async fn try_pull_ext4_lazy_async(
         pool: Arc::clone(pool),
     });
     let mut counts = RestoreCounts::default();
-    let mut chunks = Vec::with_capacity(chunk_layers.len());
-    let downloads = group_chunks(chunk_layers).into_iter().map(|places| {
+    let mut chunks = Vec::with_capacity(layers.len());
+    let downloads = group_chunks(layers).into_iter().map(|places| {
         let source = Arc::clone(&source);
         async move {
             // Bounded here as the eager path's reassembly is: the lazy view decodes each
@@ -904,19 +925,10 @@ async fn fetch_bundle_async(rg: &Registry, name: &str, tag: &str) -> Result<Opti
         OciManifest::ImageIndex(_) => bail!("{name}@{digest} is an image index, not a bundle"),
     };
     check_descriptors(&manifest).with_context(|| format!("{name}@{digest}"))?;
+    let chunks = chunk_layers(manifest.layers).with_context(|| format!("{name}@{digest}"))?;
     let config = pull_blob_bytes(&client, &dref, &manifest.config, MAX_CONFIG_BLOB).await?;
     let config: BundleConfig =
         serde_json::from_slice(&config).context("parsing the bundle config blob")?;
-    let chunks: Vec<OciDescriptor> = manifest
-        .layers
-        .into_iter()
-        .filter(|l| {
-            matches!(
-                l.media_type.as_str(),
-                CHUNK_MEDIA_TYPE | CHUNK_MEDIA_TYPE_RAW
-            )
-        })
-        .collect();
     Ok(Some(FetchedBundle {
         digest,
         chunks,
@@ -2134,6 +2146,8 @@ async fn pull_into(
         OciManifest::ImageIndex(_) => bail!("{name}@{digest} is an image index, not a bundle"),
     };
     check_descriptors(&manifest).with_context(|| format!("{name}@{digest}"))?;
+    let chunks =
+        chunk_layers(manifest.layers.clone()).with_context(|| format!("{name}@{digest}"))?;
 
     let config = pull_blob_bytes(client, image, &manifest.config, MAX_CONFIG_BLOB).await?;
     let config: BundleConfig =
@@ -2163,24 +2177,13 @@ async fn pull_into(
     // local cache) on its own task. Blocking workers overlap CPU-bound zstd decoding with
     // other fetches and decodes. They reuse bytes decoded for digest verification and use
     // `pwrite` to fill disjoint ranges through a shared file. Kernel and initrd follow.
-    let chunk_layers: Vec<OciDescriptor> = manifest
-        .layers
-        .iter()
-        .filter(|l| {
-            matches!(
-                l.media_type.as_str(),
-                CHUNK_MEDIA_TYPE | CHUNK_MEDIA_TYPE_RAW
-            )
-        })
-        .cloned()
-        .collect();
     // The chunk digests this bundle is made of. Record them into the staging bundle *now*,
     // before any chunk is fetched into the shared store, so a concurrent `sweep_chunks`
     // (which keys the live set off each present bundle's `chunks.list`) counts this in-flight
     // pull as live and never reclaims a chunk it is still reassembling from. `runner.ext4`
     // already exists, so the staging dir is a `base_dirs` entry from here on. A later cache
     // GC uses the same list to drop chunk blobs no cached bundle references any more.
-    let chunk_hexes = chunk_layers
+    let chunk_hexes = chunks
         .iter()
         .map(|l| image::digest_hex(&l.digest))
         .collect::<Result<Vec<_>>>()?;
@@ -2194,7 +2197,7 @@ async fn pull_into(
     });
     let out = Arc::new(out);
     let ext4 = Arc::new(ext4);
-    let placements = group_chunks(chunk_layers).into_iter().map(|places| {
+    let placements = group_chunks(chunks).into_iter().map(|places| {
         let (source, out, ext4) = (Arc::clone(&source), Arc::clone(&out), Arc::clone(&ext4));
         async move {
             let n = places.len();
@@ -4284,16 +4287,7 @@ mod local {
         let Some((digest, manifest, config)) = manifest_and_config(&store, name, tag)? else {
             return Ok(None);
         };
-        let chunks: Vec<OciDescriptor> = manifest
-            .layers
-            .into_iter()
-            .filter(|l| {
-                matches!(
-                    l.media_type.as_str(),
-                    CHUNK_MEDIA_TYPE | CHUNK_MEDIA_TYPE_RAW
-                )
-            })
-            .collect();
+        let chunks = chunk_layers(manifest.layers).with_context(|| format!("{name}@{digest}"))?;
         Ok(Some(FetchedBundle {
             digest,
             chunks,
@@ -4313,6 +4307,7 @@ mod local {
         let Some((digest, manifest, config)) = manifest_and_config(&store, name, tag)? else {
             return Ok(None);
         };
+        let chunks = chunk_layers(manifest.layers).with_context(|| format!("{name}@{digest}"))?;
         // tmp sibling + rename: a failed reassembly never leaves a partial file at
         // `dest` (which the caller would boot). On a fully-cached build nothing has
         // created the destination dir yet.
@@ -4330,14 +4325,10 @@ mod local {
         out.set_len(config.total_size)
             .with_context(|| format!("sizing {}", tmp.display()))?;
         let pool = Arc::new(ChunkPool::default());
-        reassemble_parallel(&manifest.layers, |layer| {
+        reassemble_parallel(&chunks, |layer| {
             // self-describing via media type: a raw-digest chunk's canonical bytes ARE
             // the data; a compressed-digest chunk's canonical bytes are a zstd frame.
-            let frame_digest = match layer.media_type.as_str() {
-                CHUNK_MEDIA_TYPE => true,
-                CHUNK_MEDIA_TYPE_RAW => false,
-                _ => return Ok(()),
-            };
+            let frame_digest = layer.media_type == CHUNK_MEDIA_TYPE;
             let hex = image::digest_hex(&layer.digest)?;
             let missing = || {
                 format!(
@@ -4418,14 +4409,10 @@ mod local {
         let Some((digest, manifest, config)) = manifest_and_config(&store, name, tag)? else {
             return Ok(None);
         };
-        let mut chunks = Vec::with_capacity(manifest.layers.len());
-        for layer in &manifest.layers {
-            if !matches!(
-                layer.media_type.as_str(),
-                CHUNK_MEDIA_TYPE | CHUNK_MEDIA_TYPE_RAW
-            ) {
-                continue;
-            }
+        let layers =
+            chunk_layers(manifest.layers.clone()).with_context(|| format!("{name}@{digest}"))?;
+        let mut chunks = Vec::with_capacity(layers.len());
+        for layer in &layers {
             let (offset, length) = chunk_bounds(layer, config.total_size)?;
             let hex = image::digest_hex(&layer.digest)?;
             // Presence + GC-retention mtime touch (this chunk is about to be read, like any
@@ -7777,6 +7764,109 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Chunk selection skips non-chunk layers. Local and registry restores reject
+    /// unknown chunk types before writing output. Rejected registry restores request no blobs.
+    #[test]
+    fn a_chunk_of_an_unknown_kind_is_refused_not_skipped() {
+        let layer = |media: &str| OciDescriptor {
+            media_type: media.to_string(),
+            digest: sha256_hex(media.as_bytes()),
+            ..Default::default()
+        };
+        let known = vec![
+            layer(CHUNK_MEDIA_TYPE_RAW),
+            layer(KERNEL_MEDIA_TYPE),
+            layer(CHUNK_MEDIA_TYPE),
+            layer(INITRD_MEDIA_TYPE),
+            layer(&format!("{CHUNK_MEDIA_TYPE_RAW}ed")),
+        ];
+        let chunks = chunk_layers(known).unwrap();
+        let media: Vec<&str> = chunks.iter().map(|c| c.media_type.as_str()).collect();
+        assert_eq!(media, [CHUNK_MEDIA_TYPE_RAW, CHUNK_MEDIA_TYPE]);
+        let newer = &format!("{CHUNK_MEDIA_TYPE_RAW}.lz5");
+        let err = chunk_layers(vec![layer(CHUNK_MEDIA_TYPE_RAW), layer(newer)]).unwrap_err();
+        assert!(format!("{err:#}").contains("cannot read"), "{err:#}");
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = retry_tmpdir("unknown-chunk");
+        let root = dir.join("store");
+        let store = Arc::new(vk_registry::Store::new(root.clone()).unwrap());
+        let (proxy, requests) =
+            recording_proxy(serve_store(store.clone(), vk_registry::auth::Auth::None));
+        let remote = Registry::for_share(proxy, true, None, String::new(), None, None, None);
+        let local = local_registry(&root);
+
+        let raw = compressible(70_000, 12);
+        let chunk_digest = store.put_blob(&raw).unwrap();
+        let config = serde_json::to_vec(&BundleConfig {
+            total_size: raw.len() as u64,
+            chunk_count: 1,
+            boot_kind: "generic-disk".to_string(),
+            compression: "zstd".to_string(),
+            has_kernel: false,
+            has_initrd: false,
+            run_config: None,
+            meta: None,
+        })
+        .unwrap();
+        let config_digest = store.put_blob(&config).unwrap();
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_IMAGE_MEDIA_TYPE,
+            "config": {"mediaType": CONFIG_MEDIA_TYPE, "digest": config_digest, "size": config.len()},
+            "layers": [{
+                "mediaType": newer,
+                "digest": chunk_digest,
+                "size": raw.len(),
+                "annotations": {ANN_OFFSET: "0", ANN_LENGTH: raw.len().to_string()},
+            }],
+        });
+        let digest = plant_manifest(&root, "img", "t", &serde_json::to_vec(&manifest).unwrap());
+
+        let img = dir.join("state/registry/img");
+        std::fs::create_dir_all(&img).unwrap();
+        let (pulled, view) = (img.join("pulled.ext4"), img.join("view.vk_ro_img"));
+        let refused = |err: anyhow::Error| {
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!("img@{digest}")) && msg.contains("cannot read"),
+                "{msg}"
+            );
+        };
+        let (client, auth) = client(&remote).unwrap();
+        let image = make_digest_ref(&remote, "img", &digest).unwrap();
+        let dest = img.join(&digest[7..]);
+        refused(
+            block_on(pull_into(
+                &client,
+                &auth,
+                &image,
+                "img",
+                &digest,
+                &dest,
+                "img",
+                &Arc::default(),
+            ))
+            .unwrap_err(),
+        );
+        assert!(!dest.exists() && !staging_tmp(&dest).exists());
+        for rg in [&remote, &local] {
+            refused(try_pull_ext4(rg, "img", "t", &pulled, "img").unwrap_err());
+            assert!(!pulled.exists());
+            refused(
+                try_pull_ext4_lazy(rg, "img", "t", &view, "img", None, None)
+                    .err()
+                    .unwrap(),
+            );
+            assert!(!view.exists());
+            refused(fetch_bundle(rg, "img", "t").err().unwrap());
+        }
+        let asked = requests.lock().unwrap().clone();
+        assert!(!asked.is_empty());
+        assert!(!asked.iter().any(|r| r.contains("/blobs/")), "{asked:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A legacy entry needs a link in the directory selected by its media type to count as a hit.
     #[test]
     fn a_top_level_chunk_is_linked_or_missed() {
@@ -8725,21 +8815,12 @@ mod tests {
         assert!(config.has_kernel && config.has_initrd);
         assert_eq!(config.run_config, Some(rc));
         assert_eq!(config.total_size, 4 << 20);
-        let chunk_layers = manifest
-            .layers
-            .iter()
-            .filter(|l| {
-                matches!(
-                    l.media_type.as_str(),
-                    CHUNK_MEDIA_TYPE | CHUNK_MEDIA_TYPE_RAW
-                )
-            })
-            .count();
+        let chunks = chunk_layers(manifest.layers.clone()).unwrap().len();
         assert_eq!(
-            config.chunk_count, chunk_layers,
+            config.chunk_count, chunks,
             "kernel/initrd are not chunk layers"
         );
-        assert_eq!(manifest.layers.len(), chunk_layers + 2);
+        assert_eq!(manifest.layers.len(), chunks + 2);
 
         // the bundle's kernel/initrd layers must be skipped by the ext4 pull
         let dest = root.join("out.ext4");

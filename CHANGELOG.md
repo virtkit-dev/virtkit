@@ -28,6 +28,8 @@ All notable changes to virtkit will be documented in this file.
 
 - `vk` rejects cached images with an unsupported chunk format as soon as it opens them.
   This prevents corrupt exports and read errors in the VM.
+- `vk` rejects pulls and restores of images with unsupported chunk formats, such as those
+  from a newer `vk`. This prevents zero-filled gaps in the restored disk.
 
 ## [0.126.0] - 2026-12-03
 
