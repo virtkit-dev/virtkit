@@ -307,7 +307,7 @@ fn already_compressed(path: &Path) -> Result<bool> {
 /// zstd `tmp` into a sibling temp file, returning its path — or `None`, having removed it,
 /// when the frame did not come out smaller than the `raw_len` bytes it encodes. Streamed
 /// both ways: this runs on blobs that can be gigabytes.
-fn compress_beside(tmp: &Path, raw_len: u64) -> Result<Option<PathBuf>> {
+fn compress_beside(tmp: &Path, raw_len: u64, frames: StoredFrames) -> Result<Option<PathBuf>> {
     // Appended, not `with_extension`, which would replace one: two staged blobs whose
     // names differ only past a dot must not race for the same output file. Kept as an
     // `OsString` — a staged name is a file name, not necessarily UTF-8, and a lossy
@@ -326,7 +326,7 @@ fn compress_beside(tmp: &Path, raw_len: u64) -> Result<Option<PathBuf>> {
     // The pledged size is what puts the decompressed length in the frame header, which is
     // how a HEAD answers with the canonical Content-Length without decompressing (see
     // `zstd_canonical_len`) — the same reason `zstd_with_size` sets it.
-    let mut enc = zctx::encoder(dst, raw_len).context("creating the encoder")?;
+    let mut enc = zctx::store_encoder(dst, raw_len, frames).context("creating the encoder")?;
     let copied = std::io::copy(&mut src, &mut enc).context("zstd-compressing a blob");
     // With no input, zstd can finish an empty frame despite a nonzero pledge.
     let finished = copied.and_then(|n| {
@@ -355,7 +355,7 @@ fn compress_beside(tmp: &Path, raw_len: u64) -> Result<Option<PathBuf>> {
 
 /// zstd-compress `raw`, embedding the decompressed size in the frame header so the
 /// registry can report a canonical `Content-Length` on HEAD without decompressing.
-/// Shared by the transparent-zstd client push and this store's storage compression.
+/// Transparent-zstd clients push this frame. Stores compress raw blobs with [`StoredFrames`].
 pub fn zstd_with_size(raw: &[u8]) -> Result<Vec<u8>> {
     zctx::compress(raw, true).context("zstd-compressing")
 }
@@ -378,11 +378,23 @@ pub fn zstd_reader<R: std::io::Read>(input: R) -> std::io::Result<impl std::io::
     zctx::decoder(input)
 }
 
+/// Compression policy for raw blobs in a [`Store`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredFrames {
+    /// [`zstd_codec::Level::Light`] favors fast decoding for local VMs, including those
+    /// using a loopback cache.
+    Local,
+    /// [`zstd_codec::Level::Better`] favors smaller frames for remote readers.
+    Served,
+}
+
 /// The on-disk content-addressed store. Shared by the HTTP handlers below and the
 /// in-process build-cache backend (`registry::local`), so both write identical
 /// on-disk state. Cheap to clone-share via `Arc`.
 pub struct Store {
     root: PathBuf,
+    /// What raw blobs are compressed into ([`Store::with_stored_frames`]).
+    stored_frames: StoredFrames,
     /// monotonic upload-id source (unique within this server process)
     next_upload: AtomicU64,
     /// Refuse writes, as a hub managing the registry asked ([`Store::set_read_only`]).
@@ -507,6 +519,12 @@ impl Store {
         Ok(Store::at(root))
     }
 
+    /// Set the compression policy for raw blobs. Defaults to [`StoredFrames::Local`].
+    pub fn with_stored_frames(mut self, frames: StoredFrames) -> Self {
+        self.stored_frames = frames;
+        self
+    }
+
     /// The store at `root` if there is one, creating nothing — for [`status`] and [`gc`],
     /// which look at a store rather than start one. Asking a host what it has cached must
     /// not be what gives it a store: a directory tree conjured by a report is one nothing
@@ -536,6 +554,7 @@ impl Store {
     fn at(root: PathBuf) -> Self {
         Store {
             root,
+            stored_frames: StoredFrames::Local,
             next_upload: AtomicU64::new(0),
             read_only: std::sync::atomic::AtomicBool::new(false),
             connections: std::sync::atomic::AtomicUsize::new(0),
@@ -952,7 +971,8 @@ impl Store {
     fn put_blob_at(&self, hex: &str, raw: &[u8]) -> Result<()> {
         if !self.has_blob(hex) {
             if !has_compressed_magic(raw) {
-                let z = zstd_with_size(raw)?;
+                let z =
+                    zctx::compress_stored(raw, self.stored_frames).context("zstd-compressing")?;
                 if z.len() < raw.len() {
                     return atomic_write(&self.zstd_blob_path(hex), &z);
                 }
@@ -973,7 +993,7 @@ impl Store {
         // only costs a compression pass whose output is then dropped.
         if !self.has_blob(hex)
             && !already_compressed(tmp)?
-            && let Some(z) = compress_beside(tmp, raw_len)?
+            && let Some(z) = compress_beside(tmp, raw_len, self.stored_frames)?
         {
             return Ok(StagedBlob {
                 install: z,
@@ -6467,8 +6487,9 @@ const ZSTD_HEADER_MAX: usize = 18;
 /// descriptor. Only the *first* frame's header is read, while a decoder consumes every
 /// concatenated frame; the two agree because every writer of `blobs/zstd` makes them —
 /// [`hash_zstd_frame`] refuses an upload whose declared size does not match what the whole
-/// decode produced, `compress_beside` checks the byte count against its pledge,
-/// and [`zstd_with_size`] pledges the slice length and writes the whole slice.
+/// decode produced. [`Store::stage_promotion`] checks the byte count against the pledge in
+/// `compress_beside`. [`Store::put_blob`] passes the whole slice to `zctx::compress_stored`,
+/// which records its length.
 fn zstd_canonical_len(f: &mut std::fs::File) -> Result<u64> {
     use std::io::{Read, Seek, SeekFrom};
     let mut head = Vec::with_capacity(ZSTD_HEADER_MAX);
@@ -8396,12 +8417,15 @@ mod tests {
         let path = dir.join("blob");
         for len in [0, 1000] {
             std::fs::write(&path, vec![0u8; len]).unwrap();
-            assert!(compress_beside(&path, 4096).is_err(), "{len} bytes");
+            assert!(
+                compress_beside(&path, 4096, StoredFrames::Local).is_err(),
+                "{len} bytes"
+            );
             assert!(!dir.join("blob.zst").exists(), "{len} bytes");
         }
         std::fs::write(&path, vec![0u8; 4096]).unwrap();
         assert_eq!(
-            compress_beside(&path, 4096).unwrap(),
+            compress_beside(&path, 4096, StoredFrames::Local).unwrap(),
             Some(dir.join("blob.zst"))
         );
 
@@ -8999,7 +9023,72 @@ mod tests {
             upload_files(&other)
         );
         assert_eq!(stored(&other), chunked);
-        assert_eq!(chunked, zstd_with_size(&raw).unwrap());
+        assert_eq!(
+            chunked,
+            zctx::compress_stored(&raw, StoredFrames::Local).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_served_store_keeps_smaller_frames() {
+        let dir = testtmp::root().join("regstore-small");
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw: Vec<u8> = (0..20_000u32)
+            .flat_map(|i| format!("entry {} of {}\n", i * 7919 % 1009, i % 13).into_bytes())
+            .collect();
+        let served = Store::new(dir.join("served"))
+            .unwrap()
+            .with_stored_frames(StoredFrames::Served);
+        let local = Store::new(dir.join("local")).unwrap();
+        let hex = hex(&served.put_blob(&raw).unwrap());
+        local.put_blob(&raw).unwrap();
+        let small = std::fs::read(served.zstd_blob_path(&hex)).unwrap();
+        let light = std::fs::read(local.zstd_blob_path(&hex)).unwrap();
+        assert_eq!(
+            small,
+            zctx::compress_stored(&raw, StoredFrames::Served).unwrap()
+        );
+        assert!(
+            small.len() < light.len(),
+            "{} vs {}",
+            small.len(),
+            light.len()
+        );
+        assert_eq!(served.get_blob(&hex).unwrap().unwrap(), raw);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The streamed upload stores the same frame as one-shot compression.
+    #[test]
+    fn an_upload_to_a_served_store_installs_its_stored_frame() {
+        let dir = testtmp::root().join("regstore-small-upload");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir.clone())
+            .unwrap()
+            .with_stored_frames(StoredFrames::Served);
+        let raw: Vec<u8> = (0..(STREAM_CHUNK + 777) as u32)
+            .flat_map(|i| (i % 1009 * 7919 % 1009).to_le_bytes())
+            .collect();
+        let digest = format!("sha256:{}", sha256_hex_raw(&raw));
+        open_session(&store, "img", "aa-1");
+        let res = finish_upload(
+            &store,
+            "img",
+            "aa-1",
+            &format!("digest={digest}"),
+            &raw,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let (path, is_zstd) = store.find_blob(&hex(&digest)).expect("stored");
+        assert!(is_zstd);
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            zctx::compress_stored(&raw, StoredFrames::Served).unwrap()
+        );
+        assert_eq!(store.get_blob(&hex(&digest)).unwrap().unwrap(), raw);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A digest mismatch rejects the blob and removes the session, binding and staged body,
@@ -9348,9 +9437,11 @@ mod tests {
             }
         });
         assert_eq!(store.get_blob(&hex(&digest)).unwrap().unwrap(), raw);
-        assert_eq!(
-            std::fs::read(store.zstd_blob_path(&hex(&digest))).unwrap(),
-            frame
+        // The winning upload determines which frame the store keeps.
+        let installed = std::fs::read(store.zstd_blob_path(&hex(&digest))).unwrap();
+        assert!(
+            installed == frame
+                || installed == zctx::compress_stored(&raw, StoredFrames::Local).unwrap()
         );
         assert!(!store.blob_path(&hex(&digest)).exists());
         assert!(

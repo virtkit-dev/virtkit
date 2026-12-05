@@ -18,6 +18,11 @@ All notable changes to virtkit will be documented in this file.
   zstd encoder, and the shipped binaries no longer contain the C zstd library. Image
   chunks compress about as fast as before. The hub can still read existing job data
   and dictionaries.
+- In VM disk-image benchmarks, chunks compressed by local builds and caches decode about
+  1.8 times as fast on first read and take about 8% more space than before. For the same
+  raw uploads, `vk-registry` saves about 8% in size at the cost of about 8% slower decoding
+  and potentially more CPU on upload. Earlier releases can read the new blobs. Existing
+  blobs keep their stored form.
 
 ## [0.126.0] - 2026-12-03
 

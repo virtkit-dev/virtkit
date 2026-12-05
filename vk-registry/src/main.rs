@@ -634,7 +634,8 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Serve { addr, root, config } => {
             let cfg = match config {
                 Some(path) => vk_registry::ServerConfig::load(&path, addr, root)?,
-                None => vk_registry::ServerConfig::local(
+                // A proxy can expose even the default loopback listener to remote readers.
+                None => vk_registry::ServerConfig::served(
                     addr.unwrap_or(vk_registry::DEFAULT_ADDR),
                     resolve_root(root)?,
                 ),

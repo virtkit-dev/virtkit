@@ -2,73 +2,109 @@
 //!
 //! The store uses the safe Rust `zstd-codec` codec. Decoding a large frame into its final
 //! buffer takes about 0.4 MiB of decoder state. Smaller reads also need a window buffer.
-//! An encoder holds up to 1.8 MiB of tables, buffers and pending input for a large store
-//! frame. Pooling avoids repeated allocations and page faults on released memory. A
-//! reused encoder writes the same bytes as a fresh one.
+//! Streaming a large store frame uses about 5–5.5 MiB. Two 2 MiB windows and one block
+//! of pending input take up to 4.1 MiB. Tables and block buffers add about 1.0 MiB at
+//! `Light` or 1.4 MiB at `Better`. Reusing encoders preserves frame bytes and avoids
+//! repeated allocations and page faults on released memory.
 //!
 //! Streamed HTTP bodies need a `'static` reader or writer, so each adapter owns its context.
 
 use std::io::{self, Read, Write};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::StoredFrames;
+
 /// Largest window a frame may declare, zstd's own default limit for decoders. The
 /// window buffer grows with the bytes decoded, not with the declaration.
 const MAX_WINDOW: u64 = 1 << 27;
 
-/// Idle contexts kept per pool, 128 MiB at most. A full pool frees any additional
-/// context returned to it.
+/// A full pool drops additional contexts. With one store level, full idle pools hold up
+/// to 128 MiB of decoders, about 13 MiB of `Fast` encoders and up to about 88 MiB of
+/// store encoders, roughly 230 MiB in total.
 const MAX_IDLE: usize = 16;
 
-/// Per-context retention limit in bytes, several times the workspace for a store
-/// frame. A sender can choose a large decode window for a pushed or pulled frame.
+/// Retained heap bytes per context. Even a streaming store encoder fits. A sender can
+/// select a large window for a pushed or pulled frame, so decoders trim their buffers
+/// when the whole context exceeds the limit.
 const MAX_KEPT: usize = 8 << 20;
 
 /// A decoder's or an encoder's tables and buffers. Each frame starts from its own header
 /// and clears what it reads of them, so a context needs no reset after an abandoned or
 /// failed frame.
 pub(crate) trait Context: Sized {
-    fn create() -> Self;
     /// Bytes allocated to the context.
     fn size(&self) -> usize;
 }
 
 impl Context for zstd_codec::State {
-    fn create() -> Self {
-        zstd_codec_cpu::state()
-    }
     fn size(&self) -> usize {
         zstd_codec::State::size(self)
     }
 }
 
-/// The level of every pooled encoder: identical raw chunks must compress to identical
-/// bytes for compressed-digest chunks to dedup.
+/// Keep [`ENCODERS`] at a fixed level so identical chunks deduplicate by compressed digest.
 const LEVEL: zstd_codec::Level = zstd_codec::Level::Fast;
 
 impl Context for zstd_codec::Encoder {
-    fn create() -> Self {
-        zstd_codec_cpu::encoder(LEVEL)
-    }
     fn size(&self) -> usize {
         zstd_codec::Encoder::size(self)
     }
 }
 
-/// Idle contexts of one kind.
-pub(crate) struct Pool<T>(Mutex<Vec<T>>);
+/// Idle contexts and their constructor.
+pub(crate) struct Pool<T> {
+    idle: Mutex<Vec<T>>,
+    create: fn() -> T,
+}
 
 static DECODERS: Pool<zstd_codec::State> = Pool::new();
-static ENCODERS: Pool<zstd_codec::Encoder> = Pool::new();
+/// Encoders for compressed-digest chunks and transparent pushes.
+static ENCODERS: Pool<zstd_codec::Encoder> = Pool::with(fast);
+/// Local VMs decode stored chunks on first read. On VM disk-image chunks,
+/// [`zstd_codec::Level::Light`] decoded about 1.8 times as fast as `Fast` with 8% larger frames.
+static LIGHT_ENCODERS: Pool<zstd_codec::Encoder> = Pool::with(light);
+/// [`zstd_codec::Level::Better`] reduces transfer size for network registries. On VM
+/// disk-image chunks, frames were about 8% smaller than `Fast` and decoded 8% slower.
+/// Encoding ran at about half the speed of `Fast` in one run and matched it in another.
+static BETTER_ENCODERS: Pool<zstd_codec::Encoder> = Pool::with(better);
+
+fn fast() -> zstd_codec::Encoder {
+    zstd_codec_cpu::encoder(LEVEL)
+}
+
+fn light() -> zstd_codec::Encoder {
+    zstd_codec_cpu::encoder(zstd_codec::Level::Light)
+}
+
+fn better() -> zstd_codec::Encoder {
+    zstd_codec_cpu::encoder(zstd_codec::Level::Better)
+}
+
+fn store_pool(frames: StoredFrames) -> &'static Pool<zstd_codec::Encoder> {
+    match frames {
+        StoredFrames::Local => &LIGHT_ENCODERS,
+        StoredFrames::Served => &BETTER_ENCODERS,
+    }
+}
+
+impl Pool<zstd_codec::State> {
+    const fn new() -> Self {
+        Self::with(zstd_codec_cpu::state)
+    }
+}
 
 impl<T: Context> Pool<T> {
-    const fn new() -> Self {
-        Pool(Mutex::new(Vec::new()))
+    const fn with(create: fn() -> T) -> Self {
+        Pool {
+            idle: Mutex::new(Vec::new()),
+            create,
+        }
     }
 
     /// The idle list remains valid after a panic because each push or pop is complete
     /// or has made no change.
     fn idle(&self) -> MutexGuard<'_, Vec<T>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// An idle context, or a new one if the pool is empty.
@@ -76,7 +112,7 @@ impl<T: Context> Pool<T> {
         // Pop in a separate statement so the lock is released before creating one.
         let kept = self.idle().pop();
         Pooled {
-            ctx: Some(kept.unwrap_or_else(T::create)),
+            ctx: Some(kept.unwrap_or_else(self.create)),
             pool: self,
         }
     }
@@ -254,11 +290,15 @@ fn trimmed(mut state: zstd_codec::Encoder) -> zstd_codec::Encoder {
     state
 }
 
-/// Write one frame with its content size in the header. The input length must match
-/// `raw_len`. Calling [`finish`] as the first operation overrides the pledge and writes
-/// an empty frame.
-pub(crate) fn encoder<W: Write>(writer: W, raw_len: u64) -> io::Result<Encoder<W>> {
-    encoder_from(&ENCODERS, writer, Some(raw_len))
+/// Write one stored frame with its content size in the header. The input length must
+/// match `raw_len`. Calling [`finish`] as the first operation overrides the pledge and
+/// writes an empty frame.
+pub(crate) fn store_encoder<W: Write>(
+    writer: W,
+    raw_len: u64,
+    frames: StoredFrames,
+) -> io::Result<Encoder<W>> {
+    encoder_from(store_pool(frames), writer, Some(raw_len))
 }
 
 fn encoder_from<W: Write>(
@@ -279,7 +319,20 @@ fn encoder_from<W: Write>(
 /// Read `raw` directly into a new compressed frame. The bytes match streaming output
 /// with a pledge of `raw.len()` when `sized` is true, or without a pledge otherwise.
 pub(crate) fn compress(raw: &[u8], sized: bool) -> io::Result<Vec<u8>> {
-    let mut state = ENCODERS.take();
+    compress_from(&ENCODERS, raw, sized)
+}
+
+/// Compress `raw` to the same frame as [`store_encoder`].
+pub(crate) fn compress_stored(raw: &[u8], frames: StoredFrames) -> io::Result<Vec<u8>> {
+    compress_from(store_pool(frames), raw, true)
+}
+
+fn compress_from(
+    pool: &'static Pool<zstd_codec::Encoder>,
+    raw: &[u8],
+    sized: bool,
+) -> io::Result<Vec<u8>> {
+    let mut state = pool.take();
     let mut enc = state
         .take()
         .ok_or_else(|| io::Error::other("missing zstd context"))?;
@@ -347,14 +400,38 @@ pub(crate) mod tests {
 
     /// The frame a new encoder writes for `raw`, checked against the C decoder.
     fn fresh_frame(raw: &[u8], sized: bool) -> Vec<u8> {
+        fresh_frame_at(LEVEL, raw, sized)
+    }
+
+    /// [`fresh_frame`] at `level`.
+    fn fresh_frame_at(level: zstd_codec::Level, raw: &[u8], sized: bool) -> Vec<u8> {
         let pledged = sized.then_some(raw.len() as u64);
-        let mut enc =
-            zstd_codec::Writer::with_state(Vec::new(), pledged, zstd_codec::Encoder::new(LEVEL));
+        let state = zstd_codec::Encoder::new(level);
+        let mut enc = zstd_codec::Writer::with_state(Vec::new(), pledged, state);
         enc.write_all(raw).unwrap();
         let frame = enc.finish().unwrap().0;
         let back = zstd::decode_all(&frame[..]).unwrap();
         assert!(back == raw, "{} bytes back from {}", back.len(), raw.len());
         frame
+    }
+
+    /// Streamed and one-shot store frames match at each level. Pushes use `Fast`.
+    #[test]
+    fn a_store_keeps_frames_of_its_level() {
+        for (len, seed) in [(0, 41), (300, 42), (100_000, 43), (3 << 20, 44)] {
+            let raw = sample(len, seed);
+            for (frames, level) in [
+                (StoredFrames::Local, zstd_codec::Level::Light),
+                (StoredFrames::Served, zstd_codec::Level::Better),
+            ] {
+                let want = fresh_frame_at(level, &raw, true);
+                assert_eq!(compress_stored(&raw, frames).unwrap(), want, "{len} bytes");
+                let mut enc = store_encoder(Vec::new(), raw.len() as u64, frames).unwrap();
+                enc.write_all(&raw).unwrap();
+                assert_eq!(finish(enc).unwrap(), want, "{len} bytes");
+            }
+            assert_eq!(compress(&raw, true).unwrap(), fresh_frame(&raw, true));
+        }
     }
 
     fn decode(pool: &'static Pool<zstd_codec::State>, frames: &[u8]) -> io::Result<Vec<u8>> {
@@ -390,7 +467,7 @@ pub(crate) mod tests {
     /// preceding input was larger or smaller.
     #[test]
     fn a_reused_encoder_writes_the_frames_a_new_one_does() {
-        static POOL: Pool<zstd_codec::Encoder> = Pool::new();
+        static POOL: Pool<zstd_codec::Encoder> = Pool::with(fast);
         for (len, seed) in [
             (0, 1),
             (1, 2),
@@ -410,7 +487,7 @@ pub(crate) mod tests {
     /// smaller or sized writes.
     #[test]
     fn a_reused_encoder_writes_the_unsized_frames_a_new_one_does() {
-        static POOL: Pool<zstd_codec::Encoder> = Pool::new();
+        static POOL: Pool<zstd_codec::Encoder> = Pool::with(fast);
         for (len, seed) in [
             (0, 31),
             (1, 32),
@@ -440,7 +517,7 @@ pub(crate) mod tests {
     /// An abandoned or failed frame leaves no state in the next encoding.
     #[test]
     fn an_abandoned_encoder_is_reset_before_reuse() {
-        static POOL: Pool<zstd_codec::Encoder> = Pool::new();
+        static POOL: Pool<zstd_codec::Encoder> = Pool::with(fast);
         let raw = sample(400_000, 8);
 
         let mut enc = encoder_from(&POOL, Vec::new(), Some(raw.len() as u64)).unwrap();
@@ -466,7 +543,7 @@ pub(crate) mod tests {
     /// fresh encoder does.
     #[test]
     fn concurrent_encoders_do_not_share_a_context() {
-        static POOL: Pool<zstd_codec::Encoder> = Pool::new();
+        static POOL: Pool<zstd_codec::Encoder> = Pool::with(fast);
         std::thread::scope(|scope| {
             for seed in 50..58 {
                 scope.spawn(move || {

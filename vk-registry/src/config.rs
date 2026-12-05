@@ -97,6 +97,9 @@ pub struct ServerConfig {
     pub gc_prefixes: Vec<GcPrefix>,
     /// `[[flat]]`: prefixes below `files/` whose objects live in flat stores.
     pub flat: Vec<crate::flat::FlatBinding>,
+    /// Raw blob compression favors smaller frames for remote readers and faster decoding
+    /// for readers on this host.
+    pub stored_frames: crate::StoredFrames,
 }
 
 /// A `[[gc.prefix]]` entry: tags under `path` (or `files/<path>`) are dropped once idle
@@ -511,6 +514,15 @@ impl ServerConfig {
             hub: HubSettings::default(),
             gc_prefixes: Vec::new(),
             flat: Vec::new(),
+            stored_frames: crate::StoredFrames::Local,
+        }
+    }
+
+    /// [`ServerConfig::local`] with [`crate::StoredFrames::Served`] for network clients.
+    pub fn served(addr: SocketAddr, root: PathBuf) -> Self {
+        ServerConfig {
+            stored_frames: crate::StoredFrames::Served,
+            ..Self::local(addr, root)
         }
     }
 
@@ -882,6 +894,8 @@ impl ServerConfig {
             }),
             gc_prefixes: f.gc.map(|g| g.prefix).unwrap_or_default(),
             flat: flat_bindings(f.flat)?,
+            // A registry with a config file is taken to serve other hosts.
+            stored_frames: crate::StoredFrames::Served,
         };
         cfg.check_connection_limits()?;
         cfg.check_hub()?;
@@ -1120,7 +1134,7 @@ impl ServerConfig {
         // create it — `Db::open` would otherwise bring it into being as a side effect of
         // making room for the db file under it.
         let db_path = self.resolved_accounts_db();
-        let store = Arc::new(Store::new(self.root)?);
+        let store = Arc::new(Store::new(self.root)?.with_stored_frames(self.stored_frames));
         store.set_prefix_windows(
             self.gc_prefixes
                 .iter()
@@ -1348,6 +1362,28 @@ mod tests {
         // an unreadable file is an error, not an empty view
         assert!(ServerConfig::file_view(&dir.join("absent.toml")).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_stored_frames_follow_who_reads_the_store() {
+        let dir = std::env::temp_dir().join(format!("vk-regserve-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bare = dir.join("bare.toml");
+        std::fs::write(&bare, "username = \"ci\"\n").unwrap();
+        assert_eq!(
+            ServerConfig::load(&bare, None, None).unwrap().stored_frames,
+            crate::StoredFrames::Served
+        );
+        assert_eq!(
+            ServerConfig::served(DEFAULT_ADDR, "/s".into()).stored_frames,
+            crate::StoredFrames::Served
+        );
+        assert_eq!(
+            ServerConfig::local(DEFAULT_ADDR, "/s".into()).stored_frames,
+            crate::StoredFrames::Local
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
