@@ -20,8 +20,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
-use zstd::bulk::Compressor;
-use zstd::dict::EncoderDictionary;
 
 use super::Db;
 use super::jobs::{
@@ -35,11 +33,11 @@ const PLAIN: u8 = 1;
 /// A dictionary's ID follows, then a zstd frame compressed with it.
 const DICT: u8 = 2;
 
-/// The zstd level kept output is packed at: higher levels gain a few percent on it, for
+/// The level kept output is packed at: higher levels gain a few percent on it, for
 /// several times the time.
-pub(super) const TAIL_LEVEL: i32 = 1;
-/// The zstd level job specs are packed at, with a dictionary or without.
-const SPEC_LEVEL: i32 = 3;
+pub(super) const TAIL_LEVEL: zstd_codec::Level = zstd_codec::Level::Fast;
+/// The level job specs are packed at, with a dictionary or without.
+const SPEC_LEVEL: zstd_codec::Level = zstd_codec::Level::Better;
 
 /// The most a packed value unpacks to, well past the largest kept output (4 MiB) and spec
 /// ([`vk_hub_proto::job::MAX_JOB_SPEC`]): a frame recording a larger size is refused before
@@ -104,7 +102,7 @@ struct Current {
     id: u32,
     /// The [`JOB_ORDER`] sequence it was trained at.
     trained_at: u64,
-    encoder: Arc<EncoderDictionary<'static>>,
+    encoder: zstd_codec::EncoderDictionary,
 }
 
 impl SpecDicts {
@@ -118,7 +116,7 @@ impl SpecDicts {
                 Some(Current {
                     id: id.value(),
                     trained_at,
-                    encoder: Arc::new(encoder(dict)?),
+                    encoder: encoder(dict)?,
                 })
             }
             None => None,
@@ -193,14 +191,42 @@ impl Decoders {
 /// A [`JOB_ORDER`] entry: a sequence and the job's ID.
 type OrderEntry = (u64, String);
 
-/// `dict` prepared for packing specs.
-fn encoder(dict: &[u8]) -> Result<EncoderDictionary<'static>> {
-    EncoderDictionary::try_copy(dict, SPEC_LEVEL).context("preparing a job spec dictionary")
+/// Bytes of tables and buffers each idle encoder can retain between values.
+const MAX_IDLE_ENCODER: usize = 2 << 20;
+
+/// Maximum idle encoders per level. Packing creates an encoder when none of its level is
+/// idle.
+const IDLE_ENCODERS: usize = 4;
+
+/// Idle encoders, of every level. Concurrent packs use separate encoders.
+static ENCODERS: Mutex<Vec<zstd_codec::Encoder>> = Mutex::new(Vec::new());
+
+/// Reuse an idle encoder at `level` or create one. Keep it if the pool has room.
+fn with_encoder<T>(level: zstd_codec::Level, f: impl FnOnce(&mut zstd_codec::Encoder) -> T) -> T {
+    let kept = {
+        let mut idle = ENCODERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = idle.iter().position(|e| e.level() == level);
+        at.map(|at| idle.swap_remove(at))
+    };
+    let mut encoder = kept.unwrap_or_else(|| zstd_codec_cpu::encoder(level));
+    let out = f(&mut encoder);
+    encoder.trim(MAX_IDLE_ENCODER);
+    let mut idle = ENCODERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if idle.iter().filter(|e| e.level() == level).count() < IDLE_ENCODERS {
+        idle.push(encoder);
+    }
+    out
 }
 
-/// `data` packed at zstd `level`, or kept [`RAW`] when that is not smaller.
-pub(super) fn pack(data: &[u8], level: i32) -> Result<Vec<u8>> {
-    let frame = zstd::bulk::compress(data, level).context("compressing a stored value")?;
+/// `dict` prepared for packing specs.
+fn encoder(dict: &[u8]) -> Result<zstd_codec::EncoderDictionary> {
+    zstd_codec::EncoderDictionary::new(dict, SPEC_LEVEL).context("preparing a job spec dictionary")
+}
+
+/// `data` packed at `level`, or kept [`RAW`] when that is not smaller.
+pub(super) fn pack(data: &[u8], level: zstd_codec::Level) -> Vec<u8> {
+    let mut frame = Vec::new();
+    with_encoder(level, |e| e.compress(data, &mut frame));
     let (format, body) = match frame.len() < data.len() {
         true => (PLAIN, frame.as_slice()),
         false => (RAW, data),
@@ -208,24 +234,17 @@ pub(super) fn pack(data: &[u8], level: i32) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(body.len().saturating_add(1));
     out.push(format);
     out.extend_from_slice(body);
-    Ok(out)
+    out
 }
 
-/// A compressor for packing job specs with `dict`, to reuse across them.
-fn spec_compressor<'a>(dict: &'a EncoderDictionary<'_>) -> Result<Compressor<'a>> {
-    Compressor::with_prepared_dictionary(dict).context("preparing a job spec compressor")
-}
-
-/// `data` packed with dictionary `id`, which `compressor` compresses with.
-fn pack_with(data: &[u8], id: u32, compressor: &mut Compressor<'_>) -> Result<Vec<u8>> {
-    let frame = compressor
-        .compress(data)
-        .context("compressing a job spec")?;
-    let mut out = Vec::with_capacity(frame.len().saturating_add(5));
-    out.push(DICT);
+/// `data` packed with dictionary `id`, prepared as `dict`.
+fn pack_with(data: &[u8], id: u32, dict: &zstd_codec::EncoderDictionary) -> Vec<u8> {
+    let mut out = vec![DICT];
     out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&frame);
-    Ok(out)
+    with_encoder(dict.level(), |e| {
+        e.compress_with_dictionary(dict, data, &mut out)
+    });
+    out
 }
 
 /// Return `packed`, prepared from `spec` by [`Db::pack_spec`] before `txn`, unless its
@@ -237,7 +256,7 @@ pub(super) fn spec_to_store(
     packed: Vec<u8>,
 ) -> Result<Vec<u8>> {
     match dict_of(&packed) {
-        Some(id) if txn.open_table(SPEC_DICTS)?.get(id)?.is_none() => pack(spec, SPEC_LEVEL),
+        Some(id) if txn.open_table(SPEC_DICTS)?.get(id)?.is_none() => Ok(pack(spec, SPEC_LEVEL)),
         _ => Ok(packed),
     }
 }
@@ -284,8 +303,8 @@ impl Db {
     pub(super) fn pack_spec(&self, spec: &[u8]) -> Result<Vec<u8>> {
         let current = self.spec_dicts().current.clone();
         match current {
-            Some(c) => pack_with(spec, c.id, &mut spec_compressor(&c.encoder)?),
-            None => pack(spec, SPEC_LEVEL),
+            Some(c) => Ok(pack_with(spec, c.id, &c.encoder)),
+            None => Ok(pack(spec, SPEC_LEVEL)),
         }
     }
 
@@ -375,7 +394,7 @@ impl Db {
             }
             (next, samples)
         };
-        let trained = zstd::dict::from_samples(&samples, training.dict_size)
+        let trained = zstd_codec::train(&samples, training.dict_size)
             .map_err(|e| anyhow!(e))
             .and_then(|dict| Ok((encoder(&dict)?, dict)));
         let (encoder, dict) = match trained {
@@ -405,7 +424,7 @@ impl Db {
         self.spec_dicts().current = Some(Current {
             id,
             trained_at: next,
-            encoder: Arc::new(encoder),
+            encoder,
         });
         Ok(Some(id))
     }
@@ -523,7 +542,7 @@ impl Db {
                 }
                 let (id, tail) = entry?;
                 bytes = bytes.saturating_add(tail.value().len());
-                packed.push((id.value().to_string(), pack(tail.value(), TAIL_LEVEL)?));
+                packed.push((id.value().to_string(), pack(tail.value(), TAIL_LEVEL)));
             }
         }
         if packed.is_empty() {
@@ -580,7 +599,6 @@ impl Db {
         let Some(current) = self.spec_dicts().current.clone() else {
             return Ok((0, None));
         };
-        let mut compressor = spec_compressor(&current.encoder)?;
         let (mut packed, mut last) = (Vec::new(), None);
         let done = {
             let txn = self.db.begin_read().context("starting a read")?;
@@ -607,7 +625,7 @@ impl Db {
                 let Ok(spec) = self.unpack_spec(&dicts, value.value()) else {
                     continue;
                 };
-                packed.push((id, pack_with(&spec, current.id, &mut compressor)?));
+                packed.push((id, pack_with(&spec, current.id, &current.encoder)));
             }
         };
         if !packed.is_empty() {
@@ -715,24 +733,29 @@ mod tests {
     fn a_value_reads_back_in_every_format() {
         let none = |d: u32| -> Result<Arc<Decoders>> { bail!("dictionary {d}") };
         for data in [&b""[..], b"one\n"] {
-            let packed = pack(data, TAIL_LEVEL).unwrap();
+            let packed = pack(data, TAIL_LEVEL);
             assert_eq!(packed.first(), Some(&RAW));
             assert_eq!(packed.len(), data.len() + 1);
             assert_eq!(unpack(&packed, none).unwrap(), data);
         }
         let output = log(1000);
-        let packed = pack(&output, TAIL_LEVEL).unwrap();
+        let packed = pack(&output, TAIL_LEVEL);
         assert_eq!(packed.first(), Some(&PLAIN));
         assert!(packed.len() * 8 < output.len(), "{}", packed.len());
         assert_eq!(unpack(&packed, none).unwrap(), output);
         assert_eq!(dict_of(&packed), None);
 
         let samples: Vec<Vec<u8>> = (0..40).map(spec).collect();
-        let dict = zstd::dict::from_samples(&samples, SMALL.dict_size).unwrap();
+        let dict = zstd_codec::train(&samples, SMALL.dict_size).unwrap();
         let encoder = encoder(&dict).unwrap();
-        let packed = pack_with(&spec(99), 7, &mut spec_compressor(&encoder).unwrap()).unwrap();
+        let packed = pack_with(&spec(99), 7, &encoder);
         assert_eq!(dict_of(&packed), Some(7));
-        assert!(packed.len() < pack(&spec(99), SPEC_LEVEL).unwrap().len());
+        let back = zstd::bulk::Decompressor::with_dictionary(&dict)
+            .unwrap()
+            .decompress(&packed[5..], MAX_UNPACKED)
+            .unwrap();
+        assert_eq!(back, spec(99), "the C library reads it too");
+        assert!(packed.len() < pack(&spec(99), SPEC_LEVEL).len());
         let decoder = Arc::new(Decoders::with_dictionary(&dict).unwrap());
         assert_eq!(unpack(&packed, |_| Ok(decoder)).unwrap(), spec(99));
         assert!(unpack(&packed, none).is_err());
@@ -740,9 +763,47 @@ mod tests {
         assert!(unpack(b"\x09data", none).is_err());
         assert!(unpack(b"", none).is_err());
         // A frame cut short, or not one at all
-        let packed = pack(&output, TAIL_LEVEL).unwrap();
+        let packed = pack(&output, TAIL_LEVEL);
         assert!(unpack(&packed[..packed.len() / 2], none).is_err());
         assert!(unpack(b"\x01\x28\xb5", none).is_err());
+    }
+
+    /// The hub reads plain frames and dictionary-compressed specs from libzstd.
+    /// When its newest dictionary was trained by libzstd, the hub reuses it for new
+    /// specs that libzstd can also read.
+    #[test]
+    fn values_packed_by_the_c_library_read_back() {
+        let none = |d: u32| -> Result<Arc<Decoders>> { bail!("dictionary {d}") };
+        let output = log(1000);
+        let plain = [&[PLAIN][..], &zstd::bulk::compress(&output, 1).unwrap()].concat();
+        assert_eq!(unpack(&plain, none).unwrap(), output);
+
+        let samples: Vec<Vec<u8>> = (0..40).map(spec).collect();
+        let dict = zstd::dict::from_samples(&samples, SMALL.dict_size).unwrap();
+        let frame = zstd::bulk::Compressor::with_dictionary(3, &dict)
+            .unwrap()
+            .compress(&spec(99))
+            .unwrap();
+        let packed = [&[DICT][..], &7u32.to_be_bytes(), &frame].concat();
+        let decoder = Arc::new(Decoders::with_dictionary(&dict).unwrap());
+        assert_eq!(unpack(&packed, |_| Ok(decoder.clone())).unwrap(), spec(99));
+
+        let db = Db::open_memory().unwrap();
+        let txn = db.db.begin_write().unwrap();
+        txn.open_table(SPEC_DICTS)
+            .unwrap()
+            .insert(7, (20, dict.as_slice()))
+            .unwrap();
+        txn.commit().unwrap();
+        *db.spec_dicts() = SpecDicts::load(&db.db).unwrap();
+        let packed = db.pack_spec(&spec(98)).unwrap();
+        assert_eq!(dict_of(&packed), Some(7));
+        assert_eq!(unpack(&packed, |_| Ok(decoder)).unwrap(), spec(98));
+        let back = zstd::bulk::Decompressor::with_dictionary(&dict)
+            .unwrap()
+            .decompress(&packed[5..], MAX_UNPACKED)
+            .unwrap();
+        assert_eq!(back, spec(98));
     }
 
     /// A tail stored packed since the step read it is preserved; its legacy copy is removed
@@ -752,7 +813,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         submit(&db, 1, b"{}");
         let old = log(1000);
-        let new = pack(b"kept again\n", TAIL_LEVEL).unwrap();
+        let new = pack(b"kept again\n", TAIL_LEVEL);
         let txn = db.db.begin_write().unwrap();
         {
             let mut legacy = txn.open_table(LEGACY_TAILS).unwrap();
@@ -823,7 +884,7 @@ mod tests {
         assert_eq!(db.pack_legacy_tails().unwrap(), 2);
         assert_eq!(db.pack_legacy_tails().unwrap(), 2);
         assert_eq!(db.pack_legacy_tails().unwrap(), 0);
-        let stored = pack(&big, TAIL_LEVEL).unwrap().len() as u64;
+        let stored = pack(&big, TAIL_LEVEL).len() as u64;
         assert!(stored * 8 < big.len() as u64);
         assert_eq!(cached(&db), 3 * stored);
         for n in 1..=3 {
@@ -846,7 +907,7 @@ mod tests {
     fn the_cache_counts_ends_as_stored() {
         let db = Db::open_memory().unwrap();
         let tail = log(2000);
-        let stored = pack(&tail, TAIL_LEVEL).unwrap().len() as u64;
+        let stored = pack(&tail, TAIL_LEVEL).len() as u64;
         let total = 3 * stored;
         assert!(total < tail.len() as u64);
         for n in 1..=5 {

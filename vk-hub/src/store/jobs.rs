@@ -980,7 +980,7 @@ impl Db {
     /// Keep job `id`'s output `tail` for as long as its record. Return false without storing
     /// it if the job is no longer in the history.
     pub fn keep_job_tail(&self, id: &str, tail: &[u8]) -> Result<bool> {
-        let tail = pack(tail, TAIL_LEVEL)?;
+        let tail = pack(tail, TAIL_LEVEL);
         let txn = self.db.begin_write().context("starting a write")?;
         {
             if txn.open_table(JOBS)?.get(id)?.is_none() {
@@ -1000,7 +1000,7 @@ impl Db {
     /// the job is no longer in the history or `tail` alone, stored, exceeds `total`. Preserve
     /// an existing tail: a job's output is final once settled.
     pub fn cache_job_tail(&self, id: &str, tail: &[u8], total: u64) -> Result<bool> {
-        let tail = pack(tail, TAIL_LEVEL)?;
+        let tail = pack(tail, TAIL_LEVEL);
         let len = tail.len() as u64;
         let txn = self.db.begin_write().context("starting a write")?;
         {

@@ -29,7 +29,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "ne
 tokio-tungstenite.workspace = true
 tokio-util = { workspace = true, features = ["io-util"] }
 toml.workspace = true
-zstd.workspace = true
+zstd-codec.workspace = true
+zstd-codec-cpu.workspace = true
 vk-accounting = { path = "../vk-accounting" }
 vk-compose = { path = "../vk-compose" }
 vk-config = { path = "../vk-config" }

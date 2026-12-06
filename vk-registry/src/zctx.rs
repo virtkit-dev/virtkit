@@ -1,23 +1,15 @@
 //! zstd contexts kept between operations.
 //!
-//! Decoding uses the safe Rust `zstd-codec` codec: a large frame decoded into its final
-//! buffer takes about 0.4 MiB of decoder state, and smaller reads also need a window
-//! buffer. Encoding uses libzstd, whose tables, window and stream buffers take about
-//! 1.3 MiB for a large store frame. The root `Cargo.toml` enables `with-rust-allocator`
-//! so jemalloc handles libzstd's allocations on musl. A fresh context per blob repeats
-//! workspace allocation and compressor table setup. Touching pages the allocator
-//! released also incurs page faults. Each reused encoder writes the same frame bytes as
-//! a fresh one.
+//! The store uses the safe Rust `zstd-codec` codec. Decoding a large frame into its final
+//! buffer takes about 0.4 MiB of decoder state. Smaller reads also need a window buffer.
+//! An encoder holds up to 1.8 MiB of tables, buffers and pending input for a large store
+//! frame. Pooling avoids repeated allocations and page faults on released memory. A
+//! reused encoder writes the same bytes as a fresh one.
 //!
-//! Streamed HTTP bodies need a `'static` reader or writer, so each adapter owns its
-//! context.
+//! Streamed HTTP bodies need a `'static` reader or writer, so each adapter owns its context.
 
 use std::io::{self, Read, Write};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-
-use zstd::stream::raw::{CParameter, InBuffer, Operation, OutBuffer, WriteBuf};
-use zstd::stream::zio;
-use zstd::zstd_safe::{self, CCtx, ResetDirective};
 
 /// Largest window a frame may declare, zstd's own default limit for decoders. The
 /// window buffer grows with the bytes decoded, not with the declaration.
@@ -31,38 +23,34 @@ const MAX_IDLE: usize = 16;
 /// frame. A sender can choose a large decode window for a pushed or pulled frame.
 const MAX_KEPT: usize = 8 << 20;
 
+/// A decoder's or an encoder's tables and buffers. Each frame starts from its own header
+/// and clears what it reads of them, so a context needs no reset after an abandoned or
+/// failed frame.
 pub(crate) trait Context: Sized {
-    fn create() -> Option<Self>;
-    /// Reset the session and its parameters, even after an abandoned frame or an error.
-    /// Return `false` if the reset fails.
-    fn renew(&mut self) -> bool;
+    fn create() -> Self;
     /// Bytes allocated to the context.
     fn size(&self) -> usize;
 }
 
-/// A decoder's tables and buffers. Each frame starts from its own header, so a state
-/// needs no reset after an abandoned or failed frame.
 impl Context for zstd_codec::State {
-    fn create() -> Option<Self> {
-        Some(zstd_codec_cpu::state())
-    }
-    fn renew(&mut self) -> bool {
-        true
+    fn create() -> Self {
+        zstd_codec_cpu::state()
     }
     fn size(&self) -> usize {
         zstd_codec::State::size(self)
     }
 }
 
-impl Context for CCtx<'static> {
-    fn create() -> Option<Self> {
-        CCtx::try_create()
-    }
-    fn renew(&mut self) -> bool {
-        self.reset(ResetDirective::SessionAndParameters).is_ok()
+/// The level of every pooled encoder: identical raw chunks must compress to identical
+/// bytes for compressed-digest chunks to dedup.
+const LEVEL: zstd_codec::Level = zstd_codec::Level::Fast;
+
+impl Context for zstd_codec::Encoder {
+    fn create() -> Self {
+        zstd_codec_cpu::encoder(LEVEL)
     }
     fn size(&self) -> usize {
-        self.sizeof()
+        zstd_codec::Encoder::size(self)
     }
 }
 
@@ -70,7 +58,7 @@ impl Context for CCtx<'static> {
 pub(crate) struct Pool<T>(Mutex<Vec<T>>);
 
 static DECODERS: Pool<zstd_codec::State> = Pool::new();
-static ENCODERS: Pool<CCtx<'static>> = Pool::new();
+static ENCODERS: Pool<zstd_codec::Encoder> = Pool::new();
 
 impl<T: Context> Pool<T> {
     const fn new() -> Self {
@@ -83,24 +71,14 @@ impl<T: Context> Pool<T> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Renew an idle context, or create one if the pool is empty or renewal fails.
-    fn take(&'static self) -> io::Result<Pooled<T>> {
-        // Pop in a separate statement so the lock is released before the reset.
+    /// An idle context, or a new one if the pool is empty.
+    fn take(&'static self) -> Pooled<T> {
+        // Pop in a separate statement so the lock is released before creating one.
         let kept = self.idle().pop();
-        let renewed = kept.and_then(|mut ctx| ctx.renew().then_some(ctx));
-        let ctx = match renewed {
-            Some(ctx) => ctx,
-            None => T::create().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "zstd could not allocate a context",
-                )
-            })?,
-        };
-        Ok(Pooled {
-            ctx: Some(ctx),
+        Pooled {
+            ctx: Some(kept.unwrap_or_else(T::create)),
             pool: self,
-        })
+        }
     }
 }
 
@@ -112,12 +90,6 @@ pub(crate) struct Pooled<T: Context + 'static> {
 }
 
 impl<T: Context> Pooled<T> {
-    fn ctx(&mut self) -> io::Result<&mut T> {
-        self.ctx
-            .as_mut()
-            .ok_or_else(|| io::Error::other("missing zstd context"))
-    }
-
     /// Take the context out. Nothing goes back to the pool unless [`Pooled::put`] does.
     fn take(&mut self) -> Option<T> {
         self.ctx.take()
@@ -140,42 +112,6 @@ impl<T: Context> Drop for Pooled<T> {
         if idle.len() < MAX_IDLE {
             idle.push(ctx);
         }
-    }
-}
-
-fn zstd_error(code: usize) -> io::Error {
-    io::Error::other(zstd_safe::get_error_name(code))
-}
-
-/// The streaming operations of `zstd::stream::raw::Encoder` on a pooled context.
-impl Operation for Pooled<CCtx<'static>> {
-    fn run<C: WriteBuf + ?Sized>(
-        &mut self,
-        input: &mut InBuffer<'_>,
-        output: &mut OutBuffer<'_, C>,
-    ) -> io::Result<usize> {
-        self.ctx()?
-            .compress_stream(output, input)
-            .map_err(zstd_error)
-    }
-
-    fn flush<C: WriteBuf + ?Sized>(&mut self, output: &mut OutBuffer<'_, C>) -> io::Result<usize> {
-        self.ctx()?.flush_stream(output).map_err(zstd_error)
-    }
-
-    fn reinit(&mut self) -> io::Result<()> {
-        self.ctx()?
-            .reset(ResetDirective::SessionOnly)
-            .map_err(zstd_error)?;
-        Ok(())
-    }
-
-    fn finish<C: WriteBuf + ?Sized>(
-        &mut self,
-        output: &mut OutBuffer<'_, C>,
-        _finished_frame: bool,
-    ) -> io::Result<usize> {
-        self.ctx()?.end_stream(output).map_err(zstd_error)
     }
 }
 
@@ -237,7 +173,7 @@ fn decoder_from<R: Read>(
     pool: &'static Pool<zstd_codec::State>,
     reader: R,
 ) -> io::Result<Decoder<R>> {
-    let mut state = pool.take()?;
+    let mut state = pool.take();
     let taken = state
         .take()
         .ok_or_else(|| io::Error::other("missing zstd context"))?;
@@ -279,43 +215,92 @@ pub(crate) fn decode_all(frames: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// Writes one zstd frame to `W`. Call [`finish`] to end it.
-pub(crate) type Encoder<W> = zio::Writer<W, Pooled<CCtx<'static>>>;
+pub(crate) struct Encoder<W: Write> {
+    /// `None` only after `finish` or `drop` takes the writer.
+    writer: Option<zstd_codec::Writer<W>>,
+    state: Pooled<zstd_codec::Encoder>,
+}
 
-/// Write one frame at [`crate::ZSTD_LEVEL`] with its content size in the header.
-/// The input length must match `raw_len`. Calling [`finish`] as the first operation
-/// overrides the pledge and writes an empty frame.
+impl<W: Write> Encoder<W> {
+    fn writer(&mut self) -> io::Result<&mut zstd_codec::Writer<W>> {
+        self.writer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing zstd encoder"))
+    }
+}
+
+impl<W: Write> Write for Encoder<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writer()?.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer()?.flush()
+    }
+}
+
+/// An abandoned frame leaves nothing in the state the next one reads.
+impl<W: Write> Drop for Encoder<W> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            self.state.put(trimmed(writer.into_state()));
+        }
+    }
+}
+
+/// Release the encoder's buffers if their combined capacity exceeds the retention limit.
+fn trimmed(mut state: zstd_codec::Encoder) -> zstd_codec::Encoder {
+    state.trim(MAX_KEPT);
+    state
+}
+
+/// Write one frame with its content size in the header. The input length must match
+/// `raw_len`. Calling [`finish`] as the first operation overrides the pledge and writes
+/// an empty frame.
 pub(crate) fn encoder<W: Write>(writer: W, raw_len: u64) -> io::Result<Encoder<W>> {
     encoder_from(&ENCODERS, writer, Some(raw_len))
 }
 
-/// Write one frame to `writer` at [`crate::ZSTD_LEVEL`] with no pledged size. Its
-/// header carries no size unless the frame is empty.
-pub(crate) fn encoder_unsized<W: Write>(writer: W) -> io::Result<Encoder<W>> {
-    encoder_from(&ENCODERS, writer, None)
-}
-
 fn encoder_from<W: Write>(
-    pool: &'static Pool<CCtx<'static>>,
+    pool: &'static Pool<zstd_codec::Encoder>,
     writer: W,
     raw_len: Option<u64>,
 ) -> io::Result<Encoder<W>> {
-    let mut pooled = pool.take()?;
-    let ctx = pooled.ctx()?;
-    ctx.set_parameter(CParameter::CompressionLevel(crate::ZSTD_LEVEL))
-        .map_err(zstd_error)?;
-    if let Some(raw_len) = raw_len {
-        ctx.set_pledged_src_size(Some(raw_len))
-            .map_err(zstd_error)?;
-        ctx.set_parameter(CParameter::ContentSizeFlag(true))
-            .map_err(zstd_error)?;
-    }
-    Ok(zio::Writer::new(writer, pooled))
+    let mut state = pool.take();
+    let taken = state
+        .take()
+        .ok_or_else(|| io::Error::other("missing zstd context"))?;
+    Ok(Encoder {
+        writer: Some(zstd_codec::Writer::with_state(writer, raw_len, taken)),
+        state,
+    })
 }
 
-/// Finish the frame and return the underlying writer.
+/// Read `raw` directly into a new compressed frame. The bytes match streaming output
+/// with a pledge of `raw.len()` when `sized` is true, or without a pledge otherwise.
+pub(crate) fn compress(raw: &[u8], sized: bool) -> io::Result<Vec<u8>> {
+    let mut state = ENCODERS.take();
+    let mut enc = state
+        .take()
+        .ok_or_else(|| io::Error::other("missing zstd context"))?;
+    let mut frame = Vec::new();
+    match sized {
+        true => enc.compress(raw, &mut frame),
+        false => enc.compress_unsized(raw, &mut frame),
+    }
+    state.put(trimmed(enc));
+    Ok(frame)
+}
+
+/// Finish the frame and return the underlying writer. Discard the encoder state on error.
 pub(crate) fn finish<W: Write>(mut encoder: Encoder<W>) -> io::Result<W> {
-    encoder.finish()?;
-    Ok(encoder.into_inner().0)
+    let writer = encoder
+        .writer
+        .take()
+        .ok_or_else(|| io::Error::other("missing zstd encoder"))?;
+    let (inner, state) = writer.finish()?;
+    encoder.state.put(trimmed(state));
+    Ok(inner)
 }
 
 #[cfg(test)]
@@ -339,25 +324,37 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Encode `raw` with a fresh zstd context and the store's frame settings.
+    /// Encode `raw` with the C library, its size in the header.
     fn reference_frame(raw: &[u8]) -> Vec<u8> {
-        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), crate::ZSTD_LEVEL).unwrap();
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
         enc.set_pledged_src_size(Some(raw.len() as u64)).unwrap();
         enc.include_contentsize(true).unwrap();
         enc.write_all(raw).unwrap();
         enc.finish().unwrap()
     }
 
-    fn encode(pool: &'static Pool<CCtx<'static>>, raw: &[u8]) -> Vec<u8> {
+    fn encode(pool: &'static Pool<zstd_codec::Encoder>, raw: &[u8]) -> Vec<u8> {
         let mut enc = encoder_from(pool, Vec::new(), Some(raw.len() as u64)).unwrap();
         enc.write_all(raw).unwrap();
         finish(enc).unwrap()
     }
 
-    fn encode_unsized(pool: &'static Pool<CCtx<'static>>, raw: &[u8]) -> Vec<u8> {
+    fn encode_unsized(pool: &'static Pool<zstd_codec::Encoder>, raw: &[u8]) -> Vec<u8> {
         let mut enc = encoder_from(pool, Vec::new(), None).unwrap();
         enc.write_all(raw).unwrap();
         finish(enc).unwrap()
+    }
+
+    /// The frame a new encoder writes for `raw`, checked against the C decoder.
+    fn fresh_frame(raw: &[u8], sized: bool) -> Vec<u8> {
+        let pledged = sized.then_some(raw.len() as u64);
+        let mut enc =
+            zstd_codec::Writer::with_state(Vec::new(), pledged, zstd_codec::Encoder::new(LEVEL));
+        enc.write_all(raw).unwrap();
+        let frame = enc.finish().unwrap().0;
+        let back = zstd::decode_all(&frame[..]).unwrap();
+        assert!(back == raw, "{} bytes back from {}", back.len(), raw.len());
+        frame
     }
 
     fn decode(pool: &'static Pool<zstd_codec::State>, frames: &[u8]) -> io::Result<Vec<u8>> {
@@ -393,7 +390,7 @@ pub(crate) mod tests {
     /// preceding input was larger or smaller.
     #[test]
     fn a_reused_encoder_writes_the_frames_a_new_one_does() {
-        static POOL: Pool<CCtx<'static>> = Pool::new();
+        static POOL: Pool<zstd_codec::Encoder> = Pool::new();
         for (len, seed) in [
             (0, 1),
             (1, 2),
@@ -404,7 +401,7 @@ pub(crate) mod tests {
             (70_000, 7),
         ] {
             let raw = sample(len, seed);
-            assert_eq!(encode(&POOL, &raw), reference_frame(&raw), "{len} bytes");
+            assert_eq!(encode(&POOL, &raw), fresh_frame(&raw, true), "{len} bytes");
             assert_eq!(POOL.idle().len(), 1, "the context went back to the pool");
         }
     }
@@ -413,7 +410,7 @@ pub(crate) mod tests {
     /// smaller or sized writes.
     #[test]
     fn a_reused_encoder_writes_the_unsized_frames_a_new_one_does() {
-        static POOL: Pool<CCtx<'static>> = Pool::new();
+        static POOL: Pool<zstd_codec::Encoder> = Pool::new();
         for (len, seed) in [
             (0, 31),
             (1, 32),
@@ -424,59 +421,58 @@ pub(crate) mod tests {
             (70_000, 37),
         ] {
             let raw = sample(len, seed);
-            let mut fresh =
-                zstd::stream::write::Encoder::new(Vec::new(), crate::ZSTD_LEVEL).unwrap();
-            fresh.write_all(&raw).unwrap();
             let frame = encode_unsized(&POOL, &raw);
-            assert_eq!(frame, fresh.finish().unwrap(), "{len} bytes");
-            // zstd knows the size of an empty frame when it ends it.
+            assert_eq!(frame, fresh_frame(&raw, false), "{len} bytes");
+            assert_eq!(compress(&raw, false).unwrap(), frame, "{len} bytes");
+            assert_eq!(compress(&raw, true).unwrap(), fresh_frame(&raw, true));
+            // The size of an empty frame is known when it ends.
             assert_eq!(
-                zstd_safe::get_frame_content_size(&frame).ok().flatten(),
+                zstd_codec::content_size(&frame).unwrap(),
                 (len == 0).then_some(0),
                 "{len} bytes"
             );
             assert_eq!(POOL.idle().len(), 1, "the context went back to the pool");
             // A sized frame in between leaves neither its pledge nor its flag behind.
-            assert_eq!(encode(&POOL, &raw), reference_frame(&raw), "{len} bytes");
+            assert_eq!(encode(&POOL, &raw), fresh_frame(&raw, true), "{len} bytes");
         }
     }
 
     /// An abandoned or failed frame leaves no state in the next encoding.
     #[test]
     fn an_abandoned_encoder_is_reset_before_reuse() {
-        static POOL: Pool<CCtx<'static>> = Pool::new();
+        static POOL: Pool<zstd_codec::Encoder> = Pool::new();
         let raw = sample(400_000, 8);
 
         let mut enc = encoder_from(&POOL, Vec::new(), Some(raw.len() as u64)).unwrap();
         enc.write_all(&raw[..raw.len() / 2]).unwrap();
         drop(enc);
         assert_eq!(POOL.idle().len(), 1);
-        assert_eq!(encode(&POOL, &raw), reference_frame(&raw));
+        assert_eq!(encode(&POOL, &raw), fresh_frame(&raw, true));
 
         // Finishing with fewer bytes than pledged fails.
         let mut enc = encoder_from(&POOL, Vec::new(), Some(raw.len() as u64)).unwrap();
         enc.write_all(&raw[..10]).unwrap();
         assert!(finish(enc).is_err(), "a short frame must not finish");
-        assert_eq!(POOL.idle().len(), 1);
-        assert_eq!(encode(&POOL, &raw), reference_frame(&raw));
+        assert_eq!(POOL.idle().len(), 0, "the failed frame took its state");
+        assert_eq!(encode(&POOL, &raw), fresh_frame(&raw, true));
 
         // Finishing immediately overrides the pledge.
         let enc = encoder_from(&POOL, Vec::new(), Some(raw.len() as u64)).unwrap();
-        assert_eq!(finish(enc).unwrap(), reference_frame(&[]));
-        assert_eq!(encode(&POOL, &raw), reference_frame(&raw));
+        assert_eq!(finish(enc).unwrap(), fresh_frame(&[], true));
+        assert_eq!(encode(&POOL, &raw), fresh_frame(&raw, true));
     }
 
     /// Threads sharing a pool each get a context of their own and write the frames a
     /// fresh encoder does.
     #[test]
     fn concurrent_encoders_do_not_share_a_context() {
-        static POOL: Pool<CCtx<'static>> = Pool::new();
+        static POOL: Pool<zstd_codec::Encoder> = Pool::new();
         std::thread::scope(|scope| {
             for seed in 50..58 {
                 scope.spawn(move || {
                     for round in 0..20 {
                         let raw = sample(50_000 + 7_000 * round, seed + round as u64);
-                        assert_eq!(encode(&POOL, &raw), reference_frame(&raw));
+                        assert_eq!(encode(&POOL, &raw), fresh_frame(&raw, true));
                     }
                 });
             }
@@ -542,7 +538,7 @@ pub(crate) mod tests {
     #[test]
     fn the_pool_is_bounded() {
         static POOL: Pool<zstd_codec::State> = Pool::new();
-        let out: Vec<_> = (0..MAX_IDLE + 5).map(|_| POOL.take().unwrap()).collect();
+        let out: Vec<_> = (0..MAX_IDLE + 5).map(|_| POOL.take()).collect();
         assert_eq!(POOL.idle().len(), 0);
         drop(out);
         assert_eq!(POOL.idle().len(), MAX_IDLE);

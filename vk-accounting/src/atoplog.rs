@@ -47,9 +47,8 @@ pub const MAX_READ: u64 = 8 * 1024 * 1024 * 1024;
 /// once the guest is gone; the guest only ever writes the plain log.
 pub const LOG_ZST_NAME: &str = "atop.log.zst";
 
-/// The zstd level a finished log is compressed at. On a 736 KB job log (`zstd -b`, one core),
-/// 9 compresses 23× at 166 MB/s; 19 reaches 26× at 1.8 MB/s, and 3 19× at 636 MB/s.
-pub const ZSTD_LEVEL: i32 = 9;
+/// Finished logs are written once and kept, so size matters more than compression time.
+pub const ZSTD_LEVEL: zstd_codec::Level = zstd_codec::Level::Best;
 
 /// How much of a log is read or decoded at a time.
 const CHUNK: usize = 1024 * 1024;
@@ -518,11 +517,10 @@ fn pack(
         .open(&staged)
         .with_context(|| format!("creating {}", staged.display()))?;
     let written = (|| -> std::io::Result<()> {
-        let mut enc = zstd::stream::write::Encoder::new(out, ZSTD_LEVEL)?;
-        enc.include_checksum(true)?;
-        enc.set_pledged_src_size(Some(len))?;
+        let state = zstd_codec_cpu::encoder(ZSTD_LEVEL);
+        let mut enc = zstd_codec::Writer::with_state(out, Some(len), state).checksum(true);
         std::io::copy(&mut src, &mut enc)?;
-        let mut out = enc.finish()?;
+        let (mut out, _) = enc.finish()?;
         out.flush()?;
         out.set_modified(modified)?;
         out.sync_all()?;

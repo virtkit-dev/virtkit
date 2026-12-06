@@ -17,7 +17,7 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-zstd.workspace = true
+zstd-codec.workspace = true
 zstd-codec-cpu.workspace = true
 vk-core = { path = "../vk-core" }
 vk-fs = { path = "../vk-fs" }
@@ -26,3 +26,5 @@ vk-host = { path = "../vk-host" }
 [dev-dependencies]
 vk-testchild = { path = "../vk-testchild" }
 vk-testtmp = { path = "../vk-testtmp" }
+# The reference zstd encoder, for test fixtures.
+zstd.workspace = true

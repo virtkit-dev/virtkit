@@ -154,19 +154,14 @@ crypto-primes = { version = "0.7", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
 ecdsa = { version = "0.17", default-features = false, features = ["algorithm", "std"] }
 # native OCI bundle store (registry.rs): content-defined chunking of runner.ext4 for
-# block-level dedup, each chunk zstd-compressed independently. fastcdc is pure Rust;
-# zstd vendors its C (gcc/musl-dev are in the build image), so the binary stays
-# musl-static. `with-rust-allocator` gives zstd contexts and prepared dictionaries
-# Rust's global allocator. On musl, jemalloc can reuse large workspaces that musl's
-# malloc would map and unmap individually.
-# Prepared compression dictionaries keep their parameters even for large inputs of
-# known size. Compression ratio, speed and memory use can change. Frames stay decodable.
-# The feature enables zstd-safe's `experimental` API. No workspace code calls it directly.
-# `encode_all` from zstd 0.14.4 defines the reference bytes for
-# `vk_registry::zstd_chunk_frame`. A test compares their output.
+# block-level dedup. fastcdc is pure Rust.
 fastcdc = "5"
-zstd = { version = "0.14.4", features = ["with-rust-allocator"] }
-# The safe Rust zstd decoder, and the constructors that pick its loops for the CPU.
+# Tests use vendored libzstd to write fixtures and check zstd-codec frames. The build
+# image provides the musl cross compiler.
+zstd = "0.14.4"
+# The safe Rust zstd codec, and the constructors that pick its loops for the CPU. Chunk
+# digests depend on its frame bytes: stable across 0.9.x, pinned by vk-registry's
+# `a_chunk_frame_keeps_its_bytes`.
 zstd-codec = "0.9.0"
 zstd-codec-cpu = "0.9.0"
 # .ko.xz kernel-module decompression for `vk run --kernel image` (fullvm): pure Rust,

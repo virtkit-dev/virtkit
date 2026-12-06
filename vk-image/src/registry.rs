@@ -5171,7 +5171,6 @@ pub mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
-    use vk_registry::ZSTD_LEVEL;
 
     #[test]
     fn a_restore_summary_separates_repeated_chunks_from_cached_ones() {
@@ -6783,9 +6782,9 @@ mod tests {
         raw
     }
 
-    /// After a sized write, the upload body and digest must still match `zstd::encode_all`.
+    /// After a sized write, the upload still sends the chunk frame and names it by its digest.
     #[test]
-    fn a_compressed_chunk_is_the_frame_a_new_context_writes() {
+    fn a_compressed_chunk_is_its_chunk_frame_after_a_sized_write() {
         install_crypto();
         for (len, seed) in [(300_000, 1), (7, 2), (1 << 20, 3)] {
             let server = FakeServer::start(vec![
@@ -6798,7 +6797,7 @@ mod tests {
             let (client, _auth) = client(&rg).unwrap();
             let image = make_ref(&rg, "repo", "tag").unwrap();
             let raw = compressible(len, seed);
-            let frame = zstd::encode_all(&raw[..], ZSTD_LEVEL).unwrap();
+            let frame = zstd_chunk_frame(&raw).unwrap();
             zstd_with_size(&raw).unwrap();
             let (desc, uploaded) = block_on(put_raw_chunk(
                 &client, None, &rg, &image, false, None, raw, 0, len as u64, false,
@@ -7360,7 +7359,7 @@ mod tests {
         // the exact streaming path push uses (StreamCDC over a reader).
         fastcdc::v2020::StreamCDC::new(std::io::Cursor::new(buf), CDC_MIN, CDC_AVG, CDC_MAX)
             .map(|c| {
-                let comp = zstd::encode_all(&c.unwrap().data[..], ZSTD_LEVEL).unwrap();
+                let comp = zstd_chunk_frame(&c.unwrap().data).unwrap();
                 sha256_hex(&comp)
             })
             .collect()
@@ -9154,7 +9153,7 @@ mod tests {
         {
             let chunk = chunk.unwrap();
             count += 1;
-            let comp = zstd::encode_all(&chunk.data[..], ZSTD_LEVEL).unwrap();
+            let comp = zstd_chunk_frame(&chunk.data).unwrap();
             let back = zstd::decode_all(&comp[..]).unwrap();
             write_chunk_sparse(&out, chunk.offset, &back).unwrap();
         }

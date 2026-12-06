@@ -209,7 +209,7 @@ fi
 # it saves is in the incremental link the edit loop is dominated by; thin LTO with one
 # codegen unit leaves the release link little to do either way.
 # Not the LLD the toolchain bundles: that copy is built without zlib support, and Alpine's
-# gcc compresses the debug sections of the C that ring, zstd and jemalloc-sys vendor.
+# gcc compresses the debug sections of the C that ring and jemalloc-sys vendor.
 # Release and dev both leave dependencies debuginfo-free, but one RUSTFLAGS serves
 # --profile debugging too, where [profile.debugging.package."*"] turns that C debuginfo
 # back on and the compressed sections appear.

@@ -188,7 +188,8 @@ The release artifacts are built reproducibly inside a pinned devcontainer image
 (`.devcontainer/Dockerfile`: the `nixos/nix` base by digest, the toolchain from
 `.devcontainer/nix/flake.nix` pinned by `flake.lock`). Nix runs only inside that image at
 build time — no Nix on the host. A musl cross gcc compiles the C our deps vendor (ring,
-zstd, jemalloc) and links the static-musl binaries; no system C libraries are linked.
+jemalloc, and zstd for tests) and links the static-musl binaries; no system C libraries
+are linked.
 Release build scripts can use Docker or `vk`, so no local Rust setup is needed. The
 fast edit loop below is deliberately `vk`-only and never invokes Docker.
 

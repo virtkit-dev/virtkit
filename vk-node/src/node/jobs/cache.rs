@@ -859,9 +859,10 @@ fn zstd_hashed(input: &mut dyn Read, to: &Path) -> Result<(String, u64)> {
         hasher: Sha256::new(),
         size: 0,
     };
-    let mut enc = zstd::stream::write::Encoder::new(out, 3)?;
+    let state = zstd_codec_cpu::encoder(zstd_codec::Level::Better);
+    let mut enc = zstd_codec::Writer::with_state(out, None, state);
     std::io::copy(input, &mut enc).context("compressing the cache")?;
-    let mut out = enc.finish()?;
+    let (mut out, _) = enc.finish()?;
     out.flush()?;
     Ok((format!("sha256:{}", hex(&out.hasher.finalize())), out.size))
 }

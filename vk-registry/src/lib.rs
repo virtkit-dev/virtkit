@@ -203,11 +203,6 @@ fn known_manifest_media_type(ctype: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// Fixed zstd level: identical raw chunks must compress to identical bytes for a
-/// compressed-digest chunk to dedup. Client chunk and sized frames share this level
-/// with the store's adaptive compression.
-pub const ZSTD_LEVEL: i32 = 1;
-
 /// The body every handler in this server returns.
 ///
 /// Boxed rather than `Full<Bytes>`, so one signature covers both shapes a response can
@@ -359,15 +354,10 @@ fn compress_beside(tmp: &Path, raw_len: u64) -> Result<Option<PathBuf>> {
 }
 
 /// zstd-compress `raw`, embedding the decompressed size in the frame header so the
-/// registry can report a canonical `Content-Length` on HEAD without decompressing,
-/// regardless of zstd's defaults. Shared by the transparent-zstd client
-/// push and this store's storage compression.
+/// registry can report a canonical `Content-Length` on HEAD without decompressing.
+/// Shared by the transparent-zstd client push and this store's storage compression.
 pub fn zstd_with_size(raw: &[u8]) -> Result<Vec<u8>> {
-    use std::io::Write;
-    let mut enc =
-        zctx::encoder(Vec::new(), raw.len() as u64).context("creating the zstd encoder")?;
-    enc.write_all(raw).context("zstd-compressing")?;
-    zctx::finish(enc).context("finishing the zstd frame")
+    zctx::compress(raw, true).context("zstd-compressing")
 }
 
 /// Only shorter chunks record their size in the frame. Moving this threshold changes
@@ -375,17 +365,10 @@ pub fn zstd_with_size(raw: &[u8]) -> Result<Vec<u8>> {
 const CHUNK_SIZE_RECORDED_BELOW: usize = 128 << 10;
 
 /// Encode a compressed-digest chunk using the same pool as [`zstd_with_size`].
-/// Its bytes must match `zstd::encode_all(raw, ZSTD_LEVEL)` from zstd 0.14.4.
+/// Deduplication by compressed digest depends on stable frame bytes, which
+/// `a_chunk_frame_keeps_its_bytes` pins.
 pub fn zstd_chunk_frame(raw: &[u8]) -> Result<Vec<u8>> {
-    use std::io::Write;
-    let mut enc = if raw.len() < CHUNK_SIZE_RECORDED_BELOW {
-        zctx::encoder(Vec::new(), raw.len() as u64)
-    } else {
-        zctx::encoder_unsized(Vec::new())
-    }
-    .context("creating the zstd encoder")?;
-    enc.write_all(raw).context("zstd-compressing")?;
-    zctx::finish(enc).context("finishing the zstd frame")
+    zctx::compress(raw, raw.len() < CHUNK_SIZE_RECORDED_BELOW).context("zstd-compressing")
 }
 
 /// Decode concatenated zstd frames from `input`, one compressed block at a time, using
@@ -13017,11 +13000,10 @@ mod tests {
         assert_eq!(zstd_frame_len(&zstd_sizeless(&raw)), None);
     }
 
-    /// Check `encode_all` compatibility across the size threshold after sized and unsized
-    /// writes. If a zstd upgrade breaks the comparison, preserve the existing chunk bytes
-    /// and use a reference encoder that reproduces them.
+    /// A chunk frame decodes with the C library and records its size only below the
+    /// threshold, after sized and unsized writes.
     #[test]
-    fn a_chunk_frame_is_what_encode_all_writes() {
+    fn a_chunk_frame_records_its_size_below_the_threshold() {
         use std::io::Read;
         let edge = CHUNK_SIZE_RECORDED_BELOW;
         for (len, seed) in [
@@ -13036,11 +13018,8 @@ mod tests {
         ] {
             let raw = zctx::tests::sample(len, seed);
             let frame = zstd_chunk_frame(&raw).unwrap();
-            assert_eq!(
-                frame,
-                zstd::encode_all(&raw[..], ZSTD_LEVEL).unwrap(),
-                "{len} bytes"
-            );
+            let back = zstd::decode_all(&frame[..]).unwrap();
+            assert!(back == raw, "{} bytes back from {len}", back.len());
             assert_eq!(
                 zstd_frame_len(&frame),
                 (len < edge).then_some(len as u64),
@@ -13055,10 +13034,58 @@ mod tests {
         }
     }
 
+    /// Chunk and sized frames keep their bytes: a chunk's digest is its deduplication key,
+    /// so a codec change that moves them makes pushes upload chunks again.
+    #[test]
+    fn a_chunk_frame_keeps_its_bytes() {
+        let edge = CHUNK_SIZE_RECORDED_BELOW;
+        for (len, seed, chunk, sized) in [
+            (
+                0,
+                61,
+                "6fb8543883dafcc2ed0934866b8b3f775231f5b0933add08bf502e9e84944cbd",
+                "6fb8543883dafcc2ed0934866b8b3f775231f5b0933add08bf502e9e84944cbd",
+            ),
+            (
+                1,
+                62,
+                "416511807cacd19f9167f15b910bef4dcd62543f4866dfd3d91bc6aac56764d4",
+                "416511807cacd19f9167f15b910bef4dcd62543f4866dfd3d91bc6aac56764d4",
+            ),
+            (
+                edge - 1,
+                63,
+                "23b3a5247c8871aaa9158336c26a49ab0828b91ee136353dc918c09e1124e24a",
+                "23b3a5247c8871aaa9158336c26a49ab0828b91ee136353dc918c09e1124e24a",
+            ),
+            (
+                edge,
+                64,
+                "0f905bf5b32844bf83a18fcf317c0c282f2afa9f83498b3b4d913d7f6cbb3595",
+                "cd5449bfe48b02e2e4326558a471960e4e99b864c3a47bf29974999a271b3de3",
+            ),
+            (
+                300_000,
+                65,
+                "4916a64d2973787d59573445aa0d6940585a4451921fe996dfbfb4daaf67981d",
+                "8d8907e9b0fffbcd917cdea77f826217dab711e219252781e532b5aa7e6afd21",
+            ),
+        ] {
+            let raw = zctx::tests::sample(len, seed);
+            let digest = |frame: Vec<u8>| sha256_hex_raw(&frame);
+            assert_eq!(
+                digest(zstd_chunk_frame(&raw).unwrap()),
+                chunk,
+                "{len} bytes"
+            );
+            assert_eq!(digest(zstd_with_size(&raw).unwrap()), sized, "{len} bytes");
+        }
+    }
+
     /// A zstd frame whose header declares no content size.
     fn zstd_sizeless(raw: &[u8]) -> Vec<u8> {
         use std::io::Write;
-        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL).unwrap();
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
         enc.include_contentsize(false).unwrap();
         enc.write_all(raw).unwrap();
         enc.finish().unwrap()

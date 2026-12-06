@@ -3,12 +3,11 @@
 [build]
 target = "x86_64-unknown-linux-musl"
 
-# ring (rustls' crypto backend, pulled via oci-client), zstd and jemalloc compile C in
-# their build scripts. The build image (.devcontainer/Dockerfile) carries two compilers:
-# the host glibc gcc cargo needs for build scripts and proc-macros, and a musl cross gcc for
-# the target. cc-rs would look for `x86_64-linux-musl-gcc`; name the cross tools it should
-# use instead, and (below) make the same cross gcc rustc's linker driver so no musl link
-# ever goes through the host cc.
+# ring (rustls' crypto backend, pulled in by oci-client), jemalloc and test-only zstd
+# compile vendored C in their build scripts. The build image (.devcontainer/Dockerfile)
+# provides host glibc gcc for Cargo build scripts and proc-macros, and musl cross gcc
+# for target code. cc-rs looks for `x86_64-linux-musl-gcc` by default. Point it at the
+# image's cross tools and give rustc the same cross gcc so every musl link uses it.
 [env]
 CC_x86_64_unknown_linux_musl = "x86_64-unknown-linux-musl-cc"
 AR_x86_64_unknown_linux_musl = "x86_64-unknown-linux-musl-ar"

@@ -38,10 +38,9 @@ pub use crate::atoplog::{LOG_ZST_NAME, compress_log};
 /// job's, on top of no live supervisor claiming it: the sampler writes one every interval.
 const IDLE_BEFORE_COMPRESS: Duration = Duration::from_secs(60 * 60);
 
-/// How much plain log one sweep compresses, in bytes of it — about three seconds of one core
-/// at [`crate::atoplog::ZSTD_LEVEL`], since the sweep runs while a job waits to boot. A log
-/// that does not fit what is left waits for the next sweep; one larger than this whole budget
-/// stays plain.
+/// Plain log bytes per sweep, about three seconds on one core at [`crate::atoplog::ZSTD_LEVEL`].
+/// A job waits to boot during the sweep. Logs that exceed the remaining budget wait for the
+/// next sweep. A log larger than the whole budget stays plain.
 const COMPRESS_BUDGET: u64 = 512 * 1024 * 1024;
 
 /// The largest log a job's cleanup compresses, about half a minute of one core: a log larger

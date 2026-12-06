@@ -4110,6 +4110,7 @@ dependencies = [
  "vk-testchild",
  "vk-testtmp",
  "zstd",
+ "zstd-codec",
  "zstd-codec-cpu",
 ]
 
@@ -4468,7 +4469,8 @@ dependencies = [
  "vk-testchild",
  "vk-testtmp",
  "vk-vmm",
- "zstd",
+ "zstd-codec",
+ "zstd-codec-cpu",
 ]
 
 [[package]]

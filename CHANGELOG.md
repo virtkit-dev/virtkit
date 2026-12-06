@@ -11,6 +11,13 @@ All notable changes to virtkit will be documented in this file.
   Legacy pre-1.0 frame formats are no longer supported. Image chunk benchmarks measured
   throughput and median decoder memory. The Rust decoder was about 10% slower
   than the C library, with about half the memory.
+- After upgrading, the first push to a plain OCI registry may upload some chunks again.
+  Until all hosts upgrade, they can produce different compressed digests for the same
+  chunk. Pushes still reuse existing blobs when the digest mapping is cached or the
+  registry uses uncompressed digests. `vk`, `vk-registry` and the hub now use a Rust
+  zstd encoder, and the shipped binaries no longer contain the C zstd library. Image
+  chunks compress about as fast as before. The hub can still read existing job data
+  and dictionaries.
 
 ## [0.126.0] - 2026-12-03
 
