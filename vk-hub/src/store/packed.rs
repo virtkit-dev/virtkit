@@ -16,12 +16,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
-use zstd::bulk::{Compressor, Decompressor};
-use zstd::dict::{DecoderDictionary, EncoderDictionary};
+use zstd::bulk::Compressor;
+use zstd::dict::EncoderDictionary;
 
 use super::Db;
 use super::jobs::{
@@ -89,7 +89,7 @@ pub(super) struct SpecDicts {
     /// The newest dictionary, which specs are packed with.
     current: Option<Current>,
     /// The dictionaries read so far, by ID, prepared for unpacking.
-    decoders: HashMap<u32, Arc<DecoderDictionary<'static>>>,
+    decoders: HashMap<u32, Arc<Decoders>>,
     /// The dictionaries dropped, kept out of [`SpecDicts::decoders`]: a reader whose read began
     /// before the drop still finds one, and would keep it prepared for good.
     dropped: HashSet<u32>,
@@ -127,6 +127,66 @@ impl SpecDicts {
             current,
             ..SpecDicts::default()
         })
+    }
+}
+
+/// Maximum idle decoders per pool. Reads create a decoder when the pool is empty.
+const IDLE_DECODERS: usize = 4;
+
+/// Concurrent reads use separate decoders. Each decoder keeps its tables between reads
+/// and shares the pool's prepared dictionary, if any.
+pub(super) struct Decoders {
+    /// `None` when frames use no dictionary.
+    dict: Option<zstd_codec::Dictionary>,
+    idle: Mutex<Vec<zstd_codec::Decoder>>,
+}
+
+/// The decoders of [`PLAIN`] frames.
+static PLAIN_DECODERS: Decoders = Decoders {
+    dict: None,
+    idle: Mutex::new(Vec::new()),
+};
+
+impl Decoders {
+    /// Decoders for frames compressed with `dict`, which must be a zstd dictionary.
+    fn with_dictionary(dict: &[u8]) -> Result<Decoders> {
+        Ok(Decoders {
+            dict: Some(zstd_codec::Dictionary::new(dict)?),
+            idle: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn prepare(&self) -> zstd_codec::Decoder {
+        let mut decoder = zstd_codec_cpu::decoder();
+        if let Some(dict) = &self.dict {
+            decoder.set_prepared_dictionary(dict);
+        }
+        decoder
+    }
+
+    fn keep(&self, decoder: zstd_codec::Decoder) {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle.len() < IDLE_DECODERS {
+            idle.push(decoder);
+        }
+    }
+
+    /// `frame` decompressed, to at most [`MAX_UNPACKED`] bytes.
+    fn unpack(&self, frame: &[u8]) -> Result<Vec<u8>> {
+        // Pop in a separate statement so the lock is released before decoding.
+        let kept = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let mut decoder = match kept {
+            Some(decoder) => decoder,
+            None => self.prepare(),
+        };
+        let unpacked = decoder.decode_to_vec(frame, MAX_UNPACKED);
+        // The next frame resets the decoder even if this one failed.
+        self.keep(decoder);
+        Ok(unpacked?)
     }
 }
 
@@ -193,18 +253,17 @@ pub(super) fn dict_of(value: &[u8]) -> Option<u32> {
 /// Packed `value` unpacked, `dict` preparing the dictionary it names.
 pub(super) fn unpack(
     value: &[u8],
-    dict: impl FnOnce(u32) -> Result<Arc<DecoderDictionary<'static>>>,
+    dict: impl FnOnce(u32) -> Result<Arc<Decoders>>,
 ) -> Result<Vec<u8>> {
     match value {
         [RAW, bytes @ ..] => Ok(bytes.to_vec()),
-        [PLAIN, frame @ ..] => {
-            zstd::bulk::decompress(frame, MAX_UNPACKED).context("decompressing a stored value")
-        }
+        [PLAIN, frame @ ..] => PLAIN_DECODERS
+            .unpack(frame)
+            .context("decompressing a stored value"),
         [DICT, a, b, c, d, frame @ ..] => {
             let id = u32::from_be_bytes([*a, *b, *c, *d]);
-            let dict = dict(id)?;
-            Decompressor::with_prepared_dictionary(&dict)
-                .and_then(|mut d| d.decompress(frame, MAX_UNPACKED))
+            dict(id)?
+                .unpack(frame)
                 .with_context(|| format!("decompressing a job spec with dictionary {id}"))
         }
         [format, ..] => bail!("a stored value of unknown format {format}"),
@@ -249,14 +308,14 @@ impl Db {
         &self,
         dicts: &impl ReadableTable<u32, (u64, &'static [u8])>,
         id: u32,
-    ) -> Result<Arc<DecoderDictionary<'static>>> {
+    ) -> Result<Arc<Decoders>> {
         if let Some(decoder) = self.spec_dicts().decoders.get(&id) {
             return Ok(decoder.clone());
         }
         let row = dicts
             .get(id)?
             .with_context(|| format!("job spec dictionary {id} is missing"))?;
-        let decoder = DecoderDictionary::try_copy(row.value().1)
+        let decoder = Decoders::with_dictionary(row.value().1)
             .with_context(|| format!("preparing job spec dictionary {id}"))?;
         let decoder = Arc::new(decoder);
         let mut cached = self.spec_dicts();
@@ -654,7 +713,7 @@ mod tests {
     /// zstd frame, and a spec with the dictionary it names; a format unknown is refused.
     #[test]
     fn a_value_reads_back_in_every_format() {
-        let none = |d: u32| -> Result<Arc<DecoderDictionary<'static>>> { bail!("dictionary {d}") };
+        let none = |d: u32| -> Result<Arc<Decoders>> { bail!("dictionary {d}") };
         for data in [&b""[..], b"one\n"] {
             let packed = pack(data, TAIL_LEVEL).unwrap();
             assert_eq!(packed.first(), Some(&RAW));
@@ -674,7 +733,7 @@ mod tests {
         let packed = pack_with(&spec(99), 7, &mut spec_compressor(&encoder).unwrap()).unwrap();
         assert_eq!(dict_of(&packed), Some(7));
         assert!(packed.len() < pack(&spec(99), SPEC_LEVEL).unwrap().len());
-        let decoder = Arc::new(DecoderDictionary::try_copy(&dict).unwrap());
+        let decoder = Arc::new(Decoders::with_dictionary(&dict).unwrap());
         assert_eq!(unpack(&packed, |_| Ok(decoder)).unwrap(), spec(99));
         assert!(unpack(&packed, none).is_err());
 
@@ -908,7 +967,7 @@ mod tests {
         txn.open_table(SPEC_DICTS).unwrap().remove(1).unwrap();
         let stored = spec_to_store(&txn, &spec(99), packed).unwrap();
         assert_eq!(dict_of(&stored), None);
-        let none = |d: u32| -> Result<Arc<DecoderDictionary<'static>>> { bail!("dictionary {d}") };
+        let none = |d: u32| -> Result<Arc<Decoders>> { bail!("dictionary {d}") };
         assert_eq!(unpack(&stored, none).unwrap(), spec(99));
     }
 

@@ -21,7 +21,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "signal", "sync"] }
 tokio-util.workspace = true
-zstd.workspace = true
 vk-accounting = { path = "../vk-accounting" }
 vk-config = { path = "../vk-config" }
 vk-core = { path = "../vk-core" }
@@ -29,6 +28,7 @@ vk-disk = { path = "../vk-disk" }
 vk-fs = { path = "../vk-fs" }
 vk-guest = { path = "../vk-guest" }
 vk-host = { path = "../vk-host" }
+vk-registry = { path = "../vk-registry" }
 vk-switch = { path = "../vk-switch" }
 
 # libkrun, the VMM, an rlib crate dep so it shares vk's std — no double-std / broken
@@ -44,6 +44,8 @@ default-features = false
 features = ["blk", "net", "snapshot", "tpm", "uefi-vars"]
 
 [dev-dependencies]
+# The reference zstd encoder, for test fixtures.
+zstd.workspace = true
 # Writes the BCJ-filtered xz payloads the kernel extraction tests decode.
 lzma-rust2 = { workspace = true, features = ["encoder"] }
 tokio = { workspace = true, features = ["test-util"] }

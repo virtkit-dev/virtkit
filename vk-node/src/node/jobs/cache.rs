@@ -869,7 +869,7 @@ fn zstd_hashed(input: &mut dyn Read, to: &Path) -> Result<(String, u64)> {
 /// Decompress `from` onto `out`.
 fn unzstd(from: &Path, out: &mut dyn Write) -> Result<()> {
     let input = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
-    let mut dec = zstd::stream::read::Decoder::new(input)?;
+    let mut dec = vk_registry::zstd_reader(input).context("decompressing the cache")?;
     let mut buf = vec![0u8; 1 << 16];
     loop {
         let n = dec.read(&mut buf).context("decompressing the cache")?;
@@ -1319,6 +1319,9 @@ mod tests {
         let mut out = Vec::new();
         unzstd(&b, &mut out).unwrap();
         assert_eq!(out, std::fs::read(&a).unwrap());
+        // An empty file is an incomplete frame, not an empty cache.
+        std::fs::write(&b, b"").unwrap();
+        assert!(unzstd(&b, &mut Vec::new()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

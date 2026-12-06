@@ -430,15 +430,13 @@ const UNSUPPORTED_CODECS: &[(&[u8], &str)] = &[
 ];
 
 /// Decompress the payload at the start of `input`, retaining output on decoder errors:
-/// a bzImage's small trailer can cause an error after the full vmlinux is decoded.
+/// a bzImage's small trailer can cause an error after the full vmlinux is decoded, as
+/// the zstd decoder reads on past the first frame.
 /// The caller checks the ELF magic. Return `None` for empty output or output over `max` bytes.
 fn decode_payload(codec: Codec, input: &[u8], max: u64) -> Option<Vec<u8>> {
     let out = match codec {
         Codec::Gzip => read_lenient(flate2::read::GzDecoder::new(input), max)?,
-        Codec::Zstd => read_lenient(
-            zstd::stream::read::Decoder::new(input).ok()?.single_frame(),
-            max,
-        )?,
+        Codec::Zstd => read_lenient(vk_registry::zstd_reader(input).ok()?, max)?,
         // A kernel's xz stream uses the x86 BCJ filter, which lzma-rs (the modules') does
         // not decode.
         Codec::Xz => read_lenient(lzma_rust2::XzReader::new(input, false), max)?,
@@ -482,8 +480,7 @@ fn decompress_module(rel: &str, raw: Vec<u8>, max: u64) -> Result<(String, Vec<u
         lzma_rs::xz_decompress(&mut &raw[..], &mut out).context("xz-decompressing module")?;
         Ok((stem.to_string(), out.buf))
     } else if let Some(stem) = rel.strip_suffix(".zst") {
-        let dec =
-            zstd::stream::read::Decoder::new(&raw[..]).context("zstd-decompressing module")?;
+        let dec = vk_registry::zstd_reader(&raw[..]).context("zstd-decompressing module")?;
         let out = read_capped(dec, max).context("zstd-decompressing module")?;
         Ok((stem.to_string(), out))
     } else if let Some(stem) = rel.strip_suffix(".gz") {
@@ -773,6 +770,12 @@ kernel/net/vmw_vsock/vsock.ko.gz:
         let (rel, out) = decompress_module("kernel/net/vsock.ko.zst", z, u64::MAX).unwrap();
         assert_eq!(rel, "kernel/net/vsock.ko");
         assert_eq!(out, plain);
+    }
+
+    /// An empty `.ko.zst` is an incomplete frame, not an empty module.
+    #[test]
+    fn decompress_module_refuses_an_empty_zst() {
+        assert!(decompress_module("kernel/net/vsock.ko.zst", Vec::new(), u64::MAX).is_err());
     }
 
     #[test]

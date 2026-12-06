@@ -1,22 +1,27 @@
 //! zstd contexts kept between operations.
 //!
-//! For a large store frame, zstd's tables, window and stream buffers take about 1 MiB
-//! to decode and 1.3 MiB to compress. The root `Cargo.toml` enables `with-rust-allocator`
-//! so jemalloc handles these allocations on musl. A fresh context per blob repeats
+//! Decoding uses the safe Rust `zstd-codec` codec: a large frame decoded into its final
+//! buffer takes about 0.4 MiB of decoder state, and smaller reads also need a window
+//! buffer. Encoding uses libzstd, whose tables, window and stream buffers take about
+//! 1.3 MiB for a large store frame. The root `Cargo.toml` enables `with-rust-allocator`
+//! so jemalloc handles libzstd's allocations on musl. A fresh context per blob repeats
 //! workspace allocation and compressor table setup. Touching pages the allocator
 //! released also incurs page faults. Each reused encoder writes the same frame bytes as
 //! a fresh one.
 //!
-//! zstd's high-level reader and writer create a context or borrow one from the caller.
-//! A streamed HTTP body needs a `'static` reader, so the `zstd::stream::zio` adapters
-//! used here own their pooled contexts.
+//! Streamed HTTP bodies need a `'static` reader or writer, so each adapter owns its
+//! context.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use zstd::stream::raw::{CParameter, InBuffer, Operation, OutBuffer, WriteBuf};
 use zstd::stream::zio;
-use zstd::zstd_safe::{self, CCtx, DCtx, ResetDirective};
+use zstd::zstd_safe::{self, CCtx, ResetDirective};
+
+/// Largest window a frame may declare, zstd's own default limit for decoders. The
+/// window buffer grows with the bytes decoded, not with the declaration.
+const MAX_WINDOW: u64 = 1 << 27;
 
 /// Idle contexts kept per pool, 128 MiB at most. A full pool frees any additional
 /// context returned to it.
@@ -35,15 +40,17 @@ pub(crate) trait Context: Sized {
     fn size(&self) -> usize;
 }
 
-impl Context for DCtx<'static> {
+/// A decoder's tables and buffers. Each frame starts from its own header, so a state
+/// needs no reset after an abandoned or failed frame.
+impl Context for zstd_codec::State {
     fn create() -> Option<Self> {
-        DCtx::try_create()
+        Some(zstd_codec_cpu::state())
     }
     fn renew(&mut self) -> bool {
-        self.reset(ResetDirective::SessionAndParameters).is_ok()
+        true
     }
     fn size(&self) -> usize {
-        self.sizeof()
+        zstd_codec::State::size(self)
     }
 }
 
@@ -62,7 +69,7 @@ impl Context for CCtx<'static> {
 /// Idle contexts of one kind.
 pub(crate) struct Pool<T>(Mutex<Vec<T>>);
 
-static DECODERS: Pool<DCtx<'static>> = Pool::new();
+static DECODERS: Pool<zstd_codec::State> = Pool::new();
 static ENCODERS: Pool<CCtx<'static>> = Pool::new();
 
 impl<T: Context> Pool<T> {
@@ -110,6 +117,15 @@ impl<T: Context> Pooled<T> {
             .as_mut()
             .ok_or_else(|| io::Error::other("missing zstd context"))
     }
+
+    /// Take the context out. Nothing goes back to the pool unless [`Pooled::put`] does.
+    fn take(&mut self) -> Option<T> {
+        self.ctx.take()
+    }
+
+    fn put(&mut self, ctx: T) {
+        self.ctx = Some(ctx);
+    }
 }
 
 impl<T: Context> Drop for Pooled<T> {
@@ -129,42 +145,6 @@ impl<T: Context> Drop for Pooled<T> {
 
 fn zstd_error(code: usize) -> io::Error {
     io::Error::other(zstd_safe::get_error_name(code))
-}
-
-/// Pooled equivalent of `zstd::stream::raw::Decoder` for the read paths, which never
-/// call `flush`.
-impl Operation for Pooled<DCtx<'static>> {
-    fn run<C: WriteBuf + ?Sized>(
-        &mut self,
-        input: &mut InBuffer<'_>,
-        output: &mut OutBuffer<'_, C>,
-    ) -> io::Result<usize> {
-        self.ctx()?
-            .decompress_stream(output, input)
-            .map_err(zstd_error)
-    }
-
-    fn reinit(&mut self) -> io::Result<()> {
-        self.ctx()?
-            .reset(ResetDirective::SessionOnly)
-            .map_err(zstd_error)?;
-        Ok(())
-    }
-
-    fn finish<C: WriteBuf + ?Sized>(
-        &mut self,
-        _output: &mut OutBuffer<'_, C>,
-        finished_frame: bool,
-    ) -> io::Result<usize> {
-        if finished_frame {
-            Ok(0)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "incomplete frame",
-            ))
-        }
-    }
 }
 
 /// The streaming operations of `zstd::stream::raw::Encoder` on a pooled context.
@@ -199,40 +179,107 @@ impl Operation for Pooled<CCtx<'static>> {
     }
 }
 
-/// Reads consecutive zstd frames from `R` as one decompressed stream.
-pub(crate) type Decoder<R> = zio::Reader<R, Pooled<DCtx<'static>>>;
-
-/// Writes one zstd frame to `W`. Call [`finish`] to end it.
-pub(crate) type Encoder<W> = zio::Writer<W, Pooled<CCtx<'static>>>;
-
-/// Decode frames from `reader` using zstd's recommended input buffer size.
-pub(crate) fn decoder<R: Read>(reader: R) -> io::Result<Decoder<BufReader<R>>> {
-    decoder_buffered(BufReader::with_capacity(DCtx::in_size(), reader))
+/// Counts the bytes its reader returned.
+struct Counted<R> {
+    inner: R,
+    bytes: u64,
 }
 
-/// [`decoder`] for an already buffered input, such as a byte slice.
-pub(crate) fn decoder_buffered<R: BufRead>(reader: R) -> io::Result<Decoder<R>> {
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+/// Reads concatenated frames as one stream, buffering one compressed block at a time.
+/// Empty input is an incomplete frame, as with `zstd::stream::read::Decoder`.
+pub(crate) struct Decoder<R: Read> {
+    /// `None` only after `drop` takes the reader.
+    reader: Option<zstd_codec::Reader<Counted<R>>>,
+    state: Pooled<zstd_codec::State>,
+}
+
+impl<R: Read> Read for Decoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Err(io::Error::other("missing zstd context"));
+        };
+        let n = reader.read(buf)?;
+        if n == 0 && !buf.is_empty() && reader.get_ref().bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete frame",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+impl<R: Read> Drop for Decoder<R> {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            // Keep the tables of a state whose window buffer grew past the limit.
+            let mut state = reader.into_state();
+            state.trim(MAX_KEPT);
+            self.state.put(state);
+        }
+    }
+}
+
+/// Decode frames from `reader`. A file or a byte slice needs no buffering in between.
+pub(crate) fn decoder<R: Read>(reader: R) -> io::Result<Decoder<R>> {
     decoder_from(&DECODERS, reader)
 }
 
-fn decoder_from<R: BufRead>(
-    pool: &'static Pool<DCtx<'static>>,
+fn decoder_from<R: Read>(
+    pool: &'static Pool<zstd_codec::State>,
     reader: R,
 ) -> io::Result<Decoder<R>> {
-    Ok(zio::Reader::new(reader, pool.take()?))
+    let mut state = pool.take()?;
+    let taken = state
+        .take()
+        .ok_or_else(|| io::Error::other("missing zstd context"))?;
+    let counted = Counted {
+        inner: reader,
+        bytes: 0,
+    };
+    Ok(Decoder {
+        reader: Some(zstd_codec::Reader::with_state(counted, MAX_WINDOW, taken)),
+        state,
+    })
 }
 
 /// Decode concatenated frames to the same bytes as `zstd::decode_all`.
 pub(crate) fn decode_all(frames: &[u8]) -> io::Result<Vec<u8>> {
-    // The sender controls the first frame's size claim. Use it only as a capped
-    // reservation hint and continue decoding if the reservation fails.
-    const MAX_RESERVED: u64 = 32 << 20;
-    let declared = zstd_safe::get_frame_content_size(frames).ok().flatten();
+    // The sender controls the first frame's size claim: zero-fill at most this much of
+    // it, and only if the allocation succeeds.
+    const MAX_FILLED: u64 = 4 << 20;
+    let declared = zstd_codec::content_size(frames).ok().flatten();
+    let filled_up_front = declared.unwrap_or(0).min(MAX_FILLED) as usize;
     let mut out = Vec::new();
-    let _ = out.try_reserve(declared.unwrap_or(0).min(MAX_RESERVED) as usize);
-    decoder_buffered(frames)?.read_to_end(&mut out)?;
+    let mut decoder = decoder(frames)?;
+    let mut filled = 0;
+    if out.try_reserve_exact(filled_up_front).is_ok() {
+        // A read into room for the whole frame decodes in place, without a window
+        // buffer in between.
+        out.resize(filled_up_front, 0);
+        while filled < out.len() {
+            match decoder.read(out.get_mut(filled..).unwrap_or_default())? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+    }
+    out.truncate(filled);
+    // The rest of a larger first frame, and any following frames.
+    decoder.read_to_end(&mut out)?;
     Ok(out)
 }
+
+/// Writes one zstd frame to `W`. Call [`finish`] to end it.
+pub(crate) type Encoder<W> = zio::Writer<W, Pooled<CCtx<'static>>>;
 
 /// Write one frame at [`crate::ZSTD_LEVEL`] with its content size in the header.
 /// The input length must match `raw_len`. Calling [`finish`] as the first operation
@@ -313,7 +360,7 @@ pub(crate) mod tests {
         finish(enc).unwrap()
     }
 
-    fn decode(pool: &'static Pool<DCtx<'static>>, frames: &[u8]) -> io::Result<Vec<u8>> {
+    fn decode(pool: &'static Pool<zstd_codec::State>, frames: &[u8]) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         decoder_from(pool, frames)?.read_to_end(&mut out)?;
         Ok(out)
@@ -333,12 +380,13 @@ pub(crate) mod tests {
         assert!(decode_all(&frames[..frames.len() - 3]).is_err());
     }
 
-    /// A frame declaring more than [`decode_all`] reserves up front still decodes whole.
+    /// A frame declaring more than [`decode_all`] fills up front still decodes whole.
     #[test]
     fn decode_all_reads_past_its_reservation() {
         let raw = vec![7u8; 40 << 20];
+        let back = decode_all(&reference_frame(&raw)).unwrap();
         // Avoid printing two 40 MiB buffers on failure.
-        assert!(decode_all(&reference_frame(&raw)).unwrap() == raw);
+        assert!(back == raw, "{} bytes back from {}", back.len(), raw.len());
     }
 
     /// A reused encoder produces the same frame bytes as a fresh encoder, whether the
@@ -441,7 +489,7 @@ pub(crate) mod tests {
     /// after truncated or corrupt input.
     #[test]
     fn a_reused_decoder_reads_what_a_new_one_does() {
-        static POOL: Pool<DCtx<'static>> = Pool::new();
+        static POOL: Pool<zstd_codec::State> = Pool::new();
         let (a, b) = (sample(300_000, 9), sample(5 << 20, 10));
         let (fa, fb) = (reference_frame(&a), reference_frame(&b));
 
@@ -482,7 +530,7 @@ pub(crate) mod tests {
             .read_to_end(&mut theirs)
             .unwrap();
         let mut ours = Vec::new();
-        decoder_from(&POOL, BufReader::with_capacity(DCtx::in_size(), &fb[..]))
+        decoder_from(&POOL, &fb[..])
             .unwrap()
             .read_to_end(&mut ours)
             .unwrap();
@@ -490,25 +538,27 @@ pub(crate) mod tests {
     }
 
     /// The pool keeps at most [`MAX_IDLE`] contexts, however many were out at once, and
-    /// none that grew past [`MAX_KEPT`].
+    /// none larger than [`MAX_KEPT`].
     #[test]
     fn the_pool_is_bounded() {
-        static POOL: Pool<DCtx<'static>> = Pool::new();
+        static POOL: Pool<zstd_codec::State> = Pool::new();
         let out: Vec<_> = (0..MAX_IDLE + 5).map(|_| POOL.take().unwrap()).collect();
         assert_eq!(POOL.idle().len(), 0);
         drop(out);
         assert_eq!(POOL.idle().len(), MAX_IDLE);
 
-        // A 64 MiB window pushes the decoder over the retention limit.
-        static BIG: Pool<DCtx<'static>> = Pool::new();
-        let raw = sample(2 << 20, 11);
+        // A window wider than the retention limit lets the decoder's buffer grow past it.
+        // The state is kept without that buffer.
+        static BIG: Pool<zstd_codec::State> = Pool::new();
+        let raw = sample(12 << 20, 11);
         let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
         enc.window_log(26).unwrap();
         enc.write_all(&raw).unwrap();
         let frame = enc.finish().unwrap();
         assert_eq!(decode(&BIG, &frame).unwrap(), raw);
-        assert_eq!(BIG.idle().len(), 0, "an outsized context is not kept");
-        // The same input in the store's frame format fits within the limit.
+        let kept: Vec<usize> = BIG.idle().iter().map(Context::size).collect();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0] <= MAX_KEPT, "{} bytes kept", kept[0]);
         assert_eq!(decode(&BIG, &reference_frame(&raw)).unwrap(), raw);
         assert_eq!(BIG.idle().len(), 1);
     }

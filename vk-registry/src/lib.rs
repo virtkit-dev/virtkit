@@ -388,14 +388,10 @@ pub fn zstd_chunk_frame(raw: &[u8]) -> Result<Vec<u8>> {
     zctx::finish(enc).context("finishing the zstd frame")
 }
 
-/// Decode `frames` like `zstd::stream::read::Decoder` using the store's context pool.
-pub fn zstd_reader(frames: &[u8]) -> std::io::Result<impl std::io::Read + '_> {
-    zctx::decoder_buffered(frames)
-}
-
-/// [`zstd_reader`] for frames streamed from `input`, read through one buffer of zstd's
-/// recommended input size.
-pub fn zstd_stream_reader<R: std::io::Read>(input: R) -> std::io::Result<impl std::io::Read> {
+/// Decode concatenated zstd frames from `input`, one compressed block at a time, using
+/// the store's context pool. Empty input is an incomplete frame. Legacy pre-1.0 frames
+/// are rejected.
+pub fn zstd_reader<R: std::io::Read>(input: R) -> std::io::Result<impl std::io::Read> {
     zctx::decoder(input)
 }
 
@@ -6471,10 +6467,8 @@ fn hash_zstd_frame(path: &Path) -> Result<Option<(String, u64)>> {
 
 /// The decompressed length of a zstd frame, read from its header (no full decode);
 /// `None` if the frame doesn't record it (see [`zstd_with_size`]).
-fn zstd_frame_len(frame: &[u8]) -> Option<u64> {
-    zstd::zstd_safe::get_frame_content_size(frame)
-        .ok()
-        .flatten()
+pub fn zstd_frame_len(frame: &[u8]) -> Option<u64> {
+    zstd_codec::content_size(frame).ok().flatten()
 }
 
 /// A zstd frame header is at most 18 bytes (4-byte magic + ≤14-byte header), enough
@@ -13053,7 +13047,10 @@ mod tests {
                 "{len} bytes"
             );
             let mut back = Vec::new();
-            zstd_reader(&frame).unwrap().read_to_end(&mut back).unwrap();
+            zstd_reader(&frame[..])
+                .unwrap()
+                .read_to_end(&mut back)
+                .unwrap();
             assert_eq!(back, raw, "{len} bytes");
         }
     }

@@ -158,7 +158,7 @@ impl ChunkPool {
         if len > MAX_CHUNK_BLOB {
             bail!("{len} bytes is more than any chunk");
         }
-        if let Ok(Some(declared)) = zstd::zstd_safe::get_frame_content_size(frame)
+        if let Some(declared) = vk_registry::zstd_frame_len(frame)
             && declared != len
         {
             bail!("the zstd frame declares {declared} bytes, not {len}");

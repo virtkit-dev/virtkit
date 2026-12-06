@@ -41,6 +41,7 @@ vk-host = { path = "../vk-host" }
 vk-hub-proto = { path = "../vk-hub-proto" }
 vk-image = { path = "../vk-image" }
 vk-peer = { path = "../vk-peer" }
+vk-registry = { path = "../vk-registry" }
 vk-run = { path = "../vk-run" }
 vk-runnerctl = { path = "../vk-runnerctl" }
 vk-selfupdate = { path = "../vk-selfupdate" }

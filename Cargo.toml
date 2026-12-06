@@ -67,6 +67,10 @@ debug = "line-tables-only"
 opt-level = 3
 debug = false
 
+# Keep whole-image zstd tests practical in debug builds.
+[profile.dev.package.zstd-codec]
+opt-level = 3
+
 # `inherits` also carries the inherited profile's per-package overrides, so the dev
 # profile's `debug = false` for dependencies has to be undone explicitly here —
 # otherwise no dependency frame resolves in the one profile meant for debugging.
@@ -162,6 +166,9 @@ ecdsa = { version = "0.17", default-features = false, features = ["algorithm", "
 # `vk_registry::zstd_chunk_frame`. A test compares their output.
 fastcdc = "5"
 zstd = { version = "0.14.4", features = ["with-rust-allocator"] }
+# The safe Rust zstd decoder, and the constructors that pick its loops for the CPU.
+zstd-codec = "0.9.0"
+zstd-codec-cpu = "0.9.0"
 # .ko.xz kernel-module decompression for `vk run --kernel image` (fullvm): pure Rust,
 # so it needs no C liblzma and the binary stays musl-static (zstd/gz are covered by the
 # crates above).

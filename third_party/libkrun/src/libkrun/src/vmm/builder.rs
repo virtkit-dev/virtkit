@@ -1675,8 +1675,12 @@ fn load_external_kernel(
             {
                 debug!("Found ZSTD header on Image file at: 0x{magic:x}");
                 let (_, zstd_data) = data.split_at(magic);
+                // Largest window the frame may declare, zstd's own default limit for decoders.
+                const MAX_WINDOW: u64 = 1 << 27;
                 let mut kernel_data: Vec<u8> = Vec::new();
-                let _ = zstd::stream::copy_decode(zstd_data, &mut kernel_data);
+                // Decoding stops at the first error, usually the bytes after the frame. The
+                // ELF loader below judges what was decoded.
+                let _ = zstd_codec_cpu::reader(zstd_data, MAX_WINDOW).read_to_end(&mut kernel_data);
                 let load_result = loader::Elf::load(
                     guest_mem,
                     None,

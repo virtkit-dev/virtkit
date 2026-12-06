@@ -62,11 +62,10 @@ use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Display, Formatter};
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use zstd::zstd_safe::{DCtx, ResetDirective};
 
 const MAGIC: &[u8; 8] = b"VKROIMG1";
 const CODEC_ZSTD: u8 = 0;
@@ -90,11 +89,13 @@ const IDLE_BUFFERS: usize = 8;
 const IDLE_BUFFER_BYTES: usize = 64 << 20;
 /// Allow up to 1/`REUSE_SLACK` of the requested size in spare capacity per cached chunk.
 const REUSE_SLACK: usize = 4;
-/// Idle zstd decoder contexts kept for later misses, process-wide.
+/// Idle zstd decoder states kept for later misses, process-wide.
 const IDLE_DECODERS: usize = 8;
-/// A context grown past this (a frame with a large window) is freed rather than kept. vk's
-/// chunk frames need about 1 MiB.
-const MAX_IDLE_DECODER_BYTES: usize = 8 << 20;
+/// The most an idle state keeps: its tables and block buffers. A chunk decodes straight
+/// into the buffer it is read into, so a state needs no window buffer between misses.
+const MAX_IDLE_DECODER_BYTES: usize = 512 << 10;
+/// Largest window a zstd frame may declare, zstd's own default limit for decoders.
+const MAX_ZSTD_WINDOW: u64 = 1 << 27;
 
 /// Largest read buffer a thread keeps between requests: the largest request vk's Linux guest
 /// sends by default (`max_sectors_kb` 4096; the device sets no `size_max`). A larger request
@@ -109,7 +110,7 @@ thread_local! {
 }
 
 static CHUNK_BUFFERS: BufferPool = BufferPool::new();
-static DECODERS: Mutex<Vec<DCtx<'static>>> = Mutex::new(Vec::new());
+static DECODERS: Mutex<Vec<zstd_codec::State>> = Mutex::new(Vec::new());
 
 /// Evicted chunk buffers, reused so a miss can skip allocating and faulting in a new one.
 ///
@@ -174,34 +175,24 @@ impl BufferPool {
     }
 }
 
-/// A zstd decoder context from the idle pool, or a new one.
-fn take_decoder() -> io::Result<DCtx<'static>> {
-    // Pop in a separate statement so the lock is released before the reset.
-    let kept = DECODERS
+/// A zstd decoder state from the idle pool, or a new one. Each frame starts from its own
+/// header, so a state abandoned mid-frame or after an error needs no reset.
+fn take_decoder() -> zstd_codec::State {
+    DECODERS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .pop();
-    // A context abandoned mid-frame or after an error starts over clean.
-    if let Some(mut ctx) = kept
-        && ctx.reset(ResetDirective::SessionAndParameters).is_ok()
-    {
-        return Ok(ctx);
-    }
-    DCtx::try_create().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "zstd could not allocate a decoder context",
-        )
-    })
+        .pop()
+        .unwrap_or_else(zstd_codec_cpu::state)
 }
 
-fn put_decoder(ctx: DCtx<'static>) {
-    if ctx.sizeof() > MAX_IDLE_DECODER_BYTES {
+fn put_decoder(mut state: zstd_codec::State) {
+    state.trim(MAX_IDLE_DECODER_BYTES);
+    if state.size() > MAX_IDLE_DECODER_BYTES {
         return;
     }
     let mut idle = DECODERS.lock().unwrap_or_else(PoisonError::into_inner);
     if idle.len() < IDLE_DECODERS {
-        idle.push(ctx);
+        idle.push(state);
     }
 }
 
@@ -224,14 +215,37 @@ impl Read for Source<'_> {
     }
 }
 
+/// A source that ends before its first byte is an incomplete frame, not zero frames.
+struct NonEmpty<R> {
+    inner: R,
+    started: bool,
+}
+
+impl<R: Read> Read for NonEmpty<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 && !buf.is_empty() && !self.started {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete frame",
+            ));
+        }
+        self.started |= n > 0;
+        Ok(n)
+    }
+}
+
 /// Decode concatenated zstd frames into `buf`, stopping at `limit` output bytes. Before that
-/// limit, truncated frames and trailing junk are errors. On success, `buf` contains only the
-/// decoded bytes. Reuse avoids zeroing the initialized part of the buffer.
+/// limit, empty input, truncated frames and trailing junk are errors. On success, `buf`
+/// contains only the decoded bytes. Reuse avoids zeroing the initialized part of the buffer.
 fn decode_zstd(file: impl Read, buf: &mut Vec<u8>, limit: usize) -> io::Result<()> {
-    let mut ctx = take_decoder()?;
+    let source = NonEmpty {
+        inner: file,
+        started: false,
+    };
+    // The decoder reads its source once per block: the file needs no buffer in between.
+    let mut decoder = zstd_codec::Reader::with_state(source, MAX_ZSTD_WINDOW, take_decoder());
     let result = {
-        let input = BufReader::with_capacity(DCtx::in_size(), file);
-        let mut decoder = zstd::stream::read::Decoder::with_context(input, &mut ctx);
         buf.resize(limit.min(MAX_CHUNK + 1), 0);
         let mut n = 0;
         loop {
@@ -250,7 +264,7 @@ fn decode_zstd(file: impl Read, buf: &mut Vec<u8>, limit: usize) -> io::Result<(
             }
         }
     };
-    put_decoder(ctx);
+    put_decoder(decoder.into_state());
     buf.truncate(result?);
     Ok(())
 }
@@ -1680,6 +1694,73 @@ mod tests {
         check("raw", both.clone(), CODEC_RAW, true);
         check("raw-short", both[1..].to_vec(), CODEC_RAW, false);
         check("raw-long", [&both[..], &[0]].concat(), CODEC_RAW, false);
+    }
+
+    /// A state that decoded a 3 MiB chunk, in place as a miss does, stays within
+    /// [`MAX_IDLE_DECODER_BYTES`] untrimmed, whatever level wrote the chunk.
+    #[test]
+    fn a_decoder_state_fits_the_idle_limit() {
+        let data: Vec<u8> = (0..3u32 << 20)
+            .map(|i| {
+                if i % 7 < 3 {
+                    (i.wrapping_mul(2654435761) >> 24) as u8
+                } else {
+                    (i % 61) as u8
+                }
+            })
+            .collect();
+        for level in [
+            zstd_codec::Level::Fast,
+            zstd_codec::Level::Light,
+            zstd_codec::Level::Better,
+            zstd_codec::Level::Best,
+        ] {
+            let mut frame = Vec::new();
+            zstd_codec::Encoder::new(level).compress(&data, &mut frame);
+            let mut decoder = zstd_codec::Reader::with_state(
+                &frame[..],
+                MAX_ZSTD_WINDOW,
+                zstd_codec_cpu::state(),
+            );
+            let mut buf = vec![0u8; data.len() + 1];
+            let mut n = 0;
+            loop {
+                match decoder.read(&mut buf[n..]).unwrap() {
+                    0 => break,
+                    k => n += k,
+                }
+            }
+            assert!(buf[..n] == data[..], "{level:?}: {n} bytes");
+            let size = decoder.into_state().size();
+            assert!(size <= MAX_IDLE_DECODER_BYTES, "{level:?}: {size} bytes");
+        }
+    }
+
+    /// An empty zstd blob is an incomplete frame, even for a chunk declared empty.
+    #[test]
+    fn an_empty_zstd_blob_is_refused() {
+        let mut buf = Vec::new();
+        let e = decode_zstd(&[][..], &mut buf, 1).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
+        let frame = zstd::encode_all(&[][..], 3).unwrap();
+        decode_zstd(&frame[..], &mut buf, 1).unwrap();
+        assert!(buf.is_empty());
+
+        let fx = Fixture::new("empty");
+        let digest = fake_digest(1);
+        std::fs::write(fx.dir.join(digest_hex(&digest)), b"").unwrap();
+        let manifest = fx.dir.join("test.vk_ro_img");
+        write_manifest(
+            &manifest,
+            0,
+            LAYOUT_FLAT,
+            &fx.dir,
+            &[(0, 0, CODEC_ZSTD, digest)],
+        );
+        let storage =
+            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+        let e = storage.decode_chunk(0).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     }
 
     /// Chunks larger than vk writes can grow the buffer up to the declared length plus one.

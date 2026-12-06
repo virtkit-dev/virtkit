@@ -398,11 +398,10 @@ pub fn is_compressed(file: &std::fs::File) -> std::io::Result<bool> {
     Ok(head == ZSTD_MAGIC)
 }
 
-/// A decoder for a compressed recording, its window bounded by [`WINDOW_LOG_MAX`].
+/// Decode a recording with the window limit set by [`WINDOW_LOG_MAX`].
+/// [`is_compressed`] selects only files with zstd magic and treats empty files as plain.
 fn decoder(file: std::fs::File) -> std::io::Result<impl std::io::Read> {
-    let mut decoder = zstd::stream::read::Decoder::new(file)?;
-    decoder.window_log_max(WINDOW_LOG_MAX)?;
-    Ok(decoder)
+    Ok(zstd_codec_cpu::reader(file, 1 << WINDOW_LOG_MAX))
 }
 
 /// A recording, opened on the descriptor everything that reads it reads from, with its size.

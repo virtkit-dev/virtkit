@@ -4,6 +4,14 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- A safe Rust decoder now reads zstd-compressed image chunks, registry blobs, kernels and
+  modules, `.tar.zst` sources of `ADD`, CI caches, atop recordings and the hub's job data.
+  Legacy pre-1.0 frame formats are no longer supported. Image chunk benchmarks measured
+  throughput and median decoder memory. The Rust decoder was about 10% slower
+  than the C library, with about half the memory.
+
 ## [0.126.0] - 2026-12-03
 
 ### Added

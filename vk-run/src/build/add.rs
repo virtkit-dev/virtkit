@@ -793,7 +793,7 @@ fn decoder(path: &Path, codec: Codec) -> Result<Box<dyn Read>> {
         Codec::Gzip => Box::new(flate2::read::MultiGzDecoder::new(f)),
         Codec::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(f)),
         Codec::Xz => Box::new(lzma_rust2::XzReader::new(f, true)),
-        Codec::Zstd => Box::new(zstd::stream::read::Decoder::new(f).context("reading zstd")?),
+        Codec::Zstd => Box::new(vk_registry::zstd_reader(f).context("reading zstd")?),
     })
 }
 
@@ -992,6 +992,19 @@ mod tests {
             unreachable!()
         };
         c
+    }
+
+    /// An empty file read as zstd is an incomplete frame, not an empty archive.
+    #[test]
+    fn an_empty_zstd_stream_is_an_error() {
+        use std::io::Read;
+        let dir = tmp("empty-zst");
+        let path = dir.join("e.tar.zst");
+        std::fs::write(&path, b"").unwrap();
+        let mut out = Vec::new();
+        let read = decoder(&path, Codec::Zstd).unwrap().read_to_end(&mut out);
+        assert!(read.is_err(), "{read:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

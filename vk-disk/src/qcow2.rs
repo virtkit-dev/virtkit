@@ -1153,7 +1153,7 @@ impl VkRoImg {
                 file: &file,
                 failed: &read_failed,
             };
-            vk_registry::zstd_stream_reader(source).and_then(|d| fill(d, buf, size, limit))
+            vk_registry::zstd_reader(source).and_then(|d| fill(d, buf, size, limit))
         } else {
             // File reads can fill spare capacity without zeroing it first.
             buf.clear();

@@ -56,13 +56,19 @@ imago = { path = "../../../imago", default-features = false, features = ["sync",
 # `is_sync` matches the `sync` feature imago is built with, so `#[maybe_async(AFIT)]` there
 # expands to the same plain sync fns imago's own `Storage` impls use.
 lru = ">=0.9"
-zstd = "0.14"
+# The safe Rust zstd decoder virtkit uses (local patch, see VENDOR.md).
+zstd-codec = "0.9.0"
+zstd-codec-cpu = "0.9.0"
 maybe-async = { version = "0.2", features = ["is_sync"] }
 # virtkit's TPM 2.0 engine, a crate of virtkit's workspace (local patch, see VENDOR.md).
 vk-tpm = { path = "../../../../vk-tpm", optional = true }
 # virtkit's UEFI variable service, a crate of virtkit's workspace (local patch, see VENDOR.md).
 vk-uefi-vars = { path = "../../../../vk-uefi-vars", optional = true }
 zeroize = { version = "1", optional = true }
+
+[dev-dependencies]
+# The reference zstd encoder writes the chunks the block device tests read.
+zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30.1", features = ["ioctl", "net", "poll", "socket", "fs", "uio"] }

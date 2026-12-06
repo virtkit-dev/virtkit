@@ -185,7 +185,8 @@ without them behaves as upstream's. Covered by `fs_option_tests`.
 
 `src/devices/Cargo.toml` — imago is virtkit's vendored `third_party/imago` (0.2.4 plus its
 local patches, see its VENDOR.md), by path, still `sync` + `vm-memory`. The lazy chunk storage
-below adds `zstd`, `lru` (until now a macOS-only dependency) and `maybe-async` (`is_sync`).
+below adds `zstd-codec` and `zstd-codec-cpu`, `lru` (until now a macOS-only dependency) and
+`maybe-async` (`is_sync`); the block device tests write their chunks with `zstd`.
 
 `src/devices/src/virtio/block/{device.rs,file_traits.rs}` — serve reads from read-only raw disks
 out of an `mmap` of the image (`DiskMmap`) instead of a `pread` per request: such an image
@@ -223,13 +224,16 @@ vk-driver's `registry.rs`, layout documented on the module) lists the content-ad
 tiling an image and the local directory holding them; `LazyChunkStorage` is a read-only
 `imago::Storage` that reads and decodes missing chunks outside the cache lock. Concurrent
 reads of the same missing chunk share the result. On a miss, the device streams zstd chunks
-through a reusable decoder or reads raw chunks directly. Both paths reuse evicted buffers
-when one fits. Both process-wide pools limit idle counts and bytes. Reads within one chunk
-or gap go directly to the guest buffers. For reads crossing a chunk boundary, each request
-thread reuses a buffer up to 4 MiB and uses a temporary buffer for larger reads. The device
-opens a manifest directly as `DiskFormat::VkLazyChunks` (= 3). In a qcow2 backing chain, `LazyAwareOpenGate` opens
-`*.vk_ro_img` as lazy storage at any depth. The host chooses the extension. Checking it
-prevents guest-written magic bytes from designating a manifest that names a host directory.
+through a reusable state of the `zstd-codec` decoder virtkit uses (built by `zstd-codec-cpu`,
+which picks the loops for the running CPU; keep their versions in step with virtkit's
+`Cargo.toml`) or reads raw chunks directly. Both paths reuse evicted buffers when one fits.
+Both process-wide pools limit idle counts and bytes. Reads within one chunk or gap go
+directly to the guest buffers. For reads crossing a chunk boundary, each request thread
+reuses a buffer up to 4 MiB and uses a temporary buffer for larger reads. The device opens a
+manifest directly as `DiskFormat::VkLazyChunks` (= 3). In a qcow2 backing chain,
+`LazyAwareOpenGate` opens `*.vk_ro_img` as lazy storage at any depth. The host chooses the
+extension. Checking it prevents guest-written magic bytes from designating a manifest that
+names a host directory.
 
 A disk with neither option set, and no manifest in its chain, behaves as upstream's except for
 the batched requests behind the `RwLock`, the mmap reads of a read-only raw image and the
@@ -241,7 +245,8 @@ flush of a write-back cache on power-off, which every disk gets. Covered by
 than one byte past the decompressed length its `.vk_ro_img` entry claims, then refused if it
 does not come to exactly that length: a frame that inflates beyond it (the chunks come from a
 registry anyone with push access fills) is no longer held whole in memory first. Forward-ported
-from the 1.19 tree. Raw chunks use the same bound. Search for `chunk.length as usize + 1`.
+from the 1.19 tree. Raw chunks use the same bound. Search for `chunk.length as usize + 1`. An
+empty zstd blob is an incomplete frame, as the C library's decoder reported.
 
 `src/devices/src/virtio/block/{device.rs,worker.rs}` — a write-zeroes records the partial
 clusters at its ends as written, not only its whole clusters as holes. The 1.19 tree recorded
@@ -657,6 +662,12 @@ name up without copying it into a key.
 `Writer` return to a per-thread pool when dropped, so a worker parsing one chain after
 another reuses them; splitting a list draws from the same pool. The pool keeps four lists,
 none longer than 1024 descriptors.
+
+### zstd-compressed kernel images
+
+`src/libkrun/src/vmm/builder.rs` + `src/libkrun/Cargo.toml` — a zstd-compressed kernel image
+(`KernelFormat::ImageZstd`) is decoded with `zstd-codec` (through `zstd-codec-cpu`) instead of
+the `zstd` crate, which this workspace now links only into the block device tests.
 
 ### Not carried from the 1.19 tree
 

@@ -34,6 +34,8 @@ ring.workspace = true
 sha2.workspace = true
 # kept job output and job specs, stored compressed
 zstd.workspace = true
+zstd-codec.workspace = true
+zstd-codec-cpu.workspace = true
 # tools definitions packed reproducibly; already in the tree through vk-driver
 tar.workspace = true
 # tools definitions uploaded gzipped; already in the tree through vk-driver

@@ -34,7 +34,6 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "ne
 tokio-util = { workspace = true, features = ["io-util"] }
 toml.workspace = true
 unicode-width.workspace = true
-zstd.workspace = true
 vk-accounting = { path = "../vk-accounting" }
 vk-compose = { path = "../vk-compose" }
 vk-config = { path = "../vk-config" }
@@ -52,6 +51,8 @@ vk-testchild = { path = "../vk-testchild", optional = true }
 vk-vmm = { path = "../vk-vmm" }
 
 [dev-dependencies]
+# The reference zstd encoder, for test fixtures.
+zstd.workspace = true
 # Match indicatif's line measurement in the progress tests.
 console.workspace = true
 # Writes the xz archives the ADD tests unpack.

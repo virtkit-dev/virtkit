@@ -18,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zstd.workspace = true
+zstd-codec-cpu.workspace = true
 vk-core = { path = "../vk-core" }
 vk-fs = { path = "../vk-fs" }
 vk-host = { path = "../vk-host" }

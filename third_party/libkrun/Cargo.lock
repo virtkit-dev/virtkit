@@ -903,6 +903,8 @@ dependencies = [
  "zerocopy",
  "zeroize",
  "zstd",
+ "zstd-codec",
+ "zstd-codec-cpu",
 ]
 
 [[package]]
@@ -1052,7 +1054,7 @@ dependencies = [
  "vm-memory",
  "vmm-sys-util",
  "windows-sys 0.61.2",
- "zstd",
+ "zstd-codec-cpu",
 ]
 
 [[package]]
@@ -2233,6 +2235,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
  "zstd-safe",
+]
+
+[[package]]
+name = "zstd-codec"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b84421cb525c3c6077536e4e62d69773e98bfaa14f043461d0834e09d838567"
+
+[[package]]
+name = "zstd-codec-cpu"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51ef355336328d5c206247a743c81dca0248f1362d5d486245862f29fe18ca92"
+dependencies = [
+ "zstd-codec",
 ]
 
 [[package]]

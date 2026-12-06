@@ -40,6 +40,8 @@ zstd.workspace = true
 libc.workspace = true
 # Private admin-socket binding, shared with vk-core.
 vk-fs = { path = "../vk-fs" }
+zstd-codec.workspace = true
+zstd-codec-cpu.workspace = true
 vk-hub-proto = { path = "../vk-hub-proto" }
 vk-peer = { path = "../vk-peer" }
 tokio-tungstenite.workspace = true
