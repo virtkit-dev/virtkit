@@ -203,7 +203,7 @@ bytes = "1.9"
 # `rustls` feature would force aws-lc-rs); main installs vk-tls's choice as the
 # process default. json/stream are pulled in by oci-client too, kept here explicitly.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "stream"] }
-# vk-tls uses ring on CPUs that cannot run graviola.
+# vk-tls builds its provider on ring's; graviola only adds the hybrid key exchange.
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
 # the `switch` subcommand: a userspace L2 gateway for microVMs. etherparse parses
 # and builds ethernet/ARP/IPv4/UDP (checksums); ipstack terminates arbitrary guest
@@ -242,11 +242,11 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 # links, so the hub session trusts exactly what `vk`'s other HTTPS clients trust. Already in
 # the tree; pure Rust on Linux.
 rustls-platform-verifier = "0.7"
-# graviola prefers X25519MLKEM768. It builds without C and uses formally verified
-# assembly from s2n-bignum.
+# graviola's X25519MLKEM768, added to ring's provider by vk-tls. It builds without C and
+# uses formally verified assembly from s2n-bignum.
 graviola = "0.4.6"
 rustls-graviola = "0.4.6"
-# Certificate verification algorithms for vk-tls and the SPKI a relay reports.
+# vk-gitlab extracts the server certificate's SPKI for the SHA-256 digest the relay reports.
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
 # musl builds use jemalloc instead of the default musl allocator (same approach as ripgrep)
 jemallocator = "0.5"

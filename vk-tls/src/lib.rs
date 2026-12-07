@@ -1,15 +1,16 @@
-//! Shared rustls [`CryptoProvider`] for TLS clients and servers. On supported CPUs,
-//! graviola prefers the hybrid post-quantum group X25519MLKEM768. Other CPUs use ring
-//! for classical key exchange.
+//! Shared rustls [`CryptoProvider`] for TLS clients and servers. ring supplies the
+//! cipher suites, signatures and classical key exchange. On supported CPUs, the
+//! provider prefers graviola's hybrid post-quantum group X25519MLKEM768.
 //!
 //! Graviola asserts its CPU requirements on first use. Check the features visible to
-//! the process once, since a VM can mask features of its host.
+//! the process once, since a VM can mask features of its host. Only graviola's
+//! X25519MLKEM768 is linked: its P-256 and P-384 code would add over 1 MiB.
 
 use std::sync::{Arc, OnceLock};
 
 use rustls::crypto::CryptoProvider;
 
-/// Which implementation [`provider`] picked.
+/// Whether [`provider`] adds graviola's hybrid key exchange to ring's provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Graviola,
@@ -63,15 +64,15 @@ pub fn provider() -> Arc<CryptoProvider> {
 /// graviola's cryptography. Missing CPU features can cause a panic on first
 /// use. Other architectures always return ring.
 pub fn provider_for(backend: Backend) -> CryptoProvider {
-    let mut provider = match backend {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        Backend::Graviola => graviola_provider(),
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        Backend::Graviola => ring(),
-        Backend::Ring => ring(),
-    };
-    // Graviola lists P-384 ahead of X25519. Prefer the classical share a hybrid client
-    // already sends, so a peer without ML-KEM can use it without a retry.
+    let mut provider = ring();
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if backend == Backend::Graviola {
+        provider.kx_groups.push(rustls_graviola::kx::X25519MLKEM768);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = backend;
+    // A hybrid client also sends an X25519 share. Preferring it after X25519MLKEM768
+    // lets peers without ML-KEM use that share without a retry.
     provider.kx_groups.sort_by_key(|group| match group.name() {
         rustls::NamedGroup::X25519MLKEM768 => 0,
         rustls::NamedGroup::X25519 => 1,
@@ -80,35 +81,8 @@ pub fn provider_for(backend: Backend) -> CryptoProvider {
     provider
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn graviola_provider() -> CryptoProvider {
-    use rustls::pki_types::SignatureVerificationAlgorithm;
-    use webpki::ring::{
-        RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS, RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
-        RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
-    };
-
-    // Some RSA PKCS#1 certificate signatures omit the AlgorithmIdentifier's NULL
-    // parameters. Graviola accepts only the explicit NULL. Extend chain verification
-    // with ring's equivalents while preserving graviola's TLS signature schemes.
-    static CERT_ALGORITHMS: OnceLock<Vec<&'static dyn SignatureVerificationAlgorithm>> =
-        OnceLock::new();
-    let mut provider = rustls_graviola::default_provider();
-    let algorithms = &mut provider.signature_verification_algorithms;
-    algorithms.all = CERT_ALGORITHMS.get_or_init(|| {
-        let mut all = algorithms.all.to_vec();
-        all.extend([
-            RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
-            RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
-            RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
-        ]);
-        all
-    });
-    provider
-}
-
-/// Fallback for CPUs that cannot run graviola. Newer rustls deprecates ring's
-/// default provider because it lacks post-quantum key exchange.
+/// ring's provider. Newer rustls deprecates it because it lacks post-quantum key
+/// exchange, which [`provider_for`] adds on CPUs that run graviola.
 #[allow(deprecated)]
 fn ring() -> CryptoProvider {
     rustls::crypto::ring::default_provider()

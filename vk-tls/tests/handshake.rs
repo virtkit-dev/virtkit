@@ -104,12 +104,8 @@ fn rsa_pkcs1_certificate_with_absent_parameters() {
             provider.signature_verification_algorithms.all,
         )
     };
-    // Only ring's algorithms match this signature identifier, so webpki can verify
-    // the certificate even on CPUs that cannot run graviola's cryptography.
+    // Both backends verify with ring, even on CPUs that cannot run graviola.
     for backend in [Backend::Ring, Backend::Graviola] {
         verify(&provider_for(backend)).unwrap();
     }
-    // Graviola's own provider lacks the added algorithms.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    verify(&rustls_graviola::default_provider()).unwrap_err();
 }

@@ -122,8 +122,8 @@ The edition 2024 workspace in `Cargo.toml` has 31 members, including the benchma
   keys, and trial self-updates (download with a peer-signed request, publish by rename,
   `fexecve` with `alarm(2)` armed). `vk node` uses it; each peer keeps its own messages and
   state.
-- **`vk-tls/`** — the rustls provider shared by TLS clients and servers. It selects graviola
-  for hybrid post-quantum key exchange on CPUs that support it and ring elsewhere.
+- **`vk-tls/`** — the rustls provider shared by TLS clients and servers: ring, plus
+  graviola's hybrid post-quantum key exchange on CPUs that support it.
 - **`vk-oidc/`** — the OIDC relying party `vk-registry` and `vk-hub` sign people in with:
   discovery checked against the configured issuer, the authorization URL with `state` and
   PKCE, the code exchange and UserInfo, and the checks on an `[oidc]` table's issuer and
