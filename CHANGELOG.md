@@ -9,6 +9,11 @@ All notable changes to virtkit will be documented in this file.
 - Compared with 0.127.0, `vk` shrank from 75.8 to 69.3 MB, `vk-hub` from 29.5 to 25.9 MB,
   `vk-registry` from 13.8 to 10.8 MB and `vk-gitlab` from 11.7 to 8.8 MB.
 
+### Fixed
+
+- Fixed two security issues in JSON handling. Invalid JSON could pass validation in some
+  cases, and parsing untrusted JSON could cause a crash (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
 ## [0.127.0] - 2026-12-07
 
 ### Changed
