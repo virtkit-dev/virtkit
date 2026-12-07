@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.127.1] - 2026-12-07
+
 ### Changed
 
 - Compared with 0.127.0, `vk` shrank from 75.8 to 69.3 MB, `vk-hub` from 29.5 to 25.9 MB,
@@ -6440,7 +6442,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.127.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.127.1...HEAD
+[0.127.1]: https://github.com/virtkit-dev/virtkit/compare/v0.127.0...v0.127.1
 [0.127.0]: https://github.com/virtkit-dev/virtkit/compare/v0.126.0...v0.127.0
 [0.126.0]: https://github.com/virtkit-dev/virtkit/compare/v0.125.5...v0.126.0
 [0.125.5]: https://github.com/virtkit-dev/virtkit/compare/v0.125.4...v0.125.5
