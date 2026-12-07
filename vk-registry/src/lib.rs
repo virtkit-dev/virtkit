@@ -381,8 +381,8 @@ pub fn zstd_reader<R: std::io::Read>(input: R) -> std::io::Result<impl std::io::
 /// Compression policy for raw blobs in a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoredFrames {
-    /// [`zstd_codec::Level::Light`] favors fast decoding for local VMs, including those
-    /// using a loopback cache.
+    /// [`zstd_codec::Level::FastDecode`] favors fast decoding for local VMs, including
+    /// those using a loopback cache.
     Local,
     /// [`zstd_codec::Level::Better`] favors smaller frames for remote readers.
     Served,

@@ -161,10 +161,10 @@ fastcdc = "5"
 # image provides the musl cross compiler.
 zstd = "0.14.4"
 # The safe Rust zstd codec, and the constructors that pick its loops for the CPU. Chunk
-# digests depend on its frame bytes: stable across 0.9.x, pinned by vk-registry's
+# digests depend on its frame bytes: stable across 0.10.x, pinned by vk-registry's
 # `a_chunk_frame_keeps_its_bytes`.
-zstd-codec = "0.9.0"
-zstd-codec-cpu = "0.9.0"
+zstd-codec = "0.10.1"
+zstd-codec-cpu = "0.10.1"
 # .ko.xz kernel-module decompression for `vk run --kernel image` (fullvm): pure Rust,
 # so it needs no C liblzma and the binary stays musl-static (zstd/gz are covered by the
 # crates above).

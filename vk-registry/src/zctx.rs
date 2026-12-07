@@ -4,7 +4,7 @@
 //! buffer takes about 0.4 MiB of decoder state. Smaller reads also need a window buffer.
 //! Streaming a large store frame uses about 5–5.5 MiB. Two 2 MiB windows and one block
 //! of pending input take up to 4.1 MiB. Tables and block buffers add about 1.0 MiB at
-//! `Light` or 1.4 MiB at `Better`. Reusing encoders preserves frame bytes and avoids
+//! `FastDecode` or 1.4 MiB at `Better`. Reusing encoders preserves frame bytes and avoids
 //! repeated allocations and page faults on released memory.
 //!
 //! Streamed HTTP bodies need a `'static` reader or writer, so each adapter owns its context.
@@ -61,8 +61,9 @@ static DECODERS: Pool<zstd_codec::State> = Pool::new();
 /// Encoders for compressed-digest chunks and transparent pushes.
 static ENCODERS: Pool<zstd_codec::Encoder> = Pool::with(fast);
 /// Local VMs decode stored chunks on first read. On VM disk-image chunks,
-/// [`zstd_codec::Level::Light`] decoded about 1.8 times as fast as `Fast` with 8% larger frames.
-static LIGHT_ENCODERS: Pool<zstd_codec::Encoder> = Pool::with(light);
+/// [`zstd_codec::Level::FastDecode`] decoded about 1.8 times as fast as `Fast`, with 8%
+/// larger frames.
+static FAST_DECODE_ENCODERS: Pool<zstd_codec::Encoder> = Pool::with(fast_decode);
 /// [`zstd_codec::Level::Better`] reduces transfer size for network registries. On VM
 /// disk-image chunks, frames were about 8% smaller than `Fast` and decoded 8% slower.
 /// Encoding ran at about half the speed of `Fast` in one run and matched it in another.
@@ -72,8 +73,8 @@ fn fast() -> zstd_codec::Encoder {
     zstd_codec_cpu::encoder(LEVEL)
 }
 
-fn light() -> zstd_codec::Encoder {
-    zstd_codec_cpu::encoder(zstd_codec::Level::Light)
+fn fast_decode() -> zstd_codec::Encoder {
+    zstd_codec_cpu::encoder(zstd_codec::Level::FastDecode)
 }
 
 fn better() -> zstd_codec::Encoder {
@@ -82,7 +83,7 @@ fn better() -> zstd_codec::Encoder {
 
 fn store_pool(frames: StoredFrames) -> &'static Pool<zstd_codec::Encoder> {
     match frames {
-        StoredFrames::Local => &LIGHT_ENCODERS,
+        StoredFrames::Local => &FAST_DECODE_ENCODERS,
         StoredFrames::Served => &BETTER_ENCODERS,
     }
 }
@@ -421,7 +422,7 @@ pub(crate) mod tests {
         for (len, seed) in [(0, 41), (300, 42), (100_000, 43), (3 << 20, 44)] {
             let raw = sample(len, seed);
             for (frames, level) in [
-                (StoredFrames::Local, zstd_codec::Level::Light),
+                (StoredFrames::Local, zstd_codec::Level::FastDecode),
                 (StoredFrames::Served, zstd_codec::Level::Better),
             ] {
                 let want = fresh_frame_at(level, &raw, true);

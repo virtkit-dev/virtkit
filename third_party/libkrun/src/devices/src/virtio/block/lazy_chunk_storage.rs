@@ -1731,7 +1731,7 @@ mod tests {
             .collect();
         for level in [
             zstd_codec::Level::Fast,
-            zstd_codec::Level::Light,
+            zstd_codec::Level::FastDecode,
             zstd_codec::Level::Better,
             zstd_codec::Level::Best,
         ] {
