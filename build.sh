@@ -206,7 +206,7 @@ fi
 # the GNU ld gcc defaults to. It is deterministic, so the reproducible release link is
 # unaffected, and it keeps this string identical to dev.sh's RUSTFLAGS — --fast shares
 # target/ with it, and any divergence silently stops them reusing each other's artifacts. The time
-# it saves is in the incremental link the edit loop is dominated by; thin LTO with one
+# it saves comes from the incremental links that dominate the edit loop. Fat LTO with one
 # codegen unit leaves the release link little to do either way.
 # Not the LLD the toolchain bundles: that copy is built without zlib support, and Alpine's
 # gcc compresses the debug sections of the C that ring and jemalloc-sys vendor.

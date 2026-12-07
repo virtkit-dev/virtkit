@@ -88,10 +88,11 @@ debug = true
 #
 # lto + a single codegen unit trade compile time for smaller, faster binaries
 # (cross-crate inlining + dead-code elimination); both also make the output more
-# deterministic, which the reproducible-build guarantee wants anyway.
+# deterministic for reproducible builds. Fat LTO gives LLVM one module in which
+# to merge identical copies of generic functions from different crates.
 [profile.release]
 strip = true
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 
 # Single source of truth for dependency versions. Members reference these with
