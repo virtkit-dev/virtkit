@@ -58,7 +58,7 @@ polly = { package = "krun-polly", version = "=0.1.0-2.0.0-dev", path = "../polly
 utils = { package = "krun-utils", version = "=0.1.0-2.0.0-dev", path = "../utils" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-bzip2 = "0.5"
+bzip2 = "0.6"
 cpuid = { package = "krun-cpuid", version = "=0.1.0-2.0.0-dev", path = "../cpuid" }
 # The safe Rust zstd decoder virtkit uses (local patch, see VENDOR.md).
 zstd-codec-cpu = "0.10.1"
