@@ -214,6 +214,15 @@ fi
 # --profile debugging too, where [profile.debugging.package."*"] turns that C debuginfo
 # back on and the compressed sections appear.
 RUSTFLAGS_VAL="--remap-path-prefix=/work=/src --remap-path-prefix=/work/target/.cargo-home=/cargo -C link-arg=-fuse-ld=mold"
+# Safe ICF preserves address-taken functions. In objects without .llvm_addrsig,
+# including rustc's, mold also treats all data as address-taken. Rust permits distinct
+# functions to share an address. C code in musl, jemalloc or ring can compare pointers
+# to distinct functions and must get an unequal result. --icf=all can break that guarantee.
+# Releases have their own target directory. --fast and dev builds share flags and
+# artifacts. Leaving ICF off in both avoids ambiguity from linker folding in backtraces.
+# vk-dev's `the_build_rustflags_agree_and_fold_only_unobservable_code` checks the flag values.
+RELEASE_LINK_ARGS="-C link-arg=-Wl,--icf=safe"
+[ -n "$FAST" ] || RUSTFLAGS_VAL="$RUSTFLAGS_VAL $RELEASE_LINK_ARGS"
 # Resolve the source commit on the host and thread it into the compile as VK_GIT_COMMIT,
 # so `vk --version` and dist/build-info.txt report the same value. The build sandbox can't
 # reliably run git itself (the dogfood guest runs as root against a host-owned /work, which

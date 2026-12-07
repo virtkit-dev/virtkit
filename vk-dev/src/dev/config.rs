@@ -2357,6 +2357,47 @@ start = { redis = "redis-cli ping", db = ["mysqladmin", "ping"] }
         load(discover(root, None, None).unwrap()).expect(".virtkit/config.toml must stay valid");
     }
 
+    /// `--fast` and dev builds share artifacts, so build.sh, dev.sh and the dev config
+    /// need identical base RUSTFLAGS. The release flag string enables only safe ICF.
+    #[test]
+    fn the_build_rustflags_agree_and_fold_only_unobservable_code() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let value_in = |file: &str, prefix: &str| -> String {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let mut found = text
+                .lines()
+                .map(str::trim)
+                .filter_map(|l| l.strip_prefix(prefix));
+            let value = found
+                .next()
+                .unwrap_or_else(|| panic!("{file}: no {prefix}"));
+            assert!(found.next().is_none(), "{file}: {prefix} set twice");
+            value.trim_matches('"').to_owned()
+        };
+        let config = load(discover(root, None, None).unwrap()).unwrap();
+        let shared = [
+            value_in("build.sh", "RUSTFLAGS_VAL=\""),
+            value_in("dev.sh", "\"RUSTFLAGS="),
+            dev_of(&config).exec_env["RUSTFLAGS"].clone(),
+        ];
+        assert!(shared.iter().all(|f| f == &shared[0]), "{shared:#?}");
+        let release = value_in("build.sh", "RELEASE_LINK_ARGS=");
+        assert_eq!(release, "-C link-arg=-Wl,--icf=safe");
+        // The driver passes `-Wl,--icf,all` to mold as `--icf all`. Also match
+        // `-icf=all` and the separate `--ignore-data-address-equality` flag.
+        let folding = |flags: &str| {
+            flags
+                .split_whitespace()
+                .filter(|a| a.contains("icf") || a.contains("address-equality"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(folding(&shared[0]), Vec::<String>::new());
+        assert_eq!(folding(&release), ["link-arg=-Wl,--icf=safe"]);
+    }
+
     #[test]
     fn the_illustrative_config_reads_as_written() {
         let f = workspace("wab");
