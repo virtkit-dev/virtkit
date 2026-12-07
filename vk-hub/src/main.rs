@@ -1542,6 +1542,9 @@ fn parse_role(s: &str) -> Result<store::Role, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // The OIDC provider's and the release fetch's HTTPS clients take the process's
+    // default rustls provider. Installing fails only if one is already installed.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -2609,8 +2612,6 @@ async fn serve(mut cfg: HubConfig) -> Result<()> {
                     "it is group/world-accessible — restrict it to 0600",
                 )
             })?;
-            // The provider's HTTPS client takes the process's default rustls provider.
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let oidc = Arc::new(ui::OidcSignIn::new(
                 &ui.url,
                 o.issuer.clone(),

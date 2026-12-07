@@ -30,6 +30,7 @@ All notable changes to virtkit will be documented in this file.
   This prevents corrupt exports and read errors in the VM.
 - `vk` rejects pulls and restores of images with unsupported chunk formats, such as those
   from a newer `vk`. This prevents zero-filled gaps in the restored disk.
+- `vk-hub` no longer crashes when fetching a release with OIDC sign-in disabled.
 
 ## [0.126.0] - 2026-12-03
 
