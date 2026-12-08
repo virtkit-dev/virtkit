@@ -9,6 +9,11 @@ All notable changes to virtkit will be documented in this file.
 - Failed builds now clean up partial images alongside their other temporary files when
   the build scratch directory is beside the output. The next export to the same output
   also removes any `.tmp` file left by an earlier `vk`.
+- **Ctrl-C, SIGTERM or SIGQUIT can now stop running build steps.** The build has ten
+  seconds to unwind. If it gets stuck, or no build has registered for cancellation,
+  `vk` attempts to remove registered scratch directories and exits with the signal.
+  Steps already committed to the cache stay there. A second signal can end the process
+  immediately. Interrupted tasks also attempt to remove their throwaway VM state.
 
 ## [0.127.1] - 2026-12-07
 

@@ -15,7 +15,7 @@ use vk_compose::compose;
 use vk_config::config;
 use vk_disk::ext4;
 use vk_guest::sshagent;
-use vk_host::{detach, exec, hostpolicy, quiet, shell, spawn, statefile, term, wsl};
+use vk_host::{detach, exec, hostpolicy, quiet, shell, spawn, statefile, term, termclean, wsl};
 #[cfg(test)]
 use vk_image::regproxy;
 use vk_image::{image, sharedcache};
