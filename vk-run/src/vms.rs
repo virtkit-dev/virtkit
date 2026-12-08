@@ -688,11 +688,19 @@ pub fn bare_ip(ip: &str) -> &str {
 /// Ask the run's service manager for every unit's status, or `None` if it cannot be reached
 /// or refuses (callers then fall back to the registry's declared set).
 pub fn service_units(entry: &VmEntry) -> Option<Vec<UnitStatus>> {
+    service_units_within(entry, UNIT_TIMEOUT)
+}
+
+/// Default I/O timeout for service status queries.
+const UNIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// [`service_units`] with a caller-supplied I/O timeout.
+fn service_units_within(entry: &VmEntry, timeout: Duration) -> Option<Vec<UnitStatus>> {
     if entry.services.is_empty() {
         return None;
     }
     let ctl = control_socket(entry)?;
-    match query_units(&ctl) {
+    match query_units(&ctl, timeout) {
         Ok(units) => Some(units),
         // Report the failure before falling back to declared services.
         Err(e) => {
@@ -731,9 +739,9 @@ fn bare_tcp(addr: &str) -> &str {
 }
 
 /// Query with `Request::List`, ignoring progress frames until `Done`; an error reply is an
-/// `Err`. Two-second I/O timeouts keep `vk list` from blocking on a wedged VMM.
-fn query_units(ctl: &Path) -> Result<Vec<UnitStatus>> {
-    let reply = control(ctl, &Request::List, Some(Duration::from_secs(2)), |_| {})?;
+/// `Err`. The I/O timeout keeps `vk list` from blocking on a wedged VMM.
+fn query_units(ctl: &Path, timeout: Duration) -> Result<Vec<UnitStatus>> {
+    let reply = control(ctl, &Request::List, Some(timeout), |_| {})?;
     if !reply.ok {
         bail!("service manager refused: {}", reply.message);
     }
@@ -1094,6 +1102,9 @@ pub struct ListOpts {
     pub published: bool,
     /// measure what each VM's state dir takes on disk; `--no-sizes` skips it
     pub sizes: bool,
+    /// I/O timeout for each running VM's service status query (`None` uses two seconds).
+    /// On timeout, use the VM's declared services without live status.
+    pub unit_timeout: Option<Duration>,
 }
 
 /// Parse a `vk list` reference as a name or glob (see [`crate::namematch::Pattern::from_word`]),
@@ -1209,7 +1220,7 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
                 name,
                 kind: kind_of(&e.state_dir),
                 environment: dev_identity(&e.state_dir).1,
-                units: service_units(e),
+                units: service_units_within(e, opts.unit_timeout.unwrap_or(UNIT_TIMEOUT)),
                 published: published(e),
                 mem_used: i32::try_from(e.pid)
                     .ok()
@@ -4143,7 +4154,7 @@ PUBLISHED     -
                 ])),
             ]),
         );
-        let units = query_units(&sock).unwrap();
+        let units = query_units(&sock, UNIT_TIMEOUT).unwrap();
         server.join().unwrap();
         std::fs::remove_file(&sock).ok();
 
@@ -4165,7 +4176,7 @@ PUBLISHED     -
 
         let (sock, server) =
             serve_frames("err", Some(vec![Frame::Done(Reply::err("manager busy"))]));
-        let res = query_units(&sock);
+        let res = query_units(&sock, UNIT_TIMEOUT);
         server.join().unwrap();
         std::fs::remove_file(&sock).ok();
 
@@ -4178,7 +4189,7 @@ PUBLISHED     -
     #[test]
     fn query_units_errors_when_peer_closes_early() {
         let (sock, server) = serve_frames("early", None);
-        let res = query_units(&sock);
+        let res = query_units(&sock, UNIT_TIMEOUT);
         server.join().unwrap();
         std::fs::remove_file(&sock).ok();
 

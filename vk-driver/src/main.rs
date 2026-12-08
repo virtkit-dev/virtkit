@@ -4174,6 +4174,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             columns: columns.clone(),
             published: *published,
             sizes: !*no_sizes,
+            unit_timeout: None,
         };
         return match vms::list_report(opts) {
             Ok(report) => write_report(&report),
