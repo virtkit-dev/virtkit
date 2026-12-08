@@ -1749,39 +1749,49 @@ fn declared_environments(
         .iter()
         .map(|_| "dev".to_string())
         .chain(loaded.schema.environments.keys().cloned());
-    let mut declared = Vec::new();
-    for environment in names {
-        let env = loaded.environment(&environment)?;
-        let services = match (&env.compose, &env.service) {
-            (Some(compose), primary) => {
-                let file = plan::in_workspace(&workspace, compose);
-                let names = init::booted_service_names(&file)
-                    .with_context(|| format!("the {environment} environment's compose file"))?;
-                // Boot requires DNS labels. Service names also become state path components.
-                for name in &names {
-                    crate::compose::check_service_name(name)
-                        .with_context(|| format!("in {}", file.display()))?;
-                }
-                if let Some(p) = primary
-                    && !names.contains(p)
-                {
-                    anyhow::bail!("no compose service {p:?} in {}", file.display());
-                }
-                names
-                    .into_iter()
-                    .filter(|s| Some(s) != primary.as_ref())
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
-        declared.push(crate::dev::list::Declared {
-            state_dir: plan::derived_state_dir(&workspace, &environment)?,
-            environment,
-            workspace: workspace.clone(),
-            services,
-        });
-    }
+    let declared = names
+        .map(|environment| declared_environment(loaded, &workspace, environment))
+        .collect::<anyhow::Result<_>>()?;
     Ok((workspace, declared))
+}
+
+/// The state directory and secondary compose services of `environment` in the canonical
+/// `workspace`.
+fn declared_environment(
+    loaded: &config::Loaded,
+    workspace: &Path,
+    environment: String,
+) -> anyhow::Result<crate::dev::list::Declared> {
+    use anyhow::Context as _;
+    let env = loaded.environment(&environment)?;
+    let services = match (&env.compose, &env.service) {
+        (Some(compose), primary) => {
+            let file = plan::in_workspace(workspace, compose);
+            let names = init::booted_service_names(&file)
+                .with_context(|| format!("the {environment} environment's compose file"))?;
+            // Boot requires DNS labels. Service names also become state path components.
+            for name in &names {
+                crate::compose::check_service_name(name)
+                    .with_context(|| format!("in {}", file.display()))?;
+            }
+            if let Some(p) = primary
+                && !names.contains(p)
+            {
+                anyhow::bail!("no compose service {p:?} in {}", file.display());
+            }
+            names
+                .into_iter()
+                .filter(|s| Some(s) != primary.as_ref())
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    Ok(crate::dev::list::Declared {
+        state_dir: plan::derived_state_dir(workspace, &environment)?,
+        environment,
+        workspace: workspace.to_path_buf(),
+        services,
+    })
 }
 
 /// The units the service manager of the environment running on `state_dir` reports, as
