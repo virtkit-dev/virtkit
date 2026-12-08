@@ -4,7 +4,8 @@
 //! `winsvc`, `snapshot`, `console`), the registry of running VMs and the names they go by
 //! (`vms`, `vmstate`, `vmlist`, `names`, `publish`), what `vk dev` keeps of an environment that
 //! the runs and the registry read back (`devlist`, `devstate`), the host checks (`check`), the
-//! embedded guest assets (`embed`), and the background gc a run starts (`autogc`).
+//! embedded guest assets (`embed`), the background gc a run starts (`autogc`), and the
+//! version a run records as its creator (`version`).
 
 pub mod atop_attach;
 pub mod autogc;
@@ -32,6 +33,7 @@ pub mod sshclient;
 pub mod testutil;
 pub mod uefi;
 pub mod units;
+pub mod version;
 pub mod vmlist;
 pub mod vms;
 pub mod vmstate;

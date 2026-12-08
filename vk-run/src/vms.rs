@@ -104,6 +104,9 @@ pub struct VmEntry {
     /// `None` for a VM without one.
     #[serde(default, with = "crate::names::opt_os_string")]
     pub control: Option<PathBuf>,
+    /// `vk --version` of the process that started this VM. Absent from older entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 /// A sibling compose service declared alongside the primary VM.
@@ -2882,6 +2885,7 @@ pub mod testutil {
             services: Vec::new(),
             guest_agent: None,
             control: None,
+            created_by: None,
         }
     }
 }

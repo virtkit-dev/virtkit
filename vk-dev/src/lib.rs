@@ -25,7 +25,7 @@ use vk_image::{image, sharedcache};
 use vk_run::testutil;
 use vk_run::{
     autogc, build, check, devendpoints, devlist, devstate, embed, names, publish, run, rundirs,
-    sshclient, vms, vmstate, wincache,
+    sshclient, version, vms, vmstate, wincache,
 };
 use vk_switch::switch;
 #[cfg(test)]

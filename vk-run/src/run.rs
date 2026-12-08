@@ -3108,6 +3108,7 @@ async fn build_and_boot(
             services: service_entries,
             guest_agent: None,
             control: None,
+            created_by: Some(crate::version::own_version()),
         })
     });
 

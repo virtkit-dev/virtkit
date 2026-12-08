@@ -3160,7 +3160,7 @@ fn main() -> ExitCode {
     }
 
     // What `vk dev` records as an environment's creator.
-    dev::set_own_version(VERSION);
+    vk_run::version::set_own_version(VERSION);
     // The checks that need the node and the job VM, which `vk check`, `vk dev` and `vk node`
     // run through `check`.
     check::register_ci(cicheck::checks());
@@ -8731,6 +8731,7 @@ mod tests {
             }],
             guest_agent: None,
             control: None,
+            created_by: None,
         };
         assert_eq!(
             resolve_service_addr(&entry, "db").unwrap(),
