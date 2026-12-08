@@ -760,6 +760,28 @@ pub fn removable_bytes(dir: &std::path::Path) -> Option<u64> {
     Some(total)
 }
 
+/// [`allocated_bytes`] for a path that may name a file, or a symlink counted as itself: its
+/// own allocated blocks. 0 when `path` cannot be read.
+pub fn allocated_bytes_at(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => allocated_bytes(path).unwrap_or(0),
+        Ok(m) => m.blocks().saturating_mul(512),
+        Err(_) => 0,
+    }
+}
+
+/// [`removable_bytes`] for a path that may name a file, or a symlink counted as itself: its
+/// allocated blocks unless another link keeps them. 0 when `path` cannot be read.
+pub fn removable_bytes_at(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => removable_bytes(path).unwrap_or(0),
+        Ok(m) if m.nlink() <= 1 => m.blocks().saturating_mul(512),
+        Ok(_) | Err(_) => 0,
+    }
+}
+
 /// The memory a process tree holds *now*, in bytes — `root` and every process descending
 /// from it, which for a VM is the guest, its compose service VMs, the switch, the
 /// forwards. The live figure [`Usage::peak_rss`] deliberately is not:
@@ -1678,6 +1700,33 @@ mod tests {
         assert_eq!(allocated_bytes(&dir), Some(bytes));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(allocated_bytes(&dir), None);
+    }
+
+    /// A file counts its own blocks; one linked elsewhere frees nothing when removed, and a
+    /// missing path counts as nothing.
+    #[test]
+    fn bytes_at_a_file_count_its_blocks_and_skip_what_another_link_keeps() {
+        let dir = std::env::temp_dir().join(format!("vk-bytes-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data");
+        std::fs::write(&file, vec![7u8; 64 * 1024]).unwrap();
+        let sparse = dir.join("sparse");
+        std::fs::File::create(&sparse)
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        let own = allocated_bytes_at(&file);
+        assert!(own >= 64 * 1024, "{own}");
+        assert!(allocated_bytes_at(&sparse) < 1 << 20);
+        assert_eq!(removable_bytes_at(&file), own);
+        std::fs::hard_link(&file, dir.join("link")).unwrap();
+        assert_eq!(allocated_bytes_at(&file), own);
+        assert_eq!(removable_bytes_at(&file), 0);
+        assert!(removable_bytes_at(&dir) >= allocated_bytes_at(&sparse));
+        assert_eq!(allocated_bytes_at(&dir.join("absent")), 0);
+        assert_eq!(removable_bytes_at(&dir.join("absent")), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

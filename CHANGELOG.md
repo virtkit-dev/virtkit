@@ -14,6 +14,8 @@ All notable changes to virtkit will be documented in this file.
   `vk` attempts to remove registered scratch directories and exits with the signal.
   Steps already committed to the cache stay there. A second signal can end the process
   immediately. Interrupted tasks also attempt to remove their throwaway VM state.
+- `vk gc` now removes build scratch directories, partial images and throwaway task VMs
+  left after a forced shutdown. It reports them as "unfinished builds".
 
 ## [0.127.1] - 2026-12-07
 

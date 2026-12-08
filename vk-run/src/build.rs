@@ -559,7 +559,7 @@ pub fn build(opts: &Options) -> Result<Built> {
 /// its owner holds on it (see [`claim_scratch`]), not anything in its name. The pid stays
 /// first so a sweep can recognise this process's own dirs, and for the diagnostic value of
 /// knowing which process left one behind.
-const SCRATCH_PREFIX: &str = ".build-";
+pub const SCRATCH_PREFIX: &str = ".build-";
 
 /// The scratch dir for a build writing to `out`, unique per run:
 /// `<prefix><pid>-<seq>-<nonce>`, the nonce from [`crate::scratch::random_nonce`].
@@ -883,7 +883,7 @@ fn after_unfinished(guard: ScratchGuard, failed: bool) {
             "virtkit: removed the unfinished build's files; the steps it finished stay in the build cache"
         ),
         (true, true) => crate::quiet::enote!(
-            "virtkit: could not remove the unfinished build's files in {}",
+            "virtkit: could not remove the unfinished build's files in {}; `vk gc` removes them",
             scratch.display()
         ),
     }
@@ -3683,6 +3683,15 @@ fn claim_if_abandoned(path: &Path) -> Option<vk_fs::LockFile> {
     // inode; removing what we opened would then delete nothing it owns, but reporting it
     // swept would be a lie. Only act on the dir the path still names.
     crate::cachelock::same_file(&dir, path).ok()?.then_some(dir)
+}
+
+/// Return the reclaimable bytes in abandoned scratch. Hold the [`claim_if_abandoned`]
+/// lock through removal so concurrent claimants wait. A dry run only measures the directory.
+/// Return `None` if the claim or removal fails.
+pub fn remove_if_abandoned(path: &Path, dry_run: bool) -> Option<u64> {
+    let _claim = claim_if_abandoned(path)?;
+    let size = crate::usage::removable_bytes_at(path);
+    (dry_run || std::fs::remove_dir_all(path).is_ok()).then_some(size)
 }
 
 /// The stage indices an instruction list references via `COPY --from` / `RUN

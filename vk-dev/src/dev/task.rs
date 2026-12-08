@@ -171,7 +171,7 @@ async fn ephemeral(
     // returns — the command failing, the run refusing, an error on the way out; `exec::exit`
     // below would end the process before any destructor runs, so the guard is dropped first
     // on every return path. On SIGINT, SIGTERM or SIGQUIT, `vk` attempts to remove the directory
-    // too (see `termclean`); one it cannot catch leaves it behind.
+    // too (see `termclean`); one it cannot catch leaves it, marked for `vk gc` to sweep.
     let _scratch = args.state_dir.clone().map(Scratch::new);
     let outcome = run_ephemeral(&env_plan, task, extra, cfg, over, args).await;
     drop(_scratch);
@@ -207,6 +207,9 @@ enum Outcome {
     Exit(vk_core::messages::CmdResult),
 }
 
+/// Identifies a throwaway state directory to `vk gc` regardless of its name.
+pub(crate) const THROWAWAY_MARKER: &str = ".virtkit-throwaway";
+
 /// A throwaway run owns its sockets, logs and root image. Dropping the guard removes
 /// them. Built stages stay in the shared cache.
 struct Scratch {
@@ -215,13 +218,15 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// Create `path`, private, and register it for removal on a signal. Best-effort: the run creates it anyway, and the guard still removes it.
+    /// Create `path`, private and marked as a throwaway, and register it for removal on a
+    /// signal. Best-effort: the run creates it anyway, and the guard still removes it.
     fn new(path: std::path::PathBuf) -> Self {
         use std::os::unix::fs::DirBuilderExt;
         let _ = std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&path);
+        let _ = std::fs::write(path.join(THROWAWAY_MARKER), b"");
         let on_signal = vk_fs::open_dir(&path)
             .ok()
             .map(|dir| crate::termclean::remove_on_signal(&path, std::os::fd::AsFd::as_fd(&dir)));

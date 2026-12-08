@@ -752,6 +752,12 @@ for intentional deletion of an individual external durable backing. Arbitrary da
 from removed mount declarations is not inferred; `vk dev gc` removes the whole
 environment state when it is no longer needed.
 
+Builds and tasks clean up on Ctrl-C, SIGTERM or SIGQUIT. Previously cached steps remain
+available. After SIGKILL, an OOM kill or a power cut, `vk gc` reports leftovers in unlocked
+state directories as "unfinished builds". It removes abandoned build scratch immediately.
+It removes partial images, dead parents' boot notes and marked throwaway task environments
+once their file or directory modification time is at least 10 minutes old.
+
 ```sh
 vk dev list                         # this workspace's environments
 vk dev list --all                   # host-wide state, from anywhere
