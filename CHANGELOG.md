@@ -46,6 +46,7 @@ All notable changes to virtkit will be documented in this file.
   such as STATE_DIR, EXEC_ADDRESS, IP and MEM_USED. Records for existing VMs include
   ON_DISK, CREATED_BY and ENV. Primary records also include LAST_BOOT. An environment
   declared but never built shows only its declaration details.
+- Update the guest kernel to Linux 6.18.67 LTS.
 
 ### Fixed
 
