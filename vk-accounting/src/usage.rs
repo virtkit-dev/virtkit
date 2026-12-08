@@ -694,6 +694,23 @@ pub fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
+/// Format bytes with a single unit letter and no space (`10.5G`, `780M`, `64K`, `512B`),
+/// compact enough for a memory column such as `1.2G/8G`. Round at unit boundaries as
+/// [`fmt_bytes`] does, so 1023.7 MiB reads `1.0G`.
+pub fn fmt_compact(bytes: u64) -> String {
+    let (gib, mib, kib) = (
+        bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        bytes as f64 / (1024.0 * 1024.0),
+        bytes as f64 / 1024.0,
+    );
+    match bytes {
+        _ if mib.round() >= 1024.0 => format!("{gib:.1}G"),
+        _ if kib.round() >= 1024.0 => format!("{mib:.0}M"),
+        1024.. => format!("{kib:.0}K"),
+        _ => format!("{bytes}B"),
+    }
+}
+
 /// What everything under `dir` takes on disk, in bytes: allocated blocks rather than lengths,
 /// so a sparse qcow2 overlay counts for what its guest wrote and not for the disk it describes.
 /// Symlinks are not followed, nor mount points crossed: what is mounted inside the dir is
@@ -1665,6 +1682,20 @@ mod tests {
         assert_eq!(mount_dev(b"36 21 nonsense /\n", 36), None);
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_compact_size_keeps_a_table_cell_narrow_without_lying_at_a_boundary() {
+        assert_eq!(fmt_compact(0), "0B");
+        assert_eq!(fmt_compact(1023), "1023B");
+        assert_eq!(fmt_compact(1024), "1K");
+        assert_eq!(fmt_compact(1024 * 1024), "1M");
+        assert_eq!(fmt_compact(1024 * 1024 * 1024), "1.0G");
+        assert_eq!(fmt_compact(1_717_986_918), "1.6G");
+        // Round into the larger unit instead of printing "1024M" or "1024K" by branching
+        // on the rounded figure, as `fmt_bytes` does.
+        assert_eq!(fmt_compact(1024 * 1024 * 1024 - 1), "1.0G");
+        assert_eq!(fmt_compact(1024 * 1024 - 1), "1M");
     }
 
     /// Blocks, not lengths: a sparse file counts for what was written into it, a nested dir is

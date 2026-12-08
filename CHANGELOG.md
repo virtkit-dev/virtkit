@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **`vk delete` estimates freed disk space** from the space the deleted
+  files occupied on disk. Holes in sparse images count as zero.
+- **`vk delete` previews a dev environment's disk usage** by category, including persistent
+  storage, boot images and unfinished builds.
+
 ### Fixed
 
 - Failed builds now clean up partial images alongside their other temporary files when
@@ -16,6 +23,11 @@ All notable changes to virtkit will be documented in this file.
   immediately. Interrupted tasks also attempt to remove their throwaway VM state.
 - `vk gc` now removes build scratch directories, partial images and throwaway task VMs
   left after a forced shutdown. It reports them as "unfinished builds".
+- **`vk delete` removes dev environments left by an interrupted task or first boot.**
+  Previously they reappeared in `vk list`. Deletion removes directories directly under
+  their dev or run state base, except dev directories that also hold a run recipe.
+  In those directories and in a `--state-dir` elsewhere, only the registered name,
+  `run.json` and `.virtkit-last.json` are removed.
 
 ## [0.127.1] - 2026-12-07
 

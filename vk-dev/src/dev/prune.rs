@@ -72,6 +72,96 @@ const MEDIA: &[&str] = &[
 ];
 const STORAGE_DIRS: &[&str] = &["roots", "overlays", "editor"];
 
+/// Estimated disk usage by category for the `vk delete` preview.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Breakdown {
+    /// fixed storage directories and recorded backings under the state dir
+    pub storage: u64,
+    /// the storage's paths, relative to the state dir
+    pub storage_names: Vec<String>,
+    /// boot images and media in the environment and its services
+    pub images: u64,
+    /// entries named like build scratch directories or staged exports
+    pub unfinished: u64,
+    /// everything else: keys, logs, config, sockets
+    pub other: u64,
+    /// whether `dev.json` exists as a file
+    pub booted: bool,
+}
+
+/// Estimate disk usage under `dir`. As in `prune NAME`, recorded backings supplement
+/// the fixed storage directories when the last boot's identity is readable.
+pub fn breakdown(dir: &Path) -> Breakdown {
+    use crate::usage::allocated_bytes_at;
+    let env = env_of_state(dir);
+    let mut storage: Vec<PathBuf> = STORAGE_DIRS.iter().map(PathBuf::from).collect();
+    for backing in env.backings.iter().flatten() {
+        if let Ok(relative) = backing.strip_prefix(dir) {
+            storage.push(relative.to_path_buf());
+        }
+    }
+    storage.sort();
+    storage.dedup();
+    // A path inside another is counted with it.
+    let outer: Vec<&PathBuf> = storage
+        .iter()
+        .filter(|s| !storage.iter().any(|o| o != *s && s.starts_with(o)))
+        .filter(|s| dir.join(s).exists())
+        .collect();
+    let mut b = Breakdown {
+        booted: dir.join("dev.json").is_file(),
+        ..Breakdown::default()
+    };
+    for s in &outer {
+        b.storage = b.storage.saturating_add(allocated_bytes_at(&dir.join(s)));
+        b.storage_names.push(s.display().to_string());
+    }
+    let mut scopes = vec![(PathBuf::new(), None)];
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if let Some(service) = name.as_bytes().strip_prefix(b"svc-")
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && !outer.iter().any(|s| Path::new(&name).starts_with(s))
+        {
+            scopes.push((PathBuf::from(&name), Some(service.to_vec())));
+        }
+    }
+    for (scope, service) in &scopes {
+        let mut media: Vec<std::ffi::OsString> = MEDIA.iter().map(Into::into).collect();
+        if let Some(service) = service {
+            let mut overlay = service.clone();
+            overlay.extend_from_slice(b"-overlay.qcow2");
+            media.push(OsStr::from_bytes(&overlay).to_os_string());
+        }
+        for name in &media {
+            let path = scope.join(name);
+            if !outer.iter().any(|s| path.starts_with(s)) {
+                b.images = b.images.saturating_add(allocated_bytes_at(&dir.join(path)));
+            }
+        }
+        for entry in std::fs::read_dir(dir.join(scope))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name();
+            let name = name.as_bytes();
+            if name.starts_with(crate::build::SCRATCH_PREFIX.as_bytes()) || name.ends_with(b".tmp")
+            {
+                b.unfinished = b
+                    .unfinished
+                    .saturating_add(allocated_bytes_at(&entry.path()));
+            }
+        }
+    }
+    let grouped = b
+        .storage
+        .saturating_add(b.images)
+        .saturating_add(b.unfinished);
+    b.other = allocated_bytes_at(dir).saturating_sub(grouped);
+    b
+}
+
 /// A selected name relative to a held parent descriptor. Never follow a symlink in
 /// a selected path; links *inside* a removed directory are unlinked, not traversed.
 struct Target {

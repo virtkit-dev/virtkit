@@ -788,8 +788,8 @@ directory's name also works, including any leading `.` or `-`
 (e.g. `app-3f9c0d1e2a4b5c6d`, shown as `dir_name` in `vk dev list --json`). A task's leftover
 state uses only its directory name, and records no workspace: `vk dev gc --all-stale`
 removes it once stopped.
-For a stopped environment, `vk delete NAME` removes the directory only if it holds a
-valid recorded identity and no run recipe. If `NAME` identifies two different directories,
+For a stopped environment, `vk delete NAME` removes its directory whole, booted or not,
+unless the directory also holds a run recipe. If `NAME` identifies two different directories,
 use the other name of the environment you want. The `MEM` column
 shows what a running environment's VM holds on the host now over the size it
 booted with (`1.2G/8G`), the same figure `vk list` reports; a stopped

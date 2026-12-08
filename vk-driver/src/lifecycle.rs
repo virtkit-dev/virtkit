@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::vmlist::Kind;
 use crate::vms::{self, Ref, Selector, VmEntry};
+use vk_accounting::usage::{fmt_compact, removable_bytes_at};
 use vk_fs::LockFile;
 
 /// What a verb's caller says beside its REFs.
@@ -353,23 +354,27 @@ pub fn plan_delete(
     Ok((stop, removal))
 }
 
-/// A dev directory must be directly under the dev base and pass [`crate::dev::list::owned`]. A run directory
-/// must be directly under the run base and contain a regular [`crate::names::MADE`] file.
-/// Other directories may contain user files.
+/// Delete direct children of the matching dev or run base, including incomplete boots.
+/// Keep a dev directory that also holds a run recipe. Elsewhere, a user-supplied state
+/// dir may contain unrelated files, so only forget it.
 fn made(t: &Target) -> bool {
-    let (base, owned) = match t.kind {
-        Kind::Dev => (
-            crate::dev::plan::dev_state_base(),
-            crate::dev::list::owned(&t.dir).is_ok(),
-        ),
-        _ => (
-            crate::names::run_base(),
-            std::fs::symlink_metadata(t.dir.join(crate::names::MADE)).is_ok_and(|m| m.is_file()),
-        ),
+    // A dev dir that also holds a run's recipe is that run's `--state-dir` too: not vk's alone.
+    // A recipe that cannot be looked up counts as one: when in doubt, the dir is kept.
+    in_own_base(&t.dir, t.kind)
+        && (t.kind != Kind::Dev
+            || std::fs::symlink_metadata(t.dir.join(crate::names::RECIPE))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+}
+
+/// Whether `dir` sits directly under the state base `vk` keeps VMs of `kind` in.
+fn in_own_base(dir: &Path, kind: Kind) -> bool {
+    let base = match kind {
+        Kind::Dev => crate::dev::plan::dev_state_base(),
+        _ => crate::names::run_base(),
     };
-    let parent = vms::canonical(&t.dir).parent().map(Path::to_path_buf);
+    let parent = vms::canonical(dir).parent().map(Path::to_path_buf);
     let base = base.ok().map(|b| vms::canonical(&b));
-    parent.is_some() && parent == base && owned
+    parent.is_some() && parent == base
 }
 
 /// Whether `path` exists; an error, not `false`, when that cannot be told.
@@ -1003,25 +1008,67 @@ impl Removal {
         let dir = t.dir.display();
         match self {
             Removal::DevDir => format!(
-                "delete dev environment {name}{}: its state dir {dir}, storage and all",
-                with_services(&t.dir)
+                "delete dev environment {name}{}: its state dir {dir}{}",
+                with_services(&t.dir),
+                dev_contents(&t.dir)
             ),
             Removal::RunDir => format!(
-                "delete {name}{}: its state dir {dir}",
-                with_services(&t.dir)
+                "delete {name}{}: its state dir {dir}{}",
+                with_services(&t.dir),
+                size_of(&t.dir)
             ),
             Removal::Forget => format!(
-                "forget {name}: its name, {} and {} go; its state dir {dir}, not known to be \
-                 one vk made, stays",
+                "forget {name}: its name, {} and {} go; its state dir {dir}, which may \
+                 hold your files, stays",
                 crate::names::RECIPE,
                 vms::LAST
             ),
-            Removal::Service => format!(
-                "delete {name}: what it keeps in {}",
-                t.dir.join(service_dir(t)).display()
-            ),
+            Removal::Service => {
+                let svc = t.dir.join(service_dir(t));
+                format!(
+                    "delete {name}: what it keeps in {}{}",
+                    svc.display(),
+                    size_of(&svc)
+                )
+            }
         }
     }
+}
+
+/// Estimated reclaimable space (e.g. `, 1.2G`), or empty if `path` is missing.
+fn size_of(path: &Path) -> String {
+    match path.exists() {
+        true => format!(", {}", fmt_compact(removable_bytes_at(path))),
+        false => String::new(),
+    }
+}
+
+/// Preview estimated reclaimable space and disk usage by category so persistent storage
+/// is visible beside unfinished builds. Omit the preview for a missing directory.
+fn dev_contents(dir: &Path) -> String {
+    if !dir.exists() {
+        return String::new();
+    }
+    let b = crate::dev::prune::breakdown(dir);
+    let mut out = format!(", {}", fmt_compact(removable_bytes_at(dir)));
+    let mut line = |what: &str, bytes: u64, note: &str| {
+        if bytes > 0 {
+            out.push_str(&format!("\n    {what:<20}{:>9}{note}", fmt_compact(bytes)));
+        }
+    };
+    let names = format!("  {}", b.storage_names.join(", "));
+    line("persistent storage", b.storage, &names);
+    line("boot image", b.images, "");
+    line(
+        "unfinished build",
+        b.unfinished,
+        "  (the steps it finished stay in the build cache)",
+    );
+    line("keys, logs, config", b.other, "");
+    if !b.booted {
+        out.push_str("\n    never booted");
+    }
+    out
 }
 
 /// List service directories with a console log for the deletion preview. Omit the suffix
@@ -1237,9 +1284,14 @@ fn remove(p: &Planned, lock: Option<&LockFile>) -> Result<String> {
             // Its names go under the index lock, held across the removal as `vk dev gc`
             // holds it, so a run that makes the dir again meanwhile keeps the name it claims.
             let _names = idx.lock()?;
+            let freed = removable_bytes_at(&t.dir);
             remove_tree(&t.dir, lock)?;
             idx.release_locked(&t.dir)?;
-            Ok(format!("removed {}\n", t.name))
+            Ok(format!(
+                "removed {} ({} freed)\n",
+                t.name,
+                fmt_compact(freed)
+            ))
         }
         Removal::Forget => {
             // Through the held state dir, so one put in its place meanwhile loses nothing.
@@ -1265,9 +1317,14 @@ fn remove(p: &Planned, lock: Option<&LockFile>) -> Result<String> {
             // The dir planned on and locked, through the held state dir, only while its name
             // still leads there.
             let name = service_dir(t);
+            let freed = removable_bytes_at(&t.dir.join(&name));
             let done = vk_fs::remove_tree_in(lock.as_fd(), OsStr::new(&name), svc.as_fd())?;
             kept(&t.dir, &done)?;
-            Ok(format!("removed {}\n", t.shown()))
+            Ok(format!(
+                "removed {} ({} freed)\n",
+                t.shown(),
+                fmt_compact(freed)
+            ))
         }
     }
 }
@@ -1343,8 +1400,8 @@ pub fn delete(refs: &[OsString], force: bool, yes: bool, dry_run: bool, o: Opts)
     match gate {
         Gate::Refuse => {
             eprint!(
-                "vk delete would:\n{list}vk: nothing was deleted: not on a terminal to ask, \
-                 so pass --yes (or --force)\n"
+                "vk delete would:\n{list}vk: use '--yes' or '--force' to confirm deletion. \
+                 Nothing was deleted.\n"
             );
             return exit(false);
         }
@@ -1595,6 +1652,43 @@ mod tests {
         assert_eq!(gate(false, false, false, false), Gate::Refuse);
     }
 
+    #[test]
+    fn a_dev_environment_listed_for_deletion_says_what_it_holds() {
+        let dir =
+            std::env::temp_dir().join(format!("vk-lifecycle-contents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A task killed mid-build: an abandoned scratch, nothing else of note.
+        std::fs::create_dir_all(dir.join(".build-1-0-x")).unwrap();
+        std::fs::write(dir.join(".build-1-0-x/stage.qcow2"), vec![1u8; 64 * 1024]).unwrap();
+        let botched = dev_contents(&dir);
+        assert!(botched.contains("unfinished build"), "{botched}");
+        assert!(botched.contains("the steps it finished stay in the build cache"));
+        assert!(!botched.contains("persistent storage"), "{botched}");
+        assert!(!botched.contains("boot image"), "{botched}");
+        assert!(botched.ends_with("never booted"), "{botched}");
+
+        // A booted one with storage: the storage first, named, then its image.
+        std::fs::remove_dir_all(dir.join(".build-1-0-x")).unwrap();
+        std::fs::create_dir_all(dir.join("roots/home")).unwrap();
+        std::fs::write(dir.join("roots/home/data"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::write(dir.join("root.qcow2"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::write(dir.join("dev.json"), b"{}").unwrap();
+        let booted = dev_contents(&dir);
+        let storage = booted.find("persistent storage").expect(&booted);
+        let image = booted.find("boot image").expect(&booted);
+        assert!(storage < image, "{booted}");
+        assert!(booted.contains("  roots"), "{booted}");
+        assert!(!booted.contains("never booted"), "{booted}");
+        assert!(!booted.contains("unfinished build"), "{booted}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            dev_contents(&dir),
+            "",
+            "a dir that is gone holds nothing to list"
+        );
+    }
+
     /// The list shown before a delete names what goes, and what stays.
     #[test]
     fn delete_steps_say_what_goes() {
@@ -1610,7 +1704,7 @@ mod tests {
             "{forget}"
         );
         assert!(
-            forget.contains("/s/app, not known to be one vk made, stays"),
+            forget.contains("/s/app, which may hold your files, stays"),
             "{forget}"
         );
         let dev = target(Kind::Dev, None);
@@ -1976,7 +2070,11 @@ mod tests {
         assert!(dir.join("svc-db/data").exists());
         drop(run);
         let lock = hold(&p).unwrap().unwrap();
-        assert_eq!(remove(&p, Some(lock)).unwrap(), "removed app/db\n");
+        let removed = remove(&p, Some(lock)).unwrap();
+        assert!(
+            removed.starts_with("removed app/db (") && removed.ends_with(" freed)\n"),
+            "{removed}"
+        );
         assert!(!dir.join("svc-db").exists() && dir.join("svc-notes/data").exists());
         // A link where the service's directory would be is left, and what it leads to.
         std::os::unix::fs::symlink(plain.join("svc-notes"), dir.join("svc-link")).unwrap();
@@ -2005,11 +2103,10 @@ mod tests {
         assert!(!dir.join("svc-db").exists());
     }
 
-    /// A `dev.json` that does not read as an identity is no proof that a dir is a dev
-    /// environment's: deleting the run that used it, then the dir by its own name, only
-    /// forgets them. One that reads, with no run's recipe beside it, goes whole.
+    /// Forget the run first. Once its recipe is gone, deletion removes the dev directory
+    /// even if `dev.json` contains no valid identity.
     #[test]
-    fn a_dev_dir_goes_whole_only_with_the_identity_it_recorded() {
+    fn a_dev_dir_goes_whole_once_no_run_claims_it() {
         let homes = crate::testutil::Homes::new("rm-devjson");
         let dir = crate::dev::plan::dev_state_base().unwrap().join("scratch");
         std::fs::create_dir_all(dir.join("editor")).unwrap();
@@ -2020,14 +2117,10 @@ mod tests {
         let p = plan_one(&os("app"), false).unwrap();
         assert_eq!(p.removal, Removal::Forget);
         drop(p);
-        let all = [os("app"), os("scratch")];
-        for r in &all {
-            assert!(deleted(std::slice::from_ref(r)));
-            assert!(dir.join("editor").is_dir());
-        }
+        assert!(deleted(&[os("app")]));
+        assert!(dir.join("editor").is_dir());
         assert!(!dir.join(crate::names::RECIPE).exists());
-        let identity = serde_json::json!({ "digest": "d", "booted_secs": 0, "manifest": {} });
-        std::fs::write(dir.join("dev.json"), identity.to_string()).unwrap();
+        // `dev.json` still does not read as an identity.
         assert_eq!(
             plan_one(&os("scratch"), false).unwrap().removal,
             Removal::DevDir
@@ -2036,8 +2129,8 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    /// A state dir `vk` made goes whole; any other only loses its name, recipe and last
-    /// registration. A failure to remove either keeps the name.
+    /// A state dir in vk's run base goes whole, marked as made by vk or not; any other only
+    /// loses its name, recipe and last registration. A failure to remove either keeps the name.
     #[test]
     fn delete_removes_only_what_vk_made() {
         let homes = crate::testutil::Homes::new("rm-own");
@@ -2058,17 +2151,15 @@ mod tests {
             kind: Kind::Run,
             service: None,
         };
-        assert!(super::made(&run(&made)));
-        assert!(!super::made(&run(&unmarked)) && !super::made(&run(&mine)));
+        assert!(super::made(&run(&made)) && super::made(&run(&unmarked)));
+        assert!(!super::made(&run(&mine)));
         let refs = [os("made"), os("unmarked"), os("mine")];
         assert!(deleted(&refs));
         let idx = crate::names::Index::open().unwrap();
-        assert!(!made.exists());
-        for d in [&unmarked, &mine] {
-            assert!(d.join("notes.txt").exists());
-            assert!(!d.join(crate::names::RECIPE).exists() && !d.join(vms::LAST).exists());
-            assert_eq!(idx.name_of(d), None);
-        }
+        assert!(!made.exists() && !unmarked.exists());
+        assert!(mine.join("notes.txt").exists());
+        assert!(!mine.join(crate::names::RECIPE).exists() && !mine.join(vms::LAST).exists());
+        assert_eq!(idx.name_of(&mine), None);
         // A recipe that cannot be removed leaves the name it is known by.
         std::fs::create_dir(mine.join(crate::names::RECIPE)).unwrap();
         homes.name(&mine, "mine");
