@@ -592,15 +592,15 @@ vk list
 ```
 
 ```
-NAME        KIND     STATUS   PID    UPTIME  MEM       IMAGE               PROJECT  PUBLISHED
-app         run      running  41230  2h14m   1.2G/8G   app/Dockerfile:dev  ~/app    -
-shop        dev      running  41877  35m     5.9G/16G  devcontainer        ~/shop   -
-shop/db     service  running  -      -       -         -                   ~/shop   127.0.0.1:5432->127.0.0.1:5432@db
-shop/redis  service  stopped  -      -       -         -                   ~/shop   -
-scratch     run      stopped  -      -       -         alpine              ~/tmp    -
+NAME        STATUS   PID    MEM       ON_DISK  CREATED_BY  WORKSPACE
+app         running  41230  1.2G/8G   1.3G     vk-0.118.0  ~/app
+shop        running  41877  5.9G/16G  10.5G    vk-0.118.0  ~/shop
+shop/db     running  -      -         4.5G     vk-0.118.0  ~/shop
+shop/redis  stopped  -      -         80M      vk-0.118.0  ~/shop
+scratch     stopped  -      -         2.0G     -           ~/tmp
 ```
 
-`vk list` groups rows by PROJECT. Each primary is followed by its compose services in name
+`vk list` groups rows by WORKSPACE. Each primary is followed by its compose services in name
 order. A service gets a row when its manager reports it active or its console log records
 an earlier start. A dev environment's project is its workspace. A run uses `--workspace`,
 then `--workdir`, then its launch directory. A declared service that never started has no
@@ -611,10 +611,16 @@ Use the primary's NAME to select the VM. A dev environment without a stable name
 state directory's name. An unnamed running `vk run` uses its pid. `vk list`, `start`, `stop`,
 `restart`, `delete`, `exec`, `cp`, `logs`, `ping` and `publish` also accept `NAME/SERVICE`.
 
-`--running` selects rows with status `running`, `starting` or `stopping`. `--stopped`
-selects `stopped` and `never booted` (a dev state directory with no recorded boot). A
-service with no reported state shows `-` and matches neither filter. `--kind
-dev|run|service` selects one kind.
+Names pick the VMs to list, any of them: `vk list wab virtkit`, a glob `vk list 'wab*'`
+(a word holding `*`, `?` or `[`), `--name` or `--glob`, as well as pids and directories. A
+VM's name takes its services' rows too. The other filters narrow that down. `--state`
+selects rows in any of `running`, `stopped`, `never-booted` (a dev state directory with no
+recorded boot), `starting` and `stopping`. `--running` is `--state=running`, `--stopped`
+is `--state=stopped,never-booted`, and `--active` — whatever has a live process holding
+memory — is `--state=running,starting,stopping`. A service counts by its own state; one
+with no reported state shows `-` and matches no state. `--kind dev|run|service` selects one
+kind, `--service runner,db` those compose services' rows alone, and `--workspace DIR` (with
+`-r`, below it too) the VMs of one project.
 
 For a primary with a persistent state directory, STATUS shows `starting` during pull,
 build or boot before registration. A recorded whole-VM stop shows `stopping`. If the
@@ -632,13 +638,26 @@ In the table, a running primary's MEM shows the resident memory of its process t
 boot size (`--mem`). The tree includes the guest, its service VMs, the switch and forwards.
 Proportional usage counts shared pages once. When it is unavailable, resident usage can
 count shared pages more than once. An unknown half shows `-`. The whole cell shows `-`
-when both halves are unknown and on all service and stopped rows.
+when both halves are unknown and on stopped rows. A running service's row shows its own
+VM's memory over the size it boots with; that memory is part of its primary's figure too,
+so the rows do not add up to a total.
 
-IMAGE identifies the Dockerfile and target stage, compose primary or image ref. PUBLISHED
-shows each host port held by `vk publish ensure` on the row of the VM that dials the target.
-It shows `listen->to`, with `@NAME` for a service and `(unconfirmed)` if the publisher's
-liveness could not be checked. The table abbreviates `$HOME` to `~`. `--wide` (`-w`) shows
-the full project path and adds EXEC ADDRESS. It conflicts with `--detail`, `--json` and `--field`.
+ON_DISK is what the VM's state directory takes on disk, in blocks used — what `vk delete`
+frees; a primary's includes its services' directories, which their own rows show. Measuring
+walks every file; `--no-sizes` skips it. CREATED_BY is the `vk` that created the VM (a run
+started by an older `vk` shows `-`), a service's being its primary's.
+
+The table shows NAME, STATUS, PID, MEM, ON_DISK, CREATED_BY and WORKSPACE, the columns `vk
+dev list` shows too, but WORKSPACE. `--columns` picks others, in any order:
+`--columns name,mem,on_disk` shows those alone, `--columns +last_boot,+image` adds to the
+default, and `--columns all` shows every one. The others are LAST_BOOT (how long ago it
+booted: its uptime while it runs), KIND, ENV, IMAGE (the Dockerfile and target stage,
+compose primary or image ref), IP, PUBLISHED, EXEC_ADDRESS and, with `--stale`, STALE.
+`--published` adds PUBLISHED: each host port held by `vk publish ensure`, on the row of the
+VM that dials the target, as `listen->to`, with `@NAME` for a service and `(unconfirmed)` if
+the publisher's liveness could not be checked. The table abbreviates `$HOME` to `~`.
+`--wide` (`-w`) shows the full workspace path and adds EXEC_ADDRESS. These conflict with
+`--detail`, `--json` and `--field`.
 
 **Naming a VM.** `vk list` accepts references to VMs in any listed state. `vk atop` also accepts recorded jobs.
 
@@ -695,10 +714,12 @@ when assigning names. `--tidy` takes no REF or other stop option.
 workspace and recorded config, or the run recipe, working directory and any recorded
 `--config`. If the primary is already down, `vk restart` starts it.
 
-`vk delete` (aliases `rm`, `remove`) removes a directory directly under the dev state base
-if it holds a recorded dev identity and no run recipe. It removes a directory directly
-under the run state base if `vk` marked it when allocating it. In other directories it
-removes only the name, `run.json` and `.virtkit-last.json`.
+`vk delete` (aliases `rm`, `remove`) removes whole a directory directly under vk's own
+state base — `$XDG_STATE_HOME/virtkit` (`~/.local/state/virtkit` when unset): a dev
+environment's directly under its `dev/`, booted or not, unless it holds a run recipe; a
+run's directly under its `run/`. Any other directory, such as a `vk run --state-dir` of
+yours, may hold your files: `vk delete` removes only its name, `run.json` and
+`.virtkit-last.json`.
 
 For a running VM, `--force` stops it first. To delete a declared service's `svc-<name>/`,
 stop its VM first, even with `--force`, then use `vk delete NAME/SERVICE`.
@@ -713,13 +734,14 @@ some targets deleted.
 `vk list` defaults to the table even for one match. With `--detail` (`-d`), each primary
 gets a record. A service gets its own record when its primary is absent, as in
 `vk list --detail shop/db`. Each record starts with NAME, KIND and STATUS. ATTENTION
-and STALE RECORD explain the table's `!` and `*` marks.
+and STALE_RECORD explain the table's `!` and `*` marks. ON_DISK, CREATED_BY, ENV and
+LAST_BOOT follow, as the table's columns of those names; a field is named as its column.
 
 A running primary's record shows boot settings, current memory usage and every declared
 compose service with its state, LAN address and exec address. Each published port shows
 its name, `listen->to` (`@NAME` for a service) and publisher pid. `(unconfirmed)` marks
 the pid in the record and the address in the table. A primary without a registered run
-shows its image, project, state directory, memory size and previously started services.
+shows its image, workspace, state directory, memory size and previously started services.
 Detail records use full paths. `--detail` conflicts with `--wide`, `--json` and `--field`.
 
 ```sh
@@ -734,21 +756,24 @@ NAME          shop
 KIND          dev
 STATUS        running
 ATTENTION     -
-STALE RECORD  no
+STALE_RECORD  no
+ON_DISK       10.5G
+CREATED_BY    vk-0.118.0
+ENV           dev
 IMAGE         devcontainer
 PID           41877
-UPTIME        35m (since 2026/09/04 08:12:03 UTC)
-PROJECT       /home/me/shop
-STATE DIR     /home/me/.local/state/virtkit/dev/shop-3f586d79eb02d9d9
-EXEC ADDRESS  vsock-auto:///home/me/.local/state/virtkit/dev/shop-3f586d79eb02d9d9/vsock.sock:4444
+LAST_BOOT     35m (since 2026/09/04 08:12:03 UTC)
+WORKSPACE     /home/me/shop
+STATE_DIR     /home/me/.local/state/virtkit/dev/shop-3f586d79eb02d9d9
+EXEC_ADDRESS  vsock-auto:///home/me/.local/state/virtkit/dev/shop-3f586d79eb02d9d9/vsock.sock:4444
 SSH           127.0.0.1:2222
-GUEST IP      10.0.0.2
+IP            10.0.0.2
 VMM           libkrun (pid 41902)
 CPUS          4
 MEM           16G
-MEM USED      5.9 GiB
+MEM_USED      5.9G
 NESTED        no
-ATOP LOG      -
+ATOP_LOG      -
 SERVICES      db     running  10.0.0.3  vsock-auto:///home/me/.local/state/virtkit/dev/shop-3f586d79eb02d9d9/svc-db/vsock.sock:4444
               redis  stopped  10.0.0.4  vsock-auto:///home/me/.local/state/virtkit/dev/shop-3f586d79eb02d9d9/svc-redis/vsock.sock:4444
 PUBLISHED     pg  127.0.0.1:5432->127.0.0.1:5432@db  pid 42011
@@ -757,7 +782,9 @@ PUBLISHED     pg  127.0.0.1:5432->127.0.0.1:5432@db  pid 42011
 `--json` returns an array with one object per row. Its keys are `name`, `kind`, `status`,
 `parent` (the primary's name for a service, `null` for a primary), `pid`, `uptime_secs`,
 `mem_used_bytes`, `mem`, `image`, `project`, `environment`, `state_dir`, `exec_addr`,
-`ssh_addr`, `ip` and `published` (an array of `listen->to` strings). A path that is not
+`ssh_addr`, `ip`, `published` (an array of `listen->to` strings) and, when known,
+`disk_bytes` (blocks used on disk, left out with `--no-sizes`), `created_by` and
+`last_boot_secs`. A path that is not
 UTF-8 is encoded as `{"bytes": [...]}`. An overdue whole-VM stop adds `attention` with
 recovery advice. An explicit `--field attention` returns `null` when no advice applies.
 Plain JSON omits `stale_record` when false. Selecting it with `--field` returns `false`.
@@ -777,8 +804,8 @@ vk list --json | jq '.[] | select(.image == "ci")'
 
 `--stale` checks whether a fresh run would rebuild the running primary's image or a
 `build:` service's image after a change to a Dockerfile, build context or base image. It
-can resolve base image digests over the network. The table shows STALE and detail records
-show IMAGE STALE. Both use `yes`, `no` or `-` for unknown. An image-only workload
+can resolve base image digests over the network. The table and detail records show
+STALE. Both use `yes`, `no` or `-` for unknown. An image-only workload
 without a build recipe has unknown freshness. JSON adds `stale` to every row, with `null`
 for unknown results and for all service and stopped rows.
 

@@ -443,16 +443,65 @@ enum DevAction {
     /// and disk usage. MEM shows the running VM's whole process tree over its configured
     /// memory (`1.2G/8G`), as in `vk list`. A stopped VM shows `-`. `--no-sizes` skips disk
     /// usage. Flags identify missing workspaces and state directories without a recorded boot.
+    #[command(visible_alias = "ls")]
     List {
+        /// which environments and services: names or globs, any of them (default: all)
+        ///
+        /// A word is an environment's name, or a compose service's of this workspace — whose
+        /// lines alone it then lists; a word holding `*`, `?` or `[` is a glob over them
+        /// (`'wab*'`). The other filters narrow what these pick.
+        #[arg(value_name = "NAME")]
+        words: Vec<String>,
+        /// only the environments with this name (repeatable; any of them, with the NAMEs)
+        #[arg(long, value_name = "NAME")]
+        name: Vec<String>,
+        /// only the environments whose name matches this glob (repeatable; any of them)
+        #[arg(long, value_name = "GLOB")]
+        glob: Vec<String>,
         /// list dev state directories across all workspaces
         #[arg(long, short = 'a')]
         all: bool,
+        /// only what is in one of these states (comma-separated)
+        ///
+        /// An environment counts by its own state, a service by its own. `never-booted`
+        /// is state that recorded no boot; `not-built`, one declared and never brought up.
+        #[arg(
+            long,
+            visible_alias = "status",
+            value_name = "STATE",
+            value_delimiter = ',',
+            conflicts_with_all = ["running", "stopped", "active"]
+        )]
+        state: Vec<super::list::Status>,
+        /// only what is up: `--state=running`
+        #[arg(long, conflicts_with_all = ["stopped", "active"])]
+        running: bool,
+        /// only what is at rest: `--state=stopped,never-booted`
+        #[arg(long, conflicts_with = "active")]
+        stopped: bool,
+        /// only what has a live process: `--state=running,starting,stopping`
+        ///
+        /// What holds memory and the like: the opposite of `--stopped`.
+        #[arg(long)]
+        active: bool,
+        /// only these compose services' lines (comma-separated, any of them)
+        ///
+        /// The services are those the workspace's config declares, so this needs a
+        /// workspace. `--json` keeps each environment one of them belongs to, with only
+        /// those services.
+        #[arg(
+            long = "service",
+            value_name = "SERVICE",
+            value_delimiter = ',',
+            conflicts_with = "all"
+        )]
+        service: Vec<String>,
         /// print JSON, including whether vk delete recognizes each state directory as its own
         #[arg(long)]
         json: bool,
         /// skip the on-disk size measurement (a stat walk of every file)
         ///
-        /// The `ON DISK` column then shows `-`.
+        /// The `ON_DISK` column then shows `-`.
         #[arg(long)]
         no_sizes: bool,
         /// show each workspace's full path
@@ -461,6 +510,17 @@ enum DevAction {
         /// JSON includes the full path when known.
         #[arg(short = 'w', long, conflicts_with = "json")]
         wide: bool,
+        /// which columns, in which order (comma-separated; `+COL` adds one, `all` every one)
+        ///
+        /// The default is name, status, pid, mem, on_disk and created_by, as `vk list` shows
+        /// them, and flags when a row is flagged. `--columns +workspace,+last_boot` adds to
+        /// them; `--columns name,on_disk` shows only those. The others: workspace, last_boot,
+        /// env and flags.
+        #[arg(long, value_name = "COLS", conflicts_with = "json")]
+        columns: Option<String>,
+        /// a full record per environment instead of the table, as `vk list --detail` prints it
+        #[arg(short = 'd', long, conflicts_with_all = ["json", "columns", "wide"])]
+        detail: bool,
     },
     /// Remove the state of environments that are finished with
     ///
@@ -480,6 +540,30 @@ enum DevAction {
         /// environments of this workspace, as `vk list` names them [default: this one]
         #[arg(value_name = "NAME")]
         names: Vec<String>,
+    },
+    /// Delete this environment, or named ones of this workspace: its state and its name
+    ///
+    /// What `vk delete` does, scoped to this workspace: the environment's state directory
+    /// goes, storage, keys and all, and so does its name; `--service S` (or `ENV/SERVICE`)
+    /// deletes only what that compose service keeps. It lists what will go and asks first;
+    /// with no terminal to ask on it deletes nothing unless `--yes` or `--force`. A running
+    /// environment is refused unless `--force`. A VM of another workspace is `vk delete`'s.
+    #[command(visible_aliases = ["rm", "remove"])]
+    Delete {
+        #[command(flatten)]
+        targets: Targets,
+        /// stop a running environment first; implies --yes
+        #[arg(short = 'f', long)]
+        force: bool,
+        /// delete without asking
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// list what would be deleted, and delete nothing
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// seconds to wait for an environment `--force` stops
+        #[arg(long, default_value_t = super::boot::STOP_TIMEOUT_SECS)]
+        timeout: u64,
     },
     /// Remove this environment's local boot images or persistent data
     ///
@@ -568,6 +652,7 @@ impl DevAction {
             | Self::Restart { .. }
             | Self::List { .. }
             | Self::Gc { .. }
+            | Self::Delete { .. }
             | Self::Prune { .. }
             | Self::Plan { .. }
             | Self::Schema => false,
@@ -775,17 +860,53 @@ async fn dev_action(
         };
     }
     if let DevAction::List {
+        columns,
+        detail,
+        words,
+        name,
+        glob,
         all,
+        state,
+        running,
+        stopped,
+        active,
+        service,
         json,
         no_sizes,
         wide,
     } = action
     {
+        use crate::dev::list::Status;
+        use crate::namematch::Pattern;
+        let filter = crate::dev::list::Filter {
+            names: name
+                .into_iter()
+                .map(Pattern::Name)
+                .chain(glob.into_iter().map(Pattern::Glob))
+                .collect(),
+            words: words.iter().map(|w| Pattern::from_word(w)).collect(),
+            states: match (running, stopped, active) {
+                (true, _, _) => Status::RUNNING.to_vec(),
+                (_, true, _) => Status::STOPPED.to_vec(),
+                (_, _, true) => Status::ACTIVE.to_vec(),
+                _ => state,
+            },
+            services: service,
+        };
         let scope = match all {
             true => None,
             false => Some((workspace, config)),
         };
-        return match dev_list(&cwd, scope, json, !no_sizes, wide) {
+        return match dev_list(
+            &cwd,
+            scope,
+            json,
+            !no_sizes,
+            wide,
+            &filter,
+            columns.as_deref(),
+            detail,
+        ) {
             Ok(report) => write_report(&report),
             Err(code) => code,
         };
@@ -870,6 +991,26 @@ async fn dev_action(
         host_config,
     };
     match action {
+        DevAction::Delete {
+            targets,
+            force,
+            yes,
+            dry_run,
+            timeout,
+        } => match delete_refs(&plan, &targets, &globals) {
+            Ok(refs) => crate::lifecycle::delete(
+                &refs,
+                force,
+                yes,
+                dry_run,
+                crate::lifecycle::Opts {
+                    config: globals.host_config,
+                    timeout,
+                    build: false,
+                },
+            ),
+            Err(code) => code,
+        },
         DevAction::Up { no_wait, targets } if !targets.is_empty() => {
             act_on(Verb::Up { no_wait }, &targets, 0, &plan, &globals).await
         }
@@ -1433,12 +1574,16 @@ fn stop_dir(dir: &Path, timeout: u64) -> ExitCode {
 
 /// With a workspace, combine its recorded state and declared environments and services.
 /// Invalid config or compose input is a usage error (2). With `--all`, read only host state.
+#[allow(clippy::too_many_arguments)]
 fn dev_list(
     cwd: &Path,
     scope: Option<(Option<&Path>, Option<&Path>)>,
     json: bool,
     sizes: bool,
     wide: bool,
+    filter: &crate::dev::list::Filter,
+    columns: Option<&str>,
+    detail: bool,
 ) -> Result<String, ExitCode> {
     let here = match scope {
         None => None,
@@ -1473,14 +1618,78 @@ fn dev_list(
         }),
     }
     .map_err(|e| fail(&e, 1))?;
+    let rows = filter.apply(rows);
+    if detail {
+        return dev_details(&rows, filter, sizes);
+    }
+    let cols = crate::dev::list::columns(&rows, columns).map_err(|e| fail(&e, 2))?;
     match (json, &here) {
         (true, _) => crate::dev::list::json(&rows).map_err(|e| fail(&e, 1)),
+        (false, _) if rows.is_empty() && filter.narrows() => Ok(String::new()),
         (false, Some((here, _))) if rows.is_empty() => Ok(format!(
             "no dev environment for {} (`vk dev list --all` lists host-wide state)\n",
             here.display()
         )),
-        (false, _) => Ok(crate::dev::list::render(&rows, wide)),
+        (false, _) => Ok(crate::dev::list::render(
+            &rows,
+            wide,
+            &|r| filter.shows_line(r),
+            &cols,
+        )),
     }
+}
+
+/// `vk dev list --detail`: the records `vk list --detail` prints, for the environments listed
+/// — by state dir, so a name is never in doubt — and for the services listed without their
+/// environment's line (`ENV/SERVICE`); an environment declared and never brought up has no
+/// VM to describe, and gets the few facts its declaration gives.
+fn dev_details(
+    rows: &[crate::dev::list::Row],
+    filter: &crate::dev::list::Filter,
+    sizes: bool,
+) -> Result<String, ExitCode> {
+    use crate::dev::list::Status;
+    let mut words: Vec<std::ffi::OsString> = Vec::new();
+    let mut not_built: Vec<String> = Vec::new();
+    for r in rows {
+        if !filter.shows_line(r) {
+            words.extend(
+                r.services
+                    .iter()
+                    .map(|s| format!("{}/{}", r.name, s.name).into()),
+            );
+        } else if r.status == Status::NotBuilt {
+            let lines = [
+                ("NAME", r.name.clone()),
+                ("KIND", "dev".to_string()),
+                ("STATUS", "not built".to_string()),
+                ("ENV", r.environment.clone().unwrap_or_else(|| "-".into())),
+                (
+                    "WORKSPACE",
+                    r.workspace
+                        .as_ref()
+                        .map_or_else(|| "-".into(), |w| w.display().to_string()),
+                ),
+                ("STATE_DIR", r.dir.display().to_string()),
+            ];
+            not_built.push(lines.iter().map(|(k, v)| format!("{k:<14}{v}\n")).collect());
+        } else {
+            words.push(r.dir.clone().into_os_string());
+        }
+    }
+    let mut records = Vec::new();
+    if !words.is_empty() {
+        let found = crate::vms::list_report(crate::vms::ListOpts {
+            words,
+            detail: true,
+            sizes,
+            ..Default::default()
+        })
+        .map_err(|e| fail(&e, 1))?;
+        records.push(found);
+    }
+    records.extend(not_built);
+    Ok(records.join("\n"))
 }
 
 /// Resolve the canonical workspace, state directories and secondary compose services.
@@ -1643,6 +1852,35 @@ impl Verb {
             Verb::Start | Verb::Stop | Verb::Restart => &["start"],
         }
     }
+}
+
+/// What `vk dev delete` hands `vk delete`: each target as the VM name `vk list` gives it
+/// (`ENV/SERVICE` for a compose service), or this environment's own when none is named.
+fn delete_refs(
+    plan: &plan::Plan,
+    targets: &Targets,
+    g: &Globals<'_>,
+) -> Result<Vec<std::ffi::OsString>, ExitCode> {
+    use super::targets::Pick;
+    if targets.is_empty() {
+        // `plan` joins an ASCII name onto the state base: the name `vk list` reads.
+        let name = plan.state_dir.file_name().unwrap_or_default();
+        return Ok(vec![name.to_os_string()]);
+    }
+    // Resolved as a stop resolves them: services that exist, never one only `up` makes.
+    let (_, picks) = picks(Verb::Stop, targets, plan, g).map_err(|e| match e
+        .downcast_ref::<super::targets::Outside>()
+    {
+        Some(o) => refuse_outside(&o.0, "vk delete"),
+        None => fail(&e, 2),
+    })?;
+    Ok(picks
+        .into_iter()
+        .map(|pick| match pick {
+            Pick::Env(env) => env.name.into(),
+            Pick::Service(env, service) => format!("{}/{service}", env.name).into(),
+        })
+        .collect())
 }
 
 /// `vk dev up | start | stop | restart NAME…`: act on each named service or environment in
@@ -2023,6 +2261,10 @@ mod tests {
             parse(&["vk", "dev", "list", "--no-sizes"]).action,
             DevAction::List { no_sizes: true, .. }
         ));
+        assert!(matches!(
+            parse(&["vk", "dev", "ls", "-a"]).action,
+            DevAction::List { all: true, .. }
+        ));
     }
 
     #[test]
@@ -2143,7 +2385,16 @@ mod tests {
                 rows.iter().find(|r| r["dir_name"] == name).cloned()
             };
 
-            let here = rows(dev_list(&cwd, Some((Some(&cwd), None)), true, true, false));
+            let here = rows(dev_list(
+                &cwd,
+                Some((Some(&cwd), None)),
+                true,
+                true,
+                false,
+                &crate::dev::list::Filter::default(),
+                None,
+                false,
+            ));
             assert_eq!(here.len(), 3, "{here:#?}");
             let dev = by_dir(&here, &state("dev")).unwrap();
             assert_eq!(dev["status"], "stopped");
@@ -2163,7 +2414,17 @@ mod tests {
             );
             assert!(dev["name"].is_string(), "{dev}");
             assert!(e2e.get("size_bytes").is_none(), "{e2e}");
-            let table = dev_list(&cwd, Some((Some(&cwd), None)), false, false, false).unwrap();
+            let table = dev_list(
+                &cwd,
+                Some((Some(&cwd), None)),
+                false,
+                false,
+                false,
+                &crate::dev::list::Filter::default(),
+                None,
+                false,
+            )
+            .unwrap();
             assert!(
                 table
                     .lines()
@@ -2198,7 +2459,17 @@ mod tests {
             ] {
                 let scope = Some((Some(cwd.as_path()), Some(config.as_path())));
                 assert_eq!(
-                    dev_list(&cwd, scope, true, false, false).unwrap_err(),
+                    dev_list(
+                        &cwd,
+                        scope,
+                        true,
+                        false,
+                        false,
+                        &crate::dev::list::Filter::default(),
+                        None,
+                        false
+                    )
+                    .unwrap_err(),
                     exit_code(2),
                     "{}",
                     config.display()
@@ -2219,7 +2490,16 @@ mod tests {
             std::os::unix::fs::symlink("real.yaml", cwd.join("linked.yaml")).unwrap();
             let linked = at("linked.toml", &compose("linked.yaml"));
             let scope = Some((Some(cwd.as_path()), Some(linked.as_path())));
-            let listed = rows(dev_list(&cwd, scope, true, false, false));
+            let listed = rows(dev_list(
+                &cwd,
+                scope,
+                true,
+                false,
+                false,
+                &crate::dev::list::Filter::default(),
+                None,
+                false,
+            ));
             let dev = by_dir(&listed, &state("dev")).unwrap();
             assert_eq!(dev["services"][0]["name"], "db", "{dev}");
 
@@ -2227,10 +2507,29 @@ mod tests {
             std::fs::create_dir_all(&nowhere).unwrap();
             std::env::set_current_dir(&nowhere).unwrap();
             assert_eq!(
-                dev_list(&nowhere, Some((None, None)), true, false, false).unwrap_err(),
+                dev_list(
+                    &nowhere,
+                    Some((None, None)),
+                    true,
+                    false,
+                    false,
+                    &crate::dev::list::Filter::default(),
+                    None,
+                    false
+                )
+                .unwrap_err(),
                 exit_code(NO_WORKSPACE_EXIT)
             );
-            let all = rows(dev_list(&nowhere, None, true, false, false));
+            let all = rows(dev_list(
+                &nowhere,
+                None,
+                true,
+                false,
+                false,
+                &crate::dev::list::Filter::default(),
+                None,
+                false,
+            ));
             assert_eq!(all.len(), 4, "{all:#?}");
             assert!(by_dir(&all, &base.join("other")).is_some());
             assert!(by_dir(&all, &base.join("stray")).is_some());
@@ -2666,6 +2965,7 @@ mod tests {
             name: name.into(),
             state: state.into(),
             ip: ip.into(),
+            ..Default::default()
         };
         // Success with a message: the unit lines and then the message land on stdout, with
         // nothing on stderr.
@@ -2738,6 +3038,7 @@ mod tests {
         (&["stop"], false),
         (&["down", "db"], false),
         (&["list"], false),
+        (&["delete", "db", "-y"], false),
         (&["gc", "--all-stale", "--yes"], false),
         (&["prune"], false),
         (&["plan", "--diff"], false),

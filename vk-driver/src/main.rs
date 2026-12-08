@@ -31,6 +31,7 @@ mod build;
 mod cachelock;
 mod check;
 mod checkout;
+mod columns;
 mod compose;
 mod config;
 mod console;
@@ -61,11 +62,13 @@ mod initramfs;
 mod iso9660;
 mod jobctx;
 mod jobevents;
+mod leftovers;
 mod libkrun_sys;
 mod lifecycle;
 mod local;
 mod manager;
 mod mkoci;
+mod namematch;
 mod names;
 mod net;
 mod node;
@@ -2655,24 +2658,52 @@ enum Cmd {
     /// `vk list --running --kind service --field name` prints names for `vk exec`.
     #[command(display_order = 6, visible_alias = "ls")]
     List {
-        /// which VMs: a name, a pid, or those of a project directory (default: all)
+        /// which VMs: names, globs, pids or directories, any of them (default: all)
         ///
-        /// A name as the NAME column prints it (`NAME/SERVICE` for one service row); an
-        /// all-digit argument is a pid; a path (`/…`, `./…`, `../…`, `~…`) a project or
-        /// state directory, matched exactly unless `--recursive`.
+        /// A name as the NAME column prints it, a VM's taking its services' rows too; a word
+        /// holding `*`, `?` or `[` is a glob over names (`'wab*'`); an all-digit argument is a
+        /// pid; a path (`/…`, `./…`, `../…`, `~…`) a project or state directory, matched
+        /// exactly unless `--recursive`. The other filters narrow what these pick.
         #[arg(value_name = "REF")]
-        target: Option<std::ffi::OsString>,
-        /// with a directory (default: the current one), also every VM whose project is below it
+        refs: Vec<std::ffi::OsString>,
+        /// only the VMs with this name (repeatable; any of them, with the REFs)
+        #[arg(long, value_name = "NAME")]
+        name: Vec<String>,
+        /// only the VMs whose name matches this glob (repeatable; any of them, with the REFs)
+        #[arg(long, value_name = "GLOB")]
+        glob: Vec<String>,
+        /// with a directory (default: the current one) or --workspace, also every VM below it
         #[arg(short = 'r', long)]
         recursive: bool,
-        /// only the VMs reported running, starting or stopping
+        /// only the VMs in one of these states (comma-separated)
         ///
-        /// A service counts by its own state; one whose state could not be read is left out.
-        #[arg(long, conflicts_with = "stopped")]
+        /// A service counts by its own state. `never-booted` is a dev environment's state
+        /// that recorded no boot; `starting` and `stopping` are VMs on their way.
+        #[arg(
+            long,
+            visible_alias = "status",
+            value_name = "STATE",
+            value_delimiter = ',',
+            conflicts_with_all = ["running", "stopped", "active"]
+        )]
+        state: Vec<crate::vmlist::State>,
+        /// only the VMs that are up: `--state=running`
+        #[arg(long, conflicts_with_all = ["stopped", "active"])]
         running: bool,
-        /// only stopped VMs and dev environments that never booted
-        #[arg(long)]
+        /// only the VMs at rest: `--state=stopped,never-booted`
+        #[arg(long, conflicts_with = "active")]
         stopped: bool,
+        /// only the VMs with a live process: `--state=running,starting,stopping`
+        ///
+        /// What holds memory and the like: the opposite of `--stopped`.
+        #[arg(long)]
+        active: bool,
+        /// only these compose services' rows (comma-separated, any of them)
+        #[arg(long, value_name = "SERVICE", value_delimiter = ',')]
+        service: Vec<String>,
+        /// only the VMs of this workspace: a dev environment's, or a run's project directory
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
         /// only VMs of this kind
         #[arg(long, value_name = "KIND")]
         kind: Option<crate::vmlist::Kind>,
@@ -2684,9 +2715,25 @@ enum Cmd {
         /// records untouched.
         #[arg(long)]
         problems: bool,
-        /// the full table: the project path in full, and EXEC ADDRESS
+        /// the full table: the workspace path in full, and EXEC_ADDRESS
         #[arg(short = 'w', long, conflicts_with_all = ["json", "field"])]
         wide: bool,
+        /// which columns, in which order (comma-separated; `+COL` adds one, `all` every one)
+        ///
+        /// The default is name, status, pid, mem, on_disk, created_by and workspace, as
+        /// `vk dev list` shows them but workspace. `--columns +last_boot,+kind` adds to them;
+        /// `--columns name,mem` shows only those. The others: last_boot, kind, env, image, ip,
+        /// published, exec_address, and stale with `--stale`.
+        #[arg(long, value_name = "COLS", conflicts_with_all = ["json", "field", "detail"])]
+        columns: Option<String>,
+        /// add the PUBLISHED column: the host ports `vk publish ensure` holds open
+        #[arg(long, conflicts_with_all = ["json", "field", "detail"])]
+        published: bool,
+        /// skip measuring what each VM takes on disk (a stat walk of every file)
+        ///
+        /// The `ON_DISK` column then shows `-`.
+        #[arg(long)]
+        no_sizes: bool,
         /// show detailed VM records
         ///
         /// Each record starts with NAME, KIND, STATUS, ATTENTION and STALE RECORD. A running
@@ -4119,10 +4166,19 @@ async fn cli_main(cli: Cli) -> ExitCode {
         };
     }
     if let Cmd::List {
-        target,
+        columns,
+        published,
+        no_sizes,
+        refs,
+        name,
+        glob,
         recursive,
+        state,
         running,
         stopped,
+        active,
+        service,
+        workspace,
         kind,
         problems,
         wide,
@@ -4132,8 +4188,9 @@ async fn cli_main(cli: Cli) -> ExitCode {
         stale,
     } = &cli.cmd
     {
+        use crate::namematch::Pattern;
         let opts = vms::ListOpts {
-            target: target.clone(),
+            words: refs.clone(),
             recursive: *recursive,
             json: *json,
             stale: *stale,
@@ -4141,12 +4198,28 @@ async fn cli_main(cli: Cli) -> ExitCode {
             wide: *wide,
             detail: *detail,
             filter: crate::vmlist::Filter {
-                running: *running,
-                stopped: *stopped,
+                words: name
+                    .iter()
+                    .map(|n| Pattern::Name(n.clone()))
+                    .chain(glob.iter().map(|g| Pattern::Glob(g.clone())))
+                    .map(crate::vmlist::Word::Pattern)
+                    .collect(),
+                states: match (*running, *stopped, *active) {
+                    (true, _, _) => crate::vmlist::State::RUNNING.to_vec(),
+                    (_, true, _) => crate::vmlist::State::STOPPED.to_vec(),
+                    (_, _, true) => crate::vmlist::State::ACTIVE.to_vec(),
+                    _ => state.clone(),
+                },
                 kind: *kind,
                 service: None,
                 problems: *problems,
+                services: service.clone(),
+                workspace: workspace.as_deref().map(vms::canonical),
+                below: *recursive,
             },
+            columns: columns.clone(),
+            published: *published,
+            sizes: !*no_sizes,
         };
         return match vms::list_report(opts) {
             Ok(report) => write_report(&report),
@@ -8882,6 +8955,7 @@ mod tests {
             }],
             guest_agent: None,
             control: None,
+            created_by: None,
         };
         assert_eq!(
             resolve_service_addr(&entry, "db").unwrap(),
@@ -9183,13 +9257,13 @@ mod tests {
         assert_eq!(seen, Some(here.clone()));
         let cli = Cli::try_parse_from(["vk", "list", "-r"]).unwrap();
         let Cmd::List {
-            target, recursive, ..
+            refs, recursive, ..
         } = cli.cmd
         else {
             panic!("not list");
         };
         assert_eq!(
-            vms::selector_of(target.as_deref(), recursive).unwrap(),
+            vms::selector_of(refs.first().map(|r| r.as_os_str()), recursive).unwrap(),
             here
         );
         assert_eq!(vms::selector_of(None, false).unwrap(), None);

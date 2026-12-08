@@ -27,13 +27,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::usage::fmt_bytes;
+use crate::usage::fmt_compact;
 
 /// Timeout for stopping each publisher before removing its environment.
 const PUBLISH_STOP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Environment status from live VMs, on-disk state and workspace declarations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
     /// a VM is up on this state dir
@@ -44,16 +44,34 @@ pub enum Status {
     NeverBooted,
     /// declared environment with no state directory
     NotBuilt,
+    /// a boot holds the state dir and has no VM up yet
+    Starting,
+    /// asked to stop, its VM not gone yet
+    Stopping,
 }
 
 impl Status {
+    /// What `--running` stands for.
+    pub const RUNNING: &[Status] = &[Status::Running];
+    /// What `--stopped` stands for: every state with no VM up or on its way.
+    pub const STOPPED: &[Status] = &[Status::Stopped, Status::NeverBooted];
+    /// What `--active` stands for: every state with a live process holding what it uses.
+    pub const ACTIVE: &[Status] = &[Status::Running, Status::Starting, Status::Stopping];
+
     fn label(self) -> &'static str {
         match self {
             Status::Running => "running",
             Status::Stopped => "stopped",
             Status::NeverBooted => "never booted",
             Status::NotBuilt => "not built",
+            Status::Starting => crate::vmstate::State::Starting.label(),
+            Status::Stopping => crate::vmstate::State::Stopping.label(),
         }
+    }
+
+    /// Whether a live process holds the state dir: nothing may remove it from under that.
+    fn is_active(self) -> bool {
+        Self::ACTIVE.contains(&self)
     }
 }
 
@@ -90,6 +108,8 @@ pub struct Running {
     pub mem_used: Option<u64>,
     /// the memory size it booted with, the `--mem` token verbatim
     pub mem: Option<String>,
+    /// its managing `vk run`'s pid, as `vk list` shows it
+    pub pid: Option<u32>,
 }
 /// One environment in the inventory.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -132,8 +152,16 @@ pub struct Row {
     /// directory size in bytes when measured, omitted for missing state and with `--no-sizes`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// what the directory takes on disk, blocks used — what deleting it frees; measured with
+    /// `size_bytes`, which adds up file lengths
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
+    /// its running VM's managing `vk run`, as `vk list` shows it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
     pub flags: Vec<Flag>,
-    /// whether the directory passes the ownership check for deletion ([`owned`])
+    /// whether `vk delete` removes the directory whole: it holds no run's recipe (every row
+    /// is of the dev base, see [`crate::lifecycle::in_own_base`])
     pub deletable: bool,
     /// Declared secondary compose services, one table row each. Omitted from host-wide listings.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -154,6 +182,92 @@ pub struct Service {
     /// service that has no VM
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// what its directory takes on disk, blocks used; measured with `size_bytes`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
+}
+
+/// Which rows `vk dev list` keeps. The names, globs and words pick the environments and
+/// services to look at, any of them; each other criterion given narrows that down, a list of
+/// values keeping what matches any of them.
+#[derive(Debug, Default, Clone)]
+pub struct Filter {
+    /// environments by name or by glob (`--name`, `--glob`)
+    pub names: Vec<crate::namematch::Pattern>,
+    /// words from the command line: an environment's name or glob, or a service's
+    pub words: Vec<crate::namematch::Pattern>,
+    /// only what is in one of these states: an environment by its own, a service by its own
+    pub states: Vec<Status>,
+    /// only the compose services with one of these names, and no environment line
+    pub services: Vec<String>,
+}
+
+impl Filter {
+    fn state_ok(&self, status: Status) -> bool {
+        self.states.is_empty() || self.states.contains(&status)
+    }
+
+    /// Whether anything is asked for: a listing that keeps nothing then prints nothing,
+    /// rather than say the workspace has no environment.
+    pub fn narrows(&self) -> bool {
+        !self.names.is_empty()
+            || !self.words.is_empty()
+            || !self.states.is_empty()
+            || !self.services.is_empty()
+    }
+
+    /// Whether the environment `r` is picked by name: always, when nothing is named. Its state
+    /// dir's own name names it too, but only exactly: being `<name>-<digest>`, it would make a
+    /// glob such as `wab-*` pick `wab` itself.
+    fn picks(&self, r: &Row) -> bool {
+        use crate::namematch::Pattern;
+        (self.names.is_empty() && self.words.is_empty())
+            || self
+                .names
+                .iter()
+                .chain(&self.words)
+                .any(|p| p.matches(&r.name) || matches!(p, Pattern::Name(n) if *n == r.dir_name))
+    }
+
+    /// Whether the environment `r`'s own line is listed, beside the services it keeps.
+    pub fn shows_line(&self, r: &Row) -> bool {
+        self.services.is_empty() && self.picks(r) && self.state_ok(r.status)
+    }
+
+    /// Keep what this filter selects of `rows`: each environment picked, in a selected state,
+    /// with its services in one; and the services a word names, each carried by its
+    /// environment's row whose own line is left out (see [`Self::shows_line`]).
+    pub fn apply(&self, mut rows: Vec<Row>) -> Vec<Row> {
+        for r in &mut rows {
+            let picked = self.picks(r);
+            let env = r.name.clone();
+            r.services.retain(|s| {
+                (self.services.is_empty() || self.services.contains(&s.name))
+                    && (self.states.is_empty() || s.state().is_some_and(|st| self.state_ok(st)))
+                    && (picked
+                        || self
+                            .words
+                            .iter()
+                            .any(|p| p.matches(&s.name) || p.matches(&format!("{env}/{}", s.name))))
+            });
+        }
+        rows.retain(|r| self.shows_line(r) || !r.services.is_empty());
+        rows
+    }
+}
+
+impl Service {
+    /// Its status as an environment's is worded: one with no VM was never built or started.
+    /// `None` when its state is unknown (its running environment's manager could not be
+    /// asked): it then matches no state, as a `-` service of `vk list` does.
+    fn state(&self) -> Option<Status> {
+        match self.status.as_deref() {
+            Some("running") => Some(Status::Running),
+            Some("stopped") => Some(Status::Stopped),
+            Some(_) => None,
+            None => Some(Status::NotBuilt),
+        }
+    }
 }
 
 /// One environment the workspace's config declares: where its state goes, and the compose
@@ -211,6 +325,8 @@ pub fn with_services(
                 mem_used_bytes: None,
                 mem: None,
                 size_bytes: None,
+                disk_bytes: None,
+                pid: None,
                 flags: Vec::new(),
                 deletable: false,
                 services: Vec::new(),
@@ -221,7 +337,7 @@ pub fn with_services(
             row.workspace = Some(d.workspace.clone());
             row.environment = Some(d.environment.clone());
         }
-        let running = row.status == Status::Running;
+        let running = matches!(row.status, Status::Running | Status::Stopping);
         let reported = match running {
             true => states(&row.dir),
             false => None,
@@ -260,9 +376,11 @@ fn service(
         _ => None,
     }
     .or_else(|| booted.then(|| crate::vmlist::STOPPED.to_string()));
+    let measured = sizes && status.is_some();
     Service {
         name: name.to_string(),
-        size_bytes: (sizes && status.is_some()).then(|| crate::dev::storage::dir_size(&dir)),
+        size_bytes: measured.then(|| crate::dev::storage::dir_size(&dir)),
+        disk_bytes: measured.then(|| crate::dev::storage::disk_usage(&dir)),
         status,
         dir,
     }
@@ -275,8 +393,7 @@ impl Row {
 
     /// Eligible for `--all-stale`: not running, with a missing checkout or no identity.
     fn stale(&self) -> bool {
-        self.status != Status::Running
-            && (self.has(Flag::WorkspaceMissing) || self.has(Flag::Ephemeral))
+        !self.status.is_active() && (self.has(Flag::WorkspaceMissing) || self.has(Flag::Ephemeral))
     }
 }
 
@@ -470,6 +587,9 @@ fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> R
         flags.push(Flag::Ephemeral);
     }
     let booted_secs = identity.as_ref().map(|i| i.booted_secs);
+    let transient = crate::vmstate::peek(dir)
+        .filter(|(_, standing)| *standing != crate::vmstate::Standing::Gone)
+        .map(|(t, _)| t.state);
     Row {
         name: dir.file_name().unwrap_or_default().to_string_lossy().into(),
         dir_name: dir.file_name().unwrap_or_default().to_string_lossy().into(),
@@ -481,10 +601,14 @@ fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> R
             .and_then(|i| i.manifest.pointer("/source/Compose/service")?.as_str())
             .map(String::from),
         environment: manifest("environment"),
-        status: match (live.is_some(), identity.is_some()) {
-            (true, _) => Status::Running,
-            (false, true) => Status::Stopped,
-            (false, false) => Status::NeverBooted,
+        // On record as on its way, as `vk list` reads it; a record that no longer holds is
+        // read past.
+        status: match (transient, live.is_some(), identity.is_some()) {
+            (Some(crate::vmstate::State::Starting), _, _) => Status::Starting,
+            (Some(crate::vmstate::State::Stopping), _, _) => Status::Stopping,
+            (None, true, _) => Status::Running,
+            (None, false, true) => Status::Stopped,
+            (None, false, false) => Status::NeverBooted,
         },
         created_by: identity
             .as_ref()
@@ -495,8 +619,11 @@ fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> R
         mem_used_bytes: live.and_then(|r| r.mem_used),
         mem: live.and_then(|r| r.mem.clone()),
         size_bytes: with_sizes.then(|| crate::dev::storage::dir_size(dir)),
+        disk_bytes: with_sizes.then(|| crate::dev::storage::disk_usage(dir)),
+        pid: live.and_then(|r| r.pid),
         flags,
-        deletable: owned(dir).is_ok(),
+        // Every row is of the dev base, where `vk delete` removes a dir that no run claims.
+        deletable: !dir.join(crate::names::RECIPE).exists(),
         services: Vec::new(),
     }
 }
@@ -560,14 +687,22 @@ pub(crate) fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
 /// Render one row per environment and a `NAME/SERVICE` row per declared secondary service.
 /// A declaration without state has dashes for its VM name, creator, last boot and usage.
 /// Service rows have no creator, last boot or memory reading. `wide` shows full workspace
-/// paths instead of their shortest distinguishing suffixes.
-pub fn render(rows: &[Row], wide: bool) -> String {
+/// paths instead of their shortest distinguishing suffixes. An environment whose `line` is
+/// false shows only its services' rows.
+pub fn render(
+    rows: &[Row],
+    wide: bool,
+    line: &dyn Fn(&Row) -> bool,
+    cols: &[crate::columns::Col],
+) -> String {
+    use crate::columns::Col;
     if rows.is_empty() {
         return "no dev environment state on this host\n".into();
     }
     let dash = || "-".to_string();
     let listed: Vec<&Path> = rows.iter().filter_map(|r| r.workspace.as_deref()).collect();
     let short = short_paths(&listed);
+    let size = |disk: Option<u64>, len: Option<u64>| fmt_size(disk.or(len));
     let mut lines: Vec<Vec<String>> = Vec::new();
     for r in rows {
         let not_built = r.status == Status::NotBuilt;
@@ -584,60 +719,80 @@ pub fn render(rows: &[Row], wide: bool) -> String {
             true => dash(),
             false => r.name.clone(),
         };
-        lines.push(vec![
-            name.clone(),
-            workspace.clone(),
-            environment.clone(),
-            r.status.label().into(),
-            match not_built {
-                true => dash(),
-                false => r
-                    .created_by
-                    .as_deref()
-                    .map(short_creator)
-                    .unwrap_or_default(),
-            },
-            match not_built {
-                true => dash(),
-                false => r.age_secs.map(crate::vms::fmt_uptime).unwrap_or_default(),
-            },
-            crate::vms::mem_cell(r.mem_used_bytes, r.mem.as_deref()),
-            fmt_size(r.size_bytes),
-            r.flags
-                .iter()
-                .map(|f| f.label())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ]);
+        // Filtered down to some of its services, an environment's own row is left out.
+        if line(r) {
+            lines.push(
+                cols.iter()
+                    .map(|col| match col {
+                        Col::Name => name.clone(),
+                        Col::Workspace => workspace.clone(),
+                        Col::Env => environment.clone(),
+                        Col::Status => r.status.label().into(),
+                        Col::Pid => r.pid.map_or_else(dash, |p| p.to_string()),
+                        Col::CreatedBy => match not_built {
+                            true => dash(),
+                            false => r.created_by.as_deref().map_or_else(dash, short_creator),
+                        },
+                        Col::LastBoot => match not_built {
+                            true => dash(),
+                            false => r.age_secs.map_or_else(dash, crate::vms::fmt_uptime),
+                        },
+                        Col::Mem => crate::vms::mem_cell(r.mem_used_bytes, r.mem.as_deref()),
+                        Col::OnDisk => size(r.disk_bytes, r.size_bytes),
+                        Col::Flags => r
+                            .flags
+                            .iter()
+                            .map(|f| f.label())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        _ => dash(),
+                    })
+                    .collect(),
+            );
+        }
         for s in &r.services {
-            lines.push(vec![
-                format!("{name}/{}", s.name),
-                workspace.clone(),
-                environment.clone(),
-                s.status.clone().unwrap_or_else(dash),
-                dash(),
-                dash(),
-                dash(),
-                fmt_size(s.size_bytes),
-                String::new(),
-            ]);
+            lines.push(
+                cols.iter()
+                    .map(|col| match col {
+                        Col::Name => format!("{name}/{}", s.name),
+                        Col::Workspace => workspace.clone(),
+                        Col::Env => environment.clone(),
+                        Col::Status => s.status.clone().unwrap_or_else(dash),
+                        // A service is created by the `vk` that boots its environment.
+                        Col::CreatedBy => match s.status.is_some() {
+                            true => r.created_by.as_deref().map_or_else(dash, short_creator),
+                            false => dash(),
+                        },
+                        Col::OnDisk => size(s.disk_bytes, s.size_bytes),
+                        Col::Flags => String::new(),
+                        _ => dash(),
+                    })
+                    .collect(),
+            );
         }
     }
-    let rows = lines;
-    table(
-        &[
-            "NAME",
-            "WORKSPACE",
-            "ENV",
-            "STATUS",
-            "CREATED BY",
-            "LAST BOOT",
-            "MEM",
-            "ON DISK",
-            "FLAGS",
-        ],
-        &rows,
-    )
+    let headers: Vec<&str> = cols.iter().map(|c| c.title()).collect();
+    table(&headers, &lines)
+}
+
+/// What `vk dev list` can show, in the order `--columns all` lists them.
+pub fn offer() -> Vec<crate::columns::Col> {
+    use crate::columns::Col::*;
+    vec![
+        Name, Status, Pid, Mem, OnDisk, CreatedBy, Workspace, LastBoot, Env, Flags,
+    ]
+}
+
+/// The columns to print for `rows`, from a `--columns` spec: the defaults both listings
+/// share, and FLAGS when some row is flagged and the spec does not name the columns outright.
+pub fn columns(rows: &[Row], spec: Option<&str>) -> Result<Vec<crate::columns::Col>> {
+    use crate::columns::Col;
+    let flagged = rows.iter().any(|r| !r.flags.is_empty());
+    let added: &[Col] = match flagged && !crate::columns::explicit(spec) {
+        true => &[Col::Flags],
+        false => &[],
+    };
+    crate::columns::choose(&offer(), crate::columns::DEFAULTS, spec, added)
 }
 
 /// Use the shortest unique suffix: `shop` alone, or `a/shop` and `b/shop` for two
@@ -670,18 +825,19 @@ fn short_paths<'a>(paths: &[&'a Path]) -> std::collections::HashMap<&'a Path, St
 /// A size the caller asked for, or `-` where there is none to show — either because the
 /// caller did not ask to measure, or because there is nothing there yet.
 pub(super) fn fmt_size(size: Option<u64>) -> String {
-    size.map(fmt_bytes).unwrap_or_else(|| "-".into())
+    size.map(fmt_compact).unwrap_or_else(|| "-".into())
 }
 
 /// The creator, shortened to the release: what was recorded is `vk --version` in full, whose
 /// commit hash would double the column's width without telling the reader anything a
 /// `vk dev status` would not.
-fn short_creator(created_by: &str) -> String {
+pub(crate) fn short_creator(created_by: &str) -> String {
+    // One word, as every cell of the table is: `vk 0.117.1` reads `vk-0.117.1`.
     created_by
         .split_whitespace()
         .take(2)
         .collect::<Vec<_>>()
-        .join(" ")
+        .join("-")
 }
 
 /// Which rows a `gc` takes: the ones named, plus — under `--all-stale` — every one whose
@@ -724,8 +880,13 @@ pub fn select_dirs(rows: Vec<Row>, dirs: &[PathBuf]) -> Result<Vec<Row>> {
 
 /// `selected`, unless one of them is running.
 fn refuse_running(selected: Vec<Row>) -> Result<Vec<Row>> {
-    if let Some(row) = selected.iter().find(|r| r.status == Status::Running) {
-        bail!("{} is running — `vk stop {}` first", row.name, row.name);
+    if let Some(row) = selected.iter().find(|r| r.status.is_active()) {
+        bail!(
+            "{} is {} — `vk stop {}` first",
+            row.name,
+            row.status.label(),
+            row.name
+        );
     }
     Ok(selected)
 }
@@ -764,7 +925,7 @@ pub fn preview(selected: &[Row]) -> String {
             out.push_str(&format!(
                 "    {}  {}\n",
                 entry.name,
-                fmt_bytes(entry.size_bytes)
+                fmt_compact(entry.size_bytes)
             ));
         }
     }
@@ -818,6 +979,7 @@ pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<String> {
         }
         crate::publish::stop_all_quietly(&row.dir, PUBLISH_STOP);
         let names = index.lock()?;
+        let freed = crate::dev::storage::disk_usage(&row.dir);
         std::fs::remove_dir_all(&row.dir)
             .with_context(|| format!("removing {}", row.dir.display()))?;
         if let Err(e) = index.release_locked(&row.dir) {
@@ -826,9 +988,9 @@ pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<String> {
         drop(names);
         drop(lock);
         out.push_str(&format!(
-            "removed {} ({})\n",
+            "removed {} ({} freed)\n",
             row.name,
-            fmt_size(row.size_bytes)
+            fmt_compact(freed)
         ));
     }
     Ok(out)
@@ -852,6 +1014,7 @@ fn running_vms(live: &[crate::vms::VmEntry]) -> Vec<Running> {
                 .and_then(crate::usage::tree_resident),
             mem: e.mem.clone(),
             state_dir: e.state_dir.clone(),
+            pid: Some(e.pid),
         })
         .collect()
 }
@@ -879,6 +1042,7 @@ pub fn state_in(live: &[crate::vms::VmEntry], sizes: bool) -> Result<Vec<Row>> {
 pub fn measure(rows: &mut [Row]) {
     for row in rows {
         row.size_bytes = Some(crate::dev::storage::dir_size(&row.dir));
+        row.disk_bytes = Some(crate::dev::storage::disk_usage(&row.dir));
     }
 }
 
@@ -961,6 +1125,179 @@ mod tests {
         move |word| crate::names::resolve_in(&index(base), base, word)
     }
 
+    #[test]
+    fn the_filter_keeps_by_state_and_by_service_alone() {
+        let t = scratch("filter");
+        let base = row(&t.0.join("app-1"), &[], false, false);
+        let service = |name: &str, status: Option<&str>| Service {
+            name: name.into(),
+            status: status.map(Into::into),
+            dir: t.0.join(format!("app-1/svc-{name}")),
+            size_bytes: None,
+            disk_bytes: None,
+        };
+        let env = |name: &str, status: Status, services: Vec<Service>| Row {
+            name: name.into(),
+            dir_name: format!("{name}-0123456789abcdef"),
+            status,
+            services,
+            ..base.clone()
+        };
+        let rows = vec![
+            env(
+                "app",
+                Status::Running,
+                vec![
+                    service("runner", Some("running")),
+                    service("db", Some("stopped")),
+                    service("cache", None),
+                ],
+            ),
+            env(
+                "app-ci",
+                Status::Stopped,
+                vec![service("runner", Some("stopped"))],
+            ),
+            env("app-task", Status::NeverBooted, vec![]),
+            // Its manager could not be asked: its service is neither running nor stopped.
+            env(
+                "app-down",
+                Status::Running,
+                vec![service("web", Some("unknown"))],
+            ),
+        ];
+        let kept = |f: Filter| -> Vec<String> {
+            f.apply(rows.clone())
+                .iter()
+                .flat_map(|r| {
+                    std::iter::once(r.name.clone())
+                        .chain(r.services.iter().map(|s| format!("{}/{}", r.name, s.name)))
+                })
+                .collect()
+        };
+        let states = |states: &[Status]| Filter {
+            states: states.to_vec(),
+            ..Filter::default()
+        };
+        // A state keeps what is in it: an environment by its own, a service by its own — a
+        // stopped service of a running environment listed without its environment's line.
+        assert_eq!(
+            kept(states(Status::RUNNING)),
+            ["app", "app/runner", "app-down"]
+        );
+        let stopped = states(Status::STOPPED);
+        assert_eq!(
+            kept(stopped.clone()),
+            ["app", "app/db", "app-ci", "app-ci/runner", "app-task"]
+        );
+        assert!(!stopped.shows_line(&rows[0]) && stopped.shows_line(&rows[1]));
+        assert_eq!(kept(states(&[Status::NotBuilt])), ["app", "app/cache"]);
+        // Services keep those services alone, any of the names, under their environment.
+        let services = |names: &[&str], states: &[Status]| Filter {
+            services: names.iter().map(|n| n.to_string()).collect(),
+            states: states.to_vec(),
+            ..Filter::default()
+        };
+        let f = services(&["runner", "cache"], &[]);
+        assert!(f.narrows());
+        assert_eq!(
+            kept(f),
+            ["app", "app/runner", "app/cache", "app-ci", "app-ci/runner"]
+        );
+        assert_eq!(
+            kept(services(&["runner"], Status::STOPPED)),
+            ["app-ci", "app-ci/runner"]
+        );
+        assert_eq!(
+            kept(services(&["cache"], &[Status::NotBuilt])),
+            ["app", "app/cache"]
+        );
+        // The table leaves the environments' own lines out.
+        let f = services(&["runner"], &[]);
+        let shown = render(
+            &f.apply(rows.clone()),
+            false,
+            &|r| f.shows_line(r),
+            &offer(),
+        );
+        assert!(
+            shown.contains("app/runner") && shown.contains("app-ci/runner"),
+            "{shown}"
+        );
+        assert!(!shown.lines().any(|l| l.starts_with("app ")), "{shown}");
+
+        use crate::namematch::Pattern;
+        let words = |words: &[&str]| Filter {
+            words: words.iter().map(|w| Pattern::from_word(w)).collect(),
+            ..Filter::default()
+        };
+        // A word names an environment, with all its services, or a service, alone.
+        assert_eq!(kept(words(&["app-ci"])), ["app-ci", "app-ci/runner"]);
+        assert_eq!(kept(words(&["db"])), ["app", "app/db"]);
+        assert!(
+            !words(&["db"]).shows_line(&rows[0]),
+            "the environment's line is left out"
+        );
+        assert_eq!(
+            kept(words(&["app-t*", "cache"])),
+            ["app", "app/cache", "app-task"]
+        );
+        assert_eq!(kept(words(&["app/r*"])), ["app", "app/runner"]);
+        assert_eq!(
+            kept(words(&["app-task-0123456789abcdef"])),
+            ["app-task"],
+            "a state dir's own name names it exactly"
+        );
+        // `--name` and `--glob` name environments alone, never a service.
+        let names = |names: Vec<Pattern>| Filter {
+            names,
+            ..Filter::default()
+        };
+        assert!(kept(names(vec![Pattern::Name("db".into())])).is_empty());
+        assert_eq!(
+            kept(names(vec![Pattern::Glob("app-*".into())])),
+            [
+                "app-ci",
+                "app-ci/runner",
+                "app-task",
+                "app-down",
+                "app-down/web"
+            ]
+        );
+        // The rest narrows what they pick: `--active` keeps what has a live process.
+        assert_eq!(
+            kept(Filter {
+                states: Status::ACTIVE.to_vec(),
+                ..words(&["app*"])
+            }),
+            ["app", "app/runner", "app-down"]
+        );
+        // A service whose state is unknown matches no state.
+        assert!(!kept(states(Status::STOPPED)).contains(&"app-down/web".to_string()));
+    }
+
+    #[test]
+    fn flags_show_by_themselves_only_when_a_row_has_one() {
+        use crate::columns::{Col, DEFAULTS};
+        let t = scratch("columns");
+        let mut row = row(&t.0.join("app-1"), &[], false, false);
+        assert_eq!(columns(&[row.clone()], None).unwrap(), DEFAULTS);
+        row.flags = vec![Flag::Ephemeral];
+        let rows = [row];
+        assert_eq!(columns(&rows, None).unwrap().last(), Some(&Col::Flags));
+        assert_eq!(
+            columns(&rows, Some("+workspace")).unwrap().last(),
+            Some(&Col::Flags)
+        );
+        assert_eq!(
+            columns(&rows, Some("name,on_disk")).unwrap(),
+            [Col::Name, Col::OnDisk],
+            "columns named outright are those alone"
+        );
+        let err = columns(&rows, Some("image")).unwrap_err().to_string();
+        assert!(err.contains("no IMAGE column"), "{err}");
+    }
+
     /// A state dir with a `dev.json` recording `workspace`, as `after_boot` writes one.
     fn booted(base: &Path, name: &str, workspace: &Path, created_by: &str) -> PathBuf {
         let dir = base.join(name);
@@ -1024,10 +1361,9 @@ mod tests {
         assert_eq!(status, [Some("stopped"), None]);
         assert_eq!(rows[1].status, Status::NotBuilt);
         assert_eq!(rows[1].name, "shop-ci-cccc");
-        assert!(!rows[1].deletable);
         assert!(rows[1].services.iter().all(|s| s.status.is_none()));
         assert!(rows[2].services.is_empty());
-        let out = render(&rows, false);
+        let out = render(&rows, false, &|_| true, &offer());
         assert!(out.lines().any(|l| l.starts_with("shop-aaaa/db ")), "{out}");
         assert_eq!(serde_json::to_value(Status::NotBuilt).unwrap(), "not-built");
     }
@@ -1061,7 +1397,7 @@ mod tests {
         }];
         let rows = with_services(Vec::new(), &declared, false, &|_| None);
         assert_eq!(rows[0].name, "shop-bbbb");
-        let out = render(&rows, false);
+        let out = render(&rows, false, &|_| true, &offer());
         let lines: Vec<&str> = out.lines().skip(1).collect();
         assert!(
             lines[0].starts_with("-  ") && lines[0].contains("not built"),
@@ -1119,6 +1455,7 @@ mod tests {
             state_dir: dir.clone(),
             mem_used: None,
             mem: None,
+            pid: None,
         };
         let statuses = |running: &[Running], states: &UnitStates| -> Vec<Option<String>> {
             let rows = with_services(
@@ -1136,7 +1473,7 @@ mod tests {
         assert_eq!(statuses(up, &reported), [s("running"), s("stopped"), None]);
         assert_eq!(statuses(&[], &reported), [s("stopped"), s("stopped"), None]);
         let rows = with_services(scan(&base, up, false).unwrap(), &declared, false, &reported);
-        let out = render(&rows, false);
+        let out = render(&rows, false, &|_| true, &offer());
         let db = out
             .lines()
             .find(|l| l.starts_with("shop-aaaa/db "))
@@ -1248,6 +1585,7 @@ mod tests {
             state_dir: std::fs::canonicalize(dir).unwrap(),
             mem_used: None,
             mem: Some("2G".into()),
+            pid: None,
         };
         let rows = running_rows(&base, &[running(&up), running(&elsewhere)]);
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -1273,11 +1611,12 @@ mod tests {
         assert_eq!(rows[0].workspace, None);
         assert_eq!(rows[0].booted_secs, None);
         assert!(rows[0].stale());
-        assert!(!rows[0].deletable);
+        // A boot that never finished left vk's own dir: `vk delete` removes it whole.
+        assert!(rows[0].deletable);
     }
 
-    /// `vk delete` removes whole only a directory that recorded its boot and holds no run's
-    /// recipe beside it; the row says so with the same check.
+    /// `vk delete` removes whole a dev directory that holds no run's recipe, booted or not;
+    /// the row says so with the same check.
     #[test]
     fn only_a_directory_that_is_a_dev_environment_s_alone_is_deletable() {
         let tmp = scratch("deletable");
@@ -1386,6 +1725,7 @@ mod tests {
             state_dir: dir,
             mem_used: Some(1_288_490_189),
             mem: Some("8G".into()),
+            pid: None,
         };
         let rows = scan(&base, std::slice::from_ref(&live), true).unwrap();
         assert_eq!(rows[0].status, Status::Running);
@@ -1523,6 +1863,7 @@ mod tests {
             state_dir: up,
             mem_used: Some(1_288_490_189),
             mem: Some("8G".into()),
+            pid: None,
         };
         let mut rows = scan(&base, std::slice::from_ref(&live), true).unwrap();
         // Fixed, so the columns read the same on every run.
@@ -1530,11 +1871,11 @@ mod tests {
             row.age_secs = row.age_secs.map(|_| 7200);
         }
 
-        let out = render(&rows, true);
+        let out = render(&rows, true, &|_| true, &offer());
         let lines: Vec<&str> = out.lines().collect();
         assert!(lines[0].starts_with("NAME"), "{out}");
         assert!(
-            lines[0].contains("CREATED BY  LAST BOOT  MEM      ON DISK  FLAGS"),
+            lines[0].contains("STATUS        PID  MEM      ON_DISK  CREATED_BY  WORKSPACE"),
             "{out}"
         );
         // The running row is the only one holding memory: what its tree holds now over the
@@ -1544,7 +1885,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            lines[2].contains("stopped") && lines[2].contains("vk 0.62.0"),
+            lines[2].contains("stopped") && lines[2].contains("vk-0.62.0"),
             "{out}"
         );
         // A stopped environment holds nothing, and the column says so rather than guessing
@@ -1558,13 +1899,16 @@ mod tests {
             "a stopped row dashes MEM: {out}"
         );
         // Nothing was recorded, so the workspace and environment columns say so.
-        assert!(lines[3].starts_with("repo-hook-cccc  ?"), "{out}");
+        assert!(
+            lines[3].starts_with("repo-hook-cccc  never booted"),
+            "{out}"
+        );
         assert!(
             lines[3].contains("never booted") && lines[3].ends_with("ephemeral"),
             "{out}"
         );
         assert_eq!(
-            render(&[], false),
+            render(&[], false, &|_| true, &offer()),
             "no dev environment state on this host\n"
         );
     }
@@ -1596,8 +1940,8 @@ mod tests {
             text.starts_with("would remove 1 environment(s):\n"),
             "{text}"
         );
-        assert!(text.contains("\n    vscode-server  2 KiB\n"), "{text}");
-        assert!(text.contains("\n    endpoints.json  2 B\n"), "{text}");
+        assert!(text.contains("\n    vscode-server  2K\n"), "{text}");
+        assert!(text.contains("\n    endpoints.json  2B\n"), "{text}");
         assert!(text.contains("\n    dev.json  "), "{text}");
         // Logs belong to the run, not the user: they are not offered as storage.
         assert!(!text.contains("console.log"), "{text}");

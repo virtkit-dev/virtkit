@@ -4,6 +4,63 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`vk dev ls`** lists dev environments, as `vk dev list` does.
+- **`vk list` and `vk dev list` filter alike.** Both pick VMs by name — `vk list wab
+  virtkit`, globs such as `'wab*'`, `--name`, `--glob`, any of them — and `vk dev list`
+  words also name the workspace's compose services. The other filters narrow that down:
+  `--state` (alias `--status`; any of `running`, `stopped`, `never-booted`, `starting`,
+  `stopping`, and `not-built` for `vk dev list`), with `--running`, `--stopped` and
+  `--active` (whatever has a live process: running, starting or stopping) as its
+  shorthands; `--service a,b` to list only those compose services; and on `vk list`,
+  `--workspace DIR`, below it too with `-r`.
+- **`vk dev delete` (aliases `rm`, `remove`).** It is `vk delete` scoped to this
+  workspace: bare, it deletes this environment; with names, environments or compose
+  services of this workspace. Like `vk delete`, it lists what goes and asks first, and
+  `-y`/`--yes` or `-f`/`--force` answer for you.
+
+### Changed
+
+- **`vk delete` and `vk dev gc` say how much disk space they freed**: what the deleted
+  files actually took on disk, so a sparse image counts what it held, not its length.
+- **`vk delete` lists what each dev environment holds on disk** — persistent storage, boot
+  image, what an unfinished build left — so storage about to go is plain to see.
+- **A running compose service's `vk list` row shows its PID, uptime, memory and image**,
+  as the primary's does; it used to show `-` for all four. A VM started by an earlier `vk`
+  shows them once it restarts.
+- **Sizes read as memory does in `vk list`, `vk dev list`, `vk dev storage list`, `vk delete`
+  and `vk dev gc`**: `10.5G`, `780M`, `64K`, where disk sizes read `10.5 GiB`.
+- **`vk list --running` keeps only the VMs that are up.** In 0.118.0 it also kept VMs
+  starting or stopping; `--active` keeps all three now, `--running` matching the STATUS
+  column's `running`.
+- **`vk list` and `vk dev list` show the same columns**: NAME, STATUS, PID, MEM, ON_DISK
+  and CREATED_BY, and in `vk list` WORKSPACE (formerly PROJECT); FLAGS shows in `vk dev
+  list` when something is flagged. ON_DISK is the space used on disk, so a sparse image no
+  longer counts its full length. `--columns` picks any set in any order (`+COL` adds, `all`
+  shows every column), and `vk list --published` adds the host ports. UPTIME is now
+  LAST_BOOT, which stopped VMs show too. A run records the `vk` that started it.
+  `--detail` records carry ON_DISK, CREATED_BY, ENV and LAST_BOOT too, each field named as
+  its column (`STATE_DIR`, `EXEC_ADDRESS`, `IP`, `MEM_USED`…), and `vk dev list --detail`
+  prints the same records for the environments it lists.
+
+### Fixed
+
+- **A build that fails leaves no half-written image behind.** The image a build was
+  writing goes with the rest of its unfinished files, where it used to stay beside the
+  VM's state as a `.tmp` file until the next build of that VM; one left by an earlier
+  `vk` goes with the next build.
+- **Ctrl-C, SIGTERM or SIGQUIT during a build stops it cleanly.** The build stops its
+  steps as it does when one of them fails, removes its unfinished files, and then exits
+  with the signal; the steps it finished stay cached. A second signal exits at once. A
+  task's throwaway VM is removed too, where an interrupted task used to leave it behind.
+- **`vk gc` removes what builds and tasks killed outright left behind**: a build's
+  scratch, a half-written image, a task's throwaway VM. They show as "unfinished builds".
+- **`vk delete` removes a dev environment that never finished booting** — the leftover
+  of an interrupted task or first boot — where it only forgot its name and left the
+  directory, which `vk list` then showed again. Any directory directly under vk's own
+  state base is vk's to delete; only one elsewhere, a `--state-dir` of yours, is kept.
+
 ## [0.118.0] - 2026-11-27
 
 ### Added
