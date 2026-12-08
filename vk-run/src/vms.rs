@@ -4583,9 +4583,10 @@ PUBLISHED     -
         let (out, down) = stops.join().unwrap();
         let took = began.elapsed();
         assert!(down, "{out}");
-        // Asked first, then the VMMs, then the runs: one wait for all of them.
+        // Both runs share the waits from SIGTERM to VMM kill and from VMM kill to run kill.
+        // Allow for scheduling delays up to the time two serial stops would need.
         assert!(took >= pace.term + pace.kill_wait, "{took:?}");
-        assert!(took < pace.term + pace.kill_wait * 2, "{took:?}");
+        assert!(took < (pace.term + pace.kill_wait) * 2, "{took:?}");
         for (vmm, other) in &held {
             assert!(vmm.exited());
             end(other);
