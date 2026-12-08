@@ -438,6 +438,7 @@ mod tests {
             name: name.into(),
             state: state.into(),
             ip: "10.0.0.5/24".into(),
+            ..Default::default()
         }
     }
 
