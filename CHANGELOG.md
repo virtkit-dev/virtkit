@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`vk dev delete`** (aliases `rm`, `remove`) deletes the current environment by default.
+  Name environments or compose services to select other targets in the workspace.
+  Like `vk delete`, it previews the deletion and asks for confirmation unless given
+  `-y`/`--yes` or `-f`/`--force`.
+
 ### Changed
 
 - **`vk delete` estimates freed disk space** from the space the deleted

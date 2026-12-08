@@ -1359,10 +1359,38 @@ fn kept(at: &Path, done: &vk_fs::RemoveTree) -> Result<()> {
 /// Plan every REF before prompting. After any forced stops, lock and check every state
 /// directory before the first removal. A planning or locking failure prevents all removals.
 pub fn delete(refs: &[OsString], force: bool, yes: bool, dry_run: bool, o: Opts) -> ExitCode {
+    delete_within(refs, None, force, yes, dry_run, o)
+}
+
+/// [`delete`], with `refs[i]` to resolve to the state dir `within[i]`, when given: a caller
+/// that resolved them itself refuses a name that has since come to name another VM. Once
+/// planned, a dir is checked again under its lock before it is removed (see [`hold`]).
+pub fn delete_within(
+    refs: &[OsString],
+    within: Option<&[PathBuf]>,
+    force: bool,
+    yes: bool,
+    dry_run: bool,
+    o: Opts,
+) -> ExitCode {
     let mut planned = Vec::new();
     let mut ok = true;
-    for r in refs {
-        match plan_one(r, force) {
+    if within.is_some_and(|dirs| dirs.len() != refs.len()) {
+        eprintln!("vk: internal error: {} refs for {:?}", refs.len(), within);
+        return exit(false);
+    }
+    for (i, r) in refs.iter().enumerate() {
+        let picked = within.map(|dirs| vms::canonical(&dirs[i]));
+        let p = plan_one(r, force).and_then(|p| match picked {
+            Some(dir) if dir != vms::canonical(&p.t.dir) => bail!(
+                "{} now names {}, not {} as when it was picked — run the command again",
+                Path::new(r).display(),
+                p.t.dir.display(),
+                dir.display()
+            ),
+            _ => Ok(p),
+        });
+        match p {
             // A target named twice is deleted once; targets in one state dir share its lock.
             Ok(p)
                 if planned
@@ -2127,6 +2155,52 @@ mod tests {
         );
         assert!(deleted(&[os("scratch")]));
         assert!(!dir.exists());
+    }
+
+    /// With one allowed directory, a name that resolves elsewhere leaves both directories intact.
+    #[test]
+    fn a_name_that_moved_since_it_was_picked_deletes_nothing() {
+        let homes = crate::testutil::Homes::new("rm-within");
+        let picked = stopped_run(&homes, "picked", &[]);
+        let other = stopped_run(&homes, "other", &[]);
+        assert_eq!(
+            delete_within(
+                &[os("other")],
+                Some(std::slice::from_ref(&picked)),
+                false,
+                true,
+                false,
+                O
+            ),
+            ExitCode::from(1)
+        );
+        assert!(picked.exists() && other.exists());
+        // Each name to its own dir: both picked, but swapped, neither goes.
+        let both = [other.clone(), picked.clone()];
+        assert_eq!(
+            delete_within(
+                &[os("picked"), os("other")],
+                Some(&both),
+                false,
+                true,
+                false,
+                O
+            ),
+            ExitCode::from(1)
+        );
+        assert!(picked.exists() && other.exists());
+        assert_eq!(
+            delete_within(
+                &[os("picked")],
+                Some(std::slice::from_ref(&picked)),
+                false,
+                true,
+                false,
+                O
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(!picked.exists() && other.exists());
     }
 
     /// A state dir in vk's run base goes whole, marked as made by vk or not; any other only

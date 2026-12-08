@@ -765,7 +765,16 @@ vk dev list --json
 vk dev gc --all-stale
 vk dev gc ENVIRONMENT_NAME --yes
 vk dev gc
+vk dev delete                       # this environment: lists what goes, asks first
+vk dev rm ENVIRONMENT_NAME -y       # another of this workspace, without asking
 ```
+
+`vk dev delete` (aliases `rm`, `remove`) defaults to the current environment and accepts
+environment and compose service names from this workspace. The primary service selects
+the whole environment. Stop the environment before deleting a secondary service.
+As with `vk delete`, review and confirm at the prompt, preview with `-n`/`--dry-run`,
+or skip the prompt with `-y`/`--yes`. `-f`/`--force` skips the prompt and stops a
+running environment selected for deletion.
 
 `list` shows declared environments and secondary compose services, followed by recorded
 environments this workspace no longer declares. A running manager supplies service

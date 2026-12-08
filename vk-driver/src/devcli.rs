@@ -487,6 +487,30 @@ enum DevAction {
         #[arg(value_name = "NAME")]
         names: Vec<String>,
     },
+    /// Delete this environment, or named ones of this workspace: its state and its name
+    ///
+    /// What `vk delete` does, scoped to this workspace: the environment's state directory
+    /// goes, storage, keys and all, and so does its name; `--service S` (or `ENV/SERVICE`)
+    /// deletes only what that compose service keeps. It lists what will go and asks first;
+    /// with no terminal to ask on it deletes nothing unless `--yes` or `--force`. A running
+    /// environment is refused unless `--force`. A VM of another workspace is `vk delete`'s.
+    #[command(visible_aliases = ["rm", "remove"])]
+    Delete {
+        #[command(flatten)]
+        targets: Targets,
+        /// stop a running environment first; implies --yes
+        #[arg(short = 'f', long)]
+        force: bool,
+        /// delete without asking
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// list what would be deleted, and delete nothing
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// seconds to wait for an environment `--force` stops
+        #[arg(long, default_value_t = crate::dev::STOP_TIMEOUT_SECS)]
+        timeout: u64,
+    },
     /// Remove this environment's local boot images or persistent data
     ///
     /// Defaults to local boot images. --storage selects persistent roots, overlays,
@@ -574,6 +598,7 @@ impl DevAction {
             | Self::Restart { .. }
             | Self::List { .. }
             | Self::Gc { .. }
+            | Self::Delete { .. }
             | Self::Prune { .. }
             | Self::Plan { .. }
             | Self::Schema => false,
@@ -876,6 +901,27 @@ async fn dev_action(
         host_config,
     };
     match action {
+        DevAction::Delete {
+            targets,
+            force,
+            yes,
+            dry_run,
+            timeout,
+        } => match delete_refs(&plan, &targets, &globals) {
+            Ok((refs, dirs)) => crate::lifecycle::delete_within(
+                &refs,
+                Some(&dirs),
+                force,
+                yes,
+                dry_run,
+                crate::lifecycle::Opts {
+                    config: globals.host_config,
+                    timeout,
+                    build: false,
+                },
+            ),
+            Err(code) => code,
+        },
         DevAction::Up { no_wait, targets } if !targets.is_empty() => {
             act_on(Verb::Up { no_wait }, &targets, 0, &plan, &globals).await
         }
@@ -1637,6 +1683,37 @@ impl Verb {
             Verb::Start | Verb::Stop | Verb::Restart => &["start"],
         }
     }
+}
+
+/// What `vk dev delete` hands `vk delete`: each target as the VM name `vk list` gives it
+/// (`ENV/SERVICE` for a compose service), or this environment's own when none is named; and
+/// the state dirs those names were resolved to here, the only ones `vk delete` may then act
+/// on, so a name another VM claims meanwhile is refused rather than followed.
+fn delete_refs(
+    plan: &plan::Plan,
+    targets: &Targets,
+    g: &Globals<'_>,
+) -> Result<(Vec<std::ffi::OsString>, Vec<PathBuf>), ExitCode> {
+    use crate::dev::targets::Pick;
+    if targets.is_empty() {
+        // The derived ASCII basename identifies the environment even without an indexed name.
+        let name = plan.state_dir.file_name().unwrap_or_default();
+        return Ok((vec![name.to_os_string()], vec![plan.state_dir.clone()]));
+    }
+    // Stop requires existing environment state before it resolves a declared service.
+    let (_, picks) = picks(Verb::Stop, targets, plan, g).map_err(|e| {
+        match e.downcast_ref::<crate::dev::targets::Outside>() {
+            Some(o) => refuse_outside(&o.0, "vk delete"),
+            None => fail(&e, 2),
+        }
+    })?;
+    Ok(picks
+        .into_iter()
+        .map(|pick| match pick {
+            Pick::Env(env) => (env.name.into(), env.dir),
+            Pick::Service(env, service) => (format!("{}/{service}", env.name).into(), env.dir),
+        })
+        .unzip())
 }
 
 /// `vk dev up | start | stop | restart NAME…`: act on each named service or environment in
@@ -2708,6 +2785,80 @@ mod tests {
         assert_eq!(act(Verb::Restart), ExitCode::from(1));
     }
 
+    /// Bare deletion uses the state directory's basename. A secondary service uses
+    /// `ENV/SERVICE`. Named VMs outside the workspace are rejected.
+    #[test]
+    fn dev_delete_hands_vk_delete_this_workspace_s_names() {
+        let homes = crate::testutil::Homes::new("dev-delete");
+        let ws = homes.dir().join("shop");
+        std::fs::create_dir_all(ws.join(".virtkit")).unwrap();
+        std::fs::write(
+            ws.join("compose.yaml"),
+            "services:\n  app:\n    image: x\n  db:\n    image: y\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(config::CONFIG_FILE),
+            "schema = 1\n[dev]\ncompose = \"compose.yaml\"\nservice = \"app\"\n",
+        )
+        .unwrap();
+        let loaded = config::load(config::discover(&ws, Some(&ws), None).unwrap()).unwrap();
+        let plan = plan::resolve(&loaded, "dev").unwrap();
+        let over = dev::Overrides::default();
+        let g = Globals {
+            loaded: &loaded,
+            over: &over,
+            host_config: None,
+        };
+        let own = plan.state_dir.file_name().unwrap().to_os_string();
+        assert_eq!(
+            delete_refs(&plan, &Targets::default(), &g).unwrap(),
+            (vec![own.clone()], vec![plan.state_dir.clone()])
+        );
+        // A recorded environment can resolve its declared services.
+        let recorded = |dir: &Path, workspace: &Path, environment: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let identity = dev::Identity {
+                digest: "d".into(),
+                booted_secs: 0,
+                created_by: String::new(),
+                generation: String::new(),
+                manifest: serde_json::json!({
+                    "workspace": workspace,
+                    "environment": environment,
+                    "config": loaded.files.config,
+                }),
+                storage_backings: Some(Vec::new()),
+                readied_by_its_boot: true,
+            };
+            std::fs::write(dir.join("dev.json"), serde_json::to_vec(&identity).unwrap()).unwrap();
+        };
+        recorded(&plan.state_dir, &ws, "dev");
+        let services = Targets {
+            services: vec!["db".into()],
+            ..Targets::default()
+        };
+        let mut want = own.clone();
+        want.push("/db");
+        assert_eq!(
+            delete_refs(&plan, &services, &g).unwrap(),
+            (vec![want], vec![plan.state_dir.clone()])
+        );
+
+        // A VM another workspace booted, named host-wide.
+        let elsewhere = plan.state_dir.parent().unwrap().join("other");
+        recorded(&elsewhere, &homes.dir().join("elsewhere"), "dev");
+        homes.name(&elsewhere, "other");
+        let outside = Targets {
+            vms: vec!["other".into()],
+            ..Targets::default()
+        };
+        assert_eq!(
+            delete_refs(&plan, &outside, &g).unwrap_err(),
+            ExitCode::from(2)
+        );
+    }
+
     /// `up` of a service brings its environment up first even while it runs, so the freshness
     /// policy applies before its manager is asked; a start does only when it is down.
     #[test]
@@ -2814,6 +2965,7 @@ mod tests {
         (&["stop"], false),
         (&["down", "db"], false),
         (&["list"], false),
+        (&["delete", "db", "-y"], false),
         (&["gc", "--all-stale", "--yes"], false),
         (&["prune"], false),
         (&["plan", "--diff"], false),
