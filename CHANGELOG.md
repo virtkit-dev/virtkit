@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Failed builds now clean up partial images alongside their other temporary files when
+  the build scratch directory is beside the output. The next export to the same output
+  also removes any `.tmp` file left by an earlier `vk`.
+
 ## [0.127.1] - 2026-12-07
 
 ### Changed
