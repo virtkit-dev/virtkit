@@ -949,30 +949,9 @@ pub fn mem_cell(used: Option<u64>, configured: Option<&str>) -> String {
     }
     format!(
         "{}/{}",
-        used.map_or_else(|| "-".to_string(), compact_bytes),
+        used.map_or_else(|| "-".to_string(), crate::usage::fmt_compact),
         configured.unwrap_or("-")
     )
-}
-
-/// A memory figure in the narrowest form that still reads — `1.2G`, `780M`, `64K`. The
-/// spacious `usage::fmt_bytes` (`1.6 GiB`) is what the detail view uses; the table holds two
-/// figures and a slash in one column, so this drops the space and the `iB` and keeps the
-/// unit letter of the `--mem` token it sits beside.
-fn compact_bytes(bytes: u64) -> String {
-    let (gib, mib, kib) = (
-        bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        bytes as f64 / (1024.0 * 1024.0),
-        bytes as f64 / 1024.0,
-    );
-    // Each arm branches on the rounded figure it is about to print rather than a coarser
-    // one, for the reason `usage::fmt_bytes` spells out: branching on the untruncated MiB
-    // while printing the rounded one renders 1023.7 MiB as "1024M".
-    match bytes {
-        _ if mib.round() >= 1024.0 => format!("{gib:.1}G"),
-        _ if kib.round() >= 1024.0 => format!("{mib:.0}M"),
-        1024.. => format!("{kib:.0}K"),
-        _ => format!("{bytes}B"),
-    }
 }
 
 /// The PROJECT column: the directory as recorded, or with `$HOME` folded to `~` unless
@@ -1099,7 +1078,8 @@ fn fields_report(views: &[serde_json::Value], fields: &[String], json: bool) -> 
 
 #[derive(Debug, Default)]
 pub struct ListOpts {
-    pub target: Option<std::ffi::OsString>,
+    /// the REFs given: names or globs, pids, directories; any of them
+    pub words: Vec<std::ffi::OsString>,
     pub recursive: bool,
     pub json: bool,
     pub stale: bool,
@@ -1108,23 +1088,73 @@ pub struct ListOpts {
     /// Render detail records for the selected VMs.
     pub detail: bool,
     pub filter: crate::vmlist::Filter,
+    /// `--columns`: which columns, in which order (see [`crate::columns::choose`])
+    pub columns: Option<String>,
+    /// `--published`: add the PUBLISHED column
+    pub published: bool,
+    /// measure what each VM's state dir takes on disk; `--no-sizes` skips it
+    pub sizes: bool,
+}
+
+/// Parse a `vk list` reference as a name or glob (see [`crate::namematch::Pattern::from_word`]),
+/// a primary pid, or a project or state directory. `NAME/SERVICE` and `PID/SERVICE` select
+/// service rows. With `below`, a directory also selects projects beneath it.
+fn list_word(arg: &std::ffi::OsStr, below: bool) -> Result<crate::vmlist::Word> {
+    use crate::vmlist::Word;
+    Ok(match Ref::parse(arg)? {
+        Ref::Pid(pid, service) => Word::Pid(pid, service),
+        Ref::Path(dir) => Word::Dir {
+            dir: canonical(&dir),
+            below,
+        },
+        // `Ref::parse` reads a non-UTF-8 argument as a path, so a name is always UTF-8.
+        Ref::Name { .. } => match arg.to_str() {
+            Some(text) => Word::Pattern(crate::namematch::Pattern::from_word(
+                text.trim_end_matches('/'),
+            )),
+            None => Word::Dir {
+                dir: canonical(Path::new(arg)),
+                below,
+            },
+        },
+    })
 }
 
 /// Render the selected rows in the requested format. A single match still defaults to
 /// the table.
 pub fn list_report(opts: ListOpts) -> Result<String> {
-    use crate::vmlist::{Filter, Kind, Known, Live};
+    use crate::vmlist::{Kind, Known, Live};
     use crate::vmstate::Standing;
     check_fields(&opts.fields)?;
-    let mut filter = opts.filter;
-    let target = match &opts.target {
-        Some(t) => {
-            // Resolve the primary first. The service suffix filters its rows.
-            let (sel, service) = Selector::from_ref(Ref::parse(t)?, opts.recursive)?;
-            filter.service = service;
-            Some(sel.resolved())
+    let cols = {
+        use crate::columns::Col;
+        let mut added = Vec::new();
+        if opts.published {
+            added.push(Col::Published);
         }
-        None => selector_of(None, opts.recursive)?.map(Selector::resolved),
+        if opts.wide {
+            added.push(Col::ExecAddress);
+        }
+        if opts.stale {
+            added.push(Col::Stale);
+        }
+        crate::columns::choose(
+            &crate::vmlist::offer(opts.stale),
+            &crate::vmlist::defaults(),
+            opts.columns.as_deref(),
+            &added,
+        )?
+    };
+    let mut filter = opts.filter;
+    // With no REF or `--workspace`, `-r` selects the current directory and its descendants.
+    let target = match opts.words.is_empty() && filter.workspace.is_none() {
+        true => selector_of(None, opts.recursive)?.map(Selector::resolved),
+        false => {
+            for word in &opts.words {
+                filter.words.push(list_word(word, opts.recursive)?);
+            }
+            None
+        }
     };
     let stale = opts.stale;
     let idx = crate::names::Index::open()?;
@@ -1252,8 +1282,15 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
         .collect();
     // `--detail` lists a stopped primary's services even when the filter drops their rows.
     let all = crate::vmlist::rows(&live, &known, now);
-    let mut rows: Vec<crate::vmlist::Row> =
-        all.iter().filter(|r| filter.keeps(r)).cloned().collect();
+    let mut rows: Vec<crate::vmlist::Row> = filter.apply(all.clone());
+    // Plain-text field output needs a disk walk only when it includes disk_bytes.
+    let field_on_disk = (opts.fields.iter()).any(|f| f.split('.').next() == Some("disk_bytes"));
+    let measure = opts.sizes
+        && (opts.json
+            || opts.detail
+            || field_on_disk
+            || (opts.fields.is_empty() && cols.contains(&crate::columns::Col::OnDisk)));
+    fill_disk_and_creator(&mut rows, measure);
     if stale {
         // Keep the requested key on every row, including unknown results.
         for r in &mut rows {
@@ -1269,6 +1306,10 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
                 if let Some(fields) = view.as_object_mut() {
                     fields.entry("attention").or_insert(serde_json::Value::Null);
                     fields.entry("stale_record").or_insert(false.into());
+                    // Unknown for this row: unmeasured, from an older `vk`, never booted.
+                    for key in ["disk_bytes", "created_by", "last_boot_secs"] {
+                        fields.entry(key).or_insert(serde_json::Value::Null);
+                    }
                 }
                 Ok(view)
             })
@@ -1284,7 +1325,7 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
             eprintln!("vk: {}: {why}", r.name);
         }
     }
-    let unfiltered = filter == Filter::default();
+    let unfiltered = !filter.narrows();
     // An unfiltered host-wide listing also counts abandoned or dangling names and dead
     // registrations without a listed VM.
     let marked = rows.iter().filter(|r| r.stale_record).count();
@@ -1303,12 +1344,20 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
         return Ok(details(&rows, &all, &live, stale));
     }
     if rows.is_empty() {
-        return Ok(match (&opts.target, &target) {
-            (Some(r), _) => format!("no matching vk VM for {}\n", r.to_string_lossy()),
-            (None, Some(_)) => "no matching vk VM\n".to_string(),
-            (None, None) if !unfiltered => "no matching vk VM\n".to_string(),
-            (None, None) => "no vk VMs\n".to_string(),
-        });
+        return Ok(
+            match (opts.words.as_slice(), target.is_none() && unfiltered) {
+                ([], true) => "no vk VMs\n".to_string(),
+                ([], false) => "no matching vk VM\n".to_string(),
+                (words, _) => format!(
+                    "no matching vk VM for {}\n",
+                    words
+                        .iter()
+                        .map(|w| w.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            },
+        );
     }
     // `tilde` matches against a canonical `project_dir`, so canonicalize `$HOME` as well;
     // only the narrow table folds it.
@@ -1319,8 +1368,51 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
         &rows,
         home.as_deref(),
         opts.wide,
-        stale,
+        &cols,
     ))
+}
+
+/// Optionally measure allocated bytes under each row's own state directory. Fill missing
+/// dev creator and boot information from the recorded identity, including for unregistered
+/// VMs. A service inherits its primary's creator by state directory even if the primary
+/// was filtered out or another VM shares its name.
+fn fill_disk_and_creator(rows: &mut [crate::vmlist::Row], measure: bool) {
+    use crate::vmlist::Kind;
+    let identity_in = |dir: &Path| {
+        std::fs::read(dir.join("dev.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<crate::devstate::Identity>(&b).ok())
+    };
+    for r in rows.iter_mut() {
+        if measure {
+            r.disk_bytes = Some(crate::usage::allocated_bytes_at(&r.state_dir));
+        }
+        if r.kind == Kind::Dev
+            && (r.created_by.is_none() || r.last_boot_secs.is_none())
+            && let Some(identity) = identity_in(&r.state_dir)
+        {
+            if r.created_by.is_none() && !identity.created_by.is_empty() {
+                r.created_by = Some(identity.created_by);
+            }
+            r.last_boot_secs
+                .get_or_insert(unix_now().saturating_sub(identity.booted_secs));
+        }
+    }
+    let creators: HashMap<PathBuf, String> = rows
+        .iter()
+        .filter(|r| r.parent.is_none())
+        .filter_map(|r| Some((r.primary_dir.clone(), r.created_by.clone()?)))
+        .collect();
+    for r in rows.iter_mut() {
+        if r.created_by.is_none() && r.parent.is_some() {
+            // A primary the filter left out still says who created it.
+            r.created_by = creators.get(&r.primary_dir).cloned().or_else(|| {
+                identity_in(&r.primary_dir)
+                    .map(|i| i.created_by)
+                    .filter(|by| !by.is_empty())
+            });
+        }
+    }
 }
 
 /// Classify a VM by `dev.json` or `run.json`. If both or neither exist, classify direct
@@ -1454,7 +1546,7 @@ fn details(
             match live.iter().find(|l| l.entry.state_dir == r.state_dir) {
                 Some(vm) => detail(
                     vm.entry,
-                    &record_head(r),
+                    &[record_head(r), record_facts(r, false)].concat(),
                     vm.units.as_deref(),
                     &vm.published,
                     vm.fresh.unwrap_or(Freshness::Unknown),
@@ -1479,15 +1571,38 @@ fn record_head(r: &crate::vmlist::Row) -> Vec<(&'static str, String)> {
             r.attention.clone().unwrap_or_else(|| "-".into()),
         ),
         (
-            "STALE RECORD",
+            "STALE_RECORD",
             if r.stale_record { "yes" } else { "no" }.into(),
         ),
     ]
 }
 
-/// With `--stale`, the IMAGE STALE line of a record whose freshness is never checked.
+/// ON_DISK, CREATED_BY and ENV use the table's values. Unregistered primaries also show
+/// the time since their last boot. Registered primaries include the boot date in LAST_BOOT.
+fn record_facts(r: &crate::vmlist::Row, at_rest: bool) -> Vec<(&'static str, String)> {
+    let dash = || "-".to_string();
+    let mut facts = vec![
+        (
+            "ON_DISK",
+            r.disk_bytes.map_or_else(dash, crate::usage::fmt_compact),
+        ),
+        (
+            "CREATED_BY",
+            r.created_by
+                .as_deref()
+                .map_or_else(dash, crate::devlist::short_creator),
+        ),
+        ("ENV", r.environment.clone().unwrap_or_else(dash)),
+    ];
+    if at_rest {
+        facts.push(("LAST_BOOT", r.last_boot_secs.map_or_else(dash, fmt_uptime)));
+    }
+    facts
+}
+
+/// With `--stale`, the STALE line of a record whose freshness is never checked.
 fn unknown_freshness(stale: bool) -> Option<(&'static str, String)> {
-    stale.then(|| ("IMAGE STALE", Freshness::Unknown.cell().to_string()))
+    stale.then(|| ("STALE", Freshness::Unknown.cell().to_string()))
 }
 
 /// For a primary without a registered run (stopped, never booted or starting), match
@@ -1502,15 +1617,16 @@ fn detail_unregistered(r: &crate::vmlist::Row, all: &[crate::vmlist::Row], stale
         })
         .collect();
     let mut lines = record_head(r);
+    lines.extend(record_facts(r, true));
     lines.extend([
         ("IMAGE", r.image.clone().unwrap_or_else(dash)),
         (
-            "PROJECT",
+            "WORKSPACE",
             r.project
                 .as_ref()
                 .map_or_else(dash, |p| p.display().to_string()),
         ),
-        ("STATE DIR", r.state_dir.display().to_string()),
+        ("STATE_DIR", r.state_dir.display().to_string()),
         ("MEM", r.mem.clone().unwrap_or_else(dash)),
     ]);
     lines.extend(unknown_freshness(stale));
@@ -1522,15 +1638,16 @@ fn detail_unregistered(r: &crate::vmlist::Row, all: &[crate::vmlist::Row], stale
 fn detail_service(r: &crate::vmlist::Row, stale: bool) -> String {
     let dash = || "-".to_string();
     let mut lines = record_head(r);
+    lines.extend(record_facts(r, false));
     lines.extend([
         (
-            "PROJECT",
+            "WORKSPACE",
             r.project
                 .as_ref()
                 .map_or_else(dash, |p| p.display().to_string()),
         ),
-        ("STATE DIR", r.state_dir.display().to_string()),
-        ("EXEC ADDRESS", r.exec_addr.clone().unwrap_or_else(dash)),
+        ("STATE_DIR", r.state_dir.display().to_string()),
+        ("EXEC_ADDRESS", r.exec_addr.clone().unwrap_or_else(dash)),
         ("IP", r.ip.clone().unwrap_or_else(dash)),
     ]);
     lines.extend(unknown_freshness(stale));
@@ -1538,8 +1655,8 @@ fn detail_service(r: &crate::vmlist::Row, stale: bool) -> String {
     layout(&lines)
 }
 
-/// Align values two spaces past the widest key, including continuation lines.
-fn layout(rows: &[(&str, String)]) -> String {
+/// Align `vk list --detail` values and continuation lines two spaces past the widest key.
+pub fn layout(rows: &[(&str, String)]) -> String {
     let width = rows
         .iter()
         .map(|(k, _)| k.chars().count())
@@ -1589,23 +1706,23 @@ fn detail(
         ("IMAGE", e.label.clone()),
         ("PID", e.pid.to_string()),
         (
-            "UPTIME",
+            "LAST_BOOT",
             format!("{} (since {date} {time} UTC)", uptime(e.created_secs)),
         ),
-        ("PROJECT", path(e.project_dir.as_deref())),
-        ("STATE DIR", e.state_dir.display().to_string()),
-        ("EXEC ADDRESS", e.exec_addr.clone()),
+        ("WORKSPACE", path(e.project_dir.as_deref())),
+        ("STATE_DIR", e.state_dir.display().to_string()),
+        ("EXEC_ADDRESS", e.exec_addr.clone()),
         ("SSH", opt(e.ssh_addr.clone())),
-        ("GUEST IP", opt(e.guest_ip.map(|ip| ip.to_string()))),
+        ("IP", opt(e.guest_ip.map(|ip| ip.to_string()))),
         ("VMM", vmm),
         ("CPUS", opt(e.cpus.map(|n| n.to_string()))),
         ("MEM", opt(e.mem.clone())),
-        ("MEM USED", opt(mem_used.map(crate::usage::fmt_bytes))),
+        ("MEM_USED", opt(mem_used.map(crate::usage::fmt_compact))),
         ("NESTED", yes_no(e.nested)),
-        ("ATOP LOG", path(e.atop_log.as_deref())),
+        ("ATOP_LOG", path(e.atop_log.as_deref())),
     ]);
     if stale {
-        rows.push(("IMAGE STALE", freshness.cell().to_string()));
+        rows.push(("STALE", freshness.cell().to_string()));
     }
     let services: Vec<[String; 4]> = e
         .services
@@ -3475,19 +3592,19 @@ mod tests {
 NAME          shop
 IMAGE         app
 PID           41877
-UPTIME        {up} (since 2025/09/04 08:00:00 UTC)
-PROJECT       /project
-STATE DIR     /state/app
-EXEC ADDRESS  vsock-auto:///tmp/x/vsock.sock:4444
+LAST_BOOT     {up} (since 2025/09/04 08:00:00 UTC)
+WORKSPACE     /project
+STATE_DIR     /state/app
+EXEC_ADDRESS  vsock-auto:///tmp/x/vsock.sock:4444
 SSH           127.0.0.1:2222
-GUEST IP      10.0.0.2
+IP            10.0.0.2
 VMM           libkrun (pid 4242)
 CPUS          4
 MEM           8G
-MEM USED      1.6 GiB
+MEM_USED      1.6G
 NESTED        yes
-ATOP LOG      /state/app/atop.log
-IMAGE STALE   yes
+ATOP_LOG      /state/app/atop.log
+STALE         yes
 SERVICES      db     running  10.0.0.3  vsock-auto:///state/app/svc-db/vsock.sock:4444
               redis  stopped  10.0.0.4  vsock-auto:///state/app/svc-redis/vsock.sock:4444
 PUBLISHED     pg  127.0.0.1:5432->127.0.0.1:5432@db  pid 4242
@@ -3518,24 +3635,24 @@ PUBLISHED     pg  127.0.0.1:5432->127.0.0.1:5432@db  pid 4242
 NAME          7
 IMAGE         devcontainer
 PID           7
-UPTIME        {up} (since 2025/09/04 08:00:00 UTC)
-PROJECT       -
-STATE DIR     /state/x
-EXEC ADDRESS  vsock-auto:///tmp/x/vsock.sock:4444
+LAST_BOOT     {up} (since 2025/09/04 08:00:00 UTC)
+WORKSPACE     -
+STATE_DIR     /state/x
+EXEC_ADDRESS  vsock-auto:///tmp/x/vsock.sock:4444
 SSH           -
-GUEST IP      -
+IP            -
 VMM           -
 CPUS          -
 MEM           -
-MEM USED      -
+MEM_USED      -
 NESTED        -
-ATOP LOG      -
+ATOP_LOG      -
 SERVICES      -
 PUBLISHED     -
 ",
             up = uptime(plain.created_secs)
         );
-        // Without --stale, omit IMAGE STALE.
+        // Without --stale, omit STALE.
         assert_eq!(
             detail(
                 &plain,
@@ -3585,14 +3702,16 @@ PUBLISHED     -
         assert!(
             text.starts_with(
                 "NAME          shop\nKIND          run\nSTATUS        stopping\n\
-                 ATTENTION     overdue\nSTALE RECORD  no\nIMAGE         app\n"
+                 ATTENTION     overdue\nSTALE_RECORD  no\nON_DISK       -\n\
+                 CREATED_BY    -\nENV           -\nIMAGE         app\n"
             ),
             "{text}"
         );
         assert!(
             text.contains(
                 "\n\nNAME          old\nKIND          run\nSTATUS        stopped\n\
-                 ATTENTION     -\nSTALE RECORD  yes\nIMAGE         -\n"
+                 ATTENTION     -\nSTALE_RECORD  yes\nON_DISK       -\nCREATED_BY    -\n\
+                 ENV           -\nLAST_BOOT     -\nIMAGE         -\n"
             ),
             "{text}"
         );
@@ -3601,7 +3720,7 @@ PUBLISHED     -
             service: Some("db".into()),
             ..Filter::default()
         };
-        let only_db: Vec<_> = rows.iter().filter(|r| filter.keeps(r)).cloned().collect();
+        let only_db: Vec<_> = filter.apply(rows.clone());
         let text = details(&only_db, &rows, &live, false);
         assert!(
             text.starts_with(
@@ -3639,6 +3758,109 @@ PUBLISHED     -
         crate::vmlist::rows_with(&[], &known, 100, |_| true)
     }
 
+    /// The dev identity supplies missing creator and boot time. The service inherits the
+    /// creator. Optional disk measurements cover each row's own state directory.
+    #[test]
+    fn a_dev_row_takes_its_creator_and_last_boot_from_its_identity() {
+        use crate::vmlist::Kind;
+        let dir = tmpdir("fill-creator");
+        let mut rows = same_named_stopped_runs();
+        rows.retain(|r| r.primary_dir == Path::new("/a/shop"));
+        assert_eq!(rows.len(), 2, "{rows:#?}");
+        for r in &mut rows {
+            r.kind = match r.parent {
+                None => Kind::Dev,
+                Some(_) => Kind::Service,
+            };
+            r.state_dir = match r.parent {
+                None => dir.clone(),
+                Some(_) => dir.join("svc-db"),
+            };
+            r.created_by = None;
+            r.last_boot_secs = None;
+        }
+        std::fs::create_dir_all(dir.join("svc-db")).unwrap();
+        std::fs::write(dir.join("svc-db/data"), vec![7u8; 64 * 1024]).unwrap();
+        let booted = unix_now().saturating_sub(90);
+        std::fs::write(
+            dir.join("dev.json"),
+            serde_json::json!({
+                "digest": "d",
+                "booted_secs": booted,
+                "created_by": "vk 0.1.0 (abc)",
+                "manifest": {},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fill_disk_and_creator(&mut rows, false);
+        let [primary, service] = rows.as_slice() else {
+            panic!("{rows:#?}");
+        };
+        assert_eq!(primary.created_by.as_deref(), Some("vk 0.1.0 (abc)"));
+        assert!(
+            (90..120).contains(&primary.last_boot_secs.unwrap()),
+            "{primary:#?}"
+        );
+        assert_eq!(service.created_by, primary.created_by);
+        assert_eq!(service.last_boot_secs, None);
+        // Its primary filtered out, a service still reads who created it.
+        let mut alone = vec![service.clone()];
+        alone[0].created_by = None;
+        alone[0].primary_dir = dir.clone();
+        fill_disk_and_creator(&mut alone, false);
+        assert_eq!(alone[0].created_by.as_deref(), Some("vk 0.1.0 (abc)"));
+        assert!(rows.iter().all(|r| r.disk_bytes.is_none()));
+        fill_disk_and_creator(&mut rows, true);
+        let svc = rows[1].disk_bytes.unwrap();
+        assert!(svc >= 64 * 1024, "{svc}");
+        assert!(rows[0].disk_bytes.unwrap() >= svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A service inherits its creator and matches directory filters by its primary's state
+    /// directory, even when two primaries share a name.
+    #[test]
+    fn a_service_goes_with_its_own_primary_not_a_namesake() {
+        use crate::vmlist::{Filter, Word};
+        let all = same_named_stopped_runs();
+        let names = |rows: &[crate::vmlist::Row]| {
+            rows.iter()
+                .map(|r| format!("{} {}", r.name, r.primary_dir.display()))
+                .collect::<Vec<_>>()
+        };
+        for at in ["/a/shop", "/b/shop"] {
+            let only = Filter {
+                words: vec![Word::Dir {
+                    dir: PathBuf::from(at),
+                    below: false,
+                }],
+                ..Filter::default()
+            };
+            let kept = only.apply(all.clone());
+            assert!(
+                kept.iter().all(|r| r.primary_dir == Path::new(at)),
+                "{:?}",
+                names(&kept)
+            );
+            assert_eq!(kept.len(), 2, "{:?}", names(&kept));
+        }
+        let mut rows = all.clone();
+        for r in &mut rows {
+            r.created_by = None;
+        }
+        let a = rows
+            .iter_mut()
+            .find(|r| r.parent.is_none() && r.primary_dir == Path::new("/a/shop"))
+            .unwrap();
+        a.created_by = Some("vk 0.1.0 (abc)".into());
+        fill_disk_and_creator(&mut rows, false);
+        for r in rows.iter().filter(|r| r.parent.is_some()) {
+            let want = (r.primary_dir == Path::new("/a/shop")).then_some("vk 0.1.0 (abc)");
+            assert_eq!(r.created_by.as_deref(), want, "{}", r.name);
+        }
+    }
+
     #[test]
     fn a_stopped_primarys_record_lists_its_own_services_whatever_the_filter() {
         use crate::vmlist::{Filter, Kind};
@@ -3646,12 +3868,12 @@ PUBLISHED     -
         let text = details(&all, &all, &[], false);
         let records: Vec<&str> = text.split("\n\n").collect();
         assert_eq!(records.len(), 2, "{text}");
-        assert!(records[0].contains("\nSTATE DIR     /a/shop\n"), "{text}");
+        assert!(records[0].contains("\nSTATE_DIR     /a/shop\n"), "{text}");
         assert!(
             records[0].ends_with("\nSERVICES      db  stopped"),
             "{text}"
         );
-        assert!(records[1].contains("\nSTATE DIR     /b/shop\n"), "{text}");
+        assert!(records[1].contains("\nSTATE_DIR     /b/shop\n"), "{text}");
         assert!(
             records[1].ends_with("\nSERVICES      cache  stopped\n"),
             "{text}"
@@ -3661,7 +3883,7 @@ PUBLISHED     -
             kind: Some(Kind::Run),
             ..Filter::default()
         };
-        let runs: Vec<_> = all.iter().filter(|r| filter.keeps(r)).cloned().collect();
+        let runs: Vec<_> = filter.apply(all.clone());
         assert_eq!(runs.len(), 2);
         assert_eq!(details(&runs, &all, &[], false), text);
         // A service whose primary is not listed keeps its record, even beside another
@@ -3684,9 +3906,9 @@ PUBLISHED     -
         };
         for rows in [pick("shop"), pick("shop/db")] {
             let text = details(&rows, &all, &[], true);
-            assert!(text.contains("\nIMAGE STALE   -\n"), "{text}");
+            assert!(text.contains("\nSTALE         -\n"), "{text}");
             let text = details(&rows, &all, &[], false);
-            assert!(!text.contains("IMAGE STALE"), "{text}");
+            assert!(!text.contains("\nSTALE "), "{text}");
         }
     }
 
@@ -3707,7 +3929,7 @@ PUBLISHED     -
         );
         assert!(text.contains("\nVMM           libkrun\n"), "{text}");
         assert!(text.contains("\nNESTED        no\n"), "{text}");
-        assert!(text.contains("\nIMAGE STALE   no\n"), "{text}");
+        assert!(text.contains("\nSTALE         no\n"), "{text}");
     }
 
     #[test]
@@ -3730,7 +3952,7 @@ PUBLISHED     -
         );
         // Asked for but not determinable prints `-`, in the cell a fresh or stale answer
         // would fill.
-        assert!(text.contains("\nIMAGE STALE   -\n"), "{text}");
+        assert!(text.contains("\nSTALE         -\n"), "{text}");
     }
 
     #[test]
@@ -4034,20 +4256,6 @@ PUBLISHED     -
         assert_eq!(mem_cell(Some(1024), None), "1K/-");
         // Neither: one dash, not "-/-", which reads as two known-absent facts.
         assert_eq!(mem_cell(None, None), "-");
-    }
-
-    #[test]
-    fn compact_bytes_keeps_a_table_cell_narrow_without_lying_at_a_boundary() {
-        assert_eq!(compact_bytes(0), "0B");
-        assert_eq!(compact_bytes(1023), "1023B");
-        assert_eq!(compact_bytes(1024), "1K");
-        assert_eq!(compact_bytes(1024 * 1024), "1M");
-        assert_eq!(compact_bytes(1024 * 1024 * 1024), "1.0G");
-        assert_eq!(compact_bytes(1_717_986_918), "1.6G");
-        // Round into the larger unit instead of printing "1024M" or "1024K" by branching
-        // on the rounded figure, as `usage::fmt_bytes` does.
-        assert_eq!(compact_bytes(1024 * 1024 * 1024 - 1), "1.0G");
-        assert_eq!(compact_bytes(1024 * 1024 - 1), "1M");
     }
 
     #[test]
@@ -4671,7 +4879,7 @@ PUBLISHED     -
 
         fn list(target: Option<&OsStr>, filter: Filter, fields: &[&str], json: bool) -> String {
             list_report(ListOpts {
-                target: target.map(OsStr::to_os_string),
+                words: target.map(OsStr::to_os_string).into_iter().collect(),
                 fields: fields.iter().map(|f| f.to_string()).collect(),
                 json,
                 filter,
@@ -4682,14 +4890,14 @@ PUBLISHED     -
 
         fn stopped_only() -> Filter {
             Filter {
-                stopped: true,
+                states: crate::vmlist::State::STOPPED.to_vec(),
                 ..Filter::default()
             }
         }
 
         fn detail(target: &OsStr) -> String {
             list_report(ListOpts {
-                target: Some(target.to_os_string()),
+                words: vec![target.to_os_string()],
                 detail: true,
                 ..ListOpts::default()
             })
@@ -4713,7 +4921,7 @@ PUBLISHED     -
                 .split_whitespace()
                 .take(2)
                 .collect();
-            assert_eq!(head, ["NAME", "KIND"], "{table}");
+            assert_eq!(head, ["NAME", "STATUS"], "{table}");
             let record = detail(app);
             assert!(record.starts_with("NAME          app\n"), "{record}");
             assert!(record.contains("\nSTATUS        running\n"), "{record}");
@@ -4798,8 +5006,33 @@ PUBLISHED     -
             );
             let err = report(&["stale"], false).unwrap_err().to_string();
             assert!(err.contains("pass --stale"), "{err}");
+            // Unmeasured disk usage, an unrecorded creator and a missing boot time read as null.
+            let optional = report(
+                &["name", "disk_bytes", "created_by", "last_boot_secs"],
+                false,
+            )
+            .unwrap();
+            assert_eq!(optional.lines().count(), 3, "{optional}");
+            assert!(
+                optional.lines().all(|l| l.split('\t').count() == 4),
+                "{optional}"
+            );
+            assert!(optional.contains("\tnull"), "{optional}");
+            // With `-r`, an explicit workspace takes precedence over the current directory.
+            let below = list_report(ListOpts {
+                fields: vec!["name".into()],
+                recursive: true,
+                filter: Filter {
+                    workspace: Some(canonical(homes.dir())),
+                    below: true,
+                    ..Filter::default()
+                },
+                ..ListOpts::default()
+            })
+            .unwrap();
+            assert_eq!(below, "app\napp/db\nold\n");
             let running = Filter {
-                running: true,
+                states: crate::vmlist::State::ACTIVE.to_vec(),
                 ..Filter::default()
             };
             assert_eq!(list(None, running, &["name"], false), "app\n");
@@ -4808,6 +5041,25 @@ PUBLISHED     -
                 ..Filter::default()
             };
             assert_eq!(list(None, services, &["status"], false), "-\n");
+            // `vk dev list --detail` selects a service by its primary's directory and the service
+            // name, which can repeat in other VMs.
+            let record = list_report(ListOpts {
+                words: vec![app.clone().into_os_string()],
+                detail: true,
+                filter: Filter {
+                    kind: Some(Kind::Service),
+                    services: vec!["db".into()],
+                    ..Filter::default()
+                },
+                ..ListOpts::default()
+            })
+            .unwrap();
+            assert!(record.starts_with("NAME"), "{record}");
+            assert!(
+                record.lines().next().unwrap().ends_with(" app/db"),
+                "{record}"
+            );
+            assert_eq!(record.matches("\nKIND").count(), 1, "{record}");
         }
 
         // A directory-name alias selects the service under its primary's displayed name.
@@ -4902,7 +5154,7 @@ PUBLISHED     -
             assert_eq!(recipe.build_contexts, [("extra".to_string(), odd.clone())]);
             assert_eq!(recipe.root_ext4, odd.join("root.ext4"));
             let running = Filter {
-                running: true,
+                states: crate::vmlist::State::ACTIVE.to_vec(),
                 ..Filter::default()
             };
             assert_eq!(list(None, running, &["name"], false), "odd\n");
@@ -4923,7 +5175,7 @@ PUBLISHED     -
             assert!(idx.provisional().claim_exact(&dir, "boot").unwrap());
             crate::vmstate::starting(&dir);
             let running = Filter {
-                running: true,
+                states: crate::vmlist::State::ACTIVE.to_vec(),
                 ..Filter::default()
             };
             let fields = ["name", "status", "attention"];

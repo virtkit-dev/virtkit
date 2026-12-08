@@ -762,6 +762,9 @@ once their file or directory modification time is at least 10 minutes old.
 vk dev list                         # this workspace's environments
 vk dev list --all                   # host-wide state, from anywhere
 vk dev list --json
+vk dev list runner 'ad-*'           # match environment or service names and globs
+vk dev list --all 'app-wt*'         # match across workspaces (--name and --glob select environments)
+vk dev list --active                # running, starting or stopping (also --running, --stopped, --state=...)
 vk dev gc --all-stale
 vk dev gc ENVIRONMENT_NAME --yes
 vk dev gc
@@ -1172,6 +1175,7 @@ Use `vk dev COMMAND --help` for individual options.
 | `stop [NAME…]`, `down` | Stop the environment and publishers, or named services or environments of this workspace; `--timeout SECONDS`. |
 | `storage list`, `storage reset NAME` | Inspect storage or destroy a durable item's data. |
 | `prune [NAME]` | Remove local boot images or select `--storage` / `--all`; `--dry-run`, `--yes`. `NAME` selects a stopped environment in this workspace. Use `vk reset NAME` for a stopped dev environment with a valid identity and no run recipe in any workspace. |
-| `list` | List this workspace's environments and secondary compose services. Use `--all` for host-wide state, `--wide` for full paths, `--no-sizes` to skip disk usage, or `--json`. |
-| `gc [NAME…]` | Remove stopped state of this workspace's environments. With no names, remove this workspace's environment. `--all-stale` (host-wide, no names) and `--yes`. For a stopped environment with a valid recorded identity and no run recipe, [`vk delete NAME`](../README.md#manage-vms) also removes its state, from any workspace. |
+| `list`, `ls` | List this workspace's environments and secondary compose services. The default columns are NAME, STATUS, PID, MEM, ON_DISK and CREATED_BY, plus FLAGS when a row is flagged. Use `--columns` to select columns, `+workspace,+last_boot` to append them, or `all` to show every column. `--detail` shows a record per environment, or per service when its environment row is hidden, in the same format as `vk list --detail`. Use `--all` for host-wide state, `--wide` for full paths in WORKSPACE, `--no-sizes` to skip disk usage, or `--json` for JSON. |
+| `delete [NAME…]`, `rm`, `remove` | Delete the current environment or named environments and services in this workspace. Like `vk delete`, it previews the deletion and asks for confirmation. Use `-y` to confirm or `-n` to preview only. `-f` stops a running environment before deleting it and implies `-y`. Stop the environment before deleting an individual service. |
+| `gc [NAME…]` | Remove stopped state of this workspace's environments. With no names, remove this workspace's environment. `--all-stale` (host-wide, no names) and `--yes`. From any workspace, [`vk delete NAME`](../README.md#manage-vms) removes a stopped environment's directory if it is directly under the dev state base and contains no run recipe. |
 | `schema` | Print the configuration JSON Schema. |

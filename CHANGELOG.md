@@ -6,6 +6,16 @@ All notable changes to virtkit will be documented in this file.
 
 ### Added
 
+- **`vk dev ls`** is an alias for `vk dev list`.
+- **Both listings accept names and globs.** `vk list app virtkit` selects either name.
+  Use `'app*'` for a glob or specify `--name` and `--glob` explicitly. On `vk dev list`,
+  those flags select environments. Positional names and globs can also select workspace
+  services. `--service a,b` selects those service rows and requires workspace scope on
+  `vk dev list`. `vk list --workspace DIR` selects a project, including descendants with `-r`.
+- `--state` (alias `--status`) narrows either listing to `running`, `stopped`, `never-booted`,
+  `starting` or `stopping`. `vk dev list` also accepts `not-built`. `--running` selects
+  running VMs, `--stopped` includes never-booted state, and `--active` includes VMs that
+  are running, starting or stopping.
 - **`vk dev delete`** (aliases `rm`, `remove`) deletes the current environment by default.
   Name environments or compose services to select other targets in the workspace.
   Like `vk delete`, it previews the deletion and asks for confirmation unless given
@@ -13,10 +23,29 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
-- **`vk delete` estimates freed disk space** from the space the deleted
+- **`vk delete` and `vk dev gc` estimate freed disk space** from the space the deleted
   files occupied on disk. Holes in sparse images count as zero.
 - **`vk delete` previews a dev environment's disk usage** by category, including persistent
   storage, boot images and unfinished builds.
+- **`vk list` shows PID, uptime, memory and image for running compose services.** These
+  fields previously showed `-`. Restart VMs launched by older versions of `vk` to see them.
+- `vk list`, `vk dev list`, `vk dev storage list` and `vk dev gc` show sizes in the same
+  compact format as `vk delete` (`10.5G`, `780M`, `64K`). This replaces forms such as `10.5 GiB`.
+- **`vk dev list` shows `starting` and `stopping` in the table and JSON**, as `vk list`
+  does. Previously it reported `running`, `stopped` or `never-booted` during transitions.
+- **`vk list --running` selects rows with STATUS `running`.** Use `--active` for the
+  previous behavior, which also includes starting and stopping VMs.
+- **Both listings default to NAME, STATUS, PID, MEM, ON_DISK and CREATED_BY.** `vk list`
+  adds WORKSPACE (formerly PROJECT). `vk dev list` adds FLAGS when a row is flagged.
+  `--columns` selects columns in order, `+COL` adds a column, and `all` selects every
+  available column. `vk list --published` adds the host ports.
+- ON_DISK reports allocated space, including for sparse images.
+  LAST_BOOT replaces UPTIME and also shows when a stopped VM last booted, if known.
+  CREATED_BY identifies the `vk` that started the run.
+- `vk list --detail` and `vk dev list --detail` use the same record format, with labels
+  such as STATE_DIR, EXEC_ADDRESS, IP and MEM_USED. Records for existing VMs include
+  ON_DISK, CREATED_BY and ENV. Primary records also include LAST_BOOT. An environment
+  declared but never built shows only its declaration details.
 
 ### Fixed
 

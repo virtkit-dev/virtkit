@@ -39,8 +39,7 @@ pub const STOPPED: &str = "stopped";
 /// Dev state with no recorded boot, including an interrupted first boot or a throwaway task.
 pub const NEVER_BOOTED: &str = "never booted";
 
-/// `--stopped` includes environments that never booted. Neither status filter includes
-/// a service with unknown state (`-`); `--running` includes a VM on its way up or down.
+/// Whether a row's status is at rest: stopped, or state that never booted.
 fn at_rest(status: &str) -> bool {
     status == STOPPED || status == NEVER_BOOTED
 }
@@ -68,6 +67,16 @@ pub struct Row {
     pub mem_used_bytes: Option<u64>,
     /// the memory size it booted with
     pub mem: Option<String>,
+    /// Allocated bytes under this row's state directory. A primary includes its services'
+    /// directories. A service counts its own. Omitted with `--no-sizes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
+    /// the `vk` that created it, as `vk --version` prints it; a service's is its primary's
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    /// how long ago it last booted: its uptime while it runs
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_boot_secs: Option<u64>,
     /// what it boots: the image, the compose primary or the Dockerfile
     pub image: Option<String>,
     /// The dev workspace or run project directory.
@@ -107,12 +116,6 @@ fn status_cell(r: &Row) -> String {
         cell.push('*');
     }
     cell
-}
-
-/// Whether a VM with this status is on its way up or down: `--running` keeps it.
-fn on_its_way(status: &str) -> bool {
-    use crate::vmstate::State;
-    status == State::Starting.label() || status == State::Stopping.label()
 }
 
 /// A running primary and its current measurements.
@@ -190,6 +193,9 @@ pub fn rows_with(
             primary_dir: e.state_dir.clone(),
             pid: Some(e.pid),
             uptime_secs: Some(now.saturating_sub(e.created_secs)),
+            disk_bytes: None,
+            created_by: e.created_by.clone(),
+            last_boot_secs: Some(now.saturating_sub(e.created_secs)),
             mem_used_bytes: l.mem_used,
             mem: e.mem.clone(),
             image: Some(e.label.clone()),
@@ -214,17 +220,26 @@ pub fn rows_with(
             if !unit.is_some_and(|u| u.state != STOPPED) && !booted(&dir) {
                 continue;
             }
+            // Older managers omit the service VMM's pid.
+            let pid = unit.and_then(|u| u.pid);
+            let ours = pid.and_then(|p| i32::try_from(p).ok());
+            let age = ours
+                .and_then(crate::usage::proc_age)
+                .map(|age| age.as_secs());
             out.push(Row {
                 name: format!("{name}/{}", s.name),
                 kind: Kind::Service,
                 status: unit.map_or_else(|| "-".into(), |u| u.state.clone()),
                 parent: Some(name.clone()),
                 primary_dir: e.state_dir.clone(),
-                pid: None,
-                uptime_secs: None,
-                mem_used_bytes: None,
-                mem: None,
-                image: None,
+                pid,
+                uptime_secs: age,
+                disk_bytes: None,
+                created_by: e.created_by.clone(),
+                last_boot_secs: age,
+                mem_used_bytes: ours.and_then(crate::usage::tree_resident),
+                mem: unit.and_then(|u| u.mem.clone()),
+                image: unit.and_then(|u| u.image.clone()),
                 project: e.project_dir.clone(),
                 environment: l.environment.clone(),
                 state_dir: dir,
@@ -252,6 +267,9 @@ pub fn rows_with(
             primary_dir: k.dir.clone(),
             pid: None,
             uptime_secs: None,
+            disk_bytes: None,
+            created_by: last.and_then(|e| e.created_by.clone()),
+            last_boot_secs: last.map(|e| now.saturating_sub(e.created_secs)),
             mem_used_bytes: None,
             mem: last.and_then(|e| e.mem.clone()),
             image: last.map(|e| e.label.clone()),
@@ -279,6 +297,9 @@ pub fn rows_with(
                 primary_dir: k.dir.clone(),
                 pid: None,
                 uptime_secs: None,
+                disk_bytes: None,
+                created_by: last.and_then(|e| e.created_by.clone()),
+                last_boot_secs: None,
                 mem_used_bytes: None,
                 mem: None,
                 image: None,
@@ -335,27 +356,166 @@ fn published_text((e, liveness): &Published) -> String {
     cell
 }
 
+/// A state accepted by `vk list --state`. The `never-booted` value matches the JSON status
+/// `never booted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum State {
+    /// up
+    Running,
+    /// the VM is down
+    Stopped,
+    /// a dev environment's state that recorded no boot
+    NeverBooted,
+    /// its run holds it, no VM up yet
+    Starting,
+    /// asked to stop, not gone yet
+    Stopping,
+}
+
+impl State {
+    /// The row status this state is.
+    fn status(self) -> &'static str {
+        match self {
+            State::Running => "running",
+            State::Stopped => STOPPED,
+            State::NeverBooted => NEVER_BOOTED,
+            State::Starting => crate::vmstate::State::Starting.label(),
+            State::Stopping => crate::vmstate::State::Stopping.label(),
+        }
+    }
+
+    /// What `--running` stands for.
+    pub const RUNNING: &[State] = &[State::Running];
+    /// What `--stopped` stands for: every state with no VM up or on its way.
+    pub const STOPPED: &[State] = &[State::Stopped, State::NeverBooted];
+    /// States that `--active` treats as live.
+    pub const ACTIVE: &[State] = &[State::Running, State::Starting, State::Stopping];
+}
+
+/// One word naming VMs to list: a name or a glob, a directory, or a pid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Word {
+    /// a VM's name or a row's (`NAME/SERVICE`), or a glob over them
+    Pattern(crate::namematch::Pattern),
+    /// a VM's state dir or project directory (canonical), or with `below` any project under it
+    Dir { dir: PathBuf, below: bool },
+    /// a running VM's pid; with a service, that one of its services
+    Pid(u32, Option<String>),
+}
+
+impl Word {
+    /// Whether this word names the row `r`, whose VM's own row is `vm` (`r` itself for a VM).
+    fn names(&self, r: &Row, vm: &Row) -> bool {
+        match self {
+            Word::Pattern(p) => p.matches(&r.name) || p.matches(&vm.name) || dir_alias(p, r, vm),
+            Word::Dir { dir, below } => {
+                crate::vms::canonical(&vm.state_dir) == *dir
+                    || vm
+                        .project
+                        .as_deref()
+                        .map(crate::vms::canonical)
+                        .is_some_and(|p| p == *dir || (*below && p.starts_with(dir)))
+            }
+            Word::Pid(pid, service) => {
+                vm.pid == Some(*pid)
+                    && service.as_ref().is_none_or(|s| {
+                        r.parent.is_some() && r.name.rsplit_once('/').is_some_and(|(_, n)| n == s)
+                    })
+            }
+        }
+    }
+}
+
+/// Accept the same exact state directory aliases as other VM commands, including services
+/// (`shop-3f9c0d1e2a4b5c6d`, `shop-3f9c0d1e2a4b5c6d/db`). Matching aliases with globs
+/// would let `shop-*` select `shop` by its digest suffix.
+fn dir_alias(p: &crate::namematch::Pattern, r: &Row, vm: &Row) -> bool {
+    let crate::namematch::Pattern::Name(n) = p else {
+        return false;
+    };
+    let Some(dir) = vm.state_dir.file_name().and_then(|d| d.to_str()) else {
+        return false;
+    };
+    match service_of(r) {
+        None => n == dir,
+        Some(service) => n == dir || *n == format!("{dir}/{service}"),
+    }
+}
+
+/// Match any positional argument, `--name` or `--glob`. Other criteria narrow the selection.
+/// Within each criterion, any matching value qualifies.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Filter {
-    pub running: bool,
-    pub stopped: bool,
+    /// only the rows these name, any of them (none: every row)
+    pub words: Vec<Word>,
+    /// only the rows in one of these states
+    pub states: Vec<State>,
     pub kind: Option<Kind>,
     /// only the compose service of this name, of whichever VM the REF selected
     pub service: Option<String>,
     /// only rows with an attention message or stale records
     pub problems: bool,
+    /// only the rows of compose services with one of these names
+    pub services: Vec<String>,
+    /// only the rows whose project is this directory (canonical) — or below it, with `below`
+    pub workspace: Option<PathBuf>,
+    pub below: bool,
 }
 
 impl Filter {
-    pub fn keeps(&self, r: &Row) -> bool {
-        (!self.running || r.status == RUNNING || on_its_way(&r.status))
-            && (!self.stopped || at_rest(&r.status))
+    /// Distinguish an empty filtered listing from a host with no VMs.
+    pub fn narrows(&self) -> bool {
+        !self.words.is_empty()
+            || !self.states.is_empty()
+            || self.kind.is_some()
+            || self.problems
+            || self.service.is_some()
+            || !self.services.is_empty()
+            || self.workspace.is_some()
+    }
+
+    /// Pair each service with its primary by state directory. Different VMs can share a name.
+    pub fn apply(&self, rows: Vec<Row>) -> Vec<Row> {
+        let keep: Vec<bool> = rows
+            .iter()
+            .map(|r| {
+                let vm = r
+                    .parent
+                    .as_ref()
+                    .and_then(|_| {
+                        rows.iter()
+                            .find(|v| v.parent.is_none() && v.primary_dir == r.primary_dir)
+                    })
+                    .unwrap_or(r);
+                self.keeps(r, vm)
+            })
+            .collect();
+        rows.into_iter()
+            .zip(keep)
+            .filter_map(|(r, k)| k.then_some(r))
+            .collect()
+    }
+
+    fn keeps(&self, r: &Row, vm: &Row) -> bool {
+        (self.words.is_empty() || self.words.iter().any(|w| w.names(r, vm)))
+            && (self.states.is_empty() || self.states.iter().any(|s| s.status() == r.status))
             && self.kind.is_none_or(|k| k == r.kind)
             && self
                 .service
                 .as_ref()
                 .is_none_or(|s| service_of(r) == Some(s.as_str()))
             && (!self.problems || r.attention.is_some() || r.stale_record)
+            && (self.services.is_empty()
+                || r.kind == Kind::Service
+                    && r.name
+                        .rsplit_once('/')
+                        .is_some_and(|(_, s)| self.services.iter().any(|w| w == s)))
+            && self.workspace.as_ref().is_none_or(|w| {
+                r.project
+                    .as_deref()
+                    .map(crate::vms::canonical)
+                    .is_some_and(|p| p == *w || (self.below && p.starts_with(w)))
+            })
     }
 }
 
@@ -364,51 +524,84 @@ fn service_of(r: &Row) -> Option<&str> {
     r.name.strip_prefix(r.parent.as_deref()?)?.strip_prefix('/')
 }
 
-/// Render the table. Only the narrow PROJECT column abbreviates `home` to `~`.
-pub fn render(rows: &[Row], home: Option<&Path>, wide: bool, stale: bool) -> String {
-    let dash = || "-".to_string();
-    let mut headers = vec![
-        "NAME", "KIND", "STATUS", "PID", "UPTIME", "MEM", "IMAGE", "PROJECT",
+/// Columns in `--columns all` order. Only `--stale` makes STALE available.
+pub fn offer(stale: bool) -> Vec<crate::columns::Col> {
+    use crate::columns::Col::*;
+    let mut cols = vec![
+        Name,
+        Status,
+        Pid,
+        Mem,
+        OnDisk,
+        CreatedBy,
+        Workspace,
+        LastBoot,
+        Kind,
+        Env,
+        Image,
+        Ip,
+        Published,
+        ExecAddress,
     ];
-    if wide {
-        headers.push("EXEC ADDRESS");
-    }
-    headers.push("PUBLISHED");
     if stale {
-        headers.push("STALE");
+        cols.push(Stale);
     }
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| {
-            let mut row = vec![
-                r.name.clone(),
-                r.kind.label().to_string(),
-                status_cell(r),
-                r.pid.map_or_else(dash, |p| p.to_string()),
-                r.uptime_secs.map_or_else(dash, crate::vms::fmt_uptime),
-                match r.parent.is_some() || at_rest(&r.status) {
-                    true => dash(),
-                    false => crate::vms::mem_cell(r.mem_used_bytes, r.mem.as_deref()),
-                },
-                r.image.clone().unwrap_or_else(dash),
-                crate::vms::project_cell(r.project.as_deref(), home, wide),
-            ];
-            if wide {
-                row.push(r.exec_addr.clone().unwrap_or_else(dash));
-            }
-            row.push(match r.published.is_empty() {
+    cols
+}
+
+/// What `vk list` shows by default: the columns both listings share, then WORKSPACE.
+pub fn defaults() -> Vec<crate::columns::Col> {
+    let mut cols = crate::columns::DEFAULTS.to_vec();
+    cols.push(crate::columns::Col::Workspace);
+    cols
+}
+
+/// Render the table's `cols`. Only the narrow WORKSPACE column abbreviates `home` to `~`.
+pub fn render(
+    rows: &[Row],
+    home: Option<&Path>,
+    wide: bool,
+    cols: &[crate::columns::Col],
+) -> String {
+    use crate::columns::Col;
+    let dash = || "-".to_string();
+    let headers: Vec<&str> = cols.iter().map(|c| c.title()).collect();
+    let cell = |r: &Row, col: Col| -> String {
+        match col {
+            Col::Name => r.name.clone(),
+            Col::Status => status_cell(r),
+            Col::Pid => r.pid.map_or_else(dash, |p| p.to_string()),
+            Col::Mem => match at_rest(&r.status) {
+                true => dash(),
+                false => crate::vms::mem_cell(r.mem_used_bytes, r.mem.as_deref()),
+            },
+            Col::OnDisk => r.disk_bytes.map_or_else(dash, crate::usage::fmt_compact),
+            Col::CreatedBy => r
+                .created_by
+                .as_deref()
+                .map_or_else(dash, crate::devlist::short_creator),
+            Col::Workspace => crate::vms::project_cell(r.project.as_deref(), home, wide),
+            Col::LastBoot => r.last_boot_secs.map_or_else(dash, crate::vms::fmt_uptime),
+            Col::Kind => r.kind.label().to_string(),
+            Col::Env => r.environment.clone().unwrap_or_else(dash),
+            Col::Image => r.image.clone().unwrap_or_else(dash),
+            Col::Ip => r.ip.clone().unwrap_or_else(dash),
+            Col::Published => match r.published.is_empty() {
                 true => dash(),
                 false => r.published.join(", "),
-            });
-            if stale {
-                row.push(match r.stale {
-                    Some(Some(true)) => "yes".into(),
-                    Some(Some(false)) => "no".into(),
-                    _ => dash(),
-                });
-            }
-            row
-        })
+            },
+            Col::ExecAddress => r.exec_addr.clone().unwrap_or_else(dash),
+            Col::Stale => match r.stale {
+                Some(Some(true)) => "yes".into(),
+                Some(Some(false)) => "no".into(),
+                _ => dash(),
+            },
+            Col::Flags => dash(),
+        }
+    };
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| cols.iter().map(|&c| cell(r, c)).collect())
         .collect();
     crate::devlist::table(&headers, &cells)
 }
@@ -465,6 +658,41 @@ mod tests {
 
     fn names(rows: &[Row]) -> Vec<&str> {
         rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_running_service_shows_its_vmm_memory_and_image() {
+        let app = entry("/s/app", "/w/app", 10, &["runner", "db"]);
+        // A live process stands in for the runner's VMM.
+        let runner = UnitStatus {
+            pid: Some(std::process::id()),
+            mem: Some("2G".into()),
+            image: Some("gitlab/gitlab-runner:v17".into()),
+            ..unit("runner", "running")
+        };
+        let rows = rows(
+            &[live(
+                &app,
+                "app",
+                Kind::Dev,
+                vec![runner, unit("db", "running")],
+            )],
+            &[],
+            160,
+        );
+        let by = |n: &str| rows.iter().find(|r| r.name == n).unwrap();
+        let r = by("app/runner");
+        assert_eq!(r.pid, Some(std::process::id()));
+        assert!(r.uptime_secs.is_some());
+        assert!(r.mem_used_bytes.is_some_and(|b| b > 0));
+        assert_eq!(r.mem.as_deref(), Some("2G"));
+        assert_eq!(r.image.as_deref(), Some("gitlab/gitlab-runner:v17"));
+        // Older managers omit the service's pid, memory and image.
+        let db = by("app/db");
+        assert_eq!(
+            (db.pid, db.mem_used_bytes, &db.mem, &db.image),
+            (None, None, &None, &None)
+        );
     }
 
     #[test]
@@ -592,26 +820,24 @@ mod tests {
         assert_eq!(status("coming"), "starting");
         assert_eq!(status("task-1a2b"), NEVER_BOOTED);
         let keep = |f: Filter| {
-            let mut kept: Vec<&str> = rows
-                .iter()
-                .filter(|r| f.keeps(r))
-                .map(|r| r.name.as_str())
-                .collect();
+            let mut kept: Vec<String> = f.apply(rows.clone()).into_iter().map(|r| r.name).collect();
             kept.sort_unstable();
             kept
         };
-        let (running, stopped) = (
-            Filter {
-                running: true,
-                ..Filter::default()
-            },
-            Filter {
-                stopped: true,
-                ..Filter::default()
-            },
+        let states = |states: &[State]| Filter {
+            states: states.to_vec(),
+            ..Filter::default()
+        };
+        // Transitional rows match neither `--running` nor `--stopped`.
+        assert!(keep(states(State::RUNNING)).is_empty());
+        assert_eq!(keep(states(&[State::Stopping])), ["app", "hung"]);
+        assert_eq!(keep(states(State::STOPPED)), ["task-1a2b"]);
+        assert_eq!(keep(states(&[State::NeverBooted])), ["task-1a2b"]);
+        assert_eq!(
+            keep(states(&[State::Running, State::Starting, State::Stopping])),
+            ["app", "coming", "hung"]
         );
-        assert_eq!(keep(running), ["app", "coming", "hung"]);
-        assert_eq!(keep(stopped), ["task-1a2b"]);
+        // `--problems` keeps what needs attention and what came from stale records.
         assert_eq!(status("hung"), "stopping");
         let problems = Filter {
             problems: true,
@@ -619,8 +845,8 @@ mod tests {
         };
         assert_eq!(keep(problems), ["hung", "task-1a2b"]);
         // Markers decorate table cells. JSON retains the status, including `never booted`.
-        let table = render(&rows, None, false, false);
-        assert!(table.contains("task-1a2b  dev   never booted*"), "{table}");
+        let table = render(&rows, None, false, &defaults());
+        assert!(table.contains("task-1a2b  never booted*"), "{table}");
         assert!(table.contains("stopping!"), "{table}");
         let json = serde_json::to_string(&rows).unwrap();
         assert!(json.contains("\"status\":\"never booted\""), "{json}");
@@ -673,25 +899,46 @@ mod tests {
             "-"
         );
         let keep = |f: Filter| {
-            rows.iter()
-                .filter(|r| f.keeps(r))
-                .map(|r| r.name.clone())
+            f.apply(rows.clone())
+                .into_iter()
+                .map(|r| r.name)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             keep(Filter {
-                running: true,
+                states: State::RUNNING.to_vec(),
                 ..Filter::default()
             }),
             ["app", "app/web", "other"]
         );
         assert_eq!(
             keep(Filter {
-                stopped: true,
+                states: State::STOPPED.to_vec(),
                 ..Filter::default()
             }),
             ["app/db"]
         );
+        // `--service` keeps those services' rows alone, any of the names given.
+        assert_eq!(
+            keep(Filter {
+                services: vec!["web".into(), "cache".into()],
+                ..Filter::default()
+            }),
+            ["app/web"]
+        );
+        // `--workspace` keeps the rows of that project, below it too with `-r`.
+        let workspace = |dir: &str, below: bool| Filter {
+            workspace: Some(dir.into()),
+            below,
+            ..Filter::default()
+        };
+        // `other` shares `app`'s project.
+        assert_eq!(
+            keep(workspace("/w/app", false)),
+            ["app", "app/db", "app/web", "other", "other/db"]
+        );
+        assert!(keep(workspace("/w", false)).is_empty());
+        assert_eq!(keep(workspace("/w", true)).len(), 5);
         assert_eq!(
             keep(Filter {
                 kind: Some(Kind::Service),
@@ -707,6 +954,44 @@ mod tests {
             }),
             ["app/db", "other/db"]
         );
+        let words = |words: &[Word]| Filter {
+            words: words.to_vec(),
+            ..Filter::default()
+        };
+        let pattern = |w: &str| Word::Pattern(crate::namematch::Pattern::from_word(w));
+        assert_eq!(keep(words(&[pattern("app/web")])), ["app/web"]);
+        // A VM's name keeps its services' rows too; a glob may name either.
+        assert_eq!(keep(words(&[pattern("app")])), ["app", "app/db", "app/web"]);
+        assert_eq!(keep(words(&[pattern("*/w*")])), ["app/web"]);
+        assert!(
+            keep(words(&[pattern("ap")])).is_empty(),
+            "a name matches whole"
+        );
+        // Words are any of them; other criteria narrow what they pick.
+        assert_eq!(
+            keep(words(&[pattern("nope"), Word::Pid(10, None)])),
+            ["app", "app/db", "app/web"]
+        );
+        assert_eq!(keep(words(&[Word::Pid(10, Some("db".into()))])), ["app/db"]);
+        assert_eq!(
+            keep(Filter {
+                states: State::ACTIVE.to_vec(),
+                ..words(&[pattern("app*")])
+            }),
+            ["app", "app/web"]
+        );
+        let dir = |d: &str, below: bool| Word::Dir {
+            dir: d.into(),
+            below,
+        };
+        assert_eq!(
+            keep(words(&[dir("/s/app", false)])).len(),
+            3,
+            "its state dir"
+        );
+        assert_eq!(keep(words(&[dir("/w/app", false)])).len(), 5, "its project");
+        assert!(keep(words(&[dir("/w", false)])).is_empty());
+        assert_eq!(keep(words(&[dir("/w", true)])).len(), 5);
     }
 
     /// Non-UTF-8 paths retain the recipe's byte representation in JSON.
@@ -795,8 +1080,25 @@ mod tests {
             project: scratch.project_dir.clone(),
             environment: None,
         };
-        let rows = rows(&[shop_live, app_live], &[stopped], 100_000);
-        render(&rows, Some(Path::new("/home/me")), false, false)
+        let mut rows = rows(&[shop_live, app_live], &[stopped], 100_000);
+        // Disk usage and creator in table order. The older scratch VM has no recorded creator.
+        for (r, (disk, by)) in rows.iter_mut().zip([
+            (1_395_864_371, Some("vk 0.118.0 (abc)")),
+            (11_274_289_152, Some("vk 0.118.0 (abc)")),
+            (4_831_838_208, Some("vk 0.118.0 (abc)")),
+            (83_886_080, Some("vk 0.118.0 (abc)")),
+            (2_147_483_648, None),
+        ]) {
+            r.disk_bytes = Some(disk);
+            r.created_by = by.map(Into::into);
+        }
+        // A running service's own VMM, as its manager reports it.
+        let db = &mut rows[2];
+        assert_eq!(db.name, "shop/db");
+        db.pid = Some(41950);
+        db.mem_used_bytes = Some(610 << 20);
+        db.mem = Some("1G".into());
+        render(&rows, Some(Path::new("/home/me")), false, &defaults())
     }
 
     #[test]
@@ -814,17 +1116,21 @@ mod tests {
             &[],
             160,
         );
-        let out = render(&rows, None, false, false);
+        let out = render(&rows, None, false, &defaults());
         let lines: Vec<&str> = out.lines().collect();
-        assert!(lines[0].starts_with("NAME    KIND"), "{out}");
-        assert!(lines[1].starts_with("app     dev"), "{out}");
-        assert!(lines[2].starts_with("app/db  service  running  -"), "{out}");
+        assert!(lines[0].starts_with("NAME    STATUS   PID"), "{out}");
+        assert!(lines[1].starts_with("app     running  10"), "{out}");
+        assert!(lines[2].starts_with("app/db  running  -"), "{out}");
         assert!(
-            render(&rows, None, true, true)
-                .lines()
-                .next()
-                .unwrap()
-                .contains("EXEC ADDRESS")
+            render(&rows, None, true, &{
+                let mut cols = defaults();
+                cols.extend([crate::columns::Col::ExecAddress, crate::columns::Col::Stale]);
+                cols
+            })
+            .lines()
+            .next()
+            .unwrap()
+            .contains("EXEC_ADDRESS")
         );
     }
 }

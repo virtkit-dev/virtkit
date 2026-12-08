@@ -2,7 +2,8 @@
 //! services it boots (`run`, `units`, `services`, `manager`, `ensure`), image builds from a
 //! Dockerfile (`build`), Windows and UEFI guests (`uefi`, `winbuild`, `winiso`, `wincache`,
 //! `winsvc`, `snapshot`, `console`), the registry of running VMs and the names they go by
-//! (`vms`, `vmstate`, `vmlist`, `names`, `publish`), what `vk dev` keeps of an environment that
+//! (`vms`, `vmstate`, `vmlist`, `names`, `publish`), the filters and columns `vk list` and
+//! `vk dev list` share (`namematch`, `columns`), what `vk dev` keeps of an environment that
 //! the runs and the registry read back (`devlist`, `devstate`), the host checks (`check`), the
 //! embedded guest assets (`embed`), the background gc a run starts (`autogc`), and the
 //! version a run records as its creator (`version`).
@@ -11,6 +12,7 @@ pub mod atop_attach;
 pub mod autogc;
 pub mod build;
 pub mod check;
+pub mod columns;
 pub mod console;
 pub mod devendpoints;
 pub mod devlist;
@@ -21,6 +23,7 @@ pub mod ensure;
 pub mod hostexec;
 pub mod manager;
 pub mod mkoci;
+pub mod namematch;
 pub mod names;
 pub mod ova;
 pub mod publish;

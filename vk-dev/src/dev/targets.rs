@@ -254,9 +254,13 @@ pub fn recorded(workspace: &Path) -> Result<Vec<Env>> {
             environment: r.environment.unwrap_or_else(|| "dev".into()),
             dir: r.dir,
             config: r.config,
-            primary: r
-                .primary
-                .filter(|_| r.status == crate::dev::list::Status::Running),
+            // A stopping VM still uses its recorded primary, as in `devlist::with_services`.
+            primary: r.primary.filter(|_| {
+                matches!(
+                    r.status,
+                    crate::dev::list::Status::Running | crate::dev::list::Status::Stopping
+                )
+            }),
         })
         .collect())
 }

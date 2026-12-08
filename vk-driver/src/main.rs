@@ -31,9 +31,9 @@ use vk_node::{atop, cicheck, executor, guestbuild, jobctx, node, schedule, vm, w
 #[cfg(test)]
 use vk_run::manager;
 use vk_run::{
-    atop_attach, autogc, build, check, console, dockerhash, ensure, hostexec, mkoci, names, ova,
-    publish, run, rundirs, snapshot, sshclient, uefi, units, vmlist, vms, vmstate, winbuild,
-    winiso,
+    atop_attach, autogc, build, check, console, dockerhash, ensure, hostexec, mkoci, namematch,
+    names, ova, publish, run, rundirs, snapshot, sshclient, uefi, units, vmlist, vms, vmstate,
+    winbuild, winiso,
 };
 // The compose model, reachable as `crate::compose`.
 use vk_compose::compose;
@@ -2588,24 +2588,50 @@ enum Cmd {
     /// `vk list --running --kind service --field name` prints names for `vk exec`.
     #[command(display_order = 6, visible_alias = "ls")]
     List {
-        /// which VMs: a name, a pid, or those of a project directory (default: all)
+        /// select VMs by name, glob, primary pid or directory (default: all)
         ///
-        /// A name as the NAME column prints it (`NAME/SERVICE` for one service row); an
-        /// all-digit argument is a pid; a path (`/…`, `./…`, `../…`, `~…`) a project or
-        /// state directory, matched exactly unless `--recursive`.
+        /// A primary's NAME selects its services too. Names containing `*`, `?` or `[` are
+        /// globs (`'app*'`). ASCII digits select a pid if they fit in a u32. A path (`/…`,
+        /// `./…`, `../…`, `~…`) selects a project or state directory. `--recursive` also
+        /// selects projects below it. Any reference can match. Other filters narrow the result.
         #[arg(value_name = "REF")]
-        target: Option<std::ffi::OsString>,
-        /// with a directory (default: the current one), also every VM whose project is below it
+        refs: Vec<std::ffi::OsString>,
+        /// only the VMs with this name (repeatable; any of them, with the REFs)
+        #[arg(long, value_name = "NAME")]
+        name: Vec<String>,
+        /// only the VMs whose name matches this glob (repeatable; any of them, with the REFs)
+        #[arg(long, value_name = "GLOB")]
+        glob: Vec<String>,
+        /// include projects below the directory or --workspace (default: the current directory)
         #[arg(short = 'r', long)]
         recursive: bool,
-        /// only the VMs reported running, starting or stopping
+        /// only the VMs in one of these states (comma-separated)
         ///
-        /// A service counts by its own state; one whose state could not be read is left out.
-        #[arg(long, conflicts_with = "stopped")]
+        /// A service counts by its own state. `never-booted` is a dev environment's state
+        /// that recorded no boot; `starting` and `stopping` are VMs on their way.
+        #[arg(
+            long,
+            visible_alias = "status",
+            value_name = "STATE",
+            value_delimiter = ',',
+            conflicts_with_all = ["running", "stopped", "active"]
+        )]
+        state: Vec<crate::vmlist::State>,
+        /// only the VMs that are up: `--state=running`
+        #[arg(long, conflicts_with_all = ["stopped", "active"])]
         running: bool,
-        /// only stopped VMs and dev environments that never booted
-        #[arg(long)]
+        /// only the VMs at rest: `--state=stopped,never-booted`
+        #[arg(long, conflicts_with = "active")]
         stopped: bool,
+        /// show active rows (`--state=running,starting,stopping`)
+        #[arg(long)]
+        active: bool,
+        /// only these compose services' rows (comma-separated, any of them)
+        #[arg(long, value_name = "SERVICE", value_delimiter = ',')]
+        service: Vec<String>,
+        /// only the VMs of this workspace: a dev environment's, or a run's project directory
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
         /// only VMs of this kind
         #[arg(long, value_name = "KIND")]
         kind: Option<crate::vmlist::Kind>,
@@ -2613,16 +2639,32 @@ enum Cmd {
         ///
         /// In the table, `!` marks a run still alive after a stop timed out or was interrupted.
         /// `*` marks a row derived from stale VM records. Detail records show ATTENTION and
-        /// STALE RECORD. Both formats print recovery advice on stderr. Listing leaves the
+        /// STALE_RECORD. Both formats print recovery advice on stderr. Listing leaves the
         /// records untouched.
         #[arg(long)]
         problems: bool,
-        /// the full table: the project path in full, and EXEC ADDRESS
+        /// add EXEC_ADDRESS and show full paths in the WORKSPACE column
         #[arg(short = 'w', long, conflicts_with_all = ["json", "field"])]
         wide: bool,
+        /// which columns, in which order (comma-separated; `+COL` adds one, `all` every one)
+        ///
+        /// The default is name, status, pid, mem, on_disk, created_by and workspace, the
+        /// columns `vk dev list` shows plus workspace. `--columns +last_boot,+kind` adds to them;
+        /// `--columns name,mem` shows only those. The others: last_boot, kind, env, image, ip,
+        /// published, exec_address, and stale with `--stale`.
+        #[arg(long, value_name = "COLS", conflicts_with_all = ["json", "field", "detail"])]
+        columns: Option<String>,
+        /// add the PUBLISHED column: the host ports `vk publish ensure` holds open
+        #[arg(long, conflicts_with_all = ["json", "field", "detail"])]
+        published: bool,
+        /// skip measuring what each VM takes on disk (a stat walk of every file)
+        ///
+        /// The `ON_DISK` column then shows `-`.
+        #[arg(long)]
+        no_sizes: bool,
         /// show detailed VM records
         ///
-        /// Each record starts with NAME, KIND, STATUS, ATTENTION and STALE RECORD. A running
+        /// Each record starts with NAME, KIND, STATUS, ATTENTION and STALE_RECORD. A running
         /// primary's record includes boot settings, current memory usage, compose services and
         /// published ports. A primary without a registered run shows its image, project, state
         /// directory, memory size and previously started services. A service gets its own
@@ -2646,7 +2688,7 @@ enum Cmd {
         ///
         /// Reports whether a fresh `vk run` would rebuild an image. Checking base image digests
         /// can use the network. Service rows and primaries without a live registry entry show
-        /// `-` (`null` in JSON). With `--detail`, every record gets an IMAGE STALE line.
+        /// `-` (`null` in JSON). With `--detail`, every record gets a STALE line.
         #[arg(long)]
         stale: bool,
     },
@@ -4078,10 +4120,19 @@ async fn cli_main(cli: Cli) -> ExitCode {
         };
     }
     if let Cmd::List {
-        target,
+        columns,
+        published,
+        no_sizes,
+        refs,
+        name,
+        glob,
         recursive,
+        state,
         running,
         stopped,
+        active,
+        service,
+        workspace,
         kind,
         problems,
         wide,
@@ -4091,8 +4142,9 @@ async fn cli_main(cli: Cli) -> ExitCode {
         stale,
     } = &cli.cmd
     {
+        use crate::namematch::Pattern;
         let opts = vms::ListOpts {
-            target: target.clone(),
+            words: refs.clone(),
             recursive: *recursive,
             json: *json,
             stale: *stale,
@@ -4100,12 +4152,28 @@ async fn cli_main(cli: Cli) -> ExitCode {
             wide: *wide,
             detail: *detail,
             filter: crate::vmlist::Filter {
-                running: *running,
-                stopped: *stopped,
+                words: name
+                    .iter()
+                    .map(|n| Pattern::Name(n.clone()))
+                    .chain(glob.iter().map(|g| Pattern::Glob(g.clone())))
+                    .map(crate::vmlist::Word::Pattern)
+                    .collect(),
+                states: match (*running, *stopped, *active) {
+                    (true, _, _) => crate::vmlist::State::RUNNING.to_vec(),
+                    (_, true, _) => crate::vmlist::State::STOPPED.to_vec(),
+                    (_, _, true) => crate::vmlist::State::ACTIVE.to_vec(),
+                    _ => state.clone(),
+                },
                 kind: *kind,
                 service: None,
                 problems: *problems,
+                services: service.clone(),
+                workspace: workspace.as_deref().map(vms::canonical),
+                below: *recursive,
             },
+            columns: columns.clone(),
+            published: *published,
+            sizes: !*no_sizes,
         };
         return match vms::list_report(opts) {
             Ok(report) => write_report(&report),
@@ -9033,13 +9101,13 @@ mod tests {
         assert_eq!(seen, Some(here.clone()));
         let cli = Cli::try_parse_from(["vk", "list", "-r"]).unwrap();
         let Cmd::List {
-            target, recursive, ..
+            refs, recursive, ..
         } = cli.cmd
         else {
             panic!("not list");
         };
         assert_eq!(
-            vms::selector_of(target.as_deref(), recursive).unwrap(),
+            vms::selector_of(refs.first().map(|r| r.as_os_str()), recursive).unwrap(),
             here
         );
         assert_eq!(vms::selector_of(None, false).unwrap(), None);

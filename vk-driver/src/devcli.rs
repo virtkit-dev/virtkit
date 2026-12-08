@@ -449,16 +449,64 @@ enum DevAction {
     /// and disk usage. MEM shows the running VM's whole process tree over its configured
     /// memory (`1.2G/8G`), as in `vk list`. A stopped VM shows `-`. `--no-sizes` skips disk
     /// usage. Flags identify missing workspaces and state directories without a recorded boot.
+    #[command(visible_alias = "ls")]
     List {
+        /// which environments and services: names or globs, any of them (default: all)
+        ///
+        /// A word is an environment's name, or a compose service's of this workspace — whose
+        /// lines alone it then lists; a word holding `*`, `?` or `[` is a glob over them
+        /// (`'app*'`). The other filters narrow what these pick.
+        #[arg(value_name = "NAME")]
+        words: Vec<String>,
+        /// only the environments with this name (repeatable; any of them, with the NAMEs)
+        #[arg(long, value_name = "NAME")]
+        name: Vec<String>,
+        /// only the environments whose name matches this glob (repeatable; any of them)
+        #[arg(long, value_name = "GLOB")]
+        glob: Vec<String>,
         /// list dev state directories across all workspaces
         #[arg(long, short = 'a')]
         all: bool,
+        /// select rows in any of these comma-separated states
+        ///
+        /// Each row matches its own state. `never-booted` means an environment has state
+        /// but no recorded boot. `not-built` matches an environment with no state directory
+        /// or a declared service with no recorded start.
+        #[arg(
+            long,
+            visible_alias = "status",
+            value_name = "STATE",
+            value_delimiter = ',',
+            conflicts_with_all = ["running", "stopped", "active"]
+        )]
+        state: Vec<crate::dev::list::Status>,
+        /// only what is up: `--state=running`
+        #[arg(long, conflicts_with_all = ["stopped", "active"])]
+        running: bool,
+        /// only what is at rest: `--state=stopped,never-booted`
+        #[arg(long, conflicts_with = "active")]
+        stopped: bool,
+        /// show active rows (`--state=running,starting,stopping`)
+        #[arg(long)]
+        active: bool,
+        /// only these compose services' lines (comma-separated, any of them)
+        ///
+        /// The services are those the workspace's config declares, so this needs a
+        /// workspace. `--json` keeps each environment one of them belongs to, with only
+        /// those services.
+        #[arg(
+            long = "service",
+            value_name = "SERVICE",
+            value_delimiter = ',',
+            conflicts_with = "all"
+        )]
+        service: Vec<String>,
         /// print JSON, including whether vk delete recognizes each state directory as its own
         #[arg(long)]
         json: bool,
         /// skip the on-disk size measurement (a stat walk of every file)
         ///
-        /// The `ON DISK` column then shows `-`.
+        /// The `ON_DISK` column then shows `-`.
         #[arg(long)]
         no_sizes: bool,
         /// show each workspace's full path
@@ -467,6 +515,20 @@ enum DevAction {
         /// JSON includes the full path when known.
         #[arg(short = 'w', long, conflicts_with = "json")]
         wide: bool,
+        /// which columns, in which order (comma-separated; `+COL` adds one, `all` every one)
+        ///
+        /// The default is name, status, pid, mem, on_disk and created_by, as `vk list` shows
+        /// them, and flags when a row is flagged. `--columns +workspace,+last_boot` adds to
+        /// them; `--columns name,on_disk` shows only those. The others: workspace, last_boot,
+        /// env and flags.
+        #[arg(long, value_name = "COLS", conflicts_with = "json")]
+        columns: Option<String>,
+        /// show detail records in the same format as `vk list --detail`
+        ///
+        /// Each selected environment gets a record. Services get separate records when their
+        /// environment row is hidden.
+        #[arg(short = 'd', long, conflicts_with_all = ["json", "columns", "wide"])]
+        detail: bool,
     },
     /// Remove the state of environments that are finished with
     ///
@@ -806,17 +868,52 @@ async fn dev_action(
         };
     }
     if let DevAction::List {
+        columns,
+        detail,
+        words,
+        name,
+        glob,
         all,
+        state,
+        running,
+        stopped,
+        active,
+        service,
         json,
         no_sizes,
         wide,
     } = action
     {
+        use crate::dev::list::Status;
+        use crate::namematch::Pattern;
+        let filter = crate::dev::list::Filter {
+            names: name
+                .into_iter()
+                .map(Pattern::Name)
+                .chain(glob.into_iter().map(Pattern::Glob))
+                .collect(),
+            words: words.iter().map(|w| Pattern::from_word(w)).collect(),
+            states: match (running, stopped, active) {
+                (true, _, _) => Status::RUNNING.to_vec(),
+                (_, true, _) => Status::STOPPED.to_vec(),
+                (_, _, true) => Status::ACTIVE.to_vec(),
+                _ => state,
+            },
+            services: service,
+        };
         let scope = match all {
             true => None,
             false => Some((workspace, config)),
         };
-        return match dev_list(&cwd, scope, json, !no_sizes, wide) {
+        let opts = DevListOpts {
+            json,
+            sizes: !no_sizes,
+            wide,
+            filter,
+            columns: columns.as_deref(),
+            detail,
+        };
+        return match dev_list(&cwd, scope, &opts) {
             Ok(report) => write_report(&report),
             Err(code) => code,
         };
@@ -1471,15 +1568,38 @@ fn stop_dir(dir: &Path, timeout: u64) -> ExitCode {
     }
 }
 
+/// Row selection and output options for `vk dev list`.
+#[derive(Default)]
+struct DevListOpts<'a> {
+    /// the rows as JSON
+    json: bool,
+    /// measure what each environment takes on disk
+    sizes: bool,
+    /// show full workspace paths
+    wide: bool,
+    /// which environments and services
+    filter: crate::dev::list::Filter,
+    /// `--columns`
+    columns: Option<&'a str>,
+    /// the records `vk list --detail` prints
+    detail: bool,
+}
+
 /// With a workspace, combine its recorded state and declared environments and services.
 /// Invalid config or compose input is a usage error (2). With `--all`, read only host state.
 fn dev_list(
     cwd: &Path,
     scope: Option<(Option<&Path>, Option<&Path>)>,
-    json: bool,
-    sizes: bool,
-    wide: bool,
+    opts: &DevListOpts<'_>,
 ) -> Result<String, ExitCode> {
+    let DevListOpts {
+        json,
+        sizes,
+        wide,
+        ref filter,
+        columns,
+        detail,
+    } = *opts;
     let here = match scope {
         None => None,
         Some((workspace, config)) => {
@@ -1513,14 +1633,105 @@ fn dev_list(
         }),
     }
     .map_err(|e| fail(&e, 1))?;
+    let rows = filter.apply(rows);
+    if detail && !rows.is_empty() {
+        return dev_details(&rows, filter, sizes);
+    }
+    let cols = crate::dev::list::columns(&rows, columns).map_err(|e| fail(&e, 2))?;
     match (json, &here) {
         (true, _) => crate::dev::list::json(&rows).map_err(|e| fail(&e, 1)),
+        (false, _) if rows.is_empty() && filter.narrows() => {
+            Ok("no matching dev environment\n".to_string())
+        }
         (false, Some((here, _))) if rows.is_empty() => Ok(format!(
             "no dev environment for {} (`vk dev list --all` lists host-wide state)\n",
             here.display()
         )),
-        (false, _) => Ok(crate::dev::list::render(&rows, wide)),
+        (false, _) => Ok(crate::dev::list::render(
+            &rows,
+            wide,
+            &|r| filter.shows_line(r),
+            &cols,
+        )),
     }
+}
+
+/// Use `vk list --detail` for existing VMs and declarations for unbuilt ones. Select
+/// environments by state directory. When the environment row is hidden, pair its directory
+/// with each service name because another workspace can use the same `ENV/SERVICE`.
+fn dev_details(
+    rows: &[crate::dev::list::Row],
+    filter: &crate::dev::list::Filter,
+    sizes: bool,
+) -> Result<String, ExitCode> {
+    use crate::dev::list::Status;
+    let mut words: Vec<std::ffi::OsString> = Vec::new();
+    // Group services whose environment row is hidden by the environment's state directory.
+    let mut services: Vec<(&Path, Vec<String>)> = Vec::new();
+    let mut not_built: Vec<String> = Vec::new();
+    // Use declaration fields when there is no VM to describe.
+    let declared = |name: String, kind: &str, r: &crate::dev::list::Row, dir: &Path| {
+        crate::vms::layout(&[
+            ("NAME", name),
+            ("KIND", kind.to_string()),
+            ("STATUS", Status::NotBuilt.label().to_string()),
+            ("ENV", r.environment.clone().unwrap_or_else(|| "-".into())),
+            (
+                "WORKSPACE",
+                r.workspace
+                    .as_ref()
+                    .map_or_else(|| "-".into(), |w| w.display().to_string()),
+            ),
+            ("STATE_DIR", dir.display().to_string()),
+        ])
+    };
+    for r in rows {
+        if !filter.shows_line(r) {
+            let mut started = Vec::new();
+            for s in &r.services {
+                match s.status {
+                    Some(_) => started.push(s.name.clone()),
+                    None => not_built.push(declared(
+                        format!("{}/{}", r.name, s.name),
+                        "service",
+                        r,
+                        &s.dir,
+                    )),
+                }
+            }
+            if !started.is_empty() {
+                services.push((&r.dir, started));
+            }
+        } else if r.status == Status::NotBuilt {
+            not_built.push(declared(r.name.clone(), "dev", r, &r.dir));
+        } else {
+            words.push(r.dir.clone().into_os_string());
+        }
+    }
+    let mut records = Vec::new();
+    let report = |words: Vec<std::ffi::OsString>, filter: crate::vmlist::Filter| {
+        crate::vms::list_report(crate::vms::ListOpts {
+            words,
+            detail: true,
+            sizes,
+            filter,
+            ..Default::default()
+        })
+        .map_err(|e| fail(&e, 1))
+    };
+    if !words.is_empty() {
+        records.push(report(words, crate::vmlist::Filter::default())?);
+    }
+    for (dir, names) in services {
+        let only = crate::vmlist::Filter {
+            kind: Some(crate::vmlist::Kind::Service),
+            services: names,
+            ..Default::default()
+        };
+        records.push(report(vec![dir.as_os_str().to_os_string()], only)?);
+    }
+    records.extend(not_built);
+    Ok(records.join("\n"))
 }
 
 /// Resolve the canonical workspace, state directories and secondary compose services.
@@ -2171,6 +2382,10 @@ mod tests {
             parse(&["vk", "dev", "list", "--no-sizes"]).action,
             DevAction::List { no_sizes: true, .. }
         ));
+        assert!(matches!(
+            parse(&["vk", "dev", "ls", "-a"]).action,
+            DevAction::List { all: true, .. }
+        ));
     }
 
     #[test]
@@ -2291,7 +2506,15 @@ mod tests {
                 rows.iter().find(|r| r["dir_name"] == name).cloned()
             };
 
-            let here = rows(dev_list(&cwd, Some((Some(&cwd), None)), true, true, false));
+            let here = rows(dev_list(
+                &cwd,
+                Some((Some(&cwd), None)),
+                &DevListOpts {
+                    json: true,
+                    sizes: true,
+                    ..Default::default()
+                },
+            ));
             assert_eq!(here.len(), 3, "{here:#?}");
             let dev = by_dir(&here, &state("dev")).unwrap();
             assert_eq!(dev["status"], "stopped");
@@ -2311,12 +2534,64 @@ mod tests {
             );
             assert!(dev["name"].is_string(), "{dev}");
             assert!(e2e.get("size_bytes").is_none(), "{e2e}");
-            let table = dev_list(&cwd, Some((Some(&cwd), None)), false, false, false).unwrap();
+            let table = dev_list(&cwd, Some((Some(&cwd), None)), &DevListOpts::default()).unwrap();
             assert!(
                 table
                     .lines()
                     .any(|l| l.starts_with("-  ") && l.contains("not built"))
             );
+            // An unbuilt environment gets its detail record from its declaration.
+            let records = dev_list(
+                &cwd,
+                Some((Some(&cwd), None)),
+                &DevListOpts {
+                    detail: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let e2e_record = records
+                .split("\n\n")
+                .find(|r| r.contains("not built"))
+                .unwrap_or_else(|| panic!("{records}"));
+            assert!(e2e_record.starts_with("NAME"), "{records}");
+            assert!(e2e_record.contains("\nENV        e2e\n"), "{records}");
+            assert!(
+                e2e_record.contains(&format!("\nSTATE_DIR  {}\n", e2e_dir.display())),
+                "{records}"
+            );
+            assert!(
+                records.contains(&format!("\nSTATE_DIR     {}\n", state("dev").display())),
+                "{records}"
+            );
+            // A filter that matches nothing says so.
+            let none = dev_list(
+                &cwd,
+                Some((Some(&cwd), None)),
+                &DevListOpts {
+                    filter: crate::dev::list::Filter {
+                        names: vec![crate::namematch::Pattern::from_word("nothing-*")],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(none, "no matching dev environment\n");
+            let none = dev_list(
+                &cwd,
+                Some((Some(&cwd), None)),
+                &DevListOpts {
+                    filter: crate::dev::list::Filter {
+                        names: vec![crate::namematch::Pattern::from_word("nothing-*")],
+                        ..Default::default()
+                    },
+                    detail: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(none, "no matching dev environment\n");
 
             // What the config declares is read, or the list fails as a usage error.
             let at = |name: &str, text: &str| {
@@ -2346,7 +2621,15 @@ mod tests {
             ] {
                 let scope = Some((Some(cwd.as_path()), Some(config.as_path())));
                 assert_eq!(
-                    dev_list(&cwd, scope, true, false, false).unwrap_err(),
+                    dev_list(
+                        &cwd,
+                        scope,
+                        &DevListOpts {
+                            json: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err(),
                     exit_code(2),
                     "{}",
                     config.display()
@@ -2367,18 +2650,62 @@ mod tests {
             std::os::unix::fs::symlink("real.yaml", cwd.join("linked.yaml")).unwrap();
             let linked = at("linked.toml", &compose("linked.yaml"));
             let scope = Some((Some(cwd.as_path()), Some(linked.as_path())));
-            let listed = rows(dev_list(&cwd, scope, true, false, false));
+            let listed = rows(dev_list(
+                &cwd,
+                scope,
+                &DevListOpts {
+                    json: true,
+                    ..Default::default()
+                },
+            ));
             let dev = by_dir(&listed, &state("dev")).unwrap();
             assert_eq!(dev["services"][0]["name"], "db", "{dev}");
+            // A selected service with no recorded start gets a record from its declaration.
+            let records = dev_list(
+                &cwd,
+                scope,
+                &DevListOpts {
+                    detail: true,
+                    filter: crate::dev::list::Filter {
+                        services: vec!["db".into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(records.contains("/db\n"), "{records}");
+            assert!(records.contains("\nKIND       service\n"), "{records}");
+            assert!(records.contains("\nSTATUS     not built\n"), "{records}");
+            let svc_dir = state("dev").join("svc-db");
+            assert!(
+                records.contains(&format!("\nSTATE_DIR  {}\n", svc_dir.display())),
+                "{records}"
+            );
 
             let nowhere = cwd.parent().unwrap().join("nowhere");
             std::fs::create_dir_all(&nowhere).unwrap();
             std::env::set_current_dir(&nowhere).unwrap();
             assert_eq!(
-                dev_list(&nowhere, Some((None, None)), true, false, false).unwrap_err(),
+                dev_list(
+                    &nowhere,
+                    Some((None, None)),
+                    &DevListOpts {
+                        json: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err(),
                 exit_code(NO_WORKSPACE_EXIT)
             );
-            let all = rows(dev_list(&nowhere, None, true, false, false));
+            let all = rows(dev_list(
+                &nowhere,
+                None,
+                &DevListOpts {
+                    json: true,
+                    ..Default::default()
+                },
+            ));
             assert_eq!(all.len(), 4, "{all:#?}");
             assert!(by_dir(&all, &base.join("other")).is_some());
             assert!(by_dir(&all, &base.join("stray")).is_some());
