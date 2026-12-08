@@ -57,6 +57,15 @@ async fn send(ws: &mut Ws, msg: &impl serde::Serialize) {
         .unwrap();
 }
 
+/// Send a frame that ends the relay's session. The relay can reset the stream as soon as it
+/// reads the frame, before the flush returns, so a send error is not a failure: the caller
+/// checks how the session ended.
+async fn send_last(ws: &mut Ws, msg: &impl serde::Serialize) {
+    let _ = ws
+        .send(Message::text(serde_json::to_string(msg).unwrap()))
+        .await;
+}
+
 /// The relay's next message past heartbeats.
 async fn next_msg(ws: &mut Ws) -> RelayMsg {
     loop {
@@ -258,7 +267,7 @@ async fn a_session_reports_the_relay_and_takes_the_servers_status() {
     next(&mut ws).await;
 
     // A relay the hub removed stops for good, and polls nothing.
-    send(
+    send_last(
         &mut ws,
         &HubRelayMsg::Refused {
             code: RefusalCode::Revoked,
@@ -350,7 +359,7 @@ async fn a_hub_of_another_protocol_is_dialed_again_not_given_up() {
     }));
     let held = hold(&state, relay, &status, HubConfig::default());
     let (mut ws, _) = hello(&listener).await;
-    send(
+    send_last(
         &mut ws,
         &HubMsg::Refused {
             code: RefusalCode::Version,
