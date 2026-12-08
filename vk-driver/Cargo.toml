@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 vk-core = { path = "../vk-core" }
 # filesystem objects created private and published whole: the state dir's artifacts
 vk-fs = { path = "../vk-fs" }

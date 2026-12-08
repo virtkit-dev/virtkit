@@ -1757,7 +1757,7 @@ fn declared_environments(
 
 /// The state directory and secondary compose services of `environment` in the canonical
 /// `workspace`.
-fn declared_environment(
+pub(crate) fn declared_environment(
     loaded: &config::Loaded,
     workspace: &Path,
     environment: String,

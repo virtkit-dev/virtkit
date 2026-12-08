@@ -45,6 +45,18 @@ cache without changing the `vk` on PATH. `vk toolchain export` provides those pa
 checksums to scripts and image builds; `vk toolchain status` reports what is pinned and
 installed.
 
+Tab completion queries the `vk` on PATH for VM names, pids, compose services and
+`vk dev` tasks and endpoints. To enable it for `$SHELL` (bash, zsh or fish), run
+
+```sh
+vk completion --install
+```
+
+For bash, the installer appends a line to `~/.bashrc`. For zsh it uses `$ZDOTDIR/.zshrc`
+(default `~/.zshrc`) and requires `compinit` earlier in that file. For fish it writes
+`fish/completions/vk.fish` under `$XDG_CONFIG_HOME` (default `~/.config`).
+To print the script, run `vk completion bash`.
+
 Run the host preflight before debugging a failed boot:
 
 ```sh

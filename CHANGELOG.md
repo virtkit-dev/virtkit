@@ -4,6 +4,16 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Shell completion for bash, zsh and fish.** `vk completion --install` enables it for
+  new shells. `vk completion SHELL` prints the script. The installed `vk` completes
+  commands, flags, enum values and paths. It suggests VM names, `NAME/SERVICE` and pids
+  from `vk list` according to the command. For example, `vk stop` skips stopped VMs.
+  Zsh and fish show the state, image and project for VM references when available.
+  `--service` completes the compose services of the VM on the line. `vk dev` completes
+  workspace tasks, endpoints, environments and compose services.
+
 ## [0.128.0] - 2026-12-08
 
 ### Added

@@ -17,6 +17,7 @@ static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
 vk_hub_proto::version_mark!("vk");
 
+mod complete;
 mod devcli;
 mod lifecycle;
 #[cfg(test)]
@@ -2925,6 +2926,22 @@ enum Cmd {
         #[arg(long, conflicts_with = "target")]
         all: bool,
     },
+    /// Print the shell completion script, or install it in the shell's startup file
+    ///
+    /// The script asks `vk` on each TAB, so completion follows the installed release.
+    /// `--install` appends a line sourcing `VK_COMPLETE=bash vk` to ~/.bashrc, or its zsh
+    /// form to $ZDOTDIR/.zshrc or ~/.zshrc (compinit must run earlier in it), or writes
+    /// fish/completions/vk.fish under $XDG_CONFIG_HOME or ~/.config; once only, whatever
+    /// the number of runs. Either way the `vk` on PATH answers.
+    #[command(display_order = 9)]
+    Completion {
+        /// the shell [default: $SHELL's]
+        #[arg(value_enum)]
+        shell: Option<complete::Shell>,
+        /// add it to the shell's startup file instead of printing it
+        #[arg(long)]
+        install: bool,
+    },
     /// Replace this `vk` with a GitHub release build
     ///
     /// Installs the latest release, or the VERSION given. Prints what it is about to
@@ -3200,6 +3217,9 @@ fn main() -> ExitCode {
             Err(e) => fail(&e, 1),
         };
     }
+
+    // `VK_COMPLETE=<shell> vk`: print the completion stub, or answer it, and exit.
+    complete::complete(<Cli as clap::CommandFactory>::command);
 
     // What `vk dev` records as an environment's creator.
     vk_run::version::set_own_version(VERSION);
@@ -3942,6 +3962,12 @@ async fn cli_main(cli: Cli) -> ExitCode {
         eprintln!("vk: warning: using the previously installed TLS provider");
     }
 
+    if let Cmd::Completion { shell, install } = &cli.cmd {
+        return match complete::command(*shell, *install) {
+            Ok(out) => write_report(&out),
+            Err(e) => fail(&e, 1),
+        };
+    }
     if let Cmd::HelpAll = &cli.cmd {
         // CommandFactory::command() names the command after the package
         // (vk-driver); only the parse path picks up the argv[0] bin name.
@@ -6221,6 +6247,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         | Cmd::Gc { .. }
         | Cmd::ReleaseKey { .. }
         | Cmd::HelpAll
+        | Cmd::Completion { .. }
         | Cmd::Registry { .. }
         | Cmd::Switch { .. }
         | Cmd::Run { .. }
@@ -9180,6 +9207,7 @@ mod tests {
                 "atop",
                 "build",
                 "check",
+                "completion",
                 "console",
                 "cp",
                 "delete",
