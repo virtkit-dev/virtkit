@@ -17,6 +17,8 @@ All notable changes to virtkit will be documented in this file.
   `COPY etc/ssh/ssh_host_* /etc/ssh/` copies every match. An unmatched pattern copies nothing.
   To copy a name containing a literal wildcard, use a bracket class, as in `arr[[]0].txt`
   for `arr[0].txt`.
+- **CentOS 6 and other images with an old glibc now run.** Programs that use legacy
+  vsyscalls previously segfaulted (exit 139) under `vk run` and in build steps.
 
 ## [0.129.0] - 2026-12-09
 
