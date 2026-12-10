@@ -124,19 +124,18 @@ fn repo_list(
     ))
 }
 
-/// The repository `vk` writes its build cache to, as the caption's corroborating check.
-/// Duplicated from `vk-driver`'s `build::exec::CACHE_REPO` because the dependency runs the
-/// other way — a rename there is caught by nothing but this comment and the name itself.
-const CACHE_REPO: &str = "build-cache";
-
 /// The namespace half of a content key — a tag of the form `<namespace>-<64 lowercase
 /// hex>`, whose hash half is what makes it a content key rather than a tag that merely has
 /// a hyphen in it: `snap-latest` is somebody's release, not a cache entry. The split is at
 /// the *first* hyphen, so a namespace is one word: `my-app-<hex>` is nobody's content key.
 /// Lowercase-only, via the same [`is_blob_hex`] a blob name must satisfy, because that is
-/// the only hex any writer in this workspace emits (`vk-driver`'s `build::Ns::key`) — an
-/// uppercase look-alike is a tag someone chose.
+/// the only hex any writer in this workspace emits (`vk-run`'s `build::Ns::key`) — an
+/// uppercase look-alike is a tag someone chose. `vk`'s own cache tags may also carry their
+/// generation between the two halves ([`crate::BuildCacheTag`]).
 fn cache_namespace(tag: &str) -> Option<&str> {
+    if let Some(t) = crate::BuildCacheTag::parse(tag) {
+        return Some(t.kind.label());
+    }
     let (namespace, hex) = tag.split_once('-')?;
     if namespace.is_empty() || !is_blob_hex(hex) {
         return None;
@@ -148,8 +147,8 @@ fn cache_namespace(tag: &str) -> Option<&str> {
 /// a name someone chose and needs no gloss.
 ///
 /// A content key's name is decided by its content, so it is nobody's idea of a version.
-/// The two namespaces virtkit's build cache writes are spelled out (they are `vk-driver`'s
-/// `build::Ns`, kept in step by nothing but this comment), because a page of bare hashes is
+/// The three kinds virtkit's build cache writes are spelled out (see
+/// [`crate::BuildCacheTag`]), because a page of bare hashes is
 /// the one listing here that tells a reader nothing at all — the rest of the crate already
 /// knows what a `vk` bundle is, so a display label for its cache is no new coupling. An
 /// unrecognised namespace still gets the generic gloss rather than nothing: the shape is
@@ -158,6 +157,7 @@ fn tag_kind(tag: &str) -> Option<&'static str> {
     Some(match cache_namespace(tag)? {
         "snap" => "instruction snapshot",
         "base" => "base image filesystem",
+        "stage" => "completed stage",
         _ => "content-addressed entry",
     })
 }
@@ -166,10 +166,10 @@ fn tag_kind(tag: &str) -> Option<&'static str> {
 /// it, which today is one case.
 fn default_caption(name: &str, tags: &[String]) -> &'static str {
     if !tags.is_empty()
-        && name.rsplit('/').next() == Some(CACHE_REPO)
+        && name.rsplit('/').next() == Some(crate::BUILD_CACHE_REPO)
         && tags
             .iter()
-            .all(|t| matches!(cache_namespace(t), Some("snap" | "base")))
+            .all(|t| matches!(cache_namespace(t), Some("snap" | "base" | "stage")))
     {
         "<p>virtkit's build cache: each tag is a hash of the build that produced it, not \
          a version anyone chose. <code>vk-registry gc</code> reclaims the idle ones.</p>\n"
@@ -786,7 +786,17 @@ mod tests {
             tag_kind(&format!("blob-{hex}")),
             Some("content-addressed entry")
         );
+        for (tag, kind) in [
+            (format!("snap-g7-{hex}"), "instruction snapshot"),
+            (format!("base-g7-{hex}"), "base image filesystem"),
+            (format!("stage-g7-{hex}"), "completed stage"),
+            (format!("stage-{hex}"), "completed stage"),
+        ] {
+            assert_eq!(tag_kind(&tag), Some(kind), "{tag}");
+        }
         for tag in [
+            format!("snap-g07-{hex}"), // a generation with a leading zero
+            format!("snap-g7-{}", "A".repeat(64)),
             format!("snap-{}", "A".repeat(64)), // uppercase: no writer here emits it
             format!("snap-{}", "a".repeat(63)), // too short
             format!("snap-{}", "a".repeat(65)), // too long
@@ -811,7 +821,8 @@ mod tests {
         let (dir, store) = store_in("kinds");
         let snap = format!("snap-{}", "1".repeat(64));
         let base = format!("base-{}", "2".repeat(64));
-        for tag in [&snap, &base] {
+        let stage = format!("stage-g7-{}", "4".repeat(64));
+        for tag in [&snap, &base, &stage] {
             store
                 .put_manifest("team-a/build-cache", tag, MANIFEST_TYPE, b"{}")
                 .unwrap();
@@ -830,6 +841,7 @@ mod tests {
         for (tag, kind) in [
             (&snap, "instruction snapshot"),
             (&base, "base image filesystem"),
+            (&stage, "completed stage"),
         ] {
             assert!(
                 html.contains(&format!("{tag}</a></td><td>{kind}</td>")),

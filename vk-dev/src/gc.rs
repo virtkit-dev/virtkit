@@ -601,10 +601,23 @@ fn collect_store(
             return;
         }
     };
+    let build_cache = swept.repository.as_deref() == Some(vk_registry::BUILD_CACHE_REPO);
+    let unused = |r: Duration| {
+        let stale = vk_registry::STALE_BUILD_CACHE_RETENTION;
+        if build_cache && stale < r {
+            format!(
+                "unused for {} ({} for an older cache generation)",
+                fmt_secs(r),
+                fmt_secs(stale)
+            )
+        } else {
+            format!("unused for {}", fmt_secs(r))
+        }
+    };
     let why = match (retention, max) {
         _ if free_bytes.is_some() => "short of space: least recently used".into(),
-        (Some(r), Some(m)) => format!("unused for {}, then over {}", fmt_secs(r), fmt_bytes(m)),
-        (Some(r), None) => format!("unused for {}", fmt_secs(r)),
+        (Some(r), Some(m)) => format!("{}, then over {}", unused(r), fmt_bytes(m)),
+        (Some(r), None) => unused(r),
         (None, Some(m)) => format!("over {}", fmt_bytes(m)),
         (None, None) => "no longer referenced".into(),
     };

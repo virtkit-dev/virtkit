@@ -295,7 +295,9 @@ then says its registry credential expired rather than trying anonymously.
   and nothing more follows from it: deletion (gc, repository and flat store deletes;
   `delete-tag` once it exists) and updates are off unless `[hub] allow` lists them, gc's
   windows never go below the registry's floors (set `[hub] min_retention_days` to bound
-  retention), and, when `[hub] release_keys` names any key, updates install only releases
+  retention, subject to the 3-day idle cap for legacy and older-generation build-cache tags
+  in `vk-registry/DESIGN.md`), and, when `[hub] release_keys` names any key, updates install
+  only releases
   signed by a key the hub does not hold. The hub's own refusal of 0-day windows does not count here: a compromised
   hub skips it.
 - The registry takes the hub's token-signing keys, first ones and rotated ones, only from the
@@ -986,8 +988,9 @@ path = "ci-pipeline"
 retention_days = 2   # or retention_hours = 48
 ```
 
-- A prefix's window applies to every tag under it. A window the config sets on a prefix may
-  be below `[hub] min_retention_days`, which bounds only what the hub sets, and only when set.
+- A prefix sets the idle window for tags beneath it. GC caps that window at 3 days for
+  legacy and older-generation build-cache tags. A locally configured window can be shorter
+  than `[hub] min_retention_days`. That floor applies only to hub windows when configured.
 - The hub may set a window on a prefix from a namespace's `retention`, and sends it only to
   a registry whose `[hub] allow` lists `gc`; the registry takes hub windows only then. The
   hub may lengthen a window the config sets, never shorten it (a shorter one leaves it in

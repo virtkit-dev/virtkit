@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **`vk-registry gc` and `vk gc` cap idle retention at 3 days for legacy and
+  older-generation build-cache tags.** New tags and the keys printed by `vk docker-hash`
+  include the cache generation, for example `snap-g7-<hash>`.
+
 ### Added
 
 - **Inspect individual points on hub charts.** Hover, tap or drag across a plot to mark
@@ -28,7 +34,8 @@ All notable changes to virtkit will be documented in this file.
   “No space left on device”.
 - **Builds fail when the host cannot store what a step wrote to a stage's root
   filesystem.** A full host filesystem could previously leave data missing from both the
-  built image and the build cache. The next build regenerates layers from the old cache generation.
+  built image and the build cache. The next build regenerates layers from the old cache
+  generation.
 
 ## [0.129.1] - 2026-12-10
 

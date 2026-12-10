@@ -1289,7 +1289,7 @@ fn label_slug(label: &str) -> String {
 pub(super) fn base_cache_key(image: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(super::CACHE_KEY_VERSION.as_bytes());
+    h.update(super::CACHE_KEY_VERSION.to_string().as_bytes());
     h.update(b"\n");
     h.update(Ns::Base.label().as_bytes());
     h.update(b"\n");
@@ -3719,7 +3719,7 @@ mod tests {
             Arc::new(Timings::new()),
         );
         let body = br#"{"artifactType":"application/vnd.wallix.microvm.bundle","layers":[]}"#;
-        let key = format!("snap-{:064x}", 1);
+        let key = Ns::Snap.key(&format!("{:064x}", 1));
         let digest = store
             .put_manifest(
                 CACHE_REPO,
@@ -3798,11 +3798,7 @@ mod tests {
             h.update(b"base\n");
             h.update(b"FROM image ");
             h.update(b"alpine:3.20");
-            let mut s = String::from("base-");
-            for b in h.finalize() {
-                s.push_str(&format!("{b:02x}"));
-            }
-            s
+            Ns::Base.key(&super::super::hex(&h.finalize()))
         };
         assert_ne!(base_cache_key("alpine:3.20"), unsalted);
     }

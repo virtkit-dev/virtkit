@@ -3852,14 +3852,11 @@ fn stage_input_rootfs(
     Ok(out)
 }
 
-/// Bump whenever a change to instruction-cache semantics — chunking, restore, or a
-/// correctness fix in the cache-push path — means previously-cached content should no
-/// longer be trusted, or whenever the key format itself changes. Folded into every root
-/// cache key ([`hash_key`], `base_cache_key` in `exec.rs`); `chain_key` derives every
-/// other key from one of those roots, so this alone invalidates a whole cache generation.
-/// An old entry does not need deleting: it simply stops being looked up, and idle GC
-/// reclaims it like any other unused blob.
-const CACHE_KEY_VERSION: &str = "7";
+/// [`hash_key`] and `base_cache_key` in `exec.rs` salt root hashes with this generation.
+/// [`chain_key`] inherits it through the previous key, so a bump invalidates the chain.
+/// [`Ns::key`] also puts the generation in the tag so GC can recognize obsolete keys.
+/// See [`vk_registry::BUILD_CACHE_GENERATION`] for when to bump it.
+const CACHE_KEY_VERSION: u32 = vk_registry::BUILD_CACHE_GENERATION;
 
 /// The namespaces a build-cache key can belong to. One `build-cache` repository holds every
 /// kind of cached artefact, so a key says which kind it is — both to a reader (`/browse`,
@@ -3895,9 +3892,9 @@ impl Ns {
         }
     }
 
-    /// A finished key in this namespace, from the hash's hex.
+    /// Format the hash as a [`vk_registry::BuildCacheTag`] in the current generation.
     fn key(self, hex: &str) -> String {
-        format!("{}-{hex}", self.label())
+        format!("{}-g{CACHE_KEY_VERSION}-{hex}", self.label())
     }
 }
 
@@ -3908,7 +3905,7 @@ impl Ns {
 fn hash_key(s: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(CACHE_KEY_VERSION.as_bytes());
+    h.update(CACHE_KEY_VERSION.to_string().as_bytes());
     h.update(b"\n");
     h.update(Ns::Snap.label().as_bytes());
     h.update(b"\n");
@@ -9160,10 +9157,10 @@ RUN ship
     #[test]
     fn a_namespace_label_reaches_the_hash_not_just_the_prefix() {
         use sha2::{Digest, Sha256};
-        let bare = |k: &str| k.split_once('-').map(|(_, h)| h.to_string()).unwrap();
+        let bare = |k: &str| k.rsplit_once('-').map(|(_, h)| h.to_string()).unwrap();
         let unlabelled = |parts: &[&[u8]]| {
             let mut h = Sha256::new();
-            h.update(CACHE_KEY_VERSION.as_bytes());
+            h.update(CACHE_KEY_VERSION.to_string().as_bytes());
             h.update(b"\n");
             for p in parts {
                 h.update(p);
@@ -9204,14 +9201,13 @@ RUN ship
         let root = hash_key("FROM scratch");
         let chained = chain_key(&root, &run, None);
         let content = chain_key(&root, &run, Some("ab"));
-        // an all-hex remainder is also what says chaining stays in the namespace it
-        // started in rather than nesting one prefix inside another.
+        // a key that parses as one cache tag is also what says chaining stays in the
+        // namespace it started in rather than nesting one prefix inside another.
         for key in [&root, &chained, &content] {
-            let digest = key
-                .strip_prefix("snap-")
-                .unwrap_or_else(|| panic!("unnamespaced key: {key}"));
-            assert_eq!(digest.len(), 64, "{key}");
-            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{key}");
+            let tag = vk_registry::BuildCacheTag::parse(key)
+                .unwrap_or_else(|| panic!("not a cache tag: {key}"));
+            assert_eq!(tag.kind, vk_registry::BuildCacheKind::Snap, "{key}");
+            assert_eq!(tag.generation, Some(CACHE_KEY_VERSION), "{key}");
         }
         assert_ne!(chained, content, "the content hash still reaches the key");
     }

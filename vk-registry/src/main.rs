@@ -176,8 +176,11 @@ enum Cmd {
     ///
     /// Drops tags idle past the retention window, then sweeps unreferenced blobs and stale
     /// uploads (both after a grace window). A tag whose manifest is annotated
-    /// `org.virtkit.retention=keep` is never dropped, and one annotated
+    /// `org.virtkit.retention=keep` is not dropped for age, except under a `[[gc.prefix]]`
+    /// window, and one annotated
     /// `org.virtkit.expires=<unix seconds>` is dropped once that time passes, used or not.
+    /// In a `build-cache` repository, `vk` cache tags of an older cache generation go after
+    /// 3 idle days when that is shorter.
     Gc {
         /// Store directory [default: VK_REGISTRY_ROOT, then --config, then the shared store]
         ///

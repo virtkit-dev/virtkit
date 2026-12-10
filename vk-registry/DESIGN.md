@@ -841,12 +841,13 @@ sparse holes, config metadata, and unused disk capacity are excluded. This is no
 guest file lengths; filesystem metadata and padding within stored chunks count as data.
 Missing size metadata makes the total unavailable rather than silently partial.
 
-On successful stage completion or restore, `vk build` adds a `stage-<hash>` tag in
-`build-cache` pointing to the stage's immutable snapshot manifest. A pending upload records
-the tag only after it succeeds. These aliases add no image data and follow ordinary tag
-retention; the tag counts include them. Existing snapshots do not record stage boundaries,
-so the total covers stages built or restored with this tracking in place. With no stage
-tags in an existing cache, status reports the stage data size as unknown.
+When `vk build` completes or restores a cacheable stage, it tags the immutable snapshot
+manifest in `build-cache` as `stage-g<N>-<hash>` (legacy form `stage-<hash>`). A pending
+upload must succeed before the alias is written. These aliases count as tags and add no
+image data. Their retention follows the build-cache policy below. Stage sizes cover only
+stages built or restored with this tracking, since the snapshots themselves do not record
+stage boundaries. Status reports the stage data size as unknown when the store has a
+nonempty build-cache repository but no recorded stage tags across its build caches.
 
 `gc` holds the store lock exclusive only in short spells, so pushes and pulls wait for one spell
 at most, not for a whole pass over a large store. One gc runs at a time, serialized by
@@ -867,6 +868,14 @@ and markers included, waits for the next complete pass.
 
 - retention controls when idle tags stop being roots; and
 - grace protects recent unreferenced blobs, digest-pinned manifests, and uploads.
+
+In repositories whose last path component is `build-cache`, GC caps the idle window at
+3 days for `snap`, `base`, and `stage` tags with an older or absent generation (for
+example, `snap-g6-<hash>` or `snap-<hash>` for a generation 7 registry). The cap also
+applies to prefix windows. During a rollout, an older client can refresh a tag's mtime by
+looking up its manifest by tag. The annotation rules below apply to store-wide and
+hub-added prefix windows. A locally configured prefix window ignores `keep` and can
+expire a tag before its `expires` time.
 
 A manifest can set its own tags' retention through annotations, which the pusher chooses:
 `org.virtkit.retention=keep` keeps a tag however long it sits idle, and

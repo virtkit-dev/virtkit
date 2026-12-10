@@ -1835,7 +1835,9 @@ impl Store {
     /// Garbage-collect the store, holding the lock exclusive in short spells only (pushers
     /// briefly block; see [`Store::lock_shared`] and [`Store::gc_with`]). Tags idle past `retention` are dropped
     /// (tag mtime = last use), unless their manifest sets a [`Retention`] of its
-    /// own — read for every tag, so the mark reads each surviving manifest again.
+    /// own — read for every tag, so the mark reads each surviving manifest again. For legacy
+    /// build-cache tags and those below [`BUILD_CACHE_GENERATION`], idle retention is capped
+    /// at [`STALE_BUILD_CACHE_RETENTION`].
     /// The surviving tags' manifests — plus digest-pinned manifests (a sidecar with
     /// no tag) whose blob is younger than `grace` — root the mark: their manifest,
     /// config and layer blobs are live. Everything else idle past `grace` is swept:
@@ -2159,14 +2161,21 @@ impl Store {
         let (tags_dirs, man_dirs) = self.gc_dirs()?;
         // Read only: dead leases are removed under the exclusive lock.
         let leased = self.leased_blobs(true)?;
-        // Not idle past the retention window, when there is one.
         // Not idle past the window — a prefix's own when one covers the tag, else the policy's
-        // retention — while age removal is on at all.
-        let retained = |tag: &Path, window: Option<&PrefixWindow>| match (policy.retention, window)
-        {
-            (None, _) => true,
-            (Some(_), Some(w)) => !idle(tag, w.window),
-            (Some(r), None) => !idle(tag, r),
+        // retention — capped at `STALE_BUILD_CACHE_RETENTION` for stale tags when age removal
+        // is enabled.
+        let retained = |tag: &Path, window: Option<&PrefixWindow>, stale: bool| {
+            let window = match (policy.retention, window) {
+                (None, _) => return true,
+                (Some(_), Some(w)) => w.window,
+                (Some(r), None) => r,
+            };
+            let window = if stale {
+                window.min(STALE_BUILD_CACHE_RETENTION)
+            } else {
+                window
+            };
+            !idle(tag, window)
         };
         let windows = self.prefix_windows();
         let repos = self.root.join("repos");
@@ -2178,15 +2187,23 @@ impl Store {
             plan.unchanged(&tags_dir);
             let scoped = self.in_scope(policy, &tags_dir, "tags");
             // A prefix's own window, when one covers this repository.
-            let window = tags_dir
+            let name = tags_dir
                 .parent()
                 .and_then(|r| r.strip_prefix(&repos).ok())
-                .and_then(Path::to_str)
-                .and_then(|name| prefix_window(&windows, name));
+                .and_then(Path::to_str);
+            let window = name.and_then(|name| prefix_window(&windows, name));
+            let build_cache = name.is_some_and(|n| n.rsplit('/').next() == Some(BUILD_CACHE_REPO));
             for tag in root_dir_files(&tags_dir)? {
                 // Every tag is read, even an idle one: only its manifest can say it is
                 // kept, and a kept tag left unrooted would have its blobs swept.
                 let seen = SeenTag::read(tag)?;
+                let stale = build_cache
+                    && seen
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(BuildCacheTag::parse)
+                        .is_some_and(|t| t.is_stale());
                 let d = &seen.bytes;
                 let hex = std::str::from_utf8(d).ok().and_then(tag_hex).unwrap_or("");
                 let protected = !scoped
@@ -2204,7 +2221,7 @@ impl Store {
                 let kept = if protected {
                     true
                 } else if !is_blob_hex(hex) {
-                    retained(&seen.path, window)
+                    retained(&seen.path, window, stale)
                 } else {
                     // A dangling or oversized manifest has no retention to honour; one
                     // that fails to read aborts, as the mark does on an unreadable root,
@@ -2228,18 +2245,18 @@ impl Store {
                         (Some(w), Retention::Until(t)) if w.keep_holds => now < t,
                         (Some(w), Retention::Until(t)) => {
                             by_age = true;
-                            now < t && retained(&seen.path, Some(w))
+                            now < t && retained(&seen.path, Some(w), stale)
                         }
                         (Some(w), Retention::Keep) if w.keep_holds => true,
                         (Some(w), _) => {
                             by_age = true;
-                            retained(&seen.path, Some(w))
+                            retained(&seen.path, Some(w), stale)
                         }
                         (None, Retention::Keep) => true,
                         (None, Retention::Until(t)) => now < t,
                         (None, Retention::Idle) => {
                             by_age = true;
-                            retained(&seen.path, None)
+                            retained(&seen.path, None, stale)
                         }
                     }
                 };
@@ -2777,7 +2794,8 @@ impl Store {
                     && tag
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.strip_prefix("stage-").is_some_and(is_blob_hex));
+                        .and_then(BuildCacheTag::parse)
+                        .is_some_and(|t| t.kind == BuildCacheKind::Stage);
                 if stage {
                     s.completed_stages += 1;
                 }
@@ -3615,13 +3633,96 @@ pub struct StoreStats {
 /// Instruction snapshots and completed-stage aliases share this repository.
 pub const BUILD_CACHE_REPO: &str = "build-cache";
 
-/// A completed stage's alias for its last instruction snapshot. Kept as an ordinary
-/// OCI tag so remote stores and retention apply the same rules as for other images.
+/// Generation encoded in [`BuildCacheTag`] and used to salt root cache keys.
+/// Bump it when the key format changes or when changes to chunking, restore, or cache
+/// uploads make old snapshots unsafe to reuse. New builds then miss the old keys, and
+/// [`Store::gc`] caps their idle retention at [`STALE_BUILD_CACHE_RETENTION`].
+pub const BUILD_CACHE_GENERATION: u32 = 7;
+
+/// Idle retention cap for legacy build-cache tags and those below [`BUILD_CACHE_GENERATION`].
+/// During a fleet update, older clients can refresh a tag's mtime by looking up its manifest
+/// by tag.
+pub const STALE_BUILD_CACHE_RETENTION: Duration = Duration::from_secs(3 * 24 * 3600);
+
+/// The kind of cached artifact named by a [`BuildCacheTag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildCacheKind {
+    /// An instruction snapshot: `snap`.
+    Snap,
+    /// A base image's filesystem: `base`.
+    Base,
+    /// A completed stage's alias for its last snapshot: `stage`.
+    Stage,
+}
+
+impl BuildCacheKind {
+    /// The tag's first word.
+    pub const fn label(self) -> &'static str {
+        match self {
+            BuildCacheKind::Snap => "snap",
+            BuildCacheKind::Base => "base",
+            BuildCacheKind::Stage => "stage",
+        }
+    }
+}
+
+/// A tag in [`BUILD_CACHE_REPO`], either `<kind>-g<generation>-<hash>` or the legacy
+/// `<kind>-<hash>` form.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BuildCacheTag<'a> {
+    /// Cache kind from the tag's first component.
+    pub kind: BuildCacheKind,
+    /// The generation encoded in the tag, or `None` for the legacy form.
+    pub generation: Option<u32>,
+    /// The key's hash: 64 lowercase hex digits.
+    pub hex: &'a str,
+}
+
+impl<'a> BuildCacheTag<'a> {
+    /// Parse a `snap`, `base`, or `stage` tag with a 64-digit lowercase hex hash.
+    /// An explicit generation must be a positive decimal `u32` without leading zeros.
+    pub fn parse(tag: &'a str) -> Option<Self> {
+        let (kind, rest) = tag.split_once('-')?;
+        let kind = match kind {
+            "snap" => BuildCacheKind::Snap,
+            "base" => BuildCacheKind::Base,
+            "stage" => BuildCacheKind::Stage,
+            _ => return None,
+        };
+        let (generation, hex) = match rest.split_once('-') {
+            Some((g, hex)) => {
+                let digits = g.strip_prefix('g')?;
+                if digits.is_empty()
+                    || digits.starts_with('0')
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                (Some(digits.parse().ok()?), hex)
+            }
+            None => (None, rest),
+        };
+        is_blob_hex(hex).then_some(Self {
+            kind,
+            generation,
+            hex,
+        })
+    }
+
+    /// Whether the generation is absent or below [`BUILD_CACHE_GENERATION`].
+    pub fn is_stale(&self) -> bool {
+        self.generation.is_none_or(|g| g < BUILD_CACHE_GENERATION)
+    }
+}
+
+/// Ordinary OCI tag for a completed stage's final snapshot. The alias preserves the hash
+/// and optional generation so remote stores can resolve it and apply build-cache retention.
 pub fn build_stage_tag(snapshot_tag: &str) -> Option<String> {
-    let hex = snapshot_tag
-        .strip_prefix("snap-")
-        .filter(|h| is_blob_hex(h))?;
-    Some(format!("stage-{hex}"))
+    let snap = BuildCacheTag::parse(snapshot_tag).filter(|t| t.kind == BuildCacheKind::Snap)?;
+    Some(match snap.generation {
+        Some(g) => format!("stage-g{g}-{}", snap.hex),
+        None => format!("stage-{}", snap.hex),
+    })
 }
 
 /// Data represented by a stage image, excluding sparse holes. Descriptor sizes may
@@ -13557,6 +13658,153 @@ mod tests {
     }
 
     #[test]
+    fn build_cache_tags_parse_strictly() {
+        let hex = "a".repeat(64);
+        let tag = |s: &str| BuildCacheTag::parse(s).map(|t| (t.kind, t.generation));
+        assert_eq!(
+            tag(&format!("snap-g7-{hex}")),
+            Some((BuildCacheKind::Snap, Some(7)))
+        );
+        assert_eq!(
+            tag(&format!("base-g12-{hex}")),
+            Some((BuildCacheKind::Base, Some(12)))
+        );
+        assert_eq!(
+            tag(&format!("stage-{hex}")),
+            Some((BuildCacheKind::Stage, None))
+        );
+        for other in [
+            format!("snap-g07-{hex}"),
+            format!("snap-g-{hex}"),
+            format!("snap-7-{hex}"),
+            format!("snap-g7x-{hex}"),
+            format!("snap-g99999999999-{hex}"),
+            format!("snap-g7-{}", "A".repeat(64)),
+            format!("snap-g7-{}", "a".repeat(63)),
+            format!("win-{hex}"),
+            format!("snap-g7-{hex}-x"),
+            "snap-latest".to_string(),
+        ] {
+            assert_eq!(tag(&other), None, "{other}");
+        }
+
+        let stale = |s: &str| BuildCacheTag::parse(s).unwrap().is_stale();
+        let g = BUILD_CACHE_GENERATION;
+        assert!(stale(&format!("snap-{hex}")));
+        assert!(stale(&format!("snap-g{}-{hex}", g - 1)));
+        assert!(!stale(&format!("snap-g{g}-{hex}")));
+        assert!(!stale(&format!("snap-g{}-{hex}", g + 1)));
+
+        assert_eq!(
+            build_stage_tag(&format!("snap-g{g}-{hex}")),
+            Some(format!("stage-g{g}-{hex}"))
+        );
+        assert_eq!(
+            build_stage_tag(&format!("snap-{hex}")),
+            Some(format!("stage-{hex}"))
+        );
+        assert_eq!(build_stage_tag(&format!("base-g{g}-{hex}")), None);
+    }
+
+    /// The idle cap applies to legacy and older-generation tags under both store and prefix
+    /// windows. Recent and explicitly kept tags survive. Current and future generations,
+    /// ordinary tags, and matching names outside a build cache retain their usual windows.
+    #[test]
+    fn gc_drops_an_older_cache_generation_soon_after_its_last_use() {
+        let dir = std::env::temp_dir().join(format!("vk-stale-gen-gc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir.clone()).unwrap();
+        // A hub's CI cache: under a prefix window as long as the retention.
+        store.set_prefix_windows(vec![PrefixWindow {
+            prefix: "ci-build".into(),
+            window: 14 * DAY,
+            keep_holds: true,
+        }]);
+        let g = BUILD_CACHE_GENERATION;
+        let key = |i: u32| format!("{i:064x}");
+        let cache = "team/build-cache";
+        let ci = "ci-build/x/build-cache";
+        let tags = [
+            (cache, format!("snap-g{}-{}", g - 1, key(1)), 4, false),
+            (cache, format!("stage-{}", key(2)), 4, false),
+            (cache, format!("base-{}", key(3)), 4, false),
+            (cache, format!("snap-g{}-{}", g - 1, key(4)), 1, true),
+            (cache, format!("snap-g{g}-{}", key(5)), 4, true),
+            (cache, format!("snap-g{}-{}", g + 1, key(6)), 4, true),
+            (cache, "v1".to_string(), 4, true),
+            ("team/images", format!("snap-{}", key(7)), 4, true),
+            (cache, format!("snap-{}", key(8)), 4, false),
+            (ci, format!("snap-g{}-{}", g - 1, key(10)), 4, false),
+            (ci, format!("snap-g{g}-{}", key(11)), 4, true),
+            (cache, format!("base-g{}-{}", g - 1, key(12)), 4, true),
+        ];
+        let kept = serde_json::to_vec(&serde_json::json!({
+            "annotations": { RETENTION_ANNOTATION: RETENTION_KEEP }
+        }))
+        .unwrap();
+        for (repo, tag, _, _) in &tags {
+            let body: &[u8] = if tag.ends_with(&key(12)) {
+                &kept
+            } else {
+                b"{}"
+            };
+            store
+                .put_manifest(repo, tag, DEFAULT_MANIFEST_TYPE, body)
+                .unwrap();
+        }
+        let now = SystemTime::now();
+        backdate_all(&dir, now - 30 * DAY);
+        for (repo, tag, idle_days, _) in &tags {
+            let path = dir.join("repos").join(repo).join("tags").join(tag);
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(now - *idle_days * DAY)
+                .unwrap();
+        }
+
+        let report = store.gc(14 * DAY, DAY, false).unwrap();
+        for (repo, tag, _, kept) in &tags {
+            let path = dir.join("repos").join(repo).join("tags").join(tag);
+            assert_eq!(path.exists(), *kept, "{repo}:{tag}");
+        }
+        assert_eq!(report.tags_dropped, 5);
+
+        // A retention shorter than the stale window still wins.
+        let store = Store::new(dir.clone()).unwrap();
+        let tag = format!("snap-g{}-{}", g - 1, key(13));
+        store
+            .put_manifest(cache, &tag, DEFAULT_MANIFEST_TYPE, b"{}")
+            .unwrap();
+        let path = dir.join("repos").join(cache).join("tags").join(&tag);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(now - 2 * DAY)
+            .unwrap();
+        store.gc(DAY, DAY, false).unwrap();
+        assert!(!path.exists());
+
+        // With age removal off, nothing goes by age, however stale.
+        let store = Store::new(dir.clone()).unwrap();
+        let tag = format!("snap-{}", key(9));
+        store
+            .put_manifest(cache, &tag, DEFAULT_MANIFEST_TYPE, b"{}")
+            .unwrap();
+        let path = dir.join("repos").join(cache).join("tags").join(&tag);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(now - 20 * DAY)
+            .unwrap();
+        store
+            .gc_with(&GcPolicy {
+                retention: None,
+                ..GcPolicy::new(DAY, DAY, false)
+            })
+            .unwrap();
+        assert!(path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stats_counts_uncompressed_data_per_completed_stage() {
         let dir = std::env::temp_dir().join(format!("vk-stage-stats-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -13596,7 +13844,9 @@ mod tests {
         assert_eq!(s.sized_stages, 2);
         assert_eq!(s.stage_data_bytes, 400);
 
-        let stage_tag = build_stage_tag(&format!("snap-{:064x}", 4)).unwrap();
+        let stage_tag =
+            build_stage_tag(&format!("snap-g{BUILD_CACHE_GENERATION}-{:064x}", 4)).unwrap();
+        assert!(stage_tag.starts_with("stage-g"), "{stage_tag}");
         for name in ["team/build-cache", "ordinary-images"] {
             store
                 .put_manifest(name, &stage_tag, DEFAULT_MANIFEST_TYPE, &body)

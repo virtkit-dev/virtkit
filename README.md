@@ -1183,10 +1183,12 @@ Two configuration values can point at the same content-addressed store:
 Each accepts either a registry endpoint or a local absolute path/`file://` URL. Pointing
 both local settings at one directory enables chunk deduplication across build cache and
 guest bundles. `cache_registry = "none"` disables future build-cache writes. `vk gc`
-collects a local store's `build-cache` entries: those unused for 14 days, then the least
-recently used until the build cache fits 10% of its filesystem, at most 50 GiB (`[gc]
-build_cache_retention_days` and `build_cache_max`). Use `vk registry status` and
-`vk registry gc` to inspect and reclaim a whole local store.
+collects idle tags in the local `build-cache` repository. The default window is 14 days,
+capped at 3 for legacy tags and tags from older cache generations. It then drops eligible
+tags in least-recently-used order to bring the cache within 10% of its filesystem, up to
+50 GiB. Set the window and size limit with `[gc] build_cache_retention_days` and
+`build_cache_max`. Use `vk registry status` and `vk registry gc` to inspect and reclaim a
+whole local store.
 
 `vk-registry` has a separate configuration namespace. Its store-oriented subcommands
 recognize `VK_REGISTRY_CONFIG`, `VK_REGISTRY_ROOT`, and
