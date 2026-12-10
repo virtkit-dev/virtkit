@@ -173,12 +173,20 @@ const DIRTY_CONTROL_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// and then freed, must be read whole (the overlay reflects its true content) rather than holed
 /// — [`Self::take`] subtracts the written set out of the discarded one. A host-side control connection (see
 /// [`Block::spawn_dirty_control`]) drains both at each checkpoint.
+///
+/// `lost_write` records that the device failed a write, write-zeroes or flush the guest asked
+/// for (the guest got an I/O error, which a writing process sees only if a later fsync or
+/// write reports it), or that a DRAIN or FLUSH control command failed to flush the guest's
+/// cached writes. The image may then lack what the guest wrote, so every later drain refuses
+/// to hand out a delta. It is never cleared: a checkpoint taken after the loss would still
+/// miss the data.
 // Off Unix nothing constructs one: no control socket, so no tracking.
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct DirtyRanges {
     written: std::collections::BTreeSet<u64>,
     discarded: std::collections::BTreeSet<u64>,
+    lost_write: bool,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -292,6 +300,12 @@ fn encode_dirty_reply(ranges: &[(u64, u64)]) -> Vec<u8> {
     }
     buf
 }
+
+/// The drain reply that replaces both range blocks once the image has lost a guest write (see
+/// [`DirtyRanges`]) or the disk has failed: a count no real reply can carry. virtkit's
+/// `VmSession::drain_dirty` turns it into an error that fails the build step.
+#[cfg(any(unix, test))]
+const LOST_WRITE_REPLY: u32 = u32::MAX;
 
 /// Make the write-back cache durable on the host image file (flush, then sync). The one place
 /// that persists libkrun's cached writes to disk — shared by the DRAIN and FLUSH control commands
@@ -633,6 +647,18 @@ impl DiskProperties {
     pub(crate) fn record_discard(&self, offset: u64, len: u64) {
         if let Some(dirty) = &self.dirty {
             dirty.lock().unwrap().record_discard(offset, len);
+        }
+    }
+
+    /// Record that a write, write-zeroes or flush the guest asked for failed (no-op unless
+    /// tracking was enabled): see [`DirtyRanges`]. Marked through a poisoned lock: harmless,
+    /// since a poisoned set fails every drain anyway.
+    pub(crate) fn record_lost_write(&self) {
+        if let Some(dirty) = &self.dirty {
+            dirty
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .lost_write = true;
         }
     }
 
@@ -1032,7 +1058,9 @@ impl Block {
     ///   discarded ones — each encoded as `u32 count` then `count × (u64 offset, u64 len)`
     ///   little-endian. The caller freezes the guest fs first — that is what makes the delta a
     ///   consistent point-in-time one; the image's write lock taken here backstops it, keeping
-    ///   a guest write from landing between the flush and the take.
+    ///   a guest write from landing between the flush and the take. Once the image has lost a
+    ///   guest write (see [`DirtyRanges`]), or the disk has failed, the reply is
+    ///   [`LOST_WRITE_REPLY`] alone.
     /// - `b'F'` (FLUSH) makes the write-back cache durable on the host image (flush + sync)
     ///   without draining, and replies one byte (0 ok / 1 error). The caller flushes before it
     ///   kills the VMM, so a later host read sees a complete image without a graceful power-off
@@ -1041,8 +1069,8 @@ impl Block {
     ///
     /// Errors are logged and the listener keeps serving; a dead socket just means no checkpoints
     /// (the build falls back correctly on the virtkit side). A failed disk (see
-    /// [`image_failed`]) is never flushed: a drain closes the connection with no reply, and a
-    /// flush replies 1.
+    /// [`image_failed`]) is never flushed: a drain replies [`LOST_WRITE_REPLY`], and a flush
+    /// replies 1.
     #[cfg(unix)]
     fn spawn_dirty_control(
         listener: std::os::unix::net::UnixListener,
@@ -1086,29 +1114,50 @@ impl Block {
                         // runs after the image lock is released, so the freeze is still what
                         // makes the delta complete.
                         b'D' => {
-                            let (written, discarded) = {
-                                let df = match disk_image.write() {
-                                    Ok(df) if !image_failed(&failed, &disk_image) => df,
-                                    _ => {
-                                        error!("virtio-blk: dirty-control: the disk failed");
-                                        continue;
+                            let ranges = match disk_image.write() {
+                                Ok(df) if !image_failed(&failed, &disk_image) => {
+                                    let size = df.size();
+                                    let flushed = flush_sync(&df).inspect_err(|e| {
+                                        error!("virtio-blk: dirty-control flush failed: {e}")
+                                    });
+                                    match dirty.lock() {
+                                        Ok(mut dirty) => {
+                                            if flushed.is_err() {
+                                                dirty.lost_write = true;
+                                            }
+                                            if dirty.lost_write {
+                                                error!(
+                                                    "virtio-blk: dirty-control: the image lost \
+                                                     a guest write"
+                                                );
+                                                None
+                                            } else {
+                                                Some(dirty.take(size))
+                                            }
+                                        }
+                                        // Poisoned by a request that panicked recording a write,
+                                        // which the set then misses.
+                                        Err(_) => {
+                                            error!("virtio-blk: dirty-control: the disk failed");
+                                            None
+                                        }
                                     }
-                                };
-                                let size = df.size();
-                                if let Err(e) = flush_sync(&df) {
-                                    error!("virtio-blk: dirty-control flush failed: {e}");
-                                    continue;
                                 }
-                                // Poisoned by a request that panicked recording a write.
-                                let Ok(mut dirty) = dirty.lock() else {
+                                // A failed disk has failed every request since, writes included.
+                                _ => {
                                     error!("virtio-blk: dirty-control: the disk failed");
-                                    continue;
-                                };
-                                dirty.take(size)
+                                    None
+                                }
                             };
-                            // Two range blocks back to back: written first, then discarded.
-                            let mut buf = encode_dirty_reply(&written);
-                            buf.extend_from_slice(&encode_dirty_reply(&discarded));
+                            let buf = match ranges {
+                                // Two range blocks back to back: written first, then discarded.
+                                Some((written, discarded)) => {
+                                    let mut buf = encode_dirty_reply(&written);
+                                    buf.extend_from_slice(&encode_dirty_reply(&discarded));
+                                    buf
+                                }
+                                None => LOST_WRITE_REPLY.to_le_bytes().to_vec(),
+                            };
                             if let Err(e) = conn.write_all(&buf) {
                                 error!("virtio-blk: dirty-control reply failed: {e}");
                             }
@@ -1125,8 +1174,13 @@ impl Block {
                                 Ok(df) if !image_failed(&failed, &disk_image) => {
                                     match flush_sync(&df) {
                                         Ok(()) => 0u8,
+                                        // The cache held guest writes the image may now lack.
                                         Err(e) => {
                                             error!("virtio-blk: dirty-control flush failed: {e}");
+                                            dirty
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .lost_write = true;
                                             1u8
                                         }
                                     }
@@ -2170,7 +2224,7 @@ mod tests {
         assert_eq!((used(&vq), status(&s.mem, 0)), (vec![(0, 1)], IOERR));
         let calls = probe.calls.load(std::sync::atomic::Ordering::SeqCst);
 
-        // A flush answers an error, a drain closes the connection with no reply.
+        // A flush answers an error, a drain the lost-write reply.
         let mut conn = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         conn.write_all(b"F").unwrap();
         let mut reply = Vec::new();
@@ -2180,7 +2234,7 @@ mod tests {
         conn.write_all(b"D").unwrap();
         reply.clear();
         conn.read_to_end(&mut reply).unwrap();
-        assert!(reply.is_empty());
+        assert_eq!(reply, LOST_WRITE_REPLY.to_le_bytes());
 
         // Reset, then re-activate twice: as failed, then with the image lock poisoned too.
         assert!(block.reset());
@@ -2203,6 +2257,168 @@ mod tests {
         block.on_vmm_exit();
         drop(block);
         assert_eq!(probe.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Runs `test` on an activated writeback disk over a [`probe_image`] (see
+    /// [`super::super::worker::tests::ProbeStorage`]) with a dirty-control socket.
+    /// `control(cmd)` sends that command over the socket and returns the whole reply.
+    fn on_probed_dirty_disk(
+        name: &str,
+        test: impl FnOnce(
+            &super::super::worker::tests::Setup,
+            &crate::virtio::queue::tests::VirtQueue,
+            &EventFd,
+            &super::super::worker::tests::Probe,
+            &dyn Fn(u8) -> Vec<u8>,
+        ),
+    ) {
+        use super::super::worker::tests::{QUEUE_SIZE, probe_image, setup};
+        use crate::virtio::queue::tests::VirtQueue;
+        use std::io::Read;
+        use vm_memory::GuestAddress;
+
+        let s = setup();
+        let dir = TempDir(temp_dir(name));
+        let mut block = Block::new(
+            name.into(),
+            None,
+            CacheType::Writeback,
+            s.path.to_str().unwrap().into(),
+            DiskFormat::Raw,
+            false,
+            false,
+            SyncMode::Full,
+            Some(dir.0.join("unprobed.sock").to_str().unwrap().into()),
+        )
+        .unwrap();
+        let (image, probe) = probe_image(&s.path);
+        block.disk = None;
+        block.disk_image = image.clone();
+        // `Block::new`'s control thread flushes the image it opened; this one the probe's.
+        let socket = dir.0.join("dirty.sock");
+        Block::spawn_dirty_control(
+            Block::bind_dirty_control(socket.to_str().unwrap()).unwrap(),
+            image,
+            block.dirty.clone().unwrap(),
+            block.failed.clone(),
+        );
+        let vq = VirtQueue::new(GuestAddress(0), &s.mem, QUEUE_SIZE);
+        let kick = Arc::new(EventFd::new(0).unwrap());
+        block
+            .activate(
+                s.mem.clone(),
+                InterruptTransport::from_handler(s.irqs.clone()),
+                vec![DeviceQueue::new(vq.create_queue(), kick.clone())],
+            )
+            .unwrap();
+        let control = |cmd: u8| {
+            let mut conn = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            conn.write_all(&[cmd]).unwrap();
+            let mut reply = Vec::new();
+            conn.read_to_end(&mut reply).unwrap();
+            reply
+        };
+        test(&s, &vq, &kick, &probe, &control);
+    }
+
+    /// A drain reply carrying `written` and no discarded ranges.
+    fn delta_of(written: &[(u64, u64)]) -> Vec<u8> {
+        let mut delta = encode_dirty_reply(written);
+        delta.extend_from_slice(&encode_dirty_reply(&[]));
+        delta
+    }
+
+    /// A guest write the image fails (a full host filesystem) answers the guest an I/O error,
+    /// and from then on every drain answers `LOST_WRITE_REPLY` instead of a delta that would
+    /// leave the data out: the writes before it included.
+    #[test]
+    fn a_failed_write_fails_every_later_drain() {
+        use super::super::worker::tests::{ENOSPC_SECTOR, IOERR, queue_request, status, wait_used};
+
+        on_probed_dirty_disk("lost-write", |s, vq, kick, _, control| {
+            queue_request(&s.mem, vq, 0, VIRTIO_BLK_T_OUT, 0, 512, 16);
+            kick.write(1).unwrap();
+            wait_used(vq, 1);
+            assert_eq!(control(b'D'), delta_of(&[(0, DIRTY_CLUSTER)]));
+
+            queue_request(&s.mem, vq, 1, VIRTIO_BLK_T_OUT, 8, 512, 16);
+            queue_request(&s.mem, vq, 2, VIRTIO_BLK_T_OUT, ENOSPC_SECTOR, 512, 16);
+            kick.write(1).unwrap();
+            wait_used(vq, 3);
+            assert_eq!((status(&s.mem, 1), status(&s.mem, 2)), (0, IOERR));
+            for _ in 0..2 {
+                assert_eq!(control(b'D'), LOST_WRITE_REPLY.to_le_bytes());
+            }
+        });
+    }
+
+    /// A write-zeroes, with or without unmap, or a flush the guest asked for that fails, and
+    /// a DRAIN or FLUSH control command whose flush fails, each fail every later drain. A
+    /// failed discard does not: the guest has freed those blocks.
+    #[test]
+    fn a_lost_write_is_marked_by_each_failing_request() {
+        use super::super::worker::tests::{
+            ENOSPC_SECTOR, IOERR, queue_range_request, queue_request, status, wait_used,
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+
+        for (what, unmap) in [
+            ("write-zeroes", 0),
+            ("unmap", VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP),
+        ] {
+            on_probed_dirty_disk(what, |s, vq, kick, _, control| {
+                queue_range_request(
+                    &s.mem,
+                    vq,
+                    0,
+                    VIRTIO_BLK_T_WRITE_ZEROES,
+                    ENOSPC_SECTOR,
+                    1,
+                    unmap,
+                );
+                kick.write(1).unwrap();
+                wait_used(vq, 1);
+                assert_eq!(status(&s.mem, 0), IOERR, "{what}");
+                assert_eq!(control(b'D'), LOST_WRITE_REPLY.to_le_bytes(), "{what}");
+            });
+        }
+
+        on_probed_dirty_disk("guest-flush", |s, vq, kick, probe, control| {
+            probe.fail_flushes.store(true, SeqCst);
+            queue_request(&s.mem, vq, 0, VIRTIO_BLK_T_FLUSH, 0, 0, 16);
+            kick.write(1).unwrap();
+            wait_used(vq, 1);
+            assert_eq!(status(&s.mem, 0), IOERR);
+            probe.fail_flushes.store(false, SeqCst);
+            assert_eq!(control(b'D'), LOST_WRITE_REPLY.to_le_bytes());
+        });
+
+        for &cmd in b"DF" {
+            on_probed_dirty_disk("control-flush", |_, _, _, probe, control| {
+                probe.fail_flushes.store(true, SeqCst);
+                let failed = control(cmd);
+                probe.fail_flushes.store(false, SeqCst);
+                if cmd == b'F' {
+                    assert_eq!(failed, [1]);
+                } else {
+                    assert_eq!(failed, LOST_WRITE_REPLY.to_le_bytes());
+                }
+                assert_eq!(
+                    control(b'D'),
+                    LOST_WRITE_REPLY.to_le_bytes(),
+                    "{}",
+                    cmd as char
+                );
+            });
+        }
+
+        on_probed_dirty_disk("discard", |s, vq, kick, _, control| {
+            queue_range_request(&s.mem, vq, 0, VIRTIO_BLK_T_DISCARD, 120, 8, 0);
+            kick.write(1).unwrap();
+            wait_used(vq, 1);
+            assert_eq!(status(&s.mem, 0), IOERR);
+            assert_eq!(control(b'D'), delta_of(&[]));
+        });
     }
 
     /// Once a writer has panicked holding the image lock, the dirty-control flush answers an

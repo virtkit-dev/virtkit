@@ -5708,6 +5708,72 @@ fn tail_of(text: &str, lines: usize) -> String {
 /// represent as holes.
 pub type DrainedDirty = (Vec<(u64, u64)>, Vec<(u64, u64)>);
 
+/// [`VmSession::drain_dirty`] returns this error when the VMM reports a lost write or a
+/// failed stage disk. A full host filesystem can leave the image incomplete even when the
+/// guest step succeeds. Caching the stage would carry that loss into later builds.
+#[derive(Debug)]
+pub struct LostGuestWrite {
+    pub image: PathBuf,
+}
+
+/// libkrun sends this reserved count in place of both range blocks after a lost write or
+/// disk failure.
+const LOST_WRITE_REPLY: u32 = u32::MAX;
+
+impl std::fmt::Display for LostGuestWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "virtkit could not write some of the build's data to the stage image {} (a full \
+             host filesystem, or a failed disk: see the VMM log): the stage is incomplete",
+            self.image.display()
+        )
+    }
+}
+
+impl std::error::Error for LostGuestWrite {}
+
+/// Read a DRAIN reply (see [`VmSession::drain_dirty`]) from `conn`; `image` names the stage
+/// image in a [`LostGuestWrite`].
+fn read_drain_reply(conn: &mut impl std::io::Read, image: &Path) -> Result<DrainedDirty> {
+    // Two blocks back to back: written ranges, then discarded ranges. Each is `u32 count`
+    // then `count × (u64 offset, u64 len)` little-endian.
+    let mut read_block = |label: &str| -> Result<Vec<(u64, u64)>> {
+        let mut count = [0u8; 4];
+        conn.read_exact(&mut count)
+            .with_context(|| format!("dirty-control: read {label} range count"))?;
+        let count = u32::from_le_bytes(count);
+        if count == LOST_WRITE_REPLY {
+            return Err(anyhow::Error::new(LostGuestWrite {
+                image: image.to_path_buf(),
+            }));
+        }
+        let count = count as usize;
+        // The peer is the trusted in-process VMM child, but a stray count would size the read
+        // buffer directly — reject an implausible one rather than pre-allocate up to ~64 GiB.
+        // Ranges are coalesced 64 KiB clusters, so it takes an image of over 2 TiB with every
+        // other cluster dirty to pass this cap.
+        const MAX_DIRTY_RANGES: usize = 16 * 1024 * 1024;
+        ensure!(
+            count <= MAX_DIRTY_RANGES,
+            "dirty-control: implausible {label} range count {count} (> {MAX_DIRTY_RANGES})",
+        );
+        let mut buf = vec![0u8; count * 16];
+        conn.read_exact(&mut buf)
+            .with_context(|| format!("dirty-control: read {label} ranges"))?;
+        let mut ranges = Vec::with_capacity(count);
+        for c in buf.as_chunks::<16>().0 {
+            let off = u64::from_le_bytes(c[..8].try_into().unwrap());
+            let len = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            ranges.push((off, len));
+        }
+        Ok(ranges)
+    };
+    let written = read_block("written")?;
+    let discarded = read_block("discarded")?;
+    Ok((written, discarded))
+}
+
 pub struct VmSession {
     ch: Child,
     addr: SocketAddr,
@@ -6371,45 +6437,17 @@ impl VmSession {
 
     /// Drain the block device's dirty-cluster set over the control socket: the guest-logical
     /// byte ranges mutated since the previous drain, split into `(written, discarded)` — clusters
-    /// whose last touch put data there vs. clusters freed or zeroed (to hole, not read). Also
+    /// written since then vs. clusters only freed or zeroed (to hole, not read). Also
     /// flushes the device's writes to the image file, so a subsequent host-side read of `image()`
-    /// sees them. Freeze the guest first (so no write races the drain).
+    /// sees them. Quiesce the guest first to keep writes from racing the drain. Once the VMM
+    /// records a lost write or disk failure, every drain reply yields [`LostGuestWrite`].
     pub fn drain_dirty(&self) -> Result<DrainedDirty> {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let sock = &self.dirty_socket;
         let mut conn = vk_core::unixpath::connect(sock)
             .with_context(|| format!("connecting dirty-control socket {}", sock.display()))?;
         conn.write_all(b"D").context("dirty-control: send DRAIN")?;
-        // Two blocks back to back: written ranges, then discarded ranges. Each is `u32 count`
-        // then `count × (u64 offset, u64 len)` little-endian.
-        let mut read_block = |label: &str| -> Result<Vec<(u64, u64)>> {
-            let mut count = [0u8; 4];
-            conn.read_exact(&mut count)
-                .with_context(|| format!("dirty-control: read {label} range count"))?;
-            let count = u32::from_le_bytes(count) as usize;
-            // The peer is the trusted in-process VMM child, but a stray count would size the read
-            // buffer directly — reject an implausible one rather than pre-allocate up to ~64 GiB.
-            // Ranges are coalesced whole clusters, so even a fully fragmented multi-TiB image
-            // stays far below this cap.
-            const MAX_DIRTY_RANGES: usize = 16 * 1024 * 1024;
-            ensure!(
-                count <= MAX_DIRTY_RANGES,
-                "dirty-control: implausible {label} range count {count} (> {MAX_DIRTY_RANGES})",
-            );
-            let mut buf = vec![0u8; count * 16];
-            conn.read_exact(&mut buf)
-                .with_context(|| format!("dirty-control: read {label} ranges"))?;
-            let mut ranges = Vec::with_capacity(count);
-            for c in buf.as_chunks::<16>().0 {
-                let off = u64::from_le_bytes(c[..8].try_into().unwrap());
-                let len = u64::from_le_bytes(c[8..16].try_into().unwrap());
-                ranges.push((off, len));
-            }
-            Ok(ranges)
-        };
-        let written = read_block("written")?;
-        let discarded = read_block("discarded")?;
-        Ok((written, discarded))
+        read_drain_reply(&mut conn, &self.image)
     }
 
     /// Flush the stage disk's write-back cache to the host image over the block-control socket,
@@ -6544,6 +6582,33 @@ pub fn lend_shared_caches(
 #[cfg(test)]
 mod tests {
     use vk_core::messages::CmdResult;
+
+    #[test]
+    fn a_drain_reply_parses_or_reports_a_lost_write() {
+        let block = |ranges: &[(u64, u64)]| {
+            let mut buf = (ranges.len() as u32).to_le_bytes().to_vec();
+            for (off, len) in ranges {
+                buf.extend_from_slice(&off.to_le_bytes());
+                buf.extend_from_slice(&len.to_le_bytes());
+            }
+            buf
+        };
+        let image = Path::new("/w/stage.qcow2");
+        let mut reply = block(&[(0, 65536), (1 << 20, 131072)]);
+        reply.extend(block(&[(4 << 20, 65536)]));
+        assert_eq!(
+            read_drain_reply(&mut reply.as_slice(), image).unwrap(),
+            (vec![(0, 65536), (1 << 20, 131072)], vec![(4 << 20, 65536)])
+        );
+
+        let e =
+            read_drain_reply(&mut LOST_WRITE_REPLY.to_le_bytes().as_slice(), image).unwrap_err();
+        assert_eq!(e.downcast_ref::<LostGuestWrite>().unwrap().image, image);
+
+        // A reply cut short is an ordinary error, not a lost write.
+        let e = read_drain_reply(&mut block(&[]).as_slice(), image).unwrap_err();
+        assert!(!e.is::<LostGuestWrite>(), "{e:#}");
+    }
 
     /// A run's variables win over every copy of the name an image lists, keeping the first
     /// copy's place.

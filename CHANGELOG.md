@@ -26,6 +26,9 @@ All notable changes to virtkit will be documented in this file.
 - **`FROM scratch` build stages now have 32 GiB of headroom, up from 8 GiB.** The extra
   space lets `COPY --from` copy large root filesystems that previously failed with
   “No space left on device”.
+- **Builds fail when the host cannot store what a step wrote to a stage's root
+  filesystem.** A full host filesystem could previously leave data missing from both the
+  built image and the build cache. The next build regenerates layers from the old cache generation.
 
 ## [0.129.1] - 2026-12-10
 

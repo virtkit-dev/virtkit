@@ -1629,28 +1629,31 @@ impl MicroVm {
         let max_sources = MAX_SOURCE_DISKS - extra;
 
         let subset = select_source_batch(&self.sources, needed, &fs.label, max_sources)?;
-        if let Some(session) = self.session.take() {
+        if let Some(mut session) = self.session.take() {
             // Read the mark before the final filesystem freeze while guest exec still works.
             self.record_stage_usage(&fs.label, &session);
             // Carry this VM's dirty set across the reboot before it dies with the VM: the disk
             // persists, so a checkpoint after the reboot must still see writes from before it.
-            // Freeze first so the guest flushes its page cache to the block device (the set only
-            // records writes that actually reached virtio-blk), then thaw so the `finish()` below
-            // quiesces the image normally rather than shutting down a still-frozen fs.
-            let frozen = block_on(session.freeze());
-            match session.drain_dirty() {
+            // As at stage end, drain after the guest's shutdown steps so the set includes
+            // cleanup writes and any page-cache writes that reached the device. The next VMM
+            // cannot report a write this one lost.
+            let t_fin = std::time::Instant::now();
+            block_on(session.quiesce_for_shutdown());
+            let drained = session.drain_dirty();
+            let finished = block_on(session.finish());
+            self.timings.probe("reboot.finish", t_fin.elapsed());
+            match drained {
                 Ok(newer) => {
                     let carry = self.dirty_carry.entry(fs.label.clone()).or_default();
                     *carry = merge_dirty(std::mem::take(carry), newer);
                 }
+                // Report the lost write first if shutdown also fails.
+                Err(e) if e.is::<crate::run::LostGuestWrite>() => return Err(e),
                 Err(e) => {
                     eprintln!("virtkit: carrying the dirty set across a reboot failed ({e:#})")
                 }
             }
-            block_on(session.thaw(frozen));
-            let t_fin = std::time::Instant::now();
-            block_on(session.finish())?;
-            self.timings.probe("reboot.finish", t_fin.elapsed());
+            finished?;
             self.source_dev.clear();
         }
 
@@ -3128,20 +3131,25 @@ impl Executor for MicroVm {
             self.record_stage_usage(&fs.label, &session);
             let t_fin = std::time::Instant::now();
             block_on(session.quiesce_for_shutdown());
-            if cleanup_changes_image {
-                drained_dirty = session
-                    .drain_dirty()
-                    .inspect_err(|e| {
-                        // Only costs a whole-image re-push below, so report and carry on.
-                        eprintln!(
-                            "virtkit: build: could not read what the guest's shutdown changed \
-                             ({e:#}) — re-pushing this stage's whole image"
-                        )
-                    })
-                    .ok();
-            }
-            block_on(session.finish())?;
+            // Check for writes lost since the last checkpoint even when cleanup changed nothing.
+            // With the cache disabled, this is the only check in a stage that never reboots.
+            let drained = session.drain_dirty();
+            let finished = block_on(session.finish());
             self.timings.probe("stage.finish", t_fin.elapsed());
+            match drained {
+                Ok(delta) => drained_dirty = cleanup_changes_image.then_some(delta),
+                // Report the lost write first if shutdown also fails.
+                Err(e) if e.is::<crate::run::LostGuestWrite>() => return Err(e),
+                // Only costs a whole-image re-push below, so report and carry on.
+                Err(e) if cleanup_changes_image => eprintln!(
+                    "virtkit: build: could not read what the guest's shutdown changed ({e:#}) — \
+                     re-pushing this stage's whole image"
+                ),
+                Err(e) => eprintln!(
+                    "virtkit: build: could not check the stage image for lost writes ({e:#})"
+                ),
+            }
+            finished?;
         }
         // The shutdown just dropped the ephemeral mountpoints and stubs from the image, so the
         // snapshot pushed for the last step — captured mid-stage, while they still had to exist —

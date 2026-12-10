@@ -255,6 +255,15 @@ it as a discard, which rounds inward, so the zeroed bytes of a partial head or t
 reached neither set and a checkpoint kept that cluster's old contents. New in this tree.
 Covered by `a_partial_cluster_write_zeroes_reads_its_edges_whole`.
 
+`src/devices/src/virtio/block/{device.rs,worker.rs}` — `DirtyRanges` records I/O errors on
+guest writes, write-zeroes and flushes, and on host flushes during DRAIN or FLUSH. A guest
+writer can miss a writeback error on a full host filesystem if it never calls fsync.
+Earlier builds could then cache an incomplete stage. After such an error, or on a failed disk,
+every DRAIN returns `LOST_WRITE_REPLY` (`u32::MAX`) in place of both range blocks.
+Virtkit's `VmSession::drain_dirty` reports `LostGuestWrite`. A failed discard leaves the
+tracker unchanged because the guest has freed those blocks. New in this tree. Covered by
+`a_failed_write_fails_every_later_drain` and `a_lost_write_is_marked_by_each_failing_request`.
+
 `src/devices/src/virtio/block/device.rs` — a disk tracks dirty clusters only when it has a
 dirty-control socket it could bind. The 1.19 tree recorded every write of every disk into
 sets nothing but that socket drains, so a disk without one grew them for the life of the VM,
@@ -302,10 +311,10 @@ may have left its metadata or cache inconsistent. Requests already in flight can
 
 A request that panics under the image lock marks the disk failed before unlocking.
 Dirty-control and VMM-exit flushes check for failure under the write lock. A poisoned image
-lock also fails the disk. On a failed disk, a dirty-control drain closes the connection
-without a reply and a flush replies 1. Worker teardown skips the flush and retains the
-image for the life of the process so imago cannot flush it on drop. Activation reuses the
-open image, preserving failure across guest resets. Previously a request panic could strand
+lock also fails the disk. On a failed disk, a dirty-control drain replies `LOST_WRITE_REPLY`
+(see above) and a flush replies 1. Worker teardown skips the flush and retains the image for
+the life of the process so imago cannot flush it on drop. Activation reuses the open image,
+preserving failure across guest resets. Previously a request panic could strand
 the guest waiting on a dead worker or abort the VMM if it poisoned a write-back disk's image
 lock.
 New in this tree. Covered by `a_panicking_lone_request_fails_the_disk`,
