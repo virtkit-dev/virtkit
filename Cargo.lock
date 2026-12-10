@@ -4435,6 +4435,7 @@ name = "vk-image"
 version = "0.129.0"
 dependencies = [
  "anyhow",
+ "base64",
  "bytes",
  "fastcdc",
  "flate2",

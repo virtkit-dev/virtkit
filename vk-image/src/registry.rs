@@ -3625,14 +3625,21 @@ pub fn http_client_builder(rg: &Registry) -> Result<reqwest::ClientBuilder> {
     let mut b = reqwest::Client::builder();
     if let Some(ca) = &rg.ca_file {
         let pem = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem)
-            .with_context(|| format!("parsing the registry CA {}", ca.display()))?;
-        if certs.is_empty() {
-            bail!("the registry CA {} holds no certificate", ca.display());
-        }
+        let certs =
+            ca_certs(&pem).with_context(|| format!("parsing the registry CA {}", ca.display()))?;
         b = b.tls_certs_merge(certs);
     }
     Ok(b)
+}
+
+/// Read a PEM CA bundle. Reject bundles without a certificate to prevent fallback
+/// to system roots.
+pub fn ca_certs(pem: &[u8]) -> Result<Vec<reqwest::Certificate>> {
+    let certs = reqwest::Certificate::from_pem_bundle(pem)?;
+    if certs.is_empty() {
+        bail!("it holds no certificate");
+    }
+    Ok(certs)
 }
 
 // ---- build-once lock (client of the vk-registry /lock API, or a local store's host lock) ----

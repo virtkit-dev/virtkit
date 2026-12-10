@@ -16,6 +16,8 @@ use oci_client::secrets::RegistryAuth;
 
 use crate::config::{Build, Docker, Mirror, Registry};
 
+mod schema1;
+
 /// A sink for the human-readable status lines a pull emits (`pulling …`, `flattened …`).
 /// The caller supplies where they go: straight to stdout for a standalone pull, or a
 /// no-op under the `vk build` dashboard — which owns the terminal, so a raw `println!`
@@ -410,15 +412,30 @@ pub async fn pull_config(reference: &str, creds: &Creds) -> Result<ImageConfig> 
     if let Some(json) = read_cached_config(reference) {
         return Ok(parse_config(&json));
     }
+    let config_json = fetch_config(reference, creds).await?;
+    write_cached_config(reference, &config_json);
+    Ok(parse_config(&config_json))
+}
+
+/// `reference`'s image config JSON, fetched from its registry.
+async fn fetch_config(reference: &str, creds: &Creds) -> Result<String> {
     let parsed: Reference = reference
         .parse()
         .with_context(|| format!("parsing OCI reference {reference:?}"))?;
-    let (_manifest, _digest, config_json) =
-        crate::registry::pull_manifest_and_config(&creds.client(), &parsed, &creds.auth())
-            .await
-            .with_context(|| format!("pulling the config of {reference}"))?;
-    write_cached_config(reference, &config_json);
-    Ok(parse_config(&config_json))
+    let client = creds.client();
+    let pulling = || format!("pulling the config of {reference}");
+    let config_json =
+        match crate::registry::pull_manifest_and_config(&client, &parsed, &creds.auth()).await {
+            Ok((_manifest, _digest, config_json)) => config_json,
+            Err(e) => {
+                schema1::fallback(&client, creds, &parsed, e)
+                    .await
+                    .with_context(pulling)?
+                    .image
+                    .config
+            }
+        };
+    Ok(config_json)
 }
 
 /// Parse an OCI image config JSON's `.config` into the fields a build inherits.
@@ -555,11 +572,21 @@ pub async fn pull_merged(
         manifest::IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE,
     ];
     note(&format!("virtkit: pulling OCI image {reference} ..."));
-    let (manifest, _digest) = crate::registry::pull_image_manifest(&client, &reference, &auth)
-        .await
-        .with_context(|| format!("pulling the manifest of {reference}"))?;
-    if let Some(layer) = manifest
-        .layers
+    let pulling = || format!("pulling the manifest of {reference}");
+    let layers = match crate::registry::pull_image_manifest(&client, &reference, &auth).await {
+        Ok((manifest, _digest)) => manifest.layers,
+        Err(e) => {
+            let pulled = schema1::fallback(&client, creds, &reference, e)
+                .await
+                .with_context(pulling)?;
+            pulled
+                .direct
+                .descriptors(&pulled.image)
+                .await
+                .with_context(pulling)?
+        }
+    };
+    if let Some(layer) = layers
         .iter()
         .find(|l| !accepted.contains(&l.media_type.as_str()))
     {
@@ -569,10 +596,8 @@ pub async fn pull_merged(
             layer.media_type
         );
     }
-    ensure!(
-        !manifest.layers.is_empty(),
-        "{reference}: image has no layers"
-    );
+    // A schema 1 image of only throwaway or empty-tar layers has none either.
+    ensure!(!layers.is_empty(), "{reference}: image has no layers");
 
     // Flatten from unlinked scratch files: a job-chosen image can exceed host RAM.
     // Files use O_TMPFILE on `scratch_dir`'s filesystem, falling back to memfd.
@@ -580,8 +605,8 @@ pub async fn pull_merged(
     // layers and errors are processed in order. Separate download tasks continue
     // while gunzip and copy run on a blocking thread.
     use futures::StreamExt;
-    let layers = manifest.layers.len();
-    let mut pulls = futures::stream::iter(manifest.layers)
+    let count = layers.len();
+    let mut pulls = futures::stream::iter(layers)
         .map(|layer| {
             let (client, reference) = (client.clone(), reference.clone());
             let dir = scratch_dir.to_path_buf();
@@ -612,7 +637,7 @@ pub async fn pull_merged(
         .await
         .context("flattening a layer panicked")??;
     }
-    Ok((merger, layers))
+    Ok((merger, count))
 }
 
 struct Entry {

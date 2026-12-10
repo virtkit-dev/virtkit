@@ -8,6 +8,8 @@ All notable changes to virtkit will be documented in this file.
 
 - **Images now pull with plain tar layers labelled as gzip or vice versa,** as with
   Docker.
+- **Old images published only in Docker's schema 1 format now pull.** For example,
+  `vk run docker.io/library/mysql:5.7.12 -- mysqld --version` prints the guest's MySQL version.
 
 ## [0.129.0] - 2026-12-09
 
