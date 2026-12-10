@@ -2014,7 +2014,8 @@ are marked, offer no actions and reject steering posts. Viewers see where the no
 actions. A node's *Usage* tab (`/node/<id>?tab=usage`, live over
 `/events/node/<id>?tab=usage`) charts its last hour: CPU busy, steal and CPU pressure stall;
 memory in use against admitted memory and its budget; read and write throughput of each disk
-under its job storage, with its operations per second and busy share; traffic of each
+under its job storage, state dir and data and cache dirs (tmpfs left out), with its operations
+per second and busy share; traffic of each
 device-backed NIC, with its latest link speed if known and any current drops or errors; and the jobs running and
 waiting. The hub derives the rates from the cumulative counters on each heartbeat it receives,
 timed by the node's clock, and keeps them in memory only, so a restarted hub starts with an

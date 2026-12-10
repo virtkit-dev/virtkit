@@ -298,11 +298,18 @@ fn storage_roots(cfg: &Config) -> Vec<(StorageRole, PathBuf, Option<vk_hub_proto
     roots
 }
 
-/// The block devices, `(major, minor)`, of the storage roots not on tmpfs.
+/// The block devices, `(major, minor)`, whose I/O the heartbeat reports: those of the storage
+/// roots, of the state dir (the node's image caches) and of the data and cache bases (the
+/// Windows cache, build scratch), tmpfs left out. With the job dirs on tmpfs, the disk under
+/// the caches is still measured.
 fn storage_devices(cfg: &Config) -> BTreeSet<(u32, u32)> {
     storage_roots(cfg)
         .into_iter()
-        .filter_map(|(_, path, _)| {
+        .map(|(_, path, _)| path)
+        .chain([cfg.state_dir().to_path_buf()])
+        .chain(vk_registry::cachehome::data_base())
+        .chain(vk_registry::cachehome::cache_base())
+        .filter_map(|path| {
             let at = existing_ancestor(&path)?;
             if is_tmpfs(&at) {
                 return None;

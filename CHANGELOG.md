@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A node with its job dirs on tmpfs now reports disk I/O.** The hub's disk charts also
+  cover the disks under the node's state dir (its image caches) and its data and cache dirs
+  (the Windows cache and build scratch).
+
 ## [0.129.1] - 2026-12-10
 
 ### Fixed
