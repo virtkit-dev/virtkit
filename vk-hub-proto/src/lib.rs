@@ -1088,7 +1088,8 @@ pub struct Usage {
     pub cpu: Option<CpuTicks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure: Option<Pressure>,
-    /// Up to [`MAX_USAGE_DISKS`] block devices backing the inventory's non-tmpfs filesystems.
+    /// Up to [`MAX_USAGE_DISKS`] block devices selected by the reporting host. Nodes use the
+    /// disks backing job storage and the state, image, data and cache directories, excluding tmpfs.
     /// A device without counters of its own is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disks: Option<Vec<DiskCounters>>,

@@ -47,8 +47,9 @@ pub(crate) struct Sums {
     pub(crate) running: u64,
     pub(crate) waiting: u64,
     pub(crate) jobs_ms: u64,
-    /// Bytes read and written on job storage, received and sent; node-milliseconds with any
-    /// disk, any NIC measured.
+    /// Bytes read and written on reported disks and bytes received and sent on NICs.
+    /// Each bucket contributes the longest disk measurement to disk time and the longest
+    /// NIC measurement to network time, both in node-milliseconds.
     pub(crate) read_bytes: u64,
     pub(crate) write_bytes: u64,
     pub(crate) disk_ms: u64,

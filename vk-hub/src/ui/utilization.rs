@@ -2,7 +2,7 @@
 //! *Storage* ([`super::storage`]), *Relays* ([`super::relay_load`]) and *Hub*
 //! ([`super::hub_health`]).
 //!
-//! *Compute* charts the fleet's CPU, memory, job storage, network and jobs
+//! *Compute* charts the fleet's CPU, memory, disk I/O, network and jobs
 //! over a [`Range`], or a pool's, as the node *Usage* tab charts a node's
 //! ([`crate::history::fleet`]), with how much of the enrolled nodes' time was reported, and
 //! how long work that could go there waited to be placed, and why

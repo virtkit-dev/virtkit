@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The hub now charts I/O for the disks holding a node's state, images, data
+  and caches**, even when the job directories and host checkouts are on tmpfs.
+
 ## [0.129.1] - 2026-12-10
 
 ### Fixed

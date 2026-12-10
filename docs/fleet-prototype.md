@@ -2014,11 +2014,13 @@ are marked, offer no actions and reject steering posts. Viewers see where the no
 actions. A node's *Usage* tab (`/node/<id>?tab=usage`, live over
 `/events/node/<id>?tab=usage`) charts its last hour: CPU busy, steal and CPU pressure stall;
 memory in use against admitted memory and its budget; read and write throughput of each disk
-under its job storage, with its operations per second and busy share; traffic of each
-device-backed NIC, with its latest link speed if known and any current drops or errors; and the jobs running and
-waiting. The hub derives the rates from the cumulative counters on each heartbeat it receives,
-timed by the node's clock, and keeps them in memory only, so a restarted hub starts with an
-empty hour. A reboot, a gap over three heartbeat intervals or a counter going back breaks the
+backing job storage or the state, image, data or cache directories, excluding tmpfs.
+Each disk chart shows the latest operations per second and busy share. The tab also shows
+traffic on each device-backed NIC, its latest link speed if known and any current drops or
+errors, plus the number of running and waiting jobs. The hub derives rates from cumulative
+heartbeat counters using the node's clock. The hour is kept in memory only, so a restarted
+hub starts with an empty one. A reboot or a gap over three heartbeat intervals breaks all chart lines.
+A counter that goes backwards interrupts only the affected rate
 lines; a node whose `vk` predates this reports none. Each chart reads its throughput in the unit
 its highest value suits, and the memory total and link speeds are those the node's inventory
 gave when each sample was taken. The tab's 24h, 7d, 30d and 1y ranges (`&range=24h`, `7d`,

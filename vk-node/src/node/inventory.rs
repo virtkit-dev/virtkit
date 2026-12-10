@@ -298,11 +298,15 @@ fn storage_roots(cfg: &Config) -> Vec<(StorageRole, PathBuf, Option<vk_hub_proto
     roots
 }
 
-/// The block devices, `(major, minor)`, of the storage roots not on tmpfs.
+/// Device numbers `(major, minor)` for heartbeat I/O counters, excluding tmpfs.
 fn storage_devices(cfg: &Config) -> BTreeSet<(u32, u32)> {
-    storage_roots(cfg)
+    let bases = [
+        vk_registry::cachehome::data_base(),
+        vk_registry::cachehome::cache_base(),
+    ];
+    disk_paths(cfg, bases)
         .into_iter()
-        .filter_map(|(_, path, _)| {
+        .filter_map(|path| {
             let at = existing_ancestor(&path)?;
             if is_tmpfs(&at) {
                 return None;
@@ -310,6 +314,25 @@ fn storage_devices(cfg: &Config) -> BTreeSet<(u32, u32)> {
             let dev = std::fs::metadata(&at).ok()?.dev();
             Some((libc::major(dev), libc::minor(dev)))
         })
+        .collect()
+}
+
+/// Storage roots, the state and local image directories, and the data and cache `bases`.
+/// These cover image caches, local bundles, the Windows cache and cache-only build scratch.
+/// Only missing storage roots count against the disk of their nearest existing ancestor.
+fn disk_paths(cfg: &Config, bases: [Option<PathBuf>; 2]) -> Vec<PathBuf> {
+    storage_roots(cfg)
+        .into_iter()
+        .map(|(_, path, _)| path)
+        .chain(
+            [
+                cfg.state_dir().to_path_buf(),
+                cfg.local_dir_under(cfg.state_dir()),
+            ]
+            .into_iter()
+            .chain(bases.into_iter().flatten())
+            .filter(|p| p.exists()),
+        )
         .collect()
 }
 
@@ -496,6 +519,35 @@ mod tests {
         assert!(!job_media(&cfg(&format!(
             "{media}[registry]\nrepo = \"reg.example/node\"\nproxy_guests = true\nguest_credential = \"node\"\n"
         ))));
+    }
+
+    #[test]
+    fn disk_io_covers_the_state_dir_and_the_existing_bases() {
+        let state = crate::testtmp::Scratch::dir(format!("vk-disks-{}", std::process::id()));
+        let cfg: Config =
+            toml::from_str(&format!("state_dir = {:?}\n", state.display().to_string())).unwrap();
+        let base = state.join("cache");
+        std::fs::create_dir(&base).unwrap();
+        let missing = state.join("data");
+        let paths = disk_paths(&cfg, [Some(missing.clone()), Some(base.clone())]);
+        assert!(paths.contains(&state.to_path_buf()));
+        assert!(paths.contains(&base));
+        assert!(!paths.contains(&missing));
+        assert!(paths.contains(&state.join("jobs")));
+        assert!(!paths.contains(&state.join("images")));
+
+        let images = state.join("bundles");
+        std::fs::create_dir(&images).unwrap();
+        let gone = state.join("gone");
+        let cfg: Config = toml::from_str(&format!(
+            "state_dir = {:?}\n[local]\ndir = {:?}\n",
+            gone.display().to_string(),
+            images.display().to_string()
+        ))
+        .unwrap();
+        let paths = disk_paths(&cfg, [None, None]);
+        assert!(!paths.contains(&gone));
+        assert!(paths.contains(&images));
     }
 
     #[test]
