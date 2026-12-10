@@ -577,6 +577,7 @@ async fn assets_are_served_for_good_under_their_hash() {
         (assets::FOLLOW, include_str!("../../assets/follow.js")),
         (assets::CHECKS, include_str!("../../assets/checks.js")),
         (assets::RETRY, include_str!("../../assets/retry.js")),
+        (assets::CHARTS, include_str!("../../assets/charts.js")),
     ] {
         let reply = get(addr, assets::url(name), None).await;
         assert_eq!(reply.status, 200);
@@ -1182,8 +1183,8 @@ async fn pages_load_only_the_embedded_scripts() {
         let body = get(addr, &path, Some(&cookie)).await.body;
         assert!(body.contains("\"allowEval\":false"), "{body}");
         assert!(body.contains("\"selfRequestsOnly\":true"), "{body}");
-        assert_eq!(body.matches("<script").count(), 6, "{body}");
-        assert_eq!(body.matches("<script src=\"/assets/").count(), 6, "{body}");
+        assert_eq!(body.matches("<script").count(), 7, "{body}");
+        assert_eq!(body.matches("<script src=\"/assets/").count(), 7, "{body}");
         // The script that shows times in the browser's zone, run once the page is read.
         let time = format!(
             "<script src=\"{}\" defer></script>",
@@ -4526,8 +4527,8 @@ fn assert_only_embedded_scripts(body: &str) {
     assert_htmx_posts_resendable(body);
     assert!(body.contains("\"allowEval\":false"), "{body}");
     assert!(body.contains("\"selfRequestsOnly\":true"), "{body}");
-    assert_eq!(body.matches("<script").count(), 6, "{body}");
-    assert_eq!(body.matches("<script src=\"/assets/").count(), 6, "{body}");
+    assert_eq!(body.matches("<script").count(), 7, "{body}");
+    assert_eq!(body.matches("<script src=\"/assets/").count(), 7, "{body}");
     // The script that shows times in the browser's zone, run once the page is read.
     let time = format!(
         "<script src=\"{}\" defer></script>",
@@ -4546,6 +4547,11 @@ fn assert_only_embedded_scripts(body: &str) {
         assets::url(assets::RETRY)
     );
     assert!(body.contains(&retry), "{body}");
+    let charts = format!(
+        "<script src=\"{}\" defer></script>",
+        assets::url(assets::CHARTS)
+    );
+    assert!(body.contains(&charts), "{body}");
     // The hub's time, by which the script measures ages.
     let now = body
         .strip_prefix("<!doctype html><html lang=\"en\" data-now=\"")

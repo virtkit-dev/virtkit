@@ -13,7 +13,7 @@ use hyper::{Response, StatusCode};
 use vk_hub_proto::registry::GcRun;
 
 use super::html::Html;
-use super::usage::{Chart, Line, Plot, Range, Reach, Scale, Unit, bytes_text, value_text};
+use super::usage::{Chart, Line, Plot, Range, Reach, Scale, Times, Unit, bytes_text, value_text};
 use super::utilization::Board;
 use super::{Auth, Body, Ui, blocking, decode_form, field, page};
 use crate::history::Stores;
@@ -723,6 +723,8 @@ fn counts_chart(
         .collect();
     let at_counts = Plot {
         x,
+        at: Times::Listed(counted.iter().filter_map(|&i| plot.start(i)).collect()),
+        step: plot.step,
         range: v.range,
         latest: counted.len().checked_sub(1),
     };
@@ -972,6 +974,35 @@ mod tests {
         v.registries[0].open = vec![(v.first - 90, 1, stored(1)), (v.first, 1, stored(2))];
         let (points, _) = v.points_of(0);
         assert_eq!(points[0].storage.map(|s| s.connections), Some(2));
+    }
+
+    /// The counts chart lists bucket starts only for buckets with a count.
+    #[test]
+    fn the_counts_chart_keeps_the_times_of_its_points() {
+        let hub = Hub::new(
+            std::sync::Arc::new(crate::store::Db::open_memory().unwrap()),
+            None,
+        );
+        let v = View::read(&hub, Range::Hour).unwrap();
+        let plot = Plot::reaching(v.range, v.now, v.first, v.width, &[], v.quiet);
+        let plot = Plot {
+            x: vec![(0.0, false); v.points()],
+            ..plot
+        };
+        let start = u64::from(v.first) * 60;
+        let at = |s: u64| StoreCount {
+            at_ms: s * 1000,
+            ..counts(s, 1)
+        };
+        let counted = [at(start + 125), at(start + 130), at(start + 310)];
+        let mut h = Html::new();
+        counts_chart(&mut h, &v, &plot, &counted, counted.last());
+        let text = h.into_string();
+        let want = format!(
+            "<ul class=\"legend\" data-t0=\"{}\" data-step=\"60\" data-at=\"0 180\" ",
+            start + 120
+        );
+        assert!(text.contains(&want), "{text}");
     }
 
     /// Counts join across gaps of up to 20 minutes or one bucket width, whichever is longer,

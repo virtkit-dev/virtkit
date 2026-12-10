@@ -703,7 +703,9 @@ nav.ranges a[aria-current="page"] { color: var(--fg); font-weight: 600; border-c
 figure.chart { position: relative; margin: 0; min-width: 0; padding: var(--s3); border: 1px solid var(--line); border-radius: var(--radius); }
 figure.chart figcaption { font-weight: 600; margin: 0 0 var(--s2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 figure.chart figcaption.noted { text-decoration: underline dotted var(--muted); text-underline-offset: 3px; cursor: help; }
-figure.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+/* Reserve horizontal drags for charts.js. Keep pan-y as a fallback for browsers
+   that do not support pinch-zoom. */
+figure.chart svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: pan-y; touch-action: pan-y pinch-zoom; }
 /* A chart's note: hidden until its title is hovered or keyboard-focused, then over the plot. */
 figure.chart .note { position: absolute; z-index: 2; top: calc(var(--s3) + 1.6em); left: var(--s3); max-width: calc(100% - 2 * var(--s3)); padding: var(--s2) var(--s3); background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 4px 16px rgb(0 0 0 / 0.18); font-size: 0.9em; visibility: hidden; pointer-events: none; }
 figure.chart figcaption.noted:is(:hover, :focus-visible) + .note { visibility: visible; }
@@ -728,6 +730,9 @@ figure.chart path.above { stroke-dasharray: none; }
 figure.chart path.area { stroke: none; fill: var(--c); }
 figure.chart rect.hit { fill: transparent; }
 figure.chart rect.hit:hover { fill: var(--line); fill-opacity: 0.5; }
+/* charts.js marks the point shown in the legend. */
+figure.chart line.cursor { visibility: hidden; stroke: var(--muted); stroke-width: 1; pointer-events: none; }
+figure.chart line.cursor.on { visibility: visible; }
 /* Match the plot's aspect ratio while there is no data. */
 figure.chart .empty { margin: 0; aspect-ratio: 600 / 170; display: flex; align-items: center; justify-content: center; text-align: center; }
 ul.legend { display: flex; flex-direction: column; gap: 2px; list-style: none; margin: var(--s2) 0 0; padding: 0; color: var(--muted); font-size: 0.9em; }

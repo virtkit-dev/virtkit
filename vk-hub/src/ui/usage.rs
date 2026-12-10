@@ -148,8 +148,16 @@ pub(super) fn hour_charts(h: &mut Html, samples: &[Sample], host: &Host, now: In
             .raw(" min ago.</p>");
     }
     let x = |s: &Sample| RIGHT - age(s).as_secs_f64() / WINDOW.as_secs_f64() * (RIGHT - LEFT);
+    // Estimate sample times by subtracting whole seconds of monotonic age from the wall clock.
+    let now_secs = crate::now_secs();
     let plot = Plot {
         x: samples.iter().map(|s| (x(s), s.joined)).collect(),
+        at: Times::Listed(
+            (samples.iter())
+                .map(|s| now_secs.saturating_sub(age(s).as_secs()))
+                .collect(),
+        ),
+        step: 0,
         range: Range::Hour,
         latest: samples.len().checked_sub(1),
     };
@@ -957,9 +965,22 @@ fn latest_first<'a, I: Iterator<Item = &'a str>>(
 /// Where each sample sits across the plot, and whether a line runs to it from the one before.
 pub(super) struct Plot {
     pub(super) x: Vec<(f64, bool)>,
+    /// Point start times for the legend heading.
+    pub(super) at: Times,
+    /// Interval length in seconds, or zero for an instantaneous sample.
+    pub(super) step: u64,
     pub(super) range: Range,
     /// The point whose values the legends give: the latest measured.
     pub(super) latest: Option<usize>,
+}
+
+/// When each point of a [`Plot`] starts, in seconds since the epoch.
+#[derive(Clone)]
+pub(super) enum Times {
+    /// Point `i` starts `i` steps after `first`. Clamp `x0 + i * dx` to the plot edges.
+    Every { first: u64, x0: f64, dx: f64 },
+    /// Each point's start.
+    Listed(Vec<u64>),
 }
 
 /// One line of a chart: its value at each sample, where it has one.
@@ -1206,11 +1227,12 @@ impl Plot {
         quiet: Duration,
     ) -> Plot {
         let minutes = f64::from(range.minutes());
-        let x = |i: usize| {
-            let mid = f64::from(first) + (i as f64 + 0.5) * f64::from(width);
-            let from = now - minutes;
-            (LEFT + (mid - from) / minutes * (RIGHT - LEFT)).clamp(LEFT, RIGHT)
-        };
+        // Plot each bucket at its midpoint, clamped to the plot edges.
+        let x0 = LEFT
+            + (f64::from(first) + 0.5 * f64::from(width) - (now - minutes)) / minutes
+                * (RIGHT - LEFT);
+        let dx = f64::from(width) / minutes * (RIGHT - LEFT);
+        let x = |i: usize| (x0 + i as f64 * dx).clamp(LEFT, RIGHT);
         let quiet_ms = u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX);
         // A line runs on from a point only where its rows reach the next one's.
         let joined = |i: usize| {
@@ -1226,8 +1248,22 @@ impl Plot {
         };
         Plot {
             x: (0..reaches.len()).map(|i| (x(i), joined(i))).collect(),
+            at: Times::Every {
+                first: u64::from(first) * 60,
+                x0,
+                dx,
+            },
+            step: u64::from(width) * 60,
             range,
             latest: reaches.iter().rposition(Option::is_some),
+        }
+    }
+
+    /// When point `i` starts, in seconds since the epoch; none past the last listed.
+    pub(super) fn start(&self, i: usize) -> Option<u64> {
+        match &self.at {
+            Times::Every { first, .. } => Some(first + i as u64 * self.step),
+            Times::Listed(at) => at.get(i).copied(),
         }
     }
 
@@ -1294,6 +1330,7 @@ impl Plot {
             }
         }
         self.hits(h, c.details);
+        cursor(h);
         h.raw("</svg>");
         self.legend(h, c, (per, unit), "");
         h.raw("</figure>");
@@ -1467,6 +1504,7 @@ impl Plot {
                 .raw("\"/>");
         }
         self.hits(h, c.details);
+        cursor(h);
         h.raw("</svg>");
         self.legend(h, c, (per, unit), "area ");
         h.raw("</figure>");
@@ -1474,13 +1512,62 @@ impl Plot {
 
     /// Match each swatch to the chart kind and series style. Show values at the latest
     /// interval, formatted by unit. Scaled axis values use `per` units per `name`.
+    /// Include point times, positions and series values for pointer and keyboard selection.
     fn legend(&self, h: &mut Html, c: &Chart, (per, name): (f64, &str), kind: &'static str) {
         let (lines, unit) = (c.lines, c.unit);
-        h.raw("<ul class=\"legend\">");
-        let shown = |line: &Line| {
-            let i = self.latest?;
-            line.values.get(i).copied().flatten()
+        let t0 = match &self.at {
+            Times::Every { first, .. } => *first,
+            Times::Listed(at) => at.first().copied().unwrap_or_default(),
         };
+        h.raw("<ul class=\"legend\" data-t0=\"")
+            .text(t0)
+            .raw("\" data-step=\"")
+            .text(self.step);
+        match &self.at {
+            // A grid: the script derives each point's time and position.
+            Times::Every { x0, dx, .. } => {
+                h.raw("\" data-n=\"")
+                    .text(self.x.len())
+                    .raw("\" data-x0=\"")
+                    .text(format!("{x0:.2}"))
+                    .raw("\" data-dx=\"")
+                    .text(format!("{dx:.4}"))
+                    .raw("\" data-within=\"")
+                    .text(LEFT)
+                    .raw(" ")
+                    .text(RIGHT);
+            }
+            // Seconds from the first.
+            Times::Listed(at) => {
+                h.raw("\" data-at=\"")
+                    .text(joined(
+                        at.iter().map(|a| a.saturating_sub(t0).to_string()),
+                        " ",
+                    ))
+                    .raw("\" data-x=\"")
+                    .text(joined(self.x.iter().map(|(x, _)| format!("{x:.1}")), " "));
+            }
+        }
+        if let Some(i) = self.latest {
+            h.raw("\" data-latest=\"").text(i);
+        }
+        // Announce the time and all series values together on keyboard selection only.
+        h.raw("\" aria-live=\"off\" aria-atomic=\"true\">");
+        let text = |line: &Line, i: usize| {
+            let v = line.values.get(i).copied().flatten()?;
+            let above = match line.above.get(i) {
+                Some(true) => "> ",
+                _ => "",
+            };
+            let text = match unit {
+                Unit::Seconds => duration_text(v),
+                Unit::Count => count_text(v),
+                Unit::Percent => percent_text(v),
+                _ => value_text(v / per, name),
+            };
+            Some(format!("{above}{text}"))
+        };
+        let shown = |line: &Line| text(line, self.latest?);
         // Reserve the heading row even when no series has a latest value.
         h.raw(if lines.iter().any(|l| shown(l).is_some()) {
             "<li class=\"at\">"
@@ -1493,7 +1580,10 @@ impl Plot {
         })
         .raw("</li>");
         for line in lines {
-            h.raw("<li><i class=\"")
+            let each = (0..self.x.len()).map(|i| text(line, i).unwrap_or_default());
+            h.raw("<li data-v=\"")
+                .text(joined(each, "|"))
+                .raw("\"><i class=\"")
                 .raw(kind)
                 .raw(line.class)
                 .raw("\"></i><span title=\"")
@@ -1501,18 +1591,8 @@ impl Plot {
                 .raw("\">")
                 .text(line.label)
                 .raw("</span>");
-            if let Some(v) = shown(line) {
-                let above = match self.latest.and_then(|i| line.above.get(i)) {
-                    Some(true) => "> ",
-                    _ => "",
-                };
-                let text = match unit {
-                    Unit::Seconds => duration_text(v),
-                    Unit::Count => count_text(v),
-                    Unit::Percent => percent_text(v),
-                    _ => value_text(v / per, name),
-                };
-                h.raw(" <b>").text(above).text(text).raw("</b>");
+            if let Some(text) = shown(line) {
+                h.raw(" <b>").text(text).raw("</b>");
             }
             h.raw("</li>");
         }
@@ -1551,6 +1631,19 @@ impl Plot {
         }
         d
     }
+}
+
+fn joined(items: impl Iterator<Item = String>, by: &str) -> String {
+    items.collect::<Vec<_>>().join(by)
+}
+
+/// Hidden until `charts.js` marks the selected point.
+fn cursor(h: &mut Html) {
+    h.raw("<line class=\"cursor\" x1=\"0\" x2=\"0\" y1=\"")
+        .text(TOP)
+        .raw("\" y2=\"")
+        .text(BOTTOM)
+        .raw("\"/>");
 }
 
 /// A chart's title, with the unit of its axis.
@@ -1828,6 +1921,8 @@ mod tests {
             range: Range::Hour,
             latest: Some(1),
             x: vec![(LEFT, false), (RIGHT, true)],
+            at: Times::Listed(vec![0, 60]),
+            step: 0,
         };
         let mut h = Html::new();
         let lines = [Line::from("waiting", "s1", &[0.4, 0.4], |v| Some(*v))];
@@ -1852,6 +1947,8 @@ mod tests {
             range: Range::Hour,
             latest: Some(1),
             x: vec![(LEFT, false), (RIGHT, true)],
+            at: Times::Listed(vec![0, 60]),
+            step: 0,
         };
         let mut h = Html::new();
         let lines = [Line::from("Committed", "s1", &[1.0, 2.0], |v| Some(*v))];
@@ -1889,6 +1986,36 @@ mod tests {
         assert_eq!(text.matches("tabindex").count(), 1, "{text}");
     }
 
+    /// The legend supplies `charts.js` with point times, positions and per-series values.
+    #[test]
+    fn the_legend_carries_each_points_values() {
+        let plot = Plot {
+            range: Range::Hour,
+            latest: Some(1),
+            x: vec![(LEFT, false), (RIGHT, true)],
+            at: Times::Listed(vec![600, 660]),
+            step: 60,
+        };
+        let lines = [
+            Line::bounded("Queued", "s1", &[(1.0, false), (2.0, true)], |&p| Some(p)),
+            Line::from("Lost", "s2", &[Some(3.0), None], |v| *v),
+        ];
+        let mut h = Html::new();
+        plot.chart(&mut h, "Jobs", Scale::Fit, Unit::Count, &lines, None);
+        let text = h.into_string();
+        for want in [
+            "<ul class=\"legend\" data-t0=\"600\" data-step=\"60\" data-at=\"0 60\" \
+             data-x=\"46.0 592.0\" data-latest=\"1\" aria-live=\"off\" aria-atomic=\"true\">",
+            "<li data-v=\"1|&gt; 2\">",
+            "Queued</span> <b>&gt; 2</b></li>",
+            "<li data-v=\"3|\">",
+            "Lost</span></li>",
+            "<line class=\"cursor\"",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+    }
+
     /// Repeated charts, as on a page with two relays, have distinct figure, caption and note IDs.
     #[test]
     fn a_repeated_chart_s_note_has_its_own_id() {
@@ -1896,6 +2023,8 @@ mod tests {
             range: Range::Hour,
             latest: Some(1),
             x: vec![(LEFT, false), (RIGHT, true)],
+            at: Times::Listed(vec![0, 60]),
+            step: 0,
         };
         let lines = [Line::from("Queued", "s1", &[1.0, 2.0], |v| Some(*v))];
         let mut h = Html::new();
@@ -1925,6 +2054,8 @@ mod tests {
             range: Range::Hour,
             latest: None,
             x: vec![(LEFT, false), (RIGHT, true)],
+            at: Times::Listed(vec![0, 60]),
+            step: 0,
         };
         let none = |label| Line::from(label, "s1", &[0.0, 0.0], |_| None);
         let lines = [none("a"), none("b")];
@@ -1971,6 +2102,31 @@ mod tests {
         );
     }
 
+    /// The legend encodes a regular minute grid by its origin and spacing.
+    #[test]
+    fn a_grid_s_points_start_a_step_apart() {
+        let plot = Plot::reaching(Range::Hour, 70.0, 10, 2, &[None; 3], Duration::ZERO);
+        assert_eq!(
+            (0..3).map(|i| plot.start(i)).collect::<Vec<_>>(),
+            [Some(600), Some(720), Some(840)]
+        );
+        assert_eq!(plot.step, 120);
+        let lines = [Line::from("Queued", "s1", &[1.0, 2.0, 3.0], |v| Some(*v))];
+        let mut h = Html::new();
+        plot.chart(&mut h, "Jobs", Scale::Fit, Unit::Count, &lines, None);
+        let text = h.into_string();
+        let want = "<ul class=\"legend\" data-t0=\"600\" data-step=\"120\" data-n=\"3\" \
+                    data-x0=\"55.10\" data-dx=\"18.2000\" data-within=\"46 592\" \
+                    aria-live=\"off\" aria-atomic=\"true\">";
+        assert!(text.contains(want), "{text}");
+        // A midpoint before the range is clamped to the left edge.
+        let plot = Plot::reaching(Range::Hour, 71.5, 10, 2, &[None; 3], Duration::ZERO);
+        let Times::Every { x0, .. } = plot.at else {
+            panic!("not a grid");
+        };
+        assert!(x0 < LEFT && plot.x[0].0 == LEFT, "{x0}");
+    }
+
     #[test]
     fn a_line_breaks_at_a_gap_and_a_point_alone_is_a_dot() {
         let plot = Plot {
@@ -1984,6 +2140,8 @@ mod tests {
                 (4.0, true),
                 (5.0, true),
             ],
+            at: Times::Listed(vec![0; 6]),
+            step: 60,
         };
         let y = |v: f64| v;
         let line = |values: &[Option<f64>]| Line::from("l", "s1", values, |v| *v);
@@ -2000,6 +2158,7 @@ mod tests {
         // A line joined as another plot joins its points.
         let all = Plot {
             x: (0..6).map(|i| (f64::from(i), true)).collect(),
+            at: plot.at.clone(),
             ..plot
         };
         let d = all.path(&line(&[Some(1.0); 6]).joined_as(&plot), y);
@@ -2115,6 +2274,8 @@ mod tests {
     fn a_minimum_scales_with_the_axis_unit() {
         let plot = Plot {
             x: vec![(LEFT, false), (RIGHT, true)],
+            at: Times::Listed(vec![0, 60]),
+            step: 0,
             range: Range::Hour,
             latest: Some(1),
         };

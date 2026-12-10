@@ -294,6 +294,8 @@ fn head(h: &mut Html, title: &str) {
         .text(assets::url(assets::CHECKS))
         .raw("\" defer></script><script src=\"")
         .text(assets::url(assets::RETRY))
+        .raw("\" defer></script><script src=\"")
+        .text(assets::url(assets::CHARTS))
         .raw("\" defer></script></head>");
 }
 

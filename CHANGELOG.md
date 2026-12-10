@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Inspect individual points on hub charts.** Hover, tap or drag across a plot to mark
+  the nearest point with a vertical line and see its time and values. With the chart
+  focused, use Left and Right to step through points or *Escape* to restore the latest values.
+
 ### Fixed
 
 - **The hub now charts I/O for the disks holding a node's state, images, data

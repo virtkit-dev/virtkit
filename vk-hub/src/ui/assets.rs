@@ -1,7 +1,7 @@
 //! The files pages load, embedded in the binary and served under a path carrying a hash of
 //! their content, so a browser may keep each for good: a new build that changes one changes
 //! its path. `assets/VENDOR.md` says where the vendored ones come from; `ui.css`, `time.js`,
-//! `follow.js`, `checks.js`, `retry.js` and `favicon.svg` (virtkit's mark,
+//! `follow.js`, `checks.js`, `retry.js`, `charts.js` and `favicon.svg` (virtkit's mark,
 //! `docs/assets/logo-mark.svg`) are the UI's own.
 
 use std::sync::LazyLock;
@@ -25,9 +25,10 @@ pub const TIME: &str = "time.js";
 pub const FOLLOW: &str = "follow.js";
 pub const CHECKS: &str = "checks.js";
 pub const RETRY: &str = "retry.js";
+pub const CHARTS: &str = "charts.js";
 pub const ICON: &str = "favicon.svg";
 
-static FILES: [Asset; 8] = [
+static FILES: [Asset; 9] = [
     Asset {
         name: CSS,
         content_type: "text/css; charset=utf-8",
@@ -62,6 +63,11 @@ static FILES: [Asset; 8] = [
         name: RETRY,
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../../assets/retry.js"),
+    },
+    Asset {
+        name: CHARTS,
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../../assets/charts.js"),
     },
     Asset {
         name: ICON,
