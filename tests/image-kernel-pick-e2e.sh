@@ -4,7 +4,8 @@
 # image also boot the fixture with vk's own kernel.
 #
 # Ubuntu 18.04's 4.15 kernel boots too: its PVH entry is Xen's alone and reset the guest,
-# so vk boots it through the 64-bit boot protocol.
+# so vk boots it through the 64-bit boot protocol. It has no virtio-fs, so a volume on it
+# is refused before boot.
 #
 # Run:  VK=./dist/vk tests/image-kernel-pick-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent, KVM, and network to pull Debian's and
@@ -53,4 +54,10 @@ case $got in
   4.15.*) echo "ok: --kernel image boots Ubuntu 18.04's $got" ;;
   *) echo "FAIL: the bionic image booted $got, want 4.15.*"; exit 1 ;;
 esac
+if out=$(run_in bionic --kernel image -v "$ctx:/ctx" -- uname -r 2>&1); then
+  echo "FAIL: a volume on a kernel without virtio-fs booted"
+  exit 1
+fi
+grep -q "has no virtio-fs" <<<"$out" || { echo "$out"; echo "FAIL: no virtio-fs error"; exit 1; }
+echo "ok: a volume on 4.15 is refused"
 echo "PASS: image kernels boot as expected"

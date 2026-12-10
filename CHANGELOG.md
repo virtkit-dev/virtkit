@@ -20,6 +20,9 @@ All notable changes to virtkit will be documented in this file.
   and `--init entrypoint` also work with vk's own kernel.
 - **`--kernel image` boots kernels older than Linux 5.0, such as Ubuntu 18.04's 4.15,
   which reset at boot.**
+- **vk refuses shared directories before boot when it cannot find virtio-fs support in the
+  image kernel.** This covers `--workdir`, `--atop`, directory shares from `--volume` or
+  compose, and build contexts. Linux added virtio-fs in 5.4.
 
 ## [0.129.1] - 2026-12-10
 

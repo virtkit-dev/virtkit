@@ -552,6 +552,13 @@ pub fn boot_unit(
             kernel,
             &[],
         )?;
+        crate::fullvm::check_virtiofs(
+            boot.no_virtiofs.as_deref(),
+            svc.volumes.iter().any(crate::compose::Volume::is_virtiofs),
+            "the service's volumes",
+            "or drop its x-virtkit.kernel",
+        )
+        .with_context(|| format!("service {}", svc.name))?;
         boot_kernel = boot.kernel;
         // Per-axis handoff tokens, mirroring the primary path: keep ttyS0 for a
         // modular image kernel (no early hvc0), and name who takes PID 1.

@@ -2170,6 +2170,22 @@ async fn build_and_boot(
                 &pinned_kernel,
                 crate::fullvm::root_fs_modules(root_fstype.unwrap_or("ext4")),
             )?;
+            // Check before starting services or creating the atop recording.
+            crate::fullvm::check_virtiofs(
+                boot.no_virtiofs.as_deref(),
+                shares_directories(args, &primary_volumes),
+                if primary_unit.is_some() {
+                    "the run's shared directories (--volume, --workdir, --atop, the service's \
+                     compose volumes)"
+                } else {
+                    "the run's shared directories (--volume, --workdir, --atop)"
+                },
+                if args.kernel == KernelSource::Image {
+                    "or drop --kernel image"
+                } else {
+                    "or drop the service's x-virtkit.kernel"
+                },
+            )?;
             let root = args.root_image.clone().unwrap_or_else(|| ext4.clone());
             boot_kernel = boot.kernel;
             // The root disk: a `persist_root` primary boots its standalone persistent qcow2 —
@@ -2825,6 +2841,11 @@ async fn build_and_boot(
             Some(log)
         }
     };
+    debug_assert_eq!(
+        !shares.is_empty(),
+        shares_directories(args, &primary_volumes),
+        "shares_directories must predict the shares built here"
+    );
     if !virtiofs.is_empty() {
         cmdline.push_str(&format!(" VIRTKIT_VIRTIOFS={virtiofs}"));
     }
@@ -5079,6 +5100,17 @@ fn walk_to_be(path: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
         }
     }
     Ok((at, visited))
+}
+
+/// Predict the primary's virtio-fs shares before boot from its workdir, CLI and compose
+/// volumes, and atop archive. `build_and_boot` checks this against the shares it builds.
+fn shares_directories(args: &RunArgs, primary_volumes: &[crate::compose::Volume]) -> bool {
+    args.workdir.is_some()
+        || args.atop.is_some()
+        || primary_volumes
+            .iter()
+            .chain(&args.volumes)
+            .any(crate::compose::Volume::is_virtiofs)
 }
 
 /// Write the managed SSH client setup and return its public key.

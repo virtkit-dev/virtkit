@@ -18,7 +18,7 @@ RUN rm -f /vmlinuz /vmlinuz.old /boot/vmlinuz /boot/vmlinuz.old \
     && mkdir -p /lib/modules/6.1.0-1-decoy /lib/modules/99.0.0-orphan \
     && echo decoy >/boot/vmlinuz-6.1.0-1-decoy
 
-# Ubuntu 18.04's 4.15 kernel: its PVH entry is Xen's alone.
+# Ubuntu 18.04's 4.15 kernel: its PVH entry is Xen's alone, and it has no virtio-fs.
 FROM docker.io/library/ubuntu:18.04@sha256:152dc042452c496007f07ca9127571cb9c29697f42acbfad72324b2bb2e43c98 AS bionic
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

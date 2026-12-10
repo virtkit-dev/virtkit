@@ -271,6 +271,11 @@ impl Volume {
             crate::vmm::ShareCache::Auto
         }
     }
+
+    /// Whether the guest gets this volume over virtio-fs: every mode but `disk` and `socket`.
+    pub fn is_virtiofs(&self) -> bool {
+        !self.disk && !self.socket
+    }
 }
 
 /// The service's start-time config layered over the image's defaults, compose

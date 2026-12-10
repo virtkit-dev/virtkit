@@ -195,6 +195,37 @@ pub fn check_root_kernel(path: &Path, fstype: &str, kernel: &KernelSource) -> Re
 pub struct FullVmBoot {
     pub kernel: PathBuf,
     pub initramfs: PathBuf,
+    /// The image kernel's release if vk finds neither built-in nor modular virtio-fs.
+    /// `None` for vk's own kernel and explicit kernel paths, which this check skips.
+    pub no_virtiofs: Option<String>,
+}
+
+/// Reject requested shares when vk cannot find virtio-fs for the image kernel.
+/// The guest could otherwise boot without them. `what` identifies the requested
+/// shares and `remedy` explains how to change kernels.
+pub fn check_virtiofs(
+    no_virtiofs: Option<&str>,
+    shares: bool,
+    what: &str,
+    remedy: &str,
+) -> Result<()> {
+    match no_virtiofs {
+        Some(release) if shares => bail!(
+            "{}, so {what} cannot be mounted: drop them, {remedy}",
+            lacks_virtiofs(release)
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Describe missing virtio-fs support for this image kernel release.
+pub fn lacks_virtiofs(release: &str) -> String {
+    match release_version(release) {
+        Some(version) if version < (5, 4) => {
+            format!("the image kernel {release} has no virtio-fs (added in Linux 5.4)")
+        }
+        _ => format!("the image kernel {release} was built without virtio-fs"),
+    }
 }
 
 /// Read the image ext4 and build the preinit initramfs (agent as `/init`, any `.ko`
@@ -223,6 +254,8 @@ pub fn prepare(
 
     let mut modules: Vec<(String, Vec<u8>)> = Vec::new();
     let mut load_order_abs: Vec<String> = Vec::new();
+    // vk's own kernel has virtio-fs built in.
+    let mut no_virtiofs = None;
     let (kernel, ver) = if *kernel_source == KernelSource::Image {
         let picked = image_kernel(&reader)?;
         let ver = picked.release;
@@ -257,9 +290,9 @@ pub fn prepare(
                 .with_context(|| format!("{builtin_path} is not UTF-8"))?,
             None => String::new(),
         };
+        let built_in = |m: &str| builtin.lines().any(|p| module_name(p) == Some(m));
         for m in extra_modules {
-            let named = |p: &str| module_name(p) == Some(*m);
-            if !rel_paths.iter().any(|p| named(p)) && !builtin.lines().any(named) {
+            if !built_in(m) && !rel_paths.iter().any(|p| module_name(p) == Some(*m)) {
                 bail!("the image kernel {ver} has no {m} module, which its root needs");
             }
         }
@@ -286,6 +319,16 @@ pub fn prepare(
             load_order_abs.push(format!("/lib/modules/{ver}/{ko_rel}"));
             modules.push((ko_rel, bytes));
         }
+        // Without modules.builtin, vk cannot confirm a built-in driver. A virtiofs.ko
+        // listed in modules.dep counts only if vk can read it and, when needed,
+        // decompress it for the initramfs.
+        if !built_in("virtiofs")
+            && !modules
+                .iter()
+                .any(|(p, _)| module_name(p) == Some("virtiofs"))
+        {
+            no_virtiofs = Some(ver.clone());
+        }
         (kernel_out.to_path_buf(), ver)
     } else {
         // The pinned/explicit kernel has virtio + ext4 built in: no extraction, no
@@ -306,6 +349,7 @@ pub fn prepare(
     Ok(FullVmBoot {
         kernel,
         initramfs: initramfs_out.to_path_buf(),
+        no_virtiofs,
     })
 }
 
@@ -990,6 +1034,75 @@ mod tests {
         assert_eq!(release_version("4.19-rc1"), Some((4, 19)));
         assert_eq!(release_version("5"), None);
         assert_eq!(release_version("custom"), None);
+    }
+
+    #[test]
+    fn shares_need_a_virtiofs_kernel() {
+        let check = |release, shares| check_virtiofs(release, shares, "the shares", "or else");
+        assert!(check(None, true).is_ok());
+        assert!(check(Some("4.15.0-135-generic"), false).is_ok());
+        let err = check(Some("4.15.0-135-generic"), true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("4.15.0-135-generic has no virtio-fs (added in Linux 5.4)")
+                && err.contains("the shares")
+                && err.ends_with("or else"),
+            "{err}"
+        );
+        let err = check(Some("6.1.0-1-custom"), true).unwrap_err().to_string();
+        assert!(
+            err.contains("6.1.0-1-custom was built without virtio-fs") && !err.contains("5.4"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn virtiofs_is_built_in_or_shipped_in_the_initramfs() {
+        const REL: &str = "4.15.0-1-generic";
+        const KO: &str = "kernel/fs/fuse/virtiofs.ko";
+        let dir = vk_testtmp::Scratch::dir("image-virtiofs");
+        let agent = dir.join("agent");
+        std::fs::write(&agent, b"agent").unwrap();
+        // Return the release if vk finds no virtio-fs driver, plus the extracted vmlinux.
+        let no_virtiofs = |name: &str, dep: &str, builtin: Option<&str>, ko: bool| {
+            let root = dir.join(name);
+            let modules = root.join(format!("lib/modules/{REL}"));
+            std::fs::create_dir_all(modules.join("kernel/fs/fuse")).unwrap();
+            std::fs::create_dir_all(root.join("boot")).unwrap();
+            std::fs::write(root.join(format!("boot/vmlinuz-{REL}")), pvh_vmlinux(1)).unwrap();
+            std::fs::write(modules.join("modules.dep"), dep).unwrap();
+            if let Some(builtin) = builtin {
+                std::fs::write(modules.join("modules.builtin"), builtin).unwrap();
+            }
+            if ko {
+                std::fs::write(modules.join(KO), b"ko").unwrap();
+            }
+            let ext4 = dir.join(format!("{name}.ext4"));
+            vk_disk::ext4::build_from_dir(&root, &ext4).unwrap();
+            let kernel = dir.join(format!("{name}.vmlinux"));
+            let boot = prepare(
+                &ext4,
+                &agent,
+                &kernel,
+                &dir.join(format!("{name}.cpio")),
+                None,
+                &KernelSource::Image,
+                &agent,
+                &[],
+            )
+            .unwrap();
+            (boot.no_virtiofs, std::fs::read(kernel).unwrap())
+        };
+        let dep = format!("{KO}:\n");
+        let (none, vmlinux) = no_virtiofs("builtin", "", Some(&format!("{KO}\n")), false);
+        assert_eq!(none, None);
+        // Extraction hides the 4.15 kernel's Xen-only PVH entry from the loader.
+        assert_ne!(pvh_entry_type(&vmlinux, 0), XEN_ELFNOTE_PHYS32_ENTRY);
+        assert_eq!(no_virtiofs("module", &dep, None, true).0, None);
+        let missing = Some(REL.to_string());
+        assert_eq!(no_virtiofs("unreadable", &dep, None, false).0, missing);
+        assert_eq!(no_virtiofs("absent", "", Some(""), false).0, missing);
     }
 
     fn kernel(release: &str, path: &str) -> ImageKernel {

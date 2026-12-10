@@ -1722,6 +1722,14 @@ impl MicroVm {
                  a kernel (e.g. in a prior stage)",
             )?;
             let _ = std::fs::remove_file(&raw);
+            // Every stage boot shares the build context over virtio-fs, even if no step reads it.
+            if let Some(release) = &boot.no_virtiofs {
+                bail!(
+                    "--kernel=image: {}, so the build context cannot be mounted: install a \
+                     kernel with virtio-fs in the base, or drop --kernel=image",
+                    crate::fullvm::lacks_virtiofs(release)
+                );
+            }
             self.image_kernel_boot = Some(boot);
         }
         let image_kernel = self
