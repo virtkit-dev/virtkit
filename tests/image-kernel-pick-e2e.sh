@@ -3,8 +3,12 @@
 # release with both a kernel and a modules directory. Both --init entrypoint and --init
 # image also boot the fixture with vk's own kernel.
 #
+# Ubuntu 18.04's 4.15 kernel boots too: its PVH entry is Xen's alone and reset the guest,
+# so vk boots it through the 64-bit boot protocol.
+#
 # Run:  VK=./dist/vk tests/image-kernel-pick-e2e.sh
-# Needs: a `vk` with an embedded kernel/agent, KVM, and network to pull Debian's kernel.
+# Needs: a `vk` with an embedded kernel/agent, KVM, and network to pull Debian's and
+#        Ubuntu 18.04's kernels.
 set -euo pipefail
 
 VK=$(command -v "${VK:-./dist/vk}" || true)
@@ -42,4 +46,11 @@ vk_kernel() {
 vk_kernel entrypoint
 # Use sleep as PID 1 because the fixture has no init of its own.
 vk_kernel image --init-argv '/bin/sleep infinity'
-echo "PASS: images with several kernels boot the one they would"
+
+got=$(run_in bionic --kernel image -- uname -r) \
+  || { echo "FAIL: --kernel image did not boot Ubuntu 18.04's kernel"; exit 1; }
+case $got in
+  4.15.*) echo "ok: --kernel image boots Ubuntu 18.04's $got" ;;
+  *) echo "FAIL: the bionic image booted $got, want 4.15.*"; exit 1 ;;
+esac
+echo "PASS: image kernels boot as expected"

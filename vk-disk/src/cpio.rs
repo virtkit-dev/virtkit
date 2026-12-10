@@ -15,6 +15,7 @@ const HEADER_LEN: usize = 110;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFLNK: u32 = 0o120000;
+const S_IFCHR: u32 = 0o020000;
 
 pub struct CpioWriter<W: Write> {
     w: W,
@@ -35,12 +36,25 @@ impl<W: Write> CpioWriter<W> {
         datasize: u32,
         owner: (u32, u32),
     ) -> io::Result<()> {
+        self.header_rdev(name, mode, nlink, datasize, owner, (0, 0))
+    }
+
+    /// [`Self::header`] for a device node numbered `rdev` (major, minor).
+    fn header_rdev(
+        &mut self,
+        name: &str,
+        mode: u32,
+        nlink: u32,
+        datasize: u32,
+        owner: (u32, u32),
+        rdev: (u32, u32),
+    ) -> io::Result<()> {
         self.ino = self.ino.wrapping_add(1);
         let name = name.as_bytes();
         let namesize = name.len() as u32 + 1; // includes the trailing NUL
         self.w.write_all(b"070701")?;
         for field in [
-            self.ino, mode, owner.0, owner.1, nlink, 0, datasize, 0, 0, 0, 0, namesize, 0,
+            self.ino, mode, owner.0, owner.1, nlink, 0, datasize, 0, 0, rdev.0, rdev.1, namesize, 0,
         ] {
             write!(self.w, "{field:08x}")?;
         }
@@ -93,6 +107,11 @@ impl<W: Write> CpioWriter<W> {
             )));
         }
         self.pad(size as usize)
+    }
+
+    /// A root-owned character device node `rdev` (major, minor).
+    pub fn char_dev(&mut self, name: &str, mode: u32, rdev: (u32, u32)) -> io::Result<()> {
+        self.header_rdev(name, S_IFCHR | (mode & 0o7777), 1, 0, (0, 0), rdev)
     }
 
     /// A regular file from an in-memory buffer (e.g. a rendered boot config).
@@ -154,6 +173,27 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(second % 4, 0);
+    }
+
+    #[test]
+    fn a_char_dev_carries_its_numbers() {
+        let mut buf = Vec::new();
+        CpioWriter::new(&mut buf)
+            .char_dev("dev/urandom", 0o666, (1, 9))
+            .unwrap();
+        // The fields after the magic: ino, mode, uid, gid, nlink, mtime, filesize, devmajor,
+        // devminor, rdevmajor, rdevminor.
+        let field = |i: usize| {
+            std::str::from_utf8(&buf[6 + 8 * i..14 + 8 * i])
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(field(1), format!("{:08x}", 0o020666));
+        assert_eq!(field(6), "00000000");
+        assert_eq!(
+            (field(9), field(10)),
+            ("00000001".into(), "00000009".into())
+        );
     }
 
     #[test]

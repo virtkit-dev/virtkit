@@ -232,8 +232,9 @@ pub fn prepare(
         // so we do the `scripts/extract-vmlinux` scan here (find the compression magic,
         // decompress, verify ELF).
         let raw = reader.read_file(&picked.path, MAX_KERNEL_BYTES)?;
-        let kernel_bytes =
+        let mut kernel_bytes =
             extract_vmlinux(&raw).context("extracting the ELF vmlinux from the image's kernel")?;
+        hide_xen_only_pvh(&mut kernel_bytes, &ver);
         std::fs::write(kernel_out, &kernel_bytes)
             .with_context(|| format!("writing extracted kernel to {}", kernel_out.display()))?;
 
@@ -306,6 +307,88 @@ pub fn prepare(
         kernel,
         initramfs: initramfs_out.to_path_buf(),
     })
+}
+
+/// `XEN_ELFNOTE_PHYS32_ENTRY`: the note naming a kernel's PVH entry point.
+const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
+
+/// Hide the Xen-only PVH entry so libkrun uses the 64-bit boot protocol. Before Linux 5.0,
+/// `CONFIG_XEN_PVH` set up Xen's hypercall page at this entry, which reset Ubuntu 18.04's
+/// 4.15 kernel on KVM. Linux 5.0 added `CONFIG_PVH` for a KVM-compatible entry. The
+/// kernel's modules are in `/lib/modules/<release>`.
+fn hide_xen_only_pvh(vmlinux: &mut [u8], release: &str) {
+    if release_version(release).is_some_and(|version| version < (5, 0)) {
+        retype_pvh_notes(vmlinux);
+    }
+}
+
+/// The `(major, minor)` a kernel release such as `4.15.0-135-generic` starts with.
+fn release_version(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?;
+    let digits = minor
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(minor.len());
+    Some((major, minor.get(..digits)?.parse().ok()?))
+}
+
+/// Retype PVH entry notes in the `PT_NOTE` segments of a little-endian x86-64 ELF64 kernel.
+/// Return the number retyped, including matches found before a header read or offset fails.
+fn retype_pvh_notes(vmlinux: &mut [u8]) -> usize {
+    const EM_X86_64: u16 = 62;
+    let mut notes = Vec::new();
+    if vmlinux.starts_with(ELF_MAGIC)
+        // ELFCLASS64, little-endian.
+        && vmlinux.get(4..6) == Some(&[2, 1])
+        && vmlinux.get(0x12..0x14) == Some(&EM_X86_64.to_le_bytes())
+    {
+        pvh_note_types(vmlinux, &mut notes);
+    }
+    for at in &notes {
+        if let Some(ty) = vmlinux.get_mut(*at..*at + 4) {
+            ty.copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+    }
+    notes.len()
+}
+
+/// Append the offset of each PVH note's type field to `out`. Return `None` if a header read
+/// or offset calculation fails. Match linux-loader's note type (`XEN_ELFNOTE_PHYS32_ENTRY`)
+/// and four-byte owner (`Xen\0`).
+fn pvh_note_types(vmlinux: &[u8], out: &mut Vec<usize>) -> Option<()> {
+    const PT_NOTE: u32 = 4;
+    let bytes = |at: usize, n: usize| vmlinux.get(at..at.checked_add(n)?);
+    let u16_at = |at| Some(u16::from_le_bytes(bytes(at, 2)?.try_into().ok()?));
+    let u32_at = |at| Some(u32::from_le_bytes(bytes(at, 4)?.try_into().ok()?));
+    let usize_at = |at| usize::try_from(u64::from_le_bytes(bytes(at, 8)?.try_into().ok()?)).ok();
+    let phoff = usize_at(0x20)?;
+    let phentsize = usize::from(u16_at(0x36)?);
+    let phnum = usize::from(u16_at(0x38)?);
+    for i in 0..phnum {
+        let ph = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        if u32_at(ph)? != PT_NOTE {
+            continue;
+        }
+        let start = usize_at(ph.checked_add(8)?)?;
+        let end = start.checked_add(usize_at(ph.checked_add(32)?)?)?;
+        let mut at = start;
+        while at.checked_add(12)? <= end {
+            let namesz = usize::try_from(u32_at(at)?).ok()?;
+            let descsz = usize::try_from(u32_at(at + 4)?).ok()?;
+            if u32_at(at + 8)? == XEN_ELFNOTE_PHYS32_ENTRY
+                && namesz == 4
+                && bytes(at + 12, 4) == Some(b"Xen\0")
+            {
+                out.push(at + 8);
+            }
+            at = at
+                .checked_add(12)?
+                .checked_add(namesz.checked_next_multiple_of(4)?)?
+                .checked_add(descsz.checked_next_multiple_of(4)?)?;
+        }
+    }
+    Some(())
 }
 
 /// A kernel image path and the release naming its `/lib/modules/<release>` directory.
@@ -801,6 +884,112 @@ mod tests {
             assert_eq!(rpm_vercmp(a, b), want, "{a} vs {b}");
             assert_eq!(rpm_vercmp(b, a), want.reverse(), "{b} vs {a}");
         }
+    }
+
+    /// An x86-64 ELF64 vmlinux with `segments` `PT_NOTE` segments, each holding a Xen
+    /// `PHYS32_ENTRY` note after another note.
+    fn pvh_vmlinux(segments: u16) -> Vec<u8> {
+        let mut v = vec![0u8; 0x200];
+        v[..4].copy_from_slice(ELF_MAGIC);
+        v[4] = 2; // ELFCLASS64
+        v[5] = 1; // little-endian
+        v[0x12..0x14].copy_from_slice(&62u16.to_le_bytes()); // e_machine: x86-64
+        v[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
+        v[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        v[0x38..0x3a].copy_from_slice(&segments.to_le_bytes()); // e_phnum
+        let mut notes = Vec::new();
+        for (name, ty, desc) in [
+            (&b"GNU\0"[..], 3u32, &[0u8; 6][..]),
+            (
+                &b"Xen\0"[..],
+                XEN_ELFNOTE_PHYS32_ENTRY,
+                &[0xf0, 3, 0, 1][..],
+            ),
+        ] {
+            notes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            notes.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+            notes.extend_from_slice(&ty.to_le_bytes());
+            notes.extend_from_slice(name);
+            notes.extend_from_slice(desc);
+            notes.resize(notes.len().next_multiple_of(4), 0);
+        }
+        for i in 0..usize::from(segments) {
+            let ph = 0x40 + i * 56;
+            let at = pvh_segment(i);
+            v[ph..ph + 4].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+            v[ph + 8..ph + 16].copy_from_slice(&(at as u64).to_le_bytes()); // p_offset
+            v[ph + 32..ph + 40].copy_from_slice(&(notes.len() as u64).to_le_bytes()); // p_filesz
+            v[at..at + notes.len()].copy_from_slice(&notes);
+        }
+        v
+    }
+
+    /// Where [`pvh_vmlinux`]'s `i`th note segment starts.
+    fn pvh_segment(i: usize) -> usize {
+        0x100 + i * 0x40
+    }
+
+    /// The type of the Xen note in [`pvh_vmlinux`]'s `i`th note segment.
+    fn pvh_entry_type(v: &[u8], i: usize) -> u32 {
+        let at = pvh_segment(i) + 12 + 4 + 8 + 8;
+        u32::from_le_bytes(v[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_xen_only_pvh_entry_is_hidden() {
+        let mut old = pvh_vmlinux(2);
+        hide_xen_only_pvh(&mut old, "4.15.0-135-generic");
+        // Every note segment's entry, not just the first.
+        assert_ne!(pvh_entry_type(&old, 0), XEN_ELFNOTE_PHYS32_ENTRY);
+        assert_ne!(pvh_entry_type(&old, 1), XEN_ELFNOTE_PHYS32_ENTRY);
+        for release in ["5.0.0-1", "6.18.67", "6.12.0-1-cloud-amd64", "custom"] {
+            let mut new = pvh_vmlinux(1);
+            hide_xen_only_pvh(&mut new, release);
+            assert_eq!(
+                pvh_entry_type(&new, 0),
+                XEN_ELFNOTE_PHYS32_ENTRY,
+                "{release}"
+            );
+        }
+        // Truncated or bogus headers stop the scan instead of panicking.
+        let mut cut = pvh_vmlinux(1);
+        cut[0x60..0x68].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(retype_pvh_notes(&mut cut), 0);
+        assert_eq!(retype_pvh_notes(&mut pvh_vmlinux(1)[..0x50].to_vec()), 0);
+    }
+
+    #[test]
+    fn only_an_x86_64_loader_pvh_entry_is_retyped() {
+        let untouched = |edit: &dyn Fn(&mut Vec<u8>), what: &str| {
+            let mut v = pvh_vmlinux(1);
+            edit(&mut v);
+            assert_eq!(retype_pvh_notes(&mut v), 0, "{what}");
+            assert_eq!(pvh_entry_type(&v, 0), XEN_ELFNOTE_PHYS32_ENTRY, "{what}");
+        };
+        untouched(&|v| v[4] = 1, "ELF32");
+        untouched(&|v| v[5] = 2, "big-endian");
+        untouched(
+            &|v| v[0x12..0x14].copy_from_slice(&183u16.to_le_bytes()),
+            "aarch64",
+        );
+        // linux-loader skips a note with another name, or a name of another length.
+        let xen = pvh_segment(0) + 24;
+        untouched(&|v| v[xen + 12..xen + 16].copy_from_slice(b"Xem\0"), "name");
+        untouched(
+            &|v| v[xen..xen + 4].copy_from_slice(&8u32.to_le_bytes()),
+            "namesz",
+        );
+        assert_eq!(retype_pvh_notes(&mut pvh_vmlinux(2)), 2);
+    }
+
+    #[test]
+    fn release_versions() {
+        assert_eq!(release_version("4.15.0-135-generic"), Some((4, 15)));
+        assert_eq!(release_version("6.1.0-1-cloud-amd64"), Some((6, 1)));
+        assert_eq!(release_version("5.4"), Some((5, 4)));
+        assert_eq!(release_version("4.19-rc1"), Some((4, 19)));
+        assert_eq!(release_version("5"), None);
+        assert_eq!(release_version("custom"), None);
     }
 
     fn kernel(release: &str, path: &str) -> ImageKernel {

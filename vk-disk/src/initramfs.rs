@@ -74,6 +74,10 @@ pub fn build_fullvm_initramfs(
     let f = std::fs::File::open(agent).with_context(|| format!("opening {}", agent.display()))?;
     let size = f.metadata()?.len();
     cpio.file("init", 0o755, size as u32, f)?;
+    // Before Linux 5.6, Rust falls back to /dev/urandom to seed hash maps if nonblocking
+    // getrandom(2) returns EAGAIN. The agent seeds its hash map before mounting devtmpfs.
+    cpio.dir("dev", 0o755)?;
+    cpio.char_dev("dev/urandom", 0o666, (1, 9))?;
 
     for (rel, bytes) in modules {
         let guest = format!("lib/modules/{ver}/{rel}");

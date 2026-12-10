@@ -18,6 +18,8 @@ All notable changes to virtkit will be documented in this file.
   named by `/boot/vmlinuz` or `/vmlinuz`. Without a matching link, vk uses the newest
   kernel with a modules directory if version ordering is unambiguous. Both `--init image`
   and `--init entrypoint` also work with vk's own kernel.
+- **`--kernel image` boots kernels older than Linux 5.0, such as Ubuntu 18.04's 4.15,
+  which reset at boot.**
 
 ## [0.129.1] - 2026-12-10
 
