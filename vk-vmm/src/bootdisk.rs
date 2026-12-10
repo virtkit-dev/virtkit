@@ -185,7 +185,7 @@ fn newest_pair(entries: &[(String, FileType)]) -> Result<String> {
 /// below. Debian's `linux-version sort` agrees on stable and backports releases, not on
 /// `-rc`, `-trunk` or `~`. Two releases it holds equal (`1.0`, `1.00`) go by their bytes (the
 /// C locale's tie-break), so the pick never depends on the directory's order.
-fn release_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn release_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     version_cmp(a, b).then_with(|| a.cmp(b))
 }
 

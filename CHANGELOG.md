@@ -14,6 +14,10 @@ All notable changes to virtkit will be documented in this file.
 
 - **The hub now charts I/O for the disks holding a node's state, images, data
   and caches**, even when the job directories and host checkouts are on tmpfs.
+- **Images with several kernels can boot.** With `--kernel image`, vk prefers the release
+  named by `/boot/vmlinuz` or `/vmlinuz`. Without a matching link, vk uses the newest
+  kernel with a modules directory if version ordering is unambiguous. Both `--init image`
+  and `--init entrypoint` also work with vk's own kernel.
 
 ## [0.129.1] - 2026-12-10
 

@@ -220,17 +220,18 @@ pub fn prepare(
 ) -> Result<FullVmBoot> {
     let reader =
         Ext4Reader::open(ext4).with_context(|| format!("opening image ext4 {}", ext4.display()))?;
-    let ver = kernel_version(&reader)?;
 
     let mut modules: Vec<(String, Vec<u8>)> = Vec::new();
     let mut load_order_abs: Vec<String> = Vec::new();
-    let kernel = if *kernel_source == KernelSource::Image {
+    let (kernel, ver) = if *kernel_source == KernelSource::Image {
+        let picked = image_kernel(&reader)?;
+        let ver = picked.release;
         // The image's kernel, reduced to a bare ELF vmlinux — libkrun's most reliable
         // load path. A distro `vmlinuz` is a bzImage whose payload is a compressed
         // vmlinux; Debian's is xz, which libkrun's own bzImage sniffing does not cover,
         // so we do the `scripts/extract-vmlinux` scan here (find the compression magic,
         // decompress, verify ELF).
-        let raw = read_kernel(&reader, &ver)?;
+        let raw = reader.read_file(&picked.path, MAX_KERNEL_BYTES)?;
         let kernel_bytes =
             extract_vmlinux(&raw).context("extracting the ELF vmlinux from the image's kernel")?;
         std::fs::write(kernel_out, &kernel_bytes)
@@ -284,12 +285,12 @@ pub fn prepare(
             load_order_abs.push(format!("/lib/modules/{ver}/{ko_rel}"));
             modules.push((ko_rel, bytes));
         }
-        kernel_out.to_path_buf()
+        (kernel_out.to_path_buf(), ver)
     } else {
         // The pinned/explicit kernel has virtio + ext4 built in: no extraction, no
-        // module initramfs. The agent still rides the initramfs as /init for the pivot
-        // and (with --init image) the handoff.
-        pinned_kernel.to_path_buf()
+        // image modules to load or release to look up. The agent runs as /init for the
+        // root pivot and any handoff to the image's init or entrypoint.
+        (pinned_kernel.to_path_buf(), String::new())
     };
 
     crate::initramfs::build_fullvm_initramfs(
@@ -307,20 +308,214 @@ pub fn prepare(
     })
 }
 
-/// The single kernel version directory under `/lib/modules`. Errors if there is
-/// not exactly one (a stock image ships one; zero or several is ambiguous).
-fn kernel_version(reader: &Ext4Reader) -> Result<String> {
-    let dirs: Vec<String> = reader
+/// A kernel image path and the release naming its `/lib/modules/<release>` directory.
+#[derive(Debug, PartialEq, Eq)]
+struct ImageKernel {
+    release: String,
+    path: String,
+}
+
+/// Symlinks Debian and Ubuntu point at the default kernel, in `/boot` or at the root (as on
+/// Ubuntu 18.04 and Debian 13).
+const DEFAULT_KERNEL_LINKS: &[&str] = &["/boot/vmlinuz", "/vmlinuz"];
+
+/// For each `/lib/modules/<release>`, prefer `/boot/vmlinuz-<release>`, then
+/// `/lib/modules/<release>/vmlinuz` (Fedora, RHEL and Arch). Both may link to regular files.
+/// Prefer the release named by the target of `/boot/vmlinuz`, then `/vmlinuz`. Otherwise
+/// require vk's release order and RPM to agree on the newest candidate. With one release and no
+/// candidate, accept a sole regular `/boot/vmlinuz-*` file even if its name differs.
+fn image_kernel(reader: &Ext4Reader) -> Result<ImageKernel> {
+    let releases: Vec<String> = reader
         .list_dir("/lib/modules")
         .context("listing /lib/modules")?
         .into_iter()
         .filter(|(_, ft)| *ft == FileType::Dir)
         .map(|(name, _)| name)
         .collect();
-    match dirs.len() {
-        1 => Ok(dirs.into_iter().next().unwrap()),
-        0 => bail!("/lib/modules has no kernel version directory"),
-        n => bail!("/lib/modules has {n} version directories, expected exactly one: {dirs:?}"),
+    let mut candidates: Vec<ImageKernel> = Vec::new();
+    for release in &releases {
+        for path in [
+            format!("/boot/vmlinuz-{release}"),
+            format!("/lib/modules/{release}/vmlinuz"),
+        ] {
+            if is_regular_file(reader, &path) {
+                candidates.push(ImageKernel {
+                    release: release.clone(),
+                    path,
+                });
+                break;
+            }
+        }
+    }
+    let mut linked = Vec::new();
+    for link in DEFAULT_KERNEL_LINKS {
+        // An unreadable link or broken parent cannot supply a default release.
+        if let Ok(Some(FileType::Symlink)) = reader.file_type(link)
+            && let Ok(target) = reader.read_link(link)
+        {
+            linked.push(target);
+        }
+    }
+    // Treat a missing /boot as empty so the error identifies the missing kernel.
+    let boot_files = || -> Result<Vec<String>> {
+        if let Ok(None) = reader.file_type_followed("/boot") {
+            return Ok(Vec::new());
+        }
+        Ok(reader
+            .list_dir("/boot")
+            .context("listing /boot")?
+            .into_iter()
+            .filter(|(name, ft)| *ft == FileType::Regular && name.starts_with("vmlinuz-"))
+            .map(|(name, _)| name)
+            .collect())
+    };
+    pick_kernel(&releases, candidates, &linked, boot_files)
+}
+
+/// Follow symlinks to a regular file. Optional probes treat lookup errors as absent,
+/// including a broken parent link such as `/boot` pointing to a missing `/efi`.
+fn is_regular_file(reader: &Ext4Reader, path: &str) -> bool {
+    matches!(reader.file_type_followed(path), Ok(Some(FileType::Regular)))
+}
+
+/// The first link target whose basename names a candidate wins. Read `/boot/vmlinuz-*`
+/// only for the single-release fallback.
+fn pick_kernel(
+    releases: &[String],
+    mut candidates: Vec<ImageKernel>,
+    linked: &[String],
+    boot_files: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<ImageKernel> {
+    for target in linked {
+        let name = target.rsplit('/').next().unwrap_or_default();
+        if let Some(release) = name.strip_prefix("vmlinuz-")
+            && let Some(i) = candidates.iter().position(|c| c.release == release)
+        {
+            return Ok(candidates.swap_remove(i));
+        }
+    }
+    if candidates.is_empty() {
+        let [release] = releases else {
+            if releases.is_empty() {
+                bail!("/lib/modules has no kernel version directory");
+            }
+            bail!(
+                "none of the kernel releases in /lib/modules {releases:?} has a \
+                 /boot/vmlinuz-<release> or /lib/modules/<release>/vmlinuz"
+            );
+        };
+        return match boot_files()?.as_slice() {
+            [name] => Ok(ImageKernel {
+                release: release.clone(),
+                path: format!("/boot/{name}"),
+            }),
+            [] => bail!("no /boot/vmlinuz-{release} and no vmlinuz-* under /boot"),
+            names => bail!(
+                "/boot/vmlinuz-{release} not found and multiple vmlinuz-* under /boot: {names:?}"
+            ),
+        };
+    }
+    let newest_by = |cmp: fn(&str, &str) -> std::cmp::Ordering| {
+        candidates
+            .iter()
+            .max_by(|a, b| cmp(&a.release, &b.release))
+            .map(|c| c.release.clone())
+    };
+    let deb = newest_by(crate::bootdisk::release_cmp);
+    let rpm = newest_by(|a, b| rpm_vercmp(a, b).then_with(|| a.cmp(b)));
+    if deb != rpm {
+        let all: Vec<&str> = candidates.iter().map(|c| c.release.as_str()).collect();
+        bail!(
+            "the image has several kernels {all:?} and no /boot/vmlinuz or /vmlinuz link \
+             names one of them, and the `sort -V` and RPM version orders disagree on the newest \
+             ({deb:?} vs {rpm:?})"
+        );
+    }
+    let i = candidates
+        .iter()
+        .position(|c| Some(&c.release) == deb.as_ref())
+        .expect("the newest release is a candidate");
+    Ok(candidates.swap_remove(i))
+}
+
+/// RPM's `rpmvercmp` ignores separators and compares digit runs by value. Digit runs sort
+/// after letter runs. A `~` sorts first and `^` sorts between the end and the next run.
+fn rpm_vercmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    let sep = |c: u8| !c.is_ascii_alphanumeric() && c != b'~' && c != b'^';
+    loop {
+        while i < a.len() && sep(a[i]) {
+            i += 1;
+        }
+        while j < b.len() && sep(b[j]) {
+            j += 1;
+        }
+        let (ca, cb) = (a.get(i).copied(), b.get(j).copied());
+        if ca == Some(b'~') || cb == Some(b'~') {
+            if ca != Some(b'~') {
+                return Greater;
+            }
+            if cb != Some(b'~') {
+                return Less;
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if ca == Some(b'^') || cb == Some(b'^') {
+            match (ca, cb) {
+                (None, _) => return Less,
+                (_, None) => return Greater,
+                (Some(x), _) if x != b'^' => return Greater,
+                (_, Some(y)) if y != b'^' => return Less,
+                _ => {}
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let (Some(ca), Some(_)) = (ca, cb) else {
+            return match (i < a.len(), j < b.len()) {
+                (false, false) => Equal,
+                (true, _) => Greater,
+                _ => Less,
+            };
+        };
+        let numeric = ca.is_ascii_digit();
+        let class = |c: &u8| {
+            if numeric {
+                c.is_ascii_digit()
+            } else {
+                c.is_ascii_alphabetic()
+            }
+        };
+        let run = |s: &[u8], k: usize| s[k..].iter().take_while(|c| class(c)).count();
+        let (la, lb) = (run(a, i), run(b, j));
+        let (mut sa, mut sb) = (&a[i..i + la], &b[j..j + lb]);
+        i += la;
+        j += lb;
+        if sb.is_empty() {
+            // A digit run against letters: the number is newer.
+            return if numeric { Greater } else { Less };
+        }
+        if numeric {
+            while sa.first() == Some(&b'0') {
+                sa = &sa[1..];
+            }
+            while sb.first() == Some(&b'0') {
+                sb = &sb[1..];
+            }
+            let by_len = sa.len().cmp(&sb.len());
+            if by_len != Equal {
+                return by_len;
+            }
+        }
+        let by_bytes = sa.cmp(sb);
+        if by_bytes != Equal {
+            return by_bytes;
+        }
     }
 }
 
@@ -335,30 +530,6 @@ const MAX_TEXT_BYTES: u64 = 16 << 20;
 /// The most compressed-payload candidates tried in a kernel image, each a decompression: a real
 /// bzImage holds one payload and few stray magics before it.
 const MAX_PAYLOAD_CANDIDATES: usize = 16;
-
-/// The image's raw kernel image bytes: `/boot/vmlinuz-<ver>`, falling back to the
-/// sole `vmlinuz-*` regular file under `/boot`.
-fn read_kernel(reader: &Ext4Reader, ver: &str) -> Result<Vec<u8>> {
-    let exact = format!("/boot/vmlinuz-{ver}");
-    if let Ok(bytes) = reader.read_file(&exact, MAX_KERNEL_BYTES) {
-        return Ok(bytes);
-    }
-    let candidates: Vec<String> = reader
-        .list_dir("/boot")
-        .context("listing /boot")?
-        .into_iter()
-        .filter(|(name, ft)| *ft == FileType::Regular && name.starts_with("vmlinuz-"))
-        .map(|(name, _)| name)
-        .collect();
-    match candidates.len() {
-        1 => {
-            let path = format!("/boot/{}", candidates[0]);
-            reader.read_file(&path, MAX_KERNEL_BYTES)
-        }
-        0 => bail!("no {exact} and no vmlinuz-* under /boot"),
-        _ => bail!("{exact} not found and multiple vmlinuz-* under /boot: {candidates:?}"),
-    }
-}
 
 /// ELF magic (`\x7fELF`).
 const ELF_MAGIC: &[u8] = &[0x7f, 0x45, 0x4c, 0x46];
@@ -598,6 +769,240 @@ fn resolve_module_paths(dep_text: &str, wanted: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpm_versions_compare_as_rpmvercmp() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        // From rpm's tests/rpmvercmp.at.
+        for (a, b, want) in [
+            ("1.0", "1.0", Equal),
+            ("1.0", "2.0", Less),
+            ("2.0.1", "2.0", Greater),
+            ("2.0.1a", "2.0.1", Greater),
+            ("5.5p1", "5.5p10", Less),
+            ("10xyz", "10.1xyz", Less),
+            ("xyz10", "xyz10.1", Less),
+            ("1.0010", "1.9", Greater),
+            ("1.05", "1.5", Equal),
+            ("1.0", "1", Greater),
+            ("2.0", "2_0", Equal),
+            ("a", "1", Less),
+            ("1", "a", Greater),
+            ("1.0~rc1", "1.0", Less),
+            ("1.0~rc1", "1.0~rc2", Less),
+            ("1.0~rc1~git123", "1.0~rc1", Less),
+            ("1.0^", "1.0", Greater),
+            ("1.0^git1", "1.0^git2", Less),
+            ("1.0^git1", "1.01", Less),
+            ("1.0^20160101", "1.0.1", Less),
+            ("1.0~rc1^git1", "1.0~rc1", Greater),
+            ("1.0^git1~pre", "1.0^git1", Less),
+        ] {
+            assert_eq!(rpm_vercmp(a, b), want, "{a} vs {b}");
+            assert_eq!(rpm_vercmp(b, a), want.reverse(), "{b} vs {a}");
+        }
+    }
+
+    fn kernel(release: &str, path: &str) -> ImageKernel {
+        ImageKernel {
+            release: release.into(),
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn the_default_kernel_link_wins_then_the_newest() {
+        let releases = [
+            "4.15.0-112-generic",
+            "4.15.0-135-generic",
+            "4.15.0-99-generic",
+        ]
+        .map(String::from);
+        let candidates = || {
+            vec![
+                kernel("4.15.0-112-generic", "/boot/vmlinuz-4.15.0-112-generic"),
+                kernel("4.15.0-135-generic", "/boot/vmlinuz-4.15.0-135-generic"),
+            ]
+        };
+        let none = || -> Result<Vec<String>> { panic!("/boot read with candidates") };
+        // A link naming a candidate, relative or absolute, picks it even when older.
+        for link in [
+            "vmlinuz-4.15.0-112-generic",
+            "/boot/vmlinuz-4.15.0-112-generic",
+        ] {
+            let got = pick_kernel(&releases, candidates(), &[link.into()], none).unwrap();
+            assert_eq!(got.release, "4.15.0-112-generic");
+        }
+        // /boot/vmlinuz comes first and wins over /vmlinuz.
+        let linked = [
+            "vmlinuz-4.15.0-112-generic".into(),
+            "boot/vmlinuz-4.15.0-135-generic".into(),
+        ];
+        let got = pick_kernel(&releases, candidates(), &linked, none).unwrap();
+        assert_eq!(got.release, "4.15.0-112-generic");
+        // A missing link or a link naming a release without a kernel leaves the newest candidate.
+        for linked in [vec![], vec!["boot/vmlinuz-4.15.0-99-generic".to_string()]] {
+            let got = pick_kernel(&releases, candidates(), &linked, none).unwrap();
+            assert_eq!(
+                got,
+                kernel("4.15.0-135-generic", "/boot/vmlinuz-4.15.0-135-generic")
+            );
+        }
+        // Several RHEL kernels, by value and not by bytes.
+        let el = ["4.18.0-80.el8.x86_64", "4.18.0-553.el8.x86_64"].map(String::from);
+        let cands = el
+            .iter()
+            .map(|r| kernel(r, &format!("/lib/modules/{r}/vmlinuz")))
+            .collect();
+        let got = pick_kernel(&el, cands, &[], none).unwrap();
+        assert_eq!(got.release, "4.18.0-553.el8.x86_64");
+    }
+
+    #[test]
+    fn the_orders_disagreeing_is_ambiguous() {
+        // `sort -V` ranks `-` after `+`; RPM ignores both.
+        let releases = ["6.12.1-amd64", "6.12.1+deb13-amd64"].map(String::from);
+        let cands = releases
+            .iter()
+            .map(|r| kernel(r, &format!("/boot/vmlinuz-{r}")))
+            .collect();
+        let err = pick_kernel(&releases, cands, &[], || Ok(vec![])).unwrap_err();
+        assert!(format!("{err:#}").contains("disagree"), "{err:#}");
+    }
+
+    #[test]
+    fn one_release_falls_back_to_the_sole_boot_kernel() {
+        let one = ["6.1.0-arch1".to_string()];
+        let boot = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            move || Ok(names)
+        };
+        let got = pick_kernel(&one, vec![], &[], boot(&["vmlinuz-linux"])).unwrap();
+        assert_eq!(got, kernel("6.1.0-arch1", "/boot/vmlinuz-linux"));
+        let err = |releases: &[String], files: &[&str]| {
+            let err = pick_kernel(releases, vec![], &[], boot(files)).unwrap_err();
+            format!("{err:#}")
+        };
+        assert_eq!(
+            err(&one, &[]),
+            "no /boot/vmlinuz-6.1.0-arch1 and no vmlinuz-* under /boot"
+        );
+        assert_eq!(
+            err(&one, &["vmlinuz-a", "vmlinuz-b"]),
+            "/boot/vmlinuz-6.1.0-arch1 not found and multiple vmlinuz-* under /boot: \
+             [\"vmlinuz-a\", \"vmlinuz-b\"]"
+        );
+        assert_eq!(
+            err(&[], &["vmlinuz-a"]),
+            "/lib/modules has no kernel version directory"
+        );
+        let two = ["a".to_string(), "b".to_string()];
+        assert_eq!(
+            err(&two, &["vmlinuz-a"]),
+            "none of the kernel releases in /lib/modules [\"a\", \"b\"] has a \
+             /boot/vmlinuz-<release> or /lib/modules/<release>/vmlinuz"
+        );
+    }
+
+    #[test]
+    fn an_image_with_several_kernels_boots_its_default() {
+        let dir = vk_testtmp::Scratch::dir("image-kernels");
+        let pick = |name: &str, files: &[&str], links: &[(&str, &str)]| {
+            let root = dir.join(name);
+            for f in files {
+                let p = root.join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, f).unwrap();
+            }
+            for (link, target) in links {
+                let p = root.join(link);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(target, p).unwrap();
+            }
+            let out = dir.join(format!("{name}.ext4"));
+            vk_disk::ext4::build_from_dir(&root, &out).unwrap();
+            image_kernel(&Ext4Reader::open(&out).unwrap())
+        };
+        let build =
+            |name: &str, files: &[&str], links: &[(&str, &str)]| pick(name, files, links).unwrap();
+        let ubuntu_files = [
+            "boot/vmlinuz-4.15.0-112-generic",
+            "boot/vmlinuz-4.15.0-135-generic",
+            "lib/modules/4.15.0-112-generic/modules.dep",
+            "lib/modules/4.15.0-135-generic/modules.dep",
+            "lib/modules/4.15.0-999-generic/modules.dep",
+        ];
+        // Ubuntu 18.04: two kernels, the root /vmlinuz link names the older one, and a
+        // removed kernel left its modules directory behind.
+        let ubuntu = build(
+            "ubuntu",
+            &ubuntu_files,
+            &[("vmlinuz", "boot/vmlinuz-4.15.0-112-generic")],
+        );
+        assert_eq!(
+            ubuntu,
+            kernel("4.15.0-112-generic", "/boot/vmlinuz-4.15.0-112-generic")
+        );
+        // The usual link beside the kernels in /boot wins over the root one.
+        let boot_link = build(
+            "boot-link",
+            &ubuntu_files,
+            &[
+                ("boot/vmlinuz", "vmlinuz-4.15.0-112-generic"),
+                ("vmlinuz", "boot/vmlinuz-4.15.0-135-generic"),
+            ],
+        );
+        assert_eq!(
+            boot_link,
+            kernel("4.15.0-112-generic", "/boot/vmlinuz-4.15.0-112-generic")
+        );
+        // CentOS Stream 8 in a container: kernels only under /lib/modules, no links.
+        let centos = build(
+            "centos",
+            &[
+                "boot/.keep",
+                "lib/modules/4.18.0-80.el8.x86_64/vmlinuz",
+                "lib/modules/4.18.0-553.el8.x86_64/vmlinuz",
+            ],
+            &[],
+        );
+        assert_eq!(
+            centos,
+            kernel(
+                "4.18.0-553.el8.x86_64",
+                "/lib/modules/4.18.0-553.el8.x86_64/vmlinuz"
+            )
+        );
+        // /boot/vmlinuz-<release> comes before /lib/modules/<release>/vmlinuz.
+        let both = build(
+            "both",
+            &["boot/vmlinuz-6.1", "lib/modules/6.1/vmlinuz"],
+            &[],
+        );
+        assert_eq!(both, kernel("6.1", "/boot/vmlinuz-6.1"));
+        // A link to the kernel beside it counts; a dangling one, or one under a broken
+        // /boot link, falls back to /lib/modules/<release>/vmlinuz.
+        let linked = build(
+            "linked",
+            &["boot/vmlinuz-6.1.real", "lib/modules/6.1/modules.dep"],
+            &[("boot/vmlinuz-6.1", "vmlinuz-6.1.real")],
+        );
+        assert_eq!(linked, kernel("6.1", "/boot/vmlinuz-6.1"));
+        let dangling = build(
+            "dangling",
+            &["lib/modules/6.1/vmlinuz"],
+            &[("boot/vmlinuz-6.1", "vmlinuz-6.1.gone")],
+        );
+        assert_eq!(dangling, kernel("6.1", "/lib/modules/6.1/vmlinuz"));
+        let efi = build("efi", &["lib/modules/6.1/vmlinuz"], &[("boot", "/efi")]);
+        assert_eq!(efi, kernel("6.1", "/lib/modules/6.1/vmlinuz"));
+        // A missing /boot should produce the missing-kernel diagnostic.
+        let err = pick("no-boot", &["lib/modules/6.1/modules.dep"], &[]).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "no /boot/vmlinuz-6.1 and no vmlinuz-* under /boot"
+        );
+    }
 
     #[test]
     fn a_module_path_names_its_module() {
