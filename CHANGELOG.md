@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Hovering a hub chart gives the values at the time under the pointer.** The legend,
+  which gave only the latest values, now follows the pointer, headed by the point's time, and
+  a vertical line marks the point.
+
 ### Fixed
 
 - **A node with its job dirs on tmpfs now reports disk I/O.** The hub's disk charts also

@@ -723,6 +723,8 @@ fn counts_chart(
         .collect();
     let at_counts = Plot {
         x,
+        at: counted.iter().map(|&i| plot.at[i]).collect(),
+        step: plot.step,
         range: v.range,
         latest: counted.len().checked_sub(1),
     };

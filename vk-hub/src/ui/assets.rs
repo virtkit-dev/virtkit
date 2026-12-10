@@ -25,9 +25,10 @@ pub const TIME: &str = "time.js";
 pub const FOLLOW: &str = "follow.js";
 pub const CHECKS: &str = "checks.js";
 pub const RETRY: &str = "retry.js";
+pub const CHARTS: &str = "charts.js";
 pub const ICON: &str = "favicon.svg";
 
-static FILES: [Asset; 8] = [
+static FILES: [Asset; 9] = [
     Asset {
         name: CSS,
         content_type: "text/css; charset=utf-8",
@@ -62,6 +63,11 @@ static FILES: [Asset; 8] = [
         name: RETRY,
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../../assets/retry.js"),
+    },
+    Asset {
+        name: CHARTS,
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../../assets/charts.js"),
     },
     Asset {
         name: ICON,

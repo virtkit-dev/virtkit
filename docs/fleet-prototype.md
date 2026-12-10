@@ -2053,7 +2053,9 @@ inventory cores on nodes with both figures. If only some known cores have a budg
 how many are covered. The dashboard compares committed memory with its budget only while the
 budget was known. Hover over or focus a chart title to read its note. In every dashboard view,
 hover, tap or focus a chart to see its legend. Select *Legends* in the toolbar to keep all
-legends visible. The browser remembers your choice.
+legends visible. The browser remembers your choice. The legend gives the latest values; with
+the pointer over a chart, on the dashboard as on a host's *Usage* tab, it gives those of the
+point under it instead, headed by its time, which a vertical line marks.
 The CPU chart distinguishes online CPUs from those of nodes able to take
 placed jobs. Just after each minute ends the hub records each enrolled node's pools, CPUs and
 whether it could take placed jobs, a silent node's too, and a pool counts a node only for the

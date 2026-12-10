@@ -728,6 +728,9 @@ figure.chart path.above { stroke-dasharray: none; }
 figure.chart path.area { stroke: none; fill: var(--c); }
 figure.chart rect.hit { fill: transparent; }
 figure.chart rect.hit:hover { fill: var(--line); fill-opacity: 0.5; }
+/* The point hovered, which the legend gives the values of (charts.js). */
+figure.chart line.cursor { visibility: hidden; stroke: var(--muted); stroke-width: 1; pointer-events: none; }
+figure.chart line.cursor.on { visibility: visible; }
 /* Match the plot's aspect ratio while there is no data. */
 figure.chart .empty { margin: 0; aspect-ratio: 600 / 170; display: flex; align-items: center; justify-content: center; text-align: center; }
 ul.legend { display: flex; flex-direction: column; gap: 2px; list-style: none; margin: var(--s2) 0 0; padding: 0; color: var(--muted); font-size: 0.9em; }
