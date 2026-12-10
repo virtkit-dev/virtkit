@@ -12,6 +12,11 @@ All notable changes to virtkit will be documented in this file.
   `vk run docker.io/library/mysql:5.7.12 -- mysqld --version` prints the guest's MySQL version.
 - **Literal `COPY` and `ADD` sources with `..` or directory symlinks stay inside the
   build context or source stage.**
+- **`COPY` and `ADD` support wildcard sources in the build context and `--from` stages.**
+  Use `*`, `?` or `[...]` in any path component. For example,
+  `COPY etc/ssh/ssh_host_* /etc/ssh/` copies every match. An unmatched pattern copies nothing.
+  To copy a name containing a literal wildcard, use a bracket class, as in `arr[[]0].txt`
+  for `arr[0].txt`.
 
 ## [0.129.0] - 2026-12-09
 

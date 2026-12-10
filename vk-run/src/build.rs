@@ -1777,7 +1777,7 @@ fn resolve_stages(
                         stage.guest.egress.as_ref(),
                         &stage.context,
                         c,
-                        |srcs| context_files_hash(&context, srcs, meta),
+                        |srcs| context_files_hash(&context, srcs, meta, Sources::Patterns),
                     )?
                 }
                 _ => None,
@@ -1812,9 +1812,16 @@ fn resolve_stages(
                         let meta = SourceMeta {
                             mode: c.chmod.is_none(),
                         };
-                        Some(context_files_hash(&stage.context, &c.sources, meta))
+                        Some(context_files_hash(
+                            &stage.context,
+                            &c.sources,
+                            meta,
+                            Sources::Patterns,
+                        )?)
                     }
-                    Some(r) => source_content_key(plan, &out, r, &c.sources, ex),
+                    Some(r) => {
+                        source_content_key(plan, &out, r, &c.sources, Sources::Patterns, ex)?
+                    }
                 },
                 Instruction::Run(r) => {
                     // A --mount=from=<x> keys on that source; a bind mount from the context
@@ -1827,13 +1834,18 @@ fn resolve_stages(
                                 // The mounted subpath is what a named context keys on, exactly
                                 // as a context bind below does.
                                 let src = m.source.clone().unwrap_or_else(|| "/".into());
-                                source_content_key(plan, &out, f, &[src], ex)
+                                source_content_key(plan, &out, f, &[src], Sources::Literal, ex)?
                             }
                             None if m.typ == "bind" => {
                                 // Default source matches the executor's bind default (build/exec.rs);
                                 // copy_src_files resolves both "/" and "." to the context root.
                                 let src = m.source.clone().unwrap_or_else(|| "/".into());
-                                Some(context_files_hash(&stage.context, &[src], SourceMeta::ALL))
+                                Some(context_files_hash(
+                                    &stage.context,
+                                    &[src],
+                                    SourceMeta::ALL,
+                                    Sources::Literal,
+                                )?)
                             }
                             None => None,
                         };
@@ -1948,33 +1960,36 @@ fn source_stage_key(
 /// depends on which of the three answered.
 ///
 /// `None` when nothing resolves (no registry reachable, or an unresolvable `$VAR` ref); the
-/// reference text alone then keys the instruction, which is all there is to go on.
+/// reference text alone then keys the instruction. Errors walking a named context's wildcard
+/// sources propagate.
 fn source_content_key(
     plan: &Plan,
     resolved: &HashMap<usize, Resolved>,
     reference: &str,
     sources: &[String],
+    spelling: Sources,
     ex: &mut dyn Executor,
-) -> Option<String> {
+) -> Result<Option<String>> {
     // `scratch` is the reserved empty base a `RUN --mount` gets as writable scratch, not a
     // source: it has no content to key on, and asking a registry to resolve it would cost a
     // round trip and a warning for an image that does not exist.
     if reference == "scratch" {
-        return None;
+        return Ok(None);
     }
     // A reference that names a stage *is* that stage, whether or not this build resolved it (a
     // `--from=$ARG` outside the pruned order is not), so a named context can never answer for
     // it — exactly as `non_stage_source` resolves the source itself.
     if plan.stage_ref(reference).is_some() {
-        return source_stage_key(plan, resolved, reference);
+        return Ok(source_stage_key(plan, resolved, reference));
     }
     // A named build context is host files like the stage's own context, so it keys on their
     // content rather than on a snapshot key.
     if let Some(dir) = plan.named_context(reference) {
-        return Some(context_files_hash(dir, sources, SourceMeta::ALL));
+        return context_files_hash(dir, sources, SourceMeta::ALL, spelling).map(Some);
     }
-    ex.resolve_base_digest(reference)
-        .map(|d| format!("{reference}@{d}"))
+    Ok(ex
+        .resolve_base_digest(reference)
+        .map(|d| format!("{reference}@{d}")))
 }
 
 /// The cache key (`stage_key`) of one target stage in the merged Dockerfiles — the
@@ -4007,20 +4022,40 @@ fn kv(kvs: &[(String, String)], sep: char) -> String {
 /// references — files' content, directories and symlinks, with each entry's kind, mode and
 /// link target — so the cache key tracks what the copy reproduces, not just
 /// the instruction text. Drives both a context `COPY` (without `--from`) and a `RUN
-/// --mount=type=bind` from the context. Each source may be a file, a directory (recursed),
-/// or a trailing-segment glob (`dir/*.json`). Unreadable/absent sources contribute a marker.
-/// `meta` leaves out the permission bits a `--chmod` overrides. Owners are not hashed: a
-/// build sees every context file as root's (see `run::context_share`).
-fn context_files_hash(context: &Path, sources: &[String], meta: SourceMeta) -> String {
+/// --mount=type=bind` from the context. Bind mounts name literal paths. [`Sources::Patterns`]
+/// also expands wildcards. A failed wildcard walk returns an error. A listed entry that
+/// cannot be read contributes a marker. `meta` omits permission bits overridden by `--chmod`.
+/// The build sees context files as root-owned, so owners are omitted (see `run::context_share`).
+fn context_files_hash(
+    context: &Path,
+    sources: &[String],
+    meta: SourceMeta,
+    spelling: Sources,
+) -> Result<String> {
     use sha2::{Digest, Sha256};
     let ign = vk_core::dockerignore::Ignore::load(context);
+    let mut matched: Vec<PathBuf> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
     for src in sources {
-        files.extend(copy_src_files(context, &ign, src));
+        let refs = copy_src_files(context, &ign, src, spelling)?;
+        matched.extend(refs.matches);
+        files.extend(refs.entries);
     }
     files.sort();
     files.dedup();
     let mut h = Sha256::new();
+    // Every match counts towards making the destination a directory, even one that holds
+    // nothing to copy.
+    for m in &matched {
+        h.update(b"match\0");
+        h.update(
+            m.strip_prefix(context)
+                .unwrap_or(m)
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        h.update(b"\n");
+    }
     for f in &files {
         let rel = f.strip_prefix(context).unwrap_or(f).to_string_lossy();
         h.update(rel.as_bytes());
@@ -4051,7 +4086,15 @@ fn context_files_hash(context: &Path, sources: &[String], meta: SourceMeta) -> S
         }
         h.update(b"\n");
     }
-    hex(&h.finalize())
+    Ok(hex(&h.finalize()))
+}
+
+/// How an instruction spells its sources: a `COPY`/`ADD` source may hold wildcards, a bind
+/// mount's source is a path, whatever characters it holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sources {
+    Patterns,
+    Literal,
 }
 
 /// Which of its sources' metadata an instruction carries into the image: `--chmod` replaces
@@ -4092,79 +4135,82 @@ fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
     }
 }
 
-/// The context files one `COPY` source references (absolute, `.dockerignore`-filtered): a
-/// literal file/dir (recursed), else a trailing-segment glob matched against its dir.
+/// What one source references in the context: the wildcard matches the copy counts, and the
+/// entries it reproduces.
+#[derive(Default)]
+struct SourceRefs {
+    matches: Vec<PathBuf>,
+    entries: Vec<PathBuf>,
+}
+
+/// The context files one `COPY` source or bind-mount source references (absolute,
+/// `.dockerignore`-filtered): a literal file/dir (recursed), or, spelled as
+/// [`Sources::Patterns`], the entries a source with wildcards matches.
 ///
 /// Confined to the context, as the guest's view of it is: `..` is resolved lexically and
 /// stops at the context root, as in BuildKit. Directory symlinks resolve under that root.
 /// A final link is keyed as a link unless the source ends in `/` or `/.`. The Dockerfile names
 /// these, and every one is read on the host to be hashed.
-fn copy_src_files(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str) -> Vec<PathBuf> {
+fn copy_src_files(
+    context: &Path,
+    ign: &vk_core::dockerignore::Ignore,
+    src: &str,
+    spelling: Sources,
+) -> Result<SourceRefs> {
+    let rel = vk_core::copyglob::clean(src);
+    // Match the guest's inherited .dockerignore state even when expansion skips the
+    // ancestors. Prefix symlinks resolve under the context. Match a final symlink as
+    // the link itself (BuildKit follows it).
+    if spelling == Sources::Patterns && vk_core::copyglob::has_wildcards(&rel) {
+        let mut refs = SourceRefs::default();
+        for m in glob_matches(context, &rel)? {
+            let parent = ign.parent_excluded(&m);
+            if ign.keeps_match(&m, parent) {
+                refs.entries
+                    .extend(ign.included_entries_below(&m, false, parent));
+                refs.matches.push(m);
+            }
+        }
+        return Ok(refs);
+    }
     // A trailing `/` or `/.` makes the copy resolve a symlinked source and copy what it
     // leads to; cleaning drops both.
     let follow = src.ends_with('/') || src.ends_with("/.");
-    let rel = vk_core::copyglob::clean(src);
-    let rel = rel.as_str();
     // A symlink loop references nothing; the copy fails on it.
     let Ok(start) = vk_core::copyglob::resolve_source(context, src) else {
-        return Vec::new();
+        return Ok(SourceRefs::default());
     };
     let root = context.canonicalize().ok();
     let within = |p: &Path| match (&root, p.canonicalize()) {
         (Some(root), Ok(p)) => p.starts_with(root),
         _ => false,
     };
-    // Without either, a top-level symlink is copied as the link itself: key it on its target,
-    // wherever that points.
-    if !follow
+    // Without a trailing `/` or `/.`, a top-level symlink is copied as the link itself: key
+    // it on its target, wherever that points. BuildKit's copy follows it (FollowSymlinks).
+    let entries = if !follow
         && !rel.is_empty()
         && std::fs::symlink_metadata(&start).is_ok_and(|m| m.file_type().is_symlink())
     {
-        return match start.parent() {
+        match start.parent() {
             Some(dir) if within(dir) => ign.included_entries(&start, false),
             _ => Vec::new(),
-        };
-    }
-    if start.exists() {
-        if !within(&start) {
-            return Vec::new();
         }
-        return ign.included_entries(&start, follow);
-    }
-    // glob fallback: split into <dir>/<pattern> and match the dir's entries by name.
-    let (dir, pat) = match rel.rsplit_once('/') {
-        Some((d, p)) => (context.join(d), p),
-        None => (context.to_path_buf(), rel),
+    } else if start.exists() && within(&start) {
+        ign.included_entries(&start, follow)
+    } else {
+        Vec::new()
     };
-    let mut out = Vec::new();
-    if !within(&dir) {
-        return out;
-    }
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for e in entries {
-            if let Some(name) = e.file_name().and_then(|n| n.to_str())
-                && glob_seg(pat, name)
-            {
-                out.extend(ign.included_entries(&e, false));
-            }
-        }
-    }
-    out
+    Ok(SourceRefs {
+        matches: Vec::new(),
+        entries,
+    })
 }
 
-/// Match one path segment against a `*`/`?` glob.
-fn glob_seg(pat: &str, s: &str) -> bool {
-    fn m(p: &[u8], s: &[u8]) -> bool {
-        match p.first() {
-            None => s.is_empty(),
-            Some(b'*') => m(&p[1..], s) || (!s.is_empty() && m(p, &s[1..])),
-            Some(b'?') => !s.is_empty() && m(&p[1..], &s[1..]),
-            Some(&c) => !s.is_empty() && s[0] == c && m(&p[1..], &s[1..]),
-        }
-    }
-    m(pat.as_bytes(), s.as_bytes())
+/// The entries of `context` a `COPY` source with wildcards (`rel`, relative to it) matches,
+/// as the guest's copy expands it.
+fn glob_matches(context: &Path, rel: &str) -> Result<Vec<PathBuf>> {
+    vk_core::copyglob::expand_under(context, rel)
+        .with_context(|| format!("matching {rel} in {}", context.display()))
 }
 
 /// `bytes` as lowercase hex, as digests are spelled.
@@ -4380,10 +4426,12 @@ fn apply_fs(
                 .collect();
             ex.run(fs, &r.cmd, r.heredoc.as_deref(), &mounts, state)?;
         }
-        // Preserve source order and keep the destination a directory across batches of a
-        // multi-source `ADD`. Unpacked entries retain their archive modes even with `--chmod`.
+        // Preserve source order and keep the destination a directory across batches of an
+        // `ADD` of several sources or of a source matching several files. Unpacked entries
+        // retain their archive modes even with `--chmod`.
         Instruction::Copy(c) if c.add.is_some() => {
-            let dest = if c.sources.len() > 1 && !c.dest.ends_with('/') {
+            let into_dir = c.sources.len() > 1 || add::several_matches(c);
+            let dest = if into_dir && !c.dest.ends_with('/') {
                 format!("{}/", c.dest)
             } else {
                 c.dest.clone()
@@ -6079,6 +6127,11 @@ mod tests {
         );
     }
 
+    /// A `COPY`'s key over context `sources`, which may hold wildcards.
+    fn copy_hash(context: &Path, sources: &[String], meta: SourceMeta) -> String {
+        context_files_hash(context, sources, meta, Sources::Patterns).unwrap()
+    }
+
     /// A COPY reproduces modes and links, so the key over its sources follows them too.
     #[test]
     fn context_hash_tracks_modes_and_links() {
@@ -6089,7 +6142,7 @@ mod tests {
         std::fs::write(ctx.join("d/tool"), b"#!/bin/sh\n").unwrap();
         std::fs::write(ctx.join("d/other"), b"x").unwrap();
         let srcs = vec!["d".to_string()];
-        let h = || context_files_hash(&ctx, &srcs, SourceMeta::ALL);
+        let h = || copy_hash(&ctx, &srcs, SourceMeta::ALL);
 
         let plain = h();
         std::fs::set_permissions(ctx.join("d/tool"), std::fs::Permissions::from_mode(0o4755))
@@ -6117,12 +6170,12 @@ mod tests {
         // the context changes the key.
         let top = vec!["leak".to_string()];
         std::os::unix::fs::symlink(base.join("a"), ctx.join("leak")).unwrap();
-        let to_a = context_files_hash(&ctx, &top, SourceMeta::ALL);
+        let to_a = copy_hash(&ctx, &top, SourceMeta::ALL);
         std::fs::remove_file(ctx.join("leak")).unwrap();
         std::os::unix::fs::symlink(base.join("b"), ctx.join("leak")).unwrap();
         assert_ne!(
             to_a,
-            context_files_hash(&ctx, &top, SourceMeta::ALL),
+            copy_hash(&ctx, &top, SourceMeta::ALL),
             "a retargeted top-level symlink"
         );
 
@@ -6130,13 +6183,9 @@ mod tests {
         std::os::unix::fs::symlink("d", ctx.join("dlink")).unwrap();
         for src in ["dlink/", "dlink/."] {
             let srcs = vec![src.to_string()];
-            let before = context_files_hash(&ctx, &srcs, SourceMeta::ALL);
+            let before = copy_hash(&ctx, &srcs, SourceMeta::ALL);
             std::fs::write(ctx.join("d/other"), b"y").unwrap();
-            assert_ne!(
-                before,
-                context_files_hash(&ctx, &srcs, SourceMeta::ALL),
-                "{src}"
-            );
+            assert_ne!(before, copy_hash(&ctx, &srcs, SourceMeta::ALL), "{src}");
             std::fs::write(ctx.join("d/other"), b"x").unwrap();
         }
         let _ = std::fs::remove_dir_all(&base);
@@ -6150,7 +6199,7 @@ mod tests {
         std::fs::write(ctx.join("tool"), b"#!/bin/sh\n").unwrap();
         let srcs = vec!["tool".to_string()];
         let chmod = SourceMeta { mode: false };
-        let h = |meta| context_files_hash(&ctx, &srcs, meta);
+        let h = |meta| copy_hash(&ctx, &srcs, meta);
 
         let (all, chmodded) = (h(SourceMeta::ALL), h(chmod));
         std::fs::set_permissions(ctx.join("tool"), std::fs::Permissions::from_mode(0o4755))
@@ -6183,22 +6232,19 @@ mod tests {
         let srcs = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
         for src in ["../outside/secret", "leak/secret", "leak", "leak/*"] {
-            let before = context_files_hash(&ctx, &srcs(&[src]), SourceMeta::ALL);
+            let before = copy_hash(&ctx, &srcs(&[src]), SourceMeta::ALL);
             std::fs::write(outside.join("secret"), b"two").unwrap();
             assert_eq!(
                 before,
-                context_files_hash(&ctx, &srcs(&[src]), SourceMeta::ALL),
+                copy_hash(&ctx, &srcs(&[src]), SourceMeta::ALL),
                 "{src}"
             );
             std::fs::write(outside.join("secret"), b"one").unwrap();
         }
         // Inside still counts.
-        let before = context_files_hash(&ctx, &srcs(&["in.txt"]), SourceMeta::ALL);
+        let before = copy_hash(&ctx, &srcs(&["in.txt"]), SourceMeta::ALL);
         std::fs::write(ctx.join("in.txt"), b"changed").unwrap();
-        assert_ne!(
-            before,
-            context_files_hash(&ctx, &srcs(&["in.txt"]), SourceMeta::ALL)
-        );
+        assert_ne!(before, copy_hash(&ctx, &srcs(&["in.txt"]), SourceMeta::ALL));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -6210,23 +6256,77 @@ mod tests {
         std::fs::write(dir.join("README.md"), "hi").unwrap();
         std::fs::write(dir.join(".dockerignore"), "*.md\n").unwrap();
         let srcs = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let h1 = context_files_hash(&dir, &srcs(&["."]), SourceMeta::ALL);
+        let h1 = copy_hash(&dir, &srcs(&["."]), SourceMeta::ALL);
         // editing a copied source changes the hash
         std::fs::write(dir.join("src/a.rs"), "fn main() { /* x */ }").unwrap();
-        assert_ne!(h1, context_files_hash(&dir, &srcs(&["."]), SourceMeta::ALL));
+        assert_ne!(h1, copy_hash(&dir, &srcs(&["."]), SourceMeta::ALL));
         // editing a .dockerignore'd file does NOT change the hash
-        let before = context_files_hash(&dir, &srcs(&["."]), SourceMeta::ALL);
+        let before = copy_hash(&dir, &srcs(&["."]), SourceMeta::ALL);
         std::fs::write(dir.join("README.md"), "changed").unwrap();
-        assert_eq!(
-            before,
-            context_files_hash(&dir, &srcs(&["."]), SourceMeta::ALL)
-        );
-        // a glob source matches by segment (src/*.rs covers a.rs)
-        assert_eq!(
-            context_files_hash(&dir, &srcs(&["src/*.rs"]), SourceMeta::ALL),
-            context_files_hash(&dir, &srcs(&["src/a.rs"]), SourceMeta::ALL)
-        );
+        assert_eq!(before, copy_hash(&dir, &srcs(&["."]), SourceMeta::ALL));
+        // a glob source matches by segment (src/*.rs covers a.rs)...
+        let glob = copy_hash(&dir, &srcs(&["src/*.rs"]), SourceMeta::ALL);
+        std::fs::write(dir.join("src/a.rs"), "fn main() { /* y */ }").unwrap();
+        assert_ne!(glob, copy_hash(&dir, &srcs(&["src/*.rs"]), SourceMeta::ALL));
+        // ...in any component, with classes, as BuildKit matches them
+        for other in ["*/a.rs", "s[r]c/?.rs", "[^x]*/*"] {
+            assert_eq!(
+                copy_hash(&dir, &srcs(&[other]), SourceMeta::ALL),
+                copy_hash(&dir, &srcs(&["src/*.rs"]), SourceMeta::ALL),
+                "{other}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the source is a pattern, never the context's own path; a match below an ignored
+    /// directory is ignored; a prefix that is a file or missing matches nothing.
+    #[test]
+    fn copy_wildcards_match_below_the_context_only() {
+        let base = tmpdir("ctx-glob");
+        let ctx = base.join("ctx[1]");
+        for f in ["src/a.rs", "secrets/key", "open/key"] {
+            std::fs::create_dir_all(ctx.join(f).parent().unwrap()).unwrap();
+            std::fs::write(ctx.join(f), f).unwrap();
+        }
+        std::fs::write(ctx.join(".dockerignore"), "secrets\n").unwrap();
+        let srcs = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let h = |s: &str| copy_hash(&ctx, &srcs(&[s]), SourceMeta::ALL);
+        assert_eq!(h("s*/*.rs"), h("src/*.rs"));
+        assert_eq!(h("*/key"), h("o*/key"), "secrets/key is ignored");
+        let before = h("*/key");
+        std::fs::write(ctx.join("secrets/key"), "changed").unwrap();
+        assert_eq!(before, h("*/key"));
+        assert_eq!(
+            h("src/a.rs/*"),
+            h("absent/*"),
+            "a file prefix matches nothing"
+        );
+        assert_eq!(h("absent/*"), h("absent"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Every match the copy counts keys the copy, even one holding nothing to copy: a second
+    /// match makes the destination a directory.
+    #[test]
+    fn copy_wildcards_key_on_every_match() {
+        let ctx = tmpdir("ctx-glob-empty");
+        std::fs::write(ctx.join("xfile"), "f").unwrap();
+        std::fs::write(ctx.join(".dockerignore"), "xig\n!xig/keep\n").unwrap();
+        let srcs = vec!["x*".to_string()];
+        let h = || copy_hash(&ctx, &srcs, SourceMeta::ALL);
+        let one = h();
+        std::fs::create_dir(ctx.join("xdir")).unwrap();
+        let empty_dir = h();
+        assert_ne!(one, empty_dir, "an empty directory match");
+        // An excluded directory a `!` pattern could re-include is a match, empty or not.
+        std::fs::create_dir(ctx.join("xig")).unwrap();
+        assert_ne!(
+            empty_dir,
+            h(),
+            "an excluded directory that could hold a re-include"
+        );
+        let _ = std::fs::remove_dir_all(&ctx);
     }
 
     /// A literal source's symlinked directories resolve under the context, as the copy
@@ -6237,7 +6337,7 @@ mod tests {
         std::fs::create_dir_all(ctx.join("real")).unwrap();
         std::fs::write(ctx.join("real/f"), "a").unwrap();
         std::os::unix::fs::symlink("/real", ctx.join("abs")).unwrap();
-        let h = |s: &str| context_files_hash(&ctx, &[s.to_string()], SourceMeta::ALL);
+        let h = |s: &str| copy_hash(&ctx, &[s.to_string()], SourceMeta::ALL);
         for src in ["abs/f", "abs/", "abs/."] {
             let before = h(src);
             std::fs::write(ctx.join("real/f"), "b").unwrap();
@@ -6248,6 +6348,24 @@ mod tests {
         let link = h("abs");
         std::fs::write(ctx.join("real/f"), "b").unwrap();
         assert_eq!(link, h("abs"));
+        let _ = std::fs::remove_dir_all(&ctx);
+    }
+
+    /// A bind mount's source is a path, whatever it holds: `[1]` names the directory `[1]`.
+    #[test]
+    fn bind_sources_are_literal() {
+        let ctx = tmpdir("ctx-bind");
+        std::fs::create_dir_all(ctx.join("d[1]")).unwrap();
+        std::fs::create_dir_all(ctx.join("d1")).unwrap();
+        std::fs::write(ctx.join("d[1]/f"), "a").unwrap();
+        std::fs::write(ctx.join("d1/f"), "a").unwrap();
+        let src = vec!["d[1]".to_string()];
+        let bind = || context_files_hash(&ctx, &src, SourceMeta::ALL, Sources::Literal).unwrap();
+        let before = bind();
+        std::fs::write(ctx.join("d1/f"), "b").unwrap();
+        assert_eq!(before, bind(), "not the pattern's match");
+        std::fs::write(ctx.join("d[1]/f"), "b").unwrap();
+        assert_ne!(before, bind(), "the directory it names");
         let _ = std::fs::remove_dir_all(&ctx);
     }
 
@@ -6838,6 +6956,60 @@ RUN --mount=type=bind,from=build,source=/src,target=/s /usr/bin/out --selftest
         };
         assert_eq!(mode("opt/pkg/bin/tool"), 0o755);
         assert_eq!(mode("d/r.bin"), 0o600);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// One `ADD` source matching an archive and a plain file copies both into a destination
+    /// spelled without `/`, as a directory: the plain file is not the file `/d`.
+    #[test]
+    fn an_add_pattern_matching_several_files_fills_a_directory() {
+        use std::io::Write;
+        let tmp = tmpdir("add-glob");
+        add::use_test_cache();
+        let ctx = tmp.join("ctx");
+        std::fs::create_dir_all(&ctx).unwrap();
+        let tar = {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(4);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "unpacked", &b"pack"[..]).unwrap();
+            b.into_inner().unwrap()
+        };
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tar).unwrap();
+        std::fs::write(ctx.join("t.tar.gz"), gz.finish().unwrap()).unwrap();
+        std::fs::write(ctx.join("w.txt"), "plain").unwrap();
+        let ba = Vars::new();
+        let plan = Plan::from_dockerfiles(
+            &[PlanInput {
+                dockerfile: parser::parse("FROM scratch\nADD ?.t* /d\n").unwrap(),
+                origin: "Dockerfile".into(),
+                context: ctx.clone(),
+            }],
+            &ba,
+        )
+        .unwrap();
+        let order = plan
+            .build_order(plan.resolve_target(None).unwrap())
+            .unwrap();
+        let mut ex = exec::Host::new(tmp.join("scratch"));
+        let (committed, _) = drive(
+            &plan,
+            &order,
+            &ba,
+            &mut ex,
+            false,
+            BuildCache::Instructions,
+            &Progress::disabled(),
+            &Arc::new(Timings::new()),
+        )
+        .unwrap();
+        let root = ex.stage_dir(&committed[&0]).unwrap();
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!(read("d/unpacked"), "pack");
+        assert_eq!(read("d/w.txt"), "plain");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

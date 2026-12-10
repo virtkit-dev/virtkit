@@ -62,6 +62,32 @@ impl Ignore {
         ex
     }
 
+    /// Compute the parent state for [`excluded`](Self::excluded) when a wildcard match
+    /// skips the walk through its ancestors. Return false at or outside the root.
+    pub fn parent_excluded(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(rel) = parent.strip_prefix(&self.root) else {
+            return false;
+        };
+        let mut dir = self.root.clone();
+        let mut ex = false;
+        for c in rel.components() {
+            dir.push(c);
+            ex = self.excluded(&dir, ex);
+        }
+        ex
+    }
+
+    /// Keep included matches and excluded directories where a `!` pattern could re-include
+    /// a descendant, even if the directory is empty. Symlinks count as links.
+    pub fn keeps_match(&self, path: &Path, parent: bool) -> bool {
+        !self.excluded(path, parent)
+            || (std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+                && self.could_reinclude_under(path))
+    }
+
     /// The non-excluded entries a `COPY` of `start` reproduces (within the context root),
     /// as absolute paths, sorted: regular files, symlinks (listed, never followed) and
     /// directories, so a cache key over them tracks a link or a directory's mode, not just
@@ -71,8 +97,19 @@ impl Ignore {
     /// the parent-results model, so a `!` re-included entry beneath an excluded directory
     /// is still returned.
     pub fn included_entries(&self, start: &Path, follow_start: bool) -> Vec<std::path::PathBuf> {
+        self.included_entries_below(start, follow_start, false)
+    }
+
+    /// [`included_entries`](Self::included_entries) of a `start` whose parent directory's
+    /// exclude state is `parent_excluded`.
+    pub fn included_entries_below(
+        &self,
+        start: &Path,
+        follow_start: bool,
+        parent_excluded: bool,
+    ) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
-        self.collect(start, false, Some(follow_start), &mut out);
+        self.collect(start, parent_excluded, Some(follow_start), &mut out);
         out.sort();
         out
     }
@@ -176,7 +213,41 @@ fn wildcard_match(pat: &str, s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::glob_match;
+    use super::{Ignore, glob_match};
+
+    /// An entry reached without its ancestors, as a wildcard match is, inherits their state.
+    #[test]
+    fn parent_excluded_folds_from_the_root() {
+        let root = std::env::temp_dir().join(format!("vk-ignore-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in ["secrets/key", "secrets/public/key", "open/key"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, f).unwrap();
+        }
+        std::fs::write(root.join(".dockerignore"), "secrets\n!secrets/public\n").unwrap();
+        let ig = Ignore::load(&root);
+        let key = root.join("secrets/key");
+        assert!(ig.parent_excluded(&key));
+        assert!(
+            !ig.excluded(&key, false),
+            "the leaf alone matches no pattern"
+        );
+        assert!(ig.excluded(&key, ig.parent_excluded(&key)));
+        assert!(
+            ig.included_entries_below(&key, false, ig.parent_excluded(&key))
+                .is_empty()
+        );
+        let public = root.join("secrets/public/key");
+        assert!(
+            !ig.parent_excluded(&public),
+            "re-included by `!secrets/public`"
+        );
+        assert!(!ig.parent_excluded(&root.join("open/key")));
+        assert!(!ig.parent_excluded(&root.join("secrets")));
+        assert!(!ig.parent_excluded(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn dockerignore_glob_patterns() {

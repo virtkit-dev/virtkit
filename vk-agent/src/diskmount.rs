@@ -582,10 +582,9 @@ fn ensure_copy_dir(dir: &Path, chown: Option<(u32, u32)>, chmod: Option<u32>) ->
 
 /// Recursively copy `srcs`, relative to `root`, to `dst` (Docker COPY semantics): a directory
 /// source's *contents* are copied into `dst`; a file source goes to `dst` (or `dst/<name>` when
-/// `dst` is a directory — trailing `/`, multiple sources, or an existing dir). A source is
-/// cleaned lexically and its symlinked directories resolve under `root`, so it never reaches
-/// above it (`vk_core::copyglob`). Mode and owner are preserved from the source unless
-/// overridden by `chmod`/`chown`.
+/// `dst` ends in `/`, already exists as a directory, or there are multiple sources or matches).
+/// `vk_core::copyglob` cleans source paths lexically and resolves them beneath `root`.
+/// Copies preserve source mode and owner unless `chmod` or `chown` overrides them.
 pub fn copy_spec(
     root: &Path,
     srcs: &[String],
@@ -595,22 +594,41 @@ pub fn copy_spec(
     ignore: Option<&Ignore>,
 ) -> Result<()> {
     let dst_path = Path::new(dst);
-    let into_dir = dst.ends_with('/') || srcs.len() > 1 || dst_path.is_dir();
+    // Each source, with the exclude state of its parent directory.
+    let mut expanded: Vec<(PathBuf, bool)> = Vec::new();
     for src in srcs {
-        // `resolve_source` has already followed a final link spelled `x/` or `x/.`; the trailing
-        // `/` keeps a non-directory spelled so an error.
-        let mut path = vk_core::copyglob::resolve_source(root, src)
-            .with_context(|| format!("resolving {src}"))?
-            .into_os_string();
-        if !vk_core::copyglob::clean(src).is_empty() && (src.ends_with('/') || src.ends_with("/."))
-        {
-            path.push("/");
+        let rel = vk_core::copyglob::clean(src);
+        if !vk_core::copyglob::has_wildcards(&rel) {
+            // A literal source must exist. Resolve directory symlinks beneath the root,
+            // including the final link in `x/` or `x/.`. Preserve the slash so a file
+            // spelled that way fails. Literal sources ignore their parent's exclusion.
+            let mut path = vk_core::copyglob::resolve_source(root, src)
+                .with_context(|| format!("resolving {src}"))?
+                .into_os_string();
+            if !rel.is_empty() && (src.ends_with('/') || src.ends_with("/.")) {
+                path.push("/");
+            }
+            expanded.push((PathBuf::from(path), false));
+            continue;
         }
-        let src = PathBuf::from(path);
+        // BuildKit's AllowEmptyWildcard permits zero matches. Each match inherits its
+        // ancestors' exclusions. Filter before counting matches for the destination
+        // directory decision, as the build cache does.
+        let matches = vk_core::copyglob::expand_under(root, &rel)
+            .with_context(|| format!("matching {src}"))?;
+        for m in matches {
+            let parent = ignore.is_some_and(|ig| ig.parent_excluded(&m));
+            if ignore.is_none_or(|ig| ig.keeps_match(&m, parent)) {
+                expanded.push((m, parent));
+            }
+        }
+    }
+    // Several sources, given or matched, need a directory destination: the Dockerfile
+    // reference then requires `dst` to end with `/`. vk makes it a directory rather than fail.
+    let into_dir = dst.ends_with('/') || srcs.len() > 1 || expanded.len() > 1 || dst_path.is_dir();
+    for (src, parent_excluded) in &expanded {
         let src = src.as_path();
-        // A source is copied even below an excluded directory: its parent counts as not
-        // excluded.
-        let ex = ignore.is_some_and(|ig| ig.excluded(src, false));
+        let ex = ignore.is_some_and(|ig| ig.excluded(src, *parent_excluded));
         let meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
         if meta.is_dir() {
             if ex && !ignore.is_some_and(|ig| ig.could_reinclude_under(src)) {
@@ -1092,6 +1110,113 @@ mod tests {
         );
         assert!(!dst.join("a.log").exists(), "*.log excluded");
         assert!(!dst.join("build/junk").exists(), "build/* excluded");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_spec_expands_wildcards() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("dm-glob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // A root whose own path holds wildcards: only the source below it is a pattern.
+        let ctx = base.join("ctx[1]*");
+        let ssh = ctx.join("debian-krb/etc/ssh");
+        std::fs::create_dir_all(ssh.join("ssh_host_dir")).unwrap();
+        std::fs::write(ssh.join("ssh_host_rsa_key"), "k").unwrap();
+        std::fs::write(ssh.join("ssh_host_rsa_key.pub"), "p").unwrap();
+        std::fs::write(ssh.join("ssh_host_dir/inner"), "i").unwrap();
+        std::fs::write(ssh.join("ssh_host_ed25519_key.secret"), "s").unwrap();
+        std::fs::write(ssh.join("sshd_config"), "c").unwrap();
+        std::fs::write(ctx.join(".dockerignore"), "**/*.secret\n").unwrap();
+        let ig = Ignore::load(&ctx);
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let one_src = |p: &str| [p.to_string()];
+
+        // Pre-create the destination. With --chmod=600 a newly created directory
+        // would deny traversal to an unprivileged test process.
+        let dst = base.join("etc-ssh/");
+        std::fs::create_dir_all(&dst).unwrap();
+        let src = one_src("debian-krb/etc/ssh/ssh_host_*");
+        copy_spec(&ctx, &src, &s(&dst), None, Some(0o600), Some(&ig)).unwrap();
+        let key = dst.join("ssh_host_rsa_key");
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "k");
+        assert_eq!(key.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(dst.join("ssh_host_rsa_key.pub").exists());
+        assert!(
+            dst.join("inner").exists(),
+            "a matched directory copies its contents"
+        );
+        assert!(!dst.join("sshd_config").exists());
+        assert!(
+            !dst.join("ssh_host_ed25519_key.secret").exists(),
+            ".dockerignore applies"
+        );
+
+        // Several matches make the destination a directory even without a trailing `/`.
+        let many = base.join("many");
+        let src = one_src("debian-krb/etc/ssh/ssh_host_rsa_key*");
+        copy_spec(&ctx, &src, &s(&many), None, None, None).unwrap();
+        assert!(many.join("ssh_host_rsa_key.pub").exists());
+        // A single match to a destination without `/` is that file.
+        let one = base.join("one");
+        let src = one_src("debian-krb/etc/ssh/ssh_host_rsa_key.p?b");
+        copy_spec(&ctx, &src, &s(&one), None, None, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&one).unwrap(), "p");
+        // `..` never leaves the root: `../*` matches the root's entries.
+        let up = base.join("up/");
+        copy_spec(&ctx, &one_src("../../*"), &s(&up), None, None, None).unwrap();
+        assert!(up.join("etc/ssh/sshd_config").exists());
+        assert!(!up.join("ctx[1]*").exists(), "nothing from above the root");
+
+        // A wildcard matching nothing copies nothing; a missing literal source still fails.
+        let none = base.join("none/");
+        copy_spec(&ctx, &one_src("nothing*"), &s(&none), None, None, None).unwrap();
+        assert!(!none.exists());
+        assert!(copy_spec(&ctx, &one_src("nothing"), &s(&none), None, None, None).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A match below an ignored directory is ignored too, and does not count towards making
+    /// the destination a directory.
+    #[test]
+    fn copy_spec_wildcards_honor_ignored_ancestors() {
+        let base = std::env::temp_dir().join(format!("dm-glob-ig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ctx = base.join("ctx");
+        for f in ["secrets/key", "open/key"] {
+            std::fs::create_dir_all(ctx.join(f).parent().unwrap()).unwrap();
+            std::fs::write(ctx.join(f), f).unwrap();
+        }
+        std::fs::write(ctx.join(".dockerignore"), "secrets\n").unwrap();
+        let ig = Ignore::load(&ctx);
+        let dst = base.join("key");
+        let dst_s = dst.to_string_lossy().into_owned();
+        copy_spec(&ctx, &["*/key".into()], &dst_s, None, None, Some(&ig)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&dst).unwrap(),
+            "open/key",
+            "the one match left is copied as the file `dst` names"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An empty directory a wildcard matches is a match: with a file, it makes `dst` a
+    /// directory. A prefix that does not exist matches nothing.
+    #[test]
+    fn copy_spec_counts_empty_directory_matches() {
+        let base = std::env::temp_dir().join(format!("dm-glob-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ctx = base.join("ctx");
+        std::fs::create_dir_all(ctx.join("xdir")).unwrap();
+        std::fs::write(ctx.join("xfile"), "f").unwrap();
+        let dst = base.join("d");
+        let dst_s = dst.to_string_lossy().into_owned();
+        copy_spec(&ctx, &["x*".into()], &dst_s, None, None, None).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("xfile")).unwrap(), "f");
+        let none = base.join("none");
+        let none_s = none.to_string_lossy().into_owned();
+        copy_spec(&ctx, &["nodir/x*".into()], &none_s, None, None, None).unwrap();
+        assert!(!none.join("xfile").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

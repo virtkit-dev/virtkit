@@ -193,7 +193,7 @@ pub fn key(
     declared: Option<&StageEgress>,
     context: &Path,
     c: &mut Copy,
-    local_hash: impl Fn(&[String]) -> String,
+    local_hash: impl Fn(&[String]) -> Result<String>,
 ) -> Result<Option<String>> {
     let Some(add) = &c.add else {
         return Ok(None);
@@ -226,7 +226,7 @@ pub fn key(
             Source::Local => {
                 key.push_str(&format!(
                     "local {}\n",
-                    local_hash(std::slice::from_ref(src))
+                    local_hash(std::slice::from_ref(src))?
                 ));
                 continue;
             }
@@ -288,7 +288,7 @@ fn classify(
     if !unpack {
         return Ok(Source::Local);
     }
-    let matched = matches(context, ign, src);
+    let matched = matches(context, ign, src)?;
     let mut archives = false;
     let mut files = Vec::new();
     for path in &matched {
@@ -313,12 +313,14 @@ fn classify(
                  does not unpack together; give the archives a source of their own"
             );
         };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .with_context(|| format!("ADD {src}: {} has no UTF-8 file name", path.display()))?
+            .to_string();
         let (digest, mode) = store(fetch, path)?;
         out.push(Match {
-            name: path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            name,
             digest,
             mode,
             archive,
@@ -327,51 +329,42 @@ fn classify(
     Ok(Source::Matches(out))
 }
 
-/// Match a literal path or a wildcard in the last component. Enforce the context boundary
-/// and `.dockerignore`.
-fn matches(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str) -> Vec<PathBuf> {
+/// Match a literal path or a source with wildcards, as the guest's copy does. Enforce the
+/// context boundary and `.dockerignore`, keeping what the copy keeps: a literal path by the
+/// rule for a wildcard match whose parent is not excluded.
+fn matches(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str) -> Result<Vec<PathBuf>> {
     let rel = vk_core::copyglob::clean(src);
-    // As the guest's copy resolves it; a symlink loop is no literal path.
-    let start = vk_core::copyglob::resolve_source(context, src).ok();
-    let candidates = if let Some(start) = start.filter(|s| std::fs::symlink_metadata(s).is_ok()) {
-        vec![start]
-    } else {
-        let (dir, pat) = match rel.rsplit_once('/') {
-            Some((d, p)) => (context.join(d), p.to_string()),
-            None => (context.to_path_buf(), rel),
-        };
-        let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| super::glob_seg(&pat, n))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        found.sort();
-        found
+    if vk_core::copyglob::has_wildcards(&rel) {
+        // The matches stay below the context: their directories resolve under it, and a
+        // matched symlink is the link. Their ancestors' exclusion is folded in.
+        return Ok(super::glob_matches(context, &rel)?
+            .into_iter()
+            .filter(|p| ign.keeps_match(p, ign.parent_excluded(p)))
+            .collect());
+    }
+    // A symlink loop matches nothing; the copy fails on it.
+    let Ok(start) = vk_core::copyglob::resolve_source(context, src) else {
+        return Ok(Vec::new());
     };
     let root = context.canonicalize().ok();
     let within = |p: &Path| match (&root, p.canonicalize()) {
         (Some(root), Ok(c)) => c.starts_with(root),
         _ => false,
     };
-    candidates
-        .into_iter()
-        // Check a symlink's parent. The link itself can point outside the context.
-        .filter(|p| {
-            if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-                p.parent().is_some_and(within)
-            } else {
-                within(p)
-            }
-        })
-        .filter(|p| !ign.included_entries(p, false).is_empty())
-        .collect()
+    let Ok(meta) = std::fs::symlink_metadata(&start) else {
+        return Ok(Vec::new());
+    };
+    // Check a symlink's parent. The link itself can point outside the context.
+    let inside = if meta.file_type().is_symlink() {
+        start.parent().is_some_and(within)
+    } else {
+        within(&start)
+    };
+    Ok(if inside && ign.keeps_match(&start, false) {
+        vec![start]
+    } else {
+        Vec::new()
+    })
 }
 
 /// Use the last segment of the decoded URL path, ignoring trailing slashes, or `__unnamed__`.
@@ -922,13 +915,27 @@ fn place(cache: &Path, digest: &str, at: &Path, name: &str, mode: u32) -> Result
         .with_context(|| format!("setting the mode of {}", file.display()))
 }
 
+/// The staging recipe [`key`] recorded for `c`, if any.
+fn recipe(c: &Copy) -> Option<Arc<Recipe>> {
+    let name = c.add.as_ref()?.staged.as_ref()?;
+    STAGED.lock().unwrap().get(name).map(|(r, _)| Arc::clone(r))
+}
+
+/// Multiple matches from one staged source need a directory destination across batches.
+pub fn several_matches(c: &Copy) -> bool {
+    recipe(c).is_some_and(|r| {
+        r.sources
+            .iter()
+            .any(|(_, s)| matches!(s, Source::Matches(m) if m.len() > 1))
+    })
+}
+
 /// Group adjacent sources by copy mode, preserving source order. Staged batches use paths
-/// relative to the staging context. Context batches use the original paths and `None`.
+/// relative to the staging context, with wildcard characters escaped for the guest copy.
+/// Context batches use the original paths and `None`.
 pub fn batches(c: &Copy) -> Vec<(Batch, Option<String>, Vec<String>)> {
     let staged = c.add.as_ref().and_then(|a| a.staged.clone());
-    let recipe = staged
-        .as_ref()
-        .and_then(|name| STAGED.lock().unwrap().get(name).map(|(r, _)| Arc::clone(r)));
+    let recipe = recipe(c);
     let mut out: Vec<(Batch, Option<String>, Vec<String>)> = Vec::new();
     let mut push = |batch: Batch, path: String| {
         let from = (batch != Batch::Context).then(|| staged.clone()).flatten();
@@ -945,13 +952,19 @@ pub fn batches(c: &Copy) -> Vec<(Batch, Option<String>, Vec<String>)> {
         match source {
             None | Some(Source::Local) => push(Batch::Context, src.clone()),
             Some(Source::Url { unpack: true, .. }) => push(Batch::Unpacked, i.to_string()),
-            Some(Source::Url { name, .. }) => push(Batch::Staged, format!("{i}/{name}")),
+            Some(Source::Url { name, .. }) => push(
+                Batch::Staged,
+                format!("{i}/{}", vk_core::copyglob::escape(name)),
+            ),
             Some(Source::Matches(matches)) => {
                 for (j, m) in matches.iter().enumerate() {
                     if m.archive {
                         push(Batch::Unpacked, format!("{i}/{j}"));
                     } else {
-                        push(Batch::Staged, format!("{i}/{j}/{}", m.name));
+                        push(
+                            Batch::Staged,
+                            format!("{i}/{j}/{}", vk_core::copyglob::escape(&m.name)),
+                        );
                     }
                 }
             }
@@ -1316,9 +1329,11 @@ mod tests {
         std::fs::write(context.join("t.tar"), &tar).unwrap();
         let mut c = parse_add("ADD t.tar /d/");
         assert!(
-            key(&Fetch::offline(), None, &context, &mut c, |_| String::new())
-                .unwrap()
-                .is_some()
+            key(&Fetch::offline(), None, &context, &mut c, |_| Ok(
+                String::new()
+            ))
+            .unwrap()
+            .is_some()
         );
         let digest = hex(&Sha256::digest(&tar));
         assert!(!cached(&test_cache(), &digest).exists());
@@ -1326,7 +1341,7 @@ mod tests {
         let mut look = Fetch::offline();
         look.cache = Some(job.join("never-made"));
         let mut c = parse_add("ADD t.tar /d/");
-        key(&look, None, &context, &mut c, |_| String::new()).unwrap();
+        key(&look, None, &context, &mut c, |_| Ok(String::new())).unwrap();
         assert!(!job.join("never-made").exists());
         let _ = std::fs::remove_dir_all(&job);
         let _ = std::fs::remove_dir_all(&context);
@@ -1431,6 +1446,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&context);
     }
 
+    /// ADD rejects a source matching both an archive and an empty directory.
+    #[test]
+    fn empty_directory_matches_count_beside_archives() {
+        let context = tmp("empty-match");
+        std::fs::write(context.join("t1.tar"), tar_of(&[("x", "1")])).unwrap();
+        let mut c = parse_add("ADD t* /d/");
+        assert!(key(&local(), None, &context, &mut c, |_| unreachable!()).is_ok());
+        std::fs::create_dir(context.join("tdir")).unwrap();
+        let mut c = parse_add("ADD t* /d/");
+        let err = key(&local(), None, &context, &mut c, |_| unreachable!()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("as well as archives"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&context);
+    }
+
     #[test]
     fn local_sources_follow_dockerignore_wildcards_and_source_order() {
         let context = tmp("order");
@@ -1441,7 +1473,7 @@ mod tests {
         std::fs::write(context.join("hidden.tar"), tar_of(&[("z", "3")])).unwrap();
         std::fs::write(context.join(".dockerignore"), "hidden.tar\n").unwrap();
         let fetch = local();
-        let hash = |s: &[String]| format!("h{}", s.join(","));
+        let hash = |s: &[String]| -> Result<String> { Ok(format!("h{}", s.join(","))) };
         let mut c = parse_add("ADD a.txt t*.tar b.txt /d/");
         assert!(key(&fetch, None, &context, &mut c, hash).unwrap().is_some());
         let name = c.add.as_ref().unwrap().staged.clone().unwrap();
@@ -1485,12 +1517,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&context);
     }
 
+    /// A staged filename containing wildcard characters must match exactly one file.
+    #[test]
+    fn staged_names_are_escaped_for_the_guest_copy() {
+        let context = tmp("staged-escape");
+        std::fs::write(context.join("a.tar"), tar_of(&[("x", "1")])).unwrap();
+        // Named like an archive, but its bytes are not one: staged as a plain file.
+        std::fs::write(context.join("w[1]*.tar"), "plain").unwrap();
+        let mut c = parse_add("ADD *.tar /d/");
+        key(&local(), None, &context, &mut c, |_| unreachable!()).unwrap();
+        let name = c.add.as_ref().unwrap().staged.clone().unwrap();
+        assert_eq!(
+            batches(&c),
+            [
+                (Batch::Unpacked, Some(name.clone()), vec!["0/0".to_string()]),
+                (
+                    Batch::Staged,
+                    Some(name.clone()),
+                    vec!["0/1/w[[]1][*].tar".to_string()]
+                ),
+            ]
+        );
+        let dir = materialize(&name).unwrap();
+        assert_eq!(
+            vk_core::copyglob::expand_under(&dir, "0/1/w[[]1][*].tar").unwrap(),
+            [dir.join("0/1/w[1]*.tar")]
+        );
+        let _ = std::fs::remove_dir_all(&context);
+    }
+
     #[test]
     fn concurrent_stages_build_one_staging_directory() {
         let context = tmp("concurrent");
         std::fs::write(context.join("t.tar"), tar_of(&[("f", "x")])).unwrap();
         let mut c = parse_add("ADD t.tar /d/");
-        key(&local(), None, &context, &mut c, |_| String::new()).unwrap();
+        key(&local(), None, &context, &mut c, |_| Ok(String::new())).unwrap();
         let name = c.add.as_ref().unwrap().staged.clone().unwrap();
         let dirs: Vec<PathBuf> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..8)

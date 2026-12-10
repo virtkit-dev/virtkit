@@ -2742,7 +2742,7 @@ impl Executor for MicroVm {
         };
         let session = self.session.as_ref().expect("session booted");
         // agent copy --root R [--chown u:g] [--chmod OCTAL] [--ignore-root R] -- <src>... <dst>:
-        // the agent resolves each source beneath R.
+        // the agent cleans each source beneath R, and only the source is a pattern.
         let mut argv = vec![
             GUEST_AGENT.to_string(),
             "copy".to_string(),
