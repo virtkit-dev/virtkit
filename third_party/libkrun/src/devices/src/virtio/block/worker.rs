@@ -460,6 +460,7 @@ impl BlockWorker {
             return (head.index, 0);
         };
 
+        let mut request_type = None;
         let outcome = if disk.has_failed() {
             Err(RequestError::DiskFailed)
         } else {
@@ -468,6 +469,7 @@ impl BlockWorker {
                 .and_then(|mut reader| {
                     let request_header: RequestHeader =
                         reader.read_obj().map_err(RequestError::ReadingHeader)?;
+                    request_type = Some(request_header.request_type);
                     Self::process_request(disk, request_header, &mut reader, &mut writer)
                 })
         };
@@ -484,6 +486,17 @@ impl BlockWorker {
                 VIRTIO_BLK_S_IOERR.try_into().unwrap()
             }
         };
+
+        // A failed write leaves the image without data the guest meant to store: the dirty
+        // tracker must not let a checkpoint pass for complete. A failed discard loses nothing.
+        if status == VIRTIO_BLK_S_IOERR as u8
+            && matches!(
+                request_type,
+                Some(VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_WRITE_ZEROES | VIRTIO_BLK_T_FLUSH)
+            )
+        {
+            disk.record_lost_write();
+        }
 
         if let Err(e) = status_slot.write_obj(status, 0) {
             error!("Failed to write virtio block status: {e:?}")
@@ -732,6 +745,8 @@ pub(super) mod tests {
     pub(crate) const PANIC_SECTOR: u64 = 120;
     /// A sector whose read waits in the storage until a read of `PANIC_SECTOR` has panicked.
     pub(crate) const GATE_SECTOR: u64 = 121;
+    /// A sector whose write fails in the storage as on a full host filesystem.
+    pub(crate) const ENOSPC_SECTOR: u64 = 122;
 
     /// What a [`ProbeStorage`] saw, and when it panics.
     #[derive(Debug, Default)]
@@ -762,7 +777,7 @@ pub(super) mod tests {
     }
 
     /// A file that reports to its [`Probe`]: a read of `PANIC_SECTOR` panics, as a bug in the
-    /// storage would.
+    /// storage would, and a write of `ENOSPC_SECTOR` fails as a full host filesystem would.
     #[derive(Debug)]
     pub(crate) struct ProbeStorage {
         inner: ImagoFile,
@@ -805,6 +820,9 @@ pub(super) mod tests {
 
         async unsafe fn pure_writev(&self, bufv: IoVector<'_>, offset: u64) -> std::io::Result<()> {
             self.probe.calls.fetch_add(1, Ordering::SeqCst);
+            if offset == ENOSPC_SECTOR * 512 {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
             // SAFETY: forwarded as received.
             unsafe { self.inner.pure_writev(bufv, offset) }
         }

@@ -255,6 +255,14 @@ it as a discard, which rounds inward, so the zeroed bytes of a partial head or t
 reached neither set and a checkpoint kept that cluster's old contents. New in this tree.
 Covered by `a_partial_cluster_write_zeroes_reads_its_edges_whole`.
 
+`src/devices/src/virtio/block/{device.rs,worker.rs}` — a write, write-zeroes or flush the
+image fails (a full host filesystem) marks the disk's `DirtyRanges` as having lost a guest
+write, and so does a failed DRAIN flush. Every later DRAIN then replies `LOST_WRITE_REPLY`
+(`u32::MAX`) alone instead of the two range blocks, which virtkit's `VmSession::drain_dirty`
+reports as `LostGuestWrite`. The guest only sees an I/O error, which ext4 does not report to
+the writing process, so the build cached the stage with the data missing. New in this tree.
+Covered by `a_failed_write_fails_every_later_drain`.
+
 `src/devices/src/virtio/block/device.rs` — a disk tracks dirty clusters only when it has a
 dirty-control socket it could bind. The 1.19 tree recorded every write of every disk into
 sets nothing but that socket drains, so a disk without one grew them for the life of the VM,

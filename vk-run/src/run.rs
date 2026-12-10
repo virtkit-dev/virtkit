@@ -5676,6 +5676,27 @@ fn tail_of(text: &str, lines: usize) -> String {
 /// represent as holes.
 pub type DrainedDirty = (Vec<(u64, u64)>, Vec<(u64, u64)>);
 
+/// [`VmSession::drain_dirty`]'s error when the VMM failed a write the guest made to the stage
+/// image, for example because the host filesystem holding it is full. The guest only saw an
+/// I/O error, so the stage would otherwise go on, and be cached, without that data.
+#[derive(Debug)]
+pub struct LostGuestWrite {
+    pub image: PathBuf,
+}
+
+impl std::fmt::Display for LostGuestWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the VMM could not write some of the guest's data to the stage image {} (is the host \
+             filesystem full?): the stage is incomplete",
+            self.image.display()
+        )
+    }
+}
+
+impl std::error::Error for LostGuestWrite {}
+
 pub struct VmSession {
     ch: Child,
     addr: SocketAddr,
@@ -6354,7 +6375,14 @@ impl VmSession {
             let mut count = [0u8; 4];
             conn.read_exact(&mut count)
                 .with_context(|| format!("dirty-control: read {label} range count"))?;
-            let count = u32::from_le_bytes(count) as usize;
+            let count = u32::from_le_bytes(count);
+            // libkrun's `LOST_WRITE_REPLY`, sent alone instead of the two blocks.
+            if count == u32::MAX {
+                return Err(anyhow::Error::new(LostGuestWrite {
+                    image: self.image.clone(),
+                }));
+            }
+            let count = count as usize;
             // The peer is the trusted in-process VMM child, but a stray count would size the read
             // buffer directly — reject an implausible one rather than pre-allocate up to ~64 GiB.
             // Ranges are coalesced whole clusters, so even a fully fragmented multi-TiB image

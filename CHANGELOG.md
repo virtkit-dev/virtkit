@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A build step fails when the host could not write the step's data,** for example on a
+  full host filesystem. The step used to succeed with the data missing, and its files
+  came back zero-filled from the build cache in every later build.
+
 ## [0.129.1] - 2026-12-10
 
 ### Fixed
