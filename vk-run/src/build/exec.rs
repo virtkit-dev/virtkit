@@ -686,6 +686,11 @@ impl Executor for Planner {
     }
 }
 
+/// Reserve 32 GiB in 4 KiB blocks for large toolchains, large package installs and
+/// whole-root copies. The ext4 image is sparse. Overlays and registry pushes can
+/// skip holes, though the larger filesystem still needs metadata.
+const STAGE_FREE_BLOCKS: u64 = 32 * 1024 * 1024 * 1024 / 4096;
+
 /// The microVM backend: a stage is a bootable ext4 (the OCI base pulled + flattened; the agent
 /// rides the initramfs and is never baked in), `RUN` boots it in a microVM guest with egress
 /// per the build's [`BuildNet`](crate::build::BuildNet) policy (a `vk switch`,
@@ -716,8 +721,6 @@ pub struct MicroVm {
     /// `--debug`: e2fsck each stage snapshot as it crosses the cache (after a load, before
     /// an upload) to catch a corrupt ext4 early. Best-effort; adds an fsck per instruction.
     debug: bool,
-    /// spare free blocks left in each stage's ext4 so RUN steps can write.
-    free_blocks: u64,
     /// instruction-cache registry: each instruction's resulting ext4 is pushed here
     /// keyed by its chained content hash, and pulled back on a rebuild hit. The CDC
     /// chunk dedup makes successive snapshots share almost all blobs. `None` = no cache.
@@ -1410,10 +1413,6 @@ impl MicroVm {
             mem,
             boot_timeout_secs: 120,
             debug,
-            // 32 GiB of writable headroom: a real image (full toolchains + large apt
-            // installs) writes many GiB into a single stage. The ext4 is sparse and the
-            // overlay/push are hole-aware, so the unused capacity costs nothing on disk.
-            free_blocks: 32u64 * 1024 * 1024 * 1024 / 4096,
             cache,
             base_registry: None,
             images: Arc::new(Mutex::new(HashMap::new())),
@@ -1548,7 +1547,6 @@ impl MicroVm {
             build_mem: self.build_mem.clone(),
             boot_timeout_secs: self.boot_timeout_secs,
             debug: self.debug,
-            free_blocks: self.free_blocks,
             cache: self.cache.clone(),
             base_registry: self.base_registry.clone(),
             images: Arc::clone(&self.images),
@@ -2008,14 +2006,13 @@ impl MicroVm {
             &|_| {},
         ))
         .with_context(|| format!("pulling {image}"))?;
-        // Build the base ext4 with free space for the RUN steps to write into
-        // (a zero extra_free_blocks leaves none, which would ENOSPC on the first write). The agent
-        // is NOT injected: it boots from the initramfs and pivots into this rootfs, so the
+        // Build the base ext4 with free space for the RUN steps to write into (without it, only
+        // a little slack is left, and a RUN of any size hits ENOSPC). The agent is NOT injected: it boots from the initramfs and pivots into this rootfs, so the
         // image stays clean (no agent binary baked in).
         crate::ext4::build_from_tar_injecting(
             &tar,
             &[],
-            self.free_blocks,
+            STAGE_FREE_BLOCKS,
             // No journal: the runtime boots a rw overlay over this ext4 (read-only), so
             // the journal is never used — during the build it is dead weight (a 4 MiB
             // circular log rewritten every RUN, so it never dedups and churns every
@@ -2440,13 +2437,10 @@ impl Executor for MicroVm {
         // A valid empty tar archive is the two 512-byte end-of-archive zero records.
         std::fs::write(&empty_tar, [0u8; 1024])
             .with_context(|| format!("writing {}", empty_tar.display()))?;
-        // Generous headroom: scratch pool stages COPY large .deb pools (well over the 1 GiB
-        // base default). Sparse, so the extra capacity costs nothing until written.
-        let free_blocks = 8u64 * 1024 * 1024 * 1024 / 4096;
         crate::ext4::build_from_tar_injecting(
             &empty_tar,
             &[],
-            free_blocks,
+            STAGE_FREE_BLOCKS,
             &crate::ext4::FsId {
                 with_journal: false,
                 ..Default::default()
@@ -3659,6 +3653,32 @@ mod tests {
         assert_eq!(leases(), 1, "the build still holds it");
         drop(ex);
         assert_eq!(leases(), 0);
+    }
+
+    #[test]
+    fn a_scratch_stage_has_the_headroom_of_any_other() {
+        let dir = tmpdir("scratch-headroom");
+        let mut ex = MicroVm::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            dir.clone(),
+            BuildCpus::Fixed(1),
+            "1G".into(),
+            None,
+            crate::build::BuildNet::None,
+            false,
+            false,
+            None,
+            dir.join(crate::run::NET_BYTES),
+            None,
+            Arc::new(Timings::new()),
+        );
+        ex.from_scratch("s").unwrap();
+        // s_free_blocks_count_lo, in the superblock 1024 bytes in.
+        let mut sb = [0u8; 4];
+        let f = std::fs::File::open(ex.image_path("s")).unwrap();
+        std::os::unix::fs::FileExt::read_exact_at(&f, &mut sb, 0x400 + 0x0c).unwrap();
+        assert!(u64::from(u32::from_le_bytes(sb)) >= STAGE_FREE_BLOCKS);
     }
 
     #[test]

@@ -1184,7 +1184,7 @@ impl Tree {
         // ext4's default bytes-per-inode ratio. Without this the image gets only enough
         // inodes for its initial files, so a guest RUN that creates many small files
         // (e.g. `apk add`/`apt-get install`) exhausts the inode table and writes fail
-        // with ENOSPC long before the 1 GiB of free *blocks* is touched.
+        // with ENOSPC long before the free *blocks* run out.
         const BYTES_PER_INODE: u64 = 16 * 1024;
         let free_inodes = extra_free_blocks * BLOCK / BYTES_PER_INODE;
         let want_inodes = used_inodes + used_inodes / 4 + 64 + free_inodes;

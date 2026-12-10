@@ -23,6 +23,9 @@ All notable changes to virtkit will be documented in this file.
 - **vk refuses shared directories before boot when it cannot find virtio-fs support in the
   image kernel.** This covers `--workdir`, `--atop`, directory shares from `--volume` or
   compose, and build contexts. Linux added virtio-fs in 5.4.
+- **`FROM scratch` build stages now have 32 GiB of headroom, up from 8 GiB.** The extra
+  space lets `COPY --from` copy large root filesystems that previously failed with
+  “No space left on device”.
 
 ## [0.129.1] - 2026-12-10
 
