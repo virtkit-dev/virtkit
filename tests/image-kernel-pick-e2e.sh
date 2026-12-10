@@ -7,9 +7,11 @@
 # so vk boots it through the 64-bit boot protocol. It has no virtio-fs, so a volume on it
 # is refused before boot.
 #
+# A compose service on its image's kernel writes the kernel release to a shared volume.
+#
 # Run:  VK=./dist/vk tests/image-kernel-pick-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent, KVM, and network to pull Debian's and
-#        Ubuntu 18.04's kernels.
+#        Ubuntu 18.04's kernels and Alpine.
 set -euo pipefail
 
 VK=$(command -v "${VK:-./dist/vk}" || true)
@@ -60,4 +62,23 @@ if out=$(run_in bionic --kernel image -v "$ctx:/ctx" -- uname -r 2>&1); then
 fi
 grep -q "has no virtio-fs" <<<"$out" || { echo "$out"; echo "FAIL: no virtio-fs error"; exit 1; }
 echo "ok: a volume on 4.15 is refused"
+
+# A compose service on the image's kernel, beside an Alpine primary sharing its volume.
+work=$(mktemp -d "${TMPDIR:-/tmp}/vk-kernel-pick-e2e.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+cat >"$work/compose.yml" <<YAML
+services:
+  svc:
+    build: {context: "$ctx", target: linked}
+    command: ["sh", "-c", "uname -r >/out/svc"]
+    volumes: ["$work:/out"]
+    x-virtkit: {kernel: image}
+YAML
+timeout -k 30 900 "$VK" run -q --compose "$work/compose.yml" -v "$work:/out" \
+  docker.io/library/alpine:3.21 -- \
+  sh -c 'for i in $(seq 120); do [ -s /out/svc ] && break; sleep 0.5; done' \
+  || { echo "FAIL: the compose run failed"; exit 1; }
+got=$(cat "$work/svc" 2>/dev/null || true)
+[ "$got" = "$want" ] || { echo "FAIL: the kernel: image service ran nothing (got \"$got\")"; exit 1; }
+echo "ok: a kernel: image compose service runs its command on $got"
 echo "PASS: image kernels boot as expected"

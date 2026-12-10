@@ -4,6 +4,10 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A compose service with `x-virtkit: { kernel: image }` now runs its command.**
+
 ## [0.130.0] - 2026-12-11
 
 ### Changed

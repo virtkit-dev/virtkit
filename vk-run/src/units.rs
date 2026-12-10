@@ -467,14 +467,34 @@ impl ExtraNics {
     }
 }
 
-/// vsock port each sibling's `vk-agent serve` listens on — a preinit boot's reparented
-/// serve (its `VIRTKIT_VSOCK_PORT`) or the default service boot's `VIRTKIT_SERVE=1`
-/// server. The job supervisor's `prepare` dials it (bridged to the host in `boot_unit`)
-/// to gate on each service's readiness. Mirrors the primary path's port.
+/// Guest vsock port for a sibling's reparented `vk-agent serve` after an image-init
+/// handoff, or for its service-mode `VIRTKIT_SERVE=1` exec server. The job supervisor's
+/// `prepare` dials it (bridged to the host in `boot_unit`) to gate on each service's
+/// readiness. Mirrors the primary path's port.
 pub const VSOCK_PORT: u32 = 4444;
 
 /// A unit's base vsock socket, in its runtime dir: the VMM's, and the switch's for its NICs.
 pub const VSOCK_SOCKET: &str = "vsock.sock";
+
+/// A modular image kernel needs ttyS0 until hvc0 is available. As on the primary,
+/// the init setting selects PID 1. With vk's init, service mode forks the unit's
+/// command and starts the exec server used to check readiness.
+fn image_boot_tokens(
+    kernel: &crate::run::KernelSource,
+    init: crate::fullvm::InitSource,
+    root: crate::run::RootMode,
+) -> String {
+    let mut frag = String::new();
+    if *kernel == crate::run::KernelSource::Image {
+        frag.push_str(" VIRTKIT_KERNEL=image");
+    }
+    if !init.is_image() {
+        frag.push_str(" VIRTKIT_MODE=service VIRTKIT_SERVE=1");
+    }
+    frag.push_str(&init.handoff_tokens());
+    frag.push_str(root.cmdline_token());
+    frag
+}
 
 /// Boot one unit in `dir` (its runtime state: overlay, sockets, console, boot
 /// initramfs — distinct from where the image lives): a throwaway CoW overlay over
@@ -532,16 +552,12 @@ pub fn boot_unit(
     // `x-virtkit` marker), applied identically here for a sibling and in the primary
     // path (`run::build_and_boot`). A non-default axis boots via the preinit
     // initramfs — the image's own init needs the agent-as-/init handoff, and a
-    // modular image kernel needs the module initramfs — exactly like the primary.
+    // modular image kernel needs its boot drivers before the root pivot.
     let image_boot = svc.init.is_image() || svc.kernel == crate::run::KernelSource::Image;
-    // The boot medium + boot kernel. Default/Default: the agent-service medium (agent
-    // + the unit's config as VIRTKIT_MODE=service). Otherwise: the preinit medium,
-    // reading the unit's clean ext4 (the overlay's ro backing) to extract the image
-    // kernel/modules and build the agent-as-/init initramfs.
+    // Both initramfs images carry the agent and the unit's config. An image kernel
+    // and its boot modules come from the clean ext4 that backs a fresh overlay.
     let cpio = dir.join("initramfs.cpio");
-    let boot_kernel;
-    let handoff_frag;
-    if image_boot {
+    let (boot_kernel, handoff_frag) = if image_boot {
         let boot = crate::fullvm::prepare(
             &svc.ext4,
             agent,
@@ -559,23 +575,16 @@ pub fn boot_unit(
             "or drop its x-virtkit.kernel",
         )
         .with_context(|| format!("service {}", svc.name))?;
-        boot_kernel = boot.kernel;
-        // Per-axis handoff tokens, mirroring the primary path: keep ttyS0 for a
-        // modular image kernel (no early hvc0), and name who takes PID 1.
-        let mut frag = String::new();
-        if svc.kernel == crate::run::KernelSource::Image {
-            frag.push_str(" VIRTKIT_KERNEL=image");
-        }
-        frag.push_str(&svc.init.handoff_tokens());
-        frag.push_str(svc.root.cmdline_token());
-        handoff_frag = frag;
+        (
+            boot.kernel,
+            image_boot_tokens(&svc.kernel, svc.init, svc.root),
+        )
     } else {
         // The boot medium: agent + the unit's merged config, rebuilt on every start so
         // it always reflects the owner's current view.
         crate::initramfs::build_agent_initramfs_with_config(agent, Some(&svc.config), &cpio)?;
-        boot_kernel = kernel.to_path_buf();
-        handoff_frag = String::new();
-    }
+        (kernel.to_path_buf(), String::new())
+    };
 
     // compose volumes: each bind mount is its own virtiofs share, except `disk` ones (see
     // below), which never touch virtiofs at all.
@@ -718,11 +727,11 @@ pub fn boot_unit(
         // PID 1 and which kernel/initramfs boots differ.
         let mut cmdline = if image_boot {
             // Preinit boot, mirroring the primary path (`run::build_and_boot`): the
-            // agent rides the initramfs as /init, pivots, then either stays PID 1
-            // (kernel=image only) or execs what the init axis names — /sbin/init, or the
-            // unit's entrypoint+cmd from its boot config. VIRTKIT_VSOCK_PORT
-            // gives the reparented `vk-agent serve` its port; the handoff tokens
-            // (VIRTKIT_KERNEL/VIRTKIT_INIT) were computed above.
+            // agent starts as /init and pivots into the unit's root. With vk's init it
+            // forks the unit's command. Otherwise it execs the configured init (default
+            // /sbin/init) or the entrypoint and command from the boot config. Service
+            // mode reads VIRTKIT_VSOCK_PORT after the pivot. The handoff server inherits
+            // the socket selected at agent startup.
             format!(
                 "console=ttyS0 pci=conf1 VIRTKIT_PIVOT=/dev/vda \
                  VIRTKIT_VSOCK_PORT={VSOCK_PORT} VIRTKIT_HOSTNAME={}{handoff_frag}",
@@ -889,6 +898,35 @@ fn create_overlay(ext4: &Path, overlay: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_boot_tokens_run_the_entrypoint_only_when_the_agent_keeps_pid_1() {
+        use crate::fullvm::InitSource;
+        use crate::run::{KernelSource, RootMode};
+        let tokens = image_boot_tokens(&KernelSource::Image, InitSource::Default, RootMode::Rw);
+        assert!(
+            tokens.contains("VIRTKIT_MODE=service VIRTKIT_SERVE=1"),
+            "{tokens}"
+        );
+        assert!(tokens.contains("VIRTKIT_KERNEL=image"), "{tokens}");
+        // The image's own init or entrypoint takes PID 1 instead.
+        for init in [InitSource::Image, InitSource::Entrypoint] {
+            for kernel in [KernelSource::Image, KernelSource::Default] {
+                let tokens = image_boot_tokens(&kernel, init, RootMode::Rw);
+                assert!(!tokens.contains("VIRTKIT_MODE"), "{tokens}");
+                assert!(!tokens.contains("VIRTKIT_SERVE"), "{tokens}");
+                assert!(tokens.contains("VIRTKIT_INIT="), "{tokens}");
+            }
+        }
+        // An explicit kernel path leaves the unit's console on hvc0.
+        let tokens = image_boot_tokens(
+            &KernelSource::Path("/k/vmlinux".into()),
+            InitSource::Image,
+            RootMode::Ro,
+        );
+        assert!(!tokens.contains("VIRTKIT_KERNEL"), "{tokens}");
+        assert!(tokens.ends_with(" ro"), "{tokens}");
+    }
 
     #[test]
     fn unclaimed_hosts_leaves_a_services_name_to_it() {
