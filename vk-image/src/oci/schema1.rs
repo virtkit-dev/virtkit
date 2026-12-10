@@ -966,7 +966,10 @@ mod tests {
         })
     }
 
+    /// Plain-HTTP credentials, with the TLS provider installed that a client needs to be
+    /// built, whichever test runs first.
     fn insecure() -> Creds {
+        let _ = vk_tls::install_default();
         Creds {
             insecure: true,
             ..Creds::default()
