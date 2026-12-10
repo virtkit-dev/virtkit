@@ -597,16 +597,16 @@ pub async fn pull_merged(
                 crate::registry::pull_blob_into(&client, &reference, &layer, &spill.file, size)
                     .await
                     .with_context(|| format!("pulling {reference}"))?;
-                Ok::<_, anyhow::Error>((spill.file, layer.media_type))
+                Ok::<_, anyhow::Error>(spill.file)
             }))
         })
         .buffered(LAYER_DOWNLOADS);
     let mut merger = Merger::new(crate::scratch::scratch(scratch_dir, "oci-spill")?.file);
     while let Some(pulled) = pulls.next().await {
-        let (mut file, media_type) = pulled.context("a layer download panicked")??;
+        let mut file = pulled.context("a layer download panicked")??;
         merger = tokio::task::spawn_blocking(move || -> Result<Merger> {
             std::io::Seek::rewind(&mut file).context("rewinding a pulled layer")?;
-            merger.apply_layer(std::io::BufReader::new(file), &media_type)?;
+            merger.apply_layer(std::io::BufReader::new(file))?;
             Ok(merger)
         })
         .await
@@ -653,9 +653,14 @@ impl Merger {
     }
 
     /// Apply one layer: collect its entries + whiteouts, remove whited-out paths
-    /// from the accumulated set, then merge this layer's entries (override).
-    pub fn apply_layer(&mut self, reader: impl Read, media_type: &str) -> Result<()> {
-        let reader: Box<dyn Read> = if media_type.contains("gzip") {
+    /// from earlier layers, then merge this layer's entries, replacing matches.
+    /// Check the gzip signature because the declared compression can be wrong.
+    pub fn apply_layer(&mut self, mut reader: impl Read) -> Result<()> {
+        let mut magic = Vec::with_capacity(2);
+        (&mut reader).take(2).read_to_end(&mut magic)?;
+        let gzip = magic == [0x1f, 0x8b];
+        let reader = std::io::Cursor::new(magic).chain(reader);
+        let reader: Box<dyn Read> = if gzip {
             Box::new(GzDecoder::new(reader))
         } else {
             Box::new(reader)
@@ -1215,11 +1220,7 @@ mod tests {
                 .unwrap()
                 .file,
         );
-        m.apply_layer(
-            Cursor::new(&layer),
-            "application/vnd.oci.image.layer.v1.tar",
-        )
-        .unwrap();
+        m.apply_layer(Cursor::new(&layer)).unwrap();
         let mut out = Vec::new();
         m.finish_to(&mut out).unwrap();
 
@@ -1237,6 +1238,34 @@ mod tests {
             vec![("security.capability".to_string(), cap)],
             "security.capability must survive the flatten"
         );
+    }
+
+    /// Build a tar with one regular file at `path` containing `data`.
+    pub(super) fn tar_of(path: &str, data: &[u8]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        b.append_data(&mut h, path, data).unwrap();
+        b.into_inner().unwrap()
+    }
+
+    /// Gzipped and plain tar layers both apply. A zero-byte layer adds no entries.
+    #[test]
+    fn a_layer_is_gunzipped_by_its_content() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar_of("gzipped", b"x")).unwrap();
+        let gzipped = gz.finish().unwrap();
+        let mut m = Merger::new(
+            crate::scratch::scratch(&std::env::temp_dir(), "test-spill")
+                .unwrap()
+                .file,
+        );
+        m.apply_layer(Cursor::new(&gzipped)).unwrap();
+        m.apply_layer(Cursor::new(tar_of("plain", b"x"))).unwrap();
+        m.apply_layer(Cursor::new(Vec::new())).unwrap();
+        assert_eq!(m.entries.keys().collect::<Vec<_>>(), ["gzipped", "plain"]);
     }
 
     /// Simulate a registry restart by cutting the manifest body, then a layer body, halfway.

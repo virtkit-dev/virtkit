@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Images now pull with plain tar layers labelled as gzip or vice versa,** as with
+  Docker.
+
 ## [0.129.0] - 2026-12-09
 
 ### Added

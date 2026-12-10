@@ -27,8 +27,6 @@ use crate::oci::Merger;
 /// a direct dependency.
 #[derive(Deserialize)]
 struct Descriptor {
-    #[serde(rename = "mediaType")]
-    media_type: String,
     digest: String,
 }
 
@@ -136,7 +134,7 @@ fn build_inner(
         let (off, size) = ar.blob_range(&blob_path(&layer.digest))?;
         ar.file.seek(SeekFrom::Start(off))?;
         let reader = (&mut ar.file).take(size);
-        merger.apply_layer(reader, &layer.media_type)?;
+        merger.apply_layer(reader)?;
     }
 
     let layers_n = manifest.layers.len();
@@ -401,7 +399,7 @@ mod tests {
             let (off, size) = ar.blob_range(&blob_path(&layer.digest)).unwrap();
             ar.file.seek(SeekFrom::Start(off)).unwrap();
             let reader = (&mut ar.file).take(size);
-            merger.apply_layer(reader, &layer.media_type).unwrap();
+            merger.apply_layer(reader).unwrap();
         }
         let rootfs = dir.join("rootfs.tar");
         merger.finish(&rootfs).unwrap();
