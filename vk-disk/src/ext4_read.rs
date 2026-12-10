@@ -571,57 +571,97 @@ impl Ext4Reader {
 
     /// Resolve `path` to an inode number, walking from the root. Intermediate
     /// directory symlinks are followed (usrmerge); a trailing symlink is left
-    /// unresolved so callers can inspect it. Returns None if any component is missing.
+    /// unresolved so callers can inspect it. A missing component or a non-directory prefix
+    /// yields `None`. An unresolvable intermediate link yields an error.
     pub fn lookup(&self, path: &str) -> Result<Option<u32>> {
         let mut hops = MAX_SYMLINK_HOPS;
-        self.lookup_within(path, &mut hops)
+        self.lookup_within(path, false, &mut hops)
     }
 
-    /// [`Ext4Reader::lookup`] with a symlink hop budget shared by nested resolutions.
-    fn lookup_within(&self, path: &str, hops: &mut u32) -> Result<Option<u32>> {
+    /// [`Ext4Reader::lookup`] with a shared hop budget for nested links. Follow the final
+    /// symlink when `follow_last` is set.
+    fn lookup_within(&self, path: &str, follow_last: bool, hops: &mut u32) -> Result<Option<u32>> {
+        let mut dirs = vec![ROOT_INO];
+        Ok(self
+            .walk(&mut dirs, path, follow_last, hops, path)?
+            .then(|| dirs.last().copied().unwrap_or(ROOT_INO)))
+    }
+
+    /// Walk `path` from `dirs` (root first, current directory last). On success, the last
+    /// inode is the result. Absolute paths start at the root and `..` stops there.
+    /// A missing component or a non-directory prefix returns false. The same failure
+    /// while resolving a symlink target returns an error.
+    fn walk(
+        &self,
+        dirs: &mut Vec<u32>,
+        path: &str,
+        follow_last: bool,
+        hops: &mut u32,
+        context_path: &str,
+    ) -> Result<bool> {
+        if path.starts_with('/') {
+            dirs.truncate(1);
+        }
+        // Ignore repeated and trailing slashes.
         let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
-        let mut cur = ROOT_INO;
         for (i, comp) in comps.iter().enumerate() {
-            let is_last = i + 1 == comps.len();
-            let info = self.read_inode(cur)?;
+            let top = dirs.last().copied().unwrap_or(ROOT_INO);
+            let info = self.read_inode(top)?;
             if info.file_type() != FileType::Dir {
-                return Ok(None); // a path component wasn't a directory
+                return Ok(false); // a path component wasn't a directory
             }
-            let Some(child) = self.dir_lookup(&info, comp)? else {
-                return Ok(None);
-            };
-            if is_last {
-                return Ok(Some(child));
+            match *comp {
+                "." => {}
+                ".." => {
+                    if dirs.len() > 1 {
+                        dirs.pop();
+                    }
+                }
+                name => {
+                    let Some(child) = self.dir_lookup(&info, name)? else {
+                        return Ok(false);
+                    };
+                    if i + 1 == comps.len() && !follow_last {
+                        dirs.push(child);
+                    } else {
+                        self.follow_if_symlink(dirs, child, context_path, hops)?;
+                    }
+                }
             }
-            // Intermediate component: follow a symlink so the walk can continue
-            // into the real directory.
-            cur = self.follow_if_symlink(child, path, hops)?;
         }
-        // The empty path (or "/") is the root.
-        Ok(Some(cur))
+        Ok(true)
     }
 
-    /// If `ino` is a symlink, resolve its target (relative to the fs root or its
-    /// containing dir) to an inode; otherwise return `ino` unchanged. Each hop, including
-    /// those inside the targets' own resolution, is paid from `hops`.
-    fn follow_if_symlink(&self, ino: u32, context_path: &str, hops: &mut u32) -> Result<u32> {
-        let mut cur = ino;
-        loop {
-            let info = self.read_inode(cur)?;
-            if info.file_type() != FileType::Symlink {
-                return Ok(cur);
-            }
-            if *hops == 0 {
-                bail!("too many symlink hops resolving {context_path}");
-            }
-            *hops -= 1;
-            let target = self.symlink_target(&info)?;
-            // usrmerge links are relative (e.g. "usr/lib"); resolve them against the
-            // filesystem root, which is where the writer places them.
-            cur = self.lookup_within(&target, hops)?.with_context(|| {
-                format!("symlink target {target:?} not found (resolving {context_path})")
-            })?;
+    /// Append a non-symlink inode to `dirs`. For a symlink, walk its target from the
+    /// containing directory or, for an absolute target, from the root. Nested targets
+    /// share the same hop budget.
+    fn follow_if_symlink(
+        &self,
+        dirs: &mut Vec<u32>,
+        ino: u32,
+        context_path: &str,
+        hops: &mut u32,
+    ) -> Result<()> {
+        let info = self.read_inode(ino)?;
+        if info.file_type() != FileType::Symlink {
+            dirs.push(ino);
+            return Ok(());
         }
+        if *hops == 0 {
+            bail!("too many symlink hops resolving {context_path}");
+        }
+        *hops -= 1;
+        let target = self.symlink_target(&info)?;
+        // Linux symlink(2) rejects empty targets with ENOENT. An empty walk would
+        // resolve to the containing directory.
+        if target.is_empty() {
+            bail!("{context_path}: empty symlink target");
+        }
+        // Follow the final link in a chain.
+        if !self.walk(dirs, &target, true, hops, context_path)? {
+            bail!("symlink target {target:?} not found (resolving {context_path})");
+        }
+        Ok(())
     }
 
     /// The type at an absolute path (a trailing symlink is NOT followed), or None
@@ -645,14 +685,23 @@ impl Ext4Reader {
         self.symlink_target(&info)
     }
 
+    /// Return the file type at an absolute path, following the final symlink. A missing
+    /// component or a non-directory prefix yields `None`. An unresolvable link yields an error.
+    pub fn file_type_followed(&self, path: &str) -> Result<Option<FileType>> {
+        let mut hops = MAX_SYMLINK_HOPS;
+        match self.lookup_within(path, true, &mut hops)? {
+            Some(ino) => Ok(Some(self.read_inode(ino)?.file_type())),
+            None => Ok(None),
+        }
+    }
+
     /// List a directory's entries (name, type), excluding "." and "..".
     pub fn list_dir(&self, path: &str) -> Result<Vec<(String, FileType)>> {
         let mut hops = MAX_SYMLINK_HOPS;
-        let ino = self
-            .lookup_within(path, &mut hops)?
-            .with_context(|| format!("{path}: not found"))?;
         // Follow a trailing symlink to the directory it points at.
-        let ino = self.follow_if_symlink(ino, path, &mut hops)?;
+        let ino = self
+            .lookup_within(path, true, &mut hops)?
+            .with_context(|| format!("{path}: not found"))?;
         let info = self.read_inode(ino)?;
         if info.file_type() != FileType::Dir {
             bail!("{path}: not a directory");
@@ -678,9 +727,8 @@ impl Ext4Reader {
     pub fn read_file(&self, path: &str, max: u64) -> Result<Vec<u8>> {
         let mut hops = MAX_SYMLINK_HOPS;
         let ino = self
-            .lookup_within(path, &mut hops)?
+            .lookup_within(path, true, &mut hops)?
             .with_context(|| format!("{path}: not found"))?;
-        let ino = self.follow_if_symlink(ino, path, &mut hops)?;
         let info = self.read_inode(ino)?;
         if info.file_type() != FileType::Regular {
             bail!("{path}: not a regular file");
@@ -949,7 +997,7 @@ mod tests {
         );
     }
 
-    /// A link to itself ends in an error, through every entry point that follows links.
+    /// Following a self-link through any entry point exhausts the hop budget.
     #[test]
     fn a_self_link_errors() {
         let scratch = Scratch::new();
@@ -960,9 +1008,44 @@ mod tests {
         crate::ext4::build_from_dir(&src, &img).unwrap();
 
         let r = Ext4Reader::open(&img).unwrap();
-        assert!(r.read_file("/x", u64::MAX).is_err());
-        assert!(r.list_dir("/x").is_err());
-        assert!(r.lookup("/x/y").is_err());
+        let hops = |err: anyhow::Error| {
+            let err = format!("{err:#}");
+            assert!(err.contains("too many symlink hops"), "{err}");
+        };
+        hops(r.read_file("/x", u64::MAX).unwrap_err());
+        hops(r.list_dir("/x").unwrap_err());
+        hops(r.lookup("/x/y").unwrap_err());
+        hops(r.file_type_followed("/x").unwrap_err());
+        assert_eq!(r.file_type("/x").unwrap(), Some(FileType::Symlink));
+    }
+
+    /// Following an empty link target fails.
+    #[test]
+    fn an_empty_link_target_errors() {
+        let scratch = Scratch::new();
+        let src = scratch.path.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // The host rejects empty targets. Zero the symlink's size in the image.
+        std::os::unix::fs::symlink("x", src.join("e")).unwrap();
+        let img = scratch.path.join("fs.img");
+        crate::ext4::build_from_dir(&src, &img).unwrap();
+        let r = Ext4Reader::open(&img).unwrap();
+        let at = r.inode_offset(r.lookup("/e").unwrap().unwrap()).unwrap();
+        drop(r);
+        let f = std::fs::OpenOptions::new().write(true).open(&img).unwrap();
+        f.write_all_at(&0u32.to_le_bytes(), at + 0x04).unwrap(); // i_size
+        drop(f);
+
+        let r = Ext4Reader::open(&img).unwrap();
+        assert_eq!(r.read_link("/e").unwrap(), "");
+        for err in [
+            r.list_dir("/e").unwrap_err(),
+            r.lookup("/e/x").unwrap_err(),
+            r.file_type_followed("/e").unwrap_err(),
+        ] {
+            let err = format!("{err:#}");
+            assert!(err.contains("empty symlink target"), "{err}");
+        }
     }
 
     /// The hop budget spans a whole call: links followed to reach the last component and
@@ -973,7 +1056,8 @@ mod tests {
         let src = scratch.path.join("src");
         std::fs::create_dir_all(src.join("d")).unwrap();
         std::fs::write(src.join("d/f"), b"f").unwrap();
-        // /a<n>-0 -> ... -> /d and /d/t<n>-0 -> ... -> /d/f, `n` hops each.
+        // Each chain takes `n` hops (/a<n>-0 -> ... -> /d and /d/t<n>-0 -> ... -> /d/f).
+        // Targets in the second chain are relative to /d.
         let chain = |n: usize| {
             for i in 0..n {
                 let next = if i + 1 == n {
@@ -983,9 +1067,9 @@ mod tests {
                 };
                 std::os::unix::fs::symlink(next, src.join(format!("a{n}-{i}"))).unwrap();
                 let next = if i + 1 == n {
-                    "d/f".into()
+                    "f".into()
                 } else {
-                    format!("d/t{n}-{}", i + 1)
+                    format!("t{n}-{}", i + 1)
                 };
                 std::os::unix::fs::symlink(next, src.join(format!("d/t{n}-{i}"))).unwrap();
             }
@@ -998,6 +1082,87 @@ mod tests {
         let r = Ext4Reader::open(&img).unwrap();
         assert_eq!(r.read_file("/a20-0/t20-0", u64::MAX).unwrap(), b"f");
         assert!(r.read_file("/a21-0/t21-0", u64::MAX).is_err());
+    }
+
+    /// Relative targets start in the link's directory and absolute targets start at the
+    /// root. After a directory link, `..` uses the real parent and stops at the root.
+    #[test]
+    fn link_targets_resolve_from_the_links_directory() {
+        let scratch = Scratch::new();
+        let src = scratch.path.join("src");
+        std::fs::create_dir_all(src.join("boot")).unwrap();
+        std::fs::create_dir_all(src.join("usr/lib")).unwrap();
+        std::fs::write(src.join("boot/vmlinuz-6.1"), b"kernel").unwrap();
+        std::fs::write(src.join("usr/os-release"), b"os").unwrap();
+        let link =
+            |target: &str, at: &str| std::os::unix::fs::symlink(target, src.join(at)).unwrap();
+        link("vmlinuz-6.1", "boot/vmlinuz"); // same directory
+        link("../boot/vmlinuz-6.1", "usr/up"); // up one
+        link("../../../../boot/vmlinuz-6.1", "usr/lib/clamped"); // past the root
+        link("/boot/vmlinuz-6.1", "usr/lib/absolute");
+        link("vmlinuz", "boot/chained"); // -> vmlinuz -> vmlinuz-6.1
+        link("usr/lib", "lib");
+        link("../os-release", "usr/lib/os-release"); // from /lib, still /usr
+        link("../vmlinuz-6.1", "boot/wrong"); // /vmlinuz-6.1: missing
+        let img = scratch.path.join("fs.img");
+        crate::ext4::build_from_dir(&src, &img).unwrap();
+
+        let r = Ext4Reader::open(&img).unwrap();
+        for path in [
+            "/boot/vmlinuz",
+            "/usr/up",
+            "/usr/lib/clamped",
+            "/usr/lib/absolute",
+            "/boot/chained",
+            "/lib/absolute",
+            "/lib/../../boot/vmlinuz",
+        ] {
+            assert_eq!(r.read_file(path, 64).unwrap(), b"kernel", "{path}");
+        }
+        assert_eq!(r.read_file("/lib/os-release", 64).unwrap(), b"os");
+        let mut up: Vec<String> = r
+            .list_dir("/lib/..")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.0)
+            .collect();
+        up.sort();
+        assert_eq!(up, ["lib", "os-release", "up"], "/lib/.. is /usr");
+        let err = r.read_file("/boot/wrong", 64).unwrap_err();
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+        // Only the intermediate directory link is followed.
+        assert_eq!(
+            r.file_type("/lib/os-release").unwrap(),
+            Some(FileType::Symlink)
+        );
+        assert_eq!(r.read_link("/lib/os-release").unwrap(), "../os-release");
+        // `..` past a non-directory names nothing.
+        assert_eq!(r.lookup("/boot/vmlinuz/..").unwrap(), None);
+        assert!(r.list_dir("/boot/vmlinuz/..").is_err());
+    }
+
+    #[test]
+    fn file_type_followed_follows_the_last_link() {
+        let scratch = Scratch::new();
+        let src = scratch.path.join("src");
+        std::fs::create_dir_all(src.join("usr/lib")).unwrap();
+        std::fs::write(src.join("usr/os-release"), b"os").unwrap();
+        let link =
+            |target: &str, at: &str| std::os::unix::fs::symlink(target, src.join(at)).unwrap();
+        link("usr/lib", "lib");
+        link("../os-release", "usr/lib/os-release");
+        link("missing", "broken");
+        let img = scratch.path.join("fs.img");
+        crate::ext4::build_from_dir(&src, &img).unwrap();
+
+        let r = Ext4Reader::open(&img).unwrap();
+        let ft = |path| r.file_type_followed(path).unwrap();
+        assert_eq!(ft("/lib/os-release"), Some(FileType::Regular));
+        assert_eq!(ft("/lib"), Some(FileType::Dir));
+        assert_eq!(ft("/usr/os-release"), Some(FileType::Regular));
+        assert_eq!(ft("/lib/nope"), None);
+        assert_eq!(ft("/usr/os-release/x"), None);
+        assert!(r.file_type_followed("/broken").is_err());
     }
 
     /// Directory and symlink-target reads stop at their caps, and extents that overlap or
