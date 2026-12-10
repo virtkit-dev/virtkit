@@ -8,7 +8,7 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -550,10 +550,6 @@ pub fn umount(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Recursively copy `srcs` to `dst` (Docker COPY semantics): a directory source's
-/// *contents* are copied into `dst`; a file source goes to `dst` (or `dst/<name>` when
-/// `dst` is a directory — trailing `/`, multiple sources, or an existing dir). Mode and
-/// owner are preserved from the source unless overridden by `chmod`/`chown`.
 /// Create `dir` and any missing parent levels the way BuildKit materializes a COPY
 /// target: every level this call creates is owned by `chown` (else root — the agent runs
 /// as root) at mode `chmod`, else 0755. A level that already exists is left untouched, so
@@ -584,7 +580,14 @@ fn ensure_copy_dir(dir: &Path, chown: Option<(u32, u32)>, chmod: Option<u32>) ->
     Ok(())
 }
 
+/// Recursively copy `srcs`, relative to `root`, to `dst` (Docker COPY semantics): a directory
+/// source's *contents* are copied into `dst`; a file source goes to `dst` (or `dst/<name>` when
+/// `dst` is a directory — trailing `/`, multiple sources, or an existing dir). A source is
+/// cleaned lexically and its symlinked directories resolve under `root`, so it never reaches
+/// above it (`vk_core::copyglob`). Mode and owner are preserved from the source unless
+/// overridden by `chmod`/`chown`.
 pub fn copy_spec(
+    root: &Path,
     srcs: &[String],
     dst: &str,
     chown: Option<(u32, u32)>,
@@ -594,8 +597,19 @@ pub fn copy_spec(
     let dst_path = Path::new(dst);
     let into_dir = dst.ends_with('/') || srcs.len() > 1 || dst_path.is_dir();
     for src in srcs {
-        let src = Path::new(src);
-        // a top-level source has no excluded parent (the context root is never excluded).
+        // `resolve_source` has already followed a final link spelled `x/` or `x/.`; the trailing
+        // `/` keeps a non-directory spelled so an error.
+        let mut path = vk_core::copyglob::resolve_source(root, src)
+            .with_context(|| format!("resolving {src}"))?
+            .into_os_string();
+        if !vk_core::copyglob::clean(src).is_empty() && (src.ends_with('/') || src.ends_with("/."))
+        {
+            path.push("/");
+        }
+        let src = PathBuf::from(path);
+        let src = src.as_path();
+        // A source is copied even below an excluded directory: its parent counts as not
+        // excluded.
         let ex = ignore.is_some_and(|ig| ig.excluded(src, false));
         let meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
         if meta.is_dir() {
@@ -851,28 +865,35 @@ fn virtiofs_backend_gone(e: &anyhow::Error) -> bool {
     })
 }
 
-/// `copy [--chown u:g] [--chmod OCTAL] [--ignore-root DIR] <src>... <dst>`. With
-/// `--ignore-root`, that directory's `.dockerignore` filters the copy (context COPY).
+/// `copy [--root DIR] [--chown u:g] [--chmod OCTAL] [--ignore-root DIR] [--] <src>... <dst>`.
+/// Each `src` is relative to `--root` (default `/`). With `--ignore-root`, that directory's
+/// `.dockerignore` filters the copy (context COPY).
 fn copy_cmd(mut args: &[String]) -> Result<()> {
-    let (mut chown, mut chmod, mut ignore) = (None, None, None);
+    let (mut root, mut chown, mut chmod, mut ignore) = (PathBuf::from("/"), None, None, None);
     while let [flag, value, rest @ ..] = args {
         match flag.as_str() {
+            "--" => {
+                args = &args[1..];
+                break;
+            }
             "--chown" => chown = Some(parse_chown(value)?),
             "--chmod" => {
                 chmod = Some(u32::from_str_radix(value, 8).context("invalid --chmod (octal)")?)
             }
             "--ignore-root" => ignore = Some(Ignore::load(Path::new(value))),
+            "--root" => root = PathBuf::from(value),
             _ => break,
         }
         args = rest;
     }
     if args.len() < 2 {
         bail!(
-            "usage: vk-agent copy [--chown u:g] [--chmod OCTAL] [--ignore-root DIR] <src>... <dst>"
+            "usage: vk-agent copy [--root DIR] [--chown u:g] [--chmod OCTAL] [--ignore-root DIR] \
+             [--] <src>... <dst>"
         );
     }
     let (srcs, dst) = args.split_at(args.len() - 1);
-    copy_spec(srcs, &dst[0], chown, chmod, ignore.as_ref())
+    copy_spec(&root, srcs, &dst[0], chown, chmod, ignore.as_ref())
 }
 
 fn usage(msg: &str) -> i32 {
@@ -1054,6 +1075,7 @@ mod tests {
 
         let ig = Ignore::load(&ctx);
         copy_spec(
+            Path::new("/"),
             &[ctx.to_string_lossy().into_owned()],
             &dst.to_string_lossy(),
             None,
@@ -1070,6 +1092,56 @@ mod tests {
         );
         assert!(!dst.join("a.log").exists(), "*.log excluded");
         assert!(!dst.join("build/junk").exists(), "build/* excluded");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A literal source's symlinked directories resolve under the root, an absolute target
+    /// included; a final symlink spelled `link/.` is followed, under the root too.
+    #[test]
+    fn copy_spec_resolves_literal_sources_under_the_root() {
+        let base = std::env::temp_dir().join(format!("dm-lit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ctx = base.join("ctx");
+        std::fs::create_dir_all(ctx.join("real")).unwrap();
+        std::fs::write(ctx.join("real/f"), "inside").unwrap();
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/f"), "outside").unwrap();
+        // `/real` is the root's `real`; `../real` stops at the root.
+        std::os::unix::fs::symlink("/real", ctx.join("abs")).unwrap();
+        std::os::unix::fs::symlink("../real", ctx.join("up")).unwrap();
+        for src in ["abs/f", "up/f", "abs/.", "up/"] {
+            let dst = base.join("out");
+            let _ = std::fs::remove_dir_all(&dst);
+            copy_spec(
+                &ctx,
+                &[src.into()],
+                &format!("{}/", dst.display()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(dst.join("f")).unwrap(),
+                "inside",
+                "{src}"
+            );
+        }
+        // The host path the link names does not exist under the root.
+        std::os::unix::fs::symlink(base.join("real"), ctx.join("host")).unwrap();
+        let dst = base.join("host-out/");
+        assert!(
+            copy_spec(
+                &ctx,
+                &["host/f".into()],
+                &dst.to_string_lossy(),
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(!dst.join("f").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1092,6 +1164,7 @@ mod tests {
 
         let ig = Ignore::load(&ctx);
         copy_spec(
+            Path::new("/"),
             &[ctx.to_string_lossy().into_owned()],
             &dst.to_string_lossy(),
             None,
@@ -1129,6 +1202,7 @@ mod tests {
         fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o750)).unwrap();
         let cp = |dst: &std::path::Path| {
             copy_spec(
+                Path::new("/"),
                 &[src.to_string_lossy().into_owned()],
                 &dst.to_string_lossy(),
                 None,
@@ -1187,6 +1261,7 @@ mod tests {
         // default. This is the fix for the parents that create_dir_all left umask-moded.
         let deep = base.join("d1/d2/d3");
         copy_spec(
+            Path::new("/"),
             &[src.to_string_lossy().into_owned()],
             &format!("{}/", deep.to_string_lossy()),
             None,
@@ -1207,6 +1282,7 @@ mod tests {
         // the default 0o755 (BuildKit stamps it too, rather than leaving it unset).
         let fdir = base.join("fdir");
         copy_spec(
+            Path::new("/"),
             &[src.join("file").to_string_lossy().into_owned()],
             &format!("{}/", fdir.to_string_lossy()),
             None,
@@ -1251,6 +1327,7 @@ mod tests {
 
         let deep = base.join("d1/d2/d3");
         copy_spec(
+            Path::new("/"),
             &[src.to_string_lossy().into_owned()],
             &format!("{}/", deep.to_string_lossy()),
             Some((want_uid, want_gid)),
@@ -1292,6 +1369,7 @@ mod tests {
 
         let leaf = keep.join("leaf");
         copy_spec(
+            Path::new("/"),
             &[src.to_string_lossy().into_owned()],
             &format!("{}/", leaf.to_string_lossy()),
             None,

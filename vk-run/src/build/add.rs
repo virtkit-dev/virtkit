@@ -330,12 +330,12 @@ fn classify(
 /// Match a literal path or a wildcard in the last component. Enforce the context boundary
 /// and `.dockerignore`.
 fn matches(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str) -> Vec<PathBuf> {
-    let rel = super::beneath_context(src);
-    let start = context.join(&rel);
-    let candidates = if std::fs::symlink_metadata(&start).is_ok() {
+    let rel = vk_core::copyglob::clean(src);
+    // As the guest's copy resolves it; a symlink loop is no literal path.
+    let start = vk_core::copyglob::resolve_source(context, src).ok();
+    let candidates = if let Some(start) = start.filter(|s| std::fs::symlink_metadata(s).is_ok()) {
         vec![start]
     } else {
-        let rel = rel.to_string_lossy().into_owned();
         let (dir, pat) = match rel.rsplit_once('/') {
             Some((d, p)) => (context.join(d), p.to_string()),
             None => (context.to_path_buf(), rel),

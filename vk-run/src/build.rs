@@ -4096,19 +4096,18 @@ fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
 /// literal file/dir (recursed), else a trailing-segment glob matched against its dir.
 ///
 /// Confined to the context, as the guest's view of it is: `..` is resolved lexically and
-/// stops at the context root, as BuildKit's does, and a source that a symlinked directory
-/// leads outside of references nothing. The Dockerfile names these, and every one is read
-/// on the host to be hashed.
+/// stops at the context root, as in BuildKit. Directory symlinks resolve under that root.
+/// A final link is keyed as a link unless the source ends in `/` or `/.`. The Dockerfile names
+/// these, and every one is read on the host to be hashed.
 fn copy_src_files(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str) -> Vec<PathBuf> {
     // A trailing `/` or `/.` makes the copy resolve a symlinked source and copy what it
-    // leads to; beneath_context drops both.
+    // leads to; cleaning drops both.
     let follow = src.ends_with('/') || src.ends_with("/.");
-    let rel = beneath_context(src);
-    let rel = rel.to_str().unwrap_or_default();
-    let start = if rel.is_empty() {
-        context.to_path_buf()
-    } else {
-        context.join(rel)
+    let rel = vk_core::copyglob::clean(src);
+    let rel = rel.as_str();
+    // A symlink loop references nothing; the copy fails on it.
+    let Ok(start) = vk_core::copyglob::resolve_source(context, src) else {
+        return Vec::new();
     };
     let root = context.canonicalize().ok();
     let within = |p: &Path| match (&root, p.canonicalize()) {
@@ -4150,22 +4149,6 @@ fn copy_src_files(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str
             {
                 out.extend(ign.included_entries(&e, false));
             }
-        }
-    }
-    out
-}
-
-/// Resolve `src` relative to the context root: drop `.`, resolve `..` lexically,
-/// and clamp at the root.
-fn beneath_context(src: &str) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in Path::new(src).components() {
-        match c {
-            std::path::Component::Normal(n) => out.push(n),
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            _ => {}
         }
     }
     out
@@ -6184,9 +6167,10 @@ mod tests {
     /// hash it, and the Dockerfile names them.
     #[test]
     fn context_sources_stay_inside_the_context() {
-        assert_eq!(beneath_context("../../etc/passwd"), Path::new("etc/passwd"));
-        assert_eq!(beneath_context("./a/../b/./c"), Path::new("b/c"));
-        assert_eq!(beneath_context("/"), Path::new(""));
+        use vk_core::copyglob::clean;
+        assert_eq!(clean("../../etc/passwd"), "etc/passwd");
+        assert_eq!(clean("./a/../b/./c"), "b/c");
+        assert_eq!(clean("/"), "");
 
         let base = tmpdir("ctx-confine");
         let ctx = base.join("ctx");
@@ -6243,6 +6227,28 @@ mod tests {
             context_files_hash(&dir, &srcs(&["src/a.rs"]), SourceMeta::ALL)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A literal source's symlinked directories resolve under the context, as the copy
+    /// resolves them: an absolute target counts from the context root.
+    #[test]
+    fn copy_literal_sources_resolve_under_the_context() {
+        let ctx = tmpdir("ctx-literal");
+        std::fs::create_dir_all(ctx.join("real")).unwrap();
+        std::fs::write(ctx.join("real/f"), "a").unwrap();
+        std::os::unix::fs::symlink("/real", ctx.join("abs")).unwrap();
+        let h = |s: &str| context_files_hash(&ctx, &[s.to_string()], SourceMeta::ALL);
+        for src in ["abs/f", "abs/", "abs/."] {
+            let before = h(src);
+            std::fs::write(ctx.join("real/f"), "b").unwrap();
+            assert_ne!(before, h(src), "{src}");
+            std::fs::write(ctx.join("real/f"), "a").unwrap();
+        }
+        // Without a trailing `/`, the link itself is the source.
+        let link = h("abs");
+        std::fs::write(ctx.join("real/f"), "b").unwrap();
+        assert_eq!(link, h("abs"));
+        let _ = std::fs::remove_dir_all(&ctx);
     }
 
     #[test]

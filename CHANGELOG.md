@@ -10,6 +10,8 @@ All notable changes to virtkit will be documented in this file.
   Docker.
 - **Old images published only in Docker's schema 1 format now pull.** For example,
   `vk run docker.io/library/mysql:5.7.12 -- mysqld --version` prints the guest's MySQL version.
+- **Literal `COPY` and `ADD` sources with `..` or directory symlinks stay inside the
+  build context or source stage.**
 
 ## [0.129.0] - 2026-12-09
 

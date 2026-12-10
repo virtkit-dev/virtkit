@@ -2741,8 +2741,14 @@ impl Executor for MicroVm {
             None => (crate::run::CONTEXT_MOUNT.to_string(), None),
         };
         let session = self.session.as_ref().expect("session booted");
-        // agent copy [--chown u:g] [--chmod OCTAL] [--ignore-root R] <root>/<src>... <dst>
-        let mut argv = vec![GUEST_AGENT.to_string(), "copy".to_string()];
+        // agent copy --root R [--chown u:g] [--chmod OCTAL] [--ignore-root R] -- <src>... <dst>:
+        // the agent resolves each source beneath R.
+        let mut argv = vec![
+            GUEST_AGENT.to_string(),
+            "copy".to_string(),
+            "--root".to_string(),
+            root.clone(),
+        ];
         // context COPY: apply the context's .dockerignore — for the stage's own context and
         // for a named build context alike (its directory is packed with its .dockerignore, and
         // the cache key already hashes only the files it does *not* ignore, so the copy must
@@ -2760,17 +2766,8 @@ impl Executor for MicroVm {
             argv.push("--chmod".into());
             argv.push(c.clone());
         }
-        for s in &op.sources {
-            // normalise so `.` / `./x` / `/x` all resolve cleanly under `root` (a stray
-            // `./` component would break .dockerignore's relative-path matching).
-            let rel = s.trim_start_matches('/');
-            let rel = rel.strip_prefix("./").unwrap_or(rel);
-            if rel.is_empty() || rel == "." {
-                argv.push(root.clone());
-            } else {
-                argv.push(format!("{root}/{rel}"));
-            }
-        }
+        argv.push("--".into());
+        argv.extend(op.sources.iter().cloned());
         argv.push(resolve_copy_dest(&op.dest, workdir));
         let kills_before = block_on(session.oom_count());
         let code = block_on(session.exec(&argv, None, &self.output_sink))?;
