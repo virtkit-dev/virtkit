@@ -18578,6 +18578,83 @@ async fn install_media_are_listed_described_and_kept_by_operators() {
     }
 }
 
+/// All viewers see the catalog. Only operators can add media to an eligible registry.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_media_catalog_is_shown_to_all_and_added_from_by_operators() {
+    let listener = crate::server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let hub = Arc::new(Hub::new(
+        Arc::new(Db::open_memory().unwrap()),
+        Some(origin.clone()),
+    ));
+    tokio::spawn(serve(
+        listener,
+        None,
+        Arc::new(Ui::new(hub.clone(), &origin)),
+    ));
+    let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let (viewer, viewer_csrf) = sign_in(addr, &hub, Role::Viewer).await;
+    let page = get(addr, "/media", Some(&viewer)).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    for want in [
+        "<h2>Catalog</h2>",
+        "sse-connect=\"/events/media-catalog\"",
+        "windows-server-2025-eval-x64-en-us.iso",
+        "virtio-win-0.1.208.iso",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    assert!(!page.body.contains("catalog-add"), "{}", page.body);
+    let page = get(addr, "/media", Some(&operator)).await;
+    assert!(
+        page.body.contains("No registry can take media now"),
+        "{}",
+        page.body
+    );
+    let post = |cookie: String, body: String| {
+        let origin = origin.clone();
+        async move {
+            request(
+                addr,
+                "POST",
+                super::media::CATALOG_PATH,
+                &[
+                    "Content-Type: application/x-www-form-urlencoded",
+                    &format!("Cookie: {cookie}"),
+                    &format!("Origin: {origin}"),
+                ],
+                &body,
+            )
+            .await
+        }
+    };
+    let reply = post(
+        viewer.clone(),
+        format!("_csrf={viewer_csrf}&registry=r1&entry=ws2025"),
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+    let reply = post(operator.clone(), "registry=r1&entry=ws2025".into()).await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+    let reply = post(operator.clone(), format!("_csrf={csrf}&entry=ws2025")).await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    for entry in ["ws2025", "all"] {
+        let reply = post(
+            operator.clone(),
+            format!("_csrf={csrf}&registry=r1&entry={entry}"),
+        )
+        .await;
+        assert_eq!(reply.status, 409, "{}", reply.body);
+        assert!(
+            reply.body.contains("cannot take media now"),
+            "{}",
+            reply.body
+        );
+    }
+    assert!(hub.media_catalog.status().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operator_purges_a_removed_node_s_usage_history() {
     use crate::history::Bucket;

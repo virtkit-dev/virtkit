@@ -177,7 +177,9 @@ build shares its layers as Linux build steps do (`wincache`):
   a read-only media token the hub gives each job and keeps from its guest. If a fetch is
   needed and neither credential is available, the build reports what is missing. In a fleet,
   `vk-hub media add <iso>` uploads and approves a medium, retaining its source and licence
-  ([install media](fleet-prototype.md#install-media)).
+  ([install media](fleet-prototype.md#install-media)). On the hub's Media page, operators
+  can download Microsoft's Windows Server 2012–2025 evaluation ISOs and virtio-win
+  0.1.208 and 0.1.302 directly to a registry.
 - **Scopes.** Such a build keeps its installs, settled bases and layers in its local scope's
   cache, `<cache>/windows/scopes/<scope>`, laid out as the host's own, and takes layers from
   its job's build cache, so no other project's or branch's build reuses them; media stay in

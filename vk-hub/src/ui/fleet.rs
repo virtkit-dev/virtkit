@@ -127,6 +127,7 @@ pub(super) fn event_name(event: &str) -> Option<&'static str> {
         super::lanes::EVENT => Some(super::lanes::EVENT),
         super::utilization::EVENT => Some(super::utilization::EVENT),
         super::storage::EVENT => Some(super::storage::EVENT),
+        super::media::EVENT => Some(super::media::EVENT),
         super::hub::EVENT => Some(super::hub::EVENT),
         super::hub_health::EVENT => Some(super::hub_health::EVENT),
         super::relay_load::EVENT => Some(super::relay_load::EVENT),
@@ -249,6 +250,13 @@ pub(super) fn source(
                 name: super::storage::EVENT,
                 changes: hub.subscribe(),
                 render: counted(hub, super::storage::live_render(hub, range)),
+            });
+        }
+        super::media::EVENT => {
+            return Some(Source::Own {
+                name: super::media::EVENT,
+                changes: hub.media_catalog.subscribe(),
+                render: counted(hub, super::media::live_render(hub, steer)),
             });
         }
         "nodes" => {

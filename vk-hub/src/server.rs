@@ -207,6 +207,8 @@ pub struct Hub {
     pub(crate) media_uploads: Arc<Semaphore>,
     /// The one install medium rename let run at a time ([`crate::media::rename`]).
     pub(crate) media_renames: Semaphore,
+    /// Downloadable media and the latest catalog run.
+    pub(crate) media_catalog: crate::media_catalog::Catalog,
     /// Each node's last hour of usage.
     pub(crate) usage: crate::usage::Usages,
     /// Each node's usage history, when the hub keeps one.
@@ -305,6 +307,7 @@ impl Hub {
             runner_tokens: crate::relays::RunnerTokens::default(),
             media_uploads: Arc::new(Semaphore::new(1)),
             media_renames: Semaphore::new(1),
+            media_catalog: crate::media_catalog::Catalog::default(),
             usage: crate::usage::Usages::default(),
             history: None,
             own: crate::health::Own::default(),

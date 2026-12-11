@@ -2667,6 +2667,29 @@ forms, with the same origin, CSRF and role checks, run as the session's principa
   short before every byte reached the registry leaves nothing on either side. A registry that
   refuses is reported at once, with its own status when it is busy, short of space or timed
   out (503, 507, 408) and when to try again.
+- **Catalog** on `/media` shows all viewers the [media the hub can download](fleet-design.md#install-media)
+  and which registries hold each one. It lists registries that can accept media or already
+  hold a catalog entry. Server-sent events (`/events/media-catalog`) show the latest run live.
+  Operators can choose **Add** on a row or **Add all missing** on the form. Both post to
+  `/media/catalog` with the same registry choices as an upload, a repository path and the
+  fleet-wide approval setting.
+
+  The hub runs one batch at a time in the background. A run cannot be cancelled and blocks
+  hub updates. Each entry waits for the shared upload slot, then skips media already present
+  at the selected registry and path. The hub refuses other uploads while the slot is busy.
+  It audits the start of the run, each failure and each successful upload. The page shows
+  why an entry failed, for example if the hub lacks internet access. The run continues with
+  the next entry.
+
+  The hub streams downloads from catalog URLs to the registry through the usual upload
+  path. It honours `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. Redirects must stay on HTTPS.
+  At the end of each download the hub checks the pinned size and sha256 before sending
+  the last chunk. Neither side keeps a short, oversized, interrupted or mismatched download.
+
+  For new media the hub records the kind, source URL, download date, product, version and
+  build where available, licence, licence terms and notes. Windows ISOs also specify the
+  edition (`Evaluation`), language and architecture. The licence is `evaluation` for Windows
+  and `open-source` for virtio-win. Known media keep their metadata.
 - On a medium's page, **Approve for jobs** or **Withdraw approval**, **Edit**, the whole of what
   is said of it, refused if it changed since the page was shown, and **Remove**, asked first
   and confirmed only while the medium is as shown.

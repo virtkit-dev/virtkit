@@ -40,6 +40,7 @@ mod history;
 mod jobs;
 mod local;
 mod media;
+mod media_catalog;
 mod metrics;
 mod ops;
 mod outputs;

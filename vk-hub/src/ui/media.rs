@@ -10,6 +10,10 @@
 //! retags the registries holding it ([`crate::media::rename`]), and its removal, confirmed
 //! first.
 //!
+//! **The catalog** ([`crate::media_catalog`]) shows all viewers which media each registry
+//! holds and the latest run's progress. Operators post to [`CATALOG_PATH`] to add one
+//! entry or all missing entries to the registry selected on the form.
+//!
 //! **An upload** is `vk-hub media add` from a browser: a plain form post,
 //! `multipart/form-data`, its CSRF token and what is said of the medium first — checked, within
 //! a deadline of their own, before the file is read — then the file, last, its length known from
@@ -38,6 +42,15 @@ pub(super) const PATH: &str = "/media";
 
 /// Where a medium is uploaded to.
 pub(super) const UPLOAD_PATH: &str = "/media/upload";
+
+/// Where media are added from the catalog.
+pub(super) const CATALOG_PATH: &str = "/media/catalog";
+
+/// The event that refreshes the catalog.
+pub(super) const EVENT: &str = "media-catalog";
+
+/// The catalog form's ID, which its rows' buttons submit.
+const CATALOG_FORM: &str = "catalog-add";
 
 /// The longest a field of a form may be but for sources and, sent with CRLF line breaks, texts.
 const MAX_TEXT: usize = crate::store::MAX_TEXT;
@@ -86,13 +99,13 @@ fn see_other(path: &str) -> Result<Response<Body>> {
 pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
     let hub = ui.hub.clone();
     let operator = auth.session.role >= Role::Operator;
-    let (media, choices) = blocking(move || {
+    let (media, choices, catalog) = blocking(move || {
         let choices = if operator {
             Some(crate::media::choices(&hub)?)
         } else {
             None
         };
-        Ok((hub.db.media()?, choices))
+        Ok((hub.db.media()?, choices, catalog_part(&hub, operator)?))
     })
     .await?;
     let today = today();
@@ -145,11 +158,290 @@ pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
         }
         h.raw("</tbody></table>");
     }
+    h.raw("</section><section><h2>Catalog</h2><p class=\"sub\">Windows Server evaluation ")
+        .raw("media and the virtio-win drivers vk installs them with, which the hub downloads ")
+        .raw("from their publishers and checks before adding them to a registry.</p>")
+        .raw("<div id=\"")
+        .raw(EVENT)
+        .raw("\" hx-ext=\"sse\" sse-connect=\"/events/")
+        .raw(EVENT)
+        .raw("\" sse-swap=\"")
+        .raw(EVENT)
+        .raw("\" sse-close=\"close\">")
+        .html(&catalog)
+        .raw("</div>");
+    if let Some((able, named)) = &choices {
+        catalog_form(&mut h, auth, able, named.as_deref());
+    }
     h.raw("</section>");
     if let Some((able, named)) = &choices {
         upload_form(&mut h, auth, able, named.as_deref());
     }
     Ok(super::page(super::fleet::layout("Media", PATH, auth, &h)))
+}
+
+/// Render the catalog for `/events/media-catalog` with the same controls as the Media page.
+pub(super) fn live_render(
+    hub: &std::sync::Arc<crate::server::Hub>,
+    steer: bool,
+) -> super::sse::Render {
+    let hub = hub.clone();
+    std::sync::Arc::new(move || Ok(catalog_part(&hub, steer)?.into_string()))
+}
+
+/// Show availability by registry and the latest run. Row buttons submit the registry form
+/// and appear only with `steer` and an eligible registry. A run disables them.
+fn catalog_part(hub: &crate::server::Hub, steer: bool) -> Result<Html> {
+    let media = hub.db.media()?;
+    let (able, _) = crate::media::choices(hub)?;
+    // The form exists only if a registry can accept media.
+    let steer = steer && !able.is_empty();
+    let catalog = hub.media_catalog.entries();
+    // List eligible registries first, then others holding catalog media.
+    let mut registries: Vec<(String, String)> = able;
+    for m in &media {
+        if !catalog.iter().any(|e| e.sha256 == m.sha256) {
+            continue;
+        }
+        for l in &m.row.locations {
+            if !registries.iter().any(|(id, _)| *id == l.registry) {
+                let host = hub.db.registry(&l.registry)?.map_or_else(
+                    || crate::store::short(&l.registry).to_string(),
+                    |r| r.hostname,
+                );
+                registries.push((l.registry.clone(), host));
+            }
+        }
+    }
+    let status = hub.media_catalog.status();
+    Ok(catalog_html(
+        catalog,
+        &media,
+        &registries,
+        status.as_ref(),
+        steer,
+    ))
+}
+
+fn catalog_html(
+    catalog: &[crate::media_catalog::Entry],
+    media: &[Medium],
+    registries: &[(String, String)],
+    status: Option<&crate::media_catalog::Status>,
+    steer: bool,
+) -> Html {
+    let busy = status.is_some_and(crate::media_catalog::Status::running);
+    let mut h = Html::new();
+    h.raw("<table class=\"grid\"><thead><tr><th>name</th><th>installs</th><th>licence</th>")
+        .raw("<th>size</th>");
+    for (_, host) in registries {
+        h.raw("<th>").text(host).raw("</th>");
+    }
+    if steer {
+        h.raw("<th></th>");
+    }
+    h.raw("</tr></thead><tbody>");
+    for e in catalog {
+        let held = media.iter().find(|m| m.sha256 == e.sha256);
+        let info = e.info("");
+        h.raw("<tr><td>");
+        match held {
+            Some(m) => {
+                h.raw("<a href=\"")
+                    .text(detail_path(&m.sha256))
+                    .raw("\">")
+                    .text(e.name)
+                    .raw("</a>");
+            }
+            None => {
+                h.text(e.name);
+            }
+        }
+        h.raw("</td><td>")
+            .text(installs(&info))
+            .raw("</td><td>")
+            .text(info.license.label())
+            .raw("</td><td>")
+            .text(pages::bytes(e.size))
+            .raw("</td>");
+        for (id, _) in registries {
+            let paths: Vec<String> = held
+                .into_iter()
+                .flat_map(|m| &m.row.locations)
+                .filter(|l| l.registry == *id)
+                .map(|l| {
+                    l.under
+                        .as_ref()
+                        .map_or("/".to_string(), |u| format!("{u}/"))
+                })
+                .collect();
+            if paths.is_empty() {
+                h.raw("<td><span class=\"sub\">absent</span></td>");
+            } else {
+                h.raw("<td><span class=\"badge ok\" title=\"")
+                    .text(paths.join(" "))
+                    .raw("\">present</span></td>");
+            }
+        }
+        if steer {
+            h.raw("<td><button form=\"")
+                .raw(CATALOG_FORM)
+                .raw("\" name=\"entry\" value=\"")
+                .text(e.id)
+                .raw(if busy { "\" disabled>" } else { "\">" })
+                .raw("Add</button></td>");
+        }
+        h.raw("</tr>");
+    }
+    h.raw("</tbody></table>");
+    if let Some(s) = status {
+        catalog_status(&mut h, s, registries);
+    }
+    h
+}
+
+/// The latest run's destination, requester and progress or outcome for each medium.
+fn catalog_status(h: &mut Html, s: &crate::media_catalog::Status, registries: &[(String, String)]) {
+    use crate::media_catalog::Phase;
+    let host = registries
+        .iter()
+        .find(|(id, _)| *id == s.order.registry)
+        .map_or(crate::store::short(&s.order.registry), |(_, host)| {
+            host.as_str()
+        });
+    h.raw("<p class=\"sub\">")
+        .raw(if s.running() {
+            "Adding to "
+        } else {
+            "Latest run, to "
+        })
+        .text(host);
+    if let Some(u) = &s.order.under {
+        h.raw(" under <code>").text(u).raw("</code>");
+    }
+    h.raw(", asked by ")
+        .text(&s.by)
+        .raw(" at ")
+        .html(&pages::at_html(s.started_at))
+        .raw(":</p><ul class=\"sub\">");
+    for item in &s.items {
+        let e = &item.entry;
+        h.raw("<li>").text(e.name).raw(": ");
+        match &item.phase {
+            Phase::Waiting => {
+                h.raw("waiting");
+            }
+            Phase::Downloading { got } => {
+                h.raw("downloading, ")
+                    .text(pages::bytes(*got))
+                    .raw(" of ")
+                    .text(pages::bytes(e.size))
+                    .raw(" (")
+                    .text(got.saturating_mul(100) / e.size.max(1))
+                    .raw("%)");
+            }
+            Phase::Added { at } => {
+                h.raw("<span class=\"badge ok\">added</span> at ")
+                    .html(&pages::at_html(*at));
+            }
+            Phase::Present => {
+                h.raw("there already");
+            }
+            Phase::Failed { reason, at } => {
+                h.raw("<span class=\"badge bad\">failed</span> at ")
+                    .html(&pages::at_html(*at))
+                    .raw(": ")
+                    .text(reason);
+            }
+        }
+        h.raw("</li>");
+    }
+    h.raw("</ul>");
+}
+
+/// The catalog buttons share this form. `able` lists eligible registries and `named`
+/// identifies the fleet-wide choice.
+fn catalog_form(h: &mut Html, auth: &Auth, able: &[(String, String)], named: Option<&str>) {
+    if able.is_empty() {
+        h.raw("<p class=\"sub\">No registry can take media now. Connect one, update it if ")
+            .raw("it is older than this hub, and bind its URL on the <a href=\"")
+            .raw(super::registries::PATH)
+            .raw("\">Storage</a> tab.</p>");
+        return;
+    }
+    h.raw("<form id=\"")
+        .raw(CATALOG_FORM)
+        .raw("\" class=\"wide\" method=\"post\" action=\"")
+        .raw(CATALOG_PATH)
+        .raw("\">");
+    csrf_field(h, auth);
+    registry_choice(h, able, named);
+    h.raw("<label>Repository path <input name=\"under\" size=\"24\" ")
+        .raw("placeholder=\"build-cache\"></label><label><input type=\"checkbox\" ")
+        .raw("name=\"approve\" value=\"yes\" checked> Approve for jobs fleet-wide</label>")
+        .raw("<button class=\"primary\" name=\"entry\" value=\"")
+        .raw(ALL_MISSING)
+        .raw("\">Add all missing</button></form><p class=\"sub\">Media are added one at a ")
+        .raw("time, each Windows ISO in several minutes; the hub needs access to the ")
+        .raw("internet. You can leave this page meanwhile. Until they are, no medium can be ")
+        .raw("uploaded and the hub is not updated.</p>");
+}
+
+/// Select all media missing at the chosen registry and path.
+const ALL_MISSING: &str = "all";
+
+/// `POST /media/catalog` starts a background run as the operator session's principal
+/// for `entry` or all missing entries at `registry`. Redirect to `/media` on success.
+pub(super) async fn catalog_action(req: Request<Incoming>, ui: &Ui) -> Result<Response<Body>> {
+    let (auth, form) = match super::check_post(req, ui, Role::Operator).await? {
+        Ok(checked) => checked,
+        Err((status, text)) => return Ok(actions::refused(false, status, text)),
+    };
+    let get = |k: &str| {
+        super::field(&form, k)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let Some(registry) = get("registry") else {
+        return Ok(actions::refused(
+            false,
+            StatusCode::BAD_REQUEST,
+            "Refused: choose a registry.",
+        ));
+    };
+    let entry = match get("entry") {
+        Some(ALL_MISSING) => None,
+        Some(id) => Some(id.to_string()),
+        None => {
+            return Ok(actions::refused(
+                false,
+                StatusCode::BAD_REQUEST,
+                "Refused: choose a medium.",
+            ));
+        }
+    };
+    let order = crate::media_catalog::Order {
+        registry: registry.to_string(),
+        under: get("under").map(str::to_string),
+        approve: get("approve") == Some("yes"),
+    };
+    let (hub, principal) = (ui.hub.clone(), auth.session.principal());
+    // Drop the handle so the page can show progress while the run continues.
+    let started = blocking(move || {
+        Ok(crate::media_catalog::start(&hub, &principal, entry.as_deref(), order).map(drop))
+    })
+    .await?;
+    match started {
+        Ok(()) => see_other(PATH),
+        Err(e) => {
+            let said = vk_hub_proto::display_safe(&format!("{e:#}"));
+            Ok(actions::refused(
+                false,
+                StatusCode::CONFLICT,
+                &format!("Refused: {said}."),
+            ))
+        }
+    }
 }
 
 /// Today, in days since the Unix epoch.
@@ -1433,6 +1725,90 @@ mod tests {
         let (back, _) = info_of(get).unwrap().apply(&MediumInfo::default()).unwrap();
         assert_eq!(back.notes, info.notes);
         assert_eq!(back.license_terms, info.license_terms);
+    }
+
+    /// The catalog shows availability by registry and the latest run's progress and results.
+    /// Only operators see the row buttons, which are disabled during a run.
+    #[test]
+    fn the_catalog_shows_where_each_medium_is_and_the_run() {
+        use crate::media_catalog::{CATALOG, Item, Order, Phase, Status};
+        use crate::store::{Location, MediumRow};
+        let held = &CATALOG[0];
+        let medium = Medium {
+            sha256: held.sha256.to_string(),
+            row: MediumRow {
+                file_name: held.name.into(),
+                size: held.size,
+                volume_label: None,
+                added_at: 1,
+                added_by: "op".into(),
+                edited_at: None,
+                edited_by: None,
+                info: held.info("2026-12-12"),
+                locations: vec![Location {
+                    registry: "r1".into(),
+                    under: Some("build-cache".into()),
+                    name: held.name.into(),
+                    manifest: format!("sha256:{}", "0".repeat(64)),
+                    at: 1,
+                    by: "op".into(),
+                }],
+            },
+            approved: true,
+        };
+        let registries = [
+            ("r1".to_string(), "one.example".to_string()),
+            ("r2".to_string(), "two.example".to_string()),
+        ];
+        let page = catalog_html(CATALOG, &[medium], &registries, None, false).into_string();
+        for want in [
+            "<th>one.example</th><th>two.example</th>",
+            "title=\"build-cache/\">present</span></td><td><span class=\"sub\">absent",
+            "virtio-win-0.1.208.iso",
+            "Windows Server 2012 R2 Evaluation 9600.17050 en-us x64",
+        ] {
+            assert!(page.contains(want), "{want}: {page}");
+        }
+        assert!(!page.contains("<button"), "{page}");
+        let status = Status {
+            order: Order {
+                registry: "r2".into(),
+                under: None,
+                approve: true,
+            },
+            by: "uid 7".into(),
+            started_at: 1,
+            items: vec![
+                Item {
+                    entry: CATALOG[1].clone(),
+                    phase: Phase::Failed {
+                        reason: "downloading <x>: 404".into(),
+                        at: 2,
+                    },
+                },
+                Item {
+                    entry: CATALOG[2].clone(),
+                    phase: Phase::Downloading {
+                        got: CATALOG[2].size / 4,
+                    },
+                },
+                Item {
+                    entry: CATALOG[3].clone(),
+                    phase: Phase::Waiting,
+                },
+            ],
+        };
+        let page = catalog_html(CATALOG, &[], &registries, Some(&status), true).into_string();
+        for want in [
+            "Adding to two.example, asked by uid 7",
+            "failed</span>",
+            "downloading &lt;x&gt;: 404",
+            "(25%)",
+            "waiting",
+            "form=\"catalog-add\" name=\"entry\" value=\"ws2025\" disabled>",
+        ] {
+            assert!(page.contains(want), "{want}: {page}");
+        }
     }
 
     #[test]

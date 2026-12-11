@@ -604,6 +604,12 @@ approve it and record its metadata without a registry credential. See the implem
   setting's [exception](#configuration) to what the hub may grant until the fleet root can sign
   it: an approved medium is read with the node's credential, and its digest proves which bytes
   it is, not who published them.
+- **Built-in catalog.** The hub pins the URL, size and sha256 of Microsoft's en-us x64 Windows
+  Server evaluation ISOs (2025, 2022, 2019, 2016, 2012 R2, 2012) and the matching virtio-win
+  drivers (0.1.208 for 2012 and 2012 R2, 0.1.302 for the rest). Operators can add one ISO or
+  all missing ISOs to a registry from the web UI. The hub streams each download through the
+  upload above without keeping a copy. It withholds the last chunk until the size and sha256
+  match, so the registry stores no mismatched file. New media get the catalog metadata.
 
 ## Resets
 

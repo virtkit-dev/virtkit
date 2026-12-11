@@ -268,15 +268,7 @@ pub fn target(
     under: Option<&str>,
     size: u64,
 ) -> Result<Target> {
-    let under = under.map(|u| u.trim_matches('/')).filter(|u| !u.is_empty());
-    if let Some(u) = under
-        && !vk_hub_proto::token::servable_prefix(&format!("{u}/files/{DIR}"))
-    {
-        bail!(
-            "{:?} is not a repository path, such as build-cache",
-            vk_hub_proto::display_safe(u)
-        );
-    }
+    let under = under_path(under)?;
     let id = match asked {
         Some(id) => id.to_string(),
         None => default_registry(hub)?,
@@ -300,6 +292,20 @@ pub fn target(
         token,
         limits: Limits::new(ttl),
     })
+}
+
+/// Trim leading and trailing slashes from `under` and validate the path. Empty paths give `None`.
+pub(crate) fn under_path(under: Option<&str>) -> Result<Option<&str>> {
+    let under = under.map(|u| u.trim_matches('/')).filter(|u| !u.is_empty());
+    if let Some(u) = under
+        && !vk_hub_proto::token::servable_prefix(&format!("{u}/files/{DIR}"))
+    {
+        bail!(
+            "{:?} is not a repository path, such as build-cache",
+            vk_hub_proto::display_safe(u)
+        );
+    }
+    Ok(under)
 }
 
 /// Registry `id`'s row and URL, checked for connectivity, file puts and a URL the hub may
@@ -794,10 +800,13 @@ pub fn held(target: &Target, name: &str, sha256: &str) -> String {
 
 /// One upload at a time: refused while another runs.
 pub fn slot(hub: &Hub) -> Result<tokio::sync::OwnedSemaphorePermit> {
-    hub.media_uploads
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| anyhow!("another medium is being uploaded; wait for it to end"))
+    hub.media_uploads.clone().try_acquire_owned().map_err(|_| {
+        if hub.media_catalog.status().is_some_and(|s| s.running()) {
+            anyhow!("media are being added from the catalog; wait for that to end")
+        } else {
+            anyhow!("another medium is being uploaded; wait for it to end")
+        }
+    })
 }
 
 /// `vk-hub media add`: upload the file at `path`, read by the hub, as `actor` asked with
@@ -1291,7 +1300,7 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// How a fake registry answers a file put.
@@ -1392,7 +1401,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn fake_target(url: String) -> Target {
+    pub(crate) fn fake_target(url: String) -> Target {
         Target {
             registry: "r".into(),
             under: None,
