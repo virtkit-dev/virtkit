@@ -1094,8 +1094,9 @@ and the artifact store is bound to it only for the `/artifacts/` routes to find.
 places a job granted directories only on a node whose registry says in its hub inventory
 (`artifacts`) that it serves the store, publication batches included. An explicit `--root`
 (or `VK_REGISTRY_ROOT`) makes `vk-registry gc` collect the store it names alone. Before
-downgrading, remove `[artifacts]`: older registries refuse the table and cannot serve the
-artifact store, though `vk-registry gc --root <artifact root>` still collects it.
+downgrading, remove `[artifacts]` and every `[[publish.root]]`: older registries refuse those
+tables and cannot serve the artifact store, though `vk-registry gc --root <artifact root>`
+still collects it.
 
 The cap counts blob allocation on disk. Each new blob reserves its length rounded up to the
 filesystem's blocks (at least 4 KiB), plus one block, and is charged what it takes once
@@ -1116,7 +1117,7 @@ A directory is a repository of the artifact store whose tag `current` names its 
 directory of a publication root. A root or top directory's name is a single repository name
 component (letters, digits, `.`, `_` and `-`; not `.`, `..`, `tags`, `manifests` or `blobs`,
 which would hide its record from gc); a hub grant whose expansion yields another grants
-nothing, and the hub refuses products named so. The
+nothing. The hub rejects such product names and the registry rejects such root names. The
 registry writes OCI manifests and indexes, so the gc mark walks them. Each serialized metadata
 object, including provenance, is limited to 1 MiB, so one directory level holds at most a few
 million entries (fewer with long names): a change past that is refused. GC follows children up
@@ -1205,6 +1206,23 @@ its bytes as an attachment, read a chunk at a time, with the file object's diges
 `x-vk-sha256` and `Cache-Control: no-cache`. Both name the directory's record in
 `x-vk-record`. The file's chunks are leased for the whole
 response, so a gc meanwhile leaves them.
+
+### Publication roots
+
+A publication root takes writes only once the config names it, with its policies:
+
+```toml
+[[publish.root]]
+name = "release"                      # the root directory grants name: release:<top>/…
+mutable = ["iso/*/latest*", "repo/pool/**", "repo/dists/**"]
+ordered = ["**/latest*", "repo/dists/**"]
+create_once = ["delivery/*"]
+atomic = ["repo"]
+```
+
+Each pattern is a path from the root, its top directory first; `*` stands for any run of
+characters within a name and `**` for any number of names, none included. `atomic` lists top
+directories.
 
 ## Operational constraints and deferred work
 

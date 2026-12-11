@@ -28,6 +28,8 @@ enum Table {
     Flat,
     /// `[artifacts]`
     Artifacts,
+    /// `[[publish.root]]`, repeatable
+    PublishRoot,
 }
 
 /// One config-file key: where it lives, what it is called, and what it does. The order
@@ -151,6 +153,12 @@ const KEYS: &[Key] = &[
         name: "artifacts",
         help: "the [artifacts] table below; none = no pipeline\n\
                artifact store",
+    },
+    Key {
+        table: Table::Top,
+        name: "publish",
+        help: "the [[publish.root]] tables below; none = no\n\
+               publication root takes writes",
     },
     Key {
         table: Table::Oidc,
@@ -309,6 +317,36 @@ const KEYS: &[Key] = &[
         help: "required size cap in bytes or with a binary suffix such as \"2T\"\n\
                refuse uploads above the cap",
     },
+    Key {
+        table: Table::PublishRoot,
+        name: "name",
+        help: "required root name, as directory grants name it",
+    },
+    Key {
+        table: Table::PublishRoot,
+        name: "mutable",
+        help: "path globs from the root (`*` within a name, `**` for\n\
+               any names) any allowed writer may replace, link or\n\
+               remove; other files change only by their pipeline",
+    },
+    Key {
+        table: Table::PublishRoot,
+        name: "ordered",
+        help: "path globs set in pipeline order: an older pipeline's\n\
+               replace or link is skipped, and none is removed",
+    },
+    Key {
+        table: Table::PublishRoot,
+        name: "create_once",
+        help: "path globs added once, whole; nothing at or under\n\
+               them changes afterwards",
+    },
+    Key {
+        table: Table::PublishRoot,
+        name: "atomic",
+        help: "top directories where a batch skipped for its order\n\
+               lands nothing at all",
+    },
 ];
 
 /// A shared-secret deployment, TLS terminated here, relaying what it does not hold.
@@ -393,6 +431,10 @@ fn render() -> String {
             Table::Artifacts,
             "[artifacts] — the store of the files pipelines share and publish:",
         ),
+        (
+            Table::PublishRoot,
+            "[[publish.root]] — a publication root taking writes, and its policies:",
+        ),
     ] {
         let _ = writeln!(out, "\n{heading}");
         for key in KEYS.iter().filter(|k| k.table == table) {
@@ -418,7 +460,8 @@ fn render() -> String {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        FileArtifacts, FileConfig, FileFlat, FileGcPrefix, FileHub, FileOidc, FileUpstream,
+        FileArtifacts, FileConfig, FileFlat, FileGcPrefix, FileHub, FileOidc, FilePublishRoot,
+        FileUpstream,
     };
     use super::*;
 
@@ -463,6 +506,7 @@ mod tests {
         let gc_prefix = toml::from_str::<FileGcPrefix>("nope = 1\n").map(|_| ());
         let flat = toml::from_str::<FileFlat>("nope = 1\n").map(|_| ());
         let artifacts = toml::from_str::<FileArtifacts>("nope = 1\n").map(|_| ());
+        let publish_root = toml::from_str::<FilePublishRoot>("nope = 1\n").map(|_| ());
         for (table, err) in [
             (Table::Top, top.unwrap_err()),
             (Table::Oidc, oidc.unwrap_err()),
@@ -471,6 +515,7 @@ mod tests {
             (Table::GcPrefix, gc_prefix.unwrap_err()),
             (Table::Flat, flat.unwrap_err()),
             (Table::Artifacts, artifacts.unwrap_err()),
+            (Table::PublishRoot, publish_root.unwrap_err()),
         ] {
             let mut accepted = accepted(&err.to_string());
             let mut documented = documented(table);

@@ -1591,6 +1591,7 @@ mod tests {
         let spec = crate::artifacts::ArtifactsSpec {
             root: root.with_extension("artifacts"),
             cap: 1 << 30,
+            publish: Vec::new(),
         };
         let artifacts = Arc::new(crate::artifacts::Artifacts::open(&spec, &root).unwrap());
         link.state

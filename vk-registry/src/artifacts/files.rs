@@ -264,6 +264,7 @@ mod tests {
         let spec = ArtifactsSpec {
             root: dir.join("artifacts"),
             cap,
+            publish: Vec::new(),
         };
         Artifacts::open(&spec, &dir.join("image")).unwrap()
     }

@@ -686,6 +686,7 @@ pub(crate) mod tests {
         let spec = ArtifactsSpec {
             root: dir.join("artifacts"),
             cap: 1 << 40,
+            publish: Vec::new(),
         };
         Artifacts::open(&spec, &dir.join("image")).unwrap()
     }

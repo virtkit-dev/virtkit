@@ -103,6 +103,7 @@ fn artifacts_of(dir: &std::path::Path, cap: u64) -> Arc<Artifacts> {
     let spec = ArtifactsSpec {
         root: dir.join("artifacts"),
         cap,
+        publish: Vec::new(),
     };
     Arc::new(Artifacts::open(&spec, &dir.join("store")).unwrap())
 }
@@ -596,6 +597,7 @@ async fn an_accounts_session_or_key_reaches_no_artifact() {
     cfg.artifacts = Some(ArtifactsSpec {
         root: dir.join("artifacts"),
         cap: 1 << 30,
+        publish: Vec::new(),
     });
     let state = Arc::new(cfg.into_state().unwrap());
     let artifacts = Arc::clone(state.store.artifacts().unwrap());

@@ -316,6 +316,54 @@ struct FileConfig {
     #[serde(default)]
     flat: Vec<FileFlat>,
     artifacts: Option<FileArtifacts>,
+    publish: Option<FilePublish>,
+}
+
+/// `[publish]`: the publication roots of the `[artifacts]` store.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePublish {
+    #[serde(default)]
+    root: Vec<FilePublishRoot>,
+}
+
+/// `[[publish.root]]`: a publication root taking writes, and its policies.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePublishRoot {
+    name: String,
+    #[serde(default)]
+    mutable: Vec<String>,
+    #[serde(default)]
+    ordered: Vec<String>,
+    #[serde(default)]
+    create_once: Vec<String>,
+    #[serde(default)]
+    atomic: Vec<String>,
+}
+
+impl FilePublishRoot {
+    fn policies(self) -> Result<crate::artifacts::policy::PublishRoot> {
+        let name = self.name;
+        let globs = |key: &str, list: Vec<String>| {
+            list.iter()
+                .map(|g| {
+                    crate::artifacts::policy::PathGlob::parse(g)
+                        .with_context(|| format!("[[publish.root]] {name:?} {key}"))
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let root = crate::artifacts::policy::PublishRoot {
+            mutable: globs("mutable", self.mutable)?,
+            ordered: globs("ordered", self.ordered)?,
+            create_once: globs("create_once", self.create_once)?,
+            atomic: globs("atomic", self.atomic)?,
+            name: name.clone(),
+        };
+        root.check()
+            .with_context(|| format!("[[publish.root]] {name:?}"))?;
+        Ok(root)
+    }
 }
 
 /// `[artifacts]`, every key required: a store with no cap could fill its filesystem.
@@ -327,15 +375,27 @@ struct FileArtifacts {
 }
 
 impl FileArtifacts {
-    fn spec(self) -> Result<crate::artifacts::ArtifactsSpec> {
+    fn spec(self, publish: Option<FilePublish>) -> Result<crate::artifacts::ArtifactsSpec> {
         let cap = match self.cap {
             FileSize::Bytes(n) => n,
             FileSize::Text(t) => crate::flat::parse_size(&t)
                 .with_context(|| format!("[artifacts] cap = {t:?} is not a size such as \"2T\""))?,
         };
+        let publish = publish
+            .map(|p| p.root)
+            .unwrap_or_default()
+            .into_iter()
+            .map(FilePublishRoot::policies)
+            .collect::<Result<Vec<_>>>()?;
+        let mut names: Vec<&str> = publish.iter().map(|r| r.name.as_str()).collect();
+        names.sort_unstable();
+        if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+            bail!("[[publish.root]] {:?} is configured twice", w[0]);
+        }
         Ok(crate::artifacts::ArtifactsSpec {
             root: self.root,
             cap,
+            publish,
         })
     }
 }
@@ -695,6 +755,28 @@ impl ServerConfig {
         // Preserve the hash without `[artifacts]`. Omit the host-specific root.
         if let Some(a) = &self.artifacts {
             described.push_str(&format!(" artifacts.cap={}", a.cap));
+            // Each root's policies as written, roots in name order.
+            let mut roots: Vec<String> = a
+                .publish
+                .iter()
+                .map(|r| {
+                    let globs = |g: &[crate::artifacts::policy::PathGlob]| {
+                        g.iter().map(|g| g.as_str().to_string()).collect::<Vec<_>>()
+                    };
+                    format!(
+                        "{:?} mutable={:?} ordered={:?} create_once={:?} atomic={:?}",
+                        r.name,
+                        globs(&r.mutable),
+                        globs(&r.ordered),
+                        globs(&r.create_once),
+                        globs(&r.atomic)
+                    )
+                })
+                .collect();
+            if !roots.is_empty() {
+                roots.sort();
+                described.push_str(&format!(" publish=[{}]", roots.join(", ")));
+            }
         }
         crate::hub::Facts {
             listen: self.addr.to_string(),
@@ -937,7 +1019,13 @@ impl ServerConfig {
             }),
             gc_prefixes: f.gc.map(|g| g.prefix).unwrap_or_default(),
             flat: flat_bindings(f.flat)?,
-            artifacts: f.artifacts.map(FileArtifacts::spec).transpose()?,
+            artifacts: match (f.artifacts, f.publish) {
+                (Some(a), publish) => Some(a.spec(publish)?),
+                (None, Some(_)) => {
+                    bail!("[[publish.root]] needs the [artifacts] store it publishes from")
+                }
+                (None, None) => None,
+            },
             // A registry with a config file is taken to serve other hosts.
             stored_frames: crate::StoredFrames::Served,
         };
@@ -2200,7 +2288,8 @@ mod tests {
             cfg.artifacts,
             Some(crate::artifacts::ArtifactsSpec {
                 root: artifacts.clone(),
-                cap: 2 << 40
+                cap: 2 << 40,
+                publish: Vec::new(),
             })
         );
         assert_eq!(
@@ -2244,6 +2333,58 @@ mod tests {
             };
             assert!(format!("{e:#}").contains("overlaps"), "{e:#}");
         }
+    }
+
+    /// `[[publish.root]]` names a root and its policies, needs `[artifacts]`, and refuses a
+    /// root named twice, a malformed pattern and an atomic path below a top directory.
+    #[test]
+    fn publication_roots_load_with_their_policies() {
+        let dir = crate::testtmp::root().join("config-publish");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("c.toml");
+        let (store, artifacts) = (dir.join("store"), dir.join("artifacts"));
+        let load = |body: &str| {
+            std::fs::write(
+                &p,
+                format!("root = {store:?}\n[artifacts]\nroot = {artifacts:?}\ncap = 1\n{body}"),
+            )
+            .unwrap();
+            ServerConfig::load(&p, None, None)
+        };
+        let cfg = load(
+            "[[publish.root]]\nname = \"release\"\nmutable = [\"iso/*/latest*\"]\n\
+             ordered = [\"**/latest*\"]\ncreate_once = [\"delivery/*\"]\natomic = [\"repo\"]\n\
+             [[publish.root]]\nname = \"docs\"\n",
+        )
+        .unwrap();
+        let roots = cfg.artifacts.unwrap().publish;
+        assert_eq!(roots.len(), 2);
+        let release = &roots[0];
+        assert_eq!(release.name, "release");
+        assert!(release.mutable(&["iso", "main", "latest.iso"]));
+        assert!(release.ordered(&["iso", "main", "latest.iso"]));
+        assert!(release.create_once(&["delivery", "1.0"]));
+        assert!(release.atomic("repo"));
+        assert!(!roots[1].mutable(&["anything"]));
+        for bad in [
+            "[[publish.root]]\nname = \"a\"\n[[publish.root]]\nname = \"a\"\n",
+            "[[publish.root]]\nname = \"A\"\n",
+            "[[publish.root]]\nname = \"a\"\nmutable = [\"x//y\"]\n",
+            "[[publish.root]]\nname = \"a\"\natomic = [\"repo/pool\"]\n",
+            "[[publish.root]]\nname = \"a\"\nquota = 1\n",
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
+        std::fs::write(
+            &p,
+            format!("root = {store:?}\n[[publish.root]]\nname = \"a\"\n"),
+        )
+        .unwrap();
+        let Err(e) = ServerConfig::load(&p, None, None) else {
+            panic!("not refused")
+        };
+        assert!(format!("{e:#}").contains("[artifacts]"), "{e:#}");
     }
 
     /// `vk-registry gc` reads `[[gc.prefix]]` from a file `serve` would refuse for other
@@ -2311,6 +2452,7 @@ mod tests {
         let spec = |root: &str, cap| crate::artifacts::ArtifactsSpec {
             root: root.into(),
             cap,
+            publish: Vec::new(),
         };
         cfg.artifacts = Some(spec("/a", 1 << 40));
         let with = cfg.hub_facts().config_hash;
@@ -2319,6 +2461,37 @@ mod tests {
         assert_eq!(cfg.hub_facts().config_hash, with);
         cfg.artifacts = Some(spec("/a", 1 << 41));
         assert_ne!(cfg.hub_facts().config_hash, with);
+    }
+
+    /// The config hash includes each root's policies regardless of root order.
+    #[test]
+    fn publication_policies_are_in_the_config_hash() {
+        use crate::artifacts::policy::{PathGlob, PublishRoot};
+        let mut cfg = ServerConfig::local("127.0.0.1:5000".parse().unwrap(), "/s".into());
+        let root = |name: &str, mutable: &[&str]| PublishRoot {
+            name: name.into(),
+            mutable: mutable
+                .iter()
+                .map(|g| PathGlob::parse(g).unwrap())
+                .collect(),
+            ..PublishRoot::default()
+        };
+        let with = |publish: Vec<PublishRoot>| {
+            let mut cfg = ServerConfig::local("127.0.0.1:5000".parse().unwrap(), "/s".into());
+            cfg.artifacts = Some(crate::artifacts::ArtifactsSpec {
+                root: "/a".into(),
+                cap: 1 << 40,
+                publish,
+            });
+            cfg.hub_facts().config_hash
+        };
+        let none = with(Vec::new());
+        let two = with(vec![root("a", &["x/*"]), root("b", &[])]);
+        assert_ne!(two, none);
+        assert_eq!(with(vec![root("b", &[]), root("a", &["x/*"])]), two);
+        assert_ne!(with(vec![root("a", &["x/**"]), root("b", &[])]), two);
+        cfg.artifacts = None;
+        assert_eq!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
     }
 
     /// A `[[gc.prefix]]` window of whole days keeps the config hash it had before windows took

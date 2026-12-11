@@ -13,6 +13,7 @@ pub mod dirs;
 pub(crate) mod durable;
 pub mod files;
 pub mod objects;
+pub mod policy;
 pub(crate) mod routes;
 
 /// `[artifacts]`: where the store lives and how much of its filesystem it may take.
@@ -21,6 +22,8 @@ pub struct ArtifactsSpec {
     pub root: PathBuf,
     /// The most bytes the store's blobs may take on disk; an upload past it is refused.
     pub cap: u64,
+    /// `[[publish.root]]`: the publication roots taking writes, each with its policies.
+    pub publish: Vec<policy::PublishRoot>,
 }
 
 /// Why the store took no write.
@@ -85,6 +88,7 @@ pub struct Artifacts {
     /// What a reservation rounds a blob to, and adds once more: the store's filesystem's
     /// block size, at least [`BLOCK`].
     block: u64,
+    roots: std::collections::BTreeMap<String, policy::PublishRoot>,
     /// Reserved and charged under one lock, so concurrent writes cannot pass the cap
     /// together. A blob is charged its allocation once it is on disk, while its writer still
     /// holds the store lock shared; the count runs under the exclusive lock, so it never sees
@@ -169,6 +173,13 @@ impl Artifacts {
             durable::sync_existing(&store.root.join(dir))?;
         }
         durable::mkdirs(&store.root, Path::new(dirs::DIR_LOCKS))?;
+        let mut roots = std::collections::BTreeMap::new();
+        for r in &spec.publish {
+            r.check()?;
+            if roots.insert(r.name.clone(), r.clone()).is_some() {
+                bail!("[[publish.root]] {:?} is configured twice", r.name);
+            }
+        }
         use std::os::unix::fs::MetadataExt;
         let block = std::fs::metadata(&store.root)
             .with_context(|| store.root.display().to_string())?
@@ -178,6 +189,7 @@ impl Artifacts {
             store,
             cap: spec.cap,
             block,
+            roots,
             usage: Mutex::new(Usage {
                 used: 0,
                 reserved: 0,
@@ -204,6 +216,7 @@ impl Artifacts {
             store,
             cap: u64::MAX,
             block,
+            roots: std::collections::BTreeMap::new(),
             usage: Mutex::new(Usage {
                 used: 0,
                 reserved: 0,
@@ -235,6 +248,11 @@ impl Artifacts {
         len.div_ceil(self.block)
             .saturating_add(1)
             .saturating_mul(self.block)
+    }
+
+    /// The policies of publication root `name`, `None` for one that takes no writes.
+    pub fn publish_root(&self, name: &str) -> Option<&policy::PublishRoot> {
+        self.roots.get(name)
     }
 
     /// Bytes charged against the cap: what the blobs took when last counted, plus the
@@ -524,7 +542,11 @@ mod tests {
         let image = dir.join("image");
         Store::new(image.clone()).unwrap();
         for bad in [image.clone(), image.join("artifacts"), dir.clone()] {
-            let spec = ArtifactsSpec { root: bad, cap: 1 };
+            let spec = ArtifactsSpec {
+                root: bad,
+                cap: 1,
+                publish: Vec::new(),
+            };
             let e = Artifacts::open(&spec, &image).err().expect("refused");
             assert!(format!("{e:#}").contains("overlaps"), "{e:#}");
         }
@@ -533,6 +555,7 @@ mod tests {
         let spec = ArtifactsSpec {
             root: dir.join("alias/inner"),
             cap: 1,
+            publish: Vec::new(),
         };
         assert!(check_roots(&image, &dir.join("alias/not/yet")).is_err());
         assert!(check_roots(&dir.join("alias"), &image.join("x")).is_err());
@@ -548,6 +571,7 @@ mod tests {
         let spec = ArtifactsSpec {
             root: dir.join("artifacts"),
             cap: 1 << 20,
+            publish: Vec::new(),
         };
         let a = Artifacts::open(&spec, &image).unwrap();
         assert_eq!(a.root(), dir.join("artifacts"));
@@ -567,6 +591,7 @@ mod tests {
         let spec = ArtifactsSpec {
             root: dir.join("artifacts"),
             cap: 10 * BLOCK,
+            publish: Vec::new(),
         };
         let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
         let held = a.reserve(6 * BLOCK, true).unwrap();
@@ -599,6 +624,7 @@ mod tests {
         let spec = ArtifactsSpec {
             root: dir.join("artifacts"),
             cap: 1 << 30,
+            publish: Vec::new(),
         };
         let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
         a.store.put_blob(&vec![1u8; 3 * BLOCK as usize]).unwrap();
@@ -626,6 +652,7 @@ mod tests {
         let spec = ArtifactsSpec {
             root: root.clone(),
             cap: 64 * BLOCK,
+            publish: Vec::new(),
         };
         let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
         let mut x = 1u64;
@@ -657,6 +684,7 @@ mod tests {
         let spec = ArtifactsSpec {
             root: dir.join("artifacts"),
             cap: 1 << 20,
+            publish: Vec::new(),
         };
         let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
         let w = a.writing().unwrap();

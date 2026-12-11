@@ -993,6 +993,7 @@ mod tests {
         let spec = crate::artifacts::ArtifactsSpec {
             root: dir.join("artifacts"),
             cap: 1 << 20,
+            publish: Vec::new(),
         };
         let artifacts =
             Arc::new(crate::artifacts::Artifacts::open(&spec, &dir.join("store")).unwrap());
