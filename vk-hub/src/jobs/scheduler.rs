@@ -46,6 +46,10 @@ pub(super) fn delisted(
 /// Why a request or queued job waits: nodes have room, but none its lane may use.
 const LANE_NODES: &str = "its lane's allowed nodes";
 
+/// Why a queued job waits: nodes its lane may use have room, but none of them, or the registry
+/// it uses, takes the directory grants the hub's `[[subject]]` tables give the job.
+const DIR_NODES: &str = "a node taking its directory grants";
+
 /// Why a request or queued job waits: its runner's lane selects no pool or node, so no node
 /// may take it.
 const LANE_EMPTY: &str = "its lane selects no pool or node";
@@ -84,7 +88,7 @@ pub(crate) fn reason(blocked: Option<&str>, short: Option<Short>) -> crate::hist
             Short::Jobs => Reason::Limit,
             Short::Closed => Reason::NoNode,
         },
-        (Some(LANE_NODES | LANE_EMPTY | DELISTED), _) => Reason::NoNode,
+        (Some(LANE_NODES | DIR_NODES | LANE_EMPTY | DELISTED), _) => Reason::NoNode,
         (Some(LANE_FULL | RELAY_FULL | RUNNER_FULL | PRODUCTION_HEADROOM | HELD), _) => {
             Reason::Limit
         }
@@ -559,7 +563,8 @@ struct Rooms {
     placement: Placement,
     found: Vec<(String, u64)>,
     shorts: Shorts,
-    lanes: Vec<(crate::policy::LaneId, Option<Short>)>,
+    /// By lane, and whether the work is granted directories, which narrows its nodes.
+    lanes: Vec<((crate::policy::LaneId, bool), Option<Short>)>,
 }
 
 impl Found {
@@ -597,19 +602,20 @@ impl Found {
     }
 
     /// The most frequent shortage ([`Short`]) of the nodes lane `lane` may use, those outside
-    /// `excluded`, for `placement`; [`Short::Closed`] when none of them could take it, `None`
-    /// when one has room.
+    /// `excluded`, for `placement` of work `granted` directories or not; [`Short::Closed`] when
+    /// none of them could take it, `None` when one has room.
     fn short(
         &mut self,
         hub: &Hub,
         state: &State,
         nodes: &[(String, NodeRow)],
         placement: &Placement,
-        (lane, excluded): (&crate::policy::LaneId, &HashSet<String>),
+        (lane, granted, excluded): (&crate::policy::LaneId, bool, &HashSet<String>),
     ) -> Option<Short> {
         let at = self.at(hub, state, nodes, placement);
         let rooms = self.0.get_mut(at)?;
-        if let Some((_, short)) = rooms.lanes.iter().find(|(l, _)| l == lane) {
+        let key = (lane.clone(), granted);
+        if let Some((_, short)) = rooms.lanes.iter().find(|(k, _)| *k == key) {
             return *short;
         }
         let short = if (rooms.found.iter()).any(|(node, _)| !excluded.contains(node)) {
@@ -624,7 +630,7 @@ impl Found {
             let most = (counts.iter()).max_by(|(a, x), (b, y)| x.cmp(y).then(b.cmp(a)));
             Some(most.map_or(Short::Closed, |(short, _)| *short))
         };
-        rooms.lanes.push((lane.clone(), short));
+        rooms.lanes.push((key, short));
         short
     }
 }
@@ -1199,7 +1205,7 @@ fn arbitrate(
                         !fits.is_empty() && fits.iter().all(|(node, _)| excluded.contains(node));
                     blocked(state, id, if ruled_out { LANE_NODES } else { why });
                     if why == NO_FITTING_NODE && !ruled_out {
-                        let lane = (&ticket.identity.lane, &excluded);
+                        let lane = (&ticket.identity.lane, false, &excluded);
                         let short = found.short(hub, state, nodes, &ticket.placement, lane);
                         if let Some(live) = state.tickets.get_mut(id) {
                             live.short = short;
@@ -1251,7 +1257,11 @@ fn arbitrate(
             let Some(job) = state.jobs.get(&id) else {
                 continue;
             };
-            let excluded = job_exclusions(policy, job, nodes);
+            let super::Exclusions {
+                all: excluded,
+                dirs: dir_excluded,
+                granted,
+            } = job_exclusions(policy, ctx.mint, job, nodes);
             let sources = job.spec.as_deref().map(|spec| {
                 let JobSpec::GitlabCi(ci) = spec;
                 ci.sources.clone()
@@ -1366,17 +1376,22 @@ fn arbitrate(
                         let ruled_out = if lane.is_some_and(crate::policy::Lane::selects_nothing) {
                             Some(LANE_EMPTY)
                         } else if fits.is_empty() {
-                            previous.filter(|&p| p == LANE_NODES && !excluded.is_empty())
+                            previous.filter(|&p| {
+                                (p == LANE_NODES || p == DIR_NODES) && !excluded.is_empty()
+                            })
+                        } else if fits.iter().all(|(node, _)| excluded.contains(node)) {
+                            // Did any node with room pass the lane rules but fail the grant check?
+                            let dirs = fits.iter().any(|(node, _)| dir_excluded.contains(node));
+                            Some(if dirs { DIR_NODES } else { LANE_NODES })
                         } else {
-                            (fits.iter().all(|(node, _)| excluded.contains(node)))
-                                .then_some(LANE_NODES)
+                            None
                         };
                         let blocked =
                             ruled_out.or_else(|| (why == PRODUCTION_HEADROOM).then_some(why));
                         let short = blocked
                             .is_none()
                             .then(|| {
-                                let lane = (&lane_id, &excluded);
+                                let lane = (&lane_id, granted, &excluded);
                                 found.short(hub, state, nodes, &row.placement, lane)
                             })
                             .flatten();
@@ -1600,6 +1615,7 @@ mod tests {
             (None, Some(Short::Jobs), Reason::Limit),
             (None, Some(Short::Closed), Reason::NoNode),
             (Some(LANE_NODES), None, Reason::NoNode),
+            (Some(DIR_NODES), None, Reason::NoNode),
             (Some(LANE_EMPTY), None, Reason::NoNode),
             (Some(DELISTED), None, Reason::NoNode),
             (Some(LANE_FULL), None, Reason::Limit),

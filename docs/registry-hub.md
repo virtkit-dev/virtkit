@@ -680,6 +680,18 @@ though within them it can claim protection.
     `ci` with a commit.
 
   Both extensions require a registry advertising `job_claims`.
+- **Directory grants.** The hub config's `[[subject]]` tables grant directories of
+  publication roots (`vk-hub/src/dirs.rs`). A subject matches an enrollment ID and a project
+  ID or path glob, and optionally `ref_type`, `protected`, `refs` and `jobs` (job names may
+  hold spaces). Ref and job name globs require `protected = true`. `{product}` expands once
+  per configured product. `{branch}` preserves the branch name and `{ref_}` replaces `/` with
+  `_`. Both require a relay-confirmed branch, at most one per template, and the grant records
+  the entry it resolved to (`owned`). The grants reach the node in `JobRegistry.dirs`, never
+  among `grants`. A granted job starts only on a node whose current session announces
+  `dir_grants`, with a registry whose current session announces `job_claims` and that has
+  applied a signing key; it waits until one does. A job whose grants can never be issued — its
+  identity does not fit a token, or they take its token past its size limit — fails with a
+  configuration error.
 - **Signing keys.** The hub keeps them under `<data_dir>/token-keys/`, each with a `kid`.
   `vk-hub token-keys rotate` adds a new key and publishes it; with a fleet root pinned, a
   registry accepts the new key only once it has a root certificate

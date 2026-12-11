@@ -305,6 +305,9 @@ pub enum RegistryAccess {
     Issued {
         registry: String,
         grants: Vec<vk_hub_proto::token::Grant>,
+        /// The token's directory grants.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dirs: Vec<vk_hub_proto::token::DirGrant>,
         expires_at: u64,
         /// The token's ID, as audited.
         jti: String,

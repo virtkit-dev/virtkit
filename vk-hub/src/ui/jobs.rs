@@ -1101,6 +1101,7 @@ fn registry_access(
         RegistryAccess::Issued {
             registry: id,
             grants,
+            dirs,
             expires_at,
             jti,
         } => {
@@ -1117,6 +1118,11 @@ fn registry_access(
                     .raw(": <strong>")
                     .text(super::access::rights(g.read, g.write, g.lock))
                     .raw("</strong></li>");
+            }
+            for d in dirs {
+                h.raw("<li>")
+                    .text(crate::dirs::dir_text(d))
+                    .raw(": <strong>Publish</strong></li>");
             }
             h.raw("</ul><details class=\"fold\"><summary>Technical details</summary><p>");
             for (i, g) in grants.iter().enumerate() {

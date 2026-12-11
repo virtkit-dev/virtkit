@@ -4838,13 +4838,51 @@ fn lane_exclusions(
         .collect()
 }
 
-/// Nodes `job` may not go to: those its lane may not use ([`lane_exclusions`]).
+/// Resolve `[[subject]]` grants via [`crate::tokens::MintCtx::job_dirs`].
+/// Jobs without a GitLab instance get none.
+fn job_dirs(
+    mint: &crate::tokens::MintCtx,
+    job: &LiveJob,
+) -> Result<Vec<vk_hub_proto::token::DirGrant>, String> {
+    match (job.row.gitlab.as_deref(), job.spec.as_deref()) {
+        (Some(gitlab), Some(spec)) => mint.job_dirs(gitlab, spec),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Nodes `job` may not go to ([`Exclusions`]).
 fn job_exclusions(
     policy: &crate::policy::Policy,
+    mint: &crate::tokens::MintCtx,
     job: &LiveJob,
     nodes: &[(String, NodeRow)],
-) -> HashSet<String> {
-    lane_exclusions(policy, &job_lane(&job.row), nodes)
+) -> Exclusions {
+    let mut all = lane_exclusions(policy, &job_lane(&job.row), nodes);
+    // A job whose grants can never be issued is left to `place`, which fails it.
+    let granted = job_dirs(mint, job).is_ok_and(|dirs| !dirs.is_empty());
+    let mut dirs = HashSet::new();
+    if granted {
+        dirs.extend(
+            (nodes.iter())
+                .filter(|(id, row)| !all.contains(id) && !mint.takes_dirs(row))
+                .map(|(id, _)| id.clone()),
+        );
+        all.extend(dirs.iter().cloned());
+    }
+    Exclusions { all, dirs, granted }
+}
+
+/// Nodes a job may not go to: those its lane may not use ([`lane_exclusions`]) and, when the
+/// hub's `[[subject]]` tables grant it directories, those that would not get them to it
+/// ([`crate::tokens::MintCtx::takes_dirs`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Exclusions {
+    /// Every node excluded.
+    pub all: HashSet<String>,
+    /// Nodes the lane allows but that cannot deliver the job's directory grants.
+    pub dirs: HashSet<String>,
+    /// Whether it is granted directories: where it may go differs from its lane's other jobs.
+    pub granted: bool,
 }
 
 /// Reservation `id`, if a job may start on it: held by a linked node outside `excluded` that
@@ -4904,8 +4942,17 @@ fn place(
         .scheduling
         .as_ref()
         .map_or(crate::policy::Class::Normal, |i| i.class);
+    let dirs = match job_dirs(mint, job) {
+        Ok(dirs) => dirs,
+        Err(why) => {
+            let message = format!("its directory grants cannot be issued: {why}");
+            let (row, events) =
+                finish(state, id, Some(FailureClass::Configuration), Some(message))?;
+            return Some((id.to_string(), row, events));
+        }
+    };
     let mut tried = job.tried.clone();
-    let excluded = job_exclusions(policy, job, nodes);
+    let excluded = job_exclusions(policy, mint, job, nodes).all;
     tried.extend(excluded.iter().cloned());
     let affinity = hub.dispatch.affinity;
     let clock = crate::now_secs();
@@ -4977,8 +5024,29 @@ fn place(
         }
     };
     let minted = nodes.iter().find(|(n, _)| *n == node).map(|(n, row)| {
-        crate::tokens::for_job(hub, mint, (n, row), id, &spec, mint_key.as_deref())
+        crate::tokens::for_job(hub, mint, (n, row), id, (&spec, &dirs), mint_key.as_deref())
     });
+    // A job granted directories starts only with a token carrying them all.
+    if !dirs.is_empty() {
+        match &minted {
+            Some(Ok(m)) if m.access.dirs == dirs => {}
+            Some(Err(not)) if let Some(why) = &not.too_large => {
+                let message = format!("its directory grants cannot be issued: {why}");
+                let (row, events) =
+                    finish(state, id, Some(FailureClass::Configuration), Some(message))?;
+                return Some((id.to_string(), row, events));
+            }
+            _ => {
+                // The node or registry lost support, or minting failed and logged why.
+                // Try another node or retry this one after a pause.
+                eprintln!(
+                    "vk-hub: job {id}: node {node} cannot get its directory grants to it yet"
+                );
+                state.jobs.get_mut(id)?.tried.insert(node);
+                return None;
+            }
+        }
+    }
     let (registry, events, shown) = match minted {
         Some(Ok(crate::tokens::Minted {
             access,
@@ -4989,7 +5057,7 @@ fn place(
             vec![(index, HUB.to_string(), event)],
             Some(shown),
         ),
-        Some(Err(shown)) => (None, Vec::new(), shown),
+        Some(Err(not)) => (None, Vec::new(), not.shown),
         None => (None, Vec::new(), None),
     };
     let start = HubJobMsg::Start(Box::new(JobStart {
@@ -6673,23 +6741,31 @@ mod tests {
             ("n2".to_string(), NodeRow::default()),
         ];
         assert_eq!(
-            job_exclusions(&policy, &job, &nodes),
+            job_exclusions(&policy, &crate::tokens::MintCtx::default(), &job, &nodes).all,
             HashSet::from(["n2".to_string()])
         );
         job.row.scheduling = None;
-        assert!(job_exclusions(&policy, &job, &nodes).is_empty());
+        assert!(
+            job_exclusions(&policy, &crate::tokens::MintCtx::default(), &job, &nodes)
+                .all
+                .is_empty()
+        );
         policy.lanes[0].pools = vec!["trusted".into()];
         assert_eq!(
-            job_exclusions(&policy, &job, &nodes),
+            job_exclusions(&policy, &crate::tokens::MintCtx::default(), &job, &nodes).all,
             HashSet::from(["n2".to_string()])
         );
         // The default lane selecting nothing leaves every node; a runner lane, none.
         policy.lanes[0].pools = Vec::new();
-        assert!(job_exclusions(&policy, &job, &nodes).is_empty());
+        assert!(
+            job_exclusions(&policy, &crate::tokens::MintCtx::default(), &job, &nodes)
+                .all
+                .is_empty()
+        );
         job.row.scheduling = Some(identity);
         policy.lanes[1].pools = Vec::new();
         assert_eq!(
-            job_exclusions(&policy, &job, &nodes),
+            job_exclusions(&policy, &crate::tokens::MintCtx::default(), &job, &nodes).all,
             HashSet::from(["n1".to_string(), "n2".to_string()])
         );
     }

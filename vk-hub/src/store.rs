@@ -965,6 +965,8 @@ pub struct Db {
     /// `[jobs] require_job_build_cache`: placed jobs go only to nodes announcing
     /// `job_build_cache`.
     require_job_build_cache: bool,
+    /// `[[subject]]`: the directory grants of placed jobs.
+    dir_subjects: std::sync::Arc<Vec<crate::dirs::DirSubject>>,
     /// When a heartbeat's write was last made durable ([`HEARTBEAT_SYNC_SECS`]).
     heartbeat_synced_at: AtomicU64,
     /// When requests past their keep were last swept.
@@ -1061,6 +1063,17 @@ impl Db {
     pub fn with_require_job_build_cache(mut self, on: bool) -> Self {
         self.require_job_build_cache = on;
         self
+    }
+
+    /// Install previously validated directory subjects.
+    pub fn with_dir_subjects(mut self, subjects: Vec<crate::dirs::DirSubject>) -> Self {
+        self.dir_subjects = std::sync::Arc::new(subjects);
+        self
+    }
+
+    /// `[[subject]]`: the directory grants of placed jobs.
+    pub fn dir_subjects(&self) -> std::sync::Arc<Vec<crate::dirs::DirSubject>> {
+        self.dir_subjects.clone()
     }
 
     /// Whether `[jobs] require_job_build_cache` is set: placed jobs go only to nodes caching
@@ -1244,6 +1257,7 @@ impl Db {
             db: Store::new(db),
             egress_rules: false,
             require_job_build_cache: false,
+            dir_subjects: std::sync::Arc::default(),
             heartbeat_synced_at: AtomicU64::new(0),
             requests_swept_at: AtomicU64::new(0),
             oidc_default_role: None,
@@ -1432,6 +1446,15 @@ impl Db {
     pub fn nodes(&self) -> Result<Vec<(String, NodeRow)>> {
         let txn = self.db.begin_read().context("starting a read")?;
         nodes_in(&txn)
+    }
+
+    /// Change node `id`'s row as `change` does, as an earlier session might have left it.
+    #[cfg(test)]
+    pub fn edit_node(&self, id: &str, change: impl FnOnce(&mut NodeRow)) -> Result<()> {
+        self.update_txn(0, id, |row, _| {
+            change(row);
+            Ok(((), Vec::new(), Durability::Immediate))
+        })
     }
 
     /// [`Db::record_node_session`] of no session the hub numbered.

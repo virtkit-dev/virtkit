@@ -19,7 +19,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use vk_hub_proto::dispatch::{JobRegistry, MediaToken};
 use vk_hub_proto::job::JobSpec;
 use vk_hub_proto::token::{
-    CiClaims, Claims, Grant, MAX_LABEL_LEN, MAX_TTL_SECS, SKEW_SECS, TokenKey,
+    CiClaims, Claims, DirGrant, Grant, MAX_DIR_GRANTS, MAX_LABEL_LEN, MAX_TTL_SECS, SKEW_SECS,
+    TokenKey,
 };
 use vk_peer::token::Signer;
 
@@ -309,6 +310,8 @@ pub struct MintCtx {
     /// Each GitLab instance's enrollment ID, by name.
     instance_ids: BTreeMap<String, String>,
     untokened: BTreeMap<String, String>,
+    /// `[[subject]]`: the directory grants of placed jobs.
+    subjects: Arc<Vec<crate::dirs::DirSubject>>,
 }
 
 impl MintCtx {
@@ -334,7 +337,65 @@ impl MintCtx {
             bound: snap.bound,
             instance_ids: snap.instance_ids,
             untokened: snap.untokened,
+            subjects: db.dir_subjects(),
         })
+    }
+
+    /// Resolve `[[subject]]` grants for `spec` using the relay's GitLab instance name.
+    /// Unknown instances get none. `Err` says why a granted job can never get them: its
+    /// identity does not fit a token's claims, or the grants exceed what a token carries.
+    pub fn job_dirs(&self, gitlab: &str, spec: &JobSpec) -> Result<Vec<DirGrant>, String> {
+        let JobSpec::GitlabCi(ci) = spec;
+        let Some(id) = self
+            .instance_ids
+            .get(gitlab)
+            .filter(|_| !self.subjects.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let dirs = crate::dirs::resolve(&self.subjects, &crate::dirs::DirJob::of(id, ci));
+        if dirs.is_empty() {
+            return Ok(dirs);
+        }
+        if !ci_claims(id, ci).is_some_and(|c| c.sha.is_some()) {
+            return Err(
+                "the hub's [[subject]] tables grant it directories, but its pipeline, job, ref \
+                 or commit does not identify it in a token"
+                    .to_string(),
+            );
+        }
+        if dirs.len() > MAX_DIR_GRANTS {
+            return Err(format!(
+                "the hub's [[subject]] tables grant it {} directories, more than the {} a \
+                 token carries",
+                dirs.len(),
+                MAX_DIR_GRANTS
+            ));
+        }
+        Ok(dirs)
+    }
+
+    /// Whether node `row` may run a job granted directories, as its latest session says: it
+    /// takes job tokens and directory grants and lends its guest the job's token, and the
+    /// registry it uses takes a job's claims, also in its latest session, and has a signing
+    /// key it applied, loaded.
+    pub fn takes_dirs(&self, row: &NodeRow) -> bool {
+        let Some(inventory) = row
+            .inventory
+            .as_ref()
+            .filter(|_| row.inventory_session == row.session)
+        else {
+            return false;
+        };
+        inventory.job_tokens
+            && inventory.dir_grants
+            && (inventory.registry.as_deref())
+                .and_then(|url| self.registry_at(url))
+                .is_some_and(|(_, reg, _)| {
+                    reg.takes_job_claims()
+                        && signing_key(&self.keys, reg)
+                            .is_some_and(|k| self.signers.contains_key(&k.public.kid))
+                })
     }
 
     /// The registry bound to `url`, which takes tokens.
@@ -351,23 +412,28 @@ impl MintCtx {
 /// key it applied, and the job's relay (`key`) is still enrolled and its GitLab server
 /// approved; else what the job's record shows of why there is none, nothing on a hub where no
 /// registry takes tokens or is bound to an address, whose jobs are not meant to get any.
-/// Never fails a placement: what cannot be minted is logged and the job goes without.
+/// The token carries `dirs`, the job's directory grants ([`MintCtx::job_dirs`]), when the node
+/// takes them ([`MintCtx::takes_dirs`]). What cannot be minted is logged; the caller decides
+/// whether the job goes without.
 pub fn for_job(
     hub: &Hub,
     ctx: &MintCtx,
     node: (&str, &NodeRow),
     job: &str,
-    spec: &JobSpec,
+    (spec, dirs): (&JobSpec, &[DirGrant]),
     key: Option<&str>,
-) -> Result<Minted, Option<RegistryAccess>> {
+) -> Result<Minted, Box<NotMinted>> {
     if ctx.registries.is_empty() && ctx.untokened.is_empty() {
-        return Err(None);
+        return Err(Box::default());
     }
     let none = |reason, registry: Option<&String>, url: Option<&String>| {
-        Some(RegistryAccess::None {
-            reason,
-            registry: registry.cloned(),
-            url: url.cloned(),
+        Box::new(NotMinted {
+            shown: Some(RegistryAccess::None {
+                reason,
+                registry: registry.cloned(),
+                url: url.cloned(),
+            }),
+            too_large: None,
         })
     };
     let Some(gitlab) = key.and_then(|k| ctx.bound.get(k)) else {
@@ -404,12 +470,14 @@ pub fn for_job(
             .get(gitlab.as_str())
             .filter(|_| row.takes_job_claims())
             .map(String::as_str),
+        dirs: if ctx.takes_dirs(node.1) { dirs } else { &[] },
     };
     match mint_for_job(hub, ctx, &target, (node.0, job), spec) {
         Ok((access, audit, jti)) => {
             let shown = RegistryAccess::Issued {
                 registry: access.registry_id.clone(),
                 grants: access.grants.clone(),
+                dirs: access.dirs.clone(),
                 expires_at: access.expires_at,
                 jti,
             };
@@ -421,10 +489,35 @@ pub fn for_job(
         }
         Err(e) => {
             eprintln!("vk-hub: job {job}: no registry token: {e:#}");
-            Err(none(NoAccess::MintFailed, Some(registry), None))
+            Err(Box::new(NotMinted {
+                too_large: e.downcast_ref::<TooLarge>().map(|t| t.0.clone()),
+                ..*none(NoAccess::MintFailed, Some(registry), None)
+            }))
         }
     }
 }
+
+/// Why a job got no token from [`for_job`].
+#[derive(Debug, Default)]
+pub struct NotMinted {
+    /// What the job's record shows of it; nothing on a hub whose jobs are not meant to get any.
+    pub shown: Option<RegistryAccess>,
+    /// Why the job's directory grants cannot fit a token for the registry: placing it again
+    /// changes nothing.
+    pub too_large: Option<String>,
+}
+
+/// A token whose directory grants take it past [`vk_hub_proto::token::MAX_TOKEN_LEN`].
+#[derive(Debug)]
+struct TooLarge(String);
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TooLarge {}
 
 struct MintTarget<'a> {
     registry: &'a String,
@@ -442,6 +535,8 @@ struct MintTarget<'a> {
     /// The enrollment ID of the job's GitLab instance, when the registry takes a job's claims
     /// ([`vk_hub_proto::registry::Inventory::job_claims`]).
     instance: Option<&'a str>,
+    /// The job's directory grants, when the node takes them and the registry a job's claims.
+    dirs: &'a [DirGrant],
 }
 
 fn mint_for_job(
@@ -460,6 +555,7 @@ fn mint_for_job(
         build_cache,
         media,
         instance,
+        dirs,
     } = *target;
     let Some(signer) = ctx.signers.get(&key.public.kid) else {
         bail!("token-signing key {} is not loaded", key.public.kid);
@@ -486,6 +582,26 @@ fn mint_for_job(
         ci: instance.and_then(|id| ci_claims(id, ci)),
         dirs: Vec::new(),
     };
+    let claims = match (instance, dirs) {
+        (Some(_), dirs) if !dirs.is_empty() && claims.ci.is_some() => {
+            let with = Claims {
+                dirs: dirs.to_vec(),
+                ..claims
+            };
+            if !with.fits() {
+                return Err(TooLarge(format!(
+                    "its {} directory grants and {} other grants take its token for registry \
+                     {registry} past {} bytes",
+                    with.dirs.len(),
+                    with.grants.len(),
+                    vk_hub_proto::token::MAX_TOKEN_LEN
+                ))
+                .into());
+            }
+            with
+        }
+        _ => claims,
+    };
     // Keep media access separate from the job token lent by the guest proxy. The media token
     // reads MEDIA_PREFIX, including files/sha256 and image repositories under sha256.
     // The store holds arbitrary uploads, so the node accepts only operator-approved digests.
@@ -507,8 +623,14 @@ fn mint_for_job(
             })
         })
         .transpose()?;
+    // The job record keeps every directory grant. Put the count before the repository
+    // grants so it survives truncation of the audit line.
+    let dirs = match claims.dirs.len() {
+        0 => String::new(),
+        n => format!(" with {n} directory grants"),
+    };
     let mut event = format!(
-        "issued registry token {} for job {job} on node {node}: {}",
+        "issued registry token {} for job {job} on node {node}{dirs}: {}",
         claims.jti,
         grants_text(&claims.grants)
     );
@@ -900,9 +1022,10 @@ mod tests {
         let bare = NodeRow::default();
         let mut ctx = MintCtx::default();
         let none = |ctx: &MintCtx, key| {
-            for_job(&hub, ctx, ("n", &bare), "j", &spec, key)
+            for_job(&hub, ctx, ("n", &bare), "j", (&spec, &[]), key)
                 .err()
                 .unwrap()
+                .shown
         };
         assert_eq!(none(&ctx, None), None);
         ctx.untokened

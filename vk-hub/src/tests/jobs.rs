@@ -6199,6 +6199,7 @@ async fn a_relay_s_approved_job_gets_a_token_for_its_node_s_registry() {
         Some(RegistryAccess::Issued {
             registry: registry.clone(),
             grants: claims.grants.clone(),
+            dirs: Vec::new(),
             expires_at: claims.exp,
             jti: claims.jti.clone(),
         })
@@ -6496,6 +6497,191 @@ async fn a_job_token_carries_job_claims_only_for_a_registry_taking_them() {
         .record_registry(&registry, write, now_secs())
         .unwrap();
     assert!(token_of(body(8, None, Some(false))).await.ci.is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A job granted directories starts only where its token can carry them all: on a node
+/// lending its guest the job's token, both it and its registry taking directory grants in
+/// their current sessions, the registry with a signing key applied. Ordinary jobs run on the
+/// others meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_granted_directories_waits_for_a_node_taking_them() {
+    let dir = scratch("dirs");
+    let db = Db::open_memory().unwrap();
+    let gl = db.add_gitlab("gl", GITLAB_URL, "u", now_secs()).unwrap().id;
+    let subject: crate::dirs::DirSubject = toml::from_str(&format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "branch"
+        grant = [{{ dir = "alpha:ci/{{ref_}}/" }}]
+        "#
+    ))
+    .unwrap();
+    subject.check().unwrap();
+    let db = Arc::new(db.with_dir_subjects(vec![subject]));
+    let (addr, hub) = serve_hub(db, &dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    approve(&hub, "42:group/project");
+    let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
+    let set_registry = |job_claims: bool| {
+        let inventory = vk_hub_proto::registry::Inventory {
+            hostname: "reg-1".into(),
+            tokens: true,
+            job_claims,
+            ..vk_hub_proto::registry::Inventory::default()
+        };
+        let write = crate::store::RegistryWrite::Inventory(inventory);
+        hub.db
+            .record_registry(&registry, write, now_secs())
+            .unwrap();
+        hub.touch();
+    };
+    let mut node = ready_node(addr, &hub, 16384 * 8).await;
+    let node_id = node.id.clone();
+    let announce = |dir_grants: bool| {
+        let mut inventory = hub.db.node(&node_id).unwrap().unwrap().inventory.unwrap();
+        inventory.registry = Some(super::tokens::REGISTRY_URL.into());
+        inventory.job_tokens = true;
+        inventory.dir_grants = dir_grants;
+        hub.db
+            .record_inventory(&node_id, inventory, true, now_secs())
+            .unwrap();
+        hub.touch();
+    };
+    announce(true);
+    // A registry predating job claims.
+    set_registry(false);
+    let submit = |n: u8, asserted: bool, ref_type: &str| {
+        let mut body = bound_body(n, 42, "group/project", 600);
+        body["spec"]["sources"]["ref"] = json!("feature/x");
+        body["spec"]["sources"]["ref_type"] = json!(ref_type);
+        if asserted {
+            body["spec"]["sources"]["ref_type_unknown"] = json!(false);
+        }
+        let key = key.clone();
+        async move {
+            let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+            assert_eq!(resp.status, 201, "{resp:?}");
+            resp.json::<JobView>().id
+        }
+    };
+    let granted = submit(1, true, "branch").await;
+    node.quiet(Duration::from_millis(1500)).await;
+    assert_eq!(
+        crate::jobs::testing::job_blocked(&hub, &granted),
+        Some("a node taking its directory grants")
+    );
+    // Ordinary jobs run meanwhile: one whose relay asserts no ref kind, and one asserting a
+    // kind no subject selects.
+    for (n, asserted, ref_type) in [(2, false, "branch"), (3, true, "tag")] {
+        let ordinary = submit(n, asserted, ref_type).await;
+        let HubJobMsg::Start(start) = node.job().await else {
+            panic!("expected a start");
+        };
+        assert_eq!(start.job, ordinary);
+        assert!(start.registry.expect("a registry token").dirs.is_empty());
+    }
+    // A registry taking job claims, but awaiting its signing key.
+    let report = vk_hub_proto::registry::Report {
+        applied: Some(0),
+        ..vk_hub_proto::registry::Report::default()
+    };
+    hub.db
+        .record_registry(
+            &registry,
+            crate::store::RegistryWrite::Report(report),
+            now_secs(),
+        )
+        .unwrap();
+    set_registry(true);
+    node.quiet(Duration::from_millis(1000)).await;
+    // A node not lending its guest the job's token.
+    announce(false);
+    super::tokens::apply(&hub, &registry);
+    hub.touch();
+    node.quiet(Duration::from_millis(1000)).await;
+    // A node whose inventory is an earlier session's, which may have run another version.
+    hub.db
+        .edit_node(&node_id, |row| {
+            row.inventory.as_mut().unwrap().dir_grants = true;
+            row.inventory_session = row.session.map(|s| s + 1);
+        })
+        .unwrap();
+    hub.touch();
+    node.quiet(Duration::from_millis(1000)).await;
+    announce(true);
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, granted);
+    let access = start.registry.expect("a registry token");
+    let want = vec![vk_hub_proto::token::DirGrant {
+        dir: "alpha:ci/feature_x/".into(),
+        owned: Some(2),
+        via: None,
+        trust: Vec::new(),
+    }];
+    assert_eq!(access.dirs, want);
+    assert!(access.grants.iter().all(|g| !g.prefix.contains(':')));
+    let keys = (hub.db.registry(&registry).unwrap().unwrap().desired)
+        .unwrap()
+        .token_keys
+        .unwrap();
+    let claims = vk_peer::token::verify(&access.token, &keys, &registry, now_secs()).unwrap();
+    assert_eq!(claims.dirs, want);
+    assert_eq!(claims.ci.unwrap().gitlab, gl);
+    let (row, _) = crate::jobs::detail(&hub, &granted).unwrap().unwrap();
+    let Some(RegistryAccess::Issued { dirs, .. }) = row.registry_access else {
+        panic!("{:?}", row.registry_access);
+    };
+    assert_eq!(dirs, want);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A job whose directory grants cannot be issued fails before it is sent anywhere, saying why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_directory_grants_cannot_be_issued_fails() {
+    let dir = scratch("dirs-fail");
+    let db = Db::open_memory().unwrap();
+    let gl = db.add_gitlab("gl", GITLAB_URL, "u", now_secs()).unwrap().id;
+    let subject: crate::dirs::DirSubject = toml::from_str(&format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        grant = [{{ dir = "alpha:ci/" }}]
+        "#
+    ))
+    .unwrap();
+    let db = Arc::new(db.with_dir_subjects(vec![subject]));
+    let (addr, hub) = serve_hub(db, &dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    approve(&hub, "42:group/project");
+    let mut node = ready_node(addr, &hub, 16384 * 8).await;
+    // No commit to name in its token.
+    let mut body = bound_body(1, 42, "group/project", 600);
+    body["spec"]["sources"]["sha"] = json!("");
+    let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+    assert_eq!(resp.status, 201, "{resp:?}");
+    let id = resp.json::<JobView>().id;
+    wait_until(|| {
+        crate::jobs::detail(&hub, &id)
+            .unwrap()
+            .is_some_and(|(row, _)| row.state == JobState::Finished)
+    })
+    .await;
+    let (row, _) = crate::jobs::detail(&hub, &id).unwrap().unwrap();
+    let result = row.result.unwrap();
+    assert_eq!(result.failure, Some(FailureClass::Configuration));
+    assert!(
+        result
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("directory grants"),
+        "{result:?}"
+    );
+    node.quiet(Duration::from_millis(500)).await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

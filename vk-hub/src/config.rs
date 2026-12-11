@@ -71,6 +71,20 @@
 //! issuer = "https://login.example.com/app/1"
 //! client_id = "vk-hub"
 //! client_secret_file = "/etc/vk-hub/oidc-secret"
+//!
+//! # Placed jobs get no publication grants by default (`crate::dirs`). Grant directories
+//! # in job tokens by enrollment ID (`vk-hub gitlabs list`) and project path glob or ID.
+//! # Optional filters are ref_type, protected, refs and jobs. Globs in refs or jobs
+//! # require protected = true.
+//! [[subject]]
+//! gitlab = "<enrollment ID>"
+//! project = "group/project"
+//! ref_type = "branch"
+//! products = ["alpha", "beta"]
+//! grant = [
+//!   { dir = "{product}:ci/others/{ref_}/" },
+//!   { dir = "alpha:reports/{ref_}/", via = "delegation" },
+//! ]
 //! ```
 //!
 //! Every key is optional. Sessions bind to the TLS 1.3 exporter. Plain HTTP is allowed only
@@ -98,6 +112,21 @@ use serde::Deserialize;
 use tokio_rustls::TlsAcceptor;
 
 use crate::store::MAX_JOB_HISTORY;
+
+/// `[[subject]]` tables, each checked ([`crate::dirs::DirSubject::check`]).
+fn checked_subjects(
+    subjects: Vec<crate::dirs::DirSubject>,
+) -> Result<Vec<crate::dirs::DirSubject>> {
+    if subjects.len() > crate::dirs::MAX_SUBJECTS {
+        bail!("at most {} [[subject]] tables", crate::dirs::MAX_SUBJECTS);
+    }
+    for (i, s) in subjects.iter().enumerate() {
+        if let Err(why) = s.check() {
+            bail!("[[subject]] {}: {why}", i + 1);
+        }
+    }
+    Ok(subjects)
+}
 
 /// Where the hub listens when the config names no address: loopback only, since with no TLS
 /// that is the one place it may serve.
@@ -155,6 +184,8 @@ pub struct HubConfig {
     /// `[nodes] release_keys`: the keys, base64, nodes pin at enrollment to check `vk`
     /// releases against.
     pub node_release_keys: Vec<String>,
+    /// `[[subject]]`: the directory grants of placed jobs, checked.
+    pub dir_subjects: Vec<crate::dirs::DirSubject>,
 }
 
 /// `[update]`, checked.
@@ -220,6 +251,8 @@ struct FileConfig {
     nodes: Option<FileNodes>,
     update: Option<FileUpdate>,
     oidc: Option<FileOidc>,
+    #[serde(default)]
+    subject: Vec<crate::dirs::DirSubject>,
 }
 
 /// `[update]` as written; `deny_unknown_fields` for the same reason.
@@ -487,6 +520,7 @@ impl HubConfig {
                 .unwrap_or(false),
             update,
             node_release_keys,
+            dir_subjects: checked_subjects(f.subject)?,
         })
     }
 
@@ -1004,6 +1038,21 @@ mod tests {
         assert_eq!(max("max_job_token_secs = 604800\n").unwrap(), 604_800);
         assert!(max("max_job_token_secs = 59\n").is_err());
         assert!(max("max_job_token_secs = 604801\n").is_err());
+    }
+
+    #[test]
+    fn subjects_are_checked_at_startup() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let subjects = |extra: &str| {
+            parse(&format!(
+                "data_dir = \"/d\"\n[[subject]]\ngitlab = \"{id}\"\nproject = 42\n{extra}"
+            ))
+            .map(|c| c.dir_subjects.len())
+        };
+        assert_eq!(parse("data_dir = \"/d\"\n").unwrap().dir_subjects.len(), 0);
+        assert_eq!(subjects("grant = [{ dir = \"alpha:ci/\" }]\n").unwrap(), 1);
+        let err = subjects("grant = [{ dir = \"alpha:{branch}/\" }]\n").unwrap_err();
+        assert!(err.to_string().contains("[[subject]] 1"), "{err:#}");
     }
 
     #[test]

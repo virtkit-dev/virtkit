@@ -32,6 +32,7 @@ mod client;
 mod clients;
 mod config;
 mod deploy;
+mod dirs;
 mod egress;
 mod fetch;
 mod fleet_update;
@@ -91,7 +92,7 @@ struct ConfigArg {
     /// ui_tls_key, release_repository, job_lost_after_secs, job_history, kept_failure_output,
     /// kept_output, kept_output_total, image_affinity_max_load, image_affinity_max_extra_load,
     /// max_job_token_secs, [jobs] egress_rules, [jobs] require_job_build_cache,
-    /// [nodes] release_keys, [update], [oidc]
+    /// [nodes] release_keys, [update], [oidc], [[subject]]
     /// [default: built-in defaults]
     #[arg(long, value_name = "FILE", global = true)]
     config: Option<PathBuf>,
@@ -2647,7 +2648,8 @@ async fn serve(mut cfg: HubConfig) -> Result<()> {
     }
     db = db
         .with_egress_rules(cfg.egress_rules)
-        .with_require_job_build_cache(cfg.require_job_build_cache);
+        .with_require_job_build_cache(cfg.require_job_build_cache)
+        .with_dir_subjects(cfg.dir_subjects.clone());
     // [jobs] egress_rules turned on or off while the hub was stopped holds from its start.
     if cfg.egress_rules {
         let rules = egress::rules::Rules {

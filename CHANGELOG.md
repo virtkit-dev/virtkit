@@ -8,6 +8,10 @@ All notable changes to virtkit will be documented in this file.
 
 - **`vk-hub gitlabs list` shows each GitLab instance's enrollment ID.** Re-enrolling under the
   same name or URL assigns a fresh ID.
+- **The hub's `[[subject]]` tables configure publication grants.** Operators can grant them by
+  instance and project, filter by ref kind, protection, ref or job name, and choose paths by
+  product or branch. Granted jobs require a compatible node and registry. Publication is not
+  yet available.
 
 ## [0.135.0] - 2026-12-16
 
