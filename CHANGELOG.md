@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows builds stop before booting a nearly empty disk if WinPE powers off.**
+  Check `--edition` and `--drivers`. If the serial console shows no report of a
+  missing install medium, also check `--product-key`.
+
 ## [0.131.2] - 2026-12-11
 
 ### Fixed

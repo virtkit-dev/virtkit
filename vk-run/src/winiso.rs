@@ -1007,9 +1007,7 @@ fn install(
         if started.elapsed() > INSTALL_TIMEOUT {
             bail!("the Windows install did not finish within {INSTALL_TIMEOUT:?}");
         }
-        let written = std::fs::metadata(disk)
-            .map(|m| m.blocks() * 512)
-            .with_context(|| format!("reading the size of {}", disk.display()))?;
+        let written = disk_written(disk)?;
         if setup_stalled(written, started.elapsed()) {
             bail!(
                 "Windows Setup wrote under {} MiB to the disk in {}: it waits at a prompt, \
@@ -1030,7 +1028,21 @@ fn install(
     let console = std::fs::read(work.join(crate::run::CONSOLE_LOG)).unwrap_or_default();
     if setup_failed(&console) {
         bail!(
-            "WinPE found no Windows install medium; see {}",
+            "WinPE found no Windows install medium, which it reads through virtio-win's \
+             storage driver: check that --edition names the ISO's Windows (without one, vk \
+             takes it for Windows Server 2025) and that --drivers carries drivers it accepts; \
+             see {}",
+            work.join(crate::run::CONSOLE_LOG).display()
+        );
+    }
+    // WinPE can power off before its failure report reaches the console.
+    // Checking disk usage also catches Setup exiting early.
+    if !setup_started(disk_written(disk)?) {
+        bail!(
+            "WinPE powered off with under {} MiB written to the disk: it found no install \
+             medium or Setup could not go on; check --edition (without one, vk takes the ISO \
+             for Windows Server 2025), --product-key and --drivers; see {}",
+            SETUP_STARTED_BYTES >> 20,
             work.join(crate::run::CONSOLE_LOG).display()
         );
     }
@@ -1041,8 +1053,20 @@ fn install(
     Ok(())
 }
 
+/// Host bytes allocated to the sparse qcow2 disk, including install data and qcow2 metadata.
+fn disk_written(disk: &Path) -> Result<u64> {
+    std::fs::metadata(disk)
+        .map(|m| m.blocks() * 512)
+        .with_context(|| format!("reading the allocated size of {}", disk.display()))
+}
+
+/// Whether the disk allocation indicates that Setup has started.
+fn setup_started(written: u64) -> bool {
+    written >= SETUP_STARTED_BYTES
+}
+
 fn setup_stalled(written: u64, elapsed: Duration) -> bool {
-    written < SETUP_STARTED_BYTES && elapsed > SETUP_STALL
+    !setup_started(written) && elapsed > SETUP_STALL
 }
 
 /// Whether the install's serial console says WinPE found no install medium (`winiso/setup.cmd`).
@@ -1600,6 +1624,13 @@ mod tests {
         assert!(setup_stalled(0, late));
         assert!(!setup_stalled(SETUP_STARTED_BYTES, late));
         assert!(!setup_stalled(0, SETUP_STALL));
+    }
+
+    #[test]
+    fn setup_starts_once_the_disk_reaches_the_threshold() {
+        assert!(!setup_started(0));
+        assert!(!setup_started(SETUP_STARTED_BYTES - 1));
+        assert!(setup_started(SETUP_STARTED_BYTES));
     }
 
     #[test]
