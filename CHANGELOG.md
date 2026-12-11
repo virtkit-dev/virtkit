@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.131.2] - 2026-12-11
+
 ### Fixed
 
 - **Hub charts keep the selected point when live updates also refresh navigation counts.**
@@ -6627,7 +6629,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.131.1...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.131.2...HEAD
+[0.131.2]: https://github.com/virtkit-dev/virtkit/compare/v0.131.1...v0.131.2
 [0.131.1]: https://github.com/virtkit-dev/virtkit/compare/v0.131.0...v0.131.1
 [0.131.0]: https://github.com/virtkit-dev/virtkit/compare/v0.130.0...v0.131.0
 [0.130.0]: https://github.com/virtkit-dev/virtkit/compare/v0.129.1...v0.130.0
