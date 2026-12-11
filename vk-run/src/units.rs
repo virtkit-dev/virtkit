@@ -496,6 +496,14 @@ fn image_boot_tokens(
     frag
 }
 
+/// An explicit service path overrides the run's kernel. Image kernels are selected later.
+fn unit_kernel<'a>(source: &'a crate::run::KernelSource, pinned: &'a Path) -> &'a Path {
+    match source {
+        crate::run::KernelSource::Path(path) => path,
+        crate::run::KernelSource::Default | crate::run::KernelSource::Image => pinned,
+    }
+}
+
 /// Boot one unit in `dir` (its runtime state: overlay, sockets, console, boot
 /// initramfs — distinct from where the image lives): a throwaway CoW overlay over
 /// its clean ext4, booted through the agent initramfs which also carries the unit's
@@ -520,6 +528,14 @@ pub fn boot_unit(
             "service {}: x-virtkit `init: entrypoint` needs an ENTRYPOINT or CMD — its image \
              declares neither, and no compose `entrypoint:`/`command:` supplies one",
             svc.name
+        );
+    }
+    let kernel = unit_kernel(&svc.kernel, kernel);
+    if matches!(svc.kernel, crate::run::KernelSource::Path(_)) && !kernel.is_file() {
+        bail!(
+            "service {}: x-virtkit kernel file not found at {}",
+            svc.name,
+            kernel.display()
         );
     }
     // Every start, restarts included: the tap may have gone or been taken since the last.
@@ -550,9 +566,9 @@ pub fn boot_unit(
 
     // The init/kernel axes are a uniform per-unit property (from the unit's compose
     // `x-virtkit` marker), applied identically here for a sibling and in the primary
-    // path (`run::build_and_boot`). A non-default axis boots via the preinit
-    // initramfs — the image's own init needs the agent-as-/init handoff, and a
-    // modular image kernel needs its boot drivers before the root pivot.
+    // path (`run::build_and_boot`). Preinit runs the agent as /init to hand off to
+    // the image's init or load a modular image kernel's boot drivers before the root
+    // pivot. An explicit kernel file follows the same boot path as vk's kernel.
     let image_boot = svc.init.is_image() || svc.kernel == crate::run::KernelSource::Image;
     // Both initramfs images carry the agent and the unit's config. An image kernel
     // and its boot modules come from the clean ext4 that backs a fresh overlay.
@@ -926,6 +942,17 @@ mod tests {
         );
         assert!(!tokens.contains("VIRTKIT_KERNEL"), "{tokens}");
         assert!(tokens.ends_with(" ro"), "{tokens}");
+    }
+
+    #[test]
+    fn a_unit_boots_its_own_kernel_file() {
+        use crate::run::KernelSource;
+        let pinned = Path::new("/vk/vmlinux");
+        let own = KernelSource::Path("/k/vmlinux".into());
+        assert_eq!(unit_kernel(&own, pinned), Path::new("/k/vmlinux"));
+        for source in [KernelSource::Default, KernelSource::Image] {
+            assert_eq!(unit_kernel(&source, pinned), pinned);
+        }
     }
 
     #[test]

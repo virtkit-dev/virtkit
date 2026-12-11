@@ -8,6 +8,7 @@
 # is refused before boot.
 #
 # A compose service on its image's kernel writes the kernel release to a shared volume.
+# A service's missing kernel file is refused.
 #
 # Run:  VK=./dist/vk tests/image-kernel-pick-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent, KVM, and network to pull Debian's and
@@ -81,4 +82,14 @@ timeout -k 30 900 "$VK" run -q --compose "$work/compose.yml" -v "$work:/out" \
 got=$(cat "$work/svc" 2>/dev/null || true)
 [ "$got" = "$want" ] || { echo "FAIL: the kernel: image service ran nothing (got \"$got\")"; exit 1; }
 echo "ok: a kernel: image compose service runs its command on $got"
+
+# A service boots on its own kernel file, so a missing one is refused.
+sed "s|kernel: image|kernel: $work/missing-vmlinux|" "$work/compose.yml" >"$work/path.yml"
+if out=$(timeout -k 30 900 "$VK" run -q --compose "$work/path.yml" \
+  docker.io/library/alpine:3.21 -- true 2>&1); then
+  echo "FAIL: a service with a missing kernel file booted"
+  exit 1
+fi
+grep -q "kernel file not found" <<<"$out" || { echo "$out"; echo "FAIL: no missing-kernel error"; exit 1; }
+echo "ok: a service's missing kernel file is refused"
 echo "PASS: image kernels boot as expected"

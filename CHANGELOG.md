@@ -12,6 +12,8 @@ All notable changes to virtkit will be documented in this file.
 ### Fixed
 
 - **A compose service with `x-virtkit: { kernel: image }` now runs its command.**
+- **A compose service with `x-virtkit: { kernel: <path> }` now boots that kernel file.**
+  Previously, only the primary honored the path. Other services used the run's kernel.
 
 ## [0.130.0] - 2026-12-11
 
