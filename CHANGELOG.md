@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Windows Server 2012 and 2012 R2 guests.** To install either release from Microsoft's ISO
+  with `FROM winiso:`, specify `--edition` and use virtio-win 0.1.208. The build flags
+  test-signed drivers from 0.1.217 and later and reports Windows Server 2008 R2 editions
+  as unsupported.
+
 ### Fixed
 
 - **Windows builds stop before booting a nearly empty disk if WinPE powers off.**

@@ -5,7 +5,8 @@
 //! The install medium is a GPT disk whose FAT32 partition holds the ISO's files (built in a Linux
 //! helper VM by `winiso/media.sh`: 7z, wimlib, mtools); WinPE loads viostor from `boot.wim`, sees
 //! the virtio disks and runs Setup on `winiso/autounattend.xml`. The first logon installs
-//! virtio-win and qemu-ga and powers off. A settle boot then waits out the servicing Windows does
+//! virtio-win and qemu-ga, then powers off. On Server 2012 and 2012 R2 it installs only
+//! qemu-ga because WinPE supplies all five drivers. A settle boot waits out Windows servicing
 //! on its first boots, gives the Administrator a random password and turns autologon off.
 //!
 //! Everything is cached under the cache dir by content: the medium by the ISOs and the answer
@@ -35,10 +36,28 @@ pub const SCHEME: &str = "winiso:";
 
 const ANSWER_TEMPLATE: &str = include_str!("winiso/autounattend.xml");
 const SETUP_CMD: &str = include_str!("winiso/setup.cmd");
-/// The installers the first logon runs, from `C:\vk`.
+/// The installers Setup copies to `C:\vk` for the first logon.
 const VIRTIO_WIN_MSI: &str = "virtio-win-gt-x64.msi";
 const QEMU_GA_MSI: &str = "qemu-ga-x86_64.msi";
+/// On Server 2012 and 2012 R2, Setup installs these drivers from WinPE alongside the disk,
+/// network and serial drivers. They lack Microsoft's signature, so running virtio-win's
+/// installer at first logon would stall at a publisher trust prompt. Setup still copies it
+/// to `C:\vk`. Newer Windows run it at first logon.
+const WINPE_EXTRA_DRIVERS: [&str; 2] = ["viorng", "pvpanic"];
+
+/// For Server 2012 and 2012 R2, `winiso/media.sh` looks for the test certificate's
+/// organization ("virtio-win") in driver catalogs. Since 0.1.217 these drivers are
+/// test-signed. Windows rejects them outside test mode, leaving WinPE without a disk.
+/// 0.1.208 is the last known working release. Newer Windows get Microsoft-signed drivers.
+const SIGNATURE_CHECK: &str = r#"for catalog in "$T/drv"/*/*.cat; do
+  [ -f "$catalog" ] || { echo "vk-media: no driver catalog in the drivers ISO's $DRIVERDIR drivers" >&2; exit 1; }
+  if grep -aq virtio-win "$catalog"; then
+    echo "vk-media: the drivers ISO's $DRIVERDIR drivers are test-signed, which Windows refuses: use virtio-win 0.1.208" >&2; exit 1
+  fi
+done
+"#;
 const WINPESHL: &str = include_str!("winiso/winpeshl.ini");
+/// [`Source::media_sh`] replaces the `@OLDER_WINDOWS@` line.
 const MEDIA_SH: &str = include_str!("winiso/media.sh");
 const HELPER_DOCKERFILE: &str = include_str!("winiso/Dockerfile");
 
@@ -280,15 +299,21 @@ pub fn flag<'a>(flags: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 /// The Windows editions vk knows, as an `--edition` name contains them, and virtio-win's
-/// directory for each.
-const EDITIONS: [(&str, &str); 6] = [
+/// directory for each. The first match wins: "server 2012 r2" comes before "server 2012".
+const EDITIONS: [(&str, &str); 9] = [
     ("server 2025", "2k25"),
     ("server 2022", "2k22"),
     ("server 2019", "2k19"),
     ("server 2016", "2k16"),
+    ("server 2012 r2", "2k12R2"),
+    ("server 2012", "2k12"),
+    ("server 2008 r2", "2k8R2"),
     ("windows 11", "w11"),
     ("windows 10", "w10"),
 ];
+
+/// The editions [`EDITIONS`] recognizes that vk does not install yet, by driver directory.
+const UNSUPPORTED: [(&str, &str); 1] = [("2k8R2", "Windows Server 2008 R2")];
 
 /// Publish the finished entry `tmp` as `dir`. When a concurrent build published the same key
 /// first, theirs stays and `tmp` goes: the key names the content, so either will do.
@@ -359,13 +384,17 @@ impl Source {
             format!("FROM {image}: --drivers=<virtio-win.iso>@sha256:<hex> is required")
         })?;
         let edition = flag(flags, "edition").filter(|e| !e.is_empty());
-        if let Some(edition) = edition
-            && edition_dir(edition).is_none()
-        {
-            bail!(
-                "FROM {image}: --edition={edition:?} names no Windows vk knows (expected a name \
-                 such as \"Windows Server 2025 Standard\": Server 2016 to 2025, Windows 10 or 11)"
-            );
+        if let Some(edition) = edition {
+            let Some(dir) = edition_dir(edition) else {
+                bail!(
+                    "FROM {image}: --edition={edition:?} names no Windows vk knows (expected a \
+                     name such as \"Windows Server 2025 Standard\": Server 2012 to 2025, \
+                     Windows 10 or 11)"
+                );
+            };
+            if let Some((_, windows)) = UNSUPPORTED.iter().find(|(d, _)| *d == dir) {
+                bail!("FROM {image}: --edition={edition:?}: vk does not install {windows} yet");
+            }
         }
         let product_key = flag(flags, "product-key");
         if let Some(key) = product_key
@@ -400,8 +429,8 @@ impl Source {
                 self.driver_dir(),
                 &self.answer_file(),
                 &self.setup_cmd(),
-                WINPESHL,
-                MEDIA_SH,
+                &self.winpeshl(),
+                &self.media_sh(),
                 HELPER_DOCKERFILE,
             ]
             .join("\0")
@@ -412,6 +441,43 @@ impl Source {
     /// Whether this is a Windows 10 or 11 client edition.
     fn is_client(&self) -> bool {
         matches!(self.driver_dir(), "w11" | "w10")
+    }
+
+    /// Whether this is Windows Server 2012 or 2012 R2.
+    fn before_2016(&self) -> bool {
+        matches!(self.driver_dir(), "2k12" | "2k12R2")
+    }
+
+    /// For Server 2012 and 2012 R2, the media script adds [`WINPE_EXTRA_DRIVERS`] to WinPE
+    /// and runs [`SIGNATURE_CHECK`]. For newer Windows, remove only the placeholder line
+    /// to preserve the media keys (`newer_windows_keep_their_install_keys`).
+    fn media_sh(&self) -> String {
+        if !self.before_2016() {
+            return MEDIA_SH.replace("@OLDER_WINDOWS@\n", "");
+        }
+        let dirs = WINPE_EXTRA_DRIVERS
+            .map(|d| format!("\"{d}/$DRIVERDIR/amd64\""))
+            .join(" ");
+        let names = WINPE_EXTRA_DRIVERS.join(" ");
+        let step = format!(
+            r#"(cd "$T/vw" && 7z x -y "/in/drivers/$DRIVERS" {dirs} >/dev/null)
+for d in {names}; do
+  [ -d "$T/vw/$d/$DRIVERDIR/amd64" ] || {{ echo "vk-media: no $d/$DRIVERDIR in the drivers ISO" >&2; exit 1; }}
+  mkdir -p "$T/drv/$d" && cp "$T/vw/$d/$DRIVERDIR/amd64/"* "$T/drv/$d/"
+done
+{SIGNATURE_CHECK}"#
+        );
+        MEDIA_SH.replace("@OLDER_WINDOWS@\n", &step)
+    }
+
+    /// Server 2012's WinPE passes only the first argument word to `cmd.exe`. Join `/c`
+    /// and the script path for 2012 and 2012 R2. Newer WinPE uses `winpeshl.ini` unchanged.
+    fn winpeshl(&self) -> String {
+        if self.before_2016() {
+            WINPESHL.replace(", /c X:", ", /cX:")
+        } else {
+            WINPESHL.to_string()
+        }
     }
 
     /// WinPE's script for this install. Windows 11 Setup refuses a machine without TPM 2.0 and
@@ -457,7 +523,14 @@ impl Source {
         let product_key = self.product_key.as_deref().map_or(String::new(), |key| {
             format!("<ProductKey><Key>{key}</Key><WillShowUI>OnError</WillShowUI></ProductKey>")
         });
-        ANSWER_TEMPLATE
+        // On Server 2012 and 2012 R2, Setup installs all drivers from WinPE. Only qemu-ga
+        // needs an installer at first logon.
+        let (template, first) = if self.before_2016() {
+            (older_windows_answer(), QEMU_GA_MSI)
+        } else {
+            (ANSWER_TEMPLATE.to_string(), first)
+        };
+        template
             .replace("@FIRST_MSI@", first)
             .replace("@SECOND_MSI@", second)
             .replace("@QEMU_GA_MSI@", QEMU_GA_MSI)
@@ -466,6 +539,28 @@ impl Source {
             .replace("@INSTALL_PASSWORD@", INSTALL_PASSWORD)
             .replace("@PRODUCT_KEY@", &product_key)
     }
+}
+
+/// For Server 2012 and 2012 R2, add [`WINPE_EXTRA_DRIVERS`] to the WinPE paths and
+/// leave only one installer for first logon.
+fn older_windows_answer() -> String {
+    // The template ends with vioserial at key 3. Extra paths start at 4.
+    const LAST_PATH: &str = "<Path>X:\\vk\\drivers\\vioserial</Path></PathAndCredentials>\n";
+    let extra: String = WINPE_EXTRA_DRIVERS
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let key = i + 4;
+            format!(
+                "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"{key}\"><Path>X:\\vk\\drivers\\{d}</Path></PathAndCredentials>\n"
+            )
+        })
+        .collect();
+    ANSWER_TEMPLATE
+        .replace(LAST_PATH, &format!("{LAST_PATH}{extra}"))
+        .split_inclusive('\n')
+        .filter(|line| !line.contains("@SECOND_MSI@"))
+        .collect()
 }
 
 /// Whether `key` has a Windows product key's shape: `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX`.
@@ -911,6 +1006,8 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
     source.drivers.verify(cache)?;
     let answer = source.answer_file();
     let setup_cmd = source.setup_cmd();
+    let media_sh = source.media_sh();
+    let winpeshl = source.winpeshl();
     let out = scratch_beside(&dir)?;
     // The answer file and boot.wim contain any supplied product key: restrict access to the
     // owner, as for `base.json`.
@@ -921,10 +1018,10 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
     std::fs::create_dir_all(&assets)?;
     for (name, body) in [
         ("Dockerfile", HELPER_DOCKERFILE),
-        ("media.sh", MEDIA_SH),
+        ("media.sh", media_sh.as_str()),
         ("autounattend.xml", answer.as_str()),
         ("setup.cmd", setup_cmd.as_str()),
-        ("winpeshl.ini", WINPESHL),
+        ("winpeshl.ini", winpeshl.as_str()),
     ] {
         std::fs::write(assets.join(name), body)?;
     }
@@ -1566,7 +1663,7 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.to_string().contains("--edition given twice"), "{err}");
-        let err = of(&[drivers.clone(), edition("Windows Server 2012 R2")]).unwrap_err();
+        let err = of(&[drivers.clone(), edition("Windows Server 2003")]).unwrap_err();
         assert!(
             err.to_string().contains("names no Windows vk knows"),
             "{err}"
@@ -1607,14 +1704,197 @@ mod tests {
         );
     }
 
-    /// The media script parses as POSIX sh, the helper VM's shell.
+    fn source(edition: Option<&str>, product_key: Option<&str>) -> Source {
+        let pinned =
+            |name: &str| Pinned::parse(&format!("{name}@sha256:{DIGEST}"), Path::new("/")).unwrap();
+        Source {
+            iso: pinned("a.iso"),
+            drivers: pinned("b.iso"),
+            edition: edition.map(str::to_string),
+            product_key: product_key.map(str::to_string),
+        }
+    }
+
+    /// The media script parses as POSIX sh, the helper VM's shell, with and without the
+    /// signature check.
     #[test]
     fn the_media_script_parses() {
-        let status = std::process::Command::new("sh")
-            .args(["-n", "-c", MEDIA_SH])
-            .status()
+        for edition in [None, Some("Windows Server 2012 SERVERSTANDARD")] {
+            let script = source(edition, None).media_sh();
+            assert!(!script.contains("@OLDER_WINDOWS@"));
+            let status = std::process::Command::new("sh")
+                .args(["-n", "-c", &script])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    /// A Red Hat catalog marker passes. The check fails on a virtio-win test marker or no catalogs.
+    #[test]
+    fn test_signed_drivers_are_refused() {
+        let t = crate::testtmp::Scratch::dir(format!(
+            "vk-winiso-signature-{}-{}",
+            std::process::id(),
+            crate::scratch::random_nonce().unwrap()
+        ));
+        let cat = t.join("drv/viostor/viostor.cat");
+        std::fs::create_dir_all(cat.parent().unwrap()).unwrap();
+        let check = |body: &[u8]| {
+            std::fs::write(&cat, body).unwrap();
+            let out = std::process::Command::new("sh")
+                .args(["-eu", "-c", SIGNATURE_CHECK])
+                .env("T", &*t)
+                .env("DRIVERDIR", "2k12")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        assert_eq!(
+            check(b"0\x82\x01\x0cRed Hat, Inc.\x00"),
+            (true, String::new())
+        );
+        let (ok, err) = check(b"0\x82\x01\x0cvirtio-win1\x0c0\nDev\x00");
+        assert!(!ok && err.contains("2k12 drivers are test-signed"), "{err}");
+        std::fs::remove_file(&cat).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-eu", "-c", SIGNATURE_CHECK])
+            .env("T", &*t)
+            .env("DRIVERDIR", "2k12")
+            .output()
             .unwrap();
-        assert!(status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("no driver catalog in the drivers ISO's 2k12"),
+            "{err}"
+        );
+    }
+
+    /// Pin media keys for the default, Server 2025, Windows 11 and Server 2016, plus a base
+    /// key. A new media key invalidates the corresponding install. A new base key alone
+    /// lets vk settle the cached install again.
+    #[test]
+    fn newer_windows_keep_their_install_keys() {
+        for (edition, key, media) in [
+            (
+                None,
+                None,
+                "38f9dcc9c78ef4c889d754d219443cd155c5033778f23b18735a9798232ce32a",
+            ),
+            (
+                Some("Windows Server 2025 Standard Evaluation"),
+                None,
+                "52c1d84a3228a4840ebb948bf3ced0e1cd6af62b709a3d4866e68c70262ca8c4",
+            ),
+            (
+                Some("Windows 11 Enterprise Evaluation"),
+                None,
+                "5c9de8346b5629a077c5d3c94c1cde37547e3126424594a9ef1a4afd1c5e81f5",
+            ),
+            (
+                Some("Windows Server 2016 Datacenter"),
+                Some("AAAAA-BBBBB-CCCCC-DDDDD-EEEEE"),
+                "fc87bf42f539d35202c0c0b30d64910d5b608ab36e37aca7fbd209f0b58451fd",
+            ),
+        ] {
+            assert_eq!(source(edition, key).media_key(), media, "{edition:?}");
+        }
+        assert_eq!(
+            keys("x", 0).1,
+            "24e9d68614379b79f15d25c68d4c3ee4ec27be0dd34c9c57a652c3ca680ade8c"
+        );
+    }
+
+    /// Server 2012 and 2012 R2 need their own drivers, the test signature check and a
+    /// one-word WinPE argument. Newer Windows keep the original media script and shell.
+    #[test]
+    fn server_2012_gets_its_drivers_and_a_winpe_shell_it_runs() {
+        for (edition, dir) in [
+            ("Windows Server 2012 SERVERSTANDARD", "2k12"),
+            ("Windows Server 2012 R2 SERVERDATACENTER", "2k12R2"),
+        ] {
+            let src = source(Some(edition), None);
+            assert_eq!(src.driver_dir(), dir);
+            assert!(src.before_2016() && !src.is_client());
+            let media = src.media_sh();
+            assert!(media.contains(SIGNATURE_CHECK));
+            assert!(
+                media.contains(r#"mkdir -p "$T/drv/$d""#)
+                    && media.contains("for d in viorng pvpanic;")
+            );
+            let answer = src.answer_file();
+            assert!(!answer.contains('@'), "every placeholder filled");
+            assert!(!answer.contains(VIRTIO_WIN_MSI));
+            assert!(answer.contains(&format!(
+                "<Order>1</Order><CommandLine>msiexec /i C:\\vk\\{QEMU_GA_MSI} /qn /norestart"
+            )));
+            assert_eq!(answer.matches("<CommandLine>msiexec ").count(), 1);
+            for (i, d) in ["viostor", "NetKVM", "vioserial", "viorng", "pvpanic"]
+                .iter()
+                .enumerate()
+            {
+                let key = i + 1;
+                assert!(
+                    answer.contains(&format!(
+                        "wcm:keyValue=\"{key}\"><Path>X:\\vk\\drivers\\{d}</Path>"
+                    )),
+                    "{d}"
+                );
+            }
+            assert!(src.winpeshl().contains("cmd.exe, /cX:\\vk\\setup.cmd\r\n"));
+            assert_eq!(src.setup_cmd(), SETUP_CMD.replace("@LABCONFIG@\r\n", ""));
+        }
+        for edition in [
+            None,
+            Some("Windows Server 2016 Standard"),
+            Some("Windows 11 Pro"),
+        ] {
+            let src = source(edition, None);
+            assert!(!src.before_2016());
+            assert_eq!(src.media_sh(), MEDIA_SH.replace("@OLDER_WINDOWS@\n", ""));
+            assert_eq!(src.winpeshl(), WINPESHL);
+        }
+    }
+
+    /// Server 2012 and 2012 R2 use distinct driver directories. vk recognizes but refuses
+    /// Server 2008 R2 and rejects unknown editions separately.
+    #[test]
+    fn editions_name_their_windows() {
+        assert_eq!(
+            edition_dir("Windows Server 2012 R2 SERVERSTANDARD"),
+            Some("2k12R2")
+        );
+        assert_eq!(
+            edition_dir("windows server 2012 serverdatacenter"),
+            Some("2k12")
+        );
+        assert_eq!(
+            edition_dir("Windows Server 2008 R2 SERVERENTERPRISE"),
+            Some("2k8R2")
+        );
+        assert_eq!(edition_dir("Windows Server 2003 Enterprise"), None);
+        let stage = |edition: &str| {
+            Source::of_stage(
+                &format!("winiso:ws.iso@sha256:{DIGEST}"),
+                &[
+                    ("edition".to_string(), edition.to_string()),
+                    ("drivers".to_string(), format!("vw.iso@sha256:{DIGEST}")),
+                ],
+                Path::new("/"),
+            )
+        };
+        assert!(stage("Windows Server 2012 SERVERSTANDARD").is_ok());
+        let err = stage("Windows Server 2008 R2 SERVERSTANDARD").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("vk does not install Windows Server 2008 R2 yet"),
+            "{err}"
+        );
+        let err = stage("Windows Server 2003 Enterprise").unwrap_err();
+        assert!(err.to_string().contains("Server 2012 to 2025"), "{err}");
     }
 
     #[test]

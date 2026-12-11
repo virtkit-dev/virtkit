@@ -104,6 +104,35 @@ running 10 seconds later. All targets of `vk stop` share one timeout (210 second
 default). If vk crashes, a surviving VM requests a VMM quit 11 minutes after the power
 button. A backup alarm ends the VM if the shutdown thread stalls.
 
+## Windows before Server 2016
+
+`--edition` selects both the image and its virtio-win drivers. Use the image name including
+the Windows release, such as `Windows Server 2012 R2 SERVERSTANDARD`. Microsoft's 2012
+and 2012 R2 evaluation ISOs omit "Evaluation" from their image names. Without `--edition`,
+vk selects the first image and assumes Server 2025 drivers, so older installs can fail.
+If the drivers ISO lacks `2k25`, the media build fails first. If WinPE cannot find the
+install medium, vk points to `--edition`.
+
+For Windows Server 2012 and 2012 R2, set `--drivers` to virtio-win 0.1.208, the last
+release known to work. Versions 0.1.217 and later use a test certificate for the `2k12`
+and `2k12R2` drivers. Windows rejects it outside test mode, so WinPE sees no disk.
+If vk finds the certificate's organization (`virtio-win`) in the driver catalogs while
+building the medium, it rejects the ISO and recommends 0.1.208.
+
+Red Hat signs these drivers in 0.1.208. They lack Microsoft's signature, so installing
+them on a running system prompts for publisher trust. Setup installs them silently from
+WinPE, including the random number generator and pvpanic drivers. The first logon skips
+virtio-win's installer and installs only qemu-ga, which runs on Windows 8 and Server 2012.
+
+Server 2012's WinPE passes only the first word of the arguments in `winpeshl.ini`.
+On both releases, vk passes `/c` and the script path to `cmd.exe` as one argument.
+The settle step, `RUN`, `COPY`, `ENV` and tap address setup work unchanged on
+PowerShell 3 (2012) and 4 (2012 R2).
+
+vk recognizes Windows Server 2008 R2 (`2k8R2`) but cannot install it yet. The settle
+step, `vk exec` and tap address setup rely on PowerShell 3 and modules introduced in
+Windows 8 and Server 2012 that 2008 R2 lacks.
+
 ## Sharing builds between hosts
 
 With a build cache registry server (`[build] cache_registry`, or `--cache-registry`), a Windows
@@ -179,6 +208,10 @@ the build ends: on a CI host it stops booting once its layers are reclaimed.
 - `tests/windows-rdp-e2e.sh`: a full Remote Desktop session into a standalone server.
 - `tests/windows-ci-e2e.sh`: a CI job's Windows service built from a Dockerfile, with ISOs
   from `REGISTRY` or a local build cache registry filled from `ISO_DIR`.
+- `tests/windows-legacy-e2e.sh` builds Windows Server 2012 (`WINDOWS=2012r2` for 2012 R2)
+  with `ENV`, `WORKDIR`, `COPY` and `RUN`, boots it and tests `vk exec` and `vk cp`.
+  It skips the test if `ISO_DIR` lacks either the Windows ISO or the drivers ISO
+  (`virtio-win-0.1.208.iso` by default, overridable with `DRIVERS`).
 - `tests/int1-e2e.sh`: a guest's `int1` traps once, with the VMM stepping over it; says
   whether the host has the nested-SVM fault without it.
 - `tests/release-e2e.sh` runs the Windows tests when `ISO_DIR` names where the ISOs are, and

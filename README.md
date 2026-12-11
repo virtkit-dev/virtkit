@@ -916,7 +916,10 @@ vk build -f Dockerfile --out ./web-out    # a bundle: vm.json, disks, admin-pass
 ```
 
 - The ISOs are local files pinned by digest; `--drivers` is virtio-win's ISO (drivers and
-  qemu-ga). Without `--edition` the ISO's first image installs. For Windows 11, `--edition`
+  qemu-ga). `--edition` selects the image and drivers. Without it, Setup uses the ISO's
+  first image. For Windows Server 2012 and 2012 R2, specify `--edition` and use the
+  recommended virtio-win 0.1.208
+  ([details](docs/windows.md#windows-before-server-2016)). For Windows 11, `--edition`
   must name a Windows 11 edition: otherwise it installs as a server would and Setup stops at
   its TPM check. Retail and volume media install too: Setup runs in the medium's own language,
   an `install.esd` is converted, and `--product-key=<key>` gives Setup the key such media ask

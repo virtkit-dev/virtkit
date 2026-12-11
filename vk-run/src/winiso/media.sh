@@ -37,6 +37,7 @@ for d in viostor NetKVM vioserial; do
   [ -d "$T/vw/$d/$DRIVERDIR/amd64" ] || { echo "vk-media: no $d/$DRIVERDIR in the drivers ISO" >&2; exit 1; }
   mkdir -p "$T/drv/$d" && cp "$T/vw/$d/$DRIVERDIR/amd64/"* "$T/drv/$d/"
 done
+@OLDER_WINDOWS@
 mkdir -p "$T/iso/sources/\$OEM\$/\$1/vk"
 cp "$T/vw/virtio-win-gt-x64.msi" "$T/vw/guest-agent/qemu-ga-x86_64.msi" "$T/iso/sources/\$OEM\$/\$1/vk/"
 echo "vk-media: boot.wim"
