@@ -83,13 +83,14 @@ got=$(cat "$work/svc" 2>/dev/null || true)
 [ "$got" = "$want" ] || { echo "FAIL: the kernel: image service ran nothing (got \"$got\")"; exit 1; }
 echo "ok: a kernel: image compose service runs its command on $got"
 
-# A service boots on its own kernel file, so a missing one is refused.
-sed "s|kernel: image|kernel: $work/missing-vmlinux|" "$work/compose.yml" >"$work/path.yml"
+# A missing relative kernel path must be reported from the compose file's directory.
+sed "s|kernel: image|kernel: missing-vmlinux|" "$work/compose.yml" >"$work/path.yml"
 if out=$(timeout -k 30 900 "$VK" run -q --compose "$work/path.yml" \
   docker.io/library/alpine:3.21 -- true 2>&1); then
   echo "FAIL: a service with a missing kernel file booted"
   exit 1
 fi
-grep -q "kernel file not found" <<<"$out" || { echo "$out"; echo "FAIL: no missing-kernel error"; exit 1; }
+grep -qF "kernel file not found at $work/missing-vmlinux" <<<"$out" \
+  || { echo "$out"; echo "FAIL: no missing-kernel error beside the compose file"; exit 1; }
 echo "ok: a service's missing kernel file is refused"
 echo "PASS: image kernels boot as expected"

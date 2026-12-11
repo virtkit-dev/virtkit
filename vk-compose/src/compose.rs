@@ -1321,7 +1321,7 @@ fn map_service(
         match svc.x_virtkit {
             Some(x) => (
                 x.init()?,
-                x.kernel()?,
+                x.kernel(base)?,
                 x.cpus()?,
                 x.mem()?,
                 x.reclaim()?,
@@ -2545,12 +2545,21 @@ impl XVirtkit {
     }
 
     /// `kernel: default|image|<path>` → [`crate::fullvm::KernelSource`] (absent =
-    /// Default; a non-keyword string is a kernel file path).
-    fn kernel(&self) -> Result<crate::fullvm::KernelSource> {
+    /// Default). Relative paths resolve from the compose file's directory, like host
+    /// volume paths. Paths starting with `~` are rejected.
+    fn kernel(&self, base: &Path) -> Result<crate::fullvm::KernelSource> {
         Ok(match self.kernel.as_deref() {
             None => crate::fullvm::KernelSource::Default,
+            Some(s) if s.starts_with('~') => {
+                bail!("x-virtkit.kernel {s:?}: ~ expansion is not supported (use a path)")
+            }
             // Infallible parser: "default"/"image" map to those variants, else a Path.
-            Some(s) => crate::fullvm::KernelSource::parse(s).unwrap(),
+            Some(s) => match crate::fullvm::KernelSource::parse(s).unwrap() {
+                crate::fullvm::KernelSource::Path(path) => {
+                    crate::fullvm::KernelSource::Path(base.join(path))
+                }
+                source => source,
+            },
         })
     }
 
@@ -4594,6 +4603,14 @@ mod tests {
         let u = one("services:\n  s:\n    image: x\n    x-virtkit: { kernel: /boot/vmlinux }\n");
         assert_eq!(u.init, InitSource::Default);
         assert_eq!(u.kernel, KernelSource::Path("/boot/vmlinux".into()));
+        let u = one("services:\n  s:\n    image: x\n    x-virtkit: { kernel: k/vmlinux }\n");
+        assert_eq!(u.kernel, KernelSource::Path("/base/k/vmlinux".into()));
+        let err = parse(
+            "services:\n  s:\n    image: x\n    x-virtkit: { kernel: ~/vmlinux }\n",
+            Path::new("/base"),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("~ expansion"), "{err:#}");
         // entrypoint: PID 1 is the image's ENTRYPOINT, which may exec the real init
         let u = one("services:\n  s:\n    image: x\n    x-virtkit: { init: entrypoint }\n");
         assert_eq!(u.init, InitSource::Entrypoint);

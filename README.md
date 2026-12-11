@@ -345,9 +345,10 @@ services:
 `--service-cpus NAME=N` and `--service-mem NAME=SIZE` override those values for one run.
 `init` chooses PID 1 — `default` (the vk agent), `image` (the image's own `/sbin/init`) or
 `entrypoint` (its ENTRYPOINT+CMD) — and `kernel` the kernel: `default` (the pinned guest
-kernel), `image` (the image's own kernel and modules) or a kernel file path. Together they
-boot a systemd or otherwise self-booting image as a service. With `init: image`, `init_argv`
-gives the init's argv, e.g. `[/lib/systemd/systemd, --log-level=info]` (`vk run --init-argv`
+kernel), `image` (the image's own kernel and modules) or a kernel file path. Relative paths
+resolve from the compose file's directory. Together they boot a systemd or otherwise self-booting
+image as a service. With `init: image`, `init_argv` gives the init's argv, e.g.
+`[/lib/systemd/systemd, --log-level=info]` (`vk run --init-argv`
 for the primary); the default is `/sbin/init` with no arguments. `root: ro` (`vk run --root ro`)
 hands that init a read-only `/`, as a real boot does, so what it does first cannot write it —
 e.g. systemd's first-boot unit presets. `/` stays read-only until the image remounts it: for
