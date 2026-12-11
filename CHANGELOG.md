@@ -13,6 +13,10 @@ All notable changes to virtkit will be documented in this file.
 
 ### Added
 
+- **Choose a kernel from an image with several installed.**
+  Use `vk run --kernel-path /boot/vmlinuz-<release>` to boot it with modules from
+  `/lib/modules/<release>`. Compose services, including those on the GitLab executor,
+  accept `x-virtkit: { kernel: { path: ... } }`.
 - **Hub chart legends show the mean, highest peak or lowest low over the displayed range.**
   Reference lines and series without measurements omit this statistic.
 

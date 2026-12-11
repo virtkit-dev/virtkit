@@ -200,7 +200,8 @@ job's plain GitLab `image:` is read the same way):
   otherwise: nesting reaches host KVM, so it is the runner's decision rather than
   a job's, the same way the executor never hands a job the guest PMU.
   The executor rejects `x-virtkit: { kernel: <path> }` because the path names a file
-  on the node. A Linux service can boot its image's kernel with `kernel: image`.
+  on the node. For a Linux service, `kernel: image` boots the service image's default kernel.
+  Use `kernel: { path: /boot/vmlinuz-<release> }` to select another kernel in that image.
   With `x-virtkit: { persist_root: true }`, a service keeps its root under `.virtkit/`
   beside the compose file (see the README's *Volumes and persistent state*). The
   root survives service restarts within the job. The next job cleans the checkout.

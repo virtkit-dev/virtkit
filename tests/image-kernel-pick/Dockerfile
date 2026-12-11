@@ -24,3 +24,11 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
        linux-image-virtual=4.15.0.213.196 \
     && rm -rf /var/lib/apt/lists/*
+
+# Two bootable kernels: Ubuntu 18.04's, which its links name, and Debian's beside it.
+# Debian links /vmlinuz, not /boot/vmlinuz, so copying /boot leaves Ubuntu's links alone.
+FROM bionic AS pair
+COPY --from=kernel /boot/ /boot/
+COPY --from=kernel /lib/modules/ /lib/modules/
+RUN readlink /vmlinuz | grep -q 4.15 \
+    && { ! test -e /boot/vmlinuz || readlink /boot/vmlinuz | grep -q 4.15; }

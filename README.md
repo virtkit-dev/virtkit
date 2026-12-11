@@ -177,8 +177,9 @@ vk run --net --allow-name debian.org debian:12 -- apt-get update
 
 For images intended to boot as full machines, `--kernel image --init image` loads the
 image's `/boot/vmlinuz`, modules, and init system. `--init entrypoint` instead runs the
-image's ENTRYPOINT and CMD as PID 1. A kernel supplied with `--kernel <path>` is also
-supported.
+image's ENTRYPOINT and CMD as PID 1. To choose among installed kernels, use
+`--kernel-path /boot/vmlinuz-<release>`. This implies `--kernel image` and loads modules
+from `/lib/modules/<release>`. Use `--kernel <path>` for a host kernel.
 
 `--nested` exposes KVM to the guest so it can run microVMs of its own. The host must have
 KVM nesting enabled (`kvm_intel.nested=1` or `kvm_amd.nested=1`), which the flag checks
@@ -346,8 +347,11 @@ services:
 `init` chooses PID 1 — `default` (the vk agent), `image` (the image's own `/sbin/init`) or
 `entrypoint` (its ENTRYPOINT+CMD) — and `kernel` the kernel: `default` (the pinned guest
 kernel), `image` (the image's own kernel and modules) or a kernel file path. Relative paths
-resolve from the compose file's directory. Together they boot a systemd or otherwise self-booting
-image as a service. With `init: image`, `init_argv` gives the init's argv, e.g.
+resolve from the compose file's directory. `kernel: { path: /boot/vmlinuz-<release> }` boots
+that kernel with modules from `/lib/modules/<release>` in the service image. GitLab accepts
+image paths and rejects host paths. `kernel: {}` means `kernel: image`. Set `kernel: image`
+and `init: image` to boot a systemd or other self-booting service image. With `init: image`,
+`init_argv` gives the init's argv, e.g.
 `[/lib/systemd/systemd, --log-level=info]` (`vk run --init-argv`
 for the primary); the default is `/sbin/init` with no arguments. `root: ro` (`vk run --root ro`)
 hands that init a read-only `/`, as a real boot does, so what it does first cannot write it —

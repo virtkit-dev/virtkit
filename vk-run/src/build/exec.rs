@@ -1714,7 +1714,7 @@ impl MicroVm {
                 &work.join("vmlinuz"),
                 &work.join("initramfs.cpio"),
                 None,
-                &crate::run::KernelSource::Image,
+                &crate::run::KernelSource::IMAGE,
                 &self.kernel,
                 &[],
             )

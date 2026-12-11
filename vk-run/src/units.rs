@@ -44,8 +44,8 @@ pub struct Provisioned {
     /// handoff. Uniform with the primary path.
     pub init: crate::run::InitSource,
     /// Which kernel this unit boots on (its compose `x-virtkit.kernel`): the pinned
-    /// kernel (`Default`), the image's own kernel + modules (`Image`), or an explicit
-    /// file (`Path`). Uniform with the primary path.
+    /// kernel (`Default`), a kernel in the image + that release's modules (`Image`), or an
+    /// explicit file (`Path`). Uniform with the primary path.
     pub kernel: crate::run::KernelSource,
     /// How `/` is mounted when `init: image` hands PID 1 over (its compose `x-virtkit.root`).
     /// Uniform with the primary path.
@@ -485,7 +485,7 @@ fn image_boot_tokens(
     root: crate::run::RootMode,
 ) -> String {
     let mut frag = String::new();
-    if *kernel == crate::run::KernelSource::Image {
+    if kernel.is_image() {
         frag.push_str(" VIRTKIT_KERNEL=image");
     }
     if !init.is_image() {
@@ -500,7 +500,7 @@ fn image_boot_tokens(
 fn unit_kernel<'a>(source: &'a crate::run::KernelSource, pinned: &'a Path) -> &'a Path {
     match source {
         crate::run::KernelSource::Path(path) => path,
-        crate::run::KernelSource::Default | crate::run::KernelSource::Image => pinned,
+        crate::run::KernelSource::Default | crate::run::KernelSource::Image(_) => pinned,
     }
 }
 
@@ -569,7 +569,7 @@ pub fn boot_unit(
     // path (`run::build_and_boot`). Preinit runs the agent as /init to hand off to
     // the image's init or load a modular image kernel's boot drivers before the root
     // pivot. An explicit kernel file follows the same boot path as vk's kernel.
-    let image_boot = svc.init.is_image() || svc.kernel == crate::run::KernelSource::Image;
+    let image_boot = svc.init.is_image() || svc.kernel.is_image();
     // Both initramfs images carry the agent and the unit's config. An image kernel
     // and its boot modules come from the clean ext4 that backs a fresh overlay.
     let cpio = dir.join("initramfs.cpio");
@@ -919,7 +919,7 @@ mod tests {
     fn image_boot_tokens_run_the_entrypoint_only_when_the_agent_keeps_pid_1() {
         use crate::fullvm::InitSource;
         use crate::run::{KernelSource, RootMode};
-        let tokens = image_boot_tokens(&KernelSource::Image, InitSource::Default, RootMode::Rw);
+        let tokens = image_boot_tokens(&KernelSource::IMAGE, InitSource::Default, RootMode::Rw);
         assert!(
             tokens.contains("VIRTKIT_MODE=service VIRTKIT_SERVE=1"),
             "{tokens}"
@@ -927,7 +927,7 @@ mod tests {
         assert!(tokens.contains("VIRTKIT_KERNEL=image"), "{tokens}");
         // The image's own init or entrypoint takes PID 1 instead.
         for init in [InitSource::Image, InitSource::Entrypoint] {
-            for kernel in [KernelSource::Image, KernelSource::Default] {
+            for kernel in [KernelSource::IMAGE, KernelSource::Default] {
                 let tokens = image_boot_tokens(&kernel, init, RootMode::Rw);
                 assert!(!tokens.contains("VIRTKIT_MODE"), "{tokens}");
                 assert!(!tokens.contains("VIRTKIT_SERVE"), "{tokens}");
@@ -950,7 +950,7 @@ mod tests {
         let pinned = Path::new("/vk/vmlinux");
         let own = KernelSource::Path("/k/vmlinux".into());
         assert_eq!(unit_kernel(&own, pinned), Path::new("/k/vmlinux"));
-        for source in [KernelSource::Default, KernelSource::Image] {
+        for source in [KernelSource::Default, KernelSource::IMAGE] {
             assert_eq!(unit_kernel(&source, pinned), pinned);
         }
     }

@@ -83,8 +83,9 @@ pub struct Unit {
     /// the image's own ENTRYPOINT+CMD.
     pub init: crate::fullvm::InitSource,
     /// Which kernel this unit's guest boots on (compose `x-virtkit.kernel`), applied
-    /// identically primary or sibling. `Default` = the pinned kernel; `Image` = the
-    /// image's own kernel + modules; `Path` = an explicit kernel file.
+    /// identically primary or sibling. `Default` = the pinned kernel; `Image` = a kernel in
+    /// the image (its default, or the file `path` names) + that release's modules; `Path` =
+    /// an explicit kernel file.
     pub kernel: crate::fullvm::KernelSource,
     /// This unit's guest vCPU count (compose `x-virtkit.cpus`), applied identically
     /// primary or sibling; `None` = the consumer's default.
@@ -2436,13 +2437,13 @@ struct ComposeService {
     x_virtkit: Option<XVirtkit>,
 }
 
-/// The `x-virtkit` per-service marker: the init/kernel axes as compose strings,
-/// parsed into [`crate::fullvm::InitSource`] / [`crate::fullvm::KernelSource`], plus the
-/// guest sizing (`cpus`/`mem`), idle page-cache trimming (`reclaim`), the DAX window its
-/// shares get (`dax`), nested virtualization (`nested`), NIC count (`nics`) and root
-/// persistence (`persist_root`), a host tap for eth0 (`tap`), and the argv `init: image` hands
-/// PID 1 to (`init_argv`), after what it runs first (`prepare`), on a root mounted as `root`
-/// says. An absent subkey defaults to
+/// Per-service `x-virtkit` settings. The init string selects a [`crate::fullvm::InitSource`].
+/// The kernel string or `{path}` map selects a [`crate::fullvm::KernelSource`].
+/// `cpus` and `mem` size the guest. `reclaim` trims idle page cache, `dax` sizes the shares'
+/// DAX window, `nested` enables nested virtualization, `nics` sets the NIC count, and `tap`
+/// attaches eth0 to a host tap. `persist_root` keeps the root across starts. With `init: image`,
+/// the guest runs `prepare`, applies the `root` mount mode, then executes `init_argv` as PID 1.
+/// Missing settings default to
 /// `Default`/unset/off/rw.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2450,7 +2451,7 @@ struct XVirtkit {
     #[serde(default)]
     init: Option<String>,
     #[serde(default)]
-    kernel: Option<String>,
+    kernel: Option<XKernel>,
     /// scalar, not u32: a `${VAR}` reference interpolates into a YAML string
     #[serde(default)]
     cpus: Option<Scalar>,
@@ -2500,6 +2501,38 @@ struct XTap {
     dns: Vec<String>,
 }
 
+/// `x-virtkit.kernel` accepts `default`, `image`, a host path, or a `{path}` map.
+/// Dispatch by shape so an unknown map key gets its own error. An untagged enum
+/// would report only that no variant matched.
+enum XKernel {
+    Name(String),
+    Image(XKernelImage),
+}
+
+/// A map names a kernel file in the service image. An empty map selects its default
+/// kernel, as `kernel: image` does.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XKernelImage {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for XKernel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::String(s) => Ok(XKernel::Name(s)),
+            // A derived struct would also take a list, as its fields in order.
+            map @ serde_json::Value::Object(_) => XKernelImage::deserialize(map)
+                .map(XKernel::Image)
+                .map_err(serde::de::Error::custom),
+            other => Err(serde::de::Error::custom(format!(
+                "kernel wants `default`, `image`, a path or a `{{path}}` map, got {other}"
+            ))),
+        }
+    }
+}
+
 impl XVirtkit {
     /// `init: default|image|entrypoint` → [`crate::fullvm::InitSource`] (absent = Default).
     fn init(&self) -> Result<crate::fullvm::InitSource> {
@@ -2544,17 +2577,23 @@ impl XVirtkit {
         }
     }
 
-    /// `kernel: default|image|<path>` → [`crate::fullvm::KernelSource`] (absent =
-    /// Default). Relative paths resolve from the compose file's directory, like host
-    /// volume paths. Paths starting with `~` are rejected.
+    /// `kernel: default|image|<path>|{path: <path in the image>}` →
+    /// [`crate::fullvm::KernelSource`] (absent = Default). Relative host paths resolve from
+    /// the compose file's directory, like host volume paths. Paths starting with `~` are
+    /// rejected; a path in the image must be absolute.
     fn kernel(&self, base: &Path) -> Result<crate::fullvm::KernelSource> {
-        Ok(match self.kernel.as_deref() {
+        Ok(match &self.kernel {
             None => crate::fullvm::KernelSource::Default,
-            Some(s) if s.starts_with('~') => {
+            Some(XKernel::Image(XKernelImage { path })) => match path {
+                None => crate::fullvm::KernelSource::IMAGE,
+                Some(path) => crate::fullvm::KernelSource::image_file(path)
+                    .context("x-virtkit.kernel.path")?,
+            },
+            Some(XKernel::Name(s)) if s.starts_with('~') => {
                 bail!("x-virtkit.kernel {s:?}: ~ expansion is not supported (use a path)")
             }
             // Infallible parser: "default"/"image" map to those variants, else a Path.
-            Some(s) => match crate::fullvm::KernelSource::parse(s).unwrap() {
+            Some(XKernel::Name(s)) => match crate::fullvm::KernelSource::parse(s).unwrap() {
                 crate::fullvm::KernelSource::Path(path) => {
                     crate::fullvm::KernelSource::Path(base.join(path))
                 }
@@ -4594,7 +4633,7 @@ mod tests {
         let u =
             one("services:\n  s:\n    image: x\n    x-virtkit: { init: image, kernel: image }\n");
         assert_eq!(u.init, InitSource::Image);
-        assert_eq!(u.kernel, KernelSource::Image);
+        assert_eq!(u.kernel, KernelSource::IMAGE);
         // partial: only init
         let u = one("services:\n  s:\n    image: x\n    x-virtkit: { init: image }\n");
         assert_eq!(u.init, InitSource::Image);
@@ -4611,6 +4650,29 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("~ expansion"), "{err:#}");
+        // a map names a kernel in the image: its file, or the image's default
+        let u = one("services:\n  s:\n    image: x\n    x-virtkit: \
+             { kernel: { path: /boot/vmlinuz-6.1 } }\n");
+        assert_eq!(
+            u.kernel,
+            KernelSource::image_file("/boot/vmlinuz-6.1").unwrap()
+        );
+        let u = one("services:\n  s:\n    image: x\n    x-virtkit: { kernel: {} }\n");
+        assert_eq!(u.kernel, KernelSource::IMAGE);
+        for (map, want) in [
+            (
+                "{ path: boot/vmlinuz }",
+                "x-virtkit.kernel.path: \"boot/vmlinuz\": a kernel path in the image must be \
+                 absolute",
+            ),
+            ("{ file: /boot/vmlinuz }", "unknown field `file`"),
+            ("[/boot/vmlinuz]", "kernel wants"),
+        ] {
+            let yaml =
+                format!("services:\n  s:\n    image: x\n    x-virtkit: {{ kernel: {map} }}\n");
+            let err = format!("{:#}", parse(&yaml, Path::new("/base")).unwrap_err());
+            assert!(err.contains(want), "{map}: {err}");
+        }
         // entrypoint: PID 1 is the image's ENTRYPOINT, which may exec the real init
         let u = one("services:\n  s:\n    image: x\n    x-virtkit: { init: entrypoint }\n");
         assert_eq!(u.init, InitSource::Entrypoint);
@@ -5030,7 +5092,7 @@ mod tests {
         let app = by_name("app");
         assert_eq!(app.hostname, "appliance");
         assert_eq!(app.init, crate::fullvm::InitSource::Image);
-        assert_eq!(app.kernel, crate::fullvm::KernelSource::Image);
+        assert_eq!(app.kernel, crate::fullvm::KernelSource::IMAGE);
         assert_eq!((app.cpus, app.nics), (Some(4), 2));
         assert_eq!(
             app.persist_root_backing.as_deref(),

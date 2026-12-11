@@ -107,24 +107,51 @@ impl RootMode {
 }
 
 /// Which kernel the guest boots on. `Default` = virtkit's pinned/embedded kernel
-/// (virtio + ext4 built in); `Image` = the image's own `/boot/vmlinuz` + its modules,
-/// extracted host-side; `Path` = an explicit vmlinux/bzImage file.
+/// (virtio + ext4 built in); `Image` = a kernel in the image + its modules, extracted
+/// host-side; `Path` = an explicit vmlinux/bzImage file on the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelSource {
     Default,
-    Image,
+    Image(ImageKernelRef),
     Path(PathBuf),
 }
 
+/// Which kernel in the image [`KernelSource::Image`] boots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageKernelRef {
+    /// The kernel file, its release naming the modules directory; `None` picks the image's
+    /// default kernel.
+    pub path: Option<String>,
+}
+
 impl KernelSource {
+    /// The image's default kernel.
+    pub const IMAGE: KernelSource = KernelSource::Image(ImageKernelRef { path: None });
+
     /// clap `value_parser`: the literal `default`/`image` map to those variants,
     /// anything else is a path to a kernel file.
     pub fn parse(s: &str) -> std::result::Result<Self, std::convert::Infallible> {
         Ok(match s {
             "default" => KernelSource::Default,
-            "image" => KernelSource::Image,
+            "image" => KernelSource::IMAGE,
             other => KernelSource::Path(PathBuf::from(other)),
         })
+    }
+
+    /// The image's kernel file at `path`, which must be absolute.
+    pub fn image_file(path: &str) -> Result<Self> {
+        if !path.starts_with('/') {
+            bail!("{path:?}: a kernel path in the image must be absolute");
+        }
+        Ok(KernelSource::Image(ImageKernelRef {
+            path: Some(path.to_string()),
+        }))
+    }
+
+    /// Whether the guest boots a kernel from an image (not the pinned one or a host file),
+    /// whose modules the preinit initramfs loads.
+    pub fn is_image(&self) -> bool {
+        matches!(self, KernelSource::Image(_))
     }
 }
 
@@ -182,7 +209,7 @@ pub fn root_image_fstype(path: &Path) -> Result<&'static str> {
 
 /// Only `--kernel image` supports a btrfs root.
 pub fn check_root_kernel(path: &Path, fstype: &str, kernel: &KernelSource) -> Result<()> {
-    if fstype == "btrfs" && *kernel != KernelSource::Image {
+    if fstype == "btrfs" && !kernel.is_image() {
         bail!(
             "--root-image {}: a btrfs root needs --kernel image, whose btrfs module vk loads",
             path.display()
@@ -234,10 +261,10 @@ pub fn lacks_virtiofs(release: &str) -> String {
 /// write; `agent` is the vk-agent binary path.
 ///
 /// The kernel depends on `kernel_source`: with [`KernelSource::Image`] the image's
-/// own kernel is extracted to `kernel_out` and its boot-critical modules ride the
-/// initramfs; with [`KernelSource::Default`] or [`KernelSource::Path`] the boot runs
-/// on `pinned_kernel` (the caller's resolved pinned/explicit kernel, virtio + ext4
-/// built in) and no modules are gathered.
+/// kernel (its default, or the file it names) is extracted to `kernel_out` and its
+/// boot-critical modules ride the initramfs; with [`KernelSource::Default`] or
+/// [`KernelSource::Path`] the boot runs on `pinned_kernel` (the caller's resolved
+/// pinned/explicit kernel, virtio + ext4 built in) and no modules are gathered.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
     ext4: &Path,
@@ -256,8 +283,11 @@ pub fn prepare(
     let mut load_order_abs: Vec<String> = Vec::new();
     // vk's own kernel has virtio-fs built in.
     let mut no_virtiofs = None;
-    let (kernel, ver) = if *kernel_source == KernelSource::Image {
-        let picked = image_kernel(&reader)?;
+    let (kernel, ver) = if let KernelSource::Image(image) = kernel_source {
+        let picked = match &image.path {
+            Some(path) => named_image_kernel(&reader, path)?,
+            None => image_kernel(&reader)?,
+        };
         let ver = picked.release;
         // The image's kernel, reduced to a bare ELF vmlinux — libkrun's most reliable
         // load path. A distro `vmlinuz` is a bzImage whose payload is a compressed
@@ -497,6 +527,78 @@ fn image_kernel(reader: &Ext4Reader) -> Result<ImageKernel> {
             .collect())
     };
     pick_kernel(&releases, candidates, &linked, boot_files)
+}
+
+/// Match the file at `path` by inode after following symlinks. Each release can claim
+/// `/boot/vmlinuz-<release>`, `/lib/modules/<release>/vmlinuz`, or, on Arch,
+/// `/boot/vmlinuz-<pkgbase>`. Reject ambiguous matches.
+/// A sole release with no regular file at any of those paths pairs with any named
+/// regular file. [`pick_kernel`] requires a sole `/boot/vmlinuz-*` for its fallback.
+fn named_image_kernel(reader: &Ext4Reader, path: &str) -> Result<ImageKernel> {
+    let wanted = match reader.lookup_followed(path) {
+        Ok(Some(ino)) => ino,
+        Ok(None) => bail!("kernel {path}: not found in the image"),
+        Err(e) => return Err(e.context(format!("kernel {path}"))),
+    };
+    if reader
+        .inode_type(wanted)
+        .with_context(|| format!("kernel {path}"))?
+        != FileType::Regular
+    {
+        bail!("kernel {path}: not a regular file");
+    }
+    let all: Vec<String> = reader
+        .list_dir("/lib/modules")
+        .with_context(|| format!("kernel {path}: listing /lib/modules"))?
+        .into_iter()
+        .filter(|(_, ft)| *ft == FileType::Dir)
+        .map(|(name, _)| name)
+        .collect();
+    let candidates = |release: &str| {
+        let mut paths = vec![
+            format!("/boot/vmlinuz-{release}"),
+            format!("/lib/modules/{release}/vmlinuz"),
+        ];
+        // Arch's mkinitcpio copies the kernel to /boot/vmlinuz-<pkgbase>. Use the pkgbase
+        // from the release's modules directory to match the copy by its own inode.
+        if let Ok(pkgbase) = reader.read_file(&format!("/lib/modules/{release}/pkgbase"), 256)
+            && let Ok(pkgbase) = std::str::from_utf8(&pkgbase)
+            && let pkgbase = pkgbase.trim()
+            && !pkgbase.is_empty()
+            && !pkgbase.contains('/')
+        {
+            paths.push(format!("/boot/vmlinuz-{pkgbase}"));
+        }
+        paths
+    };
+    let mut releases: Vec<&String> = Vec::new();
+    for release in &all {
+        // An unresolvable candidate is not this file.
+        let same = candidates(release).iter().any(
+            |candidate| matches!(reader.lookup_followed(candidate), Ok(Some(ino)) if ino == wanted),
+        );
+        if same {
+            releases.push(release);
+        }
+    }
+    if let ([], [release]) = (releases.as_slice(), all.as_slice())
+        && !candidates(release)
+            .iter()
+            .any(|candidate| is_regular_file(reader, candidate))
+    {
+        releases.push(release);
+    }
+    match <[&String; 1]>::try_from(releases) {
+        Ok([release]) => Ok(ImageKernel {
+            release: release.clone(),
+            path: path.to_string(),
+        }),
+        Err(releases) if releases.is_empty() => bail!(
+            "kernel {path}: no /lib/modules/<release> has it as /boot/vmlinuz-<release> or \
+             /lib/modules/<release>/vmlinuz, so its modules cannot be found"
+        ),
+        Err(releases) => bail!("kernel {path}: several releases {releases:?} claim it"),
+    }
 }
 
 /// Follow symlinks to a regular file. Optional probes treat lookup errors as absent,
@@ -1087,7 +1189,7 @@ mod tests {
                 &kernel,
                 &dir.join(format!("{name}.cpio")),
                 None,
-                &KernelSource::Image,
+                &KernelSource::IMAGE,
                 &agent,
                 &[],
             )
@@ -1307,6 +1409,154 @@ mod tests {
     }
 
     #[test]
+    fn a_named_image_kernel_brings_its_own_release() {
+        let dir = vk_testtmp::Scratch::dir("named-kernels");
+        let root = dir.join("root");
+        for f in [
+            "boot/vmlinuz-6.1.0-old",
+            "boot/vmlinuz-6.12.0-new",
+            "boot/vmlinuz-6.9.0-gone",
+            "lib/modules/6.1.0-old/modules.dep",
+            "lib/modules/6.12.0-new/modules.dep",
+            "lib/modules/6.6.0-rh/vmlinuz",
+        ] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, f).unwrap();
+        }
+        std::os::unix::fs::symlink("vmlinuz-6.1.0-old", root.join("boot/vmlinuz")).unwrap();
+        std::os::unix::fs::symlink("loop", root.join("boot/loop")).unwrap();
+        let out = dir.join("root.ext4");
+        vk_disk::ext4::build_from_dir(&root, &out).unwrap();
+        let reader = Ext4Reader::open(&out).unwrap();
+        // The newer release, the one the default link does not name.
+        assert_eq!(
+            named_image_kernel(&reader, "/boot/vmlinuz-6.12.0-new").unwrap(),
+            kernel("6.12.0-new", "/boot/vmlinuz-6.12.0-new")
+        );
+        // A link takes the release of the file it reaches.
+        assert_eq!(
+            named_image_kernel(&reader, "/boot/vmlinuz").unwrap(),
+            kernel("6.1.0-old", "/boot/vmlinuz")
+        );
+        assert_eq!(
+            named_image_kernel(&reader, "/lib/modules/6.6.0-rh/vmlinuz").unwrap(),
+            kernel("6.6.0-rh", "/lib/modules/6.6.0-rh/vmlinuz")
+        );
+        let err = |path: &str| format!("{:#}", named_image_kernel(&reader, path).unwrap_err());
+        assert_eq!(
+            err("/boot/vmlinuz-7"),
+            "kernel /boot/vmlinuz-7: not found in the image"
+        );
+        assert_eq!(err("/boot"), "kernel /boot: not a regular file");
+        assert!(err("/boot/loop").starts_with("kernel /boot/loop: "));
+        assert_eq!(
+            err("/boot/vmlinuz-6.9.0-gone"),
+            "kernel /boot/vmlinuz-6.9.0-gone: no /lib/modules/<release> has it as \
+             /boot/vmlinuz-<release> or /lib/modules/<release>/vmlinuz, so its modules cannot \
+             be found"
+        );
+        // One file under two releases' names leaves its modules ambiguous.
+        std::os::unix::fs::symlink("vmlinuz-6.12.0-new", root.join("boot/vmlinuz-6.13.0-dup"))
+            .unwrap();
+        std::fs::create_dir_all(root.join("lib/modules/6.13.0-dup")).unwrap();
+        let dup = dir.join("dup.ext4");
+        vk_disk::ext4::build_from_dir(&root, &dup).unwrap();
+        let err_dup =
+            named_image_kernel(&Ext4Reader::open(&dup).unwrap(), "/boot/vmlinuz-6.12.0-new")
+                .unwrap_err();
+        assert_eq!(
+            format!("{err_dup:#}"),
+            "kernel /boot/vmlinuz-6.12.0-new: several releases [\"6.12.0-new\", \"6.13.0-dup\"] \
+             claim it"
+        );
+        // A single release without a kernel of its own pairs with any named file; one with a
+        // kernel of its own does not, and with no /lib/modules there is nothing to pair.
+        let single = |name: &str, files: &[&str]| {
+            let root = dir.join(name);
+            for f in files {
+                let p = root.join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, f).unwrap();
+            }
+            let out = dir.join(format!("{name}.ext4"));
+            vk_disk::ext4::build_from_dir(&root, &out).unwrap();
+            named_image_kernel(&Ext4Reader::open(&out).unwrap(), "/boot/vmlinuz-linux")
+        };
+        assert_eq!(
+            single(
+                "alpine",
+                &["boot/vmlinuz-linux", "lib/modules/6.6.0-0-lts/modules.dep"]
+            )
+            .unwrap(),
+            kernel("6.6.0-0-lts", "/boot/vmlinuz-linux")
+        );
+        // Arch: /boot/vmlinuz-<pkgbase> is a copy of a release's own kernel.
+        let arch = |pkgbase: &str| {
+            let root = dir.join(format!("arch-{pkgbase}"));
+            for (f, body) in [
+                ("boot/vmlinuz-linux", "k1"),
+                ("boot/vmlinuz-linux-lts", "k2"),
+                ("lib/modules/6.12.1-arch1-1/vmlinuz", "k1"),
+                ("lib/modules/6.12.1-arch1-1/pkgbase", "linux\n"),
+                ("lib/modules/6.6.60-1-lts/vmlinuz", "k2"),
+                ("lib/modules/6.6.60-1-lts/pkgbase", pkgbase),
+            ] {
+                let p = root.join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, body).unwrap();
+            }
+            let out = dir.join(format!("arch-{pkgbase}.ext4"));
+            vk_disk::ext4::build_from_dir(&root, &out).unwrap();
+            named_image_kernel(&Ext4Reader::open(&out).unwrap(), "/boot/vmlinuz-linux-lts")
+        };
+        assert_eq!(
+            arch("linux-lts").unwrap(),
+            kernel("6.6.60-1-lts", "/boot/vmlinuz-linux-lts")
+        );
+        // A pkgbase containing a slash cannot name a kernel copy.
+        assert!(arch("../linux-lts").is_err());
+        let owned = single(
+            "owned",
+            &[
+                "boot/vmlinuz-linux",
+                "boot/vmlinuz-6.6.0-0-lts",
+                "lib/modules/6.6.0-0-lts/x",
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            format!("{owned:#}").contains("so its modules cannot be found"),
+            "{owned:#}"
+        );
+        let none = single("no-modules", &["boot/vmlinuz-linux"]).unwrap_err();
+        assert!(
+            format!("{none:#}").contains("listing /lib/modules"),
+            "{none:#}"
+        );
+    }
+
+    #[test]
+    fn an_image_kernel_path_is_absolute() {
+        assert_eq!(
+            KernelSource::image_file("/boot/vmlinuz-6.1").unwrap(),
+            KernelSource::Image(ImageKernelRef {
+                path: Some("/boot/vmlinuz-6.1".into())
+            })
+        );
+        let err = KernelSource::image_file("boot/vmlinuz").unwrap_err();
+        assert!(format!("{err:#}").contains("must be absolute"), "{err:#}");
+        assert!(
+            KernelSource::image_file("/boot/vmlinuz")
+                .unwrap()
+                .is_image()
+        );
+        assert!(KernelSource::IMAGE.is_image());
+        assert!(!KernelSource::Default.is_image());
+        assert!(!KernelSource::Path("/k".into()).is_image());
+    }
+
+    #[test]
     fn a_module_path_names_its_module() {
         assert_eq!(module_name("kernel/fs/btrfs/btrfs.ko.xz"), Some("btrfs"));
         assert_eq!(module_name("kernel/fs/btrfs/btrfs.ko"), Some("btrfs"));
@@ -1338,8 +1588,8 @@ mod tests {
             let err = check_root_kernel(&btrfs, "btrfs", &kernel).unwrap_err();
             assert!(format!("{err:#}").contains("--kernel image"), "{err:#}");
         }
-        assert!(check_root_kernel(&btrfs, "btrfs", &KernelSource::Image).is_ok());
-        for kernel in [KernelSource::Default, path, KernelSource::Image] {
+        assert!(check_root_kernel(&btrfs, "btrfs", &KernelSource::IMAGE).is_ok());
+        for kernel in [KernelSource::Default, path, KernelSource::IMAGE] {
             assert!(check_root_kernel(&ext4, "ext4", &kernel).is_ok());
         }
         std::fs::remove_dir_all(&dir).unwrap();

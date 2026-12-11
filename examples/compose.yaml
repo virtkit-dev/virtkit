@@ -31,6 +31,7 @@ services:
     x-virtkit:
       init: image                        # PID 1: default (vk-agent) | image (needs its own init) | entrypoint
       kernel: image                      # default (pinned) | image (needs a kernel in the image) | <path>
+                                         # | {path: <kernel file in the image>}
       cpus: 4
       mem: 4G
       nics: 2                            # eth0 + eth1, each its own address on the LAN

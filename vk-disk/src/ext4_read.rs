@@ -685,11 +685,21 @@ impl Ext4Reader {
         self.symlink_target(&info)
     }
 
+    /// Like [`Ext4Reader::lookup`], but follows the final symlink so aliases return the same inode.
+    pub fn lookup_followed(&self, path: &str) -> Result<Option<u32>> {
+        let mut hops = MAX_SYMLINK_HOPS;
+        self.lookup_within(path, true, &mut hops)
+    }
+
+    /// Return the file type for an inode number from [`Ext4Reader::lookup`].
+    pub fn inode_type(&self, ino: u32) -> Result<FileType> {
+        Ok(self.read_inode(ino)?.file_type())
+    }
+
     /// Return the file type at an absolute path, following the final symlink. A missing
     /// component or a non-directory prefix yields `None`. An unresolvable link yields an error.
     pub fn file_type_followed(&self, path: &str) -> Result<Option<FileType>> {
-        let mut hops = MAX_SYMLINK_HOPS;
-        match self.lookup_within(path, true, &mut hops)? {
+        match self.lookup_followed(path)? {
             Some(ino) => Ok(Some(self.read_inode(ino)?.file_type())),
             None => Ok(None),
         }

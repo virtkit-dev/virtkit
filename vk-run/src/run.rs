@@ -82,6 +82,25 @@ fn primary_init(args: &RunArgs, primary: Option<&crate::compose::Unit>) -> InitS
     }
 }
 
+/// Use the primary service's kernel when the CLI selects `Default`. A bare `--kernel image`
+/// also preserves a file the service names in that image. Other CLI selections override it.
+fn effective_kernel(cli: &KernelSource, primary: Option<&KernelSource>) -> KernelSource {
+    match (cli, primary) {
+        (KernelSource::Default, Some(own)) => own.clone(),
+        (cli, Some(own)) if *cli == KernelSource::IMAGE && own.is_image() => own.clone(),
+        (cli, _) => cli.clone(),
+    }
+}
+
+/// The `vk run` flag that asked for `kernel`, for the messages refusing it.
+fn kernel_flag(kernel: &KernelSource) -> &'static str {
+    match kernel {
+        KernelSource::Image(crate::fullvm::ImageKernelRef { path: Some(_), .. }) => "--kernel-path",
+        KernelSource::Image(_) => "--kernel image",
+        KernelSource::Default | KernelSource::Path(_) => "--kernel",
+    }
+}
+
 pub use crate::fullvm::{InitSource, KernelSource, RootMode};
 
 const VSOCK_PORT: u32 = 4444;
@@ -767,11 +786,11 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
     // instead, so a pinned kernel need not exist — skip its is-file check.
     let kernel_path = match &args.kernel {
         KernelSource::Path(p) => Some(p.as_path()),
-        KernelSource::Default | KernelSource::Image => None,
+        KernelSource::Default | KernelSource::Image(_) => None,
     };
     let kernel = crate::embed::resolve(crate::embed::Asset::Kernel, kernel_path)?;
     // A boot disk brings its own kernel too, unless compose siblings boot beside it.
-    if args.kernel != KernelSource::Image
+    if !args.kernel.is_image()
         && (args.boot_disk.is_none() || args.compose.is_some())
         && !kernel.is_embedded()
         && !kernel.path.is_file()
@@ -1651,8 +1670,9 @@ async fn build_and_boot(
         // The disk's /boot names the kernel: an explicit one would be set aside.
         if args.kernel != KernelSource::Default {
             bail!(
-                "--boot-disk {} boots the kernel in its /boot: drop --kernel",
-                disk.display()
+                "--boot-disk {} boots the kernel in its /boot: drop {}",
+                disk.display(),
+                kernel_flag(&args.kernel)
             );
         }
         check_boot_disk_target(disk, work)?;
@@ -1663,8 +1683,8 @@ async fn build_and_boot(
     if args.init.is_image() && args.ram {
         bail!("--init {} is incompatible with --ram", args.init);
     }
-    if args.kernel == KernelSource::Image && args.ram {
-        bail!("--kernel image is incompatible with --ram");
+    if args.kernel.is_image() && args.ram {
+        bail!("{} is incompatible with --ram", kernel_flag(&args.kernel));
     }
     // The recording outlives nothing without a state dir: an ephemeral run's work directory
     // goes with the run, log and all, and the VM is never registered for `vk atop` to find.
@@ -1821,12 +1841,9 @@ async fn build_and_boot(
         }
     }
     if let (Some(root), Some(fstype)) = (&args.root_image, root_fstype) {
-        let kernel = match (&args.kernel, primary_unit) {
-            (KernelSource::Default, Some(unit)) => unit.kernel.clone(),
-            (kernel, _) => kernel.clone(),
-        };
+        let kernel = effective_kernel(&args.kernel, primary_unit.map(|u| &u.kernel));
         // Only the preinit boot (an image init or an image kernel) mounts the root itself.
-        if !(eff_init.is_image() || kernel == KernelSource::Image) {
+        if !(eff_init.is_image() || kernel.is_image()) {
             bail!("--root-image needs --init image|entrypoint or --kernel image");
         }
         // persist_root journals an ext4 disk and resets it when the primary image
@@ -1892,14 +1909,7 @@ async fn build_and_boot(
     // inside this window, which withholds both lines for the same reason.
     let meter = crate::usage::Meter::start();
 
-    // Effective kernel axis for the boot, with the same precedence as the init axis
-    // ([`primary_init`]): a non-`Default` `--kernel`, else the --primary service's marker.
-    let marker_kernel = primary_kernel.clone().unwrap_or(KernelSource::Default);
-    let eff_kernel = if args.kernel != KernelSource::Default {
-        args.kernel.clone()
-    } else {
-        marker_kernel
-    };
+    let eff_kernel = effective_kernel(&args.kernel, primary_kernel.as_ref());
     // The CLI axis was rejected far above, before the build; this catches a --primary
     // service whose own x-virtkit marker selects an image PID 1, checked on the merged axes
     // just computed above (like the --ram guard a few lines below).
@@ -1970,13 +1980,19 @@ async fn build_and_boot(
     // marker (not the CLI flag) selects an image axis also needs an ext4, never the cpio
     // path. `--primary` forces the ext4 disk path anyway, so this only ever fires if that
     // invariant is broken — a belt-and-braces check on the merged axes.
-    if args.ram && (eff_init.is_image() || eff_kernel == KernelSource::Image) {
+    if args.ram && (eff_init.is_image() || eff_kernel.is_image()) {
         let mut axes = Vec::new();
         if eff_init.is_image() {
             axes.push(format!("`init: {eff_init}`"));
         }
-        if eff_kernel == KernelSource::Image {
-            axes.push("`kernel: image`".to_string());
+        match &eff_kernel {
+            KernelSource::Image(crate::fullvm::ImageKernelRef {
+                path: Some(path), ..
+            }) => {
+                axes.push(format!("`kernel: {{path: {path}}}`"));
+            }
+            KernelSource::Image(_) => axes.push("`kernel: image`".to_string()),
+            _ => {}
         }
         bail!(
             "a service's x-virtkit {} is incompatible with --ram",
@@ -2110,7 +2126,7 @@ async fn build_and_boot(
                 Some(preinit),
                 kcmd,
             )
-        } else if eff_init.is_image() || eff_kernel == KernelSource::Image {
+        } else if eff_init.is_image() || eff_kernel.is_image() {
             // Boot via the preinit initramfs. First get the raw ext4: a `-f` build already
             // produced one (dockerfile_ext4), otherwise build root.ext4 from the image
             // source exactly as the disk path below does.
@@ -2180,10 +2196,11 @@ async fn build_and_boot(
                 } else {
                     "the run's shared directories (--volume, --workdir, --atop)"
                 },
-                if args.kernel == KernelSource::Image {
-                    "or drop --kernel image"
+                // Dropping the CLI flag helps only if the service selects a different kernel.
+                &if primary_kernel.as_ref() != Some(&eff_kernel) {
+                    format!("or drop {}", kernel_flag(&args.kernel))
                 } else {
-                    "or drop the service's x-virtkit.kernel"
+                    "or drop the service's x-virtkit.kernel".to_string()
                 },
             )?;
             let root = args.root_image.clone().unwrap_or_else(|| ext4.clone());
@@ -2213,7 +2230,7 @@ async fn build_and_boot(
             // A modular image kernel has no early hvc0: keep console on ttyS0 (see the
             // console gating in libkrun_sys). The pinned kernel has hvc0, so kernel==default
             // leaves the rewrite in place.
-            if eff_kernel == KernelSource::Image {
+            if eff_kernel.is_image() {
                 kcmd.push_str(" VIRTKIT_KERNEL=image");
             }
             // Who takes PID 1 after the handoff. When init==default the agent stays PID 1
@@ -8059,6 +8076,36 @@ mod tests {
             ],
             ["default", "image", "entrypoint"]
         );
+    }
+
+    #[test]
+    fn a_refusal_names_the_kernel_flag_given() {
+        let file = KernelSource::image_file("/boot/vmlinuz-6.1").unwrap();
+        assert_eq!(kernel_flag(&file), "--kernel-path");
+        assert_eq!(kernel_flag(&KernelSource::IMAGE), "--kernel image");
+        assert_eq!(kernel_flag(&KernelSource::Path("/k".into())), "--kernel");
+    }
+
+    #[test]
+    fn the_cli_kernel_overrides_the_primary_service_s() {
+        let file = KernelSource::image_file("/boot/vmlinuz-6.1").unwrap();
+        let host = KernelSource::Path("/k/vmlinux".into());
+        // `--kernel default` (unset) leaves the service's own.
+        assert_eq!(effective_kernel(&KernelSource::Default, Some(&file)), file);
+        assert_eq!(
+            effective_kernel(&KernelSource::Default, None),
+            KernelSource::Default
+        );
+        // A bare `--kernel image` keeps the file a service names in its image.
+        assert_eq!(effective_kernel(&KernelSource::IMAGE, Some(&file)), file);
+        assert_eq!(
+            effective_kernel(&KernelSource::IMAGE, Some(&host)),
+            KernelSource::IMAGE
+        );
+        // Any other `--kernel` wins.
+        assert_eq!(effective_kernel(&host, Some(&file)), host);
+        let other = KernelSource::image_file("/boot/vmlinuz-6.12").unwrap();
+        assert_eq!(effective_kernel(&other, Some(&file)), other);
     }
 
     #[test]

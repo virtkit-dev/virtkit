@@ -84,6 +84,24 @@ const VK: vk_selfupdate::Tool = vk_selfupdate::Tool {
     version: env!("CARGO_PKG_VERSION"),
 };
 
+/// `vk run`'s kernel from `--kernel` (unset = `default`) and `--kernel-path`, which names a
+/// kernel in the image and so implies `--kernel image`.
+fn cli_kernel(
+    kernel: Option<&run::KernelSource>,
+    kernel_path: Option<&str>,
+) -> anyhow::Result<run::KernelSource> {
+    let image_file =
+        |path| run::KernelSource::image_file(path).map_err(|e| e.context("--kernel-path"));
+    match (kernel, kernel_path) {
+        (kernel, None) => Ok(kernel.cloned().unwrap_or(run::KernelSource::Default)),
+        (None, Some(path)) => image_file(path),
+        (Some(kernel), Some(path)) if *kernel == run::KernelSource::IMAGE => image_file(path),
+        (Some(_), Some(_)) => {
+            anyhow::bail!("--kernel-path names a kernel in the image: it needs --kernel image")
+        }
+    }
+}
+
 /// clap value parser for `--cpus`: a number, or `host` for the host's CPU count
 /// (`available_parallelism`, which honours cgroup/affinity limits). libkrun takes a flat
 /// vCPU count, so this matches the host's logical CPUs; it does not replicate SMT/socket
@@ -1856,16 +1874,22 @@ enum Cmd {
         build_allow_name: Vec<String>,
         /// Kernel: `default`, `image`, or a path to a vmlinux/bzImage
         ///
-        /// `default` is virtkit's pinned kernel, `image` the image's own /boot/vmlinuz +
-        /// modules.
+        /// `default` (the default) is virtkit's pinned kernel, `image` the image's own
+        /// /boot/vmlinuz + modules (--kernel-path names another of its kernels).
         #[arg(
             long,
-            default_value = "default",
             value_parser = run::KernelSource::parse,
             value_name = "default|image|PATH",
             help_heading = "Guest"
         )]
-        kernel: run::KernelSource,
+        kernel: Option<run::KernelSource>,
+        /// Boot this kernel file in the image instead of its default (implies --kernel image)
+        ///
+        /// An absolute path in the image's filesystem (never the host's), e.g.
+        /// /boot/vmlinuz-6.1.0-37-amd64; the modules come from the image's
+        /// /lib/modules/<release> for that kernel's release.
+        #[arg(long, value_name = "PATH", help_heading = "Guest")]
+        kernel_path: Option<String>,
         /// Boot a raw ext4 or btrfs disk image as the root, not the image's ext4 (experimental)
         ///
         /// The kernel stays this boot's own (--kernel, or the primary's). Needs
@@ -2187,12 +2211,13 @@ enum Cmd {
         /// the run itself — so the committed file needs no host paths or ids of its own.
         ///
         /// Per-service `x-virtkit:` sets `cpus`, `mem`, `nested`, `nics`, `init`
-        /// (default|image|entrypoint), `kernel` (default|image|<path>) and `persist_root`
-        /// (keep `/` across restarts). Volume modes: `ro`, `rw`, `overlay` (writes in RAM),
-        /// `overlay,persist[,size=]` (writes kept on disk) and `disk[,size=]` (a private
-        /// filesystem); `ro`/`overlay` take `,immutable` for a host tree that will not change
-        /// while the service runs (the guest caches it for its life). Persistent state lives under `.virtkit/` beside the compose file and
-        /// is reset when the image (or, for an overlay, its shared host tree) changes.
+        /// (default|image|entrypoint), `kernel` (default|image|<path>, or `{path: <file>}` for
+        /// a kernel in the image) and `persist_root` (keep `/` across restarts). Volume modes:
+        /// `ro`, `rw`, `overlay` (writes in RAM), `overlay,persist[,size=]` (writes kept on
+        /// disk) and `disk[,size=]` (a private filesystem); `ro`/`overlay` take `,immutable`
+        /// for a host tree that will not change while the service runs (the guest caches it
+        /// for its life). Persistent state lives under `.virtkit/` beside the compose file
+        /// and is reset when the image (or, for an overlay, its shared host tree) changes.
         /// `examples/compose.yaml` in the source tree shows every compose feature a service
         /// can use.
         #[arg(long, value_name = "FILE", help_heading = "Compose services")]
@@ -4422,6 +4447,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         workdir,
         workdir_cache,
         kernel,
+        kernel_path,
         root_image,
         boot_disk,
         boot_cmdline,
@@ -4584,6 +4610,10 @@ async fn cli_main(cli: Cli) -> ExitCode {
             Ok(n) => n,
             Err(e) => return fail(&e, 2),
         };
+        let kernel = match cli_kernel(kernel.as_ref(), kernel_path.as_deref()) {
+            Ok(kernel) => kernel,
+            Err(e) => return fail(&e, 2),
+        };
         // services live on the run switch's LAN: --compose implies it.
         let run_net = *net || compose.is_some();
         let egress_allow =
@@ -4676,7 +4706,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             build_args,
             workdir: workdir.clone(),
             workdir_cache: *workdir_cache,
-            kernel: kernel.clone(),
+            kernel,
             root_image: root_image.clone(),
             boot_disk: boot_disk.clone(),
             boot_cmdline: boot_cmdline.clone(),
@@ -9911,6 +9941,37 @@ mod tests {
     }
 
     #[test]
+    fn kernel_path_boots_a_kernel_in_the_image() {
+        let file = run::KernelSource::image_file("/boot/vmlinuz-6.1").unwrap();
+        assert_eq!(cli_kernel(None, None).unwrap(), run::KernelSource::Default);
+        assert_eq!(
+            cli_kernel(Some(&run::KernelSource::IMAGE), None).unwrap(),
+            run::KernelSource::IMAGE
+        );
+        assert_eq!(cli_kernel(None, Some("/boot/vmlinuz-6.1")).unwrap(), file);
+        assert_eq!(
+            cli_kernel(Some(&run::KernelSource::IMAGE), Some("/boot/vmlinuz-6.1")).unwrap(),
+            file
+        );
+        let err = |kernel: Option<&run::KernelSource>, path: &str| {
+            format!("{:#}", cli_kernel(kernel, Some(path)).unwrap_err())
+        };
+        assert_eq!(
+            err(None, "boot/vmlinuz"),
+            "--kernel-path: \"boot/vmlinuz\": a kernel path in the image must be absolute"
+        );
+        for kernel in [
+            run::KernelSource::Default,
+            run::KernelSource::Path("/k/vmlinux".into()),
+        ] {
+            assert_eq!(
+                err(Some(&kernel), "/boot/vmlinuz-6.1"),
+                "--kernel-path names a kernel in the image: it needs --kernel image"
+            );
+        }
+    }
+
+    #[test]
     fn defaults_match_the_cli() {
         // `RunArgs::default()` exists so a caller that is not a command line still gets the
         // CLI's behaviour. Read the defaults back off the parser, and cover *every* one of
@@ -9922,7 +9983,6 @@ mod tests {
             ("ssh_user", d.ssh_user.clone()),
             ("ssh_alias", d.ssh_alias.clone()),
             ("source", "auto".to_string()),
-            ("kernel", "default".to_string()),
             ("init", "default".to_string()),
             ("build_net", "all".to_string()),
             ("workdir_cache", "auto".to_string()),

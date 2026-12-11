@@ -7,6 +7,9 @@
 # so vk boots it through the 64-bit boot protocol. It has no virtio-fs, so a volume on it
 # is refused before boot.
 #
+# --kernel-path, and a compose service's `kernel: {path}` (sibling or --primary), boot a
+# kernel the image's links do not name.
+#
 # A compose service on its image's kernel writes the kernel release to a shared volume.
 # A service's missing kernel file is refused.
 #
@@ -64,6 +67,32 @@ fi
 grep -q "has no virtio-fs" <<<"$out" || { echo "$out"; echo "FAIL: no virtio-fs error"; exit 1; }
 echo "ok: a volume on 4.15 is refused"
 
+# The pair stage's links name Ubuntu's kernel; --kernel-path boots Debian's beside it.
+got=$(run_in pair --kernel image -- uname -r) \
+  || { echo "FAIL: --kernel image did not boot the pair image"; exit 1; }
+case $got in
+  4.15.*) echo "ok: --kernel image boots the pair's default $got" ;;
+  *) echo "FAIL: the pair image booted $got by default, want 4.15.*"; exit 1 ;;
+esac
+got=$(run_in pair --kernel-path "/boot/vmlinuz-$want" -- uname -r) \
+  || { echo "FAIL: --kernel-path did not boot the pair image"; exit 1; }
+[ "$got" = "$want" ] || { echo "FAIL: --kernel-path booted $got, want $want"; exit 1; }
+echo "ok: --kernel-path boots the image's other kernel $got"
+if out=$(run_in pair --kernel image --kernel-path /boot/vmlinuz-none -- true 2>&1); then
+  echo "FAIL: a missing --kernel-path booted"
+  exit 1
+fi
+grep -qF "kernel /boot/vmlinuz-none: not found in the image" <<<"$out" \
+  || { echo "$out"; echo "FAIL: no missing --kernel-path error"; exit 1; }
+echo "ok: a missing --kernel-path is refused"
+if out=$(run_in pair --kernel default --kernel-path "/boot/vmlinuz-$want" -- true 2>&1); then
+  echo "FAIL: --kernel-path booted beside --kernel default"
+  exit 1
+fi
+grep -qF "it needs --kernel image" <<<"$out" \
+  || { echo "$out"; echo "FAIL: no --kernel-path conflict error"; exit 1; }
+echo "ok: --kernel-path beside another --kernel is refused"
+
 # A compose service on the image's kernel, beside an Alpine primary sharing its volume.
 work=$(mktemp -d "${TMPDIR:-/tmp}/vk-kernel-pick-e2e.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -82,6 +111,39 @@ timeout -k 30 900 "$VK" run -q --compose "$work/compose.yml" -v "$work:/out" \
 got=$(cat "$work/svc" 2>/dev/null || true)
 [ "$got" = "$want" ] || { echo "FAIL: the kernel: image service ran nothing (got \"$got\")"; exit 1; }
 echo "ok: a kernel: image compose service runs its command on $got"
+
+# A service naming the pair's other kernel boots it.
+rm -f "$work/svc"
+sed -e "s|target: linked|target: pair|" \
+  -e "s|kernel: image|kernel: {path: /boot/vmlinuz-$want}|" \
+  "$work/compose.yml" >"$work/named.yml"
+timeout -k 30 900 "$VK" run -q --compose "$work/named.yml" -v "$work:/out" \
+  docker.io/library/alpine:3.21 -- \
+  sh -c 'for i in $(seq 120); do [ -s /out/svc ] && break; sleep 0.5; done' \
+  || { echo "FAIL: the named-kernel compose run failed"; exit 1; }
+got=$(cat "$work/svc" 2>/dev/null || true)
+[ "$got" = "$want" ] \
+  || { echo "FAIL: the named-kernel service ran on \"$got\", want $want"; exit 1; }
+echo "ok: a compose service boots the kernel its path names, $got"
+# As the primary too, where a bare --kernel image keeps the service's kernel file.
+for flag in none --kernel=image; do
+  args=()
+  [ "$flag" = none ] || args=("$flag")
+  got=$(timeout -k 30 900 "$VK" run -q --compose "$work/named.yml" --primary svc "${args[@]}" \
+    -- uname -r) || { echo "FAIL: the named-kernel primary ($flag) did not boot"; exit 1; }
+  [ "$got" = "$want" ] \
+    || { echo "FAIL: the named-kernel primary ($flag) booted $got, want $want"; exit 1; }
+  echo "ok: a --primary service (--kernel: $flag) boots the kernel its path names"
+done
+sed "s|vmlinuz-$want|vmlinuz-none|" "$work/named.yml" >"$work/none.yml"
+if out=$(timeout -k 30 900 "$VK" run -q --compose "$work/none.yml" \
+  docker.io/library/alpine:3.21 -- true 2>&1); then
+  echo "FAIL: a service with a missing kernel path booted"
+  exit 1
+fi
+grep -qF "kernel /boot/vmlinuz-none: not found in the image" <<<"$out" \
+  || { echo "$out"; echo "FAIL: no missing kernel path error for the service"; exit 1; }
+echo "ok: a service's missing kernel path is refused"
 
 # A missing relative kernel path must be reported from the compose file's directory.
 sed "s|kernel: image|kernel: missing-vmlinux|" "$work/compose.yml" >"$work/path.yml"

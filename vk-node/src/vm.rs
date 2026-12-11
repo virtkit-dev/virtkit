@@ -3661,7 +3661,8 @@ fn refuse_job_host_files(unit: &crate::compose::Unit) -> Result<()> {
     if let crate::run::KernelSource::Path(path) = &unit.kernel {
         bail!(
             "compose service {:?}: x-virtkit.kernel: {} is not supported on the GitLab \
-             executor — it names a host file; use `default` or `image`",
+             executor — it names a host file; use `default`, `image` or a kernel in the image \
+             (`{{ path: <file> }}`)",
             unit.name,
             path.display()
         );
@@ -6924,6 +6925,7 @@ mod tests {
         let volume = unit("    volumes: [\"./pw:/etc/pw\"]\n");
         let kernel = unit("    x-virtkit: { kernel: /boot/vmlinuz }\n");
         let image_kernel = unit("    x-virtkit: { kernel: image }\n");
+        let image_kernel_file = unit("    x-virtkit: { kernel: { path: /boot/vmlinuz } }\n");
         let plain = unit("");
         let _ = std::fs::remove_dir_all(&dir);
         let err = refuse_job_host_files(&secret).unwrap_err().to_string();
@@ -6936,6 +6938,7 @@ mod tests {
             "{err}"
         );
         refuse_job_host_files(&image_kernel).unwrap();
+        refuse_job_host_files(&image_kernel_file).unwrap();
         refuse_job_host_files(&plain).unwrap();
     }
 
