@@ -18,7 +18,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use vk_hub_proto::dispatch::{JobRegistry, MediaToken};
 use vk_hub_proto::job::JobSpec;
-use vk_hub_proto::token::{Claims, Grant, MAX_LABEL_LEN, MAX_TTL_SECS, SKEW_SECS, TokenKey};
+use vk_hub_proto::token::{
+    CiClaims, Claims, Grant, MAX_LABEL_LEN, MAX_TTL_SECS, SKEW_SECS, TokenKey,
+};
 use vk_peer::token::Signer;
 
 use crate::server::Hub;
@@ -304,6 +306,8 @@ pub struct MintCtx {
     keys: Vec<TokenKeyRow>,
     signers: BTreeMap<String, Arc<Signer>>,
     bound: BTreeMap<String, String>,
+    /// Each GitLab instance's enrollment ID, by name.
+    instance_ids: BTreeMap<String, String>,
     untokened: BTreeMap<String, String>,
 }
 
@@ -328,6 +332,7 @@ impl MintCtx {
             keys: snap.keys,
             signers,
             bound: snap.bound,
+            instance_ids: snap.instance_ids,
             untokened: snap.untokened,
         })
     }
@@ -393,6 +398,12 @@ pub fn for_job(
         areas: inventory.is_some_and(|i| i.registry_areas),
         build_cache: inventory.is_some_and(|i| i.job_build_cache),
         media: inventory.is_some_and(|i| i.job_media),
+        // An older registry refuses a token with claims it does not know.
+        instance: ctx
+            .instance_ids
+            .get(gitlab.as_str())
+            .filter(|_| row.takes_job_claims())
+            .map(String::as_str),
     };
     match mint_for_job(hub, ctx, &target, (node.0, job), spec) {
         Ok((access, audit, jti)) => {
@@ -428,6 +439,9 @@ struct MintTarget<'a> {
     /// Whether the node fetches Windows job media with a separate token
     /// ([`vk_hub_proto::Inventory::job_media`]).
     media: bool,
+    /// The enrollment ID of the job's GitLab instance, when the registry takes a job's claims
+    /// ([`vk_hub_proto::registry::Inventory::job_claims`]).
+    instance: Option<&'a str>,
 }
 
 fn mint_for_job(
@@ -445,6 +459,7 @@ fn mint_for_job(
         areas,
         build_cache,
         media,
+        instance,
     } = *target;
     let Some(signer) = ctx.signers.get(&key.public.kid) else {
         bail!("token-signing key {} is not loaded", key.public.kid);
@@ -468,7 +483,7 @@ fn mint_for_job(
         iat: now,
         exp: now.saturating_add(ttl),
         grants: resolved.grants,
-        ci: None,
+        ci: instance.and_then(|id| ci_claims(id, ci)),
         dirs: Vec::new(),
     };
     // Keep media access separate from the job token lent by the guest proxy. The media token
@@ -486,6 +501,8 @@ fn mint_for_job(
                 jti: vk_peer::token::new_jti()?,
                 pipeline: None,
                 grants: vec![grant],
+                ci: None,
+                dirs: Vec::new(),
                 ..claims.clone()
             })
         })
@@ -526,6 +543,33 @@ fn mint_for_job(
         token: signer.sign(claims)?,
     };
     Ok((access, (Some(registry), event), jti))
+}
+
+/// Identify the relay's job by GitLab enrollment ID and include only full commit hashes.
+/// Log and omit invalid job claims so the job can still receive a token.
+pub(crate) fn ci_claims(gitlab: &str, ci: &vk_hub_proto::job::CiJob) -> Option<CiClaims> {
+    let commit =
+        |sha: &str| crate::client::commit(sha).filter(|c| vk_hub_proto::token::full_commit(c));
+    let claims = CiClaims {
+        gitlab: gitlab.to_string(),
+        project_id: ci.job.project_id,
+        ref_type: ci.sources.asserted_ref_type(),
+        git_ref: ci.sources.git_ref.clone(),
+        sha: commit(&ci.sources.sha),
+        before_sha: commit(&ci.sources.before_sha),
+        protected: ci.sources.protected == Some(true),
+        pipeline: ci.job.pipeline_id,
+        job_id: ci.job.id,
+        job_name: ci.job.name.clone(),
+    };
+    if !claims.well_formed() {
+        eprintln!(
+            "vk-hub: GitLab job {} of project {}: its identity does not fit a token's claims",
+            ci.job.id, ci.job.project_id
+        );
+        return None;
+    }
+    Some(claims)
 }
 
 /// How long a node's own token lives.

@@ -67,14 +67,14 @@ pub fn signing_key<'a>(keys: &'a [TokenKeyRow], row: &RegistryRow) -> Option<&'a
     })
 }
 
-/// What minting reads, in one snapshot: the registries that take tokens and are bound to a
-/// URL, with their namespaces; the signing keys, oldest first; and, per relay whose GitLab
-/// server is approved, that instance's name. Registries bound to a URL that
-/// take no tokens are kept by URL, to say why a job got none.
+/// One snapshot captures URL-bound token registries, namespaces, signing keys oldest first,
+/// approved relay bindings and enrollment IDs by instance name. Other bound URLs explain
+/// missing tokens.
 pub struct MintSnapshot {
     pub registries: Vec<(String, RegistryRow, Vec<NamespaceRow>)>,
     pub keys: Vec<TokenKeyRow>,
     pub bound: BTreeMap<String, String>,
+    pub instance_ids: BTreeMap<String, String>,
     pub untokened: BTreeMap<String, String>,
 }
 
@@ -117,10 +117,14 @@ impl Db {
                 bound.insert(id.value().to_string(), gitlab);
             }
         }
+        let instance_ids = (servers.instances.iter())
+            .map(|(name, row)| (name.clone(), row.id.clone()))
+            .collect();
         Ok(MintSnapshot {
             registries,
             keys,
             bound,
+            instance_ids,
             untokened,
         })
     }

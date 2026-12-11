@@ -6403,6 +6403,102 @@ async fn a_refused_start_forgets_the_registry_access_it_was_given() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Older registries reject unknown token fields.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_token_carries_job_claims_only_for_a_registry_taking_them() {
+    use vk_hub_proto::job::RefType;
+    let dir = scratch("token-claims");
+    let (addr, hub) = start_jobs(&dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    approve(&hub, "42:group/project");
+    let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
+    let mut node = ready_node(addr, &hub, 16384 * 8).await;
+    let mut inventory = hub.db.node(&node.id).unwrap().unwrap().inventory.unwrap();
+    inventory.registry = Some(super::tokens::REGISTRY_URL.into());
+    inventory.job_tokens = true;
+    hub.db
+        .record_inventory(&node.id, inventory, true, now_secs())
+        .unwrap();
+    let body = |n: u8, protected: Option<bool>, unknown: Option<bool>| {
+        let mut body = bound_body(n, 42, "group/project", 600);
+        body["spec"]["sources"]["protected"] = json!(protected);
+        body["spec"]["sources"]["ref_type_unknown"] = json!(unknown);
+        body
+    };
+    let mut token_of = async |body: Value| {
+        let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+        assert_eq!(resp.status, 201, "{resp:?}");
+        let HubJobMsg::Start(start) = node.job().await else {
+            panic!("expected a start");
+        };
+        let access = start.registry.expect("a registry token");
+        let keys = (hub.db.registry(&registry).unwrap().unwrap().desired)
+            .unwrap()
+            .token_keys
+            .unwrap();
+        vk_peer::token::verify(&access.token, &keys, &registry, now_secs()).unwrap()
+    };
+    assert_eq!(token_of(body(1, None, Some(false))).await.ci, None);
+    let inventory = vk_hub_proto::registry::Inventory {
+        hostname: "reg-1".into(),
+        tokens: true,
+        job_claims: true,
+        ..vk_hub_proto::registry::Inventory::default()
+    };
+    let write = crate::store::RegistryWrite::Inventory(inventory.clone());
+    hub.db
+        .record_registry(&registry, write, now_secs())
+        .unwrap();
+    let ci = token_of(body(2, Some(true), Some(false))).await.ci.unwrap();
+    let instance = hub.db.gitlab("gl").unwrap().unwrap().id;
+    assert_eq!(
+        ci,
+        vk_hub_proto::token::CiClaims {
+            gitlab: instance,
+            project_id: 42,
+            ref_type: Some(RefType::Branch),
+            git_ref: "feature/\u{202e}menu".into(),
+            sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            before_sha: None,
+            protected: true,
+            pipeline: 902,
+            job_id: 2,
+            job_name: "test".into(),
+        }
+    );
+    // Omit the ref kind if the relay leaves it unconfirmed or reports it as unknown.
+    let ci = token_of(body(3, None, None)).await.ci.unwrap();
+    assert_eq!((ci.ref_type, ci.protected), (None, false));
+    assert_eq!(
+        token_of(body(4, None, Some(true)))
+            .await
+            .ci
+            .unwrap()
+            .ref_type,
+        None
+    );
+    // A short hash omits only `sha`. A missing pipeline ID omits all of `ci`.
+    let mut short = body(5, None, Some(false));
+    short["spec"]["sources"]["sha"] = json!("0123abc");
+    assert_eq!(token_of(short).await.ci.unwrap().sha, None);
+    let mut unpiped = body(6, None, Some(false));
+    unpiped["spec"]["job"]["pipeline_id"] = json!(0);
+    assert_eq!(token_of(unpiped).await.ci, None);
+    // A registry may reconnect after a downgrade. Require fresh inventory.
+    hub.db
+        .edit_registry(&registry, |row| {
+            row.session = Some(row.session.unwrap_or(0) + 1)
+        })
+        .unwrap();
+    assert_eq!(token_of(body(7, None, Some(false))).await.ci, None);
+    let write = crate::store::RegistryWrite::Inventory(inventory);
+    hub.db
+        .record_registry(&registry, write, now_secs())
+        .unwrap();
+    assert!(token_of(body(8, None, Some(false))).await.ci.is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Under `[jobs] require_job_build_cache`, a node not announcing `job_build_cache` has no room
 /// and is sent nothing; once it announces it, the queued job starts there.
 #[tokio::test(flavor = "multi_thread")]

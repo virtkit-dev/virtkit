@@ -124,6 +124,13 @@ impl RegistryRow {
         self.inventory.as_ref().is_some_and(|i| i.revokes_subjects)
     }
 
+    /// Whether the current session advertises support for job identity and directory
+    /// grants in tokens. The registry may have downgraded since its last session.
+    pub fn takes_job_claims(&self) -> bool {
+        self.inventory_session == self.session
+            && self.inventory.as_ref().is_some_and(|i| i.job_claims)
+    }
+
     /// The generation it last reported applying.
     pub fn applied(&self) -> u64 {
         self.report.as_ref().and_then(|r| r.applied).unwrap_or(0)

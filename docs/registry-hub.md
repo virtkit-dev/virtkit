@@ -736,6 +736,9 @@ though within them it can claim protection.
 
   Namespace paths are absolute paths on the registry: the repository prefix of the node's
   `[registry] repo` does not apply to them.
+- **Job claims.** For registries advertising `job_claims` in their current session,
+  `ci.gitlab` identifies the relay's enrolled instance. If the job's identity fails
+  validation, the hub omits `ci`.
 - **Lifetime.** It lasts the job's timeout plus 15 minutes, for the caches and artifacts
   stored after the last step, up to the hub config's `max_job_token_secs` (86400, 24 hours,
   by default). A job allowed to run longer loses registry access once the cap passes.
