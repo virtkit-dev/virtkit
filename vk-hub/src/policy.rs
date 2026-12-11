@@ -391,7 +391,7 @@ fn deserialize_placement<'de, D: serde::Deserializer<'de>>(
 /// else: the branch's own refspec once, and at most its pipeline's ref at the job's commit.
 /// `None` for a tag, a ref of unknown kind, a merge request, or any other refspec.
 pub fn branch_name(sources: &vk_hub_proto::job::Sources) -> Option<&str> {
-    if sources.ref_type != vk_hub_proto::job::RefType::Branch || sources.ref_type_unknown {
+    if sources.ref_type != vk_hub_proto::job::RefType::Branch || sources.ref_kind_unknown() {
         return None;
     }
     let branch = &sources.git_ref;
@@ -1073,7 +1073,7 @@ mod tests {
             assert_eq!(branch_name(&s), named.then_some("main"), "{refspecs:?}");
         }
         let unknown = Sources {
-            ref_type_unknown: true,
+            ref_type_unknown: Some(true),
             ..sources(RefType::Branch, &sha, vec![branch.clone()])
         };
         assert_eq!(branch_name(&unknown), None);

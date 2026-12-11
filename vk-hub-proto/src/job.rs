@@ -152,10 +152,11 @@ pub struct Sources {
     pub ref_type: RefType,
     /// Whether GitLab named a ref kind other than a branch or a tag: `ref_type` then says
     /// `Branch`, which is how the ref is checked out, but the hub does not take the ref for a
-    /// branch where its kind matters. A separate flag keeps jobs readable by older hubs and nodes
-    /// without adding a `RefType` variant.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ref_type_unknown: bool,
+    /// branch where its kind matters. A separate flag avoids a new `RefType` variant that
+    /// older readers would reject. Only `false` confirms the kind. Older relays omit the
+    /// flag for branches and tags ([`Sources::asserted_ref_type`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_type_unknown: Option<bool>,
     pub sha: String,
     pub before_sha: String,
     #[serde(default)]
@@ -168,6 +169,18 @@ pub struct Sources {
     pub protected: Option<bool>,
     /// Whether GitLab allows `GIT_STRATEGY: fetch` for this job.
     pub allow_fetch: bool,
+}
+
+impl Sources {
+    /// True when the relay explicitly reports an unknown kind.
+    pub fn ref_kind_unknown(&self) -> bool {
+        self.ref_type_unknown == Some(true)
+    }
+
+    /// The branch or tag kind confirmed by the relay for use in ref-specific directory grants.
+    pub fn asserted_ref_type(&self) -> Option<RefType> {
+        (self.ref_type_unknown == Some(false)).then_some(self.ref_type)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,7 +697,7 @@ pub(crate) mod tests {
                 object_format: ObjectFormat::Sha1,
                 git_ref: "main".into(),
                 ref_type: RefType::Branch,
-                ref_type_unknown: false,
+                ref_type_unknown: Some(false),
                 sha: "ab".repeat(20),
                 before_sha: "cd".repeat(20),
                 refspecs: vec!["+refs/heads/main:refs/remotes/origin/main".into()],
@@ -797,20 +810,29 @@ pub(crate) mod tests {
         assert_eq!(value["sources"]["ref"], "main");
         assert_eq!(value["sources"]["object_format"], "sha1");
         assert_eq!(value["sources"]["ref_type"], "branch");
-        // An older hub or node reads sources without the flag, and an older relay sends none.
-        assert!(value["sources"].get("ref_type_unknown").is_none());
+        assert_eq!(value["sources"]["ref_type_unknown"], false);
         let mut sources = value["sources"].clone();
-        assert!(
-            !serde_json::from_value::<Sources>(sources.clone())
-                .unwrap()
-                .ref_type_unknown
-        );
+        let asserted: Sources = serde_json::from_value(sources.clone()).unwrap();
+        assert_eq!(asserted.asserted_ref_type(), Some(RefType::Branch));
+        assert!(!asserted.ref_kind_unknown());
         sources["ref_type_unknown"] = serde_json::json!(true);
-        let unknown: Sources = serde_json::from_value(sources).unwrap();
-        assert!(unknown.ref_type_unknown);
+        let unknown: Sources = serde_json::from_value(sources.clone()).unwrap();
+        assert!(unknown.ref_kind_unknown());
+        assert_eq!(unknown.asserted_ref_type(), None);
         assert_eq!(
             serde_json::to_value(&unknown).unwrap()["ref_type_unknown"],
             true
+        );
+        // Older relays omit the flag for branches and tags.
+        sources.as_object_mut().unwrap().remove("ref_type_unknown");
+        let older: Sources = serde_json::from_value(sources).unwrap();
+        assert!(!older.ref_kind_unknown());
+        assert_eq!(older.asserted_ref_type(), None);
+        assert!(
+            serde_json::to_value(&older)
+                .unwrap()
+                .get("ref_type_unknown")
+                .is_none()
         );
         assert_eq!(
             value["services"][0]["pull_policy"],

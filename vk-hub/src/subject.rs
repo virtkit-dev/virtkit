@@ -45,7 +45,7 @@ impl JobClaims {
             project_id: ci.job.project_id,
             project_path: ci.job.project_path.clone(),
             git_ref: ci.sources.git_ref.clone(),
-            ref_type: (!ci.sources.ref_type_unknown).then_some(ci.sources.ref_type),
+            ref_type: (!ci.sources.ref_kind_unknown()).then_some(ci.sources.ref_type),
             protected: ci.sources.protected == Some(true),
             pipeline_id: ci.job.pipeline_id,
         }

@@ -1085,6 +1085,18 @@ pub(crate) fn commit(sha: &str) -> Option<String> {
         .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Identify retries by the submission digest. Omit `ref_type_unknown: false` from the
+/// hash as older hubs did, so retries across an upgrade find the recorded answer.
+fn submission_digest(ask: &JobSubmission) -> Result<String, ApiError> {
+    let mut legacy = ask.clone();
+    let JobSpec::GitlabCi(ci) = &mut legacy.spec;
+    if ci.sources.ref_type_unknown == Some(false) {
+        ci.sources.ref_type_unknown = None;
+    }
+    let canonical = serde_json::to_vec(&legacy).map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
+    Ok(vk_hub_proto::to_hex(&Sha256::digest(&canonical)))
+}
+
 /// What a job is, for its record and the audit log.
 fn title(spec: &JobSpec) -> String {
     match spec {
@@ -1100,7 +1112,8 @@ async fn submit(
     hub: &Arc<Hub>,
     principal: &ApiPrincipal,
 ) -> Result<Response<Body>, ApiError> {
-    let (mut ask, canonical) = parse_json::<JobSubmission>(body)?;
+    let (mut ask, _) = parse_json::<JobSubmission>(body)?;
+    let digest = submission_digest(&ask)?;
     request_id(&ask.request_id)?;
     if !principal.is_relay() {
         return Err(ApiError::new(
@@ -1135,7 +1148,6 @@ async fn submit(
         ));
     }
     jobs::accepting(hub)?;
-    let digest = vk_hub_proto::to_hex(&Sha256::digest(&canonical));
     let _serving = jobs::begin_request(hub, &format!("{}/{}", principal.id, ask.request_id))?;
     // Gated and capped for a new job only: a request made before is answered with what it
     // came to, so a relay recovering an accepted job is not refused by a later rejection. No

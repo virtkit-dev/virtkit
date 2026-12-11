@@ -1770,6 +1770,43 @@ async fn a_job_of_a_project_not_approved_is_refused_until_it_is() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A retry with `ref_type_unknown: false` must match the request an older hub
+/// hashed without the flag and return the same answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_asserting_its_ref_kind_gets_the_answer_recorded_before() {
+    let dir = scratch("legacy-digest");
+    let (addr, hub) = start_jobs(&dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    let submit = |n: u8, asserted: bool| {
+        let key = key.clone();
+        let mut body = bound_body(n, 42, "acme/web", 600);
+        if asserted {
+            body["spec"]["sources"]["ref_type_unknown"] = json!(false);
+        }
+        async move { api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await }
+    };
+    for asserted in [false, true] {
+        let resp = submit(1, asserted).await;
+        assert_eq!(
+            (resp.status, resp.code()),
+            (403, ErrorCode::ApprovalPending),
+            "{asserted}"
+        );
+    }
+    approve(&hub, "42");
+    let first = submit(2, false).await;
+    assert_eq!(first.status, 201, "{first:?}");
+    let again = submit(2, true).await;
+    assert_eq!(again.status, 201, "{again:?}");
+    assert_eq!(again.json::<JobView>().id, row_id(&first));
+    // Another body under the same request ID is still a conflict.
+    let mut other = bound_body(2, 42, "acme/site", 600);
+    other["spec"]["sources"]["ref_type_unknown"] = json!(false);
+    let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(other)).await;
+    assert_eq!((resp.status, resp.code()), (409, ErrorCode::Conflict));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Approval refusals link to the project's approval page at the UI's origin, including
 /// on retries; other refusals have no link.
 #[tokio::test(flavor = "multi_thread")]
