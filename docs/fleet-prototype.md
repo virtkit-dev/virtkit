@@ -2053,12 +2053,13 @@ divides the sum of the latest reported job vCPU budgets set by `cpu_overcommit` 
 inventory cores on nodes with both figures. If only some known cores have a budget, it shows
 how many are covered. The dashboard compares committed memory with its budget only while the
 budget was known. Hover over or focus a chart title to read its note. In every dashboard view,
-hover, tap or focus a chart to see its legend. Select *Legends* in the toolbar to keep all
-legends visible. The browser remembers your choice. The legend shows the latest values by
+hover, tap or focus a chart to see its legend below it. Select *Legends* in the toolbar to keep
+all legends visible. The browser remembers your choice. The legend shows the latest values by
 default. Hover, tap or drag sideways across the plot to mark the nearest point with a vertical
-line and see its time and values. With the chart focused, Left and Right step through the
-points, starting at the latest if none is selected. *Home* selects the first point, *End*
-selects the latest, and *Escape* restores the default legend.
+line and see its time, values and, on some charts, details such as the number of waits. With
+the chart focused, Left and Right step through the points, starting at the latest if none is
+selected. *Home* selects the first point, *End* selects the latest, and *Escape* restores the
+default legend.
 The CPU chart distinguishes online CPUs from those of nodes able to take
 placed jobs. Just after each minute ends the hub records each enrolled node's pools, CPUs and
 whether it could take placed jobs, a silent node's too, and a pool counts a node only for the
@@ -2150,8 +2151,8 @@ waiting now and the age of the oldest wait, or *None* if the queue is empty.
 
 *Job wait time* plots the mean and longest wait for jobs that finished waiting in each
 interval with complete durations. When the chart has data, hover over an interval with
-completed waits to see its details. For partial coverage, the tooltip gives the number
-of recorded durations and the total. If all durations are missing, it says so.
+completed waits to see how many ended. If only some durations were recorded, the legend
+shows how many out of the total. If none were recorded, it says so.
 
 *Placement waits by lane* lists lanes by job timeouts, then by longest known completed job wait.
 It shows jobs and runner requests that finished waiting, job timeouts, and the blocker that

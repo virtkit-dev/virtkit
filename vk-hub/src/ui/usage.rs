@@ -1102,7 +1102,7 @@ pub(super) struct Chart<'a> {
     note: Option<&'a str>,
     /// Replaces the plot when every series is empty.
     empty: &'a str,
-    /// Optional hover text for each point.
+    /// Extra details for each point, excluding its time and series values.
     details: &'a [Option<String>],
 }
 
@@ -1259,6 +1259,25 @@ impl Plot {
         }
     }
 
+    /// UTC sample time to the second, or interval start and end to the minute.
+    fn when(&self, i: usize) -> Option<String> {
+        // `YYYY-MM-DDTHH:MM:SSZ`.
+        let from = crate::utc(self.start(i)?);
+        Some(match self.step {
+            0 => format!("{} {} UTC", &from[..10], &from[11..19]),
+            step => {
+                let to = crate::utc(self.start(i)? + step);
+                // An interval that ends on another day names that day too.
+                let end = if to[..10] == from[..10] {
+                    to[11..16].to_string()
+                } else {
+                    format!("{} {}", &to[..10], &to[11..16])
+                };
+                format!("{} {}–{end} UTC", &from[..10], &from[11..16])
+            }
+        })
+    }
+
     /// When point `i` starts, in seconds since the epoch; none past the last listed.
     pub(super) fn start(&self, i: usize) -> Option<u64> {
         match &self.at {
@@ -1344,11 +1363,16 @@ impl Plot {
             / 2.0
     }
 
-    /// Add a hover target across each point with details.
+    /// Without `charts.js`, each point with details shows them in an SVG tooltip,
+    /// with its UTC time when available.
     fn hits(&self, h: &mut Html, details: &[Option<String>]) {
         let half = self.half();
-        for (&(x, _), detail) in self.x.iter().zip(details) {
+        for (i, (&(x, _), detail)) in self.x.iter().zip(details).enumerate() {
             let Some(detail) = detail else { continue };
+            let title = match self.when(i) {
+                Some(when) => format!("{when}: {detail}"),
+                None => detail.clone(),
+            };
             let from = (x - half).max(LEFT);
             h.raw("<rect class=\"hit\" x=\"")
                 .text(format!("{from:.1}"))
@@ -1359,7 +1383,7 @@ impl Plot {
                 .raw("\" height=\"")
                 .text(BOTTOM - TOP)
                 .raw("\"><title>")
-                .text(detail)
+                .text(title)
                 .raw("</title></rect>");
         }
     }
@@ -1595,6 +1619,13 @@ impl Plot {
                 h.raw(" <b>").text(text).raw("</b>");
             }
             h.raw("</li>");
+        }
+        // charts.js shows the selected point's details here.
+        if c.details.iter().any(Option::is_some) {
+            let each = c.details.iter().map(|d| d.clone().unwrap_or_default());
+            h.raw("<li class=\"detail unset\" data-d=\"")
+                .text(joined(each, "|"))
+                .raw("\"></li>");
         }
         h.raw("</ul>");
     }
@@ -1838,14 +1869,6 @@ pub(super) fn significant(v: f64) -> String {
     }
 }
 
-/// The interval of `width` minutes from minute `start` since the epoch, in UTC.
-pub(super) fn interval_text(start: u32, width: u32) -> String {
-    let at = |m: u32| crate::utc(u64::from(m) * 60);
-    let (from, to) = (at(start), at(start + width));
-    // `YYYY-MM-DDTHH:MM:SSZ`: the date, then the time to the minute.
-    format!("{} {}–{} UTC", &from[..10], &from[11..16], &to[11..16])
-}
-
 /// A rate to show as a count per second, `<0.1` for a positive one that rounds to zero.
 fn round(v: f64) -> String {
     if v > 0.0 && v < 0.05 {
@@ -2014,6 +2037,41 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want}: {text}");
         }
+        assert!(!text.contains("li class=\"detail"), "{text}");
+    }
+
+    /// A chart's point details ride the legend, and title the hover targets with their time.
+    #[test]
+    fn point_details_join_the_legend() {
+        let plot = Plot {
+            range: Range::Day,
+            latest: Some(1),
+            x: vec![(LEFT, false), (RIGHT, true)],
+            at: Times::Listed(vec![600, 900]),
+            step: 300,
+        };
+        let lines = [Line::from("Runs", "s1", &[1.0, 2.0], |v| Some(*v))];
+        let details = [None, Some("2 runs · 1 failed".to_string())];
+        let chart = Chart::new("GC", Scale::Fit, Unit::Count, &lines).details(&details);
+        let mut h = Html::new();
+        plot.draw(&mut h, &chart);
+        let text = h.into_string();
+        for want in [
+            "<title>1970-01-01 00:15–00:20 UTC: 2 runs · 1 failed</title>",
+            "<li class=\"detail unset\" data-d=\"|2 runs · 1 failed\"></li></ul>",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        // An interval across midnight names the day it ends on.
+        let plot = Plot {
+            at: Times::Listed(vec![86_400 - 3600, 86_400 + 3600]),
+            step: 7200,
+            ..plot
+        };
+        assert_eq!(
+            plot.when(0).as_deref(),
+            Some("1970-01-01 23:00–1970-01-02 01:00 UTC")
+        );
     }
 
     /// Repeated charts, as on a page with two relays, have distinct figure, caption and note IDs.

@@ -746,13 +746,17 @@ ul.legend i.ref { border-top: 2px dashed var(--cref); }
 ul.legend i.ref2 { border-top-style: dotted; }
 ul.legend li.at { color: var(--muted); }
 ul.legend b { flex: none; margin-left: 0.4em; color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
-/* Compact legends overlay the plot on screen and stay in flow in print. Opacity keeps
-   available entries accessible to screen readers before hover or focus. A caption note
-   hides the overlay to prevent overlap. */
+/* A point's details may run longer than its chart is wide. */
+ul.legend li.detail { display: block; white-space: normal; }
+/* Reserve one line so selecting a point keeps the chart height stable. */
+@media screen { :root[data-legends="shown"] ul.legend li.detail { min-height: 1lh; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } }
+@media print { ul.legend li.detail.unset { display: none; } }
+/* Compact legends open below their chart on screen, so they never hide its plot, and stay
+   in flow in print. Opacity keeps available entries accessible to screen readers before
+   hover or focus. */
 @media screen {
-  :root:not([data-legends="shown"]) .board figure.chart ul.legend { position: absolute; z-index: 1; top: calc(var(--s3) + 1.6em); right: var(--s3); max-width: calc(100% - 2 * var(--s3)); margin: 0; padding: var(--s2) var(--s3); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 4px 16px rgb(0 0 0 / 0.18); opacity: 0; pointer-events: none; }
+  :root:not([data-legends="shown"]) .board figure.chart ul.legend { position: absolute; z-index: 2; top: calc(100% + var(--s1)); left: 0; right: 0; margin: 0; padding: var(--s2) var(--s3); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 4px 16px rgb(0 0 0 / 0.18); opacity: 0; pointer-events: none; }
   :root:not([data-legends="shown"]) .board figure.chart:is(:hover, :focus) ul.legend { opacity: 1; }
-  :root:not([data-legends="shown"]) .board figure.chart:has(figcaption.noted:is(:hover, :focus-visible)) ul.legend { opacity: 0; }
   :root:not([data-legends="shown"]) .board figure.chart :is(ul.legend.unset, li.unset) { display: none; }
 }
 

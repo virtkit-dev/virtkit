@@ -3938,13 +3938,15 @@ async fn the_storage_dashboard_charts_each_registry_s_store() {
         "A gap in a line means measurements may be missing there.",
         ">Connection load (%)</figcaption>",
         "Peak connection limit used</span> <b>50 %</b>",
-        "<title>5 of 10 open at peak</title>",
+        " UTC: 5 of 10 open at peak</title>",
+        "<li class=\"detail unset\" data-d=\"",
         "At peak utilization, 5 of 10 allowed connections were open (50 %).",
         ">Connections</figcaption>",
         "Mean open</span> <b>3</b>",
         "Most open at once</span> <b>5</b>",
         ">GC reclaimed (MiB)</figcaption>",
         "1 run · 0 failed · 512 MiB reclaimed",
+        " UTC: 1 run · 0 failed</title>",
         "Reclaimed</span> <b>512 MiB</b>",
     ] {
         assert!(page.body.contains(want), "{want}: {}", page.body);

@@ -809,7 +809,10 @@ fn gc_chart(h: &mut Html, v: &View, runs: &[GcRun]) {
         )
     };
     let note = (total.runs > 0).then(|| said(&total));
-    let details: Vec<Option<String>> = points.iter().map(|p| p.as_ref().map(said)).collect();
+    // The Reclaimed series already gives the bytes freed.
+    let details: Vec<Option<String>> = (points.iter())
+        .map(|p| p.map(|g| format!("{} · {} failed", plural(g.runs, "run"), g.failed)))
+        .collect();
     let indices: Vec<usize> = (0..points.len()).collect();
     let layers = [Line::from("Reclaimed", "s3", &indices, |&i| {
         points[i].map(|g| g.bytes_freed as f64)

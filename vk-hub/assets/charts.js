@@ -11,6 +11,8 @@
 // spacing in SVG units. Clamp each position to the two plot edges in `data-within`.
 // Listed points carry offsets in seconds from the first (`data-at`) and SVG positions
 // (`data-x`). Each series' `data-v` holds `|`-separated values, empty where unmeasured.
+// An optional `li.detail` row's `data-d` holds what each point adds, in the same way. Its
+// text replaces the plot's own hover titles, which would repeat the legend.
 //
 // Document listeners also handle charts inserted by live updates. Without this script the
 // legend shows the latest values. The content policy requires external scripts and forbids eval.
@@ -138,6 +140,11 @@
     s.cursor.classList.remove("on");
     s.head.textContent = s.text;
     s.head.classList.toggle("unset", s.unset);
+    if (s.detail !== null) {
+      s.detail.textContent = "";
+      s.detail.removeAttribute("title");
+      s.detail.classList.add("unset");
+    }
     for (var i = 0; i < s.items.length; i++) {
       var item = s.items[i];
       var b = item.li.querySelector("b");
@@ -169,6 +176,11 @@
       return null;
     }
     var head = legend.querySelector("li.at");
+    var detail = legend.querySelector("li.detail");
+    var titles = figure.querySelectorAll("svg rect.hit > title");
+    for (var t = 0; t < titles.length; t++) {
+      titles[t].remove();
+    }
     var lis = legend.querySelectorAll("li[data-v]");
     var items = [];
     for (var i = 0; i < lis.length; i++) {
@@ -187,6 +199,8 @@
       text: head.textContent,
       unset: head.classList.contains("unset"),
       items: items,
+      detail: detail,
+      details: detail === null ? [] : (detail.getAttribute("data-d") || "").split("|"),
       points: p,
       i: -1,
     };
@@ -212,6 +226,13 @@
         li.append(" ", b);
       }
       b.textContent = s.items[j].values[i] || "–";
+    }
+    if (s.detail !== null) {
+      var d = s.details[i] || "";
+      s.detail.textContent = d;
+      // The title shows the full text when the row is truncated.
+      s.detail.title = d;
+      s.detail.classList.toggle("unset", d === "");
     }
   }
 

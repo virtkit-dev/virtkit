@@ -440,7 +440,6 @@ fn charts(h: &mut Html, v: &View) {
     let mib = (1u64 << 20) as f64;
     // Per minute of the time a point covers.
     let per_minute = |hl: &Health, n: u64| n as f64 / (hl.ms as f64 / MINUTE_MS as f64);
-    let when = |i: usize| super::usage::interval_text(v.first + i as u32 * v.width, v.width);
     h.raw("<div class=\"charts\">");
 
     // Plotting the host CPU count would flatten the process CPU line.
@@ -572,15 +571,15 @@ fn charts(h: &mut Html, v: &View) {
         let n: u64 = hl.requests.iter().flatten().sum();
         Some(per_minute(hl, n))
     })];
-    let details: Vec<Option<String>> = (points.iter().enumerate())
-        .map(|(i, b)| {
+    let details: Vec<Option<String>> = (points.iter())
+        .map(|b| {
             let hl = health(b)?;
             let each: Vec<String> = (Route::ALL.iter().zip(&hl.requests))
                 .map(|(r, n)| (r, n.iter().sum::<u64>()))
                 .filter(|(_, n)| *n > 0)
                 .map(|(r, n)| format!("{} {n}", r.name()))
                 .collect();
-            (!each.is_empty()).then(|| format!("{}: {}", when(i), each.join(" · ")))
+            (!each.is_empty()).then(|| each.join(" · "))
         })
         .collect();
     let chart = Chart::new("API requests", Scale::Fit, Unit::Of("requests/min"), &total)
@@ -624,19 +623,6 @@ fn charts(h: &mut Html, v: &View) {
             r + api_refused(&hl.refused),
         )
     });
-    let details: Vec<Option<String>> = (points.iter().enumerate())
-        .map(|(i, b)| {
-            let hl = health(b)?;
-            let (e, r) = (hl.errors.iter().sum::<u64>(), api_refused(&hl.refused));
-            (e + r > 0).then(|| {
-                format!(
-                    "{}: {} · {r} refused at capacity",
-                    when(i),
-                    plural(e, "server error")
-                )
-            })
-        })
-        .collect();
     let note = format!(
         "Events in each {} interval: {} and {refused} refused at capacity in this range.",
         match v.width {
@@ -645,9 +631,7 @@ fn charts(h: &mut Html, v: &View) {
         },
         plural(errors, "server error")
     );
-    let chart = Chart::new("API failures", Scale::Fit, Unit::Count, &failures)
-        .note(Some(&note))
-        .details(&details);
+    let chart = Chart::new("API failures", Scale::Fit, Unit::Count, &failures).note(Some(&note));
     plot.stacked(h, &chart);
     h.raw("</div><h4>Diagnostics</h4><div class=\"charts\">");
 

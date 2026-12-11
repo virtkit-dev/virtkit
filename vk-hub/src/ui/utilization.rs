@@ -20,8 +20,8 @@ use hyper::{Request, Response, StatusCode};
 use super::fleet::FleetSite;
 use super::html::Html;
 use super::usage::{
-    Chart, Line, Plot, Range, STALE, Scale, Unit, bytes_text, duration_text, interval_text,
-    significant, value_text,
+    Chart, Line, Plot, Range, STALE, Scale, Unit, bytes_text, duration_text, significant,
+    value_text,
 };
 use super::{Auth, Body, Ui, actions, blocking, decode_form, field, page};
 use crate::history::fleet::{Fleet, Grid, NodeUse, Sums};
@@ -1044,7 +1044,6 @@ fn width_text(width: u32) -> String {
 fn wait_charts(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Option<(u32, u32)>]) {
     let points: Vec<usize> = (0..fleet.points.len()).collect();
     let width = v.grid.width;
-    let start = |i: usize| v.grid.first() + i as u32 * width;
     let pool_note = v.query.pool.as_ref().map(|_| {
         " Only work whose placement or lane names this pool, which may also count in \
                  other pools. Work allowed on any node counts only under All nodes."
@@ -1072,8 +1071,12 @@ fn wait_charts(h: &mut Html, v: &View, fleet: &Fleet, plot: &Plot, spans: &[Opti
         ];
         let details: Vec<Option<String>> = (points.iter())
             .map(|&i| {
-                let text = ended(at(i)?, noun)?;
-                Some(format!("{}: {text}", interval_text(start(i), width)))
+                // The series give the mean and longest wait only if every duration is known.
+                let k = at(i)?;
+                match k.ended_ms() {
+                    Some(_) => Some(counted(k.ended_count(), noun)),
+                    None => ended(k, noun),
+                }
             })
             .collect();
         let note = format!(
