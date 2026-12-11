@@ -1318,7 +1318,7 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     // Before the build, which a first install makes long.
     refuse_handoff(unit, "a Windows guest")?;
     refuse_windows_nics(unit)?;
-    refuse_windows_kernel_args(unit)?;
+    refuse_windows_kernel(unit)?;
     if dockerfiles.len() > 1 || !build_contexts.is_empty() || !args.is_empty() {
         bail!(
             "service {}: a Windows build takes one Dockerfile, without build args or \
@@ -3800,7 +3800,6 @@ pub fn refuse_unsupported_nesting(requested: bool, host_nests: bool) -> Result<(
     Ok(())
 }
 
-/// Refuse a Windows service with more than one NIC: winsvc attaches it to the job switch alone.
 /// The handoff settings (`x-virtkit.init_argv`, `prepare`, `root: ro`) are for a guest whose agent hands
 /// PID 1 to the image's init. Refused where no agent does — the job VM keeps it for the stages to exec
 /// into, a Windows guest has none — rather than dropped, so the fleet does not look like it got
@@ -3815,6 +3814,7 @@ fn refuse_handoff(unit: &crate::compose::Unit, guest: &str) -> Result<()> {
     );
 }
 
+/// Refuse a Windows service with more than one NIC: winsvc attaches it to the job switch alone.
 fn refuse_windows_nics(unit: &crate::compose::Unit) -> Result<()> {
     if unit.nics > 1 {
         bail!(
@@ -3825,15 +3825,20 @@ fn refuse_windows_nics(unit: &crate::compose::Unit) -> Result<()> {
     Ok(())
 }
 
-/// Windows services have no Linux kernel. Compose parsing rejects arguments on bundle services.
-fn refuse_windows_kernel_args(unit: &crate::compose::Unit) -> Result<()> {
-    if !unit.kernel_args.is_empty() {
-        bail!(
-            "service {}: x-virtkit.kernel_args: a Windows service has no Linux kernel",
-            unit.name
-        );
-    }
-    Ok(())
+/// Windows services have no Linux kernel to select or pass arguments to. Compose parsing
+/// rejects both on bundle services.
+fn refuse_windows_kernel(unit: &crate::compose::Unit) -> Result<()> {
+    let key = if unit.kernel != crate::run::KernelSource::Default {
+        "x-virtkit.kernel"
+    } else if !unit.kernel_args.is_empty() {
+        "x-virtkit.kernel_args"
+    } else {
+        return Ok(());
+    };
+    bail!(
+        "service {}: {key}: a Windows service has no Linux kernel",
+        unit.name
+    );
 }
 
 /// Size a Windows service as its compose file says, else as its bundle records (`cpus`, `mem`:
@@ -6950,13 +6955,19 @@ mod tests {
             refuse_windows_nics(&service("    x-virtkit: { nics: 2 }\n")).unwrap_err()
         );
         assert!(err.contains("one NIC"), "{err}");
-        assert!(refuse_windows_kernel_args(&service("")).is_ok());
-        let err = format!(
-            "{:#}",
-            refuse_windows_kernel_args(&service("    x-virtkit: { kernel_args: [quiet] }\n"))
-                .unwrap_err()
-        );
-        assert!(err.contains("no Linux kernel"), "{err}");
+        assert!(refuse_windows_kernel(&service("")).is_ok());
+        for (marker, key) in [
+            ("kernel_args: [quiet]", "x-virtkit.kernel_args"),
+            ("kernel: image", "x-virtkit.kernel"),
+            ("kernel: { from: local/k }", "x-virtkit.kernel"),
+        ] {
+            let yaml = format!("    x-virtkit: {{ {marker} }}\n");
+            let err = format!("{:#}", refuse_windows_kernel(&service(&yaml)).unwrap_err());
+            assert!(
+                err.contains(&format!("{key}: a Windows service has no Linux kernel")),
+                "{err}"
+            );
+        }
     }
 
     /// Neither the job VM nor a Windows guest hands PID 1 to an image init, so a fleet asking

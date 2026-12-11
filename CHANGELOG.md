@@ -8,6 +8,9 @@ All notable changes to virtkit will be documented in this file.
 
 - **The GitLab executor refuses a job's compose service with `x-virtkit: { kernel: <path> }`.**
   The path names a file on the node, and the executor ignored it before.
+- **The GitLab executor rejects non-default `x-virtkit.kernel` values on Windows build
+  services.** Windows guests have no Linux kernel. The executor previously ignored
+  image-based kernel selections.
 - **Relative `x-virtkit.kernel` paths now resolve from the compose file's directory**, like
   host volume paths. Previously they resolved from vk's working directory.
 - **UEFI bundles reject non-default kernel selections.** This includes `--kernel image`,
