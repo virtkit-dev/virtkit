@@ -1095,7 +1095,62 @@ and the artifact store is bound to it only for the `/artifacts/` routes to find.
 Before downgrading, remove `[artifacts]`: older registries refuse the table and cannot serve
 the artifact store, though `vk-registry gc --root <artifact root>` still collects it.
 
-The cap counts the blobs' allocation on disk, counted when the store opens and after each gc.
+The cap counts blob allocation on disk. Each new blob reserves its length rounded up to the
+filesystem's blocks (at least 4 KiB), plus one block, and is charged what it takes once
+written, even when a later step of its write fails; a blob already present costs nothing.
+Reservations and usage share one counter, so concurrent writes never pass the cap together,
+and a write whose blob took more than it reserved, past the cap, is refused. A directory
+transaction reserves for each group of objects while it holds the store lock shared.
+Compacting a history (below) may pass the cap by the few objects it writes: it is how a full
+store frees space. The registry counts blobs at startup under the exclusive store lock.
+Before refusing a reservation outside the store lock, it recounts if the gc stamp changed
+or the count is over an hour old. An incomplete recount leaves the previous count intact.
+
+### Objects and directories
+
+A directory is a repository of the artifact store whose tag `current` names its record:
+`space/<gitlab>/<project>/<pipeline>` for a pipeline's space, `publish/<root>/<top>` for a top
+directory of a publication root. The registry writes OCI manifests and indexes, so the gc
+mark walks them. Each serialized metadata object, including provenance, is limited to 1 MiB,
+so one directory level holds at most a few million entries (fewer with long names): a change
+past that is refused. GC follows children up to 16 MiB.
+
+| Object | Shape |
+|---|---|
+| file | manifest, `artifactType` `application/vnd.virtkit.file.v1`, its chunks as layers in order, size and sha256 annotated. When the manifest exceeds 1 MiB, an index lists its parts |
+| link | manifest, `…link.v1`, no layers, `org.virtkit.link.target` a relative path |
+| set | manifest, `…set.v1`, whose config is the provenance of what one batch added: the publishing job, the pipeline owning the entries, and each entry's source, each source once and each path by index. A batch whose provenance passes 1 MiB is split across sets |
+| tree | index, `…tree.v1`: one descriptor per entry sorted by name (name, mode, mtime, set, size, and the owner, the order and, for a copied subtree, the tree it was copied from and the copy made of it, where set, in annotations), then the sets they name; size, entry count and depth (at most 32) of everything below annotated. Past 1 MiB it is an index of shards of up to 512 KiB, each a name range with its own sets and totals |
+| record | index, `…dir.v1`: the current tree first, then history shards (`…history.v1`) of the trees superseded within 24 hours, each annotated with its oldest and newest; `org.virtkit.retention=keep` or `org.virtkit.expires`, and a space's owning pipeline |
+
+A change to a sharded tree rewrites only the shards it touches: existing name ranges are
+kept, a shard grown past 1 MiB splits into shards of up to 512 KiB, and an emptied one goes.
+Superseding a tree drops history shards wholly past the window, rewrites the one crossing it,
+and appends to the newest; a clock gone back counts as the newest tree's time, so the history
+stays in order. Every gc first compacts each publication directory's history the same way,
+under its lock, so an idle directory keeps no tree past the window either; a dry run compacts
+nothing, and the bare-root collector (`vk-registry gc --root`) collects what an earlier
+compaction left.
+
+Links resolve relative to their containing directory, including intermediate components.
+Resolution stops after eight links or at an attempt to climb above the root. Publication
+records retain history. Spaces do not, and one whose `expires` has passed is absent at once:
+reads and writes find nothing there before gc removes it.
+
+### Durable writes
+
+Writers hold an exclusive `flock` under `dirlocks/` for the directory and a shared store
+lock. They sync each new object before renaming it into place without replacement, then
+sync its directory. They sync existing objects again in case a crash interrupted that step.
+Before publishing the record, writers check and touch everything the tree adds so gc gives
+it a fresh grace period. This covers sets and their provenance, files, parts, chunks, links,
+subtrees and shards.
+
+Writers stage and sync the tag in `uploads/` so a crash leaves no second tag in `tags/`.
+After renaming it, they sync both directories. A retry syncs the existing tag before
+returning. At startup the registry syncs the store root and every ancestor it can open.
+Acknowledged writes survive power loss. A crash before the tag rename leaves unreferenced
+objects for gc to collect after the grace window.
 
 ## Operational constraints and deferred work
 

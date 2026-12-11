@@ -2,12 +2,16 @@
 //! format and garbage collector. Only `/artifacts/` serves its contents.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::{GcReport, Store, StoredFrames};
+
+pub mod dirs;
+pub(crate) mod durable;
+pub mod objects;
 
 /// `[artifacts]`: where the store lives and how much of its filesystem it may take.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,17 +21,136 @@ pub struct ArtifactsSpec {
     pub cap: u64,
 }
 
+/// Why the store took no write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteRefused {
+    /// It would pass the cap.
+    Full,
+    /// The registry is handing over to its release: retry, and the release takes it.
+    HandingOver,
+}
+
+impl std::fmt::Display for WriteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            WriteRefused::Full => "the artifact store is full",
+            WriteRefused::HandingOver => "the registry is handing over; retry",
+        })
+    }
+}
+
+impl std::error::Error for WriteRefused {}
+
+impl WriteRefused {
+    /// The refusal `e` carries, if it is one.
+    pub fn of(e: &anyhow::Error) -> Option<WriteRefused> {
+        e.downcast_ref::<WriteRefused>().copied()
+    }
+}
+
+/// The least granularity reservations round to; a filesystem allocating larger blocks sets
+/// its own.
+const BLOCK: u64 = 4096;
+
+/// How long a refused reservation trusts the last count when no gc says it is stale.
+const RECOUNT_AFTER: Duration = Duration::from_secs(3600);
+
+/// The file a gc of the store rewrites, so a registry serving it counts again.
+const GC_STAMP: &str = ".gc-stamp";
+
 /// What the cap is charged with: bytes allocated on disk, blobs only.
 struct Usage {
-    /// As the last count found them.
+    /// As the last count found them, plus what was charged since.
     used: u64,
+    /// Held by writes under way for blobs they may add.
+    reserved: u64,
+    /// When the last count was, and the gc stamp it saw.
+    counted: Instant,
+    stamp: Option<String>,
+}
+
+/// Writes under way, and whether more are taken.
+#[derive(Default)]
+struct Writes {
+    closed: bool,
+    open: usize,
 }
 
 /// The artifact store a registry serves.
 pub struct Artifacts {
     store: Store,
     cap: u64,
+    /// What a reservation rounds a blob to, and adds once more: the store's filesystem's
+    /// block size, at least [`BLOCK`].
+    block: u64,
+    /// Reserved and charged under one lock, so concurrent writes cannot pass the cap
+    /// together. A blob is charged its allocation once it is on disk, while its writer still
+    /// holds the store lock shared; the count runs under the exclusive lock, so it never sees
+    /// a blob that is on disk but not yet charged.
     usage: Mutex<Usage>,
+    writes: Mutex<Writes>,
+    drained: Condvar,
+}
+
+/// Bytes held against the cap for a write, released on drop unless charged.
+pub(crate) struct Reservation<'a> {
+    artifacts: &'a Artifacts,
+    bytes: u64,
+    /// Whether what it writes may pass the cap: see [`Artifacts::past_cap`].
+    past_cap: bool,
+}
+
+impl Reservation<'_> {
+    /// Charge the blob's full allocation against the reservation. If the excess pushes
+    /// usage plus reservations past the cap, refuse the write but keep the charge.
+    pub(crate) fn charge(&mut self, allocated: u64) -> Result<(), WriteRefused> {
+        let mut u = self.artifacts.usage();
+        let held = allocated.min(self.bytes);
+        u.reserved -= held;
+        self.bytes -= held;
+        u.used = u.used.saturating_add(allocated);
+        if !self.past_cap
+            && allocated > held
+            && u.used.saturating_add(u.reserved) > self.artifacts.cap
+        {
+            return Err(WriteRefused::Full);
+        }
+        Ok(())
+    }
+
+    /// Hold `bytes` more, without counting again: the caller holds the store lock.
+    pub(crate) fn grow(&mut self, bytes: u64) -> Result<(), WriteRefused> {
+        let mut u = self.artifacts.usage();
+        if !self.past_cap && !fits(&u, self.artifacts.cap, bytes) {
+            return Err(WriteRefused::Full);
+        }
+        u.reserved += bytes;
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.artifacts.usage().reserved -= self.bytes;
+    }
+}
+
+/// A write under way, which a hand-over waits for.
+pub(crate) struct Writing<'a>(&'a Artifacts);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        let mut w = self.0.writes.lock().unwrap_or_else(|e| e.into_inner());
+        w.open -= 1;
+        if w.open == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
+fn fits(u: &Usage, cap: u64, bytes: u64) -> bool {
+    u.used.saturating_add(u.reserved).saturating_add(bytes) <= cap
 }
 
 impl Artifacts {
@@ -37,13 +160,54 @@ impl Artifacts {
         let store = Store::new(spec.root.clone())?.with_stored_frames(StoredFrames::Served);
         // Again, now that the root exists to be resolved.
         check_roots(image_root, &spec.root)?;
+        durable::sync_chain(&store.root)?;
+        for dir in ["blobs/sha256", "blobs/zstd", "repos", "uploads"] {
+            durable::sync_existing(&store.root.join(dir))?;
+        }
+        durable::mkdirs(&store.root, Path::new(dirs::DIR_LOCKS))?;
+        use std::os::unix::fs::MetadataExt;
+        let block = std::fs::metadata(&store.root)
+            .with_context(|| store.root.display().to_string())?
+            .blksize()
+            .max(BLOCK);
         let artifacts = Artifacts {
             store,
             cap: spec.cap,
-            usage: Mutex::new(Usage { used: 0 }),
+            block,
+            usage: Mutex::new(Usage {
+                used: 0,
+                reserved: 0,
+                counted: Instant::now(),
+                stamp: None,
+            }),
+            writes: Mutex::default(),
+            drained: Condvar::new(),
         };
         artifacts.recount()?;
         Ok(artifacts)
+    }
+
+    /// The artifact store at `store`, as `vk-registry gc` compacts it: no cap, no publication
+    /// root.
+    fn of_store(store: Store) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let block = std::fs::metadata(&store.root)
+            .with_context(|| store.root.display().to_string())?
+            .blksize()
+            .max(BLOCK);
+        Ok(Artifacts {
+            store,
+            cap: u64::MAX,
+            block,
+            usage: Mutex::new(Usage {
+                used: 0,
+                reserved: 0,
+                counted: Instant::now(),
+                stamp: None,
+            }),
+            writes: Mutex::default(),
+            drained: Condvar::new(),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -58,7 +222,17 @@ impl Artifacts {
         self.cap
     }
 
-    /// Bytes the store's blobs take on disk, as last counted.
+    /// What a reservation holds for a new blob of `len` bytes: its length rounded up to the
+    /// filesystem's blocks, and one block more, for what the filesystem keeps of the file
+    /// beside its data. [`Reservation::charge`] settles what it actually takes.
+    pub(crate) fn allocation(&self, len: u64) -> u64 {
+        len.div_ceil(self.block)
+            .saturating_add(1)
+            .saturating_mul(self.block)
+    }
+
+    /// Bytes charged against the cap: what the blobs took when last counted, plus the
+    /// allocation of each written since.
     pub fn used(&self) -> u64 {
         self.usage().used
     }
@@ -67,28 +241,143 @@ impl Artifacts {
         self.usage.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Collect the store as the image store's gc does, with no prefix window: every artifact
-    /// tag carries `keep` or `expires`. Then count what is left.
+    /// Reserve `bytes` against the cap. Before refusing, recount stale usage to pick up
+    /// space freed by another process's gc. Callers holding the store lock must set
+    /// `may_count` to false because a recount needs the exclusive lock.
+    pub(crate) fn reserve(
+        &self,
+        bytes: u64,
+        may_count: bool,
+    ) -> Result<Reservation<'_>, WriteRefused> {
+        for attempt in 0..2 {
+            {
+                let mut u = self.usage();
+                if fits(&u, self.cap, bytes) {
+                    u.reserved += bytes;
+                    return Ok(Reservation {
+                        artifacts: self,
+                        bytes,
+                        past_cap: false,
+                    });
+                }
+                let stale = u.stamp != gc_stamp(self.root()) || u.counted.elapsed() > RECOUNT_AFTER;
+                if attempt > 0 || !may_count || !stale {
+                    break;
+                }
+            }
+            if self.recount().is_err() {
+                break;
+            }
+        }
+        Err(WriteRefused::Full)
+    }
+
+    /// A reservation of nothing whose writes may pass the cap, charged all the same: for the
+    /// few small objects compacting a history writes, so that a full store can still drop
+    /// what it no longer keeps.
+    pub(crate) fn past_cap(&self) -> Reservation<'_> {
+        Reservation {
+            artifacts: self,
+            bytes: 0,
+            past_cap: true,
+        }
+    }
+
+    /// Start a write, unless the registry is handing over.
+    pub(crate) fn writing(&self) -> Result<Writing<'_>, WriteRefused> {
+        let mut w = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        if w.closed {
+            return Err(WriteRefused::HandingOver);
+        }
+        w.open += 1;
+        Ok(Writing(self))
+    }
+
+    /// Refuse new writes, for a hand-over, and wait up to `within` for those under way to end.
+    /// Whether they did; if not, writes stay refused until [`Artifacts::resume_writes`].
+    pub fn stop_writes(&self, within: Duration) -> bool {
+        let mut w = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        w.closed = true;
+        let (w, _) = self
+            .drained
+            .wait_timeout_while(w, within, |w| w.open > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        w.open == 0
+    }
+
+    /// Take writes again: a hand-over that did not happen.
+    pub fn resume_writes(&self) {
+        self.writes.lock().unwrap_or_else(|e| e.into_inner()).closed = false;
+    }
+
+    /// Compact the publication histories, then collect the store as the image store's gc
+    /// does, with no prefix window: every artifact tag carries `keep` or `expires`. Then count
+    /// what is left. A dry run compacts nothing.
     pub fn gc(&self, retention: Duration, grace: Duration, dry_run: bool) -> Result<GcReport> {
+        if !dry_run {
+            self.compact_histories(vk_peer::now_secs())?;
+        }
         let report = self.store.gc(retention, grace, dry_run)?;
         if !dry_run {
+            stamp_gc(self.root());
             self.recount()?;
         }
         Ok(report)
     }
 
-    /// Count the bytes the store's blobs take, under the store lock exclusive.
+    /// Count the bytes the store's blobs take, under the store lock exclusive: no blob is
+    /// then on disk without being charged. A count that cannot read every blob fails, the
+    /// last count kept.
     fn recount(&self) -> Result<()> {
         let _exclusive = self.store.lock_exclusive()?;
-        let used = ["blobs/sha256", "blobs/zstd"]
-            .iter()
-            .flat_map(|sub| crate::dir_files(&self.store.root.join(sub)))
-            .map(|p| crate::disk_bytes(&p))
-            .sum();
+        let stamp = gc_stamp(self.root());
+        let mut used = 0u64;
+        for sub in ["blobs/sha256", "blobs/zstd"] {
+            used = used.saturating_add(allocated(&self.store.root.join(sub))?);
+        }
         let mut u = self.usage();
         u.used = used;
+        u.counted = Instant::now();
+        u.stamp = stamp;
         Ok(())
     }
+}
+
+/// The bytes the files directly in `dir` take on disk; 0 for a missing `dir`.
+fn allocated(dir: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let mut bytes = 0u64;
+    for e in entries {
+        let e = e.with_context(|| format!("listing {}", dir.display()))?;
+        let m = e
+            .metadata()
+            .with_context(|| format!("reading {}", e.path().display()))?;
+        if m.is_file() {
+            bytes = bytes.saturating_add(m.blocks().saturating_mul(512));
+        }
+    }
+    Ok(bytes)
+}
+
+/// What the gc stamp of the store at `root` says, if there is one.
+fn gc_stamp(root: &Path) -> Option<String> {
+    std::fs::read_to_string(root.join(GC_STAMP)).ok()
+}
+
+/// Say a gc of the store at `root` ran, for the registries serving it to count again.
+fn stamp_gc(root: &Path) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let _ = crate::atomic_write(
+        &root.join(GC_STAMP),
+        format!("{}-{nanos}", std::process::id()).as_bytes(),
+    );
 }
 
 /// Refuse an artifact root that is the image store's root, inside it, or holds it: as given,
@@ -188,7 +477,17 @@ pub fn gc_to(
         )?;
         return Ok(());
     };
+    let store = if dry_run {
+        store
+    } else {
+        let a = Artifacts::of_store(store)?;
+        a.compact_histories(vk_peer::now_secs())?;
+        a.store
+    };
     let r = store.gc(retention, grace, dry_run)?;
+    if !dry_run {
+        stamp_gc(root);
+    }
     writeln!(
         out,
         "{cmd}: gc {} (artifacts): {}",
@@ -241,7 +540,126 @@ mod tests {
         };
         let a = Artifacts::open(&spec, &image).unwrap();
         assert_eq!(a.root(), dir.join("artifacts"));
+        assert!(a.reserve(1 << 20, false).is_ok());
+        assert_eq!(
+            a.reserve((1 << 20) + 1, false).err(),
+            Some(WriteRefused::Full)
+        );
+    }
+
+    /// Reservations held together never pass the cap; what is charged is what a blob takes on
+    /// disk, and a reservation not charged is released.
+    #[test]
+    fn reservations_share_the_cap() {
+        let dir = tmp("reserve");
+        Store::new(dir.join("image")).unwrap();
+        let spec = ArtifactsSpec {
+            root: dir.join("artifacts"),
+            cap: 10 * BLOCK,
+        };
+        let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
+        let held = a.reserve(6 * BLOCK, true).unwrap();
+        assert_eq!(a.reserve(5 * BLOCK, true).err(), Some(WriteRefused::Full));
+        let mut more = a.reserve(4 * BLOCK, true).unwrap();
+        drop(held);
+        more.charge(BLOCK).unwrap();
+        drop(more);
+        assert_eq!(a.used(), BLOCK);
+        assert!(a.reserve(9 * BLOCK, false).is_ok());
+        assert!(a.reserve(9 * BLOCK + 1, false).is_err());
+        // A blob taking more than was held is charged whole, and refuses its write once that
+        // passes the cap.
+        let mut under = a.reserve(BLOCK, false).unwrap();
+        assert_eq!(under.charge(10 * BLOCK), Err(WriteRefused::Full));
+        drop(under);
+        assert_eq!(a.used(), 11 * BLOCK);
+        assert!(a.reserve(0, false).is_err());
+    }
+
+    /// A count that cannot read the store fails and keeps the last count.
+    #[test]
+    fn an_incomplete_count_keeps_the_last() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads what the mode refuses
+        }
+        let dir = tmp("recount-fails");
+        Store::new(dir.join("image")).unwrap();
+        let spec = ArtifactsSpec {
+            root: dir.join("artifacts"),
+            cap: 1 << 30,
+        };
+        let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
+        a.store.put_blob(&vec![1u8; 3 * BLOCK as usize]).unwrap();
+        a.recount().unwrap();
+        let counted = a.used();
+        assert!(counted > 0);
+        let blobs = a.root().join("blobs/sha256");
+        let mode = |m: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0o000);
+        let failed = a.recount();
+        mode(0o755);
+        assert!(failed.is_err());
+        assert_eq!(a.used(), counted);
+    }
+
+    /// A gc of the store by another process frees space the next refused reservation finds.
+    #[test]
+    fn a_refused_reservation_counts_again_after_a_gc_elsewhere() {
+        let dir = tmp("recount");
+        Store::new(dir.join("image")).unwrap();
+        let root = dir.join("artifacts");
+        let spec = ArtifactsSpec {
+            root: root.clone(),
+            cap: 64 * BLOCK,
+        };
+        let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
+        let mut x = 1u64;
+        let noise: Vec<u8> = (0..40 * BLOCK)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect();
+        a.store.put_blob(&noise).unwrap();
+        a.recount().unwrap();
+        assert!(a.used() >= 10 * BLOCK, "{}", a.used());
+        let big = 64 * BLOCK - a.used() + BLOCK;
+        assert_eq!(a.reserve(big, true).err(), Some(WriteRefused::Full));
+        let policy = (Duration::ZERO, Duration::ZERO, false);
+        gc_to(&mut Vec::new(), "vk-registry", &root, policy).unwrap();
+        assert!(a.reserve(big, false).is_err(), "not counted under the lock");
+        assert!(a.reserve(big, true).is_ok());
         assert_eq!(a.used(), 0);
+    }
+
+    /// A hand-over refuses new writes, waits for those under way, and gives up past its wait.
+    #[test]
+    fn a_hand_over_waits_for_the_writes_under_way() {
+        let dir = tmp("handover");
+        Store::new(dir.join("image")).unwrap();
+        let spec = ArtifactsSpec {
+            root: dir.join("artifacts"),
+            cap: 1 << 20,
+        };
+        let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
+        let w = a.writing().unwrap();
+        assert!(!a.stop_writes(Duration::from_millis(50)), "one under way");
+        assert_eq!(a.writing().err(), Some(WriteRefused::HandingOver));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(w);
+            });
+            assert!(a.stop_writes(Duration::from_secs(10)));
+        });
+        a.resume_writes();
+        assert!(a.writing().is_ok());
     }
 
     #[test]

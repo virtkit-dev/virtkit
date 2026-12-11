@@ -1,0 +1,1553 @@
+//! A directory's `current` tag names its record. Writers serialize per directory and exclude
+//! gc's deletions until the tag is durable.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, bail};
+
+use super::objects::{
+    self, BuiltTree, Chunk, DirOwner, Entry, FileBody, FileInfo, INDEX, Kind, MANIFEST, MAX_OBJECT,
+    Object, ObjectRef, ParsedTree, Provenance, Record, Retention, TreeTotals,
+};
+use super::{Artifacts, Reservation, WriteRefused, Writing, durable};
+use crate::{LockGuard, digest_hex};
+
+/// The tag naming a directory's record.
+pub const CURRENT: &str = "current";
+
+/// Where directory locks live, by the sha256 of the directory's repository name.
+pub(super) const DIR_LOCKS: &str = "dirlocks";
+
+/// The most links one path resolution follows.
+pub const MAX_HOPS: usize = 8;
+
+/// A directory of the artifact store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Directory {
+    /// A pipeline's space.
+    Space {
+        gitlab: String,
+        project_id: u64,
+        pipeline: u64,
+    },
+    /// A top directory of a publication root.
+    Publish { root: String, top: String },
+}
+
+impl Directory {
+    /// Its repository in the artifact store: `space/<gitlab>/<project>/<pipeline>` or
+    /// `publish/<root>/<top>`.
+    pub fn repository(&self) -> Result<String> {
+        let name = match self {
+            Directory::Space {
+                gitlab,
+                project_id,
+                pipeline,
+            } => {
+                if !vk_hub_proto::valid_id(gitlab) {
+                    bail!("{gitlab:?} is not an instance ID");
+                }
+                format!("space/{gitlab}/{project_id}/{pipeline}")
+            }
+            Directory::Publish { root, top } => {
+                let ok = vk_hub_proto::token::valid_component;
+                if !ok(root) || !ok(top) {
+                    bail!("{root}:{top} names no publication directory");
+                }
+                format!("publish/{root}/{top}")
+            }
+        };
+        if !crate::valid_name(&name) {
+            bail!("{name:?} names no directory");
+        }
+        Ok(name)
+    }
+}
+
+/// What a path names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolved {
+    /// A directory: the root, or a subtree entry.
+    Dir(ObjectRef),
+    File(Entry),
+}
+
+impl Artifacts {
+    /// What storing `objects` may add to the store, for a reservation: the allocation of each
+    /// it does not hold yet.
+    pub(crate) fn needed(&self, objects: &[Object]) -> u64 {
+        objects
+            .iter()
+            .filter(|o| digest_hex(&o.digest).is_none_or(|h| self.store.find_blob(h).is_none()))
+            .map(|o| self.allocation(o.bytes.len() as u64))
+            .sum()
+    }
+
+    /// Store `objects` durably, under the store lock shared, each new one charged to `held`.
+    pub(crate) fn put_objects(&self, objects: &[Object], held: &mut Reservation<'_>) -> Result<()> {
+        for o in objects {
+            if o.bytes.len() > MAX_OBJECT {
+                bail!("an artifact object over {MAX_OBJECT} bytes");
+            }
+            let hex = digest_hex(&o.digest).context("an object's digest")?;
+            self.put_blob(hex, &self.store.blob_path(hex), &o.bytes, held)?;
+        }
+        Ok(())
+    }
+
+    /// Store `bytes` at `path`, the stored form of blob `hex`, durably, under the store lock
+    /// shared, charging its allocation to `held`. A blob already there in either form is synced,
+    /// since a crash may have left it unsynced, and touched, as a reference to it.
+    pub(crate) fn put_blob(
+        &self,
+        hex: &str,
+        path: &Path,
+        bytes: &[u8],
+        held: &mut Reservation<'_>,
+    ) -> Result<()> {
+        if let Some((existing, _)) = self.store.find_blob(hex) {
+            crate::touch(&existing);
+            return durable::sync_existing(&existing);
+        }
+        let need = self.allocation(bytes.len() as u64);
+        if held.bytes < need {
+            held.grow(need - held.bytes)?;
+        }
+        if !durable::publish_new(path, bytes)? {
+            // Another writer published it meanwhile; it is charged there.
+            return durable::sync_existing(path);
+        }
+        // Charged once on disk, before anything else can fail: what it took counts whatever
+        // becomes of the write. What it takes is the reservation's estimate if unreadable.
+        let allocated = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path).map_or(need, |m| m.blocks().saturating_mul(512))
+        };
+        let charged = held.charge(allocated);
+        durable::sync_dir(path.parent().context("a blob path with no directory")?)?;
+        charged.map_err(Into::into)
+    }
+
+    /// The bytes of the object `r` names.
+    pub(crate) fn object(&self, r: &ObjectRef) -> Result<Vec<u8>> {
+        let hex = digest_hex(&r.digest).context("an object's digest")?;
+        self.store
+            .read_blob_capped(hex, MAX_OBJECT)?
+            .with_context(|| format!("the artifact object {} is missing", r.digest))
+    }
+
+    /// Lock `dir` for a change, as [`Txn`]; refused while the registry hands over.
+    pub fn begin(&self, dir: &Directory) -> Result<Txn<'_>> {
+        static TXNS: AtomicU64 = AtomicU64::new(0);
+        let repository = dir.repository()?;
+        let writing = self.writing()?;
+        let lock = format!(
+            "{DIR_LOCKS}/{}",
+            crate::sha256_hex_raw(repository.as_bytes())
+        );
+        let dir_lock = self.store.flock_at(&lock, libc::LOCK_EX)?;
+        let shared = self.store.lock_shared()?;
+        Ok(Txn {
+            artifacts: self,
+            repository,
+            id: TXNS.fetch_add(1, Ordering::Relaxed),
+            _writing: writing,
+            _shared: shared,
+            _dir: dir_lock,
+        })
+    }
+
+    /// `dir`'s record and its digest, `None` if it has none or it expired: an expired
+    /// directory reads, resolves and takes writes as absent before gc removes it.
+    pub fn current(&self, dir: &Directory) -> Result<Option<(String, Record)>> {
+        self.record_of(&dir.repository()?)
+    }
+
+    fn record_of(&self, repository: &str) -> Result<Option<(String, Record)>> {
+        let tag = self.store.tag_path(repository, CURRENT);
+        let digest = match std::fs::read_to_string(&tag) {
+            Ok(d) => d.trim().to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", tag.display())),
+        };
+        let r = ObjectRef {
+            media_type: INDEX.to_string(),
+            digest,
+            size: 0,
+        };
+        let record = objects::parse_record(&self.object(&r)?)?;
+        if matches!(record.retention, Retention::Expires(at) if at <= vk_peer::now_secs()) {
+            return Ok(None);
+        }
+        Ok(Some((r.digest, record)))
+    }
+
+    /// Drop trees superseded more than [`objects::HISTORY_WINDOW`] before `now` so gc can
+    /// reclaim them even in idle publication directories. Reread each record under its
+    /// directory lock. Stop at handover and return the number of directories compacted.
+    pub fn compact_histories(&self, now: u64) -> Result<usize> {
+        let mut compacted = 0;
+        for dir in self.publication_dirs()? {
+            let txn = match self.begin(&dir) {
+                Ok(t) => t,
+                Err(e) if WriteRefused::of(&e).is_some() => break,
+                Err(e) => return Err(e),
+            };
+            if txn
+                .compact(now)
+                .with_context(|| format!("compacting the history of {dir:?}"))?
+            {
+                compacted += 1;
+            }
+        }
+        Ok(compacted)
+    }
+
+    /// Publication directories found on disk. Check for a record under the directory lock.
+    fn publication_dirs(&self) -> Result<Vec<Directory>> {
+        let names = |p: &Path| -> Result<Vec<String>> {
+            let entries = match std::fs::read_dir(p) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e).with_context(|| format!("listing {}", p.display())),
+            };
+            let mut names = Vec::new();
+            for e in entries {
+                let e = e.with_context(|| format!("listing {}", p.display()))?;
+                if e.file_type()?.is_dir()
+                    && let Ok(n) = e.file_name().into_string()
+                {
+                    names.push(n);
+                }
+            }
+            names.sort();
+            Ok(names)
+        };
+        let publish = self.store.root.join("repos/publish");
+        let mut dirs = Vec::new();
+        for root in names(&publish)? {
+            for top in names(&publish.join(&root))? {
+                let dir = Directory::Publish {
+                    root: root.clone(),
+                    top,
+                };
+                // Not a directory a batch could make: none of the store's.
+                if dir.repository().is_ok() {
+                    dirs.push(dir);
+                }
+            }
+        }
+        Ok(dirs)
+    }
+
+    /// Every entry of `tree`, its shards read.
+    pub fn entries(&self, tree: &ObjectRef) -> Result<Vec<Entry>> {
+        match objects::parse_tree(&self.object(tree)?)? {
+            ParsedTree::Whole(entries, _) => Ok(entries),
+            ParsedTree::Sharded(shards, _) => {
+                let mut all = Vec::new();
+                for shard in shards {
+                    all.extend(objects::parse_shard(&self.object(&shard.object)?)?);
+                }
+                Ok(all)
+            }
+        }
+    }
+
+    /// The entry `name` of `tree`, reading only the shard that would hold it.
+    pub fn lookup(&self, tree: &ObjectRef, name: &str) -> Result<Option<Entry>> {
+        let entries = match objects::parse_tree(&self.object(tree)?)? {
+            ParsedTree::Whole(entries, _) => entries,
+            ParsedTree::Sharded(shards, _) => {
+                let Some(shard) = shards.get(objects::shard_for(&shards, name)) else {
+                    return Ok(None);
+                };
+                objects::parse_shard(&self.object(&shard.object)?)?
+            }
+        };
+        Ok(entries
+            .binary_search_by(|e| e.name.as_bytes().cmp(name.as_bytes()))
+            .ok()
+            .map(|i| entries[i].clone()))
+    }
+
+    /// Resolve `/`-separated `path` from `root`, following links in any component. Return
+    /// the target and its path from `root` for the caller's access check. A missing target,
+    /// a climb above `root` or more than [`MAX_HOPS`] links yields `None`.
+    pub fn resolve(&self, root: &ObjectRef, path: &str) -> Result<Option<(Resolved, Vec<String>)>> {
+        let mut todo: VecDeque<String> = names(path)?.into_iter().collect();
+        // The directories from the root down to where resolution stands, and their names.
+        let mut at: Vec<ObjectRef> = vec![root.clone()];
+        let mut names_at: Vec<String> = Vec::new();
+        let mut hops = 0;
+        while let Some(name) = todo.pop_front() {
+            if name == ".." {
+                if at.len() == 1 {
+                    return Ok(None);
+                }
+                at.pop();
+                names_at.pop();
+                continue;
+            }
+            let here = at.last().expect("the root stays");
+            let Some(entry) = self.lookup(here, &name)? else {
+                return Ok(None);
+            };
+            match &entry.kind {
+                Kind::Dir(_) => {
+                    at.push(entry.object.clone());
+                    names_at.push(name);
+                }
+                Kind::File(_) if todo.is_empty() => {
+                    names_at.push(name);
+                    return Ok(Some((Resolved::File(entry), names_at)));
+                }
+                Kind::File(_) => return Ok(None),
+                Kind::Link { target } => {
+                    hops += 1;
+                    if hops > MAX_HOPS {
+                        return Ok(None);
+                    }
+                    for c in target.split('/').rev() {
+                        todo.push_front(c.to_string());
+                    }
+                }
+            }
+        }
+        let dir = at.pop().expect("the root stays");
+        Ok(Some((Resolved::Dir(dir), names_at)))
+    }
+
+    /// A file's size, sha256 and chunks, its parts read.
+    pub fn file(&self, file: &ObjectRef) -> Result<(FileInfo, Vec<Chunk>)> {
+        let (info, body) = objects::parse_file(&self.object(file)?)?;
+        let chunks = match body {
+            FileBody::Chunks(c) => c,
+            FileBody::Parts(parts) => {
+                let mut all = Vec::new();
+                for (part, _) in parts {
+                    all.extend(objects::parse_part(&self.object(&part)?)?);
+                }
+                all
+            }
+        };
+        if chunks.iter().map(|c| c.size).sum::<u64>() != info.size {
+            bail!("the file {} does not add up to its size", file.digest);
+        }
+        Ok((info, chunks))
+    }
+}
+
+/// `path`'s names: none for the root (`""` or `/`); a trailing `/` is allowed.
+pub fn names(path: &str) -> Result<Vec<String>> {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    path.split('/')
+        .map(|n| {
+            if objects::valid_name(n) || n == ".." {
+                Ok(n.to_string())
+            } else {
+                bail!("{path:?} is not a path")
+            }
+        })
+        .collect()
+}
+
+/// A change to one directory, holding its lock and the store's shared lock until dropped.
+pub struct Txn<'a> {
+    artifacts: &'a Artifacts,
+    repository: String,
+    /// Which transaction it is, so only a tree it stored is committed through it.
+    id: u64,
+    _writing: Writing<'a>,
+    _shared: LockGuard,
+    _dir: LockGuard,
+}
+
+/// A tree a [`Txn`] stored, which only that transaction commits.
+#[derive(Clone, Debug)]
+pub struct StoredTree {
+    root: ObjectRef,
+    totals: TreeTotals,
+    txn: u64,
+}
+
+impl StoredTree {
+    /// The tree, as its parent or record names it.
+    pub fn root(&self) -> &ObjectRef {
+        &self.root
+    }
+
+    /// The tree as a subtree entry `name`.
+    pub fn entry(&self, name: &str, mode: u32, mtime: u64, set: ObjectRef) -> Entry {
+        Entry {
+            name: name.to_string(),
+            kind: Kind::Dir(self.totals),
+            object: self.root.clone(),
+            mode,
+            mtime,
+            set,
+            owner: None,
+            order: None,
+            origin: None,
+        }
+    }
+}
+
+/// The sets a batch's provenance is stored in, and which holds each path.
+#[derive(Clone, Debug)]
+pub struct Sets {
+    by_path: HashMap<String, ObjectRef>,
+}
+
+impl Sets {
+    /// The set holding `path`'s provenance.
+    pub fn of(&self, path: &str) -> Option<&ObjectRef> {
+        self.by_path.get(path)
+    }
+}
+
+impl Txn<'_> {
+    /// The directory's record and its digest, `None` if it has none.
+    pub fn current(&self) -> Result<Option<(String, Record)>> {
+        self.artifacts.record_of(&self.repository)
+    }
+
+    /// Drop from the directory's history what [`objects::compact`] drops at `now`, the
+    /// current tree as it is. Its few objects may pass the cap: compaction is how a full store
+    /// gets space back. Whether there was any to drop.
+    pub fn compact(&self, now: u64) -> Result<bool> {
+        let Some((_, old)) = self.current()? else {
+            return Ok(false);
+        };
+        let a = self.artifacts;
+        let Some((history, shards)) =
+            objects::compact(&old.history, |r| objects::parse_history(&a.object(r)?), now)?
+        else {
+            return Ok(false);
+        };
+        let record = objects::record(&Record { history, ..old })?;
+        let mut held = a.past_cap();
+        a.put_objects(&shards, &mut held)?;
+        a.put_objects(std::slice::from_ref(&record), &mut held)?;
+        let store = &a.store;
+        durable::mkdirs(
+            &store.root,
+            &Path::new("repos").join(&self.repository).join("tags"),
+        )?;
+        durable::replace(
+            &store.tag_path(&self.repository, CURRENT),
+            record.digest.as_bytes(),
+            &store.uploads_dir(),
+        )?;
+        Ok(true)
+    }
+
+    /// Store `objects` durably, refused past the cap.
+    pub fn put(&self, objects: &[Object]) -> Result<()> {
+        let a = self.artifacts;
+        let mut held = a.reserve(a.needed(objects), false)?;
+        a.put_objects(objects, &mut held)
+    }
+
+    /// Store the sets of `provenance`, each config before the set naming it.
+    pub fn put_sets(&self, provenance: &Provenance) -> Result<Sets> {
+        let mut by_path = HashMap::new();
+        for s in objects::sets(provenance)? {
+            self.put(&[s.config, s.set.clone()])?;
+            let at = s.set.at(MANIFEST);
+            by_path.extend(s.paths.into_iter().map(|p| (p, at.clone())));
+        }
+        Ok(Sets { by_path })
+    }
+
+    /// Store a link to `target`; how a tree names it.
+    pub fn put_link(&self, target: &str) -> Result<ObjectRef> {
+        let link = objects::link(target)?;
+        self.put(&[objects::empty_config(), link.clone()])?;
+        Ok(link.at(MANIFEST))
+    }
+
+    /// Store `tree`'s objects, for this transaction to commit or name in a parent.
+    pub fn put_tree(&self, tree: &BuiltTree) -> Result<StoredTree> {
+        self.put(&tree.objects)?;
+        Ok(StoredTree {
+            root: tree.root(),
+            totals: tree.totals,
+            txn: self.id,
+        })
+    }
+
+    /// Make `tree`, which this transaction stored, the directory's current tree, at `now`
+    /// (seconds since the epoch), and return the new record's digest. Everything the tree
+    /// reaches that the current one does not is checked to be stored first. With `history`,
+    /// the tree it replaces stays reachable for [`objects::HISTORY_WINDOW`]. Every object is
+    /// durable before the tag names the record, and the tag once this returns.
+    pub fn commit(
+        self,
+        tree: &StoredTree,
+        retention: Retention,
+        owner: Option<DirOwner>,
+        history: bool,
+        now: u64,
+    ) -> Result<String> {
+        if tree.txn != self.id {
+            bail!("a tree stored by another transaction");
+        }
+        let current = self.current()?;
+        let root = tree.root.clone();
+        let store = &self.artifacts.store;
+        let tags = Path::new("repos").join(&self.repository).join("tags");
+        let tag = store.tag_path(&self.repository, CURRENT);
+        let mut kept = Vec::new();
+        if let Some((digest, old)) = &current {
+            if old.current == root && old.retention == retention && old.owner == owner {
+                // A retry of a commit that may have failed past its rename: make it durable.
+                durable::mkdirs(&store.root, &tags)?;
+                durable::sync_existing(&tag)?;
+                return Ok(digest.clone());
+            }
+            if history && old.current != root {
+                let (h, shards) = objects::supersede(
+                    &old.history,
+                    |r| objects::parse_history(&self.artifacts.object(r)?),
+                    old.current.clone(),
+                    now,
+                )?;
+                self.put(&shards)?;
+                kept = h;
+            } else if history {
+                kept = old.history.clone();
+            }
+        }
+        let old_root = current.as_ref().map(|(_, r)| r.current.clone());
+        Verifier::new(self.artifacts).tree(&root, old_root.as_ref())?;
+        let record = objects::record(&Record {
+            current: root,
+            totals: tree.totals,
+            history: kept,
+            retention,
+            owner,
+        })?;
+        self.put(std::slice::from_ref(&record))?;
+        durable::mkdirs(&store.root, &tags)?;
+        durable::replace(&tag, record.digest.as_bytes(), &store.uploads_dir())?;
+        Ok(record.digest)
+    }
+}
+
+/// Checks, under the store lock shared, that everything a new tree reaches is stored,
+/// touching it so gc's grace counts from now: what it shares with the tree it replaces was
+/// checked when that one was committed.
+struct Verifier<'a> {
+    artifacts: &'a Artifacts,
+    checked: HashSet<String>,
+}
+
+impl<'a> Verifier<'a> {
+    fn new(artifacts: &'a Artifacts) -> Self {
+        Verifier {
+            artifacts,
+            checked: HashSet::new(),
+        }
+    }
+
+    /// Whether `digest` is stored, touched if so; each digest checked once.
+    fn present(&mut self, digest: &str) -> Result<()> {
+        if self.checked.contains(digest) {
+            return Ok(());
+        }
+        let hex = digest_hex(digest).with_context(|| format!("{digest:?} is no digest"))?;
+        if !self.artifacts.store.has_blob(hex) {
+            bail!("the tree reaches {digest}, which the store does not hold");
+        }
+        self.checked.insert(digest.to_string());
+        Ok(())
+    }
+
+    /// The parts of tree `r` as (shard digest, entries) groups: one group for a whole tree.
+    fn groups(&self, r: &ObjectRef) -> Result<Vec<(Option<String>, Vec<Entry>)>> {
+        Ok(match objects::parse_tree(&self.artifacts.object(r)?)? {
+            ParsedTree::Whole(entries, _) => vec![(None, entries)],
+            // A shard's entries are read only if it changed.
+            ParsedTree::Sharded(shards, _) => shards
+                .into_iter()
+                .map(|s| (Some(s.object.digest), Vec::new()))
+                .collect(),
+        })
+    }
+
+    fn tree(&mut self, new: &ObjectRef, old: Option<&ObjectRef>) -> Result<()> {
+        if old.is_some_and(|o| o.digest == new.digest) {
+            return Ok(());
+        }
+        self.present(&new.digest)?;
+        let new_groups = self.groups(new)?;
+        let old_groups = match old {
+            Some(o) => self.groups(o)?,
+            None => Vec::new(),
+        };
+        let shared: HashSet<&String> = new_groups
+            .iter()
+            .filter_map(|(d, _)| d.as_ref())
+            .filter(|d| old_groups.iter().any(|(o, _)| o.as_ref() == Some(*d)))
+            .collect();
+        // The entries of what changed, on either side.
+        let read =
+            |groups: &[(Option<String>, Vec<Entry>)], this: &mut Self| -> Result<Vec<Entry>> {
+                let mut out = Vec::new();
+                for (digest, entries) in groups {
+                    match digest {
+                        None => out.extend(entries.iter().cloned()),
+                        Some(d) if shared.contains(d) => {}
+                        Some(d) => {
+                            this.present(d)?;
+                            let r = ObjectRef {
+                                media_type: INDEX.to_string(),
+                                digest: d.clone(),
+                                size: 0,
+                            };
+                            out.extend(objects::parse_shard(&this.artifacts.object(&r)?)?);
+                        }
+                    }
+                }
+                Ok(out)
+            };
+        let new_entries = read(&new_groups, self)?;
+        let old_entries: HashMap<String, Entry> = read(&old_groups, self)?
+            .into_iter()
+            .map(|e| (e.name.clone(), e))
+            .collect();
+        for e in new_entries {
+            let was = old_entries.get(&e.name);
+            if was.is_some_and(|w| w.object == e.object && w.set == e.set) {
+                continue;
+            }
+            self.set(&e.set)?;
+            match &e.kind {
+                Kind::File(_) => self.file(&e.object)?,
+                Kind::Link { .. } => {
+                    self.present(&e.object.digest)?;
+                    self.present(&objects::empty_config().digest)?;
+                }
+                Kind::Dir(_) => {
+                    let old_sub = was
+                        .filter(|w| matches!(w.kind, Kind::Dir(_)))
+                        .map(|w| w.object.clone());
+                    self.tree(&e.object, old_sub.as_ref())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set(&mut self, set: &ObjectRef) -> Result<()> {
+        if self.checked.contains(&set.digest) {
+            return Ok(());
+        }
+        self.present(&set.digest)?;
+        let config = objects::parse_set(&self.artifacts.object(set)?)?;
+        self.present(&config)
+    }
+
+    fn file(&mut self, file: &ObjectRef) -> Result<()> {
+        if self.checked.contains(&file.digest) {
+            return Ok(());
+        }
+        self.present(&file.digest)?;
+        self.present(&objects::empty_config().digest)?;
+        let (_, body) = objects::parse_file(&self.artifacts.object(file)?)?;
+        let chunks = match body {
+            FileBody::Chunks(c) => c,
+            FileBody::Parts(parts) => {
+                let mut all = Vec::new();
+                for (part, _) in parts {
+                    self.present(&part.digest)?;
+                    all.extend(objects::parse_part(&self.artifacts.object(&part)?)?);
+                }
+                all
+            }
+        };
+        for c in chunks {
+            self.present(&c.digest)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    use super::super::ArtifactsSpec;
+    use super::super::durable::log::{self, Event};
+    use super::*;
+    use crate::artifacts::objects::{SET_CONFIG, Source};
+
+    pub(crate) fn open_at(dir: &Path) -> Artifacts {
+        let spec = ArtifactsSpec {
+            root: dir.join("artifacts"),
+            cap: 1 << 40,
+        };
+        Artifacts::open(&spec, &dir.join("image")).unwrap()
+    }
+
+    pub(crate) fn open(tag: &str) -> Artifacts {
+        let dir = crate::testtmp::root().join(format!("artifact-dirs-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::Store::new(dir.join("image")).unwrap();
+        open_at(&dir)
+    }
+
+    pub(crate) fn job() -> vk_hub_proto::token::CiClaims {
+        vk_hub_proto::token::CiClaims {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            ref_type: None,
+            git_ref: "main".into(),
+            sha: Some("cd".repeat(20)),
+            before_sha: None,
+            protected: true,
+            pipeline: 100,
+            job_id: 1000,
+            job_name: "build".into(),
+        }
+    }
+
+    pub(crate) fn publish(top: &str) -> Directory {
+        Directory::Publish {
+            root: "release".into(),
+            top: top.into(),
+        }
+    }
+
+    /// A file of `bytes` stored durably in chunks of four bytes, as a completed upload leaves
+    /// it: its size and sha256, and its object's digest.
+    pub(crate) fn store_file(a: &Artifacts, bytes: &[u8]) -> Result<(FileInfo, String)> {
+        let _shared = a.store.lock_shared()?;
+        let mut chunks = Vec::new();
+        for c in bytes.chunks(4) {
+            let hex = crate::sha256_hex_raw(c);
+            let mut held = a.reserve(a.allocation(c.len() as u64), false)?;
+            a.put_blob(&hex, &a.store.blob_path(&hex), c, &mut held)?;
+            chunks.push(Chunk {
+                digest: format!("sha256:{hex}"),
+                size: c.len() as u64,
+            });
+        }
+        let info = FileInfo {
+            size: bytes.len() as u64,
+            sha256: crate::sha256_hex_raw(bytes),
+        };
+        let mut file = vec![objects::empty_config()];
+        file.extend(objects::file(&chunks, &info)?);
+        a.put_objects(&file, &mut a.reserve(a.needed(&file), false)?)?;
+        Ok((info, file.last().expect("a file has a root").digest.clone()))
+    }
+
+    /// A file of `bytes`, stored, as an entry `name` of `set`.
+    pub(crate) fn file(a: &Artifacts, name: &str, bytes: &[u8], set: &ObjectRef) -> Entry {
+        let (info, digest) = store_file(a, bytes).unwrap();
+        entry(name, info, &digest, set)
+    }
+
+    fn entry(name: &str, info: FileInfo, digest: &str, set: &ObjectRef) -> Entry {
+        Entry {
+            name: name.into(),
+            kind: Kind::File(info),
+            object: ObjectRef {
+                media_type: MANIFEST.into(),
+                digest: digest.into(),
+                size: 0,
+            },
+            mode: 0o644,
+            mtime: 1_700_000_000,
+            set: set.clone(),
+            owner: None,
+            order: None,
+            origin: None,
+        }
+    }
+
+    fn provenance(paths: &[&str]) -> Provenance {
+        Provenance {
+            published: Some(job()),
+            owner: Some(DirOwner {
+                gitlab: "ab".repeat(16),
+                project_id: 7,
+                pipeline: 100,
+            }),
+            sources: paths
+                .iter()
+                .map(|p| (p.to_string(), Source::Writer))
+                .collect(),
+        }
+    }
+
+    /// The set holding the provenance of `paths`.
+    fn set(txn: &Txn<'_>, paths: &[&str]) -> ObjectRef {
+        txn.put_sets(&provenance(paths))
+            .unwrap()
+            .of(paths[0])
+            .unwrap()
+            .clone()
+    }
+
+    fn now() -> u64 {
+        vk_peer::now_secs()
+    }
+
+    /// Every blob the object `digest` reaches, itself included, each checked stored, as gc's
+    /// mark follows them: a manifest's config and layers, an index's manifests. A set's config
+    /// reads as provenance.
+    pub(crate) fn reach(a: &Artifacts, digest: &str, seen: &mut HashSet<String>) {
+        if !seen.insert(digest.to_string()) {
+            return;
+        }
+        let hex = digest_hex(digest).unwrap();
+        let bytes = a
+            .store
+            .get_blob(hex)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{digest} is gone"));
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if let Some(c) = v.get("config") {
+            let d = c["digest"].as_str().unwrap();
+            let config = a
+                .store
+                .get_blob(digest_hex(d).unwrap())
+                .unwrap()
+                .unwrap_or_else(|| panic!("the config {d} of {digest} is gone"));
+            if c["mediaType"] == SET_CONFIG {
+                objects::parse_provenance(&config).unwrap();
+            }
+            seen.insert(d.to_string());
+        }
+        for l in v["layers"].as_array().into_iter().flatten() {
+            let d = l["digest"].as_str().unwrap();
+            assert!(
+                a.store.find_blob(digest_hex(d).unwrap()).is_some(),
+                "the chunk {d} of {digest} is gone"
+            );
+            seen.insert(d.to_string());
+        }
+        for m in v["manifests"].as_array().into_iter().flatten() {
+            reach(a, m["digest"].as_str().unwrap(), seen);
+        }
+    }
+
+    /// Check the whole graph `dir`'s record reaches is stored, and return its record's digest.
+    fn whole(a: &Artifacts, dir: &Directory) -> Option<String> {
+        let (digest, _) = a.current(dir).unwrap()?;
+        reach(a, &digest, &mut HashSet::new());
+        Some(digest)
+    }
+
+    fn age(dir: &Path, by: Duration) {
+        let then = SystemTime::now() - by;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let t = e.file_type().unwrap();
+            if t.is_dir() {
+                age(&e.path(), by);
+            } else if t.is_file() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(e.path())
+                    .unwrap()
+                    .set_modified(then)
+                    .unwrap();
+            }
+        }
+    }
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    /// Every object a commit makes reachable is synced, with its name, before the tag is: the
+    /// chunks and file a job completed, the sets, the link and its config, the trees, the
+    /// record. The tag's directories are synced into their parents before it, and its rename
+    /// after, through its own directory and the one it was staged in.
+    #[test]
+    fn a_commit_syncs_what_it_reaches_before_the_tag() {
+        let a = open("durable");
+        let dir = publish("iso");
+        log::start();
+        let entry = file(
+            &a,
+            "a.iso",
+            b"0123456789",
+            &ObjectRef {
+                media_type: MANIFEST.into(),
+                digest: String::new(),
+                size: 0,
+            },
+        );
+        let txn = a.begin(&dir).unwrap();
+        let set = set(&txn, &["a.iso", "latest"]);
+        let entry = Entry {
+            set: set.clone(),
+            ..entry
+        };
+        let link = Entry {
+            name: "latest".into(),
+            kind: Kind::Link {
+                target: "a.iso".into(),
+            },
+            object: txn.put_link("a.iso").unwrap(),
+            mode: 0o777,
+            mtime: 0,
+            set: set.clone(),
+            owner: None,
+            order: None,
+            origin: None,
+        };
+        let tree = txn
+            .put_tree(&objects::tree(vec![entry, link]).unwrap())
+            .unwrap();
+        let record = txn
+            .commit(&tree, Retention::Keep, None, true, now())
+            .unwrap();
+        let events = log::take();
+        let tag = a.store.tag_path("publish/release/iso", CURRENT);
+        let at = |e: &Event| events.iter().position(|x| x == e);
+        let tag_synced = at(&Event::Synced(tag.clone())).expect("the tag is synced");
+        let tag_renamed = at(&Event::Renamed(tag.clone())).expect("and renamed");
+        assert!(tag_synced < tag_renamed);
+        let tags_dir = tag.parent().unwrap().to_path_buf();
+        assert_eq!(
+            events[tag_renamed + 1..],
+            [
+                Event::SyncedDir(tags_dir.clone()),
+                Event::SyncedDir(a.store.uploads_dir())
+            ]
+        );
+        // The directories made for the tag, each synced into its parent before the tag.
+        let made: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| matches!(e, Event::MadeDir(_)).then_some(i))
+            .collect();
+        assert!(!made.is_empty());
+        for i in made {
+            let Event::MadeDir(d) = &events[i] else {
+                unreachable!()
+            };
+            assert_eq!(
+                events[i + 1],
+                Event::SyncedDir(d.parent().unwrap().to_path_buf())
+            );
+            assert!(i < tag_synced);
+        }
+        assert!(events.contains(&Event::MadeDir(tags_dir)));
+        // Everything the record reaches: synced, renamed, and its directory synced, before the
+        // tag.
+        let mut reached = HashSet::new();
+        reach(&a, &record, &mut reached);
+        assert!(reached.len() >= 10, "{reached:?}");
+        for digest in &reached {
+            let (path, _) = a.store.find_blob(digest_hex(digest).unwrap()).unwrap();
+            let synced = at(&Event::Synced(path.clone())).expect(digest);
+            let renamed = at(&Event::Renamed(path.clone())).expect(digest);
+            assert!(synced < renamed && renamed < tag_synced, "{digest}");
+            let dir_synced = events[renamed..]
+                .iter()
+                .position(|e| *e == Event::SyncedDir(path.parent().unwrap().to_path_buf()))
+                .expect(digest);
+            assert!(renamed + dir_synced < tag_synced, "{digest}");
+        }
+        let (digest, r) = a.current(&dir).unwrap().unwrap();
+        assert_eq!(digest, record);
+        assert_eq!(&r.current, tree.root());
+    }
+
+    /// A blob is charged once renamed into place, even when syncing its directory fails after:
+    /// what the counter says matches what the blobs take on disk.
+    #[test]
+    fn a_blob_is_charged_even_when_its_directory_sync_fails() {
+        let a = open("charge");
+        let mut x = 7u64;
+        let bytes: Vec<u8> = (0..20_000)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect();
+        let hex = crate::sha256_hex_raw(&bytes);
+        let before = a.used();
+        {
+            let _shared = a.store.lock_shared().unwrap();
+            let mut held = a.reserve(a.allocation(bytes.len() as u64), false).unwrap();
+            log::start();
+            // Its bytes synced, the rename, then the directory's sync, which fails.
+            log::crash_after(3);
+            let e = a
+                .put_blob(&hex, &a.store.blob_path(&hex), &bytes, &mut held)
+                .unwrap_err();
+            assert!(format!("{e:#}").contains(log::CRASHED), "{e:#}");
+            let events = log::take();
+            assert!(
+                matches!(events.last(), Some(Event::SyncedDir(_))),
+                "{events:?}"
+            );
+        }
+        assert!(a.store.find_blob(&hex).is_some());
+        let charged = a.used();
+        assert!(charged >= before + bytes.len() as u64, "{charged}");
+        a.recount().unwrap();
+        assert_eq!(a.used(), charged, "the count on disk");
+    }
+
+    /// A retry of a commit whose tag was renamed but not synced syncs it before answering, and
+    /// a tree stored by another transaction, or one reaching what is not stored, is refused.
+    #[test]
+    fn a_commit_is_durable_on_retry_and_complete() {
+        let a = open("retry");
+        let dir = publish("docs");
+        let txn = a.begin(&dir).unwrap();
+        let set = set(&txn, &["f"]);
+        drop(txn);
+        let f = file(&a, "f", b"some bytes", &set);
+        let txn = a.begin(&dir).unwrap();
+        let tree = txn
+            .put_tree(&objects::tree(vec![f.clone()]).unwrap())
+            .unwrap();
+        let record = txn
+            .commit(&tree, Retention::Keep, None, true, now())
+            .unwrap();
+        log::start();
+        let txn = a.begin(&dir).unwrap();
+        let again = txn
+            .put_tree(&objects::tree(vec![f.clone()]).unwrap())
+            .unwrap();
+        assert_eq!(
+            txn.commit(&again, Retention::Keep, None, true, now())
+                .unwrap(),
+            record
+        );
+        let tag = a.store.tag_path("publish/release/docs", CURRENT);
+        let events = log::take();
+        assert!(events.contains(&Event::Synced(tag.clone())), "{events:?}");
+        assert_eq!(
+            events.last(),
+            Some(&Event::SyncedDir(tag.parent().unwrap().to_path_buf()))
+        );
+
+        let other = a.begin(&publish("other")).unwrap();
+        let foreign = other
+            .put_tree(&objects::tree(vec![f.clone()]).unwrap())
+            .unwrap();
+        drop(other);
+        let txn = a.begin(&dir).unwrap();
+        let e = txn
+            .commit(&foreign, Retention::Keep, None, true, now())
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("another transaction"), "{e:#}");
+        // A file whose chunk went, and one whose object went, before the batch named them.
+        for (name, content, lose_chunk) in [
+            ("g", b"gone chunk".as_slice(), true),
+            ("h", b"gone file", false),
+        ] {
+            let g = file(&a, name, content, &set);
+            let (_, chunks) = a.file(&g.object).unwrap();
+            let lost = if lose_chunk {
+                chunks[1].digest.clone()
+            } else {
+                g.object.digest.clone()
+            };
+            let (path, _) = a.store.find_blob(digest_hex(&lost).unwrap()).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let txn = a.begin(&dir).unwrap();
+            let tree = txn
+                .put_tree(&objects::tree(vec![f.clone(), g]).unwrap())
+                .unwrap();
+            let e = txn
+                .commit(&tree, Retention::Keep, None, true, now())
+                .unwrap_err();
+            assert!(format!("{e:#}").contains(lost.as_str()), "{e:#}");
+            assert_eq!(a.current(&dir).unwrap().unwrap().0, record);
+        }
+    }
+
+    /// If syncing the tag fails after rename, a retry in the same process must make
+    /// the tag durable before returning the same record.
+    #[test]
+    fn a_change_recovers_from_a_failed_sync_without_a_restart() {
+        let renamed_tag = |events: &[Event]| {
+            events
+                .iter()
+                .position(|e| matches!(e, Event::Renamed(p) if p.ends_with("tags/current")))
+                .unwrap()
+        };
+        let probe = open("failed-sync-probe");
+        log::start();
+        change(&probe, &publish("docs"), b"a release").unwrap();
+        let at = renamed_tag(&log::take()) + 1;
+        let a = open("failed-sync");
+        let dir = publish("docs");
+        log::start();
+        log::crash_after(at);
+        let e = change(&a, &dir, b"a release").unwrap_err();
+        assert!(format!("{e:#}").contains(log::CRASHED), "{e:#}");
+        log::take();
+        let (landed, _) = a.current(&dir).unwrap().unwrap();
+        log::start();
+        assert_eq!(change(&a, &dir, b"a release").unwrap(), landed);
+        let tag = a.store.tag_path("publish/release/docs", CURRENT);
+        let events = log::take();
+        assert!(events.contains(&Event::Synced(tag.clone())), "{events:?}");
+        assert_eq!(
+            events.last(),
+            Some(&Event::SyncedDir(tag.parent().unwrap().to_path_buf()))
+        );
+    }
+
+    /// Superseded trees stay reachable through the record's history; a directory without
+    /// history keeps none.
+    #[test]
+    fn a_record_keeps_superseded_trees_with_history_only() {
+        let a = open("history");
+        let commit = |dir: &Directory, content: &[u8], history: bool| {
+            let txn = a.begin(dir).unwrap();
+            let set = set(&txn, &["f"]);
+            drop(txn);
+            let f = file(&a, "f", content, &set);
+            let txn = a.begin(dir).unwrap();
+            let tree = txn.put_tree(&objects::tree(vec![f]).unwrap()).unwrap();
+            txn.commit(&tree, Retention::Keep, None, history, now())
+                .unwrap();
+            tree.root().clone()
+        };
+        let dir = publish("docs");
+        let first = commit(&dir, b"one", true);
+        let second = commit(&dir, b"two", true);
+        let (_, r) = a.current(&dir).unwrap().unwrap();
+        assert_eq!(r.current, second);
+        let shard = objects::parse_history(&a.object(&r.history[0].shard).unwrap()).unwrap();
+        assert_eq!(shard.len(), 1);
+        assert_eq!(shard[0].tree, first);
+        commit(&dir, b"three", true);
+        let (_, r) = a.current(&dir).unwrap().unwrap();
+        assert_eq!(r.history.len(), 1, "the newest shard grows");
+        let shard = objects::parse_history(&a.object(&r.history[0].shard).unwrap()).unwrap();
+        assert_eq!(
+            shard.iter().map(|s| &s.tree).collect::<Vec<_>>(),
+            [&first, &second]
+        );
+        let space = Directory::Space {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            pipeline: 100,
+        };
+        commit(&space, b"one", false);
+        commit(&space, b"two", false);
+        assert!(a.current(&space).unwrap().unwrap().1.history.is_empty());
+    }
+
+    /// An idle directory's history goes once past its window: the gc compacts it first, and
+    /// the configured collector, or the bare-root one after a compaction, takes the trees only
+    /// it kept. What is within the window stays, and so does a dry run's.
+    #[test]
+    fn idle_history_expires() {
+        let a = open("idle-history");
+        let commit = |dir: &Directory, content: &[u8], at: u64| {
+            let txn = a.begin(dir).unwrap();
+            let set = set(&txn, &["f"]);
+            drop(txn);
+            let f = file(&a, "f", content, &set);
+            let txn = a.begin(dir).unwrap();
+            let tree = txn.put_tree(&objects::tree(vec![f]).unwrap()).unwrap();
+            txn.commit(&tree, Retention::Keep, None, true, at).unwrap();
+        };
+        let day = DAY.as_secs();
+        let (old, recent) = (publish("old"), publish("recent"));
+        let stored = |a: &Artifacts, chunk: &[u8]| {
+            a.store.find_blob(&crate::sha256_hex_raw(chunk)).is_some()
+        };
+        let history = |a: &Artifacts, dir: &Directory| a.current(dir).unwrap().unwrap().1.history;
+        commit(&old, b"one1", now() - 3 * day);
+        commit(&old, b"two2", now() - 2 * day);
+        commit(&recent, b"thr3", now() - 3 * day);
+        commit(&recent, b"fou4", now() - 3600);
+        age(a.root(), 2 * DAY);
+        a.gc(7 * DAY, DAY, true).unwrap();
+        assert_eq!(history(&a, &old).len(), 1, "a dry run compacts nothing");
+        a.gc(7 * DAY, DAY, false).unwrap();
+        assert!(history(&a, &old).is_empty());
+        assert!(!stored(&a, b"one1"));
+        assert!(stored(&a, b"two2"));
+        assert_eq!(history(&a, &recent).len(), 1);
+        assert!(stored(&a, b"thr3"));
+        whole(&a, &old);
+        whole(&a, &recent);
+        // The bare-root collector follows what the compaction left.
+        commit(&old, b"one5", now() - 3 * day);
+        commit(&old, b"two6", now() - 2 * day);
+        assert_eq!(a.compact_histories(now()).unwrap(), 1);
+        assert_eq!(a.compact_histories(now()).unwrap(), 0);
+        age(a.root(), 2 * DAY);
+        crate::gc("vk-registry", a.root().to_path_buf(), 7 * DAY, DAY, false).unwrap();
+        assert!(!stored(&a, b"one5"));
+        assert!(stored(&a, b"two6"));
+        whole(&a, &old);
+        whole(&a, &recent);
+    }
+
+    /// Paths resolve through subtrees and links, `..` included, never above the root nor
+    /// past the hops, and say where they led.
+    #[test]
+    fn paths_resolve_through_links_within_the_directory() {
+        let a = open("resolve");
+        let dir = publish("repo");
+        let txn = a.begin(&dir).unwrap();
+        let set = set(&txn, &["x"]);
+        drop(txn);
+        let release = file(&a, "Release", b"release", &set);
+        let txn = a.begin(&dir).unwrap();
+        let link = |name: &str, target: &str| Entry {
+            name: name.into(),
+            kind: Kind::Link {
+                target: target.into(),
+            },
+            object: txn.put_link(target).unwrap(),
+            mode: 0o777,
+            mtime: 0,
+            set: set.clone(),
+            owner: None,
+            order: None,
+            origin: None,
+        };
+        let snapshot = txn
+            .put_tree(&objects::tree(vec![release.clone()]).unwrap())
+            .unwrap();
+        let snapshots = txn
+            .put_tree(
+                &objects::tree(vec![
+                    snapshot.entry("v1", 0o755, 0, set.clone()),
+                    link("latest", "v1"),
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+        let mut loop_links = vec![link("loop0", "loop1")];
+        loop_links
+            .extend((1..=MAX_HOPS).map(|i| link(&format!("loop{i}"), &format!("loop{}", i + 1))));
+        let mut top = vec![
+            snapshots.entry("snapshots", 0o755, 0, set.clone()),
+            link("dists", "snapshots/latest"),
+            link("up", ".."),
+            link("deep", "snapshots/latest/../v1/Release"),
+            link("close", "loop3"),
+        ];
+        top.extend(loop_links);
+        top.push(link(&format!("loop{}", MAX_HOPS + 1), "snapshots"));
+        let root = txn.put_tree(&objects::tree(top).unwrap()).unwrap();
+        let r = root.root().clone();
+        let file_at = |path: &str| match a.resolve(&r, path).unwrap() {
+            Some((Resolved::File(e), names)) => Some((e.object, names.join("/"))),
+            _ => None,
+        };
+        let release_at = Some((release.object.clone(), "snapshots/v1/Release".to_string()));
+        assert_eq!(file_at("snapshots/v1/Release"), release_at);
+        assert_eq!(file_at("dists/Release"), release_at);
+        assert_eq!(file_at("deep"), release_at);
+        assert_eq!(file_at("snapshots/v1/Release/x"), None);
+        assert_eq!(file_at("snapshots/../dists/Release"), release_at);
+        // `..` after a link climbs from where the link led, as a filesystem does.
+        assert_eq!(file_at("dists/../latest/Release"), release_at);
+        assert_eq!(
+            a.resolve(&r, "").unwrap(),
+            Some((Resolved::Dir(r.clone()), Vec::new()))
+        );
+        assert_eq!(
+            a.resolve(&r, "dists/").unwrap(),
+            Some((
+                Resolved::Dir(snapshot.root().clone()),
+                vec!["snapshots".to_string(), "v1".to_string()]
+            ))
+        );
+        assert_eq!(a.resolve(&r, "up").unwrap(), None, "above the root");
+        assert_eq!(a.resolve(&r, "..").unwrap(), None);
+        assert_eq!(a.resolve(&r, "missing").unwrap(), None);
+        // `close` takes MAX_HOPS links to reach a directory; `loop0` one more.
+        assert!(matches!(
+            a.resolve(&r, "close").unwrap(),
+            Some((Resolved::Dir(_), _))
+        ));
+        assert_eq!(a.resolve(&r, "loop0").unwrap(), None, "past the hops");
+        assert!(a.resolve(&r, "a//b").is_err());
+    }
+
+    /// One change of every kind a directory sees: chunks and a file stored, sets, a link, a
+    /// subtree, a tree, a commit with history.
+    fn change(a: &Artifacts, dir: &Directory, content: &[u8]) -> Result<String> {
+        let (info, digest) = store_file(a, content)?;
+        let txn = a.begin(dir)?;
+        let sets = txn.put_sets(&provenance(&["sub/new.iso", "latest"]))?;
+        let set = sets.of("latest").unwrap().clone();
+        let f = entry("new.iso", info, &digest, &set);
+        let sub = txn.put_tree(&objects::tree(vec![f])?)?;
+        let link = Entry {
+            name: "latest".into(),
+            kind: Kind::Link {
+                target: "sub/new.iso".into(),
+            },
+            object: txn.put_link("sub/new.iso")?,
+            mode: 0o777,
+            mtime: 0,
+            set: set.clone(),
+            owner: None,
+            order: None,
+            origin: None,
+        };
+        let tree = txn.put_tree(&objects::tree(vec![sub.entry("sub", 0o755, 0, set), link])?)?;
+        txn.commit(&tree, Retention::Keep, None, true, now())
+    }
+
+    /// Whether each name an operation published survives a power cut: synced into a directory
+    /// after its last rename or creation, below directories that are themselves.
+    pub(crate) struct Durability {
+        pub(crate) events: Vec<Event>,
+    }
+
+    impl Durability {
+        fn entry_durable(&self, path: &Path, since: usize) -> bool {
+            let parent = path.parent().unwrap().to_path_buf();
+            self.events[since..].contains(&Event::SyncedDir(parent))
+        }
+
+        /// The paths the operation made, file or directory, that a power cut may take away.
+        pub(crate) fn lost(&self) -> Vec<PathBuf> {
+            let mut lost = Vec::new();
+            for (i, e) in self.events.iter().enumerate() {
+                let (Event::Renamed(p) | Event::MadeDir(p)) = e else {
+                    continue;
+                };
+                let last = self.events.iter().rposition(|x| x == e).unwrap();
+                if last == i && !self.entry_durable(p, i) {
+                    lost.push(p.clone());
+                }
+            }
+            lost
+        }
+    }
+
+    /// At every step, a crash or power cut leaves the old record (none on the first write)
+    /// or the new one. All referenced objects survive, including provenance. No staged tag
+    /// in the tags directory keeps unreachable objects alive through gc.
+    #[test]
+    fn a_crash_or_power_cut_anywhere_leaves_a_whole_graph() {
+        for first in [false, true] {
+            crash_everywhere(first);
+        }
+    }
+
+    fn crash_everywhere(first: bool) {
+        let base = crate::testtmp::root().join(format!("artifact-dirs-crash-{first}"));
+        let dir = publish("delivery");
+        let fresh = |n: usize| {
+            let d = base.join(n.to_string());
+            let _ = std::fs::remove_dir_all(&d);
+            crate::Store::new(d.join("image")).unwrap();
+            let a = open_at(&d);
+            let old = (!first).then(|| change(&a, &dir, b"the release before").unwrap());
+            (d, a, old)
+        };
+        let (_, a, _) = fresh(0);
+        log::start();
+        change(&a, &dir, b"the new release").unwrap();
+        let points = log::take().len();
+        assert!(points > 30, "{points}");
+        drop(a);
+        for (n, power_cut) in (1..=points).flat_map(|n| [(n, false), (n, true)]) {
+            let (d, a, old) = fresh(n);
+            let tag = a.store.tag_path(&dir.repository().unwrap(), CURRENT);
+            log::start();
+            log::crash_after(n);
+            // Past the last step that must succeed, the change answers as it would have.
+            if let Err(e) = change(&a, &dir, b"the new release") {
+                assert!(format!("{e:#}").contains(log::CRASHED), "{n}: {e:#}");
+            } else {
+                assert_eq!(n, points, "{first}");
+            }
+            let events = log::take();
+            drop(a);
+            if power_cut {
+                for p in (Durability { events }).lost() {
+                    if p == tag
+                        && let Some(old) = &old
+                    {
+                        std::fs::write(&p, old).unwrap();
+                    } else if p.is_dir() {
+                        std::fs::remove_dir_all(&p).unwrap();
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            let a = open_at(&d);
+            let tags: Vec<_> = match std::fs::read_dir(tag.parent().unwrap()) {
+                Ok(dir) => dir.map(|e| e.unwrap().file_name()).collect(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => panic!("{e}"),
+            };
+            let before = whole(&a, &dir);
+            assert_eq!(tags.len(), usize::from(before.is_some()), "{n}: {tags:?}");
+            assert!(tags.iter().all(|t| t == CURRENT), "{n}: {tags:?}");
+            assert!(first || before.is_some(), "{n}: a record");
+            age(a.root(), 60 * DAY);
+            a.gc(7 * DAY, DAY, false).unwrap();
+            assert_eq!(whole(&a, &dir), before, "{n} {power_cut}");
+            let mut reached = HashSet::new();
+            if let Some(before) = &before {
+                reach(&a, before, &mut reached);
+                let (_, r) = a.current(&dir).unwrap().unwrap();
+                for h in &r.history {
+                    reach(&a, &h.shard.digest, &mut reached);
+                }
+            }
+            // Nothing else is left: what the change wrote and nothing named went.
+            let mut left: Vec<String> = ["blobs/sha256", "blobs/zstd"]
+                .iter()
+                .flat_map(|sub| crate::dir_files(&a.root().join(sub)))
+                .map(|p| format!("sha256:{}", p.file_name().unwrap().to_str().unwrap()))
+                .filter(|d| !reached.contains(d))
+                .collect();
+            left.sort();
+            assert_eq!(left, Vec::<String>::new(), "{n} {power_cut}");
+            assert_eq!(
+                crate::dir_files(&a.store.uploads_dir()),
+                Vec::<PathBuf>::new()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// After 60 idle days, the configured collector and the bare-root one older installations
+    /// run (`vk-registry gc --root`) keep everything a kept directory reaches: sharded trees, a
+    /// file of several parts, links, sets with their provenance, and the history; an expired
+    /// space goes, with everything only it reached.
+    #[test]
+    fn gc_keeps_every_reachable_object_after_sixty_idle_days() {
+        let a = open("gc");
+        let kept = publish("delivery");
+        let space = Directory::Space {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            pipeline: 100,
+        };
+        // A file of more chunks than one manifest holds.
+        let chunks: Vec<objects::Chunk> = (0u16..9000)
+            .map(|i| objects::Chunk {
+                digest: a.store.put_blob(&i.to_le_bytes()).unwrap(),
+                size: 2,
+            })
+            .collect();
+        let bytes: Vec<u8> = (0u16..9000).flat_map(u16::to_le_bytes).collect();
+        let info = FileInfo {
+            size: bytes.len() as u64,
+            sha256: crate::sha256_hex_raw(&bytes),
+        };
+        let big = objects::file(&chunks, &info).unwrap();
+        assert!(big.len() > 2, "parts");
+        let commit = |dir: &Directory, retention, extra: &str| {
+            let txn = a.begin(dir).unwrap();
+            let mut paths: Vec<String> = (0..6000).map(|i| format!("pool/{i:0>100}")).collect();
+            paths.push("big".into());
+            paths.push("latest".into());
+            let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let set = set(&txn, &refs);
+            let mut objects = vec![objects::empty_config()];
+            objects.extend(big.iter().cloned());
+            txn.put(&objects).unwrap();
+            let big_entry = entry("big", info.clone(), &big.last().unwrap().digest, &set);
+            drop(txn);
+            let small = file(&a, extra, extra.as_bytes(), &set);
+            let txn = a.begin(dir).unwrap();
+            let pool: Vec<Entry> = (0..6000)
+                .map(|i| Entry {
+                    name: format!("{i:0>100}"),
+                    ..small.clone()
+                })
+                .collect();
+            let pool = objects::tree(pool).unwrap();
+            assert!(pool.objects.len() > 2, "shards");
+            let pool = txn.put_tree(&pool).unwrap();
+            let link = Entry {
+                name: "latest".into(),
+                kind: Kind::Link {
+                    target: "big".into(),
+                },
+                object: txn.put_link("big").unwrap(),
+                mode: 0o777,
+                mtime: 0,
+                set: set.clone(),
+                owner: None,
+                order: None,
+                origin: None,
+            };
+            let tree = objects::tree(vec![
+                pool.entry("pool", 0o755, 0, set.clone()),
+                big_entry.clone(),
+                link,
+                small,
+            ])
+            .unwrap();
+            let tree = txn.put_tree(&tree).unwrap();
+            txn.commit(&tree, retention, None, true, now()).unwrap();
+        };
+        commit(&kept, Retention::Keep, "v1");
+        commit(&kept, Retention::Keep, "v2");
+        commit(&space, Retention::Expires(now() - 1), "only-in-the-space");
+        let (_, r) = a.current(&kept).unwrap().unwrap();
+        assert_eq!(r.history.len(), 1);
+        let reached = |a: &Artifacts| {
+            let (digest, r) = a.current(&kept).unwrap().unwrap();
+            let mut seen = HashSet::new();
+            reach(a, &digest, &mut seen);
+            let history = objects::parse_history(&a.object(&r.history[0].shard).unwrap()).unwrap();
+            assert!(seen.contains(&history[0].tree.digest));
+            seen
+        };
+        let before = reached(&a);
+        let only_space = crate::sha256_hex_raw(b"spac");
+        assert!(a.store.find_blob(&only_space).is_some());
+        // This release's collector, as the hub and `vk-registry gc --config` run it.
+        age(a.root(), 60 * DAY);
+        let report = a.gc(7 * DAY, DAY, false).unwrap();
+        assert_eq!(report.tags_dropped, 1, "the space");
+        assert!(a.current(&space).unwrap().is_none());
+        assert!(a.store.find_blob(&only_space).is_none());
+        assert_eq!(reached(&a), before);
+        // The bare-root collector: `vk-registry gc --root <artifact root>`.
+        commit(&space, Retention::Expires(now() - 1), "only-in-the-space");
+        age(a.root(), 60 * DAY);
+        crate::gc("vk-registry", a.root().to_path_buf(), 7 * DAY, DAY, false).unwrap();
+        assert!(a.current(&space).unwrap().is_none());
+        assert!(a.store.find_blob(&only_space).is_none());
+        assert_eq!(reached(&a), before);
+        // And the files read back whole.
+        let (_, r) = a.current(&kept).unwrap().unwrap();
+        let Some((Resolved::File(e), _)) = a.resolve(&r.current, "latest").unwrap() else {
+            panic!("the link leads nowhere");
+        };
+        let (got, chunks) = a.file(&e.object).unwrap();
+        assert_eq!(got, info);
+        let mut read = Vec::new();
+        for c in chunks {
+            read.extend(
+                a.store
+                    .get_blob(digest_hex(&c.digest).unwrap())
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(read, bytes);
+    }
+}
