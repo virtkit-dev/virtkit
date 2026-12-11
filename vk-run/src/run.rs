@@ -83,7 +83,8 @@ fn primary_init(args: &RunArgs, primary: Option<&crate::compose::Unit>) -> InitS
 }
 
 /// Use the primary service's kernel when the CLI selects `Default`. A bare `--kernel image`
-/// also preserves a file the service names in that image. Other CLI selections override it.
+/// also preserves an image kernel the service names (a file, another image, or both). Other
+/// CLI selections override it.
 fn effective_kernel(cli: &KernelSource, primary: Option<&KernelSource>) -> KernelSource {
     match (cli, primary) {
         (KernelSource::Default, Some(own)) => own.clone(),
@@ -95,9 +96,29 @@ fn effective_kernel(cli: &KernelSource, primary: Option<&KernelSource>) -> Kerne
 /// The `vk run` flag that asked for `kernel`, for the messages refusing it.
 fn kernel_flag(kernel: &KernelSource) -> &'static str {
     match kernel {
+        KernelSource::Image(crate::fullvm::ImageKernelRef {
+            from: Some(_),
+            path: Some(_),
+        }) => "--kernel-from/--kernel-path",
+        KernelSource::Image(crate::fullvm::ImageKernelRef { from: Some(_), .. }) => "--kernel-from",
         KernelSource::Image(crate::fullvm::ImageKernelRef { path: Some(_), .. }) => "--kernel-path",
         KernelSource::Image(_) => "--kernel image",
         KernelSource::Default | KernelSource::Path(_) => "--kernel",
+    }
+}
+
+/// Name the CLI flag or primary service setting that selected `eff`. Both must be dropped
+/// when the service would still select the same kernel without the flag.
+fn kernel_remedy(cli: &KernelSource, primary: Option<&KernelSource>, eff: &KernelSource) -> String {
+    if *cli == KernelSource::Default {
+        "or drop the service's x-virtkit.kernel".to_string()
+    } else if primary == Some(eff) {
+        format!(
+            "or drop {} and the service's x-virtkit.kernel",
+            kernel_flag(cli)
+        )
+    } else {
+        format!("or drop {}", kernel_flag(cli))
     }
 }
 
@@ -767,6 +788,12 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
         if args.boot_disk.is_some() {
             bail!("--boot-disk boots a Linux disk, not a UEFI bundle");
         }
+        if args.kernel != KernelSource::Default {
+            bail!(
+                "{} boots a Linux kernel, not a UEFI bundle",
+                kernel_flag(&args.kernel)
+            );
+        }
         work.lock()?;
         return crate::uefi::run(args, cfg, &work.path, bundle).await;
     }
@@ -821,6 +848,13 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
         }
         if args.atop.is_some() {
             bail!("--atop records the primary VM, and a services-only compose run boots none");
+        }
+        // A host `--kernel PATH` still boots the siblings; an image kernel is the primary's.
+        if args.kernel.is_image() {
+            bail!(
+                "{} is the primary VM's kernel, and a services-only compose run boots none",
+                kernel_flag(&args.kernel)
+            );
         }
         compose_up(args, cfg, &state_dir, &work.path, &agent.path, &kernel.path).await
     } else {
@@ -1853,6 +1887,22 @@ async fn build_and_boot(
         }
         crate::fullvm::check_root_kernel(root, fstype, &kernel)?;
     }
+    // A kernel image (`--kernel-from`, or the primary's `kernel: {from}`) resolves through the
+    // shared image cache as a service's `image:` does — before any build, so a bad reference
+    // costs none — and stays referenced for the run. `--ram` refuses an image kernel below,
+    // so it pulls none.
+    let kernel_image = if args.ram {
+        None
+    } else {
+        crate::units::kernel_image(
+            &effective_kernel(&args.kernel, primary_unit.map(|u| &u.kernel)),
+            |image| crate::image::resolve_ref(cfg, state_dir, image),
+        )?
+    };
+    let _kernel_image_guard = match &kernel_image {
+        Some(image) => crate::image::acquire_use_lock_for(state_dir, image)?,
+        None => None,
+    };
     // `overlay,persist` is deliberately not refused under `--ram`: its upper is its own disk, so
     // an ephemeral RAM root with a persistent data volume is a coherent combination, unlike
     // `persist_root`, which is the root disk `--ram` removes.
@@ -1985,14 +2035,8 @@ async fn build_and_boot(
         if eff_init.is_image() {
             axes.push(format!("`init: {eff_init}`"));
         }
-        match &eff_kernel {
-            KernelSource::Image(crate::fullvm::ImageKernelRef {
-                path: Some(path), ..
-            }) => {
-                axes.push(format!("`kernel: {{path: {path}}}`"));
-            }
-            KernelSource::Image(_) => axes.push("`kernel: image`".to_string()),
-            _ => {}
+        if let KernelSource::Image(image) = &eff_kernel {
+            axes.push(format!("`kernel: {image}`"));
         }
         bail!(
             "a service's x-virtkit {} is incompatible with --ram",
@@ -2175,9 +2219,10 @@ async fn build_and_boot(
             let kernel_medium = medium("vmlinuz")?;
             let preinit = medium("initramfs.cpio")?;
             // With --kernel image, the image's ext4 supplies the kernel and modules
-            // even when the root filesystem comes from another disk.
+            // even when the root filesystem comes from another disk; a kernel image supplies
+            // them instead when one was named.
             let boot = crate::fullvm::prepare(
-                &ext4,
+                kernel_image.as_ref().unwrap_or(&ext4),
                 agent,
                 &kernel_medium,
                 &preinit,
@@ -2196,12 +2241,7 @@ async fn build_and_boot(
                 } else {
                     "the run's shared directories (--volume, --workdir, --atop)"
                 },
-                // Dropping the CLI flag helps only if the service selects a different kernel.
-                &if primary_kernel.as_ref() != Some(&eff_kernel) {
-                    format!("or drop {}", kernel_flag(&args.kernel))
-                } else {
-                    "or drop the service's x-virtkit.kernel".to_string()
-                },
+                &kernel_remedy(&args.kernel, primary_kernel.as_ref(), &eff_kernel),
             )?;
             let root = args.root_image.clone().unwrap_or_else(|| ext4.clone());
             boot_kernel = boot.kernel;
@@ -7020,6 +7060,7 @@ mod tests {
                     slot: slot as u32,
                     extra_ips: Vec::new(),
                 },
+                None,
             )
             .unwrap();
             hosts.push((svc.name.clone(), svc.addr.to_string()));
@@ -8084,6 +8125,38 @@ mod tests {
         assert_eq!(kernel_flag(&file), "--kernel-path");
         assert_eq!(kernel_flag(&KernelSource::IMAGE), "--kernel image");
         assert_eq!(kernel_flag(&KernelSource::Path("/k".into())), "--kernel");
+        let from = KernelSource::image(Some("local/k"), None).unwrap();
+        assert_eq!(kernel_flag(&from), "--kernel-from");
+        let both = KernelSource::image(Some("local/k"), Some("/boot/k")).unwrap();
+        assert_eq!(kernel_flag(&both), "--kernel-from/--kernel-path");
+    }
+
+    #[test]
+    fn a_kernel_refusal_names_what_selected_it() {
+        let svc = KernelSource::image(Some("local/k"), None).unwrap();
+        let file = KernelSource::image_file("/boot/vmlinuz-6.1").unwrap();
+        let remedy = |cli: &KernelSource, primary: Option<&KernelSource>| {
+            kernel_remedy(cli, primary, &effective_kernel(cli, primary))
+        };
+        // The service alone selected it.
+        assert_eq!(
+            remedy(&KernelSource::Default, Some(&svc)),
+            "or drop the service's x-virtkit.kernel"
+        );
+        // A bare --kernel image keeps the service's: dropping either leaves an image kernel.
+        assert_eq!(
+            remedy(&KernelSource::IMAGE, Some(&svc)),
+            "or drop --kernel image and the service's x-virtkit.kernel"
+        );
+        // The flag and the service name the same kernel.
+        assert_eq!(
+            remedy(&file, Some(&file)),
+            "or drop --kernel-path and the service's x-virtkit.kernel"
+        );
+        // The flag overrides another kernel of the service's, or there is no service.
+        assert_eq!(remedy(&file, Some(&svc)), "or drop --kernel-path");
+        assert_eq!(remedy(&svc, None), "or drop --kernel-from");
+        assert_eq!(remedy(&KernelSource::IMAGE, None), "or drop --kernel image");
     }
 
     #[test]
@@ -8106,6 +8179,12 @@ mod tests {
         assert_eq!(effective_kernel(&host, Some(&file)), host);
         let other = KernelSource::image_file("/boot/vmlinuz-6.12").unwrap();
         assert_eq!(effective_kernel(&other, Some(&file)), other);
+        // A kernel from another image is the service's to keep, or the flag's to override.
+        let from = KernelSource::image(Some("local/k"), Some("/boot/vmlinuz-6.1")).unwrap();
+        assert_eq!(effective_kernel(&KernelSource::IMAGE, Some(&from)), from);
+        assert_eq!(effective_kernel(&KernelSource::Default, Some(&from)), from);
+        assert_eq!(effective_kernel(&from, Some(&file)), from);
+        assert_eq!(effective_kernel(&file, Some(&from)), file);
     }
 
     #[test]

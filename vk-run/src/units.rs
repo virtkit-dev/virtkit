@@ -44,9 +44,12 @@ pub struct Provisioned {
     /// handoff. Uniform with the primary path.
     pub init: crate::run::InitSource,
     /// Which kernel this unit boots on (its compose `x-virtkit.kernel`): the pinned
-    /// kernel (`Default`), a kernel in the image + that release's modules (`Image`), or an
-    /// explicit file (`Path`). Uniform with the primary path.
+    /// kernel (`Default`), a kernel in its own image or another + that release's modules from
+    /// the same image (`Image`), or an explicit file (`Path`). Uniform with the primary path.
     pub kernel: crate::run::KernelSource,
+    /// The image `kernel` takes the kernel and its modules from when it names one (`from`),
+    /// resolved like the unit's own image: see [`kernel_image`]. `None` otherwise.
+    pub kernel_image: Option<PathBuf>,
     /// How `/` is mounted when `init: image` hands PID 1 over (its compose `x-virtkit.root`).
     /// Uniform with the primary path.
     pub root: crate::run::RootMode,
@@ -301,6 +304,10 @@ pub fn provision(
     unit: &crate::compose::Unit,
     siting: Siting,
 ) -> Result<Provisioned> {
+    let kernel_image = kernel_image(&unit.kernel, |image| {
+        crate::image::resolve_ref(cfg, state_dir, image)
+    })
+    .with_context(|| format!("service {}", unit.name))?;
     let (ext4, config) = match &unit.source {
         crate::compose::Source::Image(image) => {
             let crate::image::ResolvedImage::Disk { rootfs, config, .. } =
@@ -324,18 +331,38 @@ pub fn provision(
             crate::compose::merged_config(&RunConfig::default(), unit),
         ),
     };
-    provisioned(unit, ext4, config, siting)
+    provisioned(unit, ext4, config, siting, kernel_image)
 }
 
-/// Assemble a [`Provisioned`] from an already-resolved image + merged config: assign the
-/// static address (`slot`), and carry the unit's volumes + init/kernel axes. Shared by
-/// `provision` and the CI executor's services (which resolve their images their own way but
-/// are addressed identically).
+/// Resolve `kernel.from` to its ext4 with the caller's service image resolver, using the
+/// same authorization and cache. Without `from`, return `None`.
+pub fn kernel_image(
+    kernel: &crate::run::KernelSource,
+    resolve: impl FnOnce(&str) -> Result<crate::image::ResolvedImage>,
+) -> Result<Option<PathBuf>> {
+    let Some(from) = kernel.from_image() else {
+        return Ok(None);
+    };
+    // Name the image once: some resolvers' errors already start with it.
+    let crate::image::ResolvedImage::Disk { rootfs, .. } = resolve(from).map_err(|e| {
+        if e.to_string().starts_with(&format!("image {from}")) {
+            e.context("kernel")
+        } else {
+            e.context(format!("kernel image {from}"))
+        }
+    })?;
+    Ok(Some(rootfs))
+}
+
+/// Assign the unit's static address from `slot` and carry its volumes and init/kernel
+/// settings into [`Provisioned`]. Local and CI callers supply the resolved service image,
+/// merged config and optional kernel image so both use the same addressing rules.
 pub fn provisioned(
     unit: &crate::compose::Unit,
     ext4: PathBuf,
     config: RunConfig,
     siting: Siting,
+    kernel_image: Option<PathBuf>,
 ) -> Result<Provisioned> {
     let Siting {
         gateway,
@@ -366,6 +393,7 @@ pub fn provisioned(
         volumes: unit.volumes.clone(),
         init: unit.init,
         kernel: unit.kernel.clone(),
+        kernel_image,
         root: unit.root,
         egress_allow_ip_req: service_egress_req(&unit.environment, "MICROVM_EGRESS_ALLOW_IP"),
         egress_allow_name_req: service_egress_req(&unit.environment, "MICROVM_EGRESS_ALLOW_NAME"),
@@ -571,11 +599,22 @@ pub fn boot_unit(
     // pivot. An explicit kernel file follows the same boot path as vk's kernel.
     let image_boot = svc.init.is_image() || svc.kernel.is_image();
     // Both initramfs images carry the agent and the unit's config. An image kernel
-    // and its boot modules come from the clean ext4 that backs a fresh overlay.
+    // and its boot modules come from the clean ext4 that backs a fresh overlay, or from
+    // the kernel image `from` names.
     let cpio = dir.join("initramfs.cpio");
     let (boot_kernel, handoff_frag) = if image_boot {
+        let kernel_ext4 = match (svc.kernel.from_image(), &svc.kernel_image) {
+            (None, _) => &svc.ext4,
+            (Some(_), Some(image)) => image,
+            (Some(from), None) => {
+                bail!(
+                    "service {}: kernel image {from} was never resolved",
+                    svc.name
+                )
+            }
+        };
         let boot = crate::fullvm::prepare(
-            &svc.ext4,
+            kernel_ext4,
             agent,
             &dir.join("vmlinuz"),
             &cpio,
@@ -953,6 +992,34 @@ mod tests {
         for source in [KernelSource::Default, KernelSource::IMAGE] {
             assert_eq!(unit_kernel(&source, pinned), pinned);
         }
+    }
+
+    #[test]
+    fn only_a_kernel_from_another_image_is_resolved() {
+        use crate::run::KernelSource;
+        let disk = |rootfs: &str| crate::image::ResolvedImage::Disk {
+            rootfs: rootfs.into(),
+            config: None,
+        };
+        // Only a kernel `from` another image asks the resolver for anything.
+        for kernel in [
+            KernelSource::Default,
+            KernelSource::IMAGE,
+            KernelSource::image_file("/boot/vmlinuz").unwrap(),
+            KernelSource::Path("/k".into()),
+        ] {
+            let got = kernel_image(&kernel, |_| panic!("resolved {kernel:?}")).unwrap();
+            assert_eq!(got, None);
+        }
+        let from = KernelSource::image(Some("local/k"), Some("/boot/vmlinuz")).unwrap();
+        let got = kernel_image(&from, |image| {
+            assert_eq!(image, "local/k");
+            Ok(disk("/cache/k/runner.ext4"))
+        })
+        .unwrap();
+        assert_eq!(got, Some(PathBuf::from("/cache/k/runner.ext4")));
+        let err = kernel_image(&from, |_| anyhow::bail!("refused")).unwrap_err();
+        assert_eq!(format!("{err:#}"), "kernel image local/k: refused");
     }
 
     #[test]

@@ -31,6 +31,9 @@ struct UnitState {
     /// held while the unit runs so the idle GC never evicts a base under a live overlay.
     /// Acquired at boot, dropped on stop.
     guard: Option<crate::cachelock::Guard>,
+    /// The same reference on the image its kernel comes from (`kernel: {from}`), held while
+    /// the unit runs: a restart reads the kernel and its modules from it again.
+    kernel_guard: Option<crate::cachelock::Guard>,
     /// The UEFI firmware a Windows unit's VMM boots, held while it runs (an embedded copy is
     /// a memfd).
     firmware: Option<crate::embed::Resolved>,
@@ -120,6 +123,7 @@ impl Manager {
                                 exited: None,
                                 aux: Vec::new(),
                                 guard: None,
+                                kernel_guard: None,
                                 firmware: None,
                                 boots: 0,
                                 healthy: false,
@@ -317,14 +321,22 @@ impl Manager {
                 Err(e) => return Reply::err(format!("referencing {name} image: {e:#}")),
             }
         };
-        match crate::units::boot_unit(
+        let kernel_guard = match st.svc.kernel_image.as_deref() {
+            Some(image) => match crate::image::acquire_use_lock_for(&self.dirs.cache, image) {
+                Ok(guard) => guard,
+                Err(e) => return Reply::err(format!("referencing {name} kernel image: {e:#}")),
+            },
+            None => None,
+        };
+        let booted = crate::units::boot_unit(
             &st.svc,
             &st.dir,
             &self.kernel,
             &self.agent,
             self.net_port,
             self.gateway,
-        ) {
+        );
+        match booted {
             Ok((child, aux)) => {
                 let ip = st.svc.ip.clone();
                 st.child = Some(child);
@@ -332,6 +344,7 @@ impl Manager {
                 st.healthy = false;
                 st.aux = aux;
                 st.guard = guard;
+                st.kernel_guard = kernel_guard;
                 Reply::ok(format!("started {name} ({ip})"))
             }
             Err(e) => Reply::err(format!("starting {name}: {e:#}")),
@@ -599,6 +612,7 @@ impl Manager {
         }
         // release the shared-cache base reference now the overlay is gone
         st.guard = None;
+        st.kernel_guard = None;
         st.firmware = None;
         Reply::ok(match (was_running, killed.is_empty()) {
             (false, _) => format!("{name} not running"),
@@ -679,6 +693,7 @@ impl Manager {
                 let _ = a.wait();
             }
             st.guard = None;
+            st.kernel_guard = None;
             st.firmware = None;
         }
     }
@@ -1156,6 +1171,7 @@ mod tests {
                         slot: slot as u32,
                         extra_ips: Vec::new(),
                     },
+                    None,
                 )
                 .unwrap();
                 (svc, PathBuf::from("/run/svc"), unit.clone())

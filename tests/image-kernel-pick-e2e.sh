@@ -13,6 +13,11 @@
 # A compose service on its image's kernel writes the kernel release to a shared volume.
 # A service's missing kernel file is refused.
 #
+# Boot Alpine with the kernel and boot modules from local/pair, using --kernel-from and
+# compose kernel.from. The pair stage needs no registry for the kernel image. Check that
+# a missing kernel names the pulled image and a virtio-fs refusal names --kernel-from.
+# Host paths and --kernel-from on a services-only run must fail.
+#
 # Run:  VK=./dist/vk tests/image-kernel-pick-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent, KVM, and network to pull Debian's and
 #        Ubuntu 18.04's kernels and Alpine.
@@ -144,6 +149,103 @@ fi
 grep -qF "kernel /boot/vmlinuz-none: not found in the image" <<<"$out" \
   || { echo "$out"; echo "FAIL: no missing kernel path error for the service"; exit 1; }
 echo "ok: a service's missing kernel path is refused"
+
+# Keep the caller's config for pulls (VIRTKIT_CONFIG or the first standard config file).
+# Skip these checks if it already defines [local], since the fixture needs its own table.
+kernel_from_checks() {
+  local got out
+  mkdir -p "$work/images/pair"
+  timeout -k 30 1800 "$VK" build -f "$ctx/Dockerfile" --context "$ctx" --target pair \
+    --out "$work/images/pair/runner.ext4" >"$work/build.log" 2>&1 \
+    || { cat "$work/build.log"; echo "FAIL: building the pair bundle"; exit 1; }
+  echo generic-disk >"$work/images/pair/boot.kind"
+  {
+    [ -z "$base_config" ] || cat "$base_config"
+    printf '\n[local]\ndir = "%s"\n' "$work/images"
+  } >"$work/config.toml"
+  export VIRTKIT_CONFIG="$work/config.toml"
+  alpine=docker.io/library/alpine:3.21
+  got=$(timeout -k 30 900 "$VK" run -q --kernel-from local/pair "$alpine" -- \
+    sh -c '. /etc/os-release && echo "$ID $(uname -r)"') \
+    || { echo "FAIL: --kernel-from did not boot"; exit 1; }
+  case $got in
+    "alpine 4.15."*) echo "ok: --kernel-from boots the pair's default kernel under Alpine: $got" ;;
+    *) echo "FAIL: --kernel-from booted \"$got\", want alpine 4.15.*"; exit 1 ;;
+  esac
+  got=$(timeout -k 30 900 "$VK" run -q --kernel-from local/pair \
+    --kernel-path "/boot/vmlinuz-$want" "$alpine" -- \
+    sh -c '. /etc/os-release && echo "$ID $(uname -r)"') \
+    || { echo "FAIL: --kernel-from --kernel-path did not boot"; exit 1; }
+  [ "$got" = "alpine $want" ] \
+    || { echo "FAIL: --kernel-from --kernel-path booted \"$got\", want alpine $want"; exit 1; }
+  echo "ok: --kernel-from --kernel-path boots $want under Alpine"
+  if out=$(timeout -k 30 900 "$VK" run -q --kernel-from "$alpine" "$alpine" -- true 2>&1); then
+    echo "FAIL: a kernel image without a kernel booted"
+    exit 1
+  fi
+  grep -qF "kernel image $alpine: " <<<"$out" \
+    || { echo "$out"; echo "FAIL: no error naming the kernel image"; exit 1; }
+  echo "ok: a pulled kernel image without a kernel is refused"
+  if out=$("$VK" run -q --kernel-from "$work/images/pair" "$alpine" -- true 2>&1); then
+    echo "FAIL: a path booted as a kernel image"
+    exit 1
+  fi
+  grep -qF "a kernel image must be an image reference, not a path" <<<"$out" \
+    || { echo "$out"; echo "FAIL: no path refusal for --kernel-from"; exit 1; }
+  echo "ok: a path is refused as a kernel image"
+  # The refusal of a volume on the pair's default 4.15 kernel names the flag that chose it.
+  if out=$(timeout -k 30 900 "$VK" run -q --kernel-from local/pair -v "$work:/x" "$alpine" \
+    -- true 2>&1); then
+    echo "FAIL: a volume on a --kernel-from kernel without virtio-fs booted"
+    exit 1
+  fi
+  grep -qF "or drop --kernel-from" <<<"$out" \
+    || { echo "$out"; echo "FAIL: the virtio-fs refusal does not name --kernel-from"; exit 1; }
+  echo "ok: a volume on a --kernel-from kernel without virtio-fs is refused, naming the flag"
+  # An Alpine service on Debian's kernel from the bundle, sharing a volume, as a sibling and
+  # as the --primary.
+  rm -f "$work/svc"
+  cat >"$work/from.yml" <<YAML
+services:
+  svc:
+    image: $alpine
+    command: ["sh", "-c", ". /etc/os-release && echo \$\$ID \$\$(uname -r) >/out/svc"]
+    volumes: ["$work:/out"]
+    x-virtkit: {kernel: {from: local/pair, path: /boot/vmlinuz-$want}}
+YAML
+  timeout -k 30 900 "$VK" run -q --compose "$work/from.yml" -v "$work:/out" "$alpine" -- \
+    sh -c 'for i in $(seq 120); do [ -s /out/svc ] && break; sleep 0.5; done' \
+    || { echo "FAIL: the kernel-from compose run failed"; exit 1; }
+  got=$(cat "$work/svc" 2>/dev/null || true)
+  [ "$got" = "alpine $want" ] \
+    || { echo "FAIL: the kernel-from service ran on \"$got\", want alpine $want"; exit 1; }
+  echo "ok: an Alpine service boots $want from another image"
+  got=$(timeout -k 30 900 "$VK" run -q --compose "$work/from.yml" --primary svc -- uname -r) \
+    || { echo "FAIL: the kernel-from primary did not boot"; exit 1; }
+  [ "$got" = "$want" ] || { echo "FAIL: the kernel-from primary booted $got, want $want"; exit 1; }
+  echo "ok: a --primary service boots $want from another image"
+  # A compose run without a primary boots no kernel of its own to take.
+  if out=$("$VK" run -q --compose "$work/from.yml" --kernel-from local/pair 2>&1); then
+    echo "FAIL: --kernel-from was taken by a run without a primary"
+    exit 1
+  fi
+  grep -qF "a services-only compose run boots none" <<<"$out" \
+    || { echo "$out"; echo "FAIL: no services-only refusal for --kernel-from"; exit 1; }
+  echo "ok: --kernel-from is refused without a primary"
+}
+saved_config=${VIRTKIT_CONFIG-}
+base_config=$saved_config
+if [ -z "$base_config" ]; then
+  for c in "${XDG_CONFIG_HOME:-$HOME/.config}/virtkit/config.toml" /etc/virtkit/config.toml; do
+    [ -f "$c" ] && { base_config=$c; break; }
+  done
+fi
+if [ -n "$base_config" ] && grep -Eq '^[[:space:]]*\[[[:space:]]*local[[:space:]]*\]' "$base_config"; then
+  echo "SKIP: --kernel-from checks: $base_config sets [local]"
+else
+  kernel_from_checks
+  if [ -n "$saved_config" ]; then export VIRTKIT_CONFIG=$saved_config; else unset VIRTKIT_CONFIG; fi
+fi
 
 # A missing relative kernel path must be reported from the compose file's directory.
 sed "s|kernel: image|kernel: missing-vmlinux|" "$work/compose.yml" >"$work/path.yml"

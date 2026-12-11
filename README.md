@@ -176,10 +176,20 @@ vk run --net --allow-name debian.org debian:12 -- apt-get update
 ```
 
 For images intended to boot as full machines, `--kernel image --init image` loads the
-image's `/boot/vmlinuz`, modules, and init system. `--init entrypoint` instead runs the
-image's ENTRYPOINT and CMD as PID 1. To choose among installed kernels, use
-`--kernel-path /boot/vmlinuz-<release>`. This implies `--kernel image` and loads modules
-from `/lib/modules/<release>`. Use `--kernel <path>` for a host kernel.
+image's kernel, modules, and init system. For each release in `/lib/modules`, vk looks for
+`/boot/vmlinuz-<release>`, then `/lib/modules/<release>/vmlinuz`. It checks the targets of
+`/boot/vmlinuz` and `/vmlinuz`, in that order, for a basename `vmlinuz-<release>` naming a
+release with a kernel. Without a match, vk picks the newest candidate if version sort and
+RPM agree. If they disagree, select a kernel with `--kernel-path`. With one release and
+neither kernel file, vk accepts a sole regular `/boot/vmlinuz-*` file.
+`--init entrypoint` instead runs the image's ENTRYPOINT and
+CMD as PID 1. To choose among installed kernels, use `--kernel-path /boot/vmlinuz-<release>`.
+This implies `--kernel image` and loads modules from `/lib/modules/<release>`.
+`--kernel-from REF` supplies the kernel and boot modules without changing the guest root.
+For example, Alpine can boot a Debian kernel. vk resolves and caches REF like a compose
+service image. Disk, filesystem, network, vsock and virtio-fs boot drivers come from REF.
+Other modules need a matching `/lib/modules/<release>` in the root. Use `--kernel-path`
+to select a kernel in REF, or `--kernel <path>` to boot a host kernel.
 
 `--nested` exposes KVM to the guest so it can run microVMs of its own. The host must have
 KVM nesting enabled (`kvm_intel.nested=1` or `kvm_amd.nested=1`), which the flag checks
@@ -348,8 +358,10 @@ services:
 `entrypoint` (its ENTRYPOINT+CMD) — and `kernel` the kernel: `default` (the pinned guest
 kernel), `image` (the image's own kernel and modules) or a kernel file path. Relative paths
 resolve from the compose file's directory. `kernel: { path: /boot/vmlinuz-<release> }` boots
-that kernel with modules from `/lib/modules/<release>` in the service image. GitLab accepts
-image paths and rejects host paths. `kernel: {}` means `kernel: image`. Set `kernel: image`
+that kernel with modules from `/lib/modules/<release>` in the service image.
+`kernel: { from: <image> }` takes the kernel and its boot modules from another image, pulled
+like an `image:`; add `path` to choose among its kernels. GitLab accepts kernels from images and
+rejects host paths. `kernel: {}` means `kernel: image`. Set `kernel: image`
 and `init: image` to boot a systemd or other self-booting service image. With `init: image`,
 `init_argv` gives the init's argv, e.g.
 `[/lib/systemd/systemd, --log-level=info]` (`vk run --init-argv`

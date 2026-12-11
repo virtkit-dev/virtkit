@@ -35,6 +35,6 @@ pub fn resolve(cfg: &Config, state_dir: &Path, name: &str) -> Result<ResolvedIma
     let boot_kind = image::read_boot_kind(&dir).with_context(|| {
         format!("local image {name:?}: unsupported boot.kind (legacy systemd and unmarked bundles are retired) — rebuild with vk build")
     })?;
-    println!("virtkit: image local/{name} ({boot_kind:?})");
+    crate::quiet::note!("virtkit: image local/{name} ({boot_kind:?})");
     Ok(image::resolved_from_dir(&dir, boot_kind))
 }

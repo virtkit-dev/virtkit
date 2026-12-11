@@ -107,8 +107,9 @@ impl RootMode {
 }
 
 /// Which kernel the guest boots on. `Default` = virtkit's pinned/embedded kernel
-/// (virtio + ext4 built in); `Image` = a kernel in the image + its modules, extracted
-/// host-side; `Path` = an explicit vmlinux/bzImage file on the host.
+/// (virtio + ext4 built in); `Image` = a kernel and its modules from an image (the booted
+/// one or another), extracted host-side; `Path` = an explicit vmlinux/bzImage file on the
+/// host, which gets no modules, so it needs the drivers its boot uses built in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelSource {
     Default,
@@ -116,17 +117,35 @@ pub enum KernelSource {
     Path(PathBuf),
 }
 
-/// Which kernel in the image [`KernelSource::Image`] boots.
+/// Which image kernel [`KernelSource::Image`] boots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageKernelRef {
-    /// The kernel file, its release naming the modules directory; `None` picks the image's
-    /// default kernel.
+    /// Image reference supplying the kernel and boot modules. With `None`, use the run or
+    /// service image, even when a separate disk supplies the guest root.
+    pub from: Option<String>,
+    /// The kernel file in that image, its release naming the modules directory; `None`
+    /// picks the image's default kernel.
     pub path: Option<String>,
 }
 
+/// The compose form: `image`, or a `{from, path}` map of the keys set.
+impl std::fmt::Display for ImageKernelRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.from, &self.path) {
+            (None, None) => f.write_str("image"),
+            (Some(from), None) => write!(f, "{{from: {from}}}"),
+            (None, Some(path)) => write!(f, "{{path: {path}}}"),
+            (Some(from), Some(path)) => write!(f, "{{from: {from}, path: {path}}}"),
+        }
+    }
+}
+
 impl KernelSource {
-    /// The image's default kernel.
-    pub const IMAGE: KernelSource = KernelSource::Image(ImageKernelRef { path: None });
+    /// The booted image's default kernel.
+    pub const IMAGE: KernelSource = KernelSource::Image(ImageKernelRef {
+        from: None,
+        path: None,
+    });
 
     /// clap `value_parser`: the literal `default`/`image` map to those variants,
     /// anything else is a path to a kernel file.
@@ -138,14 +157,47 @@ impl KernelSource {
         })
     }
 
-    /// The image's kernel file at `path`, which must be absolute.
+    /// The booted image's kernel file at `path`, which must be absolute.
     pub fn image_file(path: &str) -> Result<Self> {
-        if !path.starts_with('/') {
-            bail!("{path:?}: a kernel path in the image must be absolute");
+        Self::image(None, Some(path))
+    }
+
+    /// Select a kernel from the image `from` names, or from the booted image if omitted.
+    /// An absolute `path` selects a kernel file. Omitting it selects the image default.
+    /// Resolve `from` like a service image reference. Host paths would expose host files,
+    /// and the `dockerfile:` and `compose:` build forms are unsupported here.
+    pub fn image(from: Option<&str>, path: Option<&str>) -> Result<Self> {
+        if let Some(from) = from {
+            if from.trim().is_empty() {
+                bail!("a kernel image reference cannot be empty");
+            }
+            if from.contains(char::is_whitespace) {
+                bail!("{from:?}: a kernel image reference cannot contain whitespace");
+            }
+            if from.starts_with(['.', '/', '~']) {
+                bail!("{from:?}: a kernel image must be an image reference, not a path");
+            }
+            if from.starts_with("dockerfile:") || from.starts_with("compose:") {
+                bail!("{from:?}: a kernel image must be a pullable image reference");
+            }
+        }
+        if let Some(path) = path
+            && !path.starts_with('/')
+        {
+            bail!("{path:?}: a kernel path in an image must be absolute");
         }
         Ok(KernelSource::Image(ImageKernelRef {
-            path: Some(path.to_string()),
+            from: from.map(str::to_string),
+            path: path.map(str::to_string),
         }))
+    }
+
+    /// The image reference a kernel comes from when it is not the booted image's.
+    pub fn from_image(&self) -> Option<&str> {
+        match self {
+            KernelSource::Image(ImageKernelRef { from, .. }) => from.as_deref(),
+            KernelSource::Default | KernelSource::Path(_) => None,
+        }
     }
 
     /// Whether the guest boots a kernel from an image (not the pinned one or a host file),
@@ -260,11 +312,11 @@ pub fn lacks_virtiofs(release: &str) -> String {
 /// the optional boot config). `kernel_out` and `initramfs_out` are scratch paths to
 /// write; `agent` is the vk-agent binary path.
 ///
-/// The kernel depends on `kernel_source`: with [`KernelSource::Image`] the image's
-/// kernel (its default, or the file it names) is extracted to `kernel_out` and its
-/// boot-critical modules ride the initramfs; with [`KernelSource::Default`] or
-/// [`KernelSource::Path`] the boot runs on `pinned_kernel` (the caller's resolved
-/// pinned/explicit kernel, virtio + ext4 built in) and no modules are gathered.
+/// With [`KernelSource::Image`], the caller supplies the ext4 of the booted image or the
+/// image named by `from`. Extract its default or selected kernel to `kernel_out` and add
+/// its boot modules to the initramfs. [`KernelSource::Default`] and [`KernelSource::Path`]
+/// use the caller's `pinned_kernel` without collecting modules. An explicit host kernel
+/// must supply the built-in virtio and filesystem support the guest needs.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
     ext4: &Path,
@@ -284,85 +336,92 @@ pub fn prepare(
     // vk's own kernel has virtio-fs built in.
     let mut no_virtiofs = None;
     let (kernel, ver) = if let KernelSource::Image(image) = kernel_source {
-        let picked = match &image.path {
-            Some(path) => named_image_kernel(&reader, path)?,
-            None => image_kernel(&reader)?,
+        // Include the source image reference in kernel and module extraction errors.
+        let from_image = |r: Result<(PathBuf, String)>| match &image.from {
+            Some(from) => r.with_context(|| format!("kernel image {from}")),
+            None => r,
         };
-        let ver = picked.release;
-        // The image's kernel, reduced to a bare ELF vmlinux — libkrun's most reliable
-        // load path. A distro `vmlinuz` is a bzImage whose payload is a compressed
-        // vmlinux; Debian's is xz, which libkrun's own bzImage sniffing does not cover,
-        // so we do the `scripts/extract-vmlinux` scan here (find the compression magic,
-        // decompress, verify ELF).
-        let raw = reader.read_file(&picked.path, MAX_KERNEL_BYTES)?;
-        let mut kernel_bytes =
-            extract_vmlinux(&raw).context("extracting the ELF vmlinux from the image's kernel")?;
-        hide_xen_only_pvh(&mut kernel_bytes, &ver);
-        std::fs::write(kernel_out, &kernel_bytes)
-            .with_context(|| format!("writing extracted kernel to {}", kernel_out.display()))?;
-
-        // Resolve the boot-critical module basenames to their in-image relative paths
-        // (under /lib/modules/<ver>) via modules.dep, then read each .ko out.
-        let dep_path = format!("/lib/modules/{ver}/modules.dep");
-        let dep_text = String::from_utf8(reader.read_file(&dep_path, MAX_TEXT_BYTES)?)
-            .with_context(|| format!("{dep_path} is not UTF-8"))?;
-        let wanted: Vec<&str> = WANTED_MODULES
-            .iter()
-            .chain(extra_modules)
-            .copied()
-            .collect();
-        let rel_paths = resolve_module_paths(&dep_text, &wanted);
-        // Check for root filesystem support before boot. Without modules.builtin,
-        // only drivers listed in modules.dep can be verified.
-        let builtin_path = format!("/lib/modules/{ver}/modules.builtin");
-        let builtin = match reader.lookup(&builtin_path)? {
-            Some(_) => String::from_utf8(reader.read_file(&builtin_path, MAX_TEXT_BYTES)?)
-                .with_context(|| format!("{builtin_path} is not UTF-8"))?,
-            None => String::new(),
-        };
-        let built_in = |m: &str| builtin.lines().any(|p| module_name(p) == Some(m));
-        for m in extra_modules {
-            if !built_in(m) && !rel_paths.iter().any(|p| module_name(p) == Some(*m)) {
-                bail!("the image kernel {ver} has no {m} module, which its root needs");
-            }
-        }
-
-        for rel in &rel_paths {
-            let abs_in_image = format!("/lib/modules/{ver}/{rel}");
-            let raw = match reader.read_file(&abs_in_image, MAX_MODULE_BYTES) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    eprintln!("virtkit: skipping module {abs_in_image} (unreadable: {e:#})");
-                    continue;
-                }
+        from_image((|| -> Result<(PathBuf, String)> {
+            let picked = match &image.path {
+                Some(path) => named_image_kernel(&reader, path)?,
+                None => image_kernel(&reader)?,
             };
-            // Modern distros ship compressed modules (Debian .ko.xz, others .ko.zst /
-            // .ko.gz). The agent insmods raw .ko, so decompress here and store the module
-            // under its plain .ko name (both in the initramfs and the load list).
-            let (ko_rel, bytes) = match decompress_module(rel, raw, MAX_MODULE_BYTES) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    eprintln!("virtkit: skipping module {abs_in_image} ({e:#})");
-                    continue;
-                }
-            };
-            load_order_abs.push(format!("/lib/modules/{ver}/{ko_rel}"));
-            modules.push((ko_rel, bytes));
-        }
-        // Without modules.builtin, vk cannot confirm a built-in driver. A virtiofs.ko
-        // listed in modules.dep counts only if vk can read it and, when needed,
-        // decompress it for the initramfs.
-        if !built_in("virtiofs")
-            && !modules
+            let ver = picked.release;
+            // The image's kernel, reduced to a bare ELF vmlinux — libkrun's most reliable
+            // load path. A distro `vmlinuz` is a bzImage whose payload is a compressed
+            // vmlinux; Debian's is xz, which libkrun's own bzImage sniffing does not cover,
+            // so we do the `scripts/extract-vmlinux` scan here (find the compression magic,
+            // decompress, verify ELF).
+            let raw = reader.read_file(&picked.path, MAX_KERNEL_BYTES)?;
+            let mut kernel_bytes = extract_vmlinux(&raw)
+                .context("extracting the ELF vmlinux from the image's kernel")?;
+            hide_xen_only_pvh(&mut kernel_bytes, &ver);
+            std::fs::write(kernel_out, &kernel_bytes)
+                .with_context(|| format!("writing extracted kernel to {}", kernel_out.display()))?;
+
+            // Resolve the boot-critical module basenames to their in-image relative paths
+            // (under /lib/modules/<ver>) via modules.dep, then read each .ko out.
+            let dep_path = format!("/lib/modules/{ver}/modules.dep");
+            let dep_text = String::from_utf8(reader.read_file(&dep_path, MAX_TEXT_BYTES)?)
+                .with_context(|| format!("{dep_path} is not UTF-8"))?;
+            let wanted: Vec<&str> = WANTED_MODULES
                 .iter()
-                .any(|(p, _)| module_name(p) == Some("virtiofs"))
-        {
-            no_virtiofs = Some(ver.clone());
-        }
-        (kernel_out.to_path_buf(), ver)
+                .chain(extra_modules)
+                .copied()
+                .collect();
+            let rel_paths = resolve_module_paths(&dep_text, &wanted);
+            // Check for root filesystem support before boot. Without modules.builtin,
+            // only drivers listed in modules.dep can be verified.
+            let builtin_path = format!("/lib/modules/{ver}/modules.builtin");
+            let builtin = match reader.lookup(&builtin_path)? {
+                Some(_) => String::from_utf8(reader.read_file(&builtin_path, MAX_TEXT_BYTES)?)
+                    .with_context(|| format!("{builtin_path} is not UTF-8"))?,
+                None => String::new(),
+            };
+            let built_in = |m: &str| builtin.lines().any(|p| module_name(p) == Some(m));
+            for m in extra_modules {
+                if !built_in(m) && !rel_paths.iter().any(|p| module_name(p) == Some(*m)) {
+                    bail!("the image kernel {ver} has no {m} module, which its root needs");
+                }
+            }
+
+            for rel in &rel_paths {
+                let abs_in_image = format!("/lib/modules/{ver}/{rel}");
+                let raw = match reader.read_file(&abs_in_image, MAX_MODULE_BYTES) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("virtkit: skipping module {abs_in_image} (unreadable: {e:#})");
+                        continue;
+                    }
+                };
+                // Modern distros ship compressed modules (Debian .ko.xz, others .ko.zst /
+                // .ko.gz). The agent insmods raw .ko, so decompress here and store the module
+                // under its plain .ko name (both in the initramfs and the load list).
+                let (ko_rel, bytes) = match decompress_module(rel, raw, MAX_MODULE_BYTES) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("virtkit: skipping module {abs_in_image} ({e:#})");
+                        continue;
+                    }
+                };
+                load_order_abs.push(format!("/lib/modules/{ver}/{ko_rel}"));
+                modules.push((ko_rel, bytes));
+            }
+            // Without modules.builtin, vk cannot confirm a built-in driver. A virtiofs.ko
+            // listed in modules.dep counts only if vk can read it and, when needed,
+            // decompress it for the initramfs.
+            if !built_in("virtiofs")
+                && !modules
+                    .iter()
+                    .any(|(p, _)| module_name(p) == Some("virtiofs"))
+            {
+                no_virtiofs = Some(ver.clone());
+            }
+            Ok((kernel_out.to_path_buf(), ver))
+        })())?
     } else {
-        // The pinned/explicit kernel has virtio + ext4 built in: no extraction, no
-        // image modules to load or release to look up. The agent runs as /init for the
+        // vk's pinned kernel has virtio + ext4 built in, and an explicit host kernel must
+        // too: no extraction, no image modules to load or release to look up. The agent runs as /init for the
         // root pivot and any handoff to the image's init or entrypoint.
         (pinned_kernel.to_path_buf(), String::new())
     };
@@ -594,8 +653,9 @@ fn named_image_kernel(reader: &Ext4Reader, path: &str) -> Result<ImageKernel> {
             path: path.to_string(),
         }),
         Err(releases) if releases.is_empty() => bail!(
-            "kernel {path}: no /lib/modules/<release> has it as /boot/vmlinuz-<release> or \
-             /lib/modules/<release>/vmlinuz, so its modules cannot be found"
+            "kernel {path}: no /lib/modules/<release> has it as /boot/vmlinuz-<release>, \
+             /lib/modules/<release>/vmlinuz or the /boot/vmlinuz-<pkgbase> its \
+             /lib/modules/<release>/pkgbase names, so its modules cannot be found"
         ),
         Err(releases) => bail!("kernel {path}: several releases {releases:?} claim it"),
     }
@@ -1160,6 +1220,41 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_image_error_names_the_image() {
+        let dir = vk_testtmp::Scratch::dir("kernel-image-error");
+        let agent = dir.join("agent");
+        std::fs::write(&agent, b"agent").unwrap();
+        // A kernel and its release, but no modules.dep: the failure comes after the pick.
+        let root = dir.join("root");
+        std::fs::create_dir_all(root.join("lib/modules/6.1.0-1")).unwrap();
+        std::fs::create_dir_all(root.join("boot")).unwrap();
+        std::fs::write(root.join("boot/vmlinuz-6.1.0-1"), pvh_vmlinux(1)).unwrap();
+        let ext4 = dir.join("root.ext4");
+        vk_disk::ext4::build_from_dir(&root, &ext4).unwrap();
+        let err = |kernel: &KernelSource| {
+            let err = prepare(
+                &ext4,
+                &agent,
+                &dir.join("vmlinux"),
+                &dir.join("initramfs.cpio"),
+                None,
+                kernel,
+                &agent,
+                &[],
+            );
+            match err {
+                Ok(_) => panic!("{kernel:?} prepared without modules.dep"),
+                Err(err) => format!("{err:#}"),
+            }
+        };
+        let from = err(&KernelSource::image(Some("local/k"), None).unwrap());
+        assert!(from.starts_with("kernel image local/k: "), "{from}");
+        assert!(from.contains("modules.dep"), "{from}");
+        let own = err(&KernelSource::IMAGE);
+        assert!(!own.contains("kernel image"), "{own}");
+    }
+
+    #[test]
     fn virtiofs_is_built_in_or_shipped_in_the_initramfs() {
         const REL: &str = "4.15.0-1-generic";
         const KO: &str = "kernel/fs/fuse/virtiofs.ko";
@@ -1453,8 +1548,9 @@ mod tests {
         assert_eq!(
             err("/boot/vmlinuz-6.9.0-gone"),
             "kernel /boot/vmlinuz-6.9.0-gone: no /lib/modules/<release> has it as \
-             /boot/vmlinuz-<release> or /lib/modules/<release>/vmlinuz, so its modules cannot \
-             be found"
+             /boot/vmlinuz-<release>, /lib/modules/<release>/vmlinuz or the \
+             /boot/vmlinuz-<pkgbase> its /lib/modules/<release>/pkgbase names, so its modules \
+             cannot be found"
         );
         // One file under two releases' names leaves its modules ambiguous.
         std::os::unix::fs::symlink("vmlinuz-6.12.0-new", root.join("boot/vmlinuz-6.13.0-dup"))
@@ -1541,6 +1637,7 @@ mod tests {
         assert_eq!(
             KernelSource::image_file("/boot/vmlinuz-6.1").unwrap(),
             KernelSource::Image(ImageKernelRef {
+                from: None,
                 path: Some("/boot/vmlinuz-6.1".into())
             })
         );
@@ -1554,6 +1651,61 @@ mod tests {
         assert!(KernelSource::IMAGE.is_image());
         assert!(!KernelSource::Default.is_image());
         assert!(!KernelSource::Path("/k".into()).is_image());
+    }
+
+    #[test]
+    fn a_kernel_image_is_an_image_reference() {
+        let from = KernelSource::image(Some("docker.io/library/debian:13"), None).unwrap();
+        assert_eq!(from.from_image(), Some("docker.io/library/debian:13"));
+        assert!(from.is_image());
+        let both = KernelSource::image(Some("local/k"), Some("/boot/vmlinuz-6.1")).unwrap();
+        assert_eq!(
+            both,
+            KernelSource::Image(ImageKernelRef {
+                from: Some("local/k".into()),
+                path: Some("/boot/vmlinuz-6.1".into())
+            })
+        );
+        assert_eq!(KernelSource::IMAGE.from_image(), None);
+        assert_eq!(KernelSource::Default.from_image(), None);
+        // A host path, absolute or relative, is not an image to pull.
+        for path in ["/srv/kernels", "./kernels", "../k", ".k", "~/k"] {
+            let err = KernelSource::image(Some(path), None).unwrap_err();
+            assert!(format!("{err:#}").contains("not a path"), "{path}: {err:#}");
+        }
+        for empty in ["", " "] {
+            let err = KernelSource::image(Some(empty), None).unwrap_err();
+            assert!(format!("{err:#}").contains("cannot be empty"), "{err:#}");
+        }
+        for spaced in [" /etc", "local/k ", "a b"] {
+            let err = KernelSource::image(Some(spaced), None).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("whitespace"),
+                "{spaced:?}: {err:#}"
+            );
+        }
+        // The job image's build forms are not pulled.
+        for form in ["dockerfile:Dockerfile", "compose:c.yml#k"] {
+            let err = KernelSource::image(Some(form), None).unwrap_err();
+            assert!(format!("{err:#}").contains("pullable"), "{form}: {err:#}");
+        }
+        let err = KernelSource::image(Some("local/k"), Some("boot/vmlinuz")).unwrap_err();
+        assert!(format!("{err:#}").contains("must be absolute"), "{err:#}");
+    }
+
+    #[test]
+    fn an_image_kernel_shows_its_compose_form() {
+        let show = |from, path| match KernelSource::image(from, path).unwrap() {
+            KernelSource::Image(r) => r.to_string(),
+            _ => unreachable!(),
+        };
+        assert_eq!(show(None, None), "image");
+        assert_eq!(show(Some("local/k"), None), "{from: local/k}");
+        assert_eq!(show(None, Some("/boot/k")), "{path: /boot/k}");
+        assert_eq!(
+            show(Some("local/k"), Some("/boot/k")),
+            "{from: local/k, path: /boot/k}"
+        );
     }
 
     #[test]

@@ -84,22 +84,30 @@ const VK: vk_selfupdate::Tool = vk_selfupdate::Tool {
     version: env!("CARGO_PKG_VERSION"),
 };
 
-/// `vk run`'s kernel from `--kernel` (unset = `default`) and `--kernel-path`, which names a
-/// kernel in the image and so implies `--kernel image`.
+/// `vk run`'s kernel from `--kernel` (unset = `default`), `--kernel-path`, which names a
+/// kernel file, and `--kernel-from`, which names the image holding it: either implies
+/// `--kernel image`.
 fn cli_kernel(
     kernel: Option<&run::KernelSource>,
     kernel_path: Option<&str>,
+    kernel_from: Option<&str>,
 ) -> anyhow::Result<run::KernelSource> {
-    let image_file =
-        |path| run::KernelSource::image_file(path).map_err(|e| e.context("--kernel-path"));
-    match (kernel, kernel_path) {
-        (kernel, None) => Ok(kernel.cloned().unwrap_or(run::KernelSource::Default)),
-        (None, Some(path)) => image_file(path),
-        (Some(kernel), Some(path)) if *kernel == run::KernelSource::IMAGE => image_file(path),
-        (Some(_), Some(_)) => {
-            anyhow::bail!("--kernel-path names a kernel in the image: it needs --kernel image")
-        }
+    if kernel_path.is_none() && kernel_from.is_none() {
+        return Ok(kernel.cloned().unwrap_or(run::KernelSource::Default));
     }
+    let flag = if kernel_from.is_some() {
+        "--kernel-from"
+    } else {
+        "--kernel-path"
+    };
+    if kernel.is_some_and(|k| *k != run::KernelSource::IMAGE) {
+        anyhow::bail!("{flag} names an image kernel: it needs --kernel image");
+    }
+    // Check each value under its own flag.
+    if let Some(path) = kernel_path {
+        run::KernelSource::image_file(path).map_err(|e| e.context("--kernel-path"))?;
+    }
+    run::KernelSource::image(kernel_from, kernel_path).map_err(|e| e.context("--kernel-from"))
 }
 
 /// clap value parser for `--cpus`: a number, or `host` for the host's CPU count
@@ -1874,8 +1882,13 @@ enum Cmd {
         build_allow_name: Vec<String>,
         /// Kernel: `default`, `image`, or a path to a vmlinux/bzImage
         ///
-        /// `default` (the default) is virtkit's pinned kernel, `image` the image's own
-        /// /boot/vmlinuz + modules (--kernel-path names another of its kernels).
+        /// `default` (the default) is virtkit's pinned kernel. `image` boots a kernel of the
+        /// image with its modules from /lib/modules/<release>: the release /boot/vmlinuz,
+        /// else /vmlinuz, links to, else the newest release with a /boot/vmlinuz-<release> or
+        /// /lib/modules/<release>/vmlinuz when version sort and RPM order agree on it (name
+        /// one with --kernel-path otherwise), else the only /boot/vmlinuz-* of an image with
+        /// one release. --kernel-path names another kernel; --kernel-from takes the kernel from
+        /// another image.
         #[arg(
             long,
             value_parser = run::KernelSource::parse,
@@ -1883,13 +1896,26 @@ enum Cmd {
             help_heading = "Guest"
         )]
         kernel: Option<run::KernelSource>,
-        /// Boot this kernel file in the image instead of its default (implies --kernel image)
+        /// Boot this kernel file instead of the image's default (implies --kernel image)
         ///
-        /// An absolute path in the image's filesystem (never the host's), e.g.
-        /// /boot/vmlinuz-6.1.0-37-amd64; the modules come from the image's
-        /// /lib/modules/<release> for that kernel's release.
+        /// An absolute path in the image (never the host's), or in the --kernel-from image
+        /// when given, e.g. /boot/vmlinuz-6.1.0-37-amd64. Its modules come from the
+        /// /lib/modules/<release> whose /boot/vmlinuz-<release> or
+        /// /lib/modules/<release>/vmlinuz is this file (on Arch, also the
+        /// /boot/vmlinuz-<pkgbase> its /lib/modules/<release>/pkgbase names), else from the
+        /// image's only release if that has no kernel file of its own. Without --kernel-from
+        /// it replaces a --primary service's whole x-virtkit.kernel, `from` included.
         #[arg(long, value_name = "PATH", help_heading = "Guest")]
         kernel_path: Option<String>,
+        /// Boot a kernel from another image (implies --kernel image)
+        ///
+        /// REF is an image reference, resolved, pulled and cached as a compose service's
+        /// `image:` is (a registry ref, or local/<name>), never a host path. The root stays
+        /// the run's own image, or the --root-image disk; the boot modules vk loads come from REF, others only from a
+        /// /lib/modules/<release> in the root. The REF image's default kernel boots (see
+        /// --kernel) unless --kernel-path names one in it.
+        #[arg(long, value_name = "REF", help_heading = "Guest")]
+        kernel_from: Option<String>,
         /// Boot a raw ext4 or btrfs disk image as the root, not the image's ext4 (experimental)
         ///
         /// The kernel stays this boot's own (--kernel, or the primary's). Needs
@@ -2211,8 +2237,9 @@ enum Cmd {
         /// the run itself — so the committed file needs no host paths or ids of its own.
         ///
         /// Per-service `x-virtkit:` sets `cpus`, `mem`, `nested`, `nics`, `init`
-        /// (default|image|entrypoint), `kernel` (default|image|<path>, or `{path: <file>}` for
-        /// a kernel in the image) and `persist_root` (keep `/` across restarts). Volume modes:
+        /// (default|image|entrypoint), `kernel` (default|image|<path>, or
+        /// `{from: <image>, path: <file>}` for a kernel in the service image or another) and
+        /// `persist_root` (keep `/` across restarts). Volume modes:
         /// `ro`, `rw`, `overlay` (writes in RAM), `overlay,persist[,size=]` (writes kept on
         /// disk) and `disk[,size=]` (a private filesystem); `ro`/`overlay` take `,immutable`
         /// for a host tree that will not change while the service runs (the guest caches it
@@ -4448,6 +4475,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         workdir_cache,
         kernel,
         kernel_path,
+        kernel_from,
         root_image,
         boot_disk,
         boot_cmdline,
@@ -4610,7 +4638,11 @@ async fn cli_main(cli: Cli) -> ExitCode {
             Ok(n) => n,
             Err(e) => return fail(&e, 2),
         };
-        let kernel = match cli_kernel(kernel.as_ref(), kernel_path.as_deref()) {
+        let kernel = match cli_kernel(
+            kernel.as_ref(),
+            kernel_path.as_deref(),
+            kernel_from.as_deref(),
+        ) {
             Ok(kernel) => kernel,
             Err(e) => return fail(&e, 2),
         };
@@ -9941,33 +9973,54 @@ mod tests {
     }
 
     #[test]
-    fn kernel_path_boots_a_kernel_in_the_image() {
-        let file = run::KernelSource::image_file("/boot/vmlinuz-6.1").unwrap();
-        assert_eq!(cli_kernel(None, None).unwrap(), run::KernelSource::Default);
-        assert_eq!(
-            cli_kernel(Some(&run::KernelSource::IMAGE), None).unwrap(),
-            run::KernelSource::IMAGE
-        );
-        assert_eq!(cli_kernel(None, Some("/boot/vmlinuz-6.1")).unwrap(), file);
-        assert_eq!(
-            cli_kernel(Some(&run::KernelSource::IMAGE), Some("/boot/vmlinuz-6.1")).unwrap(),
-            file
-        );
-        let err = |kernel: Option<&run::KernelSource>, path: &str| {
-            format!("{:#}", cli_kernel(kernel, Some(path)).unwrap_err())
+    fn kernel_path_and_from_boot_an_image_kernel() {
+        use run::KernelSource;
+        let image = Some(&KernelSource::IMAGE);
+        let file = KernelSource::image_file("/boot/vmlinuz-6.1").unwrap();
+        let from = KernelSource::image(Some("local/k"), None).unwrap();
+        let both = KernelSource::image(Some("local/k"), Some("/boot/vmlinuz-6.1")).unwrap();
+        assert_eq!(cli_kernel(None, None, None).unwrap(), KernelSource::Default);
+        assert_eq!(cli_kernel(image, None, None).unwrap(), KernelSource::IMAGE);
+        for kernel in [None, image] {
+            assert_eq!(
+                cli_kernel(kernel, Some("/boot/vmlinuz-6.1"), None).unwrap(),
+                file
+            );
+            assert_eq!(cli_kernel(kernel, None, Some("local/k")).unwrap(), from);
+            assert_eq!(
+                cli_kernel(kernel, Some("/boot/vmlinuz-6.1"), Some("local/k")).unwrap(),
+                both
+            );
+        }
+        let err = |kernel: Option<&KernelSource>, path: Option<&str>, from: Option<&str>| {
+            format!("{:#}", cli_kernel(kernel, path, from).unwrap_err())
         };
         assert_eq!(
-            err(None, "boot/vmlinuz"),
-            "--kernel-path: \"boot/vmlinuz\": a kernel path in the image must be absolute"
+            err(None, Some("boot/vmlinuz"), None),
+            "--kernel-path: \"boot/vmlinuz\": a kernel path in an image must be absolute"
+        );
+        assert_eq!(
+            err(None, Some("boot/vmlinuz"), Some("local/k")),
+            "--kernel-path: \"boot/vmlinuz\": a kernel path in an image must be absolute"
+        );
+        assert_eq!(
+            err(None, None, Some("./kernels")),
+            "--kernel-from: \"./kernels\": a kernel image must be an image reference, not a path"
         );
         for kernel in [
-            run::KernelSource::Default,
-            run::KernelSource::Path("/k/vmlinux".into()),
+            KernelSource::Default,
+            KernelSource::Path("/k/vmlinux".into()),
         ] {
             assert_eq!(
-                err(Some(&kernel), "/boot/vmlinuz-6.1"),
-                "--kernel-path names a kernel in the image: it needs --kernel image"
+                err(Some(&kernel), Some("/boot/vmlinuz-6.1"), None),
+                "--kernel-path names an image kernel: it needs --kernel image"
             );
+            for path in [None, Some("/boot/vmlinuz-6.1")] {
+                assert_eq!(
+                    err(Some(&kernel), path, Some("local/k")),
+                    "--kernel-from names an image kernel: it needs --kernel image"
+                );
+            }
         }
     }
 

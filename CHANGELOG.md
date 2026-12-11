@@ -10,6 +10,10 @@ All notable changes to virtkit will be documented in this file.
   The path names a file on the node, and the executor ignored it before.
 - **Relative `x-virtkit.kernel` paths now resolve from the compose file's directory**, like
   host volume paths. Previously they resolved from vk's working directory.
+- **UEFI bundles reject non-default kernel selections.** This includes `--kernel image`,
+  `--kernel <path>`, `--kernel-path` and `--kernel-from`. A services-only compose run
+  also rejects CLI image kernels. Earlier versions silently ignored these selections
+  through `--kernel` and `--kernel-path`.
 
 ### Added
 
@@ -17,6 +21,10 @@ All notable changes to virtkit will be documented in this file.
   Use `vk run --kernel-path /boot/vmlinuz-<release>` to boot it with modules from
   `/lib/modules/<release>`. Compose services, including those on the GitLab executor,
   accept `x-virtkit: { kernel: { path: ... } }`.
+- **Boot a kernel from another image.** Use `vk run --kernel-from IMAGE` or a compose
+  service's `x-virtkit: { kernel: { from: IMAGE } }` to boot, for example, Alpine with
+  a Debian kernel. Add `--kernel-path` or `path` to select a kernel within IMAGE. GitLab
+  resolves a service's kernel image under the same registry rules as its service image.
 - **Hub chart legends show the mean, highest peak or lowest low over the displayed range.**
   Reference lines and series without measurements omit this statistic.
 

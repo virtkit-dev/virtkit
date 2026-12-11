@@ -1908,14 +1908,16 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             let (gateway, prefix, guest_ip) = crate::net::switch_addrs(&cfg.net.subnet)?;
             // Every service's guard lands directly in `use_guards` inside `plan_services`: a
             // git-defined/`build:` service's the moment its build promotes it, an `image:`
-            // service's fresh off `image::resolve_ref` — no gap either way.
+            // service's fresh off `image::resolve_ref` — no gap either way. A kernel image
+            // (`kernel: {from}`) is held the same way, as soon as it resolves.
             let mut windows = HashMap::new();
             let services = plan_services(ctx, gateway, prefix, &mut use_guards, &mut windows)?;
             // Replaces prepare's note whole: `plan_services` returns every service, the ones
             // prepare built included, and adds what only this process resolves (`image:`
-            // services, `services:` refs), so the next admission keeps them all.
+            // services, `services:` refs, kernel images), so the next admission keeps them all.
             let booted: Vec<PathBuf> = std::iter::once(&media.rootfs)
                 .chain(services.iter().map(|s| &s.ext4))
+                .chain(services.iter().filter_map(|s| s.kernel_image.as_ref()))
                 .filter_map(|p| p.parent())
                 .map(Path::to_path_buf)
                 .collect();
@@ -2674,7 +2676,8 @@ fn plan_services(
             let manifest = crate::uefi::Bundle::open(&bundle)?.manifest;
             size_windows_service(&ctx.cfg, &mut unit, manifest.cpus, manifest.mem)?;
             let config = crate::compose::merged_config(&Default::default(), &unit);
-            let prov = crate::units::provisioned(&unit, bundle, config, siting(slot, extra_ips))?;
+            let prov =
+                crate::units::provisioned(&unit, bundle, config, siting(slot, extra_ips), None)?;
             let dir = ctx.job_dir.join(format!("svc-{}", unit.name));
             windows.insert(
                 unit.name.clone(),
@@ -2683,6 +2686,18 @@ fn plan_services(
             out.push(prov);
             continue;
         }
+        // A kernel image is pulled under the job's registry rules, as the service's own
+        // `image:` is, and held for the job's life like it.
+        let job = ctx.job_registry.as_ref();
+        let kernel_image = crate::units::kernel_image(&unit.kernel, |image| {
+            crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)
+        })
+        .with_context(|| format!("service {}", unit.name))?;
+        if let Some(image) = &kernel_image
+            && let Some(g) = crate::image::acquire_use_lock_for(ctx.cfg.state_dir(), image)?
+        {
+            guards.push(g);
+        }
         let prov = match service_media(&unit.source) {
             ServiceMedia::Bundle => return Err(windows_service_refused(&unit)),
             ServiceMedia::Git(spec) => {
@@ -2690,7 +2705,13 @@ fn plan_services(
                     .with_context(|| format!("service {}", unit.name))?;
                 guards.push(guard);
                 let merged = crate::compose::merged_config(&config, &unit);
-                crate::units::provisioned(&unit, ext4, merged, siting(slot, extra_ips))?
+                crate::units::provisioned(
+                    &unit,
+                    ext4,
+                    merged,
+                    siting(slot, extra_ips),
+                    kernel_image,
+                )?
             }
             // Ask the build where it put the image, as the primary does (`resolve_media` ->
             // `compose_unit_media`), rather than predicting the address: normally a fingerprint
@@ -2704,16 +2725,26 @@ fn plan_services(
                 let (ext4, config, guard) = build_compose_unit(ctx, &unit)
                     .with_context(|| format!("service {}", unit.name))?;
                 guards.push(guard);
-                crate::units::provisioned(&unit, ext4, config, siting(slot, extra_ips))?
+                crate::units::provisioned(
+                    &unit,
+                    ext4,
+                    config,
+                    siting(slot, extra_ips),
+                    kernel_image,
+                )?
             }
             ServiceMedia::Image(image) => {
-                let job = ctx.job_registry.as_ref();
                 let crate::image::ResolvedImage::Disk { rootfs, config } =
                     crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)
                         .with_context(|| format!("service {}", unit.name))?;
                 let config = crate::compose::merged_config(&config.unwrap_or_default(), &unit);
-                let prov =
-                    crate::units::provisioned(&unit, rootfs, config, siting(slot, extra_ips))?;
+                let prov = crate::units::provisioned(
+                    &unit,
+                    rootfs,
+                    config,
+                    siting(slot, extra_ips),
+                    kernel_image,
+                )?;
                 if let Some(g) =
                     crate::image::acquire_use_lock_for(ctx.cfg.state_dir(), &prov.ext4)?
                 {
@@ -3661,8 +3692,8 @@ fn refuse_job_host_files(unit: &crate::compose::Unit) -> Result<()> {
     if let crate::run::KernelSource::Path(path) = &unit.kernel {
         bail!(
             "compose service {:?}: x-virtkit.kernel: {} is not supported on the GitLab \
-             executor — it names a host file; use `default`, `image` or a kernel in the image \
-             (`{{ path: <file> }}`)",
+             executor — it names a host file; use `default`, `image`, or a kernel from an \
+             image (`{{ from: <image>, path: <file> }}`)",
             unit.name,
             path.display()
         );
@@ -5456,6 +5487,7 @@ mod tests {
                 slot: 0,
                 extra_ips: vec![extra],
             },
+            None,
         )
         .unwrap();
         let rows = service_per_source(std::slice::from_ref(&svc)).unwrap();
@@ -6906,6 +6938,34 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_image_ref_is_refused_where_an_image_ref_is() {
+        // The resolver plan_services hands `kernel_image`: a pipeline ref outside
+        // `pipeline/build/` and a local name leaving `[local] dir` are refused before any pull.
+        let cfg = Config::default();
+        let state = std::env::temp_dir().join(format!("vk-vm-kimage-{}", std::process::id()));
+        for (from, want) in [
+            ("pipeline/x:1", "is reserved for the pipeline's images"),
+            ("local/../../etc", "invalid local image name"),
+            ("local/.hidden", "invalid local image name"),
+        ] {
+            let kernel = crate::run::KernelSource::image(Some(from), None).unwrap();
+            let err = crate::units::kernel_image(&kernel, |image| {
+                crate::pipeline::resolve_ref(&cfg, &state, None, image)
+            })
+            .unwrap_err();
+            let err = format!("{err:#}");
+            // Named once, whether or not the resolver's own error names it.
+            let named = [
+                format!("kernel image {from}: "),
+                format!("kernel: image {from}"),
+            ];
+            assert!(named.iter().any(|n| err.starts_with(n)), "{err}");
+            assert_eq!(err.matches(from).count(), 1, "{err}");
+            assert!(err.contains(want), "{from}: {err}");
+        }
+    }
+
+    #[test]
     fn a_fleet_may_not_hand_its_guests_secrets_volumes_or_kernel_files() {
         let dir = std::env::temp_dir().join(format!("vk-vm-secrets-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6926,6 +6986,21 @@ mod tests {
         let kernel = unit("    x-virtkit: { kernel: /boot/vmlinuz }\n");
         let image_kernel = unit("    x-virtkit: { kernel: image }\n");
         let image_kernel_file = unit("    x-virtkit: { kernel: { path: /boot/vmlinuz } }\n");
+        // Another image's kernel is pulled like the service's own image.
+        let from_kernel = unit(
+            "    x-virtkit: { kernel: { from: docker.io/library/debian:13, path: /vmlinuz } }\n",
+        );
+        // A path in `from` would reach the node's files: the fleet does not load.
+        for from in ["./pw", "/etc", "../x"] {
+            let yaml = format!(
+                "services:\n  db:\n    image: x\n    x-virtkit: {{ kernel: {{ from: {from} }} }}\n"
+            );
+            let err = crate::compose::parse(&yaml, &dir, &|_| None, None).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("must be an image reference, not a path"),
+                "{from}: {err:#}"
+            );
+        }
         let plain = unit("");
         let _ = std::fs::remove_dir_all(&dir);
         let err = refuse_job_host_files(&secret).unwrap_err().to_string();
@@ -6937,8 +7012,10 @@ mod tests {
             err.contains("x-virtkit.kernel: /boot/vmlinuz is not supported"),
             "{err}"
         );
+        assert!(err.contains("{ from: <image>, path: <file> }"), "{err}");
         refuse_job_host_files(&image_kernel).unwrap();
         refuse_job_host_files(&image_kernel_file).unwrap();
+        refuse_job_host_files(&from_kernel).unwrap();
         refuse_job_host_files(&plain).unwrap();
     }
 

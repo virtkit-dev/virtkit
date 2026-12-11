@@ -202,6 +202,10 @@ job's plain GitLab `image:` is read the same way):
   The executor rejects `x-virtkit: { kernel: <path> }` because the path names a file
   on the node. For a Linux service, `kernel: image` boots the service image's default kernel.
   Use `kernel: { path: /boot/vmlinuz-<release> }` to select another kernel in that image.
+  `kernel: { from: <image> }` boots a kernel from another image, pulled under the job's
+  registry rules like a service's `image:`; `path` selects among its kernels. Only the boot
+  modules vk loads come from that image. `from` takes image references only, never a path.
+  These kernel settings apply to the sibling services; the job VM boots the node's kernel.
   With `x-virtkit: { persist_root: true }`, a service keeps its root under `.virtkit/`
   beside the compose file (see the README's *Volumes and persistent state*). The
   root survives service restarts within the job. The next job cleans the checkout.

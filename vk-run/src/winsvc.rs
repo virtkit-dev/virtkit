@@ -399,6 +399,7 @@ mod tests {
                     slot: 0,
                     extra_ips: Vec::new(),
                 },
+                None,
             )?;
             Provisioning::of(
                 &svc,
