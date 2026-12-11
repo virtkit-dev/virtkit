@@ -5193,6 +5193,7 @@ mod tests {
             areas: vec![],
             build_prefix: None,
             media: None,
+            dirs: Vec::new(),
         };
         let remote_job =
             rg("repo = \"reg.example/t\"\nguest_credential = \"job\"\nproxy_guests = true\n");
@@ -5387,6 +5388,7 @@ mod tests {
                 areas: vec![],
                 build_prefix: None,
                 media: None,
+                dirs: Vec::new(),
             });
             ctx
         };

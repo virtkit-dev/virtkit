@@ -135,6 +135,11 @@ pub struct JobRegistry {
     /// [`Inventory::job_media`](crate::Inventory::job_media).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaToken>,
+    /// The token's directory grants. Older nodes skip this field and strictly decode
+    /// [`JobRegistry::grants`]. Sending directory grants requires
+    /// [`Inventory::dir_grants`](crate::Inventory::dir_grants).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<crate::token::DirGrant>,
 }
 
 /// The grant prefix of a [`MediaToken`]: read on it covers the repository `files/sha256`, where
@@ -181,6 +186,7 @@ impl std::fmt::Debug for JobRegistry {
             .field("areas", &self.areas)
             .field("build_prefix", &self.build_prefix)
             .field("media", &self.media)
+            .field("dirs", &self.dirs)
             .finish()
     }
 }
@@ -608,6 +614,7 @@ mod tests {
                 token: "vkt_m.n".into(),
                 expires_at: 1_700_000_000,
             }),
+            dirs: Vec::new(),
         };
         let wire = json!({
             "registry_id": id("r"),
@@ -638,6 +645,83 @@ mod tests {
         assert!(!media.allows_repo("files/sha256", crate::token::RepoRight::Write));
         assert!(!media.allows_repo("files/win-media", crate::token::RepoRight::Read));
         assert!(media.allows_repo("sha256", crate::token::RepoRight::Read));
+    }
+
+    #[test]
+    fn an_older_node_decodes_a_start_granting_directories() {
+        /// [`JobStart`] as a node predating directory grants decodes it, field for field.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum PriorJobMsg {
+            Start(Box<PriorStart>),
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct PriorStart {
+            job: String,
+            #[serde(default)]
+            reservation: Option<String>,
+            envelope: Envelope,
+            spec: JobSpec,
+            #[serde(default)]
+            registry: Option<PriorRegistry>,
+            #[serde(default)]
+            egress: Option<HubEgress>,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct PriorRegistry {
+            registry_id: String,
+            token: String,
+            expires_at: u64,
+            #[serde(default)]
+            grants: Vec<crate::token::Grant>,
+            #[serde(default)]
+            cache_repo: Option<String>,
+            #[serde(default)]
+            pipeline_prefix: Option<String>,
+            #[serde(default)]
+            areas: Vec<Area>,
+            #[serde(default)]
+            build_prefix: Option<String>,
+            #[serde(default)]
+            media: Option<MediaToken>,
+        }
+        let HubJobMsg::Start(mut start) = hub_messages().remove(3) else {
+            panic!("not a start")
+        };
+        let dir = crate::token::DirGrant {
+            dir: "release:ci/main/".into(),
+            owned: Some(2),
+            via: Some(crate::token::Via::Delegation),
+            trust: vec![crate::token::Trust::Protected],
+        };
+        start.registry = Some(JobRegistry {
+            registry_id: id("r"),
+            token: "vkt_x.y".into(),
+            expires_at: 1,
+            grants: vec![crate::token::Grant {
+                prefix: "p/gl/42".into(),
+                read: true,
+                ..crate::token::Grant::default()
+            }],
+            cache_repo: None,
+            pipeline_prefix: None,
+            areas: vec![],
+            build_prefix: None,
+            media: None,
+            dirs: vec![dir.clone()],
+        });
+        let wire = serde_json::to_value(HubMsg::Job(HubJobMsg::Start(start.clone()))).unwrap();
+        assert_eq!(wire["registry"]["dirs"][0]["dir"], "release:ci/main/");
+        let PriorJobMsg::Start(prior) = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!((&prior.job, &prior.spec), (&start.job, &start.spec));
+        let registry = prior.registry.unwrap();
+        assert_eq!(registry.grants, start.registry.as_ref().unwrap().grants);
+        let HubMsg::Job(HubJobMsg::Start(read)) = serde_json::from_value(wire).unwrap() else {
+            panic!("not a start")
+        };
+        assert_eq!(read.registry.unwrap().dirs, [dir]);
     }
 
     /// The hub's egress layer, pinned: a start without one reads as today's, and a phase of a

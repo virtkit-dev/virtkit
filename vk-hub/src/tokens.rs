@@ -526,6 +526,7 @@ fn mint_for_job(
         registry_id: registry.clone(),
         expires_at: claims.exp,
         grants: claims.grants.clone(),
+        dirs: claims.dirs.clone(),
         cache_repo: resolved.cache_repo,
         pipeline_prefix: resolved.pipeline_prefix,
         // An older node would leave `job/…` paths unmapped.

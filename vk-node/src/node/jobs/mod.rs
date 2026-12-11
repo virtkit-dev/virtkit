@@ -2120,6 +2120,7 @@ pub mod tests {
             areas: vec![],
             build_prefix: None,
             media: None,
+            dirs: Vec::new(),
         });
         journal::write_json(&job_dir.join(journal::START), &start).unwrap();
         let cfg: Config =

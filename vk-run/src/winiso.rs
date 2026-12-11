@@ -2243,6 +2243,7 @@ mod tests {
                 token: "vkt_media.x".into(),
                 expires_at: u64::MAX,
             }),
+            dirs: Vec::new(),
         };
         let approved = [sha256.clone()];
         let missing = Pinned {

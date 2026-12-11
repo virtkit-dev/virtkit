@@ -1210,6 +1210,7 @@ mod tests {
             areas: vec![],
             build_prefix: None,
             media: None,
+            dirs: Vec::new(),
         }
     }
 

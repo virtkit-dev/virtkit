@@ -372,17 +372,20 @@ fn closing(b: &[u8]) -> Option<usize> {
     None
 }
 
-/// The job's registry access when its guest's proxy injects it: `[registry] guest_credential
-/// = "job"` on a remote registry, a token from the hub, and `net.mode = "switch"`, the only
-/// network that serves `registry.vk`.
+/// The job's registry access if the hub supplied a token and the guest's proxy
+/// uses it ([`lends_guest_job_token`]).
 pub fn guest_registry<'a>(
     cfg: &Config,
     registry: Option<&'a JobRegistry>,
 ) -> Option<&'a JobRegistry> {
-    cfg.registry
-        .as_ref()
-        .filter(|rg| rg.lends_job_token() && cfg.net.mode == "switch")
-        .and(registry)
+    registry.filter(|_| lends_guest_job_token(cfg))
+}
+
+/// Whether the guest's registry proxy uses the placed job's token. This requires
+/// `[registry] guest_credential = "job"` or `"job-or-node"` on a remote registry
+/// and `net.mode = "switch"`, the only network that serves `registry.vk`.
+pub fn lends_guest_job_token(cfg: &Config) -> bool {
+    cfg.registry.as_ref().is_some_and(|rg| rg.lends_job_token()) && cfg.net.mode == "switch"
 }
 
 /// The variables that tell a job's steps where its registry is, and what they may do there:
@@ -522,6 +525,7 @@ mod tests {
             areas: vec![],
             build_prefix: None,
             media: None,
+            dirs: Vec::new(),
         }
     }
 
@@ -551,12 +555,14 @@ mod tests {
         assert!(vars.0.iter().all(|v| !v.value.contains("vkt_")));
     }
 
-    /// Only a node lending the job's token tells its steps of it.
+    /// Only a node lending the job's token tells its steps of it, and announces taking
+    /// directory grants.
     #[test]
     fn only_guest_credential_job_lends_the_token() {
         let r = job_registry();
         assert!(guest_registry(&cfg(JOB), Some(&r)).is_some());
         assert!(guest_registry(&cfg(JOB), None).is_none());
+        assert!(crate::node::inventory::inventory(&cfg(JOB)).dir_grants);
         let node = cfg("[registry]\nrepo = \"reg.example/t\"\nproxy_guests = true\n");
         assert!(guest_registry(&node, Some(&r)).is_none());
         let local = cfg("[registry]\nrepo = \"/srv/store\"\nguest_credential = \"job\"\n");
@@ -564,6 +570,9 @@ mod tests {
         // Only the switch serves registry.vk.
         let no_switch = cfg("[registry]\nrepo = \"reg.example/t\"\nguest_credential = \"job\"\n");
         assert!(guest_registry(&no_switch, Some(&r)).is_none());
+        for off in [&node, &local, &no_switch] {
+            assert!(!crate::node::inventory::inventory(off).dir_grants);
+        }
         let vars = Vars::of_placed(&node, &CiJob::default(), Some(&r), &place());
         assert_eq!(vars.get("VK_REGISTRY"), "");
     }
