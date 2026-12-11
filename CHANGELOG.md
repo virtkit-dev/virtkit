@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **The GitLab executor refuses a job's compose service with `x-virtkit: { kernel: <path> }`.**
+  The path names a file on the node, and the executor ignored it before.
+
 ### Fixed
 
 - **A compose service with `x-virtkit: { kernel: image }` now runs its command.**

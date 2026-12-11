@@ -198,12 +198,13 @@ job's plain GitLab `image:` is read the same way):
   those job variables. `x-virtkit: { nested: true }` needs the runner to have set
   [`[executor.vm] nested`](#nested-virtualization) and is refused when the fleet loads
   otherwise: nesting reaches host KVM, so it is the runner's decision rather than
-  a job's, the same way the executor never hands a job the guest PMU. A service's
-  persistent state — `x-virtkit: { persist_root: true }`, `overlay,persist` volumes
-  (see the README's *Volumes and persistent state*) — lives under `.virtkit/` beside
-  the compose file, inside the checkout that every job starts by cleaning: it lasts
-  for the job, across a service being stopped and started within it, and never from
-  one job to the next.
+  a job's, the same way the executor never hands a job the guest PMU.
+  The executor rejects `x-virtkit: { kernel: <path> }` because the path names a file
+  on the node. A Linux service can boot its image's kernel with `kernel: image`.
+  With `x-virtkit: { persist_root: true }`, a service keeps its root under `.virtkit/`
+  beside the compose file (see the README's *Volumes and persistent state*). The
+  root survives service restarts within the job. The next job cleans the checkout.
+  The executor rejects `overlay,persist` volumes along with other compose volumes.
   The job's script runs commands in its services with `vk-agent exec --service NAME [-b]
   [-t] [--user U] [--dir D] [--env K=V] [--clear-env] -- CMD…`, with `vk exec`'s flags:
   the job VM's agent (`/run/vk/bin/vk-agent`, its directory last on the `PATH`) passes it to

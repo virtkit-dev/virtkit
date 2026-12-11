@@ -1206,8 +1206,8 @@ fn load_compose_fleet(ctx: &JobCtx, spec: &str) -> Result<ComposeFleet> {
     enabled[primary] = true;
     refuse_handoff(&units[primary], "the job VM, whose PID 1 stays the agent")?;
     // Confine every booting unit's job-authored `build:` and `env_file` paths to the
-    // checkout before the host reads them. Reject `volumes:` and `secrets:` because they hand host
-    // files to the untrusted guest.
+    // checkout before the host reads them. Reject `volumes:`, `secrets:` and kernel files
+    // because they hand host files to the untrusted guest.
     let root = checkout
         .canonicalize()
         .with_context(|| format!("resolving the checkout {}", checkout.display()))?;
@@ -3641,7 +3641,7 @@ fn vm_size(ctx: &JobCtx) -> Result<(u32, String)> {
     Ok((cpus, mem))
 }
 
-/// A job-authored fleet cannot hand its guests host files: no `volumes:`, no `secrets:`.
+/// Jobs cannot expose node files to their guests through compose services.
 fn refuse_job_host_files(unit: &crate::compose::Unit) -> Result<()> {
     // Check secrets before `volumes:`: Linux secrets also appear there as binds.
     if !unit.secrets.is_empty() {
@@ -3656,6 +3656,14 @@ fn refuse_job_host_files(unit: &crate::compose::Unit) -> Result<()> {
             "compose service {:?}: volumes: are not supported on the GitLab executor — a \
              bind mount would expose a host path across the microVM boundary",
             unit.name
+        );
+    }
+    if let crate::run::KernelSource::Path(path) = &unit.kernel {
+        bail!(
+            "compose service {:?}: x-virtkit.kernel: {} is not supported on the GitLab \
+             executor — it names a host file; use `default` or `image`",
+            unit.name,
+            path.display()
         );
     }
     Ok(())
@@ -6897,7 +6905,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fleet_may_not_hand_its_guests_secrets_or_volumes() {
+    fn a_fleet_may_not_hand_its_guests_secrets_volumes_or_kernel_files() {
         let dir = std::env::temp_dir().join(format!("vk-vm-secrets-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("pw"), "s3cret").unwrap();
@@ -6914,12 +6922,20 @@ mod tests {
         };
         let secret = unit("    secrets: [pw]\nsecrets:\n  pw:\n    file: ./pw\n");
         let volume = unit("    volumes: [\"./pw:/etc/pw\"]\n");
+        let kernel = unit("    x-virtkit: { kernel: /boot/vmlinuz }\n");
+        let image_kernel = unit("    x-virtkit: { kernel: image }\n");
         let plain = unit("");
         let _ = std::fs::remove_dir_all(&dir);
         let err = refuse_job_host_files(&secret).unwrap_err().to_string();
         assert!(err.contains("secrets: are not supported"), "{err}");
         let err = refuse_job_host_files(&volume).unwrap_err().to_string();
         assert!(err.contains("volumes: are not supported"), "{err}");
+        let err = refuse_job_host_files(&kernel).unwrap_err().to_string();
+        assert!(
+            err.contains("x-virtkit.kernel: /boot/vmlinuz is not supported"),
+            "{err}"
+        );
+        refuse_job_host_files(&image_kernel).unwrap();
         refuse_job_host_files(&plain).unwrap();
     }
 
