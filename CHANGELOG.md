@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Hub charts keep keyboard focus across live updates.** The legend keeps showing values
+  for the selected time if that time still appears on the chart.
+
 ## [0.131.0] - 2026-12-11
 
 ### Changed

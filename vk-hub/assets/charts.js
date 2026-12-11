@@ -334,12 +334,58 @@
       restore();
     }
   });
-  // Release the detached chart after a live update. Otherwise the next selection restores it.
-  function forget() {
+  // Live updates replace the figures. Save both chart IDs and the selected timestamp
+  // before the swap so focus and selection can be restored independently.
+  var kept = null;
+
+  function keep() {
+    var active = document.activeElement;
+    var focused = active instanceof Element && active.matches("figure.chart[id]") ? active : null;
+    var at = null;
+    if (shown !== null && shown.i >= 0 && shown.cursor.classList.contains("on")) {
+      at = shown.points.ats[shown.i];
+    }
+    kept = {
+      focus: focused === null ? null : focused.id,
+      chart: at === null ? null : shown.figure.id,
+      at: at,
+    };
+  }
+
+  function reselect() {
+    var k = kept;
+    kept = null;
     if (shown !== null && !shown.figure.isConnected) {
       shown = null;
     }
+    if (k === null) {
+      return;
+    }
+    if (k.focus !== null) {
+      var figure = document.getElementById(k.focus);
+      var active = document.activeElement;
+      if (figure !== null && figure !== active && (active === null || active === document.body)) {
+        figure.focus({ preventScroll: true });
+      }
+    }
+    if (k.chart === null || shown !== null) {
+      return;
+    }
+    var chart = document.getElementById(k.chart);
+    var s = chart === null ? null : select(chart);
+    if (s === null) {
+      return;
+    }
+    var i = s.points.ats.indexOf(k.at);
+    if (i >= 0) {
+      // Only a new keyboard selection should trigger a legend announcement.
+      s.legend.setAttribute("aria-live", "off");
+      show(s, i);
+    }
   }
-  document.addEventListener("htmx:afterSwap", forget);
-  document.addEventListener("htmx:oobAfterSwap", forget);
+
+  document.addEventListener("htmx:sseBeforeMessage", keep);
+  document.addEventListener("htmx:beforeSwap", keep);
+  document.addEventListener("htmx:afterSwap", reselect);
+  document.addEventListener("htmx:oobAfterSwap", reselect);
 })();

@@ -2061,6 +2061,8 @@ sideways across the plot to mark the nearest point with a vertical line and see 
 values and, on some charts, details such as the number of waits. With the chart focused,
 Left and Right step through the points, starting at the latest if none is selected. *Home*
 selects the first point, *End* selects the latest, and *Escape* restores the default legend.
+Live updates preserve chart focus. If the updated chart still contains the selected
+timestamp, the legend shows its values. Otherwise it shows the latest values.
 The CPU chart distinguishes online CPUs from those of nodes able to take
 placed jobs. Just after each minute ends the hub records each enrolled node's pools, CPUs and
 whether it could take placed jobs, a silent node's too, and a pool counts a node only for the
