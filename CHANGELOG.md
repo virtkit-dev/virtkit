@@ -12,6 +12,9 @@ All notable changes to virtkit will be documented in this file.
   instance and project, filter by ref kind, protection, ref or job name, and choose paths by
   product or branch. Granted jobs require a compatible node and registry. Publication is not
   yet available.
+- **Registry operators can give pipeline artifacts a separate, size-limited store.**
+  `[artifacts]` names its root and cap, and registry gc collects it alongside images;
+  `install-service --system` lets the service write it. Remove the table before downgrading.
 
 ## [0.135.0] - 2026-12-16
 

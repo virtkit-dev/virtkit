@@ -97,6 +97,8 @@ pub struct ServerConfig {
     pub gc_prefixes: Vec<GcPrefix>,
     /// `[[flat]]`: prefixes below `files/` whose objects live in flat stores.
     pub flat: Vec<crate::flat::FlatBinding>,
+    /// `[artifacts]`: the pipeline artifact store served beside the image store.
+    pub artifacts: Option<crate::artifacts::ArtifactsSpec>,
     /// Raw blob compression favors smaller frames for remote readers and faster decoding
     /// for readers on this host.
     pub stored_frames: crate::StoredFrames,
@@ -266,6 +268,9 @@ pub struct FileView {
     pub root: Option<PathBuf>,
     /// whether it turns TLS on (both `tls_cert` and `tls_key`)
     pub tls: bool,
+    /// the `[artifacts]` store it names, if it has one: never inside the image store, so a
+    /// unit has to grant it on its own
+    pub artifacts: Option<PathBuf>,
 }
 
 /// One upstream, as declared in the config file (before its HTTP client is built).
@@ -310,6 +315,29 @@ struct FileConfig {
     gc: Option<FileGc>,
     #[serde(default)]
     flat: Vec<FileFlat>,
+    artifacts: Option<FileArtifacts>,
+}
+
+/// `[artifacts]`, every key required: a store with no cap could fill its filesystem.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileArtifacts {
+    root: PathBuf,
+    cap: FileSize,
+}
+
+impl FileArtifacts {
+    fn spec(self) -> Result<crate::artifacts::ArtifactsSpec> {
+        let cap = match self.cap {
+            FileSize::Bytes(n) => n,
+            FileSize::Text(t) => crate::flat::parse_size(&t)
+                .with_context(|| format!("[artifacts] cap = {t:?} is not a size such as \"2T\""))?,
+        };
+        Ok(crate::artifacts::ArtifactsSpec {
+            root: self.root,
+            cap,
+        })
+    }
 }
 
 /// Reject unknown `[[flat]]` keys so a misspelled `cap` is reported by name.
@@ -384,6 +412,8 @@ pub struct GcStore {
     /// Number of config windows skipped for an explicit root.
     pub unapplied: usize,
     pub flat: Vec<crate::flat::FlatBinding>,
+    /// The `[artifacts]` store's root, collected too.
+    pub artifacts: Option<PathBuf>,
 }
 
 impl GcStore {
@@ -393,6 +423,7 @@ impl GcStore {
             windows: Vec::new(),
             unapplied: 0,
             flat: Vec::new(),
+            artifacts: None,
         }
     }
 }
@@ -514,6 +545,7 @@ impl ServerConfig {
             hub: HubSettings::default(),
             gc_prefixes: Vec::new(),
             flat: Vec::new(),
+            artifacts: None,
             stored_frames: crate::StoredFrames::Local,
         }
     }
@@ -548,9 +580,9 @@ impl ServerConfig {
 
     /// Resolve the `vk-registry gc` root and flat bindings as
     /// [`ServerConfig::status_store_of`] does, with `[[gc.prefix]]` windows from the same
-    /// config read. After parsing, only windows and bindings are validated. An explicit
-    /// `root` skips the config's policy but still reads the file, when supplied, to count
-    /// skipped windows.
+    /// config read. Validate the windows, flat bindings and separation of the store roots.
+    /// An explicit `root` skips the configured policy and artifact store. Read any supplied
+    /// config only to count skipped windows.
     pub fn gc_store_of(config: Option<&Path>, root: Option<PathBuf>) -> Result<GcStore> {
         let Some(path) = config else {
             return Ok(GcStore::bare(Self::root_of(None, root)?));
@@ -575,11 +607,17 @@ impl ServerConfig {
             None => crate::located_default_root()?,
         };
         let flat = flat_of(f.flat, f.hub, &root)?;
+        let artifacts = f.artifacts.map(|a| a.root);
+        // Check before either sweep. Artifact gc ignores the image store's prefix windows.
+        if let Some(a) = &artifacts {
+            crate::artifacts::check_roots(&root, a)?;
+        }
         Ok(GcStore {
             root,
             windows: prefixes.iter().map(crate::PrefixWindow::from).collect(),
             unapplied: 0,
             flat,
+            artifacts,
         })
     }
 
@@ -653,6 +691,10 @@ impl ServerConfig {
             let mut flat = self.flat.clone();
             flat.sort_by(|a, b| a.prefix.cmp(&b.prefix));
             described.push_str(&format!(" flat={flat:?}"));
+        }
+        // Preserve the hash without `[artifacts]`. Omit the host-specific root.
+        if let Some(a) = &self.artifacts {
+            described.push_str(&format!(" artifacts.cap={}", a.cap));
         }
         crate::hub::Facts {
             listen: self.addr.to_string(),
@@ -815,6 +857,7 @@ impl ServerConfig {
             // Both keys, the pair `build_tls` insists on: a half-configured one is `serve`'s
             // error to raise, not this caller's.
             tls: f.tls_cert.is_some() && f.tls_key.is_some(),
+            artifacts: f.artifacts.map(|a| a.root),
         })
     }
 
@@ -894,6 +937,7 @@ impl ServerConfig {
             }),
             gc_prefixes: f.gc.map(|g| g.prefix).unwrap_or_default(),
             flat: flat_bindings(f.flat)?,
+            artifacts: f.artifacts.map(FileArtifacts::spec).transpose()?,
             // A registry with a config file is taken to serve other hosts.
             stored_frames: crate::StoredFrames::Served,
         };
@@ -1143,6 +1187,11 @@ impl ServerConfig {
         );
         if !self.flat.is_empty() {
             store.bind_flat(self.flat, crate::flat::Use::Serve)?;
+        }
+        if let Some(spec) = &self.artifacts {
+            let artifacts = crate::artifacts::Artifacts::open(spec, &store.root)
+                .context("opening the [artifacts] store")?;
+            store.bind_artifacts(Arc::new(artifacts))?;
         }
         // `resolve_oidc` yields `Some` exactly in accounts mode, so it selects the arm as
         // well as supplying the provider.
@@ -2130,6 +2179,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `[artifacts]` takes a root and a cap, nothing else; `serve` opens and binds it, and
+    /// `vk-registry gc` collects it with the store the config names.
+    #[test]
+    fn the_artifact_store_loads_and_is_bound() {
+        let dir = crate::testtmp::root().join("config-artifacts");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("c.toml");
+        let (store, artifacts) = (dir.join("store"), dir.join("artifacts"));
+        let load = |body: &str| {
+            std::fs::write(&p, format!("root = {store:?}\n{body}")).unwrap();
+            ServerConfig::load(&p, None, None)
+        };
+        let cfg = load(&format!(
+            "[artifacts]\nroot = {artifacts:?}\ncap = \"2T\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.artifacts,
+            Some(crate::artifacts::ArtifactsSpec {
+                root: artifacts.clone(),
+                cap: 2 << 40
+            })
+        );
+        assert_eq!(
+            ServerConfig::gc_store_of(Some(&p), None).unwrap().artifacts,
+            Some(artifacts.clone())
+        );
+        assert_eq!(
+            ServerConfig::gc_store_of(Some(&p), Some(dir.join("other")))
+                .unwrap()
+                .artifacts,
+            None,
+            "an explicit root is another store"
+        );
+        let state = cfg.into_state().unwrap();
+        let bound = state.store.artifacts().expect("bound");
+        assert_eq!((bound.root(), bound.cap()), (artifacts.as_path(), 2 << 40));
+        assert!(load("").unwrap().artifacts.is_none());
+        for bad in [
+            "[artifacts]\nroot = \"/a\"\n".to_string(),
+            "[artifacts]\ncap = 1\n".to_string(),
+            "[artifacts]\nroot = \"/a\"\ncap = \"lots\"\n".to_string(),
+            "[artifacts]\nroot = \"/a\"\ncap = 1\nprefix = \"x\"\n".to_string(),
+        ] {
+            assert!(load(&bad).is_err(), "{bad}");
+        }
+        let inside = load(&format!(
+            "[artifacts]\nroot = {:?}\ncap = 1\n",
+            store.join("artifacts")
+        ))
+        .unwrap();
+        assert!(inside.into_state().is_err());
+        // `vk-registry gc` refuses one store named twice before sweeping either.
+        for overlapping in [store.clone(), store.join("artifacts"), dir.clone()] {
+            std::fs::write(
+                &p,
+                format!("root = {store:?}\n[artifacts]\nroot = {overlapping:?}\ncap = 1\n"),
+            )
+            .unwrap();
+            let Err(e) = ServerConfig::gc_store_of(Some(&p), None) else {
+                panic!("not refused")
+            };
+            assert!(format!("{e:#}").contains("overlaps"), "{e:#}");
+        }
+    }
+
     /// `vk-registry gc` reads `[[gc.prefix]]` from a file `serve` would refuse for other
     /// keys, and applies them only to the store that file names.
     #[test]
@@ -2184,6 +2300,25 @@ mod tests {
         assert_eq!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
         cfg.hub.tokens = true;
         assert_ne!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
+    }
+
+    /// Without `[artifacts]` the hash stays unchanged. Only the cap affects it.
+    #[test]
+    fn the_artifact_store_is_in_the_config_hash() {
+        let mut cfg = ServerConfig::local("127.0.0.1:5000".parse().unwrap(), "/s".into());
+        let without = cfg.hub_facts().config_hash;
+        assert_eq!(without, "e3609a2059e9c15e");
+        let spec = |root: &str, cap| crate::artifacts::ArtifactsSpec {
+            root: root.into(),
+            cap,
+        };
+        cfg.artifacts = Some(spec("/a", 1 << 40));
+        let with = cfg.hub_facts().config_hash;
+        assert_ne!(with, without);
+        cfg.artifacts = Some(spec("/elsewhere", 1 << 40));
+        assert_eq!(cfg.hub_facts().config_hash, with);
+        cfg.artifacts = Some(spec("/a", 1 << 41));
+        assert_ne!(cfg.hub_facts().config_hash, with);
     }
 
     /// A `[[gc.prefix]]` window of whole days keeps the config hash it had before windows took

@@ -26,6 +26,8 @@ enum Table {
     GcPrefix,
     /// `[[flat]]`, repeatable
     Flat,
+    /// `[artifacts]`
+    Artifacts,
 }
 
 /// One config-file key: where it lives, what it is called, and what it does. The order
@@ -143,6 +145,12 @@ const KEYS: &[Key] = &[
         name: "flat",
         help: "the [[flat]] tables below; none = every plain file\n\
                is a tag",
+    },
+    Key {
+        table: Table::Top,
+        name: "artifacts",
+        help: "the [artifacts] table below; none = no pipeline\n\
+               artifact store",
     },
     Key {
         table: Table::Oidc,
@@ -289,6 +297,18 @@ const KEYS: &[Key] = &[
         help: "sync each object before acknowledging it, so power\n\
                loss cannot leave it partial [default: false]",
     },
+    Key {
+        table: Table::Artifacts,
+        name: "root",
+        help: "required directory of the pipeline artifact store,\n\
+               apart from the image store's root",
+    },
+    Key {
+        table: Table::Artifacts,
+        name: "cap",
+        help: "required size cap in bytes or with a binary suffix such as \"2T\"\n\
+               refuse uploads above the cap",
+    },
 ];
 
 /// A shared-secret deployment, TLS terminated here, relaying what it does not hold.
@@ -369,6 +389,10 @@ fn render() -> String {
             Table::Flat,
             "[[flat]] — a cache directory kept in a flat store, such as sccache's:",
         ),
+        (
+            Table::Artifacts,
+            "[artifacts] — the store of the files pipelines share and publish:",
+        ),
     ] {
         let _ = writeln!(out, "\n{heading}");
         for key in KEYS.iter().filter(|k| k.table == table) {
@@ -393,7 +417,9 @@ fn render() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FileConfig, FileFlat, FileGcPrefix, FileHub, FileOidc, FileUpstream};
+    use super::super::{
+        FileArtifacts, FileConfig, FileFlat, FileGcPrefix, FileHub, FileOidc, FileUpstream,
+    };
     use super::*;
 
     /// The field names a table will accept, taken from the parser itself: with
@@ -436,6 +462,7 @@ mod tests {
         let hub = toml::from_str::<FileHub>("nope = 1\n").map(|_| ());
         let gc_prefix = toml::from_str::<FileGcPrefix>("nope = 1\n").map(|_| ());
         let flat = toml::from_str::<FileFlat>("nope = 1\n").map(|_| ());
+        let artifacts = toml::from_str::<FileArtifacts>("nope = 1\n").map(|_| ());
         for (table, err) in [
             (Table::Top, top.unwrap_err()),
             (Table::Oidc, oidc.unwrap_err()),
@@ -443,6 +470,7 @@ mod tests {
             (Table::Hub, hub.unwrap_err()),
             (Table::GcPrefix, gc_prefix.unwrap_err()),
             (Table::Flat, flat.unwrap_err()),
+            (Table::Artifacts, artifacts.unwrap_err()),
         ] {
             let mut accepted = accepted(&err.to_string());
             let mut documented = documented(table);

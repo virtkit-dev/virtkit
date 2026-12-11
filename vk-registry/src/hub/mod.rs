@@ -970,11 +970,19 @@ impl Link {
         );
         let started = Instant::now();
         let report = tokio::task::spawn_blocking(move || {
-            let report = store.gc(
+            let (retention, grace) = (
                 Duration::from_secs(retention_days.saturating_mul(86_400)),
                 Duration::from_secs(grace_days.saturating_mul(86_400)),
-                dry_run,
             );
+            let report = store.gc(retention, grace, dry_run).and_then(|mut r| {
+                if let Some(artifacts) = store.artifacts() {
+                    let a = artifacts
+                        .gc(retention, grace, dry_run)
+                        .context("collecting the artifact store")?;
+                    r.add(&a);
+                }
+                Ok(r)
+            });
             let flat = if dry_run {
                 (0, Vec::new())
             } else {
@@ -1572,6 +1580,31 @@ mod tests {
         }
         let ack = link.command(gc("c", 30, 2)).unwrap();
         assert_eq!(ack.outcome, Outcome::Accepted);
+    }
+
+    /// A gc the hub runs collects the artifact store too, and counts what it dropped there.
+    #[tokio::test]
+    async fn a_hub_gc_collects_the_artifact_store_too() {
+        let root = enrolled("gc-artifacts");
+        let link = open_link(&root, allowing_gc());
+        let spec = crate::artifacts::ArtifactsSpec {
+            root: root.with_extension("artifacts"),
+            cap: 1 << 30,
+        };
+        let artifacts = Arc::new(crate::artifacts::Artifacts::open(&spec, &root).unwrap());
+        link.state
+            .store
+            .bind_artifacts(Arc::clone(&artifacts))
+            .unwrap();
+        let digest = artifacts.store().put_blob(b"nothing reaches this").unwrap();
+        let run = link.gc(None, 0, 0, false).await;
+        assert_eq!(run.error, None);
+        assert_eq!(run.blobs_dropped, 1);
+        assert!(
+            !artifacts
+                .store()
+                .has_blob(crate::digest_hex(&digest).unwrap())
+        );
     }
 
     /// A delete runs only with delete in `[hub] allow`. A repository's tags go, as do a flat

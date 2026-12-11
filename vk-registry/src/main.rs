@@ -666,9 +666,15 @@ async fn run(cli: Cli) -> Result<()> {
             // `nologin` is at a different place on each distribution and `--system` accounts
             // get a non-login one anyway.
             let store = facts.named_store().unwrap_or(Path::new("")).display();
-            eprintln!("vk-registry: the account it runs as has to exist and own the store:");
+            eprintln!("vk-registry: the account it runs as has to exist and own the stores:");
             eprintln!("\n    sudo useradd --system --no-create-home {service_user}");
             eprintln!("    sudo install -d -o {service_user} -m 0750 {store}");
+            if let Some(artifacts) = facts.artifact_store() {
+                eprintln!(
+                    "    sudo install -d -o {service_user} -m 0750 {}",
+                    artifacts.display()
+                );
+            }
             eprintln!("\nvk-registry: then install the unit above as root:");
             eprintln!(
                 "\n    vk-registry install-service --system{} | \\",
@@ -748,6 +754,7 @@ async fn run(cli: Cli) -> Result<()> {
                 windows,
                 unapplied,
                 flat,
+                artifacts,
             } = vk_registry::ServerConfig::gc_store_of(config.as_deref(), root)?;
             if let (Some(config), 1..) = (&config, unapplied) {
                 eprintln!(
@@ -769,6 +776,19 @@ async fn run(cli: Cli) -> Result<()> {
                 dry_run,
                 windows,
                 flat,
+            )?;
+            let Some(artifacts) = artifacts else {
+                return Ok(());
+            };
+            eprintln!(
+                "vk-registry gc: on the artifact store at {}",
+                artifacts.display()
+            );
+            vk_registry::artifacts::gc_to(
+                &mut std::io::stdout().lock(),
+                "vk-registry",
+                &artifacts,
+                (days(retention_days), days(grace_days), dry_run),
             )
         }
         // handled in `main`, before this dispatch

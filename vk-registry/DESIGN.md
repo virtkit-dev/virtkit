@@ -1,13 +1,15 @@
 # vk-registry design
 
-`vk-registry` is a central OCI Distribution server for virtkit runners. It provides four
+`vk-registry` is a central OCI Distribution server for virtkit runners. It provides these
 services behind one listener:
 
 - a content-addressed OCI store shared by all runners;
 - a pull-through cache for upstream registries;
-- a leased lock service that coordinates build-once work across runners; and
+- a leased lock service that coordinates build-once work across runners;
 - plain files for build caches such as `sccache` (over S3) and for install media and other
-  artifacts (`/files/`), backed by the same blob pool.
+  artifacts (`/files/`), backed by the same blob pool; and
+- optionally, a separate store for the files a pipeline's jobs share and publish
+  (`/artifacts/`, see "Pipeline artifacts").
 
 The server is intended to run on a dedicated host or as a user service. Local virtkit use
 does not require it: `vk` uses the same `Store` implementation directly for its default
@@ -1070,6 +1072,30 @@ Each connection holds a file descriptor, beside the store files being read and w
 `serve` raises its soft open-file limit to the hard limit (at most `fs.nr_open`) and warns
 when that is still below `max_connections` plus 256. The unit `install-service` writes sets
 `LimitNOFILE=1048576`; a server started by hand gets the shell's limits.
+
+## Pipeline artifacts
+
+The files a pipeline's jobs share and publish live in a content store of their own, beside
+the image store:
+
+```toml
+[artifacts]
+root = "/srv/vk-registry/artifacts"   # required; neither the image store's root, nor in it, nor holding it
+cap = "2T"                            # required; uploads past it are refused
+```
+
+The artifact store uses the image store's layout (blobs, `repos/<name>/tags/`) and gc.
+Hub gc and `vk-registry gc --config` use the same retention and grace periods for both
+stores. Prefix windows apply only to images. The server checks for overlapping roots at
+startup, and the CLI checks before either sweep. Hub gc uses the binding between stores.
+For HTTP requests, `/v2/`, `/files/`, `/s3/`,
+`/browse`, the exists probe, mounts and the lock service all work on the image store alone,
+and the artifact store is bound to it only for the `/artifacts/` routes to find. An explicit
+`--root` (or `VK_REGISTRY_ROOT`) makes `vk-registry gc` collect the store it names alone.
+Before downgrading, remove `[artifacts]`: older registries refuse the table and cannot serve
+the artifact store, though `vk-registry gc --root <artifact root>` still collects it.
+
+The cap counts the blobs' allocation on disk, counted when the store opens and after each gc.
 
 ## Operational constraints and deferred work
 

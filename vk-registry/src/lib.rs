@@ -47,6 +47,7 @@ use tokio::net::TcpListener;
 
 pub mod accounts;
 pub mod admin;
+pub mod artifacts;
 pub mod auth;
 pub(crate) mod browse;
 pub mod cachehome;
@@ -416,6 +417,8 @@ pub struct Store {
     repo_dir_reads: AtomicU64,
     /// The prefixes bound to flat stores ([`Store::bind_flat`]).
     flat: std::sync::RwLock<Arc<flat::Areas>>,
+    /// The artifact store served beside this one ([`Store::bind_artifacts`]).
+    artifacts: std::sync::OnceLock<Arc<artifacts::Artifacts>>,
 }
 
 /// File puts a server streams into one store at once: each holds a file's worth of its
@@ -564,6 +567,7 @@ impl Store {
             unclaimed_puts: std::sync::Mutex::new(0),
             repo_dir_reads: AtomicU64::new(0),
             flat: std::sync::RwLock::new(Arc::new(flat::Areas::none())),
+            artifacts: std::sync::OnceLock::new(),
         }
     }
 
@@ -918,6 +922,19 @@ impl Store {
         let areas = Arc::new(flat::Areas::new(&self.root, bindings, usage)?);
         *self.flat.write().unwrap_or_else(|e| e.into_inner()) = areas;
         Ok(())
+    }
+
+    /// Bind the artifact store once for artifact routes and hub gc. Calling
+    /// [`Store::gc`] on the image store alone skips the artifact store.
+    pub fn bind_artifacts(&self, artifacts: Arc<artifacts::Artifacts>) -> Result<()> {
+        self.artifacts
+            .set(artifacts)
+            .map_err(|_| anyhow::anyhow!("an artifact store is already bound"))
+    }
+
+    /// The artifact store [`Store::bind_artifacts`] bound, if any.
+    pub fn artifacts(&self) -> Option<&Arc<artifacts::Artifacts>> {
+        self.artifacts.get()
     }
 
     /// A snapshot of the bound prefixes, empty until [`Store::bind_flat`].
@@ -3244,6 +3261,21 @@ pub struct GcReport {
 }
 
 impl GcReport {
+    /// Count what another store's pass dropped and kept in this report too.
+    pub(crate) fn add(&mut self, other: &GcReport) {
+        self.tags_dropped += other.tags_dropped;
+        self.manifests_dropped += other.manifests_dropped;
+        self.blobs_dropped += other.blobs_dropped;
+        self.bytes_freed += other.bytes_freed;
+        self.uploads_dropped += other.uploads_dropped;
+        self.blob_markers_dropped += other.blob_markers_dropped;
+        self.blobs_leased += other.blobs_leased;
+        self.bytes_leased += other.bytes_leased;
+        self.tags_capped += other.tags_capped;
+        self.longest_hold = self.longest_hold.max(other.longest_hold);
+        self.incomplete |= other.incomplete;
+    }
+
     /// Removal counts and blob size for the `gc` command and hub log, including dry runs.
     pub(crate) fn dropped(&self, dry_run: bool) -> String {
         format!(
@@ -7182,6 +7214,8 @@ pub struct UnitFacts {
     root: Option<PathBuf>,
     /// whether the config file turns TLS on
     tls: bool,
+    /// the `[artifacts]` store the config file names, outside the image store
+    artifacts: Option<PathBuf>,
 }
 
 impl UnitFacts {
@@ -7196,6 +7230,7 @@ impl UnitFacts {
                 addr,
                 root,
                 tls: false,
+                artifacts: None,
             });
         };
         let v = ServerConfig::file_view(path)?;
@@ -7206,6 +7241,7 @@ impl UnitFacts {
             addr: v.addr.unwrap_or(addr),
             root: v.root,
             tls: v.tls,
+            artifacts: v.artifacts,
         })
     }
 
@@ -7222,6 +7258,11 @@ impl UnitFacts {
     /// The store something named, or `None` for the per-user default.
     pub fn named_store(&self) -> Option<&Path> {
         self.root.as_deref()
+    }
+
+    /// The `[artifacts]` store the config file names, if any.
+    pub fn artifact_store(&self) -> Option<&Path> {
+        self.artifacts.as_deref()
     }
 
     /// The store the server will open, the per-user default included — right for a `--user`
@@ -7271,7 +7312,7 @@ fn unit_path(what: &str, p: &Path) -> Result<String> {
 ///
 /// Returned rather than installed: writing under `/etc` and owning the store are the
 /// admin's, and this binary stays free of any privileged step. The unit it hands back is
-/// the point — the server it starts holds one capability and can write only the store, and
+/// the point — the server gets at most one capability and can write only its stores and
 /// the binary's directory if its account owns it, for a hub's update to replace the binary.
 /// `exe` is the installed `vk-registry` the unit should run — the caller's `current_exe`
 /// in practice, a parameter so the check below is exercisable.
@@ -7286,7 +7327,11 @@ pub fn system_unit(facts: &UnitFacts, account: &str, exe: &Path) -> Result<Strin
     // Both paths are reached from inside the namespace `ProtectHome=` sets up, where these
     // trees are gone — a binary under one fails to exec, and a store under one silently
     // becomes an empty read-only mount that `Restart=on-failure` then loops on.
-    for (what, p) in [("the binary", exe), ("the store", store)] {
+    let artifacts = facts.artifact_store();
+    let checked = [("the binary", exe), ("the store", store)]
+        .into_iter()
+        .chain(artifacts.map(|a| ("the artifact store", a)));
+    for (what, p) in checked {
         if ["/home/", "/root/", "/run/user/"]
             .iter()
             .any(|d| p.starts_with(d))
@@ -7307,6 +7352,11 @@ pub fn system_unit(facts: &UnitFacts, account: &str, exe: &Path) -> Result<Strin
     let bin_dir = exe
         .parent()
         .with_context(|| format!("the binary {} has no directory", exe.display()))?;
+    // The artifact store is never inside the image store, so it needs a grant of its own.
+    let artifacts = match artifacts {
+        Some(a) => format!("ReadWritePaths={}\n", unit_path("the artifact store", a)?),
+        None => String::new(),
+    };
     // Binding below 1024 is the one thing an ordinary account cannot do. Granting the
     // capability only when the port actually needs it keeps the common case at none, and
     // the bounding set stops any other from ever being acquired either way.
@@ -7336,6 +7386,7 @@ pub fn system_unit(facts: &UnitFacts, account: &str, exe: &Path) -> Result<Strin
          ProtectSystem=strict\n\
          ProtectHome=yes\n\
          ReadWritePaths={store}\n\
+         {artifacts}\
          ReadWritePaths={bin_dir}\n\
          PrivateTmp=yes\n\
          PrivateDevices=yes\n\
@@ -8052,6 +8103,54 @@ mod tests {
         assert!(
             unit.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE\n"),
             "{unit}"
+        );
+
+        // an `[artifacts]` store lives outside the image store: it is granted on its own
+        let with_artifacts = dir.join("artifacts.toml");
+        std::fs::write(
+            &with_artifacts,
+            "root = \"/srv/images\"\n[artifacts]\nroot = \"/srv/artifacts\"\ncap = \"1G\"\n",
+        )
+        .unwrap();
+        let facts = UnitFacts::resolve(
+            Some(&with_artifacts),
+            "127.0.0.1:5000".parse().unwrap(),
+            None,
+        )
+        .unwrap();
+        let unit = system_unit(&facts, "vk-registry", installed).unwrap();
+        let writable: Vec<&str> = unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("ReadWritePaths="))
+            .collect();
+        assert_eq!(
+            writable,
+            [
+                "\"/srv/images\"",
+                "\"/srv/artifacts\"",
+                "\"/usr/local/bin\""
+            ],
+            "{unit}"
+        );
+        // and under a home directory it is as unreachable as the image store
+        std::fs::write(
+            &with_artifacts,
+            "root = \"/srv/images\"\n[artifacts]\nroot = \"/home/x/artifacts\"\ncap = \"1G\"\n",
+        )
+        .unwrap();
+        let facts = UnitFacts::resolve(
+            Some(&with_artifacts),
+            "127.0.0.1:5000".parse().unwrap(),
+            None,
+        )
+        .unwrap();
+        let err = format!(
+            "{:#}",
+            system_unit(&facts, "vk-registry", installed).unwrap_err()
+        );
+        assert!(
+            err.contains("the artifact store") && err.contains("ProtectHome"),
+            "{err}"
         );
 
         // a file naming no store leaves the per-user default, which this shape refuses
