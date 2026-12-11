@@ -4574,10 +4574,16 @@ PUBLISHED     -
             .map(|d| FakeRun::spawn(d, &script, true))
             .collect();
         let held: Vec<(Held, Held)> = runs.iter().map(FakeRun::children).collect();
+        let shells: Vec<Held> = runs
+            .iter()
+            .map(|r| Held::open(r.pid()).unwrap().unwrap())
+            .collect();
         let entries = runs.iter().zip(&dirs).map(|(r, d)| r.entry(d)).collect();
+        // The runs ignore SIGTERM. The long wait gives this thread time to observe both
+        // VMM exits before escalation sends the runs SIGKILL.
         let pace = Pace {
             term: Duration::from_millis(500),
-            kill_wait: Duration::from_secs(1),
+            kill_wait: Duration::from_secs(3),
         };
         let op = crate::publish::hold_op_lock(&dirs[0]);
         let began = Instant::now();
@@ -4590,14 +4596,20 @@ PUBLISHED     -
             assert!(began.elapsed() < Duration::from_secs(10), "not killed");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // With serial stops, the first run would exit before the second VMM.
+        assert!(
+            !shells.iter().any(Held::exited),
+            "a run was killed before every VMM"
+        );
         drop(op);
         let (out, down) = stops.join().unwrap();
         let took = began.elapsed();
         assert!(down, "{out}");
-        // Both runs share the waits from SIGTERM to VMM kill and from VMM kill to run kill.
-        // Allow for scheduling delays up to the time two serial stops would need.
+        assert!(shells.iter().all(Held::exited));
+        // A shared kill wait leaves one full interval for scheduling delays.
+        // Two successive kill waits would reach the upper bound.
         assert!(took >= pace.term + pace.kill_wait, "{took:?}");
-        assert!(took < (pace.term + pace.kill_wait) * 2, "{took:?}");
+        assert!(took < pace.term + pace.kill_wait * 2, "{took:?}");
         for (vmm, other) in &held {
             assert!(vmm.exited());
             end(other);
