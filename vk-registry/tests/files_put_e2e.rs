@@ -89,6 +89,8 @@ fn token(signer: &Signer, prefixes: &[&str]) -> String {
                     ..Grant::default()
                 })
                 .collect(),
+            ci: None,
+            dirs: Vec::new(),
         })
         .unwrap()
 }
@@ -116,6 +118,8 @@ fn grants(signer: &Signer, read: &[&str], write: &[&str]) -> String {
                 .map(|p| grant(p, false))
                 .chain(write.iter().map(|p| grant(p, true)))
                 .collect(),
+            ci: None,
+            dirs: Vec::new(),
         })
         .unwrap()
 }

@@ -152,6 +152,8 @@ mod tests {
                 read: true,
                 ..Grant::default()
             }],
+            ci: None,
+            dirs: Vec::new(),
         }
     }
 
@@ -184,6 +186,44 @@ mod tests {
         };
         assert_eq!(
             verify(&token, &[forged], AUD, 1500),
+            Err(Refused::BadSignature)
+        );
+    }
+
+    #[test]
+    fn a_token_with_job_claims_and_directories_verifies() {
+        use vk_hub_proto::token::{CiClaims, DirGrant};
+        let dir = scratch("job-claims");
+        let a = signer(&dir, "a");
+        let keys = [a.public().clone()];
+        let with = Claims {
+            ci: Some(CiClaims {
+                gitlab: "0123456789abcdef0123456789abcdef".into(),
+                project_id: 42,
+                git_ref: "main".into(),
+                sha: Some("ab".repeat(20)),
+                pipeline: 7,
+                job_id: 8,
+                job_name: "build".into(),
+                ..CiClaims::default()
+            }),
+            dirs: vec![DirGrant {
+                dir: "release:ci-iso/main/".into(),
+                owned: Some(2),
+                via: None,
+                trust: Vec::new(),
+            }],
+            ..claims()
+        };
+        let got = verify(&a.sign(with.clone()).unwrap(), &keys, AUD, 1500).unwrap();
+        assert_eq!((got.ci, got.dirs), (with.ci.clone(), with.dirs.clone()));
+        assert!(verify(&a.sign(claims()).unwrap(), &keys, AUD, 1500).is_ok());
+        let old = a.sign(claims()).unwrap();
+        let new = a.sign(with).unwrap();
+        let (_, sig) = old.rsplit_once('.').unwrap();
+        let (part, _) = new.rsplit_once('.').unwrap();
+        assert_eq!(
+            verify(&format!("{part}.{sig}"), &keys, AUD, 1500),
             Err(Refused::BadSignature)
         );
     }

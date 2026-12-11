@@ -671,6 +671,15 @@ though within them it can claim protection.
   - `pipeline`, optional, as `<gitlab>/<pipeline id>`, with the instance's hub-given name;
   - `iat` and `exp`;
   - `grants`, a list of prefixes, each with its subset of `read`, `write` and `lock`.
+  - `ci`, optional, contains the hub enrollment ID (`gitlab`), `project_id`, `ref`, `sha`,
+    `before_sha`, `pipeline`, `job_id` and `job_name`. `ref_type` requires relay
+    confirmation. Omitted `protected` means false. Commits are full hashes, omitted when
+    unknown;
+  - `dirs`, optional, lists `<root>:<path>` publication grants, each with `owned`, the number
+    of path names making the entry a ref placeholder resolved to, when one did. They require
+    `ci` with a commit.
+
+  Both extensions require a registry advertising `job_claims`.
 - **Signing keys.** The hub keeps them under `<data_dir>/token-keys/`, each with a `kid`.
   `vk-hub token-keys rotate` adds a new key and publishes it; with a fleet root pinned, a
   registry accepts the new key only once it has a root certificate

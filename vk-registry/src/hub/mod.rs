@@ -1144,6 +1144,7 @@ impl Link {
             requires_signed: self.policy.required(),
             tokens: self.ctx.settings.tokens,
             revokes_subjects: true,
+            job_claims: true,
             files_put: true,
             s3: self.ctx.s3,
             flat: true,
@@ -2699,6 +2700,7 @@ mod tests {
         };
         let link = open_link(&root, settings.clone());
         assert!(link.inventory().revokes_subjects);
+        assert!(link.inventory().job_claims);
         let node = |n: u8| format!("node:{}", n.to_string().repeat(32));
         link.apply_desired(DesiredState {
             generation: 1,

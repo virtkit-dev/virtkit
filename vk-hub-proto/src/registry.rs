@@ -175,6 +175,14 @@ pub struct Inventory {
     /// tokens only for a registry that does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revokes_subjects: bool,
+    /// Whether the registry accepts job identity ([`Claims::ci`]) and publication grants
+    /// ([`Claims::dirs`]). Older registries reject unknown fields, so the hub may send
+    /// either field only if the registry advertises support.
+    ///
+    /// [`Claims::ci`]: crate::token::Claims::ci
+    /// [`Claims::dirs`]: crate::token::Claims::dirs
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub job_claims: bool,
     /// Whether it takes files streamed to [`FILES_PATH`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files_put: bool,
@@ -1053,6 +1061,7 @@ mod tests {
                 requires_signed: true,
                 tokens: false,
                 revokes_subjects: false,
+                job_claims: false,
                 files_put: false,
                 s3: false,
                 flat: false,

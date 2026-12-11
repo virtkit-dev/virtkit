@@ -74,6 +74,8 @@ fn token(signer: &Signer, prefix: &str) -> String {
                 write: true,
                 ..Grant::default()
             }],
+            ci: None,
+            dirs: Vec::new(),
         })
         .unwrap()
 }

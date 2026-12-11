@@ -11905,6 +11905,8 @@ mod tests {
                     lock: rights.contains('l'),
                 })
                 .collect(),
+            ci: None,
+            dirs: Vec::new(),
         }
     }
 

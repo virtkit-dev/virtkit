@@ -62,6 +62,8 @@ fn claims(aud: &str, ttl: u64, pipeline: Option<&str>) -> Claims {
         iat: now - 1,
         exp: now + ttl,
         grants: vec![grant("p/gl/42", "rwl"), grant("images", "r")],
+        ci: None,
+        dirs: Vec::new(),
     }
 }
 

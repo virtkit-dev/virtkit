@@ -468,6 +468,8 @@ fn mint_for_job(
         iat: now,
         exp: now.saturating_add(ttl),
         grants: resolved.grants,
+        ci: None,
+        dirs: Vec::new(),
     };
     // Keep media access separate from the job token lent by the guest proxy. The media token
     // reads MEDIA_PREFIX, including files/sha256 and image repositories under sha256.
@@ -634,6 +636,8 @@ pub fn for_node(
         iat: now,
         exp: now.saturating_add(NODE_TOKEN_TTL),
         grants: binding.grants.clone(),
+        ci: None,
+        dirs: Vec::new(),
     };
     let guest = (!binding.guest_grants.is_empty())
         .then(|| -> Result<Claims> {
@@ -823,6 +827,8 @@ pub(crate) fn mint_for(
         iat: now,
         exp: now.saturating_add(ttl.as_secs()),
         grants,
+        ci: None,
+        dirs: Vec::new(),
     };
     let event = format!(
         "{actor} minted registry token {} for registry {id}, valid for {}s: {}",

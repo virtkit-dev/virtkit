@@ -6,6 +6,10 @@
 //! when (`exp`), and what it grants: path prefixes, each with read, write and lock rights
 //! ([`Grant`]). This module holds the formats; signing and checking are `vk-peer`'s.
 //!
+//! A placed job's token may also carry the job's identity ([`CiClaims`]) and publication grants
+//! ([`DirGrant`]). Older registries refuse unknown fields, so both require a registry
+//! advertising [`Inventory::job_claims`](crate::registry::Inventory::job_claims).
+//!
 //! A grant's prefix covers every kind of reference beneath it alike:
 //! - repositories `<prefix>` and `<prefix>/…`;
 //! - plain files under `/files/<prefix>/…` and `/s3/<prefix>/…`, which the registry stores as
@@ -23,12 +27,20 @@ pub const TOKEN_PREFIX: &str = "vkt_";
 pub const SIGNATURE_LABEL: &[u8] = b"vk-fleet registry-token v1\0";
 
 /// The longest token a registry reads, so a header cannot make it parse megabytes. The
-/// largest well-formed claims, [`MAX_GRANTS`] grants of [`MAX_PREFIX_LEN`]-byte prefixes with
-/// every right, take about 26 KiB once encoded, so every well-formed token fits.
+/// largest well-formed claims without directory grants, [`MAX_GRANTS`] grants of
+/// [`MAX_PREFIX_LEN`]-byte prefixes with every right and the longest job claims, take under
+/// 30 KiB once encoded, so they always fit. Directory grants can take claims past it:
+/// [`Claims::fits`] counts their serialized bytes.
 pub const MAX_TOKEN_LEN: usize = 32 * 1024;
 
-/// The most grants a token carries.
+/// The most [`Grant`]s a token carries.
 pub const MAX_GRANTS: usize = 64;
+
+/// The most [`DirGrant`]s a token carries, beside its [`Grant`]s.
+pub const MAX_DIR_GRANTS: usize = 128;
+
+/// The longest a [`DirGrant::dir`], a ref or a job name may be.
+pub const MAX_DIR_LEN: usize = 255;
 
 /// The longest a grant's prefix may be, as a repository name may.
 pub const MAX_PREFIX_LEN: usize = 255;
@@ -77,6 +89,150 @@ pub struct Claims {
     pub exp: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<Grant>,
+    /// A placed job's identity. Omitted for other tokens and for registries without support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<CiClaims>,
+    /// Publication grants require `ci` with a commit. Older registries and nodes parse
+    /// [`Claims::grants`] strictly, so these grants have a separate field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<DirGrant>,
+}
+
+/// Job identity from the relay's structured payload and the hub's enrollment record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiClaims {
+    /// The GitLab instance's enrollment ID on the hub ([`valid_id`]).
+    pub gitlab: String,
+    pub project_id: u64,
+    /// The ref's kind, only when the relay confirmed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_type: Option<crate::job::RefType>,
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    /// The job's commit as a full lowercase hex hash; absent when the job names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    /// The commit before the push, likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_sha: Option<String>,
+    /// Whether the ref is protected; absent counts as unprotected.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub protected: bool,
+    /// GitLab's pipeline ID.
+    pub pipeline: u64,
+    pub job_id: u64,
+    pub job_name: String,
+}
+
+/// A directory, or a single entry, a token may write in a publication root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirGrant {
+    /// `<root>:<path>`: a root's name, a repository name component, then `/`-separated
+    /// entry names. A whole `*` matches one path component. A trailing `/` includes
+    /// descendants. Other paths grant the named entry only.
+    pub dir: String,
+    /// Number of leading path components through the ref placeholder's expansion.
+    /// The job's ref owns that entry. Literal paths have `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned: Option<u8>,
+    /// How the grant applies. `None` for the job's own writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
+    /// Allowed sources for entries written under this grant. Empty accepts any source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust: Vec<Trust>,
+}
+
+/// The mechanism required to exercise a [`DirGrant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Via {
+    /// A delegation from a parent pipeline, written in the parent's order.
+    Delegation,
+}
+
+/// Sources allowed by [`DirGrant::trust`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    /// An export sealed by a protected pipeline.
+    Protected,
+    /// An export promoted by a handoff.
+    Promoted,
+}
+
+impl DirGrant {
+    /// Whether [`DirGrant::dir`] is `<root>:<path>` as described there, at most
+    /// [`MAX_DIR_LEN`] bytes, every name printable, none `.` or `..`; `owned` names an entry
+    /// of the path other than `*`; and `trust` holds strictly increasing values.
+    pub fn well_formed(&self) -> bool {
+        let Some((root, path)) = self.dir.split_once(':') else {
+            return false;
+        };
+        let names: Vec<&str> = path.strip_suffix('/').unwrap_or(path).split('/').collect();
+        let owned = self.owned.is_none_or(|n| {
+            usize::from(n)
+                .checked_sub(1)
+                .and_then(|last| names.get(last))
+                .is_some_and(|name| *name != "*")
+        });
+        self.dir.len() <= MAX_DIR_LEN
+            && valid_component(root)
+            && names.iter().all(|n| valid_entry_name(n))
+            && owned
+            && self.trust.windows(2).all(|w| w[0] < w[1])
+    }
+
+    /// The entry [`DirGrant::owned`] names, as `<root>:<path>`.
+    pub fn owned_entry(&self) -> Option<&str> {
+        let n = usize::from(self.owned?);
+        let colon = self.dir.find(':')?;
+        let path = &self.dir[colon + 1..];
+        let end = match path.match_indices('/').nth(n - 1) {
+            Some((at, _)) => colon + 1 + at,
+            None => self.dir.len(),
+        };
+        Some(&self.dir[..end])
+    }
+}
+
+/// Whether `name` may be a [`DirGrant`] path's entry name: `*`, or printable without `*`,
+/// `/` or `\`, and not `.` or `..`.
+pub fn valid_entry_name(name: &str) -> bool {
+    name == "*"
+        || (!name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '*' | '/' | '\\')))
+}
+
+impl CiClaims {
+    /// Whether the claims identify a job: an instance ID; positive project, pipeline and job
+    /// IDs; a ref and a job name of printable characters, up to [`MAX_DIR_LEN`] bytes; and
+    /// each commit named as a full hash ([`full_commit`]).
+    pub fn well_formed(&self) -> bool {
+        let text =
+            |s: &str| !s.is_empty() && s.len() <= MAX_DIR_LEN && !s.chars().any(char::is_control);
+        valid_id(&self.gitlab)
+            && self.project_id > 0
+            && self.pipeline > 0
+            && self.job_id > 0
+            && text(&self.git_ref)
+            && text(&self.job_name)
+            && self.sha.as_deref().is_none_or(full_commit)
+            && self.before_sha.as_deref().is_none_or(full_commit)
+    }
+}
+
+/// Whether `s` is a full commit hash in lowercase hex: SHA-1's 40 digits or SHA-256's 64.
+pub fn full_commit(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 2 * SHA256_LEN)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The `sub` of node `id`'s own tokens, which removing the node revokes.
@@ -221,9 +377,10 @@ impl Claims {
         self.grants.iter().any(|g| g.allows_lock(name))
     }
 
-    /// Whether the claims are well formed: IDs, bounded labels, a bounded list of valid
-    /// prefixes, and an `exp` after `iat` by at most [`MAX_TTL_SECS`]. Says nothing of the
-    /// signature or the time.
+    /// Whether the claims are well formed: IDs, bounded labels, bounded lists of valid
+    /// prefixes and directory grants, directory grants only beside job claims naming a commit,
+    /// and an `exp` after `iat` by at most [`MAX_TTL_SECS`]. Says nothing of the signature,
+    /// the time or the encoded size ([`Claims::fits`]).
     pub fn well_formed(&self) -> bool {
         valid_id(&self.aud)
             && valid_id(&self.kid)
@@ -236,6 +393,24 @@ impl Claims {
                 .is_some_and(|ttl| ttl > 0 && ttl <= MAX_TTL_SECS)
             && self.grants.len() <= MAX_GRANTS
             && self.grants.iter().all(|g| valid_prefix(&g.prefix))
+            && self.dirs.len() <= MAX_DIR_GRANTS
+            && self.dirs.iter().all(DirGrant::well_formed)
+            && self.ci.as_ref().is_none_or(CiClaims::well_formed)
+            && (self.dirs.is_empty() || self.ci.as_ref().is_some_and(|c| c.sha.is_some()))
+    }
+
+    /// Whether a token for the claims stays within [`MAX_TOKEN_LEN`], counting the claims as
+    /// serialized, escapes included.
+    pub fn fits(&self) -> bool {
+        let json = serde_json::to_vec(self).map_or(usize::MAX, |v| v.len());
+        // Base64url without padding: 4 characters per 3 bytes, rounded up; a 64-byte signature.
+        let encoded = |n: usize| n.saturating_mul(4).div_ceil(3);
+        TOKEN_PREFIX
+            .len()
+            .saturating_add(encoded(json))
+            .saturating_add(1)
+            .saturating_add(encoded(64))
+            <= MAX_TOKEN_LEN
     }
 
     /// Whether the claims are still valid at `now`, allowing [`SKEW_SECS`].
@@ -462,6 +637,250 @@ mod tests {
             iat: 100,
             exp: 200,
             grants: vec![grant("p/gl/42", "rwl"), grant("images", "r")],
+            ci: None,
+            dirs: Vec::new(),
+        }
+    }
+
+    fn ci() -> CiClaims {
+        CiClaims {
+            gitlab: "0123456789abcdef0123456789abcdef".into(),
+            project_id: 42,
+            ref_type: Some(crate::job::RefType::Branch),
+            git_ref: "feature/x".into(),
+            sha: Some("ab".repeat(20)),
+            before_sha: Some("0".repeat(40)),
+            protected: true,
+            pipeline: 1234,
+            job_id: 5678,
+            job_name: "build iso: [amd64]".into(),
+        }
+    }
+
+    fn dir(dir: &str) -> DirGrant {
+        DirGrant {
+            dir: dir.into(),
+            owned: None,
+            via: None,
+            trust: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_job_s_claims_and_directories_round_trip() {
+        let c = Claims {
+            ci: Some(ci()),
+            dirs: vec![
+                dir("release:ci-iso/main/"),
+                DirGrant {
+                    owned: Some(3),
+                    via: Some(Via::Delegation),
+                    trust: vec![Trust::Protected, Trust::Promoted],
+                    ..dir("release:dists/*/feature_x")
+                },
+            ],
+            ..claims()
+        };
+        assert!(c.well_formed() && c.fits());
+        let p = parse(&assemble(&claims_part(&c), &[7u8; 64])).expect("parses");
+        assert_eq!(p.claims, c);
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["ci"]["ref"], "feature/x");
+        assert_eq!(json["ci"]["ref_type"], "branch");
+        assert_eq!(json["dirs"][1]["owned"], 3);
+        assert_eq!(json["dirs"][1]["via"], "delegation");
+        assert_eq!(json["dirs"][1]["trust"][1], "promoted");
+        assert!(json["dirs"][0].get("owned").is_none());
+        let mut bare = ci();
+        bare.protected = false;
+        bare.ref_type = None;
+        bare.before_sha = None;
+        let json = serde_json::to_value(&bare).unwrap();
+        for absent in ["protected", "ref_type", "before_sha"] {
+            assert!(json.get(absent).is_none(), "{absent}");
+        }
+        assert_eq!(serde_json::from_value::<CiClaims>(json).unwrap(), bare);
+    }
+
+    #[test]
+    fn a_ref_s_entry_differs_from_the_same_literal_path() {
+        let literal = dir("a:ci/feature_x/sub/");
+        let derived = DirGrant {
+            owned: Some(2),
+            ..literal.clone()
+        };
+        assert!(literal.well_formed() && derived.well_formed());
+        assert_ne!(literal, derived);
+        assert_eq!(literal.owned_entry(), None);
+        assert_eq!(derived.owned_entry(), Some("a:ci/feature_x"));
+        let whole = DirGrant {
+            owned: Some(3),
+            ..literal.clone()
+        };
+        assert_eq!(whole.owned_entry(), Some("a:ci/feature_x/sub"));
+        let leaf = DirGrant {
+            owned: Some(2),
+            ..dir("a:dists/x")
+        };
+        assert_eq!(leaf.owned_entry(), Some("a:dists/x"));
+        for owned in [0, 4] {
+            let bad = DirGrant {
+                owned: Some(owned),
+                ..literal.clone()
+            };
+            assert!(!bad.well_formed(), "{owned}");
+        }
+        let any = DirGrant {
+            owned: Some(2),
+            ..dir("a:dists/*/x")
+        };
+        assert!(!any.well_formed());
+    }
+
+    #[test]
+    fn unknown_job_claims_and_directory_fields_are_refused() {
+        let c = Claims {
+            ci: Some(ci()),
+            dirs: vec![dir("release:ci-iso/")],
+            ..claims()
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        for extra in [
+            json.replacen(r#""ci":{"#, r#""ci":{"admin":true,"#, 1),
+            json.replacen(r#""dir":"#, r#""write":true,"dir":"#, 1),
+            json.replacen(
+                r#""dir":"release:ci-iso/""#,
+                r#""dir":"release:ci-iso/","via":"anyone""#,
+                1,
+            ),
+            json.replacen(r#""ref_type":"branch""#, r#""ref_type":"merge_request""#, 1),
+            json.replacen(r#""dir":"#, r#""owned":-1,"dir":"#, 1),
+        ] {
+            assert_ne!(extra, json);
+            assert!(serde_json::from_str::<Claims>(&extra).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn directory_grants_are_bounded_names() {
+        for ok in [
+            "release:ci-iso/",
+            "release:ci-iso/main",
+            "release:dists/*/others/feature_x",
+            "a:b",
+            "a:Feature-X.1+@",
+        ] {
+            assert!(dir(ok).well_formed(), "{ok}");
+        }
+        let long = format!("a:{}", "b".repeat(MAX_DIR_LEN - 2));
+        assert!(dir(&long).well_formed());
+        for bad in [
+            "release",
+            "release:",
+            ":ci-iso/",
+            "Release:x",
+            "release:/x",
+            "release:x//y",
+            "release:x/../y",
+            "release:./y",
+            "release:x/a*b",
+            "release:x\\y",
+            "release:x\ty",
+            "release:x//",
+            &format!("{long}b"),
+        ] {
+            assert!(!dir(bad).well_formed(), "{bad}");
+        }
+        let twice = DirGrant {
+            trust: vec![Trust::Protected, Trust::Protected],
+            ..dir("a:b/")
+        };
+        assert!(!twice.well_formed());
+        let mut c = Claims {
+            ci: Some(ci()),
+            ..claims()
+        };
+        c.dirs = (0..MAX_DIR_GRANTS)
+            .map(|i| dir(&format!("a:{i}/")))
+            .collect();
+        assert!(c.well_formed() && c.fits());
+        c.dirs.push(dir("a:x/"));
+        assert!(!c.well_formed());
+        // Directory grants need job claims naming the job's commit.
+        c.dirs.truncate(1);
+        c.ci.as_mut().unwrap().sha = None;
+        assert!(!c.well_formed());
+        c.ci = None;
+        assert!(!c.well_formed());
+    }
+
+    #[test]
+    fn job_claims_identify_the_job() {
+        assert!(ci().well_formed());
+        let no_commit = CiClaims {
+            sha: None,
+            before_sha: None,
+            ..ci()
+        };
+        assert!(no_commit.well_formed());
+        let sha256 = CiClaims {
+            sha: Some("ab".repeat(32)),
+            ..ci()
+        };
+        assert!(sha256.well_formed());
+        for bad in [
+            CiClaims {
+                gitlab: "gl".into(),
+                ..ci()
+            },
+            CiClaims {
+                project_id: 0,
+                ..ci()
+            },
+            CiClaims {
+                pipeline: 0,
+                ..ci()
+            },
+            CiClaims { job_id: 0, ..ci() },
+            CiClaims {
+                git_ref: String::new(),
+                ..ci()
+            },
+            CiClaims {
+                job_name: String::new(),
+                ..ci()
+            },
+            CiClaims {
+                sha: Some("AB".repeat(20)),
+                ..ci()
+            },
+            CiClaims {
+                sha: Some("abcdef1".into()),
+                ..ci()
+            },
+            CiClaims {
+                sha: Some(String::new()),
+                ..ci()
+            },
+            CiClaims {
+                before_sha: Some("0".repeat(65)),
+                ..ci()
+            },
+            CiClaims {
+                git_ref: "a\nb".into(),
+                ..ci()
+            },
+            CiClaims {
+                job_name: "j".repeat(MAX_DIR_LEN + 1),
+                ..ci()
+            },
+        ] {
+            assert!(!bad.well_formed(), "{bad:?}");
+            let c = Claims {
+                ci: Some(bad),
+                ..claims()
+            };
+            assert!(parse(&assemble(&claims_part(&c), &[0; 64])).is_none());
         }
     }
 
@@ -582,6 +1001,51 @@ mod tests {
         let token = assemble(&claims_part(&c), &[0; 64]);
         assert!(token.len() <= MAX_TOKEN_LEN, "{}", token.len());
         assert!(parse(&token).is_some());
+        // Every byte of the full-length ref and half-length job name needs escaping.
+        c.ci = Some(CiClaims {
+            git_ref: "\"".repeat(MAX_DIR_LEN),
+            job_name: "\\".repeat(MAX_DIR_LEN / 2),
+            sha: Some("a".repeat(64)),
+            before_sha: Some("b".repeat(64)),
+            project_id: u64::MAX,
+            pipeline: u64::MAX,
+            job_id: u64::MAX,
+            ..ci()
+        });
+        assert!(c.well_formed() && c.fits());
+        let token = assemble(&claims_part(&c), &[0; 64]);
+        assert!(token.len() <= MAX_TOKEN_LEN, "{}", token.len());
+        assert!(parse(&token).is_some());
+    }
+
+    /// Directory grants count against the token's size as serialized: a quote takes two bytes.
+    #[test]
+    fn directory_grants_are_budgeted_by_their_encoded_size() {
+        let mut c = Claims {
+            grants: Vec::new(),
+            ci: Some(ci()),
+            ..claims()
+        };
+        let plain = format!("a:{}/", "b".repeat(MAX_DIR_LEN - 3));
+        let quoted = format!("a:{}/", "\"".repeat(MAX_DIR_LEN - 3));
+        assert_eq!(plain.len(), quoted.len());
+        let most = (1..=MAX_DIR_GRANTS)
+            .take_while(|&n| {
+                c.dirs = vec![dir(&plain); n];
+                c.fits()
+            })
+            .last()
+            .unwrap();
+        assert!(most < MAX_DIR_GRANTS, "{most}");
+        c.dirs = vec![dir(&plain); most];
+        assert!(c.well_formed() && c.fits());
+        let token = assemble(&claims_part(&c), &[0; 64]);
+        assert!(token.len() <= MAX_TOKEN_LEN && parse(&token).is_some());
+        c.dirs = vec![dir(&quoted); most];
+        assert!(c.well_formed());
+        assert!(!c.fits());
+        let token = assemble(&claims_part(&c), &[0; 64]);
+        assert!(token.len() > MAX_TOKEN_LEN && parse(&token).is_none());
     }
 
     #[test]
