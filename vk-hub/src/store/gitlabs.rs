@@ -1,6 +1,9 @@
 //! The GitLab instances the hub takes jobs from, each under a short name the hub gives it: an
 //! approved server, whose relays submit its jobs ([`super::relays`]). The name is what registry
 //! namespaces call `{gitlab}`.
+//!
+//! Enrollment IDs let future job tokens distinguish successive enrollments even when
+//! a server reuses a name or URL.
 
 use anyhow::{Context, Result};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -21,6 +24,10 @@ pub const MAX_GITLAB_NAME: usize = 32;
 /// A GitLab instance as stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitlabRow {
+    /// Random ID assigned at enrollment ([`vk_hub_proto::valid_id`]).
+    /// Legacy rows have an empty ID until [`assign_ids`] runs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     /// Its URL as [`normalize_gitlab_url`] writes it.
     pub url: String,
     pub created_at: u64,
@@ -125,6 +132,24 @@ fn egress_of(txn: &redb::WriteTransaction, name: &str, now: u64) -> Result<bool>
     Ok(false)
 }
 
+/// Give an enrollment ID to every instance an older hub added without one.
+pub(super) fn assign_ids(txn: &redb::WriteTransaction) -> Result<()> {
+    let mut table = txn.open_table(GITLABS)?;
+    let mut missing = Vec::new();
+    for entry in table.iter()? {
+        let (name, value) = entry?;
+        let row = decode::<GitlabRow>(value.value())?;
+        if row.id.is_empty() {
+            missing.push((name.value().to_string(), row));
+        }
+    }
+    for (name, mut row) in missing {
+        row.id = crate::random_hex(vk_hub_proto::ID_BYTES)?;
+        table.insert(name.as_str(), encode(&row)?.as_slice())?;
+    }
+    Ok(())
+}
+
 impl Db {
     /// Add instance `name` at `url`, audited as `actor`'s; refused while egress records of
     /// an earlier instance of that name remain.
@@ -168,6 +193,7 @@ impl Db {
                 }
             }
             let row = GitlabRow {
+                id: crate::random_hex(vk_hub_proto::ID_BYTES)?,
                 url,
                 created_at: now,
                 created_by: actor.to_string(),
@@ -299,6 +325,41 @@ mod tests {
         db.egress_mute(&subject, "p", "noisy", Some(6), "u", 5)
             .unwrap();
         db.add_gitlab("gl", "https://b.example", "u", 6).unwrap();
+    }
+
+    #[test]
+    fn an_instance_added_again_gets_a_new_id() {
+        let db = Db::open_memory().unwrap();
+        let first = db.add_gitlab("gl", "https://a.example", "u", 1).unwrap();
+        assert!(vk_hub_proto::valid_id(&first.id), "{first:?}");
+        assert!(db.remove_gitlab("gl", "u", 2).unwrap());
+        let again = db.add_gitlab("gl", "https://b.example", "u", 3).unwrap();
+        assert!(vk_hub_proto::valid_id(&again.id));
+        assert_ne!(first.id, again.id);
+        assert_eq!(db.gitlab("gl").unwrap().unwrap().id, again.id);
+    }
+
+    #[test]
+    fn instances_an_older_hub_added_get_an_id_once() {
+        let db = Db::open_memory().unwrap();
+        let old = r#"{"url":"https://a.example","created_at":1,"created_by":"u"}"#;
+        let row: GitlabRow = serde_json::from_str(old).unwrap();
+        assert!(row.id.is_empty());
+        {
+            let txn = db.db.begin_write().unwrap();
+            txn.open_table(GITLABS)
+                .unwrap()
+                .insert("gl", encode(&row).unwrap().as_slice())
+                .unwrap();
+            assign_ids(&txn).unwrap();
+            txn.commit().unwrap();
+        }
+        let id = db.gitlab("gl").unwrap().unwrap().id;
+        assert!(vk_hub_proto::valid_id(&id), "{id:?}");
+        let txn = db.db.begin_write().unwrap();
+        assign_ids(&txn).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(db.gitlab("gl").unwrap().unwrap().id, id);
     }
 
     #[test]

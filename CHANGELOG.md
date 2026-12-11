@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`vk-hub gitlabs list` shows each GitLab instance's enrollment ID.** Re-enrolling under the
+  same name or URL assigns a fresh ID.
+
 ## [0.135.0] - 2026-12-16
 
 ### Added

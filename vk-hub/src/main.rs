@@ -3059,12 +3059,12 @@ fn render_keys(keys: &[store::KeyRow], now: u64) -> String {
 fn gitlabs_blocking(client: &admin::Client, cmd: Option<GitlabsCmd>) -> Result<()> {
     match cmd.unwrap_or(GitlabsCmd::List) {
         GitlabsCmd::List => {
-            let rows: Vec<[String; 4]> = client
+            let rows: Vec<[String; 5]> = client
                 .gitlabs()?
                 .into_iter()
-                .map(|(name, g)| [name, g.url, utc(g.created_at), g.created_by])
+                .map(|(name, g)| [name, g.id, g.url, utc(g.created_at), g.created_by])
                 .collect();
-            print!("{}", table(&["NAME", "URL", "ADDED", "BY"], &rows));
+            print!("{}", table(&["NAME", "ID", "URL", "ADDED", "BY"], &rows));
             for (url, r) in client.rejected_gitlabs()? {
                 println!(
                     "rejected: {url} (by {}, {})",

@@ -1051,8 +1051,9 @@ The hub's side of step 4; the registry's is in
 letters, digits and `-`, which namespaces call `{gitlab}`. A URL is normalized (lowercase
 scheme and host, no default port, no trailing `/`) and names one instance; an instance a
 relay is bound to is not removed, and a removed instance's name is not reused while the egress
-records of its projects remain. Only relays submit GitLab jobs, each of its server's approved
-projects ([Placed jobs](fleet-prototype.md#placed-jobs)).
+records of its projects remain. `gitlabs list` shows each enrollment's ID. Re-enrolling under
+the same name or URL assigns a fresh ID. Only relays can submit GitLab jobs, and only for
+approved projects on their server ([Placed jobs](fleet-prototype.md#placed-jobs)).
 
 **Namespaces.** `vk-hub namespaces list|show <registry> [<name>]`, `namespaces add <registry>
 <name> --path <template> [--retention <n>h|<n>d] [--isolate <glob>] [--isolate …] --grant

@@ -1224,6 +1224,7 @@ impl Db {
         jobs::index_job_cache(&txn).context("indexing the job output cache")?;
         jobs::count_jobs(&txn).context("counting the job history by key")?;
         audit::index_audit_by_who(&txn).context("indexing the audit log by who")?;
+        gitlabs::assign_ids(&txn).context("giving GitLab instances enrollment IDs")?;
         approvals::migrate_bound_keys(&txn, crate::now_secs())
             .context("converting the API keys bound to GitLab instances")?;
         egress::share_history(&txn).context("gathering the history's egress reports")?;
