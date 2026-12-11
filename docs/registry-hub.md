@@ -506,7 +506,9 @@ the OIDC logins under way; and the hub session. The table and logins hold owner 
 PKCE verifiers, so they travel through a memory file the release inherits, never the disk. A
 request this process can no longer serve meanwhile — a lock change, an accounts lookup — is
 answered 503 with `Retry-After: 1` and `Connection: close`, which the release answers on the
-next connection. Then, by what `serve` runs under:
+next connection. Artifact uploads get the same response. The registry waits up to 30 seconds
+for active artifact writes to finish, then aborts the update if any remain. What happens
+next depends on how `serve` runs.
 
 - **Under systemd** (`$NOTIFY_SOCKET` set: `install-service`'s units have `NotifyAccess=main`),
   the release starts beside the registry, takes the sockets and handed state, reports ready,

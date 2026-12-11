@@ -15,6 +15,8 @@ All notable changes to virtkit will be documented in this file.
 - **Registry operators can give pipeline artifacts a separate, size-limited store.**
   `[artifacts]` names its root and cap, and registry gc collects it alongside images;
   `install-service --system` lets the service write it. Remove the table before downgrading.
+- **Placed jobs can stage chunks, complete files and read artifact paths through the registry
+  API.** Directory publication remains unavailable.
 
 ## [0.135.0] - 2026-12-16
 

@@ -153,6 +153,7 @@ fn is_store_write(method: &Method, path: &str) -> bool {
     match method.as_str() {
         "GET" | "HEAD" | "OPTIONS" => false,
         _ if path.starts_with("/lock/") || path == EXISTS_PATH => false,
+        _ if path == artifacts::routes::PROBE_PATH => false,
         _ if matches!(path, "/login" | "/auth/callback" | "/logout") => false,
         _ if path == "/settings/keys" || path.starts_with("/settings/keys/") => false,
         _ if path == "/settings/captions" => false,
@@ -5049,6 +5050,11 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Result<Respon
     // of a stage in one request instead of a `HEAD` per step.
     if path == EXISTS_PATH {
         return manifests_exist(&state.store, &authz, req).await;
+    }
+
+    // The artifact store, for placed jobs only, whatever the mode.
+    if path.starts_with(artifacts::routes::PREFIX) {
+        return artifacts::routes::route(&state.store, token.as_ref(), &path, req).await;
     }
 
     // S3 authorizes each object as the repository `files/<dir>` it lives in. Keep it outside
@@ -14026,6 +14032,11 @@ mod tests {
             assert!(!is_store_write(&post, not), "{not}");
         }
         assert!(!is_store_write(&Method::GET, "/settings/tags/delete"));
+        assert!(!is_store_write(
+            &Method::POST,
+            artifacts::routes::PROBE_PATH
+        ));
+        assert!(is_store_write(&Method::POST, "/artifacts/file"));
         assert!(!is_store_write(&Method::HEAD, "/files/d/f"));
     }
 }

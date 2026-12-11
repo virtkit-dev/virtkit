@@ -1,0 +1,642 @@
+//! Artifact uploads and reads require a placed job's identity. See `DESIGN.md` for the HTTP
+//! API.
+
+use std::collections::VecDeque;
+use std::io::Read;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use hyper::body::Incoming;
+use hyper::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG};
+use hyper::{Method, Request, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use vk_hub_proto::token::{CiClaims, Claims};
+
+use super::Artifacts;
+use super::dirs::{Directory, Resolved, names};
+use super::files::{MAX_CHUNK, Refused, Staging};
+use super::objects::{Chunk, Kind};
+use crate::{Body, body_of, collect_capped, digest_hex, error_response};
+
+pub const PREFIX: &str = "/artifacts/";
+
+/// The probe, a read sent as a `POST`.
+pub const PROBE_PATH: &str = "/artifacts/chunks";
+
+/// The most chunks one probe or file names.
+pub const MAX_CHUNKS: usize = 1 << 18;
+
+/// The longest probe or file body: [`MAX_CHUNKS`] digests with JSON around them.
+const MAX_LIST_BODY: usize = 24 << 20;
+
+/// The header naming the record a read was served from, for a batch's `If-Match`.
+pub const RECORD_HEADER: &str = "x-vk-record";
+
+/// Chunk bodies held in memory at once.
+pub(super) const CHUNK_UPLOADS: usize = 8;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChunkList {
+    chunks: Vec<String>,
+}
+
+fn json(status: StatusCode, value: &impl Serialize) -> Result<Response<Body>> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-cache")
+        .header("x-content-type-options", "nosniff")
+        .body(body_of(Bytes::from(serde_json::to_vec(value)?)))
+        .map_err(Into::into)
+}
+
+fn denied(message: &str) -> Response<Body> {
+    error_response(StatusCode::FORBIDDEN, "DENIED", message)
+}
+
+fn not_found() -> Response<Body> {
+    error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "no such artifact path")
+}
+
+/// A request body as it arrived.
+enum Received {
+    Whole(Bytes),
+    /// Longer than the route takes.
+    TooLarge,
+    /// Cut short, or unreadable.
+    Broken,
+}
+
+/// The body of `req`, if it is at most `cap` bytes.
+async fn receive(req: Request<Incoming>, cap: usize) -> Received {
+    use http_body_util::BodyExt;
+    match http_body_util::Limited::new(req.into_body(), cap)
+        .collect()
+        .await
+    {
+        Ok(b) => Received::Whole(b.to_bytes()),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => Received::TooLarge,
+        Err(_) => Received::Broken,
+    }
+}
+
+fn too_large(what: &str) -> Response<Body> {
+    error_response(StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE", what)
+}
+
+pub(crate) async fn route(
+    store: &crate::Store,
+    token: Option<&Claims>,
+    path: &str,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let Some(artifacts) = store.artifacts().cloned() else {
+        return Ok(not_found());
+    };
+    let Some(ci) = token.and_then(|c| c.ci.clone()) else {
+        return Ok(denied("the artifact routes take a placed job's token"));
+    };
+    let dirs: Vec<_> = token.map(|c| c.dirs.clone()).unwrap_or_default();
+    let staging = Staging {
+        gitlab: ci.gitlab.clone(),
+        project_id: ci.project_id,
+        pipeline: ci.pipeline,
+    };
+    let method = req.method().clone();
+    if let Some(digest) = path.strip_prefix("/artifacts/chunks/") {
+        if method != Method::PUT {
+            return Ok(not_allowed());
+        }
+        return put_chunk(artifacts, staging, digest.to_string(), req).await;
+    }
+    if path == PROBE_PATH || path == "/artifacts/file" {
+        if method != Method::POST {
+            return Ok(not_allowed());
+        }
+        let list: Option<ChunkList> = match receive(req, MAX_LIST_BODY).await {
+            Received::Whole(b) => serde_json::from_slice(&b).ok(),
+            Received::TooLarge => return Ok(too_large("too many chunks in one request")),
+            Received::Broken => None,
+        };
+        let Some(list) = list else {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                "expected {\"chunks\": [\"sha256:…\", …]}",
+            ));
+        };
+        if list.chunks.len() > MAX_CHUNKS {
+            return Ok(too_large("too many chunks in one request"));
+        }
+        if path == PROBE_PATH {
+            let present = blocking(&artifacts, "probing chunks", move |a| {
+                a.staged(&staging, &list.chunks)
+            })
+            .await?;
+            return json(StatusCode::OK, &serde_json::json!({ "present": present }));
+        }
+        let done = blocking(&artifacts, "completing a file", move |a| {
+            a.complete_file(&staging, &list.chunks)
+        })
+        .await?;
+        return match done {
+            Ok(c) => json(
+                StatusCode::CREATED,
+                &serde_json::json!({
+                    "digest": c.digest,
+                    "size": c.info.size,
+                    "sha256": c.info.sha256,
+                }),
+            ),
+            Err(Refused::Missing(missing)) => json(
+                StatusCode::CONFLICT,
+                &serde_json::json!({ "missing": missing }),
+            ),
+            Err(r) => Ok(refused(r)),
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/artifacts/dir/") {
+        if !matches!(method, Method::GET | Method::HEAD) {
+            return Ok(not_allowed());
+        }
+        let Some(rest) = path_decode(rest) else {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "NAME_INVALID",
+                "not a path",
+            ));
+        };
+        if !well_formed(&rest) {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "NAME_INVALID",
+                "not a path",
+            ));
+        }
+        let Some(within) = directory_of(&ci, &dirs, &rest) else {
+            return Ok(denied("no grant covers this path"));
+        };
+        let head = method == Method::HEAD;
+        return blocking(&artifacts, "reading an artifact path", move |a| {
+            read(a, &within, head)
+        })
+        .await;
+    }
+    Ok(not_found())
+}
+
+fn not_allowed() -> Response<Body> {
+    error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "UNSUPPORTED",
+        "method not allowed here",
+    )
+}
+
+fn refused(r: Refused) -> Response<Body> {
+    match r {
+        Refused::Digest => error_response(
+            StatusCode::BAD_REQUEST,
+            "DIGEST_INVALID",
+            "the bytes do not hash to the digest named",
+        ),
+        Refused::TooLarge => error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "TOO_LARGE",
+            "a chunk is at most 16 MiB",
+        ),
+        Refused::Full => error_response(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "FULL",
+            "the artifact store is full",
+        ),
+        Refused::HandingOver => crate::ask_again(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "the registry is handing over; retry",
+        )),
+        Refused::Missing(_) => error_response(StatusCode::CONFLICT, "MISSING", "chunks missing"),
+    }
+}
+
+/// Run `f` on the blocking pool with one of the artifact store's lock waiter slots.
+async fn blocking<T: Send + 'static>(
+    artifacts: &Arc<Artifacts>,
+    what: &'static str,
+    f: impl FnOnce(&Arc<Artifacts>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let waiter = artifacts.store.lock_waiter().await?;
+    let a = Arc::clone(artifacts);
+    tokio::task::spawn_blocking(move || {
+        let _waiter = waiter;
+        f(&a)
+    })
+    .await
+    .with_context(|| format!("{what} did not complete"))?
+}
+
+async fn put_chunk(
+    artifacts: Arc<Artifacts>,
+    staging: Staging,
+    digest: String,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    if digest_hex(&digest).is_none() {
+        return Ok(refused(Refused::Digest));
+    }
+    let declared = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    match declared {
+        None => {
+            return Ok(error_response(
+                StatusCode::LENGTH_REQUIRED,
+                "LENGTH_REQUIRED",
+                "a chunk comes with its Content-Length",
+            ));
+        }
+        Some(n) if n > MAX_CHUNK as u64 => return Ok(refused(Refused::TooLarge)),
+        Some(_) => {}
+    }
+    if artifacts.handing_over() {
+        return Ok(refused(Refused::HandingOver));
+    }
+    let _slot = artifacts
+        .uploads
+        .acquire()
+        .await
+        .context("the chunk upload slots are closed")?;
+    let Ok(raw) = collect_capped(req, MAX_CHUNK).await else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "the chunk's body did not arrive whole",
+        ));
+    };
+    let done = blocking(&artifacts, "storing a chunk", move |a| {
+        a.put_chunk(&staging, &digest, &raw)
+    })
+    .await?;
+    Ok(match done {
+        Ok(()) => Response::builder()
+            .status(StatusCode::CREATED)
+            .body(body_of(Bytes::new()))?,
+        Err(r) => refused(r),
+    })
+}
+
+/// `s` with its `%XX` escapes decoded, `+` kept as it is, as a URL path decodes; `None` for
+/// a broken escape or bytes that are not UTF-8.
+fn path_decode(s: &str) -> Option<String> {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%' {
+            let h = hex(*b.get(i + 1)?)?;
+            let l = hex(*b.get(i + 2)?)?;
+            out.push((h << 4) | l);
+            i += 3;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A directory a job reads, the path asked for within it, and which paths of it the job's
+/// grants cover: a path a link resolves to must be one of them too.
+struct Within {
+    dir: Directory,
+    path: String,
+    /// The granted paths below the directory, as names, `*` for any, and whether each covers
+    /// what is below it; empty for a space, which the job reads whole.
+    granted: Vec<(Vec<String>, bool)>,
+}
+
+impl Within {
+    /// Whether `names`, a path within the directory, is one the job may read.
+    fn covers(&self, names: &[String]) -> bool {
+        matches!(self.dir, Directory::Space { .. })
+            || self.granted.iter().any(|(granted, below)| {
+                (names.len() == granted.len() || (*below && names.len() > granted.len()))
+                    && granted.iter().zip(names).all(|(g, n)| g == "*" || g == n)
+            })
+    }
+
+    /// Whether the job may read `names` and everything below it, as a listing shows it: a
+    /// grant of the named entry alone does not list a directory there.
+    fn covers_below(&self, names: &[String]) -> bool {
+        matches!(self.dir, Directory::Space { .. })
+            || self.granted.iter().any(|(granted, below)| {
+                *below
+                    && names.len() >= granted.len()
+                    && granted.iter().zip(names).all(|(g, n)| g == "*" || g == n)
+            })
+    }
+}
+
+/// Whether every name in `rest` is valid: the path after its first segment and, in a
+/// `<root>:<top>` segment, the top. A malformed path is 400 before any grant is checked.
+fn well_formed(rest: &str) -> bool {
+    let (head, path) = rest.split_once('/').unwrap_or((rest, ""));
+    head.split_once(':')
+        .is_none_or(|(_, top)| super::objects::valid_name(top))
+        && names(path).is_ok()
+}
+
+/// The directory `rest` (`space/<path>` or `<root>:<top>/<path>`) is in, and the path within
+/// it, if the job may read it: its own pipeline's space, or a publication path one of its own
+/// grants (not a delegation's) covers.
+fn directory_of(
+    ci: &CiClaims,
+    dirs: &[vk_hub_proto::token::DirGrant],
+    rest: &str,
+) -> Option<Within> {
+    if let Some(inner) = rest
+        .strip_prefix("space/")
+        .or((rest == "space").then_some(""))
+    {
+        let dir = Directory::Space {
+            gitlab: ci.gitlab.clone(),
+            project_id: ci.project_id,
+            pipeline: ci.pipeline,
+        };
+        return Some(Within {
+            dir,
+            path: inner.to_string(),
+            granted: Vec::new(),
+        });
+    }
+    let (root, path) = rest.split_once(':')?;
+    let wanted = names(path).ok()?;
+    let (top, inner) = wanted.split_first()?;
+    let granted: Vec<(Vec<String>, bool)> = dirs
+        .iter()
+        .filter(|g| g.via.is_none())
+        .filter_map(|g| {
+            let (groot, gpath) = g.dir.split_once(':')?;
+            let below = gpath.ends_with('/');
+            let names: Vec<String> = gpath
+                .trim_end_matches('/')
+                .split('/')
+                .map(str::to_string)
+                .collect();
+            let (gtop, ginner) = names.split_first()?;
+            (groot == root && (gtop == "*" || gtop == top)).then(|| (ginner.to_vec(), below))
+        })
+        .collect();
+    let within = Within {
+        dir: Directory::Publish {
+            root: root.to_string(),
+            top: top.clone(),
+        },
+        path: inner.join("/"),
+        granted,
+    };
+    within.covers(inner).then_some(within)
+}
+
+#[derive(Serialize)]
+struct Listed {
+    name: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    mode: String,
+    mtime: u64,
+}
+
+fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body>> {
+    // A name no directory can have reads as one with nothing in it.
+    if within.dir.repository().is_err() {
+        return Ok(not_found());
+    }
+    if names(&within.path).is_err() {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "NAME_INVALID",
+            "not a path",
+        ));
+    }
+    // Resolved under the store lock shared, and a file's chunks leased before it is let go:
+    // a gc that replaces or expires the tree meanwhile leaves the stream its chunks.
+    let shared = a.store.lock_shared()?;
+    let Some((record_digest, record)) = a.current(&within.dir)? else {
+        return Ok(not_found());
+    };
+    let Some((resolved, names)) = a.resolve(&record.current, &within.path)? else {
+        return Ok(not_found());
+    };
+    if !within.covers(&names) {
+        return Ok(denied("this path leads outside what the grant covers"));
+    }
+    match resolved {
+        Resolved::Dir(_) if !within.covers_below(&names) => {
+            Ok(denied("the grant covers this entry, not what is below it"))
+        }
+        Resolved::Dir(tree) => {
+            let entries: Vec<Listed> = a
+                .entries(&tree)?
+                .into_iter()
+                .map(|e| {
+                    let (kind, size, sha256, target) = match e.kind {
+                        Kind::File(i) => ("file", Some(i.size), Some(i.sha256), None),
+                        Kind::Link { target } => ("link", None, None, Some(target)),
+                        Kind::Dir(t) => ("dir", Some(t.size), None, None),
+                    };
+                    Listed {
+                        name: e.name,
+                        kind,
+                        size,
+                        sha256,
+                        target,
+                        mode: format!("{:o}", e.mode),
+                        mtime: e.mtime,
+                    }
+                })
+                .collect();
+            let mut resp = json(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "record": record_digest,
+                    "tree": tree.digest,
+                    "entries": entries,
+                }),
+            )?;
+            let headers = resp.headers_mut();
+            headers.insert(ETAG, format!("\"{}\"", tree.digest).parse()?);
+            headers.insert(RECORD_HEADER, record_digest.parse()?);
+            Ok(resp)
+        }
+        Resolved::File(entry) => {
+            let (info, chunks) = a.file(&entry.object)?;
+            let builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(CONTENT_DISPOSITION, "attachment")
+                .header(CONTENT_LENGTH, info.size)
+                .header(ETAG, format!("\"{}\"", entry.object.digest))
+                .header(CACHE_CONTROL, "no-cache")
+                .header("x-content-type-options", "nosniff")
+                .header("x-vk-sha256", &info.sha256)
+                .header(RECORD_HEADER, &record_digest);
+            if head {
+                return Ok(builder.body(body_of(Bytes::new()))?);
+            }
+            let reader = ChunkReader::open(a, &shared, chunks)?;
+            drop(shared);
+            Ok(builder.body(crate::stream_body(reader, "an artifact file"))?)
+        }
+    }
+}
+
+/// A file's bytes, read a chunk at a time from the store at `artifacts`, its chunks leased
+/// for as long as it reads them.
+pub(crate) struct ChunkReader {
+    artifacts: Arc<Artifacts>,
+    chunks: VecDeque<Chunk>,
+    current: std::io::Cursor<Vec<u8>>,
+    _lease: crate::Lease,
+}
+
+impl ChunkReader {
+    /// A reader of `chunks`, leased under `held`, the store lock shared they were resolved
+    /// under; refused if one is gone already.
+    pub(crate) fn open(
+        artifacts: &Arc<Artifacts>,
+        held: &crate::LockGuard,
+        chunks: Vec<Chunk>,
+    ) -> Result<Self> {
+        let hexes: Vec<&str> = chunks
+            .iter()
+            .map(|c| digest_hex(&c.digest).context("a chunk's digest"))
+            .collect::<Result<_>>()?;
+        if let Some(gone) = hexes
+            .iter()
+            .find(|h| artifacts.store.find_blob(h).is_none())
+        {
+            anyhow::bail!("the chunk sha256:{gone} of a published file is missing");
+        }
+        let mut lease = artifacts.store.lease(held)?;
+        lease.add(held, hexes)?;
+        Ok(ChunkReader {
+            artifacts: Arc::clone(artifacts),
+            chunks: chunks.into(),
+            current: std::io::Cursor::new(Vec::new()),
+            _lease: lease,
+        })
+    }
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.current.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let Some(next) = self.chunks.pop_front() else {
+                return Ok(0);
+            };
+            let hex = digest_hex(&next.digest).unwrap_or_default();
+            let raw = self
+                .artifacts
+                .store
+                .get_blob(hex)
+                .map_err(std::io::Error::other)?
+                .ok_or_else(|| {
+                    std::io::Error::other(format!("the chunk {} is gone", next.digest))
+                })?;
+            if raw.len() as u64 != next.size {
+                return Err(std::io::Error::other(format!(
+                    "the chunk {} is not its recorded size",
+                    next.digest
+                )));
+            }
+            self.current = std::io::Cursor::new(raw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::artifacts::dirs::tests::{file, open, publish};
+    use crate::artifacts::objects::{self, Provenance, Retention, Source};
+
+    /// A gc that takes a file's tree away while it streams leaves the stream its chunks; once
+    /// the stream ends, the next gc takes them.
+    #[test]
+    fn a_stream_keeps_its_chunks_through_a_gc() {
+        let a = Arc::new(open("stream"));
+        let dir = publish("iso");
+        let txn = a.begin(&dir).unwrap();
+        let set = txn
+            .put_sets(&Provenance {
+                published: None,
+                owner: None,
+                sources: [("f".to_string(), Source::Legacy)].into(),
+            })
+            .unwrap()
+            .of("f")
+            .unwrap()
+            .clone();
+        drop(txn);
+        let bytes = b"a file read while its tree goes".to_vec();
+        let f = file(&a, "f", &bytes, &set);
+        let commit = |entries| {
+            let txn = a.begin(&dir).unwrap();
+            let tree = txn.put_tree(&objects::tree(entries).unwrap()).unwrap();
+            txn.commit(&tree, Retention::Keep, None, false, 0).unwrap();
+        };
+        commit(vec![f.clone()]);
+        let (_, chunks) = a.file(&f.object).unwrap();
+        let mut reader = {
+            let shared = a.store.lock_shared().unwrap();
+            ChunkReader::open(&a, &shared, chunks.clone()).unwrap()
+        };
+        let mut first = [0u8; 4];
+        reader.read_exact(&mut first).unwrap();
+        // The tree goes, and everything idles past the grace.
+        commit(Vec::new());
+        let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        for c in &chunks {
+            let (path, _) = a.store.find_blob(digest_hex(&c.digest).unwrap()).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        let gone = |a: &Artifacts| {
+            chunks
+                .iter()
+                .filter(|c| a.store.find_blob(digest_hex(&c.digest).unwrap()).is_none())
+                .count()
+        };
+        a.gc(Duration::ZERO, Duration::from_secs(60), false)
+            .unwrap();
+        assert_eq!(gone(&a), 0, "leased");
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!([&first[..], &rest].concat(), bytes);
+        drop(reader);
+        a.gc(Duration::ZERO, Duration::from_secs(60), false)
+            .unwrap();
+        assert_eq!(gone(&a), chunks.len());
+    }
+}

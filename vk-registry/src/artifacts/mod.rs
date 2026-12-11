@@ -11,7 +11,9 @@ use crate::{GcReport, Store, StoredFrames};
 
 pub mod dirs;
 pub(crate) mod durable;
+pub mod files;
 pub mod objects;
+pub(crate) mod routes;
 
 /// `[artifacts]`: where the store lives and how much of its filesystem it may take.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +92,8 @@ pub struct Artifacts {
     usage: Mutex<Usage>,
     writes: Mutex<Writes>,
     drained: Condvar,
+    /// Chunk uploads whose bodies may be held in memory now.
+    uploads: tokio::sync::Semaphore,
 }
 
 /// Bytes held against the cap for a write, released on drop unless charged.
@@ -182,6 +186,7 @@ impl Artifacts {
             }),
             writes: Mutex::default(),
             drained: Condvar::new(),
+            uploads: tokio::sync::Semaphore::new(routes::CHUNK_UPLOADS),
         };
         artifacts.recount()?;
         Ok(artifacts)
@@ -207,6 +212,7 @@ impl Artifacts {
             }),
             writes: Mutex::default(),
             drained: Condvar::new(),
+            uploads: tokio::sync::Semaphore::new(routes::CHUNK_UPLOADS),
         })
     }
 
@@ -291,6 +297,11 @@ impl Artifacts {
         }
         w.open += 1;
         Ok(Writing(self))
+    }
+
+    /// Long writes check for hand-over so they can stop before delaying the release.
+    pub(crate) fn handing_over(&self) -> bool {
+        self.writes.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
     /// Refuse new writes, for a hand-over, and wait up to `within` for those under way to end.
@@ -651,6 +662,7 @@ mod tests {
         let w = a.writing().unwrap();
         assert!(!a.stop_writes(Duration::from_millis(50)), "one under way");
         assert_eq!(a.writing().err(), Some(WriteRefused::HandingOver));
+        assert!(a.handing_over());
         std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(50));

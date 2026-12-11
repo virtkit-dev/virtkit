@@ -1099,8 +1099,9 @@ The cap counts blob allocation on disk. Each new blob reserves its length rounde
 filesystem's blocks (at least 4 KiB), plus one block, and is charged what it takes once
 written, even when a later step of its write fails; a blob already present costs nothing.
 Reservations and usage share one counter, so concurrent writes never pass the cap together,
-and a write whose blob took more than it reserved, past the cap, is refused. A directory
-transaction reserves for each group of objects while it holds the store lock shared.
+and a write whose blob took more than it reserved, past the cap, is refused. Chunk uploads
+and file completions reserve before they take the store lock shared; a directory transaction
+reserves for each group of objects while it holds it.
 Compacting a history (below) may pass the cap by the few objects it writes: it is how a full
 store frees space. The registry counts blobs at startup under the exclusive store lock.
 Before refusing a reservation outside the store lock, it recounts if the gc stamp changed
@@ -1152,6 +1153,53 @@ returning. At startup the registry syncs the store root and every ancestor it ca
 Acknowledged writes survive power loss. A crash before the tag rename leaves unreferenced
 objects for gc to collect after the grace window.
 
+During [hand-over](../docs/registry-hub.md), the old process continues serving reads and
+returns 503 with `Retry-After: 1` for new artifact writes. Hand-over fails if active writes
+do not finish within 30 seconds.
+
+### Chunks, files and reads (`/artifacts/`)
+
+Only a placed job's [hub token](#hub-tokens) carrying its identity (`ci`) reaches these routes;
+a token without it, a session, an API key and the shared secret are 403, in either mode. A
+read-only registry refuses their writes as it refuses the image store's.
+
+| Route | Does |
+|---|---|
+| `PUT /artifacts/chunks/<digest>` | store a chunk of at most 16 MiB (`Content-Length` required) and stage it for the job's pipeline |
+| `POST /artifacts/chunks` | `{"chunks": [...]}` → `{"present": [...]}`, for the pipeline's staging area |
+| `POST /artifacts/file` | `{"chunks": [...]}` → 201 `{"digest", "size", "sha256"}`, or 409 `{"missing": [...]}` |
+| `GET`/`HEAD /artifacts/dir/space/<path>` | the pipeline's own space |
+| `GET`/`HEAD /artifacts/dir/<root>:<top>/<path>` | a publication path one of the token's own directory grants covers |
+
+Probe and file lists hold at most 262,144 chunks, in a body of at most 24 MiB; past either,
+413.
+
+**Staging.** A chunk must hash to its digest. The registry skips compression for recognized
+compressed formats and otherwise uses zstd only if it saves space. Each chunk is stored
+durably with a membership marker in `staging/<gitlab>/<project>/<pipeline>` and refused with
+507 if its reservation exceeds the cap. Existing chunks reserve zero bytes, so staging
+them succeeds at the cap but fails above it. At most 8 chunk bodies are held in memory
+at once. The probe answers for the caller's
+staging area only, and restarts the grace period of every chunk it reports, under the store
+lock shared, so no gc sweeps one between its answer and the refresh; a chunk it cannot refresh
+it reports missing.
+
+**Completion.** Every chunk must be staged for the caller. They are read without any lock for
+the file's size and sha256, then the file object is written durably under the shared store
+lock, each chunk checked again, with a record that the pipeline completed it
+(`completed/<gitlab>/<project>/<pipeline>`), which publishing it requires. GC may reclaim
+unreferenced files and chunks after the grace period, and a completion record with its file.
+
+**Reads.** A path is percent-decoded as a URL path (`+` is kept); a malformed escape or name
+is 400. Where the path leads must lie within the grants: otherwise 403. A grant naming an entry (no trailing `/`) reads a file or link
+there, never a listing: a directory is listed only under a grant covering what is below it.
+A directory path answers a JSON listing (`record`, `tree`, and each entry's name, kind, size,
+sha256, link target, mode and mtime) with the tree's digest as `ETag`; a file path answers
+its bytes as an attachment, read a chunk at a time, with the file object's digest as `ETag`,
+`x-vk-sha256` and `Cache-Control: no-cache`. Both name the directory's record in
+`x-vk-record`. The file's chunks are leased for the whole
+response, so a gc meanwhile leaves them.
+
 ## Operational constraints and deferred work
 
 - The lock manager and accounts database assume one server process. Multi-replica operation
@@ -1160,6 +1208,8 @@ objects for gc to collect after the grace window.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
+- Directory publication (batches, ownership and ordering checks, revocation, quotas) is not
+  available yet: only the registry's own code changes a directory.
 - Retention annotations are trusted from any account with push rights: a pusher can keep its
   tags past the operator's window, and there is no quota.
 - Outside `[[flat]]` prefixes, every `files/` directory is a repository. `sccache` shards

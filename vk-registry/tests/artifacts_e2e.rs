@@ -1,0 +1,1087 @@
+//! The artifact store over real HTTP: a placed job's token uploads chunks, completes a file
+//! and reads its pipeline's space or the publication paths it is granted under `/artifacts/`;
+//! nothing else reaches the store, by name or by digest, through any ordinary route, in either
+//! mode, with any credential, or relayed.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Digest;
+use vk_hub_proto::token::{CiClaims, Claims, DirGrant, Grant};
+use vk_peer::token::Signer;
+use vk_registry::accounts::{Action, EmailUpdate, Scope};
+use vk_registry::artifacts::dirs::Directory;
+use vk_registry::artifacts::objects::{
+    self, Entry, Kind, MANIFEST, ObjectRef, Provenance, Retention, Source,
+};
+use vk_registry::artifacts::{Artifacts, ArtifactsSpec};
+use vk_registry::config::{AuthMode, OidcSpec};
+use vk_registry::lock::LockManager;
+use vk_registry::relay::Upstream;
+use vk_registry::{Authenticator, ServerConfig, ServerState, Store};
+
+const AUD: &str = "9c2f4e1a7b3d5e60f1a2b3c4d5e6f708";
+const GITLAB: &str = "0123456789abcdef0123456789abcdef";
+
+fn tmp(tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "vk-registry-artifacts-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn spawn(state: Arc<ServerState>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::from_std(listener).unwrap();
+            let _ = vk_registry::serve_on(l, state).await;
+        });
+    });
+    format!("http://{addr}")
+}
+
+fn ci(pipeline: u64) -> CiClaims {
+    CiClaims {
+        gitlab: GITLAB.into(),
+        project_id: 7,
+        ref_type: None,
+        git_ref: "main".into(),
+        sha: Some("ab".repeat(20)),
+        before_sha: None,
+        protected: false,
+        pipeline,
+        job_id: 1,
+        job_name: "build".into(),
+    }
+}
+
+/// Grant `space`, `staging` and `publish` so the test relies on store separation.
+fn token(signer: &Signer, ci: Option<CiClaims>, dirs: Vec<DirGrant>) -> String {
+    token_for(signer, "job:j1", ci, dirs)
+}
+
+fn token_for(signer: &Signer, sub: &str, ci: Option<CiClaims>, dirs: Vec<DirGrant>) -> String {
+    let now = vk_peer::now_secs();
+    let all = |prefix: &str| Grant {
+        prefix: prefix.into(),
+        read: true,
+        write: true,
+        lock: true,
+    };
+    signer
+        .sign(Claims {
+            kid: String::new(),
+            aud: AUD.into(),
+            sub: sub.into(),
+            jti: vk_peer::token::new_jti().unwrap(),
+            pipeline: None,
+            iat: now - 1,
+            exp: now + 600,
+            grants: vec![all("space"), all("staging"), all("publish")],
+            ci,
+            dirs,
+        })
+        .unwrap()
+}
+
+fn artifacts_of(dir: &std::path::Path, cap: u64) -> Arc<Artifacts> {
+    let spec = ArtifactsSpec {
+        root: dir.join("artifacts"),
+        cap,
+    };
+    Arc::new(Artifacts::open(&spec, &dir.join("store")).unwrap())
+}
+
+/// A shared-secret registry taking tokens, with an artifact store of `cap` bytes.
+fn state_with(
+    dir: &std::path::Path,
+    auth: vk_registry::auth::Auth,
+    cap: u64,
+) -> (Arc<ServerState>, Signer, Arc<Artifacts>) {
+    let signer = Signer::generate(&dir.join("token-key")).unwrap();
+    let store = Arc::new(Store::new(dir.join("store")).unwrap());
+    let artifacts = artifacts_of(dir, cap);
+    store.bind_artifacts(Arc::clone(&artifacts)).unwrap();
+    let state = Arc::new(ServerState {
+        store,
+        upstreams: vec![],
+        locks: LockManager::new(),
+        auth: Authenticator::Shared(auth),
+        tls: None,
+        s3: true,
+        tokens: Default::default(),
+        handover: Default::default(),
+    });
+    state.tokens.open(AUD, vec![signer.public().clone()], &[]);
+    (state, signer, artifacts)
+}
+
+/// An open shared-secret registry taking tokens, with an artifact store.
+fn open_state(dir: &std::path::Path) -> (Arc<ServerState>, Signer, Arc<Artifacts>) {
+    state_with(dir, vk_registry::auth::Auth::None, 1 << 30)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn space_dir(pipeline: u64) -> Directory {
+    Directory::Space {
+        gitlab: GITLAB.into(),
+        project_id: 7,
+        pipeline,
+    }
+}
+
+/// A completed file's entry `name`, in the set `set`.
+fn file_entry(a: &Artifacts, name: &str, file: &str, set: &ObjectRef) -> Entry {
+    let object = ObjectRef {
+        media_type: MANIFEST.into(),
+        digest: file.into(),
+        size: 0,
+    };
+    let (info, _) = a.file(&object).unwrap();
+    Entry {
+        name: name.into(),
+        kind: Kind::File(info),
+        object,
+        mode: 0o644,
+        mtime: 1,
+        set: set.clone(),
+        owner: None,
+        order: None,
+        origin: None,
+    }
+}
+
+/// Make `dir`'s tree the file `file` (a completed file's digest) at each of `names`, and the
+/// links `links` (name, target), as a batch would; the record's and the tree's digests.
+fn publish_tree(
+    a: &Artifacts,
+    dir: &Directory,
+    names: &[&str],
+    file: &str,
+    links: &[(&str, &str)],
+) -> (String, String) {
+    let txn = a.begin(dir).unwrap();
+    let sets = txn
+        .put_sets(&Provenance {
+            published: Some(ci(100)),
+            owner: None,
+            sources: names
+                .iter()
+                .chain(links.iter().map(|(n, _)| n))
+                .map(|n| (n.to_string(), Source::Writer))
+                .collect(),
+        })
+        .unwrap();
+    // Files at `a/b` go into a subtree `a`.
+    let mut top: Vec<Entry> = Vec::new();
+    let mut subs: std::collections::BTreeMap<&str, Vec<Entry>> = Default::default();
+    let set = |n: &str| sets.of(n).unwrap().clone();
+    for n in names {
+        match n.split_once('/') {
+            Some((sub, leaf)) => {
+                subs.entry(sub)
+                    .or_default()
+                    .push(file_entry(a, leaf, file, &set(n)))
+            }
+            None => top.push(file_entry(a, n, file, &set(n))),
+        }
+    }
+    for (n, target) in links {
+        let link = |name: &str| Entry {
+            name: name.into(),
+            kind: Kind::Link {
+                target: target.to_string(),
+            },
+            object: txn.put_link(target).unwrap(),
+            mode: 0o777,
+            mtime: 1,
+            set: set(n),
+            owner: None,
+            order: None,
+            origin: None,
+        };
+        match n.split_once('/') {
+            Some((sub, leaf)) => subs.entry(sub).or_default().push(link(leaf)),
+            None => top.push(link(n)),
+        }
+    }
+    for (sub, entries) in subs {
+        let t = txn.put_tree(&objects::tree(entries).unwrap()).unwrap();
+        top.push(t.entry(sub, 0o755, 1, set(names[0])));
+    }
+    let tree = txn.put_tree(&objects::tree(top).unwrap()).unwrap();
+    let digest = tree.root().digest.clone();
+    let record = txn
+        .commit(
+            &tree,
+            Retention::Expires(vk_peer::now_secs() + 3600),
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+    (record, digest)
+}
+
+/// Put `file` (a completed file's digest) at `name` in `dir`'s tree, as a batch would.
+fn publish(a: &Artifacts, dir: &Directory, name: &str, file: &str) -> (String, String) {
+    publish_tree(a, dir, &[name], file, &[])
+}
+
+/// Upload `chunks` for the job `t` and complete the file; its digest.
+async fn upload(http: &reqwest::Client, url: &str, t: &str, chunks: &[&[u8]]) -> String {
+    let digests: Vec<String> = chunks
+        .iter()
+        .map(|c| format!("sha256:{}", sha256(c)))
+        .collect();
+    for (c, d) in chunks.iter().zip(&digests) {
+        let r = http
+            .put(format!("{url}/artifacts/chunks/{d}"))
+            .bearer_auth(t)
+            .body(c.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+    }
+    let r = http
+        .post(format!("{url}/artifacts/file"))
+        .bearer_auth(t)
+        .json(&serde_json::json!({ "chunks": digests }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let done: serde_json::Value = r.json().await.unwrap();
+    done["digest"].as_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_uploads_completes_and_reads_its_files() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("job");
+    let (state, signer, artifacts) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    let other_pipeline = token(&signer, Some(ci(101)), Vec::new());
+
+    let parts: [&[u8]; 3] = [b"the first chunk ", b"the second one ", b"and the last"];
+    let digests: Vec<String> = parts
+        .iter()
+        .map(|p| format!("sha256:{}", sha256(p)))
+        .collect();
+    let probe = |t: &str| {
+        http.post(format!("{url}/artifacts/chunks"))
+            .bearer_auth(t)
+            .json(&serde_json::json!({ "chunks": digests }))
+            .send()
+    };
+    let present: serde_json::Value = probe(&job).await.unwrap().json().await.unwrap();
+    assert_eq!(present["present"], serde_json::json!([false, false, false]));
+    for (p, d) in parts.iter().zip(&digests).take(2) {
+        let r = http
+            .put(format!("{url}/artifacts/chunks/{d}"))
+            .bearer_auth(&job)
+            .body(p.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+    }
+    // Bytes that do not hash to the digest named are refused.
+    let r = http
+        .put(format!("{url}/artifacts/chunks/{}", digests[2]))
+        .bearer_auth(&job)
+        .body(b"something else".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let present: serde_json::Value = probe(&job).await.unwrap().json().await.unwrap();
+    assert_eq!(present["present"], serde_json::json!([true, true, false]));
+    // Another pipeline's staging holds none of them.
+    let present: serde_json::Value = probe(&other_pipeline).await.unwrap().json().await.unwrap();
+    assert_eq!(present["present"], serde_json::json!([false, false, false]));
+
+    let complete = |t: &str| {
+        http.post(format!("{url}/artifacts/file"))
+            .bearer_auth(t)
+            .json(&serde_json::json!({ "chunks": digests }))
+            .send()
+    };
+    let r = complete(&job).await.unwrap();
+    assert_eq!(r.status(), 409);
+    let missing: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(missing["missing"], serde_json::json!([digests[2]]));
+    http.put(format!("{url}/artifacts/chunks/{}", digests[2]))
+        .bearer_auth(&job)
+        .body(parts[2].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(complete(&other_pipeline).await.unwrap().status(), 409);
+    let r = complete(&job).await.unwrap();
+    assert_eq!(r.status(), 201);
+    let done: serde_json::Value = r.json().await.unwrap();
+    let whole = parts.concat();
+    assert_eq!(done["size"], whole.len());
+    assert_eq!(done["sha256"], sha256(&whole));
+    let file = done["digest"].as_str().unwrap().to_string();
+
+    let (_, tree) = publish(&artifacts, &space_dir(100), "out.iso", &file);
+    let r = http
+        .get(format!("{url}/artifacts/dir/space/"))
+        .bearer_auth(&job)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let listing: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(listing["tree"], tree);
+    assert_eq!(listing["entries"][0]["name"], "out.iso");
+    assert_eq!(listing["entries"][0]["size"], whole.len());
+    let r = http
+        .get(format!("{url}/artifacts/dir/space/out.iso"))
+        .bearer_auth(&job)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["etag"], format!("\"{file}\""));
+    assert_eq!(r.bytes().await.unwrap(), whole);
+    // Another pipeline's space is its own, empty.
+    let r = http
+        .get(format!("{url}/artifacts/dir/space/out.iso"))
+        .bearer_auth(&other_pipeline)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    // A publication path needs a grant covering it.
+    let top = Directory::Publish {
+        root: "release".into(),
+        top: "iso".into(),
+    };
+    publish(&artifacts, &top, "a.iso", &file);
+    let granted = token(
+        &signer,
+        Some(ci(100)),
+        vec![DirGrant {
+            dir: "release:iso/".into(),
+            owned: None,
+            via: None,
+            trust: Vec::new(),
+        }],
+    );
+    for (t, status) in [(&granted, 200), (&job, 403)] {
+        let r = http
+            .get(format!("{url}/artifacts/dir/release:iso/a.iso"))
+            .bearer_auth(t)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status);
+    }
+    // A token without the job's identity, or none, gets nothing.
+    let bare = token(&signer, None, Vec::new());
+    for t in [Some(&bare), None] {
+        let mut r = http.get(format!("{url}/artifacts/dir/space/out.iso"));
+        if let Some(t) = t {
+            r = r.bearer_auth(t);
+        }
+        assert_eq!(r.send().await.unwrap().status(), 403);
+    }
+}
+
+/// What the image store's routes answer for names and digests the artifact store holds.
+async fn ordinary_routes_see_nothing(
+    url: &str,
+    http: &reqwest::Client,
+    auth: &dyn Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    names: &[&str],
+    digests: &[String],
+) {
+    for name in names {
+        for reference in std::iter::once("current".to_string()).chain(digests.iter().cloned()) {
+            let r = auth(http.get(format!("{url}/v2/{name}/manifests/{reference}")))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 404, "{name}:{reference}");
+        }
+        for d in digests {
+            let r = auth(http.get(format!("{url}/v2/{name}/blobs/{d}")))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 404, "{name}@{d}");
+        }
+        let r = auth(http.post(format!("{url}{}", vk_registry::EXISTS_PATH)))
+            .query(&[("name", name)])
+            .json(&serde_json::json!({ "tags": ["current"] }))
+            .send()
+            .await
+            .unwrap();
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["present"], serde_json::json!([false]), "{name}");
+        let r = auth(http.get(format!("{url}/files/{name}/current")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "/files/{name}");
+        // A cross-repository mount from it mounts nothing.
+        for d in digests {
+            let r = auth(http.post(format!(
+                "{url}/v2/space/mounted/blobs/uploads/?mount={d}&from={name}"
+            )))
+            .send()
+            .await
+            .unwrap();
+            assert_ne!(r.status(), 201, "mount {d} from {name}");
+            let r = auth(http.get(format!("{url}/v2/space/mounted/blobs/{d}")))
+                .send()
+                .await
+                .unwrap();
+            assert!(matches!(r.status().as_u16(), 403 | 404), "mounted {d}");
+        }
+    }
+    for d in digests {
+        let hex = d.strip_prefix("sha256:").unwrap();
+        let r = auth(http.get(format!("{url}/files/sha256/{hex}")))
+            .send()
+            .await
+            .unwrap();
+        // 403 to a token, whose grants cannot cover the digest repository.
+        assert!(
+            matches!(r.status().as_u16(), 403 | 404),
+            "/files/sha256/{hex}"
+        );
+    }
+}
+
+/// Seed a space and a staged chunk. Return both names and the chunk, file, record and tree digests.
+fn seed(a: &Artifacts) -> (Vec<&'static str>, Vec<String>) {
+    let staging = vk_registry::artifacts::files::Staging {
+        gitlab: GITLAB.into(),
+        project_id: 7,
+        pipeline: 100,
+    };
+    let chunk = b"secret bytes of a build".to_vec();
+    let chunk_digest = format!("sha256:{}", sha256(&chunk));
+    a.put_chunk(&staging, &chunk_digest, &chunk)
+        .unwrap()
+        .unwrap();
+    let file = a
+        .complete_file(&staging, std::slice::from_ref(&chunk_digest))
+        .unwrap()
+        .unwrap();
+    let (record, tree) = publish(a, &space_dir(100), "secret", &file.digest);
+    let names = vec![
+        "space/0123456789abcdef0123456789abcdef/7/100",
+        "staging/0123456789abcdef0123456789abcdef/7/100",
+    ];
+    (names, vec![chunk_digest, file.digest, record, tree])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_ordinary_route_reaches_the_artifact_store() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("apart");
+    let (state, signer, artifacts) = open_state(&dir);
+    let (names, digests) = seed(&artifacts);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    ordinary_routes_see_nothing(&url, &http, &|r| r, &names, &digests).await;
+    ordinary_routes_see_nothing(&url, &http, &|r| r.bearer_auth(&job), &names, &digests).await;
+    // A lock of the same name is the lock service's own, held by nobody.
+    let _txn = artifacts.begin(&space_dir(100)).unwrap();
+    let r = http
+        .post(format!("{url}/lock/status"))
+        .query(&[("name", names[0])])
+        .bearer_auth(&job)
+        .send()
+        .await
+        .unwrap();
+    let held: serde_json::Value = r.json().await.unwrap();
+    assert!(!held.to_string().contains("job:"), "{held}");
+    drop(_txn);
+    // Nor through a registry relaying everything to this one.
+    let mirror_dir = tmp("mirror");
+    let mirror = Arc::new(ServerState {
+        store: Arc::new(Store::new(mirror_dir.join("store")).unwrap()),
+        upstreams: vec![Upstream {
+            prefix: String::new(),
+            base: url.clone(),
+            username: None,
+            password: None,
+            client: reqwest::Client::new(),
+        }],
+        locks: LockManager::new(),
+        auth: Authenticator::Shared(vk_registry::auth::Auth::None),
+        tls: None,
+        s3: false,
+        tokens: Default::default(),
+        handover: Default::default(),
+    });
+    let mirror_url = spawn(mirror);
+    ordinary_routes_see_nothing(&mirror_url, &http, &|r| r, &names, &digests).await;
+    let r = http
+        .get(format!("{mirror_url}/artifacts/dir/space/secret"))
+        .bearer_auth(&job)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "a relay has no artifact store to serve");
+    // A push under the same name lands in the image store and changes nothing here.
+    let before = artifacts.current(&space_dir(100)).unwrap();
+    let r = http
+        .put(format!("{url}/v2/{}/manifests/current", names[0]))
+        .header("content-type", "application/vnd.oci.image.index.v1+json")
+        .body(r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(artifacts.current(&space_dir(100)).unwrap(), before);
+    let r = http
+        .get(format!("{url}/artifacts/dir/space/secret"))
+        .bearer_auth(&job)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.bytes().await.unwrap().as_ref(),
+        b"secret bytes of a build"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accounts_session_or_key_reaches_no_artifact() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("accounts");
+    let secret = dir.join("oidc-secret");
+    std::fs::write(&secret, "s3cr3t\n").unwrap();
+    let mut cfg = ServerConfig::local("127.0.0.1:5000".parse().unwrap(), dir.join("store"));
+    cfg.mode = AuthMode::Accounts;
+    cfg.oidc = Some(OidcSpec {
+        issuer: "https://login.example".to_string(),
+        client_id: "vk-registry".to_string(),
+        client_secret_file: secret,
+        public_url: "https://registry.example".to_string(),
+    });
+    cfg.artifacts = Some(ArtifactsSpec {
+        root: dir.join("artifacts"),
+        cap: 1 << 30,
+    });
+    let state = Arc::new(cfg.into_state().unwrap());
+    let artifacts = Arc::clone(state.store.artifacts().unwrap());
+    let (names, digests) = seed(&artifacts);
+    let Authenticator::Accounts { db, .. } = &state.auth else {
+        panic!("not accounts mode")
+    };
+    let admin = db
+        .upsert_user("https://login.example", "admin", EmailUpdate::Keep, None)
+        .unwrap();
+    db.set_admin(&admin.id, true).unwrap();
+    let session = db
+        .create_session(&admin.id, Duration::from_secs(3600))
+        .unwrap();
+    let url = spawn(Arc::clone(&state));
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let cookie = format!("__Host-vk_session={session}");
+    let auth = |r: reqwest::RequestBuilder| r.header("Cookie", cookie.clone());
+    ordinary_routes_see_nothing(&url, &http, &auth, &names, &digests).await;
+    // Nor an API key scoped to everything, on the ordinary routes and the S3 view.
+    let (_, key) = db
+        .create_api_key(
+            Some(&admin.id),
+            "everything",
+            &[Scope {
+                action: Action::Write,
+                repo_pattern: "*".to_string(),
+            }],
+            None,
+        )
+        .unwrap();
+    let keyed = |r: reqwest::RequestBuilder| r.bearer_auth(&key);
+    ordinary_routes_see_nothing(&url, &http, &keyed, &names, &digests).await;
+    s3_sees_nothing(&url, &http, &key, &names).await;
+    let r = keyed(http.get(format!("{url}/artifacts/dir/space/secret")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let page = auth(http.get(format!("{url}/browse")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    let page = page.text().await.unwrap();
+    assert!(
+        !page.contains("space/") && !page.contains("staging/"),
+        "{page}"
+    );
+    let r = auth(http.get(format!("{url}/artifacts/dir/space/secret")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+fn hmac(key: &[u8], data: &str) -> Vec<u8> {
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
+    mac.update(data.as_bytes());
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Unix seconds as `YYYYMMDDTHHMMSSZ`.
+fn amz_date(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+/// A GET of `path` (no query) through the S3 view, signed with `key` as sccache signs it.
+fn s3_get(client: &reqwest::Client, base: &str, path: &str, key: &str) -> reqwest::RequestBuilder {
+    let host = base.trim_start_matches("http://");
+    let amz_date = amz_date(vk_peer::now_secs());
+    let day = &amz_date[..8];
+    let payload = "UNSIGNED-PAYLOAD";
+    let canonical = format!(
+        "GET\n{path}\n\nhost:{host}\nx-amz-content-sha256:{payload}\nx-amz-date:{amz_date}\n\
+         \nhost;x-amz-content-sha256;x-amz-date\n{payload}"
+    );
+    let scope = format!("{day}/us-east-1/s3/aws4_request");
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex(&sha2::Sha256::digest(canonical.as_bytes()))
+    );
+    let mut k = hmac(format!("AWS4{key}").as_bytes(), day);
+    for part in ["us-east-1", "s3", "aws4_request"] {
+        k = hmac(&k, part);
+    }
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={key}/{scope},SignedHeaders=host;x-amz-content-sha256;\
+         x-amz-date,Signature={}",
+        hex(&hmac(&k, &to_sign))
+    );
+    client
+        .get(format!("{base}{path}"))
+        .header("x-amz-date", amz_date)
+        .header("x-amz-content-sha256", payload)
+        .header("authorization", auth)
+}
+
+/// What the S3 view answers, under a signature from `key`, for the names the artifact store
+/// holds: no object under any of them.
+async fn s3_sees_nothing(url: &str, http: &reqwest::Client, key: &str, names: &[&str]) {
+    // The S3 view's signing works: a missing object is S3's own 404.
+    let r = s3_get(http, url, "/s3/elsewhere/k", key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    for name in names {
+        for leaf in ["current", "blobs", "tags/current"] {
+            let path = format!("/s3/{name}/{leaf}");
+            let r = s3_get(http, url, &path, key).send().await.unwrap();
+            // 400: a key that names the store's layout is refused as such.
+            assert!(
+                matches!(r.status().as_u16(), 400 | 403 | 404),
+                "{path}: {}",
+                r.status()
+            );
+        }
+    }
+}
+
+/// With every credential an authenticated shared-secret registry takes but a job's — its
+/// secret, the S3 view signed with it, a node's token as a proxy lends it — nothing of the
+/// artifact store is seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_credential_but_a_job_s_reaches_the_store() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("secret");
+    let secret = "a-shared-secret";
+    let (state, signer, artifacts) = state_with(
+        &dir,
+        vk_registry::auth::Auth::Bearer {
+            token: secret.into(),
+        },
+        1 << 30,
+    );
+    let (names, digests) = seed(&artifacts);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let bearer = |t: String| move |r: reqwest::RequestBuilder| r.bearer_auth(&t);
+    ordinary_routes_see_nothing(&url, &http, &bearer(secret.into()), &names, &digests).await;
+    s3_sees_nothing(&url, &http, secret, &names).await;
+    let node = token_for(
+        &signer,
+        &format!("node:{}", "1".repeat(32)),
+        None,
+        Vec::new(),
+    );
+    ordinary_routes_see_nothing(&url, &http, &bearer(node.clone()), &names, &digests).await;
+    for t in [secret.to_string(), node] {
+        let r = http
+            .get(format!("{url}/artifacts/dir/space/secret"))
+            .bearer_auth(&t)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+    }
+    // The job's own token reads it.
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    let r = http
+        .get(format!("{url}/artifacts/dir/space/secret"))
+        .bearer_auth(&job)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+/// A path is decoded as a URL path, `+` kept; one a link resolves to outside the job's grant
+/// is refused, though the link is inside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_path_reads_as_written_and_within_its_grant() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("paths");
+    let (state, signer, artifacts) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    let plus = upload(&http, &url, &job, &[b"plus ".as_slice()]).await;
+    let space = upload(&http, &url, &job, &[b"space".as_slice()]).await;
+    let txn = artifacts.begin(&space_dir(100)).unwrap();
+    let sets = txn
+        .put_sets(&Provenance {
+            published: Some(ci(100)),
+            owner: None,
+            sources: [("x".to_string(), Source::Writer)].into(),
+        })
+        .unwrap();
+    let set = sets.of("x").unwrap().clone();
+    let tree = objects::tree(vec![
+        file_entry(&artifacts, "a+b.deb", &plus, &set),
+        file_entry(&artifacts, "a b.deb", &space, &set),
+    ])
+    .unwrap();
+    let tree = txn.put_tree(&tree).unwrap();
+    txn.commit(
+        &tree,
+        Retention::Expires(vk_peer::now_secs() + 60),
+        None,
+        false,
+        0,
+    )
+    .unwrap();
+    let get = |path: &str| {
+        http.get(format!("{url}/artifacts/dir/space/{path}"))
+            .bearer_auth(&job)
+            .send()
+    };
+    for (path, want) in [
+        ("a+b.deb", &b"plus "[..]),
+        ("a%2Bb.deb", b"plus "),
+        ("a%20b.deb", b"space"),
+    ] {
+        let r = get(path).await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.bytes().await.unwrap().as_ref(), want, "{path}");
+    }
+    for bad in ["a%zzb.deb", "a%2", "%ff"] {
+        assert_eq!(get(bad).await.unwrap().status(), 400, "{bad}");
+    }
+
+    // `release:iso/qa/` is granted; `qa/escape` leads out of it, `qa/latest` within it.
+    let top = Directory::Publish {
+        root: "release".into(),
+        top: "iso".into(),
+    };
+    publish_tree(
+        &artifacts,
+        &top,
+        &["qa/a.iso", "secret/b.iso"],
+        &plus,
+        &[
+            ("qa/escape", "../secret/b.iso"),
+            ("qa/latest", "a.iso"),
+            ("qa/up", ".."),
+        ],
+    );
+    let granted = token(
+        &signer,
+        Some(ci(100)),
+        vec![DirGrant {
+            dir: "release:iso/qa/".into(),
+            owned: None,
+            via: None,
+            trust: Vec::new(),
+        }],
+    );
+    for (path, status) in [
+        ("qa/a.iso", 200),
+        ("qa/latest", 200),
+        ("qa/", 200),
+        ("qa/escape", 403),
+        ("qa/up", 403),
+        ("qa/up/secret/b.iso", 403),
+        ("qa/../secret/b.iso", 403),
+        ("secret/b.iso", 403),
+        // A malformed name is 400, granted or not.
+        ("qa/a%01.iso", 400),
+        ("secret/b%01.iso", 400),
+        ("qa//a.iso", 400),
+    ] {
+        let r = http
+            .get(format!("{url}/artifacts/dir/release:iso/{path}"))
+            .bearer_auth(&granted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "{path}");
+    }
+    let r = http
+        .get(format!("{url}/artifacts/dir/release:i%01so/qa/a.iso"))
+        .bearer_auth(&granted)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+}
+
+/// Concurrent uploads never take the store past its cap; a chunk it holds already is taken
+/// at the cap, since it adds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_share_the_cap() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("cap");
+    let cap = 64 * 1024;
+    let (state, signer, artifacts) = state_with(&dir, vk_registry::auth::Auth::None, cap);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    // Incompressible chunks of 6000 bytes, each reserving three blocks: sixteen at once do
+    // not fit 64 KiB.
+    let noise = |seed: u64| -> Vec<u8> {
+        let mut x = seed;
+        (0..6000)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect()
+    };
+    let chunks: Vec<Vec<u8>> = (1..=16).map(noise).collect();
+    let puts = chunks.iter().map(|c| {
+        let d = format!("sha256:{}", sha256(c));
+        http.put(format!("{url}/artifacts/chunks/{d}"))
+            .bearer_auth(&job)
+            .body(c.clone())
+            .send()
+    });
+    let statuses: Vec<u16> = futures::future::join_all(puts)
+        .await
+        .into_iter()
+        .map(|r| r.unwrap().status().as_u16())
+        .collect();
+    assert!(
+        statuses.iter().all(|s| matches!(s, 201 | 507)),
+        "{statuses:?}"
+    );
+    assert!(
+        statuses.contains(&201) && statuses.contains(&507),
+        "{statuses:?}"
+    );
+    let on_disk: u64 = ["blobs/sha256", "blobs/zstd"]
+        .iter()
+        .flat_map(|sub| std::fs::read_dir(artifacts.root().join(sub)).unwrap())
+        .map(|e| {
+            use std::os::unix::fs::MetadataExt;
+            e.unwrap().metadata().unwrap().blocks() * 512
+        })
+        .sum();
+    assert!(on_disk <= cap, "{on_disk}");
+    assert_eq!(artifacts.used(), on_disk);
+    // Full: a new chunk is refused, one stored already taken, for another pipeline too.
+    let full = token(&signer, Some(ci(101)), Vec::new());
+    let stored = chunks
+        .iter()
+        .zip(&statuses)
+        .find(|(_, s)| **s == 201)
+        .unwrap()
+        .0;
+    let refused = noise(99);
+    let mut pending = Vec::new();
+    while artifacts.used() + 3 * 4096 <= cap {
+        pending.push(noise(1000 + pending.len() as u64));
+        let c = pending.last().unwrap();
+        let r = http
+            .put(format!("{url}/artifacts/chunks/sha256:{}", sha256(c)))
+            .bearer_auth(&job)
+            .body(c.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+    }
+    for (c, status) in [(&refused, 507), (stored, 201)] {
+        let r = http
+            .put(format!("{url}/artifacts/chunks/sha256:{}", sha256(c)))
+            .bearer_auth(&full)
+            .body(c.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status);
+    }
+}
+
+fn age(path: &std::path::Path, by: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - by)
+        .unwrap();
+}
+
+/// A probe that finds a chunk staged restarts its grace: gc leaves it, and takes one idle as
+/// long that no probe asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_probe_restarts_a_chunk_s_grace() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("grace");
+    let (state, signer, artifacts) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    let (asked, idle): (&[u8], &[u8]) = (b"a chunk probed for", b"a chunk left alone");
+    let digests: Vec<String> = [asked, idle]
+        .iter()
+        .map(|c| format!("sha256:{}", sha256(c)))
+        .collect();
+    for (c, d) in [asked, idle].iter().zip(&digests) {
+        http.put(format!("{url}/artifacts/chunks/{d}"))
+            .bearer_auth(&job)
+            .body(c.to_vec())
+            .send()
+            .await
+            .unwrap();
+    }
+    for d in &digests {
+        let hex = d.strip_prefix("sha256:").unwrap();
+        age(
+            &artifacts.store().find_blob(hex).unwrap().0,
+            Duration::from_secs(3 * 86_400),
+        );
+    }
+    let r = http
+        .post(format!("{url}/artifacts/chunks"))
+        .bearer_auth(&job)
+        .json(&serde_json::json!({ "chunks": [digests[0]] }))
+        .send()
+        .await
+        .unwrap();
+    let present: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(present["present"], serde_json::json!([true]));
+    let day = Duration::from_secs(86_400);
+    artifacts.gc(day, day, false).unwrap();
+    let hex = |d: &String| d.strip_prefix("sha256:").unwrap().to_string();
+    assert!(artifacts.store().find_blob(&hex(&digests[0])).is_some());
+    assert!(artifacts.store().find_blob(&hex(&digests[1])).is_none());
+}
+
+/// While the registry hands over, uploads are refused as retryable and reads go on; taken
+/// back, uploads go on too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uploads_wait_out_a_hand_over() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("handover");
+    let (state, signer, artifacts) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    let file = upload(&http, &url, &job, &[b"before the hand-over".as_slice()]).await;
+    publish(&artifacts, &space_dir(100), "f", &file);
+    assert!(artifacts.stop_writes(Duration::from_secs(5)));
+    let chunk = b"during the hand-over";
+    let d = format!("sha256:{}", sha256(chunk));
+    let put = || {
+        http.put(format!("{url}/artifacts/chunks/{d}"))
+            .bearer_auth(&job)
+            .body(chunk.to_vec())
+            .send()
+    };
+    let r = put().await.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "1");
+    assert_eq!(r.headers()["connection"], "close");
+    let r = http
+        .post(format!("{url}/artifacts/file"))
+        .bearer_auth(&job)
+        .json(&serde_json::json!({ "chunks": [format!("sha256:{}", sha256(b"before the hand-over"))] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 503);
+    let r = http
+        .get(format!("{url}/artifacts/dir/space/f"))
+        .bearer_auth(&job)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"before the hand-over");
+    artifacts.resume_writes();
+    assert_eq!(put().await.unwrap().status(), 201);
+}

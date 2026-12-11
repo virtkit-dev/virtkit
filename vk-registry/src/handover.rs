@@ -64,6 +64,13 @@ const FORMAT: u32 = 1;
 /// failure records of at most 4 KiB, escaped, plus its leases and the logins under way, fits.
 const MAX_CARRIED: u64 = 256 << 20;
 
+/// How long the artifact writes under way have to end before a hand-over gives up. Each is
+/// at most a chunk or a directory change, or a file's completion, which stops between chunks.
+#[cfg(not(test))]
+const ARTIFACT_WRITES_DRAIN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const ARTIFACT_WRITES_DRAIN: Duration = Duration::from_secs(2);
+
 /// How long the requests open have to end before the registry executes its release.
 pub const GRACE: Duration = Duration::from_secs(5);
 
@@ -404,11 +411,26 @@ pub struct Handed {
 /// under way, the accounts db. The hub link is the caller's. On failure everything is taken
 /// back. Blocking: the accounts db's last write is synced.
 pub fn hand_over(state: &ServerState) -> Result<Handed> {
-    let (at, at_ms) = (std::time::Instant::now(), unix_ms());
     state.handover.gate.close();
+    // Drain artifact writes before the release accepts retries. Otherwise both processes
+    // could reserve against the same free space.
+    if let Some(a) = state.store.artifacts()
+        && !a.stop_writes(ARTIFACT_WRITES_DRAIN)
+    {
+        a.resume_writes();
+        state.handover.gate.open();
+        bail!(
+            "artifact writes under way did not end within {}s",
+            ARTIFACT_WRITES_DRAIN.as_secs()
+        );
+    }
+    // Timestamp the lock table and logins after the wait so it counts only once
+    // against their remaining lifetimes.
+    let (at, at_ms) = (std::time::Instant::now(), unix_ms());
     let locks = match state.locks.hand_over() {
         Ok(locks) => locks,
         Err(e) => {
+            resume_artifact_writes(state);
             state.handover.gate.open();
             return Err(e);
         }
@@ -428,6 +450,7 @@ pub fn hand_over(state: &ServerState) -> Result<Handed> {
         if let Err(e) = db.hand_over() {
             restore_logins(state, logins, at.elapsed());
             state.locks.take_back();
+            resume_artifact_writes(state);
             state.handover.gate.open();
             return Err(e.context("closing the accounts db for the release"));
         }
@@ -477,7 +500,15 @@ fn take_back(state: &ServerState, logins: Vec<Login>, at: std::time::Instant) {
     }
     restore_logins(state, logins, at.elapsed());
     state.locks.take_back();
+    resume_artifact_writes(state);
     state.handover.gate.open();
+}
+
+/// Take artifact writes again, after a hand-over that did not happen.
+fn resume_artifact_writes(state: &ServerState) {
+    if let Some(a) = state.store.artifacts() {
+        a.resume_writes();
+    }
 }
 
 /// [`take_back`] what was `handed`, off the runtime.
@@ -950,6 +981,82 @@ mod tests {
         let e =
             wait_prepared(&std::fs::File::from(ready_r), Duration::from_millis(50)).unwrap_err();
         assert!(format!("{e:#}").contains("within"), "{e:#}");
+    }
+
+    /// Hand-over refuses new writes, waits for active writes and fails on timeout.
+    /// A failed or reversed hand-over reopens the store for writes.
+    #[test]
+    fn a_hand_over_ends_the_artifact_writes() {
+        let dir = crate::testtmp::root().join("handover-artifacts");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::Store::new(dir.join("store")).unwrap();
+        let spec = crate::artifacts::ArtifactsSpec {
+            root: dir.join("artifacts"),
+            cap: 1 << 20,
+        };
+        let artifacts =
+            Arc::new(crate::artifacts::Artifacts::open(&spec, &dir.join("store")).unwrap());
+        store.bind_artifacts(Arc::clone(&artifacts)).unwrap();
+        let state = ServerState {
+            store: Arc::new(store),
+            upstreams: vec![],
+            locks: lock::LockManager::new(),
+            auth: Authenticator::Shared(crate::auth::Auth::None),
+            tls: None,
+            s3: false,
+            tokens: Default::default(),
+            handover: Default::default(),
+        };
+        let space = crate::artifacts::dirs::Directory::Space {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            pipeline: 1,
+        };
+        // One that outlasts the wait: the hand-over fails, and writes go on.
+        let txn = artifacts.begin(&space).unwrap();
+        let Err(e) = hand_over(&state) else {
+            panic!("not refused")
+        };
+        assert!(format!("{e:#}").contains("artifact writes"), "{e:#}");
+        drop(txn);
+        drop(artifacts.begin(&space).unwrap());
+        // One that ends within it. What is handed over is timed after the wait: the leases and
+        // logins snapshotted then lose that wait once, not again when restored.
+        let txn = artifacts.begin(&space).unwrap();
+        let other = crate::artifacts::dirs::Directory::Space {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            pipeline: 2,
+        };
+        let returned = std::sync::atomic::AtomicBool::new(false);
+        let (handed, ended) = std::thread::scope(|s| {
+            let ending = s.spawn(|| {
+                // End the write as soon as hand-over starts refusing new ones.
+                // Polling avoids guessing when the wait starts.
+                while !returned.load(std::sync::atomic::Ordering::SeqCst)
+                    && artifacts.begin(&other).is_ok()
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let ended = (std::time::Instant::now(), unix_ms());
+                drop(txn);
+                ended
+            });
+            let handed = hand_over(&state);
+            returned.store(true, std::sync::atomic::Ordering::SeqCst);
+            (handed.unwrap(), ending.join().unwrap())
+        });
+        assert!(handed.at >= ended.0);
+        assert!(read_carried(&handed.file).unwrap().at_ms >= ended.1);
+        let Err(e) = artifacts.begin(&space) else {
+            panic!("not refused")
+        };
+        assert_eq!(
+            crate::artifacts::WriteRefused::of(&e),
+            Some(crate::artifacts::WriteRefused::HandingOver)
+        );
+        take_back(&state, handed.logins, handed.at);
+        drop(artifacts.begin(&space).unwrap());
     }
 
     #[test]

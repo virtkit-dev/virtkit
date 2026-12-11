@@ -167,6 +167,17 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Create the empty file `path`, whose directory exists, unless it is there already, and
+/// make it durable either way.
+pub(crate) fn create(path: &Path) -> Result<()> {
+    match std::fs::File::create_new(path) {
+        Ok(_) => log::event(Event::Renamed(path.to_path_buf()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+    sync_existing(path)
+}
+
 /// Make sure the file at `path`, which some earlier write may have published without syncing
 /// before a crash, is durable now: its bytes, and its name in its directory.
 pub(crate) fn sync_existing(path: &Path) -> Result<()> {
