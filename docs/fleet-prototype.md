@@ -2055,11 +2055,12 @@ how many are covered. The dashboard compares committed memory with its budget on
 budget was known. Hover over or focus a chart title to read its note. In every dashboard view,
 hover, tap or focus a chart to see its legend below it. Select *Legends* in the toolbar to keep
 all legends visible. The browser remembers your choice. The legend shows the latest values by
-default. Hover, tap or drag sideways across the plot to mark the nearest point with a vertical
-line and see its time, values and, on some charts, details such as the number of waits. With
-the chart focused, Left and Right step through the points, starting at the latest if none is
-selected. *Home* selects the first point, *End* selects the latest, and *Escape* restores the
-default legend.
+default. Each series with measurements also shows their mean, highest peak or lowest low
+over the displayed range. Capacity and limit lines omit this statistic. Hover, tap or drag
+sideways across the plot to mark the nearest point with a vertical line and see its time,
+values and, on some charts, details such as the number of waits. With the chart focused,
+Left and Right step through the points, starting at the latest if none is selected. *Home*
+selects the first point, *End* selects the latest, and *Escape* restores the default legend.
 The CPU chart distinguishes online CPUs from those of nodes able to take
 placed jobs. Just after each minute ends the hub records each enrolled node's pools, CPUs and
 whether it could take placed jobs, a silent node's too, and a pool counts a node only for the
@@ -2138,7 +2139,8 @@ polls. Failures and refusals are stacked counts per interval. *Diagnostics* show
 p95 placement pass durations and the longest history writer delay, with dropped minutes when
 any are missing. Host charts match the hub's *Usage* tab. A p95 within the histogram bounds uses its bucket's
 upper bound. On overflow, the latency tile shows `>` and the charts mark the last finite
-bound with a caret. The legend shows `>` when its displayed point overflows.
+bound with a caret. The legend prefixes an overflowing point with `>` and also prefixes
+the series mean with `>` if any point overflows.
 Without usage history, only the tiles and the last hour's host charts are available.
 
 *Job wait* counts jobs placed or timed out in the selected range and shows any timeouts.

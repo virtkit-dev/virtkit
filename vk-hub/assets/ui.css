@@ -746,6 +746,8 @@ ul.legend i.ref { border-top: 2px dashed var(--cref); }
 ul.legend i.ref2 { border-top-style: dotted; }
 ul.legend li.at { color: var(--muted); }
 ul.legend b { flex: none; margin-left: 0.4em; color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+/* Right-aligned, so the selected value's width does not move it. */
+ul.legend small.over { flex: none; margin-left: auto; padding-left: var(--s2); font-size: 1em; font-variant-numeric: tabular-nums; }
 /* A point's details may run longer than its chart is wide. */
 ul.legend li.detail { display: block; white-space: normal; }
 /* Reserve one line so selecting a point keeps the chart height stable. */

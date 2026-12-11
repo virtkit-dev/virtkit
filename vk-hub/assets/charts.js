@@ -11,6 +11,7 @@
 // spacing in SVG units. Clamp each position to the two plot edges in `data-within`.
 // Listed points carry offsets in seconds from the first (`data-at`) and SVG positions
 // (`data-x`). Each series' `data-v` holds `|`-separated values, empty where unmeasured.
+// An optional `small.over` shows the range mean, maximum or minimum as the selection changes.
 // An optional `li.detail` row's `data-d` holds what each point adds, in the same way. Its
 // text replaces the plot's own hover titles, which would repeat the legend.
 //
@@ -223,7 +224,9 @@
       var b = li.querySelector("b");
       if (b === null) {
         b = document.createElement("b");
-        li.append(" ", b);
+        var over = li.querySelector("small.over");
+        li.insertBefore(document.createTextNode(" "), over);
+        li.insertBefore(b, over);
       }
       b.textContent = s.items[j].values[i] || "–";
     }

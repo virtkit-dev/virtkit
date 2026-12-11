@@ -988,6 +988,7 @@ pub(super) struct Line {
     label: &'static str,
     /// Its classes in `ui.css`: a series colour `s1`…`s7`, or `warn` or `bad` for a problem;
     /// `peak` for an extreme, drawn dotted; `ref` for a capacity or limit, drawn dashed grey.
+    /// By default, `peak` shows the highest point and `ref` omits the range statistic.
     class: &'static str,
     values: Vec<Option<f64>>,
     /// Whether each value is only a bound the true one lies above.
@@ -995,6 +996,33 @@ pub(super) struct Line {
     /// Whether a line runs to each value from the one before, where it differs from the
     /// chart's plot.
     joins: Option<Vec<bool>>,
+    /// What the legend gives for the whole range.
+    over: Over,
+}
+
+/// A line's figure over the whole range shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Over {
+    /// The mean of its points, for a series of values.
+    Mean,
+    /// Its highest point, for a series of peaks.
+    Max,
+    /// Its lowest point, for a series of lows.
+    Min,
+    /// None, for a capacity or limit.
+    Nothing,
+}
+
+impl Over {
+    /// Legend label and tooltip.
+    fn name(self) -> (&'static str, &'static str) {
+        match self {
+            Over::Mean => ("mean", "Mean of the points shown"),
+            Over::Max => ("max", "Highest point shown"),
+            Over::Min => ("min", "Lowest point shown"),
+            Over::Nothing => ("", ""),
+        }
+    }
 }
 
 impl Line {
@@ -1023,13 +1051,77 @@ impl Line {
                 None => (None, false),
             })
             .unzip();
+        let has = |c: &str| class.split_whitespace().any(|k| k == c);
+        let over = if has("ref") {
+            Over::Nothing
+        } else if has("peak") {
+            Over::Max
+        } else {
+            Over::Mean
+        };
         Line {
             label,
             class,
             values,
             above,
             joins: None,
+            over,
         }
+    }
+
+    /// For a series of lows: the legend gives its lowest point over the range.
+    pub(super) fn lowest(self) -> Line {
+        Line {
+            over: Over::Min,
+            ..self
+        }
+    }
+
+    /// For a series of highs not drawn as peaks: the legend gives its highest point.
+    pub(super) fn highest(self) -> Line {
+        Line {
+            over: Over::Max,
+            ..self
+        }
+    }
+
+    /// The legend's figure over the range: which, its value, and whether that value is only
+    /// a lower bound.
+    fn over(&self) -> Option<(Over, f64, bool)> {
+        let mut points = (self.values.iter().zip(&self.above))
+            .filter_map(|(v, &a)| Some((v.as_ref().copied()?, a)))
+            .peekable();
+        points.peek()?;
+        let (v, above) = match self.over {
+            Over::Nothing => return None,
+            Over::Mean => {
+                let (n, sum, above) = points.fold((0u32, 0.0, false), |(n, sum, above), (v, a)| {
+                    (n + 1, sum + v, above || a)
+                });
+                (sum / f64::from(n), above)
+            }
+            // The highest value is a bound if any point that high is one.
+            Over::Max => points.fold((f64::NEG_INFINITY, false), |(max, above), (v, a)| {
+                if v > max {
+                    (v, a)
+                } else if v == max {
+                    (max, above || a)
+                } else {
+                    (max, above)
+                }
+            }),
+            // The lowest value is a bound only if every point that low is one.
+            Over::Min => points.fold((f64::INFINITY, true), |(min, above), (v, a)| {
+                if v < min {
+                    (v, a)
+                } else if v == min {
+                    (min, above && a)
+                } else {
+                    (min, above)
+                }
+            }),
+        };
+        Some((self.over, v, above))
     }
 
     /// The line joined from point to point as `plot` joins them: for a measurement taken
@@ -1577,19 +1669,19 @@ impl Plot {
         }
         // Announce the time and all series values together on keyboard selection only.
         h.raw("\" aria-live=\"off\" aria-atomic=\"true\">");
-        let text = |line: &Line, i: usize| {
-            let v = line.values.get(i).copied().flatten()?;
-            let above = match line.above.get(i) {
-                Some(true) => "> ",
-                _ => "",
-            };
+        // `> ` marks a lower bound.
+        let formatted = |v: f64, above: bool| {
             let text = match unit {
                 Unit::Seconds => duration_text(v),
                 Unit::Count => count_text(v),
                 Unit::Percent => percent_text(v),
                 _ => value_text(v / per, name),
             };
-            Some(format!("{above}{text}"))
+            format!("{}{text}", if above { "> " } else { "" })
+        };
+        let text = |line: &Line, i: usize| {
+            let v = line.values.get(i).copied().flatten()?;
+            Some(formatted(v, line.above.get(i) == Some(&true)))
         };
         let shown = |line: &Line| text(line, self.latest?);
         // Reserve the heading row even when no series has a latest value.
@@ -1617,6 +1709,16 @@ impl Plot {
                 .raw("</span>");
             if let Some(text) = shown(line) {
                 h.raw(" <b>").text(text).raw("</b>");
+            }
+            if let Some((over, v, above)) = line.over() {
+                let (what, title) = over.name();
+                h.raw("<small class=\"over\" title=\"")
+                    .text(title)
+                    .raw("\">")
+                    .text(what)
+                    .raw(" ")
+                    .text(formatted(v, above))
+                    .raw("</small>");
             }
             h.raw("</li>");
         }
@@ -2030,14 +2132,43 @@ mod tests {
             "<ul class=\"legend\" data-t0=\"600\" data-step=\"60\" data-at=\"0 60\" \
              data-x=\"46.0 592.0\" data-latest=\"1\" aria-live=\"off\" aria-atomic=\"true\">",
             "<li data-v=\"1|&gt; 2\">",
-            "Queued</span> <b>&gt; 2</b></li>",
+            "Queued</span> <b>&gt; 2</b><small class=\"over\" \
+             title=\"Mean of the points shown\">mean &gt; 1.5</small></li>",
             "<li data-v=\"3|\">",
-            "Lost</span></li>",
+            "Lost</span><small class=\"over\" title=\"Mean of the points shown\">mean 3</small>\
+             </li>",
             "<line class=\"cursor\"",
         ] {
             assert!(text.contains(want), "{want}: {text}");
         }
         assert!(!text.contains("li class=\"detail"), "{text}");
+    }
+
+    /// A series of peaks gives its highest point over the range, one of lows its lowest, and a
+    /// capacity nothing.
+    #[test]
+    fn each_series_gives_its_own_figure_over_the_range() {
+        let values = [Some(4.0), None, Some(1.0), Some(7.0)];
+        let line = |class| Line::from("x", class, &values, |v| *v);
+        assert_eq!(line("s1").over(), Some((Over::Mean, 4.0, false)));
+        assert_eq!(line("s1 peak").over(), Some((Over::Max, 7.0, false)));
+        assert_eq!(line("s1").highest().over(), Some((Over::Max, 7.0, false)));
+        assert_eq!(
+            line("s1 peak").lowest().over(),
+            Some((Over::Min, 1.0, false))
+        );
+        assert_eq!(line("ref ref2").over(), None);
+        assert_eq!(Line::from("x", "s1", &[None::<f64>], |v| *v).over(), None);
+        // Any bound flags the mean. The maximum and minimum are bounds only where a bound
+        // point reaches them: an exact point tied for the minimum keeps it exact.
+        let bounded = [(7.0, false), (3.0, true), (3.0, false)];
+        let line = |class| Line::bounded("x", class, &bounded, |&p| Some(p));
+        assert_eq!(line("s1 peak").over(), Some((Over::Max, 7.0, false)));
+        let high = [(7.0, false), (7.0, true)];
+        let tied = Line::bounded("x", "s1 peak", &high, |&p| Some(p));
+        assert_eq!(tied.over(), Some((Over::Max, 7.0, true)));
+        assert_eq!(line("s1").lowest().over(), Some((Over::Min, 3.0, false)));
+        assert_eq!(line("s1").over().map(|o| o.2), Some(true));
     }
 
     /// A chart's point details ride the legend, and title the hover targets with their time.
@@ -2062,6 +2193,26 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want}: {text}");
         }
+        // A sample's time is to the second.
+        let at = |at: Times, step: u64| Plot {
+            range: Range::Day,
+            latest: None,
+            x: vec![(LEFT, false), (RIGHT, true)],
+            at,
+            step,
+        };
+        let samples = at(Times::Listed(vec![61]), 0);
+        assert_eq!(samples.when(0).as_deref(), Some("1970-01-01 00:01:01 UTC"));
+        // A grid's point `i` starts `i` steps after its first.
+        let grid = at(
+            Times::Every {
+                first: 600,
+                x0: LEFT,
+                dx: 1.0,
+            },
+            300,
+        );
+        assert_eq!(grid.when(1).as_deref(), Some("1970-01-01 00:15–00:20 UTC"));
         // An interval across midnight names the day it ends on.
         let plot = Plot {
             at: Times::Listed(vec![86_400 - 3600, 86_400 + 3600]),

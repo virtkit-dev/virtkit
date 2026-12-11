@@ -613,7 +613,8 @@ fn store(h: &mut Html, v: &View, i: usize) {
                 }),
                 Line::from("Lowest free", "s1 peak", &points, |b| {
                     free(b).map(|s| s.least_free as f64)
-                }),
+                })
+                .lowest(),
                 Line::from("Filesystem capacity", "ref", &points, |b| {
                     let s = storage(b)?;
                     (s.size.ms > 0).then(|| ratio(s.size.sum, s.size.ms) * mib)

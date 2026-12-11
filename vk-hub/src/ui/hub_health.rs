@@ -489,7 +489,8 @@ fn charts(h: &mut Html, v: &View) {
             Line::from("Lowest free", "s1 peak", &points, |b| {
                 let hl = health(b)?;
                 (hl.free.ms > 0).then_some(hl.least_free as f64)
-            }),
+            })
+            .lowest(),
             Line::from("Filesystem capacity", "ref", &points, |b| {
                 mean(health(b)?.size).map(|m| m * mib)
             }),
@@ -548,6 +549,7 @@ fn charts(h: &mut Html, v: &View) {
                 let hl = health(b)?;
                 Some(f64::from(hl.most_permits[i]))
             })
+            .highest()
         })
         .collect();
     let note = latest.map(|l| {

@@ -11,6 +11,11 @@ All notable changes to virtkit will be documented in this file.
 - **Relative `x-virtkit.kernel` paths now resolve from the compose file's directory**, like
   host volume paths. Previously they resolved from vk's working directory.
 
+### Added
+
+- **Hub chart legends show the mean, highest peak or lowest low over the displayed range.**
+  Reference lines and series without measurements omit this statistic.
+
 ### Fixed
 
 - **Dashboard chart legends open below the plot.** Selecting a point shows its details
