@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Hub charts keep the selected point when live updates also refresh navigation counts.**
+  In 0.131.1, the legend still reset to the latest values on these updates.
+
 ## [0.131.1] - 2026-12-11
 
 ### Fixed

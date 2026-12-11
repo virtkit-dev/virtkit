@@ -334,44 +334,52 @@
       restore();
     }
   });
-  // Live updates replace the figures. Save both chart IDs and the selected timestamp
-  // before the swap so focus and selection can be restored independently.
+  // Focus and selection can be on different charts. Save both figures and the selected
+  // timestamp before a live update replaces them so each can be restored independently.
   var kept = null;
 
   function keep() {
     var active = document.activeElement;
     var focused = active instanceof Element && active.matches("figure.chart[id]") ? active : null;
-    var at = null;
+    var selected = null;
     if (shown !== null && shown.i >= 0 && shown.cursor.classList.contains("on")) {
-      at = shown.points.ats[shown.i];
+      selected = shown;
     }
-    kept = {
-      focus: focused === null ? null : focused.id,
-      chart: at === null ? null : shown.figure.id,
-      at: at,
-    };
+    kept =
+      focused === null && selected === null
+        ? null
+        : {
+            focused: focused,
+            selected: selected === null ? null : selected.figure,
+            at: selected === null ? null : selected.points.ats[selected.i],
+          };
   }
 
+  // htmx swaps navigation counts out of band before replacing the charts.
+  // Wait until all saved figures have left the document.
   function reselect() {
-    var k = kept;
-    kept = null;
     if (shown !== null && !shown.figure.isConnected) {
       shown = null;
     }
-    if (k === null) {
+    var k = kept;
+    if (k === null || (k.focused !== null && k.focused.isConnected)) {
       return;
     }
-    if (k.focus !== null) {
-      var figure = document.getElementById(k.focus);
+    if (k.selected !== null && k.selected.isConnected) {
+      return;
+    }
+    kept = null;
+    if (k.focused !== null) {
+      var figure = document.getElementById(k.focused.id);
       var active = document.activeElement;
       if (figure !== null && figure !== active && (active === null || active === document.body)) {
         figure.focus({ preventScroll: true });
       }
     }
-    if (k.chart === null || shown !== null) {
+    if (k.selected === null || shown !== null) {
       return;
     }
-    var chart = document.getElementById(k.chart);
+    var chart = document.getElementById(k.selected.id);
     var s = chart === null ? null : select(chart);
     if (s === null) {
       return;
