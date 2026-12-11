@@ -87,6 +87,10 @@ pub struct Unit {
     /// the service image or the image `from` names (its default, or the file `path` names) +
     /// that release's modules from the same image; `Path` = an explicit kernel file.
     pub kernel: crate::fullvm::KernelSource,
+    /// `x-virtkit.kernel_args` entries split on whitespace and validated by
+    /// [`crate::fullvm::kernel_args`]. They follow vk's arguments for both primary and
+    /// sibling VMs. An empty list adds none.
+    pub kernel_args: Vec<String>,
     /// This unit's guest vCPU count (compose `x-virtkit.cpus`), applied identically
     /// primary or sibling; `None` = the consumer's default.
     pub cpus: Option<u32>,
@@ -1318,37 +1322,52 @@ fn map_service(
     };
     // The per-service axes (compose `x-virtkit`): absent key/subkey = the defaults,
     // so an unmarked service keeps today's agent-as-PID1 pinned-kernel 2-vCPU/1G boot.
-    let (init, kernel, cpus, mem, reclaim, dax, nested, nics, persist_root, tap, handoff, root) =
-        match svc.x_virtkit {
-            Some(x) => (
-                x.init()?,
-                x.kernel(base)?,
-                x.cpus()?,
-                x.mem()?,
-                x.reclaim()?,
-                x.dax()?,
-                x.nested()?,
-                x.nics()?,
-                x.persist_root()?,
-                x.tap()?,
-                x.handoff()?,
-                x.root()?,
-            ),
-            None => (
-                crate::fullvm::InitSource::Default,
-                crate::fullvm::KernelSource::Default,
-                None,
-                None,
-                None,
-                None,
-                false,
-                1,
-                false,
-                None,
-                vk_core::runcfg::Handoff::default(),
-                crate::fullvm::RootMode::Rw,
-            ),
-        };
+    let (
+        init,
+        kernel,
+        kernel_args,
+        cpus,
+        mem,
+        reclaim,
+        dax,
+        nested,
+        nics,
+        persist_root,
+        tap,
+        handoff,
+        root,
+    ) = match svc.x_virtkit {
+        Some(x) => (
+            x.init()?,
+            x.kernel(base)?,
+            x.kernel_args()?,
+            x.cpus()?,
+            x.mem()?,
+            x.reclaim()?,
+            x.dax()?,
+            x.nested()?,
+            x.nics()?,
+            x.persist_root()?,
+            x.tap()?,
+            x.handoff()?,
+            x.root()?,
+        ),
+        None => (
+            crate::fullvm::InitSource::Default,
+            crate::fullvm::KernelSource::Default,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            1,
+            false,
+            None,
+            vk_core::runcfg::Handoff::default(),
+            crate::fullvm::RootMode::Rw,
+        ),
+    };
     // Only the image's own init is handed these: an entrypoint is PID 1's argv itself, and
     // the agent never execs an init. Refused rather than ignored, like every other x-virtkit
     // key the boot cannot honor.
@@ -1385,6 +1404,7 @@ fn map_service(
                     kernel != crate::fullvm::KernelSource::Default,
                     "x-virtkit.kernel",
                 ),
+                (!kernel_args.is_empty(), "x-virtkit.kernel_args"),
                 (reclaim.is_some(), "x-virtkit.reclaim"),
                 (dax.is_some(), "x-virtkit.dax"),
                 (nested, "x-virtkit.nested"),
@@ -1442,6 +1462,7 @@ fn map_service(
         profiles: svc.profiles,
         init,
         kernel,
+        kernel_args,
         cpus,
         mem,
         reclaim,
@@ -2438,13 +2459,13 @@ struct ComposeService {
 }
 
 /// Per-service `x-virtkit` settings. The init string selects a [`crate::fullvm::InitSource`].
-/// The kernel string or `{from, path}` map selects a [`crate::fullvm::KernelSource`].
-/// `cpus` and `mem` size the guest. `reclaim` trims idle page cache, `dax` sizes the shares'
-/// DAX window, `nested` enables nested virtualization, `nics` sets the NIC count, and `tap`
-/// attaches eth0 to a host tap. `persist_root` keeps the root across starts. With `init: image`,
-/// the guest runs `prepare`, applies the `root` mount mode, then executes `init_argv` as PID 1.
-/// Missing settings default to
-/// `Default`/unset/off/rw.
+/// The kernel string or `{from, path}` map selects a [`crate::fullvm::KernelSource`], and
+/// `kernel_args` adds guest kernel arguments. `cpus` and `mem` size the guest. `reclaim` trims
+/// idle page cache, `dax` sizes the shares' DAX window, `nested` enables nested
+/// virtualization, `nics` sets the NIC count, and `tap` attaches eth0 to a host tap.
+/// `persist_root` keeps the root across starts. With `init: image`, the guest runs `prepare`,
+/// applies the `root` mount mode, then executes `init_argv` (default `/sbin/init`) as PID 1.
+/// Missing settings default to `Default`/unset/off/rw, and to one NIC.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct XVirtkit {
@@ -2452,6 +2473,8 @@ struct XVirtkit {
     init: Option<String>,
     #[serde(default)]
     kernel: Option<XKernel>,
+    #[serde(default)]
+    kernel_args: Option<Vec<String>>,
     /// scalar, not u32: a `${VAR}` reference interpolates into a YAML string
     #[serde(default)]
     cpus: Option<Scalar>,
@@ -2568,6 +2591,20 @@ impl XVirtkit {
             init: argv(&self.init_argv, "init_argv")?,
             prepare: argv(&self.prepare, "prepare")?,
         })
+    }
+
+    /// `kernel_args: [<arg>…]` → extra guest kernel arguments (absent = none). Each entry may
+    /// hold several, whitespace-separated; one blank after interpolation (`"${KARGS:-}"`) adds
+    /// none.
+    fn kernel_args(&self) -> Result<Vec<String>> {
+        let entries: Vec<String> = self
+            .kernel_args
+            .iter()
+            .flatten()
+            .filter(|e| !e.trim().is_empty())
+            .cloned()
+            .collect();
+        crate::fullvm::kernel_args(&entries).context("x-virtkit.kernel_args")
     }
 
     /// `root: rw|ro` → [`crate::fullvm::RootMode`] (absent = rw).
@@ -3215,6 +3252,10 @@ mod tests {
             ("user", "    user: admin\n"),
             ("x-virtkit.init", "    x-virtkit:\n      init: image\n"),
             ("x-virtkit.kernel", "    x-virtkit:\n      kernel: image\n"),
+            (
+                "x-virtkit.kernel_args",
+                "    x-virtkit:\n      kernel_args: [quiet]\n",
+            ),
             ("x-virtkit.reclaim", "    x-virtkit:\n      reclaim: auto\n"),
             ("x-virtkit.dax", "    x-virtkit:\n      dax: off\n"),
             ("x-virtkit.nested", "    x-virtkit:\n      nested: true\n"),
@@ -4620,6 +4661,55 @@ mod tests {
             };
             let err = format!("{err:#}");
             assert!(err.contains(want), "{yaml}: {err}");
+        }
+    }
+
+    #[test]
+    fn x_virtkit_kernel_args_are_split_checked_and_interpolated() {
+        assert!(
+            one("services:\n  s:\n    image: x\n")
+                .kernel_args
+                .is_empty()
+        );
+        let u = one("services:\n  s:\n    image: x\n    x-virtkit: \
+             { kernel_args: [vsyscall=xonly, \"mitigations=off nokaslr\"] }\n");
+        assert_eq!(
+            u.kernel_args,
+            ["vsyscall=xonly", "mitigations=off", "nokaslr"]
+        );
+        let units = super::parse(
+            "services:\n  s:\n    image: x\n    x-virtkit: { kernel_args: [\"${A}\"] }\n",
+            Path::new("/base"),
+            &|name| (name == "A").then(|| "vsyscall=xonly".to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(units[0].kernel_args, ["vsyscall=xonly"]);
+        // An entry left blank by its variable adds nothing.
+        let units = super::parse(
+            "services:\n  s:\n    image: x\n    x-virtkit: { kernel_args: [\"${K:-}\", \" \", quiet] }\n",
+            Path::new("/base"),
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(units[0].kernel_args, ["quiet"]);
+        for (list, want) in [
+            (
+                "[init=/bin/sh]",
+                "x-virtkit.kernel_args: `init=/bin/sh` would override vk's own kernel arguments",
+            ),
+            (
+                "[quiet, \"--\"]",
+                "x-virtkit.kernel_args: `--` would override vk's own kernel arguments",
+            ),
+            ("quiet", "invalid type"),
+        ] {
+            let yaml = format!(
+                "services:\n  s:\n    image: x\n    x-virtkit: {{ kernel_args: {list} }}\n"
+            );
+            let err = format!("{:#}", parse(&yaml, Path::new("/base")).unwrap_err());
+            assert!(err.contains(want), "{list}: {err}");
         }
     }
 

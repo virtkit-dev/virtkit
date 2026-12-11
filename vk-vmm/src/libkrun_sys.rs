@@ -69,7 +69,8 @@ fn console_cmdline(cmdline: &str, keep_serial: bool) -> String {
     if keep_serial {
         cmdline.to_string()
     } else {
-        cmdline.replace("console=ttyS0", "console=hvc0")
+        // Only vk's own, which leads the line: a user's argument may hold the same text.
+        cmdline.replacen("console=ttyS0", "console=hvc0", 1)
     }
 }
 
@@ -960,6 +961,11 @@ mod tests {
         assert_eq!(console_cmdline(cmdline, true), cmdline);
         // No console token present: unchanged either way.
         assert_eq!(console_cmdline("init=/vk-agent", false), "init=/vk-agent");
+        // Only vk's own, leading token: a user's argument holding the same text is kept.
+        assert_eq!(
+            console_cmdline("console=ttyS0 x.y=console=ttyS0", false),
+            "console=hvc0 x.y=console=ttyS0"
+        );
     }
 
     #[test]

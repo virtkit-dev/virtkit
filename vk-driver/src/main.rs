@@ -1941,8 +1941,8 @@ enum Cmd {
         ///
         /// For a root only the guest knows how to reach (LUKS, LVM): e.g.
         /// `root=/dev/mapper/vg00-lvroot`. vk takes over the root once it is mounted. Needs
-        /// a Debian initramfs-tools initrd with a merged /usr; refuses arguments that would
-        /// override vk's own (`VIRTKIT_*`, `init=`, `rdinit=`, `--`).
+        /// a Debian initramfs-tools initrd with a merged /usr. Tokens follow the --kernel-arg
+        /// rules, except that bare `ro` and `rw` and `ip=` and `nfsaddrs=` settings are allowed.
         #[arg(
             long,
             value_name = "ARGS",
@@ -1950,6 +1950,20 @@ enum Cmd {
             requires = "boot_disk"
         )]
         boot_cmdline: Option<String>,
+        /// Add an argument to the guest kernel's command line (repeatable), e.g. vsyscall=xonly
+        ///
+        /// Separate arguments with whitespace. On any Linux kernel, they follow vk's own arguments
+        /// and the --primary service's x-virtkit.kernel_args. Linux passes unknown dotless
+        /// names to PID 1 as arguments for bare words and as environment for `name=value`.
+        /// vk's agent ignores its arguments. Its commands may inherit its environment. Linux
+        /// panics if either list exceeds the guest kernel's limit (typically about 30 each).
+        /// vk's `VIRTKIT_*` settings count toward the environment limit.
+        /// vk reserves `--`, `VIRTKIT_*`, `init`, `rdinit`, `console`, `pci`, `psi`, `ip`,
+        /// `nfsaddrs`, `net.ifnames`, `biosdevname`, `ro` and `rw` (use --root). Tokens must
+        /// be printable ASCII without double quotes. The full command line must fit in 2047
+        /// bytes. The flag applies to the primary VM. Services use x-virtkit.kernel_args.
+        #[arg(long = "kernel-arg", value_name = "ARG", help_heading = "Guest")]
+        kernel_args: Vec<String>,
         /// keep console=ttyS0 for a BYO stock kernel (`--kernel <path>`)
         ///
         /// For a kernel whose virtio-console (hvc0) is a module, so early boot output reaches
@@ -2238,8 +2252,9 @@ enum Cmd {
         ///
         /// Per-service `x-virtkit:` sets `cpus`, `mem`, `nested`, `nics`, `init`
         /// (default|image|entrypoint), `kernel` (default|image|<path>, or
-        /// `{from: <image>, path: <file>}` for a kernel in the service image or another) and
-        /// `persist_root` (keep `/` across restarts). Volume modes:
+        /// `{from: <image>, path: <file>}` for a kernel in the service image or another),
+        /// `kernel_args` (as --kernel-arg) and `persist_root` (keep `/` across restarts).
+        /// Volume modes:
         /// `ro`, `rw`, `overlay` (writes in RAM), `overlay,persist[,size=]` (writes kept on
         /// disk) and `disk[,size=]` (a private filesystem); `ro`/`overlay` take `,immutable`
         /// for a host tree that will not change while the service runs (the guest caches it
@@ -4479,6 +4494,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         root_image,
         boot_disk,
         boot_cmdline,
+        kernel_args,
         console_serial,
         pmu,
         nested,
@@ -4646,6 +4662,11 @@ async fn cli_main(cli: Cli) -> ExitCode {
             Ok(kernel) => kernel,
             Err(e) => return fail(&e, 2),
         };
+        let kernel_args =
+            match vk_vmm::fullvm::kernel_args(kernel_args).map_err(|e| e.context("--kernel-arg")) {
+                Ok(args) => args,
+                Err(e) => return fail(&e, 2),
+            };
         // services live on the run switch's LAN: --compose implies it.
         let run_net = *net || compose.is_some();
         let egress_allow =
@@ -4742,6 +4763,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             root_image: root_image.clone(),
             boot_disk: boot_disk.clone(),
             boot_cmdline: boot_cmdline.clone(),
+            kernel_args,
             console_serial: *console_serial,
             pmu: *pmu,
             nested: *nested,

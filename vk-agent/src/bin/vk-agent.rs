@@ -231,6 +231,13 @@ enum Commands {
 }
 
 fn main() {
+    // As rdinit or the preinit initramfs's /init, the agent gets unknown dotless bare
+    // kernel arguments in argv. Enter init directly so `--kernel-arg reboot` cannot
+    // select a subcommand. Read the vsock address from the kernel command line.
+    if std::process::id() == 1 {
+        init_main(vk_agent::init::socket_from_cmdline(), None);
+        return;
+    }
     // The compose control filesystem (no --socket: it dials the manager over
     // vsock itself); handled before clap since init forks it with plain args.
     let args: Vec<String> = std::env::args().collect();
@@ -367,14 +374,6 @@ fn main() {
     ) {
         let rest: Vec<String> = std::env::args().skip(1).collect();
         std::process::exit(vk_agent::diskmount::main(&rest));
-    }
-    // PID 1: the guest was booted `init=/usr/local/bin/vk-agent` (a systemd-less
-    // image). The kernel/initramfs passes no usable argv, so bypass clap entirely
-    // and derive the vsock socket from the kernel cmdline. Equivalent to the
-    // explicit `init` subcommand below, minus the argument plumbing.
-    if std::process::id() == 1 {
-        init_main(vk_agent::init::socket_from_cmdline(), None);
-        return;
     }
     let cli_args = Cli::parse();
     if let Commands::Exec {

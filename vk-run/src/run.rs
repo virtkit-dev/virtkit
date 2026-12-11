@@ -93,6 +93,17 @@ fn effective_kernel(cli: &KernelSource, primary: Option<&KernelSource>) -> Kerne
     }
 }
 
+/// The primary's extra kernel arguments: the --primary service's `x-virtkit.kernel_args`, then
+/// `--kernel-arg`, so a flag repeating a parameter wins where the kernel takes the last one.
+fn primary_kernel_args(args: &RunArgs, primary: Option<&crate::compose::Unit>) -> Vec<String> {
+    primary
+        .into_iter()
+        .flat_map(|unit| &unit.kernel_args)
+        .chain(&args.kernel_args)
+        .cloned()
+        .collect()
+}
+
 /// The `vk run` flag that asked for `kernel`, for the messages refusing it.
 fn kernel_flag(kernel: &KernelSource) -> &'static str {
     match kernel {
@@ -277,17 +288,24 @@ fn check_boot_disk_target(disk: &Path, work: &Path) -> Result<()> {
 /// Minimum host boot timeout. The initrd timeout is 10 seconds shorter.
 const MIN_INITRD_BOOT_TIMEOUT_SECS: u64 = 30;
 
-/// Reserve the agent's settings and init selection. `--` would end the kernel
-/// arguments before vk appends its own.
+/// Apply the `--kernel-arg` token rules ([`crate::fullvm::check_kernel_token`]) with two
+/// exceptions, whose text is still checked ([`crate::fullvm::check_kernel_token_text`]).
+/// vk appends `rw` for setup, overriding an earlier bare `ro` or `rw`. A run's primary
+/// supplies no `ip=` or `nfsaddrs=` setting, and the disk's initrd may need one to reach
+/// the network, for example to unlock its root over SSH.
 fn check_boot_cmdline(extra: &str) -> Result<()> {
     if extra.split_whitespace().next().is_none() {
         bail!("--boot-cmdline is empty: it names the root the disk's initrd mounts");
     }
+    let initrd_own =
+        |t: &str| matches!(t, "ro" | "rw") || t.starts_with("ip=") || t.starts_with("nfsaddrs=");
     for t in extra.split_whitespace() {
-        let name = t.split_once('=').map_or(t, |(n, _)| n);
-        if t == "--" || name.starts_with("VIRTKIT_") || name == "rdinit" || name == "init" {
-            bail!("--boot-cmdline: `{t}` would override vk's own kernel arguments");
-        }
+        let checked = if initrd_own(t) {
+            crate::fullvm::check_kernel_token_text(t)
+        } else {
+            crate::fullvm::check_kernel_token(t)
+        };
+        checked.context("--boot-cmdline")?;
     }
     Ok(())
 }
@@ -393,6 +411,10 @@ pub struct RunArgs {
     pub boot_disk: Option<PathBuf>,
     /// `--boot-cmdline`: kernel arguments for a `--boot-disk` whose own initrd mounts the root
     pub boot_cmdline: Option<String>,
+    /// `--kernel-arg`: extra primary guest kernel arguments, already split and checked by
+    /// [`crate::fullvm::kernel_args`]. They follow a `--primary` service's own
+    /// `x-virtkit.kernel_args`.
+    pub kernel_args: Vec<String>,
     /// Keep `console=ttyS0` (don't rewrite to hvc0) for a BYO stock kernel whose
     /// virtio-console is modular (`vk run --console-serial`). See [`crate::vmm::VmSpec`].
     pub console_serial: bool,
@@ -621,6 +643,7 @@ impl Default for RunArgs {
             root_image: None,
             boot_disk: None,
             boot_cmdline: None,
+            kernel_args: Vec::new(),
             console_serial: false,
             pmu: false,
             nested: false,
@@ -794,6 +817,9 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
                 kernel_flag(&args.kernel)
             );
         }
+        if !args.kernel_args.is_empty() {
+            bail!("--kernel-arg is for a Linux kernel, not a UEFI bundle");
+        }
         work.lock()?;
         return crate::uefi::run(args, cfg, &work.path, bundle).await;
     }
@@ -854,6 +880,12 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
             bail!(
                 "{} is the primary VM's kernel, and a services-only compose run boots none",
                 kernel_flag(&args.kernel)
+            );
+        }
+        if !args.kernel_args.is_empty() {
+            bail!(
+                "--kernel-arg is for the primary VM's kernel, and a services-only compose run \
+                 boots none (give services x-virtkit.kernel_args)"
             );
         }
         compose_up(args, cfg, &state_dir, &work.path, &agent.path, &kernel.path).await
@@ -2948,6 +2980,10 @@ async fn build_and_boot(
     if !socket_specs.is_empty() {
         cmdline.push_str(&format!(" VIRTKIT_SOCKETS={}", socket_specs.join(",")));
     }
+
+    // The user's kernel arguments end every boot shape's command line: the --primary
+    // service's own, then --kernel-arg.
+    crate::fullvm::push_kernel_args(&mut cmdline, &primary_kernel_args(args, primary_unit))?;
 
     // 3. boot
     let console = work.join(CONSOLE_LOG);
@@ -7267,8 +7303,24 @@ mod tests {
             "VIRTKIT_BOOT=disk",
             "rdinit=/sh",
             "init=/bin/sh",
+            "root=/dev/x console=ttyS1",
+            "root=\"/dev/x\"",
         ] {
             assert!(check_boot_cmdline(bad).is_err(), "{bad:?}");
+        }
+        // Its root's mode is vk's `rw` for setup, which follows it; its network is the initrd's.
+        assert!(check_boot_cmdline("root=/dev/x ro ip=dhcp").is_ok());
+        assert!(check_boot_cmdline("root=/dev/x nfsaddrs=dhcp").is_ok());
+        assert!(check_boot_cmdline("root=/dev/x ip").is_err());
+        // Their values still take the token rules every other argument does.
+        for bad in ["ip=\"dhcp\"", "ip=caf\u{e9}", "nfsaddrs=a\u{1}b"] {
+            let err = check_boot_cmdline(&format!("root=/dev/x {bad}")).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.starts_with("--boot-cmdline: "), "{err}");
+            assert!(
+                err.contains("printable ASCII without double quotes"),
+                "{err}"
+            );
         }
     }
 
@@ -8129,6 +8181,27 @@ mod tests {
         assert_eq!(kernel_flag(&from), "--kernel-from");
         let both = KernelSource::image(Some("local/k"), Some("/boot/k")).unwrap();
         assert_eq!(kernel_flag(&both), "--kernel-from/--kernel-path");
+    }
+
+    #[test]
+    fn the_primarys_kernel_args_are_its_services_then_the_flags() {
+        let units = crate::compose::parse(
+            "services:\n  s:\n    image: x\n    x-virtkit: { kernel_args: [vsyscall=none, quiet] }\n",
+            Path::new("/b"),
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        let args = RunArgs {
+            kernel_args: vec!["vsyscall=xonly".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            primary_kernel_args(&args, units.first()),
+            ["vsyscall=none", "quiet", "vsyscall=xonly"]
+        );
+        assert_eq!(primary_kernel_args(&args, None), ["vsyscall=xonly"]);
+        assert!(primary_kernel_args(&RunArgs::default(), None).is_empty());
     }
 
     #[test]

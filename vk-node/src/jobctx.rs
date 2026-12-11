@@ -21,6 +21,8 @@ pub struct JobCtx {
     /// the guest image's baked default (VIRTKIT_DEFAULT_RUN_USER). None = use
     /// that default.
     pub user_req: Option<String>,
+    /// Whitespace-separated kernel arguments for the job VM from `MICROVM_KERNEL_ARGS`.
+    pub kernel_args_req: Option<String>,
     /// MICROVM_EGRESS_ALLOW_IP / _ALLOW_NAME job variables (space/comma separated): this job's
     /// own run-phase filter, which the switch checks beside the host `[egress]` cap and the
     /// hub's layer, each apart, so a job can restrict but never widen its egress. None = no
@@ -272,6 +274,7 @@ impl JobCtx {
             cpus_req: job_var("MICROVM_CPUS"),
             mem_req: job_var("MICROVM_MEM"),
             user_req: job_var("MICROVM_USER"),
+            kernel_args_req: job_var("MICROVM_KERNEL_ARGS"),
             egress_allow_ip_req: job_var("MICROVM_EGRESS_ALLOW_IP"),
             egress_allow_name_req: job_var("MICROVM_EGRESS_ALLOW_NAME"),
             egress_build_allow_ip_req: job_var("MICROVM_BUILD_EGRESS_ALLOW_IP"),
@@ -1534,6 +1537,7 @@ mod tests {
             cpus_req: None,
             mem_req: None,
             user_req: None,
+            kernel_args_req: None,
             egress_allow_ip_req: None,
             egress_allow_name_req: None,
             egress_build_allow_ip_req: None,

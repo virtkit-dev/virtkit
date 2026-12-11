@@ -155,6 +155,7 @@ does not override the host default.
 | `MICROVM_CPUS` | vCPU count, clamped to the host `[executor.vm] max_cpus` ceiling. |
 | `MICROVM_MEM` | Guest RAM as `<n>G`, clamped to `[executor.vm] max_mem`. |
 | `MICROVM_USER` | User to run the job as inside the guest. |
+| `MICROVM_KERNEL_ARGS` | Whitespace-separated kernel arguments for the job VM, e.g. `vsyscall=xonly`. Each token follows the `vk run --kernel-arg` rules. A blank value adds no arguments. Order is the `compose:` primary's `x-virtkit.kernel_args`, then this variable, then the runner's `[executor.vm] cmdline_extra`. The runner's value wins for parameters that take the last value. |
 | `MICROVM_EGRESS_ALLOW_IP` / `_ALLOW_NAME` / `_AUDIT` / `_DRY_RUN` | Narrow / audit / dry-run the run-phase egress cap (see [Egress](#egress-control)). |
 | `MICROVM_BUILD_EGRESS_ALLOW_IP` / `_ALLOW_NAME` / `_AUDIT` | Narrow the build-phase egress cap. |
 | `MICROVM_USAGE_REPORT` | End this job's trace with what every job of its project has been using (see [Sizing a project](#sizing-a-project)). |
@@ -206,6 +207,9 @@ job's plain GitLab `image:` is read the same way):
   registry rules like a service's `image:`; `path` selects among its kernels. Only the boot
   modules vk loads come from that image. `from` takes image references only, never a path.
   These kernel settings apply to the sibling services; the job VM boots the node's kernel.
+  `x-virtkit: { kernel_args: [...] }` adds guest kernel arguments. Each token follows the
+  `vk run --kernel-arg` rules. Compose skips blank entries after interpolation. The job VM
+  takes its primary's arguments followed by `MICROVM_KERNEL_ARGS`.
   With `x-virtkit: { persist_root: true }`, a service keeps its root under `.virtkit/`
   beside the compose file (see the README's *Volumes and persistent state*). The
   root survives service restarts within the job. The next job cleans the checkout.

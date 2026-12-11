@@ -191,6 +191,26 @@ service image. Disk, filesystem, network, vsock and virtio-fs boot drivers come 
 Other modules need a matching `/lib/modules/<release>` in the root. Use `--kernel-path`
 to select a kernel in REF, or `--kernel <path>` to boot a host kernel.
 
+`vk run --kernel-arg ARG` adds arguments to the primary VM's kernel, whether embedded,
+selected with `--kernel <path>` or taken from an image.
+For example, `--kernel-arg vsyscall=xonly` enables vsyscalls for old glibc binaries on a
+kernel that disables the vsyscall page by default. Repeat the flag or separate arguments
+with whitespace. Compose services use `x-virtkit.kernel_args`. With `--primary`, the order
+is vk's arguments, the service's arguments, then the flags. For parameters that take the
+last value, the flag wins. Dockerfile build stages boot without these arguments.
+
+For unknown names without a dot, Linux passes bare words to PID 1 as arguments and
+`name=value` pairs as environment variables. vk's agent ignores its arguments. Commands
+it runs may inherit its environment. Linux panics if either the argument list or the
+environment passed to PID 1 exceeds the guest kernel's limit (typically about 30 entries
+each). vk's `VIRTKIT_*` settings count toward the environment limit.
+
+vk reserves `--`, `VIRTKIT_*`, `init`, `rdinit`, `console`, `pci`, `psi`, `ip`, `nfsaddrs`,
+`net.ifnames`, `biosdevname`, `ro` and `rw` (use `--root` for the mount mode). Each token
+must contain only printable ASCII and cannot contain a double quote. The full command line
+must fit in 2047 bytes. `--boot-cmdline` checks tokens under the same rules, except that it
+allows bare `ro` and `rw` and `ip=` and `nfsaddrs=` settings.
+
 `--nested` exposes KVM to the guest so it can run microVMs of its own. The host must have
 KVM nesting enabled (`kvm_intel.nested=1` or `kvm_amd.nested=1`), which the flag checks
 before pulling or building anything. Treat this as a grant for trusted guests: nested
@@ -361,9 +381,11 @@ resolve from the compose file's directory. `kernel: { path: /boot/vmlinuz-<relea
 that kernel with modules from `/lib/modules/<release>` in the service image.
 `kernel: { from: <image> }` takes the kernel and its boot modules from another image, pulled
 like an `image:`; add `path` to choose among its kernels. GitLab accepts kernels from images and
-rejects host paths. `kernel: {}` means `kernel: image`. Set `kernel: image`
-and `init: image` to boot a systemd or other self-booting service image. With `init: image`,
-`init_argv` gives the init's argv, e.g.
+rejects host paths. `kernel: {}` means `kernel: image`. `kernel_args: [vsyscall=xonly]`
+adds arguments to whichever kernel boots. Each token follows the `vk run --kernel-arg` rules.
+Compose skips blank entries after interpolation.
+Set `kernel: image` and `init: image` to boot a systemd or other self-booting service image.
+With `init: image`, `init_argv` gives the init's argv, e.g.
 `[/lib/systemd/systemd, --log-level=info]` (`vk run --init-argv`
 for the primary); the default is `/sbin/init` with no arguments. `root: ro` (`vk run --root ro`)
 hands that init a read-only `/`, as a real boot does, so what it does first cannot write it —

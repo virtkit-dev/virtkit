@@ -76,6 +76,7 @@ pub fn to_units(services: Vec<Service>) -> Vec<crate::compose::Unit> {
             // let it nest on a runner that set `[executor.vm] nested`, or to persist its root.
             init: crate::run::InitSource::Default,
             kernel: crate::run::KernelSource::Default,
+            kernel_args: Vec::new(),
             cpus: None,
             mem: None,
             reclaim: None,

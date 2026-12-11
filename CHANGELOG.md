@@ -14,6 +14,9 @@ All notable changes to virtkit will be documented in this file.
   `--kernel <path>`, `--kernel-path` and `--kernel-from`. A services-only compose run
   also rejects CLI image kernels. Earlier versions silently ignored these selections
   through `--kernel` and `--kernel-path`.
+- **`--boot-cmdline` rejects more reserved kernel parameters**, including `console`, `pci`,
+  `psi`, `net.ifnames` and `biosdevname`. Each token, including an `ip=` or `nfsaddrs=`
+  setting, must contain only printable ASCII and no double quotes.
 
 ### Added
 
@@ -25,6 +28,10 @@ All notable changes to virtkit will be documented in this file.
   service's `x-virtkit: { kernel: { from: IMAGE } }` to boot, for example, Alpine with
   a Debian kernel. Add `--kernel-path` or `path` to select a kernel within IMAGE. GitLab
   resolves a service's kernel image under the same registry rules as its service image.
+- **Pass extra arguments to the guest kernel.** Use `vk run --kernel-arg vsyscall=xonly`,
+  a compose service's `x-virtkit: { kernel_args: [...] }`, or `MICROVM_KERNEL_ARGS` for a
+  GitLab job VM. vk rejects its reserved arguments and refuses a guest command line longer
+  than the 2047 bytes the kernel reads, which it used to truncate silently.
 - **Hub chart legends show the mean, highest peak or lowest low over the displayed range.**
   Reference lines and series without measurements omit this statistic.
 

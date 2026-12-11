@@ -41,4 +41,4 @@ use vk_switch::{egress_report, switch};
 use vk_testchild as testchild;
 #[cfg(test)]
 use vk_testtmp as testtmp;
-use vk_vmm::{guestexec, net, oomkills, vmm};
+use vk_vmm::{fullvm, guestexec, net, oomkills, vmm};

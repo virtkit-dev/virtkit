@@ -39,13 +39,16 @@ impl Media {
     }
 }
 
-/// The resolved image and the compose primary's nesting policy.
+/// The resolved image and the compose primary's nesting policy and kernel arguments.
 struct BootPlan {
     media: Media,
     /// The compose primary's own `x-virtkit.nested`; the boot ORs it with the runner's
     /// `[executor.vm] nested` through [`crate::run::effective_nested`]. False for every non-compose
     /// form: nothing else carries the marker.
     nested: bool,
+    /// The compose primary's own `x-virtkit.kernel_args`, which `MICROVM_KERNEL_ARGS` follows
+    /// ([`job_kernel_args`]). Empty for every non-compose form.
+    kernel_args: Vec<String>,
 }
 
 /// Resolve a `name`'s uid and primary gid from a `/etc/passwd` blob
@@ -361,6 +364,9 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
     crate::check::require_kvm()?;
     refuse_unsupported_nesting(cfg.executor.vm.nested, crate::vmm::host_nesting_enabled())?;
     let (cpus, mem) = vm_size(ctx)?;
+    // Report invalid MICROVM_KERNEL_ARGS in the job trace before starting the supervisor, and
+    // before a build; the compose primary's own are checked once resolved, below.
+    check_job_cmdline_floor(cfg, &job_kernel_args(ctx, Vec::new())?)?;
     // Check the run-phase egress declaration here so an invalid MICROVM_EGRESS_ALLOW_* entry
     // fails with a crisp job-visible error — the switch itself is spawned later in the
     // detached supervisor, whose log the job never sees. (The build phase checks its own in
@@ -478,6 +484,8 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
     // the supervisor re-resolves from the same env (a fingerprint hit for a build). A ref by
     // tag alone, such as a bare `pipeline/build/<name>` (`current`), may move in between.
     let mut plan = resolve_media(ctx)?;
+    // The supervisor checks the full command line, but its log is not the job's.
+    check_job_cmdline_floor(cfg, &job_kernel_args(ctx, plan.kernel_args.clone())?)?;
     // The bases this job boots, for its next admission to keep (see `admit`); supervise notes
     // them again with the services only it resolves.
     let mut booted: Vec<PathBuf> = plan
@@ -773,6 +781,7 @@ fn resolve_media(ctx: &JobCtx) -> Result<BootPlan> {
             },
             // A plain image ref carries no compose marker; only `[executor.vm] nested` can grant it.
             nested: false,
+            kernel_args: Vec::new(),
         }),
     }
 }
@@ -790,6 +799,7 @@ fn resolve_dockerfile_form(ctx: &JobCtx, spec: &str) -> Result<BootPlan> {
             use_guard: Some(guard),
         },
         nested: false,
+        kernel_args: Vec::new(),
     })
 }
 
@@ -1308,6 +1318,7 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     // Before the build, which a first install makes long.
     refuse_handoff(unit, "a Windows guest")?;
     refuse_windows_nics(unit)?;
+    refuse_windows_kernel_args(unit)?;
     if dockerfiles.len() > 1 || !build_contexts.is_empty() || !args.is_empty() {
         bail!(
             "service {}: a Windows build takes one Dockerfile, without build args or \
@@ -1487,6 +1498,7 @@ fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootP
                     use_guard: Some(guard),
                 },
                 nested: unit.nested,
+                kernel_args: unit.kernel_args.clone(),
             })
         }
         crate::compose::Source::Image(image) => {
@@ -1504,6 +1516,7 @@ fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootP
                     use_guard: None,
                 },
                 nested: unit.nested,
+                kernel_args: unit.kernel_args.clone(),
             })
         }
     }
@@ -1591,8 +1604,10 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     let BootPlan {
         mut media,
         nested: primary_nested,
+        kernel_args: primary_kernel_args,
     } = resolve_media(ctx)?;
     let (cpus, mem) = vm_size(ctx)?;
+    let kernel_args = job_kernel_args(ctx, primary_kernel_args)?;
     // The agent and kernel back each guest boot (they ride the boot media) and any
     // service build; an embedded copy lives in a memfd whose path is valid only while
     // its handle is open — supervise runs for the job's whole life. `[build] agent`/
@@ -1636,11 +1651,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     let cpio = ctx.job_dir.join("initramfs.cpio");
     crate::initramfs::build_agent_initramfs_with_config(&agent.path, media.config.as_ref(), &cpio)
         .context("building the guest preinit initramfs")?;
-    let mut cmdline = format!(
-        "console=ttyS0 rdinit=/init VIRTKIT_PIVOT=/dev/vda \
-         VIRTKIT_HOSTNAME={} VIRTKIT_VSOCK_PORT={}",
-        cfg.executor.vm.hostname, cfg.executor.vm.vsock_port
-    );
+    let mut cmdline = job_cmdline_head(cfg);
     let initramfs = Some(cpio);
 
     let mut shares: Vec<crate::vmm::FsShare> = Vec::new();
@@ -2054,10 +2065,9 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         cmdline.push_str(&format!(" {}=1", vk_core::guest_build::CMDLINE_KEY));
     }
 
-    if !cfg.executor.vm.cmdline_extra.is_empty() {
-        cmdline.push(' ');
-        cmdline.push_str(&cfg.executor.vm.cmdline_extra);
-    }
+    // The runner's cmdline_extra wins for kernel parameters that take the last value.
+    cmdline.push_str(&job_cmdline_tail(cfg, &kernel_args));
+    crate::fullvm::check_kernel_cmdline_len(&cmdline).context("the job VM")?;
 
     // The overlay is deleted with the job, so it offers the guest no FLUSH: each fsync a
     // package manager or build tool issues per file would otherwise be a host fsync plus
@@ -3627,6 +3637,61 @@ fn vm_reclaim(cfg: &crate::config::Config) -> Result<vk_core::reclaim::Policy> {
         .map_err(|e| anyhow!("[executor.vm] reclaim: {e}"))
 }
 
+/// Append `MICROVM_KERNEL_ARGS` to the compose primary's `x-virtkit.kernel_args`.
+/// Each token follows the `vk run --kernel-arg` rules.
+fn job_kernel_args(ctx: &JobCtx, mut primary: Vec<String>) -> Result<Vec<String>> {
+    // Whitespace alone, e.g. `"$A $B"` with both empty, sets none.
+    if let Some(req) = ctx
+        .kernel_args_req
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        primary.extend(
+            crate::fullvm::kernel_args(std::slice::from_ref(req)).context("MICROVM_KERNEL_ARGS")?,
+        );
+    }
+    Ok(primary)
+}
+
+/// The job VM's command line up to the arguments that depend on its shares, network and
+/// guest services.
+fn job_cmdline_head(cfg: &crate::config::Config) -> String {
+    format!(
+        "console=ttyS0 rdinit=/init VIRTKIT_PIVOT=/dev/vda \
+         VIRTKIT_HOSTNAME={} VIRTKIT_VSOCK_PORT={}",
+        cfg.executor.vm.hostname, cfg.executor.vm.vsock_port
+    )
+}
+
+/// The end of the job VM's command line: the job's kernel arguments ([`job_kernel_args`]),
+/// then the runner's `[executor.vm] cmdline_extra`.
+fn job_cmdline_tail(cfg: &crate::config::Config, kernel_args: &[String]) -> String {
+    let mut tail = String::new();
+    for arg in kernel_args
+        .iter()
+        .map(String::as_str)
+        .chain(Some(cfg.executor.vm.cmdline_extra.as_str()).filter(|s| !s.is_empty()))
+    {
+        tail.push(' ');
+        tail.push_str(arg);
+    }
+    tail
+}
+
+/// Refuse kernel arguments that cannot fit before the supervisor builds the line: its head
+/// and tail ([`job_cmdline_head`], [`job_cmdline_tail`]) are a floor on its length.
+fn check_job_cmdline_floor(cfg: &crate::config::Config, kernel_args: &[String]) -> Result<()> {
+    let floor = job_cmdline_head(cfg).len() + job_cmdline_tail(cfg, kernel_args).len();
+    if floor > crate::fullvm::MAX_KERNEL_CMDLINE {
+        bail!(
+            "the job VM's kernel command line would be at least {floor} bytes (kernel arguments \
+             and [executor.vm] cmdline_extra included), over the kernel's {}",
+            crate::fullvm::MAX_KERNEL_CMDLINE
+        );
+    }
+    Ok(())
+}
+
 /// Effective vCPU count and memory size: the job's MICROVM_CPUS/MICROVM_MEM
 /// requests, else the base values, silently clamped to the host ceilings
 /// (vm.max_cpus/max_mem, defaulting to the base values — config opt-in for any
@@ -3754,6 +3819,17 @@ fn refuse_windows_nics(unit: &crate::compose::Unit) -> Result<()> {
     if unit.nics > 1 {
         bail!(
             "service {}: x-virtkit.nics: a Windows service has one NIC in a CI job",
+            unit.name
+        );
+    }
+    Ok(())
+}
+
+/// Windows services have no Linux kernel. Compose parsing rejects arguments on bundle services.
+fn refuse_windows_kernel_args(unit: &crate::compose::Unit) -> Result<()> {
+    if !unit.kernel_args.is_empty() {
+        bail!(
+            "service {}: x-virtkit.kernel_args: a Windows service has no Linux kernel",
             unit.name
         );
     }
@@ -6874,6 +6950,13 @@ mod tests {
             refuse_windows_nics(&service("    x-virtkit: { nics: 2 }\n")).unwrap_err()
         );
         assert!(err.contains("one NIC"), "{err}");
+        assert!(refuse_windows_kernel_args(&service("")).is_ok());
+        let err = format!(
+            "{:#}",
+            refuse_windows_kernel_args(&service("    x-virtkit: { kernel_args: [quiet] }\n"))
+                .unwrap_err()
+        );
+        assert!(err.contains("no Linux kernel"), "{err}");
     }
 
     /// Neither the job VM nor a Windows guest hands PID 1 to an image init, so a fleet asking
@@ -7001,6 +7084,8 @@ mod tests {
                 "{from}: {err:#}"
             );
         }
+        // Kernel arguments do not name files for the host to open.
+        let kernel_args = unit("    x-virtkit: { kernel_args: [vsyscall=xonly] }\n");
         let plain = unit("");
         let _ = std::fs::remove_dir_all(&dir);
         let err = refuse_job_host_files(&secret).unwrap_err().to_string();
@@ -7016,7 +7101,65 @@ mod tests {
         refuse_job_host_files(&image_kernel).unwrap();
         refuse_job_host_files(&image_kernel_file).unwrap();
         refuse_job_host_files(&from_kernel).unwrap();
+        refuse_job_host_files(&kernel_args).unwrap();
         refuse_job_host_files(&plain).unwrap();
+    }
+
+    #[test]
+    fn the_job_vm_takes_its_primarys_kernel_args_then_the_jobs() {
+        let mut job = ctx(None, None);
+        assert!(job_kernel_args(&job, Vec::new()).unwrap().is_empty());
+        let primary = vec!["vsyscall=none".to_string()];
+        assert_eq!(
+            job_kernel_args(&job, primary.clone()).unwrap(),
+            ["vsyscall=none"]
+        );
+        job.kernel_args_req = Some("  ".into());
+        assert!(job_kernel_args(&job, Vec::new()).unwrap().is_empty());
+        job.kernel_args_req = Some("vsyscall=xonly  mitigations=off".into());
+        assert_eq!(
+            job_kernel_args(&job, primary).unwrap(),
+            ["vsyscall=none", "vsyscall=xonly", "mitigations=off"]
+        );
+        for (req, want) in [
+            (
+                "quiet ip=dhcp",
+                "`ip=dhcp` would override vk's own kernel arguments",
+            ),
+            ("VIRTKIT_HOSTNAME=x", "`VIRTKIT_HOSTNAME=x` would override"),
+            ("a=\"b c\"", "printable ASCII without double quotes"),
+        ] {
+            job.kernel_args_req = Some(req.into());
+            let err = format!("{:#}", job_kernel_args(&job, Vec::new()).unwrap_err());
+            assert!(err.starts_with("MICROVM_KERNEL_ARGS: "), "{err}");
+            assert!(err.contains(want), "{req}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_job_vms_kernel_args_precede_cmdline_extra_and_must_fit() {
+        let mut cfg = Config::default();
+        let args = ["vsyscall=xonly".to_string(), "quiet".to_string()];
+        assert_eq!(job_cmdline_tail(&cfg, &[]), "");
+        assert_eq!(job_cmdline_tail(&cfg, &args), " vsyscall=xonly quiet");
+        cfg.executor.vm.cmdline_extra = "vsyscall=none".into();
+        assert_eq!(
+            job_cmdline_tail(&cfg, &args),
+            " vsyscall=xonly quiet vsyscall=none"
+        );
+        // The head and tail are a floor: what fits them alone is the supervisor's to judge.
+        let room = crate::fullvm::MAX_KERNEL_CMDLINE
+            - job_cmdline_head(&cfg).len()
+            - job_cmdline_tail(&cfg, &[]).len();
+        check_job_cmdline_floor(&cfg, &["a".repeat(room - 1)]).unwrap();
+        let err = check_job_cmdline_floor(&cfg, &["a".repeat(room)]).unwrap_err();
+        assert!(
+            err.to_string().ends_with(
+                "at least 2048 bytes (kernel arguments and [executor.vm] cmdline_extra \
+                            included), over the kernel's 2047"
+            ),
+            "{err}"
+        );
     }
 
     /// The runner may grant nesting, but only where host KVM will actually nest — asking

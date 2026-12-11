@@ -50,6 +50,9 @@ pub struct Provisioned {
     /// The image `kernel` takes the kernel and its modules from when it names one (`from`),
     /// resolved like the unit's own image: see [`kernel_image`]. `None` otherwise.
     pub kernel_image: Option<PathBuf>,
+    /// Extra guest kernel arguments (its compose `x-virtkit.kernel_args`), appended after vk's
+    /// own. Uniform with the primary path.
+    pub kernel_args: Vec<String>,
     /// How `/` is mounted when `init: image` hands PID 1 over (its compose `x-virtkit.root`).
     /// Uniform with the primary path.
     pub root: crate::run::RootMode,
@@ -394,6 +397,7 @@ pub fn provisioned(
         init: unit.init,
         kernel: unit.kernel.clone(),
         kernel_image,
+        kernel_args: unit.kernel_args.clone(),
         root: unit.root,
         egress_allow_ip_req: service_egress_req(&unit.environment, "MICROVM_EGRESS_ALLOW_IP"),
         egress_allow_name_req: service_egress_req(&unit.environment, "MICROVM_EGRESS_ALLOW_NAME"),
@@ -530,6 +534,46 @@ fn unit_kernel<'a>(source: &'a crate::run::KernelSource, pinned: &'a Path) -> &'
         crate::run::KernelSource::Path(path) => path,
         crate::run::KernelSource::Default | crate::run::KernelSource::Image(_) => pinned,
     }
+}
+
+/// Build a sibling's command line from its boot arguments, network, shares and other settings in
+/// `vk_args`, and `x-virtkit.kernel_args`, in that order. [`crate::fullvm::push_kernel_args`]
+/// checks the full length. `preinit` supplies the handoff tokens for a preinit boot.
+/// `None` selects the agent-service boot.
+fn unit_cmdline(
+    preinit: Option<&str>,
+    hostname: &str,
+    vk_args: &str,
+    kernel_args: &[String],
+) -> Result<String> {
+    let mut cmdline = if let Some(handoff_frag) = preinit {
+        // Preinit boot, mirroring the primary path (`run::build_and_boot`): the
+        // agent starts as /init and pivots into the unit's root. With vk's init it
+        // forks the unit's command. Otherwise it execs the configured init (default
+        // /sbin/init) or the entrypoint and command from the boot config. Service
+        // mode reads VIRTKIT_VSOCK_PORT after the pivot. The handoff server inherits
+        // the socket selected at agent startup.
+        format!(
+            "console=ttyS0 pci=conf1 VIRTKIT_PIVOT=/dev/vda \
+             VIRTKIT_VSOCK_PORT={VSOCK_PORT} VIRTKIT_HOSTNAME={}{handoff_frag}",
+            hostname
+        )
+    } else {
+        // Default agent-service boot: the agent stays PID 1 and forks the unit's
+        // entrypoint (VIRTKIT_MODE=service). The network settings in `vk_args` give it a
+        // static address and, unless eth0 is a host tap, the switch gateway as default
+        // route and resolver (its DNS answers the service names and forwards the rest).
+        // VIRTKIT_SERVE=1 brings up the vsock exec
+        // server (on VSOCK_PORT) so prepare can poll readiness.
+        format!(
+            "console=ttyS0 rdinit=/init VIRTKIT_PIVOT=/dev/vda VIRTKIT_MODE=service \
+             VIRTKIT_SERVE=1 VIRTKIT_VSOCK_PORT={VSOCK_PORT} VIRTKIT_HOSTNAME={}",
+            hostname
+        )
+    };
+    cmdline.push_str(vk_args);
+    crate::fullvm::push_kernel_args(&mut cmdline, kernel_args)?;
+    Ok(cmdline)
 }
 
 /// Boot one unit in `dir` (its runtime state: overlay, sockets, console, boot
@@ -776,41 +820,14 @@ pub fn boot_unit(
     // spawned above before returning — Child's Drop does not kill, so a soft error
     // return would otherwise orphan them for the owner's lifetime.
     let spawn_vmm = move || -> Result<Child> {
-        // Two boot shapes, one per axis state. Both keep the same LAN wiring — the
-        // switch bridge port, the static address, the gateway resolver — and the
-        // virtiofs shares, so networking and volumes work identically; only who takes
-        // PID 1 and which kernel/initramfs boots differ.
-        let mut cmdline = if image_boot {
-            // Preinit boot, mirroring the primary path (`run::build_and_boot`): the
-            // agent starts as /init and pivots into the unit's root. With vk's init it
-            // forks the unit's command. Otherwise it execs the configured init (default
-            // /sbin/init) or the entrypoint and command from the boot config. Service
-            // mode reads VIRTKIT_VSOCK_PORT after the pivot. The handoff server inherits
-            // the socket selected at agent startup.
-            format!(
-                "console=ttyS0 pci=conf1 VIRTKIT_PIVOT=/dev/vda \
-                 VIRTKIT_VSOCK_PORT={VSOCK_PORT} VIRTKIT_HOSTNAME={}{handoff_frag}",
-                svc.hostname
-            )
-        } else {
-            // Default agent-service boot: the agent stays PID 1 and forks the unit's
-            // entrypoint (VIRTKIT_MODE=service). Static address, the switch gateway as
-            // both default route and resolver (its DNS answers the service names and
-            // forwards the rest), so the unit resolves siblings without /etc/hosts and
-            // can reach off-subnet hosts. VIRTKIT_SERVE=1 brings up the vsock exec
-            // server (on VSOCK_PORT) so prepare can poll readiness.
-            format!(
-                "console=ttyS0 rdinit=/init VIRTKIT_PIVOT=/dev/vda VIRTKIT_MODE=service \
-                 VIRTKIT_SERVE=1 VIRTKIT_VSOCK_PORT={VSOCK_PORT} VIRTKIT_HOSTNAME={}",
-                svc.hostname
-            )
-        };
+        // Both boot paths use the same network settings and virtiofs shares.
+        let mut vk_args = String::new();
         // Without a tap, the switch attach: static address, the gateway as default route and
         // resolver (its DNS answers the service names and forwards the rest), and the NICs
         // after eth0.
-        cmdline.push_str(&net_cmdline);
+        vk_args.push_str(&net_cmdline);
         if !virtiofs.is_empty() {
-            cmdline.push_str(&format!(" VIRTKIT_VIRTIOFS={virtiofs}"));
+            vk_args.push_str(&format!(" VIRTKIT_VIRTIOFS={virtiofs}"));
         }
         // Charged before the tag list is built: a share whose window will not fit must not
         // be named to the agent, which would mount it `dax=always` and be refused every boot.
@@ -818,28 +835,28 @@ pub fn boot_unit(
         crate::vmm::apply_dax_budget(&mut shares, &mem);
         let dax_tags = crate::run::dax_tags(&shares);
         if !dax_tags.is_empty() {
-            cmdline.push_str(&format!(" VIRTKIT_VIRTIOFS_DAX={dax_tags}"));
+            vk_args.push_str(&format!(" VIRTKIT_VIRTIOFS_DAX={dax_tags}"));
         }
         // Tell the agent which shares use `dax=inode` and a file-size floor.
         let dax_inode_tags = crate::run::dax_inode_tags(&shares);
         if !dax_inode_tags.is_empty() {
-            cmdline.push_str(&format!(" VIRTKIT_VIRTIOFS_DAX_INODE={dax_inode_tags}"));
+            vk_args.push_str(&format!(" VIRTKIT_VIRTIOFS_DAX_INODE={dax_inode_tags}"));
         }
         // Idle page-cache trimming: a service that idles between requests gives the file
         // cache it piled up back to the host, not just the pages its processes freed. A
         // Linux service has its own balloon in every init mode.
         crate::run::push_knob(
-            &mut cmdline,
+            &mut vk_args,
             &crate::run::reclaim_cmdline(crate::run::effective_reclaim(svc.reclaim, None), &mem)?,
         );
         if !overlay_tags.is_empty() {
-            cmdline.push_str(&format!(
+            vk_args.push_str(&format!(
                 " VIRTKIT_VIRTIOFS_OVERLAY={}",
                 overlay_tags.join(",")
             ));
         }
         if !overlay_disk_pairs.is_empty() {
-            cmdline.push_str(&format!(
+            vk_args.push_str(&format!(
                 " VIRTKIT_VIRTIOFS_OVERLAY_DISK={}",
                 overlay_disk_pairs.join(",")
             ));
@@ -849,14 +866,21 @@ pub fn boot_unit(
                 .iter()
                 .map(|(src, dest)| format!("{src}:{dest}"))
                 .collect();
-            cmdline.push_str(&format!(" VIRTKIT_SYMLINKS={}", symlink_specs.join(",")));
+            vk_args.push_str(&format!(" VIRTKIT_SYMLINKS={}", symlink_specs.join(",")));
         }
         if !disk_devices.is_empty() {
-            cmdline.push_str(&format!(" VIRTKIT_DISKS={disk_devices}"));
+            vk_args.push_str(&format!(" VIRTKIT_DISKS={disk_devices}"));
         }
         if !socket_specs.is_empty() {
-            cmdline.push_str(&format!(" VIRTKIT_SOCKETS={}", socket_specs.join(",")));
+            vk_args.push_str(&format!(" VIRTKIT_SOCKETS={}", socket_specs.join(",")));
         }
+        let cmdline = unit_cmdline(
+            image_boot.then_some(handoff_frag.as_str()),
+            &svc.hostname,
+            &vk_args,
+            &svc.kernel_args,
+        )
+        .with_context(|| format!("service {}", svc.name))?;
 
         // Attach network and socket-volume bridges plus the exec channel polled for service
         // readiness. libkrun needs explicit per-port listeners.
@@ -953,6 +977,30 @@ fn create_overlay(ext4: &Path, overlay: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_services_kernel_args_end_its_command_line_on_either_boot() {
+        let args = ["vsyscall=xonly".to_string(), "quiet".to_string()];
+        let vk = " VIRTKIT_NET=x VIRTKIT_SOCKETS=y";
+        // Preinit boot, then the agent-service boot.
+        for (preinit, head) in [
+            (Some(" VIRTKIT_KERNEL=image"), "console=ttyS0 pci=conf1 "),
+            (None, "console=ttyS0 rdinit=/init "),
+        ] {
+            let cmdline = unit_cmdline(preinit, "db", vk, &args).unwrap();
+            assert!(cmdline.starts_with(head), "{cmdline}");
+            let frag = preinit.unwrap_or_default();
+            let tail = format!("VIRTKIT_HOSTNAME=db{frag}{vk} vsyscall=xonly quiet");
+            assert!(cmdline.ends_with(&tail), "{cmdline}");
+            let plain = unit_cmdline(preinit, "db", vk, &[]).unwrap();
+            assert_eq!(
+                plain,
+                cmdline.strip_suffix(" vsyscall=xonly quiet").unwrap()
+            );
+            let long = ["a".repeat(crate::fullvm::MAX_KERNEL_CMDLINE)];
+            assert!(unit_cmdline(preinit, "db", vk, &long).is_err());
+        }
+    }
 
     #[test]
     fn image_boot_tokens_run_the_entrypoint_only_when_the_agent_keeps_pid_1() {

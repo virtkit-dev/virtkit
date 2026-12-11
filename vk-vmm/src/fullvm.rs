@@ -259,6 +259,97 @@ pub fn root_image_fstype(path: &Path) -> Result<&'static str> {
         .with_context(|| format!("--root-image {}: neither ext4 nor btrfs", path.display()))
 }
 
+/// Parameters vk sets or its agent reads. They select PID 1 and the console log, enable
+/// PCI configuration access for image kernels and PSI for atop and reclaim, and control
+/// the root mount mode (`--root`). The job VM uses `ip=` (formerly `nfsaddrs=`) and the
+/// agent relies on the configured NIC names.
+pub const RESERVED_KERNEL_PARAMS: &[&str] = &[
+    "init",
+    "rdinit",
+    "console",
+    "pci",
+    "psi",
+    "ip",
+    "nfsaddrs",
+    "net.ifnames",
+    "biosdevname",
+    "ro",
+    "rw",
+];
+
+/// The longest command line the guest kernel reads whole: x86_64's `COMMAND_LINE_SIZE`
+/// (2048) less its NUL. The kernel truncates a longer one without a word.
+pub const MAX_KERNEL_CMDLINE: usize = 2047;
+
+/// Reserve `--` (subsequent words become init arguments), `VIRTKIT_*` agent settings
+/// and [`RESERVED_KERNEL_PARAMS`], then check the token's text ([`check_kernel_token_text`]).
+pub fn check_kernel_token(token: &str) -> Result<()> {
+    let name = token.split_once('=').map_or(token, |(name, _)| name);
+    if matches!(token, "ro" | "rw") {
+        bail!("`{token}` would override vk's own kernel arguments (use --root or x-virtkit.root)");
+    }
+    if token == "--" || name.starts_with("VIRTKIT_") || RESERVED_KERNEL_PARAMS.contains(&name) {
+        bail!("`{token}` would override vk's own kernel arguments");
+    }
+    check_kernel_token_text(token)
+}
+
+/// A token needs a name and must consist of printable non-space ASCII characters excluding
+/// the double quote, which the kernel's parser treats as a quote.
+pub fn check_kernel_token_text(token: &str) -> Result<()> {
+    if token
+        .split_once('=')
+        .map_or(token, |(name, _)| name)
+        .is_empty()
+    {
+        bail!("`{token}`: a kernel argument needs a name");
+    }
+    if !token.chars().all(|c| c.is_ascii_graphic() && c != '"') {
+        bail!("{token:?}: a kernel argument must be printable ASCII without double quotes");
+    }
+    Ok(())
+}
+
+/// Split extra guest kernel arguments on whitespace and check each token
+/// ([`check_kernel_token`]). An empty value is refused rather than dropped.
+pub fn kernel_args(values: &[String]) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    for value in values {
+        let before = args.len();
+        for token in value.split_whitespace() {
+            check_kernel_token(token)?;
+            args.push(token.to_string());
+        }
+        if args.len() == before {
+            bail!("an empty kernel argument");
+        }
+    }
+    Ok(args)
+}
+
+/// Append user arguments after vk's and check the full length ([`check_kernel_cmdline_len`]).
+/// Before `--`, Linux passes unknown dotless names to init as argv for bare words and as
+/// environment for `name=value`. After `--`, every word becomes an argument. vk's agent
+/// ignores argv, and its child commands may inherit its environment.
+pub fn push_kernel_args(cmdline: &mut String, args: &[String]) -> Result<()> {
+    for arg in args {
+        cmdline.push(' ');
+        cmdline.push_str(arg);
+    }
+    check_kernel_cmdline_len(cmdline)
+}
+
+/// Refuse a guest command line the kernel would truncate ([`MAX_KERNEL_CMDLINE`]).
+pub fn check_kernel_cmdline_len(cmdline: &str) -> Result<()> {
+    if cmdline.len() > MAX_KERNEL_CMDLINE {
+        bail!(
+            "the guest kernel command line is {} bytes, over the kernel's {MAX_KERNEL_CMDLINE}",
+            cmdline.len()
+        );
+    }
+    Ok(())
+}
+
 /// Only `--kernel image` supports a btrfs root.
 pub fn check_root_kernel(path: &Path, fstype: &str, kernel: &KernelSource) -> Result<()> {
     if fstype == "btrfs" && !kernel.is_image() {
@@ -1058,6 +1149,89 @@ fn resolve_module_paths(dep_text: &str, wanted: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_args_split_on_whitespace_and_refuse_vks_own() {
+        let args = |values: &[&str]| {
+            kernel_args(&values.iter().map(|v| v.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            args(&["vsyscall=xonly", " mitigations=off\tnokaslr "]).unwrap(),
+            ["vsyscall=xonly", "mitigations=off", "nokaslr"]
+        );
+        assert!(args(&[]).unwrap().is_empty());
+        for value in ["", "  "] {
+            let err = format!("{:#}", args(&["quiet", value]).unwrap_err());
+            assert_eq!(err, "an empty kernel argument");
+        }
+        for token in [
+            "--",
+            "VIRTKIT_HOSTNAME=x",
+            "VIRTKIT_X",
+            "init=/bin/sh",
+            "rdinit=/sh",
+            "console=ttyS1",
+            "pci=noacpi",
+            "psi=0",
+            "ip=dhcp",
+            "net.ifnames=1",
+            "biosdevname=1",
+            "nfsaddrs=dhcp",
+        ] {
+            let err = format!("{:#}", args(&["quiet", token]).unwrap_err());
+            assert_eq!(
+                err,
+                format!("`{token}` would override vk's own kernel arguments")
+            );
+        }
+        for token in ["ro", "rw"] {
+            let err = format!("{:#}", args(&[token]).unwrap_err());
+            assert_eq!(
+                err,
+                format!(
+                    "`{token}` would override vk's own kernel arguments (use --root or \
+                     x-virtkit.root)"
+                )
+            );
+        }
+        let err = format!("{:#}", args(&["=x"]).unwrap_err());
+        assert_eq!(err, "`=x`: a kernel argument needs a name");
+        for token in ["a=\"b", "café", "a=\u{1}"] {
+            let err = format!("{:#}", args(&[token]).unwrap_err());
+            assert!(
+                err.contains("printable ASCII without double quotes"),
+                "{err}"
+            );
+        }
+        // A name merely starting like a reserved one is the user's.
+        assert_eq!(
+            args(&["initcall_debug", "consoleblank=0", "root=/dev/vdb"]).unwrap(),
+            ["initcall_debug", "consoleblank=0", "root=/dev/vdb"]
+        );
+    }
+
+    #[test]
+    fn kernel_args_go_last_and_must_fit_the_kernels_command_line() {
+        let mut cmdline = "console=ttyS0 VIRTKIT_HOSTNAME=x psi=1".to_string();
+        push_kernel_args(&mut cmdline, &[]).unwrap();
+        assert_eq!(cmdline, "console=ttyS0 VIRTKIT_HOSTNAME=x psi=1");
+        push_kernel_args(&mut cmdline, &["vsyscall=xonly".into(), "quiet".into()]).unwrap();
+        assert_eq!(
+            cmdline,
+            "console=ttyS0 VIRTKIT_HOSTNAME=x psi=1 vsyscall=xonly quiet"
+        );
+        let mut cmdline = "x".repeat(MAX_KERNEL_CMDLINE - 2);
+        push_kernel_args(&mut cmdline, &["a".into()]).unwrap();
+        assert_eq!(cmdline.len(), MAX_KERNEL_CMDLINE);
+        let err = push_kernel_args(&mut cmdline, &["b".into()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the guest kernel command line is 2049 bytes, over the kernel's 2047"
+        );
+        // Checked without user arguments too: vk's own line must fit as well.
+        let mut cmdline = "x".repeat(MAX_KERNEL_CMDLINE + 1);
+        assert!(push_kernel_args(&mut cmdline, &[]).is_err());
+    }
 
     #[test]
     fn rpm_versions_compare_as_rpmvercmp() {
