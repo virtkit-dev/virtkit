@@ -727,8 +727,19 @@ impl Artifacts {
         let tree = built.root().digest.clone();
         let ref_owner = work.ref_owner.clone();
         drop(work);
+        // What the tree it replaces holds that it does not, which the history keeps.
+        let released = match &before {
+            Some(old) if policy.is_some() => self.released(old, built.root(), &[])?,
+            _ => objects::Released::new(),
+        };
         let committed = match policy {
-            Some(_) => txn.commit_owned(&built, Retention::Keep, (None, ref_owner), true, now),
+            Some(_) => txn.commit_owned(
+                &built,
+                Retention::Keep,
+                (None, ref_owner),
+                Some(released),
+                now,
+            ),
             None => txn.commit(
                 &built,
                 Retention::Expires(now.saturating_add(SPACE_TTL)),
@@ -2766,5 +2777,60 @@ mod tests {
         };
         run(&a, &space, "", &main, &[], &[add("x", &f)]).unwrap();
         assert!(denied(apply(&space, &[remove("x")])).contains("own pipeline"));
+    }
+
+    /// Publication history counts replaced files and removed subtrees. Changes to
+    /// ownership or order alone release nothing.
+    #[test]
+    fn the_history_holds_what_each_change_released() {
+        let a = open("released");
+        let dir = top("iso");
+        let ci = job(1, "main", false);
+        let grants = [grant("release:iso/")];
+        let (one, two) = (upload(&a, &ci, b"12345"), upload(&a, &ci, b"1234567"));
+        run(
+            &a,
+            &dir,
+            "",
+            &ci,
+            &grants,
+            &[
+                add("a", &one),
+                add("d/x", &one),
+                add("d/y", &two),
+                link("latest", "a"),
+            ],
+        )
+        .unwrap();
+        let held = |a: &Artifacts| {
+            let (_, r) = a.current(&dir).unwrap().unwrap();
+            objects::history_held(&r.history, vk_peer::now_secs())
+        };
+        let usage = |bytes, entries| objects::Usage { bytes, entries };
+        assert_eq!(
+            held(&a),
+            objects::Released::new(),
+            "a first tree replaces none"
+        );
+        run(&a, &dir, "", &ci, &grants, &[replace("a", &two)]).unwrap();
+        assert_eq!(held(&a)[""], usage(5, 1));
+        // Moving a link releases one entry. Removing a subtree releases every entry in it.
+        run(&a, &dir, "", &ci, &grants, &[link("latest", "d/x")]).unwrap();
+        assert_eq!(held(&a)[""], usage(5, 2));
+        a.apply(&dir, "", &[remove("d")], &Writer::Maintenance, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held(&a)[""], usage(17, 5));
+        // A path inside the removed subtree accounts only for its own share.
+        let (_, r) = a.current(&dir).unwrap().unwrap();
+        let trees = objects::parse_history(&a.object(&r.history[0].shard).unwrap()).unwrap();
+        let before_removal = &trees[trees.len() - 1].tree;
+        let paths = [
+            vec!["d".to_string(), "y".to_string()],
+            vec!["a".to_string()],
+        ];
+        let released = a.released(before_removal, &r.current, &paths).unwrap();
+        assert_eq!(released["d/y"], usage(7, 1));
+        assert_eq!(released.get("a").copied().unwrap_or_default(), usage(0, 0));
     }
 }

@@ -69,6 +69,7 @@ const A_DIR_REF_OWNER: &str = "org.virtkit.dir.ref_owner";
 const A_ORIGIN: &str = "org.virtkit.origin";
 const A_COPY: &str = "org.virtkit.origin.copy";
 const A_GENERATION: &str = "org.virtkit.generation";
+const A_RELEASED: &str = "org.virtkit.released";
 
 type Annotations = BTreeMap<String, String>;
 
@@ -791,7 +792,8 @@ impl Entry {
         Ok(())
     }
 
-    fn totals(&self) -> TreeTotals {
+    /// What it totals in its tree: itself, and for a subtree everything below.
+    pub fn totals(&self) -> TreeTotals {
         match &self.kind {
             Kind::File(info) => TreeTotals {
                 size: info.size,
@@ -1137,21 +1139,94 @@ impl RefOwner {
     }
 }
 
-/// A tree a record superseded, and when.
+/// Logical bytes and entries, as a tree totals them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Usage {
+    pub bytes: u64,
+    pub entries: u64,
+}
+
+impl Usage {
+    pub fn add(&mut self, other: Usage) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.entries = self.entries.saturating_add(other.entries);
+    }
+}
+
+impl From<TreeTotals> for Usage {
+    fn from(t: TreeTotals) -> Self {
+        Usage {
+            bytes: t.size,
+            entries: t.entries,
+        }
+    }
+}
+
+/// Logical usage released by one tree change, by quota path within the directory.
+/// `""` holds the directory total.
+pub type Released = BTreeMap<String, Usage>;
+
+/// `from` added into `into`, path by path.
+pub fn add_released(into: &mut Released, from: &Released) {
+    for (path, u) in from {
+        into.entry(path.clone()).or_default().add(*u);
+    }
+}
+
+fn released_annotation(r: &Released, a: &mut Annotations) {
+    if !r.is_empty() {
+        a.insert(
+            A_RELEASED.to_string(),
+            serde_json::to_string(r).expect("usage serializes"),
+        );
+    }
+}
+
+/// Older objects lack the annotation and contribute zero.
+fn released_of(a: &Annotations) -> Result<Released> {
+    a.get(A_RELEASED).map_or(Ok(Released::new()), |r| {
+        serde_json::from_str(r).context("what a superseded tree released")
+    })
+}
+
+/// A tree a record superseded, when, and what it released.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Superseded {
     pub tree: ObjectRef,
     /// Seconds since the epoch.
     pub at: u64,
+    pub released: Released,
 }
 
-/// A history shard of a record: what it names, and when its oldest and newest trees were
-/// superseded.
+/// A history shard of a record: what it names, when its oldest and newest trees were
+/// superseded, and what they released together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryRef {
     pub shard: ObjectRef,
     pub oldest: u64,
     pub newest: u64,
+    pub released: Released,
+}
+
+/// Sum releases by path, skipping shards wholly outside the history window at `now`.
+/// A shard crossing the cutoff counts in full until the next tree change or compaction.
+pub fn history_held(history: &[HistoryRef], now: u64) -> Released {
+    let horizon = now.saturating_sub(HISTORY_WINDOW.as_secs());
+    let mut held = Released::new();
+    for h in history.iter().filter(|h| h.newest >= horizon) {
+        add_released(&mut held, &h.released);
+    }
+    held
+}
+
+/// What `trees` released together.
+fn released_by(trees: &[Superseded]) -> Released {
+    let mut r = Released::new();
+    for t in trees {
+        add_released(&mut r, &t.released);
+    }
+    r
 }
 
 /// A directory's state.
@@ -1171,13 +1246,12 @@ pub struct Record {
 pub fn record(r: &Record) -> Result<Object> {
     let mut manifests = vec![r.current.descriptor(TREE, r.totals.annotations())];
     manifests.extend(r.history.iter().map(|h| {
-        h.shard.descriptor(
-            HISTORY,
-            Annotations::from([
-                (A_SUPERSEDED.to_string(), h.newest.to_string()),
-                (A_OLDEST.to_string(), h.oldest.to_string()),
-            ]),
-        )
+        let mut a = Annotations::from([
+            (A_SUPERSEDED.to_string(), h.newest.to_string()),
+            (A_OLDEST.to_string(), h.oldest.to_string()),
+        ]);
+        released_annotation(&h.released, &mut a);
+        h.shard.descriptor(HISTORY, a)
     }));
     let mut a = match r.retention {
         Retention::Keep => {
@@ -1218,6 +1292,7 @@ pub fn parse_record(bytes: &[u8]) -> Result<Record> {
                 shard: ObjectRef::of(d)?,
                 oldest: number(&d.annotations, A_OLDEST)?,
                 newest: number(&d.annotations, A_SUPERSEDED)?,
+                released: released_of(&d.annotations)?,
             })
         })
         .collect::<Result<_>>()?;
@@ -1250,10 +1325,9 @@ pub fn history(trees: &[Superseded]) -> Result<Object> {
         trees
             .iter()
             .map(|t| {
-                t.tree.descriptor(
-                    TREE,
-                    Annotations::from([(A_SUPERSEDED.to_string(), t.at.to_string())]),
-                )
+                let mut a = Annotations::from([(A_SUPERSEDED.to_string(), t.at.to_string())]);
+                released_annotation(&t.released, &mut a);
+                t.tree.descriptor(TREE, a)
             })
             .collect(),
         Annotations::new(),
@@ -1269,6 +1343,7 @@ pub fn parse_history(bytes: &[u8]) -> Result<Vec<Superseded>> {
             Ok(Superseded {
                 tree: ObjectRef::of(d)?,
                 at: number(&d.annotations, A_SUPERSEDED)?,
+                released: released_of(&d.annotations)?,
             })
         })
         .collect()
@@ -1302,6 +1377,7 @@ fn prune(
             shard: shard.at(INDEX),
             oldest: trees.iter().map(|t| t.at).min().unwrap_or(first.newest),
             newest: first.newest,
+            released: released_by(&trees),
         };
         rewritten = Some((shard, trees));
     }
@@ -1327,15 +1403,26 @@ pub fn compact(
     )))
 }
 
-/// The history of a record whose tree `old` is superseded at `now`, given its history and how
-/// to `read` a shard's trees: what [`compact`] drops is dropped; `old` joins the newest
-/// shard while it fits [`SHARD_TARGET`], else a new one. A `now` before the newest tree there
-/// counts as that tree's time, so the history stays in order however the clock moves. Returns
-/// the history and the shards it wrote, which the record names.
+/// [`supersede_releasing`] of a tree that released nothing.
 pub fn supersede(
     prev: &[HistoryRef],
     read: impl Fn(&ObjectRef) -> Result<Vec<Superseded>>,
     old: ObjectRef,
+    now: u64,
+) -> Result<(Vec<HistoryRef>, Vec<Object>)> {
+    supersede_releasing(prev, read, old, Released::new(), now)
+}
+
+/// Record `old` and the usage its successor released at `now`. Read shards with `read`
+/// and prune as in [`compact`]. Append to the newest shard if it fits [`SHARD_TARGET`],
+/// otherwise start a new one. Clamp `now` to at least the latest supersession time so the
+/// history stays in order however the clock moves. Returns the history and the shards it
+/// wrote, which the record names.
+pub fn supersede_releasing(
+    prev: &[HistoryRef],
+    read: impl Fn(&ObjectRef) -> Result<Vec<Superseded>>,
+    old: ObjectRef,
+    released: Released,
     now: u64,
 ) -> Result<(Vec<HistoryRef>, Vec<Object>)> {
     let now = now.max(prev.last().map_or(0, |h| h.newest));
@@ -1357,6 +1444,7 @@ pub fn supersede(
         trees.push(Superseded {
             tree: old.clone(),
             at: now,
+            released: released.clone(),
         });
         let shard = history(&trees)?;
         if shard.bytes.len() <= SHARD_TARGET {
@@ -1369,16 +1457,22 @@ pub fn supersede(
                 shard: shard.at(INDEX),
                 oldest: trees.iter().map(|t| t.at).min().unwrap_or(oldest),
                 newest: now,
+                released: released_by(&trees),
             });
             written.push(shard);
             return Ok((kept, written));
         }
     }
-    let shard = history(&[Superseded { tree: old, at: now }])?;
+    let shard = history(&[Superseded {
+        tree: old,
+        at: now,
+        released: released.clone(),
+    }])?;
     kept.push(HistoryRef {
         shard: shard.at(INDEX),
         oldest: now,
         newest: now,
+        released,
     });
     written.push(shard);
     Ok((kept, written))
@@ -1906,9 +2000,26 @@ mod tests {
             digest: digest(1),
             size: 10,
         };
+        let released = Released::from([
+            (
+                String::new(),
+                Usage {
+                    bytes: 3,
+                    entries: 2,
+                },
+            ),
+            (
+                "qa/scratch".to_string(),
+                Usage {
+                    bytes: 1,
+                    entries: 1,
+                },
+            ),
+        ]);
         let shard = history(&[Superseded {
             tree: tree_ref.clone(),
             at: 5,
+            released: released.clone(),
         }])
         .unwrap();
         let ref_owner = RefOwner {
@@ -1940,6 +2051,7 @@ mod tests {
                     shard: shard.at(INDEX),
                     oldest: 5,
                     newest: 5,
+                    released: released.clone(),
                 }],
                 retention,
                 owner,
@@ -1958,9 +2070,84 @@ mod tests {
             parse_history(&shard.bytes).unwrap(),
             [Superseded {
                 tree: tree_ref,
-                at: 5
+                at: 5,
+                released
             }]
         );
+    }
+
+    /// What each superseded tree released is summed per history shard, and the history holds
+    /// it until the window drops the tree, compaction included.
+    #[test]
+    fn the_history_holds_what_its_trees_released() {
+        let day = HISTORY_WINDOW.as_secs();
+        let tree_ref = |n: u64| ObjectRef {
+            media_type: INDEX.into(),
+            digest: digest(n),
+            size: 10,
+        };
+        let stored = std::cell::RefCell::new(BTreeMap::<String, Vec<u8>>::new());
+        let keep = |written: &[Object]| {
+            for o in written {
+                stored
+                    .borrow_mut()
+                    .insert(o.digest.clone(), o.bytes.clone());
+            }
+        };
+        let read = |r: &ObjectRef| parse_history(&stored.borrow()[&r.digest]);
+        let released = |bytes: u64, sub: u64| {
+            Released::from([
+                (String::new(), Usage { bytes, entries: 1 }),
+                (
+                    "qa/scratch".to_string(),
+                    Usage {
+                        bytes: sub,
+                        entries: 1,
+                    },
+                ),
+            ])
+        };
+        let now = 10 * day;
+        let (h, w) =
+            supersede_releasing(&[], read, tree_ref(1), released(5, 0), now - day).unwrap();
+        keep(&w);
+        let (h, w) = supersede_releasing(&h, read, tree_ref(2), released(7, 7), now - 10).unwrap();
+        keep(&w);
+        let (h, w) = supersede_releasing(&h, read, tree_ref(3), released(1, 0), now).unwrap();
+        keep(&w);
+        assert_eq!(h.len(), 1);
+        assert_eq!(
+            history_held(&h, now),
+            Released::from([
+                (
+                    String::new(),
+                    Usage {
+                        bytes: 13,
+                        entries: 3
+                    }
+                ),
+                (
+                    "qa/scratch".to_string(),
+                    Usage {
+                        bytes: 7,
+                        entries: 3
+                    }
+                ),
+            ])
+        );
+        // An hour on, the first tree is past the window: compaction drops what it held.
+        let later = now + 3600;
+        let (h, w) = compact(&h, read, later).unwrap().unwrap();
+        keep(&w);
+        assert_eq!(
+            history_held(&h, later)[""],
+            Usage {
+                bytes: 8,
+                entries: 2
+            }
+        );
+        // A day on, nothing is left to hold, compacted or not.
+        assert_eq!(history_held(&h, later + day), Released::new());
     }
 
     /// Superseding drops what is past the window, a shard crossing it rewritten and whole
@@ -1998,6 +2185,7 @@ mod tests {
                 .map(|i| Superseded {
                     tree: tree_ref(100 + i),
                     at: at + i,
+                    released: Released::new(),
                 })
                 .collect()
         };
@@ -2012,6 +2200,7 @@ mod tests {
             shard: shard.at(INDEX),
             oldest: now - day / 2,
             newest: now - day / 2 + most - 1,
+            released: Released::new(),
         }];
         let (h, w) = supersede(&prev, read, tree_ref(3999), now).unwrap();
         keep(&w);

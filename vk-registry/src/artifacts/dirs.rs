@@ -9,7 +9,8 @@ use anyhow::{Context, Result, bail};
 
 use super::objects::{
     self, BuiltTree, Chunk, DirOwner, Entry, FileBody, FileInfo, INDEX, Kind, MANIFEST, MAX_OBJECT,
-    Object, ObjectRef, ParsedTree, Provenance, Record, RefOwner, Retention, TreeTotals,
+    Object, ObjectRef, ParsedTree, Provenance, Record, RefOwner, Released, Retention, TreeTotals,
+    Usage,
 };
 use super::{Artifacts, Reservation, WriteRefused, Writing, durable};
 use crate::{LockGuard, digest_hex};
@@ -386,6 +387,123 @@ impl Artifacts {
         Ok(Walk::Found(Resolved::Dir(dir), names_at))
     }
 
+    /// Count entries removed or replaced between `old` and `new`, including descendants
+    /// of removed subtrees. Metadata changes alone release nothing. `""` holds the total.
+    /// Each path in `paths` counts releases at or below it, relative to the root.
+    /// Skip shared shards and unchanged subtrees.
+    pub fn released(
+        &self,
+        old: &ObjectRef,
+        new: &ObjectRef,
+        paths: &[Vec<String>],
+    ) -> Result<Released> {
+        let mut out = Released::new();
+        out.insert(String::new(), Usage::default());
+        self.release_below(old, new, &mut Vec::new(), paths, &mut out)?;
+        Ok(out)
+    }
+
+    fn release_below(
+        &self,
+        old: &ObjectRef,
+        new: &ObjectRef,
+        at: &mut Vec<String>,
+        paths: &[Vec<String>],
+        out: &mut Released,
+    ) -> Result<()> {
+        if old.digest == new.digest {
+            return Ok(());
+        }
+        let (gone, after) = self.differing(old, new)?;
+        let after: HashMap<&str, &Entry> = after.iter().map(|e| (e.name.as_str(), e)).collect();
+        for e in gone {
+            match after.get(e.name.as_str()) {
+                Some(n) if n.object.digest == e.object.digest => {}
+                Some(n) if matches!((&e.kind, &n.kind), (Kind::Dir(_), Kind::Dir(_))) => {
+                    at.push(e.name.clone());
+                    self.release_below(&e.object, &n.object, at, paths, out)?;
+                    at.pop();
+                }
+                _ => {
+                    at.push(e.name.clone());
+                    self.release(&e, at, paths, out)?;
+                    at.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries of trees `old` and `new` outside the shards they share.
+    fn differing(&self, old: &ObjectRef, new: &ObjectRef) -> Result<(Vec<Entry>, Vec<Entry>)> {
+        let (old, new) = (
+            objects::parse_tree(&self.object(old)?)?,
+            objects::parse_tree(&self.object(new)?)?,
+        );
+        let shards = |t: &ParsedTree| -> HashSet<String> {
+            match t {
+                ParsedTree::Whole(..) => HashSet::new(),
+                ParsedTree::Sharded(s, _) => s.iter().map(|s| s.object.digest.clone()).collect(),
+            }
+        };
+        let (old_shards, new_shards) = (shards(&old), shards(&new));
+        let entries = |t: ParsedTree, other: &HashSet<String>| -> Result<Vec<Entry>> {
+            Ok(match t {
+                ParsedTree::Whole(e, _) => e,
+                ParsedTree::Sharded(s, _) => {
+                    let mut all = Vec::new();
+                    for shard in s.iter().filter(|s| !other.contains(&s.object.digest)) {
+                        all.extend(objects::parse_shard(&self.object(&shard.object)?)?);
+                    }
+                    all
+                }
+            })
+        };
+        Ok((entries(old, &new_shards)?, entries(new, &old_shards)?))
+    }
+
+    /// Charge all of `e` to `""` and to each requested path at or above `at`.
+    /// For paths below `at`, count only the corresponding part of `e`.
+    fn release(
+        &self,
+        e: &Entry,
+        at: &[String],
+        paths: &[Vec<String>],
+        out: &mut Released,
+    ) -> Result<()> {
+        let all = Usage::from(e.totals());
+        out.entry(String::new()).or_default().add(all);
+        for p in paths {
+            let part = if at.starts_with(p) {
+                Some(all)
+            } else if p.starts_with(at) {
+                self.below(e, &p[at.len()..])?
+                    .map(|x| Usage::from(x.totals()))
+            } else {
+                None
+            };
+            if let Some(u) = part {
+                out.entry(p.join("/")).or_default().add(u);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entry `names` leads to from entry `e`, links not followed.
+    pub(crate) fn below(&self, e: &Entry, names: &[String]) -> Result<Option<Entry>> {
+        let mut at = e.clone();
+        for name in names {
+            let Kind::Dir(_) = at.kind else {
+                return Ok(None);
+            };
+            match self.lookup(&at.object, name)? {
+                Some(next) => at = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(at))
+    }
+
     /// A file's size, sha256 and chunks, its parts read.
     pub fn file(&self, file: &ObjectRef) -> Result<(FileInfo, Vec<Chunk>)> {
         let (info, body) = objects::parse_file(&self.object(file)?)?;
@@ -577,8 +695,10 @@ impl Txn<'_> {
     /// Make `tree`, which this transaction stored, the directory's current tree, at `now`
     /// (seconds since the epoch), and return the new record's digest. Everything the tree
     /// reaches that the current one does not is checked to be stored first. With `history`,
-    /// the tree it replaces stays reachable for [`objects::HISTORY_WINDOW`]. Every object is
-    /// durable before the tag names the record, and the tag once this returns.
+    /// the previous tree stays reachable for [`objects::HISTORY_WINDOW`]. This method
+    /// records the directory total. Batches can supply per-path totals to `commit_owned`.
+    /// Every object is durable before the tag names the record. The tag is durable on
+    /// return.
     pub fn commit(
         self,
         tree: &StoredTree,
@@ -587,16 +707,25 @@ impl Txn<'_> {
         history: bool,
         now: u64,
     ) -> Result<String> {
-        self.commit_owned(tree, retention, (owner, None), history, now)
+        let released = match (history, self.current()?) {
+            (false, _) => None,
+            (true, Some((_, old))) => {
+                Some(self.artifacts.released(&old.current, &tree.root, &[])?)
+            }
+            (true, None) => Some(Released::new()),
+        };
+        self.commit_owned(tree, retention, (owner, None), released, now)
     }
 
-    /// [`Txn::commit`], the record naming the pipeline and the ref owning the directory.
-    pub fn commit_owned(
+    /// [`Txn::commit`], the record naming the pipeline and the ref owning the directory; with
+    /// `history`, what the current tree, as this transaction reads it, holds that `tree` does
+    /// not ([`Artifacts::released`]), which its history keeps.
+    pub(crate) fn commit_owned(
         self,
         tree: &StoredTree,
         retention: Retention,
         (owner, ref_owner): (Option<DirOwner>, Option<RefOwner>),
-        history: bool,
+        history: Option<Released>,
         now: u64,
     ) -> Result<String> {
         if tree.txn != self.id {
@@ -618,17 +747,20 @@ impl Txn<'_> {
                 self.artifacts.sync_tag(&self.repository)?;
                 return Ok(digest.clone());
             }
-            if history && old.current != root {
-                let (h, shards) = objects::supersede(
-                    &old.history,
-                    |r| objects::parse_history(&self.artifacts.object(r)?),
-                    old.current.clone(),
-                    now,
-                )?;
-                self.put(&shards)?;
-                kept = h;
-            } else if history {
-                kept = old.history.clone();
+            match history {
+                Some(released) if old.current != root => {
+                    let (h, shards) = objects::supersede_releasing(
+                        &old.history,
+                        |r| objects::parse_history(&self.artifacts.object(r)?),
+                        old.current.clone(),
+                        released,
+                        now,
+                    )?;
+                    self.put(&shards)?;
+                    kept = h;
+                }
+                Some(_) => kept = old.history.clone(),
+                None => {}
             }
         }
         let old_root = current.as_ref().map(|(_, r)| r.current.clone());
@@ -1534,6 +1666,13 @@ pub(crate) mod tests {
             };
             let before = whole(&a, &dir);
             assert_eq!(tags.len(), usize::from(before.is_some()), "{n}: {tags:?}");
+            // A committed replacement must retain its history accounting after a crash.
+            if let Some((_, r)) = a.current(&dir).unwrap()
+                && let Some(h) = r.history.first()
+            {
+                assert!(!first, "{n}: a history");
+                assert!(!h.released.is_empty(), "{n} {power_cut}: no accounting");
+            }
             assert!(tags.iter().all(|t| t == CURRENT), "{n}: {tags:?}");
             assert!(first || before.is_some(), "{n}: a record");
             age(a.root(), 60 * DAY);
