@@ -994,6 +994,7 @@ mod tests {
             root: dir.join("artifacts"),
             cap: 1 << 20,
             publish: Vec::new(),
+            ..Default::default()
         };
         let artifacts =
             Arc::new(crate::artifacts::Artifacts::open(&spec, &dir.join("store")).unwrap());

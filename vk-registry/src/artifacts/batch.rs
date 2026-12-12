@@ -39,7 +39,7 @@ pub enum Op {
 }
 
 impl Op {
-    fn path(&self) -> &str {
+    pub fn path(&self) -> &str {
         match self {
             Op::Add { path, .. }
             | Op::Replace { path, .. }
@@ -49,11 +49,16 @@ impl Op {
     }
 }
 
-/// Who writes a batch: a placed job, as its token says.
-pub struct Writer<'a> {
-    pub ci: &'a CiClaims,
-    /// Its directory grants.
-    pub grants: &'a [DirGrant],
+/// Who writes a batch.
+pub enum Writer<'a> {
+    /// A placed job, as its token says, with its directory grants.
+    Job {
+        ci: &'a CiClaims,
+        grants: &'a [DirGrant],
+    },
+    /// Maintenance keys can only remove entries in writable publication roots.
+    /// Ownership and path policies do not restrict these removals.
+    Maintenance,
 }
 
 /// What became of one operation.
@@ -359,21 +364,28 @@ impl Artifacts {
         if ops.is_empty() || ops.len() > MAX_OPS {
             return invalid(None, format!("a batch holds 1 to {MAX_OPS} operations"));
         }
-        let ci = writer.ci;
-        let pipeline = DirOwner {
+        let (ci, job_grants) = match writer {
+            Writer::Job { ci, grants } => (Some(*ci), *grants),
+            Writer::Maintenance => (None, &[][..]),
+        };
+        let maintenance = ci.is_none();
+        if maintenance && let Some(i) = ops.iter().position(|o| !matches!(o, Op::Remove { .. })) {
+            return invalid(Some(i), "a maintenance key only removes".into());
+        }
+        let pipeline = ci.map(|ci| DirOwner {
             gitlab: ci.gitlab.clone(),
             project_id: ci.project_id,
             pipeline: ci.pipeline,
-        };
-        let space = Directory::Space {
-            gitlab: ci.gitlab.clone(),
-            project_id: ci.project_id,
-            pipeline: ci.pipeline,
-        };
+        });
+        let space = pipeline.as_ref().map(|p| Directory::Space {
+            gitlab: p.gitlab.clone(),
+            project_id: p.project_id,
+            pipeline: p.pipeline,
+        });
         // A space is its pipeline's alone, with no policies; a publication directory is
         // written through grants, within its root's policies.
         let (policy, top) = match dir {
-            Directory::Space { .. } if *dir == space => (None, None),
+            Directory::Space { .. } if space.as_ref() == Some(dir) => (None, None),
             Directory::Space { .. } => {
                 return Ok(Err(Refused::Denied {
                     op: 0,
@@ -398,16 +410,16 @@ impl Artifacts {
             _ => return invalid(None, format!("{base:?} is not a path")),
         };
         let grants = match dir {
-            Directory::Publish { root, .. } => granted(writer.grants, root),
+            Directory::Publish { root, .. } => granted(job_grants, root),
             Directory::Space { .. } => Vec::new(),
         };
-        let writer_ref = RefOwner::of_job(ci);
+        let writer_ref = ci.and_then(RefOwner::of_job);
         let ctx = Shared {
             policy,
             top,
-            pipeline: &pipeline,
+            pipeline: pipeline.as_ref(),
             writer_ref: writer_ref.as_ref(),
-            order: ci.pipeline,
+            order: ci.map_or(0, |ci| ci.pipeline),
         };
         let full = |path: &[String]| ctx.full(path);
         let mut steps = Vec::with_capacity(ops.len());
@@ -444,7 +456,7 @@ impl Artifacts {
             };
             let deny = |reason: String| Ok(Err(Refused::Denied { op: i, reason }));
             let mut owned = None;
-            if policy.is_some() {
+            if policy.is_some() && !maintenance {
                 let full_path = full(&path);
                 let covering: Vec<&Granted> =
                     grants.iter().filter(|g| g.covers(&full_path)).collect();
@@ -518,25 +530,34 @@ impl Artifacts {
         }
         let record = current.map(|(_, r)| r);
 
-        // Each source resolved once, against one reading of the space.
-        let staging = Staging {
-            gitlab: ci.gitlab.clone(),
-            project_id: ci.project_id,
-            pipeline: ci.pipeline,
+        // Each source resolved once, against one reading of the space. A maintenance key
+        // puts nothing, so only a job's batch has sources.
+        let sources = match &pipeline {
+            Some(p) => {
+                let staging = Staging {
+                    gitlab: p.gitlab.clone(),
+                    project_id: p.project_id,
+                    pipeline: p.pipeline,
+                };
+                Some((staging.repository()?, staging.completed_repository()?))
+            }
+            None => None,
         };
-        let (staged, completed) = (staging.repository()?, staging.completed_repository()?);
-        let space_tree = if steps.iter().any(|s| {
-            matches!(
-                s.planned,
-                Planned::Put {
-                    source: Put::Space(_),
-                    ..
-                }
-            )
-        }) {
-            self.current(&space)?.map(|(_, r)| r.current)
-        } else {
-            None
+        let space_tree = match &space {
+            Some(space)
+                if steps.iter().any(|s| {
+                    matches!(
+                        s.planned,
+                        Planned::Put {
+                            source: Put::Space(_),
+                            ..
+                        }
+                    )
+                }) =>
+            {
+                self.current(space)?.map(|(_, r)| r.current)
+            }
+            _ => None,
         };
         let mut contents: Vec<Option<Content>> = Vec::with_capacity(steps.len());
         let mut missing: BTreeSet<String> = BTreeSet::new();
@@ -545,9 +566,10 @@ impl Artifacts {
                 contents.push(None);
                 continue;
             };
+            let (staged, completed) = sources.as_ref().context("a put by a job")?;
             let content = match source {
                 Put::File(digest) => {
-                    match self.completed_file(digest, (&staged, &completed), &mut missing)? {
+                    match self.completed_file(digest, (staged, completed), &mut missing)? {
                         Some(c) => c,
                         None => {
                             return Ok(Err(Refused::Conflict {
@@ -665,7 +687,7 @@ impl Artifacts {
             }));
         }
 
-        let built = match work.build(ci, &pipeline) {
+        let built = match work.build(ci, pipeline.as_ref()) {
             Ok(t) => t,
             Err(e) => return refusal(e),
         };
@@ -704,7 +726,7 @@ impl Artifacts {
             None => txn.commit(
                 &built,
                 Retention::Expires(now.saturating_add(SPACE_TTL)),
-                Some(pipeline),
+                pipeline,
                 false,
                 now,
             ),
@@ -886,7 +908,9 @@ fn parse_source(source: &str) -> std::result::Result<Put, String> {
 struct Shared<'a> {
     policy: Option<&'a PublishRoot>,
     top: Option<&'a str>,
-    pipeline: &'a DirOwner,
+    /// The writing job's pipeline; `None` for a maintenance key, which no policy or owner
+    /// stops.
+    pipeline: Option<&'a DirOwner>,
     writer_ref: Option<&'a RefOwner>,
     order: u64,
 }
@@ -911,6 +935,10 @@ impl Shared<'_> {
 
     fn create_once(&self, path: &[String]) -> bool {
         self.policy.is_some_and(|p| p.create_once(&self.full(path)))
+    }
+
+    fn maintenance(&self) -> bool {
+        self.pipeline.is_none()
     }
 }
 
@@ -993,19 +1021,21 @@ impl Work<'_, '_> {
         // what is there already.
         let mut frozen = None;
         for d in 0..=path.len() {
-            if ctx.create_once(&path[..d]) && self.existed(&path[..d])? {
+            if !ctx.maintenance() && ctx.create_once(&path[..d]) && self.existed(&path[..d])? {
                 frozen = Some(path[..d].join("/"));
                 break;
             }
         }
         // The refs owning the directory or entries on the way.
         let mut claims: Vec<usize> = Vec::new();
-        if !judge(
-            self.ref_owner.as_ref(),
-            ctx.writer_ref,
-            (0, step.owned, true),
-            &mut claims,
-        ) {
+        if !ctx.maintenance()
+            && !judge(
+                self.ref_owner.as_ref(),
+                ctx.writer_ref,
+                (0, step.owned, true),
+                &mut claims,
+            )
+        {
             return Ok(Err(Refusal::Denied(
                 "another ref owns the directory".into(),
             )));
@@ -1020,12 +1050,14 @@ impl Work<'_, '_> {
             let at = &path[..=d];
             match node.get(a, dname)? {
                 Some(e) if matches!(e.kind, Kind::Dir(_)) => {
-                    if !judge(
-                        e.owner.as_ref(),
-                        ctx.writer_ref,
-                        (d + 1, step.owned, true),
-                        &mut claims,
-                    ) {
+                    if !ctx.maintenance()
+                        && !judge(
+                            e.owner.as_ref(),
+                            ctx.writer_ref,
+                            (d + 1, step.owned, true),
+                            &mut claims,
+                        )
+                    {
                         return Ok(Err(Refusal::Denied(format!(
                             "another ref owns {}",
                             at.join("/")
@@ -1067,12 +1099,14 @@ impl Work<'_, '_> {
         }
         let existing = node.get(a, name)?;
         let fresh = node.fresh.contains(name);
-        if !judge(
-            existing.as_ref().and_then(|e| e.owner.as_ref()),
-            ctx.writer_ref,
-            (path.len(), step.owned, creates),
-            &mut claims,
-        ) {
+        if !ctx.maintenance()
+            && !judge(
+                existing.as_ref().and_then(|e| e.owner.as_ref()),
+                ctx.writer_ref,
+                (path.len(), step.owned, creates),
+                &mut claims,
+            )
+        {
             return Ok(Err(Refusal::Denied(format!(
                 "another ref owns {}",
                 path.join("/")
@@ -1093,6 +1127,10 @@ impl Work<'_, '_> {
         let joined = path.join("/");
         let outcome = match (&step.planned, existing, new_content) {
             (Planned::Remove, None, _) => Outcome::Unchanged,
+            (Planned::Remove, Some(_), _) if ctx.maintenance() => {
+                node.set(a, name, None)?;
+                Outcome::Applied
+            }
             (Planned::Remove, Some(e), _) => {
                 if let Some(f) = &frozen {
                     return Ok(Err(Refusal::Denied(format!("{f} is created once"))));
@@ -1272,13 +1310,13 @@ impl Work<'_, '_> {
     }
 
     /// Store the sets of what the batch added and every tree it changed; the new root.
-    fn build(&mut self, ci: &CiClaims, pipeline: &DirOwner) -> Result<StoredTree> {
+    fn build(&mut self, ci: Option<&CiClaims>, pipeline: Option<&DirOwner>) -> Result<StoredTree> {
         let sets = if self.added.is_empty() {
             None
         } else {
             Some(self.txn.put_sets(&Provenance {
-                published: Some(ci.clone()),
-                owner: Some(pipeline.clone()),
+                published: Some(ci.context("only a job's batch adds")?.clone()),
+                owner: pipeline.cloned(),
                 sources: std::mem::take(&mut self.added),
             })?)
         };
@@ -1386,11 +1424,14 @@ fn owns(
     cache: &mut HashMap<String, Option<DirOwner>>,
     fresh: bool,
     entry: &Entry,
-    pipeline: &DirOwner,
+    pipeline: Option<&DirOwner>,
 ) -> Result<bool> {
     if fresh {
         return Ok(true);
     }
+    let Some(pipeline) = pipeline else {
+        return Ok(false);
+    };
     if !cache.contains_key(&entry.set.digest) {
         cache.insert(entry.set.digest.clone(), a.set_owner(&entry.set)?);
     }
@@ -1432,6 +1473,7 @@ mod tests {
                 create_once: globs(&["delivery/*"]),
                 atomic: globs(&["repo"]),
             }],
+            ..Default::default()
         };
         Artifacts::open(&spec, &dir.join("image")).unwrap()
     }
@@ -1519,7 +1561,7 @@ mod tests {
         grants: &[DirGrant],
         ops: &[Op],
     ) -> std::result::Result<Done, Refused> {
-        let w = Writer { ci, grants };
+        let w = Writer::Job { ci, grants };
         a.apply(dir, base, ops, &w, None).unwrap()
     }
 
@@ -1650,7 +1692,7 @@ mod tests {
         let dir = top("iso");
         let ci = job(1, "main", false);
         let grants = [grant("release:iso/")];
-        let w = Writer {
+        let w = Writer::Job {
             ci: &ci,
             grants: &grants,
         };
@@ -2623,5 +2665,77 @@ mod tests {
         assert!(matches!(r, Err(Refused::Conflict { .. })), "{r:?}");
         run(&a, &space, "", &ci, &[], &[add("out/y", &x)]).unwrap();
         assert_eq!(listing(&a, &space, "out"), ["y"]);
+    }
+
+    /// Maintenance can remove non-empty directories, ordered paths, create-once entries
+    /// and entries owned by other pipelines or refs. It cannot add entries or change spaces.
+    #[test]
+    fn a_maintenance_key_removes_what_no_job_may() {
+        let a = open("maintenance");
+        let main = job(1, "main", true);
+        let f = upload(&a, &main, b"v1");
+        let iso = top("iso");
+        let owned = DirGrant {
+            owned: Some(2),
+            ..grant("release:iso/main/")
+        };
+        run(
+            &a,
+            &iso,
+            "main",
+            &main,
+            std::slice::from_ref(&owned),
+            &[
+                add("v1.iso", &f),
+                link("latest.iso", "v1.iso"),
+                add("old/x", &f),
+            ],
+        )
+        .unwrap();
+        let delivery = top("delivery");
+        let grants = [grant("release:delivery/")];
+        run(&a, &delivery, "", &main, &grants, &[add("1.0/x", &f)]).unwrap();
+        let m = Writer::Maintenance;
+        let apply = |dir: &Directory, ops: &[Op]| a.apply(dir, "", ops, &m, None).unwrap();
+        let done = apply(
+            &iso,
+            &[
+                remove("main/old"),
+                remove("main/latest.iso"),
+                remove("main/v1.iso"),
+                remove("main/never"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            done.ops,
+            [
+                Outcome::Applied,
+                Outcome::Applied,
+                Outcome::Applied,
+                Outcome::Unchanged
+            ]
+        );
+        assert_eq!(listing(&a, &iso, "main"), Vec::<String>::new());
+        // Removing the contents preserves the directory's ref owner.
+        apply(&iso, &[remove("main")]).unwrap();
+        assert_eq!(listing(&a, &iso, ""), Vec::<String>::new());
+        apply(&delivery, &[remove("1.0/x")]).unwrap();
+        apply(&delivery, &[remove("1.0")]).unwrap();
+        assert_eq!(listing(&a, &delivery, ""), Vec::<String>::new());
+        // What it took away is in the history.
+        let (_, r) = a.current(&delivery).unwrap().unwrap();
+        assert_eq!(r.history.len(), 1);
+        for op in [add("y", &f), replace("y", &f), link("y", "x")] {
+            let r = apply(&delivery, std::slice::from_ref(&op));
+            assert!(matches!(r, Err(Refused::Invalid { .. })), "{op:?}: {r:?}");
+        }
+        let space = Directory::Space {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 1,
+        };
+        run(&a, &space, "", &main, &[], &[add("x", &f)]).unwrap();
+        assert!(denied(apply(&space, &[remove("x")])).contains("own pipeline"));
     }
 }

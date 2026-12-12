@@ -366,12 +366,14 @@ impl FilePublishRoot {
     }
 }
 
-/// `[artifacts]`, every key required: a store with no cap could fill its filesystem.
+/// `[artifacts]`: a root of its own and a cap are required, since a store with no cap could
+/// fill its filesystem.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileArtifacts {
     root: PathBuf,
     cap: FileSize,
+    maintenance_keys: Option<PathBuf>,
 }
 
 impl FileArtifacts {
@@ -396,6 +398,7 @@ impl FileArtifacts {
             root: self.root,
             cap,
             publish,
+            maintenance_keys: self.maintenance_keys,
         })
     }
 }
@@ -2290,6 +2293,7 @@ mod tests {
                 root: artifacts.clone(),
                 cap: 2 << 40,
                 publish: Vec::new(),
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -2321,6 +2325,21 @@ mod tests {
         ))
         .unwrap();
         assert!(inside.into_state().is_err());
+        // A maintenance key file is read when the store opens.
+        let keys = dir.join("keys");
+        let with_keys =
+            format!("[artifacts]\nroot = {artifacts:?}\ncap = 1\nmaintenance_keys = {keys:?}\n");
+        let cfg = load(&with_keys).unwrap();
+        assert_eq!(
+            cfg.artifacts.as_ref().unwrap().maintenance_keys.as_deref(),
+            Some(keys.as_path())
+        );
+        assert!(cfg.into_state().is_err(), "no such file");
+        let (key, line) = crate::artifacts::maintenance::new_key("ops").unwrap();
+        std::fs::write(&keys, format!("{line}\n")).unwrap();
+        let state = load(&with_keys).unwrap().into_state().unwrap();
+        let bound = state.store.artifacts().unwrap();
+        assert_eq!(bound.maintenance_key(&key), Some("ops"));
         // `vk-registry gc` refuses one store named twice before sweeping either.
         for overlapping in [store.clone(), store.join("artifacts"), dir.clone()] {
             std::fs::write(
@@ -2453,6 +2472,7 @@ mod tests {
             root: root.into(),
             cap,
             publish: Vec::new(),
+            ..Default::default()
         };
         cfg.artifacts = Some(spec("/a", 1 << 40));
         let with = cfg.hub_facts().config_hash;
@@ -2482,6 +2502,7 @@ mod tests {
                 root: "/a".into(),
                 cap: 1 << 40,
                 publish,
+                ..Default::default()
             });
             cfg.hub_facts().config_hash
         };

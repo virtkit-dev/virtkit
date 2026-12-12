@@ -752,6 +752,7 @@ pub(crate) mod tests {
             root: dir.join("artifacts"),
             cap: 1 << 40,
             publish: Vec::new(),
+            ..Default::default()
         };
         Artifacts::open(&spec, &dir.join("image")).unwrap()
     }

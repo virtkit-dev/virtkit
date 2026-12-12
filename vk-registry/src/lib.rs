@@ -4861,8 +4861,21 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Result<Respon
         None => None,
     };
 
+    // So is a maintenance key on the artifact routes: the artifact store's own credential.
+    let maintenance = match path
+        .starts_with(artifacts::routes::PREFIX)
+        .then(|| artifacts::maintenance::presented(req.headers()))
+        .flatten()
+    {
+        Some(key) => match artifacts::routes::maintenance_key(&state.store, &key) {
+            Some(name) => Some(name),
+            None => return Ok(token_challenge(&state.auth)),
+        },
+        None => None,
+    };
+
     let principal = match &state.auth {
-        _ if token.is_some() => None,
+        _ if token.is_some() || maintenance.is_some() => None,
         Authenticator::Accounts { db, .. } => {
             let resolved = match accounts::resolve_principal(db, &req, state.cookies_are_secure()) {
                 Ok(p) => p,
@@ -4928,6 +4941,10 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Result<Respon
             hyper::header::HeaderValue::from_static("60"),
         );
         return Ok(resp);
+    }
+
+    if let Some(name) = maintenance {
+        return artifacts::routes::maintain(&state.store, name, &path, req).await;
     }
 
     // Derived from `state.auth`, not from whether a principal happens to be present: in

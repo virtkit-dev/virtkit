@@ -318,6 +318,13 @@ const KEYS: &[Key] = &[
                refuse uploads above the cap",
     },
     Key {
+        table: Table::Artifacts,
+        name: "maintenance_keys",
+        help: "file of maintenance keys, one `sha256:<hex> [name]` per\n\
+               line (`vk-registry maintenance-key` makes one); a key\n\
+               removes anything in a publication directory",
+    },
+    Key {
         table: Table::PublishRoot,
         name: "name",
         help: "required root name, as directory grants name it",
@@ -333,13 +340,13 @@ const KEYS: &[Key] = &[
         table: Table::PublishRoot,
         name: "ordered",
         help: "path globs set in pipeline order: an older pipeline's\n\
-               replace or link is skipped, and none is removed",
+               replace or link is skipped, and jobs cannot remove them",
     },
     Key {
         table: Table::PublishRoot,
         name: "create_once",
-        help: "path globs added once, whole; nothing at or under\n\
-               them changes afterwards",
+        help: "path globs added once, whole; only maintenance can\n\
+               remove an existing one or its contents",
     },
     Key {
         table: Table::PublishRoot,

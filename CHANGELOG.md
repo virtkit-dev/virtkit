@@ -28,6 +28,9 @@ All notable changes to virtkit will be documented in this file.
 - **Registry operators name the publication roots that take writes.** Each `[[publish.root]]`
   says which paths any writer may change, which change only in pipeline order, which are
   created once, and which top directories change whole.
+- **Registry operators can prune published artifacts with maintenance keys.** These keys can
+  read publication directories and remove non-empty directories, ordered paths and create-once
+  versions.
 
 ## [0.135.0] - 2026-12-16
 

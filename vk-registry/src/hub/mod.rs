@@ -1592,6 +1592,7 @@ mod tests {
             root: root.with_extension("artifacts"),
             cap: 1 << 30,
             publish: Vec::new(),
+            ..Default::default()
         };
         let artifacts = Arc::new(crate::artifacts::Artifacts::open(&spec, &root).unwrap());
         assert!(!link.inventory().artifacts);

@@ -1,5 +1,5 @@
-//! Artifact uploads and reads require a placed job's identity. See `DESIGN.md` for the HTTP
-//! API.
+//! Artifact uploads and publication by placed jobs, and publication maintenance by operators.
+//! See `DESIGN.md` for the HTTP API.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use vk_hub_proto::token::{CiClaims, Claims};
 
 use super::Artifacts;
-use super::batch::{MAX_OPS, Op, Refused as BatchRefused, Writer};
+use super::batch::{MAX_OPS, Op, Outcome, Refused as BatchRefused, Writer};
 use super::dirs::{Directory, Resolved, Walk, names};
 use super::files::{MAX_CHUNK, Refused, Staging};
 use super::objects::{Chunk, Kind};
@@ -179,7 +179,7 @@ pub(crate) async fn route(
             ));
         };
         if method == Method::POST {
-            return batch(artifacts, ci, dirs, &rest, req).await;
+            return batch(artifacts, Who::Job { ci, dirs }, &rest, req).await;
         }
         if !well_formed(&rest) {
             return Ok(error_response(
@@ -200,16 +200,93 @@ pub(crate) async fn route(
     Ok(not_found())
 }
 
+/// Return the key's name or `None`. The caller rejects unknown keys before checking
+/// the mode's credentials or the registry's read-only status.
+pub(crate) fn maintenance_key(store: &crate::Store, key: &str) -> Option<String> {
+    let name = store.artifacts()?.maintenance_key(key).map(str::to_string);
+    if name.is_none() {
+        eprintln!("vk-registry: artifacts: refused an unknown maintenance key");
+    }
+    name
+}
+
+/// The artifact routes, for a request presenting the maintenance key named `name`, which
+/// [`maintenance_key`] found: reads of publication paths and batches removing from them.
+pub(crate) async fn maintain(
+    store: &crate::Store,
+    name: String,
+    path: &str,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let Some(artifacts) = store.artifacts().cloned() else {
+        return Ok(not_found());
+    };
+    let method = req.method().clone();
+    let Some(rest) = path.strip_prefix("/artifacts/dir/") else {
+        return Ok(denied(
+            "a maintenance key reads and removes publication paths",
+        ));
+    };
+    if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
+        return Ok(not_allowed());
+    }
+    let Some(rest) = path_decode(rest) else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "NAME_INVALID",
+            "not a path",
+        ));
+    };
+    if method == Method::POST {
+        return batch(artifacts, Who::Maintenance(name), &rest, req).await;
+    }
+    let Some((dir @ Directory::Publish { .. }, path)) = target_of(None, &rest) else {
+        return Ok(denied(
+            "a maintenance key reads and removes publication paths",
+        ));
+    };
+    let within = Within {
+        dir,
+        path,
+        granted: Vec::new(),
+        all: true,
+    };
+    let head = method == Method::HEAD;
+    blocking(&artifacts, "reading an artifact path", move |a| {
+        read(a, &within, head)
+    })
+    .await
+}
+
+/// Who sends a batch.
+enum Who {
+    /// A placed job, with its directory grants.
+    Job {
+        ci: CiClaims,
+        dirs: Vec<vk_hub_proto::token::DirGrant>,
+    },
+    /// A maintenance key, by its name.
+    Maintenance(String),
+}
+
 /// `POST /artifacts/dir/<directory>`: apply the batch of the body to `rest`, `space/<path>`
 /// or `<root>:<top>/<path>`, its operations' paths relative to it.
 async fn batch(
     artifacts: Arc<Artifacts>,
-    ci: CiClaims,
-    dirs: Vec<vk_hub_proto::token::DirGrant>,
+    who: Who,
     rest: &str,
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
-    let Some((dir, base)) = target_of(&ci, rest) else {
+    let ci = match &who {
+        Who::Job { ci, .. } => Some(ci),
+        Who::Maintenance(_) => None,
+    };
+    if ci.is_none() && (rest == "space" || rest.starts_with("space/")) {
+        return Ok(denied(
+            "a maintenance key reads and removes publication paths",
+        ));
+    }
+    let Some((dir, base)) = target_of(ci, rest) else {
         return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "NAME_INVALID",
@@ -247,12 +324,28 @@ async fn batch(
             ),
         ));
     };
+    let rest = rest.to_string();
     let done = blocking(&artifacts, "applying a batch", move |a| {
-        let writer = Writer {
-            ci: &ci,
-            grants: &dirs,
+        let writer = match &who {
+            Who::Job { ci, dirs } => Writer::Job { ci, grants: dirs },
+            Who::Maintenance(_) => Writer::Maintenance,
         };
-        a.apply(&dir, &base, &body.ops, &writer, if_match.as_deref())
+        let done = a.apply(&dir, &base, &body.ops, &writer, if_match.as_deref())?;
+        if let (Who::Maintenance(name), Ok(d)) = (&who, &done)
+            && d.ops.contains(&Outcome::Applied)
+        {
+            let removed: Vec<&str> = body
+                .ops
+                .iter()
+                .zip(&d.ops)
+                .filter(|(_, o)| **o == Outcome::Applied)
+                .map(|(op, _)| op.path())
+                .collect();
+            eprintln!(
+                "vk-registry: artifacts maintenance {name:?}: removed from {rest}: {removed:?}"
+            );
+        }
+        Ok(done)
     })
     .await?;
     let op_error = |status: StatusCode, code: &str, op: Option<usize>, reason: &str| {
@@ -312,13 +405,14 @@ fn record_condition(v: &str) -> Option<&str> {
     digest_hex(d).is_some().then_some(d)
 }
 
-/// The directory `rest` (`space/<path>` or `<root>:<top>/<path>`) names, the job's own space
-/// for the former, and the path within it.
-fn target_of(ci: &CiClaims, rest: &str) -> Option<(Directory, String)> {
+/// The directory `rest` (`space/<path>` or `<root>:<top>/<path>`) names, the job `ci`'s own
+/// space for the former, and the path within it. A space is nothing without a job.
+fn target_of(ci: Option<&CiClaims>, rest: &str) -> Option<(Directory, String)> {
     if let Some(inner) = rest
         .strip_prefix("space/")
         .or((rest == "space").then_some(""))
     {
+        let ci = ci?;
         let dir = Directory::Space {
             gitlab: ci.gitlab.clone(),
             project_id: ci.project_id,
@@ -467,12 +561,15 @@ struct Within {
     /// The granted paths below the directory, as names, `*` for any, and whether each covers
     /// what is below it; empty for a space, which the job reads whole.
     granted: Vec<(Vec<String>, bool)>,
+    /// Whether every path of the directory is read: a maintenance key's.
+    all: bool,
 }
 
 impl Within {
     /// Whether `names`, a path within the directory, is one the job may read.
     fn covers(&self, names: &[String]) -> bool {
         matches!(self.dir, Directory::Space { .. })
+            || self.all
             || self.granted.iter().any(|(granted, below)| {
                 (names.len() == granted.len() || (*below && names.len() > granted.len()))
                     && granted.iter().zip(names).all(|(g, n)| g == "*" || g == n)
@@ -483,6 +580,7 @@ impl Within {
     /// grant of the named entry alone does not list a directory there.
     fn covers_below(&self, names: &[String]) -> bool {
         matches!(self.dir, Directory::Space { .. })
+            || self.all
             || self.granted.iter().any(|(granted, below)| {
                 *below
                     && names.len() >= granted.len()
@@ -508,12 +606,13 @@ fn directory_of(
     dirs: &[vk_hub_proto::token::DirGrant],
     rest: &str,
 ) -> Option<Within> {
-    let (dir, path) = target_of(ci, rest)?;
+    let (dir, path) = target_of(Some(ci), rest)?;
     let Directory::Publish { root, top } = &dir else {
         return Some(Within {
             dir,
             path,
             granted: Vec::new(),
+            all: false,
         });
     };
     let granted: Vec<(Vec<String>, bool)> = dirs
@@ -532,7 +631,12 @@ fn directory_of(
         })
         .collect();
     let inner = names(&path).ok()?;
-    let within = Within { dir, path, granted };
+    let within = Within {
+        dir,
+        path,
+        granted,
+        all: false,
+    };
     within.covers(&inner).then_some(within)
 }
 

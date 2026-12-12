@@ -92,10 +92,11 @@ pub struct PublishRoot {
     /// Paths any writer allowed there may replace, link or (unless ordered) remove; any other
     /// file or link changes only by the pipeline that added it.
     pub mutable: Vec<PathGlob>,
-    /// Paths a replace or link sets in pipeline order: an older pipeline's is skipped, and
-    /// none is removed.
+    /// Paths a replace or link sets in pipeline order: an older pipeline's is skipped. Jobs
+    /// cannot remove ordered paths.
     pub ordered: Vec<PathGlob>,
-    /// Paths added once, whole: once there, nothing at or under them changes.
+    /// Paths added once, whole. Only maintenance can remove an existing create-once entry or
+    /// its contents.
     pub create_once: Vec<PathGlob>,
     /// Top directories where a stale batch changes nothing.
     pub atomic: Vec<PathGlob>,

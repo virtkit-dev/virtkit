@@ -100,6 +100,21 @@ fn token_for(signer: &Signer, sub: &str, ci: Option<CiClaims>, dirs: Vec<DirGran
         .unwrap()
 }
 
+/// The maintenance key every store here takes.
+const MAINTENANCE_KEY: &str =
+    "vkm_1111111111111111111111111111111111111111111111111111111111111111";
+
+/// A file listing [`MAINTENANCE_KEY`], in `dir`.
+fn maintenance_keys(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("maintenance-keys");
+    std::fs::write(
+        &path,
+        format!("sha256:{} e2e\n", sha256(MAINTENANCE_KEY.as_bytes())),
+    )
+    .unwrap();
+    path
+}
+
 fn artifacts_of(dir: &std::path::Path, cap: u64) -> Arc<Artifacts> {
     let globs = |l: &[&str]| l.iter().map(|g| PathGlob::parse(g).unwrap()).collect();
     let spec = ArtifactsSpec {
@@ -112,6 +127,7 @@ fn artifacts_of(dir: &std::path::Path, cap: u64) -> Arc<Artifacts> {
             create_once: globs(&["delivery/*"]),
             atomic: globs(&["repo"]),
         }],
+        maintenance_keys: Some(maintenance_keys(dir)),
     };
     Arc::new(Artifacts::open(&spec, &dir.join("store")).unwrap())
 }
@@ -606,6 +622,7 @@ async fn an_accounts_session_or_key_reaches_no_artifact() {
         root: dir.join("artifacts"),
         cap: 1 << 30,
         publish: Vec::new(),
+        maintenance_keys: Some(maintenance_keys(&dir)),
     });
     let state = Arc::new(cfg.into_state().unwrap());
     let artifacts = Arc::clone(state.store.artifacts().unwrap());
@@ -663,6 +680,31 @@ async fn an_accounts_session_or_key_reaches_no_artifact() {
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
+    // A maintenance key is the artifact store's own credential, whatever the mode: it reads
+    // a publication path, here one with nothing in it, and nothing else.
+    let maintained = |p: &str| {
+        http.get(format!("{url}/artifacts/dir/{p}"))
+            .bearer_auth(MAINTENANCE_KEY)
+            .send()
+    };
+    assert_eq!(maintained("release:iso/").await.unwrap().status(), 404);
+    assert_eq!(maintained("space/secret").await.unwrap().status(), 403);
+    let unknown = http
+        .get(format!("{url}/artifacts/dir/release:iso/"))
+        .bearer_auth(format!("vkm_{}", "2".repeat(64)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 401);
+    for name in &names {
+        let r = http
+            .get(format!("{url}/v2/{name}/tags/list"))
+            .bearer_auth(MAINTENANCE_KEY)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "{name}");
+    }
 }
 
 fn hmac(key: &[u8], data: &str) -> Vec<u8> {
@@ -1330,6 +1372,124 @@ async fn a_job_publishes_batches() {
     )
     .await;
     assert_eq!(status, 403);
+}
+
+/// Maintenance keys can list publication paths and remove non-empty directories, ordered
+/// paths, other pipelines' files and create-once entries. They cannot upload content,
+/// access spaces or authorize requests outside the artifact routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_maintenance_key_removes_what_no_job_may() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("maintenance");
+    let (state, signer, _) = state_with(
+        &dir,
+        vk_registry::auth::Auth::Bearer {
+            token: "s3cr3t".into(),
+        },
+        1 << 30,
+    );
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(
+        &signer,
+        Some(ci(100)),
+        vec![
+            dir_grant("release:iso/main/", None),
+            dir_grant("release:delivery/", None),
+        ],
+    );
+    let v1 = upload(&http, &url, &job, &[b"build one".as_slice()]).await;
+    for (directory, ops) in [
+        (
+            "release:iso/main/",
+            serde_json::json!([
+                { "op": "add", "path": "v1.iso", "source": format!("file:{v1}") },
+                { "op": "link", "path": "latest.iso", "target": "v1.iso" },
+                { "op": "add", "path": "logs/v1.log", "source": format!("file:{v1}") },
+            ]),
+        ),
+        (
+            "release:delivery/",
+            serde_json::json!([
+                { "op": "add", "path": "1.0/v1.iso", "source": format!("file:{v1}") },
+            ]),
+        ),
+    ] {
+        let (status, body) = post_batch(&http, &url, &job, directory, ops, None).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    // Listed whole, with no grant.
+    let (status, listing) = read(&http, &url, MAINTENANCE_KEY, "release:iso/main/").await;
+    assert_eq!(status, 200);
+    let listing: serde_json::Value = serde_json::from_slice(&listing).unwrap();
+    assert_eq!(listing["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        read(&http, &url, MAINTENANCE_KEY, "release:iso/main/latest.iso").await,
+        (200, b"build one".to_vec())
+    );
+    for (directory, path) in [
+        ("release:iso/main/", "logs"),
+        ("release:iso/main/", "latest.iso"),
+        ("release:iso/main/", "v1.iso"),
+        ("release:delivery/", "1.0"),
+    ] {
+        let (status, body) = post_batch(
+            &http,
+            &url,
+            MAINTENANCE_KEY,
+            directory,
+            serde_json::json!([{ "op": "remove", "path": path }]),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(body["ops"], serde_json::json!(["applied"]), "{path}");
+    }
+    let (_, listing) = read(&http, &url, MAINTENANCE_KEY, "release:delivery/").await;
+    let listing: serde_json::Value = serde_json::from_slice(&listing).unwrap();
+    assert_eq!(listing["entries"], serde_json::json!([]));
+    // It only removes.
+    let (status, _) = post_batch(
+        &http,
+        &url,
+        MAINTENANCE_KEY,
+        "release:delivery/",
+        serde_json::json!([{ "op": "link", "path": "latest", "target": "1.0" }]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
+    // Not in a space, nor through the chunk and file routes.
+    let (status, _) = post_batch(
+        &http,
+        &url,
+        MAINTENANCE_KEY,
+        "space/",
+        serde_json::json!([{ "op": "remove", "path": "x" }]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(read(&http, &url, MAINTENANCE_KEY, "space/").await.0, 403);
+    let r = http
+        .post(format!("{url}/artifacts/chunks"))
+        .bearer_auth(MAINTENANCE_KEY)
+        .json(&serde_json::json!({ "chunks": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    // An unknown key is refused as any bad credential, and the mode's own secret reaches no
+    // artifact.
+    let unknown = format!("vkm_{}", "2".repeat(64));
+    assert_eq!(
+        read(&http, &url, &unknown, "release:delivery/").await.0,
+        401
+    );
+    assert_eq!(
+        read(&http, &url, "s3cr3t", "release:delivery/").await.0,
+        403
+    );
 }
 
 /// Jobs of many pipelines publishing into one directory at once lose no update.

@@ -265,6 +265,7 @@ mod tests {
             root: dir.join("artifacts"),
             cap,
             publish: Vec::new(),
+            ..Default::default()
         };
         Artifacts::open(&spec, &dir.join("image")).unwrap()
     }

@@ -1167,8 +1167,9 @@ do not finish within 30 seconds.
 
 ### Chunks, files and reads (`/artifacts/`)
 
-Only a placed job's [hub token](#hub-tokens) carrying its identity (`ci`) reaches these routes;
-a token without it, a session, an API key and the shared secret are 403, in either mode. A
+Only a placed job's [hub token](#hub-tokens) carrying its identity (`ci`) reaches these routes,
+and a maintenance key the reads and removals below; a token without it, a session, an API key
+and the shared secret are 403, in either mode. A
 read-only registry refuses their writes as it refuses the image store's.
 
 | Route | Does |
@@ -1247,7 +1248,7 @@ there, never a subtree added there nor anything below it. One with `trust` takes
 
 - An entry is its pipeline's: a file or link outside the root's `mutable` paths is replaced or
   removed only by the pipeline whose set added it. Removing a non-empty directory, an ordered
-  path or anything created once needs maintenance, which does not exist yet.
+  path or anything created once needs a maintenance key (below).
 - Adding identical content is a retry. Replacing it or setting the same link still requires
   the usual permissions. Claiming an existing entry through a placeholder grant (below)
   counts as a change.
@@ -1268,6 +1269,30 @@ there, never a subtree added there nor anything below it. One with `trust` takes
   the job's grants. The registry rejects links that escape the final tree. If a link resolves,
   it checks the destination and every link followed against the grants. Later batches need
   not recheck existing links that pass through changed paths. Reads check each link anew.
+
+### Maintenance keys
+
+Pruning scripts use a maintenance key issued for the artifact store.
+
+```toml
+[artifacts]
+maintenance_keys = "/etc/vk-registry/maintenance-keys"   # sha256:<hex> [name], one per line
+```
+
+`vk-registry maintenance-key [name]` prints the key (`vkm_` and 64 hex digits) on stdout
+and its entry (`sha256:<hex> [name]`) on stderr. Store only the hash and optional name.
+Add the entry to enable the key or remove it to retire the key. Restart the registry after
+either change. The store reads the file at startup, refuses symlinks and warns if others
+can write it. Send the key as `Authorization: Bearer` on `/artifacts/` only. The registry
+returns 401 for an unknown key before checking the mode's credentials or refusing writes
+in read-only mode. The key grants no access to other routes.
+
+A maintenance key can read every publication directory, listings included, and submit batches
+of `remove` operations to them (else 400, or 403 for a space or the chunk and file routes). It
+can remove non-empty directories, ordered paths, create-once entries and entries owned by
+other pipelines or refs. It cannot access pipeline spaces or upload content. Removed entries
+remain in publication history for up to 24 hours. Each removal is logged with the key's name
+once its batch succeeded; a batch that failed after its change reached disk is not.
 
 ### Publication roots
 
@@ -1294,8 +1319,7 @@ directories.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
-- Directory publication has no revocation, quotas, delegations, exports, handoffs or
-  maintenance keys yet: what only maintenance may change stays as it is.
+- Directory publication has no revocation, quotas, delegations, exports or handoffs yet.
 - Retention annotations are trusted from any account with push rights: a pusher can keep its
   tags past the operator's window, and there is no quota.
 - Outside `[[flat]]` prefixes, every `files/` directory is a repository. `sccache` shards

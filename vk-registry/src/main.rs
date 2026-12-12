@@ -247,6 +247,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AccountsCmd,
     },
+    /// Make a maintenance key for the `[artifacts]` store
+    ///
+    /// Prints the key on stdout and, on stderr, the line that makes the registry take it:
+    /// add that line to the file `[artifacts] maintenance_keys` names and restart `serve`.
+    /// The registry keeps only the key's sha256; delete the line to retire the key. A key
+    /// reads every publication directory and removes anything in one, and is meant for the
+    /// scripts that prune them.
+    MaintenanceKey {
+        /// Name the registry logs the key's uses under
+        #[arg(default_value = "")]
+        name: String,
+    },
 }
 
 /// Which accounts a subcommand works on, and how it reaches them. The db is an explicit
@@ -794,6 +806,13 @@ async fn run(cli: Cli) -> Result<()> {
         // handled in `main`, before this dispatch
         Cmd::Update { .. } => unreachable!("update is handled in main"),
         Cmd::Accounts { store, cmd } => run_accounts(store, cmd),
+        Cmd::MaintenanceKey { name } => {
+            let (key, line) = vk_registry::artifacts::maintenance::new_key(&name)?;
+            println!("{key}");
+            eprintln!("vk-registry: add this line to the [artifacts] maintenance_keys file:");
+            eprintln!("{line}");
+            Ok(())
+        }
     }
 }
 
