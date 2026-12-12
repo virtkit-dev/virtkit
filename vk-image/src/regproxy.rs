@@ -90,6 +90,10 @@ pub const GUEST_HOST: &str = "registry.vk";
 const FILES: &str = "/files/";
 const FILES_METHODS: &[&str] = &["GET", "HEAD", "PUT", "DELETE"];
 
+/// Forward only the methods vk-registry serves for pipeline artifacts.
+const ARTIFACTS: &str = "/artifacts/";
+const ARTIFACTS_METHODS: &[&str] = &["GET", "HEAD", "PUT", "POST"];
+
 /// `/s3/<bucket>/<key>` and `/files/<bucket>/<key>` address the same stored tag.
 /// Forward every method so the registry can return S3 errors for unsupported operations.
 const S3: &str = "/s3/";
@@ -99,7 +103,8 @@ const S3: &str = "/s3/";
 pub enum Scope {
     /// The OCI API only, `/v2/`: what an unscoped credential may be lent for.
     Oci,
-    /// A job token reaches `/v2/`, `/lock/`, `/files/` and `/s3/` under its registry grants.
+    /// A job token reaches `/v2/`, `/lock/`, `/files/` and `/s3/` under its registry grants,
+    /// and `/artifacts/` for a job given its pipeline's space ([`ProxyCfg::with_space`]).
     Job,
     /// Nothing: a job that should have had a token and has none.
     Deny,
@@ -145,6 +150,9 @@ pub struct ProxyCfg {
     /// Where the token the node lends its runner's guests is read for each request, injected
     /// in place of `creds`' ([`ProxyCfg::for_guests`]).
     guests: Option<crate::registry_access::Source>,
+    /// Whether `/artifacts/` is forwarded too, under [`Scope::Job`]: the job's token reaches
+    /// its pipeline's space.
+    artifacts: bool,
     pub client: reqwest::Client,
 }
 
@@ -225,6 +233,13 @@ impl ProxyCfg {
         self
     }
 
+    /// Forward `/artifacts/` only for [`Self::for_job`] with a token and a pipeline
+    /// space. The registry restricts access to that space and the token's grants.
+    pub fn with_space(mut self, space: bool) -> Self {
+        self.artifacts = space && self.scope == Scope::Job && self.guests.is_none();
+        self
+    }
+
     /// Build to lend `creds` within `areas` only ([`Scope::Areas`]): `upstream` is the
     /// registry's base URL, `creds` both what to inject and what TLS to trust. An area
     /// [`usable_areas`] rejects is an error, as is a prefix the registry serves no
@@ -301,6 +316,7 @@ impl ProxyCfg {
             areas: Vec::new(),
             creds,
             guests: None,
+            artifacts: false,
             client: b.build().context("building the registry proxy client")?,
         })
     }
@@ -626,10 +642,12 @@ async fn handle(
 /// `/v2/../lock/acquire` starts with `/v2/` and still reaches `/lock/acquire`, carrying the
 /// credential.
 fn upstream_url(cfg: &ProxyCfg, path_and_query: &str) -> Option<reqwest::Url> {
+    let artifacts: &[&str] = if cfg.artifacts { &[ARTIFACTS] } else { &[] };
     let scoped = |p: &str| {
         cfg.scope
             .paths()
             .iter()
+            .chain(artifacts)
             .find(|s| p.starts_with(*s))
             .copied()
     };
@@ -1002,6 +1020,9 @@ async fn forward(req: Request<Incoming>, cfg: &ProxyCfg) -> Result<Response<Prox
     let Some(url) = upstream_url(cfg, &path_and_query) else {
         return Ok(refuse(match cfg.scope {
             Scope::Oci => b"registry proxy: only /v2/ registry paths are proxied",
+            Scope::Job if cfg.artifacts => {
+                b"registry proxy: only /v2/, /lock/, /files/, /s3/ and /artifacts/ are proxied"
+            }
             Scope::Job => b"registry proxy: only /v2/, /lock/, /files/ and /s3/ are proxied",
             Scope::Deny => b"registry proxy: this job has no registry credential",
             Scope::Areas => OUTSIDE_AREAS,
@@ -1036,6 +1057,17 @@ async fn forward(req: Request<Incoming>, cfg: &ProxyCfg) -> Result<Response<Prox
         return Ok(Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
             .header(hyper::header::ALLOW, FILES_METHODS.join(", "))
+            .body(body)?);
+    }
+    if path_and_query.starts_with(ARTIFACTS) && !ARTIFACTS_METHODS.contains(&method.as_str()) {
+        let body = Full::new(Bytes::from_static(
+            b"registry proxy: this method is not proxied for artifacts",
+        ))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+        return Ok(Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(hyper::header::ALLOW, ARTIFACTS_METHODS.join(", "))
             .body(body)?);
     }
     // The aliases, mapped on the resolved URL, which then goes through the same checks
@@ -1202,10 +1234,11 @@ enum Outgoing {
 /// a refused connection, a connection cut before the response, or a 503/429.
 /// Repeating it must have the same effect even if the first request reached the registry:
 /// reads, manifest PUTs by tag or digest, whole-file PUTs, and upload starts (which leave
-/// the first upload unused). Excludes upload chunks (`PATCH`), upload completion (`PUT`
-/// under `blobs/uploads/`, whose upload is then gone), deletions, collection creation,
-/// and all `/lock/` requests regardless of method. A retried PUT lands last, like a
-/// later PUT from another writer.
+/// the first upload unused). Artifact reads, chunk uploads, probes and file completions
+/// can be retried. A directory batch may already have committed when the connection fails.
+/// Never retry batches, upload chunks (`PATCH`), upload completion (`PUT` under
+/// `blobs/uploads/` consumes the upload), deletions, collection creation or any `/lock/`
+/// request. A retried PUT lands last, like a later PUT from another writer.
 fn repeatable(method: &Method, path: &str) -> bool {
     if path.starts_with("/lock/") {
         return false;
@@ -1217,8 +1250,13 @@ fn repeatable(method: &Method, path: &str) -> bool {
             oci.is_some_and(|p| p.rsplit('/').nth(1) == Some("manifests"))
                 || path.starts_with(FILES)
                 || path.starts_with(S3)
+                || path.starts_with("/artifacts/chunks/")
         }
-        "POST" => oci.is_some_and(|p| p.ends_with("/blobs/uploads/")),
+        "POST" => {
+            oci.is_some_and(|p| p.ends_with("/blobs/uploads/"))
+                || path == "/artifacts/chunks"
+                || path == "/artifacts/file"
+        }
         _ => false,
     }
 }
@@ -1953,6 +1991,43 @@ mod tests {
             assert_eq!(status, 403, "{target}");
             assert_eq!(path, "", "{target} must not be forwarded");
         }
+    }
+
+    /// `/artifacts/` is forwarded with the job's token only for a job given its pipeline's
+    /// space, with the methods the registry serves there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_job_with_a_space_reaches_artifacts() {
+        let _ = vk_tls::install_default();
+        let (up_addr, seen) = fake_upstream();
+        let without = ProxyCfg::for_job(&registry(up_addr), Some("vkt_job")).unwrap();
+        let (proxy, _served) = proxy_on_tcp(without.with_space(false));
+        let (status, _, path) =
+            status_and_auth(proxy, "GET", "/artifacts/dir/space/x", &seen).await;
+        assert_eq!((status, path.as_str()), (403, ""));
+        let with = ProxyCfg::for_job(&registry(up_addr), Some("vkt_job")).unwrap();
+        let (proxy, _served) = proxy_on_tcp(with.with_space(true));
+        for (method, target) in [
+            ("PUT", "/artifacts/chunks/sha256:ab"),
+            ("POST", "/artifacts/chunks"),
+            ("POST", "/artifacts/file"),
+            ("GET", "/artifacts/dir/space/iso/a.iso"),
+            ("HEAD", "/artifacts/dir/release:iso/main/"),
+            ("POST", "/artifacts/dir/space/"),
+        ] {
+            let (status, auth, path) = status_and_auth(proxy, method, target, &seen).await;
+            assert_eq!(status, 200, "{method} {target}");
+            assert_eq!(auth, "Bearer vkt_job", "{method} {target}");
+            assert_eq!(path, target);
+        }
+        let (status, _, path) =
+            status_and_auth(proxy, "DELETE", "/artifacts/dir/space/x", &seen).await;
+        assert_eq!((status, path.as_str()), (405, ""));
+        let (status, _, path) =
+            status_and_auth(proxy, "GET", "/artifacts/../settings/keys", &seen).await;
+        assert_eq!((status, path.as_str()), (403, ""));
+        // Never without the job's token.
+        let none = ProxyCfg::for_job(&registry(up_addr), None).unwrap();
+        assert!(!none.with_space(true).artifacts);
     }
 
     fn area(alias: &str, prefix: &str) -> Area {

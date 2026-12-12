@@ -1016,7 +1016,9 @@ The runner's credential is not scoped, so the proxy lends it for `/v2/` only. Un
 `[registry] guest_credential = "job"` it lends a hub-placed job's own token instead, whose
 grants this registry enforces ([Hub tokens](#hub-tokens)), and forwards `/lock/`, `/files/`
 and `/s3/` too; under `/files/` only GET, HEAD, PUT and DELETE pass, so no MOVE or COPY names
-the proxy in its `Destination`. A job without a token,
+the proxy in its `Destination`. A job the hub gave its pipeline's space (`VK_ARTIFACTS`)
+reaches `/artifacts/` as well, with GET, HEAD, PUT and POST ([Pipeline
+artifacts](#pipeline-artifacts)). A job without a token,
 a gitlab-runner job included, gets a proxy that refuses everything.
 
 A `vk dev` environment with `[dev.cache] shared` gets a proxy over its shared caches instead:

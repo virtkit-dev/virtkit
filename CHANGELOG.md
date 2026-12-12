@@ -23,8 +23,8 @@ All notable changes to virtkit will be documented in this file.
   or links. Such a stale batch runs only its adds, which can still claim existing entries.
   In an atomic top directory it changes nothing. A pipeline can change only its own entries
   outside paths the root
-  makes mutable, and a branch keeps the directories its grants resolved to. Access from inside
-  a guest, through the registry proxy, is still to come.
+  makes mutable, and a branch keeps the directories its grants resolved to. A job's guest
+  reaches them through its registry proxy, and `VK_ARTIFACTS` names its pipeline's space.
 - **Registry operators name the publication roots that take writes.** Each `[[publish.root]]`
   says which paths any writer may change, which change only in pipeline order, which are
   created once, and which top directories change whole.

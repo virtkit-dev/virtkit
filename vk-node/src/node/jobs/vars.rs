@@ -388,11 +388,18 @@ pub fn lends_guest_job_token(cfg: &Config) -> bool {
     cfg.registry.as_ref().is_some_and(|rg| rg.lends_job_token()) && cfg.net.mode == "switch"
 }
 
+/// Accept the hub's pipeline space only if it's a valid repository prefix. This keeps
+/// field separators and `$` out of `VK_ARTIFACTS` and gates `/artifacts/` forwarding.
+pub fn artifact_space(registry: &JobRegistry) -> Option<&str> {
+    (registry.space.as_deref()).filter(|s| vk_hub_proto::token::valid_prefix(s))
+}
+
 /// The variables that tell a job's steps where its registry is, and what they may do there:
 /// `VK_REGISTRY`, the guest's proxy; `VK_REGISTRY_NAMESPACES`, its grants as
 /// `<prefix>=<rights>`; and `VK_REGISTRY_CACHES`, its aliases as `<alias>=<rights>`, the
 /// rights of the grant on the alias's prefix (`job/<alias>` on the proxy), which
-/// `VK_REGISTRY_AREAS` repeats under its older name. Space-separated,
+/// `VK_REGISTRY_AREAS` repeats under its older name; and `VK_ARTIFACTS`, the job's pipeline
+/// space when it has one, which its proxy then reaches under `/artifacts/`. Space-separated,
 /// raw: an entry that is not a repository name is left out, so the hub cannot put a
 /// separator or a `$` reference in it, and so is an area the proxy does not map
 /// ([`crate::regproxy::usable_areas`], which logs it) or whose prefix has no grant. Never the
@@ -414,7 +421,7 @@ fn registry_vars(registry: &JobRegistry) -> Vec<Variable> {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    vec![
+    let mut vars = vec![
         runner_var(
             "VK_REGISTRY",
             format!("http://{}", crate::regproxy::GUEST_HOST),
@@ -431,7 +438,14 @@ fn registry_vars(registry: &JobRegistry) -> Vec<Variable> {
             raw: true,
             ..runner_var("VK_REGISTRY_AREAS", areas)
         },
-    ]
+    ];
+    if let Some(space) = artifact_space(registry) {
+        vars.push(Variable {
+            raw: true,
+            ..runner_var("VK_ARTIFACTS", space)
+        });
+    }
+    vars
 }
 
 #[cfg(test)]
@@ -556,14 +570,29 @@ mod tests {
         assert!(vars.0.iter().all(|v| !v.value.contains("vkt_")));
     }
 
+    /// Set `VK_ARTIFACTS` only for a valid pipeline space.
+    #[test]
+    fn a_job_with_a_space_is_told_of_it() {
+        let mut r = job_registry();
+        let vars = Vars::of_placed(&cfg(JOB), &CiJob::default(), Some(&r), &place());
+        assert_eq!(vars.find("VK_ARTIFACTS"), None);
+        r.space = Some("space/0123abcd/42/1234".into());
+        let vars = Vars::of_placed(&cfg(JOB), &CiJob::default(), Some(&r), &place());
+        assert_eq!(vars.get("VK_ARTIFACTS"), "space/0123abcd/42/1234");
+        r.space = Some("space/$HOME".into());
+        let vars = Vars::of_placed(&cfg(JOB), &CiJob::default(), Some(&r), &place());
+        assert_eq!(vars.find("VK_ARTIFACTS"), None);
+    }
+
     /// Only a node lending the job's token tells its steps of it, and announces taking
-    /// directory grants.
+    /// directory grants and forwarding artifact requests.
     #[test]
     fn only_guest_credential_job_lends_the_token() {
         let r = job_registry();
         assert!(guest_registry(&cfg(JOB), Some(&r)).is_some());
         assert!(guest_registry(&cfg(JOB), None).is_none());
         assert!(crate::node::inventory::inventory(&cfg(JOB)).dir_grants);
+        assert!(crate::node::inventory::inventory(&cfg(JOB)).artifact_space);
         let node = cfg("[registry]\nrepo = \"reg.example/t\"\nproxy_guests = true\n");
         assert!(guest_registry(&node, Some(&r)).is_none());
         let local = cfg("[registry]\nrepo = \"/srv/store\"\nguest_credential = \"job\"\n");
@@ -573,6 +602,7 @@ mod tests {
         assert!(guest_registry(&no_switch, Some(&r)).is_none());
         for off in [&node, &local, &no_switch] {
             assert!(!crate::node::inventory::inventory(off).dir_grants);
+            assert!(!crate::node::inventory::inventory(off).artifact_space);
         }
         let vars = Vars::of_placed(&node, &CiJob::default(), Some(&r), &place());
         assert_eq!(vars.get("VK_REGISTRY"), "");

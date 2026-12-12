@@ -2888,7 +2888,10 @@ fn spawn_switch(
     ) {
         (GuestProxy::Job(job), Some(rg)) => Some(
             crate::regproxy::ProxyCfg::for_job(rg, job.map(|r| r.token.as_str()))?
-                .with_areas(job.map_or(&[], |r| r.areas.as_slice())),
+                .with_areas(job.map_or(&[], |r| r.areas.as_slice()))
+                .with_space(
+                    job.is_some_and(|r| crate::node::jobs::vars::artifact_space(r).is_some()),
+                ),
         ),
         (GuestProxy::Guests, Some(rg)) => Some(crate::regproxy::ProxyCfg::for_guests(rg)?),
         (GuestProxy::Node, Some(rg)) => Some(crate::regproxy::ProxyCfg::from_registry(rg)?),

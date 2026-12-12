@@ -790,7 +790,9 @@ though within them it can claim protection.
 - **The proxy.** When it injects a job token, the credential proxy forwards `/lock/`,
   `/files/` and `/s3/` as well as `/v2/`. With the node's credential it keeps refusing anything
   outside `/v2/`, since that credential is not scoped. The proxy filters no namespace
-  itself: the registry enforces the token.
+  itself: the registry enforces the token. A job whose token reaches its pipeline's artifact
+  space (`JobRegistry.space`, sent only to a node announcing `artifact_space`) also gets
+  `/artifacts/`, with GET, HEAD, PUT and POST.
   - It sets no response timeout of its own: `/lock/acquire` long-polls for up to an hour by
     default, and a blob or file transfer takes as long as it takes.
 - **Locks for a token principal.**
@@ -844,7 +846,9 @@ though within them it can claim protection.
     `p/gl/42=rwl images=r ci-pipeline/gl/42/1234=rwl`;
   - `VK_REGISTRY_CACHES`, the job's aliases with the rights on their prefix, e.g.
     `task-cache=rwl`;
-  - `VK_REGISTRY_AREAS`, the same under its older name.
+  - `VK_REGISTRY_AREAS`, the same under its older name;
+  - `VK_ARTIFACTS`, the job's pipeline space, `space/<gitlab>/<project id>/<pipeline id>`,
+    when it has one.
 - **In-job tools.** task-rs takes `vk: http://registry.vk/job/task-cache` as its cache:
   entries under the alias and lock names `job/task-cache/<namespace>:<key>`. For sccache,
   set `SCCACHE_ENDPOINT=$VK_REGISTRY/s3 SCCACHE_BUCKET=job SCCACHE_S3_KEY_PREFIX=<alias>
