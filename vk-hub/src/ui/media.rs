@@ -368,23 +368,36 @@ fn catalog_html(
             .text(pages::bytes(e.size))
             .raw("</td>");
         for (id, _) in registries {
-            let paths: Vec<String> = held
+            // A copy elsewhere in the registry is unusable. Nodes fetch only from their
+            // remote build cache path. Without one, scoped placed jobs need the hub's
+            // media token to fetch from the registry root.
+            let paths: Vec<Option<&str>> = held
                 .into_iter()
                 .flat_map(|m| &m.row.locations)
                 .filter(|l| l.registry == *id)
-                .map(|l| {
-                    l.under
-                        .as_ref()
-                        .map_or("/".to_string(), |u| format!("{u}/"))
-                })
+                .map(|l| l.under.as_deref())
                 .collect();
             if paths.is_empty() {
                 h.raw("<td><span class=\"sub\">absent</span></td>");
-            } else {
-                h.raw("<td><span class=\"badge ok\" title=\"")
-                    .text(paths.join(" "))
-                    .raw("\">present</span></td>");
+                continue;
             }
+            h.raw("<td><span class=\"badge ok\">present</span> <span class=\"sub\">");
+            for (i, under) in paths.iter().enumerate() {
+                if i + 1 == paths.len() && i > 0 {
+                    h.raw(" and ");
+                } else if i > 0 {
+                    h.raw(", ");
+                }
+                match under {
+                    Some(u) => {
+                        h.raw("in <code>").text(u).raw("</code>");
+                    }
+                    None => {
+                        h.raw("at the root");
+                    }
+                }
+            }
+            h.raw("</span></td>");
         }
         if add {
             h.raw("<td><button form=\"")
@@ -479,9 +492,12 @@ fn catalog_form(h: &mut Html, auth: &Auth, controls: &Controls) {
         .raw("\">");
     csrf_field(h, auth);
     h.raw("<label>Repository path <input name=\"under\" size=\"24\" ")
-        .raw("placeholder=\"build-cache\"></label><label><input type=\"checkbox\" ")
-        .raw("name=\"approve\" value=\"yes\" checked> Approve for jobs fleet-wide</label>")
-        .raw("</form>");
+        .raw("placeholder=\"build-cache\"></label><p class=\"sub\">What the nodes' ")
+        .raw("<code>[build] cache_registry</code> names past the registry's host. Leave ")
+        .raw("it blank for the registry's root, where jobs placed on nodes without one fetch ")
+        .raw("media. Media the registry holds at that path already are not added again.</p>")
+        .raw("<label><input type=\"checkbox\" name=\"approve\" value=\"yes\" checked> ")
+        .raw("Approve for jobs fleet-wide</label></form>");
     run_controls(h, controls, false);
     h.raw("<p class=\"sub\">Media are added one at a ")
         .raw("time, each Windows ISO in several minutes; the hub needs access to the ")
@@ -723,8 +739,10 @@ fn upload_form(h: &mut Html, auth: &Auth, able: &[(String, String)], named: Opti
     registry_choice(h, able, named, None);
     h.raw("<label>Repository path <input name=\"under\" size=\"24\" ")
         .raw("placeholder=\"build-cache\"></label><p class=\"sub\">What the nodes' ")
-        .raw("<code>[build] cache_registry</code> names past the registry's host, if ")
-        .raw("anything.</p><label><input type=\"checkbox\" name=\"approve\" value=\"yes\" ")
+        .raw("<code>[build] cache_registry</code> names past the registry's host. Leave ")
+        .raw("it blank for the registry's root, where jobs placed on nodes without one fetch ")
+        .raw("media.</p><label><input ")
+        .raw("type=\"checkbox\" name=\"approve\" value=\"yes\" ")
         .raw("checked> Approve for jobs fleet-wide</label>");
     info_fields(h, &MediumInfo::default(), true);
     h.raw("<label>File <input type=\"file\" name=\"file\" required></label>")
@@ -1910,14 +1928,24 @@ mod tests {
                 edited_at: None,
                 edited_by: None,
                 info: held.info("2026-12-12"),
-                locations: vec![Location {
-                    registry: "r1".into(),
-                    under: Some("build-cache".into()),
-                    name: held.name.into(),
-                    manifest: format!("sha256:{}", "0".repeat(64)),
-                    at: 1,
-                    by: "op".into(),
-                }],
+                locations: vec![
+                    Location {
+                        registry: "r1".into(),
+                        under: Some("build-cache".into()),
+                        name: held.name.into(),
+                        manifest: format!("sha256:{}", "0".repeat(64)),
+                        at: 1,
+                        by: "op".into(),
+                    },
+                    Location {
+                        registry: "r1".into(),
+                        under: None,
+                        name: held.name.into(),
+                        manifest: format!("sha256:{}", "0".repeat(64)),
+                        at: 2,
+                        by: "op".into(),
+                    },
+                ],
             },
             approved: true,
         };
@@ -1928,7 +1956,8 @@ mod tests {
         let page = catalog_html(CATALOG, &[medium], &registries, None, false).into_string();
         for want in [
             "<th>one.example</th><th>two.example</th>",
-            "title=\"build-cache/\">present</span></td><td><span class=\"sub\">absent",
+            "present</span> <span class=\"sub\">in <code>build-cache</code> and at the root</span></td>\
+             <td><span class=\"sub\">absent",
             "virtio-win-0.1.208.iso",
             "Windows Server 2012 R2 Evaluation 9600.17050 en-us x64",
         ] {

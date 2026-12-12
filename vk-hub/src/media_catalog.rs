@@ -411,6 +411,14 @@ fn present(hub: &Hub, sha256: &str, registry: &str, under: Option<&str>) -> Resu
     }))
 }
 
+/// Format `under` for a message, naming the registry root for `None`.
+fn at_path(under: Option<&str>) -> String {
+    match under {
+        Some(u) => format!("under {}", vk_hub_proto::display_safe(u)),
+        None => "at its root".to_string(),
+    }
+}
+
 /// Start a background run as `actor` for `id`, or `None` for all entries missing at
 /// `order`'s registry and path. Refuse if another run is active or the registry cannot
 /// accept media.
@@ -441,7 +449,11 @@ pub fn start(
                 );
             };
             if present(hub, entry.sha256, &order.registry, order.under.as_deref())? {
-                bail!("{} is in that registry already", entry.name);
+                bail!(
+                    "that registry holds {} {} already",
+                    entry.name,
+                    at_path(order.under.as_deref())
+                );
             }
             vec![entry.clone()]
         }
@@ -453,7 +465,10 @@ pub fn start(
                 }
             }
             if missing.is_empty() {
-                bail!("that registry holds every medium of the catalog already");
+                bail!(
+                    "that registry holds every medium of the catalog {} already",
+                    at_path(order.under.as_deref())
+                );
             }
             missing
         }

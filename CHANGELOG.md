@@ -12,6 +12,7 @@ All notable changes to virtkit will be documented in this file.
   as unsupported.
 - **Windows install media from the hub's catalog.** Operators can add Windows Server 2012
   to 2025 evaluation ISOs and matching virtio-win drivers to a registry from the Media page.
+  The page lists their repository paths in each registry.
   The hub downloads and verifies each ISO and records the source and licence of new media.
   Operators can track progress and errors live and cancel the run.
 

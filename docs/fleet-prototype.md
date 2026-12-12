@@ -2668,8 +2668,10 @@ forms, with the same origin, CSRF and role checks, run as the session's principa
   refuses is reported at once, with its own status when it is busy, short of space or timed
   out (503, 507, 408) and when to try again.
 - **Catalog** on `/media` shows all viewers the [media the hub can download](fleet-design.md#install-media)
-  and which registries hold each one. It lists registries that can accept media or already
-  hold a catalog entry. Server-sent events (`/events/media-catalog`) show the latest run live.
+  and each medium's paths in registries that accept media or hold a catalog entry.
+  Nodes fetch media only from the path in their remote `[build] cache_registry`.
+  Without one, scoped placed jobs need the hub's media token to fetch from the root
+  of `[registry]`. Server-sent events (`/events/media-catalog`) show the latest run live.
   Operators can choose **Add** on a row or **Add all missing** below the form. Both post to
   `/media/catalog` with the same registry choices as an upload, a repository path and the
   fleet-wide approval setting. When a run starts, live updates disable the row buttons
