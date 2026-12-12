@@ -1258,7 +1258,9 @@ adds in a stale batch (below).
 | `{"op": "link", "path", "target"}` | creates or moves a link |
 | `{"op": "remove", "path"}` | removes a file, link or empty directory; one already gone is unchanged |
 
-A source is `file:<digest>`, a file the job's pipeline completed (else 409), every chunk of
+A source is `file:<digest>`, a file with a current completion in the job's pipeline
+(see below, otherwise 409 `{"incomplete": [...]}` lists all files the job must
+complete), every chunk of
 which is still staged (else 409 `{"missing": [...]}`), or `space:<path>`, read from one
 reading of the job's space, a subtree only if none of its links leads out of it. A file that
 is revoked, or holds a chunk a revocation blocked, is 409. Operations
@@ -1430,7 +1432,7 @@ what that tree held that its successor does not.
   counts, even at the limit, but must cover any new staging. Quotas do not meter
   repeated hashing. A marker counts for 24 hours after the hour it was written. One
   made at 10:20 counts until 11:00 the next day. Past that, the probe reports
-  the chunk missing and a batch refuses it as missing, and a file as not completed (409), so
+  the chunk missing and a batch refuses it as missing, and a file as incomplete (409), so
   it is staged or completed, and charged, anew. Renewing a marker is serialized, so two
   uploads never both charge it.
 - **Counts** are read from the store, under that lock, the first time a project needs them

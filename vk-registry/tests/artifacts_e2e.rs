@@ -1457,7 +1457,7 @@ async fn a_job_publishes_batches() {
     )
     .await;
     assert_eq!(status, 409);
-    assert_eq!(body["errors"][0]["code"], "CONFLICT", "{body}");
+    assert_eq!(body["incomplete"], serde_json::json!([v2]), "{body}");
     let (status, _) = post_batch(
         &http,
         &url,

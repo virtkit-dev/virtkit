@@ -106,6 +106,9 @@ pub enum Refused {
     },
     /// Chunks of completed files the writer's pipeline has not staged, by digest.
     Missing(Vec<String>),
+    /// Digests of files the writer's pipeline must complete before retrying the batch.
+    /// A completion may be missing or expired.
+    Incomplete(Vec<String>),
     /// The directory, or the provenance of what the batch adds, would pass what the store's
     /// objects can name.
     TooLarge(String),
@@ -586,6 +589,7 @@ impl Artifacts {
         let revocations = self.revocations()?;
         let mut contents: Vec<Option<Content>> = Vec::with_capacity(steps.len());
         let mut missing: BTreeSet<String> = BTreeSet::new();
+        let mut incomplete: BTreeSet<String> = BTreeSet::new();
         for (i, step) in steps.iter().enumerate() {
             let Planned::Put { source, .. } = &step.planned else {
                 contents.push(None);
@@ -597,10 +601,9 @@ impl Artifacts {
                     match self.completed_file(digest, (staged, completed), &mut missing)? {
                         Some(c) => c,
                         None => {
-                            return Ok(Err(Refused::Conflict {
-                                op: i,
-                                reason: format!("no completed file {digest}"),
-                            }));
+                            incomplete.insert(digest.clone());
+                            contents.push(None);
+                            continue;
                         }
                     }
                 }
@@ -634,6 +637,9 @@ impl Artifacts {
                 }
             }
             contents.push(Some(content));
+        }
+        if !incomplete.is_empty() {
+            return Ok(Err(Refused::Incomplete(incomplete.into_iter().collect())));
         }
         if !missing.is_empty() {
             return Ok(Err(Refused::Missing(missing.into_iter().collect())));
@@ -2054,7 +2060,7 @@ mod tests {
         let grants = [grant("release:iso/")];
         let conflict = |r: std::result::Result<Done, Refused>| {
             assert!(
-                matches!(&r, Err(Refused::Conflict { reason, .. }) if reason.contains("no completed file")),
+                matches!(&r, Err(Refused::Incomplete(files)) if files.len() == 1),
                 "{r:?}"
             );
         };
@@ -2120,6 +2126,57 @@ mod tests {
         let r = run(&a, &top("iso"), "", &mine, &grants, &[add("x", &g)]);
         assert_eq!(r, Err(Refused::Missing(vec![chunks[1].digest.clone()])));
         assert!(a.current(&top("iso")).unwrap().is_none());
+    }
+
+    /// The refusal lists every expired completion. Renewing them lets the batch publish.
+    #[test]
+    fn a_batch_names_the_files_to_complete_again() {
+        use super::super::quota::STAGED_FOR;
+        let a = open("incomplete");
+        let mine = job(1, "main", false);
+        let grants = [grant("release:iso/")];
+        let staging = Staging {
+            gitlab: mine.gitlab.clone(),
+            project_id: mine.project_id,
+            pipeline: mine.pipeline,
+        };
+        let contents: [&[u8]; 3] = [b"first file", b"second file", b"third file"];
+        let files: Vec<String> = contents.iter().map(|c| upload(&a, &mine, c)).collect();
+        let digest = |f: &String| f.strip_prefix("file:").unwrap().to_string();
+        // Backdate the first two completions by more than a day.
+        let completed = staging.completed_repository().unwrap();
+        let long_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(STAGED_FOR + 2 * 3600);
+        for f in &files[..2] {
+            let hex = digest_hex(f.strip_prefix("file:").unwrap()).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(a.store.repo_blob_path(&completed, hex))
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        let ops = [
+            add("a", &files[0]),
+            add("b", &files[1]),
+            add("c", &files[2]),
+        ];
+        let mut want: Vec<String> = files[..2].iter().map(digest).collect();
+        want.sort();
+        assert_eq!(
+            run(&a, &top("iso"), "", &mine, &grants, &ops),
+            Err(Refused::Incomplete(want))
+        );
+        assert!(a.current(&top("iso")).unwrap().is_none());
+        for c in &contents[..2] {
+            let chunks: Vec<String> = c
+                .chunks(5)
+                .map(|c| format!("sha256:{}", crate::sha256_hex_raw(c)))
+                .collect();
+            a.complete_file(&staging, &chunks, &[]).unwrap().unwrap();
+        }
+        run(&a, &top("iso"), "", &mine, &grants, &ops).unwrap();
+        assert_eq!(listing(&a, &top("iso"), ""), ["a", "b", "c"]);
     }
 
     /// A grant owning the entry its ref placeholder resolved to records the ref there: two

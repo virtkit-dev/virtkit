@@ -490,6 +490,10 @@ async fn batch(
             StatusCode::CONFLICT,
             &serde_json::json!({ "missing": missing }),
         ),
+        Err(BatchRefused::Incomplete(files)) => json(
+            StatusCode::CONFLICT,
+            &serde_json::json!({ "incomplete": files }),
+        ),
         Err(BatchRefused::Changed { current }) => json(
             StatusCode::PRECONDITION_FAILED,
             &serde_json::json!({ "record": current }),
