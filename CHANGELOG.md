@@ -34,6 +34,9 @@ All notable changes to virtkit will be documented in this file.
 - **Pipeline artifacts support storage quotas.** Operators can limit bytes and entries per
   pipeline, project, publication directory and subdirectory. Publication quotas include
   retained history.
+- **Artifact uploads can reuse the chunks of readable files and directories.** A job names
+  bases, such as the last published build, and uploads only the chunks they lack. Revoked
+  files contribute none.
 - **Registry operators can revoke a leaked artifact by SHA-256.** Revocation withdraws the file
   from current and retained directory versions while keeping other files available.
 

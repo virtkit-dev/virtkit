@@ -1677,7 +1677,7 @@ mod tests {
                 d
             })
             .collect();
-        let done = a.complete_file(&staging, &digests).unwrap().unwrap();
+        let done = a.complete_file(&staging, &digests, &[]).unwrap().unwrap();
         format!("file:{}", done.digest)
     }
 
@@ -3196,7 +3196,7 @@ mod tests {
             a.put_chunk(&staging, &d, bytes).unwrap().unwrap();
             d
         };
-        let complete = |digests: &[String]| a.complete_file(&staging, digests).unwrap();
+        let complete = |digests: &[String]| a.complete_file(&staging, digests, &[]).unwrap();
         // 10 and 5 bytes staged, the first completed as a file of 20: 35 of 45.
         let (c, e) = (stage(&[1; 10]), stage(&[2; 5]));
         let twice = [c.clone(), c.clone()];
@@ -3227,7 +3227,7 @@ mod tests {
         std::thread::scope(|s| {
             for file in &files {
                 let done = &done;
-                s.spawn(|| match a.complete_file(&staging, file).unwrap() {
+                s.spawn(|| match a.complete_file(&staging, file, &[]).unwrap() {
                     Ok(_) => {
                         done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -3237,6 +3237,138 @@ mod tests {
             }
         });
         assert_eq!(done.into_inner(), 1);
+    }
+
+    /// Reserve the whole file plus one staging charge per distinct base chunk. A quota
+    /// refusal stages and charges nothing. Both charges survive reopening the store,
+    /// retries add nothing, and concurrent reservations must fit together.
+    #[test]
+    fn a_completion_holds_the_chunks_it_stages_from_a_base() {
+        use super::super::bases::ChunkSet;
+        use super::super::files::Refused as FileRefused;
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: quota(Some(40), None),
+            project: Default::default(),
+        };
+        let a = open_spec("quota-base", |s| s.quota = quotas);
+        let staging = |pipeline| Staging {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline,
+        };
+        // 15 bytes another pipeline staged, which a base of the next ones holds.
+        let bytes = [5u8; 15];
+        let c = format!("sha256:{}", crate::sha256_hex_raw(&bytes));
+        a.put_chunk(&staging(9), &c, &bytes).unwrap().unwrap();
+        let base = [std::sync::Arc::new(ChunkSet::of(std::slice::from_ref(&c)))];
+        let complete = |a: &Artifacts, pipeline, digests: &[String]| {
+            a.complete_file(&staging(pipeline), digests, &base).unwrap()
+        };
+        let holds = |a: &Artifacts, pipeline, bytes| {
+            a.hold(
+                &staging(pipeline),
+                Usage { bytes, entries: 0 },
+                Usage::default(),
+                vk_peer::now_secs(),
+            )
+            .unwrap()
+            .is_ok()
+        };
+        // Staging 15 and a file of 30: 45 of 40.
+        match complete(&a, 1, &[c.clone(), c.clone()]) {
+            Err(FileRefused::Quota(why)) => assert!(
+                why.starts_with("quota exceeded for the pipeline: 45 bytes, limit 40"),
+                "{why}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            a.staged(&staging(1), std::slice::from_ref(&c)).unwrap(),
+            [false]
+        );
+        assert!(holds(&a, 1, 40));
+        // Staging 15 and a file of 15: 30 of 40.
+        complete(&a, 1, std::slice::from_ref(&c)).unwrap();
+        assert_eq!(
+            a.staged(&staging(1), std::slice::from_ref(&c)).unwrap(),
+            [true]
+        );
+        assert!(holds(&a, 1, 10) && !holds(&a, 1, 11));
+        let dir = a.root().parent().unwrap().to_path_buf();
+        let reopen = || {
+            let mut spec = spec_at(&dir);
+            spec.quota = quotas;
+            Artifacts::open(&spec, &dir.join("image")).unwrap()
+        };
+        let fresh = reopen();
+        assert!(holds(&fresh, 1, 10) && !holds(&fresh, 1, 11));
+        complete(&a, 1, std::slice::from_ref(&c)).unwrap();
+        assert!(holds(&a, 1, 10) && !holds(&a, 1, 11));
+        // Two completions at once in another pipeline: 30 each, one fits.
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| match complete(&a, 2, std::slice::from_ref(&c)) {
+                    Ok(_) => {
+                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(FileRefused::Quota(_)) => {}
+                    Err(e) => panic!("{e:?}"),
+                });
+            }
+        });
+        assert_eq!(done.into_inner(), 1);
+        assert!(holds(&a, 2, 10) && !holds(&a, 2, 11));
+        assert!(holds(&reopen(), 2, 10) && !holds(&reopen(), 2, 11));
+    }
+
+    /// A chunk a base held when its set was computed, but gc swept since, is missing to a
+    /// completion naming that base, which stages nothing of it.
+    #[test]
+    fn a_base_s_chunk_swept_since_is_missing() {
+        use super::super::bases::ChunkSet;
+        use super::super::files::Refused as FileRefused;
+        let a = open("base-swept");
+        let staging = |pipeline| Staging {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline,
+        };
+        let bytes = b"a chunk of a base gc collects".to_vec();
+        let c = format!("sha256:{}", crate::sha256_hex_raw(&bytes));
+        a.put_chunk(&staging(9), &c, &bytes).unwrap().unwrap();
+        let base = [std::sync::Arc::new(ChunkSet::of(std::slice::from_ref(&c)))];
+        // Idle past every grace: its marker and its blob.
+        let hex = digest_hex(&c).unwrap();
+        let three_days = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        for path in [
+            a.store
+                .repo_blob_path(&staging(9).repository().unwrap(), hex),
+            a.store.find_blob(hex).unwrap().0,
+        ] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(three_days)
+                .unwrap();
+        }
+        let day = std::time::Duration::from_secs(86_400);
+        a.gc(day, day, false).unwrap();
+        assert!(a.store.find_blob(hex).is_none(), "swept");
+        assert_eq!(
+            a.complete_file(&staging(1), std::slice::from_ref(&c), &base)
+                .unwrap(),
+            Err(FileRefused::Missing(vec![c.clone()]))
+        );
+        assert_eq!(
+            a.staged(&staging(1), std::slice::from_ref(&c)).unwrap(),
+            [false]
+        );
+        a.put_chunk(&staging(1), &c, &bytes).unwrap().unwrap();
+        a.complete_file(&staging(1), std::slice::from_ref(&c), &base)
+            .unwrap()
+            .unwrap();
     }
 
     /// A chunk, or a completed file, counts for [`super::super::quota::STAGED_FOR`] after the

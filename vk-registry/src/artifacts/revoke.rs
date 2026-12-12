@@ -425,7 +425,7 @@ mod tests {
                 digest(c)
             })
             .collect();
-        a.complete_file(&staging(ci), &digests)
+        a.complete_file(&staging(ci), &digests, &[])
             .unwrap()
             .map(|c| c.digest)
     }
@@ -587,6 +587,38 @@ mod tests {
     /// A completed file nothing publishes, a multipart one, stays collectible through
     /// revocations: their survey leaves it untouched, and one whose part gc took meanwhile
     /// blocks nothing rather than failing the revocation.
+    /// Completion checks cached base chunks against later revocations and refuses
+    /// a blocked chunk before staging it.
+    #[test]
+    fn a_base_computed_before_a_revocation_stages_none_of_what_it_blocks() {
+        let a = open("base-race");
+        let ci = job(1);
+        let secret: [&[u8]; 2] = [b"secret-only", b"secret-too"];
+        let s = complete(&a, &ci, &secret).unwrap();
+        apply(&a, &iso(), &ci, &[add("main/s.iso", &s)]).unwrap();
+        let (_, record) = a.current(&iso()).unwrap().unwrap();
+        let Some((resolved, _)) = a.resolve(&record.current, "main").unwrap() else {
+            panic!("main is there");
+        };
+        let base = a.base_chunks(&resolved).unwrap().unwrap();
+        let d = digest(secret[0]);
+        assert!(base.holds(&d));
+        a.revoke(&crate::sha256_hex_raw(&secret.concat()), "test")
+            .unwrap()
+            .unwrap();
+        let next = job(2);
+        assert_eq!(
+            a.complete_file(&staging(&next), std::slice::from_ref(&d), &[base])
+                .unwrap()
+                .map(|c| c.digest),
+            Err(Refused::Revoked(vec![d.clone()]))
+        );
+        assert_eq!(
+            a.staged(&staging(&next), std::slice::from_ref(&d)).unwrap(),
+            [false]
+        );
+    }
+
     #[test]
     fn a_revocation_leaves_abandoned_completions_to_gc() {
         let a = open("abandoned");

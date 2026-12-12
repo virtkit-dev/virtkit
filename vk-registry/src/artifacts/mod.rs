@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{GcReport, Store, StoredFrames};
 
+pub mod bases;
 pub mod batch;
 pub mod dirs;
 pub(crate) mod durable;
@@ -103,6 +104,8 @@ pub struct Artifacts {
     maintenance: maintenance::MaintenanceKeys,
     /// The revocation list as last read, by its digest.
     revocations: Mutex<std::sync::Arc<revoke::Revocations>>,
+    /// The chunk sets of the bases probes and completions named lately.
+    bases: bases::BaseCache,
     /// The objects directory transactions under way deferred ([`dirs::Txn::defer`]), by
     /// digest (hex): how many defer each, and its bytes.
     pending: Mutex<Pending>,
@@ -219,6 +222,7 @@ impl Artifacts {
             roots,
             maintenance,
             revocations: Mutex::default(),
+            bases: bases::BaseCache::default(),
             pending: Mutex::default(),
             renewing: Mutex::default(),
             quota: quota::Tracker::new(spec.quota),
@@ -251,6 +255,7 @@ impl Artifacts {
             roots: std::collections::BTreeMap::new(),
             maintenance: maintenance::MaintenanceKeys::default(),
             revocations: Mutex::default(),
+            bases: bases::BaseCache::default(),
             pending: Mutex::default(),
             renewing: Mutex::default(),
             quota: quota::Tracker::default(),

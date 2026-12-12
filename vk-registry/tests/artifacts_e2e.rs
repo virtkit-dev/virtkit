@@ -553,7 +553,7 @@ fn seed(a: &Artifacts) -> (Vec<&'static str>, Vec<String>) {
         .unwrap()
         .unwrap();
     let file = a
-        .complete_file(&staging, std::slice::from_ref(&chunk_digest))
+        .complete_file(&staging, std::slice::from_ref(&chunk_digest), &[])
         .unwrap()
         .unwrap();
     let (record, tree) = publish(a, &space_dir(100), "secret", &file.digest);
@@ -2130,4 +2130,221 @@ async fn reads_stay_within_what_the_grants_cover() {
         read(&http, &url, &writer, "release:repo/a/via").await,
         (200, b"Release".to_vec())
     );
+}
+
+/// `POST /artifacts/chunks` of `chunks` with `bases`: its status and body.
+async fn probe(
+    http: &reqwest::Client,
+    url: &str,
+    t: &str,
+    chunks: &[&[u8]],
+    bases: &[&str],
+) -> (u16, serde_json::Value) {
+    let digests: Vec<String> = chunks
+        .iter()
+        .map(|c| format!("sha256:{}", sha256(c)))
+        .collect();
+    let r = http
+        .post(format!("{url}/artifacts/chunks"))
+        .bearer_auth(t)
+        .json(&serde_json::json!({ "chunks": digests, "bases": bases }))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or_default())
+}
+
+/// A probe finds staged chunks and chunks from readable bases. Completion reuses them
+/// without an upload and the file publishes normally. Missing paths contribute nothing,
+/// inaccessible paths are refused and revoked files contribute no chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_base_spares_the_upload_of_what_it_holds() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("bases");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let grants = vec![dir_grant("release:iso/main/", None)];
+    let first = token(&signer, Some(ci(100)), grants.clone());
+    let (a, b, c, d): (&[u8], &[u8], &[u8], &[u8]) = (
+        b"chunk a of 1.0",
+        b"chunk b of 1.0",
+        b"chunk c of 1.0",
+        b"chunk c of 1.1",
+    );
+    let old = upload(&http, &url, &first, &[a, b, c]).await;
+    let ops = serde_json::json!([{ "op": "add", "path": "product-1.0.iso", "source": format!("file:{old}") }]);
+    let (status, body) = post_batch(&http, &url, &first, "release:iso/main/", ops, None).await;
+    assert_eq!(status, 200, "{body}");
+
+    let next = token(&signer, Some(ci(200)), grants.clone());
+    let base = ["release:iso/main/"];
+    assert_eq!(
+        probe(&http, &url, &next, &[a, b, d], &[]).await,
+        (200, serde_json::json!({ "present": [false, false, false] }))
+    );
+    assert_eq!(
+        probe(&http, &url, &next, &[a, b, d], &base).await,
+        (200, serde_json::json!({ "present": [true, true, false] }))
+    );
+    let file = ["release:iso/main/product-1.0.iso"];
+    assert_eq!(
+        probe(&http, &url, &next, &[a, d], &file).await.1["present"],
+        serde_json::json!([true, false])
+    );
+    // Nothing there yet holds nothing; outside the grants is refused.
+    assert_eq!(
+        probe(&http, &url, &next, &[a], &["release:iso/main/feature/"]).await,
+        (200, serde_json::json!({ "present": [false] }))
+    );
+    assert_eq!(
+        probe(&http, &url, &next, &[a], &["release:delivery/"])
+            .await
+            .0,
+        403
+    );
+    let many: Vec<&str> = std::iter::repeat_n("space/", 17).collect();
+    assert_eq!(probe(&http, &url, &next, &[a], &many).await.0, 400);
+
+    // Only the changed chunk is uploaded; the rest come from the base.
+    let digests: Vec<String> = [a, b, d]
+        .iter()
+        .map(|c| format!("sha256:{}", sha256(c)))
+        .collect();
+    let r = http
+        .put(format!("{url}/artifacts/chunks/{}", digests[2]))
+        .bearer_auth(&next)
+        .body(d.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let complete = |t: String, bases: &'static [&'static str]| {
+        let (http, url, digests) = (http.clone(), url.clone(), digests.clone());
+        async move {
+            let r = http
+                .post(format!("{url}/artifacts/file"))
+                .bearer_auth(&t)
+                .json(&serde_json::json!({ "chunks": digests, "bases": bases }))
+                .send()
+                .await
+                .unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<serde_json::Value>().await.unwrap(),
+            )
+        }
+    };
+    let (status, body) = complete(next.clone(), &[]).await;
+    assert_eq!(status, 409);
+    assert_eq!(body["missing"], serde_json::json!(digests[..2]));
+    let (status, body) = complete(next.clone(), &["release:iso/main/"]).await;
+    assert_eq!(status, 201, "{body}");
+    let new = body["digest"].as_str().unwrap().to_string();
+    let ops = serde_json::json!([{ "op": "add", "path": "iso/product-1.1.iso", "source": format!("file:{new}") }]);
+    let (status, body) = post_batch(&http, &url, &next, "space/", ops, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        read(&http, &url, &next, "space/iso/product-1.1.iso").await,
+        (200, [a, b, d].concat())
+    );
+    // The pipeline's own space is a base too.
+    let third = token(&signer, Some(ci(300)), grants.clone());
+    assert_eq!(
+        probe(&http, &url, &next, &[d], &["space/iso/"]).await.1["present"],
+        serde_json::json!([true])
+    );
+    assert_eq!(
+        probe(&http, &url, &third, &[d], &["space/iso/"]).await.1["present"],
+        serde_json::json!([false]),
+        "another pipeline's space is not"
+    );
+
+    // Revoked, the published file is no base any more.
+    let sha = sha256(&[a, b, c].concat());
+    assert_eq!(revoke(&http, &url, MAINTENANCE_KEY, &sha).await.0, 200);
+    assert_eq!(
+        probe(&http, &url, &third, &[a, c], &base).await.1["present"],
+        serde_json::json!([false, false])
+    );
+}
+
+/// `POST /artifacts/file` of `chunks` with `bases`, nothing staged first: its status and body.
+async fn complete_with(
+    http: &reqwest::Client,
+    url: &str,
+    t: &str,
+    chunks: &[&[u8]],
+    bases: &[&str],
+) -> (u16, serde_json::Value) {
+    let digests: Vec<String> = chunks
+        .iter()
+        .map(|c| format!("sha256:{}", sha256(c)))
+        .collect();
+    let r = http
+        .post(format!("{url}/artifacts/file"))
+        .bearer_auth(t)
+        .json(&serde_json::json!({ "chunks": digests, "bases": bases }))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or_default())
+}
+
+/// Completion resolves bases again after a probe. After replacement and gc the job
+/// uploads the missing chunks. Revoking the base file also makes its chunks missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_base_changed_after_a_probe_supplies_what_it_then_holds() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("bases-changed");
+    let (state, signer, artifacts) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let grants = vec![dir_grant("release:iso/main/", None)];
+    let first = token(&signer, Some(ci(100)), grants.clone());
+    let base = ["release:iso/main/"];
+    let (a, b, c, d): (&[u8], &[u8], &[u8], &[u8]) =
+        (b"chunk a", b"chunk b", b"chunk c", b"chunk d");
+    let publish = |file: String, op: &'static str| {
+        let ops = serde_json::json!([{ "op": op, "path": "product.iso", "source": format!("file:{file}") }]);
+        let (http, url, first) = (http.clone(), url.clone(), first.clone());
+        async move {
+            let (status, body) =
+                post_batch(&http, &url, &first, "release:iso/main/", ops, None).await;
+            assert_eq!(status, 200, "{body}");
+        }
+    };
+    publish(upload(&http, &url, &first, &[a, b, c]).await, "add").await;
+
+    let next = token(&signer, Some(ci(200)), grants.clone());
+    assert_eq!(
+        probe(&http, &url, &next, &[a, b, d], &base).await.1["present"],
+        serde_json::json!([true, true, false])
+    );
+    // Replaced by a build holding none of them, and gc run, before the completion.
+    publish(upload(&http, &url, &first, &[d]).await, "replace").await;
+    let day = Duration::from_secs(86_400);
+    artifacts.gc(day, day, false).unwrap();
+    let (status, body) = complete_with(&http, &url, &next, &[a, b, d], &base).await;
+    assert_eq!(status, 409, "{body}");
+    let digest = |c: &[u8]| format!("sha256:{}", sha256(c));
+    assert_eq!(body["missing"], serde_json::json!([digest(a), digest(b)]));
+    let done = upload(&http, &url, &next, &[a, b, d]).await;
+    assert!(done.starts_with("sha256:"));
+
+    // Revoked after a probe found its chunks, the base holds none of them.
+    let (x, y): (&[u8], &[u8]) = (b"chunk x", b"chunk y");
+    publish(upload(&http, &url, &first, &[x, y]).await, "replace").await;
+    let third = token(&signer, Some(ci(300)), grants.clone());
+    assert_eq!(
+        probe(&http, &url, &third, &[x], &base).await.1["present"],
+        serde_json::json!([true])
+    );
+    let sha = sha256(&[x, y].concat());
+    assert_eq!(revoke(&http, &url, MAINTENANCE_KEY, &sha).await.0, 200);
+    let (status, body) = complete_with(&http, &url, &third, &[x], &base).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["missing"], serde_json::json!([digest(x)]));
 }

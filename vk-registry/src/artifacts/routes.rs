@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use vk_hub_proto::token::{CiClaims, Claims};
 
 use super::Artifacts;
+use super::bases::{ChunkSet, MAX_BASE_CHUNKS, MAX_BASES};
 use super::batch::{MAX_OPS, Op, Outcome, Refused as BatchRefused, Writer};
 use super::dirs::{Directory, Resolved, Walk, names};
 use super::files::{MAX_CHUNK, Refused, Staging};
@@ -50,6 +51,10 @@ pub(super) const CHUNK_UPLOADS: usize = 8;
 #[serde(deny_unknown_fields)]
 struct ChunkList {
     chunks: Vec<String>,
+    /// Paths the job may read, as `space/<path>` or `<root>:<top>/<path>`, whose chunks
+    /// count as present.
+    #[serde(default)]
+    bases: Vec<String>,
 }
 
 fn json(status: StatusCode, value: &impl Serialize) -> Result<Response<Body>> {
@@ -143,17 +148,37 @@ pub(crate) async fn route(
         if list.chunks.len() > MAX_CHUNKS {
             return Ok(too_large("too many chunks in one request"));
         }
+        if list.bases.len() > MAX_BASES {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                &format!("at most {MAX_BASES} bases"),
+            ));
+        }
         if path == PROBE_PATH {
             let present = blocking(&artifacts, "probing chunks", move |a| {
-                a.staged(&staging, &list.chunks)
+                Ok(match base_sets(a, &ci, &dirs, &list.bases)? {
+                    Ok(bases) => Ok(a.present(&staging, &list.chunks, &bases)?),
+                    Err(refused) => Err(refused),
+                })
             })
             .await?;
-            return json(StatusCode::OK, &serde_json::json!({ "present": present }));
+            return match present {
+                Ok(present) => json(StatusCode::OK, &serde_json::json!({ "present": present })),
+                Err(refused) => Ok(refused),
+            };
         }
         let done = blocking(&artifacts, "completing a file", move |a| {
-            a.complete_file(&staging, &list.chunks)
+            Ok(match base_sets(a, &ci, &dirs, &list.bases)? {
+                Ok(bases) => Ok(a.complete_file(&staging, &list.chunks, &bases)?),
+                Err(refused) => Err(refused),
+            })
         })
         .await?;
+        let done = match done {
+            Ok(done) => done,
+            Err(refused) => return Ok(refused),
+        };
         return match done {
             Ok(c) => json(
                 StatusCode::CREATED,
@@ -743,36 +768,83 @@ struct Listed {
     mtime: u64,
 }
 
-fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body>> {
+/// What [`locate`] finds: the record digest a path was read from and what it leads to,
+/// `None` when it names nothing, or the answer refusing it.
+type Located = std::result::Result<Option<(String, Resolved)>, Response<Body>>;
+
+/// What `within` leads to, if the job may read it. The caller holds the store lock shared.
+fn locate(a: &Artifacts, within: &Within) -> Result<Located> {
     // A name no directory can have reads as one with nothing in it.
     if within.dir.repository().is_err() {
-        return Ok(not_found());
+        return Ok(Ok(None));
     }
     if names(&within.path).is_err() {
-        return Ok(error_response(
+        return Ok(Err(error_response(
             StatusCode::BAD_REQUEST,
             "NAME_INVALID",
             "not a path",
-        ));
+        )));
     }
-    // Resolved under the store lock shared, and a file's chunks leased before it is let go:
-    // a gc that replaces or expires the tree meanwhile leaves the stream its chunks.
-    let shared = a.store.lock_shared()?;
     let Some((record_digest, record)) = a.current(&within.dir)? else {
-        return Ok(not_found());
+        return Ok(Ok(None));
     };
     // Every link followed on the way, and where the path leads, within what the job reads.
     let (walk, links) = a.walk_links(&record.current, &within.path)?;
     let Walk::Found(resolved, names) = walk else {
-        return Ok(not_found());
+        return Ok(Ok(None));
     };
     if !within.covers(&names) || links.iter().any(|l| !within.covers(l)) {
-        return Ok(denied("this path leads outside what the grant covers"));
+        return Ok(Err(denied("this path leads outside what the grant covers")));
     }
-    match resolved {
-        Resolved::Dir(_) if !within.covers_below(&names) => {
-            Ok(denied("the grant covers this entry, not what is below it"))
+    if matches!(resolved, Resolved::Dir(_)) && !within.covers_below(&names) {
+        return Ok(Err(denied(
+            "the grant covers this entry, not what is below it",
+        )));
+    }
+    Ok(Ok(Some((record_digest, resolved))))
+}
+
+/// The chunk sets of `bases`, paths job `ci` with directory grants `dirs` reads: none for one
+/// that names nothing, `Err` with the answer refusing one it may not read, or one too large.
+fn base_sets(
+    a: &Arc<Artifacts>,
+    ci: &CiClaims,
+    dirs: &[vk_hub_proto::token::DirGrant],
+    bases: &[String],
+) -> Result<std::result::Result<Vec<Arc<ChunkSet>>, Response<Body>>> {
+    let mut sets = Vec::with_capacity(bases.len());
+    let _shared = a.store.lock_shared()?;
+    for base in bases {
+        let Some(within) = directory_of(ci, dirs, base) else {
+            return Ok(Err(denied(&format!("no grant covers the base {base:?}"))));
+        };
+        let resolved = match locate(a, &within)? {
+            Ok(Some((_, resolved))) => resolved,
+            Ok(None) => continue,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        match a.base_chunks(&resolved)? {
+            Some(set) => sets.push(set),
+            None => {
+                return Ok(Err(too_large(&format!(
+                    "the base {base:?} holds more than {MAX_BASE_CHUNKS} chunks"
+                ))));
+            }
         }
+    }
+    Ok(Ok(sets))
+}
+
+fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body>> {
+    // Resolved under the store lock shared, and a file's chunks leased before it is let go:
+    // a gc that replaces or expires the tree meanwhile leaves the stream its chunks.
+    let shared = a.store.lock_shared()?;
+    let (record_digest, resolved) = match locate(a, within)? {
+        Ok(Some((record, resolved))) => (record, resolved),
+        Ok(None) => return Ok(not_found()),
+        Err(refused) => return Ok(refused),
+    };
+    match resolved {
         Resolved::Dir(tree) => {
             let revocations = a.revocations()?;
             let entries: Vec<Listed> = a

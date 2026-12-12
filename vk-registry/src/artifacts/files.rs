@@ -2,10 +2,12 @@
 //! directory locks. Probes refresh staged chunks' gc grace period.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
+use super::bases::ChunkSet;
 use super::objects::{self, Chunk, FileInfo, Usage};
 use super::{Artifacts, WriteRefused, durable, quota};
 use crate::digest_hex;
@@ -179,6 +181,17 @@ impl Artifacts {
     /// charges it again. Refresh each chunk's grace period under the shared store lock
     /// so gc cannot sweep it between lookup and refresh. Report failed refreshes as misses.
     pub fn staged(&self, staging: &Staging, digests: &[String]) -> Result<Vec<bool>> {
+        self.present(staging, digests, &[])
+    }
+
+    /// [`Artifacts::staged`], a chunk one of `bases` holds counting as present too, its grace
+    /// window restarted the same way: what a probe answers.
+    pub fn present(
+        &self,
+        staging: &Staging,
+        digests: &[String],
+        bases: &[Arc<ChunkSet>],
+    ) -> Result<Vec<bool>> {
         let repository = staging.repository()?;
         let _shared = self.store.lock_shared()?;
         let now = vk_peer::now_secs();
@@ -186,7 +199,8 @@ impl Artifacts {
             .iter()
             .map(|d| {
                 digest_hex(d).is_some_and(|hex| {
-                    self.marked(&repository, hex, now) == Some(true)
+                    (self.marked(&repository, hex, now) == Some(true)
+                        || bases.iter().any(|b| b.holds(d)))
                         && self.store.find_blob(hex).is_some_and(|(path, _)| {
                             std::fs::File::open(path)
                                 .and_then(|f| f.set_modified(std::time::SystemTime::now()))
@@ -197,16 +211,41 @@ impl Artifacts {
             .collect())
     }
 
-    /// Complete a file from `digests`, chunks staged for `staging`, in order: hold its length
-    /// against the pipeline and its project, read them for its size and sha256, then store
-    /// its object durably, and record the pipeline completed it
-    /// ([`Staging::completed_repository`]) once it is, charged unless that record counted
-    /// already. A hand-over stops it between
-    /// chunks.
+    /// Stage a base chunk against the caller's hold and refresh its gc grace period.
+    /// The shared store lock keeps gc and revocation out between validation and marking.
+    /// Return the new marker's timestamp, or `None` if the marker already counted.
+    fn stage_based(
+        &self,
+        staging: &Staging,
+        digest: &str,
+    ) -> Result<std::result::Result<Option<u64>, Refused>> {
+        let repository = staging.repository()?;
+        let hex = digest_hex(digest).context("a chunk's digest")?;
+        let _shared = self.store.lock_shared()?;
+        let Some((path, _)) = self.store.find_blob(hex) else {
+            return Ok(Err(Refused::Missing(vec![digest.to_string()])));
+        };
+        // A base's set may predate a revocation that now blocks the chunk.
+        if self.revocations()?.blocked(digest) {
+            return Ok(Err(Refused::Revoked(vec![digest.to_string()])));
+        }
+        std::fs::File::open(&path)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+            .with_context(|| format!("restarting the grace of {}", path.display()))?;
+        Ok(Ok(self.mark(&repository, hex)?))
+    }
+
+    /// Complete a file from staged chunks and `bases` in `digests` order. Reserve pipeline
+    /// and project quota for the file and for each chunk [`Artifacts::stage_based`] must
+    /// stage. A quota refusal costs nothing. Later failures leave staged chunks charged.
+    /// Compute the size and SHA-256, store the file durably, then record completion in
+    /// [`Staging::completed_repository`]. A file that still counts incurs no second charge.
+    /// Hand-over interrupts completion between chunks.
     pub fn complete_file(
         &self,
         staging: &Staging,
         digests: &[String],
+        bases: &[Arc<ChunkSet>],
     ) -> Result<std::result::Result<Completed, Refused>> {
         if digests.iter().any(|d| digest_hex(d).is_none()) {
             return Ok(Err(Refused::Digest));
@@ -217,35 +256,101 @@ impl Artifacts {
             Err(r) => return Ok(Err(r.into())),
         };
         let present = self.staged(staging, digests)?;
-        let missing: Vec<String> = digests
-            .iter()
-            .zip(&present)
-            .filter(|(_, p)| !**p)
-            .map(|(d, _)| d.clone())
-            .collect();
+        let mut missing: Vec<String> = Vec::new();
+        let mut based: Vec<&String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (d, p) in digests.iter().zip(&present) {
+            if *p {
+                continue;
+            }
+            match bases.iter().any(|b| b.holds(d)) {
+                true if seen.insert(d.as_str()) => based.push(d),
+                true => {}
+                false => missing.push(d.clone()),
+            }
+        }
         if !missing.is_empty() {
             return Ok(Err(Refused::Missing(missing)));
         }
-        // Its length held against the pipeline and its project before it is read, charged
-        // once the pipeline completed the file.
+        // The file's length, and what staging the base's chunks adds, held against the
+        // pipeline and its project before anything is staged or read; charged as it lands.
+        let mut lens = std::collections::HashMap::new();
         let mut size = 0u64;
         for d in digests {
             match self.store.blob_len(digest_hex(d).expect("checked above"))? {
-                Some(n) => size = size.saturating_add(n),
+                Some(n) => {
+                    size = size.saturating_add(n);
+                    lens.insert(d.as_str(), n);
+                }
                 None => return Ok(Err(Refused::Missing(vec![d.clone()]))),
             }
         }
+        let staged_len: u64 = based.iter().map(|d| lens[d.as_str()]).sum();
         let now = vk_peer::now_secs();
         let grow = |bytes| Usage { bytes, entries: 0 };
-        let hold = match self.hold(staging, grow(size), Usage::default(), now)? {
+        let hold = match self.hold(staging, grow(staged_len + size), Usage::default(), now)? {
             Ok(h) => h,
-            // A retry of a completion that still counts adds nothing.
-            Err(_) if self.completed_lately(&completed, digests, now)? => self
-                .hold(staging, grow(0), Usage::default(), now)?
-                .expect("holding nothing passes every quota"),
+            // A retry of a completion that still counts adds no file.
+            Err(_) if self.completed_lately(&completed, digests, now)? => {
+                match self.hold(staging, grow(staged_len), Usage::default(), now)? {
+                    Ok(h) => h,
+                    Err(over) => return Ok(Err(Refused::Quota(over))),
+                }
+            }
             Err(over) => return Ok(Err(Refused::Quota(over))),
         };
+        let mut charges = Vec::new();
+        for d in based {
+            if self.handing_over() {
+                hold.recount();
+                return Ok(Err(Refused::HandingOver));
+            }
+            match self.stage_based(staging, d) {
+                Ok(Ok(Some(at))) => charges.push((lens[d.as_str()], at)),
+                Ok(Ok(None)) => {}
+                Ok(Err(r)) => {
+                    hold.recount();
+                    return Ok(Err(r));
+                }
+                Err(e) => {
+                    hold.recount();
+                    return Err(e);
+                }
+            }
+        }
         // Read without a lock: each chunk was just touched, so gc leaves it for its grace.
+        let read = self.complete_staged(digests);
+        let (file, info) = match read {
+            Ok(Ok(read)) => read,
+            Ok(Err(r)) => {
+                hold.recount();
+                return Ok(Err(r));
+            }
+            Err(e) => {
+                hold.recount();
+                return Err(e);
+            }
+        };
+        let digest = file.last().expect("a file has a root").digest.clone();
+        let put = self.store_completed(&file, &info, digests, &completed);
+        match &put {
+            // A file completed again while it still counts is charged once.
+            Ok(Ok(Some(at))) => {
+                charges.push((info.size, *at));
+                hold.recent_all(&charges);
+            }
+            Ok(Ok(None)) => hold.recent_all(&charges),
+            Ok(Err(_)) | Err(_) => hold.recount(),
+        }
+        Ok(put?.map(|_| Completed { digest, info }))
+    }
+
+    /// The objects of the file `digests` make, read from the store, and its size and sha256.
+    #[allow(clippy::type_complexity)]
+    fn complete_staged(
+        &self,
+        digests: &[String],
+    ) -> Result<std::result::Result<(Vec<objects::Object>, FileInfo), Refused>> {
         let mut hash = Sha256::new();
         let mut chunks = Vec::with_capacity(digests.len());
         for d in digests {
@@ -268,7 +373,19 @@ impl Artifacts {
         };
         let mut file = vec![objects::empty_config()];
         file.extend(objects::file(&chunks, &info)?);
-        let mut reservation = match self.reserve(self.needed(&file), true) {
+        Ok(Ok((file, info)))
+    }
+
+    /// Store `file`, of `info` from `digests`, durably, and record it in `completed`: when
+    /// the record counts from, `None` if one counted already.
+    fn store_completed(
+        &self,
+        file: &[objects::Object],
+        info: &FileInfo,
+        digests: &[String],
+        completed: &str,
+    ) -> Result<std::result::Result<Option<u64>, Refused>> {
+        let mut reservation = match self.reserve(self.needed(file), true) {
             Ok(r) => r,
             Err(r) => return Ok(Err(r.into())),
         };
@@ -293,19 +410,13 @@ impl Artifacts {
             blocked.dedup();
             return Ok(Err(Refused::Revoked(blocked)));
         }
-        let digest = file.last().expect("a file has a root").digest.clone();
-        let hex = digest_hex(&digest).expect("an object's digest");
-        let put = refusal(
-            self.put_objects(&file, &mut reservation)
-                .and_then(|()| self.mark(&completed, hex)),
-        );
-        match &put {
-            // A file completed again while it still counts is charged once.
-            Ok(Ok(Some(at))) => hold.recent(info.size, *at),
-            Ok(Ok(None)) => drop(hold),
-            Ok(Err(_)) | Err(_) => hold.recount(),
-        }
-        Ok(put?.map(|_| Completed { digest, info }))
+        let hex = digest_hex(&file.last().expect("a file has a root").digest)
+            .expect("an object's digest")
+            .to_string();
+        refusal(
+            self.put_objects(file, &mut reservation)
+                .and_then(|()| self.mark(completed, &hex)),
+        )
     }
 
     /// Whether `repository` has a current marker for `hex`. A marker expires
@@ -518,7 +629,7 @@ mod tests {
             if !staged {
                 a.put_chunk(&staging(1), &d, &chunk).unwrap().unwrap();
             }
-            a.complete_file(&staging(1), std::slice::from_ref(&d))
+            a.complete_file(&staging(1), std::slice::from_ref(&d), &[])
                 .unwrap()
                 .unwrap_or_else(|r| panic!("{n} {power_cut}: {r:?}"));
             let hex = digest_hex(&d).unwrap();
@@ -644,12 +755,12 @@ mod tests {
             Err(Refused::HandingOver)
         );
         assert_eq!(
-            a.complete_file(&staging(1), std::slice::from_ref(&d))
+            a.complete_file(&staging(1), std::slice::from_ref(&d), &[])
                 .unwrap(),
             Err(Refused::HandingOver)
         );
         a.resume_writes();
-        a.complete_file(&staging(1), std::slice::from_ref(&d))
+        a.complete_file(&staging(1), std::slice::from_ref(&d), &[])
             .unwrap()
             .unwrap();
     }
@@ -667,13 +778,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            a.complete_file(&staging(1), &digests).unwrap(),
+            a.complete_file(&staging(1), &digests, &[]).unwrap(),
             Err(Refused::Missing(vec![digests[2].clone()]))
         );
         a.put_chunk(&staging(1), &digests[2], parts[2])
             .unwrap()
             .unwrap();
-        let done = a.complete_file(&staging(1), &digests).unwrap().unwrap();
+        let done = a
+            .complete_file(&staging(1), &digests, &[])
+            .unwrap()
+            .unwrap();
         // Recorded as completed by its pipeline alone.
         let hex = digest_hex(&done.digest).unwrap();
         let completed = |p: u64| staging(p).completed_repository().unwrap();
@@ -696,7 +810,7 @@ mod tests {
         assert_eq!(info, done.info);
         assert_eq!(chunks.iter().map(|c| c.size).collect::<Vec<_>>(), [6, 7, 5]);
         assert_eq!(
-            a.complete_file(&staging(1), &["sha256:x".to_string()])
+            a.complete_file(&staging(1), &["sha256:x".to_string()], &[])
                 .unwrap(),
             Err(Refused::Digest)
         );

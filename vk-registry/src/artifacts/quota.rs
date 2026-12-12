@@ -248,7 +248,16 @@ impl Hold<'_> {
     /// The write staged a chunk, or completed a file, of `bytes` that did not count yet, at
     /// `now`.
     pub(crate) fn recent(self, bytes: u64, now: u64) {
-        self.settle(|p| *p.recent.entry(now / HOUR).or_default() += bytes);
+        self.recent_all(&[(bytes, now)]);
+    }
+
+    /// Settle one hold for several writes, charging each byte count to its write's hour.
+    pub(crate) fn recent_all(self, writes: &[(u64, u64)]) {
+        self.settle(|p| {
+            for &(bytes, at) in writes {
+                *p.recent.entry(at / HOUR).or_default() += bytes;
+            }
+        });
     }
 
     /// The write made the pipeline's space `space`, living until `until`.

@@ -1188,8 +1188,8 @@ read-only registry refuses their writes as it refuses the image store's.
 | Route | Does |
 |---|---|
 | `PUT /artifacts/chunks/<digest>` | store a chunk of at most 16 MiB (`Content-Length` required) and stage it for the job's pipeline |
-| `POST /artifacts/chunks` | `{"chunks": [...]}` → `{"present": [...]}`, for the pipeline's staging area |
-| `POST /artifacts/file` | `{"chunks": [...]}` → 201 `{"digest", "size", "sha256"}`, or 409 `{"missing": [...]}` |
+| `POST /artifacts/chunks` | `{"chunks": [...], "bases": [...]}` → `{"present": [...]}`, for the pipeline's staging area and the bases |
+| `POST /artifacts/file` | `{"chunks": [...], "bases": [...]}` → 201 `{"digest", "size", "sha256"}`, or 409 `{"missing": [...]}` |
 | `GET`/`HEAD /artifacts/dir/space/<path>` | the pipeline's own space |
 | `GET`/`HEAD /artifacts/dir/<root>:<top>/<path>` | a publication path one of the token's own directory grants covers |
 | `POST /artifacts/dir/space/<path>`, `POST /artifacts/dir/<root>:<top>/<path>` | `{"ops": [...]}` → `{"record", "tree", "stale", "ops"}`: a batch, below |
@@ -1204,19 +1204,32 @@ durably with a membership marker in `staging/<gitlab>/<project>/<pipeline>` and 
 507 if the reservation exceeds the cap or 507 `QUOTA` if staging exceeds the pipeline or
 project quota (below). A stored chunk reserves zero bytes, but even that reservation can
 fail if the store is already over its cap. At most 8
-chunk bodies are held in memory at once. The probe answers for the caller's staging area only,
-for chunks staged within the last day (below), and restarts the grace period of every chunk it
-reports, under the store lock shared, so no gc sweeps one between its answer and the refresh; a
-chunk it cannot refresh it reports missing.
+chunk bodies are held in memory at once. A probe checks only the pipeline's unexpired
+staging markers and the named bases. It holds the shared store lock through lookup and
+refresh so gc cannot intervene. It restarts each present chunk's grace period and reports
+the chunk missing if the refresh fails.
 
-**Completion.** Every chunk must be staged for the caller. They are read without any lock for
-the file's size and sha256, then the file object is written durably under the shared store
-lock, each chunk checked again, with a record that the pipeline completed it
-(`completed/<gitlab>/<project>/<pipeline>`), which publication requires. A revoked file
-or a file containing blocked chunks returns 409 `REVOKED` with the blocked digests in
-`revoked`.
-GC may reclaim unreferenced files and chunks after the grace period, and a completion record
-with its file.
+**Bases.** A probe or completion may name up to 16 bases (`bases`, else 400), each a path
+the job reads as `GET` would (`space/<path>` or `<root>:<top>/<path>`): one it may not read
+is 403, one naming nothing holds nothing. A base holds the chunks of every file below it, or
+of the file it names, excluding revoked files and blocked chunks. More than 1,048,576
+distinct chunks in one base returns 413. The registry caches sets in memory by tree or
+file digest and revocation generation. It evicts the oldest sets first to stay within
+about four million chunks and 1,024 sets. Concurrent requests share the computation
+for each cached set.
+
+**Completion.** Each chunk must be staged for the caller or available from a named
+base at completion time. Before staging or reading any chunks, the registry reserves
+pipeline and project quota for the file and each distinct chunk it must stage from a
+base. Under the shared store lock it checks each such chunk against current revocations,
+stages it and charges it like an upload.
+
+The registry reads the chunks in order without a lock to compute the file's size and
+SHA-256. Under the shared store lock it rechecks the chunks and revocations, stores the
+file durably and records completion in `completed/<gitlab>/<project>/<pipeline>`, which
+publication requires. A revoked file or a blocked chunk returns 409 `REVOKED` with the
+blocked digests in `revoked`. GC may reclaim unreferenced files and chunks after the
+grace period and remove a completion record with its file.
 
 **Reads.** A path is percent-decoded as a URL path (`+` is kept); a malformed escape or name
 is 400. If the path resolves, the grants must cover the target and every link followed
@@ -1410,11 +1423,13 @@ what that tree held that its successor does not.
   as long as its write: one settled late still settles, and a space batch keeps what the space
   held counted though the space expire meanwhile. A chunk several uploads stage at once is
   charged once, and so is a file completed again; a completion holds the whole file's length,
-  each chunk as often as it occurs, before reading it, and a refused or failed one charges
-  nothing. A completion repeated while its record counts is let through even at the limit, so
-  the hashing work of such retries is not metered: the quota bounds what a pipeline holds, not
-  what it reads. A chunk or file counts from the hour its marker was made in, for a day after that
-  hour ends: one made at 10:20 counts until 11:00 the next day. Past that, the probe reports
+  counting each occurrence of a chunk, plus one staging charge per distinct chunk it
+  needs from a base. It reserves both before staging or reading any chunk. A quota
+  refusal costs nothing. A later failure incurs no file charge, but chunks already
+  staged stay charged. Retries pay no second file charge while the completion record
+  counts, even at the limit, but must cover any new staging. Quotas do not meter
+  repeated hashing. A marker counts for 24 hours after the hour it was written. One
+  made at 10:20 counts until 11:00 the next day. Past that, the probe reports
   the chunk missing and a batch refuses it as missing, and a file as not completed (409), so
   it is staged or completed, and charged, anew. Renewing a marker is serialized, so two
   uploads never both charge it.
