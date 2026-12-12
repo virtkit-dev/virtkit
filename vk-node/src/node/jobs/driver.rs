@@ -1185,6 +1185,7 @@ mod tests {
             build_prefix: None,
             media: None,
             dirs: Vec::new(),
+            space: None,
         };
         let job = CiJob::default();
         let phrases = masked_phrases(&Vars::default(), &job, Some(&registry));

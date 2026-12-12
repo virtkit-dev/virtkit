@@ -6545,6 +6545,7 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
         inventory.registry = Some(super::tokens::REGISTRY_URL.into());
         inventory.job_tokens = true;
         inventory.dir_grants = dir_grants;
+        inventory.artifact_space = dir_grants;
         hub.db
             .record_inventory(&node_id, inventory, true, now_secs())
             .unwrap();
@@ -6581,7 +6582,9 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
             panic!("expected a start");
         };
         assert_eq!(start.job, ordinary);
-        assert!(start.registry.expect("a registry token").dirs.is_empty());
+        let access = start.registry.expect("a registry token");
+        assert!(access.dirs.is_empty());
+        assert_eq!(access.space, None, "no artifact store to hold it");
     }
     // A registry taking job claims, but awaiting its signing key.
     let report = vk_hub_proto::registry::Report {
@@ -6639,12 +6642,33 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
         .unwrap();
     let claims = vk_peer::token::verify(&access.token, &keys, &registry, now_secs()).unwrap();
     assert_eq!(claims.dirs, want);
-    assert_eq!(claims.ci.unwrap().gitlab, gl);
+    let ci = claims.ci.unwrap();
+    assert_eq!(ci.gitlab, gl);
+    assert_eq!(
+        access.space,
+        Some(format!("space/{gl}/42/{}", ci.pipeline)),
+        "the pipeline's space, as the registry names it"
+    );
     let (row, _) = crate::jobs::detail(&hub, &granted).unwrap().unwrap();
     let Some(RegistryAccess::Issued { dirs, .. }) = row.registry_access else {
         panic!("{:?}", row.registry_access);
     };
     assert_eq!(dirs, want);
+    // A node forwarding no artifact requests, as one predating them: the grants, no space.
+    hub.db
+        .edit_node(&node_id, |row| {
+            row.inventory.as_mut().unwrap().artifact_space = false;
+        })
+        .unwrap();
+    hub.touch();
+    let next = submit(4, true, "branch").await;
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, next);
+    let access = start.registry.expect("a registry token");
+    assert_eq!(access.dirs, want);
+    assert_eq!(access.space, None, "no route to it on that node");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

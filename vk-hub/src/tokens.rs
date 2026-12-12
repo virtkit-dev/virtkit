@@ -472,6 +472,7 @@ pub fn for_job(
             .filter(|_| row.takes_job_claims())
             .map(String::as_str),
         dirs: if ctx.takes_dirs(node.1) { dirs } else { &[] },
+        space: ctx.takes_dirs(node.1) && inventory.is_some_and(|i| i.artifact_space),
     };
     match mint_for_job(hub, ctx, &target, (node.0, job), spec) {
         Ok((access, audit, jti)) => {
@@ -538,6 +539,10 @@ struct MintTarget<'a> {
     instance: Option<&'a str>,
     /// The job's directory grants, when the node takes them and the registry a job's claims.
     dirs: &'a [DirGrant],
+    /// Whether the job gets its pipeline's space ([`JobRegistry::space`]): the node and the
+    /// registry take directory grants ([`MintCtx::takes_dirs`]), and the node forwards
+    /// artifact requests (`Inventory::artifact_space`).
+    space: bool,
 }
 
 fn mint_for_job(
@@ -557,6 +562,7 @@ fn mint_for_job(
         media,
         instance,
         dirs,
+        space,
     } = *target;
     let Some(signer) = ctx.signers.get(&key.public.kid) else {
         bail!("token-signing key {} is not loaded", key.public.kid);
@@ -650,6 +656,10 @@ fn mint_for_job(
         expires_at: claims.exp,
         grants: claims.grants.clone(),
         dirs: claims.dirs.clone(),
+        // The space a token with the job's identity reaches, as the registry names it.
+        space: (claims.ci.as_ref())
+            .filter(|_| space)
+            .map(|ci| format!("space/{}/{}/{}", ci.gitlab, ci.project_id, ci.pipeline)),
         cache_repo: resolved.cache_repo,
         pipeline_prefix: resolved.pipeline_prefix,
         // An older node would leave `job/…` paths unmapped.

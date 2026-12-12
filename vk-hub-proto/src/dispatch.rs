@@ -140,6 +140,14 @@ pub struct JobRegistry {
     /// [`Inventory::dir_grants`](crate::Inventory::dir_grants).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<crate::token::DirGrant>,
+    /// The pipeline's artifact space, `space/<gitlab>/<project id>/<pipeline id>`.
+    /// The hub sends it only when the token identifies the job, the registry serves
+    /// artifacts, and the node advertises both
+    /// [`Inventory::dir_grants`](crate::Inventory::dir_grants) and
+    /// [`Inventory::artifact_space`](crate::Inventory::artifact_space).
+    /// The guest reaches `/artifacts/` through its registry proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 /// The grant prefix of a [`MediaToken`]: read on it covers the repository `files/sha256`, where
@@ -187,6 +195,7 @@ impl std::fmt::Debug for JobRegistry {
             .field("build_prefix", &self.build_prefix)
             .field("media", &self.media)
             .field("dirs", &self.dirs)
+            .field("space", &self.space)
             .finish()
     }
 }
@@ -615,6 +624,7 @@ mod tests {
                 expires_at: 1_700_000_000,
             }),
             dirs: Vec::new(),
+            space: None,
         };
         let wire = json!({
             "registry_id": id("r"),
@@ -711,6 +721,7 @@ mod tests {
             build_prefix: None,
             media: None,
             dirs: vec![dir.clone()],
+            space: None,
         });
         let wire = serde_json::to_value(HubMsg::Job(HubJobMsg::Start(start.clone()))).unwrap();
         assert_eq!(wire["registry"]["dirs"][0]["dir"], "release:ci/main/");

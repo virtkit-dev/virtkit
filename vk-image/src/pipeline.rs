@@ -363,6 +363,7 @@ mod tests {
             build_prefix: None,
             media: None,
             dirs: Vec::new(),
+            space: None,
         }
     }
 

@@ -2244,6 +2244,7 @@ mod tests {
                 expires_at: u64::MAX,
             }),
             dirs: Vec::new(),
+            space: None,
         };
         let approved = [sha256.clone()];
         let missing = Pinned {

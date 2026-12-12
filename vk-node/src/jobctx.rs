@@ -1000,6 +1000,7 @@ mod tests {
             build_prefix: None,
             media: None,
             dirs: Vec::new(),
+            space: None,
         };
         let token = |registry: &str, job: Option<&vk_hub_proto::dispatch::JobRegistry>| {
             let cfg = crate::config::from_table(toml::from_str(registry).unwrap()).unwrap();
@@ -1068,6 +1069,7 @@ mod tests {
             build_prefix: None,
             media: None,
             dirs: Vec::new(),
+            space: None,
         };
         let sent = |job: &vk_hub_proto::dispatch::JobRegistry| {
             let mut cfg = crate::config::from_table(toml::from_str(lends).unwrap()).unwrap();
@@ -1120,6 +1122,7 @@ mod tests {
             build_prefix: None,
             media: None,
             dirs: Vec::new(),
+            space: None,
         };
         let job = JobStart {
             job: "j".into(),
@@ -1362,6 +1365,7 @@ mod tests {
             build_prefix: Some("ci-build/gl/42/protected/all".into()),
             media: None,
             dirs: Vec::new(),
+            space: None,
         };
         let configured = |d: &CacheDest| match d {
             CacheDest::Configured(c) => c.registry.clone(),
@@ -1446,6 +1450,7 @@ mod tests {
                 expires_at: 100,
             }),
             dirs: Vec::new(),
+            space: None,
         };
         let rg = media_registry(&configless, Some(&job), true, 1)
             .unwrap()
