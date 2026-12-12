@@ -226,12 +226,21 @@ pub fn run_init(socket: &SocketAddr, inactivity_timeout: Option<u64>) -> Result<
     apply_boot_config(boot_config.as_ref()); // the boot config wins over any capture
     ensure_home_for_default_user(); // default user's passwd HOME, not the kernel's inherited /
     if agent_on_path(&cmdline) {
-        // The agent, whose `exec --service` and `build` reach the host command channel, for
-        // every command and login shell — last, so it shadows none of the image's commands.
+        // The agent, whose `exec --service` and `build` reach the host command channel and
+        // whose `artifact` reaches the registry proxy, for every command and login shell —
+        // last, so it shadows none of the image's commands.
         set_env(
             "PATH",
             &with_agent_bin_dir(&std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.into())),
         );
+        // A job VM with no host command channel has nothing else to install it for
+        // `vk-agent artifact`.
+        if cmdline
+            .get(vk_core::pipeline_artifacts::CMDLINE_KEY)
+            .is_some_and(|v| v == "1")
+        {
+            install_agent_bin();
+        }
     }
     publish_env(boot_config.as_ref(), legacy_env, &cmdline); // the merged env, for login shells
     // Filesystems to freeze clean at poweroff: disk volumes and any persistent overlay uppers
@@ -3756,12 +3765,13 @@ fn service_exec(cmdline: &HashMap<String, String>) -> bool {
 
 /// Whether the guest's commands find the agent on their `PATH`: when its host serves the VM's
 /// compose services ([`service_exec`]) or `vk-agent build`
-/// ([`vk_core::guest_build::CMDLINE_KEY`]) over the host command channel.
+/// ([`vk_core::guest_build::CMDLINE_KEY`]) over the host command channel, or the job has a
+/// pipeline space for `vk-agent artifact` ([`vk_core::pipeline_artifacts::CMDLINE_KEY`]).
 fn agent_on_path(cmdline: &HashMap<String, String>) -> bool {
+    let on = |key| cmdline.get(key).is_some_and(|v| v == "1");
     service_exec(cmdline)
-        || cmdline
-            .get(vk_core::guest_build::CMDLINE_KEY)
-            .is_some_and(|v| v == "1")
+        || on(vk_core::guest_build::CMDLINE_KEY)
+        || on(vk_core::pipeline_artifacts::CMDLINE_KEY)
 }
 
 /// The directory of [`crate::runenv::AGENT_BIN`], on the `PATH` of a VM where
@@ -4702,7 +4712,8 @@ mod tests {
     }
 
     /// The agent is on the PATH of a VM whose host serves it `vk-agent build` or its
-    /// services, not of one with a bare host command channel (`vk run --host-exec`).
+    /// services, or of a job VM with a pipeline space, not of one with a bare host command
+    /// channel (`vk run --host-exec`).
     #[test]
     fn the_agent_is_on_the_path_with_a_host_channel() {
         let on = |pairs: &[(&str, &str)]| {
@@ -4718,6 +4729,9 @@ mod tests {
             ("VIRTKIT_GUEST_BUILD", "1")
         ]));
         assert!(on(&[("VIRTKIT_SERVICE_EXEC", "1")]));
+        // A job with a pipeline space, and no host command channel at all.
+        assert!(on(&[("VIRTKIT_ARTIFACTS", "1")]));
+        assert!(!on(&[("VIRTKIT_ARTIFACTS", "0")]));
         assert!(!on(&[("VIRTKIT_HOST_EXEC_PORT", "1100")]));
         assert!(!on(&[("VIRTKIT_GUEST_BUILD", "0")]));
         assert!(!on(&[("VIRTKIT_SERVICE_EXEC", "0")]));

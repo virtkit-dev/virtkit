@@ -11,6 +11,13 @@ vk-core = { path = "../vk-core" }
 # Descriptor-anchored directory opens shared with private-socket binding.
 vk-fs = { path = "../vk-fs" }
 anyhow.workspace = true
+# `vk-agent artifact`: plain HTTP/1.1 to the guest's registry proxy, FastCDC chunks, sha256.
+bytes.workspace = true
+fastcdc.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util.workspace = true
+sha2.workspace = true
 clap = { workspace = true, features = ["string"] }
 fuser = { workspace = true }
 libc.workspace = true
@@ -43,6 +50,11 @@ tokio = { workspace = true, features = [
 
 [dev-dependencies]
 vk-testtmp = { path = "../vk-testtmp" }
+# `vk-agent artifact` against an in-process registry and the job tokens it takes.
+vk-hub-proto = { path = "../vk-hub-proto" }
+vk-peer = { path = "../vk-peer" }
+vk-registry = { path = "../vk-registry" }
+vk-tls = { path = "../vk-tls" }
 
 [target.'cfg(target_env = "musl")'.dependencies]
 rsalloc.workspace = true

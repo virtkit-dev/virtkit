@@ -329,6 +329,62 @@ is missing. Jobs of a local gitlab-runner and builds outside jobs keep
 `[build] cache_registry` and the unscoped caches.
 Pulled `image:` references still go through `[build] cache_registry`.
 
+### Pipeline artifacts
+
+Jobs in the same pipeline can share files through a registry that serves pipeline artifacts
+([`[artifacts]`](../vk-registry/DESIGN.md#pipeline-artifacts)). Their nodes must forward
+artifact requests to the same store using the job's token: for now, that means nodes using
+the same registry, since the hub does not yet name one artifact registry for all of them.
+`VK_ARTIFACTS` names the pipeline's space and `VK_REGISTRY` gives the guest proxy's address;
+`vk-agent artifact` works where `VK_ARTIFACTS` is set and fails elsewhere with
+`no artifact space on this node`. The node puts the embedded agent last on `PATH`: an image
+shipping a `vk-agent` of its own shadows it, and a job there runs `/run/vk/bin/vk-agent`.
+
+```sh
+vk-agent artifact put out/product-1.0.iso iso/          # iso/product-1.0.iso
+vk-agent artifact put --base release:iso/main/ out/product-1.1.iso iso/
+vk-agent artifact put reports/ qa/                      # qa/reports/…, whole
+vk-agent artifact ls iso/
+vk-agent artifact get iso/product-1.1.iso /tmp/
+vk-agent artifact get qa/reports ./reports-copy
+vk-agent artifact rm iso/product-1.0.iso
+vk-agent artifact rm -r qa/
+```
+
+- **Paths.** A path names the pipeline's space; `<root>:<top>/<path>` names a publication
+  directory the job's grants let it read (`./a:b` is the space's `a:b`). `put` and `rm` write
+  the space only.
+- **`put`** cuts each file into content-defined chunks (FastCDC, 1 MiB minimum, 4 MiB average,
+  16 MiB maximum), asks which the registry lacks, and uploads only those: a rebuilt ISO that
+  changed in a few places costs a few chunks. Chunks this pipeline uploaded in the last day
+  count, and so do those of each `--base` (up to 16), a path the job reads, such as the last
+  published build; a base naming nothing yet holds nothing, and nothing else counts. A file
+  holds at most 262,144 chunks (about 1 TiB at the average size), and quotas apply.
+  Each batch becomes visible as a whole and holds up to 4096 operations and 16 MiB of
+  metadata. Files replace their own paths, leaving other entries intact. Empty directories
+  leave no entry. A symlink or special file inside a directory fails the upload.
+  `put` reports what it sent on stderr. Older registries that lack `--base` support
+  reject uploads that name a base.
+- **`get`** streams a file, or a directory's files with the registry's links followed, to a
+  scratch name beside the destination, checks it against the sha256 the registry names, and
+  only then renames it into place; a transfer cut short starts over. Nothing local below the
+  destination is followed: a symlink where a directory goes fails the copy. Directory
+  downloads skip entries marked revoked; requesting a revoked file directly fails. A
+  directory changed while it is read fails the copy, and files already installed remain in
+  place. As with `cp`, a directory downloaded again into the directory it created lands one
+  level deeper.
+- **`ls`** prints each entry's kind, size and name, and a link's target; `--json` prints the
+  registry's listing as it is.
+- **`rm`** removes files, links and empty directories in one batch, `-r` directories and all
+  they hold; a path already gone is no error. The batch holds at most 4096 operations,
+  counting each entry a recursive removal removes. With `-r`, a change to the space while it
+  is read refuses the removal.
+- **Lifetime and quotas.** A space lives 7 days after its last change. Removing a file does
+  not release staging or completion charges. They count against the pipeline's quota for
+  24 hours after the hour they were incurred. Repeating an identical upload during that
+  window adds no charge. Uploading distinct contents can exhaust the quota.
+  The registry names the exceeded quota in its refusal.
+
 ## Resource usage
 
 Each phase reports what it cost the runner. A job that builds its own image

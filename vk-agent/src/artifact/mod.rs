@@ -1,0 +1,1260 @@
+//! `vk-agent artifact`: a CI job's files in its pipeline's space on the registry, through the
+//! guest's registry proxy. `put` cuts a file into content-defined chunks (FastCDC, 1/4/16 MiB),
+//! asks which chunks the pipeline's staging and the bases it names lack, uploads only those,
+//! completes the file and adds it to the space in a batch; `get` streams a file, or a
+//! directory's files, out; `ls` lists; `rm` removes through a batch.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CString, OsStr};
+use std::io::Read;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::{Method, StatusCode};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+pub mod http;
+
+use http::{Answer, Client, Retry};
+
+/// FastCDC's sizes, as the registry's other chunked content uses them.
+pub const CDC_MIN: usize = 1 << 20;
+pub const CDC_AVG: usize = 4 << 20;
+pub const CDC_MAX: usize = 16 << 20;
+
+/// The variable naming the job's space: set only where the node routes `/artifacts/` for it.
+pub const SPACE_VAR: &str = "VK_ARTIFACTS";
+
+/// The most chunks one probe names; the registry takes up to four times that.
+const PROBE_CHUNKS: usize = 1 << 16;
+
+/// The most chunks one file holds, as the registry completes it.
+const MAX_FILE_CHUNKS: usize = 1 << 18;
+
+/// The most operations of one batch.
+pub const MAX_OPS: usize = 4096;
+
+/// The largest body of one batch, as the registry takes it.
+pub const MAX_BATCH_BODY: usize = 16 << 20;
+
+/// The most bases one probe or completion names.
+pub const MAX_BASES: usize = 16;
+
+/// The deepest a directory is walked, by `get` and `rm -r`.
+const MAX_DEPTH: usize = 32;
+
+/// Chunk uploads in flight at once.
+const UPLOADS: usize = 4;
+
+/// How often a completion or a batch is repaired, by uploading missing chunks or completing
+/// files again, each repair followed by another attempt, before it gives up.
+const ROUNDS: usize = 3;
+
+/// The guest's registry, as the node names it, with its fallback.
+const REGISTRY_VAR: &str = "VK_REGISTRY";
+
+/// The header naming the record of the directory a read resolved in.
+const RECORD_HEADER: &str = "x-vk-record";
+const DEFAULT_REGISTRY: &str = "http://registry.vk";
+
+/// A path of the artifact store, as the API names it: `space/<path>` in the job's space, or
+/// `<root>:<top>/<path>` in a publication root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// `space` or `<root>:<top>`.
+    dir: String,
+    /// The names below it.
+    names: Vec<String>,
+}
+
+impl Target {
+    /// `arg` as the command line gives it: `<root>:<top>/<path>` when its first name holds a
+    /// `:`, else a path of the job's space (`./` makes a first name with `:` one).
+    pub fn parse(arg: &str) -> Result<Target> {
+        let mut parts = arg.split('/').filter(|n| !n.is_empty() && *n != ".");
+        let first = parts.next();
+        let (dir, rest): (String, Vec<&str>) = match first {
+            Some(f) if f.contains(':') && !arg.starts_with("./") => {
+                let (root, top) = f.split_once(':').expect("checked");
+                if root.is_empty() || top.is_empty() {
+                    bail!("{arg:?}: want <root>:<top>/<path>");
+                }
+                (f.to_string(), parts.collect())
+            }
+            Some(f) => (
+                "space".to_string(),
+                std::iter::once(f).chain(parts).collect(),
+            ),
+            None => ("space".to_string(), Vec::new()),
+        };
+        if rest.contains(&"..") {
+            bail!("{arg:?}: a path does not climb with ..");
+        }
+        Ok(Target {
+            dir,
+            names: rest.into_iter().map(str::to_string).collect(),
+        })
+    }
+
+    pub fn in_space(&self) -> bool {
+        self.dir == "space"
+    }
+
+    /// The path below the space, `/`-joined: what a batch on `space/` names.
+    fn space_path(&self) -> String {
+        self.names.join("/")
+    }
+
+    fn child(&self, name: &str) -> Target {
+        let mut names = self.names.clone();
+        names.push(name.to_string());
+        Target {
+            dir: self.dir.clone(),
+            names,
+        }
+    }
+
+    /// The last name, if any.
+    fn leaf(&self) -> Option<&str> {
+        self.names.last().map(String::as_str)
+    }
+
+    /// As a base or a read names it.
+    pub fn api(&self) -> String {
+        let mut s = self.dir.clone();
+        for n in &self.names {
+            s.push('/');
+            s.push_str(n);
+        }
+        if self.names.is_empty() {
+            s.push('/');
+        }
+        s
+    }
+
+    /// `/artifacts/dir/…` for it, each name percent-encoded.
+    fn route(&self) -> String {
+        let mut s = format!("/artifacts/dir/{}/", encode(&self.dir));
+        s.push_str(
+            &self
+                .names
+                .iter()
+                .map(|n| encode(n))
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+        s
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.in_space() {
+            true => write!(f, "{}", self.space_path()),
+            false => write!(f, "{}", self.api()),
+        }
+    }
+}
+
+/// `s` with every byte but unreserved ones and `:` percent-encoded.
+fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b':' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// A chunk of a local file: where it is, how long, and its digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub offset: u64,
+    pub len: usize,
+    pub digest: String,
+}
+
+/// `reader`'s chunks, as FastCDC cuts them with the registry's sizes.
+pub fn chunks(reader: impl Read) -> Result<Vec<Chunk>> {
+    let mut out = Vec::new();
+    for c in fastcdc::v2020::StreamCDC::new(reader, CDC_MIN, CDC_AVG, CDC_MAX) {
+        let c = c.context("reading the file")?;
+        out.push(Chunk {
+            offset: c.offset,
+            len: c.length,
+            digest: format!("sha256:{}", hex(&Sha256::digest(&c.data))),
+        });
+    }
+    Ok(out)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a `put` sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub files: usize,
+    pub chunks: usize,
+    /// The chunks uploaded, and their bytes; the others the registry had.
+    pub uploaded: usize,
+    pub uploaded_bytes: u64,
+    pub bytes: u64,
+}
+
+/// A refusal from the registry, its answer kept.
+#[derive(Debug)]
+pub struct Refused {
+    pub status: StatusCode,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            StatusCode::INSUFFICIENT_STORAGE => {
+                write!(f, "the registry is out of room: {}", self.reason)
+            }
+            StatusCode::FORBIDDEN => write!(f, "refused: {}", self.reason),
+            StatusCode::NOT_FOUND => write!(f, "no such artifact path"),
+            StatusCode::GONE => write!(f, "revoked: {}", self.reason),
+            _ => write!(f, "{}", self.reason),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refused(what: &str, a: &Answer) -> anyhow::Error {
+    anyhow::Error::new(Refused {
+        status: a.status,
+        reason: a.reason(),
+    })
+    .context(what.to_string())
+}
+
+/// A refusal of a probe or completion naming `bases`, which a registry predating bases
+/// answers with 400.
+fn refused_bases(what: &str, a: &Answer, bases: &[String]) -> anyhow::Error {
+    let e = refused(what, a);
+    match a.status == StatusCode::BAD_REQUEST && !bases.is_empty() {
+        true => e.context(
+            "the registry refused a request naming bases; one predating --base refuses them \
+             all: put without --base",
+        ),
+        false => e,
+    }
+}
+
+/// What a path is, as a `HEAD` of it says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Node {
+    Dir,
+    File {
+        size: Option<u64>,
+        sha256: Option<String>,
+    },
+}
+
+/// What a `GET` of a path found.
+enum Found {
+    /// A directory, and its entries.
+    Dir(Vec<Listed>),
+    /// A file, its body left unread.
+    File,
+    Missing,
+}
+
+/// A file to put: where it is, its chunks as they were cut, and where it goes.
+struct Plan {
+    src: PathBuf,
+    at: Target,
+    chunks: Vec<Chunk>,
+}
+
+/// The job's artifact space through its registry proxy.
+pub struct Artifacts {
+    client: Arc<Client>,
+}
+
+impl Artifacts {
+    /// From the job's environment: refused where the node gives the job no space.
+    pub fn from_env() -> Result<Artifacts> {
+        if std::env::var_os(SPACE_VAR).is_none_or(|v| v.is_empty()) {
+            bail!("no artifact space on this node");
+        }
+        let base = std::env::var(REGISTRY_VAR)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_REGISTRY.to_string());
+        Artifacts::new(&base)
+    }
+
+    /// Through the registry proxy at `base`.
+    pub fn new(base: &str) -> Result<Artifacts> {
+        Ok(Artifacts {
+            client: Arc::new(Client::new(base)?),
+        })
+    }
+
+    /// Talking to a registry directly with `token`, as tests do.
+    #[cfg(test)]
+    pub(crate) fn with_token(base: &str, token: &str) -> Result<Artifacts> {
+        let mut client = Client::new(base)?;
+        client.bearer = Some(token.to_string());
+        Ok(Artifacts {
+            client: Arc::new(client),
+        })
+    }
+
+    /// Put a single file at `dest` unless `dest` is a directory or ends in `/`.
+    /// Otherwise put each source under its own name inside `dest`. Only files go up.
+    /// Empty directories leave no entry, and nested symlinks or special files fail the
+    /// upload. Each file replaces its own path and leaves unrelated entries intact.
+    ///
+    /// Upload and complete files just before each atomic batch of up to [`MAX_OPS`]
+    /// operations and [`MAX_BATCH_BODY`] bytes. Upload only chunks missing from both
+    /// the pipeline's staging and `bases`.
+    pub async fn put(&self, sources: &[PathBuf], dest: &str, bases: &[Target]) -> Result<Sent> {
+        let to = Target::parse(dest)?;
+        if !to.in_space() {
+            bail!("{dest:?}: put writes the pipeline's space; publication is a separate step");
+        }
+        if bases.len() > MAX_BASES {
+            bail!("at most {MAX_BASES} bases");
+        }
+        let into = dest.ends_with('/')
+            || sources.len() > 1
+            || to.names.is_empty()
+            || sources.iter().any(|s| s.is_dir())
+            || self.stat(&to, &mut None).await? == Some(Node::Dir);
+        let mut files = Vec::new();
+        for src in sources {
+            // Follow symlinks named on the command line. The directory walk rejects them.
+            let meta = std::fs::metadata(src).with_context(|| src.display().to_string())?;
+            let name = || -> Result<String> {
+                let name = src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .with_context(|| format!("{}: no name to put it under", src.display()))?;
+                Ok(name.to_string())
+            };
+            let at = match into {
+                true => to.child(&name()?),
+                false => to.clone(),
+            };
+            if meta.is_dir() {
+                walk(src, &at, 0, &mut files)?;
+            } else if meta.is_file() {
+                files.push((src.clone(), at));
+            } else {
+                bail!("{}: neither a file nor a directory", src.display());
+            }
+        }
+        for (src, at) in &files {
+            if at.names.iter().any(|n| n.contains('\\')) {
+                bail!(
+                    "{}: put as {at}: artifact names cannot contain backslashes",
+                    src.display()
+                );
+            }
+        }
+        let bases: Vec<String> = bases.iter().map(Target::api).collect();
+        let mut sent = Sent::default();
+        let paths: Vec<String> = files.iter().map(|(_, at)| at.space_path()).collect();
+        let mut files = files.into_iter();
+        for size in batches(&paths, MAX_OPS, MAX_BATCH_BODY)? {
+            let mut plans = Vec::with_capacity(size);
+            let mut ops = Vec::with_capacity(size);
+            for (src, at) in files.by_ref().take(size) {
+                let plan = self.cut(src, at).await?;
+                let (digest, len) = self.complete(&plan, &bases, &mut sent).await?;
+                ops.push(put_op(&plan.at.space_path(), &digest));
+                sent.files += 1;
+                sent.chunks += plan.chunks.len();
+                sent.bytes += len;
+                plans.push((digest, plan));
+            }
+            self.batch(&ops, &plans, &bases, &mut sent).await?;
+        }
+        Ok(sent)
+    }
+
+    /// `src`'s chunks, to put at `at`.
+    async fn cut(&self, src: PathBuf, at: Target) -> Result<Plan> {
+        let path = src.clone();
+        let chunks = tokio::task::spawn_blocking(move || -> Result<Vec<Chunk>> {
+            let f = std::fs::File::open(&path).with_context(|| path.display().to_string())?;
+            chunks(std::io::BufReader::with_capacity(1 << 20, f))
+                .with_context(|| path.display().to_string())
+        })
+        .await??;
+        if chunks.len() > MAX_FILE_CHUNKS {
+            bail!(
+                "{}: more than {MAX_FILE_CHUNKS} chunks, larger than the registry takes",
+                src.display()
+            );
+        }
+        Ok(Plan { src, at, chunks })
+    }
+
+    /// Upload what the registry lacks of `plan` and complete it: the file's digest and size.
+    async fn complete(
+        &self,
+        plan: &Plan,
+        bases: &[String],
+        sent: &mut Sent,
+    ) -> Result<(String, u64)> {
+        let digests: Vec<String> = plan.chunks.iter().map(|c| c.digest.clone()).collect();
+        let missing = self.probe(&digests, bases).await?;
+        self.send_chunks(plan, &missing, sent).await?;
+        let body = chunk_list(&digests, bases);
+        let what = || format!("completing {}", plan.src.display());
+        for round in 0..=ROUNDS {
+            let a = self
+                .client
+                .post_json("/artifacts/file", &body, Retry::Always)
+                .await?;
+            match a.status {
+                StatusCode::CREATED => {
+                    let json = a.json();
+                    let digest = json["digest"]
+                        .as_str()
+                        .context("the registry named no file")?
+                        .to_string();
+                    return Ok((digest, json["size"].as_u64().unwrap_or_default()));
+                }
+                StatusCode::CONFLICT if a.json()["missing"].is_array() && round < ROUNDS => {
+                    let missing = digest_set(&a.json()["missing"]);
+                    self.send_chunks(plan, &missing, sent).await?;
+                }
+                StatusCode::CONFLICT if a.json()["missing"].is_array() => break,
+                _ => return Err(refused_bases(&what(), &a, bases)),
+            }
+        }
+        bail!("{}: chunks kept going missing", plan.src.display())
+    }
+
+    /// Which of `digests` neither the pipeline's staging nor `bases` hold.
+    async fn probe(&self, digests: &[String], bases: &[String]) -> Result<HashSet<String>> {
+        let mut unique: Vec<&String> = Vec::new();
+        let mut seen = HashSet::new();
+        for d in digests {
+            if seen.insert(d) {
+                unique.push(d);
+            }
+        }
+        let mut missing = HashSet::new();
+        for part in unique.chunks(PROBE_CHUNKS) {
+            let body = chunk_list(part, bases);
+            let a = self
+                .client
+                .post_json("/artifacts/chunks", &body, Retry::Always)
+                .await?;
+            if a.status != StatusCode::OK {
+                return Err(refused_bases(
+                    "asking which chunks the registry lacks",
+                    &a,
+                    bases,
+                ));
+            }
+            let present = a.json()["present"].as_array().cloned().unwrap_or_default();
+            if present.len() != part.len() {
+                bail!(
+                    "the registry answered a probe of {} chunks with {}",
+                    part.len(),
+                    present.len()
+                );
+            }
+            for (d, p) in part.iter().zip(present) {
+                if p != serde_json::Value::Bool(true) {
+                    missing.insert((*d).clone());
+                }
+            }
+        }
+        Ok(missing)
+    }
+
+    /// Upload the chunks of `plan` that `missing` names, each once, each checked against its
+    /// digest as it is read again.
+    async fn send_chunks(
+        &self,
+        plan: &Plan,
+        missing: &HashSet<String>,
+        sent: &mut Sent,
+    ) -> Result<()> {
+        let mut todo = Vec::new();
+        let mut seen = HashSet::new();
+        for c in &plan.chunks {
+            if missing.contains(&c.digest) && seen.insert(&c.digest) {
+                todo.push(c.clone());
+            }
+        }
+        if todo.len() < missing.len() {
+            bail!(
+                "the registry requested chunks absent from {}",
+                plan.src.display()
+            );
+        }
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let src = &plan.src;
+        let file = Arc::new(std::fs::File::open(src).with_context(|| src.display().to_string())?);
+        let mut set = tokio::task::JoinSet::new();
+        let mut todo = todo.into_iter();
+        loop {
+            while set.len() < UPLOADS {
+                let Some(c) = todo.next() else { break };
+                let (client, file, path) = (
+                    Arc::clone(&self.client),
+                    Arc::clone(&file),
+                    src.to_path_buf(),
+                );
+                set.spawn(async move {
+                    let digest = c.digest.clone();
+                    let bytes = tokio::task::spawn_blocking(move || -> Result<Bytes> {
+                        use std::os::unix::fs::FileExt;
+                        let mut buf = vec![0u8; c.len];
+                        file.read_exact_at(&mut buf, c.offset)
+                            .with_context(|| path.display().to_string())?;
+                        if format!("sha256:{}", hex(&Sha256::digest(&buf))) != c.digest {
+                            bail!("{} changed while it was put", path.display());
+                        }
+                        Ok(Bytes::from(buf))
+                    })
+                    .await??;
+                    let len = bytes.len() as u64;
+                    let a = client
+                        .call(
+                            Method::PUT,
+                            &format!("/artifacts/chunks/{digest}"),
+                            Some("application/octet-stream"),
+                            bytes,
+                            Retry::Always,
+                        )
+                        .await?;
+                    if a.status != StatusCode::CREATED {
+                        return Err(refused("uploading a chunk", &a));
+                    }
+                    anyhow::Ok(len)
+                });
+            }
+            let Some(done) = set.join_next().await else {
+                break;
+            };
+            let len = done.context("a chunk upload")??;
+            sent.uploaded += 1;
+            sent.uploaded_bytes += len;
+        }
+        Ok(())
+    }
+
+    /// Apply `ops` to the space. Before retrying, use `plans` to find the source
+    /// files by digest, reupload missing chunks and renew expired completions.
+    async fn batch(
+        &self,
+        ops: &[serde_json::Value],
+        plans: &[(String, Plan)],
+        bases: &[String],
+        sent: &mut Sent,
+    ) -> Result<()> {
+        let body = serde_json::json!({ "ops": ops });
+        for round in 0..=ROUNDS {
+            let a = self
+                .client
+                .post_json("/artifacts/dir/space/", &body, Retry::Refused)
+                .await?;
+            let json = a.json();
+            let repair = a.status == StatusCode::CONFLICT
+                && (json["missing"].is_array() || json["incomplete"].is_array());
+            match a.status {
+                StatusCode::OK => return Ok(()),
+                _ if repair && round == ROUNDS => break,
+                // A chunk staged long enough ago no longer counts: staged again, from the
+                // files it is in.
+                _ if repair && json["missing"].is_array() => {
+                    let mut left = digest_set(&json["missing"]);
+                    for (_, plan) in plans {
+                        let here: HashSet<String> = plan
+                            .chunks
+                            .iter()
+                            .filter(|c| left.contains(&c.digest))
+                            .map(|c| c.digest.clone())
+                            .collect();
+                        if here.is_empty() {
+                            continue;
+                        }
+                        self.send_chunks(plan, &here, sent).await?;
+                        left.retain(|d| !here.contains(d));
+                    }
+                    if !left.is_empty() {
+                        bail!("the registry requested chunks absent from the source files");
+                    }
+                }
+                // A file completed long enough ago no longer counts: completed again.
+                _ if repair => {
+                    for digest in digest_set(&json["incomplete"]) {
+                        let Some((_, plan)) = plans.iter().find(|(d, _)| *d == digest) else {
+                            bail!("the registry named a file {digest} this put did not complete");
+                        };
+                        let (again, _) = self.complete(plan, bases, sent).await?;
+                        if again != digest {
+                            bail!("{} changed while it was put", plan.src.display());
+                        }
+                    }
+                }
+                _ => return Err(refused("adding to the space", &a)),
+            }
+        }
+        bail!("chunks or completed files kept going missing")
+    }
+
+    /// What `t` is, read in the record `pinned` names (pinned to the one it is read in, if
+    /// first): `None` when nothing is there.
+    async fn stat(&self, t: &Target, pinned: &mut Option<String>) -> Result<Option<Node>> {
+        let a = self
+            .client
+            .call(Method::HEAD, &t.route(), None, Bytes::new(), Retry::Always)
+            .await?;
+        match a.status {
+            StatusCode::NOT_FOUND => return Ok(None),
+            StatusCode::OK => {}
+            _ => return Err(refused(&t.to_string(), &a)),
+        }
+        same_record(t, pinned, record(&a.headers).as_deref())?;
+        if is_listing(&a.headers) {
+            return Ok(Some(Node::Dir));
+        }
+        let header = |k: &str| {
+            a.headers
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        Ok(Some(Node::File {
+            size: header("content-length").and_then(|v| v.parse().ok()),
+            sha256: header("x-vk-sha256"),
+        }))
+    }
+
+    /// What a `GET` of `t` finds, read in the record `pinned` names: a directory's entries,
+    /// checked to be a listing before any of it is read, or a file, left unread.
+    async fn find(&self, t: &Target, pinned: &mut Option<String>) -> Result<Found> {
+        let a = self
+            .client
+            .fetch(
+                Method::GET,
+                &t.route(),
+                None,
+                None,
+                Bytes::new(),
+                Retry::Always,
+                |status, headers| status != StatusCode::OK || is_listing(headers),
+            )
+            .await?;
+        match a.status {
+            StatusCode::NOT_FOUND => return Ok(Found::Missing),
+            StatusCode::OK => {}
+            _ => return Err(refused(&t.to_string(), &a)),
+        }
+        same_record(t, pinned, record(&a.headers).as_deref())?;
+        if !is_listing(&a.headers) {
+            return Ok(Found::File);
+        }
+        Ok(Found::Dir(listing(t, &a.body)?))
+    }
+
+    /// What `t` holds: a directory's entries, or the file itself as one entry.
+    pub async fn ls(&self, t: &Target) -> Result<Vec<Listed>> {
+        let mut pinned = None;
+        match self.stat(t, &mut pinned).await? {
+            None => bail!("{t}: no such artifact path"),
+            Some(Node::Dir) => match self.find(t, &mut pinned).await? {
+                Found::Dir(entries) => Ok(entries),
+                _ => bail!("{t}: changed while it was read"),
+            },
+            Some(Node::File { size, sha256 }) => Ok(vec![Listed {
+                name: t.leaf().unwrap_or_default().to_string(),
+                kind: "file".into(),
+                size,
+                sha256,
+                target: None,
+                revoked: false,
+            }]),
+        }
+    }
+
+    /// The raw listing of the directory `t`, as the registry gives it.
+    pub async fn ls_json(&self, t: &Target) -> Result<serde_json::Value> {
+        let a = self
+            .client
+            .fetch(
+                Method::GET,
+                &t.route(),
+                None,
+                None,
+                Bytes::new(),
+                Retry::Always,
+                |status, headers| status != StatusCode::OK || is_listing(headers),
+            )
+            .await?;
+        if a.status != StatusCode::OK {
+            return Err(refused(&t.to_string(), &a));
+        }
+        if !is_listing(&a.headers) {
+            bail!("{t}: not a directory");
+        }
+        serde_json::from_slice(&a.body).with_context(|| format!("{t}: the registry's listing"))
+    }
+
+    /// Copy `src` into `dest` if it is a directory or ends in `/` (create it then).
+    /// Otherwise copy to `dest` itself. Return the number of files written.
+    /// The registry resolves links. Skip revoked entries in directory listings.
+    /// Never follow local symlinks below `dest`. A symlink in place of a directory
+    /// fails the copy. All reads must name the same record or the copy fails,
+    /// leaving files already installed in place.
+    ///
+    /// Stream each file to a sibling scratch file, restarting interrupted transfers.
+    /// Sync it and verify its SHA-256 before renaming it into place. Directories
+    /// are unsynced, so a guest crash can leave a name absent or pointing to the
+    /// old file, never a partial file.
+    pub async fn get(&self, src: &Target, dest: &Path) -> Result<usize> {
+        let mut pinned = None;
+        let Some(node) = self.stat(src, &mut pinned).await? else {
+            bail!("{src}: no such artifact path");
+        };
+        if dest.as_os_str().as_bytes().ends_with(b"/") {
+            std::fs::create_dir_all(dest).with_context(|| dest.display().to_string())?;
+        }
+        // `dest` is the caller's to name, and followed; what goes below it is not.
+        let (parent, name): (&Path, Option<&OsStr>) = match dest.is_dir() {
+            true => (dest, src.leaf().map(OsStr::new)),
+            false => (
+                dest.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+                Some(
+                    dest.file_name()
+                        .with_context(|| format!("{}: names no file to write", dest.display()))?,
+                ),
+            ),
+        };
+        let parent = vk_fs::open_dir(parent)?;
+        let mut written = 0;
+        match (node, name) {
+            (Node::Dir, None) => {
+                self.get_dir(src, parent, 0, &mut written, &mut pinned)
+                    .await?
+            }
+            (Node::Dir, Some(name)) => {
+                let dir = dir_in(parent.as_fd(), name)?;
+                self.get_dir(src, dir, 0, &mut written, &mut pinned).await?
+            }
+            (Node::File { .. }, Some(name)) => {
+                self.download(src, parent.as_fd(), name, &mut pinned)
+                    .await?;
+                written += 1;
+            }
+            (Node::File { .. }, None) => bail!("{src}: a file, not a directory"),
+        }
+        Ok(written)
+    }
+
+    /// Write the directory `src`'s files into `dir`.
+    async fn get_dir(
+        &self,
+        src: &Target,
+        dir: OwnedFd,
+        depth: usize,
+        written: &mut usize,
+        pinned: &mut Option<String>,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            bail!("{src}: deeper than {MAX_DEPTH} directories, or a link cycle");
+        }
+        let Found::Dir(entries) = self.find(src, pinned).await? else {
+            bail!("{src}: changed while it was read");
+        };
+        for e in entries {
+            if e.revoked {
+                eprintln!("vk-agent artifact: skipping {}/{}: revoked", src, e.name);
+                continue;
+            }
+            let child = src.child(&e.name);
+            let name = OsStr::new(&e.name);
+            // A link may lead to a directory or a file: what a read of it finds says which.
+            let is_dir = match e.kind.as_str() {
+                "file" => false,
+                "dir" => true,
+                _ => match self.find(&child, pinned).await? {
+                    Found::Dir(_) => true,
+                    Found::File => false,
+                    Found::Missing => bail!("{child}: a link leading nowhere"),
+                },
+            };
+            if is_dir {
+                let sub = dir_in(dir.as_fd(), name)?;
+                Box::pin(self.get_dir(&child, sub, depth + 1, written, pinned)).await?;
+            } else {
+                self.download(&child, dir.as_fd(), name, pinned).await?;
+                *written += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stream the file `src` to `name` in `dir`, through a scratch name beside it, read in the
+    /// record `pinned` names; started over, a few times, when the transfer breaks off.
+    async fn download(
+        &self,
+        src: &Target,
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+        pinned: &mut Option<String>,
+    ) -> Result<()> {
+        let mut want: Option<String> = None;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (resp, _) = self
+                .client
+                .send(Method::GET, &src.route(), None, Bytes::new(), Retry::Always)
+                .await?;
+            let (parts, mut body) = resp.into_parts();
+            if parts.status != StatusCode::OK || is_listing(&parts.headers) {
+                if parts.status == StatusCode::OK {
+                    bail!("{src}: changed while it was read: now a directory");
+                }
+                let b = http_body_util::Limited::new(body, 1 << 20)
+                    .collect()
+                    .await
+                    .map(|b| b.to_bytes())
+                    .unwrap_or_default();
+                let a = Answer {
+                    status: parts.status,
+                    headers: parts.headers,
+                    body: b,
+                };
+                return Err(refused(&src.to_string(), &a));
+            }
+            same_record(src, pinned, record(&parts.headers).as_deref())?;
+            let sha = parts
+                .headers
+                .get("x-vk-sha256")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+                .with_context(|| format!("{src}: the registry named no sha256"))?;
+            if want.get_or_insert_with(|| sha.clone()) != &sha {
+                bail!("{src}: changed while it was read");
+            }
+            let (part, file) = scratch(dir, name)?;
+            let mut out = tokio::fs::File::from_std(file);
+            let mut hash = Sha256::new();
+            // Armed only once the scratch file is this call's own.
+            let remove = || {
+                let _ = vk_fs::remove_file_in(dir, &part);
+            };
+            let mut broke = None;
+            while let Some(frame) = body.frame().await {
+                let frame = match frame {
+                    Ok(f) => f,
+                    Err(e) => {
+                        broke = Some(e);
+                        break;
+                    }
+                };
+                if let Ok(data) = frame.into_data() {
+                    hash.update(&data);
+                    // A write's failure surfaces at the flush, if not here.
+                    if let Err(e) = out.write_all(&data).await {
+                        remove();
+                        return Err(e).with_context(|| format!("writing {src}"));
+                    }
+                }
+            }
+            if let Some(e) = broke {
+                remove();
+                if attempt >= http::ATTEMPTS {
+                    return Err(e).with_context(|| format!("reading {src}"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500) * attempt).await;
+                continue;
+            }
+            let installed = async {
+                out.flush().await?;
+                out.sync_all().await?;
+                let got = hex(&hash.finalize());
+                if &got != want.as_ref().expect("set above") {
+                    bail!(
+                        "{src}: received sha256 {got}, the registry names {}",
+                        want.as_deref().unwrap_or_default()
+                    );
+                }
+                rename_in(dir, &part, name).with_context(|| format!("installing {src}"))
+            }
+            .await;
+            if installed.is_err() {
+                remove();
+            }
+            return installed;
+        }
+    }
+
+    /// Remove `paths` from the space in one batch: each a file, a link or an empty
+    /// directory, or with `recursive`, a directory and all it holds, read from one version of
+    /// the space, the batch landing only if the space is still that version. One already gone
+    /// is no error. The operations sent.
+    pub async fn rm(&self, paths: &[Target], recursive: bool) -> Result<usize> {
+        let (ops, pinned) = self.rm_ops(paths, recursive).await?;
+        self.rm_apply(&ops, pinned.as_deref()).await
+    }
+
+    /// The operations of `rm`, and the version of the space they were read from, if any was.
+    async fn rm_ops(
+        &self,
+        paths: &[Target],
+        recursive: bool,
+    ) -> Result<(Vec<serde_json::Value>, Option<String>)> {
+        let mut ops = Vec::new();
+        let mut pinned = None;
+        for t in paths {
+            if !t.in_space() {
+                bail!("{t}: rm removes from the pipeline's space only");
+            }
+            if t.names.is_empty() {
+                bail!("rm takes a path below the space, not the space itself");
+            }
+            if recursive && self.kind(t, &mut pinned).await?.as_deref() == Some("dir") {
+                self.below(t, 0, &mut ops, &mut pinned).await?;
+            }
+            ops.push(serde_json::json!({ "op": "remove", "path": t.space_path() }));
+        }
+        Ok((ops, pinned))
+    }
+
+    /// Send the batch of [`Artifacts::rm_ops`], conditional on `pinned`.
+    async fn rm_apply(&self, ops: &[serde_json::Value], pinned: Option<&str>) -> Result<usize> {
+        fits_one_batch(ops, MAX_OPS, MAX_BATCH_BODY)?;
+        let a = self
+            .client
+            .post_json_if(
+                "/artifacts/dir/space/",
+                &serde_json::json!({ "ops": ops }),
+                pinned,
+                Retry::Refused,
+            )
+            .await?;
+        match a.status {
+            StatusCode::OK => Ok(ops.len()),
+            StatusCode::PRECONDITION_FAILED => {
+                bail!("the space changed while rm read it; nothing removed: run it again")
+            }
+            _ => Err(refused("removing from the space", &a)),
+        }
+    }
+
+    /// The kind of `t`, a path below the space, as its parent lists it, so a link is a link:
+    /// `None` when gone.
+    async fn kind(&self, t: &Target, pinned: &mut Option<String>) -> Result<Option<String>> {
+        let mut parent = t.clone();
+        let Some(leaf) = parent.names.pop() else {
+            return Ok(Some("dir".into()));
+        };
+        match self.find(&parent, pinned).await? {
+            Found::Dir(entries) => Ok(entries.into_iter().find(|e| e.name == leaf).map(|e| e.kind)),
+            Found::File | Found::Missing => Ok(None),
+        }
+    }
+
+    /// Remove operations for everything below the directory `t`, deepest first.
+    async fn below(
+        &self,
+        t: &Target,
+        depth: usize,
+        ops: &mut Vec<serde_json::Value>,
+        pinned: &mut Option<String>,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            bail!("{t}: deeper than {MAX_DEPTH} directories");
+        }
+        let Found::Dir(entries) = self.find(t, pinned).await? else {
+            bail!("{t}: changed while it was read");
+        };
+        for e in entries {
+            let child = t.child(&e.name);
+            if e.kind == "dir" {
+                Box::pin(self.below(&child, depth + 1, ops, pinned)).await?;
+            }
+            ops.push(serde_json::json!({ "op": "remove", "path": child.space_path() }));
+        }
+        Ok(())
+    }
+}
+
+/// A batch operation replacing `path` in the space with the completed file `digest`.
+fn put_op(path: &str, digest: &str) -> serde_json::Value {
+    serde_json::json!({ "op": "replace", "path": path, "source": format!("file:{digest}") })
+}
+
+/// How many of the files at `paths`, in order, go in each batch: at most `max_ops`, in a
+/// body of at most `max_body` bytes.
+fn batches(paths: &[String], max_ops: usize, max_body: usize) -> Result<Vec<usize>> {
+    // A completed file's digest is as long as any other.
+    let digest = format!("sha256:{}", "0".repeat(64));
+    let frame = br#"{"ops":[]}"#.len();
+    let mut out = Vec::new();
+    let (mut count, mut size) = (0, frame);
+    for path in paths {
+        let op = serde_json::to_vec(&put_op(path, &digest))?.len() + 1;
+        if frame + op > max_body {
+            bail!("{path}: a name too long for a batch");
+        }
+        if count == max_ops || size + op > max_body {
+            out.push(count);
+            (count, size) = (0, frame);
+        }
+        count += 1;
+        size += op;
+    }
+    if count > 0 {
+        out.push(count);
+    }
+    Ok(out)
+}
+
+/// That `ops` fit one batch: at most `max_ops`, in a body of at most `max_body` bytes.
+fn fits_one_batch(ops: &[serde_json::Value], max_ops: usize, max_body: usize) -> Result<()> {
+    if ops.len() > max_ops {
+        bail!(
+            "removing {} entries, more than one batch holds ({max_ops}): remove some of what \
+             they hold first",
+            ops.len()
+        );
+    }
+    let size = serde_json::to_vec(&serde_json::json!({ "ops": ops }))?.len();
+    if size > max_body {
+        bail!(
+            "removing these entries takes a batch of {size} bytes, more than the registry takes \
+             ({max_body}): remove some of what they hold first"
+        );
+    }
+    Ok(())
+}
+
+/// A probe's or a completion's body; `bases` left out when there are none, as a registry
+/// predating them takes no such field.
+fn chunk_list<S: AsRef<str>>(chunks: &[S], bases: &[String]) -> serde_json::Value {
+    let chunks: Vec<&str> = chunks.iter().map(AsRef::as_ref).collect();
+    match bases.is_empty() {
+        true => serde_json::json!({ "chunks": chunks }),
+        false => serde_json::json!({ "chunks": chunks, "bases": bases }),
+    }
+}
+
+/// The record a response says it read.
+fn record(headers: &hyper::HeaderMap) -> Option<String> {
+    headers
+        .get(RECORD_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+fn is_listing(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"))
+}
+
+fn digest_set(v: &serde_json::Value) -> HashSet<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| d.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The entries of the listing `body` of `t`: an object whose `entries` each have a name that
+/// is one name and a kind the registry lists.
+fn listing(t: &Target, body: &[u8]) -> Result<Vec<Listed>> {
+    let json: serde_json::Value =
+        serde_json::from_slice(body).with_context(|| format!("{t}: a listing that is no JSON"))?;
+    let Some(entries) = json["entries"].as_array() else {
+        bail!("{t}: a listing without entries");
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    let mut names = HashMap::new();
+    for e in entries {
+        let e = Listed::of(e);
+        if e.name.is_empty()
+            || e.name == "."
+            || e.name == ".."
+            || e.name.contains(['/', '\0'])
+            || !matches!(e.kind.as_str(), "file" | "dir" | "link")
+            || names.insert(e.name.clone(), ()).is_some()
+        {
+            bail!("{t}: the registry listed {:?} ({:?})", e.name, e.kind);
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
+
+/// A listed entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub name: String,
+    pub kind: String,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+    pub target: Option<String>,
+    pub revoked: bool,
+}
+
+impl Listed {
+    fn of(e: &serde_json::Value) -> Listed {
+        let s = |k: &str| e[k].as_str().map(str::to_string);
+        Listed {
+            name: s("name").unwrap_or_default(),
+            kind: s("kind").unwrap_or_default(),
+            size: e["size"].as_u64(),
+            sha256: s("sha256"),
+            target: s("target"),
+            revoked: e["revoked"].as_bool().unwrap_or(false),
+        }
+    }
+
+    /// One line of `ls`: kind, size, name, and a link's target.
+    pub fn line(&self) -> String {
+        let size = self.size.map_or("-".to_string(), |s| s.to_string());
+        let mut line = format!("{:<4} {:>14} {}", self.kind, size, self.name);
+        if self.kind == "dir" {
+            line.push('/');
+        }
+        if let Some(t) = &self.target {
+            line.push_str(&format!(" -> {t}"));
+        }
+        if self.revoked {
+            line.push_str(" (revoked)");
+        }
+        line
+    }
+}
+
+/// Pin the first record read for `src`. Reject a missing or different record
+/// because the reads must all refer to the same version.
+fn same_record(src: &Target, pinned: &mut Option<String>, read_in: Option<&str>) -> Result<()> {
+    let Some(r) = read_in else {
+        bail!("{src}: the registry named no record it was read in");
+    };
+    match pinned.as_deref() {
+        None => {
+            *pinned = Some(r.to_string());
+            Ok(())
+        }
+        Some(p) if p == r => Ok(()),
+        Some(_) => bail!("{src}: changed while it was read"),
+    }
+}
+
+/// The files below `dir`, each with where it goes under `at`, sorted. Nothing is followed: a
+/// symlink or a special file refuses the walk.
+fn walk(dir: &Path, at: &Target, depth: usize, out: &mut Vec<(PathBuf, Target)>) -> Result<()> {
+    if depth > MAX_DEPTH {
+        bail!("{}: deeper than {MAX_DEPTH} directories", dir.display());
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| dir.display().to_string())?
+        .collect::<std::io::Result<_>>()
+        .with_context(|| dir.display().to_string())?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            bail!("{}: a name that is not UTF-8", e.path().display());
+        };
+        let path = e.path();
+        let kind = e.file_type().with_context(|| path.display().to_string())?;
+        if kind.is_dir() {
+            walk(&path, &at.child(name), depth + 1, out)?;
+        } else if kind.is_file() {
+            out.push((path, at.child(name)));
+        } else if kind.is_symlink() {
+            bail!(
+                "{}: a symlink; put takes the files and directories below a directory, not \
+                 links",
+                path.display()
+            );
+        } else {
+            bail!("{}: neither a file nor a directory", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// The directory `name` in `dir`, created if absent; a symlink there is refused, not followed.
+fn dir_in(dir: BorrowedFd<'_>, name: &OsStr) -> Result<OwnedFd> {
+    match vk_fs::open_dir_in(dir, name) {
+        Ok(fd) => Ok(fd),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            vk_fs::create_dir_in(dir, name, 0o755)
+        }
+        Err(e) => Err(e.context(format!(
+            "{}: not a directory to write into, or a symlink",
+            name.to_string_lossy()
+        ))),
+    }
+}
+
+/// A scratch file beside `name` in `dir`, made by this call (`O_EXCL`), never `name` itself:
+/// its name, and the file open for writing. A name taken is skipped, left as it is.
+fn scratch(dir: BorrowedFd<'_>, name: &OsStr) -> Result<(std::ffi::OsString, std::fs::File)> {
+    for n in 0..1024u32 {
+        let part = std::ffi::OsString::from(format!(".vk-part-{}-{n}", std::process::id()));
+        if part == name {
+            continue;
+        }
+        match vk_fs::create_file_in(dir, &part, 0o644) {
+            Ok(f) => return Ok((part, f)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("no free scratch name beside {}", name.to_string_lossy())
+}
+
+/// Rename `from` to `to` within `dir`, replacing what `to` names, never following it.
+fn rename_in(dir: BorrowedFd<'_>, from: &OsStr, to: &OsStr) -> Result<()> {
+    let from = CString::new(from.as_bytes())?;
+    let to = CString::new(to.as_bytes())?;
+    // SAFETY: the descriptor is live for the borrow and both names are NUL-terminated and
+    // outlive the call.
+    let rc =
+        unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

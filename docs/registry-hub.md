@@ -848,7 +848,8 @@ though within them it can claim protection.
     `task-cache=rwl`;
   - `VK_REGISTRY_AREAS`, the same under its older name;
   - `VK_ARTIFACTS`, the job's pipeline space, `space/<gitlab>/<project id>/<pipeline id>`,
-    when it has one.
+    when it has one, where `vk-agent artifact` works
+    ([GitLab CI](gitlab-ci.md#pipeline-artifacts)).
 - **In-job tools.** task-rs takes `vk: http://registry.vk/job/task-cache` as its cache:
   entries under the alias and lock names `job/task-cache/<namespace>:<key>`. For sccache,
   set `SCCACHE_ENDPOINT=$VK_REGISTRY/s3 SCCACHE_BUCKET=job SCCACHE_S3_KEY_PREFIX=<alias>

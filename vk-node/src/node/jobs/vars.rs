@@ -394,6 +394,15 @@ pub fn artifact_space(registry: &JobRegistry) -> Option<&str> {
     (registry.space.as_deref()).filter(|s| vk_hub_proto::token::valid_prefix(s))
 }
 
+/// Whether a placed job's steps are told its pipeline space (`VK_ARTIFACTS`): its guest's
+/// proxy lends it the job's token ([`guest_registry`]) and the hub gave it a space
+/// ([`artifact_space`]).
+pub fn tells_artifact_space(cfg: &Config, registry: Option<&JobRegistry>) -> bool {
+    guest_registry(cfg, registry)
+        .and_then(artifact_space)
+        .is_some()
+}
+
 /// The variables that tell a job's steps where its registry is, and what they may do there:
 /// `VK_REGISTRY`, the guest's proxy; `VK_REGISTRY_NAMESPACES`, its grants as
 /// `<prefix>=<rights>`; and `VK_REGISTRY_CACHES`, its aliases as `<alias>=<rights>`, the
@@ -579,9 +588,13 @@ mod tests {
         r.space = Some("space/0123abcd/42/1234".into());
         let vars = Vars::of_placed(&cfg(JOB), &CiJob::default(), Some(&r), &place());
         assert_eq!(vars.get("VK_ARTIFACTS"), "space/0123abcd/42/1234");
+        assert!(tells_artifact_space(&cfg(JOB), Some(&r)));
+        let node = cfg("[registry]\nrepo = \"reg.example/t\"\nproxy_guests = true\n");
+        assert!(!tells_artifact_space(&node, Some(&r)));
         r.space = Some("space/$HOME".into());
         let vars = Vars::of_placed(&cfg(JOB), &CiJob::default(), Some(&r), &place());
         assert_eq!(vars.find("VK_ARTIFACTS"), None);
+        assert!(!tells_artifact_space(&cfg(JOB), Some(&r)));
     }
 
     /// Only a node lending the job's token tells its steps of it, and announces taking

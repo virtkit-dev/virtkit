@@ -34,6 +34,10 @@ All notable changes to virtkit will be documented in this file.
 - **Pipeline artifacts support storage quotas.** Operators can limit bytes and entries per
   pipeline, project, publication directory and subdirectory. Publication quotas include
   retained history.
+- **CI jobs can share pipeline artifacts with `vk-agent artifact`.** Jobs can upload,
+  download, list and remove files in the space named by `VK_ARTIFACTS`. Uploads reuse
+  recently staged chunks and chunks from readable files or directories named with `--base`.
+  Downloads verify each file's SHA-256.
 - **Artifact uploads can reuse the chunks of readable files and directories.** A job names
   bases, such as the last published build, and uploads only the chunks they lack. Revoked
   files contribute none.

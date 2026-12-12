@@ -25,12 +25,71 @@ struct Cli {
     /// systemd:// is socket activation (serve only); vsock://[cid:]port; vsock-auto://path:port
     /// is a VMM's per-port socket for a guest port (connect only). tcp://host:port carries raw
     /// bytes only — a forward end, `connect` or `ssh-serve` — and the agent protocol refuses it.
-    /// Required, except by `exec --service`, which defaults to the host command channel.
+    /// Required, except by `exec --service` and `build`, which default to the host command
+    /// channel, and `artifact`, which uses the guest registry proxy.
     #[arg(short, long, value_name = "ADDR")]
     socket: Option<SocketAddr>,
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum ArtifactCmd {
+    /// Upload files or directories into the pipeline's space
+    ///
+    /// A single file is stored as DEST unless DEST is a directory or ends in `/`. Directories
+    /// and multiple sources are stored under their own names inside DEST. Each file replaces
+    /// what its path held; nothing else in DEST is removed. A symlink or special file inside a
+    /// directory refuses the upload. Only the chunks the registry lacks are sent: those neither
+    /// this pipeline staged lately nor a base holds. Files go in batches of up to 4096
+    /// operations and 16 MiB of batch metadata, each landing whole or not at all.
+    #[command(arg_required_else_help = true)]
+    Put {
+        /// A path the job reads whose chunks need no upload (repeatable, at most 16)
+        #[arg(long = "base", value_name = "PATH")]
+        base: Vec<String>,
+        /// The files and directories to put
+        #[arg(required = true, num_args = 1..)]
+        sources: Vec<PathBuf>,
+        /// Where in the space
+        dest: String,
+    },
+    /// Download a file or a directory
+    ///
+    /// If DEST is an existing directory or ends in `/`, copy PATH inside it, creating DEST if
+    /// needed. Otherwise write to DEST. Verify each file's SHA-256 before replacing it. Revoked
+    /// files in a directory are skipped.
+    #[command(arg_required_else_help = true)]
+    Get {
+        /// The file or directory to download
+        path: String,
+        /// Where to write it
+        dest: PathBuf,
+    },
+    /// List a directory, or show a file
+    Ls {
+        /// Print the registry's JSON listing of a directory
+        #[arg(long)]
+        json: bool,
+        /// The path [default: the space's top]
+        #[arg(default_value = "")]
+        path: String,
+    },
+    /// Remove files, links or empty directories from the pipeline's space, in one batch
+    ///
+    /// One batch holds at most 4096 operations, counting each entry a recursive removal
+    /// removes; a larger removal is refused. With -r, a change to the space while it is read
+    /// refuses the removal.
+    #[command(arg_required_else_help = true)]
+    Rm {
+        /// Remove directories and everything they hold
+        #[arg(short, long)]
+        recursive: bool,
+        /// The paths to remove
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -83,6 +142,13 @@ enum Commands {
         /// Arguments for the command
         args: Vec<String>,
     },
+    /// Share files with the other jobs of this CI job's pipeline, through the registry
+    ///
+    /// For CI jobs a fleet hub placed where the registry serves pipeline artifacts
+    /// (`VK_ARTIFACTS` set). A path names the pipeline's space; `<root>:<top>/<path>` names a
+    /// publication directory the job's grants let it read.
+    #[command(subcommand, arg_required_else_help = true)]
+    Artifact(ArtifactCmd),
     /// Build an image on the VM's host from a context here and print its reference
     ///
     /// For a CI job a fleet hub placed with a pipeline namespace. The context, less what its
@@ -395,6 +461,9 @@ fn main() {
             std::process::exit(service_exec(cli_args.socket, argv, tty));
         }
     }
+    if let Commands::Artifact(cmd) = cli_args.command {
+        std::process::exit(artifact(cmd));
+    }
     if let Commands::Build {
         file,
         target,
@@ -550,6 +619,69 @@ fn service_exec(socket: Option<SocketAddr>, argv: Vec<String>, tty: bool) -> i32
         }
         Err(e) => {
             eprintln!("vk-agent: {e:#}");
+            1
+        }
+    }
+}
+
+/// `vk-agent artifact`: its exit code.
+fn artifact(cmd: ArtifactCmd) -> i32 {
+    use vk_agent::artifact::{Artifacts, Target};
+    let run = async {
+        let artifacts = Artifacts::from_env()?;
+        match cmd {
+            ArtifactCmd::Put {
+                base,
+                sources,
+                dest,
+            } => {
+                let bases = base
+                    .iter()
+                    .map(|b| Target::parse(b))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let sent = artifacts.put(&sources, &dest, &bases).await?;
+                eprintln!(
+                    "vk-agent: put {} file(s), {} bytes: uploaded {} of {} chunks, {} bytes",
+                    sent.files, sent.bytes, sent.uploaded, sent.chunks, sent.uploaded_bytes
+                );
+            }
+            ArtifactCmd::Get { path, dest } => {
+                artifacts.get(&Target::parse(&path)?, &dest).await?;
+            }
+            ArtifactCmd::Ls { json, path } => {
+                let t = Target::parse(&path)?;
+                if json {
+                    println!("{}", artifacts.ls_json(&t).await?);
+                } else {
+                    for e in artifacts.ls(&t).await? {
+                        println!("{}", e.line());
+                    }
+                }
+            }
+            ArtifactCmd::Rm { recursive, paths } => {
+                let targets = paths
+                    .iter()
+                    .map(|p| Target::parse(p))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                artifacts.rm(&targets, recursive).await?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("vk-agent: building the tokio runtime: {e}");
+            return 1;
+        }
+    };
+    match rt.block_on(run) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("vk-agent artifact: {e:#}");
             1
         }
     }
@@ -874,7 +1006,7 @@ async fn async_main(socket: SocketAddr, command: Commands) {
             }
         }
         // handled synchronously in main(), before the runtime is built
-        Commands::Init { .. } | Commands::Build { .. } => unreachable!(),
+        Commands::Init { .. } | Commands::Build { .. } | Commands::Artifact(_) => unreachable!(),
     }
 }
 

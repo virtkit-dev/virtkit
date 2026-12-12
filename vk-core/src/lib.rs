@@ -17,6 +17,7 @@ pub mod guest_build;
 pub mod messages;
 pub mod net;
 pub mod oomkills;
+pub mod pipeline_artifacts;
 pub mod pty;
 pub mod reclaim;
 pub mod runcfg;

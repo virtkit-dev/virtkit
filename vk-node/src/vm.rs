@@ -2076,6 +2076,10 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     if host_forms.build {
         cmdline.push_str(&format!(" {}=1", vk_core::guest_build::CMDLINE_KEY));
     }
+    // A job told its pipeline space runs `vk-agent artifact`, host command channel or not.
+    if crate::node::jobs::vars::tells_artifact_space(cfg, ctx.job_registry.as_ref()) {
+        cmdline.push_str(&format!(" {}=1", vk_core::pipeline_artifacts::CMDLINE_KEY));
+    }
 
     // The runner's cmdline_extra wins for kernel parameters that take the last value.
     cmdline.push_str(&job_cmdline_tail(cfg, &kernel_args));

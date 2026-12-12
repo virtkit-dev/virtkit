@@ -3940,8 +3940,13 @@ name = "vk-agent"
 version = "0.135.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
+ "fastcdc",
  "fuser",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "log",
  "rand",
@@ -3949,12 +3954,17 @@ dependencies = [
  "russh",
  "russh-sftp",
  "serde_json",
+ "sha2",
  "simplelog",
  "tar",
  "tokio",
  "vk-core",
  "vk-fs",
+ "vk-hub-proto",
+ "vk-peer",
+ "vk-registry",
  "vk-testtmp",
+ "vk-tls",
 ]
 
 [[package]]
