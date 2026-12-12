@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use vk_hub_proto::token::{CiClaims, Claims};
 
 use super::Artifacts;
+use super::batch::{MAX_OPS, Op, Refused as BatchRefused, Writer};
 use super::dirs::{Directory, Resolved, Walk, names};
 use super::files::{MAX_CHUNK, Refused, Staging};
 use super::objects::{Chunk, Kind};
@@ -29,6 +30,15 @@ pub const MAX_CHUNKS: usize = 1 << 18;
 
 /// The longest probe or file body: [`MAX_CHUNKS`] digests with JSON around them.
 const MAX_LIST_BODY: usize = 24 << 20;
+
+/// The longest batch body: [`MAX_OPS`] operations of long paths and sources.
+const MAX_BATCH_BODY: usize = 16 << 20;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchBody {
+    ops: Vec<Op>,
+}
 
 /// The header naming the record a read was served from, for a batch's `If-Match`.
 pub const RECORD_HEADER: &str = "x-vk-record";
@@ -158,7 +168,7 @@ pub(crate) async fn route(
         };
     }
     if let Some(rest) = path.strip_prefix("/artifacts/dir/") {
-        if !matches!(method, Method::GET | Method::HEAD) {
+        if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
             return Ok(not_allowed());
         }
         let Some(rest) = path_decode(rest) else {
@@ -168,6 +178,9 @@ pub(crate) async fn route(
                 "not a path",
             ));
         };
+        if method == Method::POST {
+            return batch(artifacts, ci, dirs, &rest, req).await;
+        }
         if !well_formed(&rest) {
             return Ok(error_response(
                 StatusCode::BAD_REQUEST,
@@ -185,6 +198,142 @@ pub(crate) async fn route(
         .await;
     }
     Ok(not_found())
+}
+
+/// `POST /artifacts/dir/<directory>`: apply the batch of the body to `rest`, `space/<path>`
+/// or `<root>:<top>/<path>`, its operations' paths relative to it.
+async fn batch(
+    artifacts: Arc<Artifacts>,
+    ci: CiClaims,
+    dirs: Vec<vk_hub_proto::token::DirGrant>,
+    rest: &str,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let Some((dir, base)) = target_of(&ci, rest) else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "NAME_INVALID",
+            "expected space/<path> or <root>:<top>/<path>",
+        ));
+    };
+    let if_match = match req.headers().get(hyper::header::IF_MATCH) {
+        None => None,
+        Some(v) => match v.to_str().ok().and_then(record_condition) {
+            Some(d) => Some(d.to_string()),
+            None => {
+                return Ok(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                    "If-Match names one record's digest, as \"sha256:…\"",
+                ));
+            }
+        },
+    };
+    let body = match receive(req, MAX_BATCH_BODY).await {
+        Received::Whole(b) => serde_json::from_slice::<BatchBody>(&b).ok(),
+        Received::TooLarge => {
+            return Ok(too_large(&format!(
+                "a batch's body is at most {MAX_BATCH_BODY} bytes"
+            )));
+        }
+        Received::Broken => None,
+    };
+    let Some(body) = body else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            &format!(
+                "expected {{\"ops\": [...]}}, at most {MAX_OPS} of add, replace, link and remove"
+            ),
+        ));
+    };
+    let done = blocking(&artifacts, "applying a batch", move |a| {
+        let writer = Writer {
+            ci: &ci,
+            grants: &dirs,
+        };
+        a.apply(&dir, &base, &body.ops, &writer, if_match.as_deref())
+    })
+    .await?;
+    let op_error = |status: StatusCode, code: &str, op: Option<usize>, reason: &str| {
+        json(
+            status,
+            &serde_json::json!({ "errors": [{ "code": code, "message": reason, "op": op }] }),
+        )
+    };
+    match done {
+        Ok(d) => {
+            let mut resp = json(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "record": d.record,
+                    "tree": d.tree,
+                    "stale": d.stale,
+                    "ops": d.ops,
+                }),
+            )?;
+            if let Some(r) = &d.record {
+                resp.headers_mut().insert(ETAG, format!("\"{r}\"").parse()?);
+            }
+            Ok(resp)
+        }
+        Err(BatchRefused::Invalid { op, reason }) => {
+            op_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", op, &reason)
+        }
+        Err(BatchRefused::Denied { op, reason }) => {
+            op_error(StatusCode::FORBIDDEN, "DENIED", Some(op), &reason)
+        }
+        Err(BatchRefused::Conflict { op, reason }) => {
+            op_error(StatusCode::CONFLICT, "CONFLICT", Some(op), &reason)
+        }
+        Err(BatchRefused::TooLarge(reason)) => {
+            op_error(StatusCode::CONFLICT, "TOO_LARGE", None, &reason)
+        }
+        Err(BatchRefused::Missing(missing)) => json(
+            StatusCode::CONFLICT,
+            &serde_json::json!({ "missing": missing }),
+        ),
+        Err(BatchRefused::Changed { current }) => json(
+            StatusCode::PRECONDITION_FAILED,
+            &serde_json::json!({ "record": current }),
+        ),
+        Err(BatchRefused::Full) => Ok(refused(Refused::Full)),
+        Err(BatchRefused::HandingOver) => Ok(refused(Refused::HandingOver)),
+    }
+}
+
+/// The record digest an `If-Match` value names: one digest, quoted as an entity tag or bare.
+fn record_condition(v: &str) -> Option<&str> {
+    let v = v.trim();
+    let d = match v.strip_prefix('"') {
+        Some(quoted) => quoted.strip_suffix('"')?,
+        None => v,
+    };
+    digest_hex(d).is_some().then_some(d)
+}
+
+/// The directory `rest` (`space/<path>` or `<root>:<top>/<path>`) names, the job's own space
+/// for the former, and the path within it.
+fn target_of(ci: &CiClaims, rest: &str) -> Option<(Directory, String)> {
+    if let Some(inner) = rest
+        .strip_prefix("space/")
+        .or((rest == "space").then_some(""))
+    {
+        let dir = Directory::Space {
+            gitlab: ci.gitlab.clone(),
+            project_id: ci.project_id,
+            pipeline: ci.pipeline,
+        };
+        return Some((dir, inner.to_string()));
+    }
+    let (root, path) = rest.split_once(':')?;
+    let wanted = names(path).ok()?;
+    let (top, inner) = wanted.split_first()?;
+    let dir = Directory::Publish {
+        root: root.to_string(),
+        top: top.clone(),
+    };
+    Some((dir, inner.join("/")))
 }
 
 fn not_allowed() -> Response<Body> {
@@ -359,24 +508,14 @@ fn directory_of(
     dirs: &[vk_hub_proto::token::DirGrant],
     rest: &str,
 ) -> Option<Within> {
-    if let Some(inner) = rest
-        .strip_prefix("space/")
-        .or((rest == "space").then_some(""))
-    {
-        let dir = Directory::Space {
-            gitlab: ci.gitlab.clone(),
-            project_id: ci.project_id,
-            pipeline: ci.pipeline,
-        };
+    let (dir, path) = target_of(ci, rest)?;
+    let Directory::Publish { root, top } = &dir else {
         return Some(Within {
             dir,
-            path: inner.to_string(),
+            path,
             granted: Vec::new(),
         });
-    }
-    let (root, path) = rest.split_once(':')?;
-    let wanted = names(path).ok()?;
-    let (top, inner) = wanted.split_first()?;
+    };
     let granted: Vec<(Vec<String>, bool)> = dirs
         .iter()
         .filter(|g| g.via.is_none() && g.publishable())
@@ -392,15 +531,9 @@ fn directory_of(
             (groot == root && (gtop == "*" || gtop == top)).then(|| (ginner.to_vec(), below))
         })
         .collect();
-    let within = Within {
-        dir: Directory::Publish {
-            root: root.to_string(),
-            top: top.clone(),
-        },
-        path: inner.join("/"),
-        granted,
-    };
-    within.covers(inner).then_some(within)
+    let inner = names(&path).ok()?;
+    let within = Within { dir, path, granted };
+    within.covers(&inner).then_some(within)
 }
 
 #[derive(Serialize)]
@@ -640,5 +773,25 @@ mod tests {
         a.gc(Duration::ZERO, Duration::from_secs(60), false)
             .unwrap();
         assert_eq!(gone(&a), chunks.len());
+    }
+
+    /// `If-Match` names one record, quoted or bare, nothing else.
+    #[test]
+    fn a_condition_names_one_record() {
+        let d = format!("sha256:{}", "a".repeat(64));
+        for ok in [format!("\"{d}\""), d.clone(), format!(" \"{d}\" ")] {
+            assert_eq!(record_condition(&ok), Some(d.as_str()), "{ok}");
+        }
+        for bad in [
+            format!("\"{d}"),
+            format!("{d}\""),
+            format!("\"\"{d}\"\""),
+            format!("W/\"{d}\""),
+            format!("\"{d}\", \"{d}\""),
+            "*".to_string(),
+            "\"\"".to_string(),
+        ] {
+            assert_eq!(record_condition(&bad), None, "{bad}");
+        }
     }
 }

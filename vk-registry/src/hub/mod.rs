@@ -1153,7 +1153,7 @@ impl Link {
             tokens: self.ctx.settings.tokens,
             revokes_subjects: true,
             job_claims: true,
-            artifacts: false,
+            artifacts: self.state.store.artifacts().is_some(),
             files_put: true,
             s3: self.ctx.s3,
             flat: true,
@@ -1594,10 +1594,12 @@ mod tests {
             publish: Vec::new(),
         };
         let artifacts = Arc::new(crate::artifacts::Artifacts::open(&spec, &root).unwrap());
+        assert!(!link.inventory().artifacts);
         link.state
             .store
             .bind_artifacts(Arc::clone(&artifacts))
             .unwrap();
+        assert!(link.inventory().artifacts);
         let digest = artifacts.store().put_blob(b"nothing reaches this").unwrap();
         let run = link.gc(None, 0, 0, false).await;
         assert_eq!(run.error, None);
@@ -2736,6 +2738,7 @@ mod tests {
         let link = open_link(&root, settings.clone());
         assert!(link.inventory().revokes_subjects);
         assert!(link.inventory().job_claims);
+        assert!(!link.inventory().artifacts, "no [artifacts]");
         let node = |n: u8| format!("node:{}", n.to_string().repeat(32));
         link.apply_desired(DesiredState {
             generation: 1,

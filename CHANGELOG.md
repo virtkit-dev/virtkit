@@ -11,14 +11,20 @@ All notable changes to virtkit will be documented in this file.
 - **The hub's `[[subject]]` tables configure publication grants.** Operators can grant them by
   instance and project, filter by ref kind, protection, ref or job name, and choose paths by
   product or branch; a path that cannot name a stored directory grants nothing. Granted jobs
-  wait for a compatible node whose registry serves pipeline artifacts. Publication is not yet
-  available.
+  wait for a compatible node whose registry serves pipeline artifacts.
 - **Registry operators can give pipeline artifacts a separate, size-limited store.**
   `[artifacts]` names its root and cap, and registry gc collects it alongside images;
   `install-service --system` lets the service write it. Remove it and every
   `[[publish.root]]` before downgrading.
-- **Placed jobs can stage chunks, complete files and read artifact paths through the registry
-  API.** Directory publication remains unavailable.
+- **Placed jobs share and publish pipeline artifacts through the registry API.** They can stage
+  chunks, complete files, read their pipeline's space and granted paths, and batch adds,
+  replacements, links and removals, optionally against the directory version they read.
+  Batches apply in full unless a newer pipeline last set an ordered path the batch replaces
+  or links. Such a stale batch runs only its adds, which can still claim existing entries.
+  In an atomic top directory it changes nothing. A pipeline can change only its own entries
+  outside paths the root
+  makes mutable, and a branch keeps the directories its grants resolved to. Access from inside
+  a guest, through the registry proxy, is still to come.
 - **Registry operators name the publication roots that take writes.** Each `[[publish.root]]`
   says which paths any writer may change, which change only in pipeline order, which are
   created once, and which top directories change whole.

@@ -15,6 +15,7 @@ use vk_registry::artifacts::dirs::Directory;
 use vk_registry::artifacts::objects::{
     self, Entry, Kind, MANIFEST, ObjectRef, Provenance, Retention, Source,
 };
+use vk_registry::artifacts::policy::{PathGlob, PublishRoot};
 use vk_registry::artifacts::{Artifacts, ArtifactsSpec};
 use vk_registry::config::{AuthMode, OidcSpec};
 use vk_registry::lock::LockManager;
@@ -100,10 +101,17 @@ fn token_for(signer: &Signer, sub: &str, ci: Option<CiClaims>, dirs: Vec<DirGran
 }
 
 fn artifacts_of(dir: &std::path::Path, cap: u64) -> Arc<Artifacts> {
+    let globs = |l: &[&str]| l.iter().map(|g| PathGlob::parse(g).unwrap()).collect();
     let spec = ArtifactsSpec {
         root: dir.join("artifacts"),
         cap,
-        publish: Vec::new(),
+        publish: vec![PublishRoot {
+            name: "release".into(),
+            mutable: globs(&["iso/*/latest*", "repo/pool/**", "repo/dists/**"]),
+            ordered: globs(&["**/latest*", "repo/dists/**"]),
+            create_once: globs(&["delivery/*"]),
+            atomic: globs(&["repo"]),
+        }],
     };
     Arc::new(Artifacts::open(&spec, &dir.join("store")).unwrap())
 }
@@ -1078,6 +1086,15 @@ async fn uploads_wait_out_a_hand_over() {
         .unwrap();
     assert_eq!(r.status(), 503);
     let r = http
+        .post(format!("{url}/artifacts/dir/space/"))
+        .bearer_auth(&job)
+        .json(&serde_json::json!({ "ops": [{ "op": "remove", "path": "f" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "1");
+    let r = http
         .get(format!("{url}/artifacts/dir/space/f"))
         .bearer_auth(&job)
         .send()
@@ -1086,4 +1103,501 @@ async fn uploads_wait_out_a_hand_over() {
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"before the hand-over");
     artifacts.resume_writes();
     assert_eq!(put().await.unwrap().status(), 201);
+}
+
+fn dir_grant(dir: &str, owned: Option<u8>) -> DirGrant {
+    DirGrant {
+        dir: dir.into(),
+        owned,
+        via: None,
+        trust: Vec::new(),
+    }
+}
+
+/// A job's identity on a confirmed branch.
+fn branch_ci(pipeline: u64, branch: &str, protected: bool) -> CiClaims {
+    CiClaims {
+        ref_type: Some(vk_hub_proto::job::RefType::Branch),
+        git_ref: branch.into(),
+        protected,
+        job_id: pipeline * 10,
+        ..ci(pipeline)
+    }
+}
+
+/// `POST /artifacts/dir/<directory>` of `ops`, conditional on `if_match`: its status and body.
+async fn post_batch(
+    http: &reqwest::Client,
+    url: &str,
+    t: &str,
+    directory: &str,
+    ops: serde_json::Value,
+    if_match: Option<&str>,
+) -> (u16, serde_json::Value) {
+    let mut r = http
+        .post(format!("{url}/artifacts/dir/{directory}"))
+        .bearer_auth(t)
+        .json(&serde_json::json!({ "ops": ops }));
+    if let Some(m) = if_match {
+        r = r.header("if-match", format!("\"{m}\""));
+    }
+    let r = r.send().await.unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or_default())
+}
+
+async fn read(http: &reqwest::Client, url: &str, t: &str, path: &str) -> (u16, Vec<u8>) {
+    let r = http
+        .get(format!("{url}/artifacts/dir/{path}"))
+        .bearer_auth(t)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
+}
+
+/// A job publishes what it uploaded in batches, conditionally on the record a batch returned;
+/// another pipeline replaces only mutable paths, an older one moves no ordered link back,
+/// nobody removes a non-empty directory, and a file is one its pipeline completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_publishes_batches() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("batches");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let grants = vec![dir_grant("release:iso/main/", None)];
+    let newer = token(&signer, Some(ci(200)), grants.clone());
+    let older = token(&signer, Some(ci(100)), grants.clone());
+    let v2 = upload(&http, &url, &newer, &[b"build ".as_slice(), b"two"]).await;
+    let (status, done) = post_batch(
+        &http,
+        &url,
+        &newer,
+        "release:iso/main/",
+        serde_json::json!([
+            { "op": "add", "path": "v2.iso", "source": format!("file:{v2}") },
+            { "op": "link", "path": "latest.iso", "target": "v2.iso" },
+            { "op": "add", "path": "logs/v2.log", "source": format!("file:{v2}") },
+        ]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(
+        done["ops"],
+        serde_json::json!(["applied", "applied", "applied"])
+    );
+    assert_eq!(done["stale"], false);
+    let record = done["record"].as_str().unwrap().to_string();
+    assert_eq!(
+        read(&http, &url, &newer, "release:iso/main/latest.iso").await,
+        (200, b"build two".to_vec())
+    );
+    // An older pipeline lists its build, but `latest.iso` stays the newer one's.
+    let v1 = upload(&http, &url, &older, &[b"build one".as_slice()]).await;
+    let (status, done) = post_batch(
+        &http,
+        &url,
+        &older,
+        "release:iso/main/",
+        serde_json::json!([
+            { "op": "add", "path": "v1.iso", "source": format!("file:{v1}") },
+            { "op": "link", "path": "latest.iso", "target": "v1.iso" },
+        ]),
+        Some(&record),
+    )
+    .await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["stale"], true);
+    assert_eq!(done["ops"], serde_json::json!(["applied", "stale"]));
+    let record = done["record"].as_str().unwrap().to_string();
+    assert_eq!(
+        read(&http, &url, &newer, "release:iso/main/latest.iso")
+            .await
+            .1,
+        b"build two"
+    );
+    let (_, listing) = read(&http, &url, &older, "release:iso/main/").await;
+    let listing: serde_json::Value = serde_json::from_slice(&listing).unwrap();
+    let names: Vec<&str> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["latest.iso", "logs", "v1.iso", "v2.iso"]);
+    // Not another pipeline's file, nor a non-empty directory.
+    for (op, code) in [
+        (
+            serde_json::json!({ "op": "replace", "path": "v2.iso", "source": format!("file:{v1}") }),
+            "DENIED",
+        ),
+        (
+            serde_json::json!({ "op": "remove", "path": "logs" }),
+            "DENIED",
+        ),
+        (
+            serde_json::json!({ "op": "add", "path": "v2.iso", "source": format!("file:{v1}") }),
+            "CONFLICT",
+        ),
+    ] {
+        let (status, body) = post_batch(
+            &http,
+            &url,
+            &older,
+            "release:iso/main/",
+            serde_json::json!([op]),
+            None,
+        )
+        .await;
+        assert_eq!(body["errors"][0]["code"], code, "{op}");
+        assert_eq!(body["errors"][0]["op"], 0);
+        assert_eq!(status, if code == "DENIED" { 403 } else { 409 });
+    }
+    // A mismatched record returns 412 and the current digest.
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &newer,
+        "release:iso/main/",
+        serde_json::json!([{ "op": "remove", "path": "logs/v2.log" }]),
+        Some(&format!("sha256:{}", "0".repeat(64))),
+    )
+    .await;
+    assert_eq!(status, 412);
+    assert_eq!(body["record"], record);
+    // Its own pipeline empties the directory, then removes it.
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &newer,
+        "release:iso/main/",
+        serde_json::json!([
+            { "op": "remove", "path": "logs/v2.log" },
+            { "op": "remove", "path": "logs" },
+        ]),
+        Some(&record),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // Jobs cannot publish another pipeline's completed file or write outside their grants.
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &token(&signer, Some(ci(300)), grants.clone()),
+        "release:iso/main/",
+        serde_json::json!([{ "op": "add", "path": "v3.iso", "source": format!("file:{v2}") }]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(body["errors"][0]["code"], "CONFLICT", "{body}");
+    let (status, _) = post_batch(
+        &http,
+        &url,
+        &newer,
+        "release:iso/other/",
+        serde_json::json!([{ "op": "add", "path": "x", "source": format!("file:{v2}") }]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    // A job's own space takes batches too.
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &newer,
+        "space/out/",
+        serde_json::json!([{ "op": "add", "path": "v2.iso", "source": format!("file:{v2}") }]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        read(&http, &url, &newer, "space/out/v2.iso").await,
+        (200, b"build two".to_vec())
+    );
+    // A token without the job's identity publishes nothing.
+    let bare = token(&signer, None, Vec::new());
+    let (status, _) = post_batch(
+        &http,
+        &url,
+        &bare,
+        "release:iso/main/",
+        serde_json::json!([{ "op": "remove", "path": "v1.iso" }]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+}
+
+/// Jobs of many pipelines publishing into one directory at once lose no update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_batches_never_lose_an_update() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("concurrent");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let grants = vec![dir_grant("release:repo/pool/", None)];
+    let mut jobs = Vec::new();
+    for p in 1..=12u64 {
+        let (http, url) = (http.clone(), url.clone());
+        let t = token(&signer, Some(ci(p)), grants.clone());
+        jobs.push(tokio::spawn(async move {
+            let f = upload(&http, &url, &t, &[format!("package {p}").as_bytes()]).await;
+            for n in 0..3 {
+                let (status, body) = post_batch(
+                    &http,
+                    &url,
+                    &t,
+                    "release:repo/pool/",
+                    serde_json::json!([
+                        { "op": "add", "path": format!("p{p}/{n}.deb"), "source": format!("file:{f}") },
+                    ]),
+                    None,
+                )
+                .await;
+                assert_eq!(status, 200, "{body}");
+            }
+        }));
+    }
+    for j in jobs {
+        j.await.unwrap();
+    }
+    let reader = token(&signer, Some(ci(1)), grants);
+    for p in 1..=12 {
+        let (status, listing) =
+            read(&http, &url, &reader, &format!("release:repo/pool/p{p}/")).await;
+        assert_eq!(status, 200);
+        let listing: serde_json::Value = serde_json::from_slice(&listing).unwrap();
+        assert_eq!(listing["entries"].as_array().unwrap().len(), 3, "p{p}");
+    }
+}
+
+/// Two refs own sibling directories of one record through their placeholder grants; links
+/// lead across its directories but never above it or outside the grants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refs_own_their_directories_and_links_stay_contained() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("refs");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = |p: u64, branch: &str, ref_: &str| {
+        token(
+            &signer,
+            Some(branch_ci(p, branch, false)),
+            vec![
+                dir_grant(&format!("release:repo/snapshots/{ref_}/"), Some(3)),
+                dir_grant(&format!("release:repo/dists/{ref_}"), Some(3)),
+            ],
+        )
+    };
+    let (a, b) = (
+        job(1, "feature/a", "feature_a"),
+        job(2, "feature/b", "feature_b"),
+    );
+    for (t, ref_) in [(&a, "feature_a"), (&b, "feature_b")] {
+        let f = upload(&http, &url, t, &[format!("Release of {ref_}").as_bytes()]).await;
+        let (status, body) = post_batch(
+            &http,
+            &url,
+            t,
+            "release:repo/",
+            serde_json::json!([
+                { "op": "add", "path": format!("snapshots/{ref_}/1/Release"), "source": format!("file:{f}") },
+                { "op": "link", "path": format!("dists/{ref_}"), "target": format!("../snapshots/{ref_}/1") },
+            ]),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    // The link leads across directories of the record.
+    let reader = token(&signer, Some(ci(3)), vec![dir_grant("release:repo/", None)]);
+    assert_eq!(
+        read(&http, &url, &reader, "release:repo/dists/feature_a/Release").await,
+        (200, b"Release of feature_a".to_vec())
+    );
+    // Neither writes in the other's directory, whichever of its grants it uses.
+    let f = upload(&http, &url, &b, &[b"intruder".as_slice()]).await;
+    let intruder = token(
+        &signer,
+        Some(branch_ci(2, "feature/b", false)),
+        vec![dir_grant("release:repo/snapshots/", None)],
+    );
+    for t in [&intruder, &b] {
+        let (status, body) = post_batch(
+            &http,
+            &url,
+            t,
+            "release:repo/snapshots/",
+            serde_json::json!([{ "op": "add", "path": "feature_a/2/Release", "source": format!("file:{f}") }]),
+            None,
+        )
+        .await;
+        assert_eq!(status, 403, "{body}");
+    }
+    // A link leading above the record, or into a sibling outside the grants, is refused.
+    for target in ["../../..", "../snapshots/feature_b/1"] {
+        let (status, body) = post_batch(
+            &http,
+            &url,
+            &a,
+            "release:repo/",
+            serde_json::json!([{ "op": "link", "path": "dists/feature_a", "target": target }]),
+            None,
+        )
+        .await;
+        assert_eq!(status, 403, "{target}: {body}");
+    }
+}
+
+/// A batch can require the record returned by a read. A competing update invalidates it.
+/// The registry rejects multiple digests and oversized bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_can_be_conditional_on_what_was_read() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("read-modify-write");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let grants = vec![dir_grant("release:repo/pool/", None)];
+    let t = token(&signer, Some(ci(100)), grants.clone());
+    let f = upload(&http, &url, &t, &[b"Packages".as_slice()]).await;
+    let add = |path: &str| serde_json::json!([{ "op": "add", "path": path, "source": format!("file:{f}") }]);
+    let (status, body) = post_batch(&http, &url, &t, "release:repo/pool/", add("a"), None).await;
+    assert_eq!(status, 200, "{body}");
+    // Read: the listing and a file both name the record.
+    let r = http
+        .get(format!("{url}/artifacts/dir/release:repo/pool/"))
+        .bearer_auth(&t)
+        .send()
+        .await
+        .unwrap();
+    let record = r.headers()["x-vk-record"].to_str().unwrap().to_string();
+    let listing: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(listing["record"], record);
+    assert_eq!(body["record"], record);
+    let r = http
+        .head(format!("{url}/artifacts/dir/release:repo/pool/a"))
+        .bearer_auth(&t)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["x-vk-record"], record.as_str());
+    // Modify on what was read; a competing batch on the same reading then fails.
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &t,
+        "release:repo/pool/",
+        add("b"),
+        Some(&record),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &t,
+        "release:repo/pool/",
+        add("c"),
+        Some(&record),
+    )
+    .await;
+    assert_eq!(status, 412, "{body}");
+    assert_ne!(body["record"], record);
+    for bad in [format!("\"{record}"), format!("\"{record}\", \"{record}\"")] {
+        let r = http
+            .post(format!("{url}/artifacts/dir/release:repo/pool/"))
+            .bearer_auth(&t)
+            .header("if-match", bad.as_str())
+            .json(&serde_json::json!({ "ops": add("d") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+    let r = http
+        .post(format!("{url}/artifacts/dir/release:repo/pool/"))
+        .bearer_auth(&t)
+        .body(vec![b' '; (16 << 20) + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    let r = http
+        .post(format!("{url}/artifacts/dir/release:repo/pool/"))
+        .bearer_auth(&t)
+        .body("{\"ops\": [")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+}
+
+/// A grant of an entry alone reads a file or link there, never a listing below it; and a path
+/// leading through a link outside the grants is refused, even when it ends inside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_stay_within_what_the_grants_cover() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("read-cover");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let writer = token(
+        &signer,
+        Some(ci(100)),
+        vec![dir_grant("release:repo/", None)],
+    );
+    let f = upload(&http, &url, &writer, &[b"Release".as_slice()]).await;
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &writer,
+        "release:repo/",
+        serde_json::json!([
+            { "op": "add", "path": "a/sub/Release", "source": format!("file:{f}") },
+            { "op": "add", "path": "a/Release", "source": format!("file:{f}") },
+            { "op": "link", "path": "b/back", "target": "../a/Release" },
+            { "op": "link", "path": "a/via", "target": "../b/back" },
+        ]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let exact = token(
+        &signer,
+        Some(ci(200)),
+        vec![
+            dir_grant("release:repo/a/sub", None),
+            dir_grant("release:repo/a/Release", None),
+        ],
+    );
+    assert_eq!(
+        read(&http, &url, &exact, "release:repo/a/sub/").await.0,
+        403
+    );
+    assert_eq!(
+        read(&http, &url, &exact, "release:repo/a/Release").await.0,
+        200
+    );
+    let below = token(
+        &signer,
+        Some(ci(200)),
+        vec![dir_grant("release:repo/a/", None)],
+    );
+    assert_eq!(
+        read(&http, &url, &below, "release:repo/a/sub/").await.0,
+        200
+    );
+    // `a/via` ends at `a/Release`, through `b/back`, which the grant does not cover.
+    assert_eq!(read(&http, &url, &below, "release:repo/a/via").await.0, 403);
+    assert_eq!(
+        read(&http, &url, &writer, "release:repo/a/via").await,
+        (200, b"Release".to_vec())
+    );
 }

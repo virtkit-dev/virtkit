@@ -1178,9 +1178,10 @@ read-only registry refuses their writes as it refuses the image store's.
 | `POST /artifacts/file` | `{"chunks": [...]}` → 201 `{"digest", "size", "sha256"}`, or 409 `{"missing": [...]}` |
 | `GET`/`HEAD /artifacts/dir/space/<path>` | the pipeline's own space |
 | `GET`/`HEAD /artifacts/dir/<root>:<top>/<path>` | a publication path one of the token's own directory grants covers |
+| `POST /artifacts/dir/space/<path>`, `POST /artifacts/dir/<root>:<top>/<path>` | `{"ops": [...]}` → `{"record", "tree", "stale", "ops"}`: a batch, below |
 
-Probe and file lists hold at most 262,144 chunks, in a body of at most 24 MiB; past either,
-413.
+Probe and file lists hold at most 262,144 chunks, in a body of at most 24 MiB, and a batch
+body is at most 16 MiB whatever its operation count; past either, 413.
 
 **Staging.** A chunk must hash to its digest. The registry skips compression for recognized
 compressed formats and otherwise uses zstd only if it saves space. Each chunk is stored
@@ -1206,8 +1207,67 @@ A directory path answers a JSON listing (`record`, `tree`, and each entry's name
 sha256, link target, mode and mtime) with the tree's digest as `ETag`; a file path answers
 its bytes as an attachment, read a chunk at a time, with the file object's digest as `ETag`,
 `x-vk-sha256` and `Cache-Control: no-cache`. Both name the directory's record in
-`x-vk-record`. The file's chunks are leased for the whole
-response, so a gc meanwhile leaves them.
+`x-vk-record`, for a batch's `If-Match`. The file's chunks are leased for the whole response,
+so a gc meanwhile leaves them.
+
+### Batches
+
+A batch applies 1 to 4096 operations in order under one directory lock. Paths are relative to
+the directory in the URL. The registry commits the whole batch or none of it, except for
+adds in a stale batch (below).
+
+| Op | Does |
+|---|---|
+| `{"op": "add", "path", "source"}` | adds a file or subtree. Adding the same file or an unchanged copy of the same subtree returns `unchanged` unless the grant claims ownership for the ref. Different content conflicts. |
+| `{"op": "replace", "path", "source"}` | replaces a file or link with a file, or adds it |
+| `{"op": "link", "path", "target"}` | creates or moves a link |
+| `{"op": "remove", "path"}` | removes a file, link or empty directory; one already gone is unchanged |
+
+A source is `file:<digest>`, a file the job's pipeline completed (else 409), every chunk of
+which is still staged (else 409 `{"missing": [...]}`), or `space:<path>`, read from one
+reading of the job's space, a subtree only if none of its links leads out of it. Operations
+never follow links in their paths; missing directories are created. `If-Match: "<record>"`
+accepts one digest from `x-vk-record`, quoted or bare (otherwise 400). A mismatch returns
+412 `{"record"}`. Without `If-Match`, the registry applies the batch to the current record.
+The response reports each outcome (`applied`, `unchanged`, `stale`, `withheld`) and sets
+`ETag` to the record digest if a record exists. An unchanged batch syncs the current record
+before replying so retries are durable. A refusal is 400,
+403 or 409, with the index of the operation that caused it, if one did (`errors[0].op`); a
+directory level past what its tree can index 409 `TOO_LARGE`; a full store 507, once a store
+counted again since a gc elsewhere refuses it too; a hand-over 503 with `Retry-After: 1`.
+
+**Spaces.** Jobs can write to their pipeline's space without grants or policies. Each change
+resets the seven-day lifetime. Unchanged batches leave it alone. Expired spaces disappear
+immediately (above). Spaces keep no history.
+
+**Publication directories.** Every path must lie within one of the token's own directory
+grants (not a delegation's). A grant naming an entry (no trailing `/`) covers a file or link
+there, never a subtree added there nor anything below it. One with `trust` takes no `file:` or
+`space:` source and no link, since only sealed exports qualify. Within that:
+
+- An entry is its pipeline's: a file or link outside the root's `mutable` paths is replaced or
+  removed only by the pipeline whose set added it. Removing a non-empty directory, an ordered
+  path or anything created once needs maintenance, which does not exist yet.
+- Adding identical content is a retry. Replacing it or setting the same link still requires
+  the usual permissions. Claiming an existing entry through a placeholder grant (below)
+  counts as a change.
+- A subtree added is the batch's throughout: every entry under it takes the batch's set, at its
+  new path, and on ordered paths its writer's order.
+- Ordered paths carry the order of the pipeline that last set them, its ID, even to what they
+  held. A replace or link
+  from an older pipeline is `stale`; a batch holding one applies only its adds, `withheld` the
+  rest, and in an `atomic` top directory lands nothing at all.
+- At or under a `create_once` path that existed before the batch, only an add of what is
+  there already goes through, as a retry.
+- A grant whose path a ref placeholder filled (`owned`) records the job's ref (instance,
+  project, `refs/heads/…`, protection) on the entry it resolved to, or on the record when that
+  is the top directory, the first time it writes there. Writes at or under an entry another ref
+  owns are refused, through any grant; a protected ref takes over what an unprotected one
+  created, through the grant resolving to it.
+- A new link's target is relative to its parent and must stay within the top directory and
+  the job's grants. The registry rejects links that escape the final tree. If a link resolves,
+  it checks the destination and every link followed against the grants. Later batches need
+  not recheck existing links that pass through changed paths. Reads check each link anew.
 
 ### Publication roots
 
@@ -1234,8 +1294,8 @@ directories.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
-- Directory publication (batches, ownership and ordering checks, revocation, quotas) is not
-  available yet: only the registry's own code changes a directory.
+- Directory publication has no revocation, quotas, delegations, exports, handoffs or
+  maintenance keys yet: what only maintenance may change stays as it is.
 - Retention annotations are trusted from any account with push rights: a pusher can keep its
   tags past the operator's window, and there is no quota.
 - Outside `[[flat]]` prefixes, every `files/` directory is a repository. `sccache` shards
