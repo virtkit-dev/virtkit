@@ -10,8 +10,12 @@
 //! The hub allows one background run at a time for a single entry or all entries missing
 //! from the selected registry and repository path. Each entry waits for the shared upload
 //! slot ([`crate::media::slot`]). A failure does not stop later entries. The Media page
-//! shows progress and results live. The hub audits the start of the run, each failure
-//! and each successful upload.
+//! shows progress and results live. The hub audits the start of the run, its cancellation,
+//! each failure and each successful upload.
+//!
+//! [`cancel`] skips later entries and cuts the current upload short like a failed check.
+//! Once the hub releases the last chunk, cancellation must let the upload and recording
+//! finish or the registry could hold a medium the hub never recorded.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -218,6 +222,8 @@ pub struct Status {
     pub order: Order,
     pub by: String,
     pub started_at: u64,
+    /// Who canceled the run, if anyone did.
+    pub canceled_by: Option<String>,
     /// All requested entries in processing order.
     pub items: Vec<Item>,
 }
@@ -252,6 +258,10 @@ pub enum Phase {
         reason: String,
         at: u64,
     },
+    /// The run was canceled before the hub released this entry's last chunk.
+    Canceled {
+        at: u64,
+    },
 }
 
 impl Phase {
@@ -264,6 +274,8 @@ impl Phase {
 pub struct Catalog {
     entries: Vec<Entry>,
     status: Mutex<Option<Status>>,
+    /// The latest run's cancellation handle, replaced along with its status.
+    stop: Mutex<Arc<Stop>>,
     /// Notifies the Media page of status changes.
     changes: watch::Sender<u64>,
 }
@@ -279,6 +291,7 @@ impl Catalog {
         Catalog {
             entries,
             status: Mutex::new(None),
+            stop: Mutex::default(),
             changes: watch::Sender::new(0),
         }
     }
@@ -299,6 +312,87 @@ impl Catalog {
 
     fn changed(&self) {
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+/// Cancellation always skips later entries. It stops the current entry only before
+/// the hub releases its last chunk.
+#[derive(Default)]
+struct Stop {
+    state: Mutex<StopState>,
+    /// Becomes `true` on cancellation.
+    signal: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct StopState {
+    canceled: bool,
+    /// The current entry, counted from 1.
+    entry: u64,
+    /// The last chunk has been released, so cancellation can no longer stop this entry.
+    released: bool,
+    /// The current entry's last chunk was held back because the run was canceled.
+    refused: bool,
+}
+
+impl Stop {
+    fn cancel(&self) {
+        lock(&self.state).canceled = true;
+        self.signal.send_replace(true);
+    }
+
+    fn canceled(&self) -> bool {
+        lock(&self.state).canceled
+    }
+
+    /// Whether the current entry's last chunk was held back on cancellation.
+    fn refused(&self) -> bool {
+        lock(&self.state).refused
+    }
+
+    /// Reset the release state and return the gate for the next entry's last chunk.
+    fn next(self: &Arc<Self>) -> Gate {
+        let mut state = lock(&self.state);
+        state.entry += 1;
+        state.released = false;
+        state.refused = false;
+        Gate {
+            stop: self.clone(),
+            entry: state.entry,
+        }
+    }
+
+    /// Wait for cancellation. Never resolve if the last chunk was already released.
+    async fn dropped(&self) {
+        let mut signal = self.signal.subscribe();
+        // The sender lives in `self`, so the wait ends only on cancellation.
+        let _ = signal.wait_for(|canceled| *canceled).await;
+        if lock(&self.state).released {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Ties the last chunk to the current entry in [`Stop`].
+#[derive(Clone, Default)]
+struct Gate {
+    stop: Arc<Stop>,
+    entry: u64,
+}
+
+impl Gate {
+    /// Release the last chunk, unless the run was canceled or another entry is current.
+    fn release(&self) -> bool {
+        let mut state = lock(&self.stop.state);
+        if state.entry != self.entry {
+            return false;
+        }
+        if state.canceled {
+            state.refused = true;
+            return false;
+        }
+        state.released = true;
+        true
     }
 }
 
@@ -366,7 +460,7 @@ pub fn start(
     };
     // Block hub updates for the entire run to avoid interrupting it.
     let long = hub.handover.long_call()?;
-    begin(hub, actor, &entries, &order)?;
+    let stop = begin(hub, actor, &entries, &order)?;
     let (hub, actor) = (hub.clone(), actor.to_string());
     let targeting: Targeting = Arc::new(|hub, actor, order, size| {
         crate::media::target(
@@ -379,7 +473,7 @@ pub fn start(
     });
     Ok(tokio::spawn(async move {
         let _long = long;
-        run(hub, actor, entries, order, targeting).await;
+        run(hub, actor, entries, order, targeting, stop).await;
     }))
 }
 
@@ -387,17 +481,28 @@ pub fn start(
 type Targeting = Arc<dyn Fn(&Hub, &str, &Order, u64) -> Result<crate::media::Target> + Send + Sync>;
 
 /// Publish `actor`'s pending entries and destination unless a run is already active.
-fn begin(hub: &Hub, actor: &str, entries: &[Entry], order: &Order) -> Result<()> {
+/// Return the new run's cancellation handle.
+fn begin(hub: &Hub, actor: &str, entries: &[Entry], order: &Order) -> Result<Arc<Stop>> {
     let catalog = &hub.media_catalog;
+    let stop = Arc::new(Stop::default());
     {
         let mut status = lock(&catalog.status);
-        if status.as_ref().is_some_and(Status::running) {
-            bail!("media are being added from the catalog already; wait for that to end");
+        match status.as_ref().filter(|s| s.running()) {
+            Some(s) if s.canceled_by.is_some() => {
+                bail!("the catalog run under way is being canceled; wait for it to end")
+            }
+            Some(_) => bail!(
+                "media are being added from the catalog already; wait for that to end or \
+                 cancel it"
+            ),
+            None => {}
         }
+        *lock(&catalog.stop) = stop.clone();
         *status = Some(Status {
             order: order.clone(),
             by: actor.to_string(),
             started_at: crate::now_secs(),
+            canceled_by: None,
             items: entries
                 .iter()
                 .map(|entry| Item {
@@ -408,11 +513,37 @@ fn begin(hub: &Hub, actor: &str, entries: &[Entry], order: &Order) -> Result<()>
         });
     }
     catalog.changed();
+    Ok(stop)
+}
+
+/// Cancel the active run as `actor`. Skip later entries and stop the current upload
+/// unless its last chunk has been released. Refuse if no run is active.
+pub fn cancel(hub: &Hub, actor: &str) -> Result<()> {
+    let catalog = &hub.media_catalog;
+    let registry = {
+        let mut status = lock(&catalog.status);
+        let Some(s) = status.as_mut().filter(|s| s.running()) else {
+            bail!("no media are being added from the catalog");
+        };
+        if s.canceled_by.is_some() {
+            return Ok(());
+        }
+        s.canceled_by = Some(actor.to_string());
+        lock(&catalog.stop).cancel();
+        s.order.registry.clone()
+    };
+    catalog.changed();
+    let event =
+        format!("{actor} canceled adding media to registry {registry} from the media catalog");
+    eprintln!("vk-hub: {event}");
+    if let Err(e) = hub.db.audit(actor, &event, crate::now_secs()) {
+        eprintln!("vk-hub: writing the audit log: {e:#}");
+    }
     Ok(())
 }
 
 /// On drop, mark waiting and downloading entries in the shared status as failed
-/// to let another run start after a panic or cancellation.
+/// to let another run start after a panic or an aborted task.
 struct Ending(Arc<Hub>);
 
 impl Drop for Ending {
@@ -439,6 +570,7 @@ async fn run(
     entries: Vec<Entry>,
     order: Order,
     targeting: Targeting,
+    stop: Arc<Stop>,
 ) {
     let _ending = Ending(hub.clone());
     let names = entries
@@ -453,14 +585,35 @@ async fn run(
     eprintln!("vk-hub: {started}");
     let audited = crate::local::audit(&hub, &actor, started).await;
     for (index, entry) in entries.iter().enumerate() {
+        if stop.canceled() {
+            set_phase(
+                &hub,
+                index,
+                Phase::Canceled {
+                    at: crate::now_secs(),
+                },
+            );
+            continue;
+        }
+        let gate = stop.next();
+        let mut dropped = false;
         let result = match &audited {
-            Ok(()) => add(&hub, index, &actor, entry, &order, &targeting).await,
+            // Dropping `add` before the last chunk is released cuts the upload short.
+            Ok(()) => tokio::select! {
+                added = add(&hub, index, &actor, entry, &order, &targeting, gate) => added,
+                () = stop.dropped() => {
+                    dropped = true;
+                    Err(anyhow!("canceled"))
+                }
+            },
             Err(e) => Err(anyhow!("writing the audit log: {e:#}")),
         };
         let at = crate::now_secs();
         let phase = match result {
             Ok(true) => Phase::Added { at },
             Ok(false) => Phase::Present,
+            // The registry never received the last chunk.
+            Err(_) if dropped || stop.refused() => Phase::Canceled { at },
             Err(e) => {
                 let reason = vk_hub_proto::display_safe(&format!("{e:#}"));
                 let event = format!(
@@ -498,6 +651,7 @@ async fn add(
     entry: &Entry,
     order: &Order,
     targeting: &Targeting,
+    gate: Gate,
 ) -> Result<bool> {
     // Catalog entries wait for an active upload to finish.
     let _slot = hub
@@ -532,7 +686,8 @@ async fn add(
             }
         }
     };
-    let sent = transfer(&target, entry, &crate::media::annotations(&info), progress).await?;
+    let annotations = crate::media::annotations(&info);
+    let sent = transfer(&target, entry, &annotations, progress, gate).await?;
     let request = crate::media::Request {
         registry: Some(order.registry.clone()),
         under: order.under.clone(),
@@ -558,12 +713,14 @@ async fn add(
 }
 
 /// Stream `entry` to `target` with `annotations` and report downloaded bytes to `progress`.
-/// Return the registry's result after verifying the size and sha256.
+/// Return the registry's result after verifying the size and sha256, unless `gate` holds
+/// back the last chunk.
 async fn transfer(
     target: &crate::media::Target,
     entry: &Entry,
     annotations: &std::collections::BTreeMap<String, String>,
     progress: impl FnMut(u64) + Send + 'static,
+    gate: Gate,
 ) -> Result<crate::media::Sent> {
     let client = vk_selfupdate::client(concat!("vk-hub/", env!("CARGO_PKG_VERSION")))?;
     let url = entry.url;
@@ -589,6 +746,7 @@ async fn transfer(
         entry.sha256,
         progress,
         mismatch.clone(),
+        gate,
     );
     let sent = crate::media::send(target, entry.name, entry.size, annotations, body).await;
     // Report the download failure that interrupted the upload.
@@ -608,8 +766,8 @@ async fn transfer(
 }
 
 /// Stream `body` from `url`, withholding the last chunk until EOF at `size` bytes with
-/// digest `sha256`. On failure, save the reason in `failed` and yield an error in place
-/// of the last chunk.
+/// digest `sha256` and permission from `gate`. On failure, save the reason in `failed`
+/// and yield an error in place of the last chunk.
 fn checked<S, E>(
     body: S,
     url: &'static str,
@@ -617,6 +775,7 @@ fn checked<S, E>(
     sha256: &'static str,
     progress: impl FnMut(u64) + Send + 'static,
     failed: Arc<Mutex<Option<String>>>,
+    gate: Gate,
 ) -> impl Stream<Item = Result<Bytes>> + Send + 'static
 where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
@@ -639,7 +798,7 @@ where
         ended: false,
     };
     futures::stream::unfold(state, move |mut s| {
-        let failed = failed.clone();
+        let (failed, gate) = (failed.clone(), gate.clone());
         async move {
             if s.ended {
                 return None;
@@ -685,6 +844,9 @@ where
                                 "downloading {url}: it hashes to {got}, not the {sha256} expected"
                             );
                             return fail(s, why);
+                        }
+                        if !gate.release() {
+                            return fail(s, "canceled".to_string());
                         }
                         s.ended = true;
                         return s.held.take().map(|last| (Ok(last), s));
@@ -815,7 +977,7 @@ mod tests {
 
     async fn transferred(e: &Entry, registry: &str) -> Result<crate::media::Sent> {
         let target = crate::media::tests::fake_target(registry.to_string());
-        transfer(&target, e, &Default::default(), |_| {}).await
+        transfer(&target, e, &Default::default(), |_| {}, Gate::default()).await
     }
 
     #[tokio::test]
@@ -876,10 +1038,17 @@ mod tests {
         };
         let targeting: Targeting =
             Arc::new(move |_, _, _, _| Ok(crate::media::tests::fake_target(reg.clone())));
-        begin(&hub, "uid 7", &entries, &order).unwrap();
+        let stop = begin(&hub, "uid 7", &entries, &order).unwrap();
         assert!(begin(&hub, "uid 7", &entries, &order).is_err());
         let upload = hub.media_uploads.clone().try_acquire_owned().unwrap();
-        let task = tokio::spawn(run(hub.clone(), "uid 7".into(), entries, order, targeting));
+        let task = tokio::spawn(run(
+            hub.clone(),
+            "uid 7".into(),
+            entries,
+            order,
+            targeting,
+            stop,
+        ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let status = hub.media_catalog.status().unwrap();
         assert!(status.items.iter().all(|i| i.phase == Phase::Waiting));
@@ -908,6 +1077,133 @@ mod tests {
         }
     }
 
+    /// Count connections and stream 64 KiB every 20 ms indefinitely.
+    async fn endless_download() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let svc = hyper::service::service_fn(|_req| async {
+                    let chunks = futures::stream::unfold((), |()| async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let frame = hyper::body::Frame::data(Bytes::from(vec![7u8; 65_536]));
+                        Some((Ok::<_, std::convert::Infallible>(frame), ()))
+                    });
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::StreamBody::new(chunks),
+                    ))
+                });
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc),
+                );
+            }
+        });
+        (format!("http://{addr}/medium.iso"), hits)
+    }
+
+    /// Canceling mid-download stores nothing, skips later entries and frees the upload slot.
+    #[tokio::test]
+    async fn a_canceled_run_stores_nothing_and_frees_the_slot() {
+        let _ = vk_tls::install_default();
+        let hub = Arc::new(Hub::new(
+            Arc::new(crate::store::Db::open_memory().unwrap()),
+            None,
+        ));
+        let (reg, stored) = registry().await;
+        let (slow_url, slow_hits) = endless_download().await;
+        let (later_url, later_hits) = endless_download().await;
+        let slow = Entry {
+            url: Box::leak(slow_url.into_boxed_str()),
+            size: 1 << 40,
+            ..CATALOG[0].clone()
+        };
+        let later = Entry {
+            url: Box::leak(later_url.into_boxed_str()),
+            ..CATALOG[1].clone()
+        };
+        let order = order_r();
+        let targeting: Targeting =
+            Arc::new(move |_, _, _, _| Ok(crate::media::tests::fake_target(reg.clone())));
+        assert!(cancel(&hub, "uid 8").is_err(), "nothing to cancel yet");
+        let entries = vec![slow.clone(), later.clone()];
+        let stop = begin(&hub, "uid 7", &entries, &order).unwrap();
+        let task = tokio::spawn(run(
+            hub.clone(),
+            "uid 7".into(),
+            entries,
+            order,
+            targeting,
+            stop,
+        ));
+        // Downloading starts at zero. Wait for a progress callback to confirm bytes arrived.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = hub.media_catalog.status().unwrap();
+            if matches!(status.items[0].phase, Phase::Downloading { got } if got > 0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{status:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(hub.media_uploads.clone().try_acquire_owned().is_err());
+        cancel(&hub, "uid 8").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the run ends at once")
+            .unwrap();
+        let status = hub.media_catalog.status().unwrap();
+        assert!(!status.running());
+        assert_eq!(status.canceled_by.as_deref(), Some("uid 8"));
+        for item in &status.items {
+            assert!(matches!(item.phase, Phase::Canceled { .. }), "{status:?}");
+        }
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(later_hits.load(Ordering::SeqCst), 0);
+        // Give the registry time to detect the interrupted upload.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(stored.load(Ordering::SeqCst), 0);
+        assert!(hub.db.medium(slow.sha256).unwrap().is_none());
+        assert!(hub.db.media().unwrap().is_empty());
+        let audit = hub.db.audits(None, 20).unwrap();
+        assert!(audit.iter().any(|a| {
+            a.event
+                .contains("uid 8 canceled adding media to registry r")
+        }));
+        drop(crate::media::slot(&hub).unwrap());
+        begin(&hub, "uid 7", &CATALOG[..1], &order_r()).unwrap();
+    }
+
+    fn order_r() -> Order {
+        Order {
+            registry: "r".into(),
+            under: None,
+            approve: false,
+        }
+    }
+
+    /// Cancellation can stop an entry only before its last chunk is released.
+    #[tokio::test]
+    async fn a_released_entry_is_past_canceling() {
+        let stop = Arc::new(Stop::default());
+        let first = stop.next();
+        assert!(first.release());
+        stop.cancel();
+        let dropped = tokio::time::timeout(Duration::from_millis(50), stop.dropped()).await;
+        assert!(dropped.is_err(), "a released entry is never dropped");
+        let second = stop.next();
+        assert!(!first.release(), "a past entry's gate releases nothing");
+        assert!(!stop.refused());
+        assert!(!second.release(), "nothing is released once canceled");
+        assert!(stop.refused());
+        tokio::time::timeout(Duration::from_millis(50), stop.dropped())
+            .await
+            .unwrap();
+    }
+
     /// An interrupted run marks unfinished entries failed so another run can start.
     #[tokio::test]
     async fn an_interrupted_run_does_not_hold_the_next() {
@@ -933,10 +1229,17 @@ mod tests {
         let chunks = |parts: Vec<Result<Bytes>>| futures::stream::iter(parts);
         let run = |parts: Vec<Result<Bytes>>, size: u64, sha: &'static str| async move {
             let failed = Arc::new(Mutex::new(None));
-            let out: Vec<Result<Bytes>> =
-                checked(chunks(parts), "u", size, sha, |_| {}, failed.clone())
-                    .collect()
-                    .await;
+            let out: Vec<Result<Bytes>> = checked(
+                chunks(parts),
+                "u",
+                size,
+                sha,
+                |_| {},
+                failed.clone(),
+                Gate::default(),
+            )
+            .collect()
+            .await;
             let why = lock(&failed).take();
             (out, why)
         };

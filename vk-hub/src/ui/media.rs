@@ -12,7 +12,8 @@
 //!
 //! **The catalog** ([`crate::media_catalog`]) shows all viewers which media each registry
 //! holds and the latest run's progress. Operators post to [`CATALOG_PATH`] to add one
-//! entry or all missing entries to the registry selected on the form.
+//! entry or all missing entries to the selected registry. They post to [`CANCEL_PATH`]
+//! to cancel the active run.
 //!
 //! **An upload** is `vk-hub media add` from a browser: a plain form post,
 //! `multipart/form-data`, its CSRF token and what is said of the medium first — checked, within
@@ -46,11 +47,17 @@ pub(super) const UPLOAD_PATH: &str = "/media/upload";
 /// Where media are added from the catalog.
 pub(super) const CATALOG_PATH: &str = "/media/catalog";
 
+/// Where operators cancel the active catalog run.
+pub(super) const CANCEL_PATH: &str = "/media/catalog/cancel";
+
 /// The event that refreshes the catalog.
 pub(super) const EVENT: &str = "media-catalog";
 
 /// The catalog form's ID, which its rows' buttons submit.
 const CATALOG_FORM: &str = "catalog-add";
+
+/// The cancel form's ID, which the run's Cancel button submits.
+const CANCEL_FORM: &str = "catalog-cancel";
 
 /// The longest a field of a form may be but for sources and, sent with CRLF line breaks, texts.
 const MAX_TEXT: usize = crate::store::MAX_TEXT;
@@ -171,6 +178,14 @@ pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
         .html(&catalog)
         .raw("</div>");
     if let Some((able, named)) = &choices {
+        // Present even with no registry able, for a run started before.
+        h.raw("<form id=\"")
+            .raw(CANCEL_FORM)
+            .raw("\" method=\"post\" action=\"")
+            .raw(CANCEL_PATH)
+            .raw("\">");
+        csrf_field(&mut h, auth);
+        h.raw("</form>");
         catalog_form(&mut h, auth, able, named.as_deref());
     }
     h.raw("</section>");
@@ -189,13 +204,14 @@ pub(super) fn live_render(
     std::sync::Arc::new(move || Ok(catalog_part(&hub, steer)?.into_string()))
 }
 
-/// Show availability by registry and the latest run. Row buttons submit the registry form
-/// and appear only with `steer` and an eligible registry. A run disables them.
+/// Show availability by registry and the latest run. With `steer`, show Cancel until
+/// cancellation starts or the run ends. Row buttons submit the registry form and require
+/// `steer` and an eligible registry. A run disables them.
 fn catalog_part(hub: &crate::server::Hub, steer: bool) -> Result<Html> {
     let media = hub.db.media()?;
     let (able, _) = crate::media::choices(hub)?;
     // The form exists only if a registry can accept media.
-    let steer = steer && !able.is_empty();
+    let add = steer && !able.is_empty();
     let catalog = hub.media_catalog.entries();
     // List eligible registries first, then others holding catalog media.
     let mut registries: Vec<(String, String)> = able;
@@ -219,16 +235,20 @@ fn catalog_part(hub: &crate::server::Hub, steer: bool) -> Result<Html> {
         &media,
         &registries,
         status.as_ref(),
+        add,
         steer,
     ))
 }
 
+/// `add` shows row buttons, disabled during a run. `cancel` shows Cancel while a run
+/// is active and cancellation has yet to start.
 fn catalog_html(
     catalog: &[crate::media_catalog::Entry],
     media: &[Medium],
     registries: &[(String, String)],
     status: Option<&crate::media_catalog::Status>,
-    steer: bool,
+    add: bool,
+    cancel: bool,
 ) -> Html {
     let busy = status.is_some_and(crate::media_catalog::Status::running);
     let mut h = Html::new();
@@ -237,7 +257,7 @@ fn catalog_html(
     for (_, host) in registries {
         h.raw("<th>").text(host).raw("</th>");
     }
-    if steer {
+    if add {
         h.raw("<th></th>");
     }
     h.raw("</tr></thead><tbody>");
@@ -283,7 +303,7 @@ fn catalog_html(
                     .raw("\">present</span></td>");
             }
         }
-        if steer {
+        if add {
             h.raw("<td><button form=\"")
                 .raw(CATALOG_FORM)
                 .raw("\" name=\"entry\" value=\"")
@@ -295,13 +315,19 @@ fn catalog_html(
     }
     h.raw("</tbody></table>");
     if let Some(s) = status {
-        catalog_status(&mut h, s, registries);
+        catalog_status(&mut h, s, registries, cancel);
     }
     h
 }
 
-/// The latest run's destination, requester and progress or outcome for each medium.
-fn catalog_status(h: &mut Html, s: &crate::media_catalog::Status, registries: &[(String, String)]) {
+/// Show the latest run's destination, requester and progress or outcome for each medium.
+/// With `cancel`, show Cancel until cancellation starts or the run ends.
+fn catalog_status(
+    h: &mut Html,
+    s: &crate::media_catalog::Status,
+    registries: &[(String, String)],
+    cancel: bool,
+) {
     use crate::media_catalog::Phase;
     let host = registries
         .iter()
@@ -309,11 +335,12 @@ fn catalog_status(h: &mut Html, s: &crate::media_catalog::Status, registries: &[
         .map_or(crate::store::short(&s.order.registry), |(_, host)| {
             host.as_str()
         });
+    let running = s.running();
     h.raw("<p class=\"sub\">")
-        .raw(if s.running() {
-            "Adding to "
-        } else {
-            "Latest run, to "
+        .raw(match (running, &s.canceled_by) {
+            (true, None) => "Adding to ",
+            (true, Some(_)) => "Canceling, adding to ",
+            (false, _) => "Latest run, to ",
         })
         .text(host);
     if let Some(u) = &s.order.under {
@@ -322,8 +349,11 @@ fn catalog_status(h: &mut Html, s: &crate::media_catalog::Status, registries: &[
     h.raw(", asked by ")
         .text(&s.by)
         .raw(" at ")
-        .html(&pages::at_html(s.started_at))
-        .raw(":</p><ul class=\"sub\">");
+        .html(&pages::at_html(s.started_at));
+    if let Some(by) = &s.canceled_by {
+        h.raw(", canceled by ").text(by);
+    }
+    h.raw(":</p><ul class=\"sub\">");
     for item in &s.items {
         let e = &item.entry;
         h.raw("<li>").text(e.name).raw(": ");
@@ -353,10 +383,18 @@ fn catalog_status(h: &mut Html, s: &crate::media_catalog::Status, registries: &[
                     .raw(": ")
                     .text(reason);
             }
+            Phase::Canceled { at } => {
+                h.raw("canceled at ").html(&pages::at_html(*at));
+            }
         }
         h.raw("</li>");
     }
     h.raw("</ul>");
+    if cancel && running && s.canceled_by.is_none() {
+        h.raw("<p><button form=\"")
+            .raw(CANCEL_FORM)
+            .raw("\">Cancel</button></p>");
+    }
 }
 
 /// The catalog buttons share this form. `able` lists eligible registries and `named`
@@ -383,8 +421,8 @@ fn catalog_form(h: &mut Html, auth: &Auth, able: &[(String, String)], named: Opt
         .raw(ALL_MISSING)
         .raw("\">Add all missing</button></form><p class=\"sub\">Media are added one at a ")
         .raw("time, each Windows ISO in several minutes; the hub needs access to the ")
-        .raw("internet. You can leave this page meanwhile. Until they are, no medium can be ")
-        .raw("uploaded and the hub is not updated.</p>");
+        .raw("internet. You can leave this page meanwhile. Until they are, or the run is ")
+        .raw("canceled, no medium can be uploaded and the hub is not updated.</p>");
 }
 
 /// Select all media missing at the chosen registry and path.
@@ -432,6 +470,28 @@ pub(super) async fn catalog_action(req: Request<Incoming>, ui: &Ui) -> Result<Re
     })
     .await?;
     match started {
+        Ok(()) => see_other(PATH),
+        Err(e) => {
+            let said = vk_hub_proto::display_safe(&format!("{e:#}"));
+            Ok(actions::refused(
+                false,
+                StatusCode::CONFLICT,
+                &format!("Refused: {said}."),
+            ))
+        }
+    }
+}
+
+/// `POST /media/catalog/cancel` cancels the active run as the operator session's
+/// principal. Redirect to `/media` on success.
+pub(super) async fn catalog_cancel(req: Request<Incoming>, ui: &Ui) -> Result<Response<Body>> {
+    let (auth, _) = match super::check_post(req, ui, Role::Operator).await? {
+        Ok(checked) => checked,
+        Err((status, text)) => return Ok(actions::refused(false, status, text)),
+    };
+    let (hub, principal) = (ui.hub.clone(), auth.session.principal());
+    let canceled = blocking(move || Ok(crate::media_catalog::cancel(&hub, &principal))).await?;
+    match canceled {
         Ok(()) => see_other(PATH),
         Err(e) => {
             let said = vk_hub_proto::display_safe(&format!("{e:#}"));
@@ -1760,7 +1820,7 @@ mod tests {
             ("r1".to_string(), "one.example".to_string()),
             ("r2".to_string(), "two.example".to_string()),
         ];
-        let page = catalog_html(CATALOG, &[medium], &registries, None, false).into_string();
+        let page = catalog_html(CATALOG, &[medium], &registries, None, false, false).into_string();
         for want in [
             "<th>one.example</th><th>two.example</th>",
             "title=\"build-cache/\">present</span></td><td><span class=\"sub\">absent",
@@ -1778,6 +1838,7 @@ mod tests {
             },
             by: "uid 7".into(),
             started_at: 1,
+            canceled_by: None,
             items: vec![
                 Item {
                     entry: CATALOG[1].clone(),
@@ -1798,7 +1859,7 @@ mod tests {
                 },
             ],
         };
-        let page = catalog_html(CATALOG, &[], &registries, Some(&status), true).into_string();
+        let page = catalog_html(CATALOG, &[], &registries, Some(&status), true, true).into_string();
         for want in [
             "Adding to two.example, asked by uid 7",
             "failed</span>",
@@ -1809,6 +1870,18 @@ mod tests {
         ] {
             assert!(page.contains(want), "{want}: {page}");
         }
+        assert!(
+            page.contains("<button form=\"catalog-cancel\">Cancel</button>"),
+            "{page}"
+        );
+        let status = Status {
+            canceled_by: Some("uid 8".into()),
+            ..status
+        };
+        let page = catalog_html(CATALOG, &[], &registries, Some(&status), true, true).into_string();
+        assert!(page.contains("Canceling, adding to two.example"), "{page}");
+        assert!(page.contains(", canceled by uid 8:"), "{page}");
+        assert!(!page.contains("catalog-cancel"), "{page}");
     }
 
     #[test]

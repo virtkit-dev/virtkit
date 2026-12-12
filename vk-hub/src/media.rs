@@ -802,7 +802,10 @@ pub fn held(target: &Target, name: &str, sha256: &str) -> String {
 pub fn slot(hub: &Hub) -> Result<tokio::sync::OwnedSemaphorePermit> {
     hub.media_uploads.clone().try_acquire_owned().map_err(|_| {
         if hub.media_catalog.status().is_some_and(|s| s.running()) {
-            anyhow!("media are being added from the catalog; wait for that to end")
+            anyhow!(
+                "media are being added from the catalog; wait for that to end or cancel it \
+                 on the Media page"
+            )
         } else {
             anyhow!("another medium is being uploaded; wait for it to end")
         }

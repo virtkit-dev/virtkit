@@ -2674,12 +2674,17 @@ forms, with the same origin, CSRF and role checks, run as the session's principa
   `/media/catalog` with the same registry choices as an upload, a repository path and the
   fleet-wide approval setting.
 
-  The hub runs one batch at a time in the background. A run cannot be cancelled and blocks
-  hub updates. Each entry waits for the shared upload slot, then skips media already present
-  at the selected registry and path. The hub refuses other uploads while the slot is busy.
-  It audits the start of the run, each failure and each successful upload. The page shows
-  why an entry failed, for example if the hub lacks internet access. The run continues with
-  the next entry.
+  The hub runs one batch at a time in the background. A run blocks hub updates until it ends.
+  Each entry waits for the shared upload slot, then skips media already present at the
+  selected registry and path. The hub refuses other uploads while the slot is busy. It
+  audits the start of the run, its cancellation, each failure and each successful upload.
+  The page shows why an entry failed, for example if the hub lacks internet access. The run
+  continues with the next entry.
+
+  Operators can **Cancel** a run (`/media/catalog/cancel`) to skip the remaining entries.
+  Before the hub releases the last chunk, neither side keeps the interrupted download.
+  After release, the hub finishes the upload and records the medium before freeing the
+  upload slot and ending the run.
 
   The hub streams downloads from catalog URLs to the registry through the usual upload
   path. It honours `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. Redirects must stay on HTTPS.

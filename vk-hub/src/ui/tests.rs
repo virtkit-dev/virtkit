@@ -18653,6 +18653,43 @@ async fn the_media_catalog_is_shown_to_all_and_added_from_by_operators() {
         );
     }
     assert!(hub.media_catalog.status().is_none());
+    // Canceling is for operators, with the session's CSRF token.
+    let page = get(addr, "/media", Some(&operator)).await;
+    assert!(
+        page.body.contains(
+            "<form id=\"catalog-cancel\" method=\"post\" action=\"/media/catalog/cancel\">"
+        ),
+        "{}",
+        page.body
+    );
+    let cancel = |cookie: String, body: String| {
+        let origin = origin.clone();
+        async move {
+            request(
+                addr,
+                "POST",
+                super::media::CANCEL_PATH,
+                &[
+                    "Content-Type: application/x-www-form-urlencoded",
+                    &format!("Cookie: {cookie}"),
+                    &format!("Origin: {origin}"),
+                ],
+                &body,
+            )
+            .await
+        }
+    };
+    let reply = cancel(viewer.clone(), format!("_csrf={viewer_csrf}")).await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+    let reply = cancel(operator.clone(), String::new()).await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+    let reply = cancel(operator.clone(), format!("_csrf={csrf}")).await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(
+        reply.body.contains("no media are being added"),
+        "{}",
+        reply.body
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
