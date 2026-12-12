@@ -377,8 +377,8 @@ impl MintCtx {
 
     /// Whether node `row` may run a job granted directories, as its latest session says: it
     /// takes job tokens and directory grants and lends its guest the job's token, and the
-    /// registry it uses takes a job's claims, also in its latest session, and has a signing
-    /// key it applied, loaded.
+    /// registry it uses takes a job's claims and serves an artifact store, also in its latest
+    /// session, and has a signing key it applied, loaded.
     pub fn takes_dirs(&self, row: &NodeRow) -> bool {
         let Some(inventory) = row
             .inventory
@@ -393,6 +393,7 @@ impl MintCtx {
                 .and_then(|url| self.registry_at(url))
                 .is_some_and(|(_, reg, _)| {
                     reg.takes_job_claims()
+                        && reg.serves_artifacts()
                         && signing_key(&self.keys, reg)
                             .is_some_and(|k| self.signers.contains_key(&k.public.kid))
                 })

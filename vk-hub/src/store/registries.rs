@@ -131,6 +131,12 @@ impl RegistryRow {
             && self.inventory.as_ref().is_some_and(|i| i.job_claims)
     }
 
+    /// Whether its inventory, sent in its latest session, says it serves an artifact store.
+    pub fn serves_artifacts(&self) -> bool {
+        self.inventory_session == self.session
+            && self.inventory.as_ref().is_some_and(|i| i.artifacts)
+    }
+
     /// The generation it last reported applying.
     pub fn applied(&self) -> u64 {
         self.report.as_ref().and_then(|r| r.applied).unwrap_or(0)

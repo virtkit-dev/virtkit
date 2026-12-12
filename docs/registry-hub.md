@@ -690,8 +690,9 @@ though within them it can claim protection.
   `_`. Both require a relay-confirmed branch, at most one per template, and the grant records
   the entry it resolved to (`owned`). The grants reach the node in `JobRegistry.dirs`, never
   among `grants`. A granted job starts only on a node whose current session announces
-  `dir_grants`, with a registry whose current session announces `job_claims` and that has
-  applied a signing key; it waits until one does. A job whose grants can never be issued — its
+  `dir_grants`, with a registry whose current session announces both `job_claims` and
+  `artifacts` (it serves a pipeline artifact store, publication included) and that has applied
+  a signing key; it waits until one does. A job whose grants can never be issued — its
   identity does not fit a token, or they take its token past its size limit — fails with a
   configuration error.
 - **Signing keys.** The hub keeps them under `<data_dir>/token-keys/`, each with a `kid`.

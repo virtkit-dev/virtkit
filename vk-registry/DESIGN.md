@@ -1090,10 +1090,12 @@ stores. Prefix windows apply only to images. The server checks for overlapping r
 startup, and the CLI checks before either sweep. Hub gc uses the binding between stores.
 For HTTP requests, `/v2/`, `/files/`, `/s3/`,
 `/browse`, the exists probe, mounts and the lock service all work on the image store alone,
-and the artifact store is bound to it only for the `/artifacts/` routes to find. An explicit
-`--root` (or `VK_REGISTRY_ROOT`) makes `vk-registry gc` collect the store it names alone.
-Before downgrading, remove `[artifacts]`: older registries refuse the table and cannot serve
-the artifact store, though `vk-registry gc --root <artifact root>` still collects it.
+and the artifact store is bound to it only for the `/artifacts/` routes to find. The hub
+places a job granted directories only on a node whose registry says in its hub inventory
+(`artifacts`) that it serves the store, publication batches included. An explicit `--root`
+(or `VK_REGISTRY_ROOT`) makes `vk-registry gc` collect the store it names alone. Before
+downgrading, remove `[artifacts]`: older registries refuse the table and cannot serve the
+artifact store, though `vk-registry gc --root <artifact root>` still collects it.
 
 The cap counts blob allocation on disk. Each new blob reserves its length rounded up to the
 filesystem's blocks (at least 4 KiB), plus one block, and is charged what it takes once

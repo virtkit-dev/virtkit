@@ -183,6 +183,11 @@ pub struct Inventory {
     /// [`Claims::dirs`]: crate::token::Claims::dirs
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job_claims: bool,
+    /// Whether the registry serves `[artifacts]` under `/artifacts/`, including publication
+    /// batches. A registry can accept job claims without serving artifacts. Older registries
+    /// omit this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artifacts: bool,
     /// Whether it takes files streamed to [`FILES_PATH`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files_put: bool,
@@ -1062,6 +1067,7 @@ mod tests {
                 tokens: false,
                 revokes_subjects: false,
                 job_claims: false,
+                artifacts: false,
                 files_put: false,
                 s3: false,
                 flat: false,

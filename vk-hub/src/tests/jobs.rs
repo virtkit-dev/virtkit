@@ -6502,8 +6502,8 @@ async fn a_job_token_carries_job_claims_only_for_a_registry_taking_them() {
 
 /// A job granted directories starts only where its token can carry them all: on a node
 /// lending its guest the job's token, both it and its registry taking directory grants in
-/// their current sessions, the registry with a signing key applied. Ordinary jobs run on the
-/// others meanwhile.
+/// their current sessions, the registry serving an artifact store and with a signing key
+/// applied. Ordinary jobs run on the others meanwhile.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     let dir = scratch("dirs");
@@ -6524,11 +6524,12 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     let key = jobs_key(&hub);
     approve(&hub, "42:group/project");
     let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
-    let set_registry = |job_claims: bool| {
+    let set_registry = |job_claims: bool, artifacts: bool| {
         let inventory = vk_hub_proto::registry::Inventory {
             hostname: "reg-1".into(),
             tokens: true,
             job_claims,
+            artifacts,
             ..vk_hub_proto::registry::Inventory::default()
         };
         let write = crate::store::RegistryWrite::Inventory(inventory);
@@ -6551,7 +6552,7 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     };
     announce(true);
     // A registry predating job claims.
-    set_registry(false);
+    set_registry(false, false);
     let submit = |n: u8, asserted: bool, ref_type: &str| {
         let mut body = bound_body(n, 42, "group/project", 600);
         body["spec"]["sources"]["ref"] = json!("feature/x");
@@ -6594,7 +6595,7 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
             now_secs(),
         )
         .unwrap();
-    set_registry(true);
+    set_registry(true, true);
     node.quiet(Duration::from_millis(1000)).await;
     // A node not lending its guest the job's token.
     announce(false);
@@ -6610,7 +6611,15 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
         .unwrap();
     hub.touch();
     node.quiet(Duration::from_millis(1000)).await;
+    // A registry taking job claims, but serving no artifact store.
+    set_registry(true, false);
     announce(true);
+    node.quiet(Duration::from_millis(1000)).await;
+    assert_eq!(
+        crate::jobs::testing::job_blocked(&hub, &granted),
+        Some("a node taking its directory grants")
+    );
+    set_registry(true, true);
     let HubJobMsg::Start(start) = node.job().await else {
         panic!("expected a start");
     };

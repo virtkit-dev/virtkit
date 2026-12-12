@@ -1153,6 +1153,7 @@ impl Link {
             tokens: self.ctx.settings.tokens,
             revokes_subjects: true,
             job_claims: true,
+            artifacts: false,
             files_put: true,
             s3: self.ctx.s3,
             flat: true,
