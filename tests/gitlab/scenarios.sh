@@ -89,8 +89,15 @@ wait_pipeline() {
   [ "$status" = "$want" ] || bad "pipeline $p ended $status, want $want"
 }
 
-# Jobs whose name is $2 in pipeline $1.
-job() { gl_job_id "$1" "$2"; }
+# Wait for GitLab to create job $2 in pipeline $1 and print its ID.
+job() {
+  local id deadline=$(($(date +%s) + 120))
+  until id=$(gl_job_id "$1" "$2") && [ -n "$id" ]; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 1
+  done
+  echo "$id"
+}
 
 sc_basic() {
   local p j

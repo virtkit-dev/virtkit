@@ -202,6 +202,7 @@ gl_seed() {
 }
 
 # gl_push <branch> <dir>: replace the branch with a single commit of <dir>; print its SHA.
+# GitLab can drop pushes under load. Fail after five attempts.
 # askpass.sh supplies root's token from $GL_DIR/pat without a credential helper.
 gl_push() {
   local branch=$1 dir=$2
@@ -209,10 +210,15 @@ gl_push() {
     cd "$dir" || exit 1
     git init -q -b "$branch" .
     git add -A
-    git -c user.name=e2e -c user.email=e2e@example.invalid commit -q -m "e2e $branch $RUN_ID"
-    GIT_ASKPASS=$E2E/askpass.sh GL_PAT_FILE=$GL_DIR/pat GIT_TERMINAL_PROMPT=0 \
-      git -c credential.helper= push -q -f "http://root@$GL_HOST:$GL_PORT/$GL_PROJECT_PATH.git" \
-      "HEAD:refs/heads/$branch" >/dev/null
+    git -c user.name=e2e -c user.email=e2e@example.invalid commit -q -m "e2e $branch $RUN_ID" || exit 1
+    local try
+    for try in 1 2 3 4 5; do
+      GIT_ASKPASS=$E2E/askpass.sh GL_PAT_FILE=$GL_DIR/pat GIT_TERMINAL_PROMPT=0 \
+        git -c credential.helper= push -q -f "http://root@$GL_HOST:$GL_PORT/$GL_PROJECT_PATH.git" \
+        "HEAD:refs/heads/$branch" >/dev/null && break
+      [ "$try" -lt 5 ] || exit 1
+      sleep $((try * 2))
+    done
     git rev-parse HEAD
   )
 }
