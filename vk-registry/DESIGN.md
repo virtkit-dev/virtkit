@@ -1093,10 +1093,22 @@ For HTTP requests, `/v2/`, `/files/`, `/s3/`,
 and the artifact store is bound to it only for the `/artifacts/` routes to find. The hub
 places a job granted directories only on a node whose registry says in its hub inventory
 (`artifacts`) that it serves the store, publication batches included. An explicit `--root`
-(or `VK_REGISTRY_ROOT`) makes `vk-registry gc` collect the store it names alone. Before
-downgrading, remove `[artifacts]` and every `[[publish.root]]`: older registries refuse those
-tables and cannot serve the artifact store, though `vk-registry gc --root <artifact root>`
-still collects it.
+(or `VK_REGISTRY_ROOT`) makes `vk-registry gc` collect the store it names alone.
+
+Before a downgrade or hand-over, check that the target registry accepts the configuration.
+Version 0.131.1 and earlier cannot serve the artifact store. Remove `[artifacts]` and
+`[[publish.root]]` before downgrading to them. For versions that support artifacts, remove
+any keys they reject in those tables, such as `maintenance_keys` or `quota`.
+
+Older registries can still run `vk-registry gc --root <artifact root>`. This preserves
+everything reachable from retained directories. Expired history stays reachable until
+the current registry compacts it.
+
+The ignored test `the_previous_release_gc_keeps_every_reachable_object` checks the
+0.131.1 binary in `target/previous-release/` against its published SHA-256. It simulates
+60 idle days by aging files in a store written by the current registry. The old collector
+must preserve the publication graph and, after compaction, reclaim objects reachable
+only from expired history.
 
 The cap counts blob allocation on disk. Each new blob reserves its length rounded up to the
 filesystem's blocks (at least 4 KiB), plus one block, and is charged what it takes once
@@ -1137,10 +1149,10 @@ A change to a sharded tree rewrites only the shards it touches: existing name ra
 kept, a shard grown past 1 MiB splits into shards of up to 512 KiB, and an emptied one goes.
 Superseding a tree drops history shards wholly past the window, rewrites the one crossing it,
 and appends to the newest; a clock gone back counts as the newest tree's time, so the history
-stays in order. Every gc first compacts each publication directory's history the same way,
-under its lock, so an idle directory keeps no tree past the window either; a dry run compacts
-nothing, and the bare-root collector (`vk-registry gc --root`) collects what an earlier
-compaction left.
+stays in order. Before collection, hub gc and `vk-registry gc --config` compact publication
+history under each directory's lock, even for idle directories. Dry runs skip compaction.
+`vk-registry gc --root` also skips compaction but collects objects an earlier compaction
+left unreachable.
 
 Links resolve relative to their containing directory, including intermediate components.
 Resolution stops after eight links or at an attempt to climb above the root. Publication

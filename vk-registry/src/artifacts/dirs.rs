@@ -1811,34 +1811,70 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// After 60 idle days, the configured collector and the bare-root one older installations
-    /// run (`vk-registry gc --root`) keep everything a kept directory reaches: sharded trees, a
-    /// file of several parts, links, sets with their provenance, and the history; an expired
-    /// space goes, with everything only it reached.
-    #[test]
-    fn gc_keeps_every_reachable_object_after_sixty_idle_days() {
-        let a = open("gc");
-        let kept = publish("delivery");
-        let space = Directory::Space {
-            gitlab: "ab".repeat(16),
-            project_id: 7,
-            pipeline: 100,
-        };
-        // A file of more chunks than one manifest holds.
-        let chunks: Vec<objects::Chunk> = (0u16..9000)
-            .map(|i| objects::Chunk {
-                digest: a.store.put_blob(&i.to_le_bytes()).unwrap(),
-                size: 2,
-            })
-            .collect();
-        let bytes: Vec<u8> = (0u16..9000).flat_map(u16::to_le_bytes).collect();
-        let info = FileInfo {
-            size: bytes.len() as u64,
-            sha256: crate::sha256_hex_raw(&bytes),
-        };
-        let big = objects::file(&chunks, &info).unwrap();
-        assert!(big.len() > 2, "parts");
-        let commit = |dir: &Directory, retention, extra: &str| {
+    /// GC must keep the publication's sharded tree, multipart file, link, sets with
+    /// provenance, history with release accounting, and the revocation list. It must
+    /// collect the expired space and blobs reachable only from it.
+    struct GcFixture {
+        kept: Directory,
+        space: Directory,
+        big: Vec<objects::Object>,
+        info: FileInfo,
+        bytes: Vec<u8>,
+        /// A blob only the space reaches.
+        only_space: String,
+    }
+
+    impl GcFixture {
+        fn new(a: &Artifacts) -> GcFixture {
+            // A file of more chunks than one manifest holds.
+            let chunks: Vec<objects::Chunk> = (0u16..9000)
+                .map(|i| objects::Chunk {
+                    digest: a.store.put_blob(&i.to_le_bytes()).unwrap(),
+                    size: 2,
+                })
+                .collect();
+            let bytes: Vec<u8> = (0u16..9000).flat_map(u16::to_le_bytes).collect();
+            let info = FileInfo {
+                size: bytes.len() as u64,
+                sha256: crate::sha256_hex_raw(&bytes),
+            };
+            let big = objects::file(&chunks, &info).unwrap();
+            assert!(big.len() > 2, "parts");
+            let f = GcFixture {
+                kept: publish("delivery"),
+                space: Directory::Space {
+                    gitlab: "ab".repeat(16),
+                    project_id: 7,
+                    pipeline: 100,
+                },
+                big,
+                info,
+                bytes,
+                only_space: crate::sha256_hex_raw(b"spac"),
+            };
+            f.commit(a, &f.kept, Retention::Keep, "v1");
+            f.commit(a, &f.kept, Retention::Keep, "v2");
+            f.commit_space(a);
+            let (_, r) = a.current(&f.kept).unwrap().unwrap();
+            assert_eq!(r.history.len(), 1);
+            assert!(!r.history[0].released.is_empty());
+            a.revoke(&crate::sha256_hex_raw(b"leaked"), "gc")
+                .unwrap()
+                .unwrap();
+            assert!(a.store.find_blob(&f.only_space).is_some());
+            f
+        }
+
+        fn commit_space(&self, a: &Artifacts) {
+            self.commit(
+                a,
+                &self.space,
+                Retention::Expires(now() - 1),
+                "only-in-the-space",
+            );
+        }
+
+        fn commit(&self, a: &Artifacts, dir: &Directory, retention: Retention, extra: &str) {
             let txn = a.begin(dir).unwrap();
             let mut paths: Vec<String> = (0..6000).map(|i| format!("pool/{i:0>100}")).collect();
             paths.push("big".into());
@@ -1846,11 +1882,16 @@ pub(crate) mod tests {
             let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
             let set = set(&txn, &refs);
             let mut objects = vec![objects::empty_config()];
-            objects.extend(big.iter().cloned());
+            objects.extend(self.big.iter().cloned());
             txn.put(&objects).unwrap();
-            let big_entry = entry("big", info.clone(), &big.last().unwrap().digest, &set);
+            let big_entry = entry(
+                "big",
+                self.info.clone(),
+                &self.big.last().unwrap().digest,
+                &set,
+            );
             drop(txn);
-            let small = file(&a, extra, extra.as_bytes(), &set);
+            let small = file(a, extra, extra.as_bytes(), &set);
             let txn = a.begin(dir).unwrap();
             let pool: Vec<Entry> = (0..6000)
                 .map(|i| Entry {
@@ -1882,54 +1923,170 @@ pub(crate) mod tests {
             ])
             .unwrap();
             let tree = txn.put_tree(&tree).unwrap();
-            txn.commit(&tree, retention, None, true, now()).unwrap();
-        };
-        commit(&kept, Retention::Keep, "v1");
-        commit(&kept, Retention::Keep, "v2");
-        commit(&space, Retention::Expires(now() - 1), "only-in-the-space");
-        let (_, r) = a.current(&kept).unwrap().unwrap();
-        assert_eq!(r.history.len(), 1);
-        let reached = |a: &Artifacts| {
-            let (digest, r) = a.current(&kept).unwrap().unwrap();
+            let released = match txn.current().unwrap() {
+                Some((_, r)) => a
+                    .released(&r.current, tree.root(), &[vec!["pool".to_string()]])
+                    .unwrap(),
+                None => Released::new(),
+            };
+            txn.commit_owned(&tree, retention, (None, None), Some(released), now())
+                .unwrap();
+        }
+
+        /// Everything the kept directory and the revocation list reach.
+        fn reached(&self, a: &Artifacts) -> HashSet<String> {
+            let (digest, r) = a.current(&self.kept).unwrap().unwrap();
             let mut seen = HashSet::new();
             reach(a, &digest, &mut seen);
             let history = objects::parse_history(&a.object(&r.history[0].shard).unwrap()).unwrap();
             assert!(seen.contains(&history[0].tree.digest));
+            let list = a.revocations().unwrap();
+            assert_eq!(list.generation(), 1);
+            assert!(list.revoked(&crate::sha256_hex_raw(b"leaked")));
+            let tag = a
+                .store
+                .root
+                .join("repos")
+                .join(super::super::revoke::REPOSITORY)
+                .join("tags/current");
+            reach(a, std::fs::read_to_string(tag).unwrap().trim(), &mut seen);
             seen
-        };
-        let before = reached(&a);
-        let only_space = crate::sha256_hex_raw(b"spac");
-        assert!(a.store.find_blob(&only_space).is_some());
+        }
+
+        /// Check that the publication and revocation graphs are intact, the expired
+        /// space is gone and the multipart file still reads back whole.
+        fn check(&self, a: &Artifacts, before: &HashSet<String>) {
+            assert_eq!(&self.reached(a), before);
+            self.check_kept(a);
+        }
+
+        /// Verify the expired space and its private blob are gone, then read the
+        /// multipart file through `latest` and compare every byte.
+        fn check_kept(&self, a: &Artifacts) {
+            assert!(a.current(&self.space).unwrap().is_none());
+            assert!(a.store.find_blob(&self.only_space).is_none());
+            let (_, r) = a.current(&self.kept).unwrap().unwrap();
+            let Some((Resolved::File(e), _)) = a.resolve(&r.current, "latest").unwrap() else {
+                panic!("the link leads nowhere");
+            };
+            let (got, chunks) = a.file(&e.object).unwrap();
+            assert_eq!(got, self.info);
+            let mut read = Vec::new();
+            for c in chunks {
+                read.extend(
+                    a.store
+                        .get_blob(digest_hex(&c.digest).unwrap())
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            assert_eq!(read, self.bytes);
+        }
+    }
+
+    /// With file mtimes set back 60 days, both configured gc and `vk-registry gc --root`
+    /// must keep the fixture's publication graph and collect the expired space.
+    #[test]
+    fn gc_keeps_every_reachable_object_after_sixty_idle_days() {
+        let a = open("gc");
+        let f = GcFixture::new(&a);
+        let before = f.reached(&a);
         // This release's collector, as the hub and `vk-registry gc --config` run it.
         age(a.root(), 60 * DAY);
         let report = a.gc(7 * DAY, DAY, false).unwrap();
         assert_eq!(report.tags_dropped, 1, "the space");
-        assert!(a.current(&space).unwrap().is_none());
-        assert!(a.store.find_blob(&only_space).is_none());
-        assert_eq!(reached(&a), before);
+        f.check(&a, &before);
         // The bare-root collector: `vk-registry gc --root <artifact root>`.
-        commit(&space, Retention::Expires(now() - 1), "only-in-the-space");
+        f.commit_space(&a);
         age(a.root(), 60 * DAY);
         crate::gc("vk-registry", a.root().to_path_buf(), 7 * DAY, DAY, false).unwrap();
-        assert!(a.current(&space).unwrap().is_none());
-        assert!(a.store.find_blob(&only_space).is_none());
-        assert_eq!(reached(&a), before);
-        // And the files read back whole.
-        let (_, r) = a.current(&kept).unwrap().unwrap();
-        let Some((Resolved::File(e), _)) = a.resolve(&r.current, "latest").unwrap() else {
-            panic!("the link leads nowhere");
-        };
-        let (got, chunks) = a.file(&e.object).unwrap();
-        assert_eq!(got, info);
-        let mut read = Vec::new();
-        for c in chunks {
-            read.extend(
-                a.store
-                    .get_blob(digest_hex(&c.digest).unwrap())
-                    .unwrap()
-                    .unwrap(),
+        f.check(&a, &before);
+    }
+
+    /// The release [`the_previous_release_gc_keeps_every_reachable_object`] checks against,
+    /// and the sha256 its GitHub release publishes beside `vk-registry`.
+    const PREVIOUS_RELEASE: (&str, &str) = (
+        "0.131.1",
+        "009583f8f2942ed0e0f340f388926eefad08d349d602170ef73ace764e53675e",
+    );
+
+    /// Run the previous release's `vk-registry gc --root` on a store this release wrote.
+    /// After 60 simulated idle days it must preserve the publication graph. After this
+    /// release compacts expired history it must collect objects only that history reached.
+    /// Fetch the binary with `gh release download v<version> -p vk-registry`. Set
+    /// `VK_REGISTRY_PREVIOUS` to its path or put it at
+    /// `target/previous-release/vk-registry-<version>`. The test checks its SHA-256.
+    #[test]
+    #[ignore = "needs the previous release's vk-registry binary"]
+    fn the_previous_release_gc_keeps_every_reachable_object() {
+        let (release, published) = PREVIOUS_RELEASE;
+        let previous = std::env::var_os("VK_REGISTRY_PREVIOUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("../target/previous-release/vk-registry-{release}"))
+            });
+        let binary =
+            std::fs::read(&previous).unwrap_or_else(|e| panic!("{}: {e}", previous.display()));
+        assert_eq!(
+            crate::sha256_hex_raw(&binary),
+            published,
+            "{} is not the published vk-registry {release}",
+            previous.display()
+        );
+        let version = std::process::Command::new(&previous)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(
+            version.status.success(),
+            "{}: --version failed",
+            previous.display()
+        );
+        let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
+        assert_eq!(version, format!("vk-registry {release}"));
+        let gc = |a: &Artifacts| {
+            let out = std::process::Command::new(&previous)
+                .args(["gc", "--retention-days", "7", "--grace-days", "1", "--root"])
+                .arg(a.root())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{version}: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
-        }
-        assert_eq!(read, bytes);
+            eprintln!(
+                "{version} gc: {}",
+                String::from_utf8_lossy(&out.stdout).trim()
+            );
+        };
+        let a = open("gc-previous");
+        let f = GcFixture::new(&a);
+        let before = f.reached(&a);
+        age(a.root(), 60 * DAY);
+        gc(&a);
+        f.check(&a, &before);
+        // Compact two days later. The previous collector must then reclaim objects
+        // reachable only from expired history and leave the current publication intact.
+        let (_, r) = a.current(&f.kept).unwrap().unwrap();
+        let superseded = objects::parse_history(&a.object(&r.history[0].shard).unwrap()).unwrap()
+            [0]
+        .tree
+        .digest
+        .clone();
+        assert_eq!(a.compact_histories(now() + 2 * DAY.as_secs()).unwrap(), 1);
+        age(a.root(), 60 * DAY);
+        gc(&a);
+        let v1 = crate::sha256_hex_raw(b"v1");
+        assert!(a.store.find_blob(&v1).is_none(), "v1 outlived its history");
+        assert!(
+            a.store
+                .find_blob(digest_hex(&superseded).unwrap())
+                .is_none()
+        );
+        assert!(a.store.find_blob(&crate::sha256_hex_raw(b"v2")).is_some());
+        assert!(a.current(&f.kept).unwrap().unwrap().1.history.is_empty());
+        f.check_kept(&a);
     }
 }
