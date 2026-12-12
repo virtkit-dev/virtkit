@@ -23,8 +23,8 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
 - **Binaries.** The node runs `--vk` (default `$VK`, else `dist/vk`); `vk-hub`, `vk-registry`
   and `vk-gitlab` default to the ones beside it, and `--vk-hub`, `--vk-registry` and
   `--vk-gitlab` override each. Without a `vk-registry` the `cache`, `registry`,
-  `pipeline_build` and `build_cache` scenarios are skipped, and with `E2E_TOKENS=0` the last
-  three. GitLab boots with the `vk` on `PATH`, else `--vk` (`--vk-boot`).
+  `pipeline_build`, `build_cache` and `pipeline_artifacts` scenarios are skipped, and with
+  `E2E_TOKENS=0` the last four. GitLab boots with the `vk` on `PATH`, else `--vk` (`--vk-boot`).
 - **Scenarios.** `basic`, `scripts` (before/after_script), `variables` (masked, file),
   `exit_codes` (`allow_failure: exit_codes`), `artifacts` (upload, exclude, dependency
   download), `cache` (miss then hit across two pipelines), `registry` (a job's token through
@@ -37,6 +37,9 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   image built once for two pipelines of another branch and apart for the isolated one, each
   scope's layers in the registry, each job's token reading and locking its own scope's and
   refused the other's),
+  `pipeline_artifacts` (`vk-agent artifact put` uploads a deterministic ISO, then
+  a copy changed in one place, which uploads one or two chunks; a later job of the pipeline
+  lists, gets and checks it, and removes it, its listing then empty),
   `services`, `timeout`, `cancel`, `restart` (vk-gitlab killed with SIGKILL mid-job, then
   resumed). All but `restart` run concurrently; `restart` runs alone after them.
 - **GitLab.** `gitlab/gitlab-ce`, pinned by digest in `tests/gitlab/images.env` (which says

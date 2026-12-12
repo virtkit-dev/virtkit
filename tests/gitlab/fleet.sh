@@ -48,13 +48,16 @@ fleet_certs() {
 }
 
 # A plain-HTTP vk-registry on loopback: the node's [registry], where caches go. Enrolled with
-# the hub, which mints job tokens for it ([hub] tokens = true), unless E2E_TOKENS=0.
+# the hub, which mints job tokens for it ([hub] tokens = true), and serving pipeline
+# artifacts, unless E2E_TOKENS=0.
 registry_up() {
   REG_PORT=$(free_port)
   mkdir -p "$RUN/registry/store"
   {
     printf 'addr = "127.0.0.1:%s"\nroot = "%s"\n' "$REG_PORT" "$RUN/registry/store"
     [ "$E2E_TOKENS" = 0 ] || printf '\n[hub]\ntokens = true\n'
+    [ "$E2E_TOKENS" = 0 ] ||
+      printf '\n[artifacts]\nroot = "%s"\ncap = "4G"\n' "$RUN/registry/artifacts"
   } >"$RUN/registry/registry.toml"
   if [ "$E2E_TOKENS" != 0 ]; then
     hub token create --kind registry --url "http://127.0.0.1:$REG_PORT" 2>>"$LOGS/hub-cli.log" |

@@ -315,6 +315,61 @@ EOF
   SC_DETAIL="pipeline $p: own namespace writable and lockable, others refused"
 }
 
+# A job puts a 40 MiB "ISO" of deterministic contents into its pipeline's space, then a copy
+# changed in one place, which uploads one or two chunks, those holding the change (the unit
+# tests check exactly which); a later job of the pipeline lists it, gets the directory back
+# checked against its sha256, and removes it in one batch, leaving a listing that is empty.
+sc_pipeline_artifacts() {
+  local ci p b t got want
+  ci=$({
+    ci_header
+    cat <<'EOF'
+stages: [build, test]
+build:
+  stage: build
+  script:
+    - echo "space=$VK_ARTIFACTS"
+    - seq 1 6000000 > numbers
+    - head -c 41943040 numbers > product-1.0.iso
+    - vk-agent artifact put product-1.0.iso iso/
+    - cp product-1.0.iso product-1.1.iso
+    - printf changed | dd of=product-1.1.iso bs=1 seek=20971520 conv=notrunc 2>/dev/null
+    - |
+      vk-agent artifact put product-1.1.iso iso/ 2>&1 | sed 's/^/second-put: /'
+    - sha256sum product-1.1.iso | cut -d' ' -f1 > want
+    - vk-agent artifact put want iso/
+test:
+  stage: test
+  script:
+    - vk-agent artifact ls iso/
+    - vk-agent artifact get iso/ got/
+    - echo "got=$(sha256sum got/iso/product-1.1.iso | cut -d' ' -f1)"
+    - echo "want=$(cat got/iso/want)"
+    - vk-agent artifact rm -r iso
+    - vk-agent artifact ls > left
+    - echo "left=$(wc -l < left)"
+EOF
+  })
+  p=$(push_scenario pipeline_artifacts <<<"$ci") || return 1
+  wait_pipeline "$p" success || return 1
+  b=$(job "$p" build)
+  t=$(job "$p" test)
+  keep_job "$b"
+  keep_job "$t"
+  grep -qE "${LINE}space=space/[0-9a-f]+/$GL_PROJECT_ID/$p\$" "$RUN/jobs/$b.log" ||
+    bad "job $b was not told its pipeline's space"
+  grep -qE "${LINE}second-put: .*uploaded [1-2] of [0-9]+ chunks" "$RUN/jobs/$b.log" ||
+    bad "job $b's second put uploaded other than the one or two chunks holding the change"
+  got=$(sed -nE "s/${LINE}got=//p" "$RUN/jobs/$t.log")
+  want=$(sed -nE "s/${LINE}want=//p" "$RUN/jobs/$t.log")
+  [ -n "$got" ] && [ "$got" = "$want" ] || bad "job $t got '$got', want '$want'"
+  trace_has "$t" product-1.0.iso product-1.1.iso
+  grep -qE "${LINE}left=0\$" "$RUN/jobs/$t.log" || bad "job $t's rm left entries"
+  trace_lacks "$b" vkt_
+  trace_lacks "$t" vkt_
+  SC_DETAIL="pipeline $p: a changed ISO uploads one or two chunks; read back and removed"
+}
+
 # A job builds an image from a context it made (`vk-agent build`) and later jobs of its
 # pipeline boot it, by the full reference passed on as a dotenv variable and as
 # pipeline/build/<name>. Refused: a second build of the name in the job, a symlink in a
