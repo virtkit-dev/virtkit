@@ -62,6 +62,7 @@ const A_FIRST: &str = "org.virtkit.first";
 const A_SUPERSEDED: &str = "org.virtkit.superseded_at";
 const A_OLDEST: &str = "org.virtkit.oldest_superseded_at";
 const A_DIR_OWNER: &str = "org.virtkit.dir.owner";
+const A_DIR_REF_OWNER: &str = "org.virtkit.dir.ref_owner";
 const A_ORIGIN: &str = "org.virtkit.origin";
 const A_COPY: &str = "org.virtkit.origin.copy";
 
@@ -685,8 +686,8 @@ pub struct Entry {
     pub mtime: u64,
     /// The set of the batch that added it.
     pub set: ObjectRef,
-    /// Full ref owning an entry created through a placeholder grant.
-    pub owner: Option<String>,
+    /// The ref owning an entry created through a placeholder grant.
+    pub owner: Option<RefOwner>,
     /// The order of the write that last set it, on an ordered path.
     pub order: Option<u64>,
     /// For a subtree a batch copied, what it was copied from.
@@ -713,7 +714,7 @@ impl Entry {
         a.insert(A_MTIME.to_string(), self.mtime.to_string());
         a.insert(A_SET.to_string(), self.set.digest.clone());
         if let Some(owner) = &self.owner {
-            a.insert(A_OWNER.to_string(), owner.clone());
+            a.insert(A_OWNER.to_string(), owner.annotation());
         }
         if let Some(order) = self.order {
             a.insert(A_ORDER.to_string(), order.to_string());
@@ -753,7 +754,7 @@ impl Entry {
                 .get(set)
                 .cloned()
                 .with_context(|| format!("{name:?} names the set {set}, which its tree omits"))?,
-            owner: a.get(A_OWNER).cloned(),
+            owner: a.get(A_OWNER).map(|o| RefOwner::of(o)).transpose()?,
             order: a
                 .contains_key(A_ORDER)
                 .then(|| number(a, A_ORDER))
@@ -1087,6 +1088,51 @@ pub struct DirOwner {
     pub pipeline: u64,
 }
 
+/// The ref owning an entry a placeholder grant resolved to: the instance and project, the full
+/// ref, and whether the ref claimed it while protected, or upgraded its claim since.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefOwner {
+    pub gitlab: String,
+    pub project_id: u64,
+    /// `refs/heads/<branch>` or `refs/tags/<tag>`.
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
+}
+
+impl RefOwner {
+    /// The ref of job `ci`, if its kind is confirmed.
+    pub fn of_job(ci: &CiClaims) -> Option<RefOwner> {
+        let kind = match ci.ref_type? {
+            vk_hub_proto::job::RefType::Branch => "heads",
+            vk_hub_proto::job::RefType::Tag => "tags",
+        };
+        Some(RefOwner {
+            gitlab: ci.gitlab.clone(),
+            project_id: ci.project_id,
+            git_ref: format!("refs/{kind}/{}", ci.git_ref),
+            protected: ci.protected,
+        })
+    }
+
+    /// Whether it is the same ref as `other`, protected or not.
+    pub fn same_ref(&self, other: &RefOwner) -> bool {
+        self.gitlab == other.gitlab
+            && self.project_id == other.project_id
+            && self.git_ref == other.git_ref
+    }
+
+    fn annotation(&self) -> String {
+        serde_json::to_string(self).expect("a ref owner serializes")
+    }
+
+    fn of(a: &str) -> Result<RefOwner> {
+        serde_json::from_str(a).context("an entry's owning ref")
+    }
+}
+
 /// A tree a record superseded, and when.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Superseded {
@@ -1113,6 +1159,8 @@ pub struct Record {
     pub history: Vec<HistoryRef>,
     pub retention: Retention,
     pub owner: Option<DirOwner>,
+    /// The ref owning the whole directory, when a placeholder grant resolved to it.
+    pub ref_owner: Option<RefOwner>,
 }
 
 /// A record object.
@@ -1140,6 +1188,9 @@ pub fn record(r: &Record) -> Result<Object> {
             A_DIR_OWNER.to_string(),
             serde_json::to_string(owner).context("a record's owner")?,
         );
+    }
+    if let Some(owner) = &r.ref_owner {
+        a.insert(A_DIR_REF_OWNER.to_string(), owner.annotation());
     }
     index(DIR, manifests, a)
 }
@@ -1180,6 +1231,10 @@ pub fn parse_record(bytes: &[u8]) -> Result<Record> {
         owner: a
             .get(A_DIR_OWNER)
             .map(|o| serde_json::from_str(o).context("a record's owner"))
+            .transpose()?,
+        ref_owner: a
+            .get(A_DIR_REF_OWNER)
+            .map(|o| RefOwner::of(o))
             .transpose()?,
     })
 }
@@ -1356,7 +1411,12 @@ mod tests {
             mode: 0o644,
             mtime: 1_700_000_000,
             set: set_ref(),
-            owner: Some("refs/heads/main".into()),
+            owner: Some(RefOwner {
+                gitlab: "ab".repeat(16),
+                project_id: 7,
+                git_ref: "refs/heads/main".into(),
+                protected: true,
+            }),
             order: Some(42),
             origin: None,
         }
@@ -1722,8 +1782,14 @@ mod tests {
             at: 5,
         }])
         .unwrap();
-        for (retention, owner) in [
-            (Retention::Keep, None),
+        let ref_owner = RefOwner {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            git_ref: "refs/heads/a/b".into(),
+            protected: false,
+        };
+        for (retention, owner, ref_owner) in [
+            (Retention::Keep, None, Some(ref_owner)),
             (
                 Retention::Expires(1_800_000_000),
                 Some(DirOwner {
@@ -1731,6 +1797,7 @@ mod tests {
                     project_id: 7,
                     pipeline: 9,
                 }),
+                None,
             ),
         ] {
             let r = Record {
@@ -1747,6 +1814,7 @@ mod tests {
                 }],
                 retention,
                 owner,
+                ref_owner,
             };
             let o = record(&r).unwrap();
             assert_eq!(parse_record(&o.bytes).unwrap(), r);

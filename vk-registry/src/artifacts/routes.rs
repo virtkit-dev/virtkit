@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use vk_hub_proto::token::{CiClaims, Claims};
 
 use super::Artifacts;
-use super::dirs::{Directory, Resolved, names};
+use super::dirs::{Directory, Resolved, Walk, names};
 use super::files::{MAX_CHUNK, Refused, Staging};
 use super::objects::{Chunk, Kind};
 use crate::{Body, body_of, collect_capped, digest_hex, error_response};
@@ -435,10 +435,12 @@ fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body
     let Some((record_digest, record)) = a.current(&within.dir)? else {
         return Ok(not_found());
     };
-    let Some((resolved, names)) = a.resolve(&record.current, &within.path)? else {
+    // Every link followed on the way, and where the path leads, within what the job reads.
+    let (walk, links) = a.walk_links(&record.current, &within.path)?;
+    let Walk::Found(resolved, names) = walk else {
         return Ok(not_found());
     };
-    if !within.covers(&names) {
+    if !within.covers(&names) || links.iter().any(|l| !within.covers(l)) {
         return Ok(denied("this path leads outside what the grant covers"));
     }
     match resolved {

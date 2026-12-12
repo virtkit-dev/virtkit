@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use super::objects::{
     self, BuiltTree, Chunk, DirOwner, Entry, FileBody, FileInfo, INDEX, Kind, MANIFEST, MAX_OBJECT,
-    Object, ObjectRef, ParsedTree, Provenance, Record, Retention, TreeTotals,
+    Object, ObjectRef, ParsedTree, Provenance, Record, RefOwner, Retention, TreeTotals,
 };
 use super::{Artifacts, Reservation, WriteRefused, Writing, durable};
 use crate::{LockGuard, digest_hex};
@@ -64,7 +64,18 @@ impl Directory {
 pub enum Resolved {
     /// A directory: the root, or a subtree entry.
     Dir(ObjectRef),
-    File(Entry),
+    File(Box<Entry>),
+}
+
+/// Where resolving a path ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Walk {
+    /// What it names, and the names it resolved to, from the root.
+    Found(Resolved, Vec<String>),
+    /// Nothing: a name that is not there, or a file with names after it.
+    Missing,
+    /// Above the root, or past [`MAX_HOPS`] links.
+    Escapes,
 }
 
 impl Artifacts {
@@ -270,6 +281,31 @@ impl Artifacts {
     /// the target and its path from `root` for the caller's access check. A missing target,
     /// a climb above `root` or more than [`MAX_HOPS`] links yields `None`.
     pub fn resolve(&self, root: &ObjectRef, path: &str) -> Result<Option<(Resolved, Vec<String>)>> {
+        Ok(match self.walk(root, path)? {
+            Walk::Found(r, names) => Some((r, names)),
+            Walk::Missing | Walk::Escapes => None,
+        })
+    }
+
+    /// Like [`Artifacts::resolve`], but distinguish a missing path from an escape.
+    pub fn walk(&self, root: &ObjectRef, path: &str) -> Result<Walk> {
+        Ok(self.walk_links(root, path)?.0)
+    }
+
+    /// Like [`Artifacts::walk`], also returning each followed link's path from `root`
+    /// so the caller can check read access to every link.
+    pub fn walk_links(&self, root: &ObjectRef, path: &str) -> Result<(Walk, Vec<Vec<String>>)> {
+        let mut links = Vec::new();
+        let walk = self.walk_noting(root, path, &mut links)?;
+        Ok((walk, links))
+    }
+
+    fn walk_noting(
+        &self,
+        root: &ObjectRef,
+        path: &str,
+        links: &mut Vec<Vec<String>>,
+    ) -> Result<Walk> {
         let mut todo: VecDeque<String> = names(path)?.into_iter().collect();
         // The directories from the root down to where resolution stands, and their names.
         let mut at: Vec<ObjectRef> = vec![root.clone()];
@@ -278,7 +314,7 @@ impl Artifacts {
         while let Some(name) = todo.pop_front() {
             if name == ".." {
                 if at.len() == 1 {
-                    return Ok(None);
+                    return Ok(Walk::Escapes);
                 }
                 at.pop();
                 names_at.pop();
@@ -286,7 +322,7 @@ impl Artifacts {
             }
             let here = at.last().expect("the root stays");
             let Some(entry) = self.lookup(here, &name)? else {
-                return Ok(None);
+                return Ok(Walk::Missing);
             };
             match &entry.kind {
                 Kind::Dir(_) => {
@@ -295,14 +331,15 @@ impl Artifacts {
                 }
                 Kind::File(_) if todo.is_empty() => {
                     names_at.push(name);
-                    return Ok(Some((Resolved::File(entry), names_at)));
+                    return Ok(Walk::Found(Resolved::File(Box::new(entry)), names_at));
                 }
-                Kind::File(_) => return Ok(None),
+                Kind::File(_) => return Ok(Walk::Missing),
                 Kind::Link { target } => {
                     hops += 1;
                     if hops > MAX_HOPS {
-                        return Ok(None);
+                        return Ok(Walk::Escapes);
                     }
+                    links.push([names_at.as_slice(), std::slice::from_ref(&name)].concat());
                     for c in target.split('/').rev() {
                         todo.push_front(c.to_string());
                     }
@@ -310,7 +347,7 @@ impl Artifacts {
             }
         }
         let dir = at.pop().expect("the root stays");
-        Ok(Some((Resolved::Dir(dir), names_at)))
+        Ok(Walk::Found(Resolved::Dir(dir), names_at))
     }
 
     /// A file's size, sha256 and chunks, its parts read.
@@ -440,6 +477,17 @@ impl Txn<'_> {
         Ok(true)
     }
 
+    /// Make the tag naming the current record durable: a change that failed after its rename
+    /// may have left it unsynced.
+    pub fn sync_current(&self) -> Result<()> {
+        let store = &self.artifacts.store;
+        durable::mkdirs(
+            &store.root,
+            &Path::new("repos").join(&self.repository).join("tags"),
+        )?;
+        durable::sync_existing(&store.tag_path(&self.repository, CURRENT))
+    }
+
     /// Store `objects` durably, refused past the cap.
     pub fn put(&self, objects: &[Object]) -> Result<()> {
         let a = self.artifacts;
@@ -488,6 +536,18 @@ impl Txn<'_> {
         history: bool,
         now: u64,
     ) -> Result<String> {
+        self.commit_owned(tree, retention, (owner, None), history, now)
+    }
+
+    /// [`Txn::commit`], the record naming the pipeline and the ref owning the directory.
+    pub fn commit_owned(
+        self,
+        tree: &StoredTree,
+        retention: Retention,
+        (owner, ref_owner): (Option<DirOwner>, Option<RefOwner>),
+        history: bool,
+        now: u64,
+    ) -> Result<String> {
         if tree.txn != self.id {
             bail!("a tree stored by another transaction");
         }
@@ -498,7 +558,11 @@ impl Txn<'_> {
         let tag = store.tag_path(&self.repository, CURRENT);
         let mut kept = Vec::new();
         if let Some((digest, old)) = &current {
-            if old.current == root && old.retention == retention && old.owner == owner {
+            if old.current == root
+                && old.retention == retention
+                && old.owner == owner
+                && old.ref_owner == ref_owner
+            {
                 // A retry of a commit that may have failed past its rename: make it durable.
                 durable::mkdirs(&store.root, &tags)?;
                 durable::sync_existing(&tag)?;
@@ -525,6 +589,7 @@ impl Txn<'_> {
             history: kept,
             retention,
             owner,
+            ref_owner,
         })?;
         self.put(std::slice::from_ref(&record))?;
         durable::mkdirs(&store.root, &tags)?;
@@ -1209,7 +1274,7 @@ pub(crate) mod tests {
     }
 
     /// Paths resolve through subtrees and links, `..` included, never above the root nor
-    /// past the hops, and say where they led.
+    /// past the hops, and say where they led, or whether they led out.
     #[test]
     fn paths_resolve_through_links_within_the_directory() {
         let a = open("resolve");
@@ -1290,7 +1355,17 @@ pub(crate) mod tests {
             Some((Resolved::Dir(_), _))
         ));
         assert_eq!(a.resolve(&r, "loop0").unwrap(), None, "past the hops");
+        // An escape differs from a missing target.
+        assert_eq!(a.walk(&r, "up").unwrap(), Walk::Escapes);
+        assert_eq!(a.walk(&r, "loop0").unwrap(), Walk::Escapes);
+        assert_eq!(a.walk(&r, "missing").unwrap(), Walk::Missing);
+        assert_eq!(a.walk(&r, "deep/x").unwrap(), Walk::Missing);
         assert!(a.resolve(&r, "a//b").is_err());
+        // Record each link at its resolved location, including repeated visits.
+        let (walk, links) = a.walk_links(&r, "dists/../latest/Release").unwrap();
+        assert!(matches!(walk, Walk::Found(Resolved::File(_), _)));
+        let latest = vec!["snapshots".to_string(), "latest".into()];
+        assert_eq!(links, [vec!["dists".to_string()], latest.clone(), latest]);
     }
 
     /// One change of every kind a directory sees: chunks and a file stored, sets, a link, a

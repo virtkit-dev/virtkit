@@ -1104,7 +1104,8 @@ written, even when a later step of its write fails; a blob already present costs
 Reservations and usage share one counter, so concurrent writes never pass the cap together,
 and a write whose blob took more than it reserved, past the cap, is refused. Chunk uploads
 and file completions reserve before they take the store lock shared; a directory transaction
-reserves for each group of objects while it holds it.
+reserves for each group of objects while it holds it, and a batch refused as full is retried
+once, its locks let go, when the store is due to be counted again (below).
 Compacting a history (below) may pass the cap by the few objects it writes: it is how a full
 store frees space. The registry counts blobs at startup under the exclusive store lock.
 Before refusing a reservation outside the store lock, it recounts if the gc stamp changed
@@ -1127,9 +1128,9 @@ to 16 MiB.
 |---|---|
 | file | manifest, `artifactType` `application/vnd.virtkit.file.v1`, its chunks as layers in order, size and sha256 annotated. When the manifest exceeds 1 MiB, an index lists its parts |
 | link | manifest, `…link.v1`, no layers, `org.virtkit.link.target` a relative path |
-| set | manifest, `…set.v1`, whose config is the provenance of what one batch added: the publishing job, the pipeline owning the entries, and each entry's source, each source once and each path by index. A batch whose provenance passes 1 MiB is split across sets |
-| tree | index, `…tree.v1`: one descriptor per entry sorted by name (name, mode, mtime, set, size, and the owner, the order and, for a copied subtree, the tree it was copied from and the copy made of it, where set, in annotations), then the sets they name; size, entry count and depth (at most 32) of everything below annotated. Past 1 MiB it is an index of shards of up to 512 KiB, each a name range with its own sets and totals |
-| record | index, `…dir.v1`: the current tree first, then history shards (`…history.v1`) of the trees superseded within 24 hours, each annotated with its oldest and newest; `org.virtkit.retention=keep` or `org.virtkit.expires`, and a space's owning pipeline |
+| set | manifest, `…set.v1`, whose config is the provenance of what one batch added: the publishing job, the pipeline owning the entries, and each entry's source, each source once and each path by index; every entry of a subtree a batch copies is the batch's, at its new path. A tree entry, or a publication directory's record, names the ref owning it separately, when a placeholder grant resolved to it. A batch whose provenance passes 1 MiB is split across sets |
+| tree | index, `…tree.v1`: one descriptor per entry sorted by name (name, mode, mtime, set, size, and the owning ref, the order and, for a copied subtree, the tree it was copied from and the copy made of it, where set, in annotations), then the sets they name; size, entry count and depth (at most 32) of everything below annotated. Past 1 MiB it is an index of shards packed to up to 512 KiB, each a name range with its own sets and totals |
+| record | index, `…dir.v1`: the current tree first, then history shards (`…history.v1`) of the trees superseded within 24 hours, each annotated with its oldest and newest; `org.virtkit.retention=keep` or `org.virtkit.expires`, and a space's owning pipeline or the ref owning a whole publication directory |
 
 A change to a sharded tree rewrites only the shards it touches: existing name ranges are
 kept, a shard grown past 1 MiB splits into shards of up to 512 KiB, and an emptied one goes.
@@ -1198,7 +1199,8 @@ lock, each chunk checked again, with a record that the pipeline completed it
 unreferenced files and chunks after the grace period, and a completion record with its file.
 
 **Reads.** A path is percent-decoded as a URL path (`+` is kept); a malformed escape or name
-is 400. Where the path leads must lie within the grants: otherwise 403. A grant naming an entry (no trailing `/`) reads a file or link
+is 400. If the path resolves, the grants must cover the target and every link followed
+or the registry returns 403. A grant naming an entry (no trailing `/`) reads a file or link
 there, never a listing: a directory is listed only under a grant covering what is below it.
 A directory path answers a JSON listing (`record`, `tree`, and each entry's name, kind, size,
 sha256, link target, mode and mtime) with the tree's digest as `ETag`; a file path answers

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{GcReport, Store, StoredFrames};
 
+pub mod batch;
 pub mod dirs;
 pub(crate) mod durable;
 pub mod files;
@@ -305,6 +306,16 @@ impl Artifacts {
             bytes: 0,
             past_cap: true,
         }
+    }
+
+    /// After a refused write releases the store lock, recount if gc ran or the count
+    /// expired. Return true only if the recount succeeded.
+    pub(crate) fn recount_if_stale(&self) -> bool {
+        let stale = {
+            let u = self.usage();
+            u.stamp != gc_stamp(self.root()) || u.counted.elapsed() > RECOUNT_AFTER
+        };
+        stale && self.recount().is_ok()
     }
 
     /// Start a write, unless the registry is handing over.
