@@ -379,7 +379,7 @@ fn directory_of(
     let (top, inner) = wanted.split_first()?;
     let granted: Vec<(Vec<String>, bool)> = dirs
         .iter()
-        .filter(|g| g.via.is_none())
+        .filter(|g| g.via.is_none() && g.publishable())
         .filter_map(|g| {
             let (groot, gpath) = g.dir.split_once(':')?;
             let below = gpath.ends_with('/');

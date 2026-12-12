@@ -38,9 +38,9 @@ pub enum Directory {
 
 impl Directory {
     /// Its repository in the artifact store: `space/<gitlab>/<project>/<pipeline>` or
-    /// `publish/<root>/<top>`.
+    /// `publish/<root>/<top>`, the latter as the hub names publication directories.
     pub fn repository(&self) -> Result<String> {
-        let name = match self {
+        match self {
             Directory::Space {
                 gitlab,
                 project_id,
@@ -49,20 +49,13 @@ impl Directory {
                 if !vk_hub_proto::valid_id(gitlab) {
                     bail!("{gitlab:?} is not an instance ID");
                 }
-                format!("space/{gitlab}/{project_id}/{pipeline}")
+                Ok(format!("space/{gitlab}/{project_id}/{pipeline}"))
             }
             Directory::Publish { root, top } => {
-                let ok = vk_hub_proto::token::valid_component;
-                if !ok(root) || !ok(top) {
-                    bail!("{root}:{top} names no publication directory");
-                }
-                format!("publish/{root}/{top}")
+                vk_hub_proto::token::publication_repository(root, top)
+                    .with_context(|| format!("{root}:{top} names no publication directory"))
             }
-        };
-        if !crate::valid_name(&name) {
-            bail!("{name:?} names no directory");
         }
-        Ok(name)
     }
 }
 
@@ -1072,6 +1065,21 @@ pub(crate) mod tests {
                 .unwrap_err();
             assert!(format!("{e:#}").contains(lost.as_str()), "{e:#}");
             assert_eq!(a.current(&dir).unwrap().unwrap().0, record);
+        }
+    }
+
+    /// Both collectors skip `tags`, `manifests` and `blobs`. Using any of them as a
+    /// root or top directory would hide the record.
+    #[test]
+    fn no_directory_is_named_after_the_store_layout() {
+        assert_eq!(publish("iso").repository().unwrap(), "publish/release/iso");
+        for name in ["tags", "manifests", "blobs"] {
+            let as_root = Directory::Publish {
+                root: name.into(),
+                top: "iso".into(),
+            };
+            assert!(as_root.repository().is_err(), "{name}");
+            assert!(publish(name).repository().is_err(), "{name}");
         }
     }
 

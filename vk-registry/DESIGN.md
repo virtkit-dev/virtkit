@@ -1113,10 +1113,14 @@ or the count is over an hour old. An incomplete recount leaves the previous coun
 
 A directory is a repository of the artifact store whose tag `current` names its record:
 `space/<gitlab>/<project>/<pipeline>` for a pipeline's space, `publish/<root>/<top>` for a top
-directory of a publication root. The registry writes OCI manifests and indexes, so the gc
-mark walks them. Each serialized metadata object, including provenance, is limited to 1 MiB,
-so one directory level holds at most a few million entries (fewer with long names): a change
-past that is refused. GC follows children up to 16 MiB.
+directory of a publication root. A root or top directory's name is a single repository name
+component (letters, digits, `.`, `_` and `-`; not `.`, `..`, `tags`, `manifests` or `blobs`,
+which would hide its record from gc); a hub grant whose expansion yields another grants
+nothing, and the hub refuses products named so. The
+registry writes OCI manifests and indexes, so the gc mark walks them. Each serialized metadata
+object, including provenance, is limited to 1 MiB, so one directory level holds at most a few
+million entries (fewer with long names): a change past that is refused. GC follows children up
+to 16 MiB.
 
 | Object | Shape |
 |---|---|

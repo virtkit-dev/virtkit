@@ -131,7 +131,8 @@ pub struct CiClaims {
 pub struct DirGrant {
     /// `<root>:<path>`: a root's name, a repository name component, then `/`-separated
     /// entry names. A whole `*` matches one path component. A trailing `/` includes
-    /// descendants. Other paths grant the named entry only.
+    /// descendants. Other paths grant the named entry only. The registry also checks the
+    /// root and top directory ([`DirGrant::publishable`]).
     pub dir: String,
     /// Number of leading path components through the ref placeholder's expansion.
     /// The job's ref owns that entry. Literal paths have `None`.
@@ -166,7 +167,8 @@ pub enum Trust {
 impl DirGrant {
     /// Whether [`DirGrant::dir`] is `<root>:<path>` as described there, at most
     /// [`MAX_DIR_LEN`] bytes, every name printable, none `.` or `..`; `owned` names an entry
-    /// of the path other than `*`; and `trust` holds strictly increasing values.
+    /// of the path other than `*`; and `trust` holds strictly increasing values. Token
+    /// verification skips [`DirGrant::publishable`] so older tokens still verify.
     pub fn well_formed(&self) -> bool {
         let Some((root, path)) = self.dir.split_once(':') else {
             return false;
@@ -185,6 +187,17 @@ impl DirGrant {
             && self.trust.windows(2).all(|w| w[0] < w[1])
     }
 
+    /// A [`DirGrant::well_formed`] grant with a [`valid_root_name`] and either `*` or a
+    /// [`valid_top_name`] as its first path component. The hub issues only these grants.
+    /// The registry ignores the rest.
+    pub fn publishable(&self) -> bool {
+        let Some((root, path)) = self.dir.split_once(':') else {
+            return false;
+        };
+        let top = path.split('/').next().unwrap_or_default();
+        self.well_formed() && valid_root_name(root) && (top == "*" || valid_top_name(top))
+    }
+
     /// The entry [`DirGrant::owned`] names, as `<root>:<path>`.
     pub fn owned_entry(&self) -> Option<&str> {
         let n = usize::from(self.owned?);
@@ -196,6 +209,28 @@ impl DirGrant {
         };
         Some(&self.dir[..end])
     }
+}
+
+/// The first component of a [`DirGrant`] path names the top directory. The registry
+/// stores it as a single repository name component ([`valid_repository`]).
+///
+/// [`valid_repository`]: crate::registry::valid_repository
+pub fn valid_top_name(name: &str) -> bool {
+    !name.contains('/') && crate::registry::valid_repository(name)
+}
+
+/// Whether `name` may name a publication root: a repository name component
+/// ([`valid_component`]) that is not one of a repository's own directories (`tags`,
+/// `manifests`, `blobs`), which gc never descends into.
+pub fn valid_root_name(name: &str) -> bool {
+    valid_component(name) && !crate::registry::REPOSITORY_LAYOUT.contains(&name)
+}
+
+/// The repository for `<root>:<top>` if both components and the full name are valid.
+pub fn publication_repository(root: &str, top: &str) -> Option<String> {
+    let name = format!("publish/{root}/{top}");
+    (valid_root_name(root) && valid_top_name(top) && crate::registry::valid_repository(&name))
+        .then_some(name)
 }
 
 /// Whether `name` may be a [`DirGrant`] path's entry name: `*`, or printable without `*`,
@@ -768,9 +803,10 @@ mod tests {
             "release:ci-iso/main",
             "release:dists/*/others/feature_x",
             "a:b",
-            "a:Feature-X.1+@",
+            "a:x/Feature-X.1+@",
+            "a:Ci-ISO_2/",
         ] {
-            assert!(dir(ok).well_formed(), "{ok}");
+            assert!(dir(ok).well_formed() && dir(ok).publishable(), "{ok}");
         }
         let long = format!("a:{}", "b".repeat(MAX_DIR_LEN - 2));
         assert!(dir(&long).well_formed());
@@ -790,6 +826,35 @@ mod tests {
             &format!("{long}b"),
         ] {
             assert!(!dir(bad).well_formed(), "{bad}");
+        }
+        // These grants pass token verification but fail the registry's naming rules.
+        for unusable in [
+            "release:ci iso/",
+            "release:tags/",
+            "release:caf\u{e9}/x",
+            "release:a+b",
+            "blobs:x/",
+            "tags:x",
+            "manifests:*/",
+        ] {
+            assert!(dir(unusable).well_formed(), "{unusable}");
+            assert!(!dir(unusable).publishable(), "{unusable}");
+        }
+        assert!(dir("release:*/x").publishable());
+        assert_eq!(
+            publication_repository("release", "Ci-ISO_2").as_deref(),
+            Some("publish/release/Ci-ISO_2")
+        );
+        for (root, top) in [
+            ("release", "ci iso"),
+            ("Release", "x"),
+            ("release", "a/b"),
+            ("release", "blobs"),
+            ("blobs", "x"),
+            ("tags", "x"),
+            ("manifests", "x"),
+        ] {
+            assert_eq!(publication_repository(root, top), None, "{root}:{top}");
         }
         let twice = DirGrant {
             trust: vec![Trust::Protected, Trust::Protected],

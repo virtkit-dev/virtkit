@@ -10,8 +10,9 @@ All notable changes to virtkit will be documented in this file.
   same name or URL assigns a fresh ID.
 - **The hub's `[[subject]]` tables configure publication grants.** Operators can grant them by
   instance and project, filter by ref kind, protection, ref or job name, and choose paths by
-  product or branch. Granted jobs wait for a compatible node whose registry serves pipeline
-  artifacts. Publication is not yet available.
+  product or branch; a path that cannot name a stored directory grants nothing. Granted jobs
+  wait for a compatible node whose registry serves pipeline artifacts. Publication is not yet
+  available.
 - **Registry operators can give pipeline artifacts a separate, size-limited store.**
   `[artifacts]` names its root and cap, and registry gc collects it alongside images;
   `install-service --system` lets the service write it. Remove the table before downgrading.

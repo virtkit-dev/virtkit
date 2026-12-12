@@ -6,11 +6,12 @@
 //! preserves the branch name and `{ref_}` replaces `/` with `_`. Both require a relay-confirmed
 //! branch, and a template holds at most one of them: the entry it resolves to is the one the
 //! job's ref owns ([`DirGrant::owned`]). A placeholder stands for a whole root or entry name,
-//! and is expanded once, from the template, its value taken literally.
+//! and is expanded once, from the template, its value taken literally. An expansion naming a
+//! root or top directory the registry cannot store ([`DirGrant::publishable`]) grants nothing.
 
 use serde::Deserialize;
 use vk_hub_proto::job::{CiJob, RefType};
-use vk_hub_proto::token::{DirGrant, MAX_DIR_GRANTS, MAX_DIR_LEN, Trust, Via, valid_component};
+use vk_hub_proto::token::{DirGrant, MAX_DIR_GRANTS, MAX_DIR_LEN, Trust, Via, valid_root_name};
 
 use crate::subject::{check_glob, glob_match};
 
@@ -140,10 +141,10 @@ impl DirSubject {
                     .to_string(),
             );
         }
-        if let Some(p) = self.products.iter().find(|p| !valid_component(p)) {
+        if let Some(p) = self.products.iter().find(|p| !valid_root_name(p)) {
             return Err(format!(
                 "product {p:?}: a root's name, lowercase letters and digits joined by '.', \
-                 '_' or '-'"
+                 '_' or '-', not tags, manifests or blobs"
             ));
         }
         if self.grant.is_empty() {
@@ -206,11 +207,12 @@ impl DirSubject {
             via: rule.via,
             trust,
         };
-        if !sample.well_formed() {
+        if !sample.publishable() {
             return Err(format!(
-                "dir {dir:?}: expected <root>:<path>, the root a lowercase name, the path \
-                 names of printable characters but '*' or '\\', none '.' or '..', a name '*' \
-                 standing for any, a trailing '/' for a whole directory"
+                "dir {dir:?}: expected <root>:<path>, the root a lowercase name but tags, \
+                 manifests or blobs, the path names of printable characters but '*' or '\\', \
+                 none '.' or '..', the first a top directory of letters, digits, '.', '_' and \
+                 '-', a name '*' standing for any, a trailing '/' for a whole directory"
             ));
         }
         Ok(())
@@ -259,7 +261,7 @@ pub fn resolve(subjects: &[DirSubject], job: &DirJob) -> Vec<DirGrant> {
                     via: rule.via,
                     trust: trust.clone(),
                 };
-                if grant.well_formed() && !out.contains(&grant) {
+                if grant.publishable() && !out.contains(&grant) {
                     out.push(grant);
                 }
             }
@@ -470,6 +472,23 @@ mod tests {
         ));
         assert_eq!(dirs(&s, &job("a/b", false, "j")), ["alpha:ci/a/b/"]);
         assert!(dirs(&s, &job("a/../b", false, "j")).is_empty());
+        // A top directory the registry cannot store is left out.
+        let s = subjects(&format!(
+            r#"
+            [[subject]]
+            gitlab = "{GL}"
+            project = 42
+            ref_type = "branch"
+            grant = [{{ dir = "alpha:{{ref_}}/" }}]
+            "#
+        ));
+        assert_eq!(
+            dirs(&s, &job("feature/x", false, "j")),
+            ["alpha:feature_x/"]
+        );
+        for bad in ["a b", "caf\u{e9}", "tags", "a+b"] {
+            assert!(dirs(&s, &job(bad, false, "j")).is_empty(), "{bad}");
+        }
     }
 
     /// A ref spelling a placeholder is inserted as it is, never expanded again.
@@ -668,6 +687,10 @@ mod tests {
             ("", r#"{ dir = "alpha:x", trust = ["anything"] }"#),
             ("", r#"{ dir = "alpha:x", write = true }"#),
             ("products = [\"Bad\"]", r#"{ dir = "{product}:x" }"#),
+            // The registry reserves these names for its own layout.
+            ("products = [\"blobs\"]", r#"{ dir = "{product}:x" }"#),
+            ("", r#"{ dir = "tags:x/" }"#),
+            ("", r#"{ dir = "alpha:manifests/" }"#),
             ("colour = 1", r#"{ dir = "alpha:x" }"#),
         ] {
             assert!(check(base(extra, grant)).is_err(), "{extra} {grant}");
