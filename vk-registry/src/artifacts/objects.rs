@@ -46,6 +46,9 @@ pub const TREE: &str = "application/vnd.virtkit.tree.v1";
 pub const TREE_SHARD: &str = "application/vnd.virtkit.tree.shard.v1";
 pub const DIR: &str = "application/vnd.virtkit.dir.v1";
 pub const HISTORY: &str = "application/vnd.virtkit.history.v1";
+pub const REVOCATIONS: &str = "application/vnd.virtkit.revocations.v1";
+pub const REVOCATION: &str = "application/vnd.virtkit.revocation.v1";
+pub const REVOCATION_CONFIG: &str = "application/vnd.virtkit.revocation.config.v1+json";
 
 const A_SIZE: &str = "org.virtkit.size";
 const A_SHA256: &str = "org.virtkit.sha256";
@@ -65,6 +68,7 @@ const A_DIR_OWNER: &str = "org.virtkit.dir.owner";
 const A_DIR_REF_OWNER: &str = "org.virtkit.dir.ref_owner";
 const A_ORIGIN: &str = "org.virtkit.origin";
 const A_COPY: &str = "org.virtkit.origin.copy";
+const A_GENERATION: &str = "org.virtkit.generation";
 
 type Annotations = BTreeMap<String, String>;
 
@@ -1378,6 +1382,131 @@ pub fn supersede(
     });
     written.push(shard);
     Ok((kept, written))
+}
+
+/// A revoked file, as one piece of the revocation list holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revoked {
+    /// The whole file's sha256, hex.
+    pub sha256: String,
+    /// Seconds since the epoch.
+    pub at: u64,
+    /// The name of the maintenance key that revoked it.
+    pub by: String,
+    /// Chunks no unrevoked readable file held when it was revoked, by digest: no file completes
+    /// from them any more. In the config, which gc keeps but does not follow, so they go once
+    /// nothing else holds them.
+    pub chunks: Vec<String>,
+}
+
+/// The objects of revocation `r`, each piece's config before its manifest, and the manifests,
+/// which the list names: one piece, or as many as its chunks need to fit [`MAX_OBJECT`].
+pub fn revocation(r: &Revoked) -> Result<(Vec<Object>, Vec<ObjectRef>)> {
+    let config = |chunks: &[String]| {
+        Object::of(&Revoked {
+            chunks: chunks.to_vec(),
+            ..r.clone()
+        })
+    };
+    let mut objects = Vec::new();
+    let mut pieces = Vec::new();
+    let mut rest = &r.chunks[..];
+    while !rest.is_empty() || pieces.is_empty() {
+        let fit = most_that_fit(rest.len(), |n| config(&rest[..n]).is_ok());
+        if fit == 0 && !rest.is_empty() {
+            bail!("a revocation's chunk does not fit an artifact object");
+        }
+        let c = config(&rest[..fit])?;
+        let descriptor = Descriptor {
+            media_type: REVOCATION_CONFIG.to_string(),
+            digest: c.digest.clone(),
+            size: c.bytes.len() as u64,
+            artifact_type: None,
+            annotations: Annotations::new(),
+        };
+        let m = manifest(REVOCATION, descriptor, Vec::new(), Annotations::new())?;
+        pieces.push(m.at(MANIFEST));
+        objects.push(c);
+        objects.push(m);
+        rest = &rest[fit..];
+    }
+    Ok((objects, pieces))
+}
+
+/// The digest of a revocation piece's config.
+pub fn parse_revocation(bytes: &[u8]) -> Result<String> {
+    let m = parse_manifest(bytes, REVOCATION)?;
+    if m.config.media_type != REVOCATION_CONFIG {
+        bail!("a revocation whose config is a {:?}", m.config.media_type);
+    }
+    checked_digest(&m.config.digest)?;
+    Ok(m.config.digest)
+}
+
+/// A revocation piece's config, read.
+pub fn parse_revoked(bytes: &[u8]) -> Result<Revoked> {
+    let r: Revoked = serde_json::from_slice(bytes).context("not a revocation")?;
+    if crate::digest_hex(&format!("sha256:{}", r.sha256)).is_none() {
+        bail!("{:?} is not a file's sha256", r.sha256);
+    }
+    Ok(r)
+}
+
+/// The store's revocation list: its generation, one more each time a file is revoked, and
+/// each revoked sha256 with the pieces holding it, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RevocationList {
+    pub generation: u64,
+    pub pieces: Vec<(String, ObjectRef)>,
+}
+
+/// A revocation list object, kept for good.
+pub fn revocation_list(l: &RevocationList) -> Result<Object> {
+    let manifests = l
+        .pieces
+        .iter()
+        .map(|(sha256, piece)| {
+            piece.descriptor(
+                REVOCATION,
+                Annotations::from([(A_SHA256.to_string(), sha256.clone())]),
+            )
+        })
+        .collect();
+    index(
+        REVOCATIONS,
+        manifests,
+        Annotations::from([
+            (RETENTION_ANNOTATION.to_string(), RETENTION_KEEP.to_string()),
+            (A_GENERATION.to_string(), l.generation.to_string()),
+        ]),
+    )
+    .map_err(|e| match TooLarge::of(&e) {
+        Some(_) => TooLarge("the revocation list holds as many files as it can".into()).into(),
+        None => e,
+    })
+}
+
+/// A revocation list object, read.
+pub fn parse_revocation_list(bytes: &[u8]) -> Result<RevocationList> {
+    let i = parse_index(bytes, REVOCATIONS)?;
+    let pieces = i
+        .manifests
+        .iter()
+        .map(|d| {
+            if d.artifact_type.as_deref() != Some(REVOCATION) {
+                bail!("a revocation list names a {:?}", d.artifact_type);
+            }
+            Ok((
+                annotation(&d.annotations, A_SHA256)?.to_string(),
+                ObjectRef::of(d)?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    Ok(RevocationList {
+        generation: number(&i.annotations, A_GENERATION)?,
+        pieces,
+    })
 }
 
 #[cfg(test)]

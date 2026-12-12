@@ -115,6 +115,9 @@ pub(crate) async fn route(
         pipeline: ci.pipeline,
     };
     let method = req.method().clone();
+    if path == REVOKE_PATH {
+        return Ok(denied("only a maintenance key revokes a file"));
+    }
     if let Some(digest) = path.strip_prefix("/artifacts/chunks/") {
         if method != Method::PUT {
             return Ok(not_allowed());
@@ -164,6 +167,13 @@ pub(crate) async fn route(
                 StatusCode::CONFLICT,
                 &serde_json::json!({ "missing": missing }),
             ),
+            Err(Refused::Revoked(chunks)) => json(
+                StatusCode::CONFLICT,
+                &serde_json::json!({
+                    "errors": [{ "code": "REVOKED", "message": "the file, or chunks of it only revoked files held, is revoked" }],
+                    "revoked": chunks,
+                }),
+            ),
             Err(r) => Ok(refused(r)),
         };
     }
@@ -211,7 +221,8 @@ pub(crate) fn maintenance_key(store: &crate::Store, key: &str) -> Option<String>
 }
 
 /// The artifact routes, for a request presenting the maintenance key named `name`, which
-/// [`maintenance_key`] found: reads of publication paths and batches removing from them.
+/// [`maintenance_key`] found: reads of publication paths, batches removing from them, and
+/// revocations.
 pub(crate) async fn maintain(
     store: &crate::Store,
     name: String,
@@ -222,9 +233,15 @@ pub(crate) async fn maintain(
         return Ok(not_found());
     };
     let method = req.method().clone();
+    if path == REVOKE_PATH {
+        if method != Method::POST {
+            return Ok(not_allowed());
+        }
+        return revoke(artifacts, name, req).await;
+    }
     let Some(rest) = path.strip_prefix("/artifacts/dir/") else {
         return Ok(denied(
-            "a maintenance key reads and removes publication paths",
+            "a maintenance key reads and removes publication paths, and revokes files",
         ));
     };
     if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
@@ -256,6 +273,68 @@ pub(crate) async fn maintain(
         read(a, &within, head)
     })
     .await
+}
+
+/// The route a maintenance key revokes a file by.
+pub const REVOKE_PATH: &str = "/artifacts/revoke";
+
+/// A revocation's body: one sha256, with room to spare.
+const MAX_REVOKE_BODY: usize = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeBody {
+    sha256: String,
+}
+
+/// `POST /artifacts/revoke` `{"sha256"}`: revoke a file, for maintenance key `name`.
+async fn revoke(
+    artifacts: Arc<Artifacts>,
+    name: String,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let body = match receive(req, MAX_REVOKE_BODY).await {
+        Received::Whole(b) => serde_json::from_slice::<RevokeBody>(&b).ok(),
+        Received::TooLarge => {
+            return Ok(too_large(&format!(
+                "a revocation's body is at most {MAX_REVOKE_BODY} bytes"
+            )));
+        }
+        Received::Broken => None,
+    };
+    let Some(sha256) = body
+        .as_ref()
+        .and_then(|b| super::revoke::parse_sha256(&b.sha256))
+        .map(str::to_string)
+    else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "expected {\"sha256\": \"<the whole file's sha256, hex>\"}",
+        ));
+    };
+    let done = blocking(&artifacts, "revoking a file", move |a| {
+        a.revoke(&sha256, &name).map(|r| r.map(|r| (sha256, r)))
+    })
+    .await;
+    match done {
+        Ok(Ok((sha256, r))) => json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "sha256": sha256,
+                "generation": r.generation,
+                "blocked": r.blocked,
+                "new": r.new,
+            }),
+        ),
+        Ok(Err(r)) => Ok(refused(r.into())),
+        Err(e) if super::objects::TooLarge::of(&e).is_some() => Ok(error_response(
+            StatusCode::CONFLICT,
+            "TOO_LARGE",
+            &format!("{e:#}"),
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 /// Who sends a batch.
@@ -461,6 +540,7 @@ fn refused(r: Refused) -> Response<Body> {
             "the registry is handing over; retry",
         )),
         Refused::Missing(_) => error_response(StatusCode::CONFLICT, "MISSING", "chunks missing"),
+        Refused::Revoked(_) => error_response(StatusCode::CONFLICT, "REVOKED", "revoked"),
     }
 }
 
@@ -650,6 +730,9 @@ struct Listed {
     sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<String>,
+    /// A revoked file is listed, never read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    revoked: bool,
     mode: String,
     mtime: u64,
 }
@@ -685,6 +768,7 @@ fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body
             Ok(denied("the grant covers this entry, not what is below it"))
         }
         Resolved::Dir(tree) => {
+            let revocations = a.revocations()?;
             let entries: Vec<Listed> = a
                 .entries(&tree)?
                 .into_iter()
@@ -698,6 +782,7 @@ fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body
                         name: e.name,
                         kind,
                         size,
+                        revoked: sha256.as_deref().is_some_and(|s| revocations.revoked(s)),
                         sha256,
                         target,
                         mode: format!("{:o}", e.mode),
@@ -705,21 +790,33 @@ fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body
                     }
                 })
                 .collect();
-            let mut resp = json(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "record": record_digest,
-                    "tree": tree.digest,
-                    "entries": entries,
-                }),
-            )?;
-            let headers = resp.headers_mut();
-            headers.insert(ETAG, format!("\"{}\"", tree.digest).parse()?);
-            headers.insert(RECORD_HEADER, record_digest.parse()?);
-            Ok(resp)
+            let listing = serde_json::to_vec(&serde_json::json!({
+                "record": record_digest,
+                "tree": tree.digest,
+                "entries": entries,
+            }))?;
+            // Of the listing as served: its record, and which entries are revoked, change
+            // with no change of its tree.
+            let etag = format!("\"sha256:{}\"", crate::sha256_hex_raw(&listing));
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .header(ETAG, etag)
+                .header(CACHE_CONTROL, "no-cache")
+                .header("x-content-type-options", "nosniff")
+                .header(RECORD_HEADER, &record_digest)
+                .body(body_of(Bytes::from(listing)))?)
         }
         Resolved::File(entry) => {
-            let (info, chunks) = a.file(&entry.object)?;
+            let Some((info, chunks)) = a.readable_file(&entry.object)? else {
+                // Revalidated like the file it replaces, so no cache keeps serving either.
+                let mut gone = error_response(StatusCode::GONE, "REVOKED", "this file is revoked");
+                gone.headers_mut().insert(
+                    CACHE_CONTROL,
+                    hyper::header::HeaderValue::from_static("no-cache"),
+                );
+                return Ok(gone);
+            };
             let builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/octet-stream")

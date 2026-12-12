@@ -138,7 +138,13 @@ fn state_with(
     auth: vk_registry::auth::Auth,
     cap: u64,
 ) -> (Arc<ServerState>, Signer, Arc<Artifacts>) {
-    let signer = Signer::generate(&dir.join("token-key")).unwrap();
+    // A registry opening a store again keeps its signing key.
+    let key = dir.join("token-key");
+    let signer = if key.exists() {
+        Signer::load(&key).unwrap()
+    } else {
+        Signer::generate(&key).unwrap()
+    };
     let store = Arc::new(Store::new(dir.join("store")).unwrap());
     let artifacts = artifacts_of(dir, cap);
     store.bind_artifacts(Arc::clone(&artifacts)).unwrap();
@@ -621,12 +627,26 @@ async fn an_accounts_session_or_key_reaches_no_artifact() {
     cfg.artifacts = Some(ArtifactsSpec {
         root: dir.join("artifacts"),
         cap: 1 << 30,
-        publish: Vec::new(),
+        publish: vec![PublishRoot {
+            name: "release".into(),
+            ..Default::default()
+        }],
         maintenance_keys: Some(maintenance_keys(&dir)),
     });
     let state = Arc::new(cfg.into_state().unwrap());
     let artifacts = Arc::clone(state.store.artifacts().unwrap());
     let (names, digests) = seed(&artifacts);
+    let iso = Directory::Publish {
+        root: "release".into(),
+        top: "iso".into(),
+    };
+    publish_tree(
+        &artifacts,
+        &iso,
+        &["main/a.iso", "main/b.iso"],
+        &digests[1],
+        &[],
+    );
     let Authenticator::Accounts { db, .. } = &state.auth else {
         panic!("not accounts mode")
     };
@@ -681,21 +701,96 @@ async fn an_accounts_session_or_key_reaches_no_artifact() {
         .unwrap();
     assert_eq!(r.status(), 403);
     // A maintenance key is the artifact store's own credential, whatever the mode: it reads
-    // a publication path, here one with nothing in it, and nothing else.
+    // publication paths, and nothing else.
     let maintained = |p: &str| {
         http.get(format!("{url}/artifacts/dir/{p}"))
             .bearer_auth(MAINTENANCE_KEY)
             .send()
     };
-    assert_eq!(maintained("release:iso/").await.unwrap().status(), 404);
+    assert_eq!(maintained("release:qa/").await.unwrap().status(), 404);
     assert_eq!(maintained("space/secret").await.unwrap().status(), 403);
-    let unknown = http
-        .get(format!("{url}/artifacts/dir/release:iso/"))
-        .bearer_auth(format!("vkm_{}", "2".repeat(64)))
+    let listing: serde_json::Value = maintained("release:iso/main/")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names_in = |l: &serde_json::Value| -> Vec<String> {
+        l["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names_in(&listing), ["a.iso", "b.iso"]);
+    let remove = |path: &str| {
+        http.post(format!("{url}/artifacts/dir/release:iso/"))
+            .bearer_auth(MAINTENANCE_KEY)
+            .json(&serde_json::json!({ "ops": [{ "op": "remove", "path": path }] }))
+            .send()
+    };
+    let unknown = |r: reqwest::RequestBuilder| r.bearer_auth(format!("vkm_{}", "2".repeat(64)));
+    // Read-only, the registry still answers an unknown key as a bad credential, takes no
+    // removal and goes on serving reads.
+    state.store.set_read_only(true);
+    assert_eq!(
+        unknown(http.get(format!("{url}/artifacts/dir/release:iso/")))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        unknown(http.post(format!("{url}/artifacts/dir/release:iso/")))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(remove("main/a.iso").await.unwrap().status(), 503);
+    assert_eq!(
+        maintained("release:iso/main/a.iso").await.unwrap().status(),
+        200
+    );
+    state.store.set_read_only(false);
+    assert_eq!(remove("main/a.iso").await.unwrap().status(), 200);
+    let listing: serde_json::Value = maintained("release:iso/main/")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(names_in(&listing), ["b.iso"]);
+    let too_large = http
+        .post(format!("{url}/artifacts/revoke"))
+        .bearer_auth(MAINTENANCE_KEY)
+        .body(vec![b' '; 8192])
         .send()
         .await
         .unwrap();
-    assert_eq!(unknown.status(), 401);
+    assert_eq!(too_large.status(), 413);
+    // A revoked file reads nowhere, and its listing says so.
+    let (status, _) = revoke(
+        &http,
+        &url,
+        MAINTENANCE_KEY,
+        &sha256(b"secret bytes of a build"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let gone = maintained("release:iso/main/b.iso").await.unwrap();
+    assert_eq!(gone.status(), 410);
+    assert_eq!(gone.headers()["cache-control"], "no-cache");
+    let listing: serde_json::Value = maintained("release:iso/main/")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listing["entries"][0]["revoked"], true);
     for name in &names {
         let r = http
             .get(format!("{url}/v2/{name}/tags/list"))
@@ -1490,6 +1585,178 @@ async fn a_maintenance_key_removes_what_no_job_may() {
         read(&http, &url, "s3cr3t", "release:delivery/").await.0,
         403
     );
+}
+
+/// `POST /artifacts/file` of `chunks`, each staged first: its status and body.
+async fn complete(
+    http: &reqwest::Client,
+    url: &str,
+    t: &str,
+    chunks: &[&[u8]],
+) -> (u16, serde_json::Value) {
+    let digests: Vec<String> = chunks
+        .iter()
+        .map(|c| format!("sha256:{}", sha256(c)))
+        .collect();
+    for (c, d) in chunks.iter().zip(&digests) {
+        let r = http
+            .put(format!("{url}/artifacts/chunks/{d}"))
+            .bearer_auth(t)
+            .body(c.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+    }
+    let r = http
+        .post(format!("{url}/artifacts/file"))
+        .bearer_auth(t)
+        .json(&serde_json::json!({ "chunks": digests }))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or_default())
+}
+
+async fn revoke(http: &reqwest::Client, url: &str, t: &str, sha: &str) -> (u16, serde_json::Value) {
+    let r = http
+        .post(format!("{url}/artifacts/revoke"))
+        .bearer_auth(t)
+        .json(&serde_json::json!({ "sha256": sha }))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or_default())
+}
+
+/// A maintenance key revokes a file by its sha256: no path, link or space serves it any
+/// more, its listing says so, and a registry opening the store again still refuses it. Its
+/// chunks only it held complete no new file, one it shares with a readable file does, and
+/// neither it nor a file of its own chunks publishes again. A job cannot revoke.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_file_reads_nowhere() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("revoke");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let grants = vec![dir_grant("release:iso/main/", None)];
+    let job = token(&signer, Some(ci(100)), grants.clone());
+    let secret: [&[u8]; 2] = [b"a leaked key", b"shared tail"];
+    let s = upload(&http, &url, &job, &secret).await;
+    let other = upload(&http, &url, &job, &[b"another build", b"shared tail"]).await;
+    let ops = serde_json::json!([
+        { "op": "add", "path": "s.iso", "source": format!("file:{s}") },
+        { "op": "add", "path": "copy/s.iso", "source": format!("file:{s}") },
+        { "op": "add", "path": "other.iso", "source": format!("file:{other}") },
+        { "op": "link", "path": "latest.iso", "target": "s.iso" },
+    ]);
+    let (status, body) = post_batch(&http, &url, &job, "release:iso/main/", ops, None).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &job,
+        "space/",
+        serde_json::json!([{ "op": "add", "path": "s.iso", "source": format!("file:{s}") }]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let paths = [
+        "release:iso/main/s.iso",
+        "release:iso/main/copy/s.iso",
+        "release:iso/main/latest.iso",
+        "space/s.iso",
+    ];
+    for p in paths {
+        assert_eq!(read(&http, &url, &job, p).await.0, 200, "{p}");
+    }
+    let sha = sha256(&secret.concat());
+    assert_eq!(revoke(&http, &url, &job, &sha).await.0, 403);
+    let (status, body) = revoke(&http, &url, MAINTENANCE_KEY, &sha).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["generation"], 1);
+    assert_eq!(body["blocked"], 1, "the chunk only it held");
+    let refused = |url: String, job: String| {
+        let http = http.clone();
+        async move {
+            for p in paths {
+                let (status, _) = read(&http, &url, &job, p).await;
+                assert_eq!(status, 410, "{p}");
+                let r = http
+                    .head(format!("{url}/artifacts/dir/{p}"))
+                    .bearer_auth(&job)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 410, "{p}");
+            }
+            assert_eq!(
+                read(&http, &url, &job, "release:iso/main/other.iso").await,
+                (200, b"another buildshared tail".to_vec())
+            );
+        }
+    };
+    refused(url.clone(), job.clone()).await;
+    let (_, listing) = read(&http, &url, &job, "release:iso/main/").await;
+    let listing: serde_json::Value = serde_json::from_slice(&listing).unwrap();
+    let revoked: Vec<(&str, bool)> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["name"].as_str().unwrap(),
+                e["revoked"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect();
+    assert_eq!(
+        revoked,
+        [
+            ("copy", false),
+            ("latest.iso", false),
+            ("other.iso", false),
+            ("s.iso", true)
+        ]
+    );
+    // Its own chunk completes nothing, nor the file again; the shared one still does.
+    let later = token(&signer, Some(ci(200)), grants.clone());
+    let (status, body) = complete(&http, &url, &later, &[b"a leaked key", b"x"]).await;
+    assert_eq!(status, 409);
+    assert_eq!(body["errors"][0]["code"], "REVOKED", "{body}");
+    assert_eq!(complete(&http, &url, &later, &secret).await.0, 409);
+    assert_eq!(
+        complete(&http, &url, &later, &[b"shared tail", b"x"])
+            .await
+            .0,
+        201
+    );
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &job,
+        "release:iso/main/",
+        serde_json::json!([{ "op": "add", "path": "again.iso", "source": format!("file:{s}") }]),
+        None,
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    // Again is no change; a malformed sha256 is refused.
+    let (status, body) = revoke(&http, &url, MAINTENANCE_KEY, &format!("sha256:{sha}")).await;
+    assert_eq!(
+        (status, body["generation"].clone(), body["new"].clone()),
+        (200, 1.into(), false.into())
+    );
+    assert_eq!(revoke(&http, &url, MAINTENANCE_KEY, "abc").await.0, 400);
+    // A registry opening the store afresh refuses it all the same.
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let job = token(&signer, Some(ci(100)), grants);
+    refused(url, job).await;
 }
 
 /// Jobs of many pipelines publishing into one directory at once lose no update.

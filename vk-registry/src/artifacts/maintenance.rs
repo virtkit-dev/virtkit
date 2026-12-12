@@ -1,8 +1,8 @@
 //! Maintenance keys (`[artifacts] maintenance_keys`): bearer credentials for an operator's
 //! scripts, apart from job tokens and the mode's own credentials. A key reads every
-//! publication directory and removes what no job may: non-empty directories, ordered and
-//! created-once paths, and other pipelines' entries. The registry holds only each key's
-//! sha256.
+//! publication directory, removes what no job may (non-empty directories, ordered and
+//! created-once paths, and other pipelines' entries) and revokes files. The registry holds
+//! only each key's sha256.
 
 use std::io::Read;
 use std::path::Path;

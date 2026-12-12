@@ -31,6 +31,8 @@ All notable changes to virtkit will be documented in this file.
 - **Registry operators can prune published artifacts with maintenance keys.** These keys can
   read publication directories and remove non-empty directories, ordered paths and create-once
   versions.
+- **Registry operators can revoke a leaked artifact by SHA-256.** Revocation withdraws the file
+  from current and retained directory versions while keeping other files available.
 
 ## [0.135.0] - 2026-12-16
 

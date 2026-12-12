@@ -16,6 +16,7 @@ pub mod files;
 pub mod maintenance;
 pub mod objects;
 pub mod policy;
+pub mod revoke;
 pub(crate) mod routes;
 
 /// `[artifacts]`: where the store lives and how much of its filesystem it may take.
@@ -94,6 +95,8 @@ pub struct Artifacts {
     block: u64,
     roots: std::collections::BTreeMap<String, policy::PublishRoot>,
     maintenance: maintenance::MaintenanceKeys,
+    /// The revocation list as last read, by its digest.
+    revocations: Mutex<std::sync::Arc<revoke::Revocations>>,
     /// Reserved and charged under one lock, so concurrent writes cannot pass the cap
     /// together. A blob is charged its allocation once it is on disk, while its writer still
     /// holds the store lock shared; the count runs under the exclusive lock, so it never sees
@@ -202,6 +205,7 @@ impl Artifacts {
             block,
             roots,
             maintenance,
+            revocations: Mutex::default(),
             usage: Mutex::new(Usage {
                 used: 0,
                 reserved: 0,
@@ -230,6 +234,7 @@ impl Artifacts {
             block,
             roots: std::collections::BTreeMap::new(),
             maintenance: maintenance::MaintenanceKeys::default(),
+            revocations: Mutex::default(),
             usage: Mutex::new(Usage {
                 used: 0,
                 reserved: 0,

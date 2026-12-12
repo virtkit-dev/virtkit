@@ -249,10 +249,10 @@ enum Cmd {
     },
     /// Make a maintenance key for the `[artifacts]` store
     ///
-    /// Prints the key on stdout and, on stderr, the line that makes the registry take it:
-    /// add that line to the file `[artifacts] maintenance_keys` names and restart `serve`.
-    /// The registry keeps only the key's sha256; delete the line to retire the key. A key
-    /// reads every publication directory and removes anything in one, and is meant for the
+    /// Prints the key on stdout and, on stderr, its hash line: add that line to the file
+    /// `[artifacts] maintenance_keys` names and restart `serve`. To retire the key, remove its
+    /// line and restart `serve`. The registry keeps only the key's sha256. A key reads every
+    /// publication directory, removes anything in one and revokes files, and is meant for the
     /// scripts that prune them.
     MaintenanceKey {
         /// Name the registry logs the key's uses under

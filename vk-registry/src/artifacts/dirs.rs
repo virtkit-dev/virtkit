@@ -163,6 +163,16 @@ impl Artifacts {
         })
     }
 
+    /// Sync `repository`'s `current` tag and its parent directories. A retry can find
+    /// the new tag after a failure between rename and sync.
+    pub(crate) fn sync_tag(&self, repository: &str) -> Result<()> {
+        durable::mkdirs(
+            &self.store.root,
+            &Path::new("repos").join(repository).join("tags"),
+        )?;
+        durable::sync_existing(&self.store.tag_path(repository, CURRENT))
+    }
+
     /// `dir`'s record and its digest, `None` if it has none or it expired: an expired
     /// directory reads, resolves and takes writes as absent before gc removes it.
     pub fn current(&self, dir: &Directory) -> Result<Option<(String, Record)>> {
@@ -211,28 +221,10 @@ impl Artifacts {
 
     /// Publication directories found on disk. Check for a record under the directory lock.
     fn publication_dirs(&self) -> Result<Vec<Directory>> {
-        let names = |p: &Path| -> Result<Vec<String>> {
-            let entries = match std::fs::read_dir(p) {
-                Ok(e) => e,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => return Err(e).with_context(|| format!("listing {}", p.display())),
-            };
-            let mut names = Vec::new();
-            for e in entries {
-                let e = e.with_context(|| format!("listing {}", p.display()))?;
-                if e.file_type()?.is_dir()
-                    && let Ok(n) = e.file_name().into_string()
-                {
-                    names.push(n);
-                }
-            }
-            names.sort();
-            Ok(names)
-        };
         let publish = self.store.root.join("repos/publish");
         let mut dirs = Vec::new();
-        for root in names(&publish)? {
-            for top in names(&publish.join(&root))? {
+        for root in subdirs(&publish)? {
+            for top in subdirs(&publish.join(&root))? {
                 let dir = Directory::Publish {
                     root: root.clone(),
                     top,
@@ -243,6 +235,50 @@ impl Artifacts {
                 }
             }
         }
+        Ok(dirs)
+    }
+
+    /// Every space of project `project_id` of instance `gitlab` laid out on disk, expired or
+    /// not; of every project of every instance with no `project`.
+    pub(crate) fn spaces(&self, project: Option<(&str, u64)>) -> Result<Vec<Directory>> {
+        let base = self.store.root.join("repos/space");
+        let projects: Vec<(String, u64)> = match project {
+            Some((gitlab, id)) => vec![(gitlab.to_string(), id)],
+            None => {
+                let mut all = Vec::new();
+                for gitlab in subdirs(&base)? {
+                    for id in subdirs(&base.join(&gitlab))? {
+                        if let Ok(id) = id.parse() {
+                            all.push((gitlab.clone(), id));
+                        }
+                    }
+                }
+                all
+            }
+        };
+        let mut dirs = Vec::new();
+        for (gitlab, project_id) in projects {
+            for pipeline in subdirs(&base.join(&gitlab).join(project_id.to_string()))? {
+                let Ok(pipeline) = pipeline.parse() else {
+                    continue;
+                };
+                let dir = Directory::Space {
+                    gitlab: gitlab.clone(),
+                    project_id,
+                    pipeline,
+                };
+                if dir.repository().is_ok() {
+                    dirs.push(dir);
+                }
+            }
+        }
+        Ok(dirs)
+    }
+
+    /// Every directory of the store, spaces and publication directories.
+    pub(crate) fn directories(&self) -> Result<Vec<Directory>> {
+        let mut dirs = self.spaces(None)?;
+        dirs.extend(self.publication_dirs()?);
         Ok(dirs)
     }
 
@@ -370,6 +406,26 @@ impl Artifacts {
     }
 }
 
+/// The names of the directories in `p`, sorted; none for a missing `p`.
+pub(crate) fn subdirs(p: &Path) -> Result<Vec<String>> {
+    let entries = match std::fs::read_dir(p) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", p.display())),
+    };
+    let mut names = Vec::new();
+    for e in entries {
+        let e = e.with_context(|| format!("listing {}", p.display()))?;
+        if e.file_type()?.is_dir()
+            && let Ok(n) = e.file_name().into_string()
+        {
+            names.push(n);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// `path`'s names: none for the root (`""` or `/`); a trailing `/` is allowed.
 pub fn names(path: &str) -> Result<Vec<String>> {
     let path = path.strip_suffix('/').unwrap_or(path);
@@ -480,12 +536,7 @@ impl Txn<'_> {
     /// Make the tag naming the current record durable: a change that failed after its rename
     /// may have left it unsynced.
     pub fn sync_current(&self) -> Result<()> {
-        let store = &self.artifacts.store;
-        durable::mkdirs(
-            &store.root,
-            &Path::new("repos").join(&self.repository).join("tags"),
-        )?;
-        durable::sync_existing(&store.tag_path(&self.repository, CURRENT))
+        self.artifacts.sync_tag(&self.repository)
     }
 
     /// Store `objects` durably, refused past the cap.
@@ -564,8 +615,7 @@ impl Txn<'_> {
                 && old.ref_owner == ref_owner
             {
                 // A retry of a commit that may have failed past its rename: make it durable.
-                durable::mkdirs(&store.root, &tags)?;
-                durable::sync_existing(&tag)?;
+                self.artifacts.sync_tag(&self.repository)?;
                 return Ok(digest.clone());
             }
             if history && old.current != root {
@@ -908,7 +958,7 @@ pub(crate) mod tests {
         Some(digest)
     }
 
-    fn age(dir: &Path, by: Duration) {
+    pub(crate) fn age(dir: &Path, by: Duration) {
         let then = SystemTime::now() - by;
         for e in std::fs::read_dir(dir).unwrap() {
             let e = e.unwrap();

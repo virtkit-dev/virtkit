@@ -55,6 +55,8 @@ pub enum Refused {
     HandingOver,
     /// Chunks the file names that the caller's staging lacks, by digest.
     Missing(Vec<String>),
+    /// The file is revoked, or holds chunks only revoked files held, listed by digest.
+    Revoked(Vec<String>),
 }
 
 impl From<WriteRefused> for Refused {
@@ -225,6 +227,19 @@ impl Artifacts {
             .find(|d| !self.store.has_blob(digest_hex(d).expect("checked above")))
         {
             return Ok(Err(Refused::Missing(vec![gone.clone()])));
+        }
+        // Against the revocation list as it is now: a revocation commits under the store
+        // lock exclusive, so none lands between this check and the file's write.
+        let revocations = self.revocations()?;
+        let mut blocked: Vec<String> = digests
+            .iter()
+            .filter(|d| revocations.blocked(d))
+            .cloned()
+            .collect();
+        if !blocked.is_empty() || revocations.revoked(&info.sha256) {
+            blocked.sort_unstable();
+            blocked.dedup();
+            return Ok(Err(Refused::Revoked(blocked)));
         }
         let digest = file.last().expect("a file has a root").digest.clone();
         let hex = digest_hex(&digest).expect("an object's digest");

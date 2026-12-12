@@ -320,9 +320,10 @@ const KEYS: &[Key] = &[
     Key {
         table: Table::Artifacts,
         name: "maintenance_keys",
-        help: "file of maintenance keys, one `sha256:<hex> [name]` per\n\
-               line (`vk-registry maintenance-key` makes one); a key\n\
-               removes anything in a publication directory",
+        help: "file of maintenance key hashes, one `sha256:<hex> [name]`\n\
+               per line (`vk-registry maintenance-key` makes one); a\n\
+               key reads and prunes publications and revokes files;\n\
+               restart after editing",
     },
     Key {
         table: Table::PublishRoot,

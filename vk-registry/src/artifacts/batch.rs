@@ -559,6 +559,7 @@ impl Artifacts {
             }
             _ => None,
         };
+        let revocations = self.revocations()?;
         let mut contents: Vec<Option<Content>> = Vec::with_capacity(steps.len());
         let mut missing: BTreeSet<String> = BTreeSet::new();
         for (i, step) in steps.iter().enumerate() {
@@ -584,6 +585,11 @@ impl Artifacts {
                     Err(reason) => return Ok(Err(Refused::Conflict { op: i, reason })),
                 },
             };
+            // A file source that is revoked, or holds a chunk only revoked files held, publishes
+            // nowhere; a subtree is left to reads, which refuse what in it is revoked.
+            if let Some(reason) = self.revoked_content(&content, &revocations)? {
+                return Ok(Err(Refused::Conflict { op: i, reason }));
+            }
             if let Kind::Dir(t) = &content.kind {
                 if matches!(step.planned, Planned::Put { replace: true, .. }) {
                     return invalid(Some(i), "replace takes a file; add a subtree".into());
@@ -795,6 +801,29 @@ impl Artifacts {
             },
             mode: 0o644,
         }))
+    }
+
+    /// Reject revoked files and files with blocked chunks. Copied subtrees keep their
+    /// entries, so reads enforce revocation there.
+    fn revoked_content(
+        &self,
+        content: &Content,
+        revocations: &super::revoke::Revocations,
+    ) -> Result<Option<String>> {
+        let Kind::File(info) = &content.kind else {
+            return Ok(None);
+        };
+        if revocations.revoked(&info.sha256) {
+            return Ok(Some(format!("the file sha256 {} is revoked", info.sha256)));
+        }
+        if revocations.generation() == 0 {
+            return Ok(None);
+        }
+        let (_, chunks) = self.file(&content.object)?;
+        Ok(chunks
+            .iter()
+            .find(|c| revocations.blocked(&c.digest))
+            .map(|c| format!("the chunk {} only revoked files held", c.digest)))
     }
 
     /// What `path` of the space whose tree is `space` holds, as an entry's content: a file,

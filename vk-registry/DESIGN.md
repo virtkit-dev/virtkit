@@ -1168,7 +1168,7 @@ do not finish within 30 seconds.
 ### Chunks, files and reads (`/artifacts/`)
 
 Only a placed job's [hub token](#hub-tokens) carrying its identity (`ci`) reaches these routes,
-and a maintenance key the reads and removals below; a token without it, a session, an API key
+and a maintenance key the reads, removals and revocations below; a token without it, a session, an API key
 and the shared secret are 403, in either mode. A
 read-only registry refuses their writes as it refuses the image store's.
 
@@ -1180,6 +1180,7 @@ read-only registry refuses their writes as it refuses the image store's.
 | `GET`/`HEAD /artifacts/dir/space/<path>` | the pipeline's own space |
 | `GET`/`HEAD /artifacts/dir/<root>:<top>/<path>` | a publication path one of the token's own directory grants covers |
 | `POST /artifacts/dir/space/<path>`, `POST /artifacts/dir/<root>:<top>/<path>` | `{"ops": [...]}` → `{"record", "tree", "stale", "ops"}`: a batch, below |
+| `POST /artifacts/revoke` | `{"sha256"}` → `{"sha256", "generation", "blocked", "new"}`: a maintenance key revokes a file, below |
 
 Probe and file lists hold at most 262,144 chunks, in a body of at most 24 MiB, and a batch
 body is at most 16 MiB whatever its operation count; past either, 413.
@@ -1197,17 +1198,23 @@ it reports missing.
 **Completion.** Every chunk must be staged for the caller. They are read without any lock for
 the file's size and sha256, then the file object is written durably under the shared store
 lock, each chunk checked again, with a record that the pipeline completed it
-(`completed/<gitlab>/<project>/<pipeline>`), which publishing it requires. GC may reclaim
-unreferenced files and chunks after the grace period, and a completion record with its file.
+(`completed/<gitlab>/<project>/<pipeline>`), which publication requires. A revoked file
+or a file containing blocked chunks returns 409 `REVOKED` with the blocked digests in
+`revoked`.
+GC may reclaim unreferenced files and chunks after the grace period, and a completion record
+with its file.
 
 **Reads.** A path is percent-decoded as a URL path (`+` is kept); a malformed escape or name
 is 400. If the path resolves, the grants must cover the target and every link followed
 or the registry returns 403. A grant naming an entry (no trailing `/`) reads a file or link
 there, never a listing: a directory is listed only under a grant covering what is below it.
 A directory path answers a JSON listing (`record`, `tree`, and each entry's name, kind, size,
-sha256, link target, mode and mtime) with the tree's digest as `ETag`; a file path answers
-its bytes as an attachment, read a chunk at a time, with the file object's digest as `ETag`,
-`x-vk-sha256` and `Cache-Control: no-cache`. Both name the directory's record in
+sha256, link target, mode and mtime, and `revoked` for a revoked file). Its `ETag` is the
+SHA-256 of the listing because the record and revocations can change without changing
+the tree. A revoked file returns 410 `REVOKED`. Other files stream as attachments one
+chunk at a time, with the file object's digest as `ETag` and the whole file's SHA-256
+in `x-vk-sha256`. Listings and files carry `Cache-Control: no-cache`. Both name the
+directory's record in
 `x-vk-record`, for a batch's `If-Match`. The file's chunks are leased for the whole response,
 so a gc meanwhile leaves them.
 
@@ -1226,7 +1233,8 @@ adds in a stale batch (below).
 
 A source is `file:<digest>`, a file the job's pipeline completed (else 409), every chunk of
 which is still staged (else 409 `{"missing": [...]}`), or `space:<path>`, read from one
-reading of the job's space, a subtree only if none of its links leads out of it. Operations
+reading of the job's space, a subtree only if none of its links leads out of it. A file that
+is revoked, or holds a chunk a revocation blocked, is 409. Operations
 never follow links in their paths; missing directories are created. `If-Match: "<record>"`
 accepts one digest from `x-vk-record`, quoted or bare (otherwise 400). A mismatch returns
 412 `{"record"}`. Without `If-Match`, the registry applies the batch to the current record.
@@ -1294,6 +1302,38 @@ other pipelines or refs. It cannot access pipeline spaces or upload content. Rem
 remain in publication history for up to 24 hours. Each removal is logged with the key's name
 once its batch succeeded; a batch that failed after its change reached disk is not.
 
+### Revocation
+
+Removing a path changes the current directory. Revoking a whole-file SHA-256 withdraws that
+file from current and retained trees throughout the artifact store: a maintenance key's
+`POST /artifacts/revoke {"sha256": "<hex>"}` (a body past 4 KiB is 413) adds it to the store's
+revocation list (`revocations`, its tag `current`), and each revocation raises the list's
+generation.
+
+A revoked file remains visible in listings with `revoked: true`. Reading it by any path, link,
+space or superseded tree returns 410 `REVOKED`, with `Cache-Control: no-cache` as the file had;
+everything beside it is still served. Completion returns 409 `REVOKED` for a revoked file or a
+blocked chunk. A batch naming such a file as a source returns 409 `CONFLICT`; a subtree it
+copies is published as it is, and reads refuse what in it is revoked.
+
+Each permanent entry blocks chunks from every known layout of the revoked file, except
+those shared with an unrevoked file in a current or retained tree. The survey includes
+pipeline completions, even unpublished ones. It leaves gc timestamps untouched and skips
+completions whose file object or parts gc has collected.
+
+The registry holds the exclusive store lock from the survey through the tag update.
+Batches, completions and gc see either the old list or the new one. If the survey detects
+a hand-over between directories or projects, it stops and returns 503.
+
+The list is a permanent index (`org.virtkit.retention=keep`). Each revocation spans one
+or more manifests whose configs list the blocked chunks. GC keeps the configs without
+following those digests, so unreferenced chunks remain collectible. The index fits a few
+thousand pieces. Further revocations return 409 `TOO_LARGE`.
+
+The registry syncs the objects before publishing the tag. A retry syncs the existing tag
+before replying and leaves the list unchanged. Operators can revoke a SHA-256 before
+the file arrives. Revocation metadata may exceed the store cap.
+
 ### Publication roots
 
 A publication root takes writes only once the config names it, with its policies:
@@ -1319,7 +1359,7 @@ directories.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
-- Directory publication has no revocation, quotas, delegations, exports or handoffs yet.
+- Directory publication has no quotas, delegations, exports or handoffs yet.
 - Retention annotations are trusted from any account with push rights: a pusher can keep its
   tags past the operator's window, and there is no quota.
 - Outside `[[flat]]` prefixes, every `files/` directory is a repository. `sccache` shards
