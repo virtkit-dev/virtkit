@@ -1,8 +1,10 @@
 //! A directory's `current` tag names its record. Writers serialize per directory and exclude
 //! gc's deletions until the tag is durable.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
@@ -135,9 +137,12 @@ impl Artifacts {
         charged.map_err(Into::into)
     }
 
-    /// The bytes of the object `r` names.
+    /// The bytes of the object `r` names, stored or deferred by a transaction under way.
     pub(crate) fn object(&self, r: &ObjectRef) -> Result<Vec<u8>> {
         let hex = digest_hex(&r.digest).context("an object's digest")?;
+        if let Some((_, bytes)) = self.pending_objects().get(hex) {
+            return Ok(bytes.to_vec());
+        }
         self.store
             .read_blob_capped(hex, MAX_OBJECT)?
             .with_context(|| format!("the artifact object {} is missing", r.digest))
@@ -158,6 +163,7 @@ impl Artifacts {
             artifacts: self,
             repository,
             id: TXNS.fetch_add(1, Ordering::Relaxed),
+            deferred: RefCell::new(None),
             _writing: writing,
             _shared: shared,
             _dir: dir_lock,
@@ -489,6 +495,17 @@ impl Artifacts {
         Ok(())
     }
 
+    /// The entry `names` leads to from tree `root`, links not followed.
+    pub(crate) fn entry_at(&self, root: &ObjectRef, names: &[String]) -> Result<Option<Entry>> {
+        let Some((first, rest)) = names.split_first() else {
+            return Ok(None);
+        };
+        match self.lookup(root, first)? {
+            Some(e) => self.below(&e, rest),
+            None => Ok(None),
+        }
+    }
+
     /// The entry `names` leads to from entry `e`, links not followed.
     pub(crate) fn below(&self, e: &Entry, names: &[String]) -> Result<Option<Entry>> {
         let mut at = e.clone();
@@ -567,6 +584,9 @@ pub struct Txn<'a> {
     repository: String,
     /// Which transaction it is, so only a tree it stored is committed through it.
     id: u64,
+    /// With [`Txn::defer`], the objects stored but not yet written, which reads find all the
+    /// same; written once it commits, dropped with it otherwise.
+    deferred: RefCell<Option<Vec<Object>>>,
     _writing: Writing<'a>,
     _shared: LockGuard,
     _dir: LockGuard,
@@ -584,6 +604,10 @@ impl StoredTree {
     /// The tree, as its parent or record names it.
     pub fn root(&self) -> &ObjectRef {
         &self.root
+    }
+
+    pub fn totals(&self) -> TreeTotals {
+        self.totals
     }
 
     /// The tree as a subtree entry `name`.
@@ -657,11 +681,43 @@ impl Txn<'_> {
         self.artifacts.sync_tag(&self.repository)
     }
 
-    /// Store `objects` durably, refused past the cap.
+    /// Store `objects` durably, refused past the cap; deferred, kept for the commit to write.
     pub fn put(&self, objects: &[Object]) -> Result<()> {
+        if let Some(deferred) = self.deferred.borrow_mut().as_mut() {
+            for o in objects {
+                if o.bytes.len() > MAX_OBJECT {
+                    bail!("an artifact object over {MAX_OBJECT} bytes");
+                }
+                self.artifacts.pending(o, true);
+                deferred.push(o.clone());
+            }
+            return Ok(());
+        }
         let a = self.artifacts;
         let mut held = a.reserve(a.needed(objects), false)?;
         a.put_objects(objects, &mut held)
+    }
+
+    /// Serve reads from memory until commit so a quota refusal leaves no objects on disk.
+    pub(crate) fn defer(&self) {
+        self.deferred.borrow_mut().get_or_insert_with(Vec::new);
+    }
+
+    /// Write what was deferred, durably, refused past the cap.
+    fn flush(&self) -> Result<()> {
+        let objects = match self.deferred.borrow_mut().as_mut() {
+            Some(d) if !d.is_empty() => std::mem::take(d),
+            _ => return Ok(()),
+        };
+        let a = self.artifacts;
+        let written = a
+            .reserve(a.needed(&objects), false)
+            .map_err(Into::into)
+            .and_then(|mut held| a.put_objects(&objects, &mut held));
+        for o in &objects {
+            a.pending(o, false);
+        }
+        written
     }
 
     /// Store the sets of `provenance`, each config before the set naming it.
@@ -724,6 +780,18 @@ impl Txn<'_> {
         self,
         tree: &StoredTree,
         retention: Retention,
+        owner: (Option<DirOwner>, Option<RefOwner>),
+        history: Option<Released>,
+        now: u64,
+    ) -> Result<String> {
+        self.commit_locked(tree, retention, owner, history, now)
+    }
+
+    /// [`Txn::commit_owned`], the directory still locked until the transaction is dropped.
+    pub(crate) fn commit_locked(
+        &self,
+        tree: &StoredTree,
+        retention: Retention,
         (owner, ref_owner): (Option<DirOwner>, Option<RefOwner>),
         history: Option<Released>,
         now: u64,
@@ -763,6 +831,7 @@ impl Txn<'_> {
                 None => {}
             }
         }
+        self.flush()?;
         let old_root = current.as_ref().map(|(_, r)| r.current.clone());
         Verifier::new(self.artifacts).tree(&root, old_root.as_ref())?;
         let record = objects::record(&Record {
@@ -774,9 +843,48 @@ impl Txn<'_> {
             ref_owner,
         })?;
         self.put(std::slice::from_ref(&record))?;
+        self.flush()?;
         durable::mkdirs(&store.root, &tags)?;
         durable::replace(&tag, record.digest.as_bytes(), &store.uploads_dir())?;
         Ok(record.digest)
+    }
+}
+
+impl Drop for Txn<'_> {
+    /// What it deferred and never wrote is forgotten.
+    fn drop(&mut self) {
+        if let Some(deferred) = self.deferred.get_mut().take() {
+            for o in &deferred {
+                self.artifacts.pending(o, false);
+            }
+        }
+    }
+}
+
+impl Artifacts {
+    /// The objects transactions under way deferred, by digest (hex): how many defer each, and
+    /// its bytes.
+    fn pending_objects(&self) -> std::sync::MutexGuard<'_, super::Pending> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Count `o` as deferred by one more transaction, or one fewer.
+    fn pending(&self, o: &Object, more: bool) {
+        let Some(hex) = digest_hex(&o.digest) else {
+            return;
+        };
+        let mut pending = self.pending_objects();
+        if more {
+            pending
+                .entry(hex.to_string())
+                .or_insert_with(|| (0, Arc::from(o.bytes.as_slice())))
+                .0 += 1;
+        } else if let Some((n, _)) = pending.get_mut(hex) {
+            *n -= 1;
+            if *n == 0 {
+                pending.remove(hex);
+            }
+        }
     }
 }
 

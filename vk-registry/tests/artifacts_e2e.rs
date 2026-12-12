@@ -115,9 +115,21 @@ fn maintenance_keys(dir: &std::path::Path) -> std::path::PathBuf {
     path
 }
 
-fn artifacts_of(dir: &std::path::Path, cap: u64) -> Arc<Artifacts> {
+/// With `quota` on each pipeline and project, and on the `qa` top directory of `release`:
+/// 30 bytes, 10 of them in `qa/scratch`.
+fn artifacts_quota(
+    dir: &std::path::Path,
+    cap: u64,
+    quota: vk_registry::artifacts::quota::PipelineQuotas,
+) -> Arc<Artifacts> {
+    use vk_registry::artifacts::quota::Quota;
+    let bytes = |n| Quota {
+        bytes: Some(n),
+        entries: None,
+    };
     let globs = |l: &[&str]| l.iter().map(|g| PathGlob::parse(g).unwrap()).collect();
     let spec = ArtifactsSpec {
+        quota,
         root: dir.join("artifacts"),
         cap,
         publish: vec![PublishRoot {
@@ -126,6 +138,11 @@ fn artifacts_of(dir: &std::path::Path, cap: u64) -> Arc<Artifacts> {
             ordered: globs(&["**/latest*", "repo/dists/**"]),
             create_once: globs(&["delivery/*"]),
             atomic: globs(&["repo"]),
+            quota: [
+                ("qa".to_string(), bytes(30)),
+                ("qa/scratch".to_string(), bytes(10)),
+            ]
+            .into(),
         }],
         maintenance_keys: Some(maintenance_keys(dir)),
     };
@@ -138,6 +155,16 @@ fn state_with(
     auth: vk_registry::auth::Auth,
     cap: u64,
 ) -> (Arc<ServerState>, Signer, Arc<Artifacts>) {
+    state_quota(dir, auth, cap, Default::default())
+}
+
+/// [`state_with`], with `quota` on each pipeline and project.
+fn state_quota(
+    dir: &std::path::Path,
+    auth: vk_registry::auth::Auth,
+    cap: u64,
+    quota: vk_registry::artifacts::quota::PipelineQuotas,
+) -> (Arc<ServerState>, Signer, Arc<Artifacts>) {
     // A registry opening a store again keeps its signing key.
     let key = dir.join("token-key");
     let signer = if key.exists() {
@@ -146,7 +173,7 @@ fn state_with(
         Signer::generate(&key).unwrap()
     };
     let store = Arc::new(Store::new(dir.join("store")).unwrap());
-    let artifacts = artifacts_of(dir, cap);
+    let artifacts = artifacts_quota(dir, cap, quota);
     store.bind_artifacts(Arc::clone(&artifacts)).unwrap();
     let state = Arc::new(ServerState {
         store,
@@ -632,6 +659,7 @@ async fn an_accounts_session_or_key_reaches_no_artifact() {
             ..Default::default()
         }],
         maintenance_keys: Some(maintenance_keys(&dir)),
+        ..Default::default()
     });
     let state = Arc::new(cfg.into_state().unwrap());
     let artifacts = Arc::clone(state.store.artifacts().unwrap());
@@ -1757,6 +1785,81 @@ async fn a_revoked_file_reads_nowhere() {
     let url = spawn(state);
     let job = token(&signer, Some(ci(100)), grants);
     refused(url, job).await;
+}
+
+/// An upload past its pipeline's or project's quota, and a batch past its top directory's
+/// quota or a subquota, what the history holds included, are 507 `QUOTA`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quotas_refuse_what_would_pass_them() {
+    use vk_registry::artifacts::quota::{PipelineQuotas, Quota};
+    let _ = vk_tls::install_default();
+    let dir = tmp("quota");
+    let bytes = |n| Quota {
+        bytes: Some(n),
+        entries: None,
+    };
+    let quotas = PipelineQuotas {
+        pipeline: bytes(70),
+        project: bytes(90),
+    };
+    let (state, signer, _) = state_quota(&dir, vk_registry::auth::Auth::None, 1 << 30, quotas);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), vec![dir_grant("release:qa/", None)]);
+    let add = |path: &str, file: &str| serde_json::json!([{ "op": "add", "path": path, "source": format!("file:{file}") }]);
+    let quota_refused = |(status, body): (u16, serde_json::Value)| {
+        assert_eq!(status, 507, "{body}");
+        assert_eq!(body["errors"][0]["code"], "QUOTA", "{body}");
+        body["errors"][0]["message"].as_str().unwrap().to_string()
+    };
+    let batch = |ops| post_batch(&http, &url, &job, "release:qa/", ops, None);
+    let a = upload(&http, &url, &job, &[b"0123456789"]).await;
+    let b = upload(&http, &url, &job, &[b"abcdefghij"]).await;
+    let c = upload(&http, &url, &job, &[b"ABCDEFGHIJ"]).await;
+    assert_eq!(batch(add("scratch/a", &a)).await.0, 200);
+    let why = quota_refused(batch(add("scratch/b", &b)).await);
+    assert!(
+        why.contains("quota exceeded for release:qa/scratch:"),
+        "{why}"
+    );
+    assert_eq!(batch(add("other/b", &b)).await.0, 200);
+    // What a removal takes out stays in the history for its window, and counts.
+    let removal = serde_json::json!([{ "op": "remove", "path": "scratch/a" }]);
+    assert_eq!(batch(removal).await.0, 200);
+    let why = quota_refused(batch(add("scratch/c", &c)).await);
+    assert!(
+        why.contains("release:qa/scratch: 20 bytes, limit 10"),
+        "{why}"
+    );
+    assert_eq!(batch(add("other/c", &c)).await.0, 200);
+    let d = upload(&http, &url, &job, &[b"d"]).await;
+    let why = quota_refused(batch(add("other/d", &d)).await);
+    assert!(why.contains("release:qa: 31 bytes, limit 30"), "{why}");
+    // 31 bytes staged and as many completed: a 10-byte chunk passes the pipeline's 70.
+    let put = |t: String, chunk: &'static [u8]| {
+        let (http, url) = (http.clone(), url.clone());
+        async move {
+            let r = http
+                .put(format!("{url}/artifacts/chunks/sha256:{}", sha256(chunk)))
+                .bearer_auth(t)
+                .body(chunk)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            (status, r.json().await.unwrap_or_default())
+        }
+    };
+    let why = quota_refused(put(job.clone(), b"klmnopqrst").await);
+    assert!(why.contains("the pipeline: 72 bytes, limit 70"), "{why}");
+    // Another pipeline of the project has the rest of the project's 90.
+    let other = token(&signer, Some(ci(200)), Vec::new());
+    assert_eq!(
+        put(other.clone(), b"0123456789012345678901234").await.0,
+        201
+    );
+    let why = quota_refused(put(other, b"uvwxy").await);
+    assert!(why.contains("the project: 92 bytes, limit 90"), "{why}");
 }
 
 /// Jobs of many pipelines publishing into one directory at once lose no update.

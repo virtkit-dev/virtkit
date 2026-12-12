@@ -1104,8 +1104,9 @@ written, even when a later step of its write fails; a blob already present costs
 Reservations and usage share one counter, so concurrent writes never pass the cap together,
 and a write whose blob took more than it reserved, past the cap, is refused. Chunk uploads
 and file completions reserve before they take the store lock shared; a directory transaction
-reserves for each group of objects while it holds it, and a batch refused as full is retried
-once, its locks let go, when the store is due to be counted again (below).
+reserves for each group of objects while it holds it, a batch for all of them at its commit,
+and a batch refused as full is retried once, its locks let go, when the store is due to be
+counted again (below).
 Compacting a history (below) may pass the cap by the few objects it writes: it is how a full
 store frees space. The registry counts blobs at startup under the exclusive store lock.
 Before refusing a reservation outside the store lock, it recounts if the gc stamp changed
@@ -1188,12 +1189,13 @@ body is at most 16 MiB whatever its operation count; past either, 413.
 **Staging.** A chunk must hash to its digest. The registry skips compression for recognized
 compressed formats and otherwise uses zstd only if it saves space. Each chunk is stored
 durably with a membership marker in `staging/<gitlab>/<project>/<pipeline>` and refused with
-507 if its reservation exceeds the cap. Existing chunks reserve zero bytes, so staging
-them succeeds at the cap but fails above it. At most 8 chunk bodies are held in memory
-at once. The probe answers for the caller's
-staging area only, and restarts the grace period of every chunk it reports, under the store
-lock shared, so no gc sweeps one between its answer and the refresh; a chunk it cannot refresh
-it reports missing.
+507 if the reservation exceeds the cap or 507 `QUOTA` if staging exceeds the pipeline or
+project quota (below). A stored chunk reserves zero bytes, but even that reservation can
+fail if the store is already over its cap. At most 8
+chunk bodies are held in memory at once. The probe answers for the caller's staging area only,
+for chunks staged within the last day (below), and restarts the grace period of every chunk it
+reports, under the store lock shared, so no gc sweeps one between its answer and the refresh; a
+chunk it cannot refresh it reports missing.
 
 **Completion.** Every chunk must be staged for the caller. They are read without any lock for
 the file's size and sha256, then the file object is written durably under the shared store
@@ -1243,7 +1245,8 @@ The response reports each outcome (`applied`, `unchanged`, `stale`, `withheld`) 
 before replying so retries are durable. A refusal is 400,
 403 or 409, with the index of the operation that caused it, if one did (`errors[0].op`); a
 directory level past what its tree can index 409 `TOO_LARGE`; a full store 507, once a store
-counted again since a gc elsewhere refuses it too; a hand-over 503 with `Retry-After: 1`.
+counted again since a gc elsewhere refuses it too; a quota 507 `QUOTA`, naming it (below); a
+hand-over 503 with `Retry-After: 1`.
 
 **Spaces.** Jobs can write to their pipeline's space without grants or policies. Each change
 resets the seven-day lifetime. Unchanged batches leave it alone. Expired spaces disappear
@@ -1345,11 +1348,72 @@ mutable = ["iso/*/latest*", "repo/pool/**", "repo/dists/**"]
 ordered = ["**/latest*", "repo/dists/**"]
 create_once = ["delivery/*"]
 atomic = ["repo"]
+quota = { iso = "2T", repo = "500G", qa = "1T", "qa/scratch" = "200G", "*" = "200G" }
 ```
 
 Each pattern is a path from the root, its top directory first; `*` stands for any run of
 characters within a name and `**` for any number of names, none included. `atomic` lists top
 directories.
+
+### Quotas
+
+Quotas limit logical bytes (file sizes), entries (files, links and directories), or both.
+Specify a size such as `"2T"` or a table such as `{ bytes = "2T", entries = 1000000 }`.
+An empty quota is invalid. For staging and completion, “the last day” includes the current
+hour and the preceding 24 full hours.
+
+```toml
+[artifacts]
+quota = { pipeline = "100G", project = { bytes = "1T", entries = 5000000 } }
+```
+
+| Scope | Charged usage |
+|---|---|
+| Pipeline | its live space, and the chunks it staged and the files it completed within the last day |
+| Project | all its pipelines' charged usage |
+| Publication directory (top directory of a root) | its current tree and retained history |
+| Subdirectory (a subquota) | its part of the publication directory's current tree and history |
+
+A pipeline pays separately for staged chunks, completed files and files in its space.
+Uploading, completing and adding a file to the space can cost three times its size.
+Repeated chunks cost less because staging counts each chunk once.
+
+`*` gives each top directory without an explicit quota its own limit. Filling one leaves the
+others unaffected. A subquota such as `"qa/scratch"` limits that path within the top
+directory's quota. The path can contain up to 32 names including the top directory.
+
+A write that increases an exceeded limit returns 507 `QUOTA`, as `quota exceeded for
+<scope>: <usage>, limit <limit>`, the scope `the pipeline`, `the project` or `<root>:<path>`.
+A write that leaves that dimension unchanged or reduces it may proceed, and a maintenance
+key's removals pass every limit. Removing a published file usually leaves its charge in
+history until the retention window expires: each change records, with the tree it supersedes,
+what that tree held that its successor does not.
+
+- **Publication directories** are checked under the directory's lock, which every batch there
+  takes, so concurrent batches cannot overspend. A batch writes nothing until it is admitted:
+  its objects are kept in memory, where its own reads find them, and written at its commit.
+- **Pipelines and projects** are counted in the serving registry's memory, under one lock. A
+  chunk upload, a file completion or a space batch holds what it adds against both before it
+  writes, and settles it once committed, a space batch under its directory's lock. A hold lasts
+  as long as its write: one settled late still settles, and a space batch keeps what the space
+  held counted though the space expire meanwhile. A chunk several uploads stage at once is
+  charged once, and so is a file completed again; a completion holds the whole file's length,
+  each chunk as often as it occurs, before reading it, and a refused or failed one charges
+  nothing. A completion repeated while its record counts is let through even at the limit, so
+  the hashing work of such retries is not metered: the quota bounds what a pipeline holds, not
+  what it reads. A chunk or file counts from the hour its marker was made in, for a day after that
+  hour ends: one made at 10:20 counts until 11:00 the next day. Past that, the probe reports
+  the chunk missing and a batch refuses it as missing, and a file as not completed (409), so
+  it is staged or completed, and charged, anew. Renewing a marker is serialized, so two
+  uploads never both charge it.
+- **Counts** are read from the store, under that lock, the first time a project needs them
+  (spaces' records, staging and completion markers' times and their chunks' and files'
+  lengths), and again after a gc or a write that failed and may have landed; holds outlive a
+  reading. A restart drops the holds with the writes they belonged to.
+
+History recorded before these counts, or before a subquota was configured, counts as empty
+until it leaves the 24-hour window: for at most a day after an upgrade or a new subquota, a
+directory's retained history is understated.
 
 ## Operational constraints and deferred work
 
@@ -1359,9 +1423,11 @@ directories.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
-- Directory publication has no quotas, delegations, exports or handoffs yet.
+- Directory publication has no delegations, exports or handoffs yet; pipeline and project
+  quota holds live in the serving registry's memory, not in a database, which suits the one
+  serving process a hand-over drains.
 - Retention annotations are trusted from any account with push rights: a pusher can keep its
-  tags past the operator's window, and there is no quota.
+  tags past the operator's window, and image repositories have no quota.
 - Outside `[[flat]]` prefixes, every `files/` directory is a repository. `sccache` shards
   keys as `a/b/c/<key>`, so one
   cache directory grows to up to 4096 repositories and the path components above them, and

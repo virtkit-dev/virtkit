@@ -326,6 +326,16 @@ const KEYS: &[Key] = &[
                restart after editing",
     },
     Key {
+        table: Table::Artifacts,
+        name: "quota",
+        help: "{ pipeline = ..., project = ... }: what each pipeline\n\
+               (its space, and the chunks it staged and files it\n\
+               completed in the last day, by the hour) and each\n\
+               project (all its live pipelines) may hold; a\n\
+               quota is a size such as \"50G\", or { bytes = ...,\n\
+               entries = N } [default: none]",
+    },
+    Key {
         table: Table::PublishRoot,
         name: "name",
         help: "required root name, as directory grants name it",
@@ -354,6 +364,14 @@ const KEYS: &[Key] = &[
         name: "atomic",
         help: "top directories where a batch skipped for its order\n\
                lands nothing at all",
+    },
+    Key {
+        table: Table::PublishRoot,
+        name: "quota",
+        help: "{ \"<top>\" = ..., \"<top>/<path>\" = ..., \"*\" = ... }:\n\
+               what each top directory may hold, its history\n\
+               included; a path below one caps that path inside it;\n\
+               `*` is each other top directory's [default: none]",
     },
 ];
 

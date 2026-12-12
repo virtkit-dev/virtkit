@@ -637,6 +637,28 @@ impl Store {
     fn tag_path(&self, name: &str, tag: &str) -> PathBuf {
         self.root.join("repos").join(name).join("tags").join(tag)
     }
+    /// The length of blob `hex` as served, read from a stored zstd frame's header; `None` for
+    /// a blob the store does not hold.
+    pub(crate) fn blob_len(&self, hex: &str) -> Result<Option<u64>> {
+        let Some((path, zstd)) = self.find_blob(hex) else {
+            return Ok(None);
+        };
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        };
+        if zstd {
+            zstd_canonical_len(&mut f).map(Some)
+        } else {
+            Ok(Some(
+                f.metadata()
+                    .with_context(|| format!("stat {}", path.display()))?
+                    .len(),
+            ))
+        }
+    }
+
     /// Marker recording that blob `hex` belongs to repository `name`. The store is one
     /// content-addressed pool shared by every repo, so holding a digest is not the same
     /// as being entitled to it: this is the record that says which repos a blob may be

@@ -31,6 +31,9 @@ All notable changes to virtkit will be documented in this file.
 - **Registry operators can prune published artifacts with maintenance keys.** These keys can
   read publication directories and remove non-empty directories, ordered paths and create-once
   versions.
+- **Pipeline artifacts support storage quotas.** Operators can limit bytes and entries per
+  pipeline, project, publication directory and subdirectory. Publication quotas include
+  retained history.
 - **Registry operators can revoke a leaked artifact by SHA-256.** Revocation withdraws the file
   from current and retained directory versions while keeping other files available.
 

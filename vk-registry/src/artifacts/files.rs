@@ -6,8 +6,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-use super::objects::{self, Chunk, FileInfo};
-use super::{Artifacts, WriteRefused, durable};
+use super::objects::{self, Chunk, FileInfo, Usage};
+use super::{Artifacts, WriteRefused, durable, quota};
 use crate::digest_hex;
 
 /// The largest chunk taken: FastCDC's maximum.
@@ -57,6 +57,8 @@ pub enum Refused {
     Missing(Vec<String>),
     /// The file is revoked, or holds chunks only revoked files held, listed by digest.
     Revoked(Vec<String>),
+    /// It would pass a quota: which, and by what.
+    Quota(String),
 }
 
 impl From<WriteRefused> for Refused {
@@ -77,6 +79,14 @@ fn refusal<T>(r: Result<T>) -> Result<std::result::Result<T, Refused>> {
             None => Err(e),
         },
     }
+}
+
+/// When the file `meta` describes was last modified, in seconds since the epoch.
+pub(crate) fn mtime(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 /// A completed file: its object's digest, size and sha256.
@@ -134,28 +144,49 @@ impl Artifacts {
             Err(r) => return Ok(Err(r.into())),
         };
         let _shared = self.store.lock_shared()?;
-        refusal(
+        // Held against the pipeline and its project, unless staged there and still counted:
+        // under the lock, so no gc takes the marker between this check and the write.
+        let now = vk_peer::now_secs();
+        let counted = self.marked(&repository, hex, now) == Some(true);
+        let hold = match self.hold(
+            staging,
+            Usage {
+                bytes: if counted { 0 } else { raw.len() as u64 },
+                entries: 0,
+            },
+            Usage::default(),
+            now,
+        )? {
+            Ok(h) => h,
+            Err(over) => return Ok(Err(Refused::Quota(over))),
+        };
+        let put = refusal(
             self.put_blob(hex, &path, bytes, &mut reservation)
-                .and_then(|()| {
-                    let marker = Path::new("repos").join(&repository).join("blobs");
-                    durable::mkdirs(&self.store.root, &marker)?;
-                    durable::create(&self.store.repo_blob_path(&repository, hex))
-                }),
-        )
+                .and_then(|()| self.mark(&repository, hex)),
+        );
+        match &put {
+            // Charged to the upload that made the marker count, once, from when it does.
+            Ok(Ok(Some(at))) => hold.recent(raw.len() as u64, *at),
+            Ok(Ok(None)) => drop(hold),
+            // The marker may be there all the same: the project is counted again.
+            Ok(Err(_)) | Err(_) => hold.recount(),
+        }
+        put.map(|r| r.map(|_| ()))
     }
 
-    /// Whether each of `digests` is staged for `staging`, in order; each that is has its
-    /// grace window restarted. Under the store lock shared, so no gc sweep decides a chunk is
-    /// idle between the lookup and the refresh: one reported present stays for the grace
-    /// period. A chunk whose refresh fails is reported missing.
+    /// Report whether each chunk is staged for `staging`, in input order. Staging expires
+    /// [`quota::STAGED_FOR`] after the staging hour ends. Uploading an expired chunk
+    /// charges it again. Refresh each chunk's grace period under the shared store lock
+    /// so gc cannot sweep it between lookup and refresh. Report failed refreshes as misses.
     pub fn staged(&self, staging: &Staging, digests: &[String]) -> Result<Vec<bool>> {
         let repository = staging.repository()?;
         let _shared = self.store.lock_shared()?;
+        let now = vk_peer::now_secs();
         Ok(digests
             .iter()
             .map(|d| {
                 digest_hex(d).is_some_and(|hex| {
-                    self.store.repo_has_blob(&repository, hex)
+                    self.marked(&repository, hex, now) == Some(true)
                         && self.store.find_blob(hex).is_some_and(|(path, _)| {
                             std::fs::File::open(path)
                                 .and_then(|f| f.set_modified(std::time::SystemTime::now()))
@@ -166,9 +197,11 @@ impl Artifacts {
             .collect())
     }
 
-    /// Complete a file from `digests`, chunks staged for `staging`, in order: read them for
-    /// its size and sha256, then store its object durably, and record the pipeline completed
-    /// it ([`Staging::completed_repository`]) once it is. A hand-over stops it between
+    /// Complete a file from `digests`, chunks staged for `staging`, in order: hold its length
+    /// against the pipeline and its project, read them for its size and sha256, then store
+    /// its object durably, and record the pipeline completed it
+    /// ([`Staging::completed_repository`]) once it is, charged unless that record counted
+    /// already. A hand-over stops it between
     /// chunks.
     pub fn complete_file(
         &self,
@@ -193,6 +226,25 @@ impl Artifacts {
         if !missing.is_empty() {
             return Ok(Err(Refused::Missing(missing)));
         }
+        // Its length held against the pipeline and its project before it is read, charged
+        // once the pipeline completed the file.
+        let mut size = 0u64;
+        for d in digests {
+            match self.store.blob_len(digest_hex(d).expect("checked above"))? {
+                Some(n) => size = size.saturating_add(n),
+                None => return Ok(Err(Refused::Missing(vec![d.clone()]))),
+            }
+        }
+        let now = vk_peer::now_secs();
+        let grow = |bytes| Usage { bytes, entries: 0 };
+        let hold = match self.hold(staging, grow(size), Usage::default(), now)? {
+            Ok(h) => h,
+            // A retry of a completion that still counts adds nothing.
+            Err(_) if self.completed_lately(&completed, digests, now)? => self
+                .hold(staging, grow(0), Usage::default(), now)?
+                .expect("holding nothing passes every quota"),
+            Err(over) => return Ok(Err(Refused::Quota(over))),
+        };
         // Read without a lock: each chunk was just touched, so gc leaves it for its grace.
         let mut hash = Sha256::new();
         let mut chunks = Vec::with_capacity(digests.len());
@@ -243,14 +295,116 @@ impl Artifacts {
         }
         let digest = file.last().expect("a file has a root").digest.clone();
         let hex = digest_hex(&digest).expect("an object's digest");
-        Ok(
-            refusal(self.put_objects(&file, &mut reservation).and_then(|()| {
-                let marker = Path::new("repos").join(&completed).join("blobs");
-                durable::mkdirs(&self.store.root, &marker)?;
-                durable::create(&self.store.repo_blob_path(&completed, hex))
-            }))?
-            .map(|()| Completed { digest, info }),
-        )
+        let put = refusal(
+            self.put_objects(&file, &mut reservation)
+                .and_then(|()| self.mark(&completed, hex)),
+        );
+        match &put {
+            // A file completed again while it still counts is charged once.
+            Ok(Ok(Some(at))) => hold.recent(info.size, *at),
+            Ok(Ok(None)) => drop(hold),
+            Ok(Err(_)) | Err(_) => hold.recount(),
+        }
+        Ok(put?.map(|_| Completed { digest, info }))
+    }
+
+    /// Whether `repository` has a current marker for `hex`. A marker expires
+    /// [`quota::STAGED_FOR`] after its creation or renewal hour. An expired marker
+    /// returns `Some(false)`, a current one `Some(true)`.
+    pub(crate) fn marked(&self, repository: &str, hex: &str, now: u64) -> Option<bool> {
+        let meta = std::fs::metadata(self.store.repo_blob_path(repository, hex)).ok()?;
+        Some(quota::recent(mtime(&meta), now))
+    }
+
+    /// Record `hex` in `repository`, durably: mark it, or mark again what was marked too long
+    /// ago to count. When the marker this call made counts from, to be charged by the hour of
+    /// that time; `None` if it counted already. Renewals are serialized, so two never both
+    /// charge one marker.
+    pub(crate) fn mark(&self, repository: &str, hex: &str) -> Result<Option<u64>> {
+        let path = self.store.repo_blob_path(repository, hex);
+        let now = vk_peer::now_secs();
+        let made = match self.marked(repository, hex, now) {
+            Some(true) => false,
+            Some(false) => {
+                let _renewing = self.renewing.lock().unwrap_or_else(|e| e.into_inner());
+                if self.marked(repository, hex, now) != Some(false) {
+                    return Ok(None);
+                }
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|f| f.set_modified(at))
+                    .with_context(|| format!("marking {} again", path.display()))?;
+                true
+            }
+            None => {
+                let markers = Path::new("repos").join(repository).join("blobs");
+                durable::mkdirs(&self.store.root, &markers)?;
+                durable::create(&path)?
+            }
+        };
+        if !made {
+            return Ok(None);
+        }
+        let meta =
+            std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Some(mtime(&meta)))
+    }
+
+    /// Whether `completed` records a file of exactly the chunks `digests` that still counts at
+    /// `now`: a retry of its completion, which charges nothing.
+    fn completed_lately(&self, completed: &str, digests: &[String], now: u64) -> Result<bool> {
+        let markers = self.store.root.join("repos").join(completed).join("blobs");
+        let entries = match std::fs::read_dir(&markers) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("listing {}", markers.display())),
+        };
+        for e in entries {
+            let e = e.with_context(|| format!("listing {}", markers.display()))?;
+            if !quota::recent(mtime(&e.metadata()?), now) {
+                continue;
+            }
+            let Some(hex) = e.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(bytes) = self.store.read_blob_capped(&hex, objects::MAX_OBJECT)? else {
+                continue;
+            };
+            let chunks = match objects::parse_file(&bytes)?.1 {
+                objects::FileBody::Chunks(c) => c,
+                objects::FileBody::Parts(parts) => {
+                    let mut all = Vec::new();
+                    for (part, _) in parts {
+                        let hex = digest_hex(&part.digest).context("a part's digest")?;
+                        // A part gc took: not a file to complete again.
+                        let Some(bytes) = self.store.read_blob_capped(hex, objects::MAX_OBJECT)?
+                        else {
+                            all.clear();
+                            break;
+                        };
+                        all.extend(objects::parse_part(&bytes)?);
+                    }
+                    all
+                }
+            };
+            if chunks.len() == digests.len()
+                && chunks.iter().zip(digests).all(|(c, d)| c.digest == *d)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The size of the file the registry completed as object `hex`, `None` if the store does
+    /// not hold it.
+    pub(crate) fn completed_size(&self, hex: &str) -> Result<Option<u64>> {
+        let Some(bytes) = self.store.read_blob_capped(hex, objects::MAX_OBJECT)? else {
+            return Ok(None);
+        };
+        Ok(Some(objects::parse_file(&bytes)?.0.size))
     }
 }
 

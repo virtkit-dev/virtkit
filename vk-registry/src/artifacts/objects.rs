@@ -1220,6 +1220,27 @@ pub fn history_held(history: &[HistoryRef], now: u64) -> Released {
     held
 }
 
+/// Like [`history_held`], but use `read` on the shard crossing the retention window
+/// to exclude the individual trees the next change will drop.
+pub fn history_held_exact(
+    history: &[HistoryRef],
+    read: impl Fn(&ObjectRef) -> Result<Vec<Superseded>>,
+    now: u64,
+) -> Result<Released> {
+    let horizon = now.saturating_sub(HISTORY_WINDOW.as_secs());
+    let mut held = Released::new();
+    for h in history.iter().filter(|h| h.newest >= horizon) {
+        if h.oldest < horizon {
+            for t in read(&h.shard)?.iter().filter(|t| t.at >= horizon) {
+                add_released(&mut held, &t.released);
+            }
+        } else {
+            add_released(&mut held, &h.released);
+        }
+    }
+    Ok(held)
+}
+
 /// What `trees` released together.
 fn released_by(trees: &[Superseded]) -> Released {
     let mut r = Released::new();
@@ -2135,8 +2156,23 @@ mod tests {
                 ),
             ])
         );
-        // An hour on, the first tree is past the window: compaction drops what it held.
+        // An hour on, the first tree is past the window: the next change drops what it held,
+        // as compaction does.
         let later = now + 3600;
+        assert_eq!(
+            history_held(&h, later)[""],
+            Usage {
+                bytes: 13,
+                entries: 3
+            }
+        );
+        assert_eq!(
+            history_held_exact(&h, read, later).unwrap()[""],
+            Usage {
+                bytes: 8,
+                entries: 2
+            }
+        );
         let (h, w) = compact(&h, read, later).unwrap().unwrap();
         keep(&w);
         assert_eq!(

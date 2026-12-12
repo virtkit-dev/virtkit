@@ -12,9 +12,10 @@ use super::dirs::{Directory, Resolved, StoredTree, Txn, Walk, names};
 use super::files::Staging;
 use super::objects::{
     self, DirOwner, Entry, FileBody, INDEX, Kind, MANIFEST, MAX_DEPTH, ObjectRef, Origin,
-    ParsedTree, Provenance, RefOwner, Retention, ShardRef, Source, TreeTotals,
+    ParsedTree, Provenance, RefOwner, Retention, ShardRef, Source, TreeTotals, Usage,
 };
 use super::policy::PublishRoot;
+use super::quota::{exceeded, plus};
 use super::{Artifacts, WriteRefused};
 use crate::digest_hex;
 
@@ -112,6 +113,8 @@ pub enum Refused {
     Changed {
         current: Option<String>,
     },
+    /// It would pass a quota: which, and by what.
+    Quota(String),
     Full,
     HandingOver,
 }
@@ -516,6 +519,8 @@ impl Artifacts {
                 None => return Err(e),
             },
         };
+        // Nothing written before the batch is admitted, quotas included.
+        txn.defer();
         // Sampled once the directory lock is held; a clock gone back cannot disorder the
         // history, which counts such a time as its newest tree's.
         let now = vk_peer::now_secs();
@@ -529,6 +534,25 @@ impl Artifacts {
             }));
         }
         let record = current.map(|(_, r)| r);
+        // Keep the space charged throughout the batch. If it expires before renewal,
+        // another pipeline could otherwise claim the freed capacity.
+        let hold = match (&pipeline, policy) {
+            (Some(p), None) => {
+                let staging = Staging {
+                    gitlab: p.gitlab.clone(),
+                    project_id: p.project_id,
+                    pipeline: p.pipeline,
+                };
+                let was = record
+                    .as_ref()
+                    .map_or(Usage::default(), |r| r.totals.into());
+                match self.hold(&staging, Usage::default(), was, now)? {
+                    Ok(h) => Some(h),
+                    Err(over) => return Ok(Err(Refused::Quota(over))),
+                }
+            }
+            _ => None,
+        };
 
         // Each source resolved once, against one reading of the space. A maintenance key
         // puts nothing, so only a job's batch has sources.
@@ -727,27 +751,101 @@ impl Artifacts {
         let tree = built.root().digest.clone();
         let ref_owner = work.ref_owner.clone();
         drop(work);
-        // What the tree it replaces holds that it does not, which the history keeps.
-        let released = match &before {
-            Some(old) if policy.is_some() => self.released(old, built.root(), &[])?,
-            _ => objects::Released::new(),
+        let after = Usage::from(built.totals());
+        let released = match (policy, top) {
+            (Some(policy), Some(top)) => {
+                // Charge history for content the new tree drops, overall and per subquota.
+                let (quota, subs) = policy.quotas(top);
+                let paths: Vec<Vec<String>> = subs.iter().map(|(p, _)| p.clone()).collect();
+                let released = match &before {
+                    Some(old) => self.released(old, built.root(), &paths)?,
+                    None => objects::Released::new(),
+                };
+                if !maintenance {
+                    let held = match &record {
+                        Some(r) => objects::history_held_exact(
+                            &r.history,
+                            |s| objects::parse_history(&self.object(s)?),
+                            now,
+                        )?,
+                        None => objects::Released::new(),
+                    };
+                    let of = |r: &objects::Released, path: &str| {
+                        r.get(path).copied().unwrap_or_default()
+                    };
+                    let was = record
+                        .as_ref()
+                        .map_or(Usage::default(), |r| r.totals.into());
+                    let before_all = plus(was, of(&held, ""));
+                    let after_all = plus(plus(after, of(&held, "")), of(&released, ""));
+                    if let Some(over) = quota.passed(before_all, after_all) {
+                        let scope = format!("{}:{top}", policy.name);
+                        return Ok(Err(Refused::Quota(exceeded(&scope, &over))));
+                    }
+                    for (names, quota) in &subs {
+                        let path = names.join("/");
+                        let at = |tree: Option<&ObjectRef>| -> Result<Usage> {
+                            Ok(match tree {
+                                Some(t) => self
+                                    .entry_at(t, names)?
+                                    .map_or(Usage::default(), |e| e.totals().into()),
+                                None => Usage::default(),
+                            })
+                        };
+                        let before_sub = plus(at(before.as_ref())?, of(&held, &path));
+                        let after_sub = plus(
+                            plus(at(Some(built.root()))?, of(&held, &path)),
+                            of(&released, &path),
+                        );
+                        if let Some(over) = quota.passed(before_sub, after_sub) {
+                            let scope = format!("{}:{top}/{path}", policy.name);
+                            return Ok(Err(Refused::Quota(exceeded(&scope, &over))));
+                        }
+                    }
+                }
+                released
+            }
+            _ => {
+                // A space: what it grows by, on top of what it held, counted from the start.
+                let was = record
+                    .as_ref()
+                    .map_or(Usage::default(), |r| r.totals.into());
+                let grow = Usage {
+                    bytes: after.bytes.saturating_sub(was.bytes),
+                    entries: after.entries.saturating_sub(was.entries),
+                };
+                let held = hold.as_ref().context("a space's hold")?;
+                if let Err(over) = self.hold_more(held, grow, now)? {
+                    return Ok(Err(Refused::Quota(over)));
+                }
+                objects::Released::new()
+            }
         };
         let committed = match policy {
-            Some(_) => txn.commit_owned(
+            Some(_) => txn.commit_locked(
                 &built,
                 Retention::Keep,
                 (None, ref_owner),
                 Some(released),
                 now,
             ),
-            None => txn.commit(
+            None => txn.commit_locked(
                 &built,
                 Retention::Expires(now.saturating_add(SPACE_TTL)),
-                pipeline,
-                false,
+                (pipeline, None),
+                None,
                 now,
             ),
         };
+        // Settle under the directory lock to preserve commit order. A failed commit may
+        // have taken effect, so recount the project on failure.
+        if let Some(hold) = hold {
+            match &committed {
+                Ok(_) => hold.space(after, now.saturating_add(SPACE_TTL)),
+                Err(_) => hold.recount(),
+            }
+        }
+        drop(txn);
         match committed {
             Ok(record) => Ok(Ok(Done {
                 record: Some(record),
@@ -759,9 +857,10 @@ impl Artifacts {
         }
     }
 
-    /// The file `digest` as an entry's content, if the writer's pipeline completed it (its
-    /// record at `completed`) and the store still holds it; each of its chunks the pipeline's
-    /// staging area at `staging` lacks goes onto `missing`. A file object the registry built
+    /// The file `digest` as entry content if the store still holds it and the pipeline's
+    /// marker in `completed` is current. Markers expire [`super::quota::STAGED_FOR`]
+    /// after the hour they were created or renewed. Add chunks absent from `staging`
+    /// or with expired markers to `missing`. A file object the registry built
     /// that does not read is an error, not an absent file.
     fn completed_file(
         &self,
@@ -772,7 +871,9 @@ impl Artifacts {
         let Some(hex) = digest_hex(digest) else {
             return Ok(None);
         };
-        if !self.store.repo_has_blob(completed, hex) {
+        // An expired completion must be repeated and charged again.
+        let now = vk_peer::now_secs();
+        if self.marked(completed, hex, now) != Some(true) {
             return Ok(None);
         }
         let Some(bytes) = self.store.read_blob_capped(hex, objects::MAX_OBJECT)? else {
@@ -797,8 +898,9 @@ impl Artifacts {
             anyhow::bail!("the file {digest} does not add up to its size");
         }
         for c in chunks {
-            let held = digest_hex(&c.digest)
-                .is_some_and(|h| self.store.repo_has_blob(staging, h) && self.store.has_blob(h));
+            let held = digest_hex(&c.digest).is_some_and(|h| {
+                self.marked(staging, h, now) == Some(true) && self.store.has_blob(h)
+            });
             if !held {
                 missing.insert(c.digest);
             }
@@ -1494,13 +1596,23 @@ mod tests {
     }
 
     fn open_capped(tag: &str, cap: u64) -> Artifacts {
+        open_spec(tag, |s| s.cap = cap)
+    }
+
+    fn open_spec(tag: &str, f: impl FnOnce(&mut ArtifactsSpec)) -> Artifacts {
         let dir = crate::testtmp::root().join(format!("artifact-batch-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         crate::Store::new(dir.join("image")).unwrap();
+        let mut spec = spec_at(&dir);
+        f(&mut spec);
+        Artifacts::open(&spec, &dir.join("image")).unwrap()
+    }
+
+    fn spec_at(dir: &std::path::Path) -> ArtifactsSpec {
         let globs = |l: &[&str]| l.iter().map(|g| PathGlob::parse(g).unwrap()).collect();
-        let spec = ArtifactsSpec {
+        ArtifactsSpec {
             root: dir.join("artifacts"),
-            cap,
+            cap: 1 << 40,
             publish: vec![PublishRoot {
                 name: "release".into(),
                 mutable: globs(&[
@@ -1508,14 +1620,15 @@ mod tests {
                     "repo/pool/**",
                     "repo/dists/**",
                     "scratch/*",
+                    "qa/scratch/*",
                 ]),
                 ordered: globs(&["**/latest*", "repo/dists/**"]),
                 create_once: globs(&["delivery/*"]),
                 atomic: globs(&["repo"]),
+                ..Default::default()
             }],
             ..Default::default()
-        };
-        Artifacts::open(&spec, &dir.join("image")).unwrap()
+        }
     }
 
     fn job(pipeline: u64, git_ref: &str, protected: bool) -> CiClaims {
@@ -2832,5 +2945,664 @@ mod tests {
         let released = a.released(before_removal, &r.current, &paths).unwrap();
         assert_eq!(released["d/y"], usage(7, 1));
         assert_eq!(released.get("a").copied().unwrap_or_default(), usage(0, 0));
+    }
+
+    fn quota(bytes: Option<u64>, entries: Option<u64>) -> super::super::quota::Quota {
+        super::super::quota::Quota { bytes, entries }
+    }
+
+    fn quotas(root: &mut ArtifactsSpec) {
+        root.publish[0].quota = BTreeMap::from([
+            ("qa".to_string(), quota(Some(40), None)),
+            ("qa/scratch".to_string(), quota(Some(15), None)),
+            ("docs".to_string(), quota(None, Some(3))),
+            ("*".to_string(), quota(Some(15), None)),
+        ]);
+    }
+
+    fn over(r: std::result::Result<Done, Refused>, which: &str) {
+        match r {
+            Err(Refused::Quota(why)) => assert!(why.starts_with(which), "{why}"),
+            other => panic!("{which}: {other:?}"),
+        }
+    }
+
+    /// A top directory's quota counts its current tree and what its history holds; a
+    /// subquota caps its path alone, history included, inside it; `*` gives each other top
+    /// directory a quota of its own; a change that does not grow passes even over a quota.
+    #[test]
+    fn a_top_directory_s_quota_counts_its_history_and_subquotas() {
+        let a = open_spec("quota-top", quotas);
+        let ci = job(1, "main", false);
+        let grants = ["qa", "iso", "repo", "docs"].map(|t| grant(&format!("release:{t}/")));
+        let ten = |n: u8| upload(&a, &ci, &[n; 10]);
+        let qa = top("qa");
+        run(&a, &qa, "", &ci, &grants, &[add("scratch/a", &ten(1))]).unwrap();
+        // The replaced file stays in the history, which the subquota counts.
+        over(
+            run(&a, &qa, "", &ci, &grants, &[replace("scratch/a", &ten(2))]),
+            "quota exceeded for release:qa/scratch:",
+        );
+        for (name, n) in [("other/b", 3), ("other/c", 4), ("other/d", 5)] {
+            run(&a, &qa, "", &ci, &grants, &[add(name, &ten(n))]).unwrap();
+        }
+        over(
+            run(
+                &a,
+                &qa,
+                "",
+                &ci,
+                &grants,
+                &[add("other/e", &upload(&a, &ci, b"x"))],
+            ),
+            "quota exceeded for release:qa:",
+        );
+        // Removing passes; what it removed stays in the history, which the quota counts.
+        run(&a, &qa, "", &ci, &grants, &[remove("other/d")]).unwrap();
+        over(
+            run(
+                &a,
+                &qa,
+                "",
+                &ci,
+                &grants,
+                &[add("other/e", &upload(&a, &ci, b"x"))],
+            ),
+            "quota exceeded for release:qa:",
+        );
+        // Every other top directory has a quota of its own: one full blocks none other.
+        let iso = top("iso");
+        run(&a, &iso, "", &ci, &grants, &[add("main/x", &ten(6))]).unwrap();
+        over(
+            run(&a, &iso, "", &ci, &grants, &[add("main/y", &ten(7))]),
+            "quota exceeded for release:iso:",
+        );
+        run(
+            &a,
+            &top("repo"),
+            "",
+            &ci,
+            &grants,
+            &[add("pool/x", &ten(8))],
+        )
+        .unwrap();
+        // Entries count too: a directory and each file and link in it.
+        let docs = top("docs");
+        run(
+            &a,
+            &docs,
+            "",
+            &ci,
+            &grants,
+            &[add("v1/a", &ten(9)), link("v1/b", "a")],
+        )
+        .unwrap();
+        over(
+            run(&a, &docs, "", &ci, &grants, &[add("v1/c", &ten(9))]),
+            "quota exceeded for release:docs: 4 entries, limit 3",
+        );
+        // A maintenance key's removals pass every quota.
+        a.apply(&qa, "", &[remove("other")], &Writer::Maintenance, None)
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Batches on two top directories, each from two pipelines at once, never spend more
+    /// than each one's quota between them.
+    #[test]
+    fn concurrent_batches_cannot_overspend() {
+        let a = open_spec("quota-concurrent", quotas);
+        let grants = [grant("release:iso/"), grant("release:repo/")];
+        std::thread::scope(|s| {
+            for (pipeline, dir) in [(1, "iso"), (2, "iso"), (3, "repo"), (4, "repo")] {
+                let (a, grants) = (&a, &grants);
+                s.spawn(move || {
+                    let ci = job(pipeline, "main", false);
+                    let files: Vec<String> = (0..8u8)
+                        .map(|n| upload(a, &ci, &[pipeline as u8 * 16 + n; 5]))
+                        .collect();
+                    let dir = top(dir);
+                    for (n, f) in files.iter().enumerate() {
+                        match run(
+                            a,
+                            &dir,
+                            "",
+                            &ci,
+                            grants,
+                            &[add(&format!("{pipeline}-{n}"), f)],
+                        ) {
+                            Ok(_) | Err(Refused::Quota(_)) => {}
+                            Err(e) => panic!("{e:?}"),
+                        }
+                    }
+                });
+            }
+        });
+        for dir in ["iso", "repo"] {
+            let (_, r) = a.current(&top(dir)).unwrap().unwrap();
+            assert_eq!(r.totals.size, 15, "{dir}");
+        }
+    }
+
+    /// A pipeline's quota counts what it staged, what it completed and its space; its
+    /// project's, every live pipeline of it. Staged chunks and completed files count from the
+    /// store again once it is opened again.
+    #[test]
+    fn pipelines_and_projects_have_quotas() {
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: quota(Some(70), None),
+            project: quota(Some(100), None),
+        };
+        let a = open_spec("quota-pipeline", |s| s.quota = quotas);
+        let stage = |a: &Artifacts, project_id: u64, pipeline: u64, bytes: &[u8]| {
+            let staging = Staging {
+                gitlab: GITLAB.into(),
+                project_id,
+                pipeline,
+            };
+            let d = format!("sha256:{}", crate::sha256_hex_raw(bytes));
+            a.put_chunk(&staging, &d, bytes).unwrap()
+        };
+        let quota_refusal =
+            |r: std::result::Result<(), super::super::files::Refused>, which| match r {
+                Err(super::super::files::Refused::Quota(why)) => {
+                    assert!(why.starts_with(which), "{why}");
+                }
+                other => panic!("{which}: {other:?}"),
+            };
+        // 30 bytes staged for a file and completed, and 10 more staged: the pipeline's 70.
+        let ci = job(1, "main", false);
+        let f = upload(&a, &ci, &(0..30).collect::<Vec<u8>>());
+        stage(&a, 7, 1, &[100; 10]).unwrap();
+        // Staged again, a chunk counts once.
+        stage(&a, 7, 1, &[100; 10]).unwrap();
+        quota_refusal(
+            stage(&a, 7, 1, b"y"),
+            "quota exceeded for the pipeline: 71 bytes, limit 70",
+        );
+        let space = Directory::Space {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 1,
+        };
+        over(
+            run(&a, &space, "", &ci, &[], &[add("f", &f)]),
+            "quota exceeded for the pipeline: 100 bytes",
+        );
+        // Another pipeline of the project: the project's 100 between them.
+        stage(&a, 7, 2, &[101; 25]).unwrap();
+        quota_refusal(
+            stage(&a, 7, 2, &[102; 10]),
+            "quota exceeded for the project: 105 bytes, limit 100",
+        );
+        // Another project counts apart; its space counts what each batch grows it by.
+        let other = CiClaims {
+            project_id: 8,
+            ..job(3, "main", false)
+        };
+        let space = Directory::Space {
+            gitlab: GITLAB.into(),
+            project_id: 8,
+            pipeline: 3,
+        };
+        let (one, two) = (
+            upload(&a, &other, &(110..125).collect::<Vec<u8>>()),
+            upload(&a, &other, &(125..130).collect::<Vec<u8>>()),
+        );
+        run(&a, &space, "", &other, &[], &[add("one", &one)]).unwrap();
+        stage(&a, 8, 3, &[106; 11]).unwrap();
+        over(
+            run(&a, &space, "", &other, &[], &[add("two", &two)]),
+            "quota exceeded for the pipeline: 71 bytes",
+        );
+        // A batch that shrinks the space passes, and frees what it shrank by.
+        run(&a, &space, "", &other, &[], &[remove("one")]).unwrap();
+        run(&a, &space, "", &other, &[], &[add("two", &two)]).unwrap();
+        // Counted again from the store, staged chunks and completed files still count.
+        let dir = a.root().parent().unwrap().to_path_buf();
+        drop(a);
+        let mut spec = spec_at(&dir);
+        spec.quota = quotas;
+        let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
+        quota_refusal(
+            stage(&a, 7, 2, &[102; 10]),
+            "quota exceeded for the project: 105 bytes",
+        );
+        stage(&a, 7, 2, &[102; 5]).unwrap();
+        quota_refusal(
+            stage(&a, 8, 3, &[107; 15]),
+            "quota exceeded for the pipeline: 71 bytes",
+        );
+    }
+
+    /// Completing a file holds its length, every chunk as often as it occurs, before it is
+    /// read, and charges it once: a completion refused or failed charges nothing, and one made
+    /// again while it counts nothing more.
+    #[test]
+    fn completing_a_file_is_charged_to_its_pipeline() {
+        use super::super::files::Refused as FileRefused;
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: quota(Some(45), None),
+            project: Default::default(),
+        };
+        let a = open_spec("quota-complete", |s| s.quota = quotas);
+        let staging = Staging {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 1,
+        };
+        let stage = |bytes: &[u8]| {
+            let d = format!("sha256:{}", crate::sha256_hex_raw(bytes));
+            a.put_chunk(&staging, &d, bytes).unwrap().unwrap();
+            d
+        };
+        let complete = |digests: &[String]| a.complete_file(&staging, digests).unwrap();
+        // 10 and 5 bytes staged, the first completed as a file of 20: 35 of 45.
+        let (c, e) = (stage(&[1; 10]), stage(&[2; 5]));
+        let twice = [c.clone(), c.clone()];
+        complete(&twice).unwrap();
+        // Completed again: nothing more.
+        complete(&twice).unwrap();
+        // A file of 3 × 10 would be 65 of 45, a refusal that charges nothing.
+        match complete(&[c.clone(), c.clone(), c.clone()]) {
+            Err(FileRefused::Quota(why)) => {
+                assert!(
+                    why.starts_with("quota exceeded for the pipeline: 65 bytes, limit 45"),
+                    "{why}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Missing a chunk, it charges nothing either.
+        let gone = format!("sha256:{}", crate::sha256_hex_raw(b"never staged"));
+        assert!(matches!(
+            complete(&[c.clone(), gone]),
+            Err(FileRefused::Missing(_))
+        ));
+        // Two completions at once, of two files of 10: the 10 left fit one only, whichever
+        // comes first. Two of one file would both pass once the first had landed, the second
+        // being a completion made again.
+        let files = [vec![c.clone()], vec![e.clone(), e.clone()]];
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for file in &files {
+                let done = &done;
+                s.spawn(|| match a.complete_file(&staging, file).unwrap() {
+                    Ok(_) => {
+                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(FileRefused::Quota(_)) => {}
+                    Err(e) => panic!("{e:?}"),
+                });
+            }
+        });
+        assert_eq!(done.into_inner(), 1);
+    }
+
+    /// A chunk, or a completed file, counts for [`super::super::quota::STAGED_FOR`] after the
+    /// hour it was staged in, and serves its pipeline as long: older, a probe reports it
+    /// missing, and staging it again counts it anew, in this registry and one opening the
+    /// store afresh.
+    #[test]
+    fn a_staged_chunk_counts_and_serves_for_a_day() {
+        use super::super::quota::STAGED_FOR;
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: quota(Some(20), None),
+            project: Default::default(),
+        };
+        let a = open_spec("quota-staged-for", |s| s.quota = quotas);
+        let staging = Staging {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 1,
+        };
+        let bytes = [3u8; 10];
+        let d = format!("sha256:{}", crate::sha256_hex_raw(&bytes));
+        a.put_chunk(&staging, &d, &bytes).unwrap().unwrap();
+        let marker = a
+            .store
+            .repo_blob_path(&staging.repository().unwrap(), digest_hex(&d).unwrap());
+        let age = |secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        // Within the day and the hour it ends in, it still counts and serves.
+        age(STAGED_FOR);
+        assert_eq!(
+            a.staged(&staging, std::slice::from_ref(&d)).unwrap(),
+            [true]
+        );
+        let dir = a.root().parent().unwrap().to_path_buf();
+        let reopen = || {
+            let mut spec = spec_at(&dir);
+            spec.quota = quotas;
+            Artifacts::open(&spec, &dir.join("image")).unwrap()
+        };
+        let probe = |a: &Artifacts, grow| {
+            a.hold(
+                &staging,
+                Usage {
+                    bytes: grow,
+                    entries: 0,
+                },
+                Usage::default(),
+                vk_peer::now_secs(),
+            )
+            .unwrap()
+            .is_ok()
+        };
+        assert!(!probe(&reopen(), 11));
+        // Past it, it neither counts nor serves.
+        age(STAGED_FOR + 3600);
+        assert_eq!(
+            a.staged(&staging, std::slice::from_ref(&d)).unwrap(),
+            [false]
+        );
+        let fresh = reopen();
+        assert!(probe(&fresh, 20));
+        // Staged again, it counts anew, here and once the store is read again.
+        fresh.put_chunk(&staging, &d, &bytes).unwrap().unwrap();
+        assert!(!probe(&fresh, 11));
+        assert_eq!(
+            fresh.staged(&staging, std::slice::from_ref(&d)).unwrap(),
+            [true]
+        );
+        assert!(!probe(&reopen(), 11));
+    }
+
+    /// A hold counts for as long as its writer is under way, however long, and its writer
+    /// settles what it did; dropped, it counts no more.
+    #[test]
+    fn a_hold_lasts_as_long_as_its_writer() {
+        use super::super::quota::STAGED_FOR;
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: quota(Some(10), None),
+            project: Default::default(),
+        };
+        let a = open_spec("quota-hold", |s| s.quota = quotas);
+        let staging = Staging {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 1,
+        };
+        let grow = |bytes| Usage { bytes, entries: 0 };
+        let none = Usage::default();
+        let now = vk_peer::now_secs();
+        let week = 7 * 86_400;
+        let h = a.hold(&staging, grow(10), none, now).unwrap().unwrap();
+        assert!(
+            a.hold(&staging, grow(1), none, now + week)
+                .unwrap()
+                .is_err()
+        );
+        // Settled late, it counts as staged then, for a day.
+        h.recent(10, now + week);
+        assert!(
+            a.hold(&staging, grow(1), none, now + week + 1)
+                .unwrap()
+                .is_err()
+        );
+        drop(
+            a.hold(&staging, grow(10), none, now + week + STAGED_FOR + 3600)
+                .unwrap()
+                .unwrap(),
+        );
+        // Dropped, a hold counts no more.
+        drop(a.hold(&staging, grow(10), none, now).unwrap().unwrap());
+        drop(a.hold(&staging, grow(10), none, now).unwrap().unwrap());
+    }
+
+    /// A space batch keeps what the space held counted while it is under way, though the
+    /// space expire, or be read again as expired, meanwhile: no other pipeline takes that
+    /// headroom before the batch renews the space or gives up.
+    #[test]
+    fn a_space_expiring_under_a_batch_stays_counted() {
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: Default::default(),
+            project: quota(Some(100), None),
+        };
+        let a = open_spec("quota-space-expiry", |s| s.quota = quotas);
+        let staging = |pipeline| Staging {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline,
+        };
+        let grow = |bytes| Usage { bytes, entries: 0 };
+        let none = Usage::default();
+        let now = vk_peer::now_secs();
+        // Pipeline 1's space holds 100 until now + 10.
+        a.hold(&staging(1), none, none, now)
+            .unwrap()
+            .unwrap()
+            .space(grow(100), now + 10);
+        // A batch rewriting it, size for size, begins before it expires...
+        let batch = a
+            .hold(&staging(1), none, grow(100), now + 5)
+            .unwrap()
+            .unwrap();
+        // ...and is under way when it expires, and when a gc has the counts read again.
+        assert!(
+            a.hold(&staging(2), grow(1), none, now + 20)
+                .unwrap()
+                .is_err()
+        );
+        super::super::stamp_gc(a.root());
+        assert!(
+            a.hold(&staging(2), grow(1), none, now + 20)
+                .unwrap()
+                .is_err()
+        );
+        // Its writer gone, so is what it kept counted.
+        drop(batch);
+        drop(
+            a.hold(&staging(2), grow(100), none, now + 21)
+                .unwrap()
+                .unwrap(),
+        );
+    }
+
+    /// Pipelines of one project staging at once never pass the project's quota between them.
+    #[test]
+    fn concurrent_uploads_cannot_overspend_their_project() {
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: Default::default(),
+            project: quota(Some(60), None),
+        };
+        let a = open_spec("quota-uploads", |s| s.quota = quotas);
+        let taken = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for pipeline in 1..=4u8 {
+                let (a, taken) = (&a, &taken);
+                s.spawn(move || {
+                    let staging = Staging {
+                        gitlab: GITLAB.into(),
+                        project_id: 7,
+                        pipeline: pipeline.into(),
+                    };
+                    for n in 0..10u8 {
+                        let bytes = [pipeline * 16 + n; 5];
+                        let d = format!("sha256:{}", crate::sha256_hex_raw(&bytes));
+                        match a.put_chunk(&staging, &d, &bytes).unwrap() {
+                            Ok(()) => {
+                                taken.fetch_add(5, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(super::super::files::Refused::Quota(_)) => {}
+                            Err(e) => panic!("{e:?}"),
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(taken.into_inner(), 60);
+    }
+
+    /// Uploads of one pipeline and space batches of another, at once, never pass their
+    /// project's quota between them.
+    #[test]
+    fn uploads_and_space_batches_cannot_overspend_their_project() {
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: Default::default(),
+            project: quota(Some(150), None),
+        };
+        let a = open_spec("quota-race", |s| s.quota = quotas);
+        // 8 files of 5 bytes, staged and completed: 80 of 150.
+        let ci = job(1, "main", false);
+        let files: Vec<String> = (0..8u8).map(|n| upload(&a, &ci, &[n; 5])).collect();
+        let space = Directory::Space {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 1,
+        };
+        let added = std::sync::atomic::AtomicU64::new(0);
+        let staged = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for (n, f) in files.iter().enumerate() {
+                    match run(&a, &space, "", &ci, &[], &[add(&n.to_string(), f)]) {
+                        Ok(_) => {
+                            added.fetch_add(5, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(Refused::Quota(_)) => {}
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
+            });
+            s.spawn(|| {
+                let staging = Staging {
+                    gitlab: GITLAB.into(),
+                    project_id: 7,
+                    pipeline: 2,
+                };
+                for n in 0..10u8 {
+                    let bytes = [100 + n; 5];
+                    let d = format!("sha256:{}", crate::sha256_hex_raw(&bytes));
+                    match a.put_chunk(&staging, &d, &bytes).unwrap() {
+                        Ok(()) => {
+                            staged.fetch_add(5, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(super::super::files::Refused::Quota(_)) => {}
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
+            });
+        });
+        let added = added.into_inner();
+        assert_eq!(80 + added + staged.into_inner(), 150);
+        let (_, r) = a.current(&space).unwrap().unwrap();
+        assert_eq!(r.totals.size, added);
+    }
+
+    /// A chunk several uploads stage at once is charged once; holds outlive a gc, which makes
+    /// the counts be read again.
+    #[test]
+    fn a_chunk_is_charged_once_and_holds_outlive_a_gc() {
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: quota(Some(25), None),
+            project: Default::default(),
+        };
+        let a = open_spec("quota-once", |s| s.quota = quotas);
+        let staging = Staging {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 1,
+        };
+        let put = |bytes: &[u8]| {
+            let d = format!("sha256:{}", crate::sha256_hex_raw(bytes));
+            a.put_chunk(&staging, &d, bytes).unwrap()
+        };
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| match put(&[1; 10]) {
+                    Ok(()) | Err(super::super::files::Refused::Quota(_)) => {}
+                    Err(e) => panic!("{e:?}"),
+                });
+            }
+        });
+        // Charged twice, 15 more would pass the 25.
+        put(&[2; 15]).unwrap();
+        // A hold under way still counts once a gc made the counts be read again.
+        let a2 = open_spec("quota-gc", |s| s.quota = quotas);
+        let now = vk_peer::now_secs();
+        let grow = |bytes| Usage { bytes, entries: 0 };
+        let held = a2
+            .hold(&staging, grow(25), Usage::default(), now)
+            .unwrap()
+            .unwrap();
+        super::super::stamp_gc(a2.root());
+        assert!(
+            a2.hold(&staging, grow(1), Usage::default(), now)
+                .unwrap()
+                .is_err()
+        );
+        drop(held);
+        a2.hold(&staging, grow(25), Usage::default(), now)
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A space batch cut short anywhere, landed or not, leaves its pipeline counted as the
+    /// store holds it.
+    #[test]
+    fn a_space_batch_cut_short_is_counted_as_it_landed() {
+        use super::super::durable::log;
+        let quotas = super::super::quota::PipelineQuotas {
+            pipeline: quota(Some(100), None),
+            project: Default::default(),
+        };
+        let ci = job(1, "main", false);
+        let space = Directory::Space {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 1,
+        };
+        let staging = Staging {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 1,
+        };
+        let grow = |bytes| Usage { bytes, entries: 0 };
+        let mut n = 1;
+        loop {
+            let a = open_spec("quota-cut", |s| s.quota = quotas);
+            let f = upload(&a, &ci, &(0..10).collect::<Vec<u8>>());
+            log::start();
+            log::crash_after(n);
+            let r = a.apply(
+                &space,
+                "",
+                &[add("f", &f)],
+                &Writer::Job {
+                    ci: &ci,
+                    grants: &[],
+                },
+                None,
+            );
+            let events = log::take().len();
+            let landed = a.current(&space).unwrap().map_or(0, |(_, r)| r.totals.size);
+            // 10 staged and completed, and what the space holds.
+            let used = 20 + landed;
+            let now = vk_peer::now_secs();
+            assert!(
+                a.hold(&staging, grow(100 - used), Usage::default(), now)
+                    .unwrap()
+                    .is_ok(),
+                "{n}"
+            );
+            assert!(
+                a.hold(&staging, grow(101 - used), Usage::default(), now)
+                    .unwrap()
+                    .is_err(),
+                "{n}"
+            );
+            if r.is_ok() && events < n {
+                break;
+            }
+            n += 1;
+        }
+        assert!(n > 3, "{n}");
     }
 }

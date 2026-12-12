@@ -2,7 +2,11 @@
 //! change, which change only in pipeline order, which are created once, and which top
 //! directories take a batch whole or not at all.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, bail};
+
+use super::quota::Quota;
 
 /// A `/`-separated path pattern, matched against a path from the root, its top directory
 /// first. `**` matches zero or more names. Within a name, `*` matches zero or more characters.
@@ -100,6 +104,9 @@ pub struct PublishRoot {
     pub create_once: Vec<PathGlob>,
     /// Top directories where a stale batch changes nothing.
     pub atomic: Vec<PathGlob>,
+    /// Quotas by top directory, by path below one (a subquota, charged inside its top
+    /// directory's own), and `*` for each top directory none names.
+    pub quota: BTreeMap<String, Quota>,
 }
 
 impl PublishRoot {
@@ -115,7 +122,48 @@ impl PublishRoot {
         if let Some(g) = self.atomic.iter().find(|g| !g.is_one_name()) {
             bail!("atomic = {:?}: a top directory's name", g.as_str());
         }
+        for (path, quota) in &self.quota {
+            if quota.is_none() {
+                bail!("quota {path:?}: neither bytes nor entries");
+            }
+            if path == "*" {
+                continue;
+            }
+            let mut names = path.split('/');
+            let top = names.next().unwrap_or_default();
+            let below: Vec<&str> = names.collect();
+            if vk_hub_proto::token::publication_repository(&self.name, top).is_none()
+                || below
+                    .iter()
+                    .any(|n| !super::objects::valid_name(n) || n.contains('*'))
+                || below.len() >= super::objects::MAX_DEPTH as usize
+            {
+                bail!(
+                    "quota {path:?}: a top directory, a path below one of at most {} names, or *",
+                    super::objects::MAX_DEPTH
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// Top directory `top`'s quota, and its subquotas by their names below it.
+    pub fn quotas(&self, top: &str) -> (Quota, Vec<(Vec<String>, Quota)>) {
+        let own = self
+            .quota
+            .get(top)
+            .or_else(|| self.quota.get("*"))
+            .copied()
+            .unwrap_or_default();
+        let subs = self
+            .quota
+            .iter()
+            .filter_map(|(path, q)| {
+                let below = path.strip_prefix(top)?.strip_prefix('/')?;
+                Some((below.split('/').map(str::to_string).collect(), *q))
+            })
+            .collect();
+        (own, subs)
     }
 
     pub fn mutable(&self, names: &[impl AsRef<str>]) -> bool {

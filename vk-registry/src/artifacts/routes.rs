@@ -469,6 +469,7 @@ async fn batch(
             StatusCode::PRECONDITION_FAILED,
             &serde_json::json!({ "record": current }),
         ),
+        Err(BatchRefused::Quota(reason)) => Ok(refused(Refused::Quota(reason))),
         Err(BatchRefused::Full) => Ok(refused(Refused::Full)),
         Err(BatchRefused::HandingOver) => Ok(refused(Refused::HandingOver)),
     }
@@ -541,6 +542,11 @@ fn refused(r: Refused) -> Response<Body> {
         )),
         Refused::Missing(_) => error_response(StatusCode::CONFLICT, "MISSING", "chunks missing"),
         Refused::Revoked(_) => error_response(StatusCode::CONFLICT, "REVOKED", "revoked"),
+        Refused::Quota(reason) => error_response(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "QUOTA",
+            &format!("over {reason}"),
+        ),
     }
 }
 

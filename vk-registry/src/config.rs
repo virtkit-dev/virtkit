@@ -340,6 +340,56 @@ struct FilePublishRoot {
     create_once: Vec<String>,
     #[serde(default)]
     atomic: Vec<String>,
+    /// By top directory, a path below one, or `*` for each top directory none names.
+    #[serde(default)]
+    quota: std::collections::BTreeMap<String, FileQuota>,
+}
+
+/// A quota: a size such as `"2T"`, or `{ bytes = "2T", entries = 1000000 }`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FileQuota {
+    Bytes(FileSize),
+    Both(FileQuotaBoth),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileQuotaBoth {
+    bytes: Option<FileSize>,
+    entries: Option<u64>,
+}
+
+impl FileQuota {
+    fn quota(self, key: &str) -> Result<crate::artifacts::quota::Quota> {
+        let size = |s: FileSize| match s {
+            FileSize::Bytes(n) => Ok(n),
+            FileSize::Text(t) => crate::flat::parse_size(&t)
+                .with_context(|| format!("{key} = {t:?} is not a size such as \"2T\"")),
+        };
+        Ok(match self {
+            FileQuota::Bytes(s) => crate::artifacts::quota::Quota {
+                bytes: Some(size(s)?),
+                entries: None,
+            },
+            FileQuota::Both(FileQuotaBoth {
+                bytes: None,
+                entries: None,
+            }) => bail!("{key}: neither bytes nor entries"),
+            FileQuota::Both(b) => crate::artifacts::quota::Quota {
+                bytes: b.bytes.map(size).transpose()?,
+                entries: b.entries,
+            },
+        })
+    }
+}
+
+/// `[artifacts] quota`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileQuotas {
+    pipeline: Option<FileQuota>,
+    project: Option<FileQuota>,
 }
 
 impl FilePublishRoot {
@@ -358,6 +408,14 @@ impl FilePublishRoot {
             ordered: globs("ordered", self.ordered)?,
             create_once: globs("create_once", self.create_once)?,
             atomic: globs("atomic", self.atomic)?,
+            quota: self
+                .quota
+                .into_iter()
+                .map(|(path, q)| {
+                    let quota = q.quota(&format!("[[publish.root]] {name:?} quota {path:?}"))?;
+                    Ok((path, quota))
+                })
+                .collect::<Result<_>>()?,
             name: name.clone(),
         };
         root.check()
@@ -374,6 +432,7 @@ struct FileArtifacts {
     root: PathBuf,
     cap: FileSize,
     maintenance_keys: Option<PathBuf>,
+    quota: Option<FileQuotas>,
 }
 
 impl FileArtifacts {
@@ -399,6 +458,21 @@ impl FileArtifacts {
             cap,
             publish,
             maintenance_keys: self.maintenance_keys,
+            quota: match self.quota {
+                Some(q) => crate::artifacts::quota::PipelineQuotas {
+                    pipeline: q
+                        .pipeline
+                        .map(|q| q.quota("[artifacts] quota pipeline"))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    project: q
+                        .project
+                        .map(|q| q.quota("[artifacts] quota project"))
+                        .transpose()?
+                        .unwrap_or_default(),
+                },
+                None => Default::default(),
+            },
         })
     }
 }
@@ -758,6 +832,9 @@ impl ServerConfig {
         // Preserve the hash without `[artifacts]`. Omit the host-specific root.
         if let Some(a) = &self.artifacts {
             described.push_str(&format!(" artifacts.cap={}", a.cap));
+            if a.quota != Default::default() {
+                described.push_str(&format!(" artifacts.quota={:?}", a.quota));
+            }
             // Each root's policies as written, roots in name order.
             let mut roots: Vec<String> = a
                 .publish
@@ -766,14 +843,19 @@ impl ServerConfig {
                     let globs = |g: &[crate::artifacts::policy::PathGlob]| {
                         g.iter().map(|g| g.as_str().to_string()).collect::<Vec<_>>()
                     };
-                    format!(
+                    let mut root = format!(
                         "{:?} mutable={:?} ordered={:?} create_once={:?} atomic={:?}",
                         r.name,
                         globs(&r.mutable),
                         globs(&r.ordered),
                         globs(&r.create_once),
                         globs(&r.atomic)
-                    )
+                    );
+                    // Only when set, so a root without quotas keeps the hash it had.
+                    if !r.quota.is_empty() {
+                        root.push_str(&format!(" quota={:?}", r.quota));
+                    }
+                    root
                 })
                 .collect();
             if !roots.is_empty() {
@@ -2355,7 +2437,8 @@ mod tests {
     }
 
     /// `[[publish.root]]` names a root and its policies, needs `[artifacts]`, and refuses a
-    /// root named twice, a malformed pattern and an atomic path below a top directory.
+    /// root named twice, a malformed pattern, an atomic path below a top directory and a
+    /// malformed quota; quotas are sizes, entries or both.
     #[test]
     fn publication_roots_load_with_their_policies() {
         let dir = crate::testtmp::root().join("config-publish");
@@ -2372,12 +2455,47 @@ mod tests {
             ServerConfig::load(&p, None, None)
         };
         let cfg = load(
-            "[[publish.root]]\nname = \"release\"\nmutable = [\"iso/*/latest*\"]\n\
+            "quota = { pipeline = \"50G\", project = { bytes = 1024, entries = 10 } }\n\
+             [[publish.root]]\nname = \"release\"\nmutable = [\"iso/*/latest*\"]\n\
              ordered = [\"**/latest*\"]\ncreate_once = [\"delivery/*\"]\natomic = [\"repo\"]\n\
+             quota = { qa = \"1T\", \"qa/scratch\" = { entries = 5 }, \"*\" = 300 }\n\
              [[publish.root]]\nname = \"docs\"\n",
         )
         .unwrap();
-        let roots = cfg.artifacts.unwrap().publish;
+        let spec = cfg.artifacts.unwrap();
+        use crate::artifacts::quota::Quota;
+        assert_eq!(
+            spec.quota,
+            crate::artifacts::quota::PipelineQuotas {
+                pipeline: Quota {
+                    bytes: Some(50 << 30),
+                    entries: None
+                },
+                project: Quota {
+                    bytes: Some(1024),
+                    entries: Some(10)
+                },
+            }
+        );
+        let roots = spec.publish;
+        assert_eq!(
+            roots[0].quotas("qa"),
+            (
+                Quota {
+                    bytes: Some(1 << 40),
+                    entries: None
+                },
+                vec![(
+                    vec!["scratch".to_string()],
+                    Quota {
+                        bytes: None,
+                        entries: Some(5)
+                    }
+                )]
+            )
+        );
+        assert_eq!(roots[0].quotas("iso").0.bytes, Some(300));
+        assert!(roots[1].quotas("iso").0.is_none());
         assert_eq!(roots.len(), 2);
         let release = &roots[0];
         assert_eq!(release.name, "release");
@@ -2392,6 +2510,15 @@ mod tests {
             "[[publish.root]]\nname = \"a\"\nmutable = [\"x//y\"]\n",
             "[[publish.root]]\nname = \"a\"\natomic = [\"repo/pool\"]\n",
             "[[publish.root]]\nname = \"a\"\nquota = 1\n",
+            "[[publish.root]]\nname = \"a\"\nquota = { \"a/*\" = 1 }\n",
+            "[[publish.root]]\nname = \"a\"\nquota = { a = \"lots\" }\n",
+            "[[publish.root]]\nname = \"a\"\nquota = { a = { files = 1 } }\n",
+            "quota = { pipelines = 1 }\n",
+            "quota = { pipeline = {} }\n",
+            "[[publish.root]]\nname = \"a\"\nquota = { a = {} }\n",
+            "[[publish.root]]\nname = \"a\"\nquota = { tags = 1 }\n",
+            "[[publish.root]]\nname = \"a\"\nquota = { \"a b\" = 1 }\n",
+            "[[publish.root]]\nname = \"a\"\nquota = { \"a/\" = 1 }\n",
         ] {
             assert!(load(bad).is_err(), "{bad}");
         }
@@ -2496,21 +2623,35 @@ mod tests {
                 .collect(),
             ..PublishRoot::default()
         };
-        let with = |publish: Vec<PublishRoot>| {
+        let with_quota = |publish: Vec<PublishRoot>, quota| {
             let mut cfg = ServerConfig::local("127.0.0.1:5000".parse().unwrap(), "/s".into());
             cfg.artifacts = Some(crate::artifacts::ArtifactsSpec {
                 root: "/a".into(),
                 cap: 1 << 40,
                 publish,
+                quota,
                 ..Default::default()
             });
             cfg.hub_facts().config_hash
         };
+        let with = |publish| with_quota(publish, Default::default());
         let none = with(Vec::new());
         let two = with(vec![root("a", &["x/*"]), root("b", &[])]);
         assert_ne!(two, none);
         assert_eq!(with(vec![root("b", &[]), root("a", &["x/*"])]), two);
         assert_ne!(with(vec![root("a", &["x/**"]), root("b", &[])]), two);
+        let q = crate::artifacts::quota::Quota {
+            bytes: Some(1),
+            entries: None,
+        };
+        let mut quoted = root("a", &["x/*"]);
+        quoted.quota.insert("x".into(), q);
+        assert_ne!(with(vec![quoted, root("b", &[])]), two);
+        let pipeline = crate::artifacts::quota::PipelineQuotas {
+            pipeline: q,
+            ..Default::default()
+        };
+        assert_ne!(with_quota(Vec::new(), pipeline), none);
         cfg.artifacts = None;
         assert_eq!(cfg.hub_facts().config_hash, "e3609a2059e9c15e");
     }

@@ -16,6 +16,7 @@ pub mod files;
 pub mod maintenance;
 pub mod objects;
 pub mod policy;
+pub mod quota;
 pub mod revoke;
 pub(crate) mod routes;
 
@@ -29,6 +30,8 @@ pub struct ArtifactsSpec {
     pub publish: Vec<policy::PublishRoot>,
     /// Without a key file the store accepts no maintenance keys.
     pub maintenance_keys: Option<PathBuf>,
+    /// `quota`: what each pipeline and each project may hold.
+    pub quota: quota::PipelineQuotas,
 }
 
 /// Why the store took no write.
@@ -57,6 +60,9 @@ impl WriteRefused {
         e.downcast_ref::<WriteRefused>().copied()
     }
 }
+
+/// Deferred objects keyed by hex digest, with each object's transaction count and bytes.
+type Pending = std::collections::HashMap<String, (usize, std::sync::Arc<[u8]>)>;
 
 /// The least granularity reservations round to; a filesystem allocating larger blocks sets
 /// its own.
@@ -97,6 +103,13 @@ pub struct Artifacts {
     maintenance: maintenance::MaintenanceKeys,
     /// The revocation list as last read, by its digest.
     revocations: Mutex<std::sync::Arc<revoke::Revocations>>,
+    /// The objects directory transactions under way deferred ([`dirs::Txn::defer`]), by
+    /// digest (hex): how many defer each, and its bytes.
+    pending: Mutex<Pending>,
+    /// Held while a staging or completion marker is renewed ([`Artifacts::mark`]).
+    renewing: Mutex<()>,
+    /// What pipelines and projects hold, against their quotas.
+    quota: quota::Tracker,
     /// Reserved and charged under one lock, so concurrent writes cannot pass the cap
     /// together. A blob is charged its allocation once it is on disk, while its writer still
     /// holds the store lock shared; the count runs under the exclusive lock, so it never sees
@@ -206,6 +219,9 @@ impl Artifacts {
             roots,
             maintenance,
             revocations: Mutex::default(),
+            pending: Mutex::default(),
+            renewing: Mutex::default(),
+            quota: quota::Tracker::new(spec.quota),
             usage: Mutex::new(Usage {
                 used: 0,
                 reserved: 0,
@@ -235,6 +251,9 @@ impl Artifacts {
             roots: std::collections::BTreeMap::new(),
             maintenance: maintenance::MaintenanceKeys::default(),
             revocations: Mutex::default(),
+            pending: Mutex::default(),
+            renewing: Mutex::default(),
+            quota: quota::Tracker::default(),
             usage: Mutex::new(Usage {
                 used: 0,
                 reserved: 0,
