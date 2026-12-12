@@ -18612,6 +18612,13 @@ async fn the_media_catalog_is_shown_to_all_and_added_from_by_operators() {
         "{}",
         page.body
     );
+    // Keep the form ready for registries that become eligible after the page loads.
+    assert!(
+        page.body.contains("<form id=\"catalog-add\""),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("reload"), "{}", page.body);
     let post = |cookie: String, body: String| {
         let origin = origin.clone();
         async move {
@@ -18690,6 +18697,24 @@ async fn the_media_catalog_is_shown_to_all_and_added_from_by_operators() {
         "{}",
         reply.body
     );
+    // Live updates replace the page's run controls out of band for operators and omit
+    // them for viewers.
+    assert!(
+        page.body.contains("<p id=\"catalog-run\"></p>"),
+        "{}",
+        page.body
+    );
+    let mut events = Events::open(addr, "/events/media-catalog", &operator).await;
+    let seen = events_until(&mut events, "virtio-win-0.1.208.iso").await;
+    assert!(
+        seen.last()
+            .unwrap()
+            .contains("<p id=\"catalog-run\" hx-swap-oob=\"true\"></p>"),
+        "{seen:?}"
+    );
+    let mut events = Events::open(addr, "/events/media-catalog", &viewer).await;
+    let seen = events_until(&mut events, "virtio-win-0.1.208.iso").await;
+    assert!(!seen.last().unwrap().contains("catalog-run"), "{seen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

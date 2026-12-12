@@ -59,6 +59,9 @@ const CATALOG_FORM: &str = "catalog-add";
 /// The cancel form's ID, which the run's Cancel button submits.
 const CANCEL_FORM: &str = "catalog-cancel";
 
+/// The ID of the catalog's run controls, which live updates replace out of band.
+const RUN_CONTROLS: &str = "catalog-run";
+
 /// The longest a field of a form may be but for sources and, sent with CRLF line breaks, texts.
 const MAX_TEXT: usize = crate::store::MAX_TEXT;
 
@@ -106,7 +109,7 @@ fn see_other(path: &str) -> Result<Response<Body>> {
 pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
     let hub = ui.hub.clone();
     let operator = auth.session.role >= Role::Operator;
-    let (media, choices, catalog) = blocking(move || {
+    let (media, choices, (catalog, controls)) = blocking(move || {
         let choices = if operator {
             Some(crate::media::choices(&hub)?)
         } else {
@@ -165,55 +168,115 @@ pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
         }
         h.raw("</tbody></table>");
     }
-    h.raw("</section><section><h2>Catalog</h2><p class=\"sub\">Windows Server evaluation ")
-        .raw("media and the virtio-win drivers vk installs them with, which the hub downloads ")
-        .raw("from their publishers and checks before adding them to a registry.</p>")
-        .raw("<div id=\"")
-        .raw(EVENT)
-        .raw("\" hx-ext=\"sse\" sse-connect=\"/events/")
-        .raw(EVENT)
-        .raw("\" sse-swap=\"")
-        .raw(EVENT)
-        .raw("\" sse-close=\"close\">")
-        .html(&catalog)
-        .raw("</div>");
-    if let Some((able, named)) = &choices {
-        // Present even with no registry able, for a run started before.
-        h.raw("<form id=\"")
-            .raw(CANCEL_FORM)
-            .raw("\" method=\"post\" action=\"")
-            .raw(CANCEL_PATH)
-            .raw("\">");
-        csrf_field(&mut h, auth);
-        h.raw("</form>");
-        catalog_form(&mut h, auth, able, named.as_deref());
-    }
     h.raw("</section>");
+    catalog_section(&mut h, auth, &catalog, &controls, choices.as_ref());
     if let Some((able, named)) = &choices {
         upload_form(&mut h, auth, able, named.as_deref());
     }
     Ok(super::page(super::fleet::layout("Media", PATH, auth, &h)))
 }
 
-/// Render the catalog for `/events/media-catalog` with the same controls as the Media page.
+/// Show the live catalog. Operators also get registry choices, forms and run controls.
+fn catalog_section(
+    h: &mut Html,
+    auth: &Auth,
+    catalog: &Html,
+    controls: &Controls,
+    choices: Option<&(crate::media::Registries, Option<String>)>,
+) {
+    h.raw("<section><h2>Catalog</h2><p class=\"sub\">Windows Server evaluation ")
+        .raw("media and the virtio-win drivers vk installs them with, which the hub downloads ")
+        .raw("from their publishers and checks before adding them to a registry.</p>");
+    if choices.is_some() {
+        // Put the disabled default button first so Enter can't add the first row's medium.
+        h.raw("<button form=\"")
+            .raw(CATALOG_FORM)
+            .raw("\" disabled hidden></button>");
+    }
+    h.raw("<div id=\"")
+        .raw(EVENT)
+        .raw("\" hx-ext=\"sse\" sse-connect=\"/events/")
+        .raw(EVENT)
+        .raw("\" sse-swap=\"")
+        .raw(EVENT)
+        .raw("\" sse-close=\"close\">")
+        .html(catalog)
+        .raw("</div>");
+    if choices.is_some() {
+        h.raw("<form id=\"")
+            .raw(CANCEL_FORM)
+            .raw("\" method=\"post\" action=\"")
+            .raw(CANCEL_PATH)
+            .raw("\">");
+        csrf_field(h, auth);
+        h.raw("</form>");
+        catalog_form(h, auth, controls);
+    }
+    h.raw("</section>");
+}
+
+/// Render the Media page's catalog for `/events/media-catalog`. With `steer`, include
+/// the run controls out of band.
 pub(super) fn live_render(
     hub: &std::sync::Arc<crate::server::Hub>,
     steer: bool,
 ) -> super::sse::Render {
     let hub = hub.clone();
-    std::sync::Arc::new(move || Ok(catalog_part(&hub, steer)?.into_string()))
+    std::sync::Arc::new(move || {
+        let (mut h, controls) = catalog_part(&hub, steer)?;
+        if steer {
+            run_controls(&mut h, &controls, true);
+        }
+        Ok(h.into_string())
+    })
 }
 
-/// Show availability by registry and the latest run. With `steer`, show Cancel until
-/// cancellation starts or the run ends. Row buttons submit the registry form and require
-/// `steer` and an eligible registry. A run disables them.
-fn catalog_part(hub: &crate::server::Hub, steer: bool) -> Result<Html> {
+/// What the catalog's run controls offer.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Controls {
+    /// The operator has at least one eligible registry.
+    add: bool,
+    /// A run is under way.
+    running: bool,
+    /// The run under way is being canceled.
+    canceling: bool,
+}
+
+/// Show Cancel during a run and neither button while canceling. When idle, show Add all
+/// missing if a registry can take media. With `oob`, mark the controls for an out-of-band swap.
+fn run_controls(h: &mut Html, c: &Controls, oob: bool) {
+    h.raw("<p id=\"").raw(RUN_CONTROLS).raw("\"");
+    if oob {
+        h.raw(" hx-swap-oob=\"true\"");
+    }
+    h.raw(">");
+    if c.running {
+        // While canceling, the run's status says so.
+        if !c.canceling {
+            h.raw("<button form=\"")
+                .raw(CANCEL_FORM)
+                .raw("\">Cancel</button>");
+        }
+    } else if c.add {
+        h.raw("<button class=\"primary\" form=\"")
+            .raw(CATALOG_FORM)
+            .raw("\" name=\"entry\" value=\"")
+            .raw(ALL_MISSING)
+            .raw("\">Add all missing</button>");
+    }
+    h.raw("</p>");
+}
+
+/// Render availability by registry and the latest run. Return the run controls separately.
+/// Row buttons submit the registry form and appear only with `steer` and an eligible
+/// registry. A run disables them.
+fn catalog_part(hub: &crate::server::Hub, steer: bool) -> Result<(Html, Controls)> {
     let media = hub.db.media()?;
-    let (able, _) = crate::media::choices(hub)?;
-    // The form exists only if a registry can accept media.
+    let (able, named) = crate::media::choices(hub)?;
     let add = steer && !able.is_empty();
     let catalog = hub.media_catalog.entries();
     // List eligible registries first, then others holding catalog media.
+    let able_count = able.len();
     let mut registries: Vec<(String, String)> = able;
     for m in &media {
         if !catalog.iter().any(|e| e.sha256 == m.sha256) {
@@ -230,25 +293,45 @@ fn catalog_part(hub: &crate::server::Hub, steer: bool) -> Result<Html> {
         }
     }
     let status = hub.media_catalog.status();
-    Ok(catalog_html(
-        catalog,
-        &media,
-        &registries,
-        status.as_ref(),
+    let running = status
+        .as_ref()
+        .is_some_and(crate::media_catalog::Status::running);
+    let controls = Controls {
         add,
-        steer,
-    ))
+        running,
+        canceling: running && status.as_ref().is_some_and(|s| s.canceled_by.is_some()),
+    };
+    let mut html = catalog_html(catalog, &media, &registries, status.as_ref(), add);
+    if steer {
+        registry_pick(&mut html, &registries[..able_count], named.as_deref());
+    }
+    Ok((html, controls))
 }
 
-/// `add` shows row buttons, disabled during a run. `cancel` shows Cancel while a run
-/// is active and cancellation has yet to start.
+/// Show the registry select or explain why none is available. Its ID hashes the eligible
+/// registries' IDs and hostnames so live updates preserve the choice until the list changes.
+fn registry_pick(h: &mut Html, able: &[(String, String)], named: Option<&str>) {
+    if able.is_empty() {
+        h.raw("<p class=\"sub\">No registry can take media now. Connect one, update it if ")
+            .raw("it is older than this hub, and bind its URL on the <a href=\"")
+            .raw(super::registries::PATH)
+            .raw("\">Storage</a> tab.</p>");
+        return;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut set = std::collections::hash_map::DefaultHasher::new();
+    able.hash(&mut set);
+    let id = format!("catalog-registry-{:016x}", set.finish());
+    registry_choice(h, able, named, Some(&id));
+}
+
+/// With `add`, rows have Add buttons.
 fn catalog_html(
     catalog: &[crate::media_catalog::Entry],
     media: &[Medium],
     registries: &[(String, String)],
     status: Option<&crate::media_catalog::Status>,
     add: bool,
-    cancel: bool,
 ) -> Html {
     let busy = status.is_some_and(crate::media_catalog::Status::running);
     let mut h = Html::new();
@@ -315,19 +398,13 @@ fn catalog_html(
     }
     h.raw("</tbody></table>");
     if let Some(s) = status {
-        catalog_status(&mut h, s, registries, cancel);
+        catalog_status(&mut h, s, registries);
     }
     h
 }
 
-/// Show the latest run's destination, requester and progress or outcome for each medium.
-/// With `cancel`, show Cancel until cancellation starts or the run ends.
-fn catalog_status(
-    h: &mut Html,
-    s: &crate::media_catalog::Status,
-    registries: &[(String, String)],
-    cancel: bool,
-) {
+/// The latest run's destination, requester and progress or outcome for each medium.
+fn catalog_status(h: &mut Html, s: &crate::media_catalog::Status, registries: &[(String, String)]) {
     use crate::media_catalog::Phase;
     let host = registries
         .iter()
@@ -390,36 +467,23 @@ fn catalog_status(
         h.raw("</li>");
     }
     h.raw("</ul>");
-    if cancel && running && s.canceled_by.is_none() {
-        h.raw("<p><button form=\"")
-            .raw(CANCEL_FORM)
-            .raw("\">Cancel</button></p>");
-    }
 }
 
-/// The catalog buttons share this form. `able` lists eligible registries and `named`
-/// identifies the fleet-wide choice.
-fn catalog_form(h: &mut Html, auth: &Auth, able: &[(String, String)], named: Option<&str>) {
-    if able.is_empty() {
-        h.raw("<p class=\"sub\">No registry can take media now. Connect one, update it if ")
-            .raw("it is older than this hub, and bind its URL on the <a href=\"")
-            .raw(super::registries::PATH)
-            .raw("\">Storage</a> tab.</p>");
-        return;
-    }
+/// The catalog's Add buttons submit this form. The run `controls` follow it.
+/// [`registry_pick`] lists newly eligible registries without a page reload.
+fn catalog_form(h: &mut Html, auth: &Auth, controls: &Controls) {
     h.raw("<form id=\"")
         .raw(CATALOG_FORM)
         .raw("\" class=\"wide\" method=\"post\" action=\"")
         .raw(CATALOG_PATH)
         .raw("\">");
     csrf_field(h, auth);
-    registry_choice(h, able, named);
     h.raw("<label>Repository path <input name=\"under\" size=\"24\" ")
         .raw("placeholder=\"build-cache\"></label><label><input type=\"checkbox\" ")
         .raw("name=\"approve\" value=\"yes\" checked> Approve for jobs fleet-wide</label>")
-        .raw("<button class=\"primary\" name=\"entry\" value=\"")
-        .raw(ALL_MISSING)
-        .raw("\">Add all missing</button></form><p class=\"sub\">Media are added one at a ")
+        .raw("</form>");
+    run_controls(h, controls, false);
+    h.raw("<p class=\"sub\">Media are added one at a ")
         .raw("time, each Windows ISO in several minutes; the hub needs access to the ")
         .raw("internet. You can leave this page meanwhile. Until they are, or the run is ")
         .raw("canceled, no medium can be uploaded and the hub is not updated.</p>");
@@ -656,7 +720,7 @@ fn upload_form(h: &mut Html, auth: &Auth, able: &[(String, String)], named: Opti
         .raw("\" enctype=\"multipart/form-data\">");
     // Before the file: the hub checks them before it reads it.
     csrf_field(h, auth);
-    registry_choice(h, able, named);
+    registry_choice(h, able, named, None);
     h.raw("<label>Repository path <input name=\"under\" size=\"24\" ")
         .raw("placeholder=\"build-cache\"></label><p class=\"sub\">What the nodes' ")
         .raw("<code>[build] cache_registry</code> names past the registry's host, if ")
@@ -672,9 +736,15 @@ fn upload_form(h: &mut Html, auth: &Auth, able: &[(String, String)], named: Opti
         .raw("/s or faster.</p></details>");
 }
 
-/// The registry select of the upload form: `able`, with the one `named` selected, or the only
-/// one; otherwise one must be chosen.
-fn registry_choice(h: &mut Html, able: &[(String, String)], named: Option<&str>) {
+/// Select `named` if eligible. Only when no registry is named does the sole eligible
+/// registry become the default. Otherwise the operator must choose. With `catalog`, the
+/// select belongs to the catalog form and survives live updates with the same ID.
+fn registry_choice(
+    h: &mut Html,
+    able: &[(String, String)],
+    named: Option<&str>,
+    catalog: Option<&str>,
+) {
     let chosen = match named {
         Some(id) => able.iter().any(|(a, _)| a == id).then_some(id),
         None => match able {
@@ -682,7 +752,15 @@ fn registry_choice(h: &mut Html, able: &[(String, String)], named: Option<&str>)
             _ => None,
         },
     };
-    h.raw("<label>Registry <select name=\"registry\" required>");
+    h.raw("<label>Registry <select name=\"registry\" required");
+    if let Some(id) = catalog {
+        h.raw(" form=\"")
+            .raw(CATALOG_FORM)
+            .raw("\" id=\"")
+            .text(id)
+            .raw("\" hx-preserve");
+    }
+    h.raw(">");
     if chosen.is_none() {
         h.raw("<option value=\"\" selected disabled>Choose one</option>");
     }
@@ -1742,7 +1820,7 @@ mod tests {
         };
         let choose = |able: &[(String, String)], named: Option<&str>| {
             let mut h = Html::new();
-            registry_choice(&mut h, able, named);
+            registry_choice(&mut h, able, named, None);
             h.into_string()
         };
         let must_choose = "<option value=\"\" selected disabled>";
@@ -1753,6 +1831,33 @@ mod tests {
         assert!(choose(&able(&["r1", "r2"]), None).contains(must_choose));
         // The named one cannot take it now: another is not chosen in its place.
         assert!(choose(&able(&["r1"]), Some("r9")).contains(must_choose));
+    }
+
+    /// The catalog's registry select belongs to its form and keeps the operator's choice
+    /// across live updates until the eligible registries change.
+    #[test]
+    fn the_catalog_registry_select_follows_the_eligible_registries() {
+        let pick = |ids: &[&str]| {
+            let able: Vec<(String, String)> = ids
+                .iter()
+                .map(|id| (id.to_string(), format!("{id}.example")))
+                .collect();
+            let mut h = Html::new();
+            registry_pick(&mut h, &able, None);
+            h.into_string()
+        };
+        let id = |html: &str| {
+            let at = html.find("id=\"catalog-registry-").expect(html) + 4;
+            html[at..at + html[at..].find('"').unwrap()].to_string()
+        };
+        let one = pick(&["r1"]);
+        assert!(one.contains(" form=\"catalog-add\" "), "{one}");
+        assert!(one.contains(" hx-preserve>"), "{one}");
+        assert_eq!(id(&one), id(&pick(&["r1"])));
+        assert_ne!(id(&one), id(&pick(&["r1", "r2"])));
+        let none = pick(&[]);
+        assert!(none.contains("No registry can take media now"), "{none}");
+        assert!(!none.contains("<select"), "{none}");
     }
 
     /// A text starting with a line break keeps it once the edit form is shown and posted
@@ -1820,7 +1925,7 @@ mod tests {
             ("r1".to_string(), "one.example".to_string()),
             ("r2".to_string(), "two.example".to_string()),
         ];
-        let page = catalog_html(CATALOG, &[medium], &registries, None, false, false).into_string();
+        let page = catalog_html(CATALOG, &[medium], &registries, None, false).into_string();
         for want in [
             "<th>one.example</th><th>two.example</th>",
             "title=\"build-cache/\">present</span></td><td><span class=\"sub\">absent",
@@ -1859,7 +1964,7 @@ mod tests {
                 },
             ],
         };
-        let page = catalog_html(CATALOG, &[], &registries, Some(&status), true, true).into_string();
+        let page = catalog_html(CATALOG, &[], &registries, Some(&status), true).into_string();
         for want in [
             "Adding to two.example, asked by uid 7",
             "failed</span>",
@@ -1870,18 +1975,110 @@ mod tests {
         ] {
             assert!(page.contains(want), "{want}: {page}");
         }
-        assert!(
-            page.contains("<button form=\"catalog-cancel\">Cancel</button>"),
-            "{page}"
-        );
         let status = Status {
             canceled_by: Some("uid 8".into()),
             ..status
         };
-        let page = catalog_html(CATALOG, &[], &registries, Some(&status), true, true).into_string();
+        let page = catalog_html(CATALOG, &[], &registries, Some(&status), true).into_string();
         assert!(page.contains("Canceling, adding to two.example"), "{page}");
         assert!(page.contains(", canceled by uid 8:"), "{page}");
-        assert!(!page.contains("catalog-cancel"), "{page}");
+    }
+
+    /// Operators get one set of run controls after the add form. The disabled default
+    /// precedes the Add buttons so Enter adds nothing.
+    #[test]
+    fn the_catalog_section_keeps_enter_from_adding() {
+        let hub = crate::server::Hub::new(
+            std::sync::Arc::new(crate::store::Db::open_memory().unwrap()),
+            None,
+        );
+        let now = crate::now_secs();
+        let (token, _) = hub
+            .db
+            .create_login(Role::Operator, Duration::from_secs(60), "uid 0", now)
+            .unwrap();
+        let (secret, session) = hub.db.redeem_login(&token, now).unwrap().unwrap();
+        let auth = Auth {
+            session,
+            csrf: "c5".into(),
+            secret,
+            counts: Vec::new(),
+            gitlabs: Vec::new(),
+        };
+        let able = vec![("r1".to_string(), "one.example".to_string())];
+        let catalog = catalog_html(crate::media_catalog::CATALOG, &[], &able, None, true);
+        let controls = Controls {
+            add: true,
+            ..Controls::default()
+        };
+        let mut h = Html::new();
+        catalog_section(&mut h, &auth, &catalog, &controls, Some(&(able, None)));
+        let page = h.into_string();
+        let default = page
+            .find("<button form=\"catalog-add\" disabled hidden>")
+            .unwrap();
+        let first_row = page.find("name=\"entry\" value=\"ws2025\"").unwrap();
+        assert!(default < first_row, "{page}");
+        assert_eq!(page.matches("id=\"catalog-run\"").count(), 1, "{page}");
+        let form_end = page.find("</form>").unwrap();
+        let form_end = form_end + page[form_end + 1..].find("</form>").unwrap() + 1;
+        let all = page.find(">Add all missing</button>").unwrap();
+        assert!(all > form_end, "{page}");
+        assert!(!page.contains("hx-swap-oob"), "{page}");
+    }
+
+    /// Live updates swap the controls out of band. Neither button appears while
+    /// canceling or when idle without an eligible registry.
+    #[test]
+    fn the_run_controls_follow_the_run() {
+        let controls = |c: Controls, oob: bool| {
+            let mut h = Html::new();
+            run_controls(&mut h, &c, oob);
+            h.into_string()
+        };
+        let idle = controls(
+            Controls {
+                add: true,
+                ..Controls::default()
+            },
+            false,
+        );
+        assert!(idle.starts_with("<p id=\"catalog-run\">"), "{idle}");
+        assert!(
+            idle.contains("form=\"catalog-add\" name=\"entry\" value=\"all\">Add all missing"),
+            "{idle}"
+        );
+        assert!(!idle.contains("Cancel"), "{idle}");
+        assert_eq!(
+            controls(Controls::default(), false),
+            "<p id=\"catalog-run\"></p>"
+        );
+        let running = controls(
+            Controls {
+                add: true,
+                running: true,
+                canceling: false,
+            },
+            true,
+        );
+        assert!(
+            running.starts_with("<p id=\"catalog-run\" hx-swap-oob=\"true\">"),
+            "{running}"
+        );
+        assert!(
+            running.contains("<button form=\"catalog-cancel\">Cancel</button>"),
+            "{running}"
+        );
+        assert!(!running.contains("Add all missing"), "{running}");
+        let canceling = controls(
+            Controls {
+                add: true,
+                running: true,
+                canceling: true,
+            },
+            true,
+        );
+        assert_eq!(canceling, "<p id=\"catalog-run\" hx-swap-oob=\"true\"></p>");
     }
 
     #[test]

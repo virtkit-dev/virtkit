@@ -2670,9 +2670,11 @@ forms, with the same origin, CSRF and role checks, run as the session's principa
 - **Catalog** on `/media` shows all viewers the [media the hub can download](fleet-design.md#install-media)
   and which registries hold each one. It lists registries that can accept media or already
   hold a catalog entry. Server-sent events (`/events/media-catalog`) show the latest run live.
-  Operators can choose **Add** on a row or **Add all missing** on the form. Both post to
+  Operators can choose **Add** on a row or **Add all missing** below the form. Both post to
   `/media/catalog` with the same registry choices as an upload, a repository path and the
-  fleet-wide approval setting.
+  fleet-wide approval setting. When a run starts, live updates disable the row buttons
+  and replace **Add all missing** with **Cancel**. Both run buttons disappear while
+  the hub cancels the run.
 
   The hub runs one batch at a time in the background. A run blocks hub updates until it ends.
   Each entry waits for the shared upload slot, then skips media already present at the
