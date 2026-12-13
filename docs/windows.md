@@ -211,10 +211,14 @@ the build ends: on a CI host it stops booting once its layers are reclaimed.
 - `tests/windows-rdp-e2e.sh`: a full Remote Desktop session into a standalone server.
 - `tests/windows-ci-e2e.sh`: a CI job's Windows service built from a Dockerfile, with ISOs
   from `REGISTRY` or a local build cache registry filled from `ISO_DIR`.
-- `tests/windows-legacy-e2e.sh` builds Windows Server 2012 (`WINDOWS=2012r2` for 2012 R2)
-  with `ENV`, `WORKDIR`, `COPY` and `RUN`, boots it and tests `vk exec` and `vk cp`.
+- `tests/windows-install-e2e.sh` builds Windows Server with `ENV`, `WORKDIR`, `COPY` and
+  `RUN`, boots it and tests `vk exec` and `vk cp`. It defaults to 2012. Set `WINDOWS`
+  to `2012r2`, `2016`, `2019` or `2022` for another release. Append `fr` (e.g. `2016fr`)
+  to use fr-fr media and check the installed language and the built-in Administrator's
+  French name.
   It skips the test if `ISO_DIR` lacks either the Windows ISO or the drivers ISO
-  (`virtio-win-0.1.208.iso` by default, overridable with `DRIVERS`).
+  (`virtio-win-0.1.208.iso` for 2012 and 2012 R2, `virtio-win.iso` otherwise).
+  Set `DRIVERS` to override the drivers ISO filename.
 - `tests/int1-e2e.sh`: a guest's `int1` traps once, with the VMM stepping over it; says
   whether the host has the nested-SVM fault without it.
 - `tests/release-e2e.sh` runs the Windows tests when `ISO_DIR` names where the ISOs are, and

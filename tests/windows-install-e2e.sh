@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # =====================================================================================
-# Windows Server 2012 installation, Dockerfile build and guest access through qemu-ga.
+# A Windows Server install from Microsoft's ISO, Dockerfile build and guest access.
 # =====================================================================================
-# Builds `FROM winiso:` with the Server 2012 evaluation ISO (RTM, 9200), ENV, WORKDIR,
+# Builds `FROM winiso:` with a Server evaluation ISO (2012 RTM by default), ENV, WORKDIR,
 # COPY and RUN. Boots the bundle, runs commands with `vk exec` and round-trips a file
-# with `vk cp`. Covers all five drivers from WinPE, qemu-ga at first logon, the settle
-# step and vk's PowerShell wrappers on PowerShell 3 (4 with WINDOWS=2012r2).
+# with `vk cp`. Covers qemu-ga at first logon and the settle step. On 2012 and 2012 R2
+# it also covers all five WinPE drivers and vk's wrappers for PowerShell 3 and 4.
+# French media exercise Setup in French and the localized built-in Administrator name.
 #
-# Run:  VK=./dist/vk ISO_DIR=~/.cache/vk-windows tests/windows-legacy-e2e.sh
-# WINDOWS=2012r2 selects Windows Server 2012 R2. KEEP_WORK=1 keeps the bundle and logs
-# in the work directory under WORK_DIR (default $HOME, as the bundle is too large for tmpfs).
+# Run:  VK=./dist/vk ISO_DIR=~/.cache/vk-windows tests/windows-install-e2e.sh
+# Set WINDOWS to 2012 (default), 2012r2, 2016, 2019 or 2022. Append `fr` (e.g. 2016fr)
+# for fr-fr media. KEEP_WORK=1 keeps the bundle and logs under WORK_DIR, which defaults
+# to $HOME because the bundle is too large for tmpfs.
 #
 # Needs KVM, about 4 GiB of free memory, 25 GB of disk and two ISOs in ISO_DIR.
-# Use ws2012-eval-en-us.iso (or ws2012r2-eval-en-us.iso) from download.microsoft.com
-# and virtio-win-0.1.208.iso from fedorapeople.org's virtio-win archive. DRIVERS overrides
-# the latter. Versions 0.1.217 and later test-sign the drivers for both releases.
+# Name Microsoft's evaluation ISO ws<release>-eval-<en-us|fr-fr>.iso (e.g.
+# ws2012-eval-en-us.iso). Get the virtio-win drivers from fedorapeople.org.
+# Use virtio-win-0.1.208.iso for 2012 and 2012 R2 because 0.1.217 and later test-sign
+# those drivers. For later releases use virtio-win.iso (0.1.302 tested).
+# DRIVERS overrides the drivers ISO's name.
 # Skip if either ISO is missing, as neither is required by the other Windows tests.
 # The first install takes about 20 minutes. Later runs reuse cached layers.
 set -euo pipefail
@@ -22,16 +26,24 @@ set -euo pipefail
 VK="$(realpath "${VK:-./dist/vk}")"
 ISO_DIR="${ISO_DIR:-$HOME/.cache/vk-windows}"
 [ -r /dev/kvm ] || { echo "SKIP: no /dev/kvm"; exit 0; }
-case ${WINDOWS:-2012} in
-  2012) iso=ws2012-eval-en-us.iso edition="Windows Server 2012 SERVERSTANDARD" version=6.2.9200 ;;
-  2012r2) iso=ws2012r2-eval-en-us.iso edition="Windows Server 2012 R2 SERVERSTANDARD" version=6.3.9600 ;;
-  *) echo "WINDOWS=$WINDOWS: expected 2012 or 2012r2" >&2; exit 2 ;;
+windows=${WINDOWS:-2012}
+release=${windows%fr} lang=en-us
+[ "$release" = "$windows" ] || lang=fr-fr
+drivers=virtio-win.iso
+case $release in
+  2012) name="2012" version=6.2.9200 drivers=virtio-win-0.1.208.iso ;;
+  2012r2) name="2012 R2" version=6.3.9600 drivers=virtio-win-0.1.208.iso ;;
+  2016) name=2016 version=10.0.14393 ;;
+  2019) name=2019 version=10.0.17763 ;;
+  2022) name=2022 version=10.0.20348 ;;
+  *) echo "WINDOWS=$windows: expected 2012, 2012r2, 2016, 2019 or 2022, optionally with fr" >&2; exit 2 ;;
 esac
-drivers=${DRIVERS:-virtio-win-0.1.208.iso}
+iso=ws$release-eval-$lang.iso edition="Windows Server $name SERVERSTANDARD"
+drivers=${DRIVERS:-$drivers}
 for f in "$iso" "$drivers"; do
   [ -f "$ISO_DIR/$f" ] || { echo "SKIP: no $ISO_DIR/$f"; exit 0; }
 done
-work="$(mktemp -d "${WORK_DIR:-$HOME}/vk-windows-legacy.XXXXXX")"
+work="$(mktemp -d "${WORK_DIR:-$HOME}/vk-windows-install.XXXXXX")"
 run=""
 cleanup() {
   if [ -n "$run" ] && kill -0 "$run" 2>/dev/null; then
@@ -84,8 +96,14 @@ for _ in $(seq 1 30); do
 done
 [ -n "$answered" ] || { cat run.log; fail "its agent never answered: $ver"; }
 echo "$ver"
-grep -qF "Version $version" <<<"$ver" || fail "not Windows $version"
+# French Windows says "version".
+grep -qiF "Version $version" <<<"$ver" || fail "not Windows $version"
 echo "ok: Windows $version answers vk exec"
+
+code=0
+"$VK" exec "$work/run" -- cmd /c exit 7 || code=$?
+[ "$code" = 7 ] || fail "vk exec of a command exiting 7 exited $code"
+echo "ok: vk exec returns the command's exit code"
 
 result=$("$VK" exec "$work/run" -- cmd /c type C:\\work\\result.txt) || fail "reading the build's result"
 echo "$result"
@@ -93,12 +111,26 @@ grep -q "^from-env hello from the build context ps[3-9]" <<<"$result" ||
   fail "the RUN step did not see its ENV, WORKDIR and COPY"
 echo "ok: ENV, WORKDIR, COPY and RUN"
 
-# WinPE supplies the RNG and pvpanic drivers alongside the disk, network and serial drivers.
+# WinPE supplies the disk, network and serial drivers. On 2012 and 2012 R2 it also
+# supplies RNG and pvpanic. Later releases get those two from virtio-win's installer.
 for svc in VirtRng PVPanic; do
-  state=$("$VK" exec "$work/run" -- sc query "$svc") || fail "querying the $svc driver"
-  grep -q RUNNING <<<"$state" || fail "the $svc driver is not running"
+  state=$("$VK" exec "$work/run" -- powershell -NoProfile -Command "(Get-Service $svc).Status") ||
+    fail "querying the $svc driver"
+  grep -qx 'Running.*' <<<"$state" || fail "the $svc driver is not running: $state"
 done
 echo "ok: the virtio drivers are running"
+
+if [ "$lang" = fr-fr ]; then
+  # The UI and system locale should match the medium. The settle step finds the
+  # built-in Administrator by RID 500 even when its name is French.
+  said=$("$VK" exec "$work/run" -- powershell -NoProfile -Command \
+    "[Globalization.CultureInfo]::InstalledUICulture.Name; (Get-WinSystemLocale).Name; (Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object SID -like 'S-1-5-21-*-500').Name") ||
+    fail "reading the guest's locale"
+  echo "$said"
+  [ "$(tr -d '\r' <<<"$said" | paste -sd' ')" = "fr-FR fr-FR Administrateur" ] ||
+    fail "not a French install: $said"
+  echo "ok: a French install"
+fi
 
 "$VK" cp hello.txt :C:/work/copied.txt --target "$work/run" || fail "vk cp to the guest"
 "$VK" cp --target "$work/run" :C:/work/copied.txt copied-back.txt || fail "vk cp from the guest"
