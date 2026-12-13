@@ -1142,8 +1142,34 @@ async fn enrollment_takes_lowercase_hex_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversize_enrollment_body_is_refused() {
     let (addr, hub) = start().await;
-    let (status, _) = post_enroll(addr, &vec![b' '; vk_hub_proto::MAX_MESSAGE + 1]).await;
-    assert_eq!(status, 413);
+    let (status, body) = post_enroll(addr, &vec![b' '; vk_hub_proto::MAX_MESSAGE + 1]).await;
+    assert_eq!(status, 413, "{}", String::from_utf8_lossy(&body));
+    assert!(hub.db.nodes().unwrap().is_empty());
+}
+
+/// Return the enrollment status after declaring `declared` bytes and sending no body.
+async fn stalled_enrollment(addr: SocketAddr, declared: usize) -> u16 {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: hub\r\nContent-Type: application/json\r\n\
+         Content-Length: {declared}\r\nConnection: close\r\n\r\n",
+        vk_hub_proto::ENROLL_PATH,
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    std::str::from_utf8(&resp[9..12]).unwrap().parse().unwrap()
+}
+
+/// An oversized Content-Length warrants 413 even on timeout. At the limit, a timeout is 408.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_enrollment_body_is_refused_by_what_it_declared() {
+    let (addr, hub) = start().await;
+    let (large, slow) = tokio::join!(
+        stalled_enrollment(addr, vk_hub_proto::MAX_MESSAGE + 1),
+        stalled_enrollment(addr, vk_hub_proto::MAX_MESSAGE),
+    );
+    assert_eq!((large, slow), (413, 408));
     assert!(hub.db.nodes().unwrap().is_empty());
 }
 

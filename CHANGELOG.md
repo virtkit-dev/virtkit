@@ -56,6 +56,8 @@ All notable changes to virtkit will be documented in this file.
   promptly so it can keep asking the guest to free those files.
 - **The hub's Egress page keeps each view's count in sync with its rows** when a job
   reports or an operator acknowledges a row during a refresh.
+- **The hub returns 413 when an enrollment request declares a body over the size limit.**
+  Slow uploads could previously time out with 408.
 
 ## [0.134.0] - 2026-12-16
 

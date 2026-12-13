@@ -1634,7 +1634,11 @@ async fn enroll(
     kind: PeerKind,
 ) -> Result<Response<Body>> {
     // Capped while reading: a chunked body declares no length to check up front. Timed,
-    // since the header timeout ends with the headers.
+    // since the header timeout ends with the headers. Even if the declared length
+    // exceeds the cap, read up to the cap so the peer can finish sending before
+    // the reply. A timeout in that case still means 413.
+    let declared = hyper::body::Body::size_hint(req.body()).lower();
+    let too_large = declared > vk_hub_proto::MAX_MESSAGE as u64;
     let body = match tokio::time::timeout(
         PRE_AUTH_TIMEOUT,
         http_body_util::Limited::new(req.into_body(), vk_hub_proto::MAX_MESSAGE).collect(),
@@ -1643,6 +1647,9 @@ async fn enroll(
     {
         Ok(Ok(b)) => b.to_bytes(),
         Ok(Err(_)) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "body too large")),
+        Err(_) if too_large => {
+            return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "body too large"));
+        }
         Err(_) => return Ok(error(StatusCode::REQUEST_TIMEOUT, "body too slow")),
     };
     let Ok(ask) = serde_json::from_slice::<EnrollRequest>(&body) else {
