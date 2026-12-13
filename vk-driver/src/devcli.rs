@@ -978,7 +978,7 @@ async fn dev_action(
                         "vk: note: to prune a recorded dev environment, use `vk reset {name}{}`",
                         options.flags()
                     );
-                    match crate::dev::prune::run_in(&dirs[0], &options) {
+                    match crate::dev::prune::run_in(&dirs[0], None, &options) {
                         Ok(report) => write_report(&report),
                         Err(e) => fail(&e, 1),
                     }
@@ -1007,7 +1007,11 @@ async fn dev_action(
         } => match delete_refs(&plan, &targets, &globals) {
             Ok((refs, dirs)) => crate::lifecycle::delete_within(
                 &refs,
-                Some(&dirs),
+                Some(
+                    &(dirs.into_iter())
+                        .map(|dir| crate::lifecycle::Picked { dir, id: None })
+                        .collect::<Vec<_>>(),
+                ),
                 force,
                 yes,
                 dry_run,

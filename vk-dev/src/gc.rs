@@ -322,6 +322,7 @@ fn dev_images(cfg: &Config, req: &Request, base: &Path, sum: &mut Summary) {
                 if files > 0 {
                     envs += 1;
                     bytes = bytes.saturating_add(b);
+                    sum.dev_images.push((row.dir.clone(), b));
                 }
             }
             Ok(crate::dev::prune::Reclaimed::Unrecorded) => sum.keep(format!(
@@ -384,6 +385,7 @@ fn run_images(cfg: &Config, req: &Request, sum: &mut Summary) {
         &parts,
         format!("state dirs unused for {}", fmt_secs(idle)),
     );
+    sum.run_images.extend(done.dirs);
     sum.kept.extend(done.kept);
 }
 
@@ -700,6 +702,10 @@ pub struct Summary {
     pub still_short: Option<bool>,
     /// Filesystems may first be named by a row, and then show no space.
     lazy: bool,
+    /// The dev environments whose boot images the pass took, each with the bytes.
+    dev_images: Vec<(PathBuf, u64)>,
+    /// The run state dirs whose root images the pass took, each with the bytes.
+    run_images: Vec<(PathBuf, u64)>,
 }
 
 #[derive(Debug)]
@@ -857,6 +863,28 @@ impl Summary {
 
     pub fn total(&self) -> u64 {
         self.rows.iter().fold(0, |t, r| t.saturating_add(r.bytes))
+    }
+
+    /// The state dirs of the dev environments whose boot images the pass took, or on a dry run
+    /// would take, each with the bytes: part of the `dev images` category.
+    pub fn dev_images(&self) -> &[(PathBuf, u64)] {
+        &self.dev_images
+    }
+
+    /// The run state dirs whose root images the pass took, or on a dry run would take, each
+    /// with the bytes: the `run images` category.
+    pub fn run_images(&self) -> &[(PathBuf, u64)] {
+        &self.run_images
+    }
+
+    /// Each category that reclaimed anything, with its bytes, largest first.
+    pub fn categories(&self) -> Vec<(&'static str, u64)> {
+        let mut parts: Vec<_> = (self.rows.iter())
+            .filter(|r| r.bytes > 0)
+            .map(|r| (r.category, r.bytes))
+            .collect();
+        parts.sort_by_key(|p| std::cmp::Reverse(p.1));
+        parts
     }
 
     /// The summary as printed.

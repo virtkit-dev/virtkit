@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`vk clean` tidies a host interactively.** It lists the host's VMs by size, with their
+  boot images, when each was last used and whether its workspace is gone, plus the caches
+  nothing uses. Pick stopped VMs to delete or reset and whether to collect the caches,
+  review the total, and confirm.
+
 ### Fixed
 
 - **`vk` no longer removes a state directory while a VM runs inside it.** When a VM this

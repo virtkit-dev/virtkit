@@ -366,6 +366,17 @@ fn made(t: &Target) -> bool {
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
 }
 
+/// Whether `vk delete` removes the state dir `dir` of a VM of `kind` whole, rather than only
+/// forgetting its name.
+pub fn deletes_dir(dir: &Path, kind: Kind) -> bool {
+    made(&Target {
+        name: String::new(),
+        dir: dir.to_path_buf(),
+        kind,
+        service: None,
+    })
+}
+
 /// Whether `dir` sits directly under the state base `vk` keeps VMs of `kind` in.
 fn in_own_base(dir: &Path, kind: Kind) -> bool {
     let base = match kind {
@@ -1108,6 +1119,12 @@ struct Planned {
 }
 
 impl Planned {
+    /// The `(dev, inode)` of the state dir held open since planning, if it was there.
+    fn dir_id(&self) -> Option<(u64, u64)> {
+        let m = self.dir.as_deref()?.metadata().ok()?;
+        Some((m.dev(), m.ino()))
+    }
+
     /// Whether `self` and `other` were planned on the same state dir.
     fn same_dir(&self, other: &Planned) -> bool {
         let id = |f: &std::fs::File| f.metadata().ok().map(|m| (m.dev(), m.ino()));
@@ -1379,12 +1396,21 @@ pub fn delete(refs: &[OsString], force: bool, yes: bool, dry_run: bool, o: Opts)
     delete_within(refs, None, force, yes, dry_run, o)
 }
 
+/// The state dir a caller resolved a REF to, and the `(dev, inode)` that dir had when the
+/// caller read it, if it kept that: a dir made at the same path since is refused.
+#[derive(Debug, Clone)]
+pub struct Picked {
+    pub dir: PathBuf,
+    pub id: Option<(u64, u64)>,
+}
+
 /// [`delete`], with `refs[i]` to resolve to the state dir `within[i]`, when given: a caller
-/// that resolved them itself refuses a name that has since come to name another VM. Once
-/// planned, a dir is checked again under its lock before it is removed (see [`hold`]).
+/// that resolved them itself refuses a name that has since come to name another VM, or a dir
+/// that is not the one it picked. Once planned, a dir is checked again under its lock before
+/// it is removed (see [`hold`]).
 pub fn delete_within(
     refs: &[OsString],
-    within: Option<&[PathBuf]>,
+    within: Option<&[Picked]>,
     force: bool,
     yes: bool,
     dry_run: bool,
@@ -1397,13 +1423,19 @@ pub fn delete_within(
         return exit(false);
     }
     for (i, r) in refs.iter().enumerate() {
-        let picked = within.map(|dirs| vms::canonical(&dirs[i]));
+        let picked = within.map(|dirs| &dirs[i]);
         let p = plan_one(r, force).and_then(|p| match picked {
-            Some(dir) if dir != vms::canonical(&p.t.dir) => bail!(
+            Some(w) if vms::canonical(&w.dir) != vms::canonical(&p.t.dir) => bail!(
                 "{} now names {}, not {} as when it was picked — run the command again",
                 Path::new(r).display(),
                 p.t.dir.display(),
-                dir.display()
+                w.dir.display()
+            ),
+            // The dir is held open from here on: [`hold`] checks the path still leads to it.
+            Some(Picked { id: Some(id), .. }) if p.dir_id() != Some(*id) => bail!(
+                "{} is not the directory it was when {} was picked — run the command again",
+                p.t.dir.display(),
+                p.t.name
             ),
             _ => Ok(p),
         });
@@ -1512,8 +1544,25 @@ pub fn delete_within(
     exit(ok)
 }
 
-/// Prune a stopped dev environment after checking ownership of its state directory.
-pub fn reset(r: &OsStr, options: &crate::dev::prune::Options) -> Result<String> {
+/// Delete each of `refs` on its own, answered already, each only while it names the dir
+/// picked with it in `dirs`: one refused is reported and the others still go. Whether all went.
+pub fn delete_each(refs: &[OsString], dirs: &[Picked], o: Opts) -> bool {
+    let mut ok = true;
+    for (r, d) in refs.iter().zip(dirs) {
+        let one = std::slice::from_ref(r);
+        ok &= delete_within(one, Some(std::slice::from_ref(d)), false, true, false, o)
+            == ExitCode::SUCCESS;
+    }
+    ok && refs.len() == dirs.len()
+}
+
+/// Prune a stopped dev environment after checking ownership of its state directory; with `at`,
+/// only while that directory has the `(dev, inode)` the caller picked it by.
+pub fn reset(
+    r: &OsStr,
+    at: Option<(u64, u64)>,
+    options: &crate::dev::prune::Options,
+) -> Result<String> {
     let t = resolve(r, Among::One)?;
     if let Some(service) = &t.service {
         bail!(
@@ -1532,7 +1581,7 @@ pub fn reset(r: &OsStr, options: &crate::dev::prune::Options) -> Result<String> 
         );
     }
     crate::dev::list::owned(&t.dir).with_context(|| format!("{} is not reset", t.name))?;
-    crate::dev::prune::run_in(&t.dir, options)
+    crate::dev::prune::run_in(&t.dir, at, options)
 }
 
 /// Resolve one VM and change its indexed name.
@@ -2230,6 +2279,16 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// Picked by path alone, with no identity kept.
+    fn by_path(dirs: &[&PathBuf]) -> Vec<Picked> {
+        dirs.iter()
+            .map(|d| Picked {
+                dir: d.to_path_buf(),
+                id: None,
+            })
+            .collect()
+    }
+
     /// With one allowed directory, a name that resolves elsewhere leaves both directories intact.
     #[test]
     fn a_name_that_moved_since_it_was_picked_deletes_nothing() {
@@ -2239,7 +2298,7 @@ mod tests {
         assert_eq!(
             delete_within(
                 &[os("other")],
-                Some(std::slice::from_ref(&picked)),
+                Some(&by_path(&[&picked])),
                 false,
                 true,
                 false,
@@ -2249,7 +2308,7 @@ mod tests {
         );
         assert!(picked.exists() && other.exists());
         // Each name to its own dir: both picked, but swapped, neither goes.
-        let both = [other.clone(), picked.clone()];
+        let both = by_path(&[&other, &picked]);
         assert_eq!(
             delete_within(
                 &[os("picked"), os("other")],
@@ -2265,7 +2324,7 @@ mod tests {
         assert_eq!(
             delete_within(
                 &[os("picked")],
-                Some(std::slice::from_ref(&picked)),
+                Some(&by_path(&[&picked])),
                 false,
                 true,
                 false,
@@ -2274,6 +2333,36 @@ mod tests {
             ExitCode::SUCCESS
         );
         assert!(!picked.exists() && other.exists());
+    }
+
+    /// A dir made at the picked path since it was picked is another VM's: it stays.
+    #[test]
+    fn a_dir_replaced_since_it_was_picked_is_not_deleted() {
+        let homes = crate::testutil::Homes::new("rm-replaced");
+        let dir = stopped_run(&homes, "app", &[]);
+        let m = std::fs::metadata(&dir).unwrap();
+        let picked = [Picked {
+            dir: dir.clone(),
+            id: Some((m.dev(), m.ino())),
+        }];
+        // Deleted and made again at the same path before the answer came.
+        let moved = dir.with_extension("old");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(crate::names::MADE), b"").unwrap();
+        assert_eq!(
+            delete_within(&[os("app")], Some(&picked), false, true, false, O),
+            ExitCode::from(1)
+        );
+        assert!(dir.exists());
+        // The dir it was picked by goes.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(
+            delete_within(&[os("app")], Some(&picked), false, true, false, O),
+            ExitCode::SUCCESS
+        );
+        assert!(!dir.exists());
     }
 
     /// Outside vk's bases, a service's state goes only while nothing runs below it: a run on
@@ -2307,6 +2396,23 @@ mod tests {
         drop(older);
         assert!(deleted(&[os("own/db")]));
         assert!(!dir.join("svc-db").exists() && dir.exists());
+    }
+
+    /// One target refused, here for a run below it, leaves the others of the batch to go.
+    #[test]
+    fn delete_each_goes_on_past_a_refused_target() {
+        let homes = crate::testutil::Homes::new("rm-each");
+        let a = stopped_run(&homes, "a", &[]);
+        let b = stopped_run(&homes, "b", &[]);
+        let c = stopped_run(&homes, "c", &[]);
+        std::fs::create_dir_all(b.join("inner")).unwrap();
+        let below = crate::run::lock_state_dir(&b.join("inner")).unwrap();
+        let refs = [os("a"), os("b"), os("c")];
+        let dirs = by_path(&[&a, &b, &c]);
+        assert!(!delete_each(&refs, &dirs, O));
+        assert!(!a.exists() && !c.exists());
+        assert!(b.join("inner").exists());
+        drop(below);
     }
 
     /// Targets held by one state dir take its hold lock once, not against each other.
@@ -2510,14 +2616,14 @@ mod tests {
         std::fs::write(dir.join(crate::names::RECIPE), b"{}").unwrap();
         homes.name(&dir, "app");
         let o = crate::dev::prune::Options::default();
-        let err = format!("{:#}", reset(&os("app"), &o).unwrap_err());
+        let err = format!("{:#}", reset(&os("app"), None, &o).unwrap_err());
         assert!(
             err.contains("app is not reset") && err.contains("run's"),
             "{err}"
         );
         std::fs::remove_file(dir.join(crate::names::RECIPE)).unwrap();
         std::fs::write(dir.join("dev.json"), b"{}").unwrap();
-        let err = format!("{:#}", reset(&os("app"), &o).unwrap_err());
+        let err = format!("{:#}", reset(&os("app"), None, &o).unwrap_err());
         assert!(err.contains("app is not reset"), "{err}");
         assert!(dir.join("editor").is_dir());
     }

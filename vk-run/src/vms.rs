@@ -1017,7 +1017,7 @@ pub fn project_cell(project_dir: Option<&Path>, home: Option<&Path>, wide: bool)
 /// automounted home (`/home/me` -> `/data/me`) would silently never fold. `/` is rejected
 /// along with a relative or empty `home`: folding it would make every path longer
 /// (`~/home/me/app`), not shorter.
-fn tilde(dir: &Path, home: Option<&Path>) -> String {
+pub fn tilde(dir: &Path, home: Option<&Path>) -> String {
     let Some(home) = home.filter(|h| h.is_absolute() && h.parent().is_some()) else {
         return dir.display().to_string();
     };
@@ -1170,6 +1170,28 @@ fn list_word(arg: &std::ffi::OsStr, below: bool) -> Result<crate::vmlist::Word> 
 /// Render the selected rows in the requested format. A single match still defaults to
 /// the table.
 pub fn list_report(opts: ListOpts) -> Result<String> {
+    match list(opts, false)? {
+        Listing::Report(report) => Ok(report),
+        Listing::Rows(_) => bail!("internal error: `vk list` gathered rows for no report"),
+    }
+}
+
+/// The rows [`list_report`] would show, measured on disk with `opts.sizes`, with neither its
+/// notes nor its rendering.
+pub fn list_rows(opts: ListOpts) -> Result<Vec<crate::vmlist::Row>> {
+    match list(opts, true)? {
+        Listing::Rows(rows) => Ok(rows),
+        Listing::Report(_) => bail!("internal error: `vk list` rendered rows it was to return"),
+    }
+}
+
+/// What [`list`] returns: the report, or with `rows_only` the rows it would render.
+enum Listing {
+    Report(String),
+    Rows(Vec<crate::vmlist::Row>),
+}
+
+fn list(opts: ListOpts, rows_only: bool) -> Result<Listing> {
     use crate::vmlist::{Kind, Known, Live};
     use crate::vmstate::Standing;
     check_fields(&opts.fields)?;
@@ -1333,11 +1355,15 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
     // Plain-text field output needs a disk walk only when it includes disk_bytes.
     let field_on_disk = (opts.fields.iter()).any(|f| f.split('.').next() == Some("disk_bytes"));
     let measure = opts.sizes
-        && (opts.json
+        && (rows_only
+            || opts.json
             || opts.detail
             || field_on_disk
             || (opts.fields.is_empty() && cols.contains(&crate::columns::Col::OnDisk)));
     fill_disk_and_creator(&mut rows, measure);
+    if rows_only {
+        return Ok(Listing::Rows(rows));
+    }
     if stale {
         // Keep the requested key on every row, including unknown results.
         for r in &mut rows {
@@ -1361,10 +1387,11 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
                 Ok(view)
             })
             .collect::<Result<Vec<_>>>()?;
-        return fields_report(&views, &opts.fields, opts.json);
+        return fields_report(&views, &opts.fields, opts.json).map(Listing::Report);
     }
     if opts.json {
-        return Ok(serde_json::to_string_pretty(&rows).context("serializing VM list")? + "\n");
+        let json = serde_json::to_string_pretty(&rows).context("serializing VM list")?;
+        return Ok(Listing::Report(json + "\n"));
     }
     // Report attention on stderr for both tables and detail records.
     for r in &rows {
@@ -1388,10 +1415,10 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
         eprintln!("vk: note: {note}");
     }
     if opts.detail && !rows.is_empty() {
-        return Ok(details(&rows, &all, &live, stale));
+        return Ok(Listing::Report(details(&rows, &all, &live, stale)));
     }
     if rows.is_empty() {
-        return Ok(
+        return Ok(Listing::Report(
             match (opts.words.as_slice(), target.is_none() && unfiltered) {
                 ([], true) => "no vk VMs\n".to_string(),
                 ([], false) => "no matching vk VM\n".to_string(),
@@ -1404,19 +1431,19 @@ pub fn list_report(opts: ListOpts) -> Result<String> {
                         .join(" ")
                 ),
             },
-        );
+        ));
     }
     // `tilde` matches against a canonical `project_dir`, so canonicalize `$HOME` as well;
     // only the narrow table folds it.
     let home = (!opts.wide)
         .then(|| std::env::var_os("HOME").map(|h| canonical(Path::new(&h))))
         .flatten();
-    Ok(crate::vmlist::render(
+    Ok(Listing::Report(crate::vmlist::render(
         &rows,
         home.as_deref(),
         opts.wide,
         &cols,
-    ))
+    )))
 }
 
 /// Optionally measure allocated bytes under each row's own state directory. Fill missing

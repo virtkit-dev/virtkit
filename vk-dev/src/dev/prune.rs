@@ -49,6 +49,16 @@ impl Options {
         .collect()
     }
 
+    /// The boot images, confirmed already: what `vk clean` resets once its own prompt is
+    /// answered.
+    pub fn images_confirmed() -> Options {
+        Options {
+            images: true,
+            yes: true,
+            ..Options::default()
+        }
+    }
+
     fn images(&self) -> bool {
         self.images || self.all || !self.storage
     }
@@ -209,6 +219,9 @@ struct Env {
     state_dir: PathBuf,
     /// only labels the preview
     environment: String,
+    /// the `(dev, inode)` the state dir must still have under its lock, when the caller picked
+    /// it by that: a dir made at the path since is refused
+    id: Option<(u64, u64)>,
     /// the declared durable and managed backings, absolute. `None` means they were not
     /// recorded — a `dev.json` older than the field, or a state directory with none — and
     /// prune then removes only its fixed-name storage and says the rest could not be found.
@@ -345,6 +358,16 @@ fn select(env: &Env, opts: &Options, live: &[crate::vms::VmEntry]) -> Result<Sel
     // Read liveness before locking the environment root and service state directories.
     // Each lock excludes starts in that state directory and makes its registration look live.
     lock(&root)?;
+    if let Some(id) = env.id {
+        let now = root
+            .metadata()
+            .context("inspecting the environment's state")?;
+        ensure!(
+            (now.dev(), now.ino()) == id,
+            "{} is not the directory it was when it was picked — run the command again",
+            env.state_dir.display()
+        );
+    }
     // Runs on it and below it hold its hold lock shared: none runs while this is held. A dry
     // run creates no hold lock; a missing one has no holder.
     let hold = match opts.dry_run {
@@ -526,6 +549,7 @@ fn env_of_plan(plan: &Plan) -> Result<Env> {
     Ok(Env {
         state_dir: plan.state_dir.clone(),
         environment: plan.environment.clone(),
+        id: None,
         backings: Some(backings),
     })
 }
@@ -545,6 +569,7 @@ fn env_of_state(dir: &Path) -> Env {
     Env {
         state_dir: dir.to_path_buf(),
         environment,
+        id: None,
         backings: identity.and_then(|i| i.storage_backings),
     }
 }
@@ -554,9 +579,14 @@ pub fn run(plan: &Plan, opts: &Options) -> Result<String> {
 }
 
 /// Prune the state directory already resolved and checked, by `vk reset` or by
-/// `vk dev prune NAME`, from what it recorded at its last boot.
-pub fn run_in(dir: &Path, opts: &Options) -> Result<String> {
-    run_env(&env_of_state(dir), opts, default_confirm)
+/// `vk dev prune NAME`, from what it recorded at its last boot; with `at`, only while the dir
+/// has that `(dev, inode)`.
+pub fn run_in(dir: &Path, at: Option<(u64, u64)>, opts: &Options) -> Result<String> {
+    let env = Env {
+        id: at,
+        ..env_of_state(dir)
+    };
+    run_env(&env, opts, default_confirm)
 }
 
 /// What [`reclaim_images`] did with an environment's boot images.
@@ -901,6 +931,24 @@ mod tests {
         assert!(!dir.join("roots/devcontainer.qcow2").exists());
     }
 
+    /// A dir made at the path since the caller picked it loses nothing.
+    #[test]
+    fn a_replaced_state_dir_is_refused() {
+        let f = fixture("replaced");
+        let dir = &f.plan.state_dir;
+        let m = std::fs::metadata(dir).unwrap();
+        let opts = Options::images_confirmed();
+        let other = (m.dev(), m.ino().wrapping_add(1));
+        let e = run_in(dir, Some(other), &opts).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("is not the directory it was"),
+            "{e:#}"
+        );
+        assert!(dir.join("root.qcow2").exists());
+        run_in(dir, Some((m.dev(), m.ino())), &opts).unwrap();
+        assert!(!dir.join("root.qcow2").exists());
+    }
+
     #[test]
     fn default_removes_only_boot_media_and_rearms_the_create_hook() {
         let f = fixture("default");
@@ -1025,6 +1073,7 @@ mod tests {
         let recorded = Env {
             state_dir: f.plan.state_dir.clone(),
             environment: "dev".into(),
+            id: None,
             backings: Some(vec![
                 f.plan.state_dir.join("data.qcow2"),
                 f.plan.workspace.join("external.qcow2"),
@@ -1055,6 +1104,7 @@ mod tests {
         let legacy = Env {
             state_dir: f.plan.state_dir.clone(),
             environment: "dev".into(),
+            id: None,
             backings: None,
         };
         let report = run_env(
@@ -1387,6 +1437,7 @@ mod tests {
         let legacy = Env {
             state_dir: f.plan.state_dir.clone(),
             environment: "dev".into(),
+            id: None,
             backings: None,
         };
         let report = run_env(
@@ -1584,6 +1635,7 @@ mod tests {
             std::fs::write(dir.join("dev.json"), serde_json::to_vec(&identity).unwrap()).unwrap();
             run_in(
                 &dir,
+                None,
                 &Options {
                     all: true,
                     yes: true,

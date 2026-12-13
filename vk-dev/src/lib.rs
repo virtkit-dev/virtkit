@@ -1,10 +1,11 @@
 //! `vk dev` and the host cleanup above the runs: the environments a workspace's
 //! `.virtkit/config.toml` describes, brought up, attached to and torn down through `vk run`
-//! (`dev`), `vk gc` over the image caches, checkouts and state the runs leave (`gc`), what
-//! killed builds and tasks leave behind (`leftovers`), the stale registry entries and names
-//! `vk stop --tidy` removes (`tidy`), and the toolchain a workspace pins for its guests
-//! (`toolchain`).
+//! (`dev`), `vk gc` over the image caches, checkouts and state the runs leave (`gc`), the
+//! table and selection `vk clean` offers over both (`clean`), what killed builds and tasks
+//! leave behind (`leftovers`), the stale registry entries and names `vk stop --tidy` removes
+//! (`tidy`), and the toolchain a workspace pins for its guests (`toolchain`).
 
+pub mod clean;
 pub mod dev;
 pub mod gc;
 pub mod leftovers;

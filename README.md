@@ -733,6 +733,7 @@ vk delete scratch             # prompts on a terminal before deleting
 vk delete -n scratch shop/db  # only list what would go
 vk rename app web
 vk reset shop --storage       # remove the stopped environment's persistent data
+vk clean                      # pick what goes from a table of VMs and caches
 ```
 
 To boot a stopped dev environment, `vk start` runs `vk dev start` with its recorded
@@ -780,6 +781,15 @@ some targets deleted.
 
 `vk reset REF` removes a stopped dev environment's boot images by default. Use
 `--storage` for persistent data or `--all` for both. `vk ls` is an alias for `vk list`.
+
+`vk clean` lists every VM `vk delete` would remove whole, largest first: what its state
+takes on disk, what `vk reset` would free of it, how long since a run last held it and
+whether its workspace is gone. Below them is what `vk gc --all-unused` would reclaim.
+Stopped and never-booted VMs are numbered unless a run below holds them, which reads
+`in use below`; the others are listed without one. Answer with `1,3-5 d` to delete, `2 r`
+to reset boot images and `c` to collect the caches, on one line or several; an empty line
+shows the total and asks before anything goes, and `q` quits. It needs a terminal;
+`-n`/`--dry-run` stops after the review.
 
 `vk list` defaults to the table even for one match. With `--detail` (`-d`), each primary
 gets a record. A service gets its own record when its primary is absent, as in
@@ -1160,6 +1170,7 @@ rebuilt byte-for-byte — see [Build from source](#build-from-source).
 | `vk start`, `vk stop`, `vk restart`, `vk delete` | Select a VM by name, pid or directory. Only `stop` accepts an unnamed primary or `--all`. Select a service by `NAME/SERVICE`, or by `PID/SERVICE` for start, stop and restart. Deleting a service requires a stopped parent VM. `start`, `stop`, `restart` and `delete` accept multiple references. Use `stop --force` to escalate after 5 seconds or `stop --kill` to cut power immediately. |
 | `vk rename` | Give a VM another name. |
 | `vk reset` | Remove a stopped dev environment's boot images or persistent data. |
+| `vk clean` | Pick, from one table of the host's VMs by size and its reclaimable caches, what to delete, reset or collect. |
 | `vk reboot` | Reboot a running VM in place through its guest, or power-cycle it with `--force`. |
 | `vk ping` (alias `vk status`) | Probe a guest agent. Add `--stale` to check the VM and its service images for changes. |
 | `vk logs` | Show a VM's console log, telling kernel, agent and guest output apart; `--level warn`, `--agent`, `--service NAME`, `-f`. |

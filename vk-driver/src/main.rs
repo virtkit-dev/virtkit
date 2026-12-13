@@ -17,6 +17,7 @@ static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
 vk_hub_proto::version_mark!("vk");
 
+mod cleancli;
 mod complete;
 mod devcli;
 mod lifecycle;
@@ -24,7 +25,7 @@ mod lifecycle;
 use vk_run::testutil;
 
 // `vk dev` and the host cleanup, reachable as `crate::dev` and so on.
-use vk_dev::{dev, gc, tidy, toolchain};
+use vk_dev::{clean, dev, gc, tidy, toolchain};
 // `vk node` and the GitLab executor's jobs, reachable as `crate::node` and so on.
 use vk_node::{atop, cicheck, executor, guestbuild, jobctx, node, schedule, vm, workloads};
 // The runs, the builds, the VM registry and the host checks below `vk dev` and `vk node`,
@@ -844,6 +845,26 @@ enum Cmd {
         /// dir's filesystem is under `[gc] min_free`.
         #[arg(long, hide = true, conflicts_with_all = ["dry_run", "all_unused", "idle_secs"])]
         auto: bool,
+    },
+    /// Pick what to remove from a table of the host's VMs and caches
+    ///
+    /// Lists every VM whose state `vk delete` removes whole, largest first: ON_DISK counts its
+    /// compose services, IMAGES what `vk reset` would free of a stopped dev environment, and
+    /// LAST_USED the time since a run last held its state dir. A workspace that no longer
+    /// exists reads `(gone)`. Stopped and never-booted VMs are numbered unless a run below
+    /// holds them, which reads `in use below`; the others are listed without a number. Row `c`
+    /// is what `vk gc --all-unused` would reclaim.
+    ///
+    /// Answer with clauses, on one line or several: `1,3-5 d` deletes rows 1 and 3 to 5,
+    /// `2 r` resets row 2's boot images, `c` collects the caches. An empty line reviews the
+    /// selection, with what each part frees, and asks before removing anything; `q` quits.
+    /// Needs a terminal: scripts use `vk delete`, `vk reset`, `vk gc` and
+    /// `vk dev gc --all-stale`.
+    #[command(display_order = 4)]
+    Clean {
+        /// Review the selection without removing anything
+        #[arg(short = 'n', long)]
+        dry_run: bool,
     },
     /// Print the effective host paths and where each comes from
     ///
@@ -4316,7 +4337,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             timeout,
         } => return lifecycle::delete(targets, *force, *yes, *dry_run, opts(*timeout)),
         Cmd::Reset { target, options } => {
-            return match lifecycle::reset(target, options) {
+            return match lifecycle::reset(target, None, options) {
                 Ok(report) => write_report(&report),
                 Err(e) => fail(&e, 1),
             };
@@ -4478,6 +4499,9 @@ async fn cli_main(cli: Cli) -> ExitCode {
         }
         drop(pass);
         return ExitCode::SUCCESS;
+    }
+    if let Cmd::Clean { dry_run } = &cli.cmd {
+        return cleancli::clean(&cfg, *dry_run, opts(210));
     }
     // `run` is a standalone dev path: no JobCtx (no CUSTOM_ENV_* job context).
     if let Cmd::Run {
@@ -6337,6 +6361,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         | Cmd::Paths { .. }
         | Cmd::Config { .. }
         | Cmd::Gc { .. }
+        | Cmd::Clean { .. }
         | Cmd::ReleaseKey { .. }
         | Cmd::HelpAll
         | Cmd::Completion { .. }
@@ -9299,6 +9324,7 @@ mod tests {
                 "atop",
                 "build",
                 "check",
+                "clean",
                 "completion",
                 "console",
                 "cp",
