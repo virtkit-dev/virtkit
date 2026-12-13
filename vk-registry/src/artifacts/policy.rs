@@ -8,6 +8,10 @@ use anyhow::{Result, bail};
 
 use super::quota::Quota;
 
+/// Names no publication root takes: before a `:`, each says where a batch's source comes
+/// from, or names a path that is not in a root (`space:<path>`, `delegated:<path>`).
+pub const RESERVED_ROOTS: [&str; 5] = ["file", "space", "export", "delegated", "handoff"];
+
 /// A `/`-separated path pattern, matched against a path from the root, its top directory
 /// first. `**` matches zero or more names. Within a name, `*` matches zero or more characters.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +121,13 @@ impl PublishRoot {
                 "{:?} is not a root name: lowercase letters and digits joined by '.', '_' or \
                  '-', not tags, manifests or blobs",
                 self.name
+            );
+        }
+        if RESERVED_ROOTS.contains(&self.name.as_str()) {
+            bail!(
+                "{:?} cannot name a publication root: reserved for source or path types ({})",
+                self.name,
+                RESERVED_ROOTS.join(", ")
             );
         }
         if let Some(g) = self.atomic.iter().find(|g| !g.is_one_name()) {

@@ -11,6 +11,7 @@ use crate::{GcReport, Store, StoredFrames};
 
 pub mod bases;
 pub mod batch;
+pub mod delegations;
 pub mod dirs;
 pub(crate) mod durable;
 pub mod files;
@@ -111,6 +112,8 @@ pub struct Artifacts {
     pending: Mutex<Pending>,
     /// Held while a staging or completion marker is renewed ([`Artifacts::mark`]).
     renewing: Mutex<()>,
+    /// The delegation files read lately.
+    delegations: delegations::Cache,
     /// What pipelines and projects hold, against their quotas.
     quota: quota::Tracker,
     /// Reserved and charged under one lock, so concurrent writes cannot pass the cap
@@ -225,6 +228,7 @@ impl Artifacts {
             bases: bases::BaseCache::default(),
             pending: Mutex::default(),
             renewing: Mutex::default(),
+            delegations: delegations::Cache::default(),
             quota: quota::Tracker::new(spec.quota),
             usage: Mutex::new(Usage {
                 used: 0,
@@ -258,6 +262,7 @@ impl Artifacts {
             bases: bases::BaseCache::default(),
             pending: Mutex::default(),
             renewing: Mutex::default(),
+            delegations: delegations::Cache::default(),
             quota: quota::Tracker::default(),
             usage: Mutex::new(Usage {
                 used: 0,
@@ -396,19 +401,43 @@ impl Artifacts {
         self.writes.lock().unwrap_or_else(|e| e.into_inner()).closed = false;
     }
 
-    /// Compact the publication histories, then collect the store as the image store's gc
-    /// does, with no prefix window: every artifact tag carries `keep` or `expires`. Then count
-    /// what is left. A dry run compacts nothing.
+    /// Compact the publication histories and drop the expired delegations, then collect the
+    /// store as the image store's gc does, with no prefix window: every artifact tag carries
+    /// `keep` or `expires`. Then count what is left. A dry run compacts and drops nothing.
     pub fn gc(&self, retention: Duration, grace: Duration, dry_run: bool) -> Result<GcReport> {
         if !dry_run {
             self.compact_histories(vk_peer::now_secs())?;
         }
+        let swept = dry_run || self.swept_delegations(false);
         let report = self.store.gc(retention, grace, dry_run)?;
+        if !swept {
+            self.swept_delegations(true);
+        }
         if !dry_run {
             stamp_gc(self.root());
             self.recount()?;
         }
         Ok(report)
+    }
+
+    /// Drop the expired delegations, and say whether all that could go did. Nothing the
+    /// collection of blobs keeps hangs on them, so a failure, as of a store too full to
+    /// rewrite a file, is logged and leaves the collection to free the room: `again` is the
+    /// try after it.
+    fn swept_delegations(&self, again: bool) -> bool {
+        match self.sweep_delegations(vk_peer::now_secs()) {
+            Ok(_) => true,
+            Err(e) => {
+                let then = match again {
+                    true => "left for the next gc",
+                    false => "trying again once blobs are collected",
+                };
+                eprintln!(
+                    "vk-registry: artifacts: gc: expired delegations not dropped, {then}: {e:#}"
+                );
+                false
+            }
+        }
     }
 
     /// Count the bytes the store's blobs take, under the store lock exclusive: no blob is
@@ -563,17 +592,19 @@ pub fn gc_to(
         )?;
         return Ok(());
     };
-    let store = if dry_run {
-        store
+    let r = if dry_run {
+        store.gc(retention, grace, dry_run)?
     } else {
         let a = Artifacts::of_store(store)?;
         a.compact_histories(vk_peer::now_secs())?;
-        a.store
-    };
-    let r = store.gc(retention, grace, dry_run)?;
-    if !dry_run {
+        let swept = a.swept_delegations(false);
+        let r = a.store.gc(retention, grace, dry_run)?;
+        if !swept {
+            a.swept_delegations(true);
+        }
         stamp_gc(root);
-    }
+        r
+    };
     writeln!(
         out,
         "{cmd}: gc {} (artifacts): {}",

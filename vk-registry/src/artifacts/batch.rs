@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::token::{CiClaims, DirGrant};
 
+use super::delegations::Delegation;
 use super::dirs::{Directory, Resolved, StoredTree, Txn, Walk, names};
 use super::files::Staging;
 use super::objects::{
@@ -52,10 +53,13 @@ impl Op {
 
 /// Who writes a batch.
 pub enum Writer<'a> {
-    /// A placed job, as its token says, with its directory grants.
+    /// A placed job, as its token says, with its directory grants, and the delegation it
+    /// presents, if any: it then writes as the delegation's parent pipeline, where the
+    /// delegation says.
     Job {
         ci: &'a CiClaims,
         grants: &'a [DirGrant],
+        delegation: Option<&'a Delegation>,
     },
     /// Maintenance keys can only remove entries in writable publication roots.
     /// Ownership and path policies do not restrict these removals.
@@ -178,24 +182,41 @@ impl Granted<'_> {
     }
 }
 
-/// `grants` on `root` the job holds for its own writes, not through a delegation.
-fn granted<'a>(grants: &'a [DirGrant], root: &str) -> Vec<Granted<'a>> {
-    grants
-        .iter()
-        .filter(|g| g.via.is_none() && g.publishable())
-        .filter_map(|g| {
-            let (groot, path) = g.dir.split_once(':')?;
-            (groot == root).then(|| Granted {
-                grant: g,
-                names: path
-                    .trim_end_matches('/')
-                    .split('/')
-                    .map(str::to_string)
-                    .collect(),
-                below: path.ends_with('/'),
-            })
-        })
-        .collect()
+/// `grants` on `root` the job writes through. On its own, those not held for delegations.
+/// Presenting `delegation`, every one, each cut down to what of it lies in the directories
+/// the delegation names.
+fn granted<'a>(
+    grants: &'a [DirGrant],
+    root: &str,
+    delegation: Option<&Delegation>,
+) -> Vec<Granted<'a>> {
+    let publish = delegation.map(|d| d.publish_paths(root));
+    let mut out = Vec::new();
+    for g in grants {
+        if !(g.via.is_none() || delegation.is_some()) || !g.publishable() {
+            continue;
+        }
+        let Some((groot, path)) = g.dir.split_once(':') else {
+            continue;
+        };
+        if groot != root {
+            continue;
+        }
+        let names: Vec<String> = (path.trim_end_matches('/').split('/'))
+            .map(str::to_string)
+            .collect();
+        let whole = (names, path.ends_with('/'));
+        let covered = match &publish {
+            Some(publish) => super::delegations::narrowed(&whole, publish),
+            None => vec![whole],
+        };
+        out.extend(covered.into_iter().map(|(names, below)| Granted {
+            grant: g,
+            names,
+            below,
+        }));
+    }
+    out
 }
 
 /// A new entry's content, before it has a name.
@@ -370,24 +391,37 @@ impl Artifacts {
         if ops.is_empty() || ops.len() > MAX_OPS {
             return invalid(None, format!("a batch holds 1 to {MAX_OPS} operations"));
         }
-        let (ci, job_grants) = match writer {
-            Writer::Job { ci, grants } => (Some(*ci), *grants),
-            Writer::Maintenance => (None, &[][..]),
+        let (ci, job_grants, delegation) = match writer {
+            Writer::Job {
+                ci,
+                grants,
+                delegation,
+            } => (Some(*ci), *grants, *delegation),
+            Writer::Maintenance => (None, &[][..], None),
         };
         let maintenance = ci.is_none();
         if maintenance && let Some(i) = ops.iter().position(|o| !matches!(o, Op::Remove { .. })) {
             return invalid(Some(i), "a maintenance key only removes".into());
         }
-        let pipeline = ci.map(|ci| DirOwner {
+        let own = ci.map(|ci| DirOwner {
             gitlab: ci.gitlab.clone(),
             project_id: ci.project_id,
             pipeline: ci.pipeline,
         });
-        let space = pipeline.as_ref().map(|p| Directory::Space {
+        let space_of = |p: &DirOwner| Directory::Space {
             gitlab: p.gitlab.clone(),
             project_id: p.project_id,
             pipeline: p.pipeline,
-        });
+        };
+        // The job's own space, which its `space:` sources read.
+        let own_space = own.as_ref().map(space_of);
+        // Delegated writes use the parent's ownership, order, space and quota.
+        // A retried bridge's child can then replace the first child's entries.
+        let pipeline = match delegation {
+            Some(d) => Some(d.parent()),
+            None => own.clone(),
+        };
+        let space = pipeline.as_ref().map(space_of);
         // A space is its pipeline's alone, with no policies; a publication directory is
         // written through grants, within its root's policies.
         let (policy, top) = match dir {
@@ -415,17 +449,40 @@ impl Artifacts {
             Ok(n) if !n.iter().any(|n| n == "..") => n,
             _ => return invalid(None, format!("{base:?} is not a path")),
         };
-        let grants = match dir {
-            Directory::Publish { root, .. } => granted(job_grants, root),
-            Directory::Space { .. } => Vec::new(),
+        // The path of its parent's space a delegation writes stands as the batch's one grant.
+        let space_grant = DirGrant {
+            dir: String::new(),
+            owned: None,
+            via: None,
+            trust: Vec::new(),
         };
+        let grants = match (dir, delegation) {
+            (Directory::Publish { root, .. }, _) => granted(job_grants, root, delegation),
+            (Directory::Space { .. }, Some(d)) => match d.write_path() {
+                Some((names, below)) => vec![Granted {
+                    grant: &space_grant,
+                    names,
+                    below,
+                }],
+                None => {
+                    return Ok(Err(Refused::Denied {
+                        op: 0,
+                        reason: "this delegation writes no path of its pipeline's space".into(),
+                    }));
+                }
+            },
+            (Directory::Space { .. }, None) => Vec::new(),
+        };
+        // Whether grants say where the batch writes: in a publication directory, and in a
+        // space written through a delegation.
+        let confined = !maintenance && (policy.is_some() || delegation.is_some());
         let writer_ref = ci.and_then(RefOwner::of_job);
         let ctx = Shared {
             policy,
             top,
             pipeline: pipeline.as_ref(),
             writer_ref: writer_ref.as_ref(),
-            order: ci.map_or(0, |ci| ci.pipeline),
+            order: pipeline.as_ref().map_or(0, |p| p.pipeline),
         };
         let full = |path: &[String]| ctx.full(path);
         let mut steps = Vec::with_capacity(ops.len());
@@ -462,7 +519,7 @@ impl Artifacts {
             };
             let deny = |reason: String| Ok(Err(Refused::Denied { op: i, reason }));
             let mut owned = None;
-            if policy.is_some() && !maintenance {
+            if confined {
                 let full_path = full(&path);
                 let covering: Vec<&Granted> =
                     grants.iter().filter(|g| g.covers(&full_path)).collect();
@@ -504,7 +561,7 @@ impl Artifacts {
                         at.push(c.to_string());
                     }
                 }
-                if policy.is_some() && !grants.iter().any(|g| g.covers(&full(&at))) {
+                if confined && !grants.iter().any(|g| g.covers(&full(&at))) {
                     return deny(format!("{target:?} leads outside the grants"));
                 }
             }
@@ -558,8 +615,9 @@ impl Artifacts {
         };
 
         // Each source resolved once, against one reading of the space. A maintenance key
-        // puts nothing, so only a job's batch has sources.
-        let sources = match &pipeline {
+        // puts nothing, so only a job's batch has sources: files its own pipeline staged and
+        // completed, through a delegation too, which lends nothing of its parent's.
+        let sources = match &own {
             Some(p) => {
                 let staging = Staging {
                     gitlab: p.gitlab.clone(),
@@ -570,7 +628,7 @@ impl Artifacts {
             }
             None => None,
         };
-        let space_tree = match &space {
+        let space_tree = match &own_space {
             Some(space)
                 if steps.iter().any(|s| {
                     matches!(
@@ -625,7 +683,7 @@ impl Artifacts {
                     return invalid(Some(i), format!("a tree nests at most {MAX_DEPTH} deep"));
                 }
                 let full_path = full(&step.path);
-                if policy.is_some()
+                if confined
                     && !grants
                         .iter()
                         .any(|g| g.grant.trust.is_empty() && g.covers_below(&full_path))
@@ -743,8 +801,7 @@ impl Artifacts {
                     }));
                 }
                 (Walk::Found(_, names), links)
-                    if policy.is_some()
-                        && (!covered(&names) || links.iter().any(|l| !covered(l))) =>
+                    if confined && (!covered(&names) || links.iter().any(|l| !covered(l))) =>
                 {
                     return Ok(Err(Refused::Denied {
                         op: i,
@@ -1720,7 +1777,11 @@ mod tests {
         grants: &[DirGrant],
         ops: &[Op],
     ) -> std::result::Result<Done, Refused> {
-        let w = Writer::Job { ci, grants };
+        let w = Writer::Job {
+            ci,
+            grants,
+            delegation: None,
+        };
         a.apply(dir, base, ops, &w, None).unwrap()
     }
 
@@ -1854,6 +1915,7 @@ mod tests {
         let w = Writer::Job {
             ci: &ci,
             grants: &grants,
+            delegation: None,
         };
         let f = upload(&a, &ci, b"one");
         let first = a
@@ -3767,6 +3829,7 @@ mod tests {
                 &Writer::Job {
                     ci: &ci,
                     grants: &[],
+                    delegation: None,
                 },
                 None,
             );
@@ -3793,5 +3856,329 @@ mod tests {
             n += 1;
         }
         assert!(n > 3, "{n}");
+    }
+
+    fn via(dir: &str) -> DirGrant {
+        DirGrant {
+            via: Some(vk_hub_proto::token::Via::Delegation),
+            ..grant(dir)
+        }
+    }
+
+    fn run_through(
+        a: &Artifacts,
+        d: &Delegation,
+        dir: &Directory,
+        ci: &CiClaims,
+        grants: &[DirGrant],
+        ops: &[Op],
+    ) -> std::result::Result<Done, Refused> {
+        let w = Writer::Job {
+            ci,
+            grants,
+            delegation: Some(d),
+        };
+        a.apply(dir, "", ops, &w, None).unwrap()
+    }
+
+    /// The delegation job `parent` with `grants` creates for `write` and `publish`, as a job
+    /// of `child` reads it.
+    fn delegated(
+        a: &Artifacts,
+        parent: &CiClaims,
+        grants: &[DirGrant],
+        (write, publish): (Option<&str>, &[&str]),
+        child: &CiClaims,
+    ) -> Delegation {
+        let ask = super::super::delegations::Ask {
+            write: write.map(str::to_string),
+            publish: publish.iter().map(|p| p.to_string()).collect(),
+            ttl: None,
+        };
+        let now = vk_peer::now_secs();
+        let created = a.delegate(parent, grants, &ask).unwrap().unwrap();
+        a.delegation(&created.handle, child, now).unwrap().unwrap()
+    }
+
+    /// A child pipeline writes the path of its parent's space a delegation names, and nothing
+    /// else of it: into the parent's space and quota, as the parent's, so the child of a
+    /// retried bridge, another pipeline, goes on where the first stopped.
+    #[test]
+    fn a_delegation_writes_its_parent_s_space() {
+        let a = open("delegated-space");
+        let parent = job(100, "main", false);
+        let (first, retried) = (job(205, "main", false), job(310, "main", false));
+        let d = delegated(&a, &parent, &[], (Some("qa/"), &[]), &first);
+        let space = d.space();
+        assert_eq!(
+            space,
+            Directory::Space {
+                gitlab: GITLAB.into(),
+                project_id: 7,
+                pipeline: 100
+            }
+        );
+        // What the job adds is what its own pipeline uploaded.
+        let report = upload(&a, &first, b"r1");
+        let done = run_through(
+            &a,
+            &d,
+            &space,
+            &first,
+            &[],
+            &[add("qa/report.xml", &report)],
+        )
+        .unwrap();
+        assert_eq!(done.ops, [Outcome::Applied]);
+        assert_eq!(listing(&a, &space, "qa"), ["report.xml"]);
+        let (_, record) = a.current(&space).unwrap().unwrap();
+        assert_eq!(record.owner.unwrap().pipeline, 100);
+        let (p, _) = provenance_at(&a, &space, "qa/report.xml");
+        assert_eq!(p.published.unwrap().pipeline, 205, "the child is on record");
+        assert_eq!(p.owner.unwrap().pipeline, 100);
+        for own in [&first, &retried] {
+            let theirs = Directory::Space {
+                gitlab: GITLAB.into(),
+                project_id: 7,
+                pipeline: own.pipeline,
+            };
+            assert!(a.current(&theirs).unwrap().is_none(), "nothing of its own");
+        }
+        // The retried bridge's child replaces it, and the parent reads and removes it.
+        let again = upload(&a, &retried, b"r2");
+        run_through(
+            &a,
+            &d,
+            &space,
+            &retried,
+            &[],
+            &[replace("qa/report.xml", &again)],
+        )
+        .unwrap();
+        assert_eq!(content(&a, &space, "qa/report.xml"), sha(b"r2"));
+        // Nothing outside the path, by name, subtree or link.
+        let out = upload(&a, &first, b"x");
+        // The delegation lends nothing the parent staged or completed: a file of the
+        // parent's, named by its digest, is not the child's to add, here or in its own space.
+        let parents = upload(&a, &parent, b"the parent's alone");
+        let refused = run_through(&a, &d, &space, &first, &[], &[add("qa/theirs", &parents)]);
+        assert!(
+            matches!(refused, Err(Refused::Incomplete(_))),
+            "{refused:?}"
+        );
+        for ops in [
+            vec![add("iso/x", &out)],
+            vec![remove("iso")],
+            vec![link("qa/up", "../iso")],
+        ] {
+            let why = denied(run_through(&a, &d, &space, &first, &[], &ops));
+            assert!(
+                why.contains("no grant covers") || why.contains("outside the grants"),
+                "{ops:?}: {why}"
+            );
+        }
+        // Not the child's own space, and not the parent's without the delegation.
+        let theirs = Directory::Space {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 205,
+        };
+        let why = denied(run_through(
+            &a,
+            &d,
+            &theirs,
+            &first,
+            &[],
+            &[add("qa/y", &out)],
+        ));
+        assert!(why.contains("its own pipeline's"), "{why}");
+        let why = denied(run(&a, &space, "", &first, &[], &[add("qa/y", &out)]));
+        assert!(why.contains("its own pipeline's"), "{why}");
+        run(&a, &space, "", &parent, &[], &[remove("qa/report.xml")]).unwrap();
+        assert!(listing(&a, &space, "qa").is_empty());
+        // A delegation of publication directories alone writes no space.
+        let grants = [grant("release:iso/main/")];
+        let publishing = delegated(&a, &parent, &grants, (None, &["release:iso/main/"]), &first);
+        let why = denied(run_through(
+            &a,
+            &publishing,
+            &space,
+            &first,
+            &[],
+            &[add("qa/y", &out)],
+        ));
+        assert!(why.contains("writes no path"), "{why}");
+    }
+
+    /// What children add through a delegation counts against their parent's quota, where it
+    /// lands; what each uploads for it, against its own.
+    #[test]
+    fn a_delegated_write_counts_against_its_parent_s_quota() {
+        let a = open_spec("delegated-quota", |s| {
+            s.quota.pipeline = super::super::quota::Quota {
+                bytes: Some(64),
+                entries: None,
+            };
+        });
+        let parent = job(100, "main", false);
+        let d = delegated(
+            &a,
+            &parent,
+            &[],
+            (Some("qa/"), &[]),
+            &job(200, "main", false),
+        );
+        // Each child uploads one file of 9 bytes, 18 of its own 64 staged and completed, and
+        // adds it to the parent's space, which holds seven.
+        let add_one = |n: u64| {
+            let child = job(200 + n, "main", false);
+            let file = upload(&a, &child, format!("report {n:02}").as_bytes());
+            let op = add(&format!("qa/{n}"), &file);
+            run_through(&a, &d, &d.space(), &child, &[], &[op])
+        };
+        for n in 0..7 {
+            add_one(n).unwrap();
+        }
+        match add_one(7) {
+            Err(Refused::Quota(why)) => {
+                assert!(
+                    why.starts_with("quota exceeded for the pipeline: 72 bytes, limit 64"),
+                    "{why}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(listing(&a, &d.space(), "qa").len(), 7);
+        // The children's own pipelines have room still, the refused one's too.
+        let child = job(207, "main", false);
+        let own = upload(&a, &child, b"mine");
+        let theirs = Directory::Space {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            pipeline: 207,
+        };
+        run(&a, &theirs, "", &child, &[], &[add("mine", &own)]).unwrap();
+    }
+
+    /// A grant held for delegations publishes only through one, within the directories it
+    /// names, as the parent pipeline: with its order, so a child run late for an old build
+    /// moves no ordered path back, and its ownership, so a retried bridge's child replaces
+    /// what the first published.
+    #[test]
+    fn a_delegation_publishes_in_its_parent_s_order() {
+        let a = open("delegated-publish");
+        let reports = top("iso");
+        // What the hub grants every job of the branch: its builds through a delegation only.
+        let grants = [via("release:iso/main/"), grant("release:scratch/")];
+        let parent = job(100, "main", false);
+        let (first, retried) = (job(205, "main", false), job(310, "main", false));
+        let newer = job(150, "main", false);
+        let d = delegated(&a, &parent, &grants, (None, &["release:iso/main/"]), &first);
+        let r1 = upload(&a, &first, b"r1");
+        // Directly, the grant is not there.
+        let why = denied(run(
+            &a,
+            &reports,
+            "",
+            &first,
+            &grants,
+            &[add("main/r1.iso", &r1)],
+        ));
+        assert!(why.contains("no grant covers"), "{why}");
+        let done = run_through(
+            &a,
+            &d,
+            &reports,
+            &first,
+            &grants,
+            &[add("main/r1.iso", &r1), link("main/latest.iso", "r1.iso")],
+        )
+        .unwrap();
+        assert_eq!(done.ops, [Outcome::Applied, Outcome::Applied]);
+        let (p, e) = provenance_at(&a, &reports, "main/latest.iso");
+        assert_eq!(
+            e.order,
+            Some(100),
+            "the parent's order, not the child's 205"
+        );
+        assert_eq!(p.published.unwrap().pipeline, 205);
+        assert_eq!(p.owner.unwrap().pipeline, 100);
+        // The retried bridge's child owns what the first added, as the parent does.
+        let r2 = upload(&a, &retried, b"r2");
+        run_through(
+            &a,
+            &d,
+            &reports,
+            &retried,
+            &grants,
+            &[replace("main/r1.iso", &r2)],
+        )
+        .unwrap();
+        assert_eq!(content(&a, &reports, "main/latest.iso"), sha(b"r2"));
+        // A newer build's children set the head; the old build's late child is stale.
+        let newer_d = delegated(
+            &a,
+            &newer,
+            &grants,
+            (None, &["release:iso/main/"]),
+            &job(400, "main", false),
+        );
+        let n = upload(&a, &job(400, "main", false), b"n");
+        run_through(
+            &a,
+            &newer_d,
+            &reports,
+            &job(400, "main", false),
+            &grants,
+            &[add("main/n.iso", &n), link("main/latest.iso", "n.iso")],
+        )
+        .unwrap();
+        let late = upload(&a, &retried, b"late");
+        let done = run_through(
+            &a,
+            &d,
+            &reports,
+            &retried,
+            &grants,
+            &[
+                add("main/late.iso", &late),
+                link("main/latest.iso", "late.iso"),
+            ],
+        )
+        .unwrap();
+        assert!(done.stale);
+        assert_eq!(done.ops, [Outcome::Applied, Outcome::Stale]);
+        assert_eq!(content(&a, &reports, "main/latest.iso"), sha(b"n"));
+        // Another pipeline's children do not replace what this one's added.
+        let why = denied(run_through(
+            &a,
+            &newer_d,
+            &reports,
+            &job(400, "main", false),
+            &grants,
+            &[replace("main/late.iso", &n)],
+        ));
+        assert!(why.contains("pipeline"), "{why}");
+        // Only the directories the delegation names, whatever the job's grants cover.
+        let iso = top("scratch");
+        let why = denied(run_through(
+            &a,
+            &d,
+            &iso,
+            &first,
+            &grants,
+            &[add("x.iso", &r1)],
+        ));
+        assert!(why.contains("no grant covers"), "{why}");
+        // And only what the job's own grants cover, whatever the delegation names.
+        let why = denied(run_through(
+            &a,
+            &d,
+            &reports,
+            &first,
+            &[grant("release:scratch/")],
+            &[add("main/y.iso", &r1)],
+        ));
+        assert!(why.contains("no grant covers"), "{why}");
     }
 }

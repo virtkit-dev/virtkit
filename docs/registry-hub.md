@@ -688,7 +688,9 @@ though within them it can claim protection.
   hold spaces). Ref and job name globs require `protected = true`. `{product}` expands once
   per configured product. `{branch}` preserves the branch name and `{ref_}` replaces `/` with
   `_`. Both require a relay-confirmed branch, at most one per template, and the grant records
-  the entry it resolved to (`owned`). The grants reach the node in `JobRegistry.dirs`, never
+  the entry it resolved to (`owned`). A grant with `via = "delegation"` covers reads and
+  writes only through a [delegation](../vk-registry/DESIGN.md#delegations) from the parent
+  pipeline. The grants reach the node in `JobRegistry.dirs`, never
   among `grants`. A granted job starts only on a node that reaches the artifact registry
   (below); it waits until one does. A job whose grants can never be issued — its identity
   does not fit a token, or they take a token holding nothing else past its size limit — fails

@@ -12,6 +12,14 @@ All notable changes to virtkit will be documented in this file.
   instance and project, filter by ref kind, protection, ref or job name, and choose paths by
   product or branch; a path that cannot name a stored directory grants nothing. Granted jobs
   wait for a compatible node that reaches the registry serving pipeline artifacts.
+- **Child pipelines can write into their parent's artifact space.** The artifact registry
+  issues a job a delegation for a path of its pipeline's space and for publication
+  directories within its grants, those granted `via = "delegation"` included. Jobs of other
+  pipelines on the same project, ref and commit that present it add to the parent's space and
+  publications, in its quota and with its order, until it expires or the parent revokes it;
+  what they upload is charged to their own pipeline, as any upload is. A publication root can
+  no longer be named `file`, `space`, `export`, `delegated` or `handoff`: the registry refuses
+  a `[[publish.root]]` so named. Rename such a root before upgrading.
 - **A fleet keeps its pipeline artifacts in one registry.** The hub's `[artifacts] registry`
   names it, and jobs reach it whichever registry their node uses for images. Unset,
   the hub keeps to the first registry it found alone serving pipeline artifacts; with
