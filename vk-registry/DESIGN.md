@@ -1092,7 +1092,8 @@ stores. Prefix windows apply only to images. The server checks for overlapping r
 startup, and the CLI checks before either sweep. Hub gc uses the binding between stores.
 For HTTP requests, `/v2/`, `/files/`, `/s3/`,
 `/browse`, the exists probe, mounts and the lock service all work on the image store alone,
-and the artifact store is bound to it only for the `/artifacts/` routes to find. The hub
+and the artifact store is bound to it only for the `/artifacts/` routes, and `/c/` for
+[capability URLs](#capability-urls), to find. The hub
 names one registry that says in its hub inventory (`artifacts`) that it serves the store,
 publication batches included, as its artifact registry: every job's artifact token is for
 it, whichever registry the job's node uses for images
@@ -1201,6 +1202,9 @@ read-only registry refuses their writes as it refuses the image store's.
 | `POST /artifacts/revoke` | `{"sha256"}` → `{"sha256", "generation", "blocked", "new"}`: a maintenance key revokes a file, below |
 | `POST /artifacts/exports` | `{"path", "ttl"}` → 201 `{"export", "tree", "expires"}`: seal a directory of the job's pipeline's space, below |
 | `GET`/`HEAD /artifacts/dir/export:<id>/<path>` | an export of the job's pipeline |
+| `POST /artifacts/capabilities` | `{"source", "ttl"}` → 201 `{"capability", "path", "expires"}`: a capability URL reading a directory the job reads, below |
+| `POST /artifacts/capabilities/revoke` | `{"capability"}` or `{"all": true}` → `{"revoked": <count>}`; a maintenance key's `{"capability"}` or `{"gitlab", "project", "pipeline"}`, below |
+| `GET`/`HEAD /c/<handle>/<path>` | no credential: a file of the tree the capability reads |
 | `POST /artifacts/delegations` | `{"write", "publish", "read", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
 | `POST /artifacts/delegations/revoke` | `{"delegation"}` or `{"all": true}` → `{"revoked": <count>}` |
 | `GET`/`HEAD`/`POST /artifacts/dir/delegated/<path>` | with `x-vk-delegation`, the delegated path of the parent pipeline's space |
@@ -1433,6 +1437,56 @@ The pipeline's jobs can read the entire export at `dir/export:<id>/<path>` and u
 as a batch source or a base. With its own token alone, a job in another pipeline finds
 nothing under that ID.
 
+### Capability URLs
+
+A machine that holds no job token, such as a hypervisor fetching an ISO or an appliance under
+test, reads through a URL a job hands it. `POST /artifacts/capabilities`
+`{"source": "export:<id>/<path>" | "<root>:<top>/<path>", "ttl": <seconds>}` mints a
+capability for a directory the job reads wholly, as `GET` on `dir/` decides it, a delegation
+presented included (403 otherwise, 404 for a path naming nothing, 409 for a file). A space's
+path is 400: its trees are kept by nothing once replaced, so a job seals it first.
+
+The capability names the tree at mint time. Later changes to the directory don't change
+that tree. `ttl` defaults to one hour and must be between 1 and 86,400 seconds (400
+otherwise). The registry caps the lifetime at the export's expiry or the 24 hours of
+publication history, and at the expiry of any delegation the job needed. The response
+includes the handle, `vkc_<gitlab>_<project>_<pipeline>_<64 hex digits>`, and `path`,
+`/c/<handle>/`. Append `path` to the registry URL the machine uses.
+
+Each read requires a live export or a publication path that still resolves to a directory,
+and any required delegation must still be valid. Removing a published file leaves it
+readable through the URL unless the file is [revoked](#revocation). Removing the directory
+blocks access, but recreating it can restore access to the original tree. Revoke the
+capability to withdraw access permanently.
+
+`GET` or `HEAD` on `/c/<handle>/<path>` takes no credential and answers with the file `path`
+names in that tree, as `dir/` serves a file, without its record. Links are followed inside
+the tree only: one leading above its root, like any path that does, is 404, as are a
+directory, an unknown, expired or revoked handle, and any other method is 405. A revoked
+file is 410 here too. Every answer, a failure of the registry's own included, carries
+`Referrer-Policy: no-referrer` and `Cache-Control: private, no-store`, and a request that
+fails is logged as `/c/…/<path>`, without the handle. The route takes no credential, so
+what is no handle is answered without a lookup, and 16 lookups run at once: past that it is
+503 with `Retry-After`, before the request takes a thread.
+
+Handles are kept hashed, one file a pipeline under `capabilities/` of the artifact store,
+replaced whole under one of 256 locks the files share; gc drops the expired ones, and a row
+holding a field this release does not know reads nothing. A pipeline holds 256 live ones
+(409 `TOO_MANY`) and revokes one, or all of them, at `capabilities/revoke`; another
+pipeline's job is 403. A [maintenance key](#maintenance-keys) revokes whichever pipeline's
+there: `{"capability": "<handle>"}`, or `{"gitlab": "<enrollment ID>", "project": <ID>,
+"pipeline": <ID>}` for all of a pipeline's, or of a project's without `pipeline`. A
+revocation is durable before it is answered.
+
+The handle names the instance's enrollment ID, the project and the pipeline beside its 32
+random bytes, and it is in the URL's path: a proxy fronting the registry writes it to its
+access log, which then holds credentials until they expire.
+
+The route is on the registry's own listener, behind whatever fronts it. Not served yet:
+ranges, directory listings, snapshots of a publication directory by tree digest, and a
+listener of its own for distribution, with its host names and plain HTTP where a root allows
+it.
+
 ### Maintenance keys
 
 Pruning scripts use a maintenance key issued for the artifact store.
@@ -1450,8 +1504,9 @@ can write it. Send the key as `Authorization: Bearer` on `/artifacts/` only. The
 returns 401 for an unknown key before checking the mode's credentials or refusing writes
 in read-only mode. The key grants no access to other routes.
 
-A maintenance key can read every publication directory, listings included, and submit batches
-of `remove` operations to them (else 400, or 403 for a space or the chunk and file routes). It
+A maintenance key can read every publication directory, listings included, revoke
+[capability URLs](#capability-urls), and submit batches
+of `remove` operations to the directories (else 400, or 403 for a space or the chunk and file routes). It
 can remove non-empty directories, ordered paths, create-once entries and entries owned by
 other pipelines or refs. It cannot access pipeline spaces or upload content. Removed entries
 remain in publication history for up to 24 hours. Each removal is logged with the key's name
@@ -1578,7 +1633,8 @@ directory's retained history is understated.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
-- Directory publication has no handoffs yet; pipeline and project
+- Directory publication has no handoffs yet, and a capability URL serves whole files only,
+  on the registry's own listener; pipeline and project
   quota holds live in the serving registry's memory, not in a database, which suits the one
   serving process a hand-over drains.
 - Retention annotations are trusted from any account with push rights: a pusher can keep its

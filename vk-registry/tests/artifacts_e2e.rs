@@ -3053,4 +3053,277 @@ async fn a_child_pipeline_reads_its_parent_s_export() {
     assert_eq!(status, 200, "{body}");
     let (status, bytes) = read(&http, &url, &child, "release:delivery/1.0/a.iso").await;
     assert_eq!((status, bytes.as_slice()), (200, b"a candidate".as_slice()));
+
+    // A capability URL the child mints for what it reads through the delegation lasts no
+    // longer than the delegation; one the parent mints for its own export is its own.
+    let ask = serde_json::json!({ "source": format!("export:{id}/") });
+    let (status, lent) = capability(&through, &url, &child, ask.clone()).await;
+    assert_eq!(status, 201, "{lent}");
+    let (status, own) = capability(&http, &url, &parent, ask).await;
+    assert_eq!(status, 201, "{own}");
+    let get = |minted: &serde_json::Value| {
+        let at = format!("{url}{}a.iso", minted["path"].as_str().unwrap());
+        let http = http.clone();
+        async move { http.get(at).send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!((get(&lent).await, get(&own).await), (200, 200));
+    let r = http
+        .post(format!("{url}/artifacts/delegations/revoke"))
+        .bearer_auth(&parent)
+        .json(&serde_json::json!({ "all": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((get(&lent).await, get(&own).await), (404, 200));
+}
+
+/// `POST /artifacts/capabilities` of `ask`: its status and body.
+async fn capability(
+    http: &reqwest::Client,
+    url: &str,
+    t: &str,
+    ask: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let r = http
+        .post(format!("{url}/artifacts/capabilities"))
+        .bearer_auth(t)
+        .json(&ask)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+/// The URL alone grants access to one tree, including links within it, until expiry,
+/// revocation by the pipeline or a maintenance key, or directory removal. Even errors
+/// forbid caching and referrers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capability_url_reads_one_tree_and_nothing_else() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("capabilities");
+    let (state, signer, artifacts) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let grants = vec![dir_grant("release:iso/main/", None)];
+    let job = token(&signer, Some(branch_ci(100, "main", false)), grants.clone());
+    let other = token(&signer, Some(branch_ci(200, "main", false)), Vec::new());
+    let image = upload(&http, &url, &job, &[b"the image".as_slice()]).await;
+    let secret = upload(&http, &url, &job, &[b"a secret".as_slice()]).await;
+    let ops = serde_json::json!([
+        { "op": "add", "path": "out/a.iso", "source": format!("file:{image}") },
+        { "op": "add", "path": "out/sub/b", "source": format!("file:{image}") },
+        { "op": "add", "path": "keys/secret", "source": format!("file:{secret}") },
+        { "op": "link", "path": "out/latest.iso", "target": "a.iso" },
+        { "op": "link", "path": "out/leak", "target": "../keys/secret" },
+    ]);
+    let (status, body) = post_batch(&http, &url, &job, "space", ops, None).await;
+    assert_eq!(status, 200, "{body}");
+    // The whole space sealed, so that its `out` holds a link leading out of it.
+    let (status, sealed) = seal(&http, &url, &job, serde_json::json!({ "path": "" })).await;
+    assert_eq!(status, 201, "{sealed}");
+    let id = sealed["export"].as_str().unwrap();
+    let source = format!("export:{id}/out/");
+
+    // Only for a directory the job reads, an export or a published one, for a day at most.
+    for (who, ask, expected) in [
+        (&other, serde_json::json!({ "source": source }), 404),
+        (&job, serde_json::json!({ "source": "space/out/" }), 400),
+        (
+            &job,
+            serde_json::json!({ "source": format!("export:{id}/out/a.iso") }),
+            409,
+        ),
+        (
+            &job,
+            serde_json::json!({ "source": format!("export:{id}/none/") }),
+            404,
+        ),
+        (
+            &job,
+            serde_json::json!({ "source": "release:other/main/" }),
+            403,
+        ),
+        (
+            &job,
+            serde_json::json!({ "source": source, "ttl": 86_401 }),
+            400,
+        ),
+    ] {
+        let (status, body) = capability(&http, &url, who, ask.clone()).await;
+        assert_eq!(status, expected, "{ask}: {body}");
+    }
+    let before = vk_peer::now_secs();
+    let ask = serde_json::json!({ "source": source, "ttl": 6 * 3600 });
+    let (status, minted) = capability(&http, &url, &job, ask).await;
+    assert_eq!(status, 201, "{minted}");
+    let expires = minted["expires"].as_u64().unwrap();
+    assert!((before + 6 * 3600..=before + 6 * 3600 + 60).contains(&expires));
+    let handle = minted["capability"].as_str().unwrap();
+    let base = format!("{url}{}", minted["path"].as_str().unwrap());
+    assert_eq!(base, format!("{url}/c/{handle}/"));
+
+    // No credential: the URL is one. Files and links inside the tree, and nothing else.
+    for (path, expected) in [
+        ("a.iso", Some(b"the image".as_slice())),
+        ("latest.iso", Some(b"the image".as_slice())),
+        ("sub/b", Some(b"the image".as_slice())),
+        ("leak", None),
+        ("../keys/secret", None),
+        ("%2e%2e/keys/secret", None),
+        ("sub/../../keys/secret", None),
+        ("sub", None),
+        ("", None),
+        ("none", None),
+    ] {
+        let r = http.get(format!("{base}{path}")).send().await.unwrap();
+        let headers = r.headers().clone();
+        assert_eq!(headers["referrer-policy"], "no-referrer", "{path}");
+        assert_eq!(headers["cache-control"], "private, no-store", "{path}");
+        match expected {
+            Some(bytes) => {
+                assert_eq!(r.status(), 200, "{path}");
+                assert_eq!(headers["x-content-type-options"], "nosniff");
+                assert_eq!(r.bytes().await.unwrap().as_ref(), bytes, "{path}");
+            }
+            None => assert_eq!(r.status(), 404, "{path}"),
+        }
+    }
+    let r = http.head(format!("{base}a.iso")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-length"], "9");
+    let r = http.post(format!("{base}a.iso")).send().await.unwrap();
+    assert_eq!(r.status(), 405);
+    let r = http
+        .get(format!("{url}/c/{}x/a.iso", &handle[..handle.len() - 1]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "another handle");
+
+    // A published directory, as it stood: what is published since is not read through it.
+    let add = |name: &str| serde_json::json!([{ "op": "add", "path": name, "source": format!("export:{id}/out/a.iso") }]);
+    let (status, body) =
+        post_batch(&http, &url, &job, "release:iso/main", add("1.iso"), None).await;
+    assert_eq!(status, 200, "{body}");
+    let ask = serde_json::json!({ "source": "release:iso/main/" });
+    let (status, published) = capability(&http, &url, &job, ask).await;
+    assert_eq!(status, 201, "{published}");
+    let published = format!("{url}{}", published["path"].as_str().unwrap());
+    let (status, body) =
+        post_batch(&http, &url, &job, "release:iso/main", add("2.iso"), None).await;
+    assert_eq!(status, 200, "{body}");
+    let r = http.get(format!("{published}1.iso")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = http.get(format!("{published}2.iso")).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+
+    // Only the minting pipeline can revoke the URL with a job token.
+    let revoke = |t: String, body: serde_json::Value| {
+        let (http, url) = (http.clone(), url.clone());
+        async move {
+            let r = http
+                .post(format!("{url}/artifacts/capabilities/revoke"))
+                .bearer_auth(t)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<serde_json::Value>().await.unwrap_or_default(),
+            )
+        }
+    };
+    let (status, _) = revoke(other.clone(), serde_json::json!({ "capability": handle })).await;
+    assert_eq!(status, 403);
+    let (status, body) = revoke(job.clone(), serde_json::json!({ "capability": handle })).await;
+    assert_eq!((status, &body["revoked"]), (200, &serde_json::json!(1)));
+    let r = http.get(format!("{base}a.iso")).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let r = http.get(format!("{published}1.iso")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let (status, body) = revoke(job.clone(), serde_json::json!({ "all": true })).await;
+    assert_eq!((status, &body["revoked"]), (200, &serde_json::json!(1)));
+    let r = http.get(format!("{published}1.iso")).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+
+    // A maintenance key revokes whichever pipeline's: one by its handle, or all of a
+    // pipeline's or a project's.
+    let mint = |source: String| {
+        let (http, url, job) = (http.clone(), url.clone(), job.clone());
+        async move {
+            let ask = serde_json::json!({ "source": source });
+            let (status, minted) = capability(&http, &url, &job, ask).await;
+            assert_eq!(status, 201, "{minted}");
+            let handle = minted["capability"].as_str().unwrap().to_string();
+            (format!("{url}/c/{handle}/"), handle)
+        }
+    };
+    let status_of = |at: String| {
+        let http = http.clone();
+        async move { http.get(at).send().await.unwrap().status().as_u16() }
+    };
+    let ((one, handle), (two, _)) = (mint(source.clone()).await, mint(source.clone()).await);
+    let key = MAINTENANCE_KEY.to_string();
+    let gitlab = branch_ci(100, "main", false).gitlab;
+    let project = branch_ci(100, "main", false).project_id;
+    for bad in [
+        serde_json::json!({ "all": true }),
+        serde_json::json!({ "capability": handle, "project": project }),
+        serde_json::json!({ "gitlab": gitlab }),
+        serde_json::json!({ "capability": "vkc_x" }),
+    ] {
+        let (status, body) = revoke(key.clone(), bad.clone()).await;
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    let (status, body) = revoke(key.clone(), serde_json::json!({ "capability": handle })).await;
+    assert_eq!((status, &body["revoked"]), (200, &serde_json::json!(1)));
+    assert_eq!(status_of(format!("{one}a.iso")).await, 404);
+    assert_eq!(status_of(format!("{two}a.iso")).await, 200);
+    let of = serde_json::json!({ "gitlab": gitlab, "project": project, "pipeline": 200 });
+    let (status, body) = revoke(key.clone(), of).await;
+    assert_eq!((status, &body["revoked"]), (200, &serde_json::json!(0)));
+    let of = serde_json::json!({ "gitlab": gitlab, "project": project });
+    let (status, body) = revoke(key.clone(), of).await;
+    assert_eq!((status, &body["revoked"]), (200, &serde_json::json!(1)));
+    assert_eq!(status_of(format!("{two}a.iso")).await, 404);
+
+    // Removing a file leaves it readable. Removing the directory blocks the URL.
+    let (published, _) = mint("release:iso/main/".into()).await;
+    let remove = |directory: &'static str, path: &'static str| {
+        let (http, url) = (http.clone(), url.clone());
+        async move {
+            let ops = serde_json::json!([{ "op": "remove", "path": path }]);
+            let (status, body) =
+                post_batch(&http, &url, MAINTENANCE_KEY, directory, ops, None).await;
+            assert_eq!(status, 200, "{path}: {body}");
+        }
+    };
+    remove("release:iso/main/", "2.iso").await;
+    assert_eq!(status_of(format!("{published}1.iso")).await, 200);
+    assert_eq!(status_of(format!("{published}2.iso")).await, 200);
+    remove("release:iso/", "main").await;
+    assert_eq!(status_of(format!("{published}1.iso")).await, 404);
+
+    // Whatever the answer, a failure of the registry's own included, it names no cache
+    // or referrer to keep the URL.
+    let (broken, _) = mint(source.clone()).await;
+    let kept = (artifacts.root().join("capabilities"))
+        .join(&gitlab)
+        .join(project.to_string())
+        .join("100.json");
+    std::fs::write(&kept, "not the rows").unwrap();
+    for (at, expected) in [
+        (format!("{broken}a.iso"), 500),
+        (format!("{url}/c/vkc_x/a.iso"), 404),
+        (format!("{url}/c/"), 404),
+    ] {
+        let r = http.get(&at).send().await.unwrap();
+        assert_eq!(r.status(), expected, "{at}");
+        assert_eq!(r.headers()["referrer-policy"], "no-referrer", "{at}");
+        assert_eq!(r.headers()["cache-control"], "private, no-store", "{at}");
+    }
+    let r = http.post(format!("{broken}a.iso")).send().await.unwrap();
+    assert_eq!(r.headers()["cache-control"], "private, no-store");
 }

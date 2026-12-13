@@ -1,5 +1,6 @@
 //! Pipeline artifacts (`[artifacts]`) use a separate store with the image store's on-disk
-//! format and garbage collector. Only `/artifacts/` serves its contents.
+//! format and garbage collector. Only `/artifacts/`, and `/c/` by capability URL, serve its
+//! contents.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -11,11 +12,13 @@ use crate::{GcReport, Store, StoredFrames};
 
 pub mod bases;
 pub mod batch;
+pub mod capabilities;
 pub mod delegations;
 pub mod dirs;
 pub(crate) mod durable;
 pub mod exports;
 pub mod files;
+mod handles;
 pub mod maintenance;
 pub mod objects;
 pub mod policy;
@@ -402,9 +405,10 @@ impl Artifacts {
         self.writes.lock().unwrap_or_else(|e| e.into_inner()).closed = false;
     }
 
-    /// Compact the publication histories and drop the expired delegations, then collect the
-    /// store as the image store's gc does, with no prefix window: every artifact tag carries
-    /// `keep` or `expires`. Then count what is left. A dry run compacts and drops nothing.
+    /// Compact the publication histories and drop the expired delegations and handles, then
+    /// collect the store as the image store's gc does, with no prefix window: every artifact
+    /// tag carries `keep` or `expires`. Then count what is left. A dry run compacts and drops
+    /// nothing.
     pub fn gc(&self, retention: Duration, grace: Duration, dry_run: bool) -> Result<GcReport> {
         if !dry_run {
             self.compact_histories(vk_peer::now_secs())?;
@@ -421,24 +425,29 @@ impl Artifacts {
         Ok(report)
     }
 
-    /// Drop the expired delegations, and say whether all that could go did. Nothing the
+    /// Drop the expired delegations and handles, and say whether all that could go did. Nothing the
     /// collection of blobs keeps hangs on them, so a failure, as of a store too full to
     /// rewrite a file, is logged and leaves the collection to free the room: `again` is the
     /// try after it.
     fn swept_delegations(&self, again: bool) -> bool {
-        match self.sweep_delegations(vk_peer::now_secs()) {
-            Ok(_) => true,
-            Err(e) => {
+        let now = vk_peer::now_secs();
+        // Each on its own: one kind's failure keeps no other's expired handles.
+        let swept = [
+            ("delegations", self.sweep_delegations(now)),
+            ("capabilities", self.sweep_capabilities(now)),
+        ];
+        let mut all = true;
+        for (what, swept) in swept {
+            if let Err(e) = swept {
                 let then = match again {
                     true => "left for the next gc",
                     false => "trying again once blobs are collected",
                 };
-                eprintln!(
-                    "vk-registry: artifacts: gc: expired delegations not dropped, {then}: {e:#}"
-                );
-                false
+                eprintln!("vk-registry: artifacts: gc: expired {what} not dropped, {then}: {e:#}");
+                all = false;
             }
         }
+        all
     }
 
     /// Count the bytes the store's blobs take, under the store lock exclusive: no blob is

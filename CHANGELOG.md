@@ -19,6 +19,11 @@ All notable changes to virtkit will be documented in this file.
   With `protected`, the sealing job must run on a protected ref. Let live exports
   expire before rolling the
   registry back: an earlier release counts none in a quota.
+- **A job can hand a machine with no token a URL to an artifact directory.** The URL serves
+  files from an export or published directory the job can read, as they stood when it
+  created the URL. Links stay within the directory. Access lasts up to 24 hours while
+  the source and any required delegation remain valid. The minting pipeline or an
+  operator with a maintenance key can revoke the URL.
 - **Child pipelines can read and publish their parent's exports.** A delegation may name
   exports for children to read. Read-only delegations can outlive the parent's space,
   up to the last export's expiry. Children can publish from these exports or from the

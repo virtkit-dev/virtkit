@@ -16,11 +16,12 @@ use vk_hub_proto::token::{CiClaims, Claims};
 use super::Artifacts;
 use super::bases::{ChunkSet, MAX_BASE_CHUNKS, MAX_BASES};
 use super::batch::{MAX_OPS, Op, Outcome, Refused as BatchRefused, Writer};
+use super::capabilities;
 use super::delegations::{self, Delegation};
 use super::dirs::{Directory, Resolved, Walk, names};
 use super::exports;
 use super::files::{MAX_CHUNK, Refused, Staging};
-use super::objects::{Chunk, Kind};
+use super::objects::{Chunk, Entry, Kind};
 use crate::{Body, body_of, collect_capped, digest_hex, error_response};
 
 pub const PREFIX: &str = "/artifacts/";
@@ -151,6 +152,13 @@ pub(crate) async fn route(
             ));
         }
         return delegations_route(artifacts, ci, dirs, path == UNDELEGATE_PATH, req).await;
+    }
+    if path == CAPABILITIES_PATH || path == UNCAPABILITY_PATH {
+        if method != Method::POST {
+            return Ok(not_allowed());
+        }
+        let revoke = path == UNCAPABILITY_PATH;
+        return capabilities_route(artifacts, ci, dirs, delegation, revoke, req).await;
     }
     if path == EXPORTS_PATH {
         if method != Method::POST {
@@ -322,7 +330,7 @@ pub(crate) fn maintenance_key(store: &crate::Store, key: &str) -> Option<String>
 
 /// The artifact routes, for a request presenting the maintenance key named `name`, which
 /// [`maintenance_key`] found: reads of publication paths, batches removing from them, and
-/// revocations.
+/// revocations, of files and of capability URLs.
 pub(crate) async fn maintain(
     store: &crate::Store,
     name: String,
@@ -339,9 +347,16 @@ pub(crate) async fn maintain(
         }
         return revoke(artifacts, name, req).await;
     }
+    if path == UNCAPABILITY_PATH {
+        if method != Method::POST {
+            return Ok(not_allowed());
+        }
+        return revoke_capabilities(artifacts, name, req).await;
+    }
     let Some(rest) = path.strip_prefix("/artifacts/dir/") else {
         return Ok(denied(
-            "a maintenance key reads and removes publication paths, and revokes files",
+            "a maintenance key reads and removes publication paths, and revokes files and \
+             capability URLs",
         ));
     };
     if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
@@ -807,6 +822,355 @@ async fn seal(
     })
 }
 
+/// Where a job mints a capability, and where it revokes one.
+pub const CAPABILITIES_PATH: &str = "/artifacts/capabilities";
+pub const UNCAPABILITY_PATH: &str = "/artifacts/capabilities/revoke";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilityBody {
+    /// `export:<id>/<path>` or `<root>:<top>/<path>`: a directory the job reads.
+    source: String,
+    #[serde(default)]
+    ttl: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncapabilityBody {
+    #[serde(default)]
+    capability: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+fn capability_refused(r: capabilities::Refused) -> Response<Body> {
+    match r {
+        capabilities::Refused::Invalid(why) => {
+            error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &why)
+        }
+        capabilities::Refused::Denied(why) => denied(&why),
+        capabilities::Refused::TooMany => error_response(
+            StatusCode::CONFLICT,
+            "TOO_MANY",
+            &format!(
+                "the pipeline holds {} live capabilities: revoke one, or all of them",
+                capabilities::MAX_PER_PIPELINE
+            ),
+        ),
+        capabilities::Refused::HandingOver => refused(Refused::HandingOver),
+    }
+}
+
+/// `POST /artifacts/capabilities` `{"source", "ttl"}` → 201 `{"capability", "path",
+/// "expires"}`: a capability reading the directory `source` names, as it stands, which job
+/// `ci` reads wholly, through its grants `dirs` or the `delegation` it presents. With
+/// `revoke`, `POST /artifacts/capabilities/revoke` `{"capability"}` or `{"all": true}` →
+/// `{"revoked"}`, how many, instead.
+async fn capabilities_route(
+    artifacts: Arc<Artifacts>,
+    ci: CiClaims,
+    dirs: Vec<vk_hub_proto::token::DirGrant>,
+    delegation: Option<Delegation>,
+    revoke: bool,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let body = match receive(req, MAX_DELEGATION_BODY).await {
+        Received::Whole(b) => b,
+        Received::TooLarge => return Ok(too_large("a capability request's body is too large")),
+        Received::Broken => Bytes::new(),
+    };
+    if revoke {
+        let body = match serde_json::from_slice::<UncapabilityBody>(&body) {
+            Ok(b) if b.capability.is_some() != b.all => b,
+            _ => {
+                return Ok(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                    "expected {\"capability\": \"vkc_…\"} or {\"all\": true}",
+                ));
+            }
+        };
+        let done = blocking(&artifacts, "revoking a capability", move |a| {
+            a.revoke_capabilities(body.capability.as_deref(), &ci, vk_peer::now_secs())
+        })
+        .await?;
+        return match done {
+            Ok(revoked) => json(StatusCode::OK, &serde_json::json!({ "revoked": revoked })),
+            Err(r) => Ok(capability_refused(r)),
+        };
+    }
+    let Ok(ask) = serde_json::from_slice::<CapabilityBody>(&body) else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "expected {\"source\": \"export:<id>/<path>\" or \"<root>:<top>/<path>\", \
+             \"ttl\": <seconds>}",
+        ));
+    };
+    let Some(within) = directory_of(&ci, &dirs, delegation.as_ref(), &ask.source) else {
+        return Ok(denied("no grant covers this path"));
+    };
+    let origin = match &within.dir {
+        Directory::Space { .. } => {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                "a capability reads an export or a publication directory: seal the space's path",
+            ));
+        }
+        Directory::Export { pipeline, id, .. } => capabilities::Origin::Export {
+            pipeline: *pipeline,
+            id: id.clone(),
+        },
+        Directory::Publish { root, top } => capabilities::Origin::Publish {
+            root: root.clone(),
+            top: top.clone(),
+            path: within.path.clone(),
+        },
+    };
+    // What the job reads of it on its own, the delegation left out: where that is not the
+    // same directory, the capability hangs on the delegation.
+    let alone = directory_of(&ci, &dirs, None, &ask.source).filter(|w| w.dir == within.dir);
+    let minted = blocking(&artifacts, "minting a capability", move |a| {
+        // The time first, and a publication directory read between two batches: a batch
+        // superseding this tree takes its own time once it holds the lock, so no earlier,
+        // and the directory's history keeps the tree a day from then.
+        let now = vk_peer::now_secs();
+        let tree = {
+            let _between = match &within.dir {
+                Directory::Export { .. } => None,
+                dir => Some(a.between_changes(dir)?),
+            };
+            let _shared = a.store.lock_shared()?;
+            match locate(a, &within)? {
+                Ok(Some((_, Resolved::Dir(tree)))) => tree,
+                Ok(Some((_, Resolved::File(_)))) => {
+                    return Ok(Err(error_response(
+                        StatusCode::CONFLICT,
+                        "CONFLICT",
+                        "a capability reads a directory: this path names a file",
+                    )));
+                }
+                Ok(None) => return Ok(Err(not_found())),
+                Err(refused) => return Ok(Err(refused)),
+            }
+        };
+        let until = match &within.dir {
+            Directory::Export { .. } => match a.export(&within.dir)? {
+                Some(e) => e.expires,
+                None => return Ok(Err(not_found())),
+            },
+            _ => now.saturating_add(capabilities::MAX_TTL),
+        };
+        // Only a job that needs the delegation to read this tree ties its capability
+        // to the delegation's expiry and revocation.
+        let own = match &alone {
+            Some(alone) => {
+                let _shared = a.store.lock_shared()?;
+                matches!(locate(a, alone)?, Ok(Some((_, Resolved::Dir(t)))) if t == tree)
+            }
+            None => false,
+        };
+        let lent = delegation.as_ref().filter(|_| !own);
+        let until = lent.map_or(until, |d| until.min(d.expires));
+        let lent = lent.map(|d| capabilities::Lent {
+            pipeline: d.pipeline,
+            key: d.key().to_string(),
+        });
+        let minted = a.mint_capability(
+            &ci,
+            (&tree, &ask.source),
+            (origin, lent),
+            ask.ttl,
+            (now, until),
+        )?;
+        if let Ok(m) = &minted {
+            eprintln!(
+                "vk-registry: artifacts: job {} of pipeline {} (project {}) minted a \
+                 capability reading {:?}, tree {}, until {}",
+                ci.job_id, ci.pipeline, ci.project_id, ask.source, tree.digest, m.expires
+            );
+        }
+        Ok(Ok(minted))
+    })
+    .await?;
+    match minted {
+        Ok(Ok(m)) => json(
+            StatusCode::CREATED,
+            &serde_json::json!({
+                "capability": m.handle,
+                "path": format!("{}{}/", capabilities::PREFIX, m.handle),
+                "expires": m.expires,
+            }),
+        ),
+        Ok(Err(r)) => Ok(capability_refused(r)),
+        Err(refused) => Ok(refused),
+    }
+}
+
+/// The body a maintenance key revokes capabilities with: the one a handle names, or every
+/// one of a pipeline, or of a project.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeCapabilitiesBody {
+    #[serde(default)]
+    capability: Option<String>,
+    #[serde(default)]
+    gitlab: Option<String>,
+    #[serde(default)]
+    project: Option<u64>,
+    #[serde(default)]
+    pipeline: Option<u64>,
+}
+
+/// `POST /artifacts/capabilities/revoke` `{"capability"}` or `{"gitlab", "project",
+/// "pipeline"}`, the pipeline optional → `{"revoked"}`, how many: for maintenance key `name`,
+/// whichever pipeline minted them.
+async fn revoke_capabilities(
+    artifacts: Arc<Artifacts>,
+    name: String,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let body = match receive(req, MAX_DELEGATION_BODY).await {
+        Received::Whole(b) => serde_json::from_slice::<RevokeCapabilitiesBody>(&b).ok(),
+        Received::TooLarge => return Ok(too_large("a capability request's body is too large")),
+        Received::Broken => None,
+    };
+    let whose = match body {
+        Some(RevokeCapabilitiesBody {
+            capability: Some(handle),
+            gitlab: None,
+            project: None,
+            pipeline: None,
+        }) => Some(capabilities::Whose::Handle(handle)),
+        Some(RevokeCapabilitiesBody {
+            capability: None,
+            gitlab: Some(gitlab),
+            project: Some(project_id),
+            pipeline,
+        }) => Some(capabilities::Whose::Project {
+            gitlab,
+            project_id,
+            pipeline,
+        }),
+        _ => None,
+    };
+    let Some(whose) = whose else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "expected {\"capability\": \"vkc_…\"} or {\"gitlab\": \"<enrollment ID>\", \
+             \"project\": <ID>, \"pipeline\": <ID>}, the pipeline optional",
+        ));
+    };
+    let done = blocking(&artifacts, "revoking capabilities", move |a| {
+        let done = a.revoke_capabilities_of(&whose, vk_peer::now_secs())?;
+        if let Ok(revoked) = &done {
+            let of = match &whose {
+                capabilities::Whose::Handle(_) => "one by its handle".to_string(),
+                capabilities::Whose::Project {
+                    gitlab,
+                    project_id,
+                    pipeline,
+                } => match pipeline {
+                    Some(p) => format!("those of pipeline {p} (project {project_id} of {gitlab})"),
+                    None => format!("those of project {project_id} of {gitlab}"),
+                },
+            };
+            eprintln!(
+                "vk-registry: artifacts: maintenance key {name:?} revoked capabilities, {of}: \
+                 {revoked} live"
+            );
+        }
+        Ok(done)
+    })
+    .await?;
+    match done {
+        Ok(revoked) => json(StatusCode::OK, &serde_json::json!({ "revoked": revoked })),
+        Err(r) => Ok(capability_refused(r)),
+    }
+}
+
+/// The reads through capabilities being resolved, of [`capabilities::MAX_READS`].
+static CAPABILITY_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One of the [`capabilities::MAX_READS`] slots, held while a read is resolved.
+struct ReadSlot;
+
+impl ReadSlot {
+    /// A slot, unless all are taken.
+    fn take() -> Option<ReadSlot> {
+        use std::sync::atomic::Ordering;
+        CAPABILITY_READS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < capabilities::MAX_READS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| ReadSlot)
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        CAPABILITY_READS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// `GET`/`HEAD /c/<handle>/<path>`, `rest` being what follows `/c/`: the file `path` names in
+/// the tree the capability reads, links followed within that tree only. It takes no
+/// credential: the handle is one. Anything else it could name, a directory included, is not
+/// found. What is no handle takes no lookup, and lookups past
+/// [`capabilities::MAX_READS`] at once are turned away (503) before they take a thread: the
+/// route is open to anyone who reaches the listener. The caller adds
+/// [`capabilities::private`]'s headers to every answer, its own included.
+pub(crate) async fn capability(
+    store: &crate::Store,
+    rest: &str,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let Some(artifacts) = store.artifacts().cloned() else {
+        return Ok(not_found());
+    };
+    let head = match *req.method() {
+        Method::GET => false,
+        Method::HEAD => true,
+        _ => return Ok(not_allowed()),
+    };
+    let (handle, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (Some(path), handle) = (path_decode(path), handle.to_string()) else {
+        return Ok(not_found());
+    };
+    if !capabilities::well_formed(&handle) || path.is_empty() || names(&path).is_err() {
+        return Ok(not_found());
+    }
+    let Some(slot) = ReadSlot::take() else {
+        let mut busy = error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "too many reads through capability URLs at once: try again",
+        );
+        busy.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from_static("1"),
+        );
+        return Ok(busy);
+    };
+    blocking(&artifacts, "reading through a capability", move |a| {
+        // Held until the file is found, not while it is sent.
+        let _slot = slot;
+        let shared = a.store.lock_shared()?;
+        let Some(tree) = a.capability(&handle, vk_peer::now_secs())? else {
+            return Ok(not_found());
+        };
+        match a.walk(&tree, &path)? {
+            Walk::Found(Resolved::File(entry), _) => serve_file(a, shared, &entry, head, None),
+            _ => Ok(not_found()),
+        }
+    })
+    .await
+}
+
 /// Where a job creates a delegation of its pipeline, and where it revokes one.
 pub const DELEGATIONS_PATH: &str = "/artifacts/delegations";
 pub const UNDELEGATE_PATH: &str = "/artifacts/delegations/revoke";
@@ -1262,34 +1626,47 @@ fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body
                 .header(RECORD_HEADER, &record_digest)
                 .body(body_of(Bytes::from(listing)))?)
         }
-        Resolved::File(entry) => {
-            let Some((info, chunks)) = a.readable_file(&entry.object)? else {
-                // Revalidated like the file it replaces, so no cache keeps serving either.
-                let mut gone = error_response(StatusCode::GONE, "REVOKED", "this file is revoked");
-                gone.headers_mut().insert(
-                    CACHE_CONTROL,
-                    hyper::header::HeaderValue::from_static("no-cache"),
-                );
-                return Ok(gone);
-            };
-            let builder = Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/octet-stream")
-                .header(CONTENT_DISPOSITION, "attachment")
-                .header(CONTENT_LENGTH, info.size)
-                .header(ETAG, format!("\"{}\"", entry.object.digest))
-                .header(CACHE_CONTROL, "no-cache")
-                .header("x-content-type-options", "nosniff")
-                .header("x-vk-sha256", &info.sha256)
-                .header(RECORD_HEADER, &record_digest);
-            if head {
-                return Ok(builder.body(body_of(Bytes::new()))?);
-            }
-            let reader = ChunkReader::open(a, &shared, chunks)?;
-            drop(shared);
-            Ok(builder.body(crate::stream_body(reader, "an artifact file"))?)
-        }
+        Resolved::File(entry) => serve_file(a, shared, &entry, head, Some(&record_digest)),
     }
+}
+
+/// The file `entry` names, or its head alone, read under `shared`, the store lock shared it
+/// was resolved under; `record` is the directory record it was read from, when the reader is
+/// told.
+fn serve_file(
+    a: &Arc<Artifacts>,
+    shared: crate::LockGuard,
+    entry: &Entry,
+    head: bool,
+    record: Option<&str>,
+) -> Result<Response<Body>> {
+    let Some((info, chunks)) = a.readable_file(&entry.object)? else {
+        // Revalidated like the file it replaces, so no cache keeps serving either.
+        let mut gone = error_response(StatusCode::GONE, "REVOKED", "this file is revoked");
+        gone.headers_mut().insert(
+            CACHE_CONTROL,
+            hyper::header::HeaderValue::from_static("no-cache"),
+        );
+        return Ok(gone);
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_DISPOSITION, "attachment")
+        .header(CONTENT_LENGTH, info.size)
+        .header(ETAG, format!("\"{}\"", entry.object.digest))
+        .header(CACHE_CONTROL, "no-cache")
+        .header("x-content-type-options", "nosniff")
+        .header("x-vk-sha256", &info.sha256);
+    if let Some(record) = record {
+        builder = builder.header(RECORD_HEADER, record);
+    }
+    if head {
+        return Ok(builder.body(body_of(Bytes::new()))?);
+    }
+    let reader = ChunkReader::open(a, &shared, chunks)?;
+    drop(shared);
+    Ok(builder.body(crate::stream_body(reader, "an artifact file"))?)
 }
 
 /// A file's bytes, read a chunk at a time from the store at `artifacts`, its chunks leased
@@ -1449,5 +1826,16 @@ mod tests {
         ] {
             assert_eq!(record_condition(&bad), None, "{bad}");
         }
+    }
+
+    /// So many reads through capabilities are resolved at once, and no more: a slot is
+    /// taken without waiting, and given back when its read is found.
+    #[test]
+    fn reads_through_capabilities_are_bounded() {
+        let held: Vec<ReadSlot> = std::iter::from_fn(ReadSlot::take).collect();
+        assert_eq!(held.len(), capabilities::MAX_READS);
+        assert!(ReadSlot::take().is_none());
+        drop(held);
+        assert!(ReadSlot::take().is_some());
     }
 }

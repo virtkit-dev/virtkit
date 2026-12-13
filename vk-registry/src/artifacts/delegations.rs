@@ -153,6 +153,11 @@ impl Delegation {
         }
     }
 
+    /// The sha256 it is kept by.
+    pub(super) fn key(&self) -> &str {
+        &self.key
+    }
+
     /// What names it in a log: the start of its handle's sha256, and the job that created it.
     pub fn named(&self) -> String {
         format!(
@@ -660,6 +665,15 @@ impl Artifacts {
             )),
             Some(d) => Ok(d.clone()),
         })
+    }
+
+    /// Whether `parent`'s delegation kept by `key` stands at `now`: neither revoked nor
+    /// expired.
+    pub(super) fn delegation_stands(&self, parent: &DirOwner, key: &str, now: u64) -> Result<bool> {
+        let rows = self.read_delegations(parent)?;
+        Ok(rows
+            .iter()
+            .any(|row| matches!(row, Row::Known(d) if d.key == key && d.expires > now)))
     }
 
     /// Revoke the delegation a handle names, or all of them, for a job of `ci`, which must be

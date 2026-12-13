@@ -210,6 +210,8 @@ pub(crate) mod log {
         Synced(PathBuf),
         /// A name now leads to the file.
         Renamed(PathBuf),
+        /// A name no longer leads to any.
+        Removed(PathBuf),
         SyncedDir(PathBuf),
         MadeDir(PathBuf),
     }

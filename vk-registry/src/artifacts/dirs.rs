@@ -183,6 +183,16 @@ impl Artifacts {
         self.begin_under(dir, &format!("seals-{}", &hash[..2]))
     }
 
+    /// Hold `dir`'s lock, as a change of it does, to read it between two changes: whoever
+    /// then changes it took the lock, and its time, after this reader did.
+    pub(super) fn between_changes(&self, dir: &Directory) -> Result<crate::LockGuard> {
+        let lock = format!(
+            "{DIR_LOCKS}/{}",
+            crate::sha256_hex_raw(dir.repository()?.as_bytes())
+        );
+        self.store.flock_at(&lock, libc::LOCK_EX)
+    }
+
     /// [`Artifacts::begin`] under the lock file `lock` names.
     fn begin_under(&self, dir: &Directory, lock: &str) -> Result<Txn<'_>> {
         static TXNS: AtomicU64 = AtomicU64::new(0);

@@ -4743,6 +4743,7 @@ async fn handle(
         if accounts::is_handed_over_error(&e) {
             return updating();
         }
+        let path = artifacts::capabilities::logged(&path);
         eprintln!("vk-registry: {method} {path}: {e:#}");
         error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4750,11 +4751,15 @@ async fn handle(
             "internal error (details in the server log)",
         )
     });
-    let resp = if s3 {
+    let mut resp = if s3 {
         s3::respond(resp, &method, &path).await
     } else {
         resp
     };
+    // Whatever a capability URL is answered with, a failure included.
+    if path.starts_with(artifacts::capabilities::PREFIX) {
+        artifacts::capabilities::private(&mut resp);
+    }
     Ok(with_hsts(closing_after_refusal(resp, has_body), tls))
 }
 
@@ -4838,6 +4843,12 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Result<Respon
     // the auth gate below, the same way `/lock/` is exempt from `/v2/` routing.
     if matches!(path.as_str(), "/login" | "/auth/callback" | "/logout") {
         return oidc::route(&state, req).await;
+    }
+
+    // A capability URL carries its own credential, the handle in its path, and reads the
+    // artifact store alone.
+    if let Some(rest) = path.strip_prefix(artifacts::capabilities::PREFIX) {
+        return artifacts::routes::capability(&state.store, rest, req).await;
     }
 
     // Client auth on every other path, including the `/v2/` version probe. Returning
