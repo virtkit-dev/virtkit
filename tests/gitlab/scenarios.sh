@@ -317,8 +317,11 @@ EOF
 
 # A job puts a 40 MiB "ISO" of deterministic contents into its pipeline's space, then a copy
 # changed in one place, which uploads one or two chunks, those holding the change (the unit
-# tests check exactly which); a later job of the pipeline lists it, gets the directory back
-# checked against its sha256, and removes it in one batch, leaving a listing that is empty.
+# tests check exactly which), and seals the directory. A later job lists and downloads
+# the directory, verifies the ISO's SHA-256 and removes the directory in one batch.
+# It checks that the pipeline space is empty, publishes the ISO from the sealed export
+# to the project's branch directory and verifies the published copy. Publishing to
+# another branch's directory must fail.
 sc_pipeline_artifacts() {
   local ci p b t got want
   ci=$({
@@ -338,6 +341,8 @@ build:
       vk-agent artifact put product-1.1.iso iso/ 2>&1 | sed 's/^/second-put: /'
     - sha256sum product-1.1.iso | cut -d' ' -f1 > want
     - vk-agent artifact put want iso/
+    - vk-agent artifact seal iso/ > export-id
+    - vk-agent artifact put export-id meta/
 test:
   stage: test
   script:
@@ -346,11 +351,20 @@ test:
     - echo "got=$(sha256sum got/iso/product-1.1.iso | cut -d' ' -f1)"
     - echo "want=$(cat got/iso/want)"
     - vk-agent artifact rm -r iso
+    - vk-agent artifact get meta/export-id .
+    - vk-agent artifact rm -r meta
     - vk-agent artifact ls > left
     - echo "left=$(wc -l < left)"
+    - export="export:$(cat export-id)"
+    - name="product-$CI_PIPELINE_ID.iso"
+    - vk-agent artifact publish product:ci/e2e/ add "$name" "$export/product-1.1.iso"
+    - vk-agent artifact ls product:ci/e2e/
+    - vk-agent artifact get "product:ci/e2e/$name" published.iso
+    - echo "published=$(sha256sum published.iso | cut -d' ' -f1)"
+    - rc=0; vk-agent artifact publish "product:ci-iso/$HANDOFF_TARGET/" add "$name" "$export/product-1.1.iso" || rc=$?; echo "ungranted-rc=$rc"
 EOF
   })
-  p=$(push_scenario pipeline_artifacts <<<"$ci") || return 1
+  p=$(push_scenario pipeline_artifacts <<<"${ci//\$HANDOFF_TARGET/$HANDOFF_TARGET}") || return 1
   wait_pipeline "$p" success || return 1
   b=$(job "$p" build)
   t=$(job "$p" test)
@@ -365,9 +379,200 @@ EOF
   [ -n "$got" ] && [ "$got" = "$want" ] || bad "job $t got '$got', want '$want'"
   trace_has "$t" product-1.0.iso product-1.1.iso
   grep -qE "${LINE}left=0\$" "$RUN/jobs/$t.log" || bad "job $t's rm left entries"
+  got=$(sed -nE "s/${LINE}published=//p" "$RUN/jobs/$t.log")
+  [ -n "$got" ] && [ "$got" = "$want" ] ||
+    bad "job $t published '$got' from the export, want '$want'"
+  trace_has "$t" "product-$p.iso"
+  grep -qE "${LINE}ungranted-rc=[1-9][0-9]*\$" "$RUN/jobs/$t.log" ||
+    bad "job $t published into a directory the hub grants another branch"
   trace_lacks "$b" vkt_
   trace_lacks "$t" vkt_
-  SC_DETAIL="pipeline $p: a changed ISO uploads one or two chunks; read back and removed"
+  SC_DETAIL="pipeline $p: a changed ISO uploads one or two chunks; read back, removed, and published from its export"
+}
+
+# pipeline_of_ref <sha> <ref> [timeout] returns the pipeline ID for this commit and ref.
+# gl_pipeline_for returns the commit's newest pipeline across all refs.
+pipeline_of_ref() {
+  local sha=$1 ref=$2 id='' deadline=$(($(date +%s) + ${3:-120}))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    id=$(api GET "/projects/$GL_PROJECT_ID/pipelines?sha=$sha&ref=$ref" |
+      jq -r '.[0].id // empty') || id=
+    [ -n "$id" ] && {
+      echo "$id"
+      return
+    }
+    sleep 2
+  done
+  return 1
+}
+
+# The integration build seals an ISO. Only push-commits can issue a ticket, and only
+# for the configured target with a base other than its own commit. It passes the ticket
+# as a push variable using a temporary project access token, masked in the project
+# and revoked after the scenario.
+# The push starts the protected branch's pipeline. It lists and publishes from
+# `handoff:` to a directory that accepts only promoted content. Its own copy must fail
+# even when sealed. An API pipeline on the same branch cannot reuse the ticket.
+sc_artifact_handoff() {
+  local token id rc=0
+  token=$(api POST "/projects/$GL_PROJECT_ID/access_tokens" -d "name=vk-e2e-handoff-$RUN_ID" \
+    -d 'scopes[]=write_repository' -d access_level=40 \
+    -d "expires_at=$(date -u -d '+2 days' +%F)") || {
+    bad "creating the push token failed"
+    return 1
+  }
+  id=$(jq -r .id <<<"$token")
+  token=$(jq -r .token <<<"$token")
+  api DELETE "/projects/$GL_PROJECT_ID/variables/E2E_PUSH_TOKEN" >/dev/null 2>&1 || true
+  if api POST "/projects/$GL_PROJECT_ID/variables" -d key=E2E_PUSH_TOKEN \
+    --data-urlencode "value=$token" -d masked=true >/dev/null; then
+    artifact_handoff "$token" || rc=$?
+  else
+    bad "creating E2E_PUSH_TOKEN failed"
+    rc=1
+  fi
+  api DELETE "/projects/$GL_PROJECT_ID/variables/E2E_PUSH_TOKEN" >/dev/null 2>&1 ||
+    bad "removing E2E_PUSH_TOKEN failed"
+  api DELETE "/projects/$GL_PROJECT_ID/access_tokens/$id" >/dev/null 2>&1 ||
+    bad "revoking the push token failed"
+  return "$rc"
+}
+
+# artifact_handoff <push token>: the scenario, with the token in E2E_PUSH_TOKEN.
+artifact_handoff() {
+  local token=$1 target=$HANDOFF_TARGET from dir base sha p t j p2 j2 ticket got want
+  from="integration/$target/fix-$RUN_ID"
+  dir=$(mktemp -d "$RUN/tree.XXXXXX")
+  {
+    ci_header
+    cat <<'EOF'
+stages: [build, push, publish]
+build:
+  stage: build
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^integration\//
+  script:
+    - seq 1 400000 > product.iso
+    - sha256sum product.iso | cut -d' ' -f1 > product.iso.sha256sum
+    - vk-agent artifact put product.iso product.iso.sha256sum out/
+    - export=$(vk-agent artifact seal out/)
+    - echo "EXPORT=$export" > build.env
+    - 'rc=0; why=$(vk-agent artifact handoff "export:$export" --base "$(printf %040d 1)" 2>&1 > /dev/null) || rc=$?; echo "not-issuer-rc=$rc"'
+    - 'case $why in *issuer*) echo "not-issuer-why=issuer" ;; esac'
+  artifacts:
+    reports:
+      dotenv: build.env
+push-commits:
+  stage: push
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^integration\//
+  needs: [build]
+  script:
+    - remote="http://$CI_SERVER_HOST:$CI_SERVER_PORT/$CI_PROJECT_PATH.git"
+    - auth=$(printf 'push:%s' "$E2E_PUSH_TOKEN" | base64 -w0)
+    - 'base=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "$remote" "refs/heads/$E2E_TARGET" | cut -f1)'
+    - 'rc=0; why=$(vk-agent artifact handoff "export:$EXPORT" --target "$E2E_TARGET" --base "$CI_COMMIT_SHA" 2>&1 > /dev/null) || rc=$?; echo "own-base-rc=$rc"'
+    - 'case $why in *"base:"*) echo "own-base-why=base" ;; esac'
+    - 'rc=0; why=$(vk-agent artifact handoff "export:$EXPORT" --target "$E2E_TARGET-other" --base "$base" 2>&1 > /dev/null) || rc=$?; echo "other-target-rc=$rc"'
+    - 'case $why in *"not to"*) echo "other-target-why=target" ;; esac'
+    - ticket=$(vk-agent artifact handoff "export:$EXPORT" --target "$E2E_TARGET" --base "$base")
+    - 'git -c http.extraHeader="Authorization: Basic $auth" push -q -o ci.variable="VK_HANDOFF=$ticket" "$remote" "HEAD:refs/heads/$E2E_TARGET"'
+publish:
+  stage: publish
+  rules:
+    - if: $CI_COMMIT_BRANCH == $E2E_TARGET && $VK_HANDOFF
+  script:
+    - 'vk-agent artifact ls --json handoff:'
+    - name="product-$CI_PIPELINE_ID.iso"
+    - vk-agent artifact publish "product:ci-iso/$E2E_TARGET/" add "$name" handoff:product.iso add "$name.sha256sum" handoff:product.iso.sha256sum
+    - vk-agent artifact get "product:ci-iso/$E2E_TARGET/$name" got.iso
+    - vk-agent artifact get "product:ci-iso/$E2E_TARGET/$name.sha256sum" want
+    - echo "got=$(sha256sum got.iso | cut -d' ' -f1)"
+    - echo "want=$(cat want)"
+    - vk-agent artifact put got.iso mine/
+    - rc=0; vk-agent artifact publish "product:ci-iso/$E2E_TARGET/" add "rebuilt-$name" mine/got.iso || rc=$?; echo "unpromoted-rc=$rc"
+    - mine=$(vk-agent artifact seal mine/)
+    - 'rc=0; why=$(vk-agent artifact publish "product:ci-iso/$E2E_TARGET/" add "rebuilt-$name" "export:$mine/got.iso" 2>&1 > /dev/null) || rc=$?; echo "$why"; echo "own-export-rc=$rc"'
+    - 'case $why in *"trusts this export"*) echo "own-export-why=trust" ;; esac'
+EOF
+    printf 'variables:\n  E2E_TARGET: %s\n' "$target"
+  } >"$dir/.gitlab-ci.yml"
+  # Remove protection so the force-push can replace the previous run's branch.
+  api DELETE "/projects/$GL_PROJECT_ID/protected_branches/$target" >/dev/null 2>&1 || true
+  printf 'e2e-marker-artifact_handoff-%s-base\n' "$RUN_ID" >"$dir/e2e.txt"
+  base=$(gl_push "$target" "$dir") || {
+    bad "git push of $target failed"
+    return 1
+  }
+  api POST "/projects/$GL_PROJECT_ID/protected_branches" -d "name=$target" \
+    -d push_access_level=40 -d merge_access_level=40 >/dev/null || {
+    bad "protecting $target failed"
+    return 1
+  }
+  # The integration branch: one commit on the protected branch's head.
+  printf 'e2e-marker-artifact_handoff-%s\n' "$RUN_ID" >"$dir/e2e.txt"
+  sha=$(gl_push "$from" "$dir") || {
+    bad "git push of $from failed"
+    return 1
+  }
+  rm -rf "$dir"
+  p=$(pipeline_of_ref "$sha" "$from") || {
+    bad "no pipeline for $from ($sha)"
+    return 1
+  }
+  wait_pipeline "$p" success || return 1
+  j=$(job "$p" build)
+  grep -qE "${LINE}not-issuer-rc=[1-9][0-9]*\$" "$RUN/jobs/$j.log" ||
+    bad "job $j, which the rule does not name as issuer, was issued a ticket"
+  grep -qE "${LINE}not-issuer-why=issuer\$" "$RUN/jobs/$j.log" ||
+    bad "job $j was refused a ticket for another reason than not being the issuer"
+  j=$(job "$p" push-commits)
+  grep -qE "${LINE}own-base-rc=[1-9][0-9]*\$" "$RUN/jobs/$j.log" &&
+    grep -qE "${LINE}own-base-why=base\$" "$RUN/jobs/$j.log" ||
+    bad "job $j was not refused a ticket from its own commit for its base"
+  grep -qE "${LINE}other-target-rc=[1-9][0-9]*\$" "$RUN/jobs/$j.log" &&
+    grep -qE "${LINE}other-target-why=target\$" "$RUN/jobs/$j.log" ||
+    bad "job $j was not refused a ticket for a branch the rule does not hand to"
+  trace_lacks "$j" vkh_ vkc_ vkt_ "$token" "$(printf 'push:%s' "$token" | base64 -w0)"
+  t=$(pipeline_of_ref "$sha" "$target") || {
+    bad "the push to $target started no pipeline ($sha)"
+    return 1
+  }
+  [ "$(gl_pipeline "$t" | jq -r .before_sha)" = "$base" ] ||
+    bad "pipeline $t did not start from $base"
+  wait_pipeline "$t" success || return 1
+  j=$(job "$t" publish)
+  got=$(sed -nE "s/${LINE}got=//p" "$RUN/jobs/$j.log")
+  want=$(sed -nE "s/${LINE}want=//p" "$RUN/jobs/$j.log")
+  [ -n "$got" ] && [ "$got" = "$want" ] || bad "job $j published '$got', want '$want'"
+  grep -qE "${LINE}unpromoted-rc=[1-9][0-9]*\$" "$RUN/jobs/$j.log" ||
+    bad "job $j published what its own pipeline built where only promoted content goes"
+  grep -qE "${LINE}own-export-rc=[1-9][0-9]*\$" "$RUN/jobs/$j.log" &&
+    grep -qE "${LINE}own-export-why=trust\$" "$RUN/jobs/$j.log" ||
+    bad "job $j was not refused its own pipeline's export where only promoted content goes"
+  trace_lacks "$j" vkh_ vkc_ vkt_
+  # Retry the ticket via the API at the same commit, with no push or previous commit.
+  ticket=$(api GET "/projects/$GL_PROJECT_ID/pipelines/$t/variables" |
+    jq -r '[.[] | select(.key == "VK_HANDOFF")][0].value // empty')
+  case $ticket in
+    vkh_*) ;;
+    *)
+      bad "pipeline $t carries no ticket in VK_HANDOFF"
+      return 1
+      ;;
+  esac
+  p2=$(api POST "/projects/$GL_PROJECT_ID/pipeline" -H 'Content-Type: application/json' \
+    -d "$(jq -n --arg ref "$target" --arg ticket "$ticket" \
+      '{ref: $ref, variables: [{key: "VK_HANDOFF", value: $ticket}]}')" |
+    jq -r .id) || {
+    bad "creating a second pipeline of $target failed"
+    return 1
+  }
+  wait_pipeline "$p2" failed || return 1
+  j2=$(job "$p2" publish)
+  trace_has "$j2" "the pipeline a push to the branch started"
+  trace_lacks "$j2" vkh_ vkc_ vkt_
+  SC_DETAIL="pipeline $p handed its export to $target: pipeline $t published it, pipeline $p2 was refused"
 }
 
 # The bridge passes a delegation handle to the child pipeline through dotenv.

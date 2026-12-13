@@ -49,7 +49,7 @@ fleet_certs() {
 
 # A plain-HTTP vk-registry on loopback: the node's [registry], where caches go. Enrolled with
 # the hub, which mints job tokens for it ([hub] tokens = true), and serving pipeline
-# artifacts, unless E2E_TOKENS=0.
+# artifacts with a publication root, `product`, unless E2E_TOKENS=0.
 registry_up() {
   REG_PORT=$(free_port)
   mkdir -p "$RUN/registry/store"
@@ -57,7 +57,8 @@ registry_up() {
     printf 'addr = "127.0.0.1:%s"\nroot = "%s"\n' "$REG_PORT" "$RUN/registry/store"
     [ "$E2E_TOKENS" = 0 ] || printf '\n[hub]\ntokens = true\n'
     [ "$E2E_TOKENS" = 0 ] ||
-      printf '\n[artifacts]\nroot = "%s"\ncap = "4G"\n' "$RUN/registry/artifacts"
+      printf '\n[artifacts]\nroot = "%s"\ncap = "4G"\n\n[[publish.root]]\nname = "product"\n' \
+        "$RUN/registry/artifacts"
   } >"$RUN/registry/registry.toml"
   if [ "$E2E_TOKENS" != 0 ]; then
     hub token create --kind registry --url "http://127.0.0.1:$REG_PORT" 2>>"$LOGS/hub-cli.log" |
@@ -115,6 +116,36 @@ EOF
   hub capacity-policy set --expected "$policy_digest" "$RUN/hub/policy.json" >>"$LOGS/hub-cli.log" 2>&1 ||
     die "vk-hub capacity-policy set failed (see $LOGS/hub-cli.log)"
   log "hub: https://127.0.0.1:$HUB_PORT"
+}
+
+# The directory grants for pipeline_artifacts and the rule for artifact_handoff need
+# the enrollment ID. Restart the hub to load them. Skip this without a registry that
+# accepts hub tokens, or jobs with directory grants would wait for one.
+hub_subjects() {
+  local gitlab
+  gitlab=$(hub gitlabs list 2>>"$LOGS/hub-cli.log" | awk '$1 == "e2e" { print $2 }')
+  [ -n "$gitlab" ] || die "vk-hub gitlabs list names no enrollment e2e"
+  cat >>"$RUN/hub/hub.toml" <<EOF
+
+[[subject]]
+gitlab = "$gitlab"
+project = "$GL_PROJECT_PATH"
+ref_type = "branch"
+grant = [{ dir = "product:ci/e2e/" }]
+
+[[subject]]
+gitlab = "$gitlab"
+project = "$GL_PROJECT_PATH"
+ref_type = "branch"
+protected = true
+refs = ["$HANDOFF_TARGET"]
+handoff = { from = "integration/{target}/*", issuer = "push-commits", publishers = ["publish"] }
+grant = [{ dir = "product:ci-iso/{branch}/", trust = ["promoted"] }]
+EOF
+  stop_bg hub
+  bg hub "$VK_HUB" serve --config "$RUN/hub/hub.toml"
+  wait_for 30 eval 'hub nodes >/dev/null 2>&1' ||
+    die "vk-hub did not come up with its subjects (see $LOGS/hub.log)"
 }
 
 node_connected() { hub nodes | grep "^$NODE_ID .*connected" >/dev/null; }

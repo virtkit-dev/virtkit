@@ -20,7 +20,8 @@
 #   --vk-hub PATH        the vk-hub under test (default: beside --vk)
 #   --vk-registry PATH   vk-registry for the node's [registry] (default: beside --vk-hub);
 #                        without one the cache, registry, pipeline_build, build_cache,
-#                        pipeline_artifacts and child_pipeline_artifacts scenarios are skipped
+#                        pipeline_artifacts, child_pipeline_artifacts and artifact_handoff
+#                        scenarios are skipped
 #   --vk-gitlab PATH     the vk-gitlab under test (default: beside --vk-hub)
 #   --vk-boot PATH       the vk that boots GitLab (default: vk on PATH, else --vk)
 #   --scenario NAME      run only these (repeatable, or comma-separated); default: all
@@ -34,7 +35,7 @@
 # instance; GL_MEM (6G) and GL_CPUS (4) size its VM; GL_BOOT_TIMEOUT (1500 s). E2E_TOKENS=0
 # runs the fleet without hub registry tokens: the registry not enrolled, the node's own
 # credential for caches, and the `registry`, `pipeline_build`, `build_cache`,
-# `pipeline_artifacts` and `child_pipeline_artifacts` scenarios skipped.
+# `pipeline_artifacts`, `child_pipeline_artifacts` and `artifact_handoff` scenarios skipped.
 #
 # Needs: KVM, curl, jq, git, openssl, ss, ip, shuf, network to Docker Hub; about 9 GiB of free RAM
 # (GitLab 6 GiB, job VMs 1 GiB each) and 15 GiB of disk for the GitLab image and its state.
@@ -54,7 +55,8 @@ REPO=$(cd "$E2E/../.." && pwd)
 . "$E2E/scenarios.sh"
 
 ALL_SCENARIOS=(basic scripts variables exit_codes artifacts cache registry pipeline_build
-  build_cache pipeline_artifacts child_pipeline_artifacts services timeout cancel restart)
+  build_cache pipeline_artifacts child_pipeline_artifacts artifact_handoff services timeout
+  cancel restart)
 
 usage() {
   sed -n '/^# Usage:/,/^# Needs:/p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -133,6 +135,8 @@ LOGS=$RUN/logs
 mkdir -p "$LOGS" "$RUN/results"
 E2E_MASKED_VALUE="e2eMasked$(openssl rand -hex 8)"
 E2E_FILE_VALUE="e2e-file-content-$RUN_ID"
+# The protected branch of the `artifact_handoff` scenario, which the hub's handoff rule names.
+HANDOFF_TARGET=e2e-handoff-main
 log "run dir: $RUN"
 
 T0=$(date +%s)
@@ -178,6 +182,7 @@ T_GL=$(($(date +%s) - T_GL))
 
 hub_up
 if [ -n "$VK_REGISTRY" ]; then
+  [ "$E2E_TOKENS" = 0 ] || hub_subjects
   registry_up
 fi
 node_up
@@ -211,7 +216,8 @@ pids=()
 for s in "${SCENARIOS[@]}"; do
   case $s in
     restart) ;;
-    registry | pipeline_build | build_cache | pipeline_artifacts | child_pipeline_artifacts)
+    registry | pipeline_build | build_cache | pipeline_artifacts | child_pipeline_artifacts | \
+      artifact_handoff)
       if [ -z "$VK_REGISTRY" ] || [ "$E2E_TOKENS" = 0 ]; then
         echo "SKIP|needs a vk-registry taking hub tokens" >"$RUN/results/$s"
       else
