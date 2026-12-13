@@ -84,6 +84,13 @@ fn branch_token(signer: &Signer, pipeline: u64, sha: &str) -> String {
 
 /// [`token`], its job's identity as `change` leaves it.
 fn token_with(signer: &Signer, pipeline: u64, change: impl FnOnce(&mut CiClaims)) -> String {
+    token_of(signer, pipeline, |claims| {
+        change(claims.ci.as_mut().unwrap())
+    })
+}
+
+/// [`token`], its claims as `change` leaves them.
+fn token_of(signer: &Signer, pipeline: u64, change: impl FnOnce(&mut Claims)) -> String {
     let now = vk_peer::now_secs();
     let mut claims = Claims {
         handoff: None,
@@ -114,7 +121,7 @@ fn token_with(signer: &Signer, pipeline: u64, change: impl FnOnce(&mut CiClaims)
             trust: Vec::new(),
         }],
     };
-    change(claims.ci.as_mut().unwrap());
+    change(&mut claims);
     signer.sign(claims).unwrap()
 }
 
@@ -157,6 +164,19 @@ fn paths_name_the_space_or_a_publication_root() {
     assert_eq!(t("delegated:a:b").api(), "delegated/a:b");
     assert_eq!(t("./delegated:x").api(), "space/delegated:x");
     assert!(Target::parse("delegated:../x").is_err());
+    let h = t("handoff:iso/a.iso");
+    assert!(h.handed() && !h.in_space() && !h.delegated());
+    assert_eq!(h.api(), "handoff/iso/a.iso");
+    assert_eq!(h.to_string(), "handoff:iso/a.iso");
+    assert_eq!(h.source().unwrap(), "handoff:iso/a.iso");
+    let e = t("export:0123/iso/a.iso");
+    assert!(e.exported() && !e.in_space());
+    assert_eq!(e.api(), "export:0123/iso/a.iso");
+    assert_eq!(e.source().unwrap(), "export:0123/iso/a.iso");
+    assert_eq!(t("export:0123/").source().unwrap(), "export:0123/");
+    assert_eq!(t("iso/a.iso").source().unwrap(), "space:iso/a.iso");
+    assert_eq!(t("delegated:qa/x").source().unwrap(), "delegated:qa/x");
+    assert_eq!(t("release:iso/main").source(), None);
     for bad in ["../x", "iso/../x", ":iso", "release:"] {
         assert!(Target::parse(bad).is_err(), "{bad}");
     }
@@ -807,19 +827,21 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
         .await
         .unwrap();
 
-    assert!(parent.delegate(None, &[], None).await.is_err());
+    assert!(parent.delegate(None, (&[], &[]), None).await.is_err());
     assert!(
         parent
-            .delegate(Some("release:iso/main/"), &[], None)
+            .delegate(Some("release:iso/main/"), (&[], &[]), None)
             .await
             .is_err()
     );
-    let not_granted = parent.delegate(None, &["release:repo/".into()], None).await;
+    let not_granted = parent
+        .delegate(None, (&["release:repo/".into()], &[]), None)
+        .await;
     assert!(format!("{:#}", not_granted.unwrap_err()).contains("grants covers"));
     let handle = parent
         .delegate(
             Some("qa/reports/"),
-            &["release:iso/main/".into()],
+            (&["release:iso/main/".into()], &[]),
             Some(3600),
         )
         .await
@@ -830,7 +852,7 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
     let child = |pipeline: u64, sha: &str| {
         Artifacts::with_token(&url, &branch_token(&signer, pipeline, sha))
             .unwrap()
-            .with_delegation(&url, &handle)
+            .with_delegation(&handle)
             .unwrap()
     };
     let (first, retried) = (child(205, "ab"), child(310, "ab"));
@@ -942,8 +964,399 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
     assert!(format!("{:#}", refused.unwrap_err()).contains("revoked or expired"));
     // All it created, at once, without their handles.
     for path in ["qa/a/", "qa/b/"] {
-        parent.delegate(Some(path), &[], None).await.unwrap();
+        parent.delegate(Some(path), (&[], &[]), None).await.unwrap();
     }
     assert_eq!(parent.undelegate(None).await.unwrap(), 2);
     assert_eq!(parent.undelegate(None).await.unwrap(), 0);
+}
+
+#[test]
+fn a_publication_s_changes_are_spelled_on_the_command_line() {
+    let words = |l: &[&str]| l.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    let changes = Change::parse(&words(&[
+        "add",
+        "a.iso",
+        "export:01/a.iso",
+        "replace",
+        "sum",
+        "out/sum",
+        "link",
+        "latest",
+        "a.iso",
+        "remove",
+        "old",
+    ]))
+    .unwrap();
+    assert_eq!(
+        changes,
+        [
+            Change::Add {
+                path: "a.iso".into(),
+                from: "export:01/a.iso".into()
+            },
+            Change::Replace {
+                path: "sum".into(),
+                from: "out/sum".into()
+            },
+            Change::Link {
+                path: "latest".into(),
+                target: "a.iso".into()
+            },
+            Change::Remove { path: "old".into() },
+        ]
+    );
+    for bad in [
+        &[][..],
+        &["add", "a.iso"],
+        &["link", "a"],
+        &["remove"],
+        &["move", "a", "b"],
+        &["add", "a", "b", "c"],
+    ] {
+        assert!(Change::parse(&words(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// A pipeline seals what it built and publishes the export, hands a child pipeline a
+/// delegation that reads it and a machine a URL; an integration pipeline hands its export
+/// to the branch it pushes to, whose pipeline publishes it with the ticket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
+    use vk_hub_proto::token::{Handoff, HandoffFrom, Trust};
+    let dir = scratch("artifact-exports");
+    let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
+    let t = |s: &str| Target::parse(s).unwrap();
+    let names = |l: Vec<Listed>| l.into_iter().map(|e| e.name).collect::<Vec<_>>();
+    let change = |words: &[&str]| {
+        Change::parse(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>()).unwrap()
+    };
+    let job = Artifacts::with_token(&url, &branch_token(&signer, 100, "ab")).unwrap();
+    let out = dir.as_path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("a.iso"), noise(2 << 20, 3)).unwrap();
+    std::fs::write(out.join("a.iso.sha256sum"), b"sum").unwrap();
+    job.put(std::slice::from_ref(&out), "", &[]).await.unwrap();
+    assert!(job.seal("release:iso/main", None).await.is_err());
+    assert!(job.seal("none", None).await.is_err());
+    let id = job.seal("out/", Some(3600)).await.unwrap();
+    let export = format!("export:{id}");
+    // The space moves on: the export, and what is published from it, do not.
+    std::fs::write(out.join("a.iso.sha256sum"), b"another").unwrap();
+    job.put(std::slice::from_ref(&out), "", &[]).await.unwrap();
+    assert_eq!(
+        names(job.ls(&t(&format!("{export}/"))).await.unwrap()),
+        ["a.iso", "a.iso.sha256sum"]
+    );
+    let from = |name: &str| format!("{export}/{name}");
+    let done = job
+        .publish(
+            "release:iso/main/",
+            &change(&[
+                "add",
+                "a.iso",
+                &from("a.iso"),
+                "replace",
+                "latest.sha256sum",
+                &from("a.iso.sha256sum"),
+                "link",
+                "latest.iso",
+                "a.iso",
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!((done.applied, done.unchanged, done.skipped), (3, 0, 0));
+    let back = dir.as_path().join("back");
+    job.get(&t("release:iso/main/latest.sha256sum"), &back)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), b"sum");
+    let later = job
+        .publish(
+            "release:iso/main/",
+            &change(&[
+                "replace",
+                "latest.sha256sum",
+                "out/a.iso.sha256sum",
+                "remove",
+                "none",
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (later.applied, later.unchanged),
+        (1, 1),
+        "from the space, as it is now"
+    );
+    let refused = job.publish("out/", &change(&["remove", "a.iso"])).await;
+    assert!(refused.is_err());
+    let refused = job
+        .publish(
+            "release:iso/main/",
+            &change(&["add", "x", "release:iso/main/a.iso"]),
+        )
+        .await;
+    assert!(format!("{:#}", refused.unwrap_err()).contains("a source is"));
+
+    // A URL for a machine with no token, until the pipeline revokes it.
+    let path = job.url(&format!("{export}/"), Some(600)).await.unwrap();
+    assert!(path.starts_with("/c/vkc_") && path.ends_with('/'), "{path}");
+    assert!(
+        job.url("out/", None).await.is_err(),
+        "a space is sealed first"
+    );
+    let anyone = Client::new(&url).unwrap();
+    let fetch = async |path: String| {
+        anyone
+            .call(Method::GET, &path, None, Bytes::new(), Retry::Always)
+            .await
+            .unwrap()
+    };
+    let a = fetch(format!("{path}a.iso.sha256sum")).await;
+    assert_eq!(
+        (a.status, a.body.as_ref()),
+        (StatusCode::OK, b"sum".as_slice())
+    );
+    assert_eq!(
+        job.revoke_url(Some(&format!("https://r.example{path}")))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        fetch(format!("{path}a.iso.sha256sum")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        job.revoke_url(Some("https://r.example/c/x/"))
+            .await
+            .is_err()
+    );
+
+    // A child pipeline, handed a delegation that only reads the export.
+    let handle = job
+        .delegate(None, (&[], std::slice::from_ref(&export)), None)
+        .await
+        .unwrap();
+    let child = |with: bool| {
+        let a = Artifacts::with_token(&url, &branch_token(&signer, 205, "ab")).unwrap();
+        match with {
+            true => a.with_delegation(&handle).unwrap(),
+            false => a,
+        }
+    };
+    let got = dir.as_path().join("got");
+    child(true)
+        .get(&t(&from("a.iso.sha256sum")), &got)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), b"sum");
+    assert!(
+        child(false)
+            .get(&t(&from("a.iso.sha256sum")), &got)
+            .await
+            .is_err()
+    );
+    // It puts into its own space all the same, and publishes its parent's export itself.
+    child(true)
+        .put(std::slice::from_ref(&got), "mine/", &[])
+        .await
+        .unwrap();
+    child(true)
+        .publish(
+            "release:iso/main/",
+            &change(&["add", "child.sum", &from("a.iso.sha256sum")]),
+        )
+        .await
+        .unwrap();
+
+    // An integration pipeline hands its export to the branch it pushes to.
+    let base = "1".repeat(40);
+    let integration = |name: &str, part: Option<Handoff>| {
+        let token = token_of(&signer, 500, |claims| {
+            let ci = claims.ci.as_mut().unwrap();
+            ci.ref_type = Some(vk_hub_proto::job::RefType::Branch);
+            ci.git_ref = "integration/main/fix".into();
+            ci.job_name = name.into();
+            claims.handoff = part;
+        });
+        Artifacts::with_token(&url, &token).unwrap()
+    };
+    let build = integration("build", None);
+    build
+        .put(std::slice::from_ref(&out), "", &[])
+        .await
+        .unwrap();
+    let sealed = format!("export:{}", build.seal("out", None).await.unwrap());
+    let refused = build.hand_off(&sealed, None, &base).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("issuer"), "{refused:#}");
+    let issues = Handoff {
+        issue: vec!["main".into()],
+        redeem: Vec::new(),
+    };
+    let issuer = integration("push-commits", Some(issues));
+    let elsewhere = issuer.hand_off(&sealed, Some("release"), &base).await;
+    assert!(format!("{:#}", elsewhere.unwrap_err()).contains("release"));
+    let ticket = issuer.hand_off(&sealed, Some("main"), &base).await.unwrap();
+    assert!(ticket.starts_with("vkh_"), "{ticket}");
+    let target = |pipeline: u64, ticket: Option<&str>| {
+        let token = token_of(&signer, pipeline, |claims| {
+            let ci = claims.ci.as_mut().unwrap();
+            ci.ref_type = Some(vk_hub_proto::job::RefType::Branch);
+            ci.protected = true;
+            ci.before_sha = Some(base.clone());
+            ci.job_name = "build-iso".into();
+            claims.dirs[0].trust = vec![Trust::Promoted];
+            claims.handoff = Some(Handoff {
+                issue: Vec::new(),
+                redeem: vec![HandoffFrom {
+                    from: "integration/main/*".into(),
+                    issuer: "push-commits".into(),
+                }],
+            });
+        });
+        let a = Artifacts::with_token(&url, &token).unwrap();
+        match ticket {
+            Some(ticket) => a.with_handoff(ticket).unwrap(),
+            None => a,
+        }
+    };
+    let promote = change(&["add", "promoted.sum", "handoff:a.iso.sha256sum"]);
+    let without = target(600, None)
+        .publish("release:iso/main/", &promote)
+        .await;
+    assert!(format!("{:#}", without.unwrap_err()).contains("VK_HANDOFF"));
+    let publisher = target(600, Some(&ticket));
+    assert_eq!(
+        names(publisher.ls(&t("handoff:")).await.unwrap()),
+        ["a.iso", "a.iso.sha256sum"]
+    );
+    publisher
+        .publish("release:iso/main/", &promote)
+        .await
+        .unwrap();
+    publisher
+        .get(&t("release:iso/main/promoted.sum"), &got)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), b"another");
+    // Its other commands present no ticket, and a second pipeline's is refused.
+    publisher
+        .put(std::slice::from_ref(&got), "mine/", &[])
+        .await
+        .unwrap();
+    let second = target(601, Some(&ticket))
+        .publish("release:iso/main/", &promote)
+        .await;
+    assert!(format!("{:#}", second.unwrap_err()).contains("another pipeline"));
+}
+
+/// Forward requests to `upstream` and drop the first reply on each of the first `lose`
+/// connections. Return the proxy URL and its connection count.
+fn lossy(upstream: &str, lose: usize) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let upstream = upstream.trim_start_matches("http://").to_string();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&taken);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let Ok((mut client, _)) = l.accept().await else {
+                    return;
+                };
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    if n >= lose {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                        return;
+                    }
+                    // The request goes through; once the registry starts answering, it has
+                    // acted, and the client hears nothing of it.
+                    let (mut from_client, _keep) = client.split();
+                    let (mut from_server, mut to_server) = server.split();
+                    let mut first = [0u8; 1];
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut from_client, &mut to_server) => {}
+                        _ = from_server.read(&mut first) => {}
+                    }
+                    let _ = to_server.shutdown().await;
+                });
+            }
+        });
+    });
+    (format!("http://{addr}"), taken)
+}
+
+/// A lost reply fails the command without retrying. The registry creates exactly one
+/// export, URL or ticket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_creation_whose_answer_is_lost_is_not_sent_again() {
+    use std::sync::atomic::Ordering;
+    use vk_hub_proto::token::Handoff;
+    let dir = scratch("artifact-lost-answers");
+    let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
+    let token = token_of(&signer, 100, |claims| {
+        let ci = claims.ci.as_mut().unwrap();
+        ci.ref_type = Some(vk_hub_proto::job::RefType::Branch);
+        ci.git_ref = "integration/main/fix".into();
+        claims.handoff = Some(Handoff {
+            issue: vec!["main".into()],
+            redeem: Vec::new(),
+        });
+    });
+    let job = Artifacts::with_token(&url, &token).unwrap();
+    let out = dir.as_path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("a.iso"), noise(1 << 16, 5)).unwrap();
+    job.put(std::slice::from_ref(&out), "", &[]).await.unwrap();
+    let kept = |what: &str| {
+        (dir.as_path().join("artifacts").join(what))
+            .join(GITLAB)
+            .join("7")
+    };
+    let exports = || {
+        std::fs::read_dir(kept("repos/export").join("100"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    let rows = |what: &str| -> usize {
+        let rows = std::fs::read(kept(what).join("100.json")).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&rows).unwrap();
+        rows.len()
+    };
+    let unseen = |e: anyhow::Error| assert!(format!("{e:#}").contains("no answer"), "{e:#}");
+
+    // Each through a proxy that loses the first answer of every connection it could try.
+    let (through, taken) = lossy(&url, 8);
+    let cut = || Artifacts::with_token(&through, &token).unwrap();
+    unseen(cut().seal("out", None).await.unwrap_err());
+    assert_eq!((exports(), taken.load(Ordering::SeqCst)), (1, 1));
+    let id = job.seal("out", None).await.unwrap();
+    assert_eq!(exports(), 2);
+    let export = format!("export:{id}");
+
+    unseen(cut().url(&format!("{export}/"), None).await.unwrap_err());
+    assert_eq!((rows("capabilities"), taken.load(Ordering::SeqCst)), (1, 2));
+
+    let base = "1".repeat(40);
+    unseen(cut().hand_off(&export, None, &base).await.unwrap_err());
+    assert_eq!((rows("handoffs"), taken.load(Ordering::SeqCst)), (1, 3));
+
+    // Revoking every URL is not sent again either: one minted since would go with it.
+    assert!(cut().revoke_url(None).await.is_err());
+    assert_eq!(taken.load(Ordering::SeqCst), 4);
+    assert!(!kept("capabilities").join("100.json").exists());
 }

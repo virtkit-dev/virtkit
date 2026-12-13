@@ -38,9 +38,17 @@ pub const DELEGATION_VAR: &str = "VK_ARTIFACT_DELEGATION";
 /// The request header a delegation's handle goes in.
 const DELEGATION_HEADER: &str = "x-vk-delegation";
 
+/// The variable a pipeline is handed a handoff ticket in: the push that started it set it
+/// (`git push -o ci.variable=VK_HANDOFF=…`).
+pub const HANDOFF_VAR: &str = "VK_HANDOFF";
+
+/// The header a ticket is presented in.
+const HANDOFF_HEADER: &str = "x-vk-handoff";
+
 /// The directory of the API a job's own space is, and the one a delegation's path is in.
 const SPACE: &str = "space";
 const DELEGATED: &str = "delegated";
+const HANDOFF: &str = "handoff";
 
 /// The most chunks one probe names; the registry takes up to four times that.
 const PROBE_CHUNKS: usize = 1 << 16;
@@ -75,11 +83,12 @@ const RECORD_HEADER: &str = "x-vk-record";
 const DEFAULT_REGISTRY: &str = "http://registry.vk";
 
 /// A path of the artifact store, as the API names it: `space/<path>` in the job's space,
-/// `delegated/<path>` in the space of the pipeline that handed this one a delegation, or
-/// `<root>:<top>/<path>` in a publication root.
+/// `delegated/<path>` in the space of the pipeline that handed this one a delegation,
+/// `handoff/<path>` in the export a handoff ticket hands over, `export:<id>/<path>` in an
+/// export, or `<root>:<top>/<path>` in a publication root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
-    /// `space`, `delegated` or `<root>:<top>`.
+    /// `space`, `delegated`, `handoff`, `export:<id>` or `<root>:<top>`.
     dir: String,
     /// The names below it.
     names: Vec<String>,
@@ -87,15 +96,18 @@ pub struct Target {
 
 impl Target {
     /// `arg` as the command line gives it: `delegated:<path>` for a path a delegation
-    /// reaches, `<root>:<top>/<path>` when its first name holds another `:`, else a path of
-    /// the job's space (`./` makes a first name with `:` one).
+    /// reaches, `handoff:<path>` for one of what a handoff ticket hands over,
+    /// `export:<id>/<path>` or `<root>:<top>/<path>` when its first name holds another `:`,
+    /// else a path of the job's space (`./` makes a first name with `:` one).
     pub fn parse(arg: &str) -> Result<Target> {
-        if let Some(path) = arg.strip_prefix("delegated:") {
-            let inner = Target::parse(&format!("./{path}"))?;
-            return Ok(Target {
-                dir: DELEGATED.to_string(),
-                names: inner.names,
-            });
+        for (prefix, dir) in [("delegated:", DELEGATED), ("handoff:", HANDOFF)] {
+            if let Some(path) = arg.strip_prefix(prefix) {
+                let inner = Target::parse(&format!("./{path}"))?;
+                return Ok(Target {
+                    dir: dir.to_string(),
+                    names: inner.names,
+                });
+            }
         }
         let mut parts = arg.split('/').filter(|n| !n.is_empty() && *n != ".");
         let first = parts.next();
@@ -126,6 +138,28 @@ impl Target {
     /// Whether it is a path a delegation reaches, in its parent pipeline's space.
     pub fn delegated(&self) -> bool {
         self.dir == DELEGATED
+    }
+
+    /// Whether it is a path of what a handoff ticket hands over.
+    pub fn handed(&self) -> bool {
+        self.dir == HANDOFF
+    }
+
+    /// Whether it is a path of an export.
+    pub fn exported(&self) -> bool {
+        self.dir.starts_with("export:")
+    }
+
+    /// As a batch names it for a source: `space:<path>`, `delegated:<path>`,
+    /// `handoff:<path>` or `export:<id>/<path>`; nothing for a publication path, which is
+    /// no source.
+    fn source(&self) -> Option<String> {
+        let path = self.space_path();
+        match &self.dir {
+            d if d == SPACE || d == DELEGATED || d == HANDOFF => Some(format!("{d}:{path}")),
+            d if self.exported() => Some(format!("{d}/{path}")),
+            _ => None,
+        }
     }
 
     /// The path below the space, `/`-joined: what a batch on `space/` or `delegated/` names.
@@ -177,9 +211,9 @@ impl Target {
 
 impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (self.in_space(), self.delegated()) {
+        match (self.in_space(), self.delegated() || self.handed()) {
             (true, _) => write!(f, "{}", self.space_path()),
-            (_, true) => write!(f, "delegated:{}", self.space_path()),
+            (_, true) => write!(f, "{}:{}", self.dir, self.space_path()),
             _ => write!(f, "{}", self.api()),
         }
     }
@@ -299,6 +333,75 @@ enum Found {
     Missing,
 }
 
+/// One change of a publication batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// A new entry at `path`, from the file or directory `from`.
+    Add {
+        path: String,
+        from: String,
+    },
+    /// The entry at `path`, new or not, from `from`.
+    Replace {
+        path: String,
+        from: String,
+    },
+    /// A link at `path`, to `target`, relative to it.
+    Link {
+        path: String,
+        target: String,
+    },
+    Remove {
+        path: String,
+    },
+}
+
+impl Change {
+    /// The changes the words of a command line spell: `add <path> <source>`,
+    /// `replace <path> <source>`, `link <path> <target>` and `remove <path>`, in any number.
+    pub fn parse(words: &[String]) -> Result<Vec<Change>> {
+        let mut changes = Vec::new();
+        let mut words = words.iter();
+        while let Some(op) = words.next() {
+            let mut arg = |what: &str| {
+                (words.next().cloned()).with_context(|| format!("{op} takes a path and {what}"))
+            };
+            changes.push(match op.as_str() {
+                "add" => Change::Add {
+                    path: arg("a source")?,
+                    from: arg("a source")?,
+                },
+                "replace" => Change::Replace {
+                    path: arg("a source")?,
+                    from: arg("a source")?,
+                },
+                "link" => Change::Link {
+                    path: arg("a target")?,
+                    target: arg("a target")?,
+                },
+                "remove" => Change::Remove {
+                    path: (words.next().cloned()).context("remove takes a path")?,
+                },
+                other => bail!("{other:?}: a change is add, replace, link or remove"),
+            });
+        }
+        if changes.is_empty() {
+            bail!("publish takes at least one change");
+        }
+        Ok(changes)
+    }
+}
+
+/// What a publication batch did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub applied: usize,
+    /// So already.
+    pub unchanged: usize,
+    /// Left out: a newer pipeline set the path.
+    pub skipped: usize,
+}
+
 /// A file to put: where it is, its chunks as they were cut, and where it goes.
 struct Plan {
     src: PathBuf,
@@ -309,11 +412,39 @@ struct Plan {
 /// The job's artifact space through its registry proxy.
 pub struct Artifacts {
     client: Arc<Client>,
-    /// The same proxy, presenting the delegation the job was handed ([`DELEGATION_VAR`]).
-    delegating: Option<Arc<Client>>,
+    /// The delegation the job was handed ([`DELEGATION_VAR`]), which a view presents
+    /// ([`Artifacts::through`]).
+    delegation: Option<String>,
+    /// The handoff ticket the job's pipeline was handed ([`HANDOFF_VAR`]), likewise.
+    handoff: Option<String>,
+    /// Whether this is such a view already.
+    view: bool,
     /// The directory its batches change: [`SPACE`], or [`DELEGATED`] for the view
-    /// [`Artifacts::through`] gives.
+    /// [`Artifacts::through`] gives of `delegated:` paths.
     writes: &'static str,
+}
+
+/// What a command names that the job reaches only by presenting something.
+#[derive(Clone, Copy, Default)]
+struct Needs {
+    /// A `delegated:` path: through the delegation, or not at all.
+    delegated: bool,
+    /// An `export:` path: the parent pipeline's through a delegation, when the job has one.
+    export: bool,
+    /// A `handoff:` path: with the ticket, or not at all.
+    handoff: bool,
+}
+
+impl Needs {
+    fn of<'t>(targets: impl IntoIterator<Item = &'t Target>) -> Needs {
+        let mut needs = Needs::default();
+        for t in targets {
+            needs.delegated |= t.delegated();
+            needs.export |= t.exported();
+            needs.handoff |= t.handed();
+        }
+        needs
+    }
 }
 
 /// How long a delegation lasts, from `<n>`, `<n>s`, `<n>m`, `<n>h` or `<n>d`, in seconds.
@@ -335,6 +466,10 @@ pub fn parse_ttl(s: &str) -> Result<u64> {
         .with_context(|| format!("{s:?}: a duration is <n>s, <n>m, <n>h or <n>d"))
 }
 
+/// What a request that creates something says when no answer came: it is not sent again.
+const UNSEEN: &str = "the registry gave no answer, and may have done it all the same: nothing \
+                      is sent again that would do it twice";
+
 impl Artifacts {
     /// From the job's environment: refused where the node gives the job no space.
     pub fn from_env() -> Result<Artifacts> {
@@ -347,7 +482,10 @@ impl Artifacts {
             .unwrap_or_else(|| DEFAULT_REGISTRY.to_string());
         let mut artifacts = Artifacts::new(&base)?;
         if let Some(handle) = std::env::var(DELEGATION_VAR).ok().filter(|v| !v.is_empty()) {
-            artifacts = artifacts.with_delegation(&base, &handle)?;
+            artifacts = artifacts.with_delegation(&handle)?;
+        }
+        if let Some(ticket) = std::env::var(HANDOFF_VAR).ok().filter(|v| !v.is_empty()) {
+            artifacts = artifacts.with_handoff(&ticket)?;
         }
         Ok(artifacts)
     }
@@ -356,39 +494,69 @@ impl Artifacts {
     pub fn new(base: &str) -> Result<Artifacts> {
         Ok(Artifacts {
             client: Arc::new(Client::new(base)?),
-            delegating: None,
+            delegation: None,
+            handoff: None,
+            view: false,
             writes: SPACE,
         })
     }
 
-    /// With the delegation `handle`, presented to the proxy at `base` for `delegated:` paths.
-    pub fn with_delegation(mut self, base: &str, handle: &str) -> Result<Artifacts> {
+    /// With the delegation `handle`, presented for `delegated:` and `export:` paths.
+    pub fn with_delegation(mut self, handle: &str) -> Result<Artifacts> {
         if handle.bytes().any(|b| !b.is_ascii_graphic()) {
             bail!("{DELEGATION_VAR} does not hold a delegation");
         }
-        let mut client = Client::new(base)?;
-        client.bearer = self.client.bearer.clone();
-        client.delegation = Some(handle.to_string());
-        self.delegating = Some(Arc::new(client));
+        self.delegation = Some(handle.to_string());
         Ok(self)
     }
 
-    /// The view `targets` are reached through, when it is not this one: through the
-    /// delegation, where any of them is a `delegated:` path. Everything such a command
-    /// writes then lands in the space of the pipeline that created the delegation.
+    /// With the handoff ticket `ticket`, presented for `handoff:` paths.
+    pub fn with_handoff(mut self, ticket: &str) -> Result<Artifacts> {
+        if ticket.bytes().any(|b| !b.is_ascii_graphic()) {
+            bail!("{HANDOFF_VAR} does not hold a handoff ticket");
+        }
+        self.handoff = Some(ticket.to_string());
+        Ok(self)
+    }
+
+    /// Select a view for `targets`. A `delegated:` path requires a delegation and directs
+    /// space writes to the parent pipeline. An `export:` path uses a delegation if present.
+    /// Only `handoff:` paths require the ticket.
     fn through<'t>(&self, targets: impl IntoIterator<Item = &'t Target>) -> Result<Option<Self>> {
-        if self.writes == DELEGATED || !targets.into_iter().any(Target::delegated) {
+        self.presenting(Needs::of(targets))
+    }
+
+    /// [`Artifacts::through`], for what a command `needs`.
+    fn presenting(&self, needs: Needs) -> Result<Option<Self>> {
+        if self.view {
             return Ok(None);
         }
-        let Some(client) = &self.delegating else {
-            bail!(
+        let delegation = match &self.delegation {
+            None if needs.delegated => bail!(
                 "a delegated: path needs the delegation its pipeline was handed, in {DELEGATION_VAR}"
-            );
+            ),
+            Some(handle) if needs.delegated || needs.export => Some(handle.as_str()),
+            _ => None,
         };
+        let ticket = match &self.handoff {
+            None if needs.handoff => bail!(
+                "a handoff: path needs the ticket the push handed its pipeline, in {HANDOFF_VAR}"
+            ),
+            Some(ticket) if needs.handoff => Some(ticket.as_str()),
+            _ => None,
+        };
+        if delegation.is_none() && ticket.is_none() {
+            return Ok(None);
+        }
         Ok(Some(Artifacts {
-            client: Arc::clone(client),
-            delegating: None,
-            writes: DELEGATED,
+            client: Arc::new(self.client.presenting(delegation, ticket)),
+            delegation: None,
+            handoff: None,
+            view: true,
+            writes: match needs.delegated {
+                true => DELEGATED,
+                false => SPACE,
+            },
         }))
     }
 
@@ -400,13 +568,14 @@ impl Artifacts {
     /// For delegations allowing writes or publication, the space's expiry at creation
     /// caps the delegation's lifetime even if later writes extend the space.
     /// Hand the pipelines this one triggers `write`, a path of its space (a trailing `/` for
-    /// a directory and all below it), and `publish`, publication directories within the job's
-    /// own grants, for `ttl` seconds or as long as the space lasts. The handle to pass them,
-    /// as [`DELEGATION_VAR`].
+    /// a directory and all below it), `publish`, publication directories within the job's
+    /// own grants, and `read`, exports of this pipeline (`export:<id>`), for `ttl` seconds or
+    /// as long as the space lasts, or the exports when it only reads. The handle to pass
+    /// them, as [`DELEGATION_VAR`].
     pub async fn delegate(
         &self,
         write: Option<&str>,
-        publish: &[String],
+        (publish, read): (&[String], &[String]),
         ttl: Option<u64>,
     ) -> Result<String> {
         let write = match write {
@@ -420,10 +589,14 @@ impl Artifacts {
             }
             None => None,
         };
-        if write.is_none() && publish.is_empty() {
-            bail!("a delegation allows --write, --publish or both");
+        if write.is_none() && publish.is_empty() && read.is_empty() {
+            bail!("a delegation allows --write, --publish or --read");
         }
         let mut ask = serde_json::json!({ "publish": publish });
+        if !read.is_empty() {
+            // Omit an empty `read` field for older registries.
+            ask["read"] = read.into();
+        }
         if let Some(write) = write {
             ask["write"] = write.into();
         }
@@ -470,6 +643,194 @@ impl Artifacts {
             .unwrap_or_else(|| u64::from(revoked.as_bool() == Some(true))))
     }
 
+    /// Seal `path`, a directory of the pipeline's space, as an export lasting `ttl` seconds,
+    /// or 3 days: its ID, which later jobs name `export:<id>/<path>`.
+    pub async fn seal(&self, path: &str, ttl: Option<u64>) -> Result<String> {
+        let t = Target::parse(path)?;
+        if !t.in_space() {
+            bail!("{path:?}: seal takes a directory of the pipeline's space");
+        }
+        let mut ask = serde_json::json!({ "path": t.space_path() });
+        if let Some(ttl) = ttl {
+            ask["ttl"] = ttl.into();
+        }
+        // Never sent again once it may have landed: each one that lands seals an export,
+        // which counts against the pipeline's quota until it expires.
+        let a = self
+            .client
+            .post_json("/artifacts/exports", &ask, Retry::Refused)
+            .await
+            .context(UNSEEN)?;
+        if a.status != StatusCode::CREATED {
+            return Err(refused("sealing an export", &a));
+        }
+        match a.json()["export"].as_str() {
+            Some(id) => Ok(id.to_string()),
+            None => bail!("the registry's answer names no export"),
+        }
+    }
+
+    /// Publish readable sources to the granted directory `dir` in one batch. The registry
+    /// can skip changes if a newer pipeline set an ordered path. A child presents its
+    /// delegation to read the parent's exports and publish as the parent where delegated.
+    pub async fn publish(&self, dir: &str, changes: &[Change]) -> Result<Published> {
+        let to = Target::parse(dir)?;
+        if to.in_space() || to.delegated() || to.handed() || to.exported() {
+            bail!("{dir:?}: publish takes a publication directory, <root>:<top>/<path>");
+        }
+        let mut needs = Needs {
+            export: true,
+            ..Needs::default()
+        };
+        let mut ops = Vec::with_capacity(changes.len());
+        for change in changes {
+            let source = |arg: &str| -> Result<String> {
+                let t = Target::parse(arg)?;
+                (t.source()).with_context(|| {
+                    format!(
+                        "{arg:?}: a source is a path of the space, export:<id>/<path>, \
+                         handoff:<path> or delegated:<path>"
+                    )
+                })
+            };
+            ops.push(match change {
+                Change::Add { path, from } | Change::Replace { path, from } => {
+                    let t = Target::parse(from)?;
+                    needs.delegated |= t.delegated();
+                    needs.handoff |= t.handed();
+                    let op = match change {
+                        Change::Add { .. } => "add",
+                        _ => "replace",
+                    };
+                    serde_json::json!({ "op": op, "path": path, "source": source(from)? })
+                }
+                Change::Link { path, target } => {
+                    serde_json::json!({ "op": "link", "path": path, "target": target })
+                }
+                Change::Remove { path } => serde_json::json!({ "op": "remove", "path": path }),
+            });
+        }
+        fits_one_batch(&ops, MAX_OPS, MAX_BATCH_BODY)?;
+        // A `delegated:` source alone has the view write as the parent; a publication batch
+        // names its directory itself.
+        let view = self.presenting(needs)?;
+        let client = &view.as_ref().unwrap_or(self).client;
+        let a = client
+            .post_json(
+                &to.route(),
+                &serde_json::json!({ "ops": ops }),
+                Retry::Refused,
+            )
+            .await?;
+        if a.status != StatusCode::OK {
+            return Err(refused(&format!("publishing to {to}"), &a));
+        }
+        let json = a.json();
+        let outcomes: Vec<&str> = (json["ops"].as_array())
+            .map(|ops| ops.iter().filter_map(|o| o.as_str()).collect())
+            .unwrap_or_default();
+        let count = |what: &[&str]| outcomes.iter().filter(|o| what.contains(o)).count();
+        let done = Published {
+            applied: count(&["applied"]),
+            unchanged: count(&["unchanged"]),
+            skipped: count(&["stale", "withheld"]),
+        };
+        if outcomes.len() != changes.len()
+            || done.applied + done.unchanged + done.skipped != changes.len()
+        {
+            bail!("publishing to {to}: the registry's answer does not say what each change did");
+        }
+        Ok(done)
+    }
+
+    /// Mint a capability URL's path, `/c/<handle>/`, for the directory `source`, an export
+    /// or a publication directory the job reads, lasting `ttl` seconds or an hour: what a
+    /// machine with no token appends a file's path to, after the registry's address.
+    pub async fn url(&self, source: &str, ttl: Option<u64>) -> Result<String> {
+        let t = Target::parse(source)?;
+        if t.in_space() || t.delegated() {
+            bail!(
+                "{source:?}: a URL reads an export or a publication directory: seal the space's \
+                 path first"
+            );
+        }
+        if let Some(view) = self.through([&t])? {
+            return Box::pin(view.url(source, ttl)).await;
+        }
+        let mut ask = serde_json::json!({ "source": t.api() });
+        if let Some(ttl) = ttl {
+            ask["ttl"] = ttl.into();
+        }
+        // Never sent again once it may have landed: each one that lands mints a URL nobody
+        // holds, which reads until it expires.
+        let a = self
+            .client
+            .post_json("/artifacts/capabilities", &ask, Retry::Refused)
+            .await
+            .context(UNSEEN)?;
+        if a.status != StatusCode::CREATED {
+            return Err(refused("minting a URL", &a));
+        }
+        match a.json()["path"].as_str() {
+            Some(path) => Ok(path.to_string()),
+            None => bail!("the registry's answer names no URL"),
+        }
+    }
+
+    /// Revoke the capability URL `url` names, which this job's pipeline minted, or with
+    /// `None` every one it minted. How many were still live.
+    pub async fn revoke_url(&self, url: Option<&str>) -> Result<u64> {
+        let body = match url {
+            Some(url) => {
+                let handle = (url.split('/'))
+                    .find(|part| part.starts_with("vkc_"))
+                    .with_context(|| format!("{url:?} holds no capability"))?;
+                serde_json::json!({ "capability": handle })
+            }
+            None => serde_json::json!({ "all": true }),
+        };
+        // Retrying a single revocation is harmless. Repeating a bulk revocation after
+        // a lost reply could revoke URLs minted since.
+        let retry = match url {
+            Some(_) => Retry::Always,
+            None => Retry::Refused,
+        };
+        let a = self
+            .client
+            .post_json("/artifacts/capabilities/revoke", &body, retry)
+            .await?;
+        if a.status != StatusCode::OK {
+            return Err(refused("revoking the URL", &a));
+        }
+        Ok(a.json()["revoked"].as_u64().unwrap_or(0))
+    }
+
+    /// A ticket handing `export` (`export:<id>`), of this pipeline, to the branch `target`
+    /// that a push starting from the commit `base` moves: what the push passes that branch's
+    /// pipeline as [`HANDOFF_VAR`]. With no `target`, to the one branch the hub's rules have
+    /// this job hand to.
+    pub async fn hand_off(&self, export: &str, target: Option<&str>, base: &str) -> Result<String> {
+        let export = export.trim_end_matches('/');
+        let mut ask = serde_json::json!({ "export": export, "base": base });
+        if let Some(target) = target {
+            ask["target"] = target.into();
+        }
+        // Never sent again once it may have landed: each one that lands issues a ticket
+        // nobody holds, which some pipeline could redeem until it expires.
+        let a = self
+            .client
+            .post_json("/artifacts/handoffs", &ask, Retry::Refused)
+            .await
+            .context(UNSEEN)?;
+        if a.status != StatusCode::CREATED {
+            return Err(refused("issuing a handoff ticket", &a));
+        }
+        match a.json()["ticket"].as_str() {
+            Some(ticket) => Ok(ticket.to_string()),
+            None => bail!("the registry's answer names no ticket"),
+        }
+    }
+
     /// Talking to a registry directly with `token`, as tests do.
     #[cfg(test)]
     pub(crate) fn with_token(base: &str, token: &str) -> Result<Artifacts> {
@@ -477,7 +838,9 @@ impl Artifacts {
         client.bearer = Some(token.to_string());
         Ok(Artifacts {
             client: Arc::new(client),
-            delegating: None,
+            delegation: None,
+            handoff: None,
+            view: false,
             writes: SPACE,
         })
     }
@@ -495,11 +858,18 @@ impl Artifacts {
         if !to.in_space() && !to.delegated() {
             bail!("{dest:?}: put writes the pipeline's space; publication is a separate step");
         }
-        if let Some(view) = self.through([&to])? {
-            return Box::pin(view.put(sources, dest, bases)).await;
-        }
-        if self.writes != DELEGATED && bases.iter().any(Target::delegated) {
+        if !to.delegated() && bases.iter().any(Target::delegated) {
             bail!("a delegated: base goes with a delegated: destination");
+        }
+        // The delegation goes with a delegated: destination only: presented, it would have
+        // the job's own space refuse the put.
+        let needs = Needs {
+            delegated: to.delegated(),
+            export: false,
+            handoff: bases.iter().any(Target::handed),
+        };
+        if let Some(view) = self.presenting(needs)? {
+            return Box::pin(view.put(sources, dest, bases)).await;
         }
         if bases.len() > MAX_BASES {
             bail!("at most {MAX_BASES} bases");

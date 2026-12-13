@@ -19,6 +19,14 @@ All notable changes to virtkit will be documented in this file.
   With `protected`, the sealing job must run on a protected ref. Let live exports
   expire before rolling the
   registry back: an earlier release counts none in a quota.
+- **`vk-agent artifact` can seal, publish and hand off a pipeline's output.** `seal`
+  prints the export ID. `publish <dir> add|replace|link|remove …` updates a granted directory
+  in one batch from `export:<id>/<path>`, the space, a delegated path or `handoff:<path>`.
+  `url` prints a capability URL path for machines without tokens. `handoff export:<id> --base <sha>`
+  prints a ticket to pass to the target pipeline in `VK_HANDOFF`. `delegate --read export:<id>`
+  lets child pipelines read the export. `ls` and `get` accept `export:` and `handoff:` paths.
+  If the registry's reply is lost, `seal`, `url` and `handoff` fail without retrying.
+  Upgrade the nodes and artifact registry before using these commands.
 - **An integration branch can hand what it built to the protected branch it pushes to.**
   The designated job passes a ticket for its pipeline's sealed export with the push.
   A publisher in the pipeline that push starts can use `handoff:<path>` in directories

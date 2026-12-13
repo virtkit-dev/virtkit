@@ -90,14 +90,15 @@ enum ArtifactCmd {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    /// Hand child pipelines a part of what this pipeline writes, and print the handle
+    /// Hand child pipelines a part of what this pipeline writes or sealed
     ///
-    /// Pass the handle to a child pipeline as VK_ARTIFACT_DELEGATION. Its jobs then name the
+    /// It prints a handle: pass it to a child pipeline as VK_ARTIFACT_DELEGATION. Its jobs name the
     /// delegated path of this pipeline's space `delegated:<path>` in put, get, ls and rm, and
-    /// what they write there is this pipeline's: in its space and quota, with its order. Only
-    /// jobs of another pipeline of this pipeline's project, ref and commit can use it. It
-    /// ends when the space would, as that stands when it is created, unless --ttl, --revoke
-    /// or --revoke-all ends it sooner.
+    /// what they write there is this pipeline's: in its space and quota, with its order. They
+    /// read the exports named with --read as `export:<id>/<path>`. Only jobs of another
+    /// pipeline of this pipeline's project, ref and commit can use it. It ends when the space
+    /// would, as that stands when it is created, or with --read alone when the last of the
+    /// exports does, unless --ttl, --revoke or --revoke-all ends it sooner.
     #[command(arg_required_else_help = true)]
     Delegate {
         /// A path of the space to write: a directory and all below it with a trailing `/`
@@ -106,15 +107,89 @@ enum ArtifactCmd {
         /// A publication directory within this job's grants, <root>:<top>/<path> (repeatable)
         #[arg(long, value_name = "DIR")]
         publish: Vec<String>,
-        /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: until the space would end]
+        /// An export of this pipeline to read, export:<id> (repeatable)
+        #[arg(long, value_name = "EXPORT")]
+        read: Vec<String>,
+        /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: as the space, or its exports]
         #[arg(long, value_name = "DURATION")]
         ttl: Option<String>,
         /// Revoke a delegation this pipeline created instead
-        #[arg(long, value_name = "HANDLE", conflicts_with_all = ["write", "publish", "ttl"])]
+        #[arg(long, value_name = "HANDLE", conflicts_with_all = ["write", "publish", "read", "ttl"])]
         revoke: Option<String>,
         /// Revoke every delegation this pipeline created instead
-        #[arg(long, conflicts_with_all = ["write", "publish", "ttl", "revoke"])]
+        #[arg(long, conflicts_with_all = ["write", "publish", "read", "ttl", "revoke"])]
         revoke_all: bool,
+    },
+    /// Seal a directory of the pipeline's space as an export, and print its ID
+    ///
+    /// The export holds the directory as it is now, whatever the space becomes: later jobs
+    /// read and publish it as `export:<id>/<path>`, and child pipelines through a delegation
+    /// that reads it. It lasts 3 days, counted in the pipeline's quota; a protected pipeline
+    /// may ask for up to 30 days.
+    Seal {
+        /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: 3d]
+        #[arg(long, value_name = "DURATION")]
+        ttl: Option<String>,
+        /// The directory to seal [default: the whole space]
+        #[arg(default_value = "")]
+        path: String,
+    },
+    /// Change a publication directory this job is granted, in one batch
+    ///
+    /// CHANGES are `add NAME SOURCE`, `replace NAME SOURCE`, `link NAME TARGET` and
+    /// `remove NAME`, in any number: all land, or none, but where a newer pipeline already
+    /// set an ordered path, which skips changes and says so. NAME is relative to DIR. SOURCE is
+    /// a file or directory of the pipeline's space, of an export (`export:<id>/<path>`), of
+    /// what a handoff ticket in VK_HANDOFF hands over (`handoff:<path>`), or of a
+    /// delegated path (`delegated:<path>`). A job handed a delegation presents it: it then
+    /// publishes what the delegation covers as its parent pipeline.
+    #[command(arg_required_else_help = true)]
+    Publish {
+        /// The publication directory, <root>:<top>/<path>
+        dir: String,
+        /// The changes
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
+        changes: Vec<String>,
+    },
+    /// Print a URL path a machine with no token reads a directory through
+    ///
+    /// SOURCE is an export (`export:<id>/<path>`) or a publication directory this job
+    /// reads. The URL serves that directory's files as they are now, to whoever holds it, for
+    /// an hour or --ttl, 24 hours at most and never longer than an export lasts, nor than a
+    /// delegation it was read through. It prints `/c/<handle>/`, after --origin when given:
+    /// append a file's path. The URL is a secret: capture it into a variable, and keep it out
+    /// of the job's log.
+    #[command(arg_required_else_help = true)]
+    Url {
+        /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: 1h]
+        #[arg(long, value_name = "DURATION")]
+        ttl: Option<String>,
+        /// The registry's address for that machine [default: $VK_ARTIFACT_ORIGIN]
+        #[arg(long, value_name = "URL")]
+        origin: Option<String>,
+        /// Revoke a URL this pipeline minted instead
+        #[arg(long, conflicts_with_all = ["ttl", "origin"])]
+        revoke: bool,
+        /// The directory, or with --revoke the URL
+        source: String,
+    },
+    /// Issue a ticket handing an export to the branch this pipeline pushes to, and print it
+    ///
+    /// Only the job a handoff rule of the hub names issues one, on a ref the rule takes
+    /// handoffs from. Pass the ticket to the push
+    /// (`git push -o ci.variable=VK_HANDOFF=<ticket>`): the publisher jobs of the pipeline
+    /// that push starts then read and publish the export as `handoff:<path>`. The ticket is a
+    /// secret until then: capture it into a variable, and keep it out of the job's log.
+    #[command(arg_required_else_help = true)]
+    Handoff {
+        /// The commit the push starts from: the branch's head before it
+        #[arg(long, value_name = "SHA")]
+        base: String,
+        /// The branch the push moves [default: the one the hub's rules have this job hand to]
+        #[arg(long, value_name = "BRANCH")]
+        target: Option<String>,
+        /// The export, export:<id>
+        export: String,
     },
 }
 
@@ -709,6 +784,7 @@ fn artifact(cmd: ArtifactCmd) -> i32 {
             ArtifactCmd::Delegate {
                 write,
                 publish,
+                read,
                 ttl,
                 revoke: None,
                 revoke_all: false,
@@ -717,8 +793,66 @@ fn artifact(cmd: ArtifactCmd) -> i32 {
                     .as_deref()
                     .map(vk_agent::artifact::parse_ttl)
                     .transpose()?;
-                let handle = artifacts.delegate(write.as_deref(), &publish, ttl).await?;
+                let handle = artifacts
+                    .delegate(write.as_deref(), (&publish, &read), ttl)
+                    .await?;
                 println!("{handle}");
+            }
+            ArtifactCmd::Seal { ttl, path } => {
+                let ttl = ttl
+                    .as_deref()
+                    .map(vk_agent::artifact::parse_ttl)
+                    .transpose()?;
+                println!("{}", artifacts.seal(&path, ttl).await?);
+            }
+            ArtifactCmd::Publish { dir, changes } => {
+                let changes = vk_agent::artifact::Change::parse(&changes)?;
+                let done = artifacts.publish(&dir, &changes).await?;
+                eprintln!(
+                    "vk-agent: published to {dir}: {} applied, {} unchanged",
+                    done.applied, done.unchanged
+                );
+                if done.skipped > 0 {
+                    eprintln!(
+                        "vk-agent: {} left as a newer pipeline set them",
+                        done.skipped
+                    );
+                }
+            }
+            ArtifactCmd::Url {
+                revoke: true,
+                source,
+                ..
+            } => {
+                if artifacts.revoke_url(Some(&source)).await? == 0 {
+                    eprintln!("vk-agent: the URL was gone already");
+                }
+            }
+            ArtifactCmd::Url {
+                ttl,
+                origin,
+                revoke: false,
+                source,
+            } => {
+                let ttl = ttl
+                    .as_deref()
+                    .map(vk_agent::artifact::parse_ttl)
+                    .transpose()?;
+                let path = artifacts.url(&source, ttl).await?;
+                let origin = origin
+                    .or_else(|| std::env::var("VK_ARTIFACT_ORIGIN").ok())
+                    .unwrap_or_default();
+                println!("{}{path}", origin.trim_end_matches('/'));
+            }
+            ArtifactCmd::Handoff {
+                base,
+                target,
+                export,
+            } => {
+                let ticket = artifacts
+                    .hand_off(&export, target.as_deref(), &base)
+                    .await?;
+                println!("{ticket}");
             }
         }
         anyhow::Ok(())

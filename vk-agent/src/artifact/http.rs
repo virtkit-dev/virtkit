@@ -29,7 +29,7 @@ pub enum Retry {
     /// changes nothing more than one did.
     Always,
     /// Only after an answer refusing it as not taken (503, 429): for a change that, sent
-    /// again after landing unseen, could undo another writer's.
+    /// again after a lost reply, could undo another writer's change or duplicate an operation.
     Refused,
 }
 
@@ -41,10 +41,14 @@ pub struct Client {
     /// Sent as `Authorization: Bearer`: only where the client talks to a registry directly, as
     /// tests do. The guest's proxy adds the job's own.
     pub(crate) bearer: Option<String>,
-    /// A delegation's handle, sent with every request: what the client then writes goes to
-    /// the space of the pipeline that created it. What it uploads stays its own job's
-    /// pipeline's until a batch puts it there.
+    /// A delegation's handle, sent with every request: what the client then writes to a
+    /// space goes to that of the pipeline that created it, and what it publishes is that
+    /// pipeline's in the roots the delegation names, its own job's elsewhere. What it uploads
+    /// stays its own job's pipeline's until a batch puts it there.
     pub(crate) delegation: Option<String>,
+    /// A handoff ticket, sent with every request: the job then reads and publishes what the
+    /// ticket hands over.
+    pub(crate) handoff: Option<String>,
     idle: Mutex<Vec<SendRequest<Full<Bytes>>>>,
 }
 
@@ -97,8 +101,21 @@ impl Client {
             root: root.to_string(),
             bearer: None,
             delegation: None,
+            handoff: None,
             idle: Mutex::default(),
         })
+    }
+
+    /// A client of the same proxy, presenting `delegation` and `handoff` with every request.
+    pub(crate) fn presenting(&self, delegation: Option<&str>, handoff: Option<&str>) -> Client {
+        Client {
+            authority: self.authority.clone(),
+            root: self.root.clone(),
+            bearer: self.bearer.clone(),
+            delegation: delegation.map(str::to_string),
+            handoff: handoff.map(str::to_string),
+            idle: Mutex::default(),
+        }
     }
 
     fn address(&self) -> String {
@@ -161,6 +178,9 @@ impl Client {
         }
         if let Some(handle) = &self.delegation {
             b = b.header(super::DELEGATION_HEADER, handle);
+        }
+        if let Some(ticket) = &self.handoff {
+            b = b.header(super::HANDOFF_HEADER, ticket);
         }
         if let Some(token) = &self.bearer {
             b = b.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
