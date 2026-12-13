@@ -370,6 +370,123 @@ EOF
   SC_DETAIL="pipeline $p: a changed ISO uploads one or two chunks; read back and removed"
 }
 
+# The bridge passes a delegation handle to the child pipeline through dotenv.
+# The child writes and lists `delegated:qa/`. Other paths in the parent's space
+# and forged handles fail. The parent reads the report, then reads its replacement
+# after the retried bridge starts another child with the same handle.
+sc_child_pipeline_artifacts() {
+  local p c d r k files want b c2 k2 deadline
+  files=$(mktemp -d "$RUN/files.XXXXXX")
+  {
+    ci_header
+    cat <<'EOF'
+report:
+  script:
+    - echo "child-space=$VK_ARTIFACTS"
+    - echo "passed in $CI_PIPELINE_ID" > report.txt
+    - vk-agent artifact put report.txt delegated:qa/
+    - vk-agent artifact ls delegated:qa/
+    - rc=0; vk-agent artifact put report.txt delegated:out/ || rc=$?; echo "write-outside-rc=$rc"
+    - rc=0; vk-agent artifact get delegated:out/build.log . || rc=$?; echo "read-outside-rc=$rc"
+    - forged="${VK_ARTIFACT_DELEGATION%????????}00000000"
+    - rc=0; VK_ARTIFACT_DELEGATION=$forged vk-agent artifact ls delegated:qa/ || rc=$?; echo "forged-rc=$rc"
+    - rc=0; VK_ARTIFACT_DELEGATION= vk-agent artifact ls delegated:qa/ || rc=$?; echo "none-rc=$rc"
+EOF
+  } >"$files/child.yml"
+  p=$({
+    ci_header
+    cat <<'EOF'
+stages: [build, qa, check]
+delegate:
+  stage: build
+  script:
+    - echo built > build.log
+    - vk-agent artifact put build.log out/
+    - handle=$(vk-agent artifact delegate --write qa/ --ttl 1h)
+    - echo "VK_ARTIFACT_DELEGATION=$handle" > bridge.env
+    - rc=0; VK_ARTIFACT_DELEGATION=$handle vk-agent artifact ls delegated:qa/ || rc=$?; echo "own-rc=$rc"
+    - grep -q '^VK_ARTIFACT_DELEGATION=vk[d]_' bridge.env
+  artifacts:
+    reports:
+      dotenv: bridge.env
+qa:
+  stage: qa
+  needs: [delegate]
+  variables:
+    VK_ARTIFACT_DELEGATION: $VK_ARTIFACT_DELEGATION
+  trigger:
+    include: child.yml
+    strategy: depend
+check:
+  stage: check
+  script:
+    - vk-agent artifact ls qa/
+    - vk-agent artifact get qa/report.txt .
+    - echo "report=$(cat report.txt)"
+EOF
+  } | PUSH_FILES=$files push_scenario child_pipeline_artifacts) || return 1
+  rm -rf "$files"
+  wait_pipeline "$p" success || return 1
+  c=$(api GET "/projects/$GL_PROJECT_ID/pipelines/$p/bridges" |
+    jq -r '[.[] | select(.name == "qa")][0].downstream_pipeline.id // empty')
+  [ -n "$c" ] && [ "$c" != "$p" ] || {
+    bad "pipeline $p's bridge qa names no child pipeline"
+    return 1
+  }
+  d=$(job "$p" delegate)
+  k=$(job "$p" check)
+  r=$(job "$c" report)
+  keep_job "$r"
+  grep -qE "${LINE}child-space=space/[0-9a-f]+/$GL_PROJECT_ID/$c\$" "$RUN/jobs/$r.log" ||
+    bad "job $r, of the child pipeline $c, was not told that pipeline's own space"
+  trace_has "$r" report.txt
+  for want in "write-outside-rc=[1-9][0-9]*" "read-outside-rc=[1-9][0-9]*" \
+    "forged-rc=[1-9][0-9]*" "none-rc=[1-9][0-9]*"; do
+    grep -qE "${LINE}${want}\$" "$RUN/jobs/$r.log" || bad "job $r's trace lacks a line '$want'"
+  done
+  grep -qE "${LINE}report=passed in $c\$" "$RUN/jobs/$k.log" ||
+    bad "job $k did not read, in its pipeline's space, what the child pipeline $c wrote"
+  grep -qE "${LINE}own-rc=[1-9][0-9]*\$" "$RUN/jobs/$d.log" ||
+    bad "job $d, of the pipeline that delegated, used its own delegation"
+  trace_lacks "$d" vkd_ vkt_
+  trace_lacks "$r" vkd_ vkt_
+  # Retry the bridge to check that the next child can reuse the handle.
+  b=$(api GET "/projects/$GL_PROJECT_ID/pipelines/$p/bridges" |
+    jq -r '[.[] | select(.name == "qa")] | max_by(.id).id // empty')
+  api POST "/projects/$GL_PROJECT_ID/jobs/$b/retry" >/dev/null || {
+    bad "pipeline $p's bridge $b was not retried"
+    keep_job "$b"
+    return 1
+  }
+  deadline=$(($(date +%s) + 120))
+  until c2=$(api GET "/projects/$GL_PROJECT_ID/pipelines/$p/bridges" |
+    jq -r --argjson c "$c" '[.[] | select(.name == "qa") | .downstream_pipeline.id // empty
+      | select(. != $c)] | max // empty') && [ -n "$c2" ]; do
+    [ "$(date +%s)" -lt "$deadline" ] || {
+      bad "pipeline $p's retried bridge triggered no second child pipeline"
+      keep_pipeline "$p"
+      return 1
+    }
+    sleep 2
+  done
+  wait_pipeline "$c2" success || return 1
+  wait_pipeline "$p" success || return 1
+  # `check` again, unless GitLab ran it again after the bridge.
+  k2=$(gl_pipeline_jobs "$p" | jq -r '[.[] | select(.name == "check")] | max_by(.id).id')
+  if [ "$k2" = "$k" ]; then
+    k2=$(api POST "/projects/$GL_PROJECT_ID/jobs/$k/retry" | jq -r .id) || {
+      bad "job $k was not retried"
+      keep_job "$k"
+      return 1
+    }
+    gl_wait_job_state "$k2" 600 success failed canceled || bad "job $k2 did not end"
+  fi
+  keep_job "$k2"
+  grep -qE "${LINE}report=passed in $c2\$" "$RUN/jobs/$k2.log" ||
+    bad "job $k2 did not read what the retried bridge's child pipeline $c2 wrote"
+  SC_DETAIL="pipeline $p: its children $c and $c2 wrote the delegated path of its space, and no other"
+}
+
 # A job builds an image from a context it made (`vk-agent build`) and later jobs of its
 # pipeline boot it, by the full reference passed on as a dotenv variable and as
 # pipeline/build/<name>. Refused: a second build of the name in the job, a symlink in a

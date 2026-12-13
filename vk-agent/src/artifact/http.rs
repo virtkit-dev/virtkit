@@ -41,6 +41,10 @@ pub struct Client {
     /// Sent as `Authorization: Bearer`: only where the client talks to a registry directly, as
     /// tests do. The guest's proxy adds the job's own.
     pub(crate) bearer: Option<String>,
+    /// A delegation's handle, sent with every request: what the client then writes goes to
+    /// the space of the pipeline that created it. What it uploads stays its own job's
+    /// pipeline's until a batch puts it there.
+    pub(crate) delegation: Option<String>,
     idle: Mutex<Vec<SendRequest<Full<Bytes>>>>,
 }
 
@@ -92,6 +96,7 @@ impl Client {
             authority: authority.to_string(),
             root: root.to_string(),
             bearer: None,
+            delegation: None,
             idle: Mutex::default(),
         })
     }
@@ -153,6 +158,9 @@ impl Client {
         }
         if let Some(record) = if_match {
             b = b.header(hyper::header::IF_MATCH, format!("\"{record}\""));
+        }
+        if let Some(handle) = &self.delegation {
+            b = b.header(super::DELEGATION_HEADER, handle);
         }
         if let Some(token) = &self.bearer {
             b = b.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));

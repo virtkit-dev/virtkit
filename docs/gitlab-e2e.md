@@ -23,8 +23,8 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
 - **Binaries.** The node runs `--vk` (default `$VK`, else `dist/vk`); `vk-hub`, `vk-registry`
   and `vk-gitlab` default to the ones beside it, and `--vk-hub`, `--vk-registry` and
   `--vk-gitlab` override each. Without a `vk-registry` the `cache`, `registry`,
-  `pipeline_build`, `build_cache` and `pipeline_artifacts` scenarios are skipped, and with
-  `E2E_TOKENS=0` the last four. GitLab boots with the `vk` on `PATH`, else `--vk` (`--vk-boot`).
+  `pipeline_build`, `build_cache`, `pipeline_artifacts` and `child_pipeline_artifacts`
+  scenarios are skipped, and with `E2E_TOKENS=0` the last five. GitLab boots with the `vk` on `PATH`, else `--vk` (`--vk-boot`).
 - **Scenarios.** `basic`, `scripts` (before/after_script), `variables` (masked, file),
   `exit_codes` (`allow_failure: exit_codes`), `artifacts` (upload, exclude, dependency
   download), `cache` (miss then hit across two pipelines), `registry` (a job's token through
@@ -40,6 +40,10 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   `pipeline_artifacts` (`vk-agent artifact put` uploads a deterministic ISO, then
   a copy changed in one place, which uploads one or two chunks; a later job of the pipeline
   lists, gets and checks it, and removes it, its listing then empty),
+  `child_pipeline_artifacts` (`vk-agent artifact delegate` of a path of the pipeline's space,
+  the handle passed to a child pipeline, whose job writes `delegated:` there and is refused
+  the rest of the space and a forged handle; a later job of the parent reads it, and again
+  what the child of the bridge retried wrote there with the same handle),
   `services`, `timeout`, `cancel`, `restart` (vk-gitlab killed with SIGKILL mid-job, then
   resumed). All but `restart` run concurrently; `restart` runs alone after them.
 - **GitLab.** `gitlab/gitlab-ce`, pinned by digest in `tests/gitlab/images.env` (which says

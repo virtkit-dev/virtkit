@@ -2,7 +2,8 @@
 //! guest's registry proxy. `put` cuts a file into content-defined chunks (FastCDC, 1/4/16 MiB),
 //! asks which chunks the pipeline's staging and the bases it names lack, uploads only those,
 //! completes the file and adds it to the space in a batch; `get` streams a file, or a
-//! directory's files, out; `ls` lists; `rm` removes through a batch.
+//! directory's files, out; `ls` lists; `rm` removes through a batch. `delegate` hands the
+//! pipelines this one triggers a path of its space, which they name `delegated:<path>`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
@@ -30,6 +31,16 @@ pub const CDC_MAX: usize = 16 << 20;
 
 /// The variable naming the job's space: set only where the node routes `/artifacts/` for it.
 pub const SPACE_VAR: &str = "VK_ARTIFACTS";
+
+/// The parent pipeline's handle for `delegated:<path>` requests.
+pub const DELEGATION_VAR: &str = "VK_ARTIFACT_DELEGATION";
+
+/// The request header a delegation's handle goes in.
+const DELEGATION_HEADER: &str = "x-vk-delegation";
+
+/// The directory of the API a job's own space is, and the one a delegation's path is in.
+const SPACE: &str = "space";
+const DELEGATED: &str = "delegated";
 
 /// The most chunks one probe names; the registry takes up to four times that.
 const PROBE_CHUNKS: usize = 1 << 16;
@@ -63,20 +74,29 @@ const REGISTRY_VAR: &str = "VK_REGISTRY";
 const RECORD_HEADER: &str = "x-vk-record";
 const DEFAULT_REGISTRY: &str = "http://registry.vk";
 
-/// A path of the artifact store, as the API names it: `space/<path>` in the job's space, or
+/// A path of the artifact store, as the API names it: `space/<path>` in the job's space,
+/// `delegated/<path>` in the space of the pipeline that handed this one a delegation, or
 /// `<root>:<top>/<path>` in a publication root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
-    /// `space` or `<root>:<top>`.
+    /// `space`, `delegated` or `<root>:<top>`.
     dir: String,
     /// The names below it.
     names: Vec<String>,
 }
 
 impl Target {
-    /// `arg` as the command line gives it: `<root>:<top>/<path>` when its first name holds a
-    /// `:`, else a path of the job's space (`./` makes a first name with `:` one).
+    /// `arg` as the command line gives it: `delegated:<path>` for a path a delegation
+    /// reaches, `<root>:<top>/<path>` when its first name holds another `:`, else a path of
+    /// the job's space (`./` makes a first name with `:` one).
     pub fn parse(arg: &str) -> Result<Target> {
+        if let Some(path) = arg.strip_prefix("delegated:") {
+            let inner = Target::parse(&format!("./{path}"))?;
+            return Ok(Target {
+                dir: DELEGATED.to_string(),
+                names: inner.names,
+            });
+        }
         let mut parts = arg.split('/').filter(|n| !n.is_empty() && *n != ".");
         let first = parts.next();
         let (dir, rest): (String, Vec<&str>) = match first {
@@ -87,11 +107,8 @@ impl Target {
                 }
                 (f.to_string(), parts.collect())
             }
-            Some(f) => (
-                "space".to_string(),
-                std::iter::once(f).chain(parts).collect(),
-            ),
-            None => ("space".to_string(), Vec::new()),
+            Some(f) => (SPACE.to_string(), std::iter::once(f).chain(parts).collect()),
+            None => (SPACE.to_string(), Vec::new()),
         };
         if rest.contains(&"..") {
             bail!("{arg:?}: a path does not climb with ..");
@@ -103,10 +120,15 @@ impl Target {
     }
 
     pub fn in_space(&self) -> bool {
-        self.dir == "space"
+        self.dir == SPACE
     }
 
-    /// The path below the space, `/`-joined: what a batch on `space/` names.
+    /// Whether it is a path a delegation reaches, in its parent pipeline's space.
+    pub fn delegated(&self) -> bool {
+        self.dir == DELEGATED
+    }
+
+    /// The path below the space, `/`-joined: what a batch on `space/` or `delegated/` names.
     fn space_path(&self) -> String {
         self.names.join("/")
     }
@@ -155,9 +177,10 @@ impl Target {
 
 impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.in_space() {
-            true => write!(f, "{}", self.space_path()),
-            false => write!(f, "{}", self.api()),
+        match (self.in_space(), self.delegated()) {
+            (true, _) => write!(f, "{}", self.space_path()),
+            (_, true) => write!(f, "delegated:{}", self.space_path()),
+            _ => write!(f, "{}", self.api()),
         }
     }
 }
@@ -286,6 +309,30 @@ struct Plan {
 /// The job's artifact space through its registry proxy.
 pub struct Artifacts {
     client: Arc<Client>,
+    /// The same proxy, presenting the delegation the job was handed ([`DELEGATION_VAR`]).
+    delegating: Option<Arc<Client>>,
+    /// The directory its batches change: [`SPACE`], or [`DELEGATED`] for the view
+    /// [`Artifacts::through`] gives.
+    writes: &'static str,
+}
+
+/// How long a delegation lasts, from `<n>`, `<n>s`, `<n>m`, `<n>h` or `<n>d`, in seconds.
+pub fn parse_ttl(s: &str) -> Result<u64> {
+    let (digits, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => s.split_at(i),
+        None => (s, "s"),
+    };
+    let scale = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => bail!("{s:?}: a duration is <n>s, <n>m, <n>h or <n>d"),
+    };
+    (digits.parse::<u64>().ok())
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|n| *n > 0)
+        .with_context(|| format!("{s:?}: a duration is <n>s, <n>m, <n>h or <n>d"))
 }
 
 impl Artifacts {
@@ -298,14 +345,129 @@ impl Artifacts {
             .ok()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_REGISTRY.to_string());
-        Artifacts::new(&base)
+        let mut artifacts = Artifacts::new(&base)?;
+        if let Some(handle) = std::env::var(DELEGATION_VAR).ok().filter(|v| !v.is_empty()) {
+            artifacts = artifacts.with_delegation(&base, &handle)?;
+        }
+        Ok(artifacts)
     }
 
     /// Through the registry proxy at `base`.
     pub fn new(base: &str) -> Result<Artifacts> {
         Ok(Artifacts {
             client: Arc::new(Client::new(base)?),
+            delegating: None,
+            writes: SPACE,
         })
+    }
+
+    /// With the delegation `handle`, presented to the proxy at `base` for `delegated:` paths.
+    pub fn with_delegation(mut self, base: &str, handle: &str) -> Result<Artifacts> {
+        if handle.bytes().any(|b| !b.is_ascii_graphic()) {
+            bail!("{DELEGATION_VAR} does not hold a delegation");
+        }
+        let mut client = Client::new(base)?;
+        client.bearer = self.client.bearer.clone();
+        client.delegation = Some(handle.to_string());
+        self.delegating = Some(Arc::new(client));
+        Ok(self)
+    }
+
+    /// The view `targets` are reached through, when it is not this one: through the
+    /// delegation, where any of them is a `delegated:` path. Everything such a command
+    /// writes then lands in the space of the pipeline that created the delegation.
+    fn through<'t>(&self, targets: impl IntoIterator<Item = &'t Target>) -> Result<Option<Self>> {
+        if self.writes == DELEGATED || !targets.into_iter().any(Target::delegated) {
+            return Ok(None);
+        }
+        let Some(client) = &self.delegating else {
+            bail!(
+                "a delegated: path needs the delegation its pipeline was handed, in {DELEGATION_VAR}"
+            );
+        };
+        Ok(Some(Artifacts {
+            client: Arc::clone(client),
+            delegating: None,
+            writes: DELEGATED,
+        }))
+    }
+
+    /// `/artifacts/dir/…/` for the directory batches change.
+    fn batch_route(&self) -> String {
+        format!("/artifacts/dir/{}/", self.writes)
+    }
+
+    /// For delegations allowing writes or publication, the space's expiry at creation
+    /// caps the delegation's lifetime even if later writes extend the space.
+    /// Hand the pipelines this one triggers `write`, a path of its space (a trailing `/` for
+    /// a directory and all below it), and `publish`, publication directories within the job's
+    /// own grants, for `ttl` seconds or as long as the space lasts. The handle to pass them,
+    /// as [`DELEGATION_VAR`].
+    pub async fn delegate(
+        &self,
+        write: Option<&str>,
+        publish: &[String],
+        ttl: Option<u64>,
+    ) -> Result<String> {
+        let write = match write {
+            Some(arg) => {
+                let t = Target::parse(arg)?;
+                if !t.in_space() || t.names.is_empty() {
+                    bail!("{arg:?}: --write takes a path below the pipeline's space");
+                }
+                let below = if arg.ends_with('/') { "/" } else { "" };
+                Some(format!("{}{below}", t.space_path()))
+            }
+            None => None,
+        };
+        if write.is_none() && publish.is_empty() {
+            bail!("a delegation allows --write, --publish or both");
+        }
+        let mut ask = serde_json::json!({ "publish": publish });
+        if let Some(write) = write {
+            ask["write"] = write.into();
+        }
+        if let Some(ttl) = ttl {
+            ask["ttl"] = ttl.into();
+        }
+        let a = self
+            .client
+            .post_json("/artifacts/delegations", &ask, Retry::Refused)
+            .await?;
+        if a.status != StatusCode::CREATED {
+            return Err(refused("creating a delegation", &a));
+        }
+        match a.json()["delegation"].as_str() {
+            Some(handle) => Ok(handle.to_string()),
+            None => bail!("the registry's answer names no delegation"),
+        }
+    }
+
+    /// Revoke `handle` or, for `None`, all delegations this pipeline created.
+    /// Return the number still active when revoked.
+    pub async fn undelegate(&self, handle: Option<&str>) -> Result<u64> {
+        let body = match handle {
+            Some(handle) => serde_json::json!({ "delegation": handle }),
+            None => serde_json::json!({ "all": true }),
+        };
+        // Revoking one handle twice is harmless. Retrying a successful bulk revocation
+        // after losing its reply could revoke delegations created since.
+        let retry = match handle {
+            Some(_) => Retry::Always,
+            None => Retry::Refused,
+        };
+        let a = self
+            .client
+            .post_json("/artifacts/delegations/revoke", &body, retry)
+            .await?;
+        if a.status != StatusCode::OK {
+            return Err(refused("revoking the delegation", &a));
+        }
+        // A registry predating the count says whether the one named was there.
+        let revoked = &a.json()["revoked"];
+        Ok(revoked
+            .as_u64()
+            .unwrap_or_else(|| u64::from(revoked.as_bool() == Some(true))))
     }
 
     /// Talking to a registry directly with `token`, as tests do.
@@ -315,6 +477,8 @@ impl Artifacts {
         client.bearer = Some(token.to_string());
         Ok(Artifacts {
             client: Arc::new(client),
+            delegating: None,
+            writes: SPACE,
         })
     }
 
@@ -328,8 +492,14 @@ impl Artifacts {
     /// the pipeline's staging and `bases`.
     pub async fn put(&self, sources: &[PathBuf], dest: &str, bases: &[Target]) -> Result<Sent> {
         let to = Target::parse(dest)?;
-        if !to.in_space() {
+        if !to.in_space() && !to.delegated() {
             bail!("{dest:?}: put writes the pipeline's space; publication is a separate step");
+        }
+        if let Some(view) = self.through([&to])? {
+            return Box::pin(view.put(sources, dest, bases)).await;
+        }
+        if self.writes != DELEGATED && bases.iter().any(Target::delegated) {
+            bail!("a delegated: base goes with a delegated: destination");
         }
         if bases.len() > MAX_BASES {
             bail!("at most {MAX_BASES} bases");
@@ -574,7 +744,7 @@ impl Artifacts {
         for round in 0..=ROUNDS {
             let a = self
                 .client
-                .post_json("/artifacts/dir/space/", &body, Retry::Refused)
+                .post_json(&self.batch_route(), &body, Retry::Refused)
                 .await?;
             let json = a.json();
             let repair = a.status == StatusCode::CONFLICT
@@ -678,6 +848,9 @@ impl Artifacts {
 
     /// What `t` holds: a directory's entries, or the file itself as one entry.
     pub async fn ls(&self, t: &Target) -> Result<Vec<Listed>> {
+        if let Some(view) = self.through([t])? {
+            return Box::pin(view.ls(t)).await;
+        }
         let mut pinned = None;
         match self.stat(t, &mut pinned).await? {
             None => bail!("{t}: no such artifact path"),
@@ -698,6 +871,9 @@ impl Artifacts {
 
     /// The raw listing of the directory `t`, as the registry gives it.
     pub async fn ls_json(&self, t: &Target) -> Result<serde_json::Value> {
+        if let Some(view) = self.through([t])? {
+            return Box::pin(view.ls_json(t)).await;
+        }
         let a = self
             .client
             .fetch(
@@ -731,6 +907,9 @@ impl Artifacts {
     /// are unsynced, so a guest crash can leave a name absent or pointing to the
     /// old file, never a partial file.
     pub async fn get(&self, src: &Target, dest: &Path) -> Result<usize> {
+        if let Some(view) = self.through([src])? {
+            return Box::pin(view.get(src, dest)).await;
+        }
         let mut pinned = None;
         let Some(node) = self.stat(src, &mut pinned).await? else {
             bail!("{src}: no such artifact path");
@@ -917,6 +1096,9 @@ impl Artifacts {
     /// the space, the batch landing only if the space is still that version. One already gone
     /// is no error. The operations sent.
     pub async fn rm(&self, paths: &[Target], recursive: bool) -> Result<usize> {
+        if let Some(view) = self.through(paths)? {
+            return Box::pin(view.rm(paths, recursive)).await;
+        }
         let (ops, pinned) = self.rm_ops(paths, recursive).await?;
         self.rm_apply(&ops, pinned.as_deref()).await
     }
@@ -930,8 +1112,11 @@ impl Artifacts {
         let mut ops = Vec::new();
         let mut pinned = None;
         for t in paths {
-            if !t.in_space() {
-                bail!("{t}: rm removes from the pipeline's space only");
+            if t.dir != self.writes {
+                bail!(
+                    "{t}: rm removes from the pipeline's space, or from delegated: paths, one \
+                     of them at a time"
+                );
             }
             if t.names.is_empty() {
                 bail!("rm takes a path below the space, not the space itself");
@@ -950,7 +1135,7 @@ impl Artifacts {
         let a = self
             .client
             .post_json_if(
-                "/artifacts/dir/space/",
+                &self.batch_route(),
                 &serde_json::json!({ "ops": ops }),
                 pinned,
                 Retry::Refused,
@@ -972,7 +1157,24 @@ impl Artifacts {
         let Some(leaf) = parent.names.pop() else {
             return Ok(Some("dir".into()));
         };
-        match self.find(&parent, pinned).await? {
+        let found = match self.find(&parent, pinned).await {
+            // If the delegation excludes the parent listing, stat the path itself.
+            // A link to a directory reads as a directory, but batches refuse removals
+            // below a link. Use `rm` without `-r` to remove the link itself.
+            Err(e)
+                if self.writes == DELEGATED
+                    && (e.downcast_ref::<Refused>())
+                        .is_some_and(|r| r.status == StatusCode::FORBIDDEN) =>
+            {
+                let kind = self.stat(t, pinned).await?.map(|node| match node {
+                    Node::Dir => "dir".to_string(),
+                    Node::File { .. } => "file".to_string(),
+                });
+                return Ok(kind);
+            }
+            found => found?,
+        };
+        match found {
             Found::Dir(entries) => Ok(entries.into_iter().find(|e| e.name == leaf).map(|e| e.kind)),
             Found::File | Found::Missing => Ok(None),
         }

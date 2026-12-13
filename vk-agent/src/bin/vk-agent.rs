@@ -90,6 +90,32 @@ enum ArtifactCmd {
         #[arg(required = true)]
         paths: Vec<String>,
     },
+    /// Hand child pipelines a part of what this pipeline writes, and print the handle
+    ///
+    /// Pass the handle to a child pipeline as VK_ARTIFACT_DELEGATION. Its jobs then name the
+    /// delegated path of this pipeline's space `delegated:<path>` in put, get, ls and rm, and
+    /// what they write there is this pipeline's: in its space and quota, with its order. Only
+    /// jobs of another pipeline of this pipeline's project, ref and commit can use it. It
+    /// ends when the space would, as that stands when it is created, unless --ttl, --revoke
+    /// or --revoke-all ends it sooner.
+    #[command(arg_required_else_help = true)]
+    Delegate {
+        /// A path of the space to write: a directory and all below it with a trailing `/`
+        #[arg(long, value_name = "PATH")]
+        write: Option<String>,
+        /// A publication directory within this job's grants, <root>:<top>/<path> (repeatable)
+        #[arg(long, value_name = "DIR")]
+        publish: Vec<String>,
+        /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: until the space would end]
+        #[arg(long, value_name = "DURATION")]
+        ttl: Option<String>,
+        /// Revoke a delegation this pipeline created instead
+        #[arg(long, value_name = "HANDLE", conflicts_with_all = ["write", "publish", "ttl"])]
+        revoke: Option<String>,
+        /// Revoke every delegation this pipeline created instead
+        #[arg(long, conflicts_with_all = ["write", "publish", "ttl", "revoke"])]
+        revoke_all: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -146,7 +172,8 @@ enum Commands {
     ///
     /// For CI jobs a fleet hub placed where the registry serves pipeline artifacts
     /// (`VK_ARTIFACTS` set). A path names the pipeline's space; `<root>:<top>/<path>` names a
-    /// publication directory the job's grants let it read.
+    /// publication directory the job's grants let it read; `delegated:<path>` names a path of
+    /// the parent pipeline's space, through the delegation in `VK_ARTIFACT_DELEGATION`.
     #[command(subcommand, arg_required_else_help = true)]
     Artifact(ArtifactCmd),
     /// Build an image on the VM's host from a context here and print its reference
@@ -664,6 +691,34 @@ fn artifact(cmd: ArtifactCmd) -> i32 {
                     .map(|p| Target::parse(p))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 artifacts.rm(&targets, recursive).await?;
+            }
+            ArtifactCmd::Delegate {
+                revoke: Some(handle),
+                ..
+            } => {
+                if artifacts.undelegate(Some(&handle)).await? == 0 {
+                    eprintln!("vk-agent: the delegation was gone already");
+                }
+            }
+            ArtifactCmd::Delegate {
+                revoke_all: true, ..
+            } => {
+                let revoked = artifacts.undelegate(None).await?;
+                eprintln!("vk-agent: {revoked} delegations revoked");
+            }
+            ArtifactCmd::Delegate {
+                write,
+                publish,
+                ttl,
+                revoke: None,
+                revoke_all: false,
+            } => {
+                let ttl = ttl
+                    .as_deref()
+                    .map(vk_agent::artifact::parse_ttl)
+                    .transpose()?;
+                let handle = artifacts.delegate(write.as_deref(), &publish, ttl).await?;
+                println!("{handle}");
             }
         }
         anyhow::Ok(())

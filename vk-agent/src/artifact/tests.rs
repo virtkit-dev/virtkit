@@ -71,37 +71,50 @@ fn registry(dir: &Path, quota: PipelineQuotas) -> (String, Signer) {
 
 /// The token of a job of `pipeline`, reading and writing `release:iso/main/`.
 fn token(signer: &Signer, pipeline: u64) -> String {
+    token_with(signer, pipeline, |_| ())
+}
+
+/// The token of a job of `pipeline` on the branch `main`, at the commit `sha` repeats.
+fn branch_token(signer: &Signer, pipeline: u64, sha: &str) -> String {
+    token_with(signer, pipeline, |ci| {
+        ci.ref_type = Some(vk_hub_proto::job::RefType::Branch);
+        ci.sha = Some(sha.repeat(20));
+    })
+}
+
+/// [`token`], its job's identity as `change` leaves it.
+fn token_with(signer: &Signer, pipeline: u64, change: impl FnOnce(&mut CiClaims)) -> String {
     let now = vk_peer::now_secs();
-    signer
-        .sign(Claims {
-            kid: String::new(),
-            aud: AUD.into(),
-            sub: format!("job:{pipeline}"),
-            jti: vk_peer::token::new_jti().unwrap(),
-            pipeline: None,
-            iat: now - 1,
-            exp: now + 600,
-            grants: Vec::new(),
-            ci: Some(CiClaims {
-                gitlab: GITLAB.into(),
-                project_id: 7,
-                ref_type: None,
-                git_ref: "main".into(),
-                sha: Some("ab".repeat(20)),
-                before_sha: None,
-                protected: false,
-                pipeline,
-                job_id: pipeline * 10,
-                job_name: "build".into(),
-            }),
-            dirs: vec![DirGrant {
-                dir: "release:iso/main/".into(),
-                owned: None,
-                via: None,
-                trust: Vec::new(),
-            }],
-        })
-        .unwrap()
+    let mut claims = Claims {
+        kid: String::new(),
+        aud: AUD.into(),
+        sub: format!("job:{pipeline}"),
+        jti: vk_peer::token::new_jti().unwrap(),
+        pipeline: None,
+        iat: now - 1,
+        exp: now + 600,
+        grants: Vec::new(),
+        ci: Some(CiClaims {
+            gitlab: GITLAB.into(),
+            project_id: 7,
+            ref_type: None,
+            git_ref: "main".into(),
+            sha: Some("ab".repeat(20)),
+            before_sha: None,
+            protected: false,
+            pipeline,
+            job_id: pipeline * 10,
+            job_name: "build".into(),
+        }),
+        dirs: vec![DirGrant {
+            dir: "release:iso/main/".into(),
+            owned: None,
+            via: None,
+            trust: Vec::new(),
+        }],
+    };
+    change(claims.ci.as_mut().unwrap());
+    signer.sign(claims).unwrap()
 }
 
 /// `len` bytes no chunk of which repeats, from `seed`.
@@ -135,6 +148,14 @@ fn paths_name_the_space_or_a_publication_root() {
         "/artifacts/dir/space/iso/a%20b%25.iso"
     );
     assert!(!t("release:iso").in_space());
+    let d = t("delegated:qa/reports/");
+    assert!(d.delegated() && !d.in_space());
+    assert_eq!(d.api(), "delegated/qa/reports");
+    assert_eq!(d.to_string(), "delegated:qa/reports");
+    assert_eq!(t("delegated:").api(), "delegated/");
+    assert_eq!(t("delegated:a:b").api(), "delegated/a:b");
+    assert_eq!(t("./delegated:x").api(), "space/delegated:x");
+    assert!(Target::parse("delegated:../x").is_err());
     for bad in ["../x", "iso/../x", ":iso", "release:"] {
         assert!(Target::parse(bad).is_err(), "{bad}");
     }
@@ -740,4 +761,188 @@ async fn a_put_completes_again_what_expired_before_its_batch() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&file).unwrap());
+}
+
+#[test]
+fn a_delegation_lasts_a_duration() {
+    for (s, secs) in [
+        ("90", 90),
+        ("90s", 90),
+        ("15m", 900),
+        ("2h", 7200),
+        ("7d", 604_800),
+    ] {
+        assert_eq!(parse_ttl(s).unwrap(), secs, "{s}");
+    }
+    for bad in [
+        "",
+        "0",
+        "0h",
+        "h",
+        "2w",
+        "1.5h",
+        "-1",
+        "2 h",
+        "99999999999999999999d",
+    ] {
+        assert!(parse_ttl(bad).is_err(), "{bad}");
+    }
+}
+
+/// A child pipeline handed a delegation reads and writes the delegated path of its parent's
+/// space, whichever pipeline it is, until the parent revokes it; a pipeline at another commit
+/// gets nothing from the handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_pipeline_writes_what_its_parent_delegated() {
+    let dir = scratch("artifact-delegation");
+    let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
+    let t = |s: &str| Target::parse(s).unwrap();
+    let names = |l: Vec<Listed>| l.into_iter().map(|e| e.name).collect::<Vec<_>>();
+    let parent = Artifacts::with_token(&url, &branch_token(&signer, 100, "ab")).unwrap();
+    let iso = dir.as_path().join("product.iso");
+    std::fs::write(&iso, noise(3 << 20, 7)).unwrap();
+    parent
+        .put(std::slice::from_ref(&iso), "iso/", &[])
+        .await
+        .unwrap();
+
+    assert!(parent.delegate(None, &[], None).await.is_err());
+    assert!(
+        parent
+            .delegate(Some("release:iso/main/"), &[], None)
+            .await
+            .is_err()
+    );
+    let not_granted = parent.delegate(None, &["release:repo/".into()], None).await;
+    assert!(format!("{:#}", not_granted.unwrap_err()).contains("grants covers"));
+    let handle = parent
+        .delegate(
+            Some("qa/reports/"),
+            &["release:iso/main/".into()],
+            Some(3600),
+        )
+        .await
+        .unwrap();
+    assert!(handle.starts_with("vkd_"), "{handle}");
+
+    // The child, and the child of the bridge retried: other pipelines of the same commit.
+    let child = |pipeline: u64, sha: &str| {
+        Artifacts::with_token(&url, &branch_token(&signer, pipeline, sha))
+            .unwrap()
+            .with_delegation(&url, &handle)
+            .unwrap()
+    };
+    let (first, retried) = (child(205, "ab"), child(310, "ab"));
+    let reports = dir.as_path().join("reports");
+    std::fs::create_dir_all(reports.join("unit")).unwrap();
+    std::fs::write(reports.join("summary.txt"), b"1 failed").unwrap();
+    std::fs::write(reports.join("unit/a.xml"), b"<a/>").unwrap();
+    let sent = first
+        .put(std::slice::from_ref(&reports), "delegated:qa/", &[])
+        .await
+        .unwrap();
+    assert_eq!(sent.files, 2);
+    std::fs::write(reports.join("summary.txt"), b"all passed").unwrap();
+    retried
+        .put(&[reports.join("summary.txt")], "delegated:qa/reports/", &[])
+        .await
+        .unwrap();
+    // It is in the parent's space, and in neither child's.
+    assert_eq!(
+        names(parent.ls(&t("qa/reports")).await.unwrap()),
+        ["summary.txt", "unit"]
+    );
+    assert!(first.ls(&t("")).await.is_err(), "no space of its own yet");
+    let back = dir.as_path().join("back/");
+    std::fs::create_dir_all(&back).unwrap();
+    let got = retried.get(&t("delegated:qa/reports"), &back).await;
+    assert_eq!(got.unwrap(), 2);
+    assert_eq!(
+        std::fs::read(back.join("reports/summary.txt")).unwrap(),
+        b"all passed"
+    );
+    // Nothing of the parent's outside the path, to read or to write.
+    assert!(first.ls(&t("delegated:iso")).await.is_err());
+    assert!(
+        first
+            .get(&t("delegated:iso/product.iso"), &back)
+            .await
+            .is_err()
+    );
+    let out = first
+        .put(std::slice::from_ref(&iso), "delegated:iso/", &[])
+        .await;
+    assert!(format!("{:#}", out.unwrap_err()).contains("no grant covers"));
+    let mixed = first
+        .rm(&[t("delegated:qa/reports/unit"), t("iso")], true)
+        .await;
+    assert!(format!("{:#}", mixed.unwrap_err()).contains("one of them at a time"));
+    first
+        .rm(&[t("delegated:qa/reports/unit")], true)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(parent.ls(&t("qa/reports")).await.unwrap()),
+        ["summary.txt"]
+    );
+    // The delegated directory itself goes too, though the child lists nothing above it.
+    retried
+        .rm(&[t("delegated:qa/reports")], true)
+        .await
+        .unwrap();
+    assert!(parent.ls(&t("qa")).await.unwrap().is_empty());
+    retried
+        .put(&[reports.join("summary.txt")], "delegated:qa/reports/", &[])
+        .await
+        .unwrap();
+    let base = first
+        .put(
+            &[reports.join("summary.txt")],
+            "mine/",
+            &[t("delegated:qa/reports/")],
+        )
+        .await;
+    assert!(format!("{:#}", base.unwrap_err()).contains("delegated: destination"));
+    // Its own space stays its own, with the handle at hand.
+    first
+        .put(&[reports.join("summary.txt")], "mine/", &[])
+        .await
+        .unwrap();
+    assert_eq!(names(first.ls(&t("")).await.unwrap()), ["mine"]);
+
+    // A pipeline at another commit, and a job with no handle at all.
+    let elsewhere = child(400, "cd");
+    assert!(elsewhere.ls(&t("delegated:qa/reports")).await.is_err());
+    let refused = elsewhere
+        .put(&[reports.join("summary.txt")], "delegated:qa/reports/", &[])
+        .await;
+    assert!(format!("{:#}", refused.unwrap_err()).contains("project, ref and commit"));
+    let none = Artifacts::with_token(&url, &branch_token(&signer, 205, "ab")).unwrap();
+    let refused = none.ls(&t("delegated:qa/reports")).await;
+    assert!(format!("{:#}", refused.unwrap_err()).contains(DELEGATION_VAR));
+
+    // The pipeline that created it has its space already: the handle gives its own jobs
+    // nothing.
+    let own = child(100, "ab")
+        .put(&[reports.join("summary.txt")], "delegated:qa/reports/", &[])
+        .await;
+    let own = format!("{:#}", own.unwrap_err());
+    assert!(own.contains("not for its own jobs"), "{own}");
+
+    // Only the parent revokes it; then it is of no use.
+    let plain = Artifacts::with_token(&url, &branch_token(&signer, 205, "ab")).unwrap();
+    assert!(plain.undelegate(Some(&handle)).await.is_err());
+    assert_eq!(parent.undelegate(Some(&handle)).await.unwrap(), 1);
+    assert_eq!(parent.undelegate(Some(&handle)).await.unwrap(), 0);
+    assert!(retried.ls(&t("delegated:qa/reports")).await.is_err());
+    let refused = retried
+        .put(&[reports.join("summary.txt")], "delegated:qa/reports/", &[])
+        .await;
+    assert!(format!("{:#}", refused.unwrap_err()).contains("revoked or expired"));
+    // All it created, at once, without their handles.
+    for path in ["qa/a/", "qa/b/"] {
+        parent.delegate(Some(path), &[], None).await.unwrap();
+    }
+    assert_eq!(parent.undelegate(None).await.unwrap(), 2);
+    assert_eq!(parent.undelegate(None).await.unwrap(), 0);
 }

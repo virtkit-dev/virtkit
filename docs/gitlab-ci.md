@@ -352,8 +352,9 @@ vk-agent artifact rm -r qa/
 ```
 
 - **Paths.** A path names the pipeline's space; `<root>:<top>/<path>` names a publication
-  directory the job's grants let it read (`./a:b` is the space's `a:b`). `put` and `rm` write
-  the space only.
+  directory the job's grants let it read (`./a:b` is the space's `a:b`); `delegated:<path>`
+  names a path of the parent pipeline's space (below). `put` and `rm` write the space, or a
+  delegated path, only.
 - **`put`** cuts each file into content-defined chunks (FastCDC, 1 MiB minimum, 4 MiB average,
   16 MiB maximum), asks which the registry lacks, and uploads only those: a rebuilt ISO that
   changed in a few places costs a few chunks. Chunks this pipeline uploaded in the last day
@@ -379,6 +380,65 @@ vk-agent artifact rm -r qa/
   they hold; a path already gone is no error. The batch holds at most 4096 operations,
   counting each entry a recursive removal removes. With `-r`, a change to the space while it
   is read refuses the removal.
+- **Child pipelines.** Each child pipeline has its own space. To let it write to the
+  parent's space, create a delegation before the bridge and pass the handle to the
+  child as `VK_ARTIFACT_DELEGATION`.
+
+  ```yaml
+  delegate:
+    script:
+      # Keep this assignment separate so a refused delegation fails the job.
+      - handle=$(vk-agent artifact delegate --write qa/reports/)
+      - echo "VK_ARTIFACT_DELEGATION=$handle" > bridge.env
+    artifacts:
+      reports:
+        dotenv: bridge.env
+
+  qa:
+    needs: [delegate]
+    variables:
+      VK_ARTIFACT_DELEGATION: $VK_ARTIFACT_DELEGATION
+    trigger:
+      include: qa.yml
+      strategy: depend
+  ```
+
+  The child's jobs then name the delegated path `delegated:<path>`, a path of the parent's
+  space, in `put`, `get`, `ls` and `rm`:
+
+  ```sh
+  vk-agent artifact put report.xml delegated:qa/reports/
+  ```
+
+  What they write there is the parent pipeline's, in its space and quota; what a child
+  uploads is charged to its own pipeline as well, as any upload is. `--write` takes one path
+  (a trailing `/` for a directory and all below it); `--publish <root>:<top>/<path>`,
+  repeatable, adds publication directories within the job's own grants, including those the
+  hub grants `via = "delegation"`, which are written only this way. A child job publishes
+  there only if its own token grants the directory too: the delegation narrows what the
+  child holds, and adds nothing to it. `put` writes spaces only, so publishing takes the
+  registry's batch route for now, and a delegation with no `--write` takes no upload.
+
+  A delegation allowing writes or publication expires at the space's deadline when
+  the delegation is created, or in 7 days for an unwritten space. Later writes extend
+  only the space's lifetime. `--ttl 2h` limits the delegation to 2 hours. A job in the
+  parent pipeline can revoke it immediately with `vk-agent artifact delegate --revoke <handle>`
+  or revoke all its delegations with `--revoke-all` without supplying handles.
+  A pipeline can have 64 at a time.
+
+  Only another pipeline on the same project, ref and commit can use the handle.
+  Retrying the bridge lets the new child resume with the same handle. The parent's
+  own jobs write directly to their space. Keep the handle secret and out of job logs.
+
+  A delegation applies to the whole `put` or `rm` command. Use separate commands for
+  the job's space and delegated paths. A `delegated:` base requires a `delegated:`
+  destination. The child can list the delegated path but cannot list its parent.
+  If the delegated path links to a directory, `rm -r` fails. Use `rm` to remove the link.
+
+  These commands need a node, an artifact registry and a hub of this release or later: a
+  job granted a directory `via = "delegation"` waits for such a node and registry, but a
+  job using them with no such grant runs anywhere, and fails on an older node whose
+  `vk-agent` has no `delegate`.
 - **Lifetime and quotas.** A space lives 7 days after its last change. Removing a file does
   not release staging or completion charges. They count against the pipeline's quota for
   24 hours after the hour they were incurred. Repeating an identical upload during that
