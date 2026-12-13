@@ -374,9 +374,10 @@ fn catalog_html(
                 h.text(e.name);
             }
         }
-        // Kept open across live updates.
+        // htmx keeps the panel open across updates. With moveBefore, it restores
+        // the panel by CSS selector without escaping dots in the version.
         h.raw("<details id=\"catalog-use-")
-            .text(e.id)
+            .text(e.id.replace('.', "-"))
             .raw("\" class=\"sub\" hx-preserve><summary>Dockerfile</summary><pre><code>")
             .text(e.usage())
             .raw("</code></pre></details></td><td>")

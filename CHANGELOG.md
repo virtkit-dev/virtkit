@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Media catalog shows progress and results live again.** In 0.132.1, some browsers
+  required a page reload.
+
 ## [0.132.1] - 2026-12-13
 
 ### Added

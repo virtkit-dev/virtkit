@@ -18726,6 +18726,22 @@ async fn the_media_catalog_is_shown_to_all_and_added_from_by_operators() {
         seen.last().unwrap().contains("id=\"media-list\""),
         "{seen:?}"
     );
+    // htmx restores preserved elements with an unescaped `#<id>` selector when
+    // moveBefore is available. Keep all page IDs safe for this lookup (`#x-0.1.208` fails).
+    for (_, rest) in page
+        .body
+        .match_indices(" id=\"")
+        .map(|(i, _)| ((), &page.body[i + 5..]))
+    {
+        let id = &rest[..rest.find('"').unwrap()];
+        assert!(
+            id.starts_with(|c: char| c.is_ascii_alphabetic())
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "{id}"
+        );
+    }
     // Each entry shows the Dockerfile lines that use it.
     assert!(
         page.body.contains(
