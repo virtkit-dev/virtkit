@@ -219,6 +219,11 @@ pub fn valid_top_name(name: &str) -> bool {
     !name.contains('/') && crate::registry::valid_repository(name)
 }
 
+/// Prefixes reserved for batch sources and paths outside publication roots
+/// (`space:<path>`, `delegated:<path>`). Grants naming these roots still decode
+/// but give no access because the registry rejects the roots.
+pub const RESERVED_ROOTS: [&str; 5] = ["file", "space", "export", "delegated", "handoff"];
+
 /// Whether `name` may name a publication root: a repository name component
 /// ([`valid_component`]) that is not one of a repository's own directories (`tags`,
 /// `manifests`, `blobs`), which gc never descends into.

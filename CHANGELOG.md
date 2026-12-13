@@ -23,8 +23,9 @@ All notable changes to virtkit will be documented in this file.
   use a handle. Upgrade the artifact registry and the nodes first: a job granted a directory
   `via = "delegation"` waits for them, and any other job using these commands fails on an
   older node. A publication root can no longer be named `file`, `space`, `export`,
-  `delegated` or `handoff`: the registry refuses a `[[publish.root]]` so named. Rename such a
-  root before upgrading.
+  `delegated` or `handoff`. The registry rejects these names in `[[publish.root]]`.
+  The hub rejects `[[subject]]` grants that use them as roots, directly or through
+  `{product}`. Rename affected roots before upgrading.
 - **A fleet keeps its pipeline artifacts in one registry.** The hub's `[artifacts] registry`
   names it, and jobs reach it whichever registry their node uses for images. Unset,
   the hub keeps to the first registry it found alone serving pipeline artifacts; with

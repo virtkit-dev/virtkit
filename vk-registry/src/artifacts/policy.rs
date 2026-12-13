@@ -8,9 +8,7 @@ use anyhow::{Result, bail};
 
 use super::quota::Quota;
 
-/// Names no publication root takes: before a `:`, each says where a batch's source comes
-/// from, or names a path that is not in a root (`space:<path>`, `delegated:<path>`).
-pub const RESERVED_ROOTS: [&str; 5] = ["file", "space", "export", "delegated", "handoff"];
+pub use vk_hub_proto::token::RESERVED_ROOTS;
 
 /// A `/`-separated path pattern, matched against a path from the root, its top directory
 /// first. `**` matches zero or more names. Within a name, `*` matches zero or more characters.

@@ -11,7 +11,9 @@
 
 use serde::Deserialize;
 use vk_hub_proto::job::{CiJob, RefType};
-use vk_hub_proto::token::{DirGrant, MAX_DIR_GRANTS, MAX_DIR_LEN, Trust, Via, valid_root_name};
+use vk_hub_proto::token::{
+    DirGrant, MAX_DIR_GRANTS, MAX_DIR_LEN, RESERVED_ROOTS, Trust, Via, valid_root_name,
+};
 
 use crate::subject::{check_glob, glob_match};
 
@@ -215,6 +217,14 @@ impl DirSubject {
                  '-', a name '*' standing for any, a trailing '/' for a whole directory"
             ));
         }
+        // Check every product used as a root. Products below the root may use reserved names.
+        let roots: Vec<&str> = match root {
+            "{product}" => self.products.iter().map(String::as_str).collect(),
+            root => vec![root],
+        };
+        if let Some(root) = roots.into_iter().find(|r| RESERVED_ROOTS.contains(r)) {
+            return Err(reserved_root(root));
+        }
         Ok(())
     }
 
@@ -327,6 +337,14 @@ pub fn dir_text(d: &DirGrant) -> String {
         s.push_str(&format!(" trusting {}", trust.join(" or ")));
     }
     s
+}
+
+/// Configuration error for a root in [`RESERVED_ROOTS`].
+fn reserved_root(name: &str) -> String {
+    format!(
+        "{name:?} cannot name a publication root: reserved for source or path types ({})",
+        RESERVED_ROOTS.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -691,9 +709,27 @@ mod tests {
             ("products = [\"blobs\"]", r#"{ dir = "{product}:x" }"#),
             ("", r#"{ dir = "tags:x/" }"#),
             ("", r#"{ dir = "alpha:manifests/" }"#),
+            // Reserved prefixes before `:`, literal or supplied by a product.
+            ("", r#"{ dir = "space:x/" }"#),
+            ("", r#"{ dir = "delegated:x/" }"#),
+            ("products = [\"export\"]", r#"{ dir = "{product}:x" }"#),
+            (
+                "products = [\"alpha\", \"file\"]",
+                r#"{ dir = "{product}:x" }"#,
+            ),
             ("colour = 1", r#"{ dir = "alpha:x" }"#),
         ] {
             assert!(check(base(extra, grant)).is_err(), "{extra} {grant}");
+        }
+        // The same names are valid below a root, including in `{product}`.
+        for (extra, grant) in [
+            (
+                "products = [\"file\"]",
+                r#"{ dir = "reports:qa/{product}/" }"#,
+            ),
+            ("", r#"{ dir = "alpha:space/export/" }"#),
+        ] {
+            check(base(extra, grant)).unwrap_or_else(|e| panic!("{extra} {grant}: {e}"));
         }
         assert!(check(base("", "")).is_err(), "no grant");
         let bad_id = "[[subject]]\ngitlab = \"gl\"\nproject = 1\ngrant = [{ dir = \"a:b\" }]\n";

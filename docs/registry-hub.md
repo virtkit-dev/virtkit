@@ -694,7 +694,11 @@ though within them it can claim protection.
   among `grants`. A granted job starts only on a node that reaches the artifact registry
   (below); it waits until one does. A job whose grants can never be issued — its identity
   does not fit a token, or they take a token holding nothing else past its size limit — fails
-  with a configuration error.
+  with a configuration error. The hub and registry reject `file`, `space`, `export`,
+  `delegated` and `handoff` as roots at startup, including products used in `{product}:`.
+  These names remain valid below a root (`reports:qa/{product}/`).
+  Rename any such root in `[[subject]]` and `[[publish.root]]`, and
+  move what it holds on the registry, before upgrading.
 - **The artifact registry.** Every job's pipeline space and publication directories are in
   one registry, whichever registry its node uses for images, so the jobs of a pipeline meet in
   one store:
