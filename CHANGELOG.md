@@ -13,6 +13,9 @@ All notable changes to virtkit will be documented in this file.
 ### Fixed
 
 - **ISOs added from the catalog appear in the Media page's list** without a reload.
+- **Windows Server 2016 installs from Microsoft's English and French ISOs**. Setup no
+  longer fails to boot with a missing `winload.efi`. The next fresh install of each
+  release rebuilds its medium once.
 
 ## [0.132.0] - 2026-12-12
 

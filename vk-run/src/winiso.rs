@@ -60,6 +60,12 @@ const WINPESHL: &str = include_str!("winiso/winpeshl.ini");
 /// [`Source::media_sh`] replaces the `@OLDER_WINDOWS@` line.
 const MEDIA_SH: &str = include_str!("winiso/media.sh");
 const HELPER_DOCKERFILE: &str = include_str!("winiso/Dockerfile");
+/// Extra environment for the media helper. Server 2016's `boot.wim` uses `/windows`.
+/// By default, wimlib matches case, so adding `winpeshl.ini` under `/Windows` creates a
+/// second tree where the boot manager can't find `winload.efi`. Ignoring case lets
+/// `media.sh` use the existing tree with either spelling.
+/// Bump the version in [`Source::media_key`] if a change here affects working media.
+const MEDIA_ENV: [&str; 1] = ["WIMLIB_IMAGEX_IGNORE_CASE=1"];
 
 /// The Administrator password of the install's own autologon; the settle boot replaces it.
 const INSTALL_PASSWORD: &str = "vk-Install-Only-1";
@@ -419,7 +425,8 @@ impl Source {
             .unwrap_or("2k25")
     }
 
-    /// The key of this install's medium: everything that goes into it.
+    /// The media key used to derive the install key. It covers all media inputs
+    /// except [`MEDIA_ENV`] (see [`Self::media_dir_key`]).
     fn media_key(&self) -> String {
         hex(&Sha256::digest(
             [
@@ -432,6 +439,20 @@ impl Source {
                 &self.winpeshl(),
                 &self.media_sh(),
                 HELPER_DOCKERFILE,
+            ]
+            .join("\0")
+            .as_bytes(),
+        ))
+    }
+
+    /// The medium's cache key combines [`Self::media_key`] and [`MEDIA_ENV`].
+    /// Only unbootable media change, so cached installs stay valid.
+    fn media_dir_key(&self) -> String {
+        hex(&Sha256::digest(
+            [
+                "winiso-media-dir-v1",
+                &self.media_key(),
+                &MEDIA_ENV.join("\0"),
             ]
             .join("\0")
             .as_bytes(),
@@ -981,7 +1002,7 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
             }
         }
     }
-    let dir = cache.join("media").join(source.media_key());
+    let dir = cache.join("media").join(source.media_dir_key());
     // Referenced into `refs` before each is looked at, so a sweep cannot take it between.
     refs.reference(&dir)?;
     if dir.join("complete").exists() {
@@ -1037,6 +1058,7 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
         .args(["--env", &format!("ISO={}", source.iso.file_name()?)])
         .args(["--env", &format!("DRIVERS={}", source.drivers.file_name()?)])
         .args(["--env", &format!("DRIVERDIR={}", source.driver_dir())])
+        .args(MEDIA_ENV.iter().flat_map(|var| ["--env", var]))
         .args(["--", "sh", "/assets/media.sh"])
         .status()
         .context("starting the media helper")?;
@@ -1808,6 +1830,16 @@ mod tests {
         );
     }
 
+    /// Pin the medium's cache key, which includes [`MEDIA_ENV`].
+    /// `newer_windows_keep_their_install_keys` pins the media keys used for installs.
+    #[test]
+    fn a_medium_is_cached_by_how_the_helper_builds_it() {
+        assert_eq!(
+            source(None, None).media_dir_key(),
+            "18e6fc201bba5c62eea32c8b7222196d3e2630d0f1c817b1694f34496dbf1263"
+        );
+    }
+
     /// Server 2012 and 2012 R2 need their own drivers, the test signature check and a
     /// one-word WinPE argument. Newer Windows keep the original media script and shell.
     #[test]
@@ -2285,7 +2317,7 @@ mod tests {
             product_key: None,
         };
         // A medium another build made from those digests.
-        let made = cache.join("media").join(source.media_key());
+        let made = cache.join("media").join(source.media_dir_key());
         std::fs::create_dir_all(&made).unwrap();
         std::fs::write(made.join("complete"), b"").unwrap();
         let refs = crate::wincache::Refs::default();
@@ -2496,7 +2528,7 @@ mod tests {
         };
         assert!(media(&source, from, &refs).is_err());
         assert!(linked.join("virtio.iso").exists(), "the drivers are linked");
-        assert!(refs.holds(&cache.join("media").join(source.media_key())));
+        assert!(refs.holds(&cache.join("media").join(source.media_dir_key())));
         assert!(refs.holds(&fetched) && refs.holds(&linked));
         let _ = std::fs::remove_dir_all(&dir);
     }
