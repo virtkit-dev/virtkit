@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.132.2] - 2026-12-13
+
 ### Changed
 
 - **The Media page sorts media and catalog entries by name.**
@@ -6673,7 +6675,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.132.1...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.132.2...HEAD
+[0.132.2]: https://github.com/virtkit-dev/virtkit/compare/v0.132.1...v0.132.2
 [0.132.1]: https://github.com/virtkit-dev/virtkit/compare/v0.132.0...v0.132.1
 [0.132.0]: https://github.com/virtkit-dev/virtkit/compare/v0.131.2...v0.132.0
 [0.131.2]: https://github.com/virtkit-dev/virtkit/compare/v0.131.1...v0.131.2
