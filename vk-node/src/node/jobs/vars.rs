@@ -550,6 +550,7 @@ mod tests {
             media: None,
             dirs: Vec::new(),
             space: None,
+            artifacts: None,
         }
     }
 

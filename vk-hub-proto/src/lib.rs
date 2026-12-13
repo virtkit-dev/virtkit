@@ -827,6 +827,11 @@ pub struct Inventory {
     /// to the registry with the job's token. Required for [`dispatch::JobRegistry::space`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub artifact_space: bool,
+    /// Whether the node forwards its guest's `/artifacts/` requests to the registry a job's
+    /// [`dispatch::JobRegistry::artifacts`] names, when that is not its own: a node without it
+    /// reaches the hub's artifact registry only where it is the node's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artifact_registry: bool,
     /// Whether the node sends each placed job's egress report ([`job::JobResult::egress`]): a job
     /// placed on one that does not has no report to show.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1873,6 +1878,7 @@ mod tests {
             job_media: false,
             dir_grants: false,
             artifact_space: false,
+            artifact_registry: false,
             egress_reports: false,
             egress_rules: false,
             egress_fallback: false,
@@ -2928,6 +2934,7 @@ mod tests {
         tokens["job_media"] = json!(true);
         tokens["dir_grants"] = json!(true);
         tokens["artifact_space"] = json!(true);
+        tokens["artifact_registry"] = json!(true);
         tokens["egress_reports"] = json!(true);
         tokens["egress_rules"] = json!(true);
         tokens["egress_fallback"] = json!(true);
@@ -2940,6 +2947,7 @@ mod tests {
                 job_media: true,
                 dir_grants: true,
                 artifact_space: true,
+                artifact_registry: true,
                 egress_reports: true,
                 egress_rules: true,
                 egress_fallback: true,

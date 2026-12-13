@@ -2890,13 +2890,19 @@ fn spawn_switch(
         ),
         &cfg.registry,
     ) {
-        (GuestProxy::Job(job), Some(rg)) => Some(
-            crate::regproxy::ProxyCfg::for_job(rg, job.map(|r| r.token.as_str()))?
+        (GuestProxy::Job(job), Some(rg)) => {
+            let space = job.is_some_and(|r| crate::node::jobs::vars::artifact_space(r).is_some());
+            let proxy = crate::regproxy::ProxyCfg::for_job(rg, job.map(|r| r.token.as_str()))?
                 .with_areas(job.map_or(&[], |r| r.areas.as_slice()))
-                .with_space(
-                    job.is_some_and(|r| crate::node::jobs::vars::artifact_space(r).is_some()),
-                ),
-        ),
+                .with_space(space);
+            // The space is in the hub's artifact registry, which need not be the node's.
+            Some(match job.and_then(|r| r.artifacts.as_ref()) {
+                Some(a) if space => {
+                    proxy.with_artifact_registry(&a.origin, a.ca_pem.as_deref(), &a.token)?
+                }
+                _ => proxy,
+            })
+        }
         (GuestProxy::Guests, Some(rg)) => Some(crate::regproxy::ProxyCfg::for_guests(rg)?),
         (GuestProxy::Node, Some(rg)) => Some(crate::regproxy::ProxyCfg::from_registry(rg)?),
         _ => None,
@@ -5202,6 +5208,7 @@ mod tests {
             media: None,
             dirs: Vec::new(),
             space: None,
+            artifacts: None,
         };
         let remote_job =
             rg("repo = \"reg.example/t\"\nguest_credential = \"job\"\nproxy_guests = true\n");
@@ -5398,6 +5405,7 @@ mod tests {
                 media: None,
                 dirs: Vec::new(),
                 space: None,
+                artifacts: None,
             });
             ctx
         };

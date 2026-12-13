@@ -660,6 +660,8 @@ fn mint_for_job(
         space: (claims.ci.as_ref())
             .filter(|_| space)
             .map(|ci| format!("space/{}/{}/{}", ci.gitlab, ci.project_id, ci.pipeline)),
+        // Every node's artifact requests go to its own registry.
+        artifacts: None,
         cache_repo: resolved.cache_repo,
         pipeline_prefix: resolved.pipeline_prefix,
         // An older node would leave `job/…` paths unmapped.

@@ -148,6 +148,42 @@ pub struct JobRegistry {
     /// The guest reaches `/artifacts/` through its registry proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// The hub's artifact registry, when it is not the node's own: the guest's `/artifacts/`
+    /// requests go there, with the token it carries, and [`JobRegistry::token`] then holds no
+    /// directory grant. Sent only to a node announcing
+    /// [`Inventory::artifact_registry`](crate::Inventory::artifact_registry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<ArtifactRegistry>,
+}
+
+/// The hub's artifact registry, for a job whose node uses another for images: where the
+/// job's pipeline space and publication directories are, and the token reaching them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRegistry {
+    /// The registry's ID, the token's `aud`.
+    pub registry_id: String,
+    /// Where the node reaches it, `http(s)://host[:port]`.
+    pub origin: String,
+    /// The CA, PEM, its TLS certificate chains to; `None` for the system's roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
+    /// The token, `vkt_…`, carrying the job's identity and directory grants and no other
+    /// grant: a secret, never logged nor shown to the guest.
+    pub token: String,
+    /// The token's `exp`, seconds since the epoch.
+    pub expires_at: u64,
+}
+
+impl std::fmt::Debug for ArtifactRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtifactRegistry")
+            .field("registry_id", &self.registry_id)
+            .field("origin", &self.origin)
+            .field("ca_pem_len", &self.ca_pem.as_ref().map(String::len))
+            .field("token", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// The grant prefix of a [`MediaToken`]: read on it covers the repository `files/sha256`, where
@@ -196,6 +232,7 @@ impl std::fmt::Debug for JobRegistry {
             .field("media", &self.media)
             .field("dirs", &self.dirs)
             .field("space", &self.space)
+            .field("artifacts", &self.artifacts)
             .finish()
     }
 }
@@ -625,6 +662,7 @@ mod tests {
             }),
             dirs: Vec::new(),
             space: None,
+            artifacts: None,
         };
         let wire = json!({
             "registry_id": id("r"),
@@ -722,6 +760,7 @@ mod tests {
             media: None,
             dirs: vec![dir.clone()],
             space: None,
+            artifacts: None,
         });
         let wire = serde_json::to_value(HubMsg::Job(HubJobMsg::Start(start.clone()))).unwrap();
         assert_eq!(wire["registry"]["dirs"][0]["dir"], "release:ci/main/");

@@ -99,6 +99,8 @@ pub fn inventory(cfg: &Config) -> Inventory {
         dir_grants: super::jobs::vars::lends_guest_job_token(cfg),
         // The guest proxy forwards artifact requests for jobs with a pipeline space.
         artifact_space: super::jobs::vars::lends_guest_job_token(cfg),
+        // Those requests go to the registry the job's start names, when it is not the node's.
+        artifact_registry: super::jobs::vars::lends_guest_job_token(cfg),
         // Each placed job's result carries its egress report.
         egress_reports: true,
         // A placed job's start may carry the hub's egress layer, which its switches enforce in

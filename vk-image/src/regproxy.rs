@@ -106,6 +106,9 @@ pub enum Scope {
     /// A job token reaches `/v2/`, `/lock/`, `/files/` and `/s3/` under its registry grants,
     /// and `/artifacts/` for a job given its pipeline's space ([`ProxyCfg::with_space`]).
     Job,
+    /// `/artifacts/` only: the hub's artifact registry, for a job whose node uses another
+    /// registry for images ([`ProxyCfg::with_artifact_registry`]).
+    Artifacts,
     /// Nothing: a job that should have had a token and has none.
     Deny,
     /// The `/v2/` ping, and OCI requests, locks and `/s3/` objects within the proxy's areas
@@ -125,6 +128,7 @@ impl Scope {
         match self {
             Scope::Oci => &["/v2/"],
             Scope::Job => &["/v2/", "/lock/", FILES, S3],
+            Scope::Artifacts => &[ARTIFACTS],
             Scope::Deny => &[],
             Scope::Areas => &["/v2/", "/lock/", S3],
         }
@@ -153,6 +157,9 @@ pub struct ProxyCfg {
     /// Whether `/artifacts/` is forwarded too, under [`Scope::Job`]: the job's token reaches
     /// its pipeline's space.
     artifacts: bool,
+    /// Where `/artifacts/` goes instead of `upstream`, with a token and trust of its own
+    /// ([`ProxyCfg::with_artifact_registry`]).
+    artifact_registry: Option<Box<ProxyCfg>>,
     pub client: reqwest::Client,
 }
 
@@ -240,6 +247,54 @@ impl ProxyCfg {
         self
     }
 
+    /// Only [`Self::for_job`] with a job token can forward `/artifacts/` to the hub's
+    /// `origin` (`http(s)://host[:port]`). Send only those requests, using `token` alone.
+    /// For TLS, use `ca_pem` or the system roots. At the node's own origin, its configured
+    /// CA takes precedence. Allow plain HTTP only for that origin or loopback.
+    pub fn with_artifact_registry(
+        mut self,
+        origin: &str,
+        ca_pem: Option<&str>,
+        token: &str,
+    ) -> Result<Self> {
+        if self.scope != Scope::Job || self.guests.is_some() {
+            return Ok(self);
+        }
+        let url = reqwest::Url::parse(origin)
+            .with_context(|| format!("parsing the job's artifact registry {origin:?}"))?;
+        // The node's own registry, given a second token: reached as the node reaches it.
+        let own = url.origin() == self.base.origin();
+        // Plain HTTP is the node's choice for the registry it names, not the hub's for
+        // another: the token would cross to that host in clear.
+        let clear = url.scheme() == "http";
+        if clear && !own {
+            let host = url.host_str().unwrap_or_default();
+            let loopback = host == "localhost"
+                || (host.trim_matches(['[', ']']).parse::<std::net::IpAddr>())
+                    .is_ok_and(|ip| ip.is_loopback());
+            anyhow::ensure!(
+                loopback,
+                "the job's artifact registry {origin} is reached over plain HTTP, which would \
+                 send its token in clear: bind it to an https:// URL at the hub"
+            );
+        }
+        let creds = Creds {
+            username: None,
+            password: None,
+            token: Some(token.to_string()),
+            // Its own registry by the CA the node itself names, if it names one.
+            ca_pem: (self.creds.ca_pem.clone().filter(|_| own))
+                .or_else(|| ca_pem.map(|pem| pem.as_bytes().to_vec())),
+            insecure: clear,
+        };
+        let mut to = Self::build(origin.trim_end_matches('/').to_string(), creds)
+            .context("the job's artifact registry")?;
+        to.scope = Scope::Artifacts;
+        self.artifacts = false;
+        self.artifact_registry = Some(Box::new(to));
+        Ok(self)
+    }
+
     /// Build to lend `creds` within `areas` only ([`Scope::Areas`]): `upstream` is the
     /// registry's base URL, `creds` both what to inject and what TLS to trust. An area
     /// [`usable_areas`] rejects is an error, as is a prefix the registry serves no
@@ -317,6 +372,7 @@ impl ProxyCfg {
             creds,
             guests: None,
             artifacts: false,
+            artifact_registry: None,
             client: b.build().context("building the registry proxy client")?,
         })
     }
@@ -1008,6 +1064,12 @@ async fn forward(req: Request<Incoming>, cfg: &ProxyCfg) -> Result<Response<Prox
     // a foreign authority smuggled via `//host`, or the `/lock/` control plane under the
     // host's credential — is refused rather than authenticated on the guest's behalf.
     let method = req.method().clone();
+    // Select the artifact registry by the raw path. If the resolved path leaves
+    // `/artifacts/`, the scope check rejects it before either registry sees it.
+    let artifacts_at =
+        (cfg.artifact_registry.as_deref()).filter(|_| path_and_query.starts_with(ARTIFACTS));
+    let forwards_artifacts = cfg.artifacts || cfg.artifact_registry.is_some();
+    let cfg = artifacts_at.unwrap_or(cfg);
     // A refusal, which a proxy lending for its areas only also logs: nothing else tells the
     // host what its guest was denied.
     let refuse = |msg: &'static [u8]| {
@@ -1020,9 +1082,10 @@ async fn forward(req: Request<Incoming>, cfg: &ProxyCfg) -> Result<Response<Prox
     let Some(url) = upstream_url(cfg, &path_and_query) else {
         return Ok(refuse(match cfg.scope {
             Scope::Oci => b"registry proxy: only /v2/ registry paths are proxied",
-            Scope::Job if cfg.artifacts => {
+            Scope::Job if forwards_artifacts => {
                 b"registry proxy: only /v2/, /lock/, /files/, /s3/ and /artifacts/ are proxied"
             }
+            Scope::Artifacts => b"registry proxy: not a path under /artifacts/",
             Scope::Job => b"registry proxy: only /v2/, /lock/, /files/ and /s3/ are proxied",
             Scope::Deny => b"registry proxy: this job has no registry credential",
             Scope::Areas => OUTSIDE_AREAS,
@@ -2028,6 +2091,99 @@ mod tests {
         // Never without the job's token.
         let none = ProxyCfg::for_job(&registry(up_addr), None).unwrap();
         assert!(!none.with_space(true).artifacts);
+    }
+
+    /// A job whose artifact registry is not its node's reaches `/artifacts/` there, with the
+    /// token minted for it, and everything else at the node's registry with its own: neither
+    /// token goes to the other registry, whatever the path resolves to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn artifact_requests_go_to_the_artifact_registry() {
+        let _ = vk_tls::install_default();
+        let (images, seen_images) = fake_upstream();
+        let (artifacts, seen_artifacts) = fake_upstream();
+        let cfg = ProxyCfg::for_job(&registry(images), Some("vkt_job"))
+            .unwrap()
+            .with_space(true)
+            .with_artifact_registry(&format!("http://{artifacts}"), None, "vkt_artifacts")
+            .unwrap();
+        let (proxy, _served) = proxy_on_tcp(cfg);
+        for (method, target) in [
+            ("PUT", "/artifacts/chunks/sha256:ab"),
+            ("POST", "/artifacts/file"),
+            ("GET", "/artifacts/dir/space/iso/a.iso"),
+            ("POST", "/artifacts/dir/release:iso/main/"),
+        ] {
+            let (status, auth, path) =
+                status_and_auth(proxy, method, target, &seen_artifacts).await;
+            assert_eq!(status, 200, "{method} {target}");
+            assert_eq!(auth, "Bearer vkt_artifacts", "{method} {target}");
+            assert_eq!(path, target);
+        }
+        assert_eq!(
+            seen_images.lock().unwrap().1,
+            "",
+            "nothing of it at the node's"
+        );
+        let (status, auth, path) =
+            status_and_auth(proxy, "GET", "/v2/team/app/manifests/v1", &seen_images).await;
+        assert_eq!((status, auth.as_str()), (200, "Bearer vkt_job"));
+        assert_eq!(path, "/v2/team/app/manifests/v1");
+        *seen_artifacts.lock().unwrap() = (String::new(), String::new());
+        let (status, _, path) =
+            status_and_auth(proxy, "DELETE", "/artifacts/dir/space/x", &seen_images).await;
+        assert_eq!((status, path.as_str()), (405, ""));
+        // A raw target resolving from one registry's paths into the other's reaches neither.
+        for target in [
+            "/artifacts/../v2/",
+            "/artifacts/../settings/keys",
+            "/v2/../artifacts/dir/space/x",
+        ] {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut conn = tokio::net::TcpStream::connect(proxy).await.unwrap();
+            let request = format!("GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            conn.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            conn.read_to_end(&mut reply).await.unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 403"), "{target}");
+        }
+        assert_eq!(seen_images.lock().unwrap().1, "");
+        assert_eq!(seen_artifacts.lock().unwrap().1, "");
+        // Only a job's own token brings the artifact registry's with it.
+        let none = ProxyCfg::for_job(&registry(images), None)
+            .unwrap()
+            .with_artifact_registry(&format!("http://{artifacts}"), None, "vkt_artifacts")
+            .unwrap();
+        assert!(none.artifact_registry.is_none());
+        // Only loopback and the node's own HTTP origin may receive the token in clear.
+        let job = || ProxyCfg::for_job(&registry(images), Some("vkt_job")).unwrap();
+        let err = job()
+            .with_artifact_registry("http://artifacts.example:5000", None, "vkt_artifacts")
+            .err()
+            .expect("refused");
+        assert!(format!("{err:#}").contains("in clear"), "{err:#}");
+        let own = job()
+            .with_artifact_registry(&format!("http://{images}"), None, "vkt_artifacts")
+            .unwrap();
+        assert!(own.artifact_registry.is_some());
+        // The node's CA takes precedence only at its own origin. Invalid PEM makes
+        // client construction fail wherever the proxy uses that CA.
+        let private = || {
+            let mut cfg = job();
+            cfg.creds.ca_pem = Some(b"-----BEGIN CERTIFICATE-----\n".to_vec());
+            cfg
+        };
+        let err = private()
+            .with_artifact_registry(&format!("http://{images}"), None, "vkt_artifacts")
+            .err()
+            .expect("built with the node's CA");
+        assert!(format!("{err:#}").contains("certificate"), "{err:#}");
+        let other =
+            private().with_artifact_registry("https://artifacts.example", None, "vkt_artifacts");
+        assert!(other.is_ok(), "not another registry's");
+        let tls = job()
+            .with_artifact_registry("https://artifacts.example", None, "vkt_artifacts")
+            .unwrap();
+        assert!(tls.artifact_registry.is_some());
     }
 
     fn area(alias: &str, prefix: &str) -> Area {

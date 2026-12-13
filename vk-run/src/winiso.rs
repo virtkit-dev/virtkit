@@ -2245,6 +2245,7 @@ mod tests {
             }),
             dirs: Vec::new(),
             space: None,
+            artifacts: None,
         };
         let approved = [sha256.clone()];
         let missing = Pinned {
