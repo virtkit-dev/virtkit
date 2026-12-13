@@ -162,6 +162,10 @@ pub struct Row {
     pub flags: Vec<Flag>,
     /// whether `vk delete` owns this dev state directory and can remove it whole
     pub deletable: bool,
+    /// the state dir's `(dev, inode)` when it was scanned: [`remove`] refuses a dir made at its
+    /// path since. Not part of `vk dev list --json`
+    #[serde(skip)]
+    pub id: Option<(u64, u64)>,
     /// Declared secondary compose services, one table row each. Omitted from host-wide listings.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<Service>,
@@ -323,6 +327,7 @@ pub fn with_services(
                 pid: None,
                 flags: Vec::new(),
                 deletable: false,
+                id: None,
                 services: Vec::new(),
             },
         };
@@ -620,6 +625,10 @@ fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> R
         // deletion. A dangling recipe symlink or a lookup error keeps the directory.
         deletable: std::fs::symlink_metadata(dir.join(crate::names::RECIPE))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        id: std::fs::symlink_metadata(dir).ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        }),
         services: Vec::new(),
     }
 }
@@ -947,28 +956,76 @@ pub fn try_lock_state_dir(dir: &Path) -> Option<vk_fs::LockFile> {
     }
 }
 
+/// A selected state dir, opened through its parent without following a link, and locked, as is
+/// its [`crate::run::HOLD_LOCK`].
+struct Held {
+    parent: std::os::fd::OwnedFd,
+    lock: vk_fs::LockFile,
+    _hold: Option<vk_fs::LockFile>,
+}
+
+/// Open and lock `row`'s state dir, refused unless it is the dir that was scanned: one made at
+/// the path since (the environment deleted and booted again while the caller confirmed, say)
+/// is another environment's.
+fn hold(row: &Row) -> Result<Held> {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::fs::MetadataExt;
+    let (Some(parent), Some(name)) = (row.dir.parent(), row.dir.file_name()) else {
+        bail!("{} is not a directory to remove", row.dir.display());
+    };
+    let again = "— run the command again";
+    let parent = vk_fs::open_dir(parent)?;
+    let dir = vk_fs::open_dir_in(parent.as_fd(), name)
+        .with_context(|| format!("{} went away since it was listed {again}", row.name))?;
+    let lock = vk_fs::LockFile::new(std::fs::File::from(vk_fs::reopen_dir(dir.as_fd())?));
+    let now = lock.metadata()?;
+    if row.id != Some((now.dev(), now.ino())) {
+        bail!(
+            "{} is another directory since {} was listed {again}",
+            row.dir.display(),
+            row.name
+        );
+    }
+    // SAFETY: the fd is owned by `lock`, which the caller keeps alive; LOCK_NB does not block.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let held = crate::run::flock_holder(&lock).unwrap_or_else(|| "another vk".into());
+        bail!(
+            "{} is in use by {held} — try again when it is done",
+            row.name
+        );
+    }
+    // Runs on the dir and below it hold its hold lock shared: none runs while this is held.
+    let hold = crate::run::hold_dir_for_removal(&row.dir, lock.as_fd(), None)?;
+    Ok(Held {
+        parent,
+        lock,
+        _hold: hold,
+    })
+}
+
+/// What [`remove`] did: a line per selected directory.
+#[derive(Debug)]
+pub struct Removed {
+    pub report: String,
+    /// Some directory was left partly in place.
+    pub incomplete: bool,
+}
+
 /// Remove selected state directories after stopping their publishers.
 ///
 /// Lock all directories before removing any, and hold each lock until its directory is gone.
-/// Refuse the whole operation if a boot or live VM holds a lock. Selection predates the
-/// prompt, so these locks and a fresh running-VM check protect boots started meanwhile.
-/// Each one's names are forgotten in `index`, under its lock across the removal, so a boot
-/// that makes the directory again meanwhile keeps the name it claims.
-pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<String> {
+/// Refuse the whole operation if a boot or live VM holds a lock, or if a directory is not the
+/// one selected. Selection predates the prompt, so these locks and a fresh running-VM check
+/// protect boots started meanwhile. Each directory is removed through the descriptors taken
+/// with its lock, never by its path. Mounts, entries on another device and another user's are
+/// left in place: such a directory keeps its names, the others still go, and the result is
+/// [`Removed::incomplete`]. Each removed one's names are forgotten in `index`, under its lock
+/// across the removal, so a boot that makes the directory again meanwhile keeps the name it
+/// claims.
+pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<Removed> {
     let mut locked = Vec::new();
     for row in selected {
-        let Some(lock) = try_lock_state_dir(&row.dir) else {
-            let held =
-                crate::devstate::lock_holder(&row.dir).unwrap_or_else(|| "another vk".into());
-            bail!(
-                "{} is in use by {held} — try again when it is done",
-                row.name
-            );
-        };
-        // Runs on the dir and below it hold its hold lock shared: none runs while this is held.
-        let hold =
-            crate::run::hold_dir_for_removal(&row.dir, std::os::fd::AsFd::as_fd(&lock), None)?;
-        locked.push((row, (lock, hold)));
+        locked.push((row, hold(row)?));
     }
     let running = running_dirs();
     for (row, _) in &locked {
@@ -987,7 +1044,9 @@ pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<String> {
         }
     }
     let mut out = String::new();
-    for (row, lock) in locked {
+    let mut incomplete = false;
+    for (row, held) in locked {
+        use std::os::fd::AsFd;
         // A cache-only start may have restored the identity since GC listed this directory,
         // and a run may have made it its state dir.
         let now = self::row(&row.dir, &[], false, true);
@@ -1005,21 +1064,39 @@ pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<String> {
         }
         crate::publish::stop_all_quietly(&row.dir, PUBLISH_STOP);
         let names = index.lock()?;
-        let freed = crate::usage::removable_bytes_at(&row.dir);
-        std::fs::remove_dir_all(&row.dir)
+        let name = row.dir.file_name().unwrap_or_default();
+        let last = Some(std::ffi::OsStr::new(crate::run::HOLD_LOCK));
+        let done = vk_fs::remove_tree_in_last(held.parent.as_fd(), name, held.lock.as_fd(), last)
             .with_context(|| format!("removing {}", row.dir.display()))?;
+        if !done.skipped.is_empty() {
+            // Its names stay on what is left, as `vk delete` keeps them.
+            let kept: Vec<String> = (done.skipped.iter())
+                .map(|p| row.dir.with_file_name(p).display().to_string())
+                .collect();
+            out.push_str(&format!(
+                "kept part of {}: left in place, as a mount, on another device or another \
+                 user's: {}\n",
+                row.name,
+                kept.join(", ")
+            ));
+            incomplete = true;
+            continue;
+        }
         if let Err(e) = index.release_locked(&row.dir) {
             eprintln!("vk: warning: forgetting the name of {}: {e:#}", row.name);
         }
         drop(names);
-        drop(lock);
+        drop(held);
         out.push_str(&format!(
             "removed {} ({} freed)\n",
             row.name,
-            fmt_compact(freed)
+            fmt_compact(done.bytes)
         ));
     }
-    Ok(out)
+    Ok(Removed {
+        report: out,
+        incomplete,
+    })
 }
 
 /// Running VMs' state directories. `remove` needs only liveness, so this skips the memory
@@ -1767,7 +1844,7 @@ mod tests {
         // A run takes the selected directory as its state dir before the removal.
         let alone = base.join("alone-aaaa");
         std::fs::write(alone.join(crate::names::RECIPE), "{}").unwrap();
-        let report = remove(&stale, &index(&base)).unwrap();
+        let report = remove(&stale, &index(&base)).unwrap().report;
         assert!(
             report.starts_with("kept alone-aaaa: it also holds"),
             "{report}"
@@ -1870,7 +1947,7 @@ mod tests {
         assert!(format!("{e:#}").contains("is in use by"), "{e:#}");
         assert!(dir.exists(), "the boot's state directory survived");
         drop(held);
-        let removed = remove(&selected, &index(&base)).unwrap();
+        let removed = remove(&selected, &index(&base)).unwrap().report;
         assert!(removed.starts_with("removed gone-bbbb"));
         assert!(!dir.exists());
     }
@@ -1926,6 +2003,31 @@ mod tests {
         assert!(dir.join("dev.json").exists());
         drop(held);
         remove(&selected, &index(&base)).unwrap();
+        assert!(!dir.exists());
+    }
+
+    /// An environment deleted and made again at the same path while the caller asked is
+    /// another one: it stays, and nothing of the selection goes.
+    #[test]
+    fn a_directory_replaced_since_it_was_selected_is_not_removed() {
+        let tmp = scratch("replaced");
+        let _registry = crate::vms::ThreadRegistry::set(&tmp.0.join("vms"));
+        let base = tmp.0.join("state");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = booted(&base, "gone-aaaa", &tmp.0.join("removed"), "vk 1");
+        let selected =
+            select_gc(scan(&base, &[], true).unwrap(), &[], true, resolver(&base)).unwrap();
+        let moved = tmp.0.join("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        booted(&base, "gone-aaaa", &tmp.0.join("removed"), "vk 2");
+        let e = remove(&selected, &index(&base)).unwrap_err();
+        assert!(format!("{e:#}").contains("is another directory"), "{e:#}");
+        assert!(dir.join("dev.json").exists());
+        // The one selected goes, through the descriptors held.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        let report = remove(&selected, &index(&base)).unwrap().report;
+        assert!(report.starts_with("removed gone-aaaa"), "{report}");
         assert!(!dir.exists());
     }
 
@@ -2163,7 +2265,7 @@ mod tests {
         // Logs belong to the run, not the user: they are not offered as storage.
         assert!(!text.contains("console.log"), "{text}");
 
-        let report = remove(&selected, &index(&base)).unwrap();
+        let report = remove(&selected, &index(&base)).unwrap().report;
         assert!(report.starts_with("removed gone-bbbb ("), "{report}");
         assert!(!go.exists(), "the stale state dir survived");
         assert!(keep.exists(), "the live state dir was removed");

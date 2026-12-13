@@ -1550,7 +1550,10 @@ fn dev_gc(yes: bool, which: Gc<'_>) -> ExitCode {
         }
     }
     match crate::names::Index::open().and_then(|idx| crate::dev::list::remove(&selected, &idx)) {
-        Ok(report) => write_report(&report),
+        Ok(removed) => match write_report(&removed.report) {
+            ExitCode::SUCCESS if removed.incomplete => exit_code(1),
+            code => code,
+        },
         Err(e) => fail(&e, 1),
     }
 }

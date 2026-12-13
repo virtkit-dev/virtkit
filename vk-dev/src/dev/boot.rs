@@ -2576,7 +2576,7 @@ mod tests {
                 .collect();
             assert_eq!(listed.len(), 1);
             let idx = crate::names::Index::at(tmp.join("names"));
-            let removed = crate::dev::list::remove(&listed, &idx).unwrap();
+            let removed = crate::dev::list::remove(&listed, &idx).unwrap().report;
             assert!(removed.contains("kept"), "{removed}");
             assert_eq!(std::fs::read(identity_path(&plan)).unwrap(), recorded);
         }

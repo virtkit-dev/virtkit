@@ -15,6 +15,8 @@ All notable changes to virtkit will be documented in this file.
   has run on that directory. A VM started by an earlier `vk`, or below your directory before
   that, is checked for only once, before `vk delete`, `vk dev gc` or a reset removes a
   directory.
+- **`vk dev gc` no longer removes an environment deleted and recreated after it was
+  listed.** It removes only the directories it listed.
 - **`vk dev gc --all-stale` no longer removes a stale environment's directory that also
   holds a run's state.** Like `vk delete`, it leaves such a directory in place.
 - **`vk dev gc --all-stale` no longer removes an environment whose workspace it cannot
