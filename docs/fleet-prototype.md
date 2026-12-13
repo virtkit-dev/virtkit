@@ -2945,8 +2945,8 @@ those.
 Local mode's actions run the existing commands as subprocesses rather than reimplementing
 them:
 
-- dev environments: stop, start again (`vk dev up` in the workspace), clean up stale ones
-  (`vk dev gc`);
+- dev environments: stop, start again (`vk dev up` in the workspace), remove stale ones
+  (`vk delete`);
 - pinned runs: stop, reboot;
 - every VM: the console log tail, the atop timeline, the egress report.
 
@@ -2978,7 +2978,7 @@ workspace. Stop and Remove use the confirmed state directory so reassigning a na
 redirect either action. For a stopped environment whose workspace is gone, Remove runs
 `vk delete --yes -- <state dir>` only if the listing confirms directory ownership. A run
 recipe or missing boot record prevents removal. For an environment that never booted, the
-page points to `vk dev gc --all-stale`.
+page points to `vk clean --stale`.
 
 Stops, reboots and removals require confirmation from the same session, once and within ten
 minutes. The target must still match the run's pid and start, or the environment's last boot

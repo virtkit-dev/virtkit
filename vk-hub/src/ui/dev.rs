@@ -76,7 +76,7 @@ impl DevRow {
         self.flags.iter().any(|f| f == flag)
     }
 
-    /// Stale, as `vk dev gc --all-stale` takes it: not running, with its workspace gone or no
+    /// Stale, as `vk clean --stale` takes it: not running, with its workspace gone or no
     /// identity recorded.
     pub(super) fn stale(&self) -> bool {
         !self.running() && (self.has("workspace-missing") || self.has("ephemeral"))
@@ -84,7 +84,7 @@ impl DevRow {
 
     /// Stale, and removed whole by `vk delete`, as `vk dev list` says. That keeps the
     /// directory of one that recorded no boot, or that also holds a run's recipe; a never
-    /// booted one is left to `vk dev gc --all-stale`. An older `vk` does not say, and its
+    /// booted one is left to `vk clean --stale`. An older `vk` does not say, and its
     /// rows are not offered for removal.
     pub(super) fn removable(&self) -> bool {
         self.stale() && self.deletable == Some(true) && self.dir().is_some()
@@ -256,7 +256,7 @@ fn table(h: &mut Html, rows: &[DevRow], local: &Local, steer: Option<&Auth>) {
                 super::actions::op_form(h, auth, &path, op, label);
             }
             if r.left_to_clean() {
-                h.raw("<span class=\"sub\">Never booted: <code>vk dev gc --all-stale</code> removes it.</span>");
+                h.raw("<span class=\"sub\">Never booted: <code>vk clean --stale</code> removes it.</span>");
             }
             h.raw("</td>");
         }
@@ -284,7 +284,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Stale only for the flags `vk dev gc --all-stale` takes, and never while running.
+    /// Stale only for the flags `vk clean --stale` takes, and never while running.
     #[test]
     fn an_environment_is_stale_as_gc_takes_it() {
         assert!(!row("stopped", &[]).stale());

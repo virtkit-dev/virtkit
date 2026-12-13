@@ -3,8 +3,8 @@
 //! Remove (`vk delete`) use the confirmed state directory, so name reuse cannot redirect
 //! either action. Stop affects only that VM and succeeds if it is already down. Remove
 //! requires a stale environment whose listing confirms directory ownership. A missing identity
-//! or a run recipe prevents removal. Use `vk dev gc
-//! --all-stale` for environments that never booted. The runner controls CI jobs.
+//! or a run recipe prevents removal. Use `vk clean --stale` for environments that never
+//! booted. The runner controls CI jobs.
 //!
 //! Every action is a `POST` the UI's checks pass ([`super::check_post`]), done as the
 //! session's principal and recorded in the audit log before it runs and as it ends. One that

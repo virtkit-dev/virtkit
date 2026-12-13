@@ -757,7 +757,7 @@ Reset retains the environment identity, SSH keys, endpoint allocations and logs.
 External backings and ordinary host bind mounts are retained, as are the shared
 image/build caches. Use `vk gc` for unused shared caches and `vk dev storage reset`
 for intentional deletion of an individual external durable backing. Arbitrary data
-from removed mount declarations is not inferred; `vk dev gc` removes the whole
+from removed mount declarations is not inferred; `vk dev delete` removes the whole
 environment state when it is no longer needed.
 
 Builds and tasks clean up on Ctrl-C, SIGTERM or SIGQUIT. Previously cached steps remain
@@ -773,9 +773,7 @@ vk dev list --json
 vk dev list runner 'ad-*'           # match environment or service names and globs
 vk dev list --all 'app-wt*'         # match across workspaces (--name and --glob select environments)
 vk dev list --active                # running, starting or stopping (also --running, --stopped, --state=...)
-vk dev gc --all-stale
-vk dev gc ENVIRONMENT_NAME --yes
-vk dev gc
+vk clean --stale                    # host-wide: stopped, workspace gone or never booted
 vk dev delete                       # this environment: lists what goes, asks first
 vk dev rm ENVIRONMENT_NAME -y       # another of this workspace, without asking
 ```
@@ -793,12 +791,10 @@ status. A previously booted service reads `unknown` if the manager is unreachabl
 `stopped` if its environment is down. An environment without state reads `not built`.
 Its name is `-` in the table and `null` in JSON. An unreadable config or compose file,
 an invalid service name, or a missing primary service fails the listing
-(exit 2). `list --all` and `gc --all-stale` work from anywhere without a project config.
-`--all-stale` takes no name. `gc NAME`, like `stop NAME` and `reset NAME`, reads the config
-and rejects a VM outside this workspace (exit 2). `vk delete NAME` can remove a stopped
-recorded dev environment from any workspace, even if the workspace directory is gone. A
-bare `gc` takes only this workspace's environment, not its task leftovers; if that
-environment has no state, it reports nothing to remove. At first boot, an environment gets a stable name
+(exit 2). `list --all` works from anywhere without a project config. `delete NAME`, like
+`stop NAME` and `reset NAME`, reads the config and rejects a VM outside this workspace
+(exit 2). `vk delete NAME` can remove a stopped recorded dev environment from any
+workspace, even if the workspace directory is gone. At first boot, an environment gets a stable name
 from its workspace directory, with `-ENV` appended for environments other than `dev`.
 Collisions add `-2`, `-3`, and so on. Older environments use their directory names until
 a boot or `vk stop --tidy` claims a stable name. Use `vk rename` to change an environment's
@@ -806,20 +802,20 @@ name, then use it with `vk start`, `vk stop`, `vk delete` and other VM commands.
 environment's active and previously started compose services under `NAME/SERVICE`. The state
 directory's name also works, including any leading `.` or `-`
 (e.g. `app-3f9c0d1e2a4b5c6d`, shown as `dir_name` in `vk dev list --json`). A task's leftover
-state uses only its directory name, and records no workspace: `vk dev gc --all-stale`
+state uses only its directory name, and records no workspace: `vk clean --stale`
 removes it once stopped.
 For a stopped environment, `vk delete NAME` removes its directory whole, booted or not,
 unless the directory also holds a run recipe. If `NAME` identifies two different directories,
 use the other name of the environment you want. The `MEM` column
 shows what a running environment's VM holds on the host now over the size it
 booted with (`1.2G/8G`), the same figure `vk list` reports; a stopped
-environment reads `-`, and `mem_used_bytes` in `--json` is null for it. `gc`
-refuses running environments. `--all-stale` selects stopped state whose
-workspace is gone or which never recorded a boot, including leftovers from
-throwaway tasks. It does not mean every stopped development environment.
+environment reads `-`, and `mem_used_bytes` in `--json` is null for it.
+`vk clean --stale` selects, host-wide, stopped state whose workspace is gone or
+which never recorded a boot, including leftovers from throwaway tasks. It does not
+select every stopped development environment.
 
-Without `--yes`, GC asks on a terminal; without a terminal it only lists what
-would be removed. GC deletes state directories, including managed data inside
+Without `--yes`, `vk clean --stale` asks on a terminal; without a terminal it only
+lists what would be removed. It deletes state directories, including managed data inside
 them. It does not delete external disk backings merely because the environment
 referenced them. Reset durable external data explicitly before discarding its
 configuration if you no longer need it.
@@ -1184,6 +1180,5 @@ Use `vk dev COMMAND --help` for individual options.
 | `storage list`, `storage reset NAME` | Inspect storage or destroy a durable item's data. |
 | `reset [NAME]` | Remove local boot images or select `--storage` / `--all`; `--dry-run`, `--yes`. `NAME` selects a stopped environment in this workspace. Use `vk reset NAME` for a stopped dev environment with a valid identity and no run recipe in any workspace. |
 | `list`, `ls` | List this workspace's environments and secondary compose services. The default columns are NAME, STATUS, PID, MEM, ON_DISK and CREATED_BY, plus FLAGS when a row is flagged. Use `--columns` to select columns, `+workspace,+last_boot` to append them, or `all` to show every column. `--detail` shows a record per environment, or per service when its environment row is hidden, in the same format as `vk list --detail`. Use `--all` for host-wide state, `--wide` for full paths in WORKSPACE, `--no-sizes` to skip disk usage, or `--json` for JSON. |
-| `delete [NAME…]`, `rm`, `remove` | Delete the current environment or named environments and services in this workspace. Like `vk delete`, it previews the deletion and asks for confirmation. Use `-y` to confirm or `-n` to preview only. `-f` stops a running environment before deleting it and implies `-y`. Stop the environment before deleting an individual service. |
-| `gc [NAME…]` | Remove stopped state of this workspace's environments. With no names, remove this workspace's environment. `--all-stale` (host-wide, no names) and `--yes`. From any workspace, [`vk delete NAME`](../README.md#manage-vms) removes a stopped environment's directory if it is directly under the dev state base and contains no run recipe. |
+| `delete [NAME…]`, `rm`, `remove` | Delete the current environment or named environments and services in this workspace. Like `vk delete`, it previews the deletion and asks for confirmation. Use `-y` to confirm or `-n` to preview only. `-f` stops a running environment before deleting it and implies `-y`. Stop the environment before deleting an individual service. From any workspace, [`vk delete NAME`](../README.md#manage-vms) removes a stopped environment's directory if it is directly under the dev state base and contains no run recipe, and [`vk clean --stale`](../README.md#manage-vms) the stale ones host-wide. |
 | `schema` | Print the configuration JSON Schema. |

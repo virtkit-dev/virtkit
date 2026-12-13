@@ -2108,9 +2108,9 @@ esac"#,
         "{}",
         page.body
     );
-    // One that never booted is left to `vk dev gc --all-stale`, which removes it whole.
+    // One that never booted is left to `vk clean --stale`, which removes it whole.
     assert!(
-        page.body.contains("<code>vk dev gc --all-stale</code>"),
+        page.body.contains("<code>vk clean --stale</code>"),
         "{}",
         page.body
     );

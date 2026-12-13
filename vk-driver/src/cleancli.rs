@@ -19,7 +19,7 @@ pub fn clean(cfg: &Config, dry_run: bool, o: lifecycle::Opts) -> ExitCode {
     if !crate::dev::on_terminal() {
         eprintln!(
             "vk: clean asks what to remove and needs a terminal; without one, use `vk delete`, \
-             `vk reset`, `vk gc` or `vk dev gc --all-stale`"
+             `vk reset`, `vk gc` or `vk clean --stale --yes`"
         );
         return crate::exit_code(2);
     }

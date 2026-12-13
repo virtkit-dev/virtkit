@@ -858,10 +858,21 @@ enum Cmd {
     /// Answer with clauses, on one line or several: `1,3-5 d` deletes rows 1 and 3 to 5,
     /// `2 r` resets row 2's boot images, `c` collects the caches. An empty line reviews the
     /// selection, with what each part frees, and asks before removing anything; `q` quits.
-    /// Needs a terminal: scripts use `vk delete`, `vk reset`, `vk gc` and
-    /// `vk dev gc --all-stale`.
+    /// Needs a terminal, and exits 2 without one: scripts use `vk delete`, `vk reset`, `vk gc`
+    /// and `vk clean --stale --yes`.
+    ///
+    /// `--stale` skips the table: it selects the stopped dev environments on the host whose
+    /// workspace is gone or that never recorded a boot, previews what they hold and asks.
+    /// With neither `--yes` nor a terminal it removes nothing and exits 1, or 0 when nothing
+    /// is selected; `--dry-run` previews and exits 0.
     #[command(display_order = 4)]
     Clean {
+        /// Remove the stale dev environments: workspace gone, or no boot recorded
+        #[arg(long)]
+        stale: bool,
+        /// With --stale, remove without asking
+        #[arg(short = 'y', long, requires = "stale")]
+        yes: bool,
         /// Review the selection without removing anything
         #[arg(short = 'n', long)]
         dry_run: bool,
@@ -4500,7 +4511,15 @@ async fn cli_main(cli: Cli) -> ExitCode {
         drop(pass);
         return ExitCode::SUCCESS;
     }
-    if let Cmd::Clean { dry_run } = &cli.cmd {
+    if let Cmd::Clean {
+        stale,
+        yes,
+        dry_run,
+    } = &cli.cmd
+    {
+        if *stale {
+            return devcli::dev_gc(*yes, *dry_run, devcli::Gc::AllStale);
+        }
         return cleancli::clean(&cfg, *dry_run, opts(210));
     }
     // `run` is a standalone dev path: no JobCtx (no CUSTOM_ENV_* job context).
@@ -9355,6 +9374,27 @@ mod tests {
         );
     }
 
+    /// `--yes` answers only the `--stale` preview: the table always asks.
+    #[test]
+    fn clean_takes_yes_only_with_stale() {
+        let clean = |args: &[&str]| {
+            Cli::try_parse_from([&["vk", "clean"], args].concat()).map(|cli| match cli.cmd {
+                Cmd::Clean {
+                    stale,
+                    yes,
+                    dry_run,
+                } => (stale, yes, dry_run),
+                _ => panic!("not clean"),
+            })
+        };
+        assert_eq!(clean(&[]).unwrap(), (false, false, false));
+        assert_eq!(clean(&["-n"]).unwrap(), (false, false, true));
+        assert_eq!(clean(&["--stale"]).unwrap(), (true, false, false));
+        assert_eq!(clean(&["--stale", "-y", "-n"]).unwrap(), (true, true, true));
+        assert!(clean(&["--yes"]).is_err());
+        assert!(clean(&["-y", "-n"]).is_err());
+    }
+
     #[test]
     fn an_unnamed_run_is_named_after_what_it_boots() {
         let p = Path::new("/home/me/shop");
@@ -9630,7 +9670,7 @@ mod tests {
         assert_eq!(std::fs::read(up.join("root.ext4")).unwrap(), b"disk");
     }
 
-    /// A run that waited for a dir `vk dev gc` removed meanwhile does not boot in whatever
+    /// A run that waited for a dir `vk clean --stale` removed meanwhile does not boot in whatever
     /// is made at the path next, and a held lock never gets its dir made again.
     #[test]
     fn a_lock_on_a_replaced_dir_is_refused() {

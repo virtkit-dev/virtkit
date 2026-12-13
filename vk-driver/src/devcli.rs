@@ -415,8 +415,8 @@ enum DevAction {
     /// Stop the environment and everything published from it (`down` is the same)
     ///
     /// Powers off the guest, its compose services with it, and stops its publishers. The
-    /// next `vk dev start` or `up` reuses its storage, keys and identity. Use `vk dev gc` to
-    /// remove the state directory. Stopping an environment that is already down succeeds.
+    /// next `vk dev start` or `up` reuses its storage, keys and identity. Use `vk dev delete`
+    /// to remove the state directory. Stopping an environment that is already down succeeds.
     ///
     /// Stopping a sibling service leaves its environment up. The primary service name stops
     /// the whole environment. Use `vk stop NAME` for a VM outside this workspace, including
@@ -537,7 +537,8 @@ enum DevAction {
     /// on the host whose workspace is gone or that never recorded a boot. It takes no names.
     /// Running environments cannot be removed. Without `--yes`, preview the state and
     /// storage to remove, then ask on a terminal. Use `vk delete NAME` for a stopped VM
-    /// in another workspace.
+    /// in another workspace. `vk dev delete` and `vk clean --stale` replace it.
+    #[command(hide = true)]
     Gc {
         /// remove without asking
         #[arg(long)]
@@ -934,7 +935,7 @@ async fn dev_action(
         ..
     } = &action
     {
-        return dev_gc(*yes, Gc::AllStale);
+        return dev_gc(*yes, false, Gc::AllStale);
     }
     // A config that cannot be read or does not describe something virtkit can build is the
     // caller's to fix, like a usage error.
@@ -960,7 +961,7 @@ async fn dev_action(
                         "vk: note: use `vk delete {}` for stopped VMs; it preserves directories vk does not recognize as its own",
                         names.join(" ")
                     );
-                    dev_gc(yes, Gc::Dirs(&dirs))
+                    dev_gc(yes, false, Gc::Dirs(&dirs))
                 }
                 Err(code) => code,
             };
@@ -1435,7 +1436,9 @@ async fn dev_action(
         DevAction::Stop { timeout, .. } => stop_dir(&plan.state_dir, timeout),
         // Only a bare `gc` gets here; named runs are above and `--all-stale` returned before
         // the config. Selected by the plan's own state dir, which no other environment shares.
-        DevAction::Gc { yes, .. } => dev_gc(yes, Gc::Dirs(std::slice::from_ref(&plan.state_dir))),
+        DevAction::Gc { yes, .. } => {
+            dev_gc(yes, false, Gc::Dirs(std::slice::from_ref(&plan.state_dir)))
+        }
         DevAction::Init { .. } | DevAction::List { .. } | DevAction::Schema => {
             unreachable!("handled before the plan is resolved")
         }
@@ -1505,8 +1508,8 @@ enum Ready {
     Done(ExitCode),
 }
 
-/// What `vk dev gc` removes.
-enum Gc<'a> {
+/// What `vk dev gc` and `vk clean --stale` remove.
+pub(crate) enum Gc<'a> {
     /// every stale environment on the host
     AllStale,
     /// the environments on these state dirs, as this workspace's were resolved: by
@@ -1517,8 +1520,8 @@ enum Gc<'a> {
 /// Preview the selected environments and remove them after confirmation. A state dir with
 /// no state is skipped, so a bare `gc` of an environment never booted succeeds. Without a
 /// terminal or `--yes`, the command prints the preview without doing what it
-/// was asked, and exits 1.
-fn dev_gc(yes: bool, which: Gc<'_>) -> ExitCode {
+/// was asked, and exits 1. With `dry_run`, it prints the preview and succeeds.
+pub(crate) fn dev_gc(yes: bool, dry_run: bool, which: Gc<'_>) -> ExitCode {
     // Always measured: the preview's whole job is to show what is about to be destroyed.
     let selected = match crate::dev::list::state(true).and_then(|rows| match which {
         Gc::Dirs(dirs) => crate::dev::list::select_dirs(rows, dirs),
@@ -1529,6 +1532,10 @@ fn dev_gc(yes: bool, which: Gc<'_>) -> ExitCode {
     };
     if selected.is_empty() {
         return write_report("nothing to remove\n");
+    }
+    if dry_run {
+        let preview = crate::dev::list::preview(&selected);
+        return write_report(&format!("{preview}dry run: nothing was removed\n"));
     }
     if !yes {
         let preview = crate::dev::list::preview(&selected);
@@ -2818,7 +2825,7 @@ mod tests {
             idx.release(&moved).unwrap();
             idx.release(&other).unwrap();
             idx.claim_exact(&other, "app-ci").unwrap();
-            assert_eq!(dev_gc(true, Gc::Dirs(&dirs)), ExitCode::SUCCESS);
+            assert_eq!(dev_gc(true, false, Gc::Dirs(&dirs)), ExitCode::SUCCESS);
             assert!(!base.join("moved").exists());
             assert!(base.join("other").is_dir());
             // Named cleanup reads the workspace from the config, not the boot inputs it
@@ -3354,6 +3361,39 @@ mod tests {
                 sub.get_name()
             );
         }
+    }
+
+    /// `gc` and the `prune` spelling of `reset` still parse, but `vk dev --help` names neither.
+    #[test]
+    fn gc_and_prune_are_hidden() {
+        use clap::CommandFactory;
+
+        let cmd = <Harness as CommandFactory>::command();
+        let dev = cmd
+            .get_subcommands()
+            .find(|c| c.get_name() == "dev")
+            .expect("the dev subcommand");
+        let shown = |name: &str| {
+            dev.get_subcommands()
+                .find(|c| c.get_name() == name)
+                .is_some_and(|c| !c.is_hide_set())
+        };
+        assert!(shown("reset") && shown("delete"));
+        assert!(!shown("gc"));
+        let reset = dev.find_subcommand("reset").expect("reset");
+        assert!(reset.get_visible_aliases().next().is_none());
+        assert!(reset.get_all_aliases().any(|a| a == "prune"));
+        assert!(matches!(
+            parse(&["vk", "dev", "gc", "--all-stale"]).action,
+            DevAction::Gc {
+                all_stale: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["vk", "dev", "prune", "--storage"]).action,
+            DevAction::Reset { name: None, .. }
+        ));
     }
 
     #[test]

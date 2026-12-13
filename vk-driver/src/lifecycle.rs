@@ -1313,7 +1313,7 @@ fn remove(p: &Planned, lock: Option<&LockFile>) -> Result<String> {
     match p.removal {
         Removal::DevDir | Removal::RunDir => {
             crate::publish::stop_all_quietly(&t.dir, Duration::from_secs(5));
-            // Its names go under the index lock, held across the removal as `vk dev gc`
+            // Its names go under the index lock, held across the removal as `vk clean --stale`
             // holds it, so a run that makes the dir again meanwhile keeps the name it claims.
             let _names = idx.lock()?;
             let freed = removable_bytes_at(&t.dir);

@@ -1734,7 +1734,7 @@ fn lock_state_dir_within(
         }
         return Err(err).with_context(|| format!("locking {}", dir.display()));
     }
-    // Locked while waiting is a dir that may since have been removed (by `vk dev gc`) and
+    // Locked while waiting is a dir that may since have been removed (by `vk clean --stale`) and
     // made again: its lock says nothing about the dir now at the path.
     same_dir(&f, dir)?;
     Ok(StateDirLock { dir: f, holding })

@@ -10,10 +10,15 @@ All notable changes to virtkit will be documented in this file.
   boot images, when each was last used and whether its workspace is gone, plus the caches
   nothing uses. Pick stopped VMs to delete or reset and whether to collect the caches,
   review the total, and confirm.
+- **`vk clean --stale` removes stale dev environments host-wide**: those whose workspace is
+  gone or that never recorded a boot. It previews and asks; `--yes` skips the question
+  and `--dry-run` only previews. It replaces `vk dev gc --all-stale`, which still works.
 
 ### Changed
 
 - **`vk dev prune` is now `vk dev reset`**, matching `vk reset`. `prune` still works.
+- **`vk dev gc` is no longer listed in `vk dev --help`** but still works: use
+  `vk dev delete` for this workspace's environments and `vk clean --stale` for stale ones.
 
 ### Fixed
 

@@ -465,7 +465,7 @@ pub fn task_args(
     // A VM of its own needs a state directory of its own: the environment's may hold a live
     // run (an ephemeral task while the dev environment is up), and a throwaway must leave
     // nothing behind. A sibling of the environment's directory, so `vk dev list --all` shows one
-    // that leaked as `ephemeral` and `vk dev gc --all-stale` removes it.
+    // that leaked as `ephemeral` and `vk clean --stale` removes it.
     args.state_dir = Some(match state_dir {
         Some(dir) => dir.to_path_buf(),
         None => task_state_dir(plan, task)?,
@@ -3920,7 +3920,7 @@ mod tests {
                 0o700
             );
             // A sibling of the environment's, so `vk dev list --all` shows one that leaked and
-            // `vk dev gc --all-stale` removes it.
+            // `vk clean --stale` removes it.
             assert_eq!(dir.parent(), plan.state_dir.parent());
             let name = dir.file_name().unwrap().to_string_lossy().to_string();
             assert!(

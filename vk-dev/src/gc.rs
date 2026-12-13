@@ -356,7 +356,7 @@ fn dev_images(cfg: &Config, req: &Request, base: &Path, sum: &mut Summary) {
     }
     if stale > 0 {
         sum.keep(format!(
-            "dev environments: {stale} whose workspace is gone — `vk dev gc --all-stale` \
+            "dev environments: {stale} whose workspace is gone — `vk clean --stale` \
              removes them, persistent storage included"
         ));
     }
