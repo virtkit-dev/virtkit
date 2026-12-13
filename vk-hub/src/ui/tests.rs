@@ -18712,9 +18712,20 @@ async fn the_media_catalog_is_shown_to_all_and_added_from_by_operators() {
             .contains("<p id=\"catalog-run\" hx-swap-oob=\"true\"></p>"),
         "{seen:?}"
     );
+    // Catalog updates include the media list for both operators and viewers.
+    assert!(
+        seen.last()
+            .unwrap()
+            .contains("<section id=\"media-list\" hx-swap-oob=\"true\">"),
+        "{seen:?}"
+    );
     let mut events = Events::open(addr, "/events/media-catalog", &viewer).await;
     let seen = events_until(&mut events, "virtio-win-0.1.208.iso").await;
     assert!(!seen.last().unwrap().contains("catalog-run"), "{seen:?}");
+    assert!(
+        seen.last().unwrap().contains("id=\"media-list\""),
+        "{seen:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

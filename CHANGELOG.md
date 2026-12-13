@@ -4,6 +4,10 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **ISOs added from the catalog appear in the Media page's list** without a reload.
+
 ## [0.132.0] - 2026-12-12
 
 ### Added

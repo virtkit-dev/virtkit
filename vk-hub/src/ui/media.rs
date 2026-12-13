@@ -122,14 +122,32 @@ pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
     let mut h = Html::new();
     h.raw("<h1>Install media</h1><p class=\"sub\">Windows installation and driver media ")
         .raw("for Windows builds. Jobs placed by the hub use those approved fleet-wide, on ")
-        .raw("nodes that do not set their own list.</p><section>");
+        .raw("nodes that do not set their own list.</p>");
+    media_list(&mut h, &media, today, false);
+    catalog_section(&mut h, auth, &catalog, &controls, choices.as_ref());
+    if let Some((able, named)) = &choices {
+        upload_form(&mut h, auth, able, named.as_deref());
+    }
+    Ok(super::page(super::fleet::layout("Media", PATH, auth, &h)))
+}
+
+/// The ID of the media list, which catalog updates replace out of band.
+const MEDIA_LIST: &str = "media-list";
+
+/// Render the media table. With `oob`, mark the section for an out-of-band swap.
+fn media_list(h: &mut Html, media: &[Medium], today: i64, oob: bool) {
+    h.raw("<section id=\"").raw(MEDIA_LIST).raw("\"");
+    if oob {
+        h.raw(" hx-swap-oob=\"true\"");
+    }
+    h.raw(">");
     if media.is_empty() {
         h.raw("<p class=\"empty\">none yet.</p>");
     } else {
         h.raw("<table class=\"grid\"><thead><tr><th>name</th><th>kind</th><th>installs</th>")
             .raw("<th>licence</th><th>renew by</th><th>jobs</th><th>registries</th>")
             .raw("<th>size</th><th>uploaded</th></tr></thead><tbody>");
-        for m in &media {
+        for m in media {
             let i = &m.row.info;
             h.raw("<tr><td><a href=\"")
                 .text(detail_path(&m.sha256))
@@ -146,9 +164,9 @@ pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
                 .raw("</td><td>")
                 .text(i.license.label())
                 .raw("</td><td>");
-            renew_by(&mut h, i, today);
+            renew_by(h, i, today);
             h.raw("</td><td>");
-            approval(&mut h, m.approved);
+            approval(h, m.approved);
             let mut registries: Vec<&str> = Vec::new();
             for l in &m.row.locations {
                 if !registries.contains(&l.registry.as_str()) {
@@ -169,11 +187,6 @@ pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
         h.raw("</tbody></table>");
     }
     h.raw("</section>");
-    catalog_section(&mut h, auth, &catalog, &controls, choices.as_ref());
-    if let Some((able, named)) = &choices {
-        upload_form(&mut h, auth, able, named.as_deref());
-    }
-    Ok(super::page(super::fleet::layout("Media", PATH, auth, &h)))
 }
 
 /// Show the live catalog. Operators also get registry choices, forms and run controls.
@@ -215,8 +228,8 @@ fn catalog_section(
     h.raw("</section>");
 }
 
-/// Render the Media page's catalog for `/events/media-catalog`. With `steer`, include
-/// the run controls out of band.
+/// Render the catalog for `/events/media-catalog`. Send the media list and, with
+/// `steer`, the run controls out of band.
 pub(super) fn live_render(
     hub: &std::sync::Arc<crate::server::Hub>,
     steer: bool,
@@ -227,6 +240,7 @@ pub(super) fn live_render(
         if steer {
             run_controls(&mut h, &controls, true);
         }
+        media_list(&mut h, &hub.db.media()?, today(), true);
         Ok(h.into_string())
     })
 }
