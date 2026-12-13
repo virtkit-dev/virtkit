@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`vk dev gc --all-stale` no longer removes an environment whose workspace it cannot
+  look up**, such as one on a share that refuses access. Only a workspace confirmed missing
+  makes an environment stale.
+
 ## [0.132.2] - 2026-12-13
 
 ### Changed

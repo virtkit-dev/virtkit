@@ -571,7 +571,7 @@ fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> R
     // not make its environments stale and let `gc --all-stale --yes` destroy their storage.
     if with_flags
         && let Some(w) = &workspace
-        && !w.exists()
+        && gone(w)
         && w.parent().is_some_and(Path::exists)
     {
         flags.push(Flag::WorkspaceMissing);
@@ -622,6 +622,13 @@ fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> R
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         services: Vec::new(),
     }
+}
+
+/// Whether a lookup of `path` fails with `NotFound`. Any other failure, such as a share that
+/// refuses access, counts as present, as does a dangling symlink: only a confirmed absence
+/// makes a workspace gone.
+pub fn gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The state directory's top-level entries, minus the ones a running VM owns rather than the
@@ -1744,6 +1751,29 @@ mod tests {
         assert_eq!(by("gone-aaaa").size_bytes, None);
         let json = serde_json::to_string(by("gone-aaaa")).unwrap();
         assert!(!json.contains("size_bytes"), "{json}");
+    }
+
+    #[test]
+    fn a_workspace_that_cannot_be_looked_up_is_not_stale() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root looks through any mode
+        }
+        let tmp = scratch("eacces");
+        let base = tmp.0.join("state");
+        std::fs::create_dir_all(&base).unwrap();
+        let share = tmp.0.join("share");
+        std::fs::create_dir_all(share.join("repo")).unwrap();
+        booted(&base, "denied-aaaa", &share.join("repo"), "vk 0.62.0 (abc)");
+        let mode = |m| std::fs::set_permissions(&share, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        let rows = scan(&base, &[], false);
+        mode(0o755).unwrap();
+        let rows = rows.unwrap();
+        // The lookup fails with EACCES, not ENOENT: the checkout may well be there.
+        assert_eq!(rows[0].flags, []);
+        assert!(!rows[0].stale());
     }
 
     #[test]
