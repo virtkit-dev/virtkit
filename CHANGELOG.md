@@ -24,6 +24,9 @@ All notable changes to virtkit will be documented in this file.
   directory.
 - **`vk dev gc` no longer removes an environment deleted and recreated after it was
   listed.** It removes only the directories it listed.
+- **`vk dev delete` no longer deletes an environment made again in the same place while it
+  asked.** It deletes only the directory it resolved, and refuses one made or replaced
+  since, or one it could not inspect.
 - **`vk dev gc --all-stale` no longer removes a stale environment's directory that also
   holds a run's state.** Like `vk delete`, it leaves such a directory in place.
 - **`vk dev gc --all-stale` no longer removes an environment whose workspace it cannot

@@ -1007,11 +1007,7 @@ async fn dev_action(
         } => match delete_refs(&plan, &targets, &globals) {
             Ok((refs, dirs)) => crate::lifecycle::delete_within(
                 &refs,
-                Some(
-                    &(dirs.into_iter())
-                        .map(|dir| crate::lifecycle::Picked { dir, id: None })
-                        .collect::<Vec<_>>(),
-                ),
+                Some(&dirs),
                 force,
                 yes,
                 dry_run,
@@ -1915,18 +1911,21 @@ impl Verb {
 
 /// What `vk dev delete` hands `vk delete`: each target as the VM name `vk list` gives it
 /// (`ENV/SERVICE` for a compose service), or this environment's own when none is named; and
-/// the state dirs those names were resolved to here, the only ones `vk delete` may then act
-/// on, so a name another VM claims meanwhile is refused rather than followed.
+/// the state dirs those names were resolved to here, with their identity at that point, the
+/// only ones `vk delete` may then act on, so a name another VM claims meanwhile, or a dir made
+/// or replaced at the path, is refused rather than followed.
 fn delete_refs(
     plan: &plan::Plan,
     targets: &Targets,
     g: &Globals<'_>,
-) -> Result<(Vec<std::ffi::OsString>, Vec<PathBuf>), ExitCode> {
+) -> Result<(Vec<std::ffi::OsString>, Vec<crate::lifecycle::Picked>), ExitCode> {
     use crate::dev::targets::Pick;
+    use crate::lifecycle::Picked;
     if targets.is_empty() {
         // The derived ASCII basename identifies the environment even without an indexed name.
         let name = plan.state_dir.file_name().unwrap_or_default();
-        return Ok((vec![name.to_os_string()], vec![plan.state_dir.clone()]));
+        let dir = Picked::now(plan.state_dir.clone()).map_err(|e| fail(&e.into(), 1))?;
+        return Ok((vec![name.to_os_string()], vec![dir]));
     }
     // Stop requires existing environment state before it resolves a declared service.
     let (_, picks) = picks(Verb::Stop, targets, plan, g).map_err(|e| {
@@ -1935,13 +1934,17 @@ fn delete_refs(
             None => fail(&e, 2),
         }
     })?;
-    Ok(picks
+    let now = |dir| Picked::now(dir).map_err(|e| fail(&e.into(), 1));
+    let picked = picks
         .into_iter()
         .map(|pick| match pick {
-            Pick::Env(env) => (env.name.into(), env.dir),
-            Pick::Service(env, service) => (format!("{}/{service}", env.name).into(), env.dir),
+            Pick::Env(env) => Ok((env.name.into(), now(env.dir)?)),
+            Pick::Service(env, service) => {
+                Ok((format!("{}/{service}", env.name).into(), now(env.dir)?))
+            }
         })
-        .unzip())
+        .collect::<Result<Vec<(std::ffi::OsString, Picked)>, ExitCode>>()?;
+    Ok(picked.into_iter().unzip())
 }
 
 /// `vk dev up | start | stop | restart NAME…`: act on each named service or environment in
@@ -3155,8 +3158,11 @@ mod tests {
             host_config: None,
         };
         let own = plan.state_dir.file_name().unwrap().to_os_string();
+        let dirs = |(refs, picked): (Vec<std::ffi::OsString>, Vec<crate::lifecycle::Picked>)| {
+            (refs, picked.into_iter().map(|p| p.dir).collect::<Vec<_>>())
+        };
         assert_eq!(
-            delete_refs(&plan, &Targets::default(), &g).unwrap(),
+            dirs(delete_refs(&plan, &Targets::default(), &g).unwrap()),
             (vec![own.clone()], vec![plan.state_dir.clone()])
         );
         // A recorded environment can resolve its declared services.
@@ -3184,8 +3190,11 @@ mod tests {
         };
         let mut want = own.clone();
         want.push("/db");
+        let (_, picked) = delete_refs(&plan, &services, &g).unwrap();
+        // Picked with the identity the dir has now, so one made again there later is refused.
+        assert!(picked[0].id.is_some());
         assert_eq!(
-            delete_refs(&plan, &services, &g).unwrap(),
+            dirs(delete_refs(&plan, &services, &g).unwrap()),
             (vec![want], vec![plan.state_dir.clone()])
         );
 

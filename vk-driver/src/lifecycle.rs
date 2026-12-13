@@ -1397,11 +1397,25 @@ pub fn delete(refs: &[OsString], force: bool, yes: bool, dry_run: bool, o: Opts)
 }
 
 /// The state dir a caller resolved a REF to, and the `(dev, inode)` that dir had when the
-/// caller read it, if it kept that: a dir made at the same path since is refused.
+/// caller read it, `None` when it was not there: a dir made or replaced at the path since is
+/// refused.
 #[derive(Debug, Clone)]
 pub struct Picked {
     pub dir: PathBuf,
     pub id: Option<(u64, u64)>,
+}
+
+impl Picked {
+    /// `dir` as it is now: with its identity, or none when it is not there. An identity that
+    /// cannot be read is an error: no later check could tell the dir apart from another.
+    pub fn now(dir: PathBuf) -> std::io::Result<Picked> {
+        let id = match std::fs::symlink_metadata(&dir) {
+            Ok(m) => Some((m.dev(), m.ino())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Picked { dir, id })
+    }
 }
 
 /// [`delete`], with `refs[i]` to resolve to the state dir `within[i]`, when given: a caller
@@ -1432,6 +1446,11 @@ pub fn delete_within(
                 w.dir.display()
             ),
             // The dir is held open from here on: [`hold`] checks the path still leads to it.
+            Some(Picked { id: None, .. }) if p.dir.is_some() => bail!(
+                "{} was made since {} was picked — run the command again",
+                p.t.dir.display(),
+                p.t.name
+            ),
             Some(Picked { id: Some(id), .. }) if p.dir_id() != Some(*id) => bail!(
                 "{} is not the directory it was when {} was picked — run the command again",
                 p.t.dir.display(),
@@ -2279,13 +2298,10 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    /// Picked by path alone, with no identity kept.
+    /// Picked as they are now.
     fn by_path(dirs: &[&PathBuf]) -> Vec<Picked> {
         dirs.iter()
-            .map(|d| Picked {
-                dir: d.to_path_buf(),
-                id: None,
-            })
+            .map(|d| Picked::now(d.to_path_buf()).unwrap())
             .collect()
     }
 
@@ -2340,11 +2356,9 @@ mod tests {
     fn a_dir_replaced_since_it_was_picked_is_not_deleted() {
         let homes = crate::testutil::Homes::new("rm-replaced");
         let dir = stopped_run(&homes, "app", &[]);
-        let m = std::fs::metadata(&dir).unwrap();
-        let picked = [Picked {
-            dir: dir.clone(),
-            id: Some((m.dev(), m.ino())),
-        }];
+        let picked = [Picked::now(dir.clone()).unwrap()];
+        assert!(picked[0].id.is_some());
+        assert!(Picked::now(dir.join("absent")).unwrap().id.is_none());
         // Deleted and made again at the same path before the answer came.
         let moved = dir.with_extension("old");
         std::fs::rename(&dir, &moved).unwrap();
@@ -2363,6 +2377,23 @@ mod tests {
             ExitCode::SUCCESS
         );
         assert!(!dir.exists());
+    }
+
+    /// A dir that was not there when it was picked, and is now, is another VM's: it stays.
+    #[test]
+    fn a_dir_made_since_it_was_picked_is_not_deleted() {
+        let homes = crate::testutil::Homes::new("rm-made");
+        let dir = stopped_run(&homes, "app", &[]);
+        let moved = dir.with_extension("old");
+        std::fs::rename(&dir, &moved).unwrap();
+        let picked = [Picked::now(dir.clone()).unwrap()];
+        assert!(picked[0].id.is_none());
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(
+            delete_within(&[os("app")], Some(&picked), false, true, false, O),
+            ExitCode::from(1)
+        );
+        assert!(dir.exists());
     }
 
     /// Outside vk's bases, a service's state goes only while nothing runs below it: a run on
