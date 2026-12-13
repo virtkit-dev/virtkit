@@ -1,7 +1,8 @@
 //! Delegations: what a pipeline hands the pipelines it triggers, which no token ties to it.
 //!
 //! A job creates one for its own pipeline, the parent: a path of the parent's space to
-//! write, publication directories within the job's own directory grants, and an expiry. Its
+//! write, publication directories within the job's own directory grants, exports of the
+//! parent to read, and an expiry. Its
 //! handle goes to the child pipelines as a variable. A job of another pipeline presenting it
 //! must have a token matching the parent's instance, project, ref kind, ref and commit.
 //! Writes through the delegation use the parent's ownership and order. Writes to its
@@ -23,6 +24,7 @@ use vk_hub_proto::token::{CiClaims, DirGrant};
 
 use super::batch::SPACE_TTL;
 use super::dirs::{DIR_LOCKS, Directory, names};
+use super::exports::MAX_EXPORT_TTL;
 use super::objects::{DirOwner, MAX_DEPTH, Retention};
 use super::{Artifacts, WriteRefused, durable};
 
@@ -38,6 +40,9 @@ pub const MAX_PER_PIPELINE: usize = 64;
 /// The most publication directories one delegation names.
 pub const MAX_PUBLISH: usize = 16;
 
+/// The most exports one delegation reads.
+pub const MAX_READ: usize = 16;
+
 /// Where the delegations are kept, under the store's root.
 const DIR: &str = "delegations";
 
@@ -52,7 +57,11 @@ pub struct Ask {
     /// Publication directories, `<root>:<top>/<path>`, each within the job's own grants.
     #[serde(default)]
     pub publish: Vec<String>,
-    /// How long it lasts, in seconds: as long as the space when not given, never longer.
+    /// Exports of the pipeline to read, each `export:<id>`.
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Lifetime in seconds. Defaults to and cannot exceed the remaining lifetime
+    /// of the space, or of the last export to expire for a read-only delegation.
     #[serde(default)]
     pub ttl: Option<u64>,
 }
@@ -82,6 +91,9 @@ pub struct Delegation {
     /// The publication directories it writes, as asked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publish: Vec<String>,
+    /// The exports of the parent it reads, by ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
     /// The job that created it.
     pub job_id: u64,
     pub created: u64,
@@ -124,6 +136,21 @@ impl Delegation {
                 Some((names(path).ok()?, path.ends_with('/')))
             })
             .collect()
+    }
+
+    /// Whether it reads the parent's export `id`.
+    pub fn reads(&self, id: &str) -> bool {
+        self.read.iter().any(|r| r == id)
+    }
+
+    /// Whether a batch presenting it on `dir` writes as the parent: in the parent's space,
+    /// and in a publication root it names a path of. Elsewhere the job writes as itself,
+    /// through its own grants, and the delegation lends it only what it reads.
+    pub fn writes(&self, dir: &Directory) -> bool {
+        match dir {
+            Directory::Publish { root, .. } => !self.publish_paths(root).is_empty(),
+            Directory::Space { .. } | Directory::Export { .. } => true,
+        }
     }
 
     /// What names it in a log: the start of its handle's sha256, and the job that created it.
@@ -426,7 +453,8 @@ impl Artifacts {
 
     /// Create a delegation of the pipeline of job `ci`, whose directory grants are `grants`,
     /// allowing what `ask` names. It expires when asked, and no later than the pipeline's
-    /// space does, as it stands: [`SPACE_TTL`] from now for one not written yet.
+    /// space does ([`SPACE_TTL`] from now if unwritten). For read-only delegations,
+    /// the last export's expiry sets the limit instead.
     pub fn delegate(
         &self,
         ci: &CiClaims,
@@ -451,8 +479,21 @@ impl Artifacts {
                 "a delegation is a job's of a confirmed branch or tag, at a known commit".into(),
             )));
         };
-        if ask.write.is_none() && ask.publish.is_empty() {
-            return invalid("a delegation allows a write path or publication directories".into());
+        if ask.write.is_none() && ask.publish.is_empty() && ask.read.is_empty() {
+            return invalid(
+                "a delegation allows a write path, publication directories or exports to read"
+                    .into(),
+            );
+        }
+        if ask.read.len() > MAX_READ {
+            return invalid(format!("at most {MAX_READ} exports to read"));
+        }
+        let mut read = Vec::with_capacity(ask.read.len());
+        for export in &ask.read {
+            match export.strip_prefix("export:") {
+                Some(id) if super::exports::valid_id(id) => read.push(id.to_string()),
+                _ => return invalid(format!("read {export:?}: expected export:<id>")),
+            }
         }
         if let Some(path) = &ask.write {
             match names(path) {
@@ -537,9 +578,32 @@ impl Artifacts {
             },
             None => now.saturating_add(SPACE_TTL),
         };
+        // The exports it reads, each a live one of the pipeline.
+        let mut exports_end = 0;
+        for id in &read {
+            let export = Directory::Export {
+                gitlab: parent.gitlab.clone(),
+                project_id: parent.project_id,
+                pipeline: parent.pipeline,
+                id: id.clone(),
+            };
+            match self.export(&export)? {
+                Some(e) => exports_end = exports_end.max(e.expires),
+                None => {
+                    return Ok(Err(Refused::Denied(format!(
+                        "read export:{id}: no live export of the pipeline"
+                    ))));
+                }
+            }
+        }
+        // Read-only delegations need no space, so the last export sets their limit.
+        let ends = match ask.write.is_none() && ask.publish.is_empty() {
+            true => exports_end,
+            false => space_ends,
+        };
         let expires = match ask.ttl {
-            Some(ttl) => now.saturating_add(ttl).min(space_ends),
-            None => space_ends,
+            Some(ttl) => now.saturating_add(ttl).min(ends),
+            None => ends,
         };
         let mut rows = self.delegations_to_change(&parent)?;
         rows.retain(|d| d.expires() > now);
@@ -556,6 +620,7 @@ impl Artifacts {
             sha: sha.to_string(),
             write: ask.write.clone(),
             publish: ask.publish.clone(),
+            read,
             job_id: ci.job_id,
             created: now,
             expires,
@@ -708,8 +773,8 @@ impl Artifacts {
     }
 
     /// Drop the delegations in `file` expired at `now`, under its lock; and the file itself
-    /// if it does not read and was last written [`SPACE_TTL`] ago, longer than any delegation
-    /// lasts. How many delegations went.
+    /// if unreadable and older than both [`MAX_EXPORT_TTL`] and [`SPACE_TTL`], so every
+    /// delegation has expired. Return the number of delegations dropped.
     fn sweep_file(&self, file: &Path, now: u64) -> Result<usize> {
         let _lock = self.lock_delegations(file)?;
         let read = match std::fs::read(file) {
@@ -721,7 +786,7 @@ impl Artifacts {
             Ok(rows) => rows,
             Err(e) => {
                 let written = super::files::mtime(&std::fs::metadata(file)?);
-                if written.saturating_add(SPACE_TTL) >= now {
+                if written.saturating_add(MAX_EXPORT_TTL.max(SPACE_TTL)) >= now {
                     return Err(e.context("not readable"));
                 }
                 eprintln!(
@@ -854,6 +919,7 @@ mod tests {
         Ask {
             write: write.map(str::to_string),
             publish: publish.iter().map(|p| p.to_string()).collect(),
+            read: Vec::new(),
             ttl,
         }
     }
@@ -1146,9 +1212,12 @@ mod tests {
                 .is_err()
         );
         let written = vk_peer::now_secs();
-        assert!(a.sweep_delegations(written + SPACE_TTL - 60).is_err());
+        assert!(a.sweep_delegations(written + MAX_EXPORT_TTL - 60).is_err());
         assert!(file.exists());
-        assert_eq!(a.sweep_delegations(written + SPACE_TTL + 60).unwrap(), 0);
+        assert_eq!(
+            a.sweep_delegations(written + MAX_EXPORT_TTL + 60).unwrap(),
+            0
+        );
         assert!(!file.exists());
         make();
         std::fs::write(&file, b"not json").unwrap();

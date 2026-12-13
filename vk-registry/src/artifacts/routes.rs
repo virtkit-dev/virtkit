@@ -519,6 +519,7 @@ async fn batch(
             delegation: Some(d),
             ..
         } = &who
+            && d.writes(&dir)
         {
             eprintln!(
                 "vk-registry: artifacts: job {} of pipeline {} (project {}) writes {rest} as \
@@ -630,9 +631,9 @@ const EXPORT: &str = "export";
 
 /// The directory `rest` (`space/<path>`, `delegated/<path>`, `export:<id>/<path>` or
 /// `<root>:<top>/<path>`) names, and the path within it: the job `ci`'s own space for the
-/// first, the space of `delegation`'s parent for the second, an export of the job's pipeline
-/// for the third. A space or an export is nothing without a job, nor the parent's space
-/// without a delegation.
+/// first, the space of `delegation`'s parent for the second, for the third an export of the
+/// job's pipeline, or of `delegation`'s parent where it reads that one. A space or an export
+/// is nothing without a job, nor the parent's space without a delegation.
 fn target_of(
     ci: Option<&CiClaims>,
     delegation: Option<&Delegation>,
@@ -660,11 +661,22 @@ fn target_of(
     let wanted = names(path).ok()?;
     let (top, inner) = wanted.split_first()?;
     if root == EXPORT {
-        let ci = ci?;
+        // The parent's, where the delegation reads it; else the job's own pipeline's.
+        let of = match delegation.filter(|d| d.reads(top)) {
+            Some(d) => d.parent(),
+            None => {
+                let ci = ci?;
+                super::objects::DirOwner {
+                    gitlab: ci.gitlab.clone(),
+                    project_id: ci.project_id,
+                    pipeline: ci.pipeline,
+                }
+            }
+        };
         let dir = Directory::Export {
-            gitlab: ci.gitlab.clone(),
-            project_id: ci.project_id,
-            pipeline: ci.pipeline,
+            gitlab: of.gitlab,
+            project_id: of.project_id,
+            pipeline: of.pipeline,
             id: top.clone(),
         };
         return Some((dir, inner.join("/")));
@@ -829,7 +841,7 @@ fn delegation_refused(r: delegations::Refused) -> Response<Body> {
     }
 }
 
-/// `POST /artifacts/delegations` `{"write", "publish", "ttl"}` → 201 `{"delegation",
+/// `POST /artifacts/delegations` `{"write", "publish", "read", "ttl"}` → 201 `{"delegation",
 /// "expires"}`: a delegation of job `ci`'s pipeline, within its grants `dirs`. With `revoke`,
 /// `POST /artifacts/delegations/revoke` `{"delegation"}` or `{"all": true}` → `{"revoked"}`,
 /// how many, instead.
@@ -886,7 +898,7 @@ async fn delegations_route(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
             "expected {\"write\": \"<path>\", \"publish\": [\"<root>:<top>/<path>\", …], \
-             \"ttl\": <seconds>}, each optional",
+             \"read\": [\"export:<id>\", …], \"ttl\": <seconds>}, each optional",
         ));
     };
     let done = blocking(&artifacts, "creating a delegation", move |a| {
@@ -894,12 +906,13 @@ async fn delegations_route(
         if let Ok(created) = &done {
             eprintln!(
                 "vk-registry: artifacts: job {} of pipeline {} (project {}) delegated write \
-                 {:?} and publish {:?} until {}",
+                 {:?}, publish {:?} and read {:?} until {}",
                 ci.job_id,
                 ci.pipeline,
                 ci.project_id,
                 ask.write.as_deref().unwrap_or_default(),
                 ask.publish,
+                ask.read,
                 created.expires
             );
         }
@@ -1050,7 +1063,7 @@ fn well_formed(rest: &str) -> bool {
 
 /// The directory `rest` (`space/<path>`, `delegated/<path>`, `export:<id>/<path>` or
 /// `<root>:<top>/<path>`) is in, and the path within it, if the job may read it: its own
-/// pipeline's space or exports; the path of its
+/// pipeline's space or exports; an export of its parent `delegation` reads; the path of its
 /// parent's space `delegation` writes; or a publication path one of its own grants covers, or,
 /// presenting `delegation`, one a grant held for delegations covers within the directories the
 /// delegation names.

@@ -1201,9 +1201,10 @@ read-only registry refuses their writes as it refuses the image store's.
 | `POST /artifacts/revoke` | `{"sha256"}` → `{"sha256", "generation", "blocked", "new"}`: a maintenance key revokes a file, below |
 | `POST /artifacts/exports` | `{"path", "ttl"}` → 201 `{"export", "tree", "expires"}`: seal a directory of the job's pipeline's space, below |
 | `GET`/`HEAD /artifacts/dir/export:<id>/<path>` | an export of the job's pipeline |
-| `POST /artifacts/delegations` | `{"write", "publish", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
+| `POST /artifacts/delegations` | `{"write", "publish", "read", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
 | `POST /artifacts/delegations/revoke` | `{"delegation"}` or `{"all": true}` → `{"revoked": <count>}` |
 | `GET`/`HEAD`/`POST /artifacts/dir/delegated/<path>` | with `x-vk-delegation`, the delegated path of the parent pipeline's space |
+| `GET`/`HEAD /artifacts/dir/export:<id>/<path>` | with `x-vk-delegation`, an export of the parent pipeline the delegation reads |
 
 Probe and file lists hold at most 262,144 chunks, in a body of at most 24 MiB, and a batch
 body is at most 16 MiB whatever its operation count; past either, 413.
@@ -1274,8 +1275,10 @@ A source is `file:<digest>`, a file with a current completion in the job's pipel
 complete), every chunk of
 which is still staged (else 409 `{"missing": [...]}`), or `space:<path>`, read from one
 reading of the job's space, a subtree only if none of its links leads out of it, or
-`export:<id>/<path>`, a file or subtree of a live [export](#exports) of the job's pipeline
-(else 409), each export read once. A file that
+`export:<id>/<path>`, a file or subtree of a live [export](#exports) of the job's pipeline,
+or of its parent's that a delegation presented with the batch reads (else 409), each export
+read once, or `delegated:<path>`, what such a delegation reaches in its parent's space
+(below). A file that
 is revoked, or holds a chunk a revocation blocked, is 409. Operations
 never follow links in their paths; missing directories are created. `If-Match: "<record>"`
 accepts one digest from `x-vk-record`, quoted or bare (otherwise 400). A mismatch returns
@@ -1337,8 +1340,13 @@ the calling job's pipeline:
 - `write`: a path of the pipeline's space, with a trailing `/` a directory and all below it;
 - `publish`: up to 16 publication directories or entries, `<root>:<top>/<path>`, each within
   one of the job's directory grants, held for delegations or not;
+- `read` accepts up to 16 entries of the form `export:<id>`. The registry returns 400
+  for too many entries or a malformed entry, and 403 for an ID that names no live
+  export of this pipeline.
 - `ttl`: seconds. It expires then, and no later than the space does as it stands (7 days from
-  now for a space not written yet).
+  now for an unwritten space). A delegation without `write` or `publish` needs no space.
+  It expires with the last export unless `ttl` sets an earlier deadline. By default,
+  a child on day 8 can still read a protected parent's 30-day export.
 
 `write` cannot contain a `*` component, which matches any name in a grant. The job token
 must confirm the ref kind and commit. The registry returns the secret handle (`vkd_…`)
@@ -1358,7 +1366,8 @@ leaves the file for the next gc.
 An unrecognized row, for example from a later release, grants nothing. It counts against
 the limit until expiry or revocation, individually or with all other rows. A file
 that cannot be read or does not parse serves no handle of its pipeline and takes no new
-delegation; a revocation of all removes it, and gc does 7 days after it was last written.
+delegation. Revoking all delegations removes the file. GC removes it only when more
+than 30 days have passed since its last write, so all delegations have expired.
 
 A job presents the handle in `x-vk-delegation` on `/artifacts/` requests other than
 creation and revocation. A malformed handle returns 400. A well-formed handle returns
@@ -1377,11 +1386,17 @@ directly. Accepting their own delegation would let them use grants reserved for 
   files and listings there, and batches, which change the space as the parent's own do, in
   its quota and keeping it 7 days. Nothing else of the parent's space is read. `dir/space/`
   takes no batch.
-- A batch on a publication directory is granted what both the job's token and the delegation
-  cover: each of the token's grants, held for delegations or not, narrowed to the
-  delegation's `publish` paths. Reads there follow the same rule, and those the token's own
-  grants allow without a delegation stay allowed.
-- What a batch adds is the parent pipeline's: later replaced or removed by any job presenting
+- `dir/export:<id>/<path>` reads the parent's entire export for IDs in `read`.
+  Other IDs refer to the job's own pipeline. A batch can use either as a source.
+  `delegated:<path>` selects a file or subtree in the parent's space. The path and
+  every link followed to it must stay within `write`.
+- In a root listed in `publish`, writes require both a token grant and a matching
+  `publish` path. This includes grants reserved for delegations. Reads follow the
+  same rule and retain all access the token grants on its own.
+- In other roots the job writes as its own pipeline, in its own order, using only
+  grants available without a delegation. The delegation supplies only sources, so
+  a release job can publish its parent's export through its own grant.
+- What a batch written as the parent adds is the parent pipeline's: later replaced or removed by any job presenting
   a delegation of that pipeline, or by the pipeline itself, and written with the parent's ID as
   its order, so a child run late for an old build moves no ordered path back. Its provenance
   records the job that wrote it, and the registry logs each such batch with the job, its
@@ -1563,8 +1578,7 @@ directory's retained history is understated.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
-- Directory publication has no handoffs yet, and a delegation reads no export;
-  pipeline and project
+- Directory publication has no handoffs yet; pipeline and project
   quota holds live in the serving registry's memory, not in a database, which suits the one
   serving process a hand-over drains.
 - Retention annotations are trusted from any account with push rights: a pusher can keep its

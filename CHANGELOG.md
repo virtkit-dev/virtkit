@@ -19,6 +19,12 @@ All notable changes to virtkit will be documented in this file.
   With `protected`, the sealing job must run on a protected ref. Let live exports
   expire before rolling the
   registry back: an earlier release counts none in a quota.
+- **Child pipelines can read and publish their parent's exports.** A delegation may name
+  exports for children to read. Read-only delegations can outlive the parent's space,
+  up to the last export's expiry. Children can publish from these exports or from the
+  delegated path in the parent's space (`delegated:<path>`). In roots outside the
+  delegation's publication list, the registry now accepts batches under the child's
+  own grants, pipeline identity and order.
 - **Child pipelines can write into their parent's artifact space.** A job runs
   `vk-agent artifact delegate --write <path>` and passes the handle it prints to a child
   pipeline as `VK_ARTIFACT_DELEGATION`; the child's jobs then read and write

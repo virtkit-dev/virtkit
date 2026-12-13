@@ -56,7 +56,8 @@ impl Op {
 pub enum Writer<'a> {
     /// A placed job, as its token says, with its directory grants, and the delegation it
     /// presents, if any: it then writes as the delegation's parent pipeline, where the
-    /// delegation says.
+    /// delegation says ([`Delegation::writes`]), and reads its sources where the delegation
+    /// reads.
     Job {
         ci: &'a CiClaims,
         grants: &'a [DirGrant],
@@ -145,6 +146,8 @@ enum Put {
     Space(String),
     /// `export:<id>/<path>`, in an export the writer reads.
     Export { id: String, path: String },
+    /// `delegated:<path>`, in the path of its parent's space the writer's delegation reaches.
+    Delegated(String),
 }
 
 impl Put {
@@ -424,6 +427,10 @@ impl Artifacts {
             } => (Some(*ci), *grants, *delegation),
             Writer::Maintenance => (None, &[][..], None),
         };
+        // The delegation the batch writes through, as its parent pipeline; one that names no
+        // path of the directory's root lends the job its sources, and the job writes as itself.
+        let lent = delegation;
+        let delegation = delegation.filter(|d| d.writes(dir));
         let maintenance = ci.is_none();
         if maintenance && let Some(i) = ops.iter().position(|o| !matches!(o, Op::Remove { .. })) {
             return invalid(Some(i), "a maintenance key only removes".into());
@@ -679,6 +686,24 @@ impl Artifacts {
             }
             _ => None,
         };
+        // The path of its parent's space the delegation reaches, read once too.
+        let delegated = match lent {
+            Some(d)
+                if steps.iter().any(|s| {
+                    matches!(
+                        s.planned,
+                        Planned::Put {
+                            source: Put::Delegated(_),
+                            ..
+                        }
+                    )
+                }) =>
+            {
+                let tree = self.current(&d.space())?.map(|(_, r)| r.current);
+                Some((d.write_path(), tree))
+            }
+            _ => None,
+        };
         let revocations = self.revocations()?;
         let mut contents: Vec<Option<(Content, Source)>> = Vec::with_capacity(steps.len());
         let mut missing: BTreeSet<String> = BTreeSet::new();
@@ -707,13 +732,37 @@ impl Artifacts {
                     Ok(c) => c,
                     Err(reason) => return Ok(Err(Refused::Conflict { op: i, reason })),
                 },
+                Put::Delegated(path) => {
+                    let Some((Some(reach), tree)) = &delegated else {
+                        return Ok(Err(Refused::Denied {
+                            op: i,
+                            reason: "delegated: names a path a delegation presented with the \
+                                     batch writes in its pipeline's space"
+                                .into(),
+                        }));
+                    };
+                    match self.delegated_content(tree.as_ref(), reach, path)? {
+                        Ok(c) => c,
+                        Err(Refusal::Denied(reason)) => {
+                            return Ok(Err(Refused::Denied { op: i, reason }));
+                        }
+                        Err(Refusal::Conflict(reason)) => {
+                            return Ok(Err(Refused::Conflict { op: i, reason }));
+                        }
+                    }
+                }
                 Put::Export { id, path } => {
                     if !exports.contains_key(id) {
-                        let own = own.as_ref().context("a put by a job")?;
+                        // The parent's, where the delegation reads it; else the job's own
+                        // pipeline's.
+                        let of = match lent.filter(|d| d.reads(id)) {
+                            Some(d) => d.parent(),
+                            None => own.clone().context("a put by a job")?,
+                        };
                         let dir = Directory::Export {
-                            gitlab: own.gitlab.clone(),
-                            project_id: own.project_id,
-                            pipeline: own.pipeline,
+                            gitlab: of.gitlab,
+                            project_id: of.project_id,
+                            pipeline: of.pipeline,
                             id: id.clone(),
                         };
                         exports.insert(id.clone(), self.export(&dir)?);
@@ -721,7 +770,10 @@ impl Artifacts {
                     let Some(export) = &exports[id] else {
                         return Ok(Err(Refused::Conflict {
                             op: i,
-                            reason: format!("export:{id} names no live export of the pipeline"),
+                            reason: format!(
+                                "export:{id} names no live export the job reads: one of its \
+                                 pipeline, or one a delegation it presents reads"
+                            ),
                         }));
                     };
                     let named = format!("export:{id}/{path}");
@@ -1168,6 +1220,40 @@ impl Artifacts {
         }))
     }
 
+    /// Read a file or subtree from the parent's `space`. The requested path, every
+    /// link followed and the resolved path must stay within `reach`. Links inside
+    /// a copied subtree must stay within that subtree.
+    fn delegated_content(
+        &self,
+        space: Option<&ObjectRef>,
+        reach: &super::delegations::Covered,
+        path: &str,
+    ) -> Result<std::result::Result<Content, Refusal>> {
+        let named = format!("delegated:{path}");
+        let Some(tree) = space else {
+            return Ok(Err(Refusal::Conflict(format!("{named} names nothing"))));
+        };
+        let (reach, below) = reach;
+        let within =
+            |names: &[String]| names.starts_with(reach) && (names.len() == reach.len() || *below);
+        let (walk, links) = self.walk_links(tree, path)?;
+        let outside =
+            || Refusal::Denied(format!("{named} leads outside what the delegation reaches"));
+        let asked = names(path)?;
+        if !within(&asked) || links.iter().any(|l| !within(l)) {
+            return Ok(Err(outside()));
+        }
+        let Walk::Found(found, resolved) = walk else {
+            return Ok(Err(Refusal::Conflict(format!("{named} names nothing"))));
+        };
+        if !within(&resolved) || (matches!(found, Resolved::Dir(_)) && !below) {
+            return Ok(Err(outside()));
+        }
+        Ok(self
+            .tree_content(Some(tree), &resolved.join("/"), &named)?
+            .map_err(Refusal::Conflict))
+    }
+
     /// The path of every link below `tree`, whose own path is `at`, onto `out`.
     fn links_in(
         &self,
@@ -1233,13 +1319,18 @@ fn parse_source(source: &str) -> std::result::Result<Put, String> {
             path: path.to_string(),
         });
     }
-    for later in ["delegated:", "handoff:"] {
-        if source.starts_with(later) {
-            return Err(format!("{later} sources are not available yet"));
+    if let Some(p) = source.strip_prefix("delegated:") {
+        if !names(p).is_ok_and(|n| !n.iter().any(|n| n == "..")) {
+            return Err(format!("{source:?} is not a path"));
         }
+        return Ok(Put::Delegated(p.to_string()));
+    }
+    if source.starts_with("handoff:") {
+        return Err("handoff: sources are not available yet".to_string());
     }
     Err(format!(
-        "{source:?}: a source is file:<digest>, space:<path> or export:<id>/<path>"
+        "{source:?}: a source is file:<digest>, space:<path>, export:<id>/<path> or \
+         delegated:<path>"
     ))
 }
 
@@ -4004,7 +4095,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn run_through(
+    pub(crate) fn run_through(
         a: &Artifacts,
         d: &Delegation,
         dir: &Directory,
@@ -4032,7 +4123,7 @@ pub(crate) mod tests {
         let ask = super::super::delegations::Ask {
             write: write.map(str::to_string),
             publish: publish.iter().map(|p| p.to_string()).collect(),
-            ttl: None,
+            ..Default::default()
         };
         let now = vk_peer::now_secs();
         let created = a.delegate(parent, grants, &ask).unwrap().unwrap();

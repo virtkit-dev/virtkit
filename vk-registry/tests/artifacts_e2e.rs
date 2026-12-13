@@ -2988,3 +2988,69 @@ async fn a_job_seals_reads_and_publishes_an_export() {
     let (status, bytes) = read(&http, &url, &build, "release:iso/main/a.iso").await;
     assert_eq!((status, bytes.as_slice()), (200, b"the image".as_slice()));
 }
+
+/// A parent pipeline hands its children a delegation that reads one of its exports: a child
+/// presenting it reads the export and publishes from it as itself, where its own grant takes
+/// only what a protected pipeline sealed; without the handle, or at another commit, it has
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_pipeline_reads_its_parent_s_export() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("delegated-exports");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let grants = vec![DirGrant {
+        trust: vec![vk_hub_proto::token::Trust::Protected],
+        ..dir_grant("release:delivery/", None)
+    }];
+    let job = |ci: CiClaims| token(&signer, Some(ci), grants.clone());
+    let (parent, child) = (
+        job(branch_ci(100, "main", true)),
+        job(branch_ci(205, "main", true)),
+    );
+    let elsewhere = job(CiClaims {
+        sha: Some("cd".repeat(20)),
+        ..branch_ci(206, "main", true)
+    });
+    let image = upload(&http, &url, &parent, &[b"a candidate".as_slice()]).await;
+    let put =
+        serde_json::json!([{ "op": "add", "path": "a.iso", "source": format!("file:{image}") }]);
+    let (status, body) = post_batch(&http, &url, &parent, "space/out", put, None).await;
+    assert_eq!(status, 200, "{body}");
+    let ask = serde_json::json!({ "path": "out", "ttl": 30 * 86_400 });
+    let (status, sealed) = seal(&http, &url, &parent, ask).await;
+    assert_eq!(status, 201, "{sealed}");
+    let id = sealed["export"].as_str().unwrap().to_string();
+    let ask = serde_json::json!({ "read": [format!("export:{id}")] });
+    let (status, made) = delegate(&http, &url, &parent, ask).await;
+    assert_eq!(status, 201, "{made}");
+    assert_eq!(made["expires"], sealed["expires"], "as long as the export");
+    let through = presenting(made["delegation"].as_str().unwrap());
+
+    let path = format!("export:{id}/a.iso");
+    let (status, bytes) = read(&through, &url, &child, &path).await;
+    assert_eq!((status, bytes.as_slice()), (200, b"a candidate".as_slice()));
+    let (status, _) = read(&http, &url, &child, &path).await;
+    assert_eq!(status, 404, "without the handle");
+    let (status, _) = read(&through, &url, &elsewhere, &path).await;
+    assert_eq!(status, 403, "at another commit");
+    // It reads, and writes nothing of the parent's.
+    let r = through
+        .put(format!("{url}/artifacts/chunks/sha256:{}", sha256(b"x")))
+        .bearer_auth(&child)
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+
+    let add = serde_json::json!([{ "op": "add", "path": "1.0", "source": format!("export:{id}") }]);
+    let (status, body) =
+        post_batch(&http, &url, &child, "release:delivery", add.clone(), None).await;
+    assert_eq!(status, 409, "without the handle: {body}");
+    let (status, body) = post_batch(&through, &url, &child, "release:delivery", add, None).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, bytes) = read(&http, &url, &child, "release:delivery/1.0/a.iso").await;
+    assert_eq!((status, bytes.as_slice()), (200, b"a candidate".as_slice()));
+}
