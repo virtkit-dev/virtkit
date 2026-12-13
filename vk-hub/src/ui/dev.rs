@@ -90,6 +90,12 @@ impl DevRow {
         self.stale() && self.deletable == Some(true) && self.dir().is_some()
     }
 
+    /// Never booted and not offered for removal here: left to `vk dev gc --all-stale`,
+    /// unless it also holds a run's recipe, which that leaves alone.
+    pub(super) fn left_to_clean(&self) -> bool {
+        self.stale() && self.has("ephemeral") && !self.removable() && self.deletable != Some(false)
+    }
+
     /// Stop and Remove require an absolute state directory so name reuse cannot redirect
     /// them. Start uses the recorded workspace and environment.
     pub(super) fn dir(&self) -> Option<&str> {
@@ -249,7 +255,7 @@ fn table(h: &mut Html, rows: &[DevRow], local: &Local, steer: Option<&Auth>) {
                 let path = format!("/dev/{}/action", r.name);
                 super::actions::op_form(h, auth, &path, op, label);
             }
-            if r.stale() && r.has("ephemeral") && !r.removable() {
+            if r.left_to_clean() {
                 h.raw("<span class=\"sub\">Never booted: <code>vk dev gc --all-stale</code> removes it.</span>");
             }
             h.raw("</td>");
@@ -306,6 +312,12 @@ pub(super) mod tests {
         mixed.deletable = Some(true);
         mixed.status = "running".into();
         assert!(!mixed.removable());
+        // Left to stale cleanup unless a run's recipe keeps it.
+        let mut bare = row("never-booted", &["ephemeral"]);
+        bare.dir = None;
+        assert!(bare.left_to_clean());
+        bare.deletable = Some(false);
+        assert!(!bare.left_to_clean(), "a run's recipe keeps it");
     }
 
     /// The ID `vk workloads` derives from a state dir.

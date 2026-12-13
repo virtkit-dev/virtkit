@@ -860,8 +860,9 @@ pub fn select_gc(
     for name in names {
         selected.push(find(&rows, name, &resolve)?.clone());
     }
+    // A directory that also holds a run's recipe is that run's state too: `vk delete` keeps it.
     if all_stale {
-        selected.extend(rows.iter().filter(|r| r.stale()).cloned());
+        selected.extend(rows.iter().filter(|r| r.stale() && r.deletable).cloned());
     }
     selected.sort_by(|a, b| a.name.cmp(&b.name));
     selected.dedup_by(|a, b| a.dir == b.dir);
@@ -975,9 +976,19 @@ pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<String> {
     }
     let mut out = String::new();
     for (row, lock) in locked {
-        // A cache-only start may have restored the identity since GC listed this directory.
-        if row.stale() && !self::row(&row.dir, &[], false, true).stale() {
+        // A cache-only start may have restored the identity since GC listed this directory,
+        // and a run may have made it its state dir.
+        let now = self::row(&row.dir, &[], false, true);
+        if row.stale() && !now.stale() {
             out.push_str(&format!("kept {}: it is no longer stale\n", row.name));
+            continue;
+        }
+        if row.deletable && !now.deletable {
+            out.push_str(&format!(
+                "kept {}: it also holds a run's {}\n",
+                row.name,
+                crate::names::RECIPE
+            ));
             continue;
         }
         crate::publish::stop_all_quietly(&row.dir, PUBLISH_STOP);
@@ -1718,6 +1729,38 @@ mod tests {
         assert!(!by("mixed-bbbb").deletable);
         assert_eq!(by("mixed-bbbb").status, Status::Stopped);
         assert!(owned(&mixed).is_err());
+    }
+
+    /// A stale directory that also holds a run's recipe is not taken by `--all-stale`, and
+    /// one that gains a recipe after it was selected is kept.
+    #[test]
+    fn a_stale_directory_a_run_also_owns_is_not_removed() {
+        let tmp = scratch("stale-recipe");
+        let _registry = crate::vms::ThreadRegistry::set(&tmp.0.join("vms"));
+        let base = tmp.0.join("state");
+        std::fs::create_dir_all(&base).unwrap();
+        let gone = tmp.0.join("gone");
+        booted(&base, "alone-aaaa", &gone, "vk 1");
+        let mixed = booted(&base, "mixed-bbbb", &gone, "vk 1");
+        std::fs::write(mixed.join(crate::names::RECIPE), "{}").unwrap();
+        let task = ephemeral(&base, "task-cccc");
+        std::fs::write(task.join(crate::names::RECIPE), "{}").unwrap();
+
+        let rows = scan(&base, &[], false).unwrap();
+        assert!(rows.iter().all(|r| r.stale()));
+        let stale = select_gc(rows, &[], true, resolver(&base)).unwrap();
+        let names: Vec<&str> = stale.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["alone-aaaa"]);
+
+        // A run takes the selected directory as its state dir before the removal.
+        let alone = base.join("alone-aaaa");
+        std::fs::write(alone.join(crate::names::RECIPE), "{}").unwrap();
+        let report = remove(&stale, &index(&base)).unwrap();
+        assert!(
+            report.starts_with("kept alone-aaaa: it also holds"),
+            "{report}"
+        );
+        assert!(alone.exists() && mixed.exists() && task.exists());
     }
 
     #[test]

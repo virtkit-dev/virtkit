@@ -6,6 +6,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **`vk dev gc --all-stale` no longer removes a stale environment's directory that also
+  holds a run's state.** Like `vk delete`, it leaves such a directory in place.
 - **`vk dev gc --all-stale` no longer removes an environment whose workspace it cannot
   look up**, such as one on a share that refuses access. Only a workspace confirmed missing
   makes an environment stale.
