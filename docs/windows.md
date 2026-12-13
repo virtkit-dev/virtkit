@@ -133,6 +133,30 @@ vk recognizes Windows Server 2008 R2 (`2k8R2`) but cannot install it yet. The se
 step, `vk exec` and tap address setup rely on PowerShell 3 and modules introduced in
 Windows 8 and Server 2012 that 2008 R2 lacks.
 
+## Languages
+
+`FROM winiso:` uses the default language of the Setup image in `boot.wim`. If the image
+names no language, vk uses `en-US`. Setup rejects languages absent from the medium.
+vk sets the Setup language in the answer file's `windowsPE` pass. The same pass sets
+the Windows display language, system and user locales, and keyboard layout to match.
+vk has no language override.
+
+Microsoft's fr-fr Windows Server evaluation ISOs in the hub catalog install like the en-us
+ISOs and use the same edition names, such as `Windows Server 2016 SERVERSTANDARD`.
+The fr-fr installs were tested on Server 2012, 2016 and 2022. Server 2019 is untested.
+
+French Windows localizes built-in accounts and groups (`Administrateur`, `Administrateurs`,
+`Utilisateurs du Bureau à distance`), firewall display groups (`Bureau à distance`) and
+command output (`ver` prints `[version …]` in lowercase). The settle step finds the built-in
+Administrator by RID 500. vk restricts access to Windows service secrets by SID and reads
+exit codes and untranslated PowerShell values.
+
+In Dockerfiles and provisioning scripts, avoid localized names and output as in
+[`examples/windows`](../examples/windows). Use `S-1-5-32-544` for Administrators,
+`S-1-5-32-555` for Remote Desktop Users and the domain SID plus `-512` for Domain Admins.
+Select firewall rule groups by resource string (`-Group '@FirewallAPI.dll,-28752'` for
+Remote Desktop).
+
 ## Sharing builds between hosts
 
 With a build cache registry server (`[build] cache_registry`, or `--cache-registry`), a Windows

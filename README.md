@@ -921,12 +921,13 @@ vk build -f Dockerfile --out ./web-out    # a bundle: vm.json, disks, admin-pass
   recommended virtio-win 0.1.208
   ([details](docs/windows.md#windows-before-server-2016)). For Windows 11, `--edition`
   must name a Windows 11 edition: otherwise it installs as a server would and Setup stops at
-  its TPM check. Retail and volume media install too: Setup runs in the medium's own language,
-  an `install.esd` is converted, and `--product-key=<key>` gives Setup the key such media ask
-  for (a KMS client setup key of the edition installs without activating); Windows keeps that
-  key, so it travels with every layer and bundle built on the install. The install takes
-  about 20 minutes (70 for Windows 11) and is cached; so is every later step. With a build
-  cache registry server, hosts share both ([how](docs/windows.md#sharing-builds-between-hosts)),
+  its TPM check. The install medium determines the [Windows language](docs/windows.md#languages).
+  Retail and volume media work too. vk converts `install.esd` to `install.wim` when needed.
+  If Setup requires a key, pass `--product-key=<key>`. A KMS client setup key for the edition
+  lets you install without activating. Windows retains the key in every derived layer and
+  bundle. The install takes about 20 minutes (70 for Windows 11). vk caches the install and
+  every later step. A build cache registry server lets hosts
+  [share both](docs/windows.md#sharing-builds-between-hosts),
   and `vk registry put` keeps the ISOs there for hosts that lack them.
 - `# vk:` directives: `disk=<size>` sizes the install (default 40G), `generalize=on` ends
   the stage with sysprep (each copy gets its own name and SID), `activate=online` starts
