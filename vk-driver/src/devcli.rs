@@ -534,7 +534,8 @@ enum DevAction {
     ///
     /// With no NAME, remove the configured environment. Names select environments in this
     /// workspace. Both forms read its config. `--all-stale` needs no config and selects stopped environments anywhere
-    /// on the host whose workspace is gone or that never recorded a boot. It takes no names.
+    /// on the host whose workspace is gone or that hold no record of an environment boot. It
+    /// takes no names.
     /// Running environments cannot be removed. Without `--yes`, preview the state and
     /// storage to remove, then ask on a terminal. Use `vk delete NAME` for a stopped VM
     /// in another workspace. `vk dev delete` and `vk clean --stale` replace it.

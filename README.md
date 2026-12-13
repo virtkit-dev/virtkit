@@ -790,8 +790,9 @@ Stopped and never-booted VMs are numbered unless a run below holds them, which r
 to reset boot images and `c` to collect the caches, on one line or several; an empty line
 shows the total and asks before anything goes, and `q` quits. It needs a terminal;
 `-n`/`--dry-run` stops after the review. `vk clean --stale` skips the table and selects the
-stopped dev environments whose workspace is gone or that never recorded a boot; `--yes`
-removes them without asking, as a script needs.
+stopped dev environments whose workspace is gone or that hold no record of an environment
+boot, such as a throwaway task's leftovers; `--yes` removes them without asking, as a
+script needs.
 
 `vk list` defaults to the table even for one match. With `--detail` (`-d`), each primary
 gets a record. A service gets its own record when its primary is absent, as in
@@ -1172,7 +1173,7 @@ rebuilt byte-for-byte — see [Build from source](#build-from-source).
 | `vk start`, `vk stop`, `vk restart`, `vk delete` | Select a VM by name, pid or directory. Only `stop` accepts an unnamed primary or `--all`. Select a service by `NAME/SERVICE`, or by `PID/SERVICE` for start, stop and restart. Deleting a service requires a stopped parent VM. `start`, `stop`, `restart` and `delete` accept multiple references. Use `stop --force` to escalate after 5 seconds or `stop --kill` to cut power immediately. |
 | `vk rename` | Give a VM another name. |
 | `vk reset` | Remove a stopped dev environment's boot images or persistent data. |
-| `vk clean` | Pick, from one table of the host's VMs by size and its reclaimable caches, what to delete, reset or collect. `--stale` removes the stopped dev environments whose workspace is gone or that never recorded a boot. |
+| `vk clean` | Pick, from one table of the host's VMs by size and its reclaimable caches, what to delete, reset or collect. `--stale` removes the stopped dev environments whose workspace is gone or that hold no record of an environment boot, such as a throwaway task's leftovers. |
 | `vk reboot` | Reboot a running VM in place through its guest, or power-cycle it with `--force`. |
 | `vk ping` (alias `vk status`) | Probe a guest agent. Add `--stale` to check the VM and its service images for changes. |
 | `vk logs` | Show a VM's console log, telling kernel, agent and guest output apart; `--level warn`, `--agent`, `--service NAME`, `-f`. |
@@ -1181,7 +1182,7 @@ rebuilt byte-for-byte — see [Build from source](#build-from-source).
 | `vk check` | Validate KVM, VMM, embedded assets, configured host features, and an optional minimum `vk` version. |
 | `vk gc` | Reclaim unused image bases, CI checkouts, image-cache chunks, the local build cache and the shared caches past their retention and size cap, the images of long-unused dev environments and run state dirs, and scratch left by killed builds and runs, then summarize what went and what stayed; `--dry-run` only reports. `vk run` (not of a UEFI bundle), `vk build`, `vk export`, `vk registry pull` and a booting `vk dev` start a pass in the background once a day, and sooner when the disk runs low. |
 | `vk update` | Check for or install a digest-verified GitHub release. |
-| `vk dev ...` | Boot, enter, refresh and stop a project's development environment from `.virtkit/config.toml`; its services, endpoints, storage, tasks and editor. `vk dev list` lists this workspace's environments. `vk dev list --all` lists host-wide state. `vk clean --stale` removes stopped environments whose workspace is gone or that never recorded a boot. |
+| `vk dev ...` | Boot, enter, refresh and stop a project's development environment from `.virtkit/config.toml`; its services, endpoints, storage, tasks and editor. `vk dev list` lists this workspace's environments. `vk dev list --all` lists host-wide state. `vk clean --stale` removes stopped environments whose workspace is gone or that hold no record of an environment boot. |
 | `vk toolchain lock\|install\|export\|status` | Pin a project's virtkit release and install its artifacts from the lock. |
 | `vk-agent service up\|down\|reboot\|status` | Control compose services from the primary guest; a full `vk` there has `vk service`. |
 | `vk registry ...` | Publish, fetch, inspect, report on, or sweep OCI stores. |

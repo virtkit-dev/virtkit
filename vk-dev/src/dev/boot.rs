@@ -2589,6 +2589,14 @@ mod tests {
         .unwrap_err();
         assert!(!identity_path(&plan).exists());
         assert!(is_stale());
+        // With an environment boot recorded, a failed re-boot is not stale: the workspace it
+        // names still exists.
+        let mut last =
+            crate::vms::testutil::entry(plan.state_dir.clone(), Some(plan.workspace.clone()));
+        last.ssh_addr = Some("vsock-auto:///x/vsock.sock:2222".into());
+        let last = serde_json::to_vec(&last).unwrap();
+        std::fs::write(plan.state_dir.join(crate::vms::LAST), last).unwrap();
+        assert!(!is_stale());
     }
 
     /// Waiting for another boot gives the same decision as finding it ready on arrival, except

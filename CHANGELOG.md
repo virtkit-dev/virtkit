@@ -11,8 +11,9 @@ All notable changes to virtkit will be documented in this file.
   nothing uses. Pick stopped VMs to delete or reset and whether to collect the caches,
   review the total, and confirm.
 - **`vk clean --stale` removes stale dev environments host-wide**: those whose workspace is
-  gone or that never recorded a boot. It previews and asks; `--yes` skips the question
-  and `--dry-run` only previews. It replaces `vk dev gc --all-stale`, which still works.
+  gone or that hold no record of an environment boot, such as a throwaway task's leftovers.
+  It previews and asks; `--yes` skips the question and `--dry-run` only previews. It
+  replaces `vk dev gc --all-stale`, which still works.
 
 ### Changed
 
@@ -41,6 +42,10 @@ All notable changes to virtkit will be documented in this file.
 - **`vk dev gc --all-stale` no longer removes an environment whose workspace it cannot
   look up**, such as one on a share that refuses access. Only a workspace confirmed missing
   makes an environment stale.
+- **`vk clean --stale` and `vk dev gc --all-stale` no longer remove an environment whose
+  boot failed.** It counts as stale only once its workspace is gone. An environment whose
+  VM never started, or for which `vk` warned it could not record the boot, still counts
+  as stale.
 
 ## [0.132.2] - 2026-12-13
 

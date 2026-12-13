@@ -76,8 +76,8 @@ impl DevRow {
         self.flags.iter().any(|f| f == flag)
     }
 
-    /// Stale, as `vk clean --stale` takes it: not running, with its workspace gone or no
-    /// identity recorded.
+    /// Stale, as `vk clean --stale` takes it: not running, with its workspace gone or
+    /// flagged ephemeral.
     pub(super) fn stale(&self) -> bool {
         !self.running() && (self.has("workspace-missing") || self.has("ephemeral"))
     }

@@ -862,12 +862,13 @@ enum Cmd {
     /// and `vk clean --stale --yes`.
     ///
     /// `--stale` skips the table: it selects the stopped dev environments on the host whose
-    /// workspace is gone or that never recorded a boot, previews what they hold and asks.
-    /// With neither `--yes` nor a terminal it removes nothing and exits 1, or 0 when nothing
-    /// is selected; `--dry-run` previews and exits 0.
+    /// workspace is gone or that hold no record of an environment boot, such as a throwaway
+    /// task's leftovers, previews what they hold and asks. With neither `--yes` nor a terminal
+    /// it removes nothing and exits 1, or 0 when nothing is selected; `--dry-run` previews and
+    /// exits 0.
     #[command(display_order = 4)]
     Clean {
-        /// Remove the stale dev environments: workspace gone, or no boot recorded
+        /// Remove the stale dev environments: workspace gone, or no environment boot recorded
         #[arg(long)]
         stale: bool,
         /// With --stale, remove without asking

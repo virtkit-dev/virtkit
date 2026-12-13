@@ -80,10 +80,12 @@ impl Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Flag {
-    /// the workspace the identity records is gone, and the directory that held it is still
-    /// there — an unmounted share is not a deleted checkout
+    /// the workspace the identity records, or failing that the last environment boot, is
+    /// gone, and the directory that held it is still there: an unmounted share is not a
+    /// deleted checkout
     WorkspaceMissing,
-    /// no identity recorded: the shape a task run or an aborted boot leaves
+    /// neither an identity nor an environment boot recorded: the shape a task run or a boot
+    /// that never got its VM up leaves
     Ephemeral,
 }
 
@@ -390,7 +392,8 @@ impl Row {
         self.flags.contains(&flag)
     }
 
-    /// Eligible for `--all-stale`: not running, with a missing checkout or no identity.
+    /// Eligible for `--all-stale`: not running, with a missing checkout or neither an
+    /// identity nor an environment boot recorded.
     fn stale(&self) -> bool {
         !self.status.is_active() && (self.has(Flag::WorkspaceMissing) || self.has(Flag::Ephemeral))
     }
@@ -572,18 +575,26 @@ fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> R
         .find(|r| r.state_dir == dir || r.state_dir == canonical);
     let sizes = with_sizes.then(|| dir_sizes(dir));
     let mut flags = Vec::new();
+    // Without an identity, as after a failed boot, the last environment boot's record names
+    // the workspace whose storage is still here.
+    let booted = match (with_flags, &identity) {
+        (true, None) => environment_boot(dir),
+        _ => None,
+    };
+    let recorded = workspace
+        .as_deref()
+        .or(booted.as_ref().and_then(Option::as_deref));
     // Require the workspace's parent to exist: an unmounted share or unplugged disk must
     // not make its environments stale and let `gc --all-stale --yes` destroy their storage.
     if with_flags
-        && let Some(w) = &workspace
+        && let Some(w) = recorded
         && gone(w)
         && w.parent().is_some_and(Path::exists)
     {
         flags.push(Flag::WorkspaceMissing);
     }
-    // Use the identity, as `status` does. An unreadable `dev.json` also leaves no record
-    // and must remain collectable.
-    if with_flags && identity.is_none() {
+    // No identity (missing or unreadable `dev.json`) and no environment boot: a leftover.
+    if with_flags && identity.is_none() && booted.is_none() {
         flags.push(Flag::Ephemeral);
     }
     let booted_secs = identity.as_ref().map(|i| i.booted_secs);
@@ -638,6 +649,19 @@ fn row(dir: &Path, running: &[Running], with_sizes: bool, with_flags: bool) -> R
 /// makes a workspace gone.
 pub fn gone(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The workspace named by `dir`'s last registration when that was an environment boot:
+/// `Some(None)` if it names none, `None` if there is no environment boot. Only environment
+/// boots serve SSH; a task's VM registers without it. An unreadable record counts as an
+/// environment boot naming no workspace, which keeps the directory.
+fn environment_boot(dir: &Path) -> Option<Option<PathBuf>> {
+    match crate::vms::last_entry(dir) {
+        Ok(entry) => entry
+            .filter(|e| e.ssh_addr.is_some())
+            .map(|e| e.project_dir),
+        Err(_) => Some(None),
+    }
 }
 
 /// The state directory's top-level entries, minus the ones a running VM owns rather than the
@@ -851,9 +875,9 @@ pub(crate) fn short_creator(created_by: &str) -> String {
         .join("-")
 }
 
-/// Which rows a `gc` takes: the ones named, plus — under `--all-stale` — every one whose
-/// checkout is gone or that never recorded a boot. A running environment is never removed;
-/// naming one is an error, not a silent skip.
+/// Which rows a `gc` takes: the ones named, plus — under `--all-stale` — every stale one:
+/// checkout gone, or neither an identity nor an environment boot recorded. A running
+/// environment is never removed; naming one is an error, not a silent skip.
 /// `resolve` maps a word to the state dir it names, as [`crate::names::resolve`] does.
 pub fn select_gc(
     rows: Vec<Row>,
@@ -1511,6 +1535,20 @@ mod tests {
         dir
     }
 
+    /// What a boot whose VM came up leaves without an identity: the boot record `vk run`
+    /// writes, naming `workspace`. `ssh` tells an environment's boot from a task's.
+    fn recorded(base: &Path, name: &str, workspace: &Path, ssh: bool) -> PathBuf {
+        let dir = ephemeral(base, name);
+        let mut entry = crate::vms::testutil::entry(dir.clone(), Some(workspace.to_path_buf()));
+        entry.ssh_addr = ssh.then(|| "vsock-auto:///x/vsock.sock:2222".into());
+        std::fs::write(
+            dir.join(crate::vms::LAST),
+            serde_json::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
     /// Declared environments and their secondary services precede undeclared state.
     /// A missing environment has status `not-built`. A stopped service needs a console log.
     #[test]
@@ -1883,6 +1921,44 @@ mod tests {
         assert_eq!(by("gone-aaaa").size_bytes, None);
         let json = serde_json::to_string(by("gone-aaaa")).unwrap();
         assert!(!json.contains("size_bytes"), "{json}");
+    }
+
+    /// Without an identity, an environment boot's record decides: stale only once the
+    /// workspace it names is gone and its parent remains. A task's VM records a boot too; its
+    /// leftovers stay ephemeral.
+    #[test]
+    fn a_recorded_environment_boot_without_an_identity_is_stale_only_without_its_workspace() {
+        let tmp = scratch("recorded");
+        let base = tmp.0.join("state");
+        let ws = tmp.0.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        recorded(&base, "repo-aaaa", &ws, true);
+        recorded(&base, "gone-bbbb", &tmp.0.join("removed"), true);
+        recorded(&base, "unmounted-cccc", &tmp.0.join("mnt/nas/repo"), true);
+        recorded(&base, "repo-task-check-dddd", &ws, false);
+        std::fs::create_dir_all(base.join("garbled-eeee")).unwrap();
+        std::fs::write(base.join("garbled-eeee").join(crate::vms::LAST), "{").unwrap();
+
+        let rows = scan(&base, &[], false).unwrap();
+        let by = |n: &str| rows.iter().find(|r| r.name == n).unwrap();
+        assert_eq!(by("repo-aaaa").status, Status::NeverBooted);
+        assert_eq!(by("repo-aaaa").flags, []);
+        assert!(!by("repo-aaaa").stale());
+        assert_eq!(by("gone-bbbb").flags, [Flag::WorkspaceMissing]);
+        assert!(by("gone-bbbb").stale());
+        assert_eq!(by("unmounted-cccc").flags, []);
+        assert_eq!(by("repo-task-check-dddd").flags, [Flag::Ephemeral]);
+        assert!(by("repo-task-check-dddd").stale());
+        assert_eq!(
+            by("garbled-eeee").flags,
+            [],
+            "an unreadable record proves nothing"
+        );
+        let stale = select_gc(rows.clone(), &[], true, |_| Ok(None)).unwrap();
+        assert_eq!(
+            stale.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["gone-bbbb", "repo-task-check-dddd"]
+        );
     }
 
     #[test]

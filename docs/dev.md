@@ -811,8 +811,8 @@ shows what a running environment's VM holds on the host now over the size it
 booted with (`1.2G/8G`), the same figure `vk list` reports; a stopped
 environment reads `-`, and `mem_used_bytes` in `--json` is null for it.
 `vk clean --stale` selects, host-wide, stopped state whose workspace is gone or
-which never recorded a boot, including leftovers from throwaway tasks. It does not
-select every stopped development environment.
+which holds no record of an environment boot, including leftovers from throwaway tasks.
+It does not select every stopped development environment.
 
 Without `--yes`, `vk clean --stale` asks on a terminal; without a terminal it only
 lists what would be removed. It deletes state directories, including managed data inside
