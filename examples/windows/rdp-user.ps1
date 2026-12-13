@@ -7,8 +7,9 @@ if (Get-LocalUser rdpuser -ErrorAction SilentlyContinue) {
 } else {
     New-LocalUser rdpuser -Password $password -PasswordNeverExpires | Out-Null
 }
-if (-not (Get-LocalGroupMember 'Remote Desktop Users' -Member rdpuser -ErrorAction SilentlyContinue)) {
-    Add-LocalGroupMember 'Remote Desktop Users' -Member rdpuser
+# Windows localizes the Remote Desktop Users group name.
+if (-not (Get-LocalGroupMember -SID S-1-5-32-555 -Member rdpuser -ErrorAction SilentlyContinue)) {
+    Add-LocalGroupMember -SID S-1-5-32-555 -Member rdpuser
 }
 # Up once the LAN reaches it: an image built without a network meets its adapter at this first
 # start, and Windows takes a while to bring it up.

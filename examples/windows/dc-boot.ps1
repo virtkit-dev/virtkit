@@ -41,7 +41,8 @@ Retry { Get-ADDomain | Out-Null }
 nltest /dsregdns | Out-Null
 
 Ensure-User vkjoin (Get-Content "$secrets\join_password" -Raw).Trim()
-Add-ADGroupMember 'Domain Admins' vkjoin
+# Windows localizes the Domain Admins name. Its RID is always 512.
+Add-ADGroupMember "$((Get-ADDomain).DomainSID.Value)-512" vkjoin
 
 # Send $zone to the DC of the service $service, by its address on the run's LAN (the switch may
 # not know a service that has just started yet).
@@ -99,7 +100,8 @@ if ($env:LAB_TRUST_DOMAIN) {
         $cred = New-Object System.Management.Automation.PSCredential("$env:LAB_TRUST_NETBIOS\vkjoin",
             (ConvertTo-SecureString $password -AsPlainText -Force))
         $admins = Retry { Get-ADGroup $env:LAB_TRUST_ADMINS -Server $env:LAB_TRUST_DOMAIN -Credential $cred }
-        Add-ADGroupMember -Identity Administrators -Members $admins
+        # BUILTIN\Administrators by its SID.
+        Add-ADGroupMember -Identity S-1-5-32-544 -Members $admins
         "$env:LAB_TRUST_NETBIOS\$env:LAB_TRUST_ADMINS administers $($here.DNSRoot)"
     }
 }

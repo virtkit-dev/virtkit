@@ -13,7 +13,7 @@ FROM winiso:ws2025-eval-en-us.iso@sha256:7b052573ba7894c9924e3e87ba732ccd354d18c
     --drivers=virtio-win.iso@sha256:303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d AS base
 SHELL ["powershell", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]
 RUN Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0; \
-    Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+    Enable-NetFirewallRule -Group '@FirewallAPI.dll,-28752'
 
 # IIS opens its firewall rule for port 80 itself. No CMD: the service is up once Windows is.
 FROM base AS iis

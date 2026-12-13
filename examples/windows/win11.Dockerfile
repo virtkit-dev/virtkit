@@ -43,7 +43,7 @@ SHELL ["powershell", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Co
 # BitLocker at its first boot on the TPM. Turn BitLocker on where a test needs it.
 RUN reg add HKLM\SYSTEM\CurrentControlSet\Control\BitLocker /v PreventDeviceEncryption /t REG_DWORD /d 1 /f
 # Remote Desktop on, as on the servers (lab.Dockerfile's base).
-RUN Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0; Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+RUN Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0; Enable-NetFirewallRule -Group '@FirewallAPI.dll,-28752'
 COPY join.ps1 red-forest-check.ps1 rdp-probe.ps1 C:/vk/
 CMD & C:\vk\join.ps1; exit $LASTEXITCODE
 
