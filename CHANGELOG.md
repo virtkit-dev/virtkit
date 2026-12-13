@@ -4,6 +4,10 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **The Media page sorts media and catalog entries by name.**
+
 ### Fixed
 
 - **The Media catalog shows progress and results live again.** In 0.132.1, some browsers

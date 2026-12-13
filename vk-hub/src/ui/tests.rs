@@ -18742,6 +18742,24 @@ async fn the_media_catalog_is_shown_to_all_and_added_from_by_operators() {
             "{id}"
         );
     }
+    // The catalog lists its entries by name.
+    let names: Vec<&str> = page
+        .body
+        .match_indices("<details id=\"catalog-use-")
+        .map(|(i, _)| {
+            let row = &page.body[..i];
+            let start = row.rfind("<tr><td>").unwrap() + 8;
+            let cell = row[start..].trim_end_matches("</a>");
+            cell.rsplit('>').next().unwrap_or(cell)
+        })
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted);
+    assert!(
+        names.len() > 5 && names.iter().all(|n| n.ends_with(".iso")),
+        "{names:?}"
+    );
     // Each entry shows the Dockerfile lines that use it.
     assert!(
         page.body.contains(

@@ -147,6 +147,8 @@ fn media_list(h: &mut Html, media: &[Medium], today: i64, oob: bool) {
         h.raw("<table class=\"grid\"><thead><tr><th>name</th><th>kind</th><th>installs</th>")
             .raw("<th>licence</th><th>renew by</th><th>jobs</th><th>registries</th>")
             .raw("<th>size</th><th>uploaded</th></tr></thead><tbody>");
+        let mut media: Vec<&Medium> = media.iter().collect();
+        media.sort_by_cached_key(|m| (m.row.file_name.to_lowercase(), m.sha256.clone()));
         for m in media {
             let i = &m.row.info;
             h.raw("<tr><td><a href=\"")
@@ -358,6 +360,8 @@ fn catalog_html(
         h.raw("<th></th>");
     }
     h.raw("</tr></thead><tbody>");
+    let mut catalog: Vec<&crate::media_catalog::Entry> = catalog.iter().collect();
+    catalog.sort_by_key(|e| e.name);
     for e in catalog {
         let held = media.iter().find(|m| m.sha256 == e.sha256);
         let info = e.info("");
