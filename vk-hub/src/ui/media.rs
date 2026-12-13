@@ -374,7 +374,12 @@ fn catalog_html(
                 h.text(e.name);
             }
         }
-        h.raw("</td><td>")
+        // Kept open across live updates.
+        h.raw("<details id=\"catalog-use-")
+            .text(e.id)
+            .raw("\" class=\"sub\" hx-preserve><summary>Dockerfile</summary><pre><code>")
+            .text(e.usage())
+            .raw("</code></pre></details></td><td>")
             .text(installs(&info))
             .raw("</td><td>")
             .text(info.license.label())

@@ -46,9 +46,34 @@ pub struct Entry {
     pub license: LicenseKind,
     pub license_terms: &'static str,
     pub notes: &'static str,
+    /// The language of a Windows ISO, such as `en-us`.
+    pub language: &'static str,
+    /// The Windows image the Dockerfile example selects with `--edition`.
+    pub edition: &'static str,
+    /// The catalog ID of the matching virtio-win drivers.
+    pub drivers: &'static str,
 }
 
 impl Entry {
+    /// A Dockerfile `FROM winiso:` stage for Windows and its drivers, or just the
+    /// `--drivers` option for a drivers ISO.
+    pub fn usage(&self) -> String {
+        let pin = |e: &Entry| format!("{}@sha256:{}", e.name, e.sha256);
+        if self.kind != MediumKind::Windows {
+            return format!("--drivers={}", pin(self));
+        }
+        let drivers = CATALOG.iter().find(|e| e.id == self.drivers);
+        let mut line = format!(
+            "FROM winiso:{} \\\n    --edition=\"{}\"",
+            pin(self),
+            self.edition
+        );
+        if let Some(d) = drivers {
+            line.push_str(&format!(" \\\n    --drivers={}", pin(d)));
+        }
+        line
+    }
+
     /// Catalog metadata with download date `obtained` (`YYYY-MM-DD`).
     pub fn info(&self, obtained: &str) -> MediumInfo {
         let windows = self.kind == MediumKind::Windows;
@@ -60,7 +85,7 @@ impl Entry {
             edition: if windows { "Evaluation" } else { "" }.to_string(),
             version: self.version.to_string(),
             build: self.build.to_string(),
-            language: if windows { "en-us" } else { "" }.to_string(),
+            language: self.language.to_string(),
             arch: if windows { "x64" } else { "" }.to_string(),
             license: self.license,
             license_terms: self.license_terms.to_string(),
@@ -80,7 +105,7 @@ const VIRTIO_TERMS: &str = "Drivers under the BSD 3-clause licence (virtio-win_l
 const LEGACY_NOTES: &str = "Install with virtio-win 0.1.208, and --edition naming the release, \
                             such as \"Windows Server 2012 R2 SERVERSTANDARD\".";
 
-/// Microsoft's en-us x64 evaluation ISOs and matching virtio-win drivers. For Windows
+/// Microsoft's en-us and fr-fr x64 evaluation ISOs and matching virtio-win drivers. For Windows
 /// Server 2012 and 2012 R2, 0.1.208 is the last known working release. From 0.1.217,
 /// virtio-win test-signs those drivers. The examples pin 0.1.302 for later releases.
 pub const CATALOG: &[Entry] = &[
@@ -97,6 +122,9 @@ pub const CATALOG: &[Entry] = &[
         license: LicenseKind::Evaluation,
         license_terms: EVALUATION_TERMS,
         notes: "",
+        language: "en-us",
+        edition: "Windows Server 2025 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.302",
     },
     Entry {
         id: "ws2022",
@@ -111,6 +139,26 @@ pub const CATALOG: &[Entry] = &[
         license: LicenseKind::Evaluation,
         license_terms: EVALUATION_TERMS,
         notes: "",
+        language: "en-us",
+        edition: "Windows Server 2022 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.302",
+    },
+    Entry {
+        id: "ws2022-fr",
+        name: "windows-server-2022-eval-x64-fr-fr.iso",
+        kind: MediumKind::Windows,
+        product: "Windows Server 2022",
+        version: "21H2",
+        build: "20348.587",
+        url: "https://go.microsoft.com/fwlink/?linkid=2195280&clcid=0x40c&culture=fr-fr&country=fr",
+        size: 5_061_216_256,
+        sha256: "a32de43bd5201f3665d323d3f384c6eec4091e8b7eb4e7f35ae18455274e3ee8",
+        license: LicenseKind::Evaluation,
+        license_terms: EVALUATION_TERMS,
+        notes: "",
+        language: "fr-fr",
+        edition: "Windows Server 2022 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.302",
     },
     Entry {
         id: "ws2019",
@@ -125,6 +173,26 @@ pub const CATALOG: &[Entry] = &[
         license: LicenseKind::Evaluation,
         license_terms: EVALUATION_TERMS,
         notes: "",
+        language: "en-us",
+        edition: "Windows Server 2019 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.302",
+    },
+    Entry {
+        id: "ws2019-fr",
+        name: "windows-server-2019-eval-x64-fr-fr.iso",
+        kind: MediumKind::Windows,
+        product: "Windows Server 2019",
+        version: "1809",
+        build: "17763.3650",
+        url: "https://go.microsoft.com/fwlink/?linkid=2195167&clcid=0x40c&culture=fr-fr&country=fr",
+        size: 5_675_120_640,
+        sha256: "6a2b373321408f8509151b00daf07bea4fe7fd7d7c3435415b2d0cc0117a11ff",
+        license: LicenseKind::Evaluation,
+        license_terms: EVALUATION_TERMS,
+        notes: "",
+        language: "fr-fr",
+        edition: "Windows Server 2019 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.302",
     },
     Entry {
         id: "ws2016",
@@ -139,6 +207,26 @@ pub const CATALOG: &[Entry] = &[
         license: LicenseKind::Evaluation,
         license_terms: EVALUATION_TERMS,
         notes: "",
+        language: "en-us",
+        edition: "Windows Server 2016 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.302",
+    },
+    Entry {
+        id: "ws2016-fr",
+        name: "windows-server-2016-eval-x64-fr-fr.iso",
+        kind: MediumKind::Windows,
+        product: "Windows Server 2016",
+        version: "1607",
+        build: "14393.0",
+        url: "https://go.microsoft.com/fwlink/?linkid=2195174&clcid=0x40c&culture=fr-fr&country=fr",
+        size: 7_003_871_232,
+        sha256: "a8a60cdd3eb7a76962e4168bb61ae5eae2fbc40074aa32f8595b47f4b7fb9936",
+        license: LicenseKind::Evaluation,
+        license_terms: EVALUATION_TERMS,
+        notes: "",
+        language: "fr-fr",
+        edition: "Windows Server 2016 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.302",
     },
     Entry {
         id: "virtio-win-0.1.302",
@@ -154,6 +242,9 @@ pub const CATALOG: &[Entry] = &[
         license: LicenseKind::OpenSource,
         license_terms: VIRTIO_TERMS,
         notes: "For Windows Server 2016 and later.",
+        language: "",
+        edition: "",
+        drivers: "",
     },
     Entry {
         id: "ws2012r2",
@@ -169,6 +260,9 @@ pub const CATALOG: &[Entry] = &[
         license: LicenseKind::Evaluation,
         license_terms: EVALUATION_TERMS,
         notes: LEGACY_NOTES,
+        language: "en-us",
+        edition: "Windows Server 2012 R2 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.208",
     },
     Entry {
         id: "ws2012",
@@ -184,6 +278,27 @@ pub const CATALOG: &[Entry] = &[
         license: LicenseKind::Evaluation,
         license_terms: EVALUATION_TERMS,
         notes: LEGACY_NOTES,
+        language: "en-us",
+        edition: "Windows Server 2012 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.208",
+    },
+    Entry {
+        id: "ws2012-fr",
+        name: "windows-server-2012-eval-x64-fr-fr.iso",
+        kind: MediumKind::Windows,
+        product: "Windows Server 2012",
+        version: "",
+        build: "9200.16384",
+        url: "https://download.microsoft.com/download/C/8/3/C8330E01-F91D-4232-9BC8-BBC75514B1D2/\
+              9200.16384.WIN8_RTM.120725-1247_X64FRE_SERVER_EVAL_FR-FR-HRM_SSS_X64FREE_FR-FR_DV5.ISO",
+        size: 3_738_200_064,
+        sha256: "e06a75131d044b4a4088fa722a36061c6a7217f54c68f25ecf26f3b53f94bbf7",
+        license: LicenseKind::Evaluation,
+        license_terms: EVALUATION_TERMS,
+        notes: LEGACY_NOTES,
+        language: "fr-fr",
+        edition: "Windows Server 2012 SERVERSTANDARD",
+        drivers: "virtio-win-0.1.208",
     },
     Entry {
         id: "virtio-win-0.1.208",
@@ -200,6 +315,9 @@ pub const CATALOG: &[Entry] = &[
         license_terms: VIRTIO_TERMS,
         notes: "For Windows Server 2012 and 2012 R2: later releases test-sign the drivers for \
                 them.",
+        language: "",
+        edition: "",
+        drivers: "",
     },
 ];
 
@@ -881,6 +999,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_entry_says_how_a_dockerfile_uses_it() {
+        let by = |id: &str| CATALOG.iter().find(|e| e.id == id).unwrap();
+        let drivers = by("virtio-win-0.1.208");
+        assert_eq!(
+            by("ws2012-fr").usage(),
+            format!(
+                "FROM winiso:windows-server-2012-eval-x64-fr-fr.iso@sha256:{} \\\n    \
+                 --edition=\"Windows Server 2012 SERVERSTANDARD\" \\\n    \
+                 --drivers=virtio-win-0.1.208.iso@sha256:{}",
+                by("ws2012-fr").sha256,
+                drivers.sha256
+            )
+        );
+        assert_eq!(
+            drivers.usage(),
+            format!("--drivers=virtio-win-0.1.208.iso@sha256:{}", drivers.sha256)
+        );
+    }
+
+    #[test]
     fn the_catalog_holds_what_vk_installs_with() {
         let mut seen = std::collections::HashSet::new();
         for e in CATALOG {
@@ -899,8 +1037,23 @@ mod tests {
                 MediumKind::Windows => {
                     assert_eq!(info.license, LicenseKind::Evaluation);
                     assert!(e.product.starts_with("Windows Server 20"), "{}", e.product);
+                    assert!(["en-us", "fr-fr"].contains(&e.language), "{}", e.id);
+                    assert!(
+                        e.name.ends_with(&format!("-{}.iso", e.language)),
+                        "{}",
+                        e.id
+                    );
+                    assert_eq!(e.edition, format!("{} SERVERSTANDARD", e.product));
+                    let drivers = CATALOG.iter().find(|d| d.id == e.drivers).expect(e.id);
+                    assert_eq!(drivers.kind, MediumKind::Drivers, "{}", e.id);
+                    // 2012 and 2012 R2 need 0.1.208 (`docs/windows.md`).
+                    let legacy = e.product.starts_with("Windows Server 2012");
+                    assert_eq!(drivers.version == "0.1.208", legacy, "{}", e.id);
                 }
-                MediumKind::Drivers => assert_eq!(e.product, "virtio-win"),
+                MediumKind::Drivers => {
+                    assert_eq!(e.product, "virtio-win");
+                    assert!(e.language.is_empty() && e.edition.is_empty() && e.drivers.is_empty());
+                }
                 MediumKind::Other => panic!("{}: neither Windows nor drivers", e.id),
             }
         }
@@ -910,6 +1063,15 @@ mod tests {
             assert!(products.contains(&want.as_str()), "{want}");
         }
         assert!(products.contains(&"Windows Server 2012"));
+        for want in ["2022", "2019", "2016", "2012"] {
+            let want = format!("Windows Server {want}");
+            assert!(
+                CATALOG
+                    .iter()
+                    .any(|e| e.product == want && e.language == "fr-fr"),
+                "{want} fr-fr"
+            );
+        }
         // The drivers Windows Server 2012 and 2012 R2 install with (`docs/windows.md`).
         assert!(CATALOG.iter().any(|e| e.version == "0.1.208"));
     }

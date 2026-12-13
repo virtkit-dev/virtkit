@@ -107,8 +107,8 @@ button. A backup alarm ends the VM if the shutdown thread stalls.
 ## Windows before Server 2016
 
 `--edition` selects both the image and its virtio-win drivers. Use the image name including
-the Windows release, such as `Windows Server 2012 R2 SERVERSTANDARD`. Microsoft's 2012
-and 2012 R2 evaluation ISOs omit "Evaluation" from their image names. Without `--edition`,
+the Windows release, such as `Windows Server 2012 R2 SERVERSTANDARD`. For every evaluation
+ISO, the hub's catalog uses `Windows Server <release> SERVERSTANDARD`. Without `--edition`,
 vk selects the first image and assumes Server 2025 drivers, so older installs can fail.
 If the drivers ISO lacks `2k25`, the media build fails first. If WinPE cannot find the
 install medium, vk points to `--edition`.
@@ -178,8 +178,9 @@ build shares its layers as Linux build steps do (`wincache`):
   needed and neither credential is available, the build reports what is missing. In a fleet,
   `vk-hub media add <iso>` uploads and approves a medium, retaining its source and licence
   ([install media](fleet-prototype.md#install-media)). On the hub's Media page, operators
-  can download Microsoft's Windows Server 2012–2025 evaluation ISOs and virtio-win
-  0.1.208 and 0.1.302 directly to a registry.
+  can download Microsoft's Windows Server evaluation ISOs and virtio-win 0.1.208 and 0.1.302
+  directly to a registry. The catalog offers en-us ISOs for 2012–2025 and fr-fr ISOs for
+  2012, 2016, 2019 and 2022. Each entry shows how to use it in a Dockerfile.
 - **Scopes.** Such a build keeps its installs, settled bases and layers in its local scope's
   cache, `<cache>/windows/scopes/<scope>`, laid out as the host's own, and takes layers from
   its job's build cache, so no other project's or branch's build reuses them; media stay in

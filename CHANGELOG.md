@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **French Windows Server evaluation media and Dockerfile examples.** The hub's Media page
+  offers fr-fr evaluation ISOs for 2012, 2016, 2019 and 2022. Each catalog entry shows a
+  `FROM winiso:` stage for Windows or a `--drivers` option for virtio-win.
+
 ### Fixed
 
 - **ISOs added from the catalog appear in the Media page's list** without a reload.

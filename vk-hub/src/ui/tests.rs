@@ -18726,6 +18726,16 @@ async fn the_media_catalog_is_shown_to_all_and_added_from_by_operators() {
         seen.last().unwrap().contains("id=\"media-list\""),
         "{seen:?}"
     );
+    // Each entry shows the Dockerfile lines that use it.
+    assert!(
+        page.body.contains(
+            "<details id=\"catalog-use-ws2016-fr\" class=\"sub\" hx-preserve>\
+             <summary>Dockerfile</summary><pre><code>FROM winiso:\
+             windows-server-2016-eval-x64-fr-fr.iso@sha256:"
+        ),
+        "{}",
+        page.body
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
