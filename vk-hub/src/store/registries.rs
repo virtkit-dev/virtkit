@@ -33,6 +33,47 @@ pub(super) const REGISTRY_COMMANDS: TableDefinition<&str, &[u8]> =
 pub(super) const REGISTRY_DELETES: TableDefinition<&str, &[u8]> =
     TableDefinition::new("registry_deletes");
 
+/// Key: [`CHOSEN`]. Value: the ID of the registry the hub keeps pipeline artifacts in
+/// ([`Db::settle_artifact_registry`]).
+pub(super) const ARTIFACT_REGISTRY: TableDefinition<&str, &str> =
+    TableDefinition::new("artifact_registry");
+
+const CHOSEN: &str = "chosen";
+
+/// Every registry in `table`, by ID.
+fn registry_rows(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<Vec<(String, RegistryRow)>> {
+    (table.iter()?)
+        .map(|entry| {
+            let (id, value) = entry?;
+            Ok((id.value().to_string(), decode(value.value())?))
+        })
+        .collect()
+}
+
+/// The registry to choose for pipeline artifacts in place of `chosen`, if any: `named`, the
+/// config's, once it is among `registries`; with none named and none chosen, their only
+/// candidate ([`RegistryRow::artifact_candidate`]).
+fn artifact_choice(
+    named: Option<&str>,
+    chosen: &Option<String>,
+    registries: &[(String, RegistryRow)],
+) -> Option<String> {
+    match (named, chosen) {
+        (Some(named), _) => (registries.iter().any(|(id, _)| id == named))
+            .then(|| named.to_string())
+            .filter(|named| Some(named) != chosen.as_ref()),
+        (None, Some(_)) => None,
+        (None, None) => {
+            let mut candidates = (registries.iter()).filter(|(_, row)| row.artifact_candidate());
+            let only = candidates.next();
+            only.filter(|_| candidates.next().is_none())
+                .map(|(id, _)| id.clone())
+        }
+    }
+}
+
 /// The table command `op` is kept in.
 fn commands_table(op: &Operation) -> TableDefinition<'static, &'static str, &'static [u8]> {
     match op.delete_kind() {
@@ -129,6 +170,15 @@ impl RegistryRow {
     pub fn takes_job_claims(&self) -> bool {
         self.inventory_session == self.session
             && self.inventory.as_ref().is_some_and(|i| i.job_claims)
+    }
+
+    /// Whether it could be the hub's artifact registry with none named: it takes tokens at a
+    /// bound URL and has said it serves an artifact store. It counts from its last inventory,
+    /// whichever session sent it, so one restarting is no less a candidate meanwhile.
+    pub fn artifact_candidate(&self) -> bool {
+        self.url.is_some()
+            && self.takes_tokens()
+            && self.inventory.as_ref().is_some_and(|i| i.artifacts)
     }
 
     /// Whether its inventory, sent in its latest session, says it serves an artifact store.
@@ -690,6 +740,12 @@ impl Db {
         let txn = self.db.begin_write().context("starting a write")?;
         let removed = txn.open_table(REGISTRIES)?.remove(id)?.is_some();
         if removed {
+            // The artifacts went with it: the hub is free to choose again.
+            let mut chosen = txn.open_table(ARTIFACT_REGISTRY)?;
+            if chosen.get(CHOSEN)?.is_some_and(|c| c.value() == id) {
+                chosen.remove(CHOSEN)?;
+            }
+            drop(chosen);
             super::namespaces::remove_namespaces_of(&txn, id)?;
             registry_history::remove_of(&txn, id)?;
             let (start, end) = command_range(id);
@@ -707,6 +763,58 @@ impl Db {
         }
         txn.commit().context("removing a registry")?;
         Ok(removed)
+    }
+
+    /// The registry the hub chose to keep pipeline artifacts in, as of `txn`.
+    pub(super) fn chosen_artifact_registry(txn: &redb::ReadTransaction) -> Result<Option<String>> {
+        Ok(txn
+            .open_table(ARTIFACT_REGISTRY)?
+            .get(CHOSEN)?
+            .map(|c| c.value().to_string()))
+    }
+
+    /// Settle which registry holds pipeline artifacts, and keep to it: the one
+    /// `[artifacts] registry` names, once enrolled; with none named and none chosen yet, the
+    /// only candidate ([`RegistryRow::artifact_candidate`]), if there is exactly one. A choice
+    /// made stays until the config names another or the registry is removed: another registry
+    /// coming to serve artifacts alone never takes over, since the jobs of a pipeline under
+    /// way would no longer find what its earlier jobs wrote.
+    pub fn settle_artifact_registry(&self, now: u64) -> Result<()> {
+        let named = self.artifact_registry();
+        let read = self.db.begin_read().context("starting a read")?;
+        let chosen = Self::chosen_artifact_registry(&read)?;
+        if artifact_choice(
+            named,
+            &chosen,
+            &registry_rows(&read.open_table(REGISTRIES)?)?,
+        )
+        .is_none()
+        {
+            return Ok(());
+        }
+        drop(read);
+        // Decided again in the write: what was read may have changed since.
+        let txn = self.db.begin_write().context("starting a write")?;
+        let chosen =
+            (txn.open_table(ARTIFACT_REGISTRY)?.get(CHOSEN)?).map(|c| c.value().to_string());
+        let rows = registry_rows(&txn.open_table(REGISTRIES)?)?;
+        let Some(id) = artifact_choice(named, &chosen, &rows) else {
+            return Ok(());
+        };
+        txn.open_table(ARTIFACT_REGISTRY)?
+            .insert(CHOSEN, id.as_str())?;
+        let how = match named {
+            Some(_) => "as [artifacts] registry names it",
+            None => "the only one serving them",
+        };
+        append_audit(
+            &txn,
+            Some(&id),
+            "hub",
+            &format!("pipeline artifacts are kept in registry {id}, {how}"),
+            now,
+        )?;
+        txn.commit().context("choosing the artifact registry")
     }
 
     /// Record the hub's `session`, with its `incarnation` and protocol `version`, if `current`

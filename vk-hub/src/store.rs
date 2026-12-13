@@ -967,6 +967,8 @@ pub struct Db {
     require_job_build_cache: bool,
     /// `[[subject]]`: the directory grants of placed jobs.
     dir_subjects: std::sync::Arc<Vec<crate::dirs::DirSubject>>,
+    /// `[artifacts] registry`: the ID of the hub's artifact registry, when the config names one.
+    artifact_registry: Option<String>,
     /// When a heartbeat's write was last made durable ([`HEARTBEAT_SYNC_SECS`]).
     heartbeat_synced_at: AtomicU64,
     /// When requests past their keep were last swept.
@@ -1071,6 +1073,17 @@ impl Db {
         self
     }
 
+    /// Name the hub's artifact registry, as the config does.
+    pub fn with_artifact_registry(mut self, id: Option<String>) -> Self {
+        self.artifact_registry = id;
+        self
+    }
+
+    /// `[artifacts] registry`: the ID of the hub's artifact registry, when the config names one.
+    pub fn artifact_registry(&self) -> Option<&str> {
+        self.artifact_registry.as_deref()
+    }
+
     /// `[[subject]]`: the directory grants of placed jobs.
     pub fn dir_subjects(&self) -> std::sync::Arc<Vec<crate::dirs::DirSubject>> {
         self.dir_subjects.clone()
@@ -1151,6 +1164,8 @@ impl Db {
             .context("opening the registries table")?;
         txn.open_table(registries::REGISTRY_COMMANDS)
             .context("opening the registry commands table")?;
+        txn.open_table(registries::ARTIFACT_REGISTRY)
+            .context("opening the artifact registry table")?;
         let backfill = registry_history::missing(&txn).context("listing the tables")?;
         txn.open_table(registry_history::REGISTRY_COUNTS)
             .context("opening the registry counts table")?;
@@ -1258,6 +1273,7 @@ impl Db {
             egress_rules: false,
             require_job_build_cache: false,
             dir_subjects: std::sync::Arc::default(),
+            artifact_registry: None,
             heartbeat_synced_at: AtomicU64::new(0),
             requests_swept_at: AtomicU64::new(0),
             oidc_default_role: None,

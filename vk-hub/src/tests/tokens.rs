@@ -47,9 +47,13 @@ pub(crate) fn enrolled_registry(hub: &Hub, key: &str) -> String {
 
 /// A registry enrolled at `url` with key `key`.
 pub(crate) fn url_registry(hub: &Hub, url: &str, key: &str) -> String {
+    enroll_at(&hub.db, url, key)
+}
+
+/// [`url_registry`], in `db`.
+pub(crate) fn enroll_at(db: &Db, url: &str, key: &str) -> String {
     let now = now_secs();
-    let (token, _) = hub
-        .db
+    let (token, _) = db
         .create_token_for(
             TokenKind::Registry,
             Duration::from_secs(60),
@@ -58,8 +62,7 @@ pub(crate) fn url_registry(hub: &Hub, url: &str, key: &str) -> String {
             now,
         )
         .unwrap();
-    let RegistryEnrollment::Enrolled { id } = hub
-        .db
+    let RegistryEnrollment::Enrolled { id } = db
         .enroll_registry(&token, key, "reg-1", "peer p", now)
         .unwrap()
     else {
@@ -1036,4 +1039,71 @@ async fn a_session_delivers_and_clears_a_node_s_access() {
         receive(&mut ws).await,
         HubMsg::RegistryAccess { access: Some(_) }
     ));
+}
+
+/// The hub keeps to the artifact registry it chose: the config's, or the only candidate when
+/// it first had exactly one, until the config names another or the registry is removed.
+#[test]
+fn the_artifact_registry_chosen_stays() {
+    let serving = |db: &Db, id: &str, artifacts: bool| {
+        let inventory = RegistryInventory {
+            hostname: "reg".into(),
+            tokens: true,
+            artifacts,
+            ..RegistryInventory::default()
+        };
+        db.record_registry(id, RegistryWrite::Inventory(inventory), now_secs())
+            .unwrap();
+    };
+    let chosen = |db: &Db| {
+        db.settle_artifact_registry(now_secs()).unwrap();
+        db.mint_snapshot().unwrap().artifact_registry
+    };
+    let db = Db::open_memory().unwrap();
+    let a = enroll_at(&db, REGISTRY_URL, "aa");
+    let b = enroll_at(&db, "https://other.example.com", "bb");
+    assert_eq!(chosen(&db), None, "none serves artifacts");
+    serving(&db, &a, true);
+    serving(&db, &b, true);
+    assert_eq!(chosen(&db), None, "two do");
+    serving(&db, &a, false);
+    assert_eq!(chosen(&db), Some(b.clone()));
+    // The other one alone, or both: no other choice is made.
+    serving(&db, &a, true);
+    assert_eq!(chosen(&db), Some(b.clone()));
+    serving(&db, &b, false);
+    assert_eq!(chosen(&db), Some(b.clone()));
+    // The config names one: that one, and still once it names none; one not enrolled is
+    // no choice.
+    let db = db.with_artifact_registry(Some("f".repeat(32)));
+    assert_eq!(chosen(&db), Some(b.clone()));
+    let db = db.with_artifact_registry(Some(a.clone()));
+    assert_eq!(chosen(&db), Some(a.clone()));
+    let db = db.with_artifact_registry(None);
+    serving(&db, &a, false);
+    serving(&db, &b, true);
+    assert_eq!(chosen(&db), Some(a.clone()));
+    // Removed, it leaves the choice open again.
+    assert!(db.remove_registry(&a, "u", now_secs()).unwrap());
+    assert_eq!(chosen(&db), Some(b));
+}
+
+/// A token crosses hosts in clear at a plain HTTP URL that is not the sender's own host.
+#[test]
+fn plain_http_to_another_host_is_in_clear() {
+    for url in [
+        "http://registry.example.com",
+        "http://10.0.0.5:5000",
+        "http://[2001:db8::1]:5000",
+    ] {
+        assert!(crate::tokens::crosses_in_clear(url), "{url}");
+    }
+    for url in [
+        "https://registry.example.com",
+        "http://localhost:5000",
+        "http://127.0.0.1:5000",
+        "http://[::1]:5000",
+    ] {
+        assert!(!crate::tokens::crosses_in_clear(url), "{url}");
+    }
 }

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use vk_hub_proto::dispatch::{JobRegistry, MediaToken};
+use vk_hub_proto::dispatch::{ArtifactRegistry, JobRegistry, MediaToken};
 use vk_hub_proto::job::JobSpec;
 use vk_hub_proto::token::{
     CiClaims, Claims, DirGrant, Grant, MAX_DIR_GRANTS, MAX_LABEL_LEN, MAX_TTL_SECS, SKEW_SECS,
@@ -312,6 +312,52 @@ pub struct MintCtx {
     untokened: BTreeMap<String, String>,
     /// `[[subject]]`: the directory grants of placed jobs.
     subjects: Arc<Vec<crate::dirs::DirSubject>>,
+    /// `[artifacts] registry`: the ID of the hub's artifact registry, when the config names
+    /// one.
+    artifact_registry: Option<String>,
+    /// The last choice recorded by [`Db::settle_artifact_registry`], used when none is named.
+    chosen_artifact_registry: Option<String>,
+}
+
+/// A registry that takes tokens, with its ID and namespaces.
+type Tokened = (String, RegistryRow, Vec<NamespaceRow>);
+
+/// How a node's jobs reach the hub's artifact registry ([`MintCtx::artifact_route`]).
+#[derive(Clone, Copy)]
+enum ArtifactRoute<'a> {
+    /// The node's own registry. The job can use one token if its grants fit.
+    Own,
+    /// It is another, which the node forwards artifact requests to with a token of its own.
+    Other(&'a Tokened),
+}
+
+/// What a job needs of the node it runs on and of the artifact registry, beyond a route to
+/// it, for its directory grants to be of use ([`MintCtx::takes_dirs`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirNeeds<'a> {
+    /// Some grant is held for delegations ([`vk_hub_proto::token::Via::Delegation`]).
+    pub delegations: bool,
+    /// The grants, and the job they are for, by its instance's name and its spec: what a
+    /// node that takes one token only must get in that one.
+    job: Option<(&'a str, &'a JobSpec, &'a [DirGrant])>,
+}
+
+impl<'a> DirNeeds<'a> {
+    /// The same of any job: whatever the size of this one's token.
+    pub fn of_any(self) -> DirNeeds<'static> {
+        DirNeeds {
+            delegations: self.delegations,
+            job: None,
+        }
+    }
+
+    /// What `dirs` need, granted to the job of instance `gitlab` whose spec is `spec`.
+    pub fn of(gitlab: &'a str, spec: &'a JobSpec, dirs: &'a [DirGrant]) -> DirNeeds<'a> {
+        DirNeeds {
+            delegations: dirs.iter().any(|d| d.via.is_some()),
+            job: Some((gitlab, spec, dirs)),
+        }
+    }
 }
 
 impl MintCtx {
@@ -338,7 +384,63 @@ impl MintCtx {
             instance_ids: snap.instance_ids,
             untokened: snap.untokened,
             subjects: db.dir_subjects(),
+            artifact_registry: db.artifact_registry().map(str::to_string),
+            chosen_artifact_registry: snap.artifact_registry,
         })
+    }
+
+    /// Use `[artifacts] registry` for all pipeline spaces and publication directories.
+    /// If unset, use the choice recorded by [`Db::settle_artifact_registry`] only while
+    /// it is the sole candidate. Switching stores would split a running pipeline's files.
+    fn artifact_registry(&self) -> Option<&Tokened> {
+        match &self.artifact_registry {
+            Some(id) => self.registries.iter().find(|(r, _, _)| r == id),
+            None => {
+                let mut serving =
+                    (self.registries.iter()).filter(|(_, r, _)| r.artifact_candidate());
+                let only = serving.next()?;
+                (serving.next().is_none()
+                    && self.chosen_artifact_registry.as_ref() == Some(&only.0))
+                .then_some(only)
+            }
+        }
+    }
+
+    /// Whether registry `reg` has a signing key it applied, loaded.
+    fn signs_for(&self, reg: &RegistryRow) -> bool {
+        signing_key(&self.keys, reg).is_some_and(|k| self.signers.contains_key(&k.public.kid))
+    }
+
+    /// How the jobs of node `row` reach the artifact registry, as its latest session says:
+    /// the node takes job tokens and directory grants and forwards its guest's artifact
+    /// requests with the job's token;
+    /// the artifact registry takes a job's claims and serves an artifact store, also in its
+    /// latest session, and has a signing key it applied, loaded; and it is the registry the
+    /// node uses, or the node forwards artifact requests to another
+    /// (`Inventory::artifact_registry`), bound to an `https://` URL or one of the node's own
+    /// host, and its own registry has such a key too.
+    fn artifact_route(&self, row: &NodeRow) -> Option<ArtifactRoute<'_>> {
+        let inventory = row
+            .inventory
+            .as_ref()
+            .filter(|_| row.inventory_session == row.session)?;
+        if !(inventory.job_tokens && inventory.dir_grants && inventory.artifact_space) {
+            return None;
+        }
+        let (own, own_row, _) = self.registry_at(inventory.registry.as_deref()?)?;
+        let artifacts = self.artifact_registry()?;
+        let (id, reg, _) = artifacts;
+        if !(reg.takes_job_claims() && reg.serves_artifacts() && self.signs_for(reg)) {
+            return None;
+        }
+        if own == id {
+            return Some(ArtifactRoute::Own);
+        }
+        // Not over plain HTTP to another host: the node did not choose that for a registry
+        // it does not name, and refuses.
+        let in_clear = reg.url.as_deref().is_none_or(crosses_in_clear);
+        (inventory.artifact_registry && self.signs_for(own_row) && !in_clear)
+            .then_some(ArtifactRoute::Other(artifacts))
     }
 
     /// Resolve `[[subject]]` grants for `spec` using the relay's GitLab instance name.
@@ -375,37 +477,99 @@ impl MintCtx {
         Ok(dirs)
     }
 
-    /// Whether node `row` may run a job granted directories, as its latest session says: it
-    /// takes job tokens and directory grants and lends its guest the job's token, and the
-    /// registry it uses takes a job's claims and serves an artifact store, also in its latest
-    /// session, and has a signing key it applied, loaded.
-    pub fn takes_dirs(&self, row: &NodeRow) -> bool {
-        let Some(inventory) = row
-            .inventory
-            .as_ref()
-            .filter(|_| row.inventory_session == row.session)
-        else {
-            return false;
+    /// Whether node `row` may run a job granted directories that `needs` describes: its jobs
+    /// reach the hub's artifact registry ([`MintCtx::artifact_route`]); and, if any of the
+    /// grants is held for delegations, that registry takes them, as an older one, ignoring
+    /// such grants, does not, and the node's guests have the commands that create and present
+    /// one (`Inventory::artifact_delegations`), as an older node's have not; and, where the
+    /// grants do not fit one token with the job's others for the node's registry, the node
+    /// takes a second token (`Inventory::artifact_registry`).
+    pub fn takes_dirs(&self, row: &NodeRow, needs: DirNeeds<'_>) -> bool {
+        let delegations = || {
+            let registry = self.artifact_registry().is_some_and(|(_, reg, _)| {
+                reg.inventory_session == reg.session
+                    && reg.inventory.as_ref().is_some_and(|i| i.delegations)
+            });
+            let node = row.inventory_session == row.session
+                && row
+                    .inventory
+                    .as_ref()
+                    .is_some_and(|i| i.artifact_delegations);
+            registry && node
         };
-        inventory.job_tokens
-            && inventory.dir_grants
-            && (inventory.registry.as_deref())
-                .and_then(|url| self.registry_at(url))
-                .is_some_and(|(_, reg, _)| {
-                    reg.takes_job_claims()
-                        && reg.serves_artifacts()
-                        && signing_key(&self.keys, reg)
-                            .is_some_and(|k| self.signers.contains_key(&k.public.kid))
-                })
+        // Grants that fit no token with the job's others need a node taking a second one.
+        let fit = |route| match (route, needs.job) {
+            (ArtifactRoute::Own, Some(job)) => {
+                let second = row.inventory.as_ref().is_some_and(|i| i.artifact_registry);
+                let own =
+                    (row.inventory.as_ref()).and_then(|i| self.registry_at(i.registry.as_deref()?));
+                second || own.is_none_or(|own| self.one_token_holds(own, job))
+            }
+            _ => true,
+        };
+        self.artifact_route(row).is_some_and(fit) && (!needs.delegations || delegations())
+    }
+
+    /// Whether one token for registry `own` holds a job's grants there with its directory
+    /// grants `dirs`: the claims [`mint_for_job`] would sign, for their size. Also where the
+    /// directory grants fit no token of their own, which fails the job on any node.
+    fn one_token_holds(
+        &self,
+        (id, reg, namespaces): &Tokened,
+        (gitlab, spec, dirs): (&str, &JobSpec, &[DirGrant]),
+    ) -> bool {
+        let JobSpec::GitlabCi(ci) = spec;
+        let Some(key) = signing_key(&self.keys, reg) else {
+            return true;
+        };
+        let claims = JobClaims::of(gitlab, ci);
+        let now = crate::now_secs();
+        let with = Claims {
+            kid: key.public.kid.clone(),
+            aud: id.clone(),
+            // As long as a job's ID and a token's.
+            sub: format!("job:{:032x}", 0),
+            jti: vk_peer::token::new_jti().unwrap_or_default(),
+            pipeline: (claims.pipeline_id > 0).then(|| format!("{gitlab}/{}", claims.pipeline_id)),
+            iat: now,
+            exp: now,
+            grants: crate::store::resolve(namespaces, &claims).grants,
+            ci: (self.instance_ids.get(gitlab)).and_then(|instance| ci_claims(instance, ci)),
+            dirs: dirs.to_vec(),
+        };
+        with.fits()
+            || !(Claims {
+                grants: Vec::new(),
+                ..with
+            })
+            .fits()
     }
 
     /// The registry bound to `url`, which takes tokens.
-    fn registry_at(&self, url: &str) -> Option<&(String, RegistryRow, Vec<NamespaceRow>)> {
+    fn registry_at(&self, url: &str) -> Option<&Tokened> {
         let url = normalize_registry_url(url)?;
         self.registries
             .iter()
             .find(|(_, r, _)| r.url.as_ref() == Some(&url))
     }
+}
+
+/// Whether a token sent to registry URL `url` leaves its sender's host unencrypted: plain
+/// HTTP, to anything but a loopback address.
+pub(crate) fn crosses_in_clear(url: &str) -> bool {
+    let Some(authority) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split_once(']').map_or(v6, |(host, _)| host),
+        None => authority
+            .split_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    host != "localhost"
+        && !host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The token for placed job `job`, sent to `node`, when everything it needs holds: the node
@@ -457,6 +621,7 @@ pub fn for_job(
     let Some(key) = signing_key(&ctx.keys, row) else {
         return Err(none(NoAccess::NoAppliedKey, Some(registry), None));
     };
+    let route = ctx.artifact_route(node.1);
     let target = MintTarget {
         registry,
         namespaces,
@@ -471,15 +636,31 @@ pub fn for_job(
             .get(gitlab.as_str())
             .filter(|_| row.takes_job_claims())
             .map(String::as_str),
-        dirs: if ctx.takes_dirs(node.1) { dirs } else { &[] },
-        space: ctx.takes_dirs(node.1) && inventory.is_some_and(|i| i.artifact_space),
+        dirs: if ctx.takes_dirs(node.1, DirNeeds::of(gitlab, spec, dirs)) {
+            dirs
+        } else {
+            &[]
+        },
+        space: route.is_some(),
+        artifacts: match route {
+            Some(ArtifactRoute::Other(registry)) => Some(registry),
+            _ => None,
+        },
+        split: match route {
+            Some(ArtifactRoute::Own) if inventory.is_some_and(|i| i.artifact_registry) => {
+                ctx.registry_at(url)
+            }
+            _ => None,
+        },
     };
     match mint_for_job(hub, ctx, &target, (node.0, job), spec) {
-        Ok((access, audit, jti)) => {
+        Ok((access, audit, (jti, artifacts_jti))) => {
             let shown = RegistryAccess::Issued {
                 registry: access.registry_id.clone(),
                 grants: access.grants.clone(),
                 dirs: access.dirs.clone(),
+                artifacts: access.artifacts.as_ref().map(|a| a.registry_id.clone()),
+                artifacts_jti,
                 expires_at: access.expires_at,
                 jti,
             };
@@ -504,12 +685,13 @@ pub fn for_job(
 pub struct NotMinted {
     /// What the job's record shows of it; nothing on a hub whose jobs are not meant to get any.
     pub shown: Option<RegistryAccess>,
-    /// Why the job's directory grants cannot fit a token for the registry: placing it again
-    /// changes nothing.
+    /// Why the job's directory grants cannot fit a token, even one holding nothing else:
+    /// placing it again changes nothing.
     pub too_large: Option<String>,
 }
 
-/// A token whose directory grants take it past [`vk_hub_proto::token::MAX_TOKEN_LEN`].
+/// Directory grants that take a token holding nothing else past
+/// [`vk_hub_proto::token::MAX_TOKEN_LEN`].
 #[derive(Debug)]
 struct TooLarge(String);
 
@@ -537,13 +719,23 @@ struct MintTarget<'a> {
     /// The enrollment ID of the job's GitLab instance, when the registry takes a job's claims
     /// ([`vk_hub_proto::registry::Inventory::job_claims`]).
     instance: Option<&'a str>,
-    /// The job's directory grants, when the node takes them and the registry a job's claims.
+    /// The job's directory grants, when its node reaches the artifact registry.
     dirs: &'a [DirGrant],
-    /// Whether the job gets its pipeline's space ([`JobRegistry::space`]): the node and the
-    /// registry take directory grants ([`MintCtx::takes_dirs`]), and the node forwards
-    /// artifact requests (`Inventory::artifact_space`).
+    /// Whether the job gets its pipeline's space ([`JobRegistry::space`]): its node reaches
+    /// the artifact registry ([`MintCtx::takes_dirs`]) and forwards artifact requests
+    /// (`Inventory::artifact_space`).
     space: bool,
+    /// The artifact registry, when it is not `registry`: the directory grants and the space
+    /// then go in a token of its own ([`JobRegistry::artifacts`]).
+    artifacts: Option<&'a Tokened>,
+    /// `registry` itself, when it is the artifact registry and the node forwards artifact
+    /// requests with a token of their own: directory grants that do not fit the job's one
+    /// token with its other grants then go in a second, as on a node of another registry.
+    split: Option<&'a Tokened>,
 }
+
+/// The `jti` of a job's token, and of its token for the artifact registry, if it got one.
+type Jtis = (String, Option<String>);
 
 fn mint_for_job(
     hub: &Hub,
@@ -551,7 +743,7 @@ fn mint_for_job(
     target: &MintTarget<'_>,
     (node, job): (&str, &str),
     spec: &JobSpec,
-) -> Result<(JobRegistry, (Option<String>, String), String)> {
+) -> Result<(JobRegistry, (Option<String>, String), Jtis)> {
     let MintTarget {
         registry,
         namespaces,
@@ -563,6 +755,8 @@ fn mint_for_job(
         instance,
         dirs,
         space,
+        artifacts,
+        split,
     } = *target;
     let Some(signer) = ctx.signers.get(&key.public.kid) else {
         bail!("token-signing key {} is not loaded", key.public.kid);
@@ -589,21 +783,93 @@ fn mint_for_job(
         ci: instance.and_then(|id| ci_claims(id, ci)),
         dirs: Vec::new(),
     };
+    // Directory grants that fit no token, even one of their own: the same on every node.
+    let too_large = |with: &Claims| {
+        TooLarge(format!(
+            "its {} directory grants take a token for registry {} past {} bytes",
+            with.dirs.len(),
+            with.aud,
+            vk_hub_proto::token::MAX_TOKEN_LEN
+        ))
+    };
+    // One token carries the job's other grants and its directory grants where the node's
+    // registry is the artifact registry, unless together they pass a token's size: then two,
+    // as on a node of another registry, so that grants which fit a token of their own are
+    // issued wherever the job lands.
+    let together = artifacts.is_none() && instance.is_some() && claims.ci.is_some();
+    let artifacts = match split {
+        Some(own)
+            if together
+                && !dirs.is_empty()
+                && !(Claims {
+                    dirs: dirs.to_vec(),
+                    ..claims.clone()
+                })
+                .fits() =>
+        {
+            Some(own)
+        }
+        _ => artifacts,
+    };
+    // The artifact registry's own token, when the node's token does not carry the directory
+    // grants: the job's identity under that registry's key, its directory grants, and no
+    // other grant.
+    let separate = match artifacts {
+        Some((id, row, _)) => {
+            let key = signing_key(&ctx.keys, row)
+                .and_then(|k| ctx.signers.get(&k.public.kid))
+                .ok_or_else(|| anyhow!("registry {id} has no token-signing key loaded"))?;
+            let ci = (ctx.instance_ids.get(gitlab)).and_then(|instance| ci_claims(instance, ci));
+            match ci {
+                Some(ci) => {
+                    let with = Claims {
+                        kid: key.public().kid.clone(),
+                        aud: id.clone(),
+                        jti: vk_peer::token::new_jti()?,
+                        grants: Vec::new(),
+                        dirs: if ci.sha.is_some() {
+                            dirs.to_vec()
+                        } else {
+                            Vec::new()
+                        },
+                        ci: Some(ci),
+                        ..claims.clone()
+                    };
+                    if !with.fits() {
+                        return Err(too_large(&with).into());
+                    }
+                    let origin = (row.url.clone())
+                        .ok_or_else(|| anyhow!("registry {id} has no URL bound"))?;
+                    Some((with, key, origin, row.ca_pem.clone()))
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
     let claims = match (instance, dirs) {
-        (Some(_), dirs) if !dirs.is_empty() && claims.ci.is_some() => {
+        (Some(_), dirs) if artifacts.is_none() && !dirs.is_empty() && claims.ci.is_some() => {
             let with = Claims {
                 dirs: dirs.to_vec(),
                 ..claims
             };
+            let alone = Claims {
+                grants: Vec::new(),
+                ..with.clone()
+            };
+            if !alone.fits() {
+                return Err(too_large(&alone).into());
+            }
+            // Too large with this registry's other grants only, on a node that takes no
+            // second token: one [`MintCtx::takes_dirs`] keeps the job from, unless its
+            // registry's namespaces changed since. Another node gets them.
             if !with.fits() {
-                return Err(TooLarge(format!(
-                    "its {} directory grants and {} other grants take its token for registry \
-                     {registry} past {} bytes",
+                bail!(
+                    "its {} directory grants fit no token with its {} other grants, and the \
+                     node takes no second token",
                     with.dirs.len(),
-                    with.grants.len(),
-                    vk_hub_proto::token::MAX_TOKEN_LEN
-                ))
-                .into());
+                    with.grants.len()
+                );
             }
             with
         }
@@ -632,9 +898,17 @@ fn mint_for_job(
         .transpose()?;
     // The job record keeps every directory grant. Put the count before the repository
     // grants so it survives truncation of the audit line.
-    let dirs = match claims.dirs.len() {
-        0 => String::new(),
-        n => format!(" with {n} directory grants"),
+    let dirs = match &separate {
+        Some((a, ..)) => format!(
+            " with token {} for artifact registry {} holding {} directory grants",
+            a.jti,
+            a.aud,
+            a.dirs.len()
+        ),
+        None => match claims.dirs.len() {
+            0 => String::new(),
+            n => format!(" with {n} directory grants"),
+        },
     };
     let mut event = format!(
         "issued registry token {} for job {job} on node {node}{dirs}: {}",
@@ -650,18 +924,30 @@ fn mint_for_job(
     }
     // The audit row is written once the start is sent; this line stands in should that fail.
     eprintln!("vk-hub: registry {registry}: {event}");
-    let jti = claims.jti.clone();
+    let jti = (
+        claims.jti.clone(),
+        separate.as_ref().map(|(a, ..)| a.jti.clone()),
+    );
+    // The claims reaching the artifact registry: the separate token's, else the job's own.
+    let reaching = match (&separate, artifacts) {
+        (Some((a, ..)), _) => a.clone(),
+        // Another registry, but no identity to give it: no grants and no space.
+        (None, Some(_)) => Claims {
+            ci: None,
+            dirs: Vec::new(),
+            ..claims.clone()
+        },
+        (None, None) => claims.clone(),
+    };
     let access = JobRegistry {
         registry_id: registry.clone(),
         expires_at: claims.exp,
         grants: claims.grants.clone(),
-        dirs: claims.dirs.clone(),
+        dirs: reaching.dirs.clone(),
         // The space a token with the job's identity reaches, as the registry names it.
-        space: (claims.ci.as_ref())
+        space: (reaching.ci.as_ref())
             .filter(|_| space)
             .map(|ci| format!("space/{}/{}/{}", ci.gitlab, ci.project_id, ci.pipeline)),
-        // Every node's artifact requests go to its own registry.
-        artifacts: None,
         cache_repo: resolved.cache_repo,
         pipeline_prefix: resolved.pipeline_prefix,
         // An older node would leave `job/…` paths unmapped.
@@ -673,6 +959,17 @@ fn mint_for_job(
                 Ok(MediaToken {
                     expires_at: m.exp,
                     token: signer.sign(m)?,
+                })
+            })
+            .transpose()?,
+        artifacts: separate
+            .map(|(a, key, origin, ca_pem)| -> Result<_> {
+                Ok(ArtifactRegistry {
+                    registry_id: a.aud.clone(),
+                    origin,
+                    ca_pem,
+                    expires_at: a.exp,
+                    token: key.sign(a)?,
                 })
             })
             .transpose()?,

@@ -15149,6 +15149,8 @@ async fn a_job_page_says_what_registry_access_the_job_got() {
                 via: None,
                 trust: Vec::new(),
             }],
+            artifacts: None,
+            artifacts_jti: None,
             expires_at: now + 3600,
             jti: "0b6e5d00000000000000000000001a7".into(),
         },

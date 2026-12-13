@@ -85,6 +85,13 @@
 //!   { dir = "{product}:ci/others/{ref_}/" },
 //!   { dir = "alpha:reports/{ref_}/", via = "delegation" },
 //! ]
+//!
+//! # Registry ID (`vk-hub registries list`) for all pipeline spaces and publication
+//! # directories, independent of the nodes' image registries. If unset, the hub uses
+//! # its recorded choice only while it is the sole candidate. With no recorded choice,
+//! # the hub selects the sole candidate.
+//! [artifacts]
+//! registry = "<registry ID>"
 //! ```
 //!
 //! Every key is optional. Sessions bind to the TLS 1.3 exporter. Plain HTTP is allowed only
@@ -186,6 +193,8 @@ pub struct HubConfig {
     pub node_release_keys: Vec<String>,
     /// `[[subject]]`: the directory grants of placed jobs, checked.
     pub dir_subjects: Vec<crate::dirs::DirSubject>,
+    /// `[artifacts] registry`: the ID of the hub's artifact registry, when it names one.
+    pub artifact_registry: Option<String>,
 }
 
 /// `[update]`, checked.
@@ -253,6 +262,14 @@ struct FileConfig {
     oidc: Option<FileOidc>,
     #[serde(default)]
     subject: Vec<crate::dirs::DirSubject>,
+    artifacts: Option<FileArtifacts>,
+}
+
+/// `[artifacts]` as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileArtifacts {
+    registry: Option<String>,
 }
 
 /// `[update]` as written; `deny_unknown_fields` for the same reason.
@@ -521,6 +538,13 @@ impl HubConfig {
             update,
             node_release_keys,
             dir_subjects: checked_subjects(f.subject)?,
+            artifact_registry: match f.artifacts.and_then(|a| a.registry) {
+                Some(id) if !vk_hub_proto::valid_id(&id) => bail!(
+                    "[artifacts] registry = {id:?}: a registry's ID, as `vk-hub registries \
+                     list` shows it"
+                ),
+                id => id,
+            },
         })
     }
 
@@ -1038,6 +1062,26 @@ mod tests {
         assert_eq!(max("max_job_token_secs = 604800\n").unwrap(), 604_800);
         assert!(max("max_job_token_secs = 59\n").is_err());
         assert!(max("max_job_token_secs = 604801\n").is_err());
+    }
+
+    #[test]
+    fn the_artifact_registry_is_named_by_its_id() {
+        let id = "ab".repeat(16);
+        let cfg = parse(&format!(
+            "data_dir = \"/d\"\n[artifacts]\nregistry = \"{id}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.artifact_registry, Some(id));
+        assert_eq!(
+            parse("data_dir = \"/d\"\n").unwrap().artifact_registry,
+            None
+        );
+        let unset = parse("data_dir = \"/d\"\n[artifacts]\n").unwrap();
+        assert_eq!(unset.artifact_registry, None);
+        let err =
+            parse("data_dir = \"/d\"\n[artifacts]\nregistry = \"https://reg\"\n").unwrap_err();
+        assert!(err.to_string().contains("a registry's ID"), "{err:#}");
+        assert!(parse("data_dir = \"/d\"\n[artifacts]\nroot = \"/srv\"\n").is_err());
     }
 
     #[test]

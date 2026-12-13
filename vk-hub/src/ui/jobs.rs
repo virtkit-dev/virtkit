@@ -1102,11 +1102,21 @@ fn registry_access(
             registry: id,
             grants,
             dirs,
+            artifacts,
+            artifacts_jti,
             expires_at,
             jti,
         } => {
             h.raw("<p><span class=\"badge ok\">Issued</span> for ");
             registry_link(h, id, "?tab=access");
+            if let Some(artifacts) = artifacts {
+                h.raw(", with a token for artifact registry <a href=\"")
+                    .raw(super::registries::DETAIL_PREFIX)
+                    .text(artifacts)
+                    .raw("\"><code>")
+                    .text(artifacts.get(..8).unwrap_or(artifacts))
+                    .raw("</code></a>");
+            }
             h.raw("</p><ul class=\"access\">");
             let namespaces = registry.map(|(_, ns)| ns.as_slice()).unwrap_or(&[]);
             for g in grants {
@@ -1136,9 +1146,13 @@ fn registry_access(
             }
             h.raw("</p><p class=\"sub\">Expires ");
             pages::time(h, *expires_at, &crate::utc(*expires_at));
-            h.raw(" · token ID <code>")
-                .text(jti)
-                .raw("</code> · the token itself is never stored or shown.</p></details>");
+            h.raw(" · token ID <code>").text(jti).raw("</code>");
+            if let Some(jti) = artifacts_jti {
+                h.raw(" · artifact registry token ID <code>")
+                    .text(jti)
+                    .raw("</code>");
+            }
+            h.raw(" · the tokens themselves are never stored or shown.</p></details>");
         }
         RegistryAccess::None {
             reason,

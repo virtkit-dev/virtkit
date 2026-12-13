@@ -4493,6 +4493,9 @@ async fn step(hub: &Hub) -> Result<()> {
                 true => Some(db.egress_rules()?),
                 false => None,
             };
+            // Before the registries are read: a job is never minted a token for an artifact
+            // registry the hub has not committed to.
+            db.settle_artifact_registry(crate::now_secs())?;
             Ok((
                 db.nodes()?,
                 crate::tokens::MintCtx::read(db, &keys)?,
@@ -4859,17 +4862,49 @@ fn job_exclusions(
 ) -> Exclusions {
     let mut all = lane_exclusions(policy, &job_lane(&job.row), nodes);
     // A job whose grants can never be issued is left to `place`, which fails it.
-    let granted = job_dirs(mint, job).is_ok_and(|dirs| !dirs.is_empty());
+    let grants = job_dirs(mint, job).unwrap_or_default();
+    let needs = match (job.row.gitlab.as_deref(), job.spec.as_deref()) {
+        (Some(gitlab), Some(spec)) => crate::tokens::DirNeeds::of(gitlab, spec, &grants),
+        _ => crate::tokens::DirNeeds::default(),
+    };
+    let granted = match needs.delegations {
+        _ if grants.is_empty() => Granted::Nothing,
+        false => Granted::Dirs,
+        true => Granted::ForDelegations,
+    };
     let mut dirs = HashSet::new();
-    if granted {
-        dirs.extend(
-            (nodes.iter())
-                .filter(|(id, row)| !all.contains(id) && !mint.takes_dirs(row))
-                .map(|(id, _)| id.clone()),
-        );
+    let mut sized = false;
+    if granted != Granted::Nothing {
+        for (id, row) in nodes.iter().filter(|(id, _)| !all.contains(id)) {
+            if !mint.takes_dirs(row, needs) {
+                sized |= mint.takes_dirs(row, needs.of_any());
+                dirs.insert(id.clone());
+            }
+        }
         all.extend(dirs.iter().cloned());
     }
+    // Nodes left out for the size of this job's token are no other job's exclusions.
+    let granted = match sized {
+        true => Granted::Sized,
+        false => granted,
+    };
     Exclusions { all, dirs, granted }
+}
+
+/// What directories a job is granted, as far as it narrows the nodes that take them
+/// ([`crate::tokens::MintCtx::takes_dirs`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Granted {
+    #[default]
+    Nothing,
+    /// Directories it writes itself.
+    Dirs,
+    /// Some held for delegations, which not every artifact registry, nor every node, takes.
+    ForDelegations,
+    /// Directories too many for one token with this job's other grants, on some node that
+    /// takes no second one: the nodes it may go to are its own, not those of every job
+    /// granted directories.
+    Sized,
 }
 
 /// Nodes a job may not go to: those its lane may not use ([`lane_exclusions`]) and, when the
@@ -4881,8 +4916,8 @@ pub(super) struct Exclusions {
     pub all: HashSet<String>,
     /// Nodes the lane allows but that cannot deliver the job's directory grants.
     pub dirs: HashSet<String>,
-    /// Whether it is granted directories: where it may go differs from its lane's other jobs.
-    pub granted: bool,
+    /// What it is granted: where it may go differs from its lane's other jobs.
+    pub granted: Granted,
 }
 
 /// Reservation `id`, if a job may start on it: held by a linked node outside `excluded` that

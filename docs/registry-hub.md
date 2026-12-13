@@ -689,12 +689,60 @@ though within them it can claim protection.
   per configured product. `{branch}` preserves the branch name and `{ref_}` replaces `/` with
   `_`. Both require a relay-confirmed branch, at most one per template, and the grant records
   the entry it resolved to (`owned`). The grants reach the node in `JobRegistry.dirs`, never
-  among `grants`. A granted job starts only on a node whose current session announces
-  `dir_grants`, with a registry whose current session announces both `job_claims` and
-  `artifacts` (it serves a pipeline artifact store, publication included) and that has applied
-  a signing key; it waits until one does. A job whose grants can never be issued — its
-  identity does not fit a token, or they take its token past its size limit — fails with a
-  configuration error.
+  among `grants`. A granted job starts only on a node that reaches the artifact registry
+  (below); it waits until one does. A job whose grants can never be issued — its identity
+  does not fit a token, or they take a token holding nothing else past its size limit — fails
+  with a configuration error.
+- **The artifact registry.** Every job's pipeline space and publication directories are in
+  one registry, whichever registry its node uses for images, so the jobs of a pipeline meet in
+  one store:
+
+  ```toml
+  [artifacts]
+  registry = "<registry ID>"   # vk-hub registries list
+  ```
+
+  Without a configured ID, the hub chooses a registry only when exactly one accepts
+  tokens at a bound URL and has announced `artifacts`. The hub records and audits its
+  choice. If a second candidate appears or the chosen registry stops serving artifacts,
+  granted jobs wait, even if another registry is now the only candidate. Switching stores
+  would leave running pipelines without their earlier jobs' files.
+
+  Removing the registry clears the choice. A configured ID replaces it once that registry
+  enrolls. With several candidates, name one. To switch registries, stop new pipelines or
+  let running pipelines finish first. Their spaces stay in the old store. Set
+  `[artifacts] registry` and restart the hub. Remove `[artifacts]` before downgrading
+  the hub because earlier releases reject the table.
+
+  The node must announce `job_tokens`, `dir_grants` and `artifact_space` in its current
+  session. The artifact registry must announce `job_claims` and `artifacts` in its current
+  session and have applied a signing key.
+
+  If the node uses a different image registry, that registry must also have applied a
+  signing key. The node must announce `artifact_registry`. Both the hub and the node
+  require HTTPS for a different artifact registry unless its address is `localhost` or a
+  loopback IP, to keep tokens from crossing hosts in cleartext. Older nodes without
+  `artifact_registry` can use only their own registry for artifacts. Elsewhere their jobs
+  get no space or directory grants.
+
+  With separate registries, the image token carries no directory grants. The job start
+  includes `JobRegistry.artifacts` with the artifact registry's ID, URL, CA and a second
+  token. It has the same subject and expiry and carries the job's identity and directory
+  grants only. The job page shows both token IDs. The node forwards the guest's
+  `/artifacts/` requests with that token and sends everything else to its own registry.
+
+  Each token is held to the size limit alone. Where a job's directory grants and its other
+  grants for the artifact registry do not fit one token, a node of that registry gets them
+  in two as well, if it announces `artifact_registry`; one that does not is passed over.
+  Directory grants that fit no token of their own fail the job, whichever node it would have
+  gone to.
+
+  A job holding a grant with `via = "delegation"` also waits for the artifact registry to
+  announce `delegations`, as an earlier one ignores such grants, and for a node announcing
+  `artifact_delegations`, whose guests have `vk-agent artifact delegate` and take
+  `delegated:` paths. Upgrade the artifact registry and the nodes before granting through
+  delegations; a job that uses these commands with no such grant is not held back, and fails
+  on an older node.
 - **Signing keys.** The hub keeps them under `<data_dir>/token-keys/`, each with a `kid`.
   `vk-hub token-keys rotate` adds a new key and publishes it; with a fleet root pinned, a
   registry accepts the new key only once it has a root certificate
@@ -792,7 +840,8 @@ though within them it can claim protection.
   outside `/v2/`, since that credential is not scoped. The proxy filters no namespace
   itself: the registry enforces the token. A job whose token reaches its pipeline's artifact
   space (`JobRegistry.space`, sent only to a node announcing `artifact_space`) also gets
-  `/artifacts/`, with GET, HEAD, PUT and POST.
+  `/artifacts/`, with GET, HEAD, PUT and POST, at the hub's artifact registry: the node's own,
+  or the one `JobRegistry.artifacts` names, with that token and nothing else.
   - It sets no response timeout of its own: `/lock/acquire` long-polls for up to an hour by
     default, and a blob or file transfer takes as long as it takes.
 - **Locks for a token principal.**

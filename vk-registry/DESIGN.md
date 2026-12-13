@@ -1093,8 +1093,10 @@ startup, and the CLI checks before either sweep. Hub gc uses the binding between
 For HTTP requests, `/v2/`, `/files/`, `/s3/`,
 `/browse`, the exists probe, mounts and the lock service all work on the image store alone,
 and the artifact store is bound to it only for the `/artifacts/` routes to find. The hub
-places a job granted directories only on a node whose registry says in its hub inventory
-(`artifacts`) that it serves the store, publication batches included. An explicit `--root`
+names one registry that says in its hub inventory (`artifacts`) that it serves the store,
+publication batches included, as its artifact registry: every job's artifact token is for
+it, whichever registry the job's node uses for images
+([registry-hub](../docs/registry-hub.md#tokens)). An explicit `--root`
 (or `VK_REGISTRY_ROOT`) makes `vk-registry gc` collect the store it names alone.
 
 Before a downgrade or hand-over, check that the target registry accepts the configuration.

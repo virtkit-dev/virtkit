@@ -308,6 +308,13 @@ pub enum RegistryAccess {
         /// The token's directory grants.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dirs: Vec<vk_hub_proto::token::DirGrant>,
+        /// The registry for the second token carrying directory grants. This can be
+        /// `registry` itself if the grants exceed one token's limit together.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifacts: Option<String>,
+        /// That second token's ID, as audited.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifacts_jti: Option<String>,
         expires_at: u64,
         /// The token's ID, as audited.
         jti: String,

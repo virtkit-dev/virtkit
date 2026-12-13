@@ -6200,6 +6200,8 @@ async fn a_relay_s_approved_job_gets_a_token_for_its_node_s_registry() {
             registry: registry.clone(),
             grants: claims.grants.clone(),
             dirs: Vec::new(),
+            artifacts: None,
+            artifacts_jti: None,
             expires_at: claims.exp,
             jti: claims.jti.clone(),
         })
@@ -6519,17 +6521,30 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     ))
     .unwrap();
     subject.check().unwrap();
-    let db = Arc::new(db.with_dir_subjects(vec![subject]));
+    // And protected tags, reports through a delegation only.
+    let held: crate::dirs::DirSubject = toml::from_str(&format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "tag"
+        protected = true
+        grant = [{{ dir = "alpha:reports/", via = "delegation" }}]
+        "#
+    ))
+    .unwrap();
+    held.check().unwrap();
+    let db = Arc::new(db.with_dir_subjects(vec![subject, held]));
     let (addr, hub) = serve_hub(db, &dir, Duration::from_secs(60)).await;
     let key = jobs_key(&hub);
     approve(&hub, "42:group/project");
     let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
-    let set_registry = |job_claims: bool, artifacts: bool| {
+    let announce_registry = |job_claims: bool, artifacts: bool, delegations: bool| {
         let inventory = vk_hub_proto::registry::Inventory {
             hostname: "reg-1".into(),
             tokens: true,
             job_claims,
             artifacts,
+            delegations,
             ..vk_hub_proto::registry::Inventory::default()
         };
         let write = crate::store::RegistryWrite::Inventory(inventory);
@@ -6537,6 +6552,10 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
             .record_registry(&registry, write, now_secs())
             .unwrap();
         hub.touch();
+    };
+    // A registry predating delegations, until the end.
+    let set_registry = |job_claims: bool, artifacts: bool| {
+        announce_registry(job_claims, artifacts, false);
     };
     let mut node = ready_node(addr, &hub, 16384 * 8).await;
     let node_id = node.id.clone();
@@ -6654,7 +6673,8 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
         panic!("{:?}", row.registry_access);
     };
     assert_eq!(dirs, want);
-    // A node forwarding no artifact requests, as one predating them: the grants, no space.
+    // A node forwarding no artifact requests, as one predating them, could do nothing with
+    // the grants: the job waits for one that does.
     hub.db
         .edit_node(&node_id, |row| {
             row.inventory.as_mut().unwrap().artifact_space = false;
@@ -6662,14 +6682,622 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
         .unwrap();
     hub.touch();
     let next = submit(4, true, "branch").await;
+    node.quiet(Duration::from_millis(1500)).await;
+    assert_eq!(
+        crate::jobs::testing::job_blocked(&hub, &next),
+        Some("a node taking its directory grants")
+    );
+    hub.db
+        .edit_node(&node_id, |row| {
+            row.inventory.as_mut().unwrap().artifact_space = true;
+        })
+        .unwrap();
+    hub.touch();
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, next);
+    assert_eq!(start.registry.expect("a registry token").dirs, want);
+    // A grant held for delegations waits for an artifact registry taking them, and for a
+    // node whose guests have the commands for them, as those predating them do not; the
+    // space and the other jobs do not.
+    let through = {
+        let mut body = bound_body(5, 42, "group/project", 600);
+        body["spec"]["sources"]["ref"] = json!("v1");
+        body["spec"]["sources"]["ref_type"] = json!("tag");
+        body["spec"]["sources"]["ref_type_unknown"] = json!(false);
+        body["spec"]["sources"]["protected"] = json!(true);
+        let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+        assert_eq!(resp.status, 201, "{resp:?}");
+        resp.json::<JobView>().id
+    };
+    node.quiet(Duration::from_millis(1500)).await;
+    assert_eq!(
+        crate::jobs::testing::job_blocked(&hub, &through),
+        Some("a node taking its directory grants")
+    );
+    announce_registry(true, true, true);
+    node.quiet(Duration::from_millis(1500)).await;
+    assert_eq!(
+        crate::jobs::testing::job_blocked(&hub, &through),
+        Some("a node taking its directory grants")
+    );
+    // A job granted directories of its own runs on that node meanwhile.
+    let own = submit(6, true, "branch").await;
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, own);
+    hub.db
+        .edit_node(&node_id, |row| {
+            row.inventory.as_mut().unwrap().artifact_delegations = true;
+        })
+        .unwrap();
+    hub.touch();
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, through);
+    let access = start.registry.expect("a registry token");
+    assert_eq!(access.dirs.len(), 1);
+    assert_eq!(
+        access.dirs[0].via,
+        Some(vk_hub_proto::token::Via::Delegation)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Jobs of one pipeline meet in the hub's artifact registry whichever registry their nodes
+/// use for images: a node using another gets a second token, for the artifact registry, with
+/// the job's identity and directory grants and nothing else, and where to send its artifact
+/// requests; one that cannot send them elsewhere gets no space, and no granted job. With
+/// `named`, the config names the artifact registry and a second one serving artifacts changes
+/// nothing; unnamed, it is the only one serving them, and there is none once two do.
+async fn jobs_meet_in_the_artifact_registry(named: bool) {
+    const IMAGES_URL: &str = "https://images.example.com";
+    let dir = scratch(if named {
+        "artifact-registry-named"
+    } else {
+        "artifact-registry"
+    });
+    let db = Db::open_memory().unwrap();
+    let gl = db.add_gitlab("gl", GITLAB_URL, "u", now_secs()).unwrap().id;
+    let subject: crate::dirs::DirSubject = toml::from_str(&format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "branch"
+        grant = [{{ dir = "alpha:ci/{{ref_}}/" }}]
+        "#
+    ))
+    .unwrap();
+    subject.check().unwrap();
+    let artifacts = super::tokens::enroll_at(&db, super::tokens::REGISTRY_URL, "cc");
+    let images = super::tokens::enroll_at(&db, IMAGES_URL, "dd");
+    let db = db
+        .with_dir_subjects(vec![subject])
+        .with_artifact_registry(named.then(|| artifacts.clone()));
+    let (addr, hub) = serve_hub(Arc::new(db), &dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    approve(&hub, "42:group/project");
+    let set_registry = |id: &str, serves: bool| {
+        let inventory = vk_hub_proto::registry::Inventory {
+            hostname: "reg".into(),
+            tokens: true,
+            job_claims: serves,
+            artifacts: serves,
+            ..vk_hub_proto::registry::Inventory::default()
+        };
+        let write = crate::store::RegistryWrite::Inventory(inventory);
+        hub.db.record_registry(id, write, now_secs()).unwrap();
+        crate::tokens::sync_registry(&hub, id).unwrap();
+        super::tokens::apply(&hub, id);
+        hub.touch();
+    };
+    set_registry(&artifacts, true);
+    set_registry(&images, named);
+    let mut node = ready_node(addr, &hub, 16384 * 8).await;
+    let node_id = node.id.clone();
+    let announce = |registry: &str, artifact_registry: bool| {
+        let mut inventory = hub.db.node(&node_id).unwrap().unwrap().inventory.unwrap();
+        inventory.registry = Some(registry.into());
+        inventory.job_tokens = true;
+        inventory.dir_grants = true;
+        inventory.artifact_space = true;
+        inventory.artifact_registry = artifact_registry;
+        hub.db
+            .record_inventory(&node_id, inventory, true, now_secs())
+            .unwrap();
+        hub.touch();
+    };
+    // Every job is of pipeline 777; only the granted ones are of a confirmed branch.
+    let submit = |n: u8, granted: bool| {
+        let mut body = bound_body(n, 42, "group/project", 600);
+        body["spec"]["job"]["pipeline_id"] = json!(777);
+        body["spec"]["sources"]["ref"] = json!("feature/x");
+        body["spec"]["sources"]["ref_type"] = json!("branch");
+        if granted {
+            body["spec"]["sources"]["ref_type_unknown"] = json!(false);
+        }
+        let key = key.clone();
+        async move {
+            let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+            assert_eq!(resp.status, 201, "{resp:?}");
+            resp.json::<JobView>().id
+        }
+    };
+    let keys_of = |id: &str| {
+        (hub.db.registry(id).unwrap().unwrap().desired)
+            .unwrap()
+            .token_keys
+            .unwrap()
+    };
+    let verify = |token: &str, id: &str| {
+        vk_peer::token::verify(token, &keys_of(id), id, now_secs()).unwrap()
+    };
+    let want = vec![vk_hub_proto::token::DirGrant {
+        dir: "alpha:ci/feature_x/".into(),
+        owned: Some(2),
+        via: None,
+        trust: Vec::new(),
+    }];
+    let space = format!("space/{gl}/42/777");
+
+    // A node of the image registry that sends artifact requests nowhere else: an ordinary
+    // job runs there without a space, a granted one waits.
+    announce(IMAGES_URL, false);
+    let ordinary = submit(1, false).await;
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, ordinary);
+    let access = start.registry.expect("a registry token");
+    assert_eq!(access.registry_id, images);
+    assert_eq!((&access.space, &access.artifacts), (&None, &None));
+    let granted = submit(2, true).await;
+    node.quiet(Duration::from_millis(1500)).await;
+    assert_eq!(
+        crate::jobs::testing::job_blocked(&hub, &granted),
+        Some("a node taking its directory grants")
+    );
+
+    // The same node, sending them to the registry its job's start names.
+    announce(IMAGES_URL, true);
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, granted);
+    let access = start.registry.expect("a registry token");
+    assert_eq!(access.registry_id, images);
+    assert_eq!(access.dirs, want);
+    assert_eq!(access.space.as_deref(), Some(space.as_str()));
+    let own = verify(&access.token, &images);
+    assert!(
+        own.dirs.is_empty(),
+        "no grant the image registry would take"
+    );
+    let to = access.artifacts.clone().expect("the artifact registry");
+    assert_eq!(to.registry_id, artifacts);
+    assert_eq!(to.origin, super::tokens::REGISTRY_URL);
+    assert_eq!(to.expires_at, access.expires_at);
+    let there = verify(&to.token, &artifacts);
+    assert_eq!(there.dirs, want);
+    assert!(
+        there.grants.is_empty(),
+        "nothing of the artifact registry's images"
+    );
+    assert_eq!(there.sub, own.sub);
+    assert_ne!(there.jti, own.jti);
+    let ci = there.ci.expect("the job's identity");
+    assert_eq!(
+        (ci.gitlab.as_str(), ci.project_id, ci.pipeline),
+        (gl.as_str(), 42, 777)
+    );
+    let (row, _) = crate::jobs::detail(&hub, &granted).unwrap().unwrap();
+    let Some(RegistryAccess::Issued {
+        registry,
+        dirs,
+        artifacts: shown,
+        artifacts_jti,
+        jti,
+        ..
+    }) = row.registry_access
+    else {
+        panic!("{:?}", row.registry_access);
+    };
+    assert_eq!(
+        (registry, dirs, shown),
+        (images.clone(), want.clone(), Some(artifacts.clone()))
+    );
+    assert_eq!((jti, artifacts_jti), (own.jti, Some(there.jti)));
+
+    // A node of the artifact registry itself: one token, the same space.
+    announce(super::tokens::REGISTRY_URL, false);
+    let next = submit(3, true).await;
     let HubJobMsg::Start(start) = node.job().await else {
         panic!("expected a start");
     };
     assert_eq!(start.job, next);
     let access = start.registry.expect("a registry token");
-    assert_eq!(access.dirs, want);
-    assert_eq!(access.space, None, "no route to it on that node");
+    assert_eq!(access.registry_id, artifacts);
+    assert_eq!(access.artifacts, None);
+    assert_eq!(access.space.as_deref(), Some(space.as_str()));
+    assert_eq!(verify(&access.token, &artifacts).dirs, want);
+
+    // A second registry serving artifacts: the named one stays; unnamed, there is none.
+    set_registry(&images, true);
+    let last = submit(4, true).await;
+    if named {
+        let HubJobMsg::Start(start) = node.job().await else {
+            panic!("expected a start");
+        };
+        assert_eq!(start.job, last);
+        assert_eq!(
+            start.registry.expect("a registry token").registry_id,
+            artifacts
+        );
+    } else {
+        node.quiet(Duration::from_millis(1500)).await;
+        assert_eq!(
+            crate::jobs::testing::job_blocked(&hub, &last),
+            Some("a node taking its directory grants")
+        );
+        let ordinary = submit(5, false).await;
+        let HubJobMsg::Start(start) = node.job().await else {
+            panic!("expected a start");
+        };
+        assert_eq!(start.job, ordinary);
+        assert_eq!(start.registry.expect("a registry token").space, None);
+        // The first one stops serving artifacts and the other is alone to: the hub does not
+        // move to it, where the pipeline's jobs would find nothing of what they wrote.
+        set_registry(&artifacts, false);
+        node.quiet(Duration::from_millis(1500)).await;
+        assert_eq!(
+            crate::jobs::testing::job_blocked(&hub, &last),
+            Some("a node taking its directory grants")
+        );
+        // Serving again, alone, it is the artifact registry as before.
+        set_registry(&artifacts, true);
+        set_registry(&images, false);
+        let HubJobMsg::Start(start) = node.job().await else {
+            panic!("expected a start");
+        };
+        assert_eq!(start.job, last);
+        let access = start.registry.expect("a registry token");
+        assert_eq!(access.registry_id, artifacts);
+        assert_eq!(access.space.as_deref(), Some(space.as_str()));
+        // Removed, it leaves the hub free to choose again.
+        assert!(hub.db.remove_registry(&artifacts, "u", now_secs()).unwrap());
+        set_registry(&images, true);
+        announce(IMAGES_URL, false);
+        let moved = submit(6, true).await;
+        let HubJobMsg::Start(start) = node.job().await else {
+            panic!("expected a start");
+        };
+        assert_eq!(start.job, moved);
+        let access = start.registry.expect("a registry token");
+        assert_eq!((&access.registry_id, &access.artifacts), (&images, &None));
+        assert_eq!(verify(&access.token, &images).dirs, want);
+    }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A build and a QA job of one pipeline, on two nodes enrolled apart that use different
+/// registries for images, are sent to one artifact registry, for one space: each with a token
+/// that registry takes, naming the pipeline, whichever way it reaches the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_on_nodes_of_different_registries_share_one_space() {
+    const IMAGES_URL: &str = "https://images.example.com";
+    let dir = scratch("artifact-registry-two-nodes");
+    let db = Db::open_memory().unwrap();
+    let gl = db.add_gitlab("gl", GITLAB_URL, "u", now_secs()).unwrap().id;
+    let subject: crate::dirs::DirSubject = toml::from_str(&format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "branch"
+        grant = [{{ dir = "alpha:ci/{{ref_}}/" }}]
+        "#
+    ))
+    .unwrap();
+    subject.check().unwrap();
+    let artifacts = super::tokens::enroll_at(&db, super::tokens::REGISTRY_URL, "cc");
+    let images = super::tokens::enroll_at(&db, IMAGES_URL, "dd");
+    let db = db.with_dir_subjects(vec![subject]);
+    let (addr, hub) = serve_hub(Arc::new(db), &dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    approve(&hub, "42:group/project");
+    for (id, serves) in [(&artifacts, true), (&images, false)] {
+        let inventory = vk_hub_proto::registry::Inventory {
+            hostname: "reg".into(),
+            tokens: true,
+            job_claims: serves,
+            artifacts: serves,
+            ..vk_hub_proto::registry::Inventory::default()
+        };
+        let write = crate::store::RegistryWrite::Inventory(inventory);
+        hub.db.record_registry(id, write, now_secs()).unwrap();
+        crate::tokens::sync_registry(&hub, id).unwrap();
+        super::tokens::apply(&hub, id);
+    }
+    let announce = |node: &str, registry: &str| {
+        let mut inventory = hub.db.node(node).unwrap().unwrap().inventory.unwrap();
+        inventory.registry = Some(registry.into());
+        inventory.job_tokens = true;
+        inventory.dir_grants = true;
+        inventory.artifact_space = true;
+        inventory.artifact_registry = true;
+        hub.db
+            .record_inventory(node, inventory, true, now_secs())
+            .unwrap();
+        hub.touch();
+    };
+    let submit = |n: u8| {
+        let mut body = bound_body(n, 42, "group/project", 600);
+        body["spec"]["job"]["pipeline_id"] = json!(777);
+        body["spec"]["sources"]["ref"] = json!("main");
+        body["spec"]["sources"]["ref_type"] = json!("branch");
+        body["spec"]["sources"]["ref_type_unknown"] = json!(false);
+        let key = key.clone();
+        async move {
+            let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+            assert_eq!(resp.status, 201, "{resp:?}");
+            resp.json::<JobView>().id
+        }
+    };
+    // What the artifact registry reads of the token a start carries for it.
+    let reaching = |start: &vk_hub_proto::dispatch::JobStart| {
+        let access = start.registry.clone().expect("a registry token");
+        let token = match &access.artifacts {
+            Some(to) => {
+                assert_eq!(
+                    (to.registry_id.as_str(), to.origin.as_str()),
+                    (artifacts.as_str(), super::tokens::REGISTRY_URL)
+                );
+                to.token.clone()
+            }
+            None => access.token.clone(),
+        };
+        let keys = (hub.db.registry(&artifacts).unwrap().unwrap().desired)
+            .unwrap()
+            .token_keys
+            .unwrap();
+        let claims = vk_peer::token::verify(&token, &keys, &artifacts, now_secs()).unwrap();
+        (access, claims)
+    };
+    // The build, on a node of the image registry: the only node there is yet.
+    let mut builder = ready_node(addr, &hub, 16384 * 8).await;
+    announce(&builder.id, IMAGES_URL);
+    let build = submit(1).await;
+    let HubJobMsg::Start(start) = builder.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, build);
+    let (built, build_claims) = reaching(&start);
+    assert_eq!(built.registry_id, images);
+    assert!(built.artifacts.is_some(), "a second token");
+    // QA, on a node of the artifact registry itself: the builder takes no more jobs.
+    hub.db
+        .edit_node(&builder.id, |row| {
+            row.inventory.as_mut().unwrap().job_tokens = false;
+        })
+        .unwrap();
+    let mut tester = ready_node(addr, &hub, 16384 * 8).await;
+    announce(&tester.id, super::tokens::REGISTRY_URL);
+    let qa = submit(2).await;
+    let HubJobMsg::Start(start) = tester.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, qa);
+    let (tested, qa_claims) = reaching(&start);
+    assert_eq!(
+        (&tested.registry_id, &tested.artifacts),
+        (&artifacts, &None)
+    );
+    // One store, one space, one set of grants, two jobs.
+    assert_eq!(built.space, Some(format!("space/{gl}/42/777")));
+    assert_eq!(built.space, tested.space);
+    assert_eq!(
+        (&build_claims.aud, &qa_claims.aud),
+        (&artifacts, &artifacts)
+    );
+    assert_eq!(build_claims.dirs, qa_claims.dirs);
+    assert_eq!(build_claims.dirs.len(), 1);
+    let (b, q) = (build_claims.ci.unwrap(), qa_claims.ci.unwrap());
+    assert_eq!(
+        (b.gitlab.as_str(), b.project_id, b.pipeline),
+        (q.gitlab.as_str(), q.project_id, q.pipeline)
+    );
+    assert_eq!((b.pipeline, b.job_id != q.job_id), (777, true));
+    builder.quiet(Duration::from_millis(300)).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Directory grants that fit a token of their own are issued wherever the job lands: with
+/// the registry's other grants in one token where they fit together, else in a second, for
+/// the same registry, on a node that takes one. A node that takes none is passed over, the
+/// job left for another. Grants that fit no token fail the job.
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_grants_too_large_for_one_token_go_in_a_second() {
+    const IMAGES_URL: &str = "https://images.example.com";
+    let dir = scratch("dirs-split");
+    let db = Db::open_memory().unwrap();
+    let gl = db.add_gitlab("gl", GITLAB_URL, "u", now_secs()).unwrap().id;
+    // With 251-byte directory names, 88 branch grants nearly fill a token.
+    // The 120 tag grants exceed the limit.
+    let long = format!("{}/", "a".repeat(40)).repeat(6);
+    let subject = |ref_type: &str, products: usize| {
+        let products: Vec<String> = (0..products).map(|n| format!("p{n:03}")).collect();
+        let subject: crate::dirs::DirSubject = toml::from_str(&format!(
+            r#"
+            gitlab = "{gl}"
+            project = 42
+            ref_type = "{ref_type}"
+            products = {products:?}
+            grant = [{{ dir = "{{product}}:{long}" }}]
+            "#
+        ))
+        .unwrap();
+        subject.check().unwrap();
+        subject
+    };
+    let artifacts = super::tokens::enroll_at(&db, super::tokens::REGISTRY_URL, "cc");
+    let images = super::tokens::enroll_at(&db, IMAGES_URL, "dd");
+    let db = db
+        .with_dir_subjects(vec![subject("branch", 88), subject("tag", 120)])
+        .with_artifact_registry(Some(artifacts.clone()));
+    let (addr, hub) = serve_hub(Arc::new(db), &dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    approve(&hub, "42:group/project");
+    for (id, serves) in [(&artifacts, true), (&images, false)] {
+        let inventory = vk_hub_proto::registry::Inventory {
+            hostname: "reg".into(),
+            tokens: true,
+            job_claims: serves,
+            artifacts: serves,
+            ..vk_hub_proto::registry::Inventory::default()
+        };
+        let write = crate::store::RegistryWrite::Inventory(inventory);
+        hub.db.record_registry(id, write, now_secs()).unwrap();
+    }
+    // The artifact registry grants every job a dozen long image prefixes, the other none.
+    for n in 0..12 {
+        let ns = crate::store::NamespaceRow {
+            name: format!("ns{n}"),
+            path: format!("ns{n}/{}", format!("{}/", "b".repeat(40)).repeat(4)),
+            retention_hours: None,
+            alias: None,
+            isolate: Vec::new(),
+            grants: vec![crate::store::NsGrant::parse("r:*").unwrap()],
+            node_grants: Vec::new(),
+            created_at: 0,
+            created_by: "t".into(),
+        };
+        let ns = crate::store::NamespaceRow {
+            path: ns.path.trim_end_matches('/').to_string(),
+            ..ns
+        };
+        crate::registries::put_namespace(&hub, "u", &artifacts, &ns).unwrap();
+    }
+    for id in [&artifacts, &images] {
+        crate::tokens::sync_registry(&hub, id).unwrap();
+        super::tokens::apply(&hub, id);
+    }
+    let mut node = ready_node(addr, &hub, 16384 * 8).await;
+    let node_id = node.id.clone();
+    let announce = |registry: &str, artifact_registry: bool| {
+        let mut inventory = hub.db.node(&node_id).unwrap().unwrap().inventory.unwrap();
+        inventory.registry = Some(registry.into());
+        inventory.job_tokens = true;
+        inventory.dir_grants = true;
+        inventory.artifact_space = true;
+        inventory.artifact_registry = artifact_registry;
+        hub.db
+            .record_inventory(&node_id, inventory, true, now_secs())
+            .unwrap();
+        hub.touch();
+    };
+    let submit = |n: u8, ref_type: &str| {
+        let mut body = bound_body(n, 42, "group/project", 600);
+        body["spec"]["sources"]["ref"] = json!("main");
+        body["spec"]["sources"]["ref_type"] = json!(ref_type);
+        body["spec"]["sources"]["ref_type_unknown"] = json!(false);
+        let key = key.clone();
+        async move {
+            let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+            assert_eq!(resp.status, 201, "{resp:?}");
+            resp.json::<JobView>().id
+        }
+    };
+    let verify = |token: &str, id: &str| {
+        let keys = (hub.db.registry(id).unwrap().unwrap().desired)
+            .unwrap()
+            .token_keys
+            .unwrap();
+        vk_peer::token::verify(token, &keys, id, now_secs()).unwrap()
+    };
+    // On a node of the artifact registry: two tokens for it, neither past a token's size.
+    announce(super::tokens::REGISTRY_URL, true);
+    let first = submit(1, "branch").await;
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, first);
+    let access = start.registry.expect("a registry token");
+    assert_eq!(access.registry_id, artifacts);
+    let own = verify(&access.token, &artifacts);
+    assert!(own.grants.len() >= 12 && own.dirs.is_empty(), "{own:?}");
+    let to = access.artifacts.expect("a second token");
+    assert_eq!(
+        (to.registry_id.as_str(), to.origin.as_str()),
+        (artifacts.as_str(), super::tokens::REGISTRY_URL)
+    );
+    let there = verify(&to.token, &artifacts);
+    assert_eq!((there.grants.len(), there.dirs.len()), (0, 88));
+    assert!(
+        !(vk_hub_proto::token::Claims {
+            grants: own.grants.clone(),
+            ..there.clone()
+        })
+        .fits(),
+        "together they would not fit"
+    );
+    assert_eq!(access.dirs, there.dirs);
+    // On a node of the other registry: the same grants, in the same second token.
+    announce(IMAGES_URL, true);
+    let second = submit(2, "branch").await;
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, second);
+    let access = start.registry.expect("a registry token");
+    assert_eq!(access.registry_id, images);
+    let to = access.artifacts.expect("a second token");
+    assert_eq!(verify(&to.token, &artifacts).dirs, there.dirs);
+    // A node of the artifact registry that takes one token only is passed over.
+    announce(super::tokens::REGISTRY_URL, false);
+    let third = submit(3, "branch").await;
+    node.quiet(Duration::from_millis(1500)).await;
+    let (row, _) = crate::jobs::detail(&hub, &third).unwrap().unwrap();
+    assert_eq!(row.state, JobState::Queued);
+    assert_eq!(
+        crate::jobs::testing::job_blocked(&hub, &third),
+        Some("a node taking its directory grants"),
+        "never offered the node"
+    );
+    announce(super::tokens::REGISTRY_URL, true);
+    let HubJobMsg::Start(start) = node.job().await else {
+        panic!("expected a start");
+    };
+    assert_eq!(start.job, third);
+    // Grants no token holds fail the job, whichever node it would have gone to.
+    announce(super::tokens::REGISTRY_URL, false);
+    let fourth = submit(4, "tag").await;
+    wait_until(|| {
+        crate::jobs::detail(&hub, &fourth)
+            .unwrap()
+            .is_some_and(|(row, _)| row.state == JobState::Finished)
+    })
+    .await;
+    let (row, _) = crate::jobs::detail(&hub, &fourth).unwrap().unwrap();
+    let result = row.result.unwrap();
+    assert_eq!(result.failure, Some(FailureClass::Configuration));
+    let message = result.message.unwrap();
+    assert!(
+        message.contains("its 120 directory grants take a token"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_meet_in_the_only_registry_serving_artifacts() {
+    jobs_meet_in_the_artifact_registry(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_meet_in_the_artifact_registry_the_config_names() {
+    jobs_meet_in_the_artifact_registry(true).await;
 }
 
 /// A job whose directory grants cannot be issued fails before it is sent anywhere, saying why.

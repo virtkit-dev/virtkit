@@ -188,6 +188,12 @@ pub struct Inventory {
     /// omit this flag.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub artifacts: bool,
+    /// Whether its artifact store takes delegations, and through one the writes of directory
+    /// grants held for them ([`Via::Delegation`]): an older one ignores such grants.
+    ///
+    /// [`Via::Delegation`]: crate::token::Via::Delegation
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegations: bool,
     /// Whether it takes files streamed to [`FILES_PATH`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files_put: bool,
@@ -1068,6 +1074,7 @@ mod tests {
                 revokes_subjects: false,
                 job_claims: false,
                 artifacts: false,
+                delegations: false,
                 files_put: false,
                 s3: false,
                 flat: false,

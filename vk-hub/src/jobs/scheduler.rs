@@ -563,8 +563,8 @@ struct Rooms {
     placement: Placement,
     found: Vec<(String, u64)>,
     shorts: Shorts,
-    /// By lane, and whether the work is granted directories, which narrows its nodes.
-    lanes: Vec<((crate::policy::LaneId, bool), Option<Short>)>,
+    /// By lane, and what directories the work is granted, which narrows its nodes.
+    lanes: Vec<((crate::policy::LaneId, super::Granted), Option<Short>)>,
 }
 
 impl Found {
@@ -602,7 +602,7 @@ impl Found {
     }
 
     /// The most frequent shortage ([`Short`]) of the nodes lane `lane` may use, those outside
-    /// `excluded`, for `placement` of work `granted` directories or not; [`Short::Closed`] when
+    /// `excluded`, for `placement` of work `granted` directories, or none; [`Short::Closed`] when
     /// none of them could take it, `None` when one has room.
     fn short(
         &mut self,
@@ -610,12 +610,14 @@ impl Found {
         state: &State,
         nodes: &[(String, NodeRow)],
         placement: &Placement,
-        (lane, granted, excluded): (&crate::policy::LaneId, bool, &HashSet<String>),
+        (lane, granted, excluded): (&crate::policy::LaneId, super::Granted, &HashSet<String>),
     ) -> Option<Short> {
         let at = self.at(hub, state, nodes, placement);
         let rooms = self.0.get_mut(at)?;
         let key = (lane.clone(), granted);
-        if let Some((_, short)) = rooms.lanes.iter().find(|(k, _)| *k == key) {
+        // What a job's own token size excludes is no other job's shortage.
+        let shared = granted != super::Granted::Sized;
+        if let Some((_, short)) = rooms.lanes.iter().find(|(k, _)| shared && *k == key) {
             return *short;
         }
         let short = if (rooms.found.iter()).any(|(node, _)| !excluded.contains(node)) {
@@ -630,7 +632,9 @@ impl Found {
             let most = (counts.iter()).max_by(|(a, x), (b, y)| x.cmp(y).then(b.cmp(a)));
             Some(most.map_or(Short::Closed, |(short, _)| *short))
         };
-        rooms.lanes.push((key, short));
+        if shared {
+            rooms.lanes.push((key, short));
+        }
         short
     }
 }
@@ -1205,7 +1209,7 @@ fn arbitrate(
                         !fits.is_empty() && fits.iter().all(|(node, _)| excluded.contains(node));
                     blocked(state, id, if ruled_out { LANE_NODES } else { why });
                     if why == NO_FITTING_NODE && !ruled_out {
-                        let lane = (&ticket.identity.lane, false, &excluded);
+                        let lane = (&ticket.identity.lane, super::Granted::Nothing, &excluded);
                         let short = found.short(hub, state, nodes, &ticket.placement, lane);
                         if let Some(live) = state.tickets.get_mut(id) {
                             live.short = short;

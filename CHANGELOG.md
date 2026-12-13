@@ -11,7 +11,13 @@ All notable changes to virtkit will be documented in this file.
 - **The hub's `[[subject]]` tables configure publication grants.** Operators can grant them by
   instance and project, filter by ref kind, protection, ref or job name, and choose paths by
   product or branch; a path that cannot name a stored directory grants nothing. Granted jobs
-  wait for a compatible node whose registry serves pipeline artifacts.
+  wait for a compatible node that reaches the registry serving pipeline artifacts.
+- **A fleet keeps its pipeline artifacts in one registry.** The hub's `[artifacts] registry`
+  names it, and jobs reach it whichever registry their node uses for images. Unset,
+  the hub keeps to the first registry it found alone serving pipeline artifacts; with
+  several, name one, as granted jobs wait otherwise. Nodes of an earlier release reach it only
+  where it is their own registry. Remove `[artifacts]` from the hub's config before
+  downgrading the hub.
 - **Registry operators can give pipeline artifacts a separate, size-limited store.**
   `[artifacts]` names its root and cap, and registry gc collects it alongside images;
   `install-service --system` lets the service write it. Remove it and every

@@ -76,6 +76,9 @@ pub struct MintSnapshot {
     pub bound: BTreeMap<String, String>,
     pub instance_ids: BTreeMap<String, String>,
     pub untokened: BTreeMap<String, String>,
+    /// The registry the hub chose to keep pipeline artifacts in
+    /// ([`Db::settle_artifact_registry`]).
+    pub artifact_registry: Option<String>,
 }
 
 impl Db {
@@ -126,6 +129,7 @@ impl Db {
             bound,
             instance_ids,
             untokened,
+            artifact_registry: Self::chosen_artifact_registry(&txn)?,
         })
     }
 

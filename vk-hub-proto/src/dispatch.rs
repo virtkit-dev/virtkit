@@ -148,16 +148,17 @@ pub struct JobRegistry {
     /// The guest reaches `/artifacts/` through its registry proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
-    /// The hub's artifact registry, when it is not the node's own: the guest's `/artifacts/`
-    /// requests go there, with the token it carries, and [`JobRegistry::token`] then holds no
-    /// directory grant. Sent only to a node announcing
+    /// The hub's artifact registry, when it is not the node's own, or when the job's
+    /// directory grants do not fit [`JobRegistry::token`] with its other grants: the guest's
+    /// `/artifacts/` requests go there, with the token it carries, and [`JobRegistry::token`]
+    /// then holds no directory grant. Sent only to a node announcing
     /// [`Inventory::artifact_registry`](crate::Inventory::artifact_registry).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<ArtifactRegistry>,
 }
 
-/// The hub's artifact registry, for a job whose node uses another for images: where the
-/// job's pipeline space and publication directories are, and the token reaching them.
+/// The registry holding the job's pipeline space and publication directories, with
+/// a separate token for them. The node's image token then carries no directory grants.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRegistry {
     /// The registry's ID, the token's `aud`.

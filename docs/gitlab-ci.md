@@ -332,9 +332,9 @@ Pulled `image:` references still go through `[build] cache_registry`.
 ### Pipeline artifacts
 
 Jobs in the same pipeline can share files through a registry that serves pipeline artifacts
-([`[artifacts]`](../vk-registry/DESIGN.md#pipeline-artifacts)). Their nodes must forward
-artifact requests to the same store using the job's token: for now, that means nodes using
-the same registry, since the hub does not yet name one artifact registry for all of them.
+([`[artifacts]`](../vk-registry/DESIGN.md#pipeline-artifacts)): the hub's
+[artifact registry](registry-hub.md#tokens), one for the whole fleet, whichever registry
+each job's node uses for images.
 `VK_ARTIFACTS` names the pipeline's space and `VK_REGISTRY` gives the guest proxy's address;
 `vk-agent artifact` works where `VK_ARTIFACTS` is set and fails elsewhere with
 `no artifact space on this node`. The node puts the embedded agent last on `PATH`: an image
