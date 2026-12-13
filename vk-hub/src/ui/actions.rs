@@ -181,7 +181,10 @@ pub(super) fn dev_ops(row: &DevRow) -> Vec<(&'static str, &'static str)> {
         if row.dir().is_some() {
             ops.push(("stop", "Stop"));
         }
-    } else if row.workspace.is_some() && row.environment.is_some() && !row.has("workspace-missing")
+    } else if !row.active()
+        && row.workspace.is_some()
+        && row.environment.is_some()
+        && !row.has("workspace-missing")
     {
         ops.push(("start", "Start"));
     }
@@ -761,6 +764,13 @@ mod tests {
         assert_eq!(ops(&row("running", &[])), ["stop"]);
         assert_eq!(ops(&row("running", &["workspace-missing"])), ["stop"]);
         assert_eq!(ops(&row("stopped", &[])), ["start"]);
+        // Starting or stopping: neither started nor removed.
+        for status in ["starting", "stopping"] {
+            let mut busy = row(status, &["workspace-missing"]);
+            busy.deletable = Some(true);
+            assert!(ops(&busy).is_empty(), "{status}");
+            assert!(ops(&row(status, &[])).is_empty(), "{status}");
+        }
         // Its workspace gone: nothing to start it in, and removed only where `vk` says
         // `vk delete` removes it whole.
         let mut gone = row("stopped", &["workspace-missing"]);

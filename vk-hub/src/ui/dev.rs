@@ -72,14 +72,19 @@ impl DevRow {
         self.status == "running"
     }
 
+    /// In use: running, starting or stopping, as `vk dev list` reports it.
+    pub(super) fn active(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "starting" | "stopping")
+    }
+
     pub(super) fn has(&self, flag: &str) -> bool {
         self.flags.iter().any(|f| f == flag)
     }
 
-    /// Stale, as `vk clean --stale` takes it: not running, with its workspace gone or
-    /// flagged ephemeral.
+    /// Stale, as `vk clean --stale` takes it: not in use ([`Self::active`]), with its workspace
+    /// gone or flagged ephemeral.
     pub(super) fn stale(&self) -> bool {
-        !self.running() && (self.has("workspace-missing") || self.has("ephemeral"))
+        !self.active() && (self.has("workspace-missing") || self.has("ephemeral"))
     }
 
     /// Stale, and removed whole by `vk delete`, as `vk dev list` says. That keeps the
@@ -291,6 +296,8 @@ pub(super) mod tests {
         assert!(row("stopped", &["workspace-missing"]).stale());
         assert!(row("never-booted", &["ephemeral"]).stale());
         assert!(!row("running", &["workspace-missing"]).stale());
+        assert!(!row("starting", &["ephemeral"]).stale());
+        assert!(!row("stopping", &["workspace-missing"]).stale());
         // A flag a newer `vk` adds is not taken for staleness.
         assert!(!row("stopped", &["pinned"]).stale());
         // Removable only where `vk` says `vk delete` removes it whole, by its state dir.

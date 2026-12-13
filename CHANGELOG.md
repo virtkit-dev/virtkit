@@ -23,6 +23,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **The local web UI no longer offers to start or remove a dev environment that is starting
+  or stopping.** It treats one on its way up or down as in use, as `vk` does.
 - **`vk` no longer removes a state directory while a VM runs inside it.** When a VM this
   `vk` starts has its `--state-dir` inside an environment's or run's state directory, a
   build's scratch or a launch directory, `vk delete` (of a VM or one of its services),
