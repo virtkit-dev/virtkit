@@ -19,6 +19,12 @@ All notable changes to virtkit will be documented in this file.
   With `protected`, the sealing job must run on a protected ref. Let live exports
   expire before rolling the
   registry back: an earlier release counts none in a quota.
+- **The hub's `[[subject]]` tables state handoff rules.** A subject of protected branches
+  names the source refs (`from`, with `{target}` for the target branch), the job that
+  issues tickets (`issuer`) and the target jobs that redeem them (`publishers`). Each
+  job's token tells the artifact registry what the job may do. Jobs wait for a node
+  and registry with handoff support. Upgrade the artifact registry and nodes first,
+  then the hub, before adding rules.
 - **A job can hand a machine with no token a URL to an artifact directory.** The URL serves
   files from an export or published directory the job can read, as they stood when it
   created the URL. Links stay within the directory. Access lasts up to 24 hours while

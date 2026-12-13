@@ -1155,6 +1155,7 @@ impl Link {
             job_claims: true,
             artifacts: self.state.store.artifacts().is_some(),
             delegations: self.state.store.artifacts().is_some(),
+            handoffs: false,
             files_put: true,
             s3: self.ctx.s3,
             flat: true,

@@ -86,6 +86,7 @@ fn token_for(signer: &Signer, sub: &str, ci: Option<CiClaims>, dirs: Vec<DirGran
     };
     signer
         .sign(Claims {
+            handoff: None,
             kid: String::new(),
             aud: AUD.into(),
             sub: sub.into(),

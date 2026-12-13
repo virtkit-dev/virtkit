@@ -47,8 +47,9 @@ pub(super) fn delisted(
 const LANE_NODES: &str = "its lane's allowed nodes";
 
 /// Why a queued job waits: nodes its lane may use have room, but none of them, or the registry
-/// it uses, takes the directory grants the hub's `[[subject]]` tables give the job.
-const DIR_NODES: &str = "a node taking its directory grants";
+/// it uses, takes the directory grants or the part in handoffs the hub's `[[subject]]` tables
+/// give the job.
+const DIR_NODES: &str = "a node taking its artifact grants";
 
 /// Why a request or queued job waits: its runner's lane selects no pool or node, so no node
 /// may take it.

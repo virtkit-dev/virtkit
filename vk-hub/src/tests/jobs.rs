@@ -6591,7 +6591,7 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     node.quiet(Duration::from_millis(1500)).await;
     assert_eq!(
         crate::jobs::testing::job_blocked(&hub, &granted),
-        Some("a node taking its directory grants")
+        Some("a node taking its artifact grants")
     );
     // Ordinary jobs run meanwhile: one whose relay asserts no ref kind, and one asserting a
     // kind no subject selects.
@@ -6639,7 +6639,7 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     node.quiet(Duration::from_millis(1000)).await;
     assert_eq!(
         crate::jobs::testing::job_blocked(&hub, &granted),
-        Some("a node taking its directory grants")
+        Some("a node taking its artifact grants")
     );
     set_registry(true, true);
     let HubJobMsg::Start(start) = node.job().await else {
@@ -6685,7 +6685,7 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     node.quiet(Duration::from_millis(1500)).await;
     assert_eq!(
         crate::jobs::testing::job_blocked(&hub, &next),
-        Some("a node taking its directory grants")
+        Some("a node taking its artifact grants")
     );
     hub.db
         .edit_node(&node_id, |row| {
@@ -6714,13 +6714,13 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     node.quiet(Duration::from_millis(1500)).await;
     assert_eq!(
         crate::jobs::testing::job_blocked(&hub, &through),
-        Some("a node taking its directory grants")
+        Some("a node taking its artifact grants")
     );
     announce_registry(true, true, true);
     node.quiet(Duration::from_millis(1500)).await;
     assert_eq!(
         crate::jobs::testing::job_blocked(&hub, &through),
-        Some("a node taking its directory grants")
+        Some("a node taking its artifact grants")
     );
     // A job granted directories of its own runs on that node meanwhile.
     let own = submit(6, true, "branch").await;
@@ -6804,6 +6804,7 @@ async fn jobs_meet_in_the_artifact_registry(named: bool) {
         inventory.job_tokens = true;
         inventory.dir_grants = true;
         inventory.artifact_space = true;
+        inventory.artifact_handoffs = true;
         inventory.artifact_registry = artifact_registry;
         hub.db
             .record_inventory(&node_id, inventory, true, now_secs())
@@ -6858,7 +6859,7 @@ async fn jobs_meet_in_the_artifact_registry(named: bool) {
     node.quiet(Duration::from_millis(1500)).await;
     assert_eq!(
         crate::jobs::testing::job_blocked(&hub, &granted),
-        Some("a node taking its directory grants")
+        Some("a node taking its artifact grants")
     );
 
     // The same node, sending them to the registry its job's start names.
@@ -6940,7 +6941,7 @@ async fn jobs_meet_in_the_artifact_registry(named: bool) {
         node.quiet(Duration::from_millis(1500)).await;
         assert_eq!(
             crate::jobs::testing::job_blocked(&hub, &last),
-            Some("a node taking its directory grants")
+            Some("a node taking its artifact grants")
         );
         let ordinary = submit(5, false).await;
         let HubJobMsg::Start(start) = node.job().await else {
@@ -6954,7 +6955,7 @@ async fn jobs_meet_in_the_artifact_registry(named: bool) {
         node.quiet(Duration::from_millis(1500)).await;
         assert_eq!(
             crate::jobs::testing::job_blocked(&hub, &last),
-            Some("a node taking its directory grants")
+            Some("a node taking its artifact grants")
         );
         // Serving again, alone, it is the artifact registry as before.
         set_registry(&artifacts, true);
@@ -7143,8 +7144,21 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
     };
     let artifacts = super::tokens::enroll_at(&db, super::tokens::REGISTRY_URL, "cc");
     let images = super::tokens::enroll_at(&db, IMAGES_URL, "dd");
+    // Every job on `main` can issue tickets for `rel`.
+    let rule: crate::dirs::DirSubject = toml::from_str(&format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "branch"
+        protected = true
+        refs = ["rel"]
+        handoff = {{ from = "main", issuer = "**", publishers = ["publish"] }}
+        "#
+    ))
+    .unwrap();
+    rule.check().unwrap();
     let db = db
-        .with_dir_subjects(vec![subject("branch", 88), subject("tag", 120)])
+        .with_dir_subjects(vec![subject("branch", 88), subject("tag", 120), rule])
         .with_artifact_registry(Some(artifacts.clone()));
     let (addr, hub) = serve_hub(Arc::new(db), &dir, Duration::from_secs(60)).await;
     let key = jobs_key(&hub);
@@ -7155,6 +7169,7 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
             tokens: true,
             job_claims: serves,
             artifacts: serves,
+            handoffs: serves,
             ..vk_hub_proto::registry::Inventory::default()
         };
         let write = crate::store::RegistryWrite::Inventory(inventory);
@@ -7191,6 +7206,7 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
         inventory.job_tokens = true;
         inventory.dir_grants = true;
         inventory.artifact_space = true;
+        inventory.artifact_handoffs = true;
         inventory.artifact_registry = artifact_registry;
         hub.db
             .record_inventory(&node_id, inventory, true, now_secs())
@@ -7234,6 +7250,12 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
     );
     let there = verify(&to.token, &artifacts);
     assert_eq!((there.grants.len(), there.dirs.len()), (0, 88));
+    // The job's part in handoffs goes where its directory grants do.
+    let issue = |claims: &vk_hub_proto::token::Claims| claims.handoff.clone().map(|h| h.issue);
+    assert_eq!(
+        (issue(&own), issue(&there)),
+        (None, Some(vec!["rel".to_string()]))
+    );
     assert!(
         !(vk_hub_proto::token::Claims {
             grants: own.grants.clone(),
@@ -7253,7 +7275,8 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
     let access = start.registry.expect("a registry token");
     assert_eq!(access.registry_id, images);
     let to = access.artifacts.expect("a second token");
-    assert_eq!(verify(&to.token, &artifacts).dirs, there.dirs);
+    let other = verify(&to.token, &artifacts);
+    assert_eq!((&other.dirs, issue(&other)), (&there.dirs, issue(&there)));
     // A node of the artifact registry that takes one token only is passed over.
     announce(super::tokens::REGISTRY_URL, false);
     let third = submit(3, "branch").await;
@@ -7262,7 +7285,7 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
     assert_eq!(row.state, JobState::Queued);
     assert_eq!(
         crate::jobs::testing::job_blocked(&hub, &third),
-        Some("a node taking its directory grants"),
+        Some("a node taking its artifact grants"),
         "never offered the node"
     );
     announce(super::tokens::REGISTRY_URL, true);
@@ -7575,6 +7598,191 @@ async fn a_job_under_egress_rules_takes_its_layer_to_a_node_that_enforces_them()
     let message = result.message.unwrap_or_default();
     assert!(
         message.contains("egress rules") && message.contains("past 32"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The issuer's token names its target branch. The protected branch publisher's
+/// token pairs the source ref with the issuer. Both jobs need a compatible registry
+/// and node. Other jobs can run while they wait. Oversized rules fail the job.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_rule_reaches_the_registry_in_its_jobs_tokens() {
+    let dir = scratch("handoffs");
+    let db = Db::open_memory().unwrap();
+    let gl = db.add_gitlab("gl", GITLAB_URL, "u", now_secs()).unwrap().id;
+    let subject = |text: String| {
+        let subject: crate::dirs::DirSubject = toml::from_str(&text).unwrap();
+        subject.check().unwrap();
+        subject
+    };
+    let rule = subject(format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "branch"
+        protected = true
+        refs = ["main"]
+        handoff = {{ from = "integration/{{target}}/*", issuer = "push-commits", publishers = ["build-iso"] }}
+        grant = [{{ dir = "alpha:ci-iso/{{branch}}/", trust = ["promoted"] }}]
+        "#
+    ));
+    // Nine branches a ref hands to: one more than a token names.
+    let wide = subject(format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "branch"
+        protected = true
+        refs = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"]
+        handoff = {{ from = "wide/*", issuer = "push-wide", publishers = ["p"] }}
+        "#
+    ));
+    // And every branch job of the project is granted a directory.
+    let granted = subject(format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "branch"
+        grant = [{{ dir = "alpha:scratch/" }}]
+        "#
+    ));
+    let db = Arc::new(db.with_dir_subjects(vec![rule, wide, granted]));
+    let (addr, hub) = serve_hub(db, &dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    approve(&hub, "42:group/project");
+    let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
+    let announce_registry = |handoffs: bool| {
+        let inventory = vk_hub_proto::registry::Inventory {
+            hostname: "reg-1".into(),
+            tokens: true,
+            job_claims: true,
+            artifacts: true,
+            delegations: true,
+            handoffs,
+            ..vk_hub_proto::registry::Inventory::default()
+        };
+        let write = crate::store::RegistryWrite::Inventory(inventory);
+        hub.db
+            .record_registry(&registry, write, now_secs())
+            .unwrap();
+        hub.touch();
+    };
+    announce_registry(false);
+    super::tokens::apply(&hub, &registry);
+    let mut node = ready_node(addr, &hub, 16384 * 8).await;
+    let node_id = node.id.clone();
+    let announce = |dir_grants: bool, artifact_handoffs: bool| {
+        let mut inventory = hub.db.node(&node_id).unwrap().unwrap().inventory.unwrap();
+        inventory.registry = Some(super::tokens::REGISTRY_URL.into());
+        inventory.job_tokens = true;
+        inventory.dir_grants = dir_grants;
+        inventory.artifact_space = true;
+        inventory.artifact_handoffs = artifact_handoffs;
+        hub.db
+            .record_inventory(&node_id, inventory, true, now_secs())
+            .unwrap();
+        hub.touch();
+    };
+    announce(true, true);
+    let keys = (hub.db.registry(&registry).unwrap().unwrap().desired)
+        .unwrap()
+        .token_keys
+        .unwrap();
+    let mut n = 0;
+    let mut submit = |git_ref: &str, protected: bool, name: &str, before: Option<String>| {
+        n += 1;
+        let mut body = bound_body(n, 42, "group/project", 600);
+        body["spec"]["sources"]["ref"] = json!(git_ref);
+        body["spec"]["sources"]["ref_type"] = json!("branch");
+        body["spec"]["sources"]["ref_type_unknown"] = json!(false);
+        body["spec"]["sources"]["protected"] = json!(protected);
+        body["spec"]["job"]["name"] = json!(name);
+        if let Some(before) = before {
+            body["spec"]["sources"]["before_sha"] = json!(before);
+        }
+        let key = key.clone();
+        async move {
+            let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+            assert_eq!(resp.status, 201, "{resp:?}");
+            resp.json::<JobView>().id
+        }
+    };
+    let claims_of = |start: HubJobMsg, id: &str| {
+        let HubJobMsg::Start(start) = start else {
+            panic!("expected a start");
+        };
+        assert_eq!(start.job, id);
+        let access = start.registry.expect("a registry token");
+        vk_peer::token::verify(&access.token, &keys, &registry, now_secs()).unwrap()
+    };
+    let waits = |id: &str| {
+        assert_eq!(
+            crate::jobs::testing::job_blocked(&hub, id),
+            Some("a node taking its artifact grants")
+        );
+    };
+    // The issuer waits for an artifact registry that takes its token, which an older one
+    // would refuse whole; a job no rule names runs meanwhile.
+    let issuer = submit("integration/main/fix", false, "push-commits", None).await;
+    node.quiet(Duration::from_millis(1500)).await;
+    waits(&issuer);
+    let other = submit("integration/main/fix", false, "build-iso", None).await;
+    let claims = claims_of(node.job().await, &other);
+    assert_eq!((claims.handoff, claims.ci.is_some()), (None, true));
+    // And for a node whose guests have the commands, which an older node's have not.
+    announce(true, false);
+    announce_registry(true);
+    node.quiet(Duration::from_millis(1500)).await;
+    waits(&issuer);
+    announce(true, true);
+    let handoff = claims_of(node.job().await, &issuer).handoff.unwrap();
+    assert_eq!(
+        (handoff.issue, handoff.redeem.len()),
+        (vec!["main".to_string()], 0)
+    );
+    // GitLab sends an all-zero previous hash for a pipeline started without a push.
+    let publisher = submit("main", true, "build-iso", Some("0".repeat(40))).await;
+    let claims = claims_of(node.job().await, &publisher);
+    let handoff = claims.handoff.unwrap();
+    assert_eq!(
+        handoff.redeem,
+        [vk_hub_proto::token::HandoffFrom {
+            from: "integration/main/*".into(),
+            issuer: "push-commits".into(),
+        }]
+    );
+    assert!(handoff.issue.is_empty());
+    assert_eq!(claims.dirs.len(), 2);
+    let ci = claims.ci.unwrap();
+    assert_eq!((ci.before_sha, ci.sha.is_some()), (None, true));
+    for (git_ref, protected, name) in [
+        ("integration/other/fix", false, "push-commits"),
+        ("main", true, "test"),
+        ("main", false, "build-iso"),
+    ] {
+        let before = "ab".repeat(20);
+        let id = submit(git_ref, protected, name, Some(before.clone())).await;
+        let claims = claims_of(node.job().await, &id);
+        assert_eq!(claims.handoff, None, "{git_ref} {name}");
+        assert_eq!(claims.ci.unwrap().before_sha, Some(before));
+    }
+    // More branches than a token names: the job fails, saying so, whatever the fleet, though
+    // no node there takes a directory grant, let alone a part in handoffs.
+    announce(false, false);
+    let wide = submit("wide/x", false, "push-wide", None).await;
+    wait_until(|| {
+        crate::jobs::detail(&hub, &wide)
+            .unwrap()
+            .is_some_and(|(row, _)| row.state == JobState::Finished)
+    })
+    .await;
+    let (row, _) = crate::jobs::detail(&hub, &wide).unwrap().unwrap();
+    let result = row.result.unwrap();
+    assert_eq!(result.failure, Some(FailureClass::Configuration));
+    let message = result.message.unwrap();
+    assert!(
+        message.contains("handoff") && message.contains("9"),
         "{message}"
     );
     std::fs::remove_dir_all(&dir).unwrap();

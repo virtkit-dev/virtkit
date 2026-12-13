@@ -86,6 +86,7 @@ fn branch_token(signer: &Signer, pipeline: u64, sha: &str) -> String {
 fn token_with(signer: &Signer, pipeline: u64, change: impl FnOnce(&mut CiClaims)) -> String {
     let now = vk_peer::now_secs();
     let mut claims = Claims {
+        handoff: None,
         kid: String::new(),
         aud: AUD.into(),
         sub: format!("job:{pipeline}"),

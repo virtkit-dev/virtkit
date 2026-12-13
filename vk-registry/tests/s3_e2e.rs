@@ -62,6 +62,7 @@ fn token(signer: &Signer, prefix: &str) -> String {
     let now = vk_peer::now_secs();
     signer
         .sign(Claims {
+            handoff: None,
             kid: String::new(),
             aud: AUD.into(),
             sub: "hub:media".into(),

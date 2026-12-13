@@ -103,6 +103,8 @@ pub fn inventory(cfg: &Config) -> Inventory {
         artifact_registry: super::jobs::vars::lends_guest_job_token(cfg),
         // The embedded agent creates delegations and takes `delegated:` paths.
         artifact_delegations: super::jobs::vars::lends_guest_job_token(cfg),
+        // The embedded agent has no handoff commands yet.
+        artifact_handoffs: false,
         // Each placed job's result carries its egress report.
         egress_reports: true,
         // A placed job's start may carry the hub's egress layer, which its switches enforce in

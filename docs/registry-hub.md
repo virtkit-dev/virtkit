@@ -679,9 +679,13 @@ though within them it can claim protection.
     unknown;
   - `dirs`, optional, lists `<root>:<path>` publication grants, each with `owned`, the number
     of path names making the entry a ref placeholder resolved to, when one did. They require
-    `ci` with a commit.
+    `ci` with a commit;
+  - `handoff`, optional, lists the branches the job may issue tickets for (`issue`) and
+    the tickets it may redeem (`redeem`). Each `redeem` entry pairs a source ref glob
+    (`from`) with an issuing job glob (`issuer`) from the same rule. `handoff` requires
+    `ci` with a commit on a relay-confirmed branch and a registry advertising `handoffs`.
 
-  Both extensions require a registry advertising `job_claims`.
+  `ci` and `dirs` require a registry advertising `job_claims`.
 - **Directory grants.** The hub config's `[[subject]]` tables grant directories of
   publication roots (`vk-hub/src/dirs.rs`). A subject matches an enrollment ID and a project
   ID or path glob, and optionally `ref_type`, `protected`, `refs` and `jobs` (job names may
@@ -699,6 +703,45 @@ though within them it can claim protection.
   These names remain valid below a root (`reports:qa/{product}/`).
   Rename any such root in `[[subject]]` and `[[publish.root]]`, and
   move what it holds on the registry, before upgrading.
+- **Handoff rules.** A `[[subject]]` can let a protected branch's pipeline publish
+  artifacts built on another ref after the push to that branch
+  ([handoffs](../vk-registry/DESIGN.md#handoffs)).
+
+  ```toml
+  [[subject]]
+  gitlab = "<enrollment ID>"
+  project = "group/product"
+  ref_type = "branch"
+  protected = true
+  refs = ["main", "release-*"]
+  handoff = { from = "integration/{target}/*", issuer = "push-commits", publishers = ["build-iso", "sbom: *"] }
+  grant = [{ dir = "product:ci-iso/{branch}/", trust = ["promoted"] }]
+  ```
+
+  A handoff rule requires `ref_type = "branch"`, `protected = true` and `refs`.
+  Directory grants are optional. `from` matches source refs. It may contain `{target}`
+  once, with no `*` before it. The target must match `refs`. For example,
+  `integration/release-2/fix` hands off to `release-2`. Without `{target}`, each
+  matching source can hand off to every other branch named literally in `refs`.
+
+  `issuer` matches the issuing job's name. `publishers` lists 1 to 64 job name globs
+  for jobs that redeem tickets. An issuer in the subject's project on a relay-confirmed
+  branch matching `from` gets its target branches in `handoff.issue`. The source branch
+  may be unprotected. Anyone who can push can choose branch and job names, but only
+  the target branch's pipeline can redeem the ticket at the pushed commit.
+
+  A publisher selected by the subject gets one `handoff.redeem` entry per distinct
+  `from` and `issuer` pair, with its branch substituted for `{target}`. Both must match
+  under one rule for the ticket's target branch. Each list holds at most 8 entries.
+  Exceeding either limit or the token size limit fails the job with a configuration error.
+
+  A job a rule names starts only on a node that reaches the artifact registry (below), whose
+  guests have the handoff commands (`artifact_handoffs` in its inventory), once that registry
+  announces `handoffs` in its current session: an earlier registry would refuse the token
+  whole. It waits until then, other jobs running meanwhile, and its part goes with its
+  directory grants, in the artifact registry's own token where the node has two. Upgrade
+  the artifact registry and the nodes, then the hub, and state handoff rules last: a hub
+  of an earlier release refuses a config holding `handoff`.
 - **The artifact registry.** Every job's pipeline space and publication directories are in
   one registry, whichever registry its node uses for images, so the jobs of a pipeline meet in
   one store:

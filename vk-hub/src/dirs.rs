@@ -8,11 +8,16 @@
 //! job's ref owns ([`DirGrant::owned`]). A placeholder stands for a whole root or entry name,
 //! and is expanded once, from the template, its value taken literally. An expansion naming a
 //! root or top directory the registry cannot store ([`DirGrant::publishable`]) grants nothing.
+//!
+//! A subject of protected branches may also state a handoff rule ([`HandoffRule`]): which
+//! refs hand those branches what they built, through which job, and which of the branches'
+//! jobs publish it ([`handoff`]).
 
 use serde::Deserialize;
 use vk_hub_proto::job::{CiJob, RefType};
 use vk_hub_proto::token::{
-    DirGrant, MAX_DIR_GRANTS, MAX_DIR_LEN, RESERVED_ROOTS, Trust, Via, valid_root_name,
+    DirGrant, Handoff, HandoffFrom, MAX_DIR_GRANTS, MAX_DIR_LEN, MAX_HANDOFF_REFS, RESERVED_ROOTS,
+    Trust, Via, valid_root_name,
 };
 
 use crate::subject::{check_glob, glob_match};
@@ -40,7 +45,89 @@ pub struct DirSubject {
     /// What `{product}` takes, each in turn.
     #[serde(default)]
     pub products: Vec<String>,
+    #[serde(default)]
     pub grant: Vec<DirRule>,
+    /// The handoffs the subject's branches take.
+    #[serde(default)]
+    pub handoff: Option<HandoffRule>,
+}
+
+/// A [`DirSubject`]'s handoff rule: the subject's branches, protected, take what a pipeline
+/// of another ref built, once that ref's commit is pushed to them.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffRule {
+    /// Source ref glob, e.g. `integration/{target}/*`. No `*` may precede `{target}`.
+    /// Without it, a ticket may target any other branch named literally in `refs`.
+    pub from: String,
+    /// A glob of the name of the job that issues tickets, in a pipeline of such a ref.
+    pub issuer: String,
+    /// Job name globs: the jobs of the subject's branches that redeem a ticket.
+    pub publishers: Vec<String>,
+}
+
+/// The most `publishers` a [`HandoffRule`] names.
+pub const MAX_PUBLISHERS: usize = 64;
+
+const TARGET: &str = "{target}";
+
+impl HandoffRule {
+    fn check(&self) -> Result<(), String> {
+        let from = &self.from;
+        let literal = from.replacen(TARGET, "t", 1);
+        if literal.contains(['{', '}']) {
+            return Err(format!(
+                "handoff from {from:?}: at most one placeholder, {TARGET}"
+            ));
+        }
+        check_glob(&literal).map_err(|e| format!("handoff from: {e}"))?;
+        if from
+            .split_once(TARGET)
+            .is_some_and(|(before, _)| before.contains('*'))
+        {
+            return Err(format!("handoff from {from:?}: no '*' before {TARGET}"));
+        }
+        check_job_glob(&self.issuer).map_err(|e| format!("handoff issuer: {e}"))?;
+        if self.publishers.is_empty() || self.publishers.len() > MAX_PUBLISHERS {
+            return Err(format!(
+                "handoff publishers: between 1 and {MAX_PUBLISHERS} job name globs"
+            ));
+        }
+        for glob in &self.publishers {
+            check_job_glob(glob).map_err(|e| format!("handoff publishers: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a ticket may hand to `branch`, one `refs` selects: any, where `from` says
+    /// which with `{target}`; else one `refs` names without a `*`, as [`Self::targets`] lists.
+    fn hands_to(&self, refs: &[String], branch: &str) -> bool {
+        self.from.contains(TARGET) || refs.iter().any(|r| r == branch)
+    }
+
+    /// The branches among those `refs` globs name that the ref `source` hands to.
+    fn targets(&self, refs: &[String], source: &str) -> Vec<String> {
+        let named = |target: &str| {
+            !target.is_empty()
+                && !target.contains('*')
+                && target != source
+                && refs.iter().any(|g| glob_match(g, target))
+        };
+        let Some((before, after)) = self.from.split_once(TARGET) else {
+            if !glob_match(&self.from, source) {
+                return Vec::new();
+            }
+            return (refs.iter()).filter(|r| named(r)).cloned().collect();
+        };
+        let Some(rest) = source.strip_prefix(before) else {
+            return Vec::new();
+        };
+        (rest.char_indices().map(|(at, _)| at))
+            .chain([rest.len()])
+            .filter(|&at| named(&rest[..at]) && glob_match(after, &rest[at..]))
+            .map(|at| rest[..at].to_string())
+            .collect()
+    }
 }
 
 /// The project a [`DirSubject`] selects: a path glob, or an ID.
@@ -149,8 +236,21 @@ impl DirSubject {
                  '_' or '-', not tags, manifests or blobs"
             ));
         }
-        if self.grant.is_empty() {
-            return Err("a subject grants at least one dir".to_string());
+        if self.grant.is_empty() && self.handoff.is_none() {
+            return Err("a subject grants at least one dir, or states a handoff rule".to_string());
+        }
+        if let Some(rule) = &self.handoff {
+            if self.ref_type != Some(RefType::Branch)
+                || self.protected != Some(true)
+                || self.refs.is_empty()
+            {
+                return Err(
+                    "a handoff rule is for protected branches the subject names: ref_type = \
+                     \"branch\", protected = true and refs"
+                        .to_string(),
+                );
+            }
+            rule.check()?;
         }
         if self.grant.len() > MAX_DIR_GRANTS {
             return Err(format!("a subject grants at most {MAX_DIR_GRANTS} dirs"));
@@ -228,17 +328,22 @@ impl DirSubject {
         Ok(())
     }
 
+    /// Whether the subject is of `job`'s instance and project.
+    fn of_project(&self, job: &DirJob) -> bool {
+        self.gitlab == job.gitlab
+            && match &self.project {
+                ProjectSel::Id(id) => *id == job.project_id,
+                ProjectSel::Path(glob) => glob_match(glob, &job.project_path),
+            }
+    }
+
     /// Whether the subject selects `job`.
     pub fn matches(&self, job: &DirJob) -> bool {
-        let project = match &self.project {
-            ProjectSel::Id(id) => *id == job.project_id,
-            ProjectSel::Path(glob) => glob_match(glob, &job.project_path),
-        };
+        let project = self.of_project(job);
         let any = |globs: &[String], text: &str| {
             globs.is_empty() || globs.iter().any(|g| glob_match(g, text))
         };
-        self.gitlab == job.gitlab
-            && project
+        project
             && self.ref_type.is_none_or(|t| job.ref_type == Some(t))
             && self.protected.is_none_or(|p| p == job.protected)
             && any(&self.refs, &job.git_ref)
@@ -278,6 +383,62 @@ pub fn resolve(subjects: &[DirSubject], job: &DirJob) -> Vec<DirGrant> {
         }
     }
     out
+}
+
+/// Resolve `job`'s handoff permissions. An issuer in the subject's project may issue
+/// tickets for matching targets even on an unprotected source branch. Only a pipeline
+/// on the target branch at the pushed commit can redeem them.
+/// A publisher must match the subject and a rule for its branch. Each rule pairs
+/// the source ref with its issuer.
+/// `Err` covers invalid entries and more than [`MAX_HANDOFF_REFS`] targets or rules.
+pub fn handoff(subjects: &[DirSubject], job: &DirJob) -> Result<Option<Handoff>, String> {
+    if job.ref_type != Some(RefType::Branch) || job.git_ref.is_empty() || job.git_ref.contains('*')
+    {
+        return Ok(None);
+    }
+    let mut out = Handoff::default();
+    for subject in subjects {
+        let Some(rule) = &subject.handoff else {
+            continue;
+        };
+        if subject.of_project(job) && glob_match(&rule.issuer, &job.job_name) {
+            for target in rule.targets(&subject.refs, &job.git_ref) {
+                if !out.issue.contains(&target) {
+                    out.issue.push(target);
+                }
+            }
+        }
+        if subject.matches(job)
+            && rule.hands_to(&subject.refs, &job.git_ref)
+            && rule.publishers.iter().any(|g| glob_match(g, &job.job_name))
+        {
+            let from = HandoffFrom {
+                from: rule.from.replace(TARGET, &job.git_ref),
+                issuer: rule.issuer.clone(),
+            };
+            if !out.redeem.contains(&from) {
+                out.redeem.push(from);
+            }
+        }
+    }
+    if out.issue.is_empty() && out.redeem.is_empty() {
+        return Ok(None);
+    }
+    for (n, what) in [
+        (out.issue.len(), "issue tickets for that many branches"),
+        (out.redeem.len(), "redeem tickets under that many rules"),
+    ] {
+        if n > MAX_HANDOFF_REFS {
+            return Err(format!(
+                "the hub's handoff rules have it {what}: {n}, where a token carries \
+                 {MAX_HANDOFF_REFS}"
+            ));
+        }
+    }
+    if !out.well_formed() {
+        return Err("the hub's handoff rules name it a ref or a job no token carries".to_string());
+    }
+    Ok(Some(out))
 }
 
 /// Expand each placeholder once. Also return how many path components lead through the
@@ -638,6 +799,7 @@ mod tests {
         assert_eq!(granted.len(), 4 * 10 + 5 + 4 * 5 + 2);
         assert!(granted.len() <= MAX_DIR_GRANTS);
         let claims = vk_hub_proto::token::Claims {
+            handoff: None,
             kid: "0".repeat(32),
             aud: "1".repeat(32),
             sub: "job:j".into(),
@@ -747,5 +909,237 @@ mod tests {
                 "alpha:delivery/main/ trusting protected or promoted"
             ]
         );
+    }
+
+    fn handoff_config() -> Vec<DirSubject> {
+        subjects(&format!(
+            r#"
+            [[subject]]
+            gitlab = "{GL}"
+            project = "group/project"
+            ref_type = "branch"
+            protected = true
+            refs = ["main", "release-*", "team/*"]
+            handoff = {{ from = "integration/{{target}}/*", issuer = "push-commits", publishers = ["build-iso", "sbom: *"] }}
+            grant = [{{ dir = "alpha:ci-iso/{{branch}}/", trust = ["promoted"] }}]
+            "#
+        ))
+    }
+
+    /// The issuer job of an integration ref issues for the branch its ref names, a publisher
+    /// of that branch redeems what such refs hand over, and no other job does either.
+    #[test]
+    fn a_handoff_rule_names_who_issues_and_who_redeems() {
+        let s = handoff_config();
+        let of = |git_ref: &str, protected, name: &str| {
+            handoff(&s, &job(git_ref, protected, name)).unwrap()
+        };
+        let issue = |targets: &[&str]| {
+            Some(Handoff {
+                issue: targets.iter().map(|t| t.to_string()).collect(),
+                redeem: Vec::new(),
+            })
+        };
+        assert_eq!(
+            of("integration/main/fix", false, "push-commits"),
+            issue(&["main"])
+        );
+        assert_eq!(
+            of("integration/release-2/x", false, "push-commits"),
+            issue(&["release-2"])
+        );
+        // A branch holding a `/` is one target, and what follows it one name.
+        assert_eq!(
+            of("integration/team/a/x", false, "push-commits"),
+            issue(&["team/a"])
+        );
+        for (git_ref, name) in [
+            ("integration/main/fix", "build-iso"),
+            ("integration/other/fix", "push-commits"),
+            ("integration/main", "push-commits"),
+            ("integration/main/a/b", "push-commits"),
+            ("feature/main/fix", "push-commits"),
+            ("main", "push-commits"),
+        ] {
+            assert_eq!(of(git_ref, false, name), None, "{git_ref} {name}");
+        }
+        let redeem = |from: &str| {
+            Some(Handoff {
+                issue: Vec::new(),
+                redeem: vec![HandoffFrom {
+                    from: from.to_string(),
+                    issuer: "push-commits".into(),
+                }],
+            })
+        };
+        assert_eq!(of("main", true, "build-iso"), redeem("integration/main/*"));
+        assert_eq!(
+            of("release-2", true, "sbom: [alpha]"),
+            redeem("integration/release-2/*")
+        );
+        for (git_ref, protected, name) in [
+            ("main", false, "build-iso"),
+            ("main", true, "deploy"),
+            ("other", true, "build-iso"),
+        ] {
+            assert_eq!(of(git_ref, protected, name), None, "{git_ref} {name}");
+        }
+        // Not without the relay's word that the ref is a branch, nor in another project.
+        for other in [
+            DirJob {
+                ref_type: None,
+                ..job("main", true, "build-iso")
+            },
+            DirJob {
+                project_path: "group/other".into(),
+                ..job("integration/main/fix", false, "push-commits")
+            },
+            DirJob {
+                gitlab: "f".repeat(32),
+                ..job("main", true, "build-iso")
+            },
+        ] {
+            assert_eq!(handoff(&s, &other), Ok(None), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_handoff_rule_without_a_target_hands_to_the_branches_named() {
+        let s = subjects(&format!(
+            r#"
+            [[subject]]
+            gitlab = "{GL}"
+            project = 42
+            ref_type = "branch"
+            protected = true
+            refs = ["main", "release-*", "stable"]
+            handoff = {{ from = "staging/**", issuer = "push", publishers = ["publish"] }}
+            "#
+        ));
+        assert!(resolve(&s, &job("main", true, "publish")).is_empty());
+        let of = |git_ref: &str, protected, name: &str| {
+            handoff(&s, &job(git_ref, protected, name)).unwrap()
+        };
+        assert_eq!(
+            of("staging/a/b", false, "push").unwrap().issue,
+            ["main", "stable"]
+        );
+        assert_eq!(
+            of("stable", true, "publish").unwrap().redeem,
+            [HandoffFrom {
+                from: "staging/**".into(),
+                issuer: "push".into()
+            }]
+        );
+        // A branch the rule names only by a glob is handed nothing, so it redeems nothing.
+        assert_eq!(of("release-2", true, "publish"), None);
+    }
+
+    /// Two rules of the same branches keep their issuers and publishers apart, and a job
+    /// more rules name than a token carries is told so.
+    #[test]
+    fn overlapping_handoff_rules_stay_paired_and_bounded() {
+        let rule = |issuer: &str, publisher: &str, refs: &str| {
+            format!(
+                r#"
+                [[subject]]
+                gitlab = "{GL}"
+                project = 42
+                ref_type = "branch"
+                protected = true
+                refs = [{refs}]
+                handoff = {{ from = "integration/{{target}}/*", issuer = "{issuer}", publishers = ["{publisher}"] }}
+                "#
+            )
+        };
+        let two = [
+            rule("push-iso", "publish-iso", "\"main\""),
+            rule("push-doc", "publish-doc", "\"main\""),
+        ];
+        let s = subjects(&two.concat());
+        let redeemed = |name: &str| {
+            handoff(&s, &job("main", true, name))
+                .unwrap()
+                .unwrap()
+                .redeem
+        };
+        let from = |issuer: &str| HandoffFrom {
+            from: "integration/main/*".into(),
+            issuer: issuer.into(),
+        };
+        assert_eq!(redeemed("publish-iso"), [from("push-iso")]);
+        assert_eq!(redeemed("publish-doc"), [from("push-doc")]);
+        let iso = Handoff {
+            issue: Vec::new(),
+            redeem: redeemed("publish-iso"),
+        };
+        assert!(iso.redeems("integration/main/fix", "push-iso"));
+        assert!(!iso.redeems("integration/main/fix", "push-doc"));
+        // Exceeding either limit returns an error instead of a partial claim.
+        let names = |n: usize| -> String {
+            let names: Vec<String> = (0..n).map(|i| format!("\"b{i}\"")).collect();
+            names.join(", ")
+        };
+        let wide = |n| {
+            subjects(&format!(
+                r#"
+                [[subject]]
+                gitlab = "{GL}"
+                project = 42
+                ref_type = "branch"
+                protected = true
+                refs = [{}]
+                handoff = {{ from = "staging/*", issuer = "push", publishers = ["publish"] }}
+                "#,
+                names(n)
+            ))
+        };
+        let issued = |n| handoff(&wide(n), &job("staging/x", false, "push"));
+        assert_eq!(issued(MAX_HANDOFF_REFS).unwrap().unwrap().issue.len(), 8);
+        let why = issued(MAX_HANDOFF_REFS + 1).unwrap_err();
+        assert!(why.contains("branches") && why.contains("9"), "{why}");
+        let rules: Vec<String> = (0..=MAX_HANDOFF_REFS)
+            .map(|i| rule(&format!("push-{i}"), "publish", "\"main\""))
+            .collect();
+        let why = handoff(&subjects(&rules.concat()), &job("main", true, "publish")).unwrap_err();
+        assert!(why.contains("rules") && why.contains("9"), "{why}");
+    }
+
+    #[test]
+    fn a_handoff_rule_is_for_named_protected_branches() {
+        let rule =
+            r#"handoff = { from = "integration/{target}/*", issuer = "push", publishers = ["p"] }"#;
+        let check = |head: &str, rule: &str| {
+            #[derive(Deserialize)]
+            struct File {
+                subject: Vec<DirSubject>,
+            }
+            let text = format!("[[subject]]\ngitlab = \"{GL}\"\nproject = 42\n{head}\n{rule}\n");
+            let file: File = toml::from_str(&text).map_err(|e| e.to_string())?;
+            file.subject[0].check()
+        };
+        let head = "ref_type = \"branch\"\nprotected = true\nrefs = [\"main\"]";
+        check(head, rule).unwrap();
+        for bad in [
+            "ref_type = \"branch\"\nprotected = true",
+            "ref_type = \"branch\"\nrefs = [\"main\"]",
+            "ref_type = \"tag\"\nprotected = true\nrefs = [\"main\"]",
+            "protected = true\nrefs = [\"main\"]",
+        ] {
+            assert!(check(bad, rule).is_err(), "{bad}");
+        }
+        for bad in [
+            r#"handoff = { from = "*/{target}/*", issuer = "push", publishers = ["p"] }"#,
+            r#"handoff = { from = "a/{target}/{target}", issuer = "push", publishers = ["p"] }"#,
+            r#"handoff = { from = "a/{branch}", issuer = "push", publishers = ["p"] }"#,
+            r#"handoff = { from = "", issuer = "push", publishers = ["p"] }"#,
+            r#"handoff = { from = "a/*", issuer = "", publishers = ["p"] }"#,
+            r#"handoff = { from = "a/*", issuer = "push", publishers = [] }"#,
+            r#"handoff = { from = "a/*", issuer = "push" }"#,
+            r#"handoff = { from = "a/*", issuer = "push", publishers = ["p"], more = 1 }"#,
+        ] {
+            assert!(check(head, bad).is_err(), "{bad}");
+        }
+        assert!(check(head, "").is_err(), "neither a grant nor a rule");
     }
 }

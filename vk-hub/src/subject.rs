@@ -229,62 +229,7 @@ pub(crate) fn check_glob(glob: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `text` matches `glob`: `**` matches anything, `*` anything but `/`, every other
-/// byte itself. It runs in time proportional to their lengths' product, whatever the glob:
-/// the text is a submitter's claim, matched while jobs are placed.
-pub fn glob_match(glob: &str, text: &str) -> bool {
-    #[derive(Clone, Copy)]
-    enum Tok {
-        Any,
-        Seg,
-        Byte(u8),
-    }
-    let g = glob.as_bytes();
-    let mut toks = Vec::with_capacity(g.len());
-    let mut i = 0;
-    while let Some(&b) = g.get(i) {
-        if b == b'*' && g.get(i + 1) == Some(&b'*') {
-            toks.push(Tok::Any);
-            i += 2;
-        } else {
-            toks.push(if b == b'*' { Tok::Seg } else { Tok::Byte(b) });
-            i += 1;
-        }
-    }
-    let t = text.as_bytes();
-    // `at[j]`: whether the tokens so far match `t[..j]`.
-    let mut at = vec![false; t.len() + 1];
-    at[0] = true;
-    for tok in toks {
-        let mut next = vec![false; t.len() + 1];
-        match tok {
-            Tok::Any => {
-                let mut reached = false;
-                for j in 0..=t.len() {
-                    reached |= at[j];
-                    next[j] = reached;
-                }
-            }
-            Tok::Seg => {
-                let mut reached = false;
-                for j in 0..=t.len() {
-                    reached |= at[j];
-                    next[j] = reached;
-                    if t.get(j) == Some(&b'/') {
-                        reached = false;
-                    }
-                }
-            }
-            Tok::Byte(b) => {
-                for j in 0..t.len() {
-                    next[j + 1] = at[j] && t[j] == b;
-                }
-            }
-        }
-        at = next;
-    }
-    at[t.len()]
-}
+pub use vk_hub_proto::token::glob_match;
 
 #[cfg(test)]
 mod tests {

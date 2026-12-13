@@ -29,8 +29,8 @@ pub const SIGNATURE_LABEL: &[u8] = b"vk-fleet registry-token v1\0";
 /// The longest token a registry reads, so a header cannot make it parse megabytes. The
 /// largest well-formed claims without directory grants, [`MAX_GRANTS`] grants of
 /// [`MAX_PREFIX_LEN`]-byte prefixes with every right and the longest job claims, take under
-/// 30 KiB once encoded, so they always fit. Directory grants can take claims past it:
-/// [`Claims::fits`] counts their serialized bytes.
+/// 30 KiB once encoded, so they always fit. Directory grants and handoff claims can take
+/// claims past it: [`Claims::fits`] counts their serialized bytes.
 pub const MAX_TOKEN_LEN: usize = 32 * 1024;
 
 /// The most [`Grant`]s a token carries.
@@ -96,6 +96,115 @@ pub struct Claims {
     /// [`Claims::grants`] strictly, so these grants have a separate field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<DirGrant>,
+    /// What the job may do with handoff tickets, by the hub's handoff rules. Only with `ci`
+    /// naming a commit of a confirmed branch, and only for a registry that takes it
+    /// ([`crate::registry::Inventory::handoffs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Handoff>,
+}
+
+/// The most branches a [`Handoff`] issues for, and the most rules it redeems under.
+pub const MAX_HANDOFF_REFS: usize = 8;
+
+/// A job's part in handoffs: an integration pipeline hands a protected branch what it built,
+/// with a ticket only the branch's own pipeline, after the push, redeems.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handoff {
+    /// Target branches for which this job matches the rule's issuer and source ref.
+    /// Each ticket names one branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issue: Vec<String>,
+    /// Rules under which this job may redeem tickets as a protected branch's publisher.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redeem: Vec<HandoffFrom>,
+}
+
+/// A ticket's source ref and issuing job must match the same handoff rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffFrom {
+    /// A glob ([`glob_match`]) of the refs whose pipelines issued them.
+    pub from: String,
+    /// A glob of the name of the job that issued them.
+    pub issuer: String,
+}
+
+impl Handoff {
+    /// At least one entry, at most [`MAX_HANDOFF_REFS`] per list. Each ref or glob must
+    /// be nonempty, at most [`MAX_DIR_LEN`] bytes and free of control characters.
+    pub fn well_formed(&self) -> bool {
+        let text = |s: &String| {
+            !s.is_empty() && s.len() <= MAX_DIR_LEN && !s.chars().any(char::is_control)
+        };
+        !(self.issue.is_empty() && self.redeem.is_empty())
+            && self.issue.len() <= MAX_HANDOFF_REFS
+            && self.redeem.len() <= MAX_HANDOFF_REFS
+            && self.issue.iter().all(text)
+            && (self.redeem.iter()).all(|r| text(&r.from) && text(&r.issuer))
+    }
+
+    /// Whether a single rule matches both the source ref `from` and the job `issuer`.
+    pub fn redeems(&self, from: &str, issuer: &str) -> bool {
+        (self.redeem.iter()).any(|r| glob_match(&r.from, from) && glob_match(&r.issuer, issuer))
+    }
+}
+
+/// Whether `text` matches `glob`: `**` matches anything, `*` anything but `/`, every other
+/// byte itself. It runs in time proportional to their lengths' product, whatever the glob:
+/// the text is a submitter's claim, matched while jobs are placed or a request is served.
+pub fn glob_match(glob: &str, text: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Tok {
+        Any,
+        Seg,
+        Byte(u8),
+    }
+    let g = glob.as_bytes();
+    let mut toks = Vec::with_capacity(g.len());
+    let mut i = 0;
+    while let Some(&b) = g.get(i) {
+        if b == b'*' && g.get(i + 1) == Some(&b'*') {
+            toks.push(Tok::Any);
+            i += 2;
+        } else {
+            toks.push(if b == b'*' { Tok::Seg } else { Tok::Byte(b) });
+            i += 1;
+        }
+    }
+    let t = text.as_bytes();
+    // `at[j]`: whether the tokens so far match `t[..j]`.
+    let mut at = vec![false; t.len() + 1];
+    at[0] = true;
+    for tok in toks {
+        let mut next = vec![false; t.len() + 1];
+        match tok {
+            Tok::Any => {
+                let mut reached = false;
+                for j in 0..=t.len() {
+                    reached |= at[j];
+                    next[j] = reached;
+                }
+            }
+            Tok::Seg => {
+                let mut reached = false;
+                for j in 0..=t.len() {
+                    reached |= at[j];
+                    next[j] = reached;
+                    if t.get(j) == Some(&b'/') {
+                        reached = false;
+                    }
+                }
+            }
+            Tok::Byte(b) => {
+                for j in 0..t.len() {
+                    next[j + 1] = at[j] && t[j] == b;
+                }
+            }
+        }
+        at = next;
+    }
+    at[t.len()]
 }
 
 /// Job identity from the relay's structured payload and the hub's enrollment record.
@@ -275,6 +384,12 @@ pub fn full_commit(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A [`full_commit`] other than GitLab's all-zero sentinel for a missing commit,
+/// such as the previous commit of a pipeline started without a push.
+pub fn real_commit(s: &str) -> bool {
+    full_commit(s) && s.bytes().any(|b| b != b'0')
+}
+
 /// The `sub` of node `id`'s own tokens, which removing the node revokes.
 pub fn node_subject(id: &str) -> String {
     format!("node:{id}")
@@ -419,6 +534,7 @@ impl Claims {
 
     /// Whether the claims are well formed: IDs, bounded labels, bounded lists of valid
     /// prefixes and directory grants, directory grants only beside job claims naming a commit,
+    /// a handoff part only beside those of a confirmed branch,
     /// and an `exp` after `iat` by at most [`MAX_TTL_SECS`]. Says nothing of the signature,
     /// the time or the encoded size ([`Claims::fits`]).
     pub fn well_formed(&self) -> bool {
@@ -437,6 +553,12 @@ impl Claims {
             && self.dirs.iter().all(DirGrant::well_formed)
             && self.ci.as_ref().is_none_or(CiClaims::well_formed)
             && (self.dirs.is_empty() || self.ci.as_ref().is_some_and(|c| c.sha.is_some()))
+            && self.handoff.as_ref().is_none_or(|h| {
+                h.well_formed()
+                    && self.ci.as_ref().is_some_and(|c| {
+                        c.sha.is_some() && c.ref_type == Some(crate::job::RefType::Branch)
+                    })
+            })
     }
 
     /// Whether a token for the claims stays within [`MAX_TOKEN_LEN`], counting the claims as
@@ -669,6 +791,7 @@ mod tests {
 
     fn claims() -> Claims {
         Claims {
+            handoff: None,
             kid: "00112233445566778899aabbccddeeff".into(),
             aud: "9c2f4e1a7b3d5e60f1a2b3c4d5e6f708".into(),
             sub: "job:j1".into(),
@@ -1135,5 +1258,104 @@ mod tests {
         );
         assert_eq!(key_id(&[0xab; SHA256_LEN]), "ab".repeat(crate::ID_BYTES));
         assert_eq!(signed_message("abc"), b"vk-fleet registry-token v1\0abc");
+    }
+
+    /// Handoff claims require a confirmed branch and commit, and bounded, nonempty
+    /// permissions. Tokens without handoff claims remain compatible.
+    #[test]
+    fn a_handoff_part_is_bounded_and_a_branch_job_s() {
+        let with = |handoff: Handoff, ci: CiClaims| Claims {
+            handoff: Some(handoff),
+            ci: Some(ci),
+            ..claims()
+        };
+        let issue = |refs: &[&str]| Handoff {
+            issue: refs.iter().map(|r| r.to_string()).collect(),
+            redeem: Vec::new(),
+        };
+        let branch = CiClaims {
+            ref_type: Some(crate::job::RefType::Branch),
+            ..ci()
+        };
+        let ok = with(issue(&["main"]), branch.clone());
+        assert!(ok.well_formed());
+        let json = serde_json::to_value(&ok).unwrap();
+        assert_eq!(json["handoff"]["issue"][0], "main");
+        assert!(json["handoff"].get("redeem").is_none());
+        assert_eq!(serde_json::from_value::<Claims>(json).unwrap(), ok);
+        assert!(
+            serde_json::to_value(claims())
+                .unwrap()
+                .get("handoff")
+                .is_none()
+        );
+        let many: Vec<String> = (0..=MAX_HANDOFF_REFS).map(|n| format!("r{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        for bad in [
+            with(Handoff::default(), branch.clone()),
+            with(issue(&[""]), branch.clone()),
+            with(issue(&["a\nb"]), branch.clone()),
+            with(issue(&many), branch.clone()),
+            with(
+                issue(&["main"]),
+                CiClaims {
+                    ref_type: None,
+                    ..branch.clone()
+                },
+            ),
+            with(
+                issue(&["main"]),
+                CiClaims {
+                    sha: None,
+                    ..branch.clone()
+                },
+            ),
+            Claims {
+                ci: None,
+                ..ok.clone()
+            },
+        ] {
+            assert!(!bad.well_formed(), "{bad:?}");
+        }
+        // A rule a publisher redeems under names the refs and the issuer together.
+        let from = |from: &str, issuer: &str| HandoffFrom {
+            from: from.into(),
+            issuer: issuer.into(),
+        };
+        let redeem = |rules: Vec<HandoffFrom>| Handoff {
+            issue: Vec::new(),
+            redeem: rules,
+        };
+        let two = redeem(vec![
+            from("integration/main/*", "push-iso"),
+            from("staging/**", "push-doc"),
+        ]);
+        assert!(with(two.clone(), branch.clone()).well_formed());
+        assert!(two.redeems("integration/main/fix", "push-iso"));
+        assert!(two.redeems("staging/a/b", "push-doc"));
+        assert!(!two.redeems("integration/main/fix", "push-doc"));
+        assert!(!two.redeems("staging/a", "push-iso"));
+        let json = serde_json::to_value(with(two, branch.clone())).unwrap();
+        assert_eq!(json["handoff"]["redeem"][1]["issuer"], "push-doc");
+        let more = redeem(vec![from("a/*", "push"); MAX_HANDOFF_REFS + 1]);
+        for bad in [
+            redeem(vec![from("", "push")]),
+            redeem(vec![from("a/*", "")]),
+            more,
+        ] {
+            assert!(!with(bad.clone(), branch.clone()).well_formed(), "{bad:?}");
+        }
+    }
+
+    /// The all-zero hash names no commit a branch moved from.
+    #[test]
+    fn a_real_commit_is_a_full_hash_other_than_zeroes() {
+        for len in [40, 64] {
+            assert!(full_commit(&"0".repeat(len)));
+            assert!(!real_commit(&"0".repeat(len)));
+            assert!(real_commit(&format!("{}1", "0".repeat(len - 1))));
+        }
+        assert!(!real_commit("abc"));
+        assert!(!real_commit(""));
     }
 }
