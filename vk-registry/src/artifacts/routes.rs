@@ -18,6 +18,7 @@ use super::bases::{ChunkSet, MAX_BASE_CHUNKS, MAX_BASES};
 use super::batch::{MAX_OPS, Op, Outcome, Refused as BatchRefused, Writer};
 use super::delegations::{self, Delegation};
 use super::dirs::{Directory, Resolved, Walk, names};
+use super::exports;
 use super::files::{MAX_CHUNK, Refused, Staging};
 use super::objects::{Chunk, Kind};
 use crate::{Body, body_of, collect_capped, digest_hex, error_response};
@@ -150,6 +151,19 @@ pub(crate) async fn route(
             ));
         }
         return delegations_route(artifacts, ci, dirs, path == UNDELEGATE_PATH, req).await;
+    }
+    if path == EXPORTS_PATH {
+        if method != Method::POST {
+            return Ok(not_allowed());
+        }
+        if delegation.is_some() {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                "a job seals a path of its own pipeline's space, presenting no delegation",
+            ));
+        }
+        return seal(artifacts, ci, req).await;
     }
     // What a job uploads and completes is its own pipeline's, whatever it presents: the
     // parent's staging area is no child's to read, probe or fill. A batch through the
@@ -611,9 +625,13 @@ fn record_condition(v: &str) -> Option<&str> {
 /// The first name of the paths a delegation reaches in its parent pipeline's space.
 const DELEGATED: &str = "delegated";
 
-/// The directory `rest` (`space/<path>`, `delegated/<path>` or `<root>:<top>/<path>`) names,
-/// and the path within it: the job `ci`'s own space for the first, the space of
-/// `delegation`'s parent for the second. A space is nothing without a job, nor the parent's
+/// What an export's paths start with, its ID after it: `export:<id>/<path>`.
+const EXPORT: &str = "export";
+
+/// The directory `rest` (`space/<path>`, `delegated/<path>`, `export:<id>/<path>` or
+/// `<root>:<top>/<path>`) names, and the path within it: the job `ci`'s own space for the
+/// first, the space of `delegation`'s parent for the second, an export of the job's pipeline
+/// for the third. A space or an export is nothing without a job, nor the parent's space
 /// without a delegation.
 fn target_of(
     ci: Option<&CiClaims>,
@@ -641,6 +659,16 @@ fn target_of(
     let (root, path) = rest.split_once(':')?;
     let wanted = names(path).ok()?;
     let (top, inner) = wanted.split_first()?;
+    if root == EXPORT {
+        let ci = ci?;
+        let dir = Directory::Export {
+            gitlab: ci.gitlab.clone(),
+            project_id: ci.project_id,
+            pipeline: ci.pipeline,
+            id: top.clone(),
+        };
+        return Some((dir, inner.join("/")));
+    }
     let dir = Directory::Publish {
         root: root.to_string(),
         top: top.clone(),
@@ -686,6 +714,85 @@ fn refused(r: Refused) -> Response<Body> {
             &format!("over {reason}"),
         ),
     }
+}
+
+/// Where a job seals a path of its pipeline's space.
+pub const EXPORTS_PATH: &str = "/artifacts/exports";
+
+/// A seal's body: one path, with room to spare.
+const MAX_SEAL_BODY: usize = 64 << 10;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealBody {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    ttl: Option<u64>,
+}
+
+/// `POST /artifacts/exports` `{"path", "ttl"}` → 201 `{"export", "tree", "expires"}`: seal a
+/// directory of the space of job `ci`'s pipeline.
+async fn seal(
+    artifacts: Arc<Artifacts>,
+    ci: CiClaims,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let body = match receive(req, MAX_SEAL_BODY).await {
+        Received::Whole(b) => serde_json::from_slice::<SealBody>(&b).ok(),
+        Received::TooLarge => {
+            return Ok(too_large(&format!(
+                "a seal's body is at most {MAX_SEAL_BODY} bytes"
+            )));
+        }
+        Received::Broken => None,
+    };
+    let Some(body) = body else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "expected {\"path\": \"<directory of the space>\", \"ttl\": <seconds>}, the \
+             ttl optional",
+        ));
+    };
+    let done = blocking(&artifacts, "sealing an export", move |a| {
+        let done = a.seal(&ci, &body.path, body.ttl)?;
+        if let Ok(sealed) = &done {
+            eprintln!(
+                "vk-registry: artifacts: job {} of pipeline {} (project {}) sealed {:?} as \
+                 export {} until {}",
+                ci.job_id, ci.pipeline, ci.project_id, body.path, sealed.id, sealed.expires
+            );
+        }
+        Ok(done)
+    })
+    .await?;
+    let conflict = |code: &str, why: &str| error_response(StatusCode::CONFLICT, code, why);
+    Ok(match done {
+        Ok(sealed) => json(
+            StatusCode::CREATED,
+            &serde_json::json!({
+                "export": sealed.id,
+                "tree": sealed.tree,
+                "expires": sealed.expires,
+            }),
+        )?,
+        Err(exports::Refused::Invalid(why)) => {
+            error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &why)
+        }
+        Err(exports::Refused::Denied(why)) => denied(&why),
+        Err(exports::Refused::Conflict(why)) => conflict("CONFLICT", &why),
+        Err(exports::Refused::TooMany) => conflict(
+            "TOO_MANY",
+            &format!(
+                "the pipeline holds {} live exports",
+                exports::MAX_PER_PIPELINE
+            ),
+        ),
+        Err(exports::Refused::Quota(reason)) => refused(Refused::Quota(reason)),
+        Err(exports::Refused::Full) => refused(Refused::Full),
+        Err(exports::Refused::HandingOver) => refused(Refused::HandingOver),
+    })
 }
 
 /// Where a job creates a delegation of its pipeline, and where it revokes one.
@@ -941,8 +1048,9 @@ fn well_formed(rest: &str) -> bool {
         && names(path).is_ok()
 }
 
-/// The directory `rest` (`space/<path>`, `delegated/<path>` or `<root>:<top>/<path>`) is in,
-/// and the path within it, if the job may read it: its own pipeline's space; the path of its
+/// The directory `rest` (`space/<path>`, `delegated/<path>`, `export:<id>/<path>` or
+/// `<root>:<top>/<path>`) is in, and the path within it, if the job may read it: its own
+/// pipeline's space or exports; the path of its
 /// parent's space `delegation` writes; or a publication path one of its own grants covers, or,
 /// presenting `delegation`, one a grant held for delegations covers within the directories the
 /// delegation names.

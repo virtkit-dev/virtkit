@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use vk_hub_proto::token::{CiClaims, DirGrant};
+use vk_hub_proto::token::{CiClaims, DirGrant, Trust};
 
 use super::delegations::Delegation;
 use super::dirs::{Directory, Resolved, StoredTree, Txn, Walk, names};
+use super::exports::Export;
 use super::files::Staging;
 use super::objects::{
     self, DirOwner, Entry, FileBody, INDEX, Kind, MANIFEST, MAX_DEPTH, ObjectRef, Origin,
@@ -142,6 +143,30 @@ enum Put {
     File(String),
     /// `space:<path>`, in the writer's own space.
     Space(String),
+    /// `export:<id>/<path>`, in an export the writer reads.
+    Export { id: String, path: String },
+}
+
+impl Put {
+    /// Whether it names sealed content, which a grant with `trust` may take.
+    fn sealed(&self) -> bool {
+        matches!(self, Put::Export { .. })
+    }
+}
+
+/// Whether a grant trusting only `trust` takes an entry from `source`: an export a protected
+/// pipeline sealed, or one a handoff promoted. Nothing else is trusted.
+fn trusted(trust: &[Trust], source: &Source) -> bool {
+    let Source::Export {
+        sealer, promotion, ..
+    } = source
+    else {
+        return false;
+    };
+    trust.iter().any(|t| match t {
+        Trust::Protected => sealer.protected,
+        Trust::Promoted => promotion.is_some(),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -221,10 +246,10 @@ fn granted<'a>(
 
 /// A new entry's content, before it has a name.
 #[derive(Clone, Debug)]
-struct Content {
-    kind: Kind,
-    object: ObjectRef,
-    mode: u32,
+pub(super) struct Content {
+    pub(super) kind: Kind,
+    pub(super) object: ObjectRef,
+    pub(super) mode: u32,
 }
 
 /// A directory of the tree a batch changes: what of it has been read, and what changed.
@@ -432,6 +457,12 @@ impl Artifacts {
                     reason: "a space is its own pipeline's".into(),
                 }));
             }
+            Directory::Export { .. } => {
+                return Ok(Err(Refused::Denied {
+                    op: 0,
+                    reason: "an export is sealed: nothing writes it".into(),
+                }));
+            }
             Directory::Publish { root, top } => match self.publish_root(root) {
                 Some(p) => (Some(p), Some(top.as_str())),
                 None => {
@@ -458,7 +489,7 @@ impl Artifacts {
         };
         let grants = match (dir, delegation) {
             (Directory::Publish { root, .. }, _) => granted(job_grants, root, delegation),
-            (Directory::Space { .. }, Some(d)) => match d.write_path() {
+            (Directory::Space { .. } | Directory::Export { .. }, Some(d)) => match d.write_path() {
                 Some((names, below)) => vec![Granted {
                     grant: &space_grant,
                     names,
@@ -471,7 +502,7 @@ impl Artifacts {
                     }));
                 }
             },
-            (Directory::Space { .. }, None) => Vec::new(),
+            (Directory::Space { .. } | Directory::Export { .. }, None) => Vec::new(),
         };
         // Whether grants say where the batch writes: in a publication directory, and in a
         // space written through a delegation.
@@ -485,7 +516,7 @@ impl Artifacts {
             order: pipeline.as_ref().map_or(0, |p| p.pipeline),
         };
         let full = |path: &[String]| ctx.full(path);
-        let mut steps = Vec::with_capacity(ops.len());
+        let mut steps: Vec<Step> = Vec::with_capacity(ops.len());
         for (i, op) in ops.iter().enumerate() {
             let path = match names(op.path()) {
                 Ok(n) if !n.is_empty() && !n.iter().any(|n| n == "..") => {
@@ -526,10 +557,14 @@ impl Artifacts {
                 if covering.is_empty() {
                     return deny(format!("no grant covers {}", full_path.join("/")));
                 }
-                // A grant with trust takes only sealed exports; removing adds nothing.
+                // A grant with trust takes only sealed exports, and of those the ones it
+                // trusts, which is checked once the source is read; removing adds nothing.
+                let sealed = matches!(&planned, Planned::Put { source, .. } if source.sealed());
                 let allowing: Vec<&&Granted> = covering
                     .iter()
-                    .filter(|g| g.grant.trust.is_empty() || matches!(planned, Planned::Remove))
+                    .filter(|g| {
+                        g.grant.trust.is_empty() || sealed || matches!(planned, Planned::Remove)
+                    })
                     .collect();
                 // Through a grant owning an entry, so the batch records its ref there.
                 let Some(through) = allowing
@@ -645,15 +680,18 @@ impl Artifacts {
             _ => None,
         };
         let revocations = self.revocations()?;
-        let mut contents: Vec<Option<Content>> = Vec::with_capacity(steps.len());
+        let mut contents: Vec<Option<(Content, Source)>> = Vec::with_capacity(steps.len());
         let mut missing: BTreeSet<String> = BTreeSet::new();
         let mut incomplete: BTreeSet<String> = BTreeSet::new();
-        for (i, step) in steps.iter().enumerate() {
+        // Each export read once, so every path of it comes from one tree.
+        let mut exports: HashMap<String, Option<Export>> = HashMap::new();
+        for (i, step) in steps.iter_mut().enumerate() {
             let Planned::Put { source, .. } = &step.planned else {
                 contents.push(None);
                 continue;
             };
             let (staged, completed) = sources.as_ref().context("a put by a job")?;
+            let mut origin = Source::Writer;
             let content = match source {
                 Put::File(digest) => {
                     match self.completed_file(digest, (staged, completed), &mut missing)? {
@@ -669,7 +707,81 @@ impl Artifacts {
                     Ok(c) => c,
                     Err(reason) => return Ok(Err(Refused::Conflict { op: i, reason })),
                 },
+                Put::Export { id, path } => {
+                    if !exports.contains_key(id) {
+                        let own = own.as_ref().context("a put by a job")?;
+                        let dir = Directory::Export {
+                            gitlab: own.gitlab.clone(),
+                            project_id: own.project_id,
+                            pipeline: own.pipeline,
+                            id: id.clone(),
+                        };
+                        exports.insert(id.clone(), self.export(&dir)?);
+                    }
+                    let Some(export) = &exports[id] else {
+                        return Ok(Err(Refused::Conflict {
+                            op: i,
+                            reason: format!("export:{id} names no live export of the pipeline"),
+                        }));
+                    };
+                    let named = format!("export:{id}/{path}");
+                    let content = match self.tree_content(Some(&export.tree), path, &named)? {
+                        Ok(c) => c,
+                        Err(reason) => return Ok(Err(Refused::Conflict { op: i, reason })),
+                    };
+                    origin = Source::Export {
+                        id: id.clone(),
+                        tree: export.tree.digest.clone(),
+                        sealer: Box::new(export.sealer.clone()),
+                        promotion: None,
+                    };
+                    content
+                }
             };
+            // Choose a grant with no `trust` restriction or one that trusts the sealer
+            // or promotion. The writer's ref owns the entry the placeholder resolved to.
+            if confined && source.sealed() {
+                let full_path = full(&step.path);
+                let below = matches!(content.kind, Kind::Dir(_));
+                let taking: Vec<&Granted> = grants
+                    .iter()
+                    .filter(|g| {
+                        (g.grant.trust.is_empty() || trusted(&g.grant.trust, &origin))
+                            && match below {
+                                true => g.covers_below(&full_path),
+                                false => g.covers(&full_path),
+                            }
+                    })
+                    .collect();
+                let Some(through) = taking
+                    .iter()
+                    .find(|g| g.grant.owned.is_some())
+                    .or(taking.first())
+                else {
+                    let what = match below {
+                        true => "what is below ",
+                        false => "",
+                    };
+                    return Ok(Err(Refused::Denied {
+                        op: i,
+                        reason: format!(
+                            "no grant covering {what}{} trusts this export: one sealed by a \
+                             protected pipeline, or promoted by a handoff, as the grant says",
+                            full_path.join("/")
+                        ),
+                    }));
+                };
+                step.owned = match through.grant.owned {
+                    Some(_) if writer_ref.is_none() => {
+                        return Ok(Err(Refused::Denied {
+                            op: i,
+                            reason: "an owned grant needs a confirmed ref".into(),
+                        }));
+                    }
+                    Some(n) => Some(usize::from(n) - 1),
+                    None => None,
+                };
+            }
             // A file source that is revoked, or holds a chunk only revoked files held, publishes
             // nowhere; a subtree is left to reads, which refuse what in it is revoked.
             if let Some(reason) = self.revoked_content(&content, &revocations)? {
@@ -684,6 +796,7 @@ impl Artifacts {
                 }
                 let full_path = full(&step.path);
                 if confined
+                    && !source.sealed()
                     && !grants
                         .iter()
                         .any(|g| g.grant.trust.is_empty() && g.covers_below(&full_path))
@@ -694,7 +807,7 @@ impl Artifacts {
                     }));
                 }
             }
-            contents.push(Some(content));
+            contents.push(Some((content, origin)));
         }
         if !incomplete.is_empty() {
             return Ok(Err(Refused::Incomplete(incomplete.into_iter().collect())));
@@ -1009,8 +1122,19 @@ impl Artifacts {
         space: Option<&ObjectRef>,
         path: &str,
     ) -> Result<std::result::Result<Content, String>> {
-        let nothing = || Ok(Err(format!("space:{path} names nothing")));
-        let Some(space) = space else {
+        self.tree_content(space, path, &format!("space:{path}"))
+    }
+
+    /// What `path` of `tree` holds, as an entry's content: a file, or a subtree no link of
+    /// which leads outside it. Why not, otherwise, of what a request names `named`.
+    pub(super) fn tree_content(
+        &self,
+        tree: Option<&ObjectRef>,
+        path: &str,
+        named: &str,
+    ) -> Result<std::result::Result<Content, String>> {
+        let nothing = || Ok(Err(format!("{named} names nothing")));
+        let Some(space) = tree else {
             return nothing();
         };
         let Walk::Found(found, _) = self.walk(space, path)? else {
@@ -1028,7 +1152,7 @@ impl Artifacts {
                 for link in links {
                     if self.walk(&tree, &link)? == Walk::Escapes {
                         return Ok(Err(format!(
-                            "space:{path} holds the link {link}, which leads outside it"
+                            "{named} holds the link {link}, which leads outside it"
                         )));
                     }
                 }
@@ -1099,13 +1223,23 @@ fn parse_source(source: &str) -> std::result::Result<Put, String> {
         }
         return Ok(Put::Space(p.to_string()));
     }
-    for later in ["export:", "delegated:", "handoff:"] {
+    if let Some(rest) = source.strip_prefix("export:") {
+        let (id, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if !super::exports::valid_id(id) || names(path).is_err() {
+            return Err(format!("{source:?}: an export is export:<id>/<path>"));
+        }
+        return Ok(Put::Export {
+            id: id.to_string(),
+            path: path.to_string(),
+        });
+    }
+    for later in ["delegated:", "handoff:"] {
         if source.starts_with(later) {
             return Err(format!("{later} sources are not available yet"));
         }
     }
     Err(format!(
-        "{source:?}: a source is file:<digest> or space:<path>"
+        "{source:?}: a source is file:<digest>, space:<path> or export:<id>/<path>"
     ))
 }
 
@@ -1218,7 +1352,7 @@ impl Work<'_, '_> {
         &mut self,
         ctx: &Shared<'_>,
         step: &Step,
-        content: Option<Content>,
+        content: Option<(Content, Source)>,
     ) -> Result<std::result::Result<Outcome, Refusal>> {
         let path = &step.path;
         let creates = !matches!(step.planned, Planned::Remove);
@@ -1318,8 +1452,13 @@ impl Work<'_, '_> {
             ))));
         }
 
+        // Where what the step adds comes from: the writer, but for sealed content.
+        let mut origin = Source::Writer;
         let new_content = match (&step.planned, content) {
-            (Planned::Put { .. }, Some(c)) => Some(c),
+            (Planned::Put { .. }, Some((c, from))) => {
+                origin = from;
+                Some(c)
+            }
             (Planned::Link { target }, _) => Some(Content {
                 kind: Kind::Link {
                     target: target.clone(),
@@ -1444,7 +1583,7 @@ impl Work<'_, '_> {
                         if copied {
                             adopt(
                                 a,
-                                ctx,
+                                (ctx, &origin),
                                 node.child(a, name)?,
                                 &mut path.clone(),
                                 &mut self.added,
@@ -1471,7 +1610,7 @@ impl Work<'_, '_> {
             for d in new_dirs {
                 self.added.insert(d, Source::Writer);
             }
-            self.added.insert(joined, Source::Writer);
+            self.added.insert(joined, origin);
         }
         let claims = match step.planned {
             Planned::Remove => claims.into_iter().filter(|d| *d < path.len()).collect(),
@@ -1590,10 +1729,10 @@ impl Work<'_, '_> {
 }
 
 /// Make every entry below `node`, a subtree copied to `at`, the batch's: each takes the
-/// batch's set, recorded as added from the writer, and on an ordered path the writer's order.
+/// batch's set, recorded as added from `origin`, and on an ordered path the writer's order.
 fn adopt(
     a: &Artifacts,
-    ctx: &Shared<'_>,
+    (ctx, origin): (&Shared<'_>, &Source),
     node: &mut Node,
     at: &mut Vec<String>,
     added: &mut BTreeMap<String, Source>,
@@ -1613,9 +1752,9 @@ fn adopt(
         let dir = matches!(e.kind, Kind::Dir(_));
         node.set(a, &name, Some(e))?;
         node.fresh.insert(name.clone());
-        added.insert(at.join("/"), Source::Writer);
+        added.insert(at.join("/"), origin.clone());
         if dir {
-            adopt(a, ctx, node.child(a, &name)?, at, added)?;
+            adopt(a, (ctx, origin), node.child(a, &name)?, at, added)?;
         }
         at.pop();
     }
@@ -1644,7 +1783,7 @@ fn owns(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use vk_hub_proto::job::RefType;
 
     use super::super::ArtifactsSpec;
@@ -1652,9 +1791,9 @@ mod tests {
     use super::super::policy::PathGlob;
     use super::*;
 
-    const GITLAB: &str = "0123456789abcdef0123456789abcdef";
+    pub(crate) const GITLAB: &str = "0123456789abcdef0123456789abcdef";
 
-    fn open(tag: &str) -> Artifacts {
+    pub(crate) fn open(tag: &str) -> Artifacts {
         open_capped(tag, 1 << 40)
     }
 
@@ -1662,7 +1801,7 @@ mod tests {
         open_spec(tag, |s| s.cap = cap)
     }
 
-    fn open_spec(tag: &str, f: impl FnOnce(&mut ArtifactsSpec)) -> Artifacts {
+    pub(crate) fn open_spec(tag: &str, f: impl FnOnce(&mut ArtifactsSpec)) -> Artifacts {
         let dir = crate::testtmp::root().join(format!("artifact-batch-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         crate::Store::new(dir.join("image")).unwrap();
@@ -1671,7 +1810,7 @@ mod tests {
         Artifacts::open(&spec, &dir.join("image")).unwrap()
     }
 
-    fn spec_at(dir: &std::path::Path) -> ArtifactsSpec {
+    pub(crate) fn spec_at(dir: &std::path::Path) -> ArtifactsSpec {
         let globs = |l: &[&str]| l.iter().map(|g| PathGlob::parse(g).unwrap()).collect();
         ArtifactsSpec {
             root: dir.join("artifacts"),
@@ -1694,7 +1833,7 @@ mod tests {
         }
     }
 
-    fn job(pipeline: u64, git_ref: &str, protected: bool) -> CiClaims {
+    pub(crate) fn job(pipeline: u64, git_ref: &str, protected: bool) -> CiClaims {
         CiClaims {
             gitlab: GITLAB.into(),
             project_id: 7,
@@ -1709,7 +1848,7 @@ mod tests {
         }
     }
 
-    fn grant(dir: &str) -> DirGrant {
+    pub(crate) fn grant(dir: &str) -> DirGrant {
         DirGrant {
             dir: dir.into(),
             owned: None,
@@ -1718,7 +1857,7 @@ mod tests {
         }
     }
 
-    fn top(name: &str) -> Directory {
+    pub(crate) fn top(name: &str) -> Directory {
         Directory::Publish {
             root: "release".into(),
             top: name.into(),
@@ -1726,7 +1865,7 @@ mod tests {
     }
 
     /// A file of `bytes` the job `ci`'s pipeline staged and completed: `file:<digest>`.
-    fn upload(a: &Artifacts, ci: &CiClaims, bytes: &[u8]) -> String {
+    pub(crate) fn upload(a: &Artifacts, ci: &CiClaims, bytes: &[u8]) -> String {
         let staging = Staging {
             gitlab: ci.gitlab.clone(),
             project_id: ci.project_id,
@@ -1744,32 +1883,32 @@ mod tests {
         format!("file:{}", done.digest)
     }
 
-    fn add(path: &str, source: &str) -> Op {
+    pub(crate) fn add(path: &str, source: &str) -> Op {
         Op::Add {
             path: path.into(),
             source: source.into(),
         }
     }
 
-    fn replace(path: &str, source: &str) -> Op {
+    pub(crate) fn replace(path: &str, source: &str) -> Op {
         Op::Replace {
             path: path.into(),
             source: source.into(),
         }
     }
 
-    fn link(path: &str, target: &str) -> Op {
+    pub(crate) fn link(path: &str, target: &str) -> Op {
         Op::Link {
             path: path.into(),
             target: target.into(),
         }
     }
 
-    fn remove(path: &str) -> Op {
+    pub(crate) fn remove(path: &str) -> Op {
         Op::Remove { path: path.into() }
     }
 
-    fn run(
+    pub(crate) fn run(
         a: &Artifacts,
         dir: &Directory,
         base: &str,
@@ -1786,7 +1925,7 @@ mod tests {
     }
 
     /// The names of `dir`'s tree at `path`, following links, as a listing gives them.
-    fn listing(a: &Artifacts, dir: &Directory, path: &str) -> Vec<String> {
+    pub(crate) fn listing(a: &Artifacts, dir: &Directory, path: &str) -> Vec<String> {
         let Some((_, r)) = a.current(dir).unwrap() else {
             return Vec::new();
         };
@@ -1799,7 +1938,7 @@ mod tests {
     }
 
     /// The sha256 of the file `path` of `dir` leads to.
-    fn content(a: &Artifacts, dir: &Directory, path: &str) -> Option<String> {
+    pub(crate) fn content(a: &Artifacts, dir: &Directory, path: &str) -> Option<String> {
         let (_, r) = a.current(dir).unwrap()?;
         match a.resolve(&r.current, path).unwrap()? {
             (Resolved::File(e), _) => match e.kind {
@@ -1810,11 +1949,11 @@ mod tests {
         }
     }
 
-    fn sha(bytes: &[u8]) -> Option<String> {
+    pub(crate) fn sha(bytes: &[u8]) -> Option<String> {
         Some(crate::sha256_hex_raw(bytes))
     }
 
-    fn denied(r: std::result::Result<Done, Refused>) -> String {
+    pub(crate) fn denied(r: std::result::Result<Done, Refused>) -> String {
         match r {
             Err(Refused::Denied { reason, .. }) => reason,
             other => panic!("not denied: {other:?}"),
@@ -3066,7 +3205,7 @@ mod tests {
         assert_eq!(released.get("a").copied().unwrap_or_default(), usage(0, 0));
     }
 
-    fn quota(bytes: Option<u64>, entries: Option<u64>) -> super::super::quota::Quota {
+    pub(crate) fn quota(bytes: Option<u64>, entries: Option<u64>) -> super::super::quota::Quota {
         super::super::quota::Quota { bytes, entries }
     }
 

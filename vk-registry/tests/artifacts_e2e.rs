@@ -2887,3 +2887,104 @@ async fn a_delegated_upload_is_charged_to_the_job_that_sends_it() {
     let why = body["errors"][0]["message"].as_str().unwrap();
     assert!(why.contains("the pipeline: 73 bytes, limit 64"), "{why}");
 }
+
+/// `POST /artifacts/exports` of `ask`: its status and body.
+async fn seal(
+    http: &reqwest::Client,
+    url: &str,
+    t: &str,
+    ask: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let r = http
+        .post(format!("{url}/artifacts/exports"))
+        .bearer_auth(t)
+        .json(&ask)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+/// A job seals a directory of its pipeline's space; its pipeline's jobs read the export, as it
+/// was, and publish from it; no other pipeline reads it, and nothing writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_seals_reads_and_publishes_an_export() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("exports");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let grants = vec![dir_grant("release:iso/main/", None)];
+    let job = |pipeline: u64| {
+        token(
+            &signer,
+            Some(branch_ci(pipeline, "main", false)),
+            grants.clone(),
+        )
+    };
+    let (build, other) = (job(100), job(200));
+    let put = |path: &str, file: &str| serde_json::json!([{ "op": "replace", "path": path, "source": format!("file:{file}") }]);
+    let image = upload(&http, &url, &build, &[b"the image".as_slice()]).await;
+    let (status, body) =
+        post_batch(&http, &url, &build, "space/iso", put("a.iso", &image), None).await;
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = seal(&http, &url, &build, serde_json::json!({ "path": "none/" })).await;
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = seal(
+        &http,
+        &url,
+        &build,
+        serde_json::json!({ "path": "iso/", "ttl": 30 * 86_400 }),
+    )
+    .await;
+    assert_eq!(status, 403, "an unprotected pipeline's: {body}");
+    let (status, sealed) = seal(&http, &url, &build, serde_json::json!({ "path": "iso/" })).await;
+    assert_eq!(status, 201, "{sealed}");
+    let id = sealed["export"].as_str().unwrap().to_string();
+    assert!(sealed["expires"].as_u64().unwrap() > vk_peer::now_secs() + 2 * 86_400);
+
+    // The space moves on; the export does not.
+    let rebuilt = upload(&http, &url, &build, &[b"rebuilt since".as_slice()]).await;
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &build,
+        "space/iso",
+        put("a.iso", &rebuilt),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, bytes) = read(&http, &url, &build, &format!("export:{id}/a.iso")).await;
+    assert_eq!((status, bytes.as_slice()), (200, b"the image".as_slice()));
+    let (status, listing) = read(&http, &url, &build, &format!("export:{id}/")).await;
+    assert_eq!(status, 200);
+    let listing: serde_json::Value = serde_json::from_slice(&listing).unwrap();
+    assert_eq!(listing["tree"], sealed["tree"]);
+    assert_eq!(listing["entries"][0]["name"], "a.iso");
+    // Another pipeline finds nothing there, and nothing writes it.
+    let (status, _) = read(&http, &url, &other, &format!("export:{id}/a.iso")).await;
+    assert_eq!(status, 404);
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &build,
+        &format!("export:{id}"),
+        put("a.iso", &rebuilt),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+
+    // Published from the export, it is what was sealed.
+    let from = |path: &str| serde_json::json!([{ "op": "add", "path": path, "source": format!("export:{id}/{path}") }]);
+    let (status, body) =
+        post_batch(&http, &url, &other, "release:iso/main", from("a.iso"), None).await;
+    assert_eq!(status, 409, "another pipeline's export: {body}");
+    let (status, body) =
+        post_batch(&http, &url, &build, "release:iso/main", from("a.iso"), None).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, bytes) = read(&http, &url, &build, "release:iso/main/a.iso").await;
+    assert_eq!((status, bytes.as_slice()), (200, b"the image".as_slice()));
+}

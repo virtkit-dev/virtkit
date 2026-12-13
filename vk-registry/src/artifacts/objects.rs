@@ -66,6 +66,7 @@ const A_SUPERSEDED: &str = "org.virtkit.superseded_at";
 const A_OLDEST: &str = "org.virtkit.oldest_superseded_at";
 const A_DIR_OWNER: &str = "org.virtkit.dir.owner";
 const A_DIR_REF_OWNER: &str = "org.virtkit.dir.ref_owner";
+const A_SEALER: &str = "org.virtkit.export.sealer";
 const A_ORIGIN: &str = "org.virtkit.origin";
 const A_COPY: &str = "org.virtkit.origin.copy";
 const A_GENERATION: &str = "org.virtkit.generation";
@@ -1261,6 +1262,8 @@ pub struct Record {
     pub owner: Option<DirOwner>,
     /// The ref owning the whole directory, when a placeholder grant resolved to it.
     pub ref_owner: Option<RefOwner>,
+    /// The job that sealed it, for an export.
+    pub sealer: Option<Box<CiClaims>>,
 }
 
 /// A record object.
@@ -1290,6 +1293,12 @@ pub fn record(r: &Record) -> Result<Object> {
     }
     if let Some(owner) = &r.ref_owner {
         a.insert(A_DIR_REF_OWNER.to_string(), owner.annotation());
+    }
+    if let Some(sealer) = &r.sealer {
+        a.insert(
+            A_SEALER.to_string(),
+            serde_json::to_string(sealer).context("an export's sealer")?,
+        );
     }
     index(DIR, manifests, a)
 }
@@ -1335,6 +1344,10 @@ pub fn parse_record(bytes: &[u8]) -> Result<Record> {
         ref_owner: a
             .get(A_DIR_REF_OWNER)
             .map(|o| RefOwner::of(o))
+            .transpose()?,
+        sealer: a
+            .get(A_SEALER)
+            .map(|s| serde_json::from_str(s).context("an export's sealer"))
             .transpose()?,
     })
 }
@@ -2077,6 +2090,7 @@ mod tests {
                 retention,
                 owner,
                 ref_owner,
+                sealer: None,
             };
             let o = record(&r).unwrap();
             assert_eq!(parse_record(&o.bytes).unwrap(), r);

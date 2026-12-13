@@ -1132,7 +1132,8 @@ or the count is over an hour old. An incomplete recount leaves the previous coun
 
 A directory is a repository of the artifact store whose tag `current` names its record:
 `space/<gitlab>/<project>/<pipeline>` for a pipeline's space, `publish/<root>/<top>` for a top
-directory of a publication root. A root or top directory's name is a single repository name
+directory of a publication root, `export/<gitlab>/<project>/<pipeline>/<id>` for an
+[export](#exports). A root or top directory's name is a single repository name
 component (letters, digits, `.`, `_` and `-`; not `.`, `..`, `tags`, `manifests` or `blobs`,
 which would hide its record from gc); a hub grant whose expansion yields another grants
 nothing. The hub rejects such product names and the registry rejects such root names. The
@@ -1147,7 +1148,7 @@ to 16 MiB.
 | link | manifest, `…link.v1`, no layers, `org.virtkit.link.target` a relative path |
 | set | manifest, `…set.v1`, whose config is the provenance of what one batch added: the publishing job, the pipeline owning the entries, and each entry's source, each source once and each path by index; every entry of a subtree a batch copies is the batch's, at its new path. A tree entry, or a publication directory's record, names the ref owning it separately, when a placeholder grant resolved to it. A batch whose provenance passes 1 MiB is split across sets |
 | tree | index, `…tree.v1`: one descriptor per entry sorted by name (name, mode, mtime, set, size, and the owning ref, the order and, for a copied subtree, the tree it was copied from and the copy made of it, where set, in annotations), then the sets they name; size, entry count and depth (at most 32) of everything below annotated. Past 1 MiB it is an index of shards packed to up to 512 KiB, each a name range with its own sets and totals |
-| record | index, `…dir.v1`: the current tree first, then history shards (`…history.v1`) of the trees superseded within 24 hours, each annotated with its oldest and newest; `org.virtkit.retention=keep` or `org.virtkit.expires`, and a space's owning pipeline or the ref owning a whole publication directory |
+| record | index, `…dir.v1`: the current tree first, then history shards (`…history.v1`) of the trees superseded within 24 hours, each annotated with its oldest and newest; `org.virtkit.retention=keep` or `org.virtkit.expires`, and a space's or an export's owning pipeline, an export's sealer, or the ref owning a whole publication directory |
 
 A change to a sharded tree rewrites only the shards it touches: existing name ranges are
 kept, a shard grown past 1 MiB splits into shards of up to 512 KiB, and an emptied one goes.
@@ -1198,6 +1199,8 @@ read-only registry refuses their writes as it refuses the image store's.
 | `GET`/`HEAD /artifacts/dir/<root>:<top>/<path>` | a publication path one of the token's own directory grants covers |
 | `POST /artifacts/dir/space/<path>`, `POST /artifacts/dir/<root>:<top>/<path>` | `{"ops": [...]}` → `{"record", "tree", "stale", "ops"}`: a batch, below |
 | `POST /artifacts/revoke` | `{"sha256"}` → `{"sha256", "generation", "blocked", "new"}`: a maintenance key revokes a file, below |
+| `POST /artifacts/exports` | `{"path", "ttl"}` → 201 `{"export", "tree", "expires"}`: seal a directory of the job's pipeline's space, below |
+| `GET`/`HEAD /artifacts/dir/export:<id>/<path>` | an export of the job's pipeline |
 | `POST /artifacts/delegations` | `{"write", "publish", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
 | `POST /artifacts/delegations/revoke` | `{"delegation"}` or `{"all": true}` → `{"revoked": <count>}` |
 | `GET`/`HEAD`/`POST /artifacts/dir/delegated/<path>` | with `x-vk-delegation`, the delegated path of the parent pipeline's space |
@@ -1217,8 +1220,8 @@ refresh so gc cannot intervene. It restarts each present chunk's grace period an
 the chunk missing if the refresh fails.
 
 **Bases.** A probe or completion may name up to 16 bases (`bases`, else 400), each a path
-the job reads as `GET` would (`space/<path>`, `<root>:<top>/<path>`, or presenting a
-delegation `delegated/<path>`): one it may not read
+the job reads as `GET` would (`space/<path>`, `export:<id>/<path>`, `<root>:<top>/<path>`, or
+presenting a delegation `delegated/<path>`): one it may not read
 is 403, one naming nothing holds nothing. A base holds the chunks of every file below it, or
 of the file it names, excluding revoked files and blocked chunks. More than 1,048,576
 distinct chunks in one base returns 413. The registry caches sets in memory by tree or
@@ -1270,7 +1273,9 @@ A source is `file:<digest>`, a file with a current completion in the job's pipel
 (see below, otherwise 409 `{"incomplete": [...]}` lists all files the job must
 complete), every chunk of
 which is still staged (else 409 `{"missing": [...]}`), or `space:<path>`, read from one
-reading of the job's space, a subtree only if none of its links leads out of it. A file that
+reading of the job's space, a subtree only if none of its links leads out of it, or
+`export:<id>/<path>`, a file or subtree of a live [export](#exports) of the job's pipeline
+(else 409), each export read once. A file that
 is revoked, or holds a chunk a revocation blocked, is 409. Operations
 never follow links in their paths; missing directories are created. `If-Match: "<record>"`
 accepts one digest from `x-vk-record`, quoted or bare (otherwise 400). A mismatch returns
@@ -1291,7 +1296,9 @@ immediately (above). Spaces keep no history.
 grants; one held for delegations (`via = "delegation"`) counts only in a batch presenting a
 delegation (below). A grant naming an entry (no trailing `/`) covers a file or link
 there, never a subtree added there nor anything below it. One with `trust` takes no `file:` or
-`space:` source and no link, since only sealed exports qualify. Within that:
+`space:` source and no link, only what an export it trusts holds: with `protected`, one a job
+of a protected ref sealed. A path such a grant and one without `trust` both cover takes
+anything, through the latter. Within that:
 
 - An entry is its pipeline's: a file or link outside the root's `mutable` paths is replaced or
   removed only by the pipeline whose set added it. Removing a non-empty directory, an ordered
@@ -1300,7 +1307,10 @@ there, never a subtree added there nor anything below it. One with `trust` takes
   the usual permissions. Claiming an existing entry through a placeholder grant (below)
   counts as a change.
 - A subtree added is the batch's throughout: every entry under it takes the batch's set, at its
-  new path, and on ordered paths its writer's order.
+  new path, and on ordered paths its writer's order. What came from an export is recorded in
+  the set as such, entry by entry: the export's ID and tree, and the job that sealed it, as
+  its token named it. A grant's `trust` is decided on that, and it stays once the export is
+  gone.
 - Ordered paths carry the order of the pipeline that last set them, its ID, even to what they
   held. A replace or link
   from an older pipeline is `stale`; a batch holding one applies only its adds, `withheld` the
@@ -1383,6 +1393,30 @@ no boundary against the job itself, whose own child pipeline, handed a delegatio
 there with the same grant.
 
 A handle on a request without a job token's `ci`, as a maintenance key's, is ignored.
+
+### Exports
+
+`POST /artifacts/exports` `{"path": "<directory>", "ttl": <seconds>}` seals a directory
+in the job's pipeline space. Use `""` for the whole space. The export gets a random ID
+and its own directory referencing the original tree without copying it. Later jobs can
+test and publish that tree even if the space changes. Batches cannot write an export
+(403). Sealing a file, a missing path or a subtree with a link leading outside it returns
+409. A job seals its own pipeline's space, so presenting a delegation returns 400.
+
+The default lifetime is 3 days. Any job can request less. Only jobs on protected refs
+can request longer (403 otherwise), up to 30 days (400 beyond that). gc keeps everything
+a live export reaches. Like a space, an export disappears at expiry. Its record names
+the pipeline and the sealing job's token identity (`org.virtkit.export.sealer`).
+
+Each live export counts against pipeline and project quotas in addition to the original
+space (507 `QUOTA`). A pipeline can hold 64 live exports (409 `TOO_MANY`). One of 256
+shared locks serializes seals for each pipeline. Let live exports expire before rolling
+back the registry. Earlier releases omit exports from quota checks, so pipelines can
+exceed their quotas by the amount sealed.
+
+The pipeline's jobs can read the entire export at `dir/export:<id>/<path>` and use it
+as a batch source or a base. With its own token alone, a job in another pipeline finds
+nothing under that ID.
 
 ### Maintenance keys
 
@@ -1473,7 +1507,7 @@ quota = { pipeline = "100G", project = { bytes = "1T", entries = 5000000 } }
 
 | Scope | Charged usage |
 |---|---|
-| Pipeline | its live space, and the chunks it staged and the files it completed within the last day |
+| Pipeline | its live space, its live exports, and the chunks it staged and the files it completed within the last day |
 | Project | all its pipelines' charged usage |
 | Publication directory (top directory of a root) | its current tree and retained history |
 | Subdirectory (a subquota) | its part of the publication directory's current tree and history |
@@ -1497,8 +1531,8 @@ what that tree held that its successor does not.
   takes, so concurrent batches cannot overspend. A batch writes nothing until it is admitted:
   its objects are kept in memory, where its own reads find them, and written at its commit.
 - **Pipelines and projects** are counted in the serving registry's memory, under one lock. A
-  chunk upload, a file completion or a space batch holds what it adds against both before it
-  writes, and settles it once committed, a space batch under its directory's lock. A hold lasts
+  chunk upload, a file completion, a seal or a space batch holds what it adds against both
+  before it writes, and settles it once committed, a space batch under its directory's lock. A hold lasts
   as long as its write: one settled late still settles, and a space batch keeps what the space
   held counted though the space expire meanwhile. A chunk several uploads stage at once is
   charged once, and so is a file completed again; a completion holds the whole file's length,
@@ -1513,8 +1547,8 @@ what that tree held that its successor does not.
   it is staged or completed, and charged, anew. Renewing a marker is serialized, so two
   uploads never both charge it.
 - **Counts** are read from the store, under that lock, the first time a project needs them
-  (spaces' records, staging and completion markers' times and their chunks' and files'
-  lengths), and again after a gc or a write that failed and may have landed; holds outlive a
+  (spaces' and exports' records, staging and completion markers' times and their chunks' and
+  files' lengths), and again after a gc or a write that failed and may have landed; holds outlive a
   reading. A restart drops the holds with the writes they belonged to.
 
 History recorded before these counts, or before a subquota was configured, counts as empty
@@ -1529,7 +1563,7 @@ directory's retained history is understated.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
-- Directory publication has no exports or handoffs yet, and a delegation reads no export;
+- Directory publication has no handoffs yet, and a delegation reads no export;
   pipeline and project
   quota holds live in the serving registry's memory, not in a database, which suits the one
   serving process a hand-over drains.

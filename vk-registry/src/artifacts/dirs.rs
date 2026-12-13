@@ -37,11 +37,19 @@ pub enum Directory {
     },
     /// A top directory of a publication root.
     Publish { root: String, top: String },
+    /// An export a job of the pipeline sealed, by its ID ([`super::exports::valid_id`]).
+    Export {
+        gitlab: String,
+        project_id: u64,
+        pipeline: u64,
+        id: String,
+    },
 }
 
 impl Directory {
-    /// Its repository in the artifact store: `space/<gitlab>/<project>/<pipeline>` or
-    /// `publish/<root>/<top>`, the latter as the hub names publication directories.
+    /// Its repository in the artifact store: `space/<gitlab>/<project>/<pipeline>`,
+    /// `publish/<root>/<top>`, as the hub names publication directories, or
+    /// `export/<gitlab>/<project>/<pipeline>/<id>`.
     pub fn repository(&self) -> Result<String> {
         match self {
             Directory::Space {
@@ -57,6 +65,20 @@ impl Directory {
             Directory::Publish { root, top } => {
                 vk_hub_proto::token::publication_repository(root, top)
                     .with_context(|| format!("{root}:{top} names no publication directory"))
+            }
+            Directory::Export {
+                gitlab,
+                project_id,
+                pipeline,
+                id,
+            } => {
+                if !vk_hub_proto::valid_id(gitlab) {
+                    bail!("{gitlab:?} is not an instance ID");
+                }
+                if !super::exports::valid_id(id) {
+                    bail!("{id:?} is not an export's ID");
+                }
+                Ok(format!("export/{gitlab}/{project_id}/{pipeline}/{id}"))
             }
         }
     }
@@ -150,13 +172,23 @@ impl Artifacts {
 
     /// Lock `dir` for a change, as [`Txn`]; refused while the registry hands over.
     pub fn begin(&self, dir: &Directory) -> Result<Txn<'_>> {
+        let lock = crate::sha256_hex_raw(dir.repository()?.as_bytes());
+        self.begin_under(dir, &lock)
+    }
+
+    /// Like [`Artifacts::begin`] for a write-once directory. Hash `scope` to one of 256
+    /// locks to bound the number of lock files. Scopes sharing a lock take turns.
+    pub(super) fn begin_within(&self, dir: &Directory, scope: &str) -> Result<Txn<'_>> {
+        let hash = crate::sha256_hex_raw(scope.as_bytes());
+        self.begin_under(dir, &format!("seals-{}", &hash[..2]))
+    }
+
+    /// [`Artifacts::begin`] under the lock file `lock` names.
+    fn begin_under(&self, dir: &Directory, lock: &str) -> Result<Txn<'_>> {
         static TXNS: AtomicU64 = AtomicU64::new(0);
         let repository = dir.repository()?;
         let writing = self.writing()?;
-        let lock = format!(
-            "{DIR_LOCKS}/{}",
-            crate::sha256_hex_raw(repository.as_bytes())
-        );
+        let lock = format!("{DIR_LOCKS}/{lock}");
         let dir_lock = self.store.flock_at(&lock, libc::LOCK_EX)?;
         let shared = self.store.lock_shared()?;
         Ok(Txn {
@@ -282,9 +314,51 @@ impl Artifacts {
         Ok(dirs)
     }
 
-    /// Every directory of the store, spaces and publication directories.
+    /// Every export of project `project_id` of instance `gitlab` laid out on disk, expired or
+    /// not; of every project of every instance with no `project`.
+    pub(crate) fn exports(&self, project: Option<(&str, u64)>) -> Result<Vec<Directory>> {
+        let base = self.store.root.join("repos/export");
+        let projects: Vec<(String, u64)> = match project {
+            Some((gitlab, id)) => vec![(gitlab.to_string(), id)],
+            None => {
+                let mut all = Vec::new();
+                for gitlab in subdirs(&base)? {
+                    for id in subdirs(&base.join(&gitlab))? {
+                        if let Ok(id) = id.parse() {
+                            all.push((gitlab.clone(), id));
+                        }
+                    }
+                }
+                all
+            }
+        };
+        let mut dirs = Vec::new();
+        for (gitlab, project_id) in projects {
+            let project = base.join(&gitlab).join(project_id.to_string());
+            for pipeline in subdirs(&project)? {
+                let Ok(n) = pipeline.parse() else {
+                    continue;
+                };
+                for id in subdirs(&project.join(&pipeline))? {
+                    let dir = Directory::Export {
+                        gitlab: gitlab.clone(),
+                        project_id,
+                        pipeline: n,
+                        id,
+                    };
+                    if dir.repository().is_ok() {
+                        dirs.push(dir);
+                    }
+                }
+            }
+        }
+        Ok(dirs)
+    }
+
+    /// Every directory of the store: spaces, exports and publication directories.
     pub(crate) fn directories(&self) -> Result<Vec<Directory>> {
         let mut dirs = self.spaces(None)?;
+        dirs.extend(self.exports(None)?);
         dirs.extend(self.publication_dirs()?);
         Ok(dirs)
     }
@@ -841,11 +915,53 @@ impl Txn<'_> {
             retention,
             owner,
             ref_owner,
+            sealer: None,
         })?;
         self.put(std::slice::from_ref(&record))?;
         self.flush()?;
         durable::mkdirs(&store.root, &tags)?;
         durable::replace(&tag, record.digest.as_bytes(), &store.uploads_dir())?;
+        Ok(record.digest)
+    }
+}
+
+impl Txn<'_> {
+    /// Make the directory, which has no record yet, the export of `tree`, a tree the store
+    /// holds already, sealed by job `sealer` of pipeline `owner` and kept until `expires`.
+    /// Everything the tree reaches is checked to be stored, and touched, first; the record is
+    /// durable before the tag names it. The record's digest.
+    pub(crate) fn commit_export(
+        &self,
+        (tree, totals): (&ObjectRef, TreeTotals),
+        expires: u64,
+        owner: DirOwner,
+        sealer: &vk_hub_proto::token::CiClaims,
+    ) -> Result<String> {
+        if self.current()?.is_some() {
+            bail!("an export is sealed once");
+        }
+        Verifier::new(self.artifacts).tree(tree, None)?;
+        let record = objects::record(&Record {
+            current: tree.clone(),
+            totals,
+            history: Vec::new(),
+            retention: Retention::Expires(expires),
+            owner: Some(owner),
+            ref_owner: None,
+            sealer: Some(Box::new(sealer.clone())),
+        })?;
+        self.put(std::slice::from_ref(&record))?;
+        self.flush()?;
+        let store = &self.artifacts.store;
+        durable::mkdirs(
+            &store.root,
+            &Path::new("repos").join(&self.repository).join("tags"),
+        )?;
+        durable::replace(
+            &store.tag_path(&self.repository, CURRENT),
+            record.digest.as_bytes(),
+            &store.uploads_dir(),
+        )?;
         Ok(record.digest)
     }
 }

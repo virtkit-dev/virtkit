@@ -329,9 +329,9 @@ const KEYS: &[Key] = &[
         table: Table::Artifacts,
         name: "quota",
         help: "{ pipeline = ..., project = ... }: what each pipeline\n\
-               (its space, and the chunks it staged and files it\n\
-               completed in the last day, by the hour) and each\n\
-               project (all its live pipelines) may hold; a\n\
+               (its space, its live exports, and the chunks it staged\n\
+               and files it completed in the last day, by the hour)\n\
+               and each project (all its live pipelines) may hold; a\n\
                quota is a size such as \"50G\", or { bytes = ...,\n\
                entries = N } [default: none]",
     },

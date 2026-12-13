@@ -14,6 +14,7 @@ pub mod batch;
 pub mod delegations;
 pub mod dirs;
 pub(crate) mod durable;
+pub mod exports;
 pub mod files;
 pub mod maintenance;
 pub mod objects;

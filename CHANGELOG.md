@@ -12,6 +12,13 @@ All notable changes to virtkit will be documented in this file.
   instance and project, filter by ref kind, protection, ref or job name, and choose paths by
   product or branch; a path that cannot name a stored directory grants nothing. Granted jobs
   wait for a compatible node that reaches the registry serving pipeline artifacts.
+- **Pipelines can publish exactly what they built.** A job can seal a directory as an
+  immutable export. Later jobs read and publish `export:<id>/<path>` even if the space
+  changes. Exports count against the pipeline's quota until they expire, after 3 days by
+  default or up to 30 on protected refs. Grants with `trust` accept only sealed content.
+  With `protected`, the sealing job must run on a protected ref. Let live exports
+  expire before rolling the
+  registry back: an earlier release counts none in a quota.
 - **Child pipelines can write into their parent's artifact space.** A job runs
   `vk-agent artifact delegate --write <path>` and passes the handle it prints to a child
   pipeline as `VK_ARTIFACT_DELEGATION`; the child's jobs then read and write

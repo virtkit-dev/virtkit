@@ -1,5 +1,5 @@
-//! Quotas on logical bytes and entries: per pipeline (its space, and the chunks it staged and
-//! the files it completed lately), per project (all its live pipelines), and per top directory
+//! Quotas on logical bytes and entries: per pipeline (its space, its live exports, and the
+//! chunks it staged and the files it completed lately), per project (all its live pipelines), and per top directory
 //! of a publication root (its current tree and history, with subquotas inside it).
 //!
 //! Publication quota checks run under the top directory's lock. Maintenance removals
@@ -114,6 +114,8 @@ struct Pipeline {
     /// Its space's current tree, while the space lives (until `space_until`).
     space: Usage,
     space_until: u64,
+    /// Its exports, by ID: what each holds, and until when it lives.
+    exports: BTreeMap<String, (Usage, u64)>,
     /// Logical bytes staged and completed, by the hour.
     recent: BTreeMap<u64, u64>,
     /// Writes under way, by their hold's id.
@@ -132,6 +134,11 @@ impl Pipeline {
             space.entries = space.entries.max(h.keeps.entries);
         }
         let mut u = space;
+        for (held, until) in self.exports.values() {
+            if *until > now {
+                u.add(*held);
+            }
+        }
         let from = now.saturating_sub(STAGED_FOR) / HOUR;
         u.bytes = self
             .recent
@@ -151,6 +158,7 @@ impl Pipeline {
         if self.space_until <= now {
             self.space = Usage::default();
         }
+        self.exports.retain(|_, (_, until)| *until > now);
         self.usage(now) != Usage::default() || !self.held.is_empty()
     }
 }
@@ -170,6 +178,7 @@ impl Project {
         for p in self.pipelines.values_mut() {
             p.space = Usage::default();
             p.space_until = 0;
+            p.exports.clear();
             p.recent.clear();
         }
     }
@@ -257,6 +266,13 @@ impl Hold<'_> {
             for &(bytes, at) in writes {
                 *p.recent.entry(at / HOUR).or_default() += bytes;
             }
+        });
+    }
+
+    /// The write sealed the export `id`, holding `held` and living until `until`.
+    pub(crate) fn export(self, id: &str, held: Usage, until: u64) {
+        self.settle(|p| {
+            p.exports.insert(id.to_string(), (held, until));
         });
     }
 
@@ -360,6 +376,7 @@ impl Artifacts {
                     let p = counts.pipelines.entry(n).or_default();
                     p.space = read.space;
                     p.space_until = read.space_until;
+                    p.exports = read.exports;
                     p.recent = read.recent;
                 }
                 counts.reading = Some(next);
@@ -398,7 +415,8 @@ impl Artifacts {
         Ok(Ok((id, reading)))
     }
 
-    /// What `project`'s pipelines hold, read from the store: each live space's tree, and the
+    /// What `project`'s pipelines hold, read from the store: each live space's tree, each live
+    /// export's, and the
     /// chunks each staged and the files each completed that still count ([`recent`]), by the
     /// hour their marker was made or last renewed in.
     fn read_project(&self, project: &(String, u64), now: u64) -> Result<BTreeMap<u64, Pipeline>> {
@@ -414,6 +432,18 @@ impl Artifacts {
                 let p = pipelines.entry(pipeline).or_default();
                 p.space = r.totals.into();
                 p.space_until = until;
+            }
+        }
+        for dir in self.exports(Some((&project.0, project.1)))? {
+            let Directory::Export { pipeline, id, .. } = &dir else {
+                continue;
+            };
+            if let Some((_, r)) = self.current(&dir)?
+                && let Retention::Expires(until) = r.retention
+                && until > now
+            {
+                let p = pipelines.entry(*pipeline).or_default();
+                p.exports.insert(id.clone(), (r.totals.into(), until));
             }
         }
         for (kind, completed) in [("staging", false), ("completed", true)] {
