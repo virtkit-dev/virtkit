@@ -147,7 +147,7 @@
 #                          # first. Accepts a size, a filesystem share ("10%"), or "none".
 #                          # Defaults to 10% of the filesystem, up to 50G
 # dev_image_idle_days = 14 # remove the boot images of a `vk dev` environment stopped this
-#                          # many days, as `vk dev prune --images` does; its next `up`
+#                          # many days, as `vk dev reset --images` does; its next `up`
 #                          # rebuilds them. One with a hooks.create is left. 0 = never
 # dev_images_with_create_hook = false  # also an environment whose config has a
 #                          # hooks.create, which then runs again on its persistent

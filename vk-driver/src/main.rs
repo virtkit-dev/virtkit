@@ -2918,7 +2918,7 @@ enum Cmd {
     },
     /// Remove a dev environment's boot images or persistent data, keeping the environment
     ///
-    /// Stop the environment first. As with `vk dev prune`, the default is boot images.
+    /// Stop the environment first. As with `vk dev reset`, the default is boot images.
     /// Use `--storage` for persistent roots, overlays, disks, editor data and managed
     /// directories in state, or `--all` for both selections.
     #[command(display_order = 8)]

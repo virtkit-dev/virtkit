@@ -11,6 +11,10 @@ All notable changes to virtkit will be documented in this file.
   nothing uses. Pick stopped VMs to delete or reset and whether to collect the caches,
   review the total, and confirm.
 
+### Changed
+
+- **`vk dev prune` is now `vk dev reset`**, matching `vk reset`. `prune` still works.
+
 ### Fixed
 
 - **`vk` no longer removes a state directory while a VM runs inside it.** When a VM this

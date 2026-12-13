@@ -328,12 +328,12 @@ pub struct Gc {
     /// filesystem, up to 50G.
     pub sccache_max: Option<Limit>,
     /// Remove the boot images of a `vk dev` environment stopped this many days, as
-    /// `vk dev prune --images` does; its next `up` rebuilds them. One whose config has a
+    /// `vk dev reset --images` does; its next `up` rebuilds them. One whose config has a
     /// `hooks.create` is left unless `dev_images_with_create_hook`. `0` removes none. Default 14.
     pub dev_image_idle_days: Option<u64>,
     /// Also reclaim the images of an environment whose config has a `hooks.create`, which its
     /// next boot runs again on its persistent storage — so only for hooks that are idempotent.
-    /// Default false: such environments are reported and left to `vk dev prune`.
+    /// Default false: such environments are reported and left to `vk dev reset`.
     pub dev_images_with_create_hook: Option<bool>,
     /// Remove the root image a `vk run --state-dir` built into its state dir once no run has
     /// held the dir for this many days; the next run there builds it again. `0` removes none.

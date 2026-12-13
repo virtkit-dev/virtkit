@@ -115,7 +115,7 @@ pub struct Running {
 /// One environment in the inventory.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Row {
-    /// VM name accepted by `vk dev stop`, `gc` and `prune`, or the state directory name. An
+    /// VM name accepted by `vk dev stop`, `gc` and `reset`, or the state directory name. An
     /// environment never brought up claims none until it boots: [`json`] prints `null` for
     /// it, as another VM may go by that name
     #[serde(skip)]

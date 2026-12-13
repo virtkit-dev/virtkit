@@ -581,10 +581,11 @@ enum DevAction {
     /// Stop the environment first. Shows the paths and asks before deleting; without
     /// a terminal, requires --yes. --dry-run only previews.
     ///
-    /// With no NAME, prune the configured environment. NAME selects an environment in this
-    /// workspace and uses its last boot record to select what to prune. Use `vk reset NAME` for a
-    /// recorded dev environment in another workspace.
-    Prune {
+    /// With no NAME, reset the configured environment. NAME selects an environment in this
+    /// workspace and uses its last boot record to select what to remove. Use `vk reset NAME` for
+    /// a recorded dev environment in another workspace.
+    #[command(alias = "prune")]
+    Reset {
         /// an environment of this workspace, as `vk list` names it [default: this one]
         #[arg(value_name = "NAME")]
         name: Option<String>,
@@ -661,7 +662,7 @@ impl DevAction {
             | Self::List { .. }
             | Self::Gc { .. }
             | Self::Delete { .. }
-            | Self::Prune { .. }
+            | Self::Reset { .. }
             | Self::Plan { .. }
             | Self::Schema => false,
         }
@@ -942,7 +943,7 @@ async fn dev_action(
         Err(e) => {
             let host_wide = match &action {
                 DevAction::Gc { .. } => Some("vk delete NAME"),
-                DevAction::Prune { .. } => Some("vk reset NAME"),
+                DevAction::Reset { .. } => Some("vk reset NAME"),
                 DevAction::Stop { .. } => Some("vk stop NAME"),
                 _ => None,
             };
@@ -964,7 +965,7 @@ async fn dev_action(
                 Err(code) => code,
             };
         }
-        DevAction::Prune {
+        DevAction::Reset {
             name: Some(name),
             options,
         } => {
@@ -975,7 +976,7 @@ async fn dev_action(
             ) {
                 Ok(dirs) => {
                     eprintln!(
-                        "vk: note: to prune a recorded dev environment, use `vk reset {name}{}`",
+                        "vk: note: to reset a recorded dev environment, use `vk reset {name}{}`",
                         options.flags()
                     );
                     match crate::dev::prune::run_in(&dirs[0], None, &options) {
@@ -1038,8 +1039,8 @@ async fn dev_action(
                 Err(e) => fail(&e, if build::not_cached(&e) { 3 } else { 1 }),
             }
         }
-        // Only a bare `prune` gets here: a named one returned before the plan.
-        DevAction::Prune { options, .. } => match crate::dev::prune::run(&plan, &options) {
+        // Only a bare `reset` gets here: a named one returned before the plan.
+        DevAction::Reset { options, .. } => match crate::dev::prune::run(&plan, &options) {
             Ok(report) => write_report(&report),
             Err(e) => fail(&e, 1),
         },
@@ -1853,7 +1854,7 @@ fn refuse_outside(name: &str, global: &str) -> ExitCode {
     fail(&e, 2)
 }
 
-/// The state dirs of `names`, each an environment of this workspace, as `gc` and `prune`
+/// The state dirs of `names`, each an environment of this workspace, as `gc` and `reset`
 /// take them. What is resolved here is what they act on: a name is not looked up
 /// again, so one given to another environment meanwhile does not redirect them.
 fn in_scope(workspace: &Path, names: &[String], global: &str) -> Result<Vec<PathBuf>, ExitCode> {
@@ -2830,7 +2831,7 @@ mod tests {
             .unwrap();
             booted(&base.join("pruned"), &cwd, "pruned");
             booted(&base.join("collected"), &cwd, "collected");
-            let prune = parse(&["vk", "dev", "prune", "pruned", "--dry-run"]).action;
+            let prune = parse(&["vk", "dev", "reset", "pruned", "--dry-run"]).action;
             let pruned = runtime.block_on(dev_action(
                 prune,
                 Some(&cwd),
@@ -3224,14 +3225,19 @@ mod tests {
     }
 
     #[test]
-    fn prune_takes_an_optional_name_selector() {
+    fn reset_takes_an_optional_name_selector() {
         assert!(matches!(
-            parse(&["vk", "dev", "prune"]).action,
-            DevAction::Prune { name: None, .. }
+            parse(&["vk", "dev", "reset"]).action,
+            DevAction::Reset { name: None, .. }
         ));
         assert!(matches!(
-            parse(&["vk", "dev", "prune", "myenv-1a2b", "--all"]).action,
-            DevAction::Prune { name: Some(n), .. } if n == "myenv-1a2b"
+            parse(&["vk", "dev", "reset", "myenv-1a2b", "--all"]).action,
+            DevAction::Reset { name: Some(n), .. } if n == "myenv-1a2b"
+        ));
+        // `prune`, its former name, still parses.
+        assert!(matches!(
+            parse(&["vk", "dev", "prune", "myenv-1a2b"]).action,
+            DevAction::Reset { name: Some(n), .. } if n == "myenv-1a2b"
         ));
     }
 
@@ -3320,7 +3326,7 @@ mod tests {
         (&["list"], false),
         (&["delete", "db", "-y"], false),
         (&["gc", "--all-stale", "--yes"], false),
-        (&["prune"], false),
+        (&["reset"], false),
         (&["plan", "--diff"], false),
         (&["schema"], false),
     ];

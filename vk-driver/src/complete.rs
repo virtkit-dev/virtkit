@@ -207,7 +207,7 @@ fn completer_for(path: &str, a: &Arg) -> Option<ArgValueCompleter> {
         (s, "name") if s.starts_with("service ") => completer(move |c| dev_services(c, want())),
         (_, "service" | "services") => completer(move |c| dev_services(c, want())),
         ("list", "words") => completer(|c| dev_targets(c, Want::Any)),
-        ("list" | "prune", "name") | ("gc", "names") | (_, "vms") => {
+        ("list" | "reset", "name") | ("gc", "names") | (_, "vms") => {
             completer(move |c| dev_vms(c, want()))
         }
         (_, "names") => completer(move |c| dev_targets(c, want())),
@@ -239,7 +239,7 @@ fn dev_want(dev: &str, args: &[OsString]) -> Want {
     match dev {
         "stop" | "service down" | "service reboot" => Want::Live,
         "delete" if has_flag(args, "--force", 'f') => Want::Any,
-        "start" | "delete" | "gc" | "prune" | "service up" => Want::AtRest,
+        "start" | "delete" | "gc" | "reset" | "service up" => Want::AtRest,
         // `exec` and `shell` bring the environment up first.
         _ => Want::Any,
     }

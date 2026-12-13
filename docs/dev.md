@@ -697,19 +697,20 @@ State is stored under `$XDG_STATE_HOME/virtkit/dev`, falling back to
 `~/.local/state/virtkit/dev`. Separate worktrees and environment names have
 separate state, SSH identities and endpoint allocations.
 
-To reclaim data while keeping an environment's identity, stop it and prune:
+To reclaim data while keeping an environment's identity, stop it and reset it:
 
 ```sh
 vk dev stop
-vk dev prune --dry-run              # preview local boot images (the default)
-vk dev prune                       # remove those images, after confirmation
-vk dev prune --storage              # reset persistent data inside the state directory
-vk dev prune --all --yes            # images and storage, without asking
-vk dev --environment integration prune --all --dry-run
+vk dev reset --dry-run              # preview local boot images (the default)
+vk dev reset                        # remove those images, after confirmation
+vk dev reset --storage              # remove persistent data inside the state directory
+vk dev reset --all --yes            # images and storage, without asking
+vk dev --environment integration reset --all --dry-run
 ```
 
-`prune` uses this workspace's configuration, including `--workspace`, `--dev-config`
-and `--environment`. It requires the environment to be stopped, even for a dry run.
+`reset` (formerly `prune`, still accepted) uses this workspace's configuration,
+including `--workspace`, `--dev-config` and `--environment`. It requires the
+environment to be stopped, even for a dry run.
 The default, also spelled `--images`, removes local materialized boot images and
 disposable boot media for the primary and services. `--storage` instead removes
 persistent roots and overlays (including old services), declared disk backings
@@ -717,22 +718,22 @@ inside state, configured managed directories and managed editor data. Their cont
 are lost. `--images --storage` and `--all` select both categories.
 
 ```sh
-vk dev prune NAME --all             # prune another environment of this workspace, by name
+vk dev reset NAME --all             # reset another environment of this workspace, by name
 ```
 
 For `NAME`, use the environment name from `vk list` or `vk dev list`, or its state
-directory's name. `vk dev prune NAME` takes an environment of this workspace only; `vk reset
-NAME` takes one of any workspace, without a workspace config. Prune uses the storage
+directory's name. `vk dev reset NAME` takes an environment of this workspace only; `vk reset
+NAME` takes one of any workspace, without a workspace config. Reset uses the storage
 recorded at the last boot, even if the workspace has moved or changed. `vk reset NAME`
 accepts the same options and requires a readable dev identity with no run recipe beside it.
-An environment booted by a `vk` from before
-this was recorded prunes its images and its fixed roots, overlays and editor storage,
-but a disk backing left loose in the state directory cannot be identified by name; prune
-it from its workspace, or boot it once to record it.
+Resetting an environment booted by a `vk` from before this was recorded removes its
+images and its fixed roots, overlays and editor storage, but a disk backing left loose
+in the state directory cannot be identified by name; reset it from its workspace, or
+boot it once to record it.
 
 Every deletion previews its paths. The confirmation defaults to no; without a
 terminal, `--yes` is required. `--dry-run` removes nothing even with `--yes`.
-Refusing confirmation exits nonzero; an empty selection succeeds. Prune locks the
+Refusing confirmation exits nonzero; an empty selection succeeds. Reset locks the
 environment and its service state directories through removal, and checks again for a
 running VM with its own state directory under the environment before deleting. The next
 start recreates the missing data and reruns the creation hook if one is configured.
@@ -752,7 +753,7 @@ config has a creation hook, since its next start runs that hook again on its per
 storage; it names them all. `[gc] dev_images_with_create_hook = true` takes those too, for
 hooks that are idempotent. The next `up` rebuilds the images and says why.
 
-Prune retains the environment identity, SSH keys, endpoint allocations and logs.
+Reset retains the environment identity, SSH keys, endpoint allocations and logs.
 External backings and ordinary host bind mounts are retained, as are the shared
 image/build caches. Use `vk gc` for unused shared caches and `vk dev storage reset`
 for intentional deletion of an individual external durable backing. Arbitrary data
@@ -793,7 +794,7 @@ status. A previously booted service reads `unknown` if the manager is unreachabl
 Its name is `-` in the table and `null` in JSON. An unreadable config or compose file,
 an invalid service name, or a missing primary service fails the listing
 (exit 2). `list --all` and `gc --all-stale` work from anywhere without a project config.
-`--all-stale` takes no name. `gc NAME`, like `stop NAME` and `prune NAME`, reads the config
+`--all-stale` takes no name. `gc NAME`, like `stop NAME` and `reset NAME`, reads the config
 and rejects a VM outside this workspace (exit 2). `vk delete NAME` can remove a stopped
 recorded dev environment from any workspace, even if the workspace directory is gone. A
 bare `gc` takes only this workspace's environment, not its task leftovers; if that
@@ -1181,7 +1182,7 @@ Use `vk dev COMMAND --help` for individual options.
 | `plan` | Inspect the resolved config; `--explain`, `--diff`, `--format`, `--show-secrets`. |
 | `stop [NAME…]`, `down` | Stop the environment and publishers, or named services or environments of this workspace; `--timeout SECONDS`. |
 | `storage list`, `storage reset NAME` | Inspect storage or destroy a durable item's data. |
-| `prune [NAME]` | Remove local boot images or select `--storage` / `--all`; `--dry-run`, `--yes`. `NAME` selects a stopped environment in this workspace. Use `vk reset NAME` for a stopped dev environment with a valid identity and no run recipe in any workspace. |
+| `reset [NAME]` | Remove local boot images or select `--storage` / `--all`; `--dry-run`, `--yes`. `NAME` selects a stopped environment in this workspace. Use `vk reset NAME` for a stopped dev environment with a valid identity and no run recipe in any workspace. |
 | `list`, `ls` | List this workspace's environments and secondary compose services. The default columns are NAME, STATUS, PID, MEM, ON_DISK and CREATED_BY, plus FLAGS when a row is flagged. Use `--columns` to select columns, `+workspace,+last_boot` to append them, or `all` to show every column. `--detail` shows a record per environment, or per service when its environment row is hidden, in the same format as `vk list --detail`. Use `--all` for host-wide state, `--wide` for full paths in WORKSPACE, `--no-sizes` to skip disk usage, or `--json` for JSON. |
 | `delete [NAME…]`, `rm`, `remove` | Delete the current environment or named environments and services in this workspace. Like `vk delete`, it previews the deletion and asks for confirmation. Use `-y` to confirm or `-n` to preview only. `-f` stops a running environment before deleting it and implies `-y`. Stop the environment before deleting an individual service. |
 | `gc [NAME…]` | Remove stopped state of this workspace's environments. With no names, remove this workspace's environment. `--all-stale` (host-wide, no names) and `--yes`. From any workspace, [`vk delete NAME`](../README.md#manage-vms) removes a stopped environment's directory if it is directly under the dev state base and contains no run recipe. |

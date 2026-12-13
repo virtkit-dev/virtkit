@@ -1,6 +1,6 @@
 //! The index maps stable VM names to state directories. `vk list` prints these names.
 //! VM commands accept these names. `vk dev list`, `vk dev stop`, `vk dev gc` and
-//! `vk dev prune` use the names of dev environments.
+//! `vk dev reset` use the names of dev environments.
 //!
 //! Each `$XDG_STATE_HOME/virtkit/names/<name>` symlink points to a state directory.
 //! Creating the link reserves the name atomically. The index's `.lock` serializes

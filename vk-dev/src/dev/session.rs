@@ -207,7 +207,7 @@ async fn ready_booted(plan: &Plan, readying: &Readying) -> Result<()> {
     }
     publish_endpoints(plan).await?;
     run_start_hooks(plan, generation.as_deref()).await?;
-    // What `vk dev prune` would remove, recorded so it can do so by name later without the
+    // What `vk dev reset` would remove, recorded so it can do so by name later without the
     // workspace's config. If inventory fails, leave it unrecorded; the boot is otherwise ready.
     let storage_backings = super::storage::inventory(plan, false)
         .map(|items| items.into_iter().map(|i| i.backing).collect())

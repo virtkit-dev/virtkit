@@ -604,7 +604,7 @@ vk dev doctor                       # check the host and configuration requireme
 vk dev refresh                      # rebuild and restart into the current config
 vk dev stop                         # or `down`; `vk dev stop db redis` stops two services
 vk dev start                        # boot again without building images
-vk dev prune --dry-run              # preview local boot-image cleanup; --storage selects data
+vk dev reset --dry-run              # preview local boot-image cleanup; --storage selects data
 vk dev list                         # this workspace's environments; --all for host-wide state
 vk dev gc --all-stale               # review/remove stale state; asks on a terminal
 vk dev gc                           # remove this workspace's environment; asks first

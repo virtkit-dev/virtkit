@@ -214,7 +214,7 @@ impl Target {
     }
 }
 
-/// Bare `vk dev prune` uses the current plan. Named prune and `vk reset` use `dev.json`.
+/// Bare `vk dev reset` uses the current plan. A named reset and `vk reset` use `dev.json`.
 struct Env {
     state_dir: PathBuf,
     /// only labels the preview
@@ -511,7 +511,8 @@ impl Selection {
             out.push_str(
                 "note: this environment's declared storage was not recorded (booted by an \
                  older vk); any disk backing left loose in the state directory cannot be \
-                 identified — prune from its workspace, or boot it once to record it\n",
+                 identified — run `vk dev reset` from its workspace, or boot it once to \
+                 record it\n",
             );
         }
         out.push_str("shared image/build caches, environment identity and SSH keys are kept\n");
@@ -540,7 +541,7 @@ impl Selection {
     }
 }
 
-/// Inputs for workspace-local `vk dev prune`, with a fresh inventory of declared backings.
+/// Inputs for workspace-local `vk dev reset`, with a fresh inventory of declared backings.
 fn env_of_plan(plan: &Plan) -> Result<Env> {
     let backings = super::storage::inventory(plan, false)?
         .into_iter()
@@ -554,7 +555,7 @@ fn env_of_plan(plan: &Plan) -> Result<Env> {
     })
 }
 
-/// Read the boot's declared backings and label from `dev.json` for `vk dev prune NAME`,
+/// Read the boot's declared backings and label from `dev.json` for `vk dev reset NAME`,
 /// without resolving a config. Missing or unreadable `dev.json` (an ephemeral run or
 /// older vk state) leaves no recorded backings; prune falls back to fixed-name storage.
 fn env_of_state(dir: &Path) -> Env {
@@ -579,7 +580,7 @@ pub fn run(plan: &Plan, opts: &Options) -> Result<String> {
 }
 
 /// Prune the state directory already resolved and checked, by `vk reset` or by
-/// `vk dev prune NAME`, from what it recorded at its last boot; with `at`, only while the dir
+/// `vk dev reset NAME`, from what it recorded at its last boot; with `at`, only while the dir
 /// has that `(dev, inode)`.
 pub fn run_in(dir: &Path, at: Option<(u64, u64)>, opts: &Options) -> Result<String> {
     let env = Env {
@@ -622,7 +623,7 @@ fn has_create_hook(manifest: &serde_json::Value) -> bool {
 }
 
 /// Remove the boot images of the stopped environment whose state is `dir`, without asking: the
-/// selection `vk dev prune NAME --images` previews, with the same locks and initial VM check,
+/// selection `vk dev reset NAME --images` previews, with the same locks and initial VM check,
 /// with `hooks.create` invalidated the same way. For `vk gc`, once no run has held the dir for
 /// `idle` — read again under its locks, so a run that took it since the caller looked keeps it.
 /// An environment whose storage was never recorded is left, and one whose config has a
