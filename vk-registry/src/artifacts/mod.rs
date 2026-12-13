@@ -19,6 +19,7 @@ pub(crate) mod durable;
 pub mod exports;
 pub mod files;
 mod handles;
+pub mod handoffs;
 pub mod maintenance;
 pub mod objects;
 pub mod policy;
@@ -435,6 +436,7 @@ impl Artifacts {
         let swept = [
             ("delegations", self.sweep_delegations(now)),
             ("capabilities", self.sweep_capabilities(now)),
+            ("handoff tickets", self.sweep_tickets(now)),
         ];
         let mut all = true;
         for (what, swept) in swept {

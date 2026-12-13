@@ -326,6 +326,7 @@ pub(crate) mod tests {
             ci: &ci,
             grants: &[],
             delegation: None,
+            handoff: None,
         };
         let refused = a
             .apply(&dir, "", &[remove("a.iso")], &w, None)
@@ -655,7 +656,7 @@ pub(crate) mod tests {
         provenance.sources[path].clone()
     }
 
-    fn trusting(dir: &str, trust: &[Trust]) -> DirGrant {
+    pub(crate) fn trusting(dir: &str, trust: &[Trust]) -> DirGrant {
         DirGrant {
             trust: trust.to_vec(),
             ..grant(dir)

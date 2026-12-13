@@ -11,7 +11,9 @@
 //! rows with unknown fields. They still count against the pipeline's limit and survive
 //! unchanged until expiry or revocation, individually or in bulk.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -35,6 +37,12 @@ pub(super) type Row = serde_json::Value;
 /// The handle files share 256 locks: each file changes under the one named by the first hex
 /// digits of its path's sha256, in this process or another.
 const LOCK_STRIPE_DIGITS: usize = 2;
+
+/// Durable, irreversible states such as ticket redemptions, keyed by file and state.
+/// This process synced each row after writing it or reading it under lock.
+/// Clearing the cache at its limit costs only extra syncs.
+static SETTLED: Mutex<Option<HashSet<(PathBuf, String)>>> = Mutex::new(None);
+const SETTLED_MAX: usize = 1 << 16;
 
 /// Sync the directory `dir`, if there is one: what was removed from it stays removed.
 fn sync_if_there(dir: &Path) -> Result<()> {
@@ -193,6 +201,32 @@ impl Artifacts {
             .join(gitlab)
             .join(project_id.to_string());
         sync_if_there(&dir)
+    }
+
+    /// Whether this process knows `owner`'s row of `kind` durable in the state `state` names
+    /// ([`Artifacts::note_settled`]).
+    pub(super) fn settled(&self, kind: &Kind, owner: &DirOwner, state: &str) -> bool {
+        let set = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+        (set.as_ref())
+            .is_some_and(|s| s.contains(&(self.handles_file(kind, owner), state.to_string())))
+    }
+
+    /// Note that `owner`'s row of `kind` is durable in the state `state` names, one it never
+    /// leaves: written and synced, or read under its lock and synced
+    /// ([`Artifacts::settle_handles`]).
+    pub(super) fn note_settled(&self, kind: &Kind, owner: &DirOwner, state: &str) {
+        let mut set = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+        let set = set.get_or_insert_with(HashSet::new);
+        if set.len() >= SETTLED_MAX {
+            set.clear();
+        }
+        set.insert((self.handles_file(kind, owner), state.to_string()));
+    }
+
+    /// Forget what this process knows durable, as one just started does.
+    #[cfg(test)]
+    pub(super) fn forget_settled() {
+        *SETTLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// The pipelines of project `project_id` of instance `gitlab` that have a file of `kind`.

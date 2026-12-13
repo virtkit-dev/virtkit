@@ -1205,6 +1205,8 @@ read-only registry refuses their writes as it refuses the image store's.
 | `POST /artifacts/capabilities` | `{"source", "ttl"}` → 201 `{"capability", "path", "expires"}`: a capability URL reading a directory the job reads, below |
 | `POST /artifacts/capabilities/revoke` | `{"capability"}` or `{"all": true}` → `{"revoked": <count>}`; a maintenance key's `{"capability"}` or `{"gitlab", "project", "pipeline"}`, below |
 | `GET`/`HEAD /c/<handle>/<path>` | no credential: a file of the tree the capability reads |
+| `POST /artifacts/handoffs` | `{"export", "target", "base"}` → 201 `{"ticket", "target", "expires"}`: a handoff ticket for an export of the job's pipeline, below |
+| `GET`/`HEAD /artifacts/dir/handoff/<path>` | with `x-vk-handoff`, the export the ticket hands over |
 | `POST /artifacts/delegations` | `{"write", "publish", "read", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
 | `POST /artifacts/delegations/revoke` | `{"delegation"}` or `{"all": true}` → `{"revoked": <count>}` |
 | `GET`/`HEAD`/`POST /artifacts/dir/delegated/<path>` | with `x-vk-delegation`, the delegated path of the parent pipeline's space |
@@ -1282,7 +1284,8 @@ reading of the job's space, a subtree only if none of its links leads out of it,
 `export:<id>/<path>`, a file or subtree of a live [export](#exports) of the job's pipeline,
 or of its parent's that a delegation presented with the batch reads (else 409), each export
 read once, or `delegated:<path>`, what such a delegation reaches in its parent's space
-(below). A file that
+(below), or `handoff:<path>`, a file or subtree of the export a handoff ticket presented
+with the batch hands over (below). A file that
 is revoked, or holds a chunk a revocation blocked, is 409. Operations
 never follow links in their paths; missing directories are created. `If-Match: "<record>"`
 accepts one digest from `x-vk-record`, quoted or bare (otherwise 400). A mismatch returns
@@ -1304,7 +1307,7 @@ grants; one held for delegations (`via = "delegation"`) counts only in a batch p
 delegation (below). A grant naming an entry (no trailing `/`) covers a file or link
 there, never a subtree added there nor anything below it. One with `trust` takes no `file:` or
 `space:` source and no link, only what an export it trusts holds: with `protected`, one a job
-of a protected ref sealed. A path such a grant and one without `trust` both cover takes
+of a protected ref sealed; with `promoted`, one a handoff hands over, named as `handoff:`. A path such a grant and one without `trust` both cover takes
 anything, through the latter. Within that:
 
 - An entry is its pipeline's: a file or link outside the root's `mutable` paths is replaced or
@@ -1315,8 +1318,9 @@ anything, through the latter. Within that:
   counts as a change.
 - A subtree added is the batch's throughout: every entry under it takes the batch's set, at its
   new path, and on ordered paths its writer's order. What came from an export is recorded in
-  the set as such, entry by entry: the export's ID and tree, and the job that sealed it, as
-  its token named it. A grant's `trust` is decided on that, and it stays once the export is
+  the set for each entry, with the export's ID, tree and sealing job as named in its token.
+  A promotion also records the ticket hash and the issuing and redeeming pipelines.
+  These records determine whether the grant's `trust` applies and survive once the export is
   gone.
 - Ordered paths carry the order of the pipeline that last set them, its ID, even to what they
   held. A replace or link
@@ -1436,6 +1440,59 @@ exceed their quotas by the amount sealed.
 The pipeline's jobs can read the entire export at `dir/export:<id>/<path>` and use it
 as a batch source or a base. With its own token alone, a job in another pipeline finds
 nothing under that ID.
+
+### Handoffs
+
+An integration pipeline builds and tests a commit, seals the result and pushes the commit
+to a protected branch. A ticket lets the branch's pipeline publish the sealed export
+without rebuilding it.
+
+The hub derives each job's token from its [handoff rules](../docs/registry-hub.md) in
+`[[subject]]`. `handoff.issue` lists the branches the job can issue tickets for.
+Each `handoff.redeem` entry pairs a source ref glob (`from`) with an issuing job name
+glob (`issuer`) from the same rule.
+
+- **Issuing.** `POST /artifacts/handoffs`
+  `{"export": "export:<id>", "target": "<branch>", "base": "<commit>"}` takes a token whose
+  `issue` names the target (403 otherwise; the target may be left out where `issue` names
+  one branch), of a confirmed branch at a known commit, a live export of the job's own
+  pipeline, sealed at that commit, and the full hash of the commit the push starts from,
+  which is neither all zeroes nor the job's own (400). The ticket,
+  `vkh_<gitlab>_<project>_<pipeline>_<64 hex digits>`, names the export and its tree, the
+  pipeline's ref and commit, the job that asked, the target and the base. It lasts as long
+  as the export, and a pipeline holds 16 live ones (409 `TOO_MANY`). The registry checks who
+  issues, not what ran before: that the build was tested first is the pipeline's to arrange,
+  by running its issuer job only after its tests. The job passes the ticket to the push
+  (`git push -o ci.variable=VK_HANDOFF=…`).
+- **Redeeming.** A job presents the ticket in `x-vk-handoff`. After checking the job token
+  and any delegation, the registry redeems the ticket before dispatching the job's request.
+  A read counts, and a later batch refusal does not undo redemption.
+  A malformed ticket returns 400. The registry returns 403 unless the job belongs to the
+  same GitLab instance and project, on the confirmed, protected target branch, with one
+  `redeem` entry matching both the source ref and issuer. The job's commit and `before_sha`
+  must match the ticket's commit and base. GitLab sets `before_sha` to all zeroes for
+  manual, API and scheduled pipelines. The hub omits that value, so they cannot redeem.
+  A compare-and-swap under the ticket's lock records the first pipeline durably before
+  acknowledging redemption. Its eligible jobs can redeem again, including on retries,
+  in any directory. Other pipelines cannot, even a child that inherited the variable.
+- **Publishing.** With the ticket, the job reads the export at `dir/handoff/<path>` and
+  names it in a batch as `handoff:<path>`. The batch reads the export again as it applies:
+  one that expired since the ticket was presented is 409. Every entry so published records
+  the promotion beside the sealer, which stays the integration pipeline's job: a grant
+  trusting `promoted` takes it, and one trusting only `protected` takes it where that sealer
+  was a protected pipeline's job, as it takes any export. Promotion covers what the export's
+  tree holds and nothing else: the same export named as `export:<id>` by its own pipeline is
+  not promoted.
+
+`promoted` records that the named issuer issued the ticket and GitLab accepted a push
+of the integration pipeline's commit to the protected branch. The pipeline must ensure
+it tested the published bytes. The project must restrict the variable to users allowed
+to push to the branch (GitLab's *Minimum role to use pipeline variables*).
+
+Tickets are kept hashed, one file a pipeline under `handoffs/` of the artifact store,
+replaced whole under one of 256 locks the files share; gc drops the expired ones. A row
+holding a field this release does not know, as a later one may write to restrict a ticket,
+is redeemed by no one, and kept as it is until it expires.
 
 ### Capability URLs
 
@@ -1633,8 +1690,8 @@ directory's retained history is understated.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
-- Directory publication has no handoffs yet, and a capability URL serves whole files only,
-  on the registry's own listener; pipeline and project
+- A capability URL serves whole files only, on the registry's own listener; pipeline and
+  project
   quota holds live in the serving registry's memory, not in a database, which suits the one
   serving process a hand-over drains.
 - Retention annotations are trusted from any account with push rights: a pusher can keep its

@@ -742,6 +742,14 @@ though within them it can claim protection.
   directory grants, in the artifact registry's own token where the node has two. Upgrade
   the artifact registry and the nodes, then the hub, and state handoff rules last: a hub
   of an earlier release refuses a config holding `handoff`.
+
+  A grant with `trust` accepts only sealed exports. `protected` requires a job on a
+  protected ref to seal the export. `promoted` requires a handoff under the hub's rule.
+  The registry checks that the push moved the branch from the ticket's base to its
+  commit. Pipelines started without a push lack the previous commit and cannot redeem.
+  The push passes the ticket as a pipeline variable. Restrict GitLab's *Minimum role
+  to use pipeline variables* to users allowed to push to the protected branch.
+  This setting also applies to `git push -o ci.variable=…`.
 - **The artifact registry.** Every job's pipeline space and publication directories are in
   one registry, whichever registry its node uses for images, so the jobs of a pipeline meet in
   one store:

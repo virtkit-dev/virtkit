@@ -21,6 +21,7 @@ use super::delegations::{self, Delegation};
 use super::dirs::{Directory, Resolved, Walk, names};
 use super::exports;
 use super::files::{MAX_CHUNK, Refused, Staging};
+use super::handoffs::{self, Handed};
 use super::objects::{Chunk, Entry, Kind};
 use crate::{Body, body_of, collect_capped, digest_hex, error_response};
 
@@ -140,6 +141,29 @@ pub(crate) async fn route(
             }
         }
     };
+    // Redeem after checking any delegation, before dispatching even a read.
+    let claimed = token.and_then(|c| c.handoff.clone());
+    let handed = match req.headers().get(handoffs::HEADER) {
+        None => None,
+        Some(v) => {
+            let ticket = v.to_str().unwrap_or_default().to_string();
+            let (job, claimed) = (ci.clone(), claimed.clone());
+            let found = blocking(&artifacts, "redeeming a handoff ticket", move |a| {
+                a.redeem_ticket(&ticket, &job, claimed.as_ref(), vk_peer::now_secs())
+            })
+            .await?;
+            match found {
+                Ok(h) => Some(h),
+                Err(r) => return Ok(handoff_refused(r)),
+            }
+        }
+    };
+    if path == HANDOFFS_PATH {
+        if method != Method::POST {
+            return Ok(not_allowed());
+        }
+        return issue_ticket(artifacts, ci, claimed, req).await;
+    }
     if path == DELEGATIONS_PATH || path == UNDELEGATE_PATH {
         if method != Method::POST {
             return Ok(not_allowed());
@@ -158,7 +182,8 @@ pub(crate) async fn route(
             return Ok(not_allowed());
         }
         let revoke = path == UNCAPABILITY_PATH;
-        return capabilities_route(artifacts, ci, dirs, delegation, revoke, req).await;
+        let presented = (delegation, handed);
+        return capabilities_route(artifacts, ci, dirs, presented, revoke, req).await;
     }
     if path == EXPORTS_PATH {
         if method != Method::POST {
@@ -221,12 +246,11 @@ pub(crate) async fn route(
         }
         if path == PROBE_PATH {
             let present = blocking(&artifacts, "probing chunks", move |a| {
-                Ok(
-                    match base_sets(a, &ci, &dirs, delegation.as_ref(), &list.bases)? {
-                        Ok(bases) => Ok(a.present(&staging, &list.chunks, &bases)?),
-                        Err(refused) => Err(refused),
-                    },
-                )
+                let with = Presented::of(&delegation, &handed);
+                Ok(match base_sets(a, &ci, &dirs, with, &list.bases)? {
+                    Ok(bases) => Ok(a.present(&staging, &list.chunks, &bases)?),
+                    Err(refused) => Err(refused),
+                })
             })
             .await?;
             return match present {
@@ -235,12 +259,11 @@ pub(crate) async fn route(
             };
         }
         let done = blocking(&artifacts, "completing a file", move |a| {
-            Ok(
-                match base_sets(a, &ci, &dirs, delegation.as_ref(), &list.bases)? {
-                    Ok(bases) => Ok(a.complete_file(&staging, &list.chunks, &bases)?),
-                    Err(refused) => Err(refused),
-                },
-            )
+            let with = Presented::of(&delegation, &handed);
+            Ok(match base_sets(a, &ci, &dirs, with, &list.bases)? {
+                Ok(bases) => Ok(a.complete_file(&staging, &list.chunks, &bases)?),
+                Err(refused) => Err(refused),
+            })
         })
         .await?;
         let done = match done {
@@ -296,6 +319,7 @@ pub(crate) async fn route(
                 ci,
                 dirs,
                 delegation: delegation.map(Box::new),
+                handoff: handed.map(Box::new),
             };
             return batch(artifacts, who, &rest, req).await;
         }
@@ -306,7 +330,8 @@ pub(crate) async fn route(
                 "not a path",
             ));
         }
-        let Some(within) = directory_of(&ci, &dirs, delegation.as_ref(), &rest) else {
+        let with = Presented::of(&delegation, &handed);
+        let Some(within) = directory_of(&ci, &dirs, with, &rest) else {
             return Ok(denied("no grant covers this path"));
         };
         let head = method == Method::HEAD;
@@ -372,7 +397,9 @@ pub(crate) async fn maintain(
     if method == Method::POST {
         return batch(artifacts, Who::Maintenance(name), &rest, req).await;
     }
-    let Some((dir @ Directory::Publish { .. }, path)) = target_of(None, None, &rest) else {
+    let Some((dir @ Directory::Publish { .. }, path)) =
+        target_of(None, Presented::default(), &rest)
+    else {
         return Ok(denied(
             "a maintenance key reads and removes publication paths",
         ));
@@ -454,11 +481,13 @@ async fn revoke(
 
 /// Who sends a batch.
 enum Who {
-    /// A placed job, with its directory grants and the delegation it presents, if any.
+    /// A placed job, with its directory grants, and the delegation it presents and the
+    /// handoff ticket it redeemed, if any.
     Job {
         ci: CiClaims,
         dirs: Vec<vk_hub_proto::token::DirGrant>,
         delegation: Option<Box<Delegation>>,
+        handoff: Option<Box<Handed>>,
     },
     /// A maintenance key, by its name.
     Maintenance(String),
@@ -472,9 +501,14 @@ async fn batch(
     rest: &str,
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
-    let (ci, delegation) = match &who {
-        Who::Job { ci, delegation, .. } => (Some(ci), delegation.as_deref()),
-        Who::Maintenance(_) => (None, None),
+    let (ci, delegation, handed) = match &who {
+        Who::Job {
+            ci,
+            delegation,
+            handoff,
+            ..
+        } => (Some(ci), delegation.as_deref(), handoff.as_deref()),
+        Who::Maintenance(_) => (None, None, None),
     };
     let in_space = |name: &str| rest == name || rest.starts_with(&format!("{name}/"));
     if ci.is_none() && (in_space("space") || in_space(DELEGATED)) {
@@ -488,7 +522,11 @@ async fn batch(
             delegations::HEADER
         )));
     }
-    let Some((dir, base)) = target_of(ci, delegation, rest) else {
+    let presented = Presented {
+        delegation,
+        handoff: handed,
+    };
+    let Some((dir, base)) = target_of(ci, presented, rest) else {
         return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "NAME_INVALID",
@@ -551,10 +589,12 @@ async fn batch(
                 ci,
                 dirs,
                 delegation,
+                handoff,
             } => Writer::Job {
                 ci,
                 grants: dirs,
                 delegation: delegation.as_deref(),
+                handoff: handoff.as_deref(),
             },
             Who::Maintenance(_) => Writer::Maintenance,
         };
@@ -644,16 +684,50 @@ const DELEGATED: &str = "delegated";
 /// What an export's paths start with, its ID after it: `export:<id>/<path>`.
 const EXPORT: &str = "export";
 
-/// The directory `rest` (`space/<path>`, `delegated/<path>`, `export:<id>/<path>` or
-/// `<root>:<top>/<path>`) names, and the path within it: the job `ci`'s own space for the
-/// first, the space of `delegation`'s parent for the second, for the third an export of the
-/// job's pipeline, or of `delegation`'s parent where it reads that one. A space or an export
-/// is nothing without a job, nor the parent's space without a delegation.
+/// The first name of the paths of the export a handoff ticket hands over.
+const HANDOFF: &str = "handoff";
+
+/// What a job presents with a request, beside its token.
+#[derive(Clone, Copy, Default)]
+struct Presented<'a> {
+    delegation: Option<&'a Delegation>,
+    /// The handoff ticket it redeemed.
+    handoff: Option<&'a Handed>,
+}
+
+impl<'a> Presented<'a> {
+    fn of(delegation: &'a Option<Delegation>, handoff: &'a Option<Handed>) -> Self {
+        Presented {
+            delegation: delegation.as_ref(),
+            handoff: handoff.as_ref(),
+        }
+    }
+}
+
+/// Resolve `rest` to a directory and relative path. Job paths use `space/<path>` for
+/// the job's own space, `delegated/<path>` for the parent's space with a delegation,
+/// and `handoff/<path>` for the export of a redeemed ticket. `export:<id>/<path>`
+/// selects the parent's export if the delegation grants access, otherwise the job's
+/// own pipeline's export. `<root>:<top>/<path>` names a publication path.
 fn target_of(
     ci: Option<&CiClaims>,
-    delegation: Option<&Delegation>,
+    presented: Presented<'_>,
     rest: &str,
 ) -> Option<(Directory, String)> {
+    let delegation = presented.delegation;
+    if let Some(inner) = rest
+        .strip_prefix("handoff/")
+        .or((rest == HANDOFF).then_some(""))
+    {
+        let export = &presented.handoff?.export;
+        let dir = Directory::Export {
+            gitlab: export.owner.gitlab.clone(),
+            project_id: export.owner.project_id,
+            pipeline: export.owner.pipeline,
+            id: export.id.clone(),
+        };
+        return Some((dir, inner.to_string()));
+    }
     if let Some(inner) = rest
         .strip_prefix("delegated/")
         .or((rest == DELEGATED).then_some(""))
@@ -822,6 +896,95 @@ async fn seal(
     })
 }
 
+/// Where a job issues a handoff ticket.
+pub const HANDOFFS_PATH: &str = "/artifacts/handoffs";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TicketBody {
+    /// `export:<id>`, of the job's pipeline.
+    export: String,
+    /// The branch the push moves, when the job may hand to several.
+    #[serde(default)]
+    target: Option<String>,
+    /// The commit the push starts from.
+    base: String,
+}
+
+fn handoff_refused(r: handoffs::Refused) -> Response<Body> {
+    match r {
+        handoffs::Refused::Invalid(why) => {
+            error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &why)
+        }
+        handoffs::Refused::Denied(why) => denied(&why),
+        handoffs::Refused::TooMany => error_response(
+            StatusCode::CONFLICT,
+            "TOO_MANY",
+            &format!(
+                "the pipeline holds {} live handoff tickets",
+                handoffs::MAX_PER_PIPELINE
+            ),
+        ),
+        handoffs::Refused::HandingOver => refused(Refused::HandingOver),
+    }
+}
+
+/// `POST /artifacts/handoffs` `{"export", "target", "base"}` → 201 `{"ticket", "target",
+/// "expires"}`: a ticket handing an export of job `ci`'s pipeline to one of the branches
+/// `claimed`, its token's handoff part, lets it issue for.
+async fn issue_ticket(
+    artifacts: Arc<Artifacts>,
+    ci: CiClaims,
+    claimed: Option<vk_hub_proto::token::Handoff>,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let body = match receive(req, MAX_SEAL_BODY).await {
+        Received::Whole(b) => serde_json::from_slice::<TicketBody>(&b).ok(),
+        Received::TooLarge => return Ok(too_large("a handoff request's body is too large")),
+        Received::Broken => None,
+    };
+    let Some(body) = body else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "expected {\"export\": \"export:<id>\", \"base\": \"<commit>\", \"target\": \
+             \"<branch>\"}, the target optional where the job hands to one branch",
+        ));
+    };
+    let issued = blocking(&artifacts, "issuing a handoff ticket", move |a| {
+        let now = vk_peer::now_secs();
+        let ask = (
+            body.export.as_str(),
+            body.target.as_deref(),
+            body.base.as_str(),
+        );
+        let issued = a.issue_ticket(&ci, claimed.as_ref(), ask, now)?;
+        if let Ok(i) = &issued {
+            eprintln!(
+                "vk-registry: artifacts: job {} of pipeline {} (project {}, ref {:?}) issued a \
+                 handoff ticket for {} to {:?} from base {}, until {}",
+                ci.job_id,
+                ci.pipeline,
+                ci.project_id,
+                ci.git_ref,
+                body.export,
+                i.target,
+                body.base,
+                i.expires
+            );
+        }
+        Ok(issued)
+    })
+    .await?;
+    match issued {
+        Ok(i) => json(
+            StatusCode::CREATED,
+            &serde_json::json!({ "ticket": i.ticket, "target": i.target, "expires": i.expires }),
+        ),
+        Err(r) => Ok(handoff_refused(r)),
+    }
+}
+
 /// Where a job mints a capability, and where it revokes one.
 pub const CAPABILITIES_PATH: &str = "/artifacts/capabilities";
 pub const UNCAPABILITY_PATH: &str = "/artifacts/capabilities/revoke";
@@ -864,14 +1027,14 @@ fn capability_refused(r: capabilities::Refused) -> Response<Body> {
 
 /// `POST /artifacts/capabilities` `{"source", "ttl"}` → 201 `{"capability", "path",
 /// "expires"}`: a capability reading the directory `source` names, as it stands, which job
-/// `ci` reads wholly, through its grants `dirs` or the `delegation` it presents. With
+/// `ci` reads wholly, through its grants `dirs` or what it presents. With
 /// `revoke`, `POST /artifacts/capabilities/revoke` `{"capability"}` or `{"all": true}` →
 /// `{"revoked"}`, how many, instead.
 async fn capabilities_route(
     artifacts: Arc<Artifacts>,
     ci: CiClaims,
     dirs: Vec<vk_hub_proto::token::DirGrant>,
-    delegation: Option<Delegation>,
+    (delegation, handed): (Option<Delegation>, Option<Handed>),
     revoke: bool,
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
@@ -908,7 +1071,8 @@ async fn capabilities_route(
              \"ttl\": <seconds>}",
         ));
     };
-    let Some(within) = directory_of(&ci, &dirs, delegation.as_ref(), &ask.source) else {
+    let with = Presented::of(&delegation, &handed);
+    let Some(within) = directory_of(&ci, &dirs, with, &ask.source) else {
         return Ok(denied("no grant covers this path"));
     };
     let origin = match &within.dir {
@@ -931,7 +1095,11 @@ async fn capabilities_route(
     };
     // What the job reads of it on its own, the delegation left out: where that is not the
     // same directory, the capability hangs on the delegation.
-    let alone = directory_of(&ci, &dirs, None, &ask.source).filter(|w| w.dir == within.dir);
+    let alone = Presented {
+        delegation: None,
+        ..with
+    };
+    let alone = directory_of(&ci, &dirs, alone, &ask.source).filter(|w| w.dir == within.dir);
     let minted = blocking(&artifacts, "minting a capability", move |a| {
         // The time first, and a publication directory read between two batches: a batch
         // superseding this tree takes its own time once it holds the lock, so no earlier,
@@ -1425,19 +1593,21 @@ fn well_formed(rest: &str) -> bool {
         && names(path).is_ok()
 }
 
-/// The directory `rest` (`space/<path>`, `delegated/<path>`, `export:<id>/<path>` or
-/// `<root>:<top>/<path>`) is in, and the path within it, if the job may read it: its own
-/// pipeline's space or exports; an export of its parent `delegation` reads; the path of its
-/// parent's space `delegation` writes; or a publication path one of its own grants covers, or,
-/// presenting `delegation`, one a grant held for delegations covers within the directories the
-/// delegation names.
+/// The directory `rest` (`space/<path>`, `delegated/<path>`, `handoff/<path>`,
+/// `export:<id>/<path>` or `<root>:<top>/<path>`) is in, and the path within it, if the job
+/// may read it: its own pipeline's space or exports; the export the handoff ticket it
+/// redeemed hands over; an export of its parent the delegation it presents reads; the path of
+/// its parent's space that delegation writes; or a publication path one of its own grants
+/// covers, or, presenting a delegation, one a grant held for delegations covers within the
+/// directories the delegation names.
 fn directory_of(
     ci: &CiClaims,
     dirs: &[vk_hub_proto::token::DirGrant],
-    delegation: Option<&Delegation>,
+    presented: Presented<'_>,
     rest: &str,
 ) -> Option<Within> {
-    let (dir, path) = target_of(Some(ci), delegation, rest)?;
+    let delegation = presented.delegation;
+    let (dir, path) = target_of(Some(ci), presented, rest)?;
     let inner = names(&path).ok()?;
     let Directory::Publish { root, top } = &dir else {
         let delegated = rest == DELEGATED || rest.starts_with("delegated/");
@@ -1543,20 +1713,20 @@ fn locate(a: &Artifacts, within: &Within) -> Result<Located> {
     Ok(Ok(Some((record_digest, resolved))))
 }
 
-/// The chunk sets of `bases`, paths job `ci` with directory grants `dirs` reads, with
-/// `delegation` when it presents one: none for one
+/// The chunk sets of `bases`, paths job `ci` with directory grants `dirs` reads, with what
+/// it presents: none for one
 /// that names nothing, `Err` with the answer refusing one it may not read, or one too large.
 fn base_sets(
     a: &Arc<Artifacts>,
     ci: &CiClaims,
     dirs: &[vk_hub_proto::token::DirGrant],
-    delegation: Option<&Delegation>,
+    presented: Presented<'_>,
     bases: &[String],
 ) -> Result<std::result::Result<Vec<Arc<ChunkSet>>, Response<Body>>> {
     let mut sets = Vec::with_capacity(bases.len());
     let _shared = a.store.lock_shared()?;
     for base in bases {
-        let Some(within) = directory_of(ci, dirs, delegation, base) else {
+        let Some(within) = directory_of(ci, dirs, presented, base) else {
             return Ok(Err(denied(&format!("no grant covers the base {base:?}"))));
         };
         let resolved = match locate(a, &within)? {

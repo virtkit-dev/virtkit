@@ -12,6 +12,7 @@ use super::delegations::Delegation;
 use super::dirs::{Directory, Resolved, StoredTree, Txn, Walk, names};
 use super::exports::Export;
 use super::files::Staging;
+use super::handoffs::Handed;
 use super::objects::{
     self, DirOwner, Entry, FileBody, INDEX, Kind, MANIFEST, MAX_DEPTH, ObjectRef, Origin,
     ParsedTree, Provenance, RefOwner, Retention, ShardRef, Source, TreeTotals, Usage,
@@ -57,11 +58,12 @@ pub enum Writer<'a> {
     /// A placed job, as its token says, with its directory grants, and the delegation it
     /// presents, if any: it then writes as the delegation's parent pipeline, where the
     /// delegation says ([`Delegation::writes`]), and reads its sources where the delegation
-    /// reads.
+    /// reads. A redeemed handoff ticket also grants access to its export.
     Job {
         ci: &'a CiClaims,
         grants: &'a [DirGrant],
         delegation: Option<&'a Delegation>,
+        handoff: Option<&'a Handed>,
     },
     /// Maintenance keys can only remove entries in writable publication roots.
     /// Ownership and path policies do not restrict these removals.
@@ -148,12 +150,14 @@ enum Put {
     Export { id: String, path: String },
     /// `delegated:<path>`, in the path of its parent's space the writer's delegation reaches.
     Delegated(String),
+    /// `handoff:<path>`, in the export the handoff ticket the writer redeemed hands over.
+    Handoff(String),
 }
 
 impl Put {
     /// Whether it names sealed content, which a grant with `trust` may take.
     fn sealed(&self) -> bool {
-        matches!(self, Put::Export { .. })
+        matches!(self, Put::Export { .. } | Put::Handoff(_))
     }
 }
 
@@ -419,13 +423,14 @@ impl Artifacts {
         if ops.is_empty() || ops.len() > MAX_OPS {
             return invalid(None, format!("a batch holds 1 to {MAX_OPS} operations"));
         }
-        let (ci, job_grants, delegation) = match writer {
+        let (ci, job_grants, delegation, handed) = match writer {
             Writer::Job {
                 ci,
                 grants,
                 delegation,
-            } => (Some(*ci), *grants, *delegation),
-            Writer::Maintenance => (None, &[][..], None),
+                handoff,
+            } => (Some(*ci), *grants, *delegation, *handoff),
+            Writer::Maintenance => (None, &[][..], None, None),
         };
         // The delegation the batch writes through, as its parent pipeline; one that names no
         // path of the directory's root lends the job its sources, and the job writes as itself.
@@ -710,6 +715,9 @@ impl Artifacts {
         let mut incomplete: BTreeSet<String> = BTreeSet::new();
         // Each export read once, so every path of it comes from one tree.
         let mut exports: HashMap<String, Option<Export>> = HashMap::new();
+        // Recheck the export. It may have expired or been collected since the ticket
+        // was redeemed, before the batch arrived.
+        let mut handed_over: Option<Option<Export>> = None;
         for (i, step) in steps.iter_mut().enumerate() {
             let Planned::Put { source, .. } = &step.planned else {
                 contents.push(None);
@@ -750,6 +758,39 @@ impl Artifacts {
                             return Ok(Err(Refused::Conflict { op: i, reason }));
                         }
                     }
+                }
+                Put::Handoff(path) => {
+                    let Some(handed) = handed else {
+                        return Ok(Err(Refused::Denied {
+                            op: i,
+                            reason: "handoff: names what a handoff ticket presented with the \
+                                     batch hands over"
+                                .into(),
+                        }));
+                    };
+                    let named = format!("handoff:{path}");
+                    if handed_over.is_none() {
+                        handed_over = Some(self.handed_export(handed, now)?);
+                    }
+                    let Some(Some(export)) = &handed_over else {
+                        return Ok(Err(Refused::Conflict {
+                            op: i,
+                            reason: format!(
+                                "{named}: the export the handoff ticket hands over has expired"
+                            ),
+                        }));
+                    };
+                    let content = match self.tree_content(Some(&export.tree), path, &named)? {
+                        Ok(c) => c,
+                        Err(reason) => return Ok(Err(Refused::Conflict { op: i, reason })),
+                    };
+                    origin = Source::Export {
+                        id: export.id.clone(),
+                        tree: export.tree.digest.clone(),
+                        sealer: Box::new(export.sealer.clone()),
+                        promotion: Some(handed.promotion.clone()),
+                    };
+                    content
                 }
                 Put::Export { id, path } => {
                     if !exports.contains_key(id) {
@@ -1325,12 +1366,15 @@ fn parse_source(source: &str) -> std::result::Result<Put, String> {
         }
         return Ok(Put::Delegated(p.to_string()));
     }
-    if source.starts_with("handoff:") {
-        return Err("handoff: sources are not available yet".to_string());
+    if let Some(p) = source.strip_prefix("handoff:") {
+        if names(p).is_err() {
+            return Err(format!("{source:?} is not a path"));
+        }
+        return Ok(Put::Handoff(p.to_string()));
     }
     Err(format!(
-        "{source:?}: a source is file:<digest>, space:<path>, export:<id>/<path> or \
-         delegated:<path>"
+        "{source:?}: a source is file:<digest>, space:<path>, export:<id>/<path>, \
+         delegated:<path> or handoff:<path>"
     ))
 }
 
@@ -2011,6 +2055,7 @@ pub(crate) mod tests {
             ci,
             grants,
             delegation: None,
+            handoff: None,
         };
         a.apply(dir, base, ops, &w, None).unwrap()
     }
@@ -2146,6 +2191,7 @@ pub(crate) mod tests {
             ci: &ci,
             grants: &grants,
             delegation: None,
+            handoff: None,
         };
         let f = upload(&a, &ci, b"one");
         let first = a
@@ -4060,6 +4106,7 @@ pub(crate) mod tests {
                     ci: &ci,
                     grants: &[],
                     delegation: None,
+                    handoff: None,
                 },
                 None,
             );
@@ -4107,6 +4154,7 @@ pub(crate) mod tests {
             ci,
             grants,
             delegation: Some(d),
+            handoff: None,
         };
         a.apply(dir, "", ops, &w, None).unwrap()
     }

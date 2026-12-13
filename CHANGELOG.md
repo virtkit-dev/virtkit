@@ -19,6 +19,11 @@ All notable changes to virtkit will be documented in this file.
   With `protected`, the sealing job must run on a protected ref. Let live exports
   expire before rolling the
   registry back: an earlier release counts none in a quota.
+- **An integration branch can hand what it built to the protected branch it pushes to.**
+  The designated job passes a ticket for its pipeline's sealed export with the push.
+  A publisher in the pipeline that push starts can use `handoff:<path>` in directories
+  with `trust = ["promoted"]`. The push must match the ticket's base and commit.
+  Only the first pipeline to redeem the ticket can reuse it.
 - **The hub's `[[subject]]` tables state handoff rules.** A subject of protected branches
   names the source refs (`from`, with `{target}` for the target branch), the job that
   issues tickets (`issuer`) and the target jobs that redeem them (`publishers`). Each
