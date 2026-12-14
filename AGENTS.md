@@ -166,7 +166,8 @@ The edition 2024 workspace in `Cargo.toml` has 31 members, including the benchma
   `docs/uefi-vars-design.md`.
 - **`vk-testkit/`** — helpers the end-to-end tests (`tests/*.sh`) run on the host, so a test
   needs nothing of it but a shell and `vk`: `git-repo` writes a bare repository git's dumb
-  HTTP transport can clone. Test-only, never shipped.
+  HTTP transport can clone. In the guest, `artifact-seed` publishes a batch directly to
+  the running registry's artifact store. Test-only, never shipped.
 - **`vk-testtmp/`** — the unit tests' private scratch directories under the system temp
   directory, removed on drop and at process exit. A dev-dependency only.
 - **`vk-testchild/`** — the unit tests' child processes: fixtures whose whole process group is

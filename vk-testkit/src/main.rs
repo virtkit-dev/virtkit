@@ -10,7 +10,12 @@
 //! in a guest: see [`virtiofs_burst`].
 //!
 //! `vk-testkit fake-gitlab <port>` serves the relay test endpoints in [`fake_gitlab`].
+//!
+//! `vk-testkit artifact-seed --config <registry.toml> --root <root> --top <top> --pipeline <n>
+//! --ref <branch> --project <n> <manifest> <dir>` publishes one batch into a publication
+//! directory: see [`artifact_seed`].
 
+mod artifact_seed;
 mod fake_gitlab;
 mod virtiofs_burst;
 
@@ -63,6 +68,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<u8> {
                 stall,
             )
         }
+        [cmd, rest @ ..] if cmd == "artifact-seed" => artifact_seed(rest),
         [cmd, port] if cmd == "fake-gitlab" => {
             let port = (port.to_str().and_then(|s| s.parse().ok())).context("not a port")?;
             fake_gitlab::run(port)
@@ -70,10 +76,59 @@ fn run(args: &[std::ffi::OsString]) -> Result<u8> {
         _ => bail!(
             "usage: vk-testkit git-repo <src> <repo> <branch>\n       \
              vk-testkit fake-gitlab <port>\n       \
+             vk-testkit artifact-seed --config <registry.toml> --root <root> --top <top> \
+             --pipeline <n> --ref <branch> --project <n> <manifest> <dir>\n         \
+             (the store's only writer: no job writes, gc or hand-over meanwhile)\n       \
              vk-testkit virtiofs-burst <merged root> <share> <threads> <seconds> \
              [<stall seconds>]"
         ),
     }
+}
+
+/// `artifact-seed`'s arguments, flags first.
+fn artifact_seed(args: &[std::ffi::OsString]) -> Result<u8> {
+    let mut flags = std::collections::HashMap::new();
+    let mut rest = args;
+    while let [flag, value, more @ ..] = rest {
+        let Some(name) = flag.to_str().and_then(|f| f.strip_prefix("--")) else {
+            break;
+        };
+        let value = value
+            .to_str()
+            .with_context(|| format!("--{name} is not UTF-8"))?;
+        flags.insert(name.to_string(), value.to_string());
+        rest = more;
+    }
+    let [manifest, dir] = rest else {
+        bail!("artifact-seed: a manifest and a directory after the flags");
+    };
+    let flag = |name: &str| -> Result<&str> {
+        flags
+            .get(name)
+            .map(String::as_str)
+            .with_context(|| format!("artifact-seed: no --{name}"))
+    };
+    let number = |name: &str| -> Result<u64> {
+        flag(name)?
+            .parse()
+            .with_context(|| format!("artifact-seed: --{name} is not a number"))
+    };
+    if let Some(unknown) = flags
+        .keys()
+        .find(|k| !["config", "root", "top", "pipeline", "ref", "project"].contains(&k.as_str()))
+    {
+        bail!("artifact-seed: no flag --{unknown}");
+    }
+    artifact_seed::run(&artifact_seed::Seed {
+        config: Path::new(flag("config")?),
+        root: flag("root")?,
+        top: flag("top")?,
+        pipeline: number("pipeline")?,
+        branch: flag("ref")?,
+        project: number("project")?,
+        manifest: Path::new(manifest),
+        dir: Path::new(dir),
+    })
 }
 
 /// Whether git takes `branch` as a branch name of one component: an allowlist narrower than

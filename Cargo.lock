@@ -4510,6 +4510,9 @@ dependencies = [
  "flate2",
  "libc",
  "sha1",
+ "sha2",
+ "vk-hub-proto",
+ "vk-registry",
 ]
 
 [[package]]

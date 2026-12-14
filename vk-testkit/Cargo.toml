@@ -12,3 +12,6 @@ anyhow.workspace = true
 flate2.workspace = true
 libc.workspace = true
 sha1.workspace = true
+sha2.workspace = true
+vk-hub-proto = { path = "../vk-hub-proto" }
+vk-registry = { path = "../vk-registry" }
