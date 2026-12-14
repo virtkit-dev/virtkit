@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.133.0] - 2026-12-14
+
 ### Added
 
 - **`vk clean` tidies a host interactively.** It lists the host's VMs by size, with their
@@ -6720,7 +6722,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.132.2...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.133.0...HEAD
+[0.133.0]: https://github.com/virtkit-dev/virtkit/compare/v0.132.2...v0.133.0
 [0.132.2]: https://github.com/virtkit-dev/virtkit/compare/v0.132.1...v0.132.2
 [0.132.1]: https://github.com/virtkit-dev/virtkit/compare/v0.132.0...v0.132.1
 [0.132.0]: https://github.com/virtkit-dev/virtkit/compare/v0.131.2...v0.132.0
