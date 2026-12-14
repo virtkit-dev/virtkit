@@ -82,7 +82,8 @@ All notable changes to virtkit will be documented in this file.
   Both listeners support range requests on capability URLs. On the registry's listener, an
   encoded dot segment or slash in their path now returns 400. The HTTPS distribution
   listener also lists directories. With `[dist] url`, `vk-agent artifact url` prints the
-  listener's URL. See
+  listener's URL. `examples/apt/apt-retry.sh` reruns apt once when a repository is replaced
+  mid-run. See
   [docs/artifact-distribution.md](docs/artifact-distribution.md). Remove `[dist]`, `access`
   and `http` before downgrading.
 - **Registry operators can give pipeline artifacts a separate, size-limited store.**

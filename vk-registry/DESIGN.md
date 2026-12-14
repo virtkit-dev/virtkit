@@ -1637,7 +1637,7 @@ A publication root takes writes only once the config names it, with its policies
 ```toml
 [[publish.root]]
 name = "release"                      # the root directory grants name: release:<top>/…
-mutable = ["iso/*/latest*", "repo/pool/**", "repo/dists/**"]
+mutable = ["iso/*/latest*", "repo/pool/**", "repo/dists/**", "repo/dists-snapshots/*/**/latest"]
 ordered = ["**/latest*", "repo/dists/**"]
 create_once = ["delivery/*"]
 atomic = ["repo"]

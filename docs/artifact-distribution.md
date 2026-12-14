@@ -141,6 +141,73 @@ here, and a distribution key reads nothing anywhere else.
   `sha256` used for revocation and `revoked`.
 - Repeated `/` in a path count as one; `.`, `..` and an encoded `/` are refused (400).
 
+## apt repositories
+
+A batch publishes pool files, indexes and link updates together. Each response comes
+from one tree, but apt can fetch `Release` from one tree and `Release.gpg` or a pool
+file from the next. If verification fails, apt refuses the unverified package.
+Retrying can resolve the mismatch. Pin the tree to keep all requests on one version.
+
+Publish the repository in one `atomic` top directory. This example allows pool files
+and suite links to change and orders updates to `repo/dists/**` and `**/latest*`.
+
+```toml
+[[publish.root]]
+name = "product"
+access = "anonymous"
+http = true
+mutable = ["repo/pool/**", "repo/dists/**", "repo/dists-snapshots/*/**/latest"]
+ordered = ["**/latest*", "repo/dists/**"]
+atomic = ["repo"]
+```
+
+Include **every** indexed pool file in the batch, even unchanged files. Otherwise
+another branch's replacement can persist in the published tree. On unordered paths,
+`replace` with the same object changes nothing. Check that the batch was not `stale`.
+
+**Unpinned.** Use a normal mirror source line and run apt through
+[`examples/apt/apt-retry.sh`](../examples/apt/apt-retry.sh). If `apt-get update` or
+the requested command fails, the wrapper retries both once. Each attempt uses a fresh
+archive directory.
+
+```sh
+echo 'deb [signed-by=/etc/apt/keyrings/product.gpg] http://repositories.example/product/repo bookworm/main main' \
+    > /etc/apt/sources.list.d/product.list
+apt-retry.sh install -y hello
+```
+
+apt requests `InRelease` first. A repository with only a detached `Release.gpg`
+returns 404 for that request. For unpinned files, `If-Modified-Since` and a date in
+`If-Range` return the whole current file, so apt downloads the small `Release` again.
+
+**Pinned.** To require a branch's latest publication for an image build, query the
+directory, validate the response and put the tree digest in the source line. Use HTTPS
+for both requests. The signature authenticates `Release` alone. Over HTTP an on-path
+attacker could serve an older, validly signed tree at the requested URL.
+
+```sh
+origin=repositories.example
+info=$(curl -fsS --get -H 'Accept: application/vnd.virtkit.dir+json' \
+    --data-urlencode "ref=refs/heads/$BRANCH" --data-urlencode "project=$PROJECT_ID" \
+    "https://$origin/product/repo/")
+tree=$(printf %s "$info" | jq -er --arg ref "refs/heads/$BRANCH" --argjson project "$PROJECT_ID" \
+    '.published | select(.ref == $ref and .project_id == $project)
+                | select(.current or .remaining > 3600) | .tree') &&
+printf %s "$tree" | grep -Eqx 'sha256:[0-9a-f]{64}' || {
+    echo "no publication of $BRANCH can be pinned for an hour more" >&2
+    exit 1; }
+printf 'deb [signed-by=/etc/apt/keyrings/product.gpg] https://%s/product/repo/@%s bookworm/main main\n' \
+    "$origin" "$tree" > /etc/apt/sources.list.d/product.list
+```
+
+Use a fresh archive directory for pinned runs too. apt accepts a cached `.deb` by
+name and size alone. If the registry serves several GitLab instances, add `gitlab=<id>`
+to the query and check `.gitlab`.
+
+Pinning the current tree (top-level `.tree`) keeps requests consistent, but that tree
+may contain a pool file another branch replaced. To pin the exact tree a job published,
+pass the `tree` from its batch response to later jobs in the pipeline.
+
 ## Caching
 
 Anonymous roots send `Cache-Control: no-cache` and key-protected roots send
