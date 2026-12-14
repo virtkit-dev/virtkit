@@ -8,6 +8,7 @@ All notable changes to virtkit will be documented in this file.
 
 - `vk`, its guest agent, `vk-registry`, `vk-hub` and `vk-gitlab` now use rsalloc,
   a Rust port of mimalloc, in place of jemalloc on musl.
+- `vk clean` hides IMAGES when no VM has boot images and lists unused caches below the table.
 
 ### Fixed
 

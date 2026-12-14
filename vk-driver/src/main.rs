@@ -849,11 +849,12 @@ enum Cmd {
     /// Pick what to remove from a table of the host's VMs and caches
     ///
     /// Lists every VM whose state `vk delete` removes whole, largest first: ON_DISK counts its
-    /// compose services, IMAGES what `vk reset` would free of a stopped dev environment, and
-    /// LAST_USED the time since a run last held its state dir. A workspace that no longer
-    /// exists reads `(gone)`. Stopped and never-booted VMs are numbered unless a run below
-    /// holds them, which reads `in use below`; the others are listed without a number. Row `c`
-    /// is what `vk gc --all-unused` would reclaim.
+    /// compose services, IMAGES (shown when a VM has any) what `vk reset` would free of a
+    /// stopped dev environment, and LAST_USED the time since a run last held its state dir. A
+    /// workspace that no longer exists reads `(gone)`. Stopped and never-booted VMs are
+    /// numbered unless a run below holds them, which reads `in use below`; the others are
+    /// listed without a number. The `c` line below the table is what `vk gc --all-unused`
+    /// would reclaim.
     ///
     /// Answer with clauses, on one line or several: `1,3-5 d` deletes rows 1 and 3 to 5,
     /// `2 r` resets row 2's boot images, `c` collects the caches. An empty line reviews the

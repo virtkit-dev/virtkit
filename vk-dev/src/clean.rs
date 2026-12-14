@@ -102,12 +102,18 @@ fn numbered(items: &[Item]) -> usize {
     items.iter().take_while(|i| i.at_rest).count()
 }
 
-/// The table, numbered rows first, then the VMs that are not at rest, then the caches as row
-/// `c` when they hold anything. `$HOME` in a workspace reads `~`.
+/// List numbered rows first, then busy VMs. Show IMAGES only for a table with boot
+/// images and abbreviate `$HOME` to `~` in workspaces. List nonempty caches below as `c`.
 pub fn render(items: &[Item], caches: &Caches, home: Option<&Path>) -> String {
     let dash = || "-".to_string();
     let n = numbered(items);
-    let mut rows: Vec<Vec<String>> = items
+    let show_images = items.iter().any(|i| i.images.is_some());
+    let mut headers = vec!["#", "NAME", "STATUS", "ON_DISK"];
+    if show_images {
+        headers.push("IMAGES");
+    }
+    headers.extend(["LAST_USED", "WORKSPACE"]);
+    let rows: Vec<Vec<String>> = items
         .iter()
         .enumerate()
         .map(|(i, item)| {
@@ -118,7 +124,7 @@ pub fn render(items: &[Item], caches: &Caches, home: Option<&Path>) -> String {
             if item.workspace_gone {
                 workspace.push_str(" (gone)");
             }
-            vec![
+            let mut row = vec![
                 match i < n {
                     true => (i + 1).to_string(),
                     false => String::new(),
@@ -126,58 +132,59 @@ pub fn render(items: &[Item], caches: &Caches, home: Option<&Path>) -> String {
                 item.name.clone(),
                 item.status.clone(),
                 crate::devlist::fmt_size(item.disk_bytes),
-                crate::devlist::fmt_size(item.images),
+            ];
+            if show_images {
+                row.push(crate::devlist::fmt_size(item.images));
+            }
+            row.extend([
                 item.idle_secs.map_or_else(dash, crate::vms::fmt_uptime),
                 workspace,
-            ]
+            ]);
+            row
         })
         .collect();
+    let mut out = if items.is_empty() {
+        String::new()
+    } else {
+        crate::devlist::table(&headers, &rows)
+    };
     if caches.total() > 0 {
         let parts: Vec<String> = (caches.parts.iter())
             .filter(|(_, b)| *b > 0)
             .map(|(what, b)| format!("{what} {}", fmt_compact(*b)))
             .collect();
-        rows.push(vec![
-            "c".into(),
-            "caches".into(),
-            "unused".into(),
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = writeln!(
+            out,
+            "c  Unused caches  {}  ({})",
             fmt_compact(caches.total()),
-            dash(),
-            dash(),
-            parts.join(", "),
-        ]);
+            parts.join(", ")
+        );
     }
-    let headers = [
-        "#",
-        "NAME",
-        "STATUS",
-        "ON_DISK",
-        "IMAGES",
-        "LAST_USED",
-        "WORKSPACE",
-    ];
-    crate::devlist::table(&headers, &rows)
+    out
 }
 
 /// The line under the table that says what an answer may be.
 pub fn hint(items: &[Item], caches: &Caches) -> String {
-    let mut clauses = Vec::new();
-    if numbered(items) > 0 {
-        clauses.push("`1,3-5 d` deletes");
-        if items.iter().any(|i| i.at_rest && i.images.is_some()) {
-            clauses.push("`2 r` resets boot images");
+    let mut choices = Vec::new();
+    let n = numbered(items);
+    if n > 0 {
+        choices.push(match n {
+            1 => "1 d delete VM".into(),
+            _ => format!("1-{n} d delete VMs"),
+        });
+        if let Some(i) = items[..n].iter().position(|i| i.images.is_some()) {
+            choices.push(format!("{} r reset images", i + 1));
         }
     }
     if caches.total() > 0 {
-        clauses.push("`c` collects the caches (what `vk gc --all-unused` reclaims)");
+        choices.push("c collect caches".into());
     }
-    format!(
-        "{}; enter to review, q to quit\n",
-        match clauses.is_empty() {
-            true => "nothing to select".to_string(),
-            false => clauses.join(", "),
-        }
-    )
+    choices.push("Enter review".into());
+    choices.push("q quit".into());
+    format!("{}\n", choices.join("  |  "))
 }
 
 /// Read one answer against the selection so far: clauses `<rows> d` (delete), `<rows> r` (reset
@@ -420,13 +427,13 @@ mod tests {
 3  small     stopped       1.0G     512M    11d0h      ~/src/small
 4  leftover  never booted  24K      -       -          -
    virtkit   running       30.0G    -       11d0h      ~/src/virtkit
-c  caches    unused        3.0G     -       -          build cache 2.0G, images 1.0G
+
+c  Unused caches  3.0G  (build cache 2.0G, images 1.0G)
 ";
         assert_eq!(table, expected);
         assert_eq!(
             hint(&items, &caches),
-            "`1,3-5 d` deletes, `2 r` resets boot images, `c` collects the caches \
-             (what `vk gc --all-unused` reclaims); enter to review, q to quit\n"
+            "1-4 d delete VMs  |  1 r reset images  |  c collect caches  |  Enter review  |  q quit\n"
         );
     }
 
@@ -434,14 +441,8 @@ c  caches    unused        3.0G     -       -          build cache 2.0G, images 
     #[test]
     fn nothing_to_offer_says_so() {
         let caches = Caches::default();
-        assert_eq!(
-            render(&[], &caches, None),
-            "#  NAME  STATUS  ON_DISK  IMAGES  LAST_USED  WORKSPACE\n"
-        );
-        assert_eq!(
-            hint(&[], &caches),
-            "nothing to select; enter to review, q to quit\n"
-        );
+        assert_eq!(render(&[], &caches, None), "");
+        assert_eq!(hint(&[], &caches), "Enter review  |  q quit\n");
         assert_eq!(
             parse("", &[], &caches, &Plan::default()).unwrap(),
             Answer::Quit
@@ -500,6 +501,31 @@ c  caches    unused        3.0G     -       -          build cache 2.0G, images 
         );
         // A bad answer leaves the selection as it was, for the next one.
         assert!(parse("2 r", &items, &caches, &both).is_err());
+    }
+
+    /// An IMAGES column with nothing in it and caches that hold nothing are left out.
+    #[test]
+    fn the_table_leaves_out_what_is_empty() {
+        let (items, caches) = host();
+        assert!(!render(&items[1..2], &caches, None).contains("IMAGES"));
+        assert_eq!(
+            render(&[], &caches, None),
+            "c  Unused caches  3.0G  (build cache 2.0G, images 1.0G)\n"
+        );
+    }
+
+    #[test]
+    fn the_hint_offers_only_what_applies() {
+        let (items, caches) = host();
+        assert_eq!(
+            hint(&items[1..2], &Caches::default()),
+            "1 d delete VM  |  Enter review  |  q quit\n"
+        );
+        assert_eq!(
+            hint(&[], &caches),
+            "c collect caches  |  Enter review  |  q quit\n"
+        );
+        assert!(hint(&items[1..], &caches).contains("1-3 d delete VMs  |  2 r"));
     }
 
     #[test]
