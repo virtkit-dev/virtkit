@@ -875,14 +875,19 @@ pub struct MicroVm {
 type PushResult = ((Vec<oci_client::manifest::OciDescriptor>, u64), String);
 type PushOutput = Result<PushResult>;
 
-/// A checkpoint prepared under a freeze: the stable snapshot to push, the written extents to
-/// read and push as data, the discarded extents to represent as holes, and the image's virtual
-/// size — handed to the background push once the guest has thawed.
-type CapturedDelta = (PathBuf, Vec<(u64, u64)>, Vec<(u64, u64)>, u64);
+/// Capture the snapshot, writes and discards while frozen. After thaw, the background
+/// push uploads writes as data and records discards as holes. For a sparse snapshot,
+/// the last field lists the ranges the push may read.
+type CapturedDelta = (
+    PathBuf,
+    Vec<(u64, u64)>,
+    Vec<(u64, u64)>,
+    Option<Vec<(u64, u64)>>,
+);
 
 struct PushInflight {
     handle: std::thread::JoinHandle<PushOutput>,
-    /// the snapshot (a qcow2 copy) the push reads; freed after it is joined.
+    /// Reflink, sparse copy or full copy. Cleanup after the push joins is best effort.
     snap: PathBuf,
     completed_stage: Option<CompletedStage>,
 }
@@ -1012,6 +1017,26 @@ fn content_diff(prev: &Path, cur: &Path, within: &[(u64, u64)]) -> Result<Vec<(u
         }
     }
     Ok(out)
+}
+
+/// Return the ranges the diff push reads, or `None` for a full snapshot.
+/// `--debug` flattens the snapshot, and a parentless push re-chunks the whole chain.
+///
+/// Fall back to a full snapshot on invalid placement so the push handles it as before.
+/// An unparseable placement fails the push and leaves the step uncached. The push
+/// reuses an untouched chunk even if its range overflows.
+fn snapshot_reads(
+    debug: bool,
+    parent_layers: &[oci_client::manifest::OciDescriptor],
+    delta: &[(u64, u64)],
+    holes: &[(u64, u64)],
+) -> Option<Vec<(u64, u64)>> {
+    if debug {
+        return None;
+    }
+    crate::registry::diff_push_reads(parent_layers, delta, holes)
+        .ok()
+        .flatten()
 }
 
 /// Whether `[off, off+len)` intersects any of `ranges` (used to test a differing extent
@@ -2958,26 +2983,24 @@ impl Executor for MicroVm {
 
         // Live guest with block-level dirty tracking: freeze the fs, drain the clusters the block
         // device recorded this interval (folding in any carried across mid-stage reboots), and
-        // push exactly those on a background thread — the per-interval delta, no whole-stage
-        // re-chunk, and the guest is only frozen for the (delta-sized) copy. The delta is
-        // guarded by the allocation map: every cluster newly allocated this interval must be in
-        // the dirty set (a write can't reach the disk without allocating its cluster), else it
-        // is a dropped write and the build aborts — FATAL, so a lossy set can never cache a
-        // stale delta.
+        // check newly allocated clusters against the dirty set. Abort on a gap to avoid
+        // caching stale data. Push the interval's changes in the background.
         //
-        // Join before trim so any remaining upload time stays outside the freeze.
-        // Cleanup is best-effort, so a stage normally holds only one checkpoint snapshot.
+        // Join the previous push before trim so the stage normally keeps only one snapshot.
+        // Resolve the parent now to determine which ranges to copy. Waiting for either push
+        // (this stage or its `FROM <stage>` parent) or the registry would prolong the freeze.
         self.harvest_prev_push(&fs.label);
+        let total_size = crate::qcow2::virtual_size(self.session.as_ref().unwrap().image())?;
+        let (parent_layers, parent_total) = self.parent_for_push(&rg, total_size);
 
         // Discard blocks freed since the last checkpoint *before* quiescing (a frozen fs
         // rejects the discard), so the allocation map below lists only live data — a file
         // created and deleted within this interval never enters the delta.
         block_on(self.session.as_ref().unwrap().trim());
         let frozen = block_on(self.session.as_ref().unwrap().freeze());
-        // Drain + gap-check + copy while frozen; defer any error past the thaw so the guest is
-        // never left frozen on a failure.
+        // Drain, check for gaps and take the snapshot while frozen. Thaw even on error.
         let prepared = (|| -> Result<CapturedDelta> {
-            let (image, written, discarded, cumulative, total_size) = {
+            let (image, written, discarded, cumulative) = {
                 let session = self.session.as_ref().unwrap();
                 let (written, discarded) = session.drain_dirty()?;
                 let image = session.image().to_path_buf();
@@ -2985,7 +3008,7 @@ impl Executor for MicroVm {
                 // The overlay's allocated clusters — ground truth for what the guest wrote,
                 // since a write cannot reach the disk without allocating its cluster.
                 let cumulative = q.data_extents()?;
-                (image, written, discarded, cumulative, q.virtual_size())
+                (image, written, discarded, cumulative)
             };
             // Fold in anything drained across mid-stage reboots since the last checkpoint
             // (last-operation-wins), then reset the carry — so the set is per-checkpoint, not
@@ -3020,38 +3043,54 @@ impl Executor for MicroVm {
             let delta = intersect_ranges(&written, &cumulative);
             let holes = subtract_ranges(&discarded, &delta);
             self.stage_prev_extents.insert(fs.label.clone(), cumulative);
-            // A stable, standalone copy the background push reads after the guest resumes.
+            // Keep the push's view stable after thaw. Try a reflink first, then a sparse
+            // copy covering regenerated parent chunks and new writes. Copy the full overlay
+            // if `snapshot_reads` returns `None` or the layout rules out a sparse copy.
+            let reads = snapshot_reads(self.debug, &parent_layers, &delta, &holes);
             self.push_seq += 1;
             let snap = self.image_path(&format!("{}.{}.cap.qcow2", fs.label, self.push_seq));
-            std::fs::copy(&image, &snap)
-                .with_context(|| format!("copying {} -> {}", image.display(), snap.display()))?;
+            let copy = crate::qcow2::snapshot(&image, &snap, reads.as_deref())?;
+            let readable = reads.filter(|_| copy == crate::qcow2::SnapshotCopy::Sparse);
             self.verify_snapshot(&snap, &format!("snapshot of {key} (before upload)"))?;
-            Ok((snap, delta, holes, total_size))
+            Ok((snap, delta, holes, readable))
         })();
         block_on(self.session.as_ref().unwrap().thaw(frozen));
-        let (snap, delta, holes, total_size) = prepared?;
+        let (snap, delta, holes, readable) = prepared?;
 
         // This push can overlap the next RUN. Joining each push before starting the next
         // keeps the stage's parent layers in order. Stages can push concurrently because
         // the content-addressed store publishes temporary files by atomic rename.
         // A `FROM <stage>` fork calls `join_pending` before fetching the parent's chunks.
-        let (parent_layers, parent_total) = self.parent_for_push(&rg, total_size);
         let snap_push = snap.clone();
         let key_s = key.to_string();
         let timings = Arc::clone(&self.timings);
         let handle = std::thread::spawn(move || -> PushOutput {
             let t = std::time::Instant::now();
-            let (layers, total, digest) = crate::registry::push_ext4_diff(
-                &rg,
-                CACHE_REPO,
-                &key_s,
-                &snap_push,
-                &boot_kind,
-                parent_total,
-                &delta,
-                &holes,
-                &parent_layers,
-            )?;
+            let (layers, total, digest) = match &readable {
+                Some(readable) => crate::registry::push_ext4_diff_partial(
+                    &rg,
+                    CACHE_REPO,
+                    &key_s,
+                    &snap_push,
+                    &boot_kind,
+                    parent_total,
+                    &delta,
+                    &holes,
+                    &parent_layers,
+                    readable,
+                )?,
+                None => crate::registry::push_ext4_diff(
+                    &rg,
+                    CACHE_REPO,
+                    &key_s,
+                    &snap_push,
+                    &boot_kind,
+                    parent_total,
+                    &delta,
+                    &holes,
+                    &parent_layers,
+                )?,
+            };
             timings.probe("cache.push", t.elapsed());
             Ok(((layers, total), digest))
         });
@@ -4427,6 +4466,45 @@ mod tests {
             0
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Invalid placement requests a full snapshot without aborting the build, just as
+    /// `--debug` and a missing parent do.
+    #[test]
+    fn snapshot_reads_falls_back_to_a_whole_snapshot() {
+        use oci_client::manifest::OciDescriptor;
+        let chunk = |offset: &str, length: &str| OciDescriptor {
+            digest: "sha256:00".into(),
+            annotations: Some(
+                [
+                    (
+                        "vnd.wallix.microvm.chunk.offset".to_string(),
+                        offset.to_string(),
+                    ),
+                    (
+                        "vnd.wallix.microvm.chunk.length".to_string(),
+                        length.to_string(),
+                    ),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let delta = [(4096, 4096)];
+        let good = [chunk("0", "65536"), chunk("65536", "65536")];
+        assert_eq!(
+            snapshot_reads(false, &good, &delta, &[]),
+            Some(vec![(0, 65536)])
+        );
+        assert_eq!(snapshot_reads(true, &good, &delta, &[]), None);
+        assert_eq!(snapshot_reads(false, &[], &delta, &[]), None);
+        for bad in [
+            chunk("x", "65536"),
+            chunk(&u64::MAX.to_string(), "2"),
+            OciDescriptor::default(),
+        ] {
+            assert_eq!(snapshot_reads(false, &[bad], &delta, &[]), None);
+        }
     }
 
     /// The reassembly-localizer contract: `content_diff` byte-compares all of `within`, leaves

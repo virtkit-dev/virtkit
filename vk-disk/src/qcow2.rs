@@ -479,6 +479,12 @@ fn read_layer(file: &File, path: &Path) -> Result<Layer> {
     })
 }
 
+/// Read the virtual size from the qcow2 header without opening the backing chain.
+pub fn virtual_size(path: &Path) -> Result<u64> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    Ok(read_layer(&file, path)?.virtual_size)
+}
+
 /// How [`snapshot`] made its copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotCopy {
@@ -3965,5 +3971,21 @@ mod tests {
             assert_eq!(copy_sparse(&src, &snap, &keep).unwrap(), want, "{name}");
             assert_eq!(read_ranges(&snap, &keep), read_ranges(&src, &keep));
         }
+    }
+
+    /// The overlay still reports its virtual size after its backing file is removed.
+    #[test]
+    fn virtual_size_reads_the_header_without_the_backing() {
+        let dir = crate::testtmp::Scratch::dir("qcow2-virtual-size");
+        let backing = dir.join("base.raw");
+        File::create(&backing).unwrap().set_len(5 << 20).unwrap();
+        let overlay = dir.join("ovl.qcow2");
+        create_overlay(&overlay, &backing).unwrap();
+        std::fs::remove_file(&backing).unwrap();
+        assert!(
+            Qcow2::open(&overlay).is_err(),
+            "a full open needs the backing"
+        );
+        assert_eq!(virtual_size(&overlay).unwrap(), 5 << 20);
     }
 }

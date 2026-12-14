@@ -9,6 +9,10 @@ All notable changes to virtkit will be documented in this file.
 - **Disk image operations now stop on errors while locating data in raw images.**
   Previously, flattening, converting or pushing an image to a build cache or registry could
   silently replace the remaining data with zeros.
+- **Cached builds no longer fill the disk on filesystems without reflinks, such as ext4.**
+  Each cached step copied the stage's whole, growing disk image, which could fill the host
+  disk during a long stage. A step with a cached parent now copies only the disk image
+  metadata and the data it needs to upload.
 
 ## [0.133.1] - 2026-12-14
 
