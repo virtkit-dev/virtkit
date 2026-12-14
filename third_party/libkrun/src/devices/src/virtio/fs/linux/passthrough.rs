@@ -381,7 +381,57 @@ pub(crate) mod statx_compat {
     }
 }
 
+/// Set once `statx(2)` has failed as unsupported: later inodes are inspected without trying
+/// it again.
+static NO_STATX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `with_statx`, a `statx(2)` call, or `fallback` where the kernel has no `statx` (before
+/// Linux 4.11) or a filter denies it.
+pub(crate) fn statx_or<T>(
+    with_statx: impl FnOnce() -> io::Result<T>,
+    fallback: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    use std::sync::atomic::Ordering;
+    if !NO_STATX.load(Ordering::Relaxed) {
+        match with_statx() {
+            // `statx` itself never fails with EPERM: that is a seccomp filter.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                NO_STATX.store(true, Ordering::Relaxed);
+            }
+            done => return done,
+        }
+    }
+    fallback()
+}
+
+/// The stat and mount ID of `f`, by `statx(2)`, or by `fstat(2)` and `/proc/self/fdinfo`
+/// where there is no `statx`.
 fn statx(f: &File) -> io::Result<(libc::stat64, u64)> {
+    statx_or(|| statx_raw(f), || fstat_mnt_id(f))
+}
+
+/// [`statx`] by `fstat(2)` and `/proc/self/fdinfo`.
+fn fstat_mnt_id(f: &File) -> io::Result<(libc::stat64, u64)> {
+    let mut st = MaybeUninit::<libc::stat64>::zeroed();
+    // Safe because the kernel will only write data in `st` and we check the return value.
+    if unsafe { libc::fstat64(f.as_raw_fd(), st.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Safe because the kernel guarantees that the struct is now fully initialized.
+    let st = unsafe { st.assume_init() };
+    Ok((st, fdinfo_mnt_id(f)?))
+}
+
+/// The mount ID `/proc/self/fdinfo` gives for `f` (Linux 3.15 and later).
+fn fdinfo_mnt_id(f: &File) -> io::Result<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|id| id.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("no mnt_id in /proc/self/fdinfo"))
+}
+
+fn statx_raw(f: &File) -> io::Result<(libc::stat64, u64)> {
     let mut stx = MaybeUninit::<statx_compat::Statx>::zeroed();
 
     // Safe because this is a constant value and a valid C string.
@@ -2598,6 +2648,42 @@ impl FileSystem for PassthroughFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fstat_and_fdinfo_read_what_statx_reads() {
+        for path in ["/", "/proc", "/dev/null"] {
+            let f = File::open(path).unwrap();
+            let (st, st_mnt) = fstat_mnt_id(&f).unwrap();
+            // Nothing to compare against without statx.
+            let (sx, sx_mnt) = match statx_raw(&f) {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => continue,
+                sx => sx.unwrap(),
+            };
+            // Before Linux 5.8 statx leaves the mount ID unreported, at zero.
+            if sx_mnt != 0 {
+                assert_eq!(sx_mnt, st_mnt, "{path}");
+            }
+            assert_eq!(
+                (
+                    sx.st_dev,
+                    sx.st_ino,
+                    sx.st_mode,
+                    sx.st_nlink,
+                    sx.st_uid,
+                    sx.st_rdev
+                ),
+                (
+                    st.st_dev,
+                    st.st_ino,
+                    st.st_mode,
+                    st.st_nlink,
+                    st.st_uid,
+                    st.st_rdev
+                ),
+                "{path}"
+            );
+        }
+    }
 
     // A non-zero uid the server can be made to run as, plus a guest
     // uid distinct from it and from root. Both must be mappable when

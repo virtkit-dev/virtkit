@@ -21,6 +21,9 @@ All notable changes to virtkit will be documented in this file.
   `vk gc` counted each path as a separate filesystem and host checkouts failed.
   Outside tmpfs, idle cleanup keeps checkouts without a creation time because a
   replacement directory can inherit the same inode.
+- **Directory and single-file volumes work on Linux kernels before 4.11.** Previously,
+  every guest access to a directory mounted with `--volume` failed with "Connection refused".
+  Single-file mounts also failed.
 
 ## [0.133.0] - 2026-12-14
 

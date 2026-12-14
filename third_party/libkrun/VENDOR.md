@@ -43,6 +43,14 @@ builds this tree (vk-driver links it). `struct statx` is fixed by the kernel UAP
 module mirrors it and calls `SYS_statx`; behaviour, including the returned `stx_mnt_id`, is
 unchanged; a const assertion pins the struct at the UAPI's 256 bytes.
 
+`src/devices/src/virtio/fs/{linux/passthrough.rs,single_file.rs}` — `statx` falls back to
+`fstat64` and the `mnt_id` line of `/proc/self/fdinfo/<fd>` once `statx` fails with `ENOSYS`
+(before Linux 4.11) or `EPERM` (a seccomp filter), remembered for the process (`statx_or`).
+`SingleFileFs::stat_at` falls back the same way, to `fstatat`. Without it the root inode cannot
+be looked up and every request on a virtio-fs volume, a single-file one included, fails on
+those hosts. Covered by `fstat_and_fdinfo_read_what_statx_reads` and
+`single_file::tests::fstatat_reads_what_statx_reads`.
+
 `src/devices/src/virtio/descriptor_utils.rs` — clamp the final descriptor in
 `DescriptorChainConsumer::consume`, forward-ported from the 1.19 tree. Its contract is that
 the slices handed to the callback total `<= count`, but it pushed the last descriptor whole,

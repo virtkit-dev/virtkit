@@ -137,11 +137,22 @@ impl SingleFileFs {
 
     /// `stat` a host path via `statx` (not `std::fs::metadata`, which on musl uses the legacy
     /// `stat` syscall the virtio-fs seccomp allowlist deliberately omits — PassthroughFs uses
-    /// `statx` too), reporting it under `ino` so the fuse node id is stable; filled field-by-field
-    /// because `bindings::stat64` is a target-specific alias (`libc::stat` on musl).
+    /// `statx` too), or `fstatat` where the kernel has no `statx` (before Linux 4.11) or a
+    /// filter denies it, as PassthroughFs falls back; reported under `ino` so the fuse node id
+    /// is stable.
     fn stat_at(path: &Path, ino: Inode) -> io::Result<bindings::stat64> {
-        use super::passthrough::statx_compat;
         let c = Self::cpath_of(path)?;
+        let mut st = super::passthrough::statx_or(|| Self::statx_at(&c), || Self::fstatat(&c))?;
+        st.st_ino = ino;
+        st.st_nlink = 1;
+        st.st_blksize = 4096;
+        Ok(st)
+    }
+
+    /// [`Self::stat_at`] by `statx`, filled field-by-field because `bindings::stat64` is a
+    /// target-specific alias (`libc::stat` on musl).
+    fn statx_at(c: &CStr) -> io::Result<bindings::stat64> {
+        use super::passthrough::statx_compat;
         let mut sx: statx_compat::Statx = unsafe { mem::zeroed() };
         // SAFETY: `c` is a valid C string; the kernel writes only into `sx`.
         let rc = unsafe {
@@ -157,13 +168,10 @@ impl SingleFileFs {
             return Err(io::Error::last_os_error());
         }
         let mut st: bindings::stat64 = unsafe { mem::zeroed() };
-        st.st_ino = ino;
         st.st_mode = sx.stx_mode as _;
-        st.st_nlink = 1;
         st.st_uid = sx.stx_uid;
         st.st_gid = sx.stx_gid;
         st.st_size = sx.stx_size as _;
-        st.st_blksize = 4096;
         st.st_blocks = sx.stx_blocks as _;
         st.st_atime = sx.stx_atime.tv_sec as _;
         st.st_atime_nsec = sx.stx_atime.tv_nsec as _;
@@ -171,6 +179,28 @@ impl SingleFileFs {
         st.st_mtime_nsec = sx.stx_mtime.tv_nsec as _;
         st.st_ctime = sx.stx_ctime.tv_sec as _;
         st.st_ctime_nsec = sx.stx_ctime.tv_nsec as _;
+        Ok(st)
+    }
+
+    /// [`Self::stat_at`] by `fstatat`, keeping the fields [`Self::statx_at`] fills.
+    fn fstatat(c: &CStr) -> io::Result<bindings::stat64> {
+        let mut full: bindings::stat64 = unsafe { mem::zeroed() };
+        // SAFETY: `c` is a valid C string; the kernel writes only into `full`.
+        if unsafe { bindings::fstatat64(libc::AT_FDCWD, c.as_ptr(), &mut full, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut st: bindings::stat64 = unsafe { mem::zeroed() };
+        st.st_mode = full.st_mode;
+        st.st_uid = full.st_uid;
+        st.st_gid = full.st_gid;
+        st.st_size = full.st_size;
+        st.st_blocks = full.st_blocks;
+        st.st_atime = full.st_atime;
+        st.st_atime_nsec = full.st_atime_nsec;
+        st.st_mtime = full.st_mtime;
+        st.st_mtime_nsec = full.st_mtime_nsec;
+        st.st_ctime = full.st_ctime;
+        st.st_ctime_nsec = full.st_ctime_nsec;
         Ok(st)
     }
 
@@ -782,6 +812,34 @@ mod tests {
     fn ctx() -> Context {
         // Context is uid/gid/pid; zeroed is fine for these host-side calls.
         unsafe { mem::zeroed() }
+    }
+
+    #[test]
+    fn fstatat_reads_what_statx_reads() {
+        let p = tmp_with(b"twelve bytes");
+        let c = SingleFileFs::cpath_of(&p).unwrap();
+        let st = SingleFileFs::fstatat(&c).unwrap();
+        assert_eq!(st.st_size, 12);
+        assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFREG);
+        let fields = |s: &bindings::stat64| {
+            (
+                s.st_mode,
+                s.st_uid,
+                s.st_gid,
+                s.st_size,
+                s.st_blocks,
+                s.st_mtime,
+                s.st_mtime_nsec,
+                s.st_ctime,
+                s.st_ctime_nsec,
+            )
+        };
+        // Nothing to compare against without statx.
+        match SingleFileFs::statx_at(&c) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {}
+            sx => assert_eq!(fields(&sx.unwrap()), fields(&st)),
+        }
+        std::fs::remove_dir_all(p.parent().unwrap()).ok();
     }
 
     fn cs(s: &str) -> CString {
