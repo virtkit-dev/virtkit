@@ -1328,23 +1328,17 @@ async fn push_disk_diff_async(
     let mut layers: Vec<OciDescriptor> = Vec::with_capacity(parent_layers.len());
     let (mut uploaded, mut reused, mut regened, mut added) = (0usize, 0usize, 0usize, 0usize);
     let mut covered: Vec<(u64, u64)> = Vec::with_capacity(parent_layers.len());
+    let touched = touched_ranges(dirty, holes);
     for layer in parent_layers {
         let (offset, length) = chunk_placement(layer)?;
         covered.push((offset, length));
-        // overlap test against a cluster-range set (half-open intervals).
-        let overlaps = |ranges: &[(u64, u64)]| {
-            ranges
-                .iter()
-                .any(|&(ds, dl)| offset < ds + dl && ds < offset + length)
-        };
-        let is_dirty = overlaps(dirty);
-        let is_hole = overlaps(holes);
+        let regenerate = chunk_regenerates(offset, length, &touched);
         // `force` regenerates even an untouched chunk. This reuse is the diff push's
         // dominant dedup and takes no probe at all — the parent's digest goes straight into
         // the manifest — so it is the one a `gc` between the parent push and this one leaves
         // dangling, and skipping it is the whole point of the retry. The bytes are still
         // reachable: `q.read_at` below resolves an untouched chunk through the backing chain.
-        if !force && !is_dirty && !is_hole {
+        if !force && !regenerate {
             layers.push(layer.clone());
             reused += 1;
             continue;
@@ -1696,6 +1690,34 @@ fn file_data_extents(path: &Path, total_size: u64) -> Result<Vec<(u64, u64)>> {
         pos = end;
     }
     Ok(extents)
+}
+
+/// Sort written and freed ranges by `(start, len)` and merge overlaps for [`chunk_regenerates`].
+/// Keep adjacent ranges separate so an empty chunk at their boundary still matches neither.
+fn touched_ranges(dirty: &[(u64, u64)], holes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut all = [dirty, holes].concat();
+    all.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+    for (s, l) in all {
+        let end = s.saturating_add(l);
+        match out.last_mut() {
+            Some(last) if s < last.0 + last.1 => last.1 = (last.0 + last.1).max(end) - last.0,
+            _ => out.push((s, end - s)),
+        }
+    }
+    out
+}
+
+/// Does the parent chunk overlap a written or freed range?
+///
+/// [`touched_ranges`] returns disjoint half-open ranges sorted by start,
+/// so their ends never decrease. Only the first range ending after `offset` needs checking.
+/// An empty chunk matches only if its offset lies strictly inside a range. Likewise, an
+/// empty range must lie strictly inside the chunk `[offset, offset + length)`.
+fn chunk_regenerates(offset: u64, length: u64, touched: &[(u64, u64)]) -> bool {
+    let end = offset.saturating_add(length);
+    let i = touched.partition_point(|&(s, l)| s + l <= offset);
+    touched.get(i).is_some_and(|&(s, _)| s < end)
 }
 
 /// `a − b` over half-open `(start, len)` interval lists (inputs sorted, disjoint).
@@ -4503,17 +4525,11 @@ mod local {
         let mut q = crate::qcow2::Qcow2::open(disk)?;
         let mut layers: Vec<OciDescriptor> = Vec::with_capacity(parent_layers.len());
         let mut covered: Vec<(u64, u64)> = Vec::with_capacity(parent_layers.len());
+        let touched = touched_ranges(dirty, holes);
         for layer in parent_layers {
             let (offset, length) = chunk_placement(layer)?;
             covered.push((offset, length));
-            let overlaps = |ranges: &[(u64, u64)]| {
-                ranges
-                    .iter()
-                    .any(|&(ds, dl)| offset < ds + dl && ds < offset + length)
-            };
-            let is_dirty = overlaps(dirty);
-            let is_hole = overlaps(holes);
-            if !is_dirty && !is_hole {
+            if !chunk_regenerates(offset, length, &touched) {
                 layers.push(layer.clone());
                 continue;
             }
@@ -8713,6 +8729,83 @@ mod tests {
             std::fs::read(&base).unwrap(),
             "an untouched overlay's child must equal the base"
         );
+    }
+
+    /// Compare the overlap lookup with a linear scan. Include empty chunks and empty
+    /// ranges even though the qcow2 walk never emits empty ranges.
+    #[test]
+    fn chunk_regenerates_when_it_overlaps_a_touched_range() {
+        fn brute(offset: u64, length: u64, dirty: &[(u64, u64)], holes: &[(u64, u64)]) -> bool {
+            dirty
+                .iter()
+                .chain(holes)
+                .any(|&(s, l)| offset < s + l && s < offset + length)
+        }
+        // Merge overlaps and absorb the empty range at 12. Keep the boundary at 35
+        // and the empty range at the end (40).
+        assert_eq!(
+            touched_ranges(&[(10, 5), (12, 0), (30, 5)], &[(14, 6), (35, 5), (40, 0)]),
+            vec![(10, 10), (30, 5), (35, 5), (40, 0)]
+        );
+        assert!(!chunk_regenerates(0, 100, &touched_ranges(&[], &[])));
+        // Overflowing chunk and range ends saturate at `u64::MAX`.
+        let top = touched_ranges(&[(u64::MAX - 4, 10)], &[]);
+        assert_eq!(top, vec![(u64::MAX - 4, 4)]);
+        assert!(chunk_regenerates(u64::MAX - 2, 10, &top));
+        assert!(!chunk_regenerates(0, u64::MAX - 4, &top));
+        let dirty = [(10, 5), (40, 0)];
+        let holes = [(15, 5), (100, 10)];
+        let touched = touched_ranges(&dirty, &holes);
+        for (offset, length, want) in [
+            (0, 10, false),
+            (0, 11, true),
+            (19, 1, true),
+            (20, 20, false),
+            (20, 21, true), // strictly contains the empty range at 40
+            (40, 5, false), // an empty range at a chunk's start
+            (15, 0, false), // an empty chunk where two ranges touch
+            (12, 0, true),  // an empty chunk inside a range
+            (105, 0, true),
+            (110, 100, false),
+        ] {
+            assert_eq!(
+                chunk_regenerates(offset, length, &touched),
+                want,
+                "{offset}+{length}"
+            );
+            assert_eq!(
+                brute(offset, length, &dirty, &holes),
+                want,
+                "{offset}+{length}"
+            );
+        }
+
+        // Check small random range sets and chunks, including empty ones, against the scan.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        for _ in 0..2000 {
+            let ranges = |next: &mut dyn FnMut(u64) -> u64| {
+                (0..next(5))
+                    .map(|_| (next(40), next(8)))
+                    .collect::<Vec<_>>()
+            };
+            let dirty = ranges(&mut next);
+            let holes = ranges(&mut next);
+            let touched = touched_ranges(&dirty, &holes);
+            for _ in 0..20 {
+                let (offset, length) = (next(48), next(10));
+                assert_eq!(
+                    chunk_regenerates(offset, length, &touched),
+                    brute(offset, length, &dirty, &holes),
+                    "{offset}+{length} over {dirty:?} {holes:?}"
+                );
+            }
+        }
     }
 
     /// Regression test for the tag-clobber bug `MicroVm::parent_for_push` used to be
