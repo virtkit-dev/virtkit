@@ -26,6 +26,10 @@ All notable changes to virtkit will be documented in this file.
   `vk gc` counted each path as a separate filesystem and host checkouts failed.
   Outside tmpfs, idle cleanup keeps checkouts without a creation time because a
   replacement directory can inherit the same inode.
+- **Host checkout cleanup no longer reaches into mounts inside a checkout.** Previously,
+  when idle cleanup could not walk a checkout, or when an untrusted checkout was re-cloned,
+  it was removed by path, which could empty a bind mount inside it. Such a checkout is now
+  kept and reported, and a re-clone that cannot remove it fails.
 - **Directory and single-file volumes work on Linux kernels before 4.11.** Previously,
   every guest access to a directory mounted with `--volume` failed with "Connection refused".
   Single-file mounts also failed.

@@ -338,13 +338,9 @@ fn open_tree(dest: &Path) -> std::io::Result<Option<OpenTree>> {
     let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
         return Err(std::io::ErrorKind::InvalidInput.into());
     };
-    let io = |e: anyhow::Error| match e.root_cause().downcast_ref::<std::io::Error>() {
-        Some(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Some(e) => Some(e.raw_os_error().map_or_else(
-            || std::io::Error::other(e.to_string()),
-            std::io::Error::from_raw_os_error,
-        )),
-        None => Some(std::io::Error::other(e.to_string())),
+    let io = |e: anyhow::Error| {
+        let e = io_error(&e);
+        (e.kind() != std::io::ErrorKind::NotFound).then_some(e)
     };
     let parent = match vk_fs::open_dir(parent) {
         Ok(parent) => parent,
@@ -353,6 +349,17 @@ fn open_tree(dest: &Path) -> std::io::Result<Option<OpenTree>> {
     match vk_fs::open_dir_in(parent.as_fd(), name) {
         Ok(dir) => Ok(Some(OpenTree { parent, dir })),
         Err(e) => io(e).map_or(Ok(None), Err),
+    }
+}
+
+/// The OS error at the root of `e`, keeping its errno, or `e` as an error of no kind.
+fn io_error(e: &anyhow::Error) -> std::io::Error {
+    match e.root_cause().downcast_ref::<std::io::Error>() {
+        Some(io) => io.raw_os_error().map_or_else(
+            || std::io::Error::new(io.kind(), format!("{e:#}")),
+            std::io::Error::from_raw_os_error,
+        ),
+        None => std::io::Error::other(format!("{e:#}")),
     }
 }
 
@@ -464,7 +471,16 @@ fn sweep(root: &Path, idle: Duration, how: Sweep) -> Reclaimed {
                     done.left.push(what);
                     (false, 0)
                 }
-                Err(e) => (e.kind() == std::io::ErrorKind::NotFound, 0),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, 0),
+                // Kept, and still a candidate: never removed by a walk that could enter a mount.
+                Err(e) => {
+                    let what = format!("{}: left in place: {e}", dest.display());
+                    if how == Sweep::Evict {
+                        eprintln!("virtkit: evicting idle host checkout {what}");
+                    }
+                    done.left.push(what);
+                    (false, 0)
+                }
             };
             // Retire the markers with the tree they date, so a slot's metadata does not
             // accumulate one file per project the runner has ever built — but only once the tree
@@ -497,44 +513,28 @@ enum Removal {
     Left(String),
 }
 
-/// Count freed bytes with [`vk_fs::remove_tree_in`] on the open checkout. The walk
-/// skips mounts and other filesystems and reports what it leaves. If it fails (for
-/// example, on an unreadable tree left by a guest), recheck the device and inode
-/// before calling [`remove_tree`] by path. That fallback can cross mounts.
+/// Remove the checkout `tree`, open as `dest`, through its descriptors with
+/// [`vk_fs::remove_tree_in`], counting what it frees. That walk enters no mount nor another
+/// filesystem, removes no other user's entry, and removes the tree only while `dest` still
+/// names it; what it leaves is [`Removal::Left`]. A walk that fails, on a directory a guest
+/// made unreadable (`chmod 000`) say, is retried once after [`open_up_dirs`]; a second failure
+/// is the error and the tree stays. Nothing is removed by path, which would enter mounts.
 fn remove_tree_counted(dest: &Path, tree: &OpenTree) -> std::io::Result<Removal> {
-    let counted = (|| -> Result<vk_fs::RemoveTree> {
-        let Some(name) = dest.file_name() else {
-            anyhow::bail!("{} names no entry", dest.display());
-        };
-        vk_fs::remove_tree_in(tree.parent.as_fd(), name, tree.dir.as_fd())
-    })();
-    match counted {
-        Ok(done) if done.skipped.is_empty() => Ok(Removal::Done(done.bytes)),
-        Ok(done) => {
-            let kept: Vec<_> = done
-                .skipped
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect();
-            Ok(Removal::Left(kept.join(", ")))
+    let Some(name) = dest.file_name() else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let walk = || vk_fs::remove_tree_in(tree.parent.as_fd(), name, tree.dir.as_fd());
+    let done = match walk() {
+        Ok(done) => done,
+        Err(_) => {
+            open_up_dirs(tree.dir.as_fd());
+            walk().map_err(|e| io_error(&e))?
         }
-        Err(_) => match std::fs::symlink_metadata(dest) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Removal::Done(0)),
-            Ok(now) => {
-                use std::os::unix::fs::MetadataExt;
-                let held = statx_fd(tree.dir.as_fd(), STATX_INO)?;
-                let dev = libc::makedev(held.stx_dev_major, held.stx_dev_minor);
-                if (now.dev(), now.ino()) != (dev, held.stx_ino) {
-                    return Err(std::io::Error::other(format!(
-                        "{} is no longer the tree identified",
-                        dest.display()
-                    )));
-                }
-                remove_tree(dest).map(|()| Removal::Done(0))
-            }
-            Err(e) => Err(e),
-        },
+    };
+    if done.skipped.is_empty() {
+        return Ok(Removal::Done(done.bytes));
     }
+    Ok(Removal::Left(done.kept(Path::new("")).join(", ")))
 }
 
 /// Remove the deleted tree's usage, identity and guest-writable markers, keeping the lock a
@@ -665,35 +665,32 @@ pub fn discard_if_untrusted(dest: &Path, url: &str, git: &Git) -> Result<()> {
         "virtkit: re-cloning host checkout {}: {reason}",
         dest.display()
     );
-    match remove_tree(dest) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("removing {}", dest.display())),
+    let tree = open_tree(dest).with_context(|| format!("opening {}", dest.display()))?;
+    match tree.map(|tree| remove_tree_counted(dest, &tree)) {
+        None | Some(Ok(Removal::Done(_))) => {}
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Some(Ok(Removal::Left(what))) => {
+            bail!("removing {}: left in place: {what}", dest.display())
+        }
+        Some(Err(e)) => return Err(e).with_context(|| format!("removing {}", dest.display())),
     }
     retire(&s);
     Ok(())
 }
 
-/// `remove_dir_all`, retried once after giving the owner full access to every directory in the
-/// tree: a guest that had it read-write can leave a directory its user cannot list or unlink
-/// from (`chmod 000`), which would otherwise fail every later job on the slot.
-fn remove_tree(dest: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(dest) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            open_up_dirs(dest);
-            std::fs::remove_dir_all(dest)
-        }
-        r => r,
-    }
-}
-
-/// Add `u+rwx` to `root` and every directory below it. Each directory is reached by an
-/// `O_NOFOLLOW` descriptor opened relative to its parent's, and changed and listed through that
-/// descriptor, so a guest that swaps a directory for a symlink mid-walk sends it nowhere else.
-/// Iterative, since the guest chose the depth; a directory is opened only when popped, and its
-/// parent's descriptor lives only while children of it wait on the stack.
-fn open_up_dirs(root: &Path) {
-    let Ok(root) = vk_fs::open_dir_nofollow(root) else {
+/// Add `u+rwx` to the directory open as `root` and every directory below it on its device.
+/// Each directory is reached by an `O_NOFOLLOW` descriptor opened relative to its parent's,
+/// and changed and listed through that descriptor, so a guest that swaps a directory for a
+/// symlink mid-walk sends it nowhere else. Iterative, since the guest chose the depth; a
+/// directory is opened only when popped, and its parent's descriptor lives only while children
+/// of it wait on the stack.
+fn open_up_dirs(root: BorrowedFd<'_>) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(root) = root.try_clone_to_owned() else {
+        return;
+    };
+    let Ok(dev) = std::fs::metadata(format!("/proc/self/fd/{}", root.as_raw_fd())).map(|m| m.dev())
+    else {
         return;
     };
     let mut stack: Vec<(Rc<OwnedFd>, OsString)> = Vec::new();
@@ -701,9 +698,13 @@ fn open_up_dirs(root: &Path) {
         // An `O_PATH` descriptor cannot be `fchmod`ed or listed itself; its `/proc` link names
         // the very inode it holds, never a path to re-resolve.
         let at = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        // Nothing on another filesystem: a mount there is not the tree's to change.
         let Ok(md) = std::fs::metadata(&at) else {
             return;
         };
+        if md.dev() != dev {
+            return;
+        }
         let mode = md.permissions().mode() & 0o7777;
         if mode & 0o700 != 0o700 {
             let _ = std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode | 0o700));
@@ -1186,6 +1187,37 @@ mod tests {
         discard_if_untrusted(&dest, "https://h/p.git", &Git::default()).unwrap();
         assert!(!dest.exists());
         assert!(!sidecars(&dest).unwrap().guest_rw.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A tree the descriptor walk cannot remove, here one nested past its depth limit, is
+    /// kept and reported rather than removed by path, which would enter any mount inside it.
+    #[test]
+    fn a_tree_the_walk_cannot_remove_is_kept_and_reported() {
+        let root = root("too-deep");
+        let dest = root.join("0").join("project");
+        let mut deep = dest.clone();
+        for _ in 0..520 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        drop(acquire_use_lock(&dest).unwrap());
+        claim(&dest).unwrap();
+        if !sweepable(&dest) {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let done = collect_idle(&root, Duration::ZERO, false);
+        assert_eq!(done.trees, 0);
+        assert!(deep.exists(), "removed by path");
+        assert!(
+            done.left
+                .iter()
+                .any(|l| l.starts_with(&*dest.to_string_lossy())),
+            "{:?}",
+            done.left
+        );
+        assert_eq!(checkouts(&root).len(), 1, "still a candidate");
         let _ = std::fs::remove_dir_all(&root);
     }
 
