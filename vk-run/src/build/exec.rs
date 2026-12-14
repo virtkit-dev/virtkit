@@ -2965,6 +2965,10 @@ impl Executor for MicroVm {
         // is a dropped write and the build aborts — FATAL, so a lossy set can never cache a
         // stale delta.
         //
+        // Join before trim so any remaining upload time stays outside the freeze.
+        // Cleanup is best-effort, so a stage normally holds only one checkpoint snapshot.
+        self.harvest_prev_push(&fs.label);
+
         // Discard blocks freed since the last checkpoint *before* quiescing (a frozen fs
         // rejects the discard), so the allocation map below lists only live data — a file
         // created and deleted within this interval never enters the delta.
@@ -3027,12 +3031,10 @@ impl Executor for MicroVm {
         block_on(self.session.as_ref().unwrap().thaw(frozen));
         let (snap, delta, holes, total_size) = prepared?;
 
-        // The background push overlaps the next instruction's RUN. Each stage joins its push
-        // before spawning the next, keeping its parent-layer chain ordered. Concurrent stages
-        // can push safely: the store is content-addressed and writes atomically (temp + rename).
-        // A dependent `FROM <stage>` fork joins the stage's push (join_pending) before fetching
-        // its chunks.
-        self.harvest_prev_push(&fs.label);
+        // This push can overlap the next RUN. Joining each push before starting the next
+        // keeps the stage's parent layers in order. Stages can push concurrently because
+        // the content-addressed store publishes temporary files by atomic rename.
+        // A `FROM <stage>` fork calls `join_pending` before fetching the parent's chunks.
         let (parent_layers, parent_total) = self.parent_for_push(&rg, total_size);
         let snap_push = snap.clone();
         let key_s = key.to_string();
