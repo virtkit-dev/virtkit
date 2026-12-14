@@ -45,6 +45,12 @@ use crate::{Authenticator, ServerState, lock};
 /// The registry's listening socket, as [`vk_peer::handoff`] names it.
 pub const SOCKET: &str = "registry";
 
+/// The distribution listener's HTTPS socket, as [`vk_peer::handoff`] names it.
+pub const DIST_SOCKET: &str = "dist";
+
+/// The distribution listener's plain HTTP socket, as [`vk_peer::handoff`] names it.
+pub const DIST_HTTP_SOCKET: &str = "dist-http";
+
 /// The accounts admin socket, as [`vk_peer::handoff`] names it.
 pub const ADMIN_SOCKET: &str = "admin";
 

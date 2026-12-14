@@ -717,6 +717,12 @@ pub(crate) fn no_content() -> Response<Body> {
         .expect("building a 204")
 }
 
+/// [`http_date`] of `secs` since the epoch.
+pub(crate) fn http_date_secs(secs: u64) -> String {
+    // Clamped as `http_date` clamps, before the addition could overflow.
+    http_date(SystemTime::UNIX_EPOCH + Duration::from_secs(secs.min(253_402_300_799)))
+}
+
 /// Format an RFC 1123 HTTP date. `httpdate` panics outside 1970 to 9999, so a time outside
 /// that range is clamped into it.
 fn http_date(t: SystemTime) -> String {

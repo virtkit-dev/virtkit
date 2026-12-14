@@ -1559,9 +1559,8 @@ random bytes, and it is in the URL's path: a proxy fronting the registry writes 
 access log, which then holds credentials until they expire.
 
 The route is on the registry's own listener, behind whatever fronts it. Not served yet:
-ranges, directory listings, snapshots of a publication directory by tree digest, and a
-listener of its own for distribution, with its host names and plain HTTP where a root allows
-it.
+ranges, directory listings, snapshots of a publication directory by tree digest, and
+capability URLs on the [distribution listener](#distribution).
 
 ### Maintenance keys
 
@@ -1700,6 +1699,80 @@ what that tree held that its successor does not.
 History recorded before these counts, or before a subquota was configured, counts as empty
 until it leaves the 24-hour window: for at most a day after an upgrade or a new subquota, a
 directory's retained history is understated.
+
+### Distribution
+
+`[dist]` gives apt, wget, browsers and mirroring scripts read-only access to publication
+roots on separate sockets in the registry process. `addr` serves HTTPS with the
+`[dist]` certificate or the registry's. `http_addr` serves plain HTTP. Each listener
+has its own connection limits. Both sockets (`dist`, `dist-http`) pass to the next
+process with the registry socket, which serves no publication roots by name.
+
+```toml
+[dist]
+addr = "0.0.0.0:443"
+http_addr = "0.0.0.0:80"
+hosts = [{ name = "repositories.example", roots = ["product"] }, { name = "*", roots = ["*"] }]
+keys = "/etc/vk-registry/dist-keys"
+
+[[publish.root]]
+name = "product"
+access = "anonymous"   # or "key", the default
+http = true            # also on http_addr; anonymous roots only
+```
+
+For publication roots the listener processes GET and HEAD in order.
+
+1. Split the raw path on `/`, drop empty segments and percent-decode each name
+   separately. Paths over 32 KiB return 414. Invalid tree names, including `.`, `..`,
+   encoded slashes and control characters, return 400 without normalization.
+2. Check only the transport, normalized host (absolute-form authority or `Host`),
+   root and key. The host sees the union of its own `hosts` entry and `*`.
+   Hidden and missing roots both return 404. Plain HTTP ignores credentials and
+   serves only anonymous roots with `http = true`. HTTPS accepts anonymous reads
+   or requires a distribution key covering the root. Missing or unknown keys get
+   401 with a `Basic` challenge. A key for other roots gets 403.
+3. Under the shared store lock, read the directory record once, follow links within
+   the top directory as `/artifacts/` does, evaluate file conditions and lease the
+   chunks the response needs.
+4. Release the lock and serve the result.
+
+A full download returns `200` with an `application/octet-stream` attachment, the whole
+file's sha256 as a strong `ETag` and in `x-vk-sha256`, its mtime as `Last-Modified`,
+and `Accept-Ranges: bytes`. A single satisfiable range returns `206`, one past EOF
+`416`. A failed `If-Match` returns `412`, a matching `If-None-Match` returns `304`.
+Copies preserve mtimes, names can change twice in a second and links can move to older
+files. To avoid a false `304` or a spliced download, named files ignore `If-Modified-Since`,
+`If-Unmodified-Since` and dates in `If-Range`. A revoked file returns `410`. A
+directory without its trailing `/` is `301` to the request's own path encoded again, never
+to another host, its query kept; with it, `501` until listings are served. Answers of an
+anonymous root are `Cache-Control: no-cache`, a key root's `private, no-cache`, so a
+revocation or a removal takes effect through any cache. Icons cache for one day.
+Other responses use `no-store`.
+Every answer carries `x-content-type-options: nosniff`, none carries HSTS.
+
+Keys are 256 random bits, `vkp_` and 64 hex digits, made by `vk-registry dist-key`; the
+keys file lists the sha256 of each with a name and the roots it reads, or `*`. A key is
+presented as a bearer token or as the password of basic authentication, the user ignored. The
+file is read again every 5 seconds by a thread of its own; a file that cannot be read or
+parsed leaves no key admitted until it can, and a key set not read again for 30 seconds
+admits nothing (503), so a key removed is refused within 30 seconds at most. No other
+credential of the registry reads a root here, and a distribution key works nowhere else.
+
+What a reader costs is bounded apart from the connection caps. A read waits at most 5
+seconds, together, for one of 32 read slots and one of the store's lock waiters, and is
+503 past that; it holds both while it resolves, not while it sends. A body takes one of 256
+body slots, and one more per 16384 chunks it leases, at once or 503: a `HEAD`, `304` or
+refusal takes none. One IPv4 address or IPv6 /64 can hold at most a quarter of the
+slots, and each body's weight is capped at that share. One HTTP client therefore
+cannot exhaust the slots shared with HTTPS. Once a write blocks, the connection has
+60 seconds to transfer 64 KiB or finish flushing. Timeout releases the body, leases
+and slots. There is no overall time limit. Each
+active body holds its chunk list, one lease, one open blob and, for a compressed chunk, one
+streaming decoder of about 5.5 MiB: at the defaults, file bodies hold about 1.5 GiB at most.
+Nothing is logged per request; errors are, with a capability's handle left out. A failed
+connection (a TLS handshake that fails or times out, a malformed request, a reader cut) is
+logged once a minute at most, with the count of those not logged.
 
 ## Operational constraints and deferred work
 

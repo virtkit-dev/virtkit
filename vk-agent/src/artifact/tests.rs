@@ -39,6 +39,7 @@ fn registry(dir: &Path, quota: PipelineQuotas) -> (String, Signer) {
             ..PublishRoot::default()
         }],
         maintenance_keys: None,
+        ..ArtifactsSpec::default()
     };
     let artifacts = Arc::new(Store::open(&spec, &dir.join("store")).unwrap());
     store.bind_artifacts(artifacts).unwrap();

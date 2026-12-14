@@ -271,6 +271,8 @@ pub struct FileView {
     /// the `[artifacts]` store it names, if it has one: never inside the image store, so a
     /// unit has to grant it on its own
     pub artifacts: Option<PathBuf>,
+    /// the ports `[dist]` listens on, which a unit may have to let it bind
+    pub dist_ports: Vec<u16>,
 }
 
 /// One upstream, as declared in the config file (before its HTTP client is built).
@@ -317,6 +319,30 @@ struct FileConfig {
     flat: Vec<FileFlat>,
     artifacts: Option<FileArtifacts>,
     publish: Option<FilePublish>,
+    dist: Option<FileDist>,
+}
+
+/// `[dist]`: the listener serving the publication roots read-only.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDist {
+    addr: Option<String>,
+    http_addr: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    url: Option<String>,
+    hosts: Option<Vec<FileDistHost>>,
+    keys: Option<PathBuf>,
+    max_connections: Option<usize>,
+    max_connections_per_client: Option<usize>,
+}
+
+/// `[dist] hosts`: the roots requests naming a host see.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDistHost {
+    name: String,
+    roots: Vec<String>,
 }
 
 /// `[publish]`: the publication roots of the `[artifacts]` store.
@@ -343,6 +369,10 @@ struct FilePublishRoot {
     /// By top directory, a path below one, or `*` for each top directory none names.
     #[serde(default)]
     quota: std::collections::BTreeMap<String, FileQuota>,
+    /// `"key"` (the default) or `"anonymous"`: who reads it on the distribution listener.
+    access: Option<String>,
+    /// Whether the plain HTTP distribution listener serves it too.
+    http: Option<bool>,
 }
 
 /// A quota: a size such as `"2T"`, or `{ bytes = "2T", entries = 1000000 }`.
@@ -394,7 +424,19 @@ struct FileQuotas {
 
 impl FilePublishRoot {
     fn policies(self) -> Result<crate::artifacts::policy::PublishRoot> {
+        use crate::artifacts::policy::Access;
         let name = self.name;
+        let access = match self.access.as_deref() {
+            None | Some("key") => Access::Key,
+            Some("anonymous") => Access::Anonymous,
+            Some(other) => bail!(
+                "[[publish.root]] {name:?}: access = {other:?} is neither \"key\" nor \"anonymous\""
+            ),
+        };
+        let http = self.http.unwrap_or(false);
+        if http && access != Access::Anonymous {
+            bail!("[[publish.root]] {name:?}: plain HTTP serves anonymous roots only");
+        }
         let globs = |key: &str, list: Vec<String>| {
             list.iter()
                 .map(|g| {
@@ -417,6 +459,8 @@ impl FilePublishRoot {
                 })
                 .collect::<Result<_>>()?,
             name: name.clone(),
+            access,
+            http,
         };
         root.check()
             .with_context(|| format!("[[publish.root]] {name:?}"))?;
@@ -473,8 +517,164 @@ impl FileArtifacts {
                 },
                 None => Default::default(),
             },
+            dist: None,
         })
     }
+}
+
+impl FileDist {
+    /// `[dist]` checked against the config around it: the registry's own `addr`, its
+    /// certificate pair, and the publication roots.
+    fn spec(
+        self,
+        addr: SocketAddr,
+        tls: (&Option<PathBuf>, &Option<PathBuf>),
+        roots: &[crate::artifacts::policy::PublishRoot],
+    ) -> Result<crate::artifacts::dist::DistSpec> {
+        use crate::artifacts::dist::{self, DistSpec, HostSpec};
+        use crate::artifacts::policy::Access;
+        let dist_addr = parse_addr(self.addr).context("[dist] addr")?;
+        let http_addr = parse_addr(self.http_addr).context("[dist] http_addr")?;
+        if dist_addr.is_none() && http_addr.is_none() {
+            bail!("[dist] names no address: addr (HTTPS) or http_addr");
+        }
+        let pair = match (self.tls_cert, self.tls_key) {
+            (Some(c), Some(k)) => Some((c, k)),
+            (None, None) => match tls {
+                (Some(c), Some(k)) => Some((c.clone(), k.clone())),
+                _ => None,
+            },
+            _ => bail!("[dist] tls_cert and tls_key must be set together"),
+        };
+        let tls = match dist_addr {
+            Some(_) if pair.is_none() => bail!(
+                "[dist] addr serves HTTPS: set tls_cert and tls_key, in [dist] or at the top level"
+            ),
+            Some(_) => pair,
+            None => None,
+        };
+        let addrs: Vec<SocketAddr> = [Some(addr), dist_addr, http_addr]
+            .into_iter()
+            .flatten()
+            .collect();
+        for (i, a) in addrs.iter().enumerate() {
+            if addrs[..i].contains(a) {
+                bail!(
+                    "[dist] addr, http_addr and the registry's addr listen on the same address {a}"
+                );
+            }
+        }
+        let names: Vec<&str> = roots.iter().map(|r| r.name.as_str()).collect();
+        for reserved in ["c", "icons"] {
+            if names.contains(&reserved) {
+                bail!(
+                    "[dist] cannot serve a root named {reserved:?}: the listener answers that path itself"
+                );
+            }
+        }
+        let hosts = match self.hosts {
+            None => dist::any_host(),
+            Some(hosts) => {
+                if hosts.is_empty() {
+                    bail!("[dist] hosts is empty: no request would see a root");
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut out = Vec::new();
+                for h in hosts {
+                    if !dist::valid_host_name(&h.name) {
+                        bail!(
+                            "[dist] hosts: {:?} is not *, a lowercase DNS name or an IP address as written canonically",
+                            h.name
+                        );
+                    }
+                    if !seen.insert(h.name.clone()) {
+                        bail!("[dist] hosts: {:?} is listed twice", h.name);
+                    }
+                    if h.roots.is_empty() {
+                        bail!("[dist] hosts: {:?} sees no root", h.name);
+                    }
+                    if h.roots.len() > 1 && h.roots.iter().any(|r| r == "*") {
+                        bail!("[dist] hosts: {:?} mixes * with root names", h.name);
+                    }
+                    for r in &h.roots {
+                        if r != "*" && !names.contains(&r.as_str()) {
+                            bail!("[dist] hosts: root {r:?} is not a [[publish.root]]");
+                        }
+                    }
+                    out.push(HostSpec {
+                        name: h.name,
+                        roots: h.roots,
+                    });
+                }
+                out
+            }
+        };
+        let url = match self.url {
+            None => None,
+            Some(_) if dist_addr.is_none() => {
+                bail!("[dist] url names the HTTPS listener: set addr")
+            }
+            Some(u) => Some(dist_url(&u)?),
+        };
+        let max_connections = self
+            .max_connections
+            .unwrap_or(dist::DEFAULT_MAX_CONNECTIONS);
+        let max_connections_per_client = self
+            .max_connections_per_client
+            .unwrap_or(dist::DEFAULT_MAX_CONNECTIONS_PER_CLIENT);
+        if max_connections == 0 || max_connections_per_client == 0 {
+            bail!("[dist] max_connections and max_connections_per_client must be at least 1");
+        }
+        if max_connections_per_client > max_connections {
+            bail!(
+                "[dist] max_connections_per_client ({max_connections_per_client}) is above \
+                 max_connections ({max_connections})"
+            );
+        }
+        // Not fatal: a configuration on its way somewhere.
+        let http_roots = roots.iter().filter(|r| r.http).count();
+        if http_addr.is_some() && http_roots == 0 {
+            eprintln!("vk-registry: warning: [dist] http_addr is set, but no root has http = true");
+        }
+        if http_addr.is_none() && http_roots > 0 {
+            eprintln!(
+                "vk-registry: warning: a [[publish.root]] has http = true, but [dist] sets no http_addr"
+            );
+        }
+        if self.keys.is_none()
+            && dist_addr.is_some()
+            && roots.iter().any(|r| r.access == Access::Key)
+        {
+            eprintln!(
+                "vk-registry: warning: [dist] sets no keys file: no request reads a root with access = \"key\""
+            );
+        }
+        Ok(DistSpec {
+            addr: dist_addr,
+            http_addr,
+            tls,
+            url,
+            hosts,
+            keys: self.keys,
+            max_connections,
+            max_connections_per_client,
+        })
+    }
+}
+
+/// `[dist] url`, checked: `https://host[:port]` and nothing after, one trailing `/` trimmed.
+fn dist_url(url: &str) -> Result<String> {
+    let trimmed = url.strip_suffix('/').unwrap_or(url);
+    let authority = trimmed
+        .strip_prefix("https://")
+        .with_context(|| format!("[dist] url = {url:?} is not an https:// URL"))?;
+    if authority.contains(['/', '?', '#']) {
+        bail!("[dist] url = {url:?} has more than a host and a port");
+    }
+    if crate::artifacts::dist::normal_host(authority).is_none() {
+        bail!("[dist] url = {url:?} names no host");
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Reject unknown `[[flat]]` keys so a misspelled `cap` is reported by name.
@@ -855,12 +1055,43 @@ impl ServerConfig {
                     if !r.quota.is_empty() {
                         root.push_str(&format!(" quota={:?}", r.quota));
                     }
+                    // Only when not the default, so a root that says nothing keeps it too.
+                    if r.access == crate::artifacts::policy::Access::Anonymous {
+                        root.push_str(" access=anonymous");
+                    }
+                    if r.http {
+                        root.push_str(" http=true");
+                    }
                     root
                 })
                 .collect();
             if !roots.is_empty() {
                 roots.sort();
                 described.push_str(&format!(" publish=[{}]", roots.join(", ")));
+            }
+            // Only when set; hosts in name order, each one's roots sorted. Its paths (the
+            // keys file, the certificate) are this host's own, left out.
+            if let Some(d) = &a.dist {
+                let mut hosts: Vec<(String, Vec<String>)> = d
+                    .hosts
+                    .iter()
+                    .map(|h| {
+                        let mut roots = h.roots.clone();
+                        roots.sort();
+                        (h.name.clone(), roots)
+                    })
+                    .collect();
+                hosts.sort();
+                let addr = |a: Option<SocketAddr>| a.map_or(String::new(), |a| a.to_string());
+                described.push_str(&format!(
+                    " dist={}/{} hosts={hosts:?} url={:?} keys={} max={}/{}",
+                    addr(d.addr),
+                    addr(d.http_addr),
+                    d.url,
+                    d.keys.is_some(),
+                    d.max_connections,
+                    d.max_connections_per_client
+                ));
             }
         }
         crate::hub::Facts {
@@ -1025,6 +1256,16 @@ impl ServerConfig {
             // error to raise, not this caller's.
             tls: f.tls_cert.is_some() && f.tls_key.is_some(),
             artifacts: f.artifacts.map(|a| a.root),
+            dist_ports: f
+                .dist
+                .map(|d| {
+                    [d.addr, d.http_addr]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|a| a.parse::<SocketAddr>().ok().map(|a| a.port()))
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 
@@ -1061,6 +1302,20 @@ impl ServerConfig {
             Some(other) => {
                 bail!("unknown auth mode {other:?} (expected \"shared-secret\" or \"accounts\")")
             }
+        };
+        let artifacts = match (f.artifacts, f.publish, f.dist) {
+            (Some(a), publish, dist) => {
+                let mut spec = a.spec(publish)?;
+                if let Some(d) = dist {
+                    spec.dist = Some(d.spec(addr, (&f.tls_cert, &f.tls_key), &spec.publish)?);
+                }
+                Some(spec)
+            }
+            (None, Some(_), _) => {
+                bail!("[[publish.root]] needs the [artifacts] store it publishes from")
+            }
+            (None, None, Some(_)) => bail!("[dist] needs the [artifacts] store it serves"),
+            (None, None, None) => None,
         };
         let cfg = ServerConfig {
             addr,
@@ -1104,13 +1359,7 @@ impl ServerConfig {
             }),
             gc_prefixes: f.gc.map(|g| g.prefix).unwrap_or_default(),
             flat: flat_bindings(f.flat)?,
-            artifacts: match (f.artifacts, f.publish) {
-                (Some(a), publish) => Some(a.spec(publish)?),
-                (None, Some(_)) => {
-                    bail!("[[publish.root]] needs the [artifacts] store it publishes from")
-                }
-                (None, None) => None,
-            },
+            artifacts,
             // A registry with a config file is taken to serve other hosts.
             stored_frames: crate::StoredFrames::Served,
         };
@@ -1230,14 +1479,7 @@ impl ServerConfig {
             (None, None) => return Ok(None),
             _ => bail!("tls_cert and tls_key must be set together"),
         };
-        let certs = load_certs(cert)?;
-        let key = load_key(key)?;
-        let mut sc = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .context("building the TLS server config")?;
-        sc.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Some(TlsAcceptor::from(Arc::new(sc))))
+        tls_acceptor(cert, key).map(Some)
     }
 
     /// The `[oidc]` table, resolved and checked, or `None` in shared-secret mode. Every
@@ -1480,6 +1722,19 @@ fn read_file(path: &Path) -> Result<FileConfig> {
 }
 
 pub(crate) use vk_oidc::is_local_url;
+
+/// A TLS acceptor serving the certificate chain at `cert` with the key at `key`: HTTP/1.1,
+/// no client certificate.
+pub fn tls_acceptor(cert: &Path, key: &Path) -> Result<TlsAcceptor> {
+    let certs = load_certs(cert)?;
+    let key = load_key(key)?;
+    let mut sc = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("building the TLS server config")?;
+    sc.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(sc)))
+}
 
 fn load_certs(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
     let mut r =
@@ -2792,6 +3047,213 @@ mod tests {
         policy.check(&sha, "0.89.0", Some(&signed)).unwrap();
         let as_vk = sign(&key, &binary, "0.89.0", Program::Vk).unwrap();
         assert!(policy.check(&sha, "0.89.0", Some(&as_vk)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[dist]` is checked whole at load: each rule refuses the file with its own error, and
+    /// what it accepts becomes the spec the listener serves.
+    #[test]
+    fn a_dist_table_is_checked_at_load() {
+        let dir = crate::testtmp::root().join("config-dist");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |body: &str| {
+            let p = dir.join("c.toml");
+            std::fs::write(&p, body).unwrap();
+            ServerConfig::load(&p, None, None)
+        };
+        let base = "addr = \"127.0.0.1:5000\"\nroot = \"/srv/r\"\n\
+                    [artifacts]\nroot = \"/srv/a\"\ncap = \"1G\"\n\
+                    [[publish.root]]\nname = \"product\"\naccess = \"anonymous\"\nhttp = true\n\
+                    [[publish.root]]\nname = \"private\"\n";
+        let tls = "tls_cert = \"/etc/c.pem\"\ntls_key = \"/etc/k.pem\"\n";
+        let with = |dist: &str| format!("{base}[dist]\n{dist}");
+        let cfg = load(&with(&format!(
+            "addr = \"0.0.0.0:8443\"\nhttp_addr = \"0.0.0.0:8080\"\n{tls}\
+             url = \"https://repositories.example/\"\n\
+             hosts = [{{ name = \"repositories.example\", roots = [\"product\"] }}, \
+             {{ name = \"*\", roots = [\"*\"] }}]\nkeys = \"/etc/keys\"\n"
+        )))
+        .unwrap();
+        let d = cfg.artifacts.as_ref().unwrap().dist.as_ref().unwrap();
+        assert_eq!(d.addr, Some("0.0.0.0:8443".parse().unwrap()));
+        assert_eq!(d.url.as_deref(), Some("https://repositories.example"));
+        assert_eq!(d.hosts.len(), 2);
+        assert_eq!((d.max_connections, d.max_connections_per_client), (256, 64));
+        let roots = &cfg.artifacts.as_ref().unwrap().publish;
+        assert_eq!(roots[0].access, crate::artifacts::policy::Access::Anonymous);
+        assert!(roots[0].http);
+        assert_eq!(roots[1].access, crate::artifacts::policy::Access::Key);
+        // the top-level pair serves HTTPS when [dist] names none
+        let top = format!("{tls}{base}[dist]\naddr = \"0.0.0.0:8443\"\n");
+        let cfg = load(&top).unwrap();
+        let d = cfg.artifacts.unwrap().dist.unwrap();
+        assert_eq!(d.tls.unwrap().0, PathBuf::from("/etc/c.pem"));
+
+        let refused = |body: String, says: &str| {
+            let err = format!("{:#}", load(&body).map(|_| ()).unwrap_err());
+            assert!(err.contains(says), "{says:?} not in {err:?} for {body}");
+        };
+        refused(
+            "[dist]\nhttp_addr = \"0.0.0.0:8080\"\n".into(),
+            "needs the [artifacts] store it serves",
+        );
+        refused(with("max_connections = 1\n"), "names no address");
+        refused(with("addr = \"0.0.0.0:8443\"\n"), "addr serves HTTPS");
+        refused(
+            with("addr = \"0.0.0.0:8443\"\ntls_cert = \"/etc/c.pem\"\n"),
+            "set together",
+        );
+        refused(
+            with(&format!("addr = \"127.0.0.1:5000\"\n{tls}")),
+            "listen on the same address",
+        );
+        refused(
+            with("http_addr = \"127.0.0.1:5000\"\n"),
+            "listen on the same address",
+        );
+        refused(
+            with(&format!(
+                "addr = \"0.0.0.0:80\"\nhttp_addr = \"0.0.0.0:80\"\n{tls}"
+            )),
+            "listen on the same address",
+        );
+        for (hosts, says) in [
+            ("[]", "hosts is empty"),
+            (
+                "[{ name = \"a.example\", roots = [\"*\"] }, { name = \"a.example\", roots = [\"*\"] }]",
+                "listed twice",
+            ),
+            (
+                "[{ name = \"A.example\", roots = [\"*\"] }]",
+                "not *, a lowercase DNS name",
+            ),
+            (
+                "[{ name = \"a.example.\", roots = [\"*\"] }]",
+                "not *, a lowercase DNS name",
+            ),
+            (
+                "[{ name = \"[::1]\", roots = [\"*\"] }]",
+                "not *, a lowercase DNS name",
+            ),
+            (
+                "[{ name = \"0:0::1\", roots = [\"*\"] }]",
+                "not *, a lowercase DNS name",
+            ),
+            ("[{ name = \"a.example\", roots = [] }]", "sees no root"),
+            (
+                "[{ name = \"a.example\", roots = [\"*\", \"product\"] }]",
+                "mixes *",
+            ),
+            (
+                "[{ name = \"a.example\", roots = [\"other\"] }]",
+                "root \"other\" is not a [[publish.root]]",
+            ),
+        ] {
+            refused(
+                with(&format!("http_addr = \"0.0.0.0:8080\"\nhosts = {hosts}\n")),
+                says,
+            );
+        }
+        for ok in ["::1", "10.0.0.1", "a-b.example", "*"] {
+            load(&with(&format!(
+                "http_addr = \"0.0.0.0:8080\"\nhosts = [{{ name = \"{ok}\", roots = [\"*\"] }}]\n"
+            )))
+            .unwrap();
+        }
+        for url in [
+            "http://repositories.example",
+            "https://repositories.example/path",
+            "https://repositories.example?x",
+            "https://",
+            "https://user@repositories.example",
+            "https://repositories.example:99999",
+            "https://repositories.example:0",
+        ] {
+            refused(
+                with(&format!("addr = \"0.0.0.0:8443\"\n{tls}url = \"{url}\"\n")),
+                "[dist] url",
+            );
+        }
+        refused(
+            with("http_addr = \"0.0.0.0:8080\"\nurl = \"https://repositories.example\"\n"),
+            "url names the HTTPS listener: set addr",
+        );
+        refused(
+            base.replace("access = \"anonymous\"", "access = \"public\"") + "",
+            "neither \"key\" nor \"anonymous\"",
+        );
+        refused(
+            base.replace("access = \"anonymous\"\n", ""),
+            "plain HTTP serves anonymous roots only",
+        );
+        for reserved in ["c", "icons"] {
+            let named = base.replace("name = \"private\"", &format!("name = \"{reserved}\""));
+            // a property of the listener, not of the store: legal without [dist]
+            load(&named).unwrap();
+            refused(
+                format!("{named}[dist]\nhttp_addr = \"0.0.0.0:8080\"\n"),
+                &format!("cannot serve a root named \"{reserved}\""),
+            );
+        }
+        refused(
+            with("http_addr = \"0.0.0.0:8080\"\nmax_connections = 0\n"),
+            "at least 1",
+        );
+        refused(
+            with(
+                "http_addr = \"0.0.0.0:8080\"\nmax_connections = 2\nmax_connections_per_client = 3\n",
+            ),
+            "is above",
+        );
+        refused(with("http_addr = \"0.0.0.0:8080\"\nnope = 1\n"), "nope");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[dist]`, `access` and `http` change the hash only when set, and the order of hosts
+    /// and of their roots does not.
+    #[test]
+    fn dist_changes_the_config_hash_only_when_set() {
+        let dir = crate::testtmp::root().join("config-dist-hash");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hash = |body: &str| {
+            let p = dir.join("c.toml");
+            std::fs::write(&p, body).unwrap();
+            ServerConfig::load(&p, None, None)
+                .unwrap()
+                .hub_facts()
+                .config_hash
+        };
+        let base = "[artifacts]\nroot = \"/srv/a\"\ncap = \"1G\"\n\
+                    [[publish.root]]\nname = \"a\"\n[[publish.root]]\nname = \"b\"\n";
+        let without = hash(base);
+        assert_eq!(
+            hash(&base.replace(
+                "name = \"a\"\n",
+                "name = \"a\"\naccess = \"key\"\nhttp = false\n"
+            )),
+            without
+        );
+        let anonymous =
+            hash(&base.replace("name = \"a\"\n", "name = \"a\"\naccess = \"anonymous\"\n"));
+        assert_ne!(anonymous, without);
+        let with = |hosts: &str| {
+            hash(&format!(
+                "{base}[dist]\nhttp_addr = \"0.0.0.0:8080\"\nhosts = {hosts}\n"
+            ))
+        };
+        let one = with(
+            "[{ name = \"x.example\", roots = [\"a\", \"b\"] }, { name = \"*\", roots = [\"a\"] }]",
+        );
+        assert_ne!(one, without);
+        assert_eq!(
+            with(
+                "[{ name = \"*\", roots = [\"a\"] }, { name = \"x.example\", roots = [\"b\", \"a\"] }]"
+            ),
+            one
+        );
+        assert_ne!(with("[{ name = \"*\", roots = [\"a\"] }]"), one);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1530,7 +1530,7 @@ async fn put_chunk(
 
 /// `s` with its `%XX` escapes decoded, `+` kept as it is, as a URL path decodes; `None` for
 /// a broken escape or bytes that are not UTF-8.
-fn path_decode(s: &str) -> Option<String> {
+pub(crate) fn path_decode(s: &str) -> Option<String> {
     let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -1854,6 +1854,8 @@ pub(crate) struct ChunkReader {
     /// Bytes still to hand out.
     left: u64,
     _lease: crate::Lease,
+    /// Whatever else must live as long as the body, such as the slots it was admitted on.
+    _held: Option<Box<dyn Send + Sync>>,
 }
 
 impl ChunkReader {
@@ -1911,7 +1913,14 @@ impl ChunkReader {
             skip,
             left: len,
             _lease: lease,
+            _held: None,
         })
+    }
+
+    /// Keep `held` alive until the reader is dropped.
+    pub(crate) fn holding(mut self, held: impl Send + Sync + 'static) -> Self {
+        self._held = Some(Box::new(held));
+        self
     }
 
     /// Open the next chunk's blob, positioned past the bytes to skip.

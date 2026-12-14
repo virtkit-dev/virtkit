@@ -30,6 +30,10 @@ enum Table {
     Artifacts,
     /// `[[publish.root]]`, repeatable
     PublishRoot,
+    /// `[dist]`
+    Dist,
+    /// `[dist] hosts` entries
+    DistHost,
 }
 
 /// One config-file key: where it lives, what it is called, and what it does. The order
@@ -159,6 +163,12 @@ const KEYS: &[Key] = &[
         name: "publish",
         help: "the [[publish.root]] tables below; none = no\n\
                publication root takes writes",
+    },
+    Key {
+        table: Table::Top,
+        name: "dist",
+        help: "the [dist] table below; none = publication roots\n\
+               are served to jobs only",
     },
     Key {
         table: Table::Oidc,
@@ -373,6 +383,85 @@ const KEYS: &[Key] = &[
                included; a path below one caps that path inside it;\n\
                `*` is each other top directory's [default: none]",
     },
+    Key {
+        table: Table::PublishRoot,
+        name: "access",
+        help: "who reads it on the [dist] listener: \"key\", a\n\
+               distribution key naming it, over HTTPS, or\n\
+               \"anonymous\", anyone [default: \"key\"]",
+    },
+    Key {
+        table: Table::PublishRoot,
+        name: "http",
+        help: "also serve it on [dist] http_addr, plain HTTP;\n\
+               anonymous roots only [default: false]",
+    },
+    Key {
+        table: Table::Dist,
+        name: "addr",
+        help: "the HTTPS listener's address, for every root",
+    },
+    Key {
+        table: Table::Dist,
+        name: "http_addr",
+        help: "the plain HTTP listener's address, for anonymous\n\
+               roots with http = true only",
+    },
+    Key {
+        table: Table::Dist,
+        name: "tls_cert",
+        help: "PEM certificate chain of the HTTPS listener\n\
+               [default: the top-level tls_cert]",
+    },
+    Key {
+        table: Table::Dist,
+        name: "tls_key",
+        help: "PEM private key of the HTTPS listener\n\
+               [default: the top-level tls_key]",
+    },
+    Key {
+        table: Table::Dist,
+        name: "url",
+        help: "https://host[:port] capability URLs are printed\n\
+               with; needs addr [default: none, a path]",
+    },
+    Key {
+        table: Table::Dist,
+        name: "hosts",
+        help: "[{ name, roots }, ...]: the roots requests naming\n\
+               each host see, `*` for any host or every root;\n\
+               a host sees its own and `*`'s\n\
+               [default: [{ name = \"*\", roots = [\"*\"] }]]",
+    },
+    Key {
+        table: Table::Dist,
+        name: "keys",
+        help: "file of distribution keys, one per line:\n\
+               `sha256:<hex> <name> <root>[,<root>...]` or `... *`,\n\
+               read again every few seconds; `vk-registry\n\
+               dist-key` makes one [default: none, no key]",
+    },
+    Key {
+        table: Table::Dist,
+        name: "max_connections",
+        help: "connections each listener serves at once\n\
+               [default: 256]",
+    },
+    Key {
+        table: Table::Dist,
+        name: "max_connections_per_client",
+        help: "of those, from one client address [default: 64]",
+    },
+    Key {
+        table: Table::DistHost,
+        name: "name",
+        help: "`*`, a lowercase DNS name, or an IP address",
+    },
+    Key {
+        table: Table::DistHost,
+        name: "roots",
+        help: "the publication roots it sees, or [\"*\"] for all",
+    },
 ];
 
 /// A shared-secret deployment, TLS terminated here, relaying what it does not hold.
@@ -461,6 +550,11 @@ fn render() -> String {
             Table::PublishRoot,
             "[[publish.root]] — a publication root taking writes, and its policies:",
         ),
+        (
+            Table::Dist,
+            "[dist] — the listener serving publication roots read-only:",
+        ),
+        (Table::DistHost, "[dist] hosts — each entry:"),
     ] {
         let _ = writeln!(out, "\n{heading}");
         for key in KEYS.iter().filter(|k| k.table == table) {
@@ -486,8 +580,8 @@ fn render() -> String {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        FileArtifacts, FileConfig, FileFlat, FileGcPrefix, FileHub, FileOidc, FilePublishRoot,
-        FileUpstream,
+        FileArtifacts, FileConfig, FileDist, FileDistHost, FileFlat, FileGcPrefix, FileHub,
+        FileOidc, FilePublishRoot, FileUpstream,
     };
     use super::*;
 
@@ -533,6 +627,8 @@ mod tests {
         let flat = toml::from_str::<FileFlat>("nope = 1\n").map(|_| ());
         let artifacts = toml::from_str::<FileArtifacts>("nope = 1\n").map(|_| ());
         let publish_root = toml::from_str::<FilePublishRoot>("nope = 1\n").map(|_| ());
+        let dist = toml::from_str::<FileDist>("nope = 1\n").map(|_| ());
+        let dist_host = toml::from_str::<FileDistHost>("nope = 1\n").map(|_| ());
         for (table, err) in [
             (Table::Top, top.unwrap_err()),
             (Table::Oidc, oidc.unwrap_err()),
@@ -542,6 +638,8 @@ mod tests {
             (Table::Flat, flat.unwrap_err()),
             (Table::Artifacts, artifacts.unwrap_err()),
             (Table::PublishRoot, publish_root.unwrap_err()),
+            (Table::Dist, dist.unwrap_err()),
+            (Table::DistHost, dist_host.unwrap_err()),
         ] {
             let mut accepted = accepted(&err.to_string());
             let mut documented = documented(table);

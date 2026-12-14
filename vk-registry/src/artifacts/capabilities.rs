@@ -357,29 +357,46 @@ pub fn private<B>(resp: &mut hyper::Response<B>) {
     );
 }
 
-/// `path` as a log names it: a capability's handle, which is all it takes to read, left out.
+/// Whether the raw request path `raw` is a capability URL's: it starts with [`PREFIX`]
+/// itself, encoded in no way. Routing, logs and privacy headers all go by it.
+pub fn is_path(raw: &str) -> bool {
+    raw.starts_with(PREFIX)
+}
+
+/// Redact the capability handle from logs. The handle alone grants access.
+/// Keep the suffix only after a well-formed handle so no segment the router
+/// could treat as a handle reaches the log.
 pub fn logged(path: &str) -> std::borrow::Cow<'_, str> {
     match path.strip_prefix(PREFIX) {
-        Some(rest) => {
-            let below = rest.split_once('/').map_or("", |(_, below)| below);
-            format!("{PREFIX}…/{below}").into()
-        }
+        Some(rest) => match rest.split_once('/') {
+            Some((handle, below)) if well_formed(handle) => format!("{PREFIX}…/{below}").into(),
+            _ => format!("{PREFIX}…").into(),
+        },
         None => path.into(),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::batch::tests::{add, grant, job, open, remove, run, spec_at, top, upload};
     use super::super::delegations::Ask;
     use super::super::durable::log;
     use super::super::exports::tests::put;
     use super::*;
 
+    /// A handle of the right shape, `vkc_<instance>_1_2_<secret>`.
+    pub(crate) fn a_handle() -> String {
+        format!("vkc_{}_1_2_{}", "a".repeat(32), "b".repeat(64))
+    }
+
     #[test]
     fn a_log_never_names_a_handle() {
-        assert_eq!(logged("/c/vkc_secret/a/b.iso"), "/c/…/a/b.iso");
-        assert_eq!(logged("/c/vkc_secret"), "/c/…/");
+        let h = a_handle();
+        assert_eq!(logged(&format!("/c/{h}/a/b.iso")), "/c/…/a/b.iso");
+        assert_eq!(logged(&format!("/c/{h}")), "/c/…");
+        // Nothing after a segment routing would not take as a handle, nor the segment.
+        assert_eq!(logged(&format!("/c//{h}/x")), "/c/…");
+        assert_eq!(logged("/c/vkc_secret/a/b.iso"), "/c/…");
         assert_eq!(logged("/v2/"), "/v2/");
     }
 

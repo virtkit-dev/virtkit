@@ -296,14 +296,23 @@ fn location(head: &str) -> String {
 /// Ask for `/v2/` on a connection of its own until `stop`, counting the answers, and panic on
 /// any connection refused or closed unanswered.
 async fn ask_constantly(addr: String, stop: Arc<AtomicBool>, answered: Arc<AtomicUsize>) {
+    ask_constantly_for("/v2/", addr, stop, answered).await
+}
+
+/// [`ask_constantly`] for `path`.
+async fn ask_constantly_for(
+    path: &str,
+    addr: String,
+    stop: Arc<AtomicBool>,
+    answered: Arc<AtomicUsize>,
+) {
+    let ask = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     while !stop.load(Ordering::SeqCst) {
         let mut s = match TcpStream::connect(&addr).await {
             Ok(s) => s,
-            Err(e) => panic!("a connection was refused: {e}"),
+            Err(e) => panic!("a connection to {addr} was refused: {e}"),
         };
-        s.write_all(b"GET /v2/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        s.write_all(ask.as_bytes()).await.unwrap();
         let mut got = Vec::new();
         s.read_to_end(&mut got).await.unwrap();
         let text = String::from_utf8_lossy(&got);
@@ -362,6 +371,8 @@ struct Setup {
     /// The release's sha256.
     sha: String,
     addr: String,
+    /// The distribution listener's plain HTTP address.
+    dist: String,
     go: Arc<Go>,
     seen: mpsc::UnboundedReceiver<Seen>,
     served: tokio::task::JoinHandle<()>,
@@ -392,18 +403,25 @@ async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
         format!(r#"{{"hub":"{url}","registry_id":"{REGISTRY_ID}"}}"#),
     )
     .unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr = format!("127.0.0.1:{port}");
+    // Both bound at once, so that they are two ports.
+    let (held, held_dist) = (
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+    );
+    let addr = held.local_addr().unwrap().to_string();
+    let dist = held_dist.local_addr().unwrap().to_string();
+    drop((held, held_dist));
     let config = dir.join("config.toml");
+    // The distribution listener's socket is handed over beside the registry's.
     std::fs::write(
         &config,
         format!(
-            "addr = \"{addr}\"\nroot = \"{}\"\n[hub]\nallow = [\"update\"]\n",
-            root.display()
+            "addr = \"{addr}\"\nroot = \"{}\"\n[hub]\nallow = [\"update\"]\n\
+             [artifacts]\nroot = \"{}\"\ncap = \"1G\"\n\
+             [[publish.root]]\nname = \"product\"\naccess = \"anonymous\"\nhttp = true\n\
+             [dist]\nhttp_addr = \"{dist}\"\n",
+            root.display(),
+            dir.join("artifacts").display()
         ),
     )
     .unwrap();
@@ -448,6 +466,7 @@ async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
         installed,
         sha,
         addr,
+        dist,
         go,
         seen,
         served,
@@ -470,6 +489,7 @@ async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_conne
         installed,
         sha,
         addr,
+        dist,
         go,
         mut seen,
         served,
@@ -566,6 +586,13 @@ async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_conne
         Arc::clone(&stop),
         Arc::clone(&answered),
     ));
+    let dist_answered = Arc::new(AtomicUsize::new(0));
+    let dist_asking = tokio::spawn(ask_constantly_for(
+        "/icons/folder.gif",
+        dist.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&dist_answered),
+    ));
 
     go.notify_waiters();
     let accepted = wait!(60, "the update not acked", ack(&mut seen));
@@ -633,8 +660,15 @@ async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_conne
     let (head, _) = response_head(&mut s).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 
+    let dist_before = dist_answered.load(Ordering::SeqCst);
+    wait!(30, "no connection answered on the listener after", async {
+        while dist_answered.load(Ordering::SeqCst) < dist_before + 5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
     stop.store(true, Ordering::SeqCst);
     wait!(30, "the asking did not stop", asking).unwrap();
+    wait!(30, "the asking of the listener did not stop", dist_asking).unwrap();
     assert!(answered.load(Ordering::SeqCst) > 0);
     // SAFETY: kill takes a pid and a signal.
     unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -653,6 +687,7 @@ async fn an_update_elsewhere_executes_the_release_refusing_no_connection() {
         installed,
         sha,
         addr,
+        dist,
         go,
         mut seen,
         served,
@@ -680,6 +715,13 @@ async fn an_update_elsewhere_executes_the_release_refusing_no_connection() {
         addr.clone(),
         Arc::clone(&stop),
         Arc::clone(&answered),
+    ));
+    let dist_answered = Arc::new(AtomicUsize::new(0));
+    let dist_asking = tokio::spawn(ask_constantly_for(
+        "/icons/folder.gif",
+        dist.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&dist_answered),
     ));
     go.notify_waiters();
     let accepted = wait!(60, "the update not acked", ack(&mut seen));
@@ -711,8 +753,15 @@ async fn an_update_elsewhere_executes_the_release_refusing_no_connection() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
+    let dist_before = dist_answered.load(Ordering::SeqCst);
+    wait!(30, "no connection answered on the listener after", async {
+        while dist_answered.load(Ordering::SeqCst) < dist_before + 5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
     stop.store(true, Ordering::SeqCst);
     wait!(30, "the asking did not stop", asking).unwrap();
+    wait!(30, "the asking of the listener did not stop", dist_asking).unwrap();
     assert!(
         std::fs::read_to_string(&log)
             .unwrap_or_default()
@@ -739,6 +788,7 @@ async fn a_release_that_cannot_take_over_leaves_the_registry_serving() {
         installed,
         sha,
         addr,
+        dist,
         go,
         mut seen,
         served,
@@ -798,6 +848,13 @@ async fn a_release_that_cannot_take_over_leaves_the_registry_serving() {
         Arc::clone(&stop),
         Arc::clone(&answered),
     ));
+    let dist_answered = Arc::new(AtomicUsize::new(0));
+    let dist_asking = tokio::spawn(ask_constantly_for(
+        "/icons/folder.gif",
+        dist.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&dist_answered),
+    ));
     go.notify_waiters();
     let accepted = wait!(60, "the update not acked", ack(&mut seen));
     assert_eq!(accepted.outcome, Outcome::Accepted, "{}", shown("refused"));
@@ -832,8 +889,15 @@ async fn a_release_that_cannot_take_over_leaves_the_registry_serving() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
+    let dist_before = dist_answered.load(Ordering::SeqCst);
+    wait!(30, "no connection answered on the listener after", async {
+        while dist_answered.load(Ordering::SeqCst) < dist_before + 5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
     stop.store(true, Ordering::SeqCst);
     wait!(30, "the asking did not stop", asking).unwrap();
+    wait!(30, "the asking of the listener did not stop", dist_asking).unwrap();
     registry.kill().unwrap();
     registry.wait().unwrap();
     served.abort();

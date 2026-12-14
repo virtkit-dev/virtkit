@@ -259,6 +259,27 @@ enum Cmd {
         #[arg(default_value = "")]
         name: String,
     },
+    /// Make a distribution key reading publication roots on the `[dist]` listener
+    ///
+    /// Prints the key on stdout and, on stderr, its line for the file `[dist] keys` names:
+    /// append it there. The registry reads that file again every few seconds, so adding or
+    /// removing a line takes effect without a restart. The registry keeps only the key's
+    /// sha256. A reader presents the key as a bearer token or as the password of basic
+    /// authentication, the user ignored.
+    DistKey {
+        /// Name the key is listed under
+        name: String,
+        /// A publication root the key reads; repeat for several
+        #[arg(
+            long = "root",
+            required_unless_present = "all_roots",
+            conflicts_with = "all_roots"
+        )]
+        roots: Vec<String>,
+        /// Read every publication root, those configured later included
+        #[arg(long)]
+        all_roots: bool,
+    },
 }
 
 /// Which accounts a subcommand works on, and how it reaches them. The db is an explicit
@@ -810,6 +831,18 @@ async fn run(cli: Cli) -> Result<()> {
             let (key, line) = vk_registry::artifacts::maintenance::new_key(&name)?;
             println!("{key}");
             eprintln!("vk-registry: add this line to the [artifacts] maintenance_keys file:");
+            eprintln!("{line}");
+            Ok(())
+        }
+        Cmd::DistKey {
+            name,
+            roots,
+            all_roots,
+        } => {
+            let scope = (!all_roots).then_some(roots.as_slice());
+            let (key, line) = vk_registry::artifacts::dist::keys::new_key(&name, scope)?;
+            println!("{key}");
+            eprintln!("vk-registry: add this line to the [dist] keys file:");
             eprintln!("{line}");
             Ok(())
         }

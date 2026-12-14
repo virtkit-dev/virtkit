@@ -1,4 +1,1481 @@
-//! The distribution listener: publication roots served read-only to readers that are not
-//! pipeline jobs.
+//! Read-only access to publication roots for apt, wget, browsers and mirroring scripts.
+//! HTTPS serves all roots. Plain HTTP serves anonymous roots that opt in.
+//! See "Distribution" in `DESIGN.md`.
+//!
+//! Parse the raw path into a [`Target`] and check transport, host, root and key before
+//! accessing the store. Otherwise a refusal could reveal which paths exist.
+//! Under the shared store lock, read the directory record once and lease all chunks
+//! the response needs. Release the lock before sending the response.
 
+pub mod file;
 pub mod keys;
+pub mod stall;
+
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use hyper::body::Incoming;
+use hyper::header::{
+    ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, HeaderValue, LAST_MODIFIED, LOCATION, RETRY_AFTER, VARY, WWW_AUTHENTICATE,
+    X_CONTENT_TYPE_OPTIONS,
+};
+use hyper::{Method, Request, Response, StatusCode, Version};
+
+use super::Artifacts;
+use super::capabilities;
+use super::dirs::{Directory, Resolved, Walk};
+use super::objects::{self, Entry, FileInfo};
+use super::policy::Access;
+use super::routes::ChunkReader;
+use crate::{Body, ServerState, body_of, error_response};
+use file::{Conditions, Outcome, Validators};
+use keys::{Checked, Keys};
+
+/// Reads resolved at once on the distribution surfaces: fewer than the store's lock
+/// waiters, so these readers alone never hold all of them.
+pub const READ_SLOTS: usize = 32;
+/// How long a read waits for a read slot and a lock waiter, the two together, before it is
+/// turned away (503).
+pub const READ_WAIT: Duration = Duration::from_secs(5);
+/// How long a connection's peer has to take [`MIN_PROGRESS`] bytes, from when a write first
+/// waits on it, before it is dropped.
+pub const STALL: Duration = Duration::from_secs(60);
+/// The fewest bytes a peer that keeps a write waiting takes per [`STALL`]: about 1 KiB/s.
+pub const MIN_PROGRESS: u64 = 64 * 1024;
+/// The longest raw request path: the encoding of the longest path a tree stores, with a
+/// snapshot selector and a slash.
+pub const MAX_PATH: usize = 32 * 1024;
+/// Weighted slots of the file bodies being sent on the distribution surfaces.
+pub const BODY_SLOTS: usize = 256;
+/// One client address holds at most this share of a surface's body slots: an IPv4 address,
+/// or an IPv6 /64.
+pub const BODY_SLOTS_PER_CLIENT_SHARE: usize = 4;
+/// A body takes one slot more per this many chunks it leased.
+pub const BODY_WEIGHT_CHUNKS: usize = 16_384;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+pub const DEFAULT_MAX_CONNECTIONS_PER_CLIENT: usize = 64;
+/// `[dist]`, as configured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistSpec {
+    /// The HTTPS listener.
+    pub addr: Option<SocketAddr>,
+    /// The plain HTTP listener: anonymous roots with `http = true` only.
+    pub http_addr: Option<SocketAddr>,
+    /// The certificate and key of the HTTPS listener.
+    pub tls: Option<(PathBuf, PathBuf)>,
+    /// Configured origin for capability URLs, `https://host[:port]`.
+    pub url: Option<String>,
+    pub hosts: Vec<HostSpec>,
+    /// The file of distribution keys.
+    pub keys: Option<PathBuf>,
+    pub max_connections: usize,
+    pub max_connections_per_client: usize,
+}
+
+impl Default for DistSpec {
+    fn default() -> Self {
+        DistSpec {
+            addr: None,
+            http_addr: None,
+            tls: None,
+            url: None,
+            hosts: any_host(),
+            keys: None,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_client: DEFAULT_MAX_CONNECTIONS_PER_CLIENT,
+        }
+    }
+}
+
+/// The roots requests naming host `name` see; `*` names any host, and every root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostSpec {
+    pub name: String,
+    pub roots: Vec<String>,
+}
+
+/// The default `hosts`: every host sees every root.
+pub fn any_host() -> Vec<HostSpec> {
+    vec![HostSpec {
+        name: "*".into(),
+        roots: vec!["*".into()],
+    }]
+}
+
+/// What a request may cost; tests lower it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// [`STALL`] and [`MIN_PROGRESS`].
+    pub pace: stall::Pace,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            pace: stall::Pace {
+                stall: STALL,
+                min: MIN_PROGRESS,
+            },
+        }
+    }
+}
+
+/// The listener's state beside the store.
+pub struct Dist {
+    spec: DistSpec,
+    keys: Option<Arc<Keys>>,
+    limits: Mutex<Limits>,
+}
+
+impl Dist {
+    /// The listener `spec` configures over the roots named `roots`, its keys file read once
+    /// here: an error is fatal.
+    pub fn open(spec: &DistSpec, roots: impl IntoIterator<Item = String>) -> Result<Dist> {
+        let keys = match &spec.keys {
+            Some(path) => Some(Arc::new(Keys::load(path, roots).context("[dist] keys")?)),
+            None => None,
+        };
+        Ok(Dist {
+            spec: spec.clone(),
+            keys,
+            limits: Mutex::new(Limits::default()),
+        })
+    }
+
+    pub fn spec(&self) -> &DistSpec {
+        &self.spec
+    }
+
+    /// The keys, for the reloader to keep current.
+    pub fn keys(&self) -> Option<&Arc<Keys>> {
+        self.keys.as_ref()
+    }
+
+    pub fn limits(&self) -> Limits {
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[doc(hidden)]
+    pub fn set_limits(&self, limits: Limits) {
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = limits;
+    }
+
+    /// Whether a request naming `host` (none for one that names none) sees `root`: the
+    /// roots of the host's own entry and of the `*` entry together.
+    fn visible(&self, host: Option<&str>, root: &str) -> bool {
+        self.spec.hosts.iter().any(|h| {
+            (h.name == "*" || Some(h.name.as_str()) == host)
+                && h.roots.iter().any(|r| r == "*" || r == root)
+        })
+    }
+}
+
+/// What a request names, read from its raw path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Icon,
+    /// `/<root>/`: its top directories.
+    Root {
+        root: String,
+        slash: bool,
+    },
+    /// `/<root>/<top>/[@sha256:<hex>/]<names>`.
+    Path {
+        root: String,
+        top: String,
+        snapshot: Option<String>,
+        names: Vec<String>,
+        slash: bool,
+    },
+    /// `/c/<handle>/<names>`.
+    Capability {
+        handle: String,
+        names: Vec<String>,
+        slash: bool,
+    },
+}
+
+/// What every listing row's icon is: a transparent 1×1 GIF.
+const ICON: &[u8] = &[
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+];
+
+/// The digest a raw segment selects a snapshot by: `@sha256:` and 64 lowercase hex digits,
+/// unencoded.
+fn selector(raw: &str) -> Option<String> {
+    let hex = raw.strip_prefix("@sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| format!("sha256:{hex}"))
+}
+
+/// The target of the raw (still percent-encoded) path `raw`, or the status refusing it: 414
+/// past [`MAX_PATH`]; 400 for a segment that does not decode to a name, `.` and `..`
+/// included, so a path is never normalized; 404 for what names nothing the listener serves.
+/// Empty segments are dropped (`a//b` is `a/b`), but for the handle of a capability, which is
+/// the raw segment right after `/c/`, as logs leave it out.
+pub fn parse(raw: &str) -> Result<Target, StatusCode> {
+    if raw.len() > MAX_PATH {
+        return Err(StatusCode::URI_TOO_LONG);
+    }
+    let Some(rest) = raw.strip_prefix('/') else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let mut segments: Vec<&str> = rest.split('/').collect();
+    let slash = segments.len() > 1 && segments.last() == Some(&"");
+    if slash {
+        segments.pop();
+    }
+    let handle = capabilities::is_path(raw).then(|| {
+        let handle = segments.get(1).copied().unwrap_or("");
+        segments.drain(..segments.len().min(2));
+        handle
+    });
+    segments.retain(|s| !s.is_empty());
+    let mut names = Vec::with_capacity(segments.len());
+    for s in &segments {
+        match super::routes::path_decode(s) {
+            Some(name) if objects::valid_name(&name) => names.push(name),
+            _ => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+    if let Some(handle) = handle {
+        if !capabilities::well_formed(handle) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        return Ok(Target::Capability {
+            handle: handle.to_string(),
+            names,
+            slash,
+        });
+    }
+    let Some(first) = names.first() else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    match first.as_str() {
+        "c" => Err(StatusCode::NOT_FOUND),
+        "icons" => match (&names[1..], slash) {
+            ([icon], false) if icon == "folder.gif" || icon == "unknown.gif" => Ok(Target::Icon),
+            _ => Err(StatusCode::NOT_FOUND),
+        },
+        root if !vk_hub_proto::token::valid_root_name(root) => Err(StatusCode::NOT_FOUND),
+        _ if names.len() == 1 => Ok(Target::Root {
+            root: names.remove(0),
+            slash,
+        }),
+        root => {
+            let top = &names[1];
+            if vk_hub_proto::token::publication_repository(root, top).is_none() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let snapshot = segments.get(2).and_then(|s| selector(s));
+            let mut names = names.into_iter();
+            let (root, top) = (
+                names.next().unwrap_or_default(),
+                names.next().unwrap_or_default(),
+            );
+            if snapshot.is_some() {
+                names.next();
+            }
+            Ok(Target::Path {
+                root,
+                top,
+                snapshot,
+                names: names.collect(),
+                slash,
+            })
+        }
+    }
+}
+
+/// A name as a URL path segment: `A-Za-z0-9-._~+` as they are, every other byte
+/// percent-encoded.
+pub fn href_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~+".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The canonical path of `target`, a directory, with its slash: each name encoded again,
+/// a snapshot selector as it is. Built from names, never from the raw path, so it starts
+/// with one `/` and a name: no raw `//host/…` becomes a redirect to another host.
+fn directory_path(target: &Target) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let names = match target {
+        Target::Icon => &Vec::new(),
+        Target::Root { root, .. } => {
+            parts.push(href_name(root));
+            &Vec::new()
+        }
+        Target::Path {
+            root,
+            top,
+            snapshot,
+            names,
+            ..
+        } => {
+            parts.push(href_name(root));
+            parts.push(href_name(top));
+            if let Some(s) = snapshot {
+                parts.push(format!("@{s}"));
+            }
+            names
+        }
+        Target::Capability { handle, names, .. } => {
+            parts.push("c".into());
+            parts.push(handle.clone());
+            names
+        }
+    };
+    parts.extend(names.iter().map(|n| href_name(n)));
+    format!("/{}/", parts.join("/"))
+}
+
+/// A request that names no host, or more than one, or one that is no host.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BadHost;
+
+/// Normalize the absolute-form authority or, if absent, the `Host` header. Strip
+/// the port and trailing dot, lowercase names and canonicalize IPv6 without brackets.
+/// Without an authority, reject malformed or duplicate `Host` headers and require
+/// one for HTTP/1.1. HTTP/1.0 may omit it (`None`).
+pub fn request_host<B>(req: &Request<B>) -> Result<Option<String>, BadHost> {
+    let raw = match req.uri().authority() {
+        Some(a) => a.as_str().to_string(),
+        None => {
+            let mut hosts = req.headers().get_all(hyper::header::HOST).iter();
+            match (hosts.next(), hosts.next()) {
+                (Some(h), None) => h.to_str().map_err(|_| BadHost)?.to_string(),
+                (None, _) if req.version() <= Version::HTTP_10 => return Ok(None),
+                _ => return Err(BadHost),
+            }
+        }
+    };
+    normal_host(&raw).map(Some).ok_or(BadHost)
+}
+
+pub(crate) fn normal_host(raw: &str) -> Option<String> {
+    if raw.contains('@') {
+        return None;
+    }
+    // A TCP port: 1 to 65535, in digits.
+    let port_ok = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|p| p > 0)
+    };
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        if !after.is_empty() && !after.strip_prefix(':').is_some_and(port_ok) {
+            return None;
+        }
+        return ip.parse::<Ipv6Addr>().ok().map(|ip| ip.to_string());
+    }
+    let (host, port) = match raw.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (raw, None),
+    };
+    if port.is_some_and(|p| !port_ok(p)) {
+        return None;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// Whether `name` may name a host in `[dist] hosts`: `*`, a lowercase DNS name, or an IP
+/// address in its canonical text, IPv6 unbracketed.
+pub fn valid_host_name(name: &str) -> bool {
+    if name == "*" {
+        return true;
+    }
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        return ip.to_string() == name;
+    }
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// How an admitted request's answers may be cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admitted {
+    /// The icons.
+    Static,
+    /// An anonymous root's.
+    Public,
+    /// A key root's.
+    Private,
+    /// A capability's: never stored.
+    Capability,
+}
+
+/// Whether a request for `target` is served, decided before anything is read, on the
+/// listener's transport (`secure`), the request's `host`, the root and the key its
+/// `Authorization` header presents: never on the path below the root, the representation,
+/// the method, a snapshot, a range or a condition. The icons and capabilities take no host:
+/// a capability's handle is its whole credential, and only over HTTPS.
+pub fn admit(
+    a: &Artifacts,
+    dist: &Dist,
+    secure: bool,
+    host: Option<&str>,
+    target: &Target,
+    headers: &hyper::HeaderMap,
+) -> Result<Admitted, Response<Body>> {
+    let root = match target {
+        Target::Icon => return Ok(Admitted::Static),
+        Target::Capability { .. } if secure => return Ok(Admitted::Capability),
+        Target::Capability { .. } => return Err(not_found()),
+        Target::Root { root, .. } | Target::Path { root, .. } => root,
+    };
+    if !dist.visible(host, root) {
+        return Err(not_found());
+    }
+    let Some(policies) = a.publish_root(root) else {
+        return Err(not_found());
+    };
+    let anonymous = policies.access == Access::Anonymous;
+    if !secure {
+        // Plain HTTP serves anonymous `http` roots only, and never reads a credential.
+        return if anonymous && policies.http {
+            Ok(Admitted::Public)
+        } else {
+            Err(not_found())
+        };
+    }
+    if anonymous {
+        return Ok(Admitted::Public);
+    }
+    let set = match dist.keys.as_ref().map(|k| k.fresh()) {
+        None => return Err(challenge()),
+        Some(None) => return Err(unavailable("the distribution keys are not current")),
+        Some(Some(set)) => set,
+    };
+    let Some(key) = keys::presented(headers) else {
+        return Err(challenge());
+    };
+    match set.check(&key, root) {
+        Checked::Admitted(_) => Ok(Admitted::Private),
+        Checked::Denied => Err(error_response(
+            StatusCode::FORBIDDEN,
+            "DENIED",
+            "this key does not read this root",
+        )),
+        Checked::Unknown => Err(challenge()),
+    }
+}
+
+fn not_found() -> Response<Body> {
+    error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "no such path")
+}
+
+/// 405, naming the methods the listener takes.
+pub(crate) fn not_allowed() -> Response<Body> {
+    let mut resp = error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "UNSUPPORTED",
+        "only GET and HEAD are served here",
+    );
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+    resp
+}
+
+fn challenge() -> Response<Body> {
+    let mut resp = error_response(
+        StatusCode::UNAUTHORIZED,
+        "UNAUTHORIZED",
+        "this root takes a distribution key",
+    );
+    resp.headers_mut().insert(
+        WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"vk-registry\", charset=\"UTF-8\""),
+    );
+    resp
+}
+
+/// 503 with a `Retry-After` of a second.
+pub(crate) fn unavailable(message: &str) -> Response<Body> {
+    let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", message);
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+fn refused_path(status: StatusCode) -> Response<Body> {
+    match status {
+        StatusCode::URI_TOO_LONG => {
+            error_response(status, "NAME_INVALID", "the request path is too long")
+        }
+        StatusCode::BAD_REQUEST => error_response(
+            status,
+            "NAME_INVALID",
+            "the request path is not a path of names",
+        ),
+        _ => not_found(),
+    }
+}
+
+/// Answer a request on a distribution surface, over TLS when `secure`. Owns every answer's
+/// tail: the 500 an error becomes, its log line (a capability's handle left out), what
+/// caches may keep, and a capability's privacy headers.
+pub(crate) async fn handle(
+    req: Request<Incoming>,
+    state: Arc<ServerState>,
+    secure: bool,
+) -> Response<Body> {
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let has_body = !hyper::body::Body::is_end_stream(req.body());
+    let (mut resp, admitted) = match route(req, &state, secure).await {
+        Ok(answered) => answered,
+        Err(e) => {
+            if crate::accounts::is_handed_over_error(&e) {
+                (unavailable("the registry is handing over; retry"), None)
+            } else {
+                let logged = capabilities::logged(&path);
+                eprintln!("vk-registry: distribution: {method} {logged}: {e:#}");
+                (
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "INTERNAL",
+                        "internal error (details in the server log)",
+                    ),
+                    None,
+                )
+            }
+        }
+    };
+    cache(&mut resp, admitted);
+    resp.headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if capabilities::is_path(&path) {
+        capabilities::private(&mut resp);
+    }
+    crate::closing_after_refusal(resp, has_body)
+}
+
+/// What a cache may keep of an answer: an admitted root's answers are revalidated every
+/// time, so a revocation or a removed path takes effect through any cache; the icons keep a
+/// day; every other answer, a refusal or an error, is not stored.
+fn cache(resp: &mut Response<Body>, admitted: Option<Admitted>) {
+    let revalidated = matches!(
+        resp.status().as_u16(),
+        200 | 206 | 301 | 304 | 410 | 412 | 416
+    );
+    let value = match admitted {
+        Some(Admitted::Static) if resp.status() == StatusCode::OK => "public, max-age=86400",
+        Some(Admitted::Public) if revalidated => "no-cache",
+        Some(Admitted::Private) if revalidated => "private, no-cache",
+        _ => "no-store",
+    };
+    let headers = resp.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(value));
+    if matches!(admitted, Some(Admitted::Public | Admitted::Private)) {
+        headers.insert(VARY, HeaderValue::from_static("Accept"));
+    }
+}
+
+async fn route(
+    req: Request<Incoming>,
+    state: &Arc<ServerState>,
+    secure: bool,
+) -> Result<(Response<Body>, Option<Admitted>)> {
+    let head = match *req.method() {
+        Method::GET => false,
+        Method::HEAD => true,
+        _ => return Ok((not_allowed(), None)),
+    };
+    let target = match parse(req.uri().path()) {
+        Ok(t) => t,
+        Err(status) => return Ok((refused_path(status), None)),
+    };
+    let Some(a) = state.store.artifacts().cloned() else {
+        return Ok((not_found(), None));
+    };
+    let Some(dist) = a.dist.as_ref() else {
+        return Ok((not_found(), None));
+    };
+    let host = match &target {
+        Target::Root { .. } | Target::Path { .. } => match request_host(&req) {
+            Ok(h) => h,
+            Err(BadHost) => {
+                return Ok((
+                    error_response(StatusCode::BAD_REQUEST, "UNSUPPORTED", "bad Host"),
+                    None,
+                ));
+            }
+        },
+        Target::Icon | Target::Capability { .. } => None,
+    };
+    let admitted = match admit(&a, dist, secure, host.as_deref(), &target, req.headers()) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return Ok((refusal, None)),
+    };
+    let client = req.extensions().get::<Client>().copied();
+    let resp = match &target {
+        Target::Icon => icon(head)?,
+        // Served once capabilities move to this listener.
+        Target::Capability { .. } => not_found(),
+        Target::Root { slash: false, .. } => redirect(&target, req.uri().query())?,
+        Target::Root { slash: true, .. } => listings_not_served(),
+        Target::Path {
+            root,
+            top,
+            snapshot,
+            names,
+            slash,
+        } => {
+            let ask = Ask {
+                dir: Directory::Publish {
+                    root: root.clone(),
+                    top: top.clone(),
+                },
+                snapshot: snapshot.clone(),
+                names: names.clone(),
+                slash: *slash,
+                head,
+                conditions: Conditions::of(req.headers()),
+                client,
+            };
+            match blocking(&a, move |a| resolve(a, ask)).await? {
+                None => unavailable("too many reads at once: try again"),
+                Some(found) => respond(found, &target, req.uri().query(), head)?,
+            }
+        }
+    };
+    Ok((resp, Some(admitted)))
+}
+
+fn icon(head: bool) -> Result<Response<Body>> {
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "image/gif")
+        .header(CONTENT_LENGTH, ICON.len())
+        .body(body_of(if head {
+            Bytes::new()
+        } else {
+            Bytes::from_static(ICON)
+        }))?)
+}
+
+fn redirect(target: &Target, query: Option<&str>) -> Result<Response<Body>> {
+    let mut location = directory_path(target);
+    if let Some(q) = query {
+        location.push('?');
+        location.push_str(q);
+    }
+    Ok(Response::builder()
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(LOCATION, location)
+        .header(CONTENT_LENGTH, 0)
+        .body(body_of(Bytes::new()))?)
+}
+
+fn listings_not_served() -> Response<Body> {
+    error_response(
+        StatusCode::NOT_IMPLEMENTED,
+        "UNSUPPORTED",
+        "listings are not served by this build",
+    )
+}
+
+/// Run `f` on the blocking pool once it holds a read slot and one of the store's lock
+/// waiters, both waited for under one [`READ_WAIT`] deadline: `None` past it. Both are held
+/// while `f` resolves, never while a body is sent; a request dropped while it waits holds
+/// neither.
+pub(crate) async fn blocking<T: Send + 'static>(
+    a: &Arc<Artifacts>,
+    f: impl FnOnce(&Arc<Artifacts>) -> Result<T> + Send + 'static,
+) -> Result<Option<T>> {
+    let slots = Arc::clone(&a.read_slots);
+    let taken = tokio::time::timeout(READ_WAIT, async {
+        let slot = slots.acquire_owned().await?;
+        let waiter = a.store.lock_waiter().await?;
+        anyhow::Ok((slot, waiter))
+    })
+    .await;
+    let Ok(permits) = taken else {
+        return Ok(None);
+    };
+    let permits = permits?;
+    let a = Arc::clone(a);
+    let resolved = tokio::task::spawn_blocking(move || {
+        let _permits = permits;
+        f(&a)
+    })
+    .await
+    .context("a distribution read did not complete")??;
+    Ok(Some(resolved))
+}
+
+/// A request for a path of a publication directory, as resolution takes it.
+struct Ask {
+    dir: Directory,
+    snapshot: Option<String>,
+    names: Vec<String>,
+    slash: bool,
+    head: bool,
+    conditions: Conditions,
+    client: Option<Client>,
+}
+
+/// What a request resolved to.
+enum Found {
+    /// A file, and what the request gets of it; the body leased only for a GET that sends
+    /// bytes.
+    File {
+        entry: Box<Entry>,
+        info: FileInfo,
+        outcome: Outcome,
+        body: Option<Box<ChunkReader>>,
+    },
+    /// A revoked file.
+    Gone,
+    /// A directory asked without its slash.
+    Redirect,
+    /// A directory asked with it.
+    Dir,
+    Missing,
+    /// No body slot was free.
+    Busy,
+}
+
+/// Resolve `ask` under the store lock shared, reading the directory's record once: links
+/// followed inside the directory, a file's conditions evaluated and its body leased before
+/// the lock is let go.
+fn resolve(a: &Arc<Artifacts>, ask: Ask) -> Result<Found> {
+    let shared = a.store.lock_shared()?;
+    let Some((_, record)) = a.current(&ask.dir)? else {
+        return Ok(Found::Missing);
+    };
+    if ask.snapshot.is_some() {
+        return Ok(Found::Missing);
+    }
+    let entry = match a.walk(&record.current, &ask.names.join("/"))? {
+        Walk::Found(Resolved::Dir(_), _) if ask.slash => return Ok(Found::Dir),
+        Walk::Found(Resolved::Dir(_), _) => return Ok(Found::Redirect),
+        Walk::Found(Resolved::File(_), _) if ask.slash => return Ok(Found::Missing),
+        Walk::Found(Resolved::File(entry), _) => entry,
+        Walk::Missing | Walk::Escapes => return Ok(Found::Missing),
+    };
+    file(
+        a,
+        shared,
+        entry,
+        false,
+        ask.head,
+        &ask.conditions,
+        &a.body_slots,
+        ask.client,
+    )
+}
+
+/// What a request with `conditions` gets of the file `entry`, under a URL whose bytes never
+/// change when `immutable`: its body leased, after it took its weight of `slots` for
+/// `client`, for a GET that sends bytes.
+#[allow(clippy::too_many_arguments)]
+fn file(
+    a: &Arc<Artifacts>,
+    shared: crate::LockGuard,
+    entry: Box<Entry>,
+    immutable: bool,
+    head: bool,
+    conditions: &Conditions,
+    slots: &Arc<BodySlots>,
+    client: Option<Client>,
+) -> Result<Found> {
+    let Some((info, chunks)) = a.readable_file(&entry.object)? else {
+        return Ok(Found::Gone);
+    };
+    let outcome = file::evaluate(
+        head,
+        conditions,
+        &Validators {
+            etag: format!("\"{}\"", info.sha256),
+            mtime: Some(entry.mtime),
+            len: info.size,
+            immutable,
+        },
+    );
+    let (start, len) = match outcome {
+        _ if head => {
+            return Ok(Found::File {
+                entry,
+                info,
+                outcome,
+                body: None,
+            });
+        }
+        Outcome::Full => (0, info.size),
+        Outcome::Partial { start, len } => (start, len),
+        _ => {
+            return Ok(Found::File {
+                entry,
+                info,
+                outcome,
+                body: None,
+            });
+        }
+    };
+    let touched = touched(&chunks, start, len);
+    let Some(slots) = slots.take(client, 1 + touched / BODY_WEIGHT_CHUNKS) else {
+        return Ok(Found::Busy);
+    };
+    let body = Box::new(ChunkReader::open_range(a, &shared, chunks, start, len)?.holding(slots));
+    Ok(Found::File {
+        entry,
+        info,
+        outcome,
+        body: Some(body),
+    })
+}
+
+impl Artifacts {
+    /// Hold `n` of the distribution surfaces' body slots, as downloads to `client` (an IPv4
+    /// address) would, or to no client address in particular.
+    #[doc(hidden)]
+    pub fn hold_body_slots(&self, n: usize, client: Option<IpAddr>) -> Option<BodyPermit> {
+        match client {
+            Some(ip) => self.body_slots.take(Some(Client(ip)), n),
+            None => {
+                let permit = Arc::clone(&self.body_slots.all)
+                    .try_acquire_many_owned(n as u32)
+                    .ok()?;
+                Some(BodyPermit {
+                    _permit: permit,
+                    client: None,
+                })
+            }
+        }
+    }
+}
+
+/// The client address a request came from, as its connections are counted: an IPv4
+/// address, or an IPv6 /64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Client(pub IpAddr);
+
+/// Weighted slots of the file bodies being sent, a client address holding at most
+/// [`BODY_SLOTS_PER_CLIENT_SHARE`]'s share of them.
+pub struct BodySlots {
+    all: Arc<tokio::sync::Semaphore>,
+    per_client: usize,
+    clients: Mutex<std::collections::HashMap<IpAddr, usize>>,
+}
+
+impl BodySlots {
+    pub fn new(size: usize) -> Arc<BodySlots> {
+        Arc::new(BodySlots {
+            all: Arc::new(tokio::sync::Semaphore::new(size)),
+            per_client: (size / BODY_SLOTS_PER_CLIENT_SHARE).max(1),
+            clients: Mutex::default(),
+        })
+    }
+
+    /// `weight` slots for a body sent to `client`, a client's share at most, or `None` when
+    /// they are not all free, or the client would hold more than its share.
+    fn take(self: &Arc<Self>, client: Option<Client>, weight: usize) -> Option<BodyPermit> {
+        let weight = weight.clamp(1, self.per_client);
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Client(ip)) = client
+            && clients.get(&ip).copied().unwrap_or(0) + weight > self.per_client
+        {
+            return None;
+        }
+        let permit = Arc::clone(&self.all)
+            .try_acquire_many_owned(weight as u32)
+            .ok()?;
+        if let Some(Client(ip)) = client {
+            *clients.entry(ip).or_insert(0) += weight;
+        }
+        Some(BodyPermit {
+            _permit: permit,
+            client: client.map(|Client(ip)| (Arc::clone(self), ip, weight)),
+        })
+    }
+}
+
+/// Body slots held, given back on drop.
+pub struct BodyPermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    client: Option<(Arc<BodySlots>, IpAddr, usize)>,
+}
+
+impl Drop for BodyPermit {
+    fn drop(&mut self) {
+        if let Some((slots, ip, weight)) = self.client.take() {
+            let mut clients = slots.clients.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(held) = clients.get_mut(&ip) {
+                *held = held.saturating_sub(weight);
+                if *held == 0 {
+                    clients.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// Number of chunks overlapping the byte range `start..start + len`.
+fn touched(chunks: &[objects::Chunk], start: u64, len: u64) -> usize {
+    let end = start.saturating_add(len);
+    let mut at = 0u64;
+    let mut n = 0;
+    for c in chunks {
+        let next = at.saturating_add(c.size);
+        if next > start && at < end {
+            n += 1;
+        }
+        at = next;
+    }
+    n
+}
+
+fn respond(
+    found: Found,
+    target: &Target,
+    query: Option<&str>,
+    head: bool,
+) -> Result<Response<Body>> {
+    Ok(match found {
+        Found::Missing => not_found(),
+        Found::Busy => unavailable("too many downloads at once: try again"),
+        Found::Gone => error_response(StatusCode::GONE, "REVOKED", "this file is revoked"),
+        Found::Redirect => redirect(target, query)?,
+        Found::Dir => listings_not_served(),
+        Found::File {
+            entry,
+            info,
+            outcome,
+            body,
+        } => {
+            let etag = format!("\"{}\"", info.sha256);
+            let status = match outcome {
+                Outcome::Full => StatusCode::OK,
+                Outcome::Partial { .. } => StatusCode::PARTIAL_CONTENT,
+                Outcome::NotModified => StatusCode::NOT_MODIFIED,
+                Outcome::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
+                Outcome::Unsatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
+            };
+            let mut b = Response::builder().status(status).header(ETAG, &etag);
+            match outcome {
+                Outcome::Full | Outcome::Partial { .. } => {
+                    b = b
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .header(CONTENT_DISPOSITION, "attachment")
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(LAST_MODIFIED, crate::objects::http_date_secs(entry.mtime))
+                        .header("x-vk-sha256", &info.sha256);
+                }
+                Outcome::Unsatisfiable => {
+                    b = b.header(CONTENT_RANGE, format!("bytes */{}", info.size));
+                }
+                Outcome::NotModified | Outcome::PreconditionFailed => {}
+            }
+            match outcome {
+                Outcome::Full => b = b.header(CONTENT_LENGTH, info.size),
+                Outcome::Partial { start, len } => {
+                    b = b.header(CONTENT_LENGTH, len).header(
+                        CONTENT_RANGE,
+                        format!("bytes {start}-{}/{}", start + len - 1, info.size),
+                    );
+                }
+                Outcome::NotModified => {}
+                Outcome::PreconditionFailed | Outcome::Unsatisfiable => {
+                    b = b.header(CONTENT_LENGTH, 0);
+                }
+            }
+            match body {
+                Some(reader) if !head => {
+                    b.body(crate::stream_body(reader, "a distributed file"))?
+                }
+                _ => b.body(body_of(Bytes::new()))?,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::ArtifactsSpec;
+    use crate::artifacts::capabilities::tests::a_handle;
+    use crate::artifacts::policy::PublishRoot;
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn path(root: &str, top: &str, snapshot: Option<&str>, names: &[&str], slash: bool) -> Target {
+        Target::Path {
+            root: root.into(),
+            top: top.into(),
+            snapshot: snapshot.map(str::to_string),
+            names: names.iter().map(|n| n.to_string()).collect(),
+            slash,
+        }
+    }
+
+    #[test]
+    fn a_path_is_names_or_refused() {
+        use StatusCode as S;
+        let h = a_handle();
+        let cap = |names: &[&str], slash| {
+            Ok(Target::Capability {
+                handle: h.clone(),
+                names: names.iter().map(|n| n.to_string()).collect(),
+                slash,
+            })
+        };
+        let long = "a".repeat(256);
+        // As long as a path may be, then a byte more.
+        let max = format!("/r/t{}", "/a".repeat((MAX_PATH - 4) / 2));
+        assert_eq!(max.len(), MAX_PATH);
+        for (raw, want) in [
+            ("/".to_string(), Err(S::NOT_FOUND)),
+            (
+                "/r".into(),
+                Ok(Target::Root {
+                    root: "r".into(),
+                    slash: false,
+                }),
+            ),
+            (
+                "/r/".into(),
+                Ok(Target::Root {
+                    root: "r".into(),
+                    slash: true,
+                }),
+            ),
+            ("/r/t".into(), Ok(path("r", "t", None, &[], false))),
+            (
+                "/r/t/a%20b".into(),
+                Ok(path("r", "t", None, &["a b"], false)),
+            ),
+            ("/r/t/a+b".into(), Ok(path("r", "t", None, &["a+b"], false))),
+            ("/r/t/../x".into(), Err(S::BAD_REQUEST)),
+            ("/r/t/./x".into(), Err(S::BAD_REQUEST)),
+            ("/r/t/%2e%2e/x".into(), Err(S::BAD_REQUEST)),
+            ("/r/t/a%2Fb".into(), Err(S::BAD_REQUEST)),
+            ("/r/t//x".into(), Ok(path("r", "t", None, &["x"], false))),
+            ("//r/t/x".into(), Ok(path("r", "t", None, &["x"], false))),
+            ("/r/t/d/".into(), Ok(path("r", "t", None, &["d"], true))),
+            ("/r/t/a%00b".into(), Err(S::BAD_REQUEST)),
+            ("/r/t/%zz".into(), Err(S::BAD_REQUEST)),
+            ("/r/t/%ff".into(), Err(S::BAD_REQUEST)),
+            (format!("/r/t/{long}"), Err(S::BAD_REQUEST)),
+            (format!("{max}a"), Err(S::URI_TOO_LONG)),
+            (
+                format!("/r/t/@sha256:{HEX}/x"),
+                Ok(path(
+                    "r",
+                    "t",
+                    Some(&format!("sha256:{HEX}")),
+                    &["x"],
+                    false,
+                )),
+            ),
+            (
+                format!("/r/t/%40sha256%3A{HEX}/x"),
+                Ok(path(
+                    "r",
+                    "t",
+                    None,
+                    &[&format!("@sha256:{HEX}"), "x"],
+                    false,
+                )),
+            ),
+            (
+                format!("/r/t/@sha256:{}/x", &HEX[1..]),
+                Ok(path(
+                    "r",
+                    "t",
+                    None,
+                    &[&format!("@sha256:{}", &HEX[1..]), "x"],
+                    false,
+                )),
+            ),
+            (
+                format!("/r/t/@SHA256:{HEX}/x"),
+                Ok(path(
+                    "r",
+                    "t",
+                    None,
+                    &[&format!("@SHA256:{HEX}"), "x"],
+                    false,
+                )),
+            ),
+            (format!("/c/{h}/x"), cap(&["x"], false)),
+            (format!("/c/{h}//x"), cap(&["x"], false)),
+            (format!("/c/{h}/d/"), cap(&["d"], true)),
+            (format!("/c//{h}/x"), Err(S::NOT_FOUND)),
+            ("/c/nothandle/x".into(), Err(S::NOT_FOUND)),
+            ("/c".into(), Err(S::NOT_FOUND)),
+            (format!("/%63/{h}/x"), Err(S::NOT_FOUND)),
+            (format!("//c/{h}/x"), Err(S::NOT_FOUND)),
+            ("/icons/folder.gif".into(), Ok(Target::Icon)),
+            ("/icons/unknown.gif".into(), Ok(Target::Icon)),
+            ("/icons/other.gif".into(), Err(S::NOT_FOUND)),
+            ("/icons/folder.gif/".into(), Err(S::NOT_FOUND)),
+            ("/R/t".into(), Err(S::NOT_FOUND)),
+            (
+                "/r/t/a..b".into(),
+                Ok(path("r", "t", None, &["a..b"], false)),
+            ),
+            ("r/t".into(), Err(S::BAD_REQUEST)),
+        ] {
+            assert_eq!(parse(&raw), want, "{raw}");
+        }
+        assert!(parse(&max).is_ok());
+        // what a log keeps of a path routing would not take a handle from holds none
+        assert!(!capabilities::logged(&format!("/c//{h}/x")).contains(&h));
+    }
+
+    /// A redirect's `Location` is the target's own canonical path: it parses back to the
+    /// same directory, and is never a path to another host.
+    #[test]
+    fn a_redirect_is_the_canonical_path() {
+        for raw in [
+            "/r/t/a%20b/@x".to_string(),
+            "/r/t//x".into(),
+            "//evil.example/t/x".into(),
+            format!("/r/t/@sha256:{HEX}/d"),
+            format!("/r/t/%40sha256%3A{HEX}"),
+            "/r".into(),
+            format!("/c/{}/d", a_handle()),
+        ] {
+            let target = parse(&raw).unwrap();
+            let location = directory_path(&target);
+            assert!(
+                location.starts_with('/') && !location.starts_with("//"),
+                "{location}"
+            );
+            let back = parse(&location).unwrap();
+            let unslashed = |t: Target| match t {
+                Target::Root { root, .. } => Target::Root { root, slash: true },
+                Target::Path {
+                    root,
+                    top,
+                    snapshot,
+                    names,
+                    ..
+                } => Target::Path {
+                    root,
+                    top,
+                    snapshot,
+                    names,
+                    slash: true,
+                },
+                Target::Capability { handle, names, .. } => Target::Capability {
+                    handle,
+                    names,
+                    slash: true,
+                },
+                t => t,
+            };
+            assert_eq!(back, unslashed(target), "{raw} -> {location}");
+        }
+        assert_eq!(href_name("a b&c+d~é"), "a%20b%26c+d~%C3%A9");
+    }
+
+    #[test]
+    fn a_host_is_read_strictly() {
+        let req = |uri: &str, version: Version, hosts: &[&str]| {
+            let mut b = Request::builder().uri(uri).version(version);
+            for h in hosts {
+                b = b.header(hyper::header::HOST, *h);
+            }
+            request_host(&b.body(()).unwrap())
+        };
+        let v11 = Version::HTTP_11;
+        assert_eq!(
+            req("/r/", v11, &["Repo.Example:8443"]),
+            Ok(Some("repo.example".into()))
+        );
+        assert_eq!(
+            req("/r/", v11, &["repo.example."]),
+            Ok(Some("repo.example".into()))
+        );
+        assert_eq!(req("/r/", v11, &["[0:0::1]:80"]), Ok(Some("::1".into())));
+        assert_eq!(req("/r/", v11, &["10.0.0.1"]), Ok(Some("10.0.0.1".into())));
+        // an absolute-form target's authority outranks the header
+        assert_eq!(
+            req("http://abs.example/r/", v11, &["other.example"]),
+            Ok(Some("abs.example".into()))
+        );
+        assert_eq!(req("/r/", Version::HTTP_10, &[]), Ok(None));
+        for bad in [
+            &["a.example", "b.example"][..],
+            &[],
+            &["a b"],
+            &["a.example:x"],
+            &["[::1"],
+            &["user@a.example"],
+            &["a_b.example"],
+            &[""],
+        ] {
+            assert_eq!(req("/r/", v11, bad), Err(BadHost), "{bad:?}");
+        }
+    }
+
+    /// A store with an anonymous root served on plain HTTP too (`pub`), an anonymous one
+    /// (`anon`) and a key root (`priv`), and a keys file: one key for `priv`, one for `anon`,
+    /// one for every root.
+    fn store(tag: &str, hosts: Vec<HostSpec>) -> (Arc<Artifacts>, [String; 3]) {
+        let dir = crate::testtmp::root().join(format!("dist-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::Store::new(dir.join("image")).unwrap();
+        let new = |scope: Option<&[String]>| keys::new_key("k", scope).unwrap();
+        let (own, own_line) = new(Some(&["priv".to_string()]));
+        let (other, other_line) = new(Some(&["anon".to_string()]));
+        let (all, all_line) = new(None);
+        let keys = dir.join("keys");
+        std::fs::write(&keys, format!("{own_line}\n{other_line}\n{all_line}\n")).unwrap();
+        let root = |name: &str, access, http| PublishRoot {
+            name: name.into(),
+            access,
+            http,
+            ..Default::default()
+        };
+        let spec = ArtifactsSpec {
+            root: dir.join("artifacts"),
+            cap: 1 << 30,
+            publish: vec![
+                root("pub", Access::Anonymous, true),
+                root("anon", Access::Anonymous, false),
+                root("priv", Access::Key, false),
+            ],
+            dist: Some(DistSpec {
+                http_addr: Some("127.0.0.1:0".parse().unwrap()),
+                hosts,
+                keys: Some(keys),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
+        (Arc::new(a), [own, other, all])
+    }
+
+    /// Admission depends on the transport, the host, the root and the key, and on nothing
+    /// else: the whole product, each case's status as expected.
+    #[test]
+    fn admission_depends_on_surface_host_root_and_key_only() {
+        let known = |roots: &[&str]| HostSpec {
+            name: "known.example".into(),
+            roots: roots.iter().map(|r| r.to_string()).collect(),
+        };
+        let base64 = |s: &str| keys::tests::base64(s.as_bytes());
+        for (tag, hosts, star) in [
+            ("admit-host", vec![known(&["pub", "anon", "priv"])], false),
+            (
+                "admit-star",
+                vec![
+                    known(&["pub"]),
+                    HostSpec {
+                        name: "*".into(),
+                        roots: vec!["*".into()],
+                    },
+                ],
+                true,
+            ),
+        ] {
+            let (a, [own, other, all]) = store(tag, hosts);
+            let dist = a.dist().unwrap();
+            let keys: Vec<(&str, Vec<String>)> = vec![
+                ("none", vec![]),
+                (
+                    "unknown",
+                    vec![format!("Bearer {KEY}", KEY = format!("vkp_{HEX}"))],
+                ),
+                ("other", vec![format!("Bearer {other}")]),
+                ("own", vec![format!("Bearer {own}")]),
+                (
+                    "own-basic",
+                    vec![format!("Basic {}", base64(&format!("u:{own}")))],
+                ),
+                ("all", vec![format!("Bearer {all}")]),
+                ("maintenance", vec![format!("Bearer vkm_{HEX}")]),
+                (
+                    "two",
+                    vec![format!("Bearer {own}"), format!("Bearer {own}")],
+                ),
+            ];
+            for secure in [false, true] {
+                for host in [Some("known.example"), Some("other.example"), None] {
+                    for root in ["pub", "anon", "priv"] {
+                        for (key, values) in &keys {
+                            let mut headers = hyper::HeaderMap::new();
+                            for v in values {
+                                headers.append(hyper::header::AUTHORIZATION, v.parse().unwrap());
+                            }
+                            for target in [
+                                path(root, "t", None, &["f"], false),
+                                Target::Root {
+                                    root: root.into(),
+                                    slash: true,
+                                },
+                            ] {
+                                let got = match admit(&a, dist, secure, host, &target, &headers) {
+                                    Ok(_) => 200,
+                                    Err(r) => r.status().as_u16(),
+                                };
+                                let visible = star || host == Some("known.example");
+                                let want = if !visible {
+                                    404
+                                } else if !secure {
+                                    if root == "pub" { 200 } else { 404 }
+                                } else if root != "priv" {
+                                    200
+                                } else {
+                                    match *key {
+                                        "own" | "own-basic" | "all" => 200,
+                                        "other" => 403,
+                                        _ => 401,
+                                    }
+                                };
+                                assert_eq!(
+                                    got, want,
+                                    "{tag} secure={secure} host={host:?} root={root} key={key} {target:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // icons on either transport and any host; capabilities over HTTPS only
+            let none = hyper::HeaderMap::new();
+            for secure in [false, true] {
+                assert!(admit(&a, dist, secure, None, &Target::Icon, &none).is_ok());
+                let cap = Target::Capability {
+                    handle: a_handle(),
+                    names: vec![],
+                    slash: false,
+                };
+                assert_eq!(
+                    admit(&a, dist, secure, Some("other.example"), &cap, &none).is_ok(),
+                    secure
+                );
+            }
+            // an unconfigured root is not found, whatever is presented
+            let unknown = path("nope", "t", None, &[], false);
+            let err = admit(&a, dist, true, Some("known.example"), &unknown, &none).unwrap_err();
+            assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    /// A client holds at most its share of the body slots, its weight counted; another client
+    /// still takes what is free, and a body ended gives its weight back.
+    #[test]
+    fn a_client_holds_at_most_its_share_of_the_body_slots() {
+        let slots = BodySlots::new(16);
+        let (one, two) = (
+            Some(Client("192.0.2.1".parse().unwrap())),
+            Some(Client("192.0.2.2".parse().unwrap())),
+        );
+        let a = slots.take(one, 3).unwrap();
+        assert!(slots.take(one, 2).is_none());
+        let b = slots.take(one, 1).unwrap();
+        // a body heavier than a share takes a share
+        let c = slots.take(two, 100).unwrap();
+        assert_eq!(slots.all.available_permits(), 8);
+        assert!(slots.take(two, 1).is_none());
+        let d = (slots.take(None, 4).unwrap(), slots.take(None, 4).unwrap());
+        assert!(
+            slots
+                .take(Some(Client("192.0.2.3".parse().unwrap())), 1)
+                .is_none()
+        );
+        drop((a, d));
+        let _e = slots.take(one, 3).unwrap();
+        drop((b, c));
+        assert!(
+            slots
+                .clients
+                .lock()
+                .unwrap()
+                .get(&"192.0.2.2".parse().unwrap())
+                .is_none()
+        );
+        assert_eq!(slots.all.available_permits(), 13);
+    }
+
+    /// Every read slot taken, a read waits [`READ_WAIT`] and is turned away; one waiting
+    /// and dropped leaves every slot as it was.
+    #[tokio::test(start_paused = true)]
+    async fn reads_wait_for_a_slot_then_are_turned_away() {
+        let (a, _) = store("slots", any_host());
+        let held = Arc::clone(&a.read_slots)
+            .acquire_many_owned(READ_SLOTS as u32)
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        assert!(blocking(&a, |_| Ok(())).await.unwrap().is_none());
+        assert!(started.elapsed() >= READ_WAIT);
+        let waiting = {
+            let a = Arc::clone(&a);
+            tokio::spawn(async move { blocking(&a, |_| Ok(())).await })
+        };
+        tokio::time::sleep(READ_WAIT / 2).await;
+        waiting.abort();
+        let _ = waiting.await;
+        drop(held);
+        assert_eq!(a.read_slots.available_permits(), READ_SLOTS);
+        assert_eq!(blocking(&a, |_| Ok(7)).await.unwrap(), Some(7));
+        assert_eq!(a.read_slots.available_permits(), READ_SLOTS);
+    }
+
+    /// Every lock waiter of the store taken, a read is turned away after [`READ_WAIT`]
+    /// counted from when it started waiting for its read slot, and gives that slot back.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waits_no_longer_for_the_store() {
+        let (a, _) = store("waiters", any_host());
+        let mut waiters = Vec::new();
+        for _ in 0..crate::LOCK_WAITERS {
+            waiters.push(a.store.lock_waiter().await.unwrap());
+        }
+        let started = tokio::time::Instant::now();
+        assert!(blocking(&a, |_| Ok(())).await.unwrap().is_none());
+        let waited = started.elapsed();
+        assert!(waited >= READ_WAIT && waited < READ_WAIT * 2, "{waited:?}");
+        assert_eq!(a.read_slots.available_permits(), READ_SLOTS);
+        drop(waiters);
+        assert_eq!(blocking(&a, |_| Ok(1)).await.unwrap(), Some(1));
+    }
+
+    #[test]
+    fn chunks_touched_by_a_range() {
+        let c = |size| objects::Chunk {
+            digest: String::new(),
+            size,
+        };
+        let chunks = [c(4), c(4), c(4)];
+        assert_eq!(touched(&chunks, 0, 12), 3);
+        assert_eq!(touched(&chunks, 1, 2), 1);
+        assert_eq!(touched(&chunks, 3, 2), 2);
+        assert_eq!(touched(&chunks, 11, 1), 1);
+        assert_eq!(touched(&chunks, 0, 0), 0);
+    }
+}

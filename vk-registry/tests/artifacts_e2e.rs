@@ -155,8 +155,10 @@ fn artifacts_quota(
                 ("qa/scratch".to_string(), bytes(10)),
             ]
             .into(),
+            ..Default::default()
         }],
         maintenance_keys: Some(maintenance_keys(dir)),
+        ..Default::default()
     };
     Arc::new(Artifacts::open(&spec, &dir.join("store")).unwrap())
 }

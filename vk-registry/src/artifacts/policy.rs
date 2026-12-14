@@ -91,6 +91,16 @@ fn name_matches(pattern: &str, name: &str) -> bool {
     rest.len() >= last.len() && rest.ends_with(last)
 }
 
+/// Who reads a publication root on the distribution listener.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    /// A distribution key whose scope names the root, over HTTPS.
+    #[default]
+    Key,
+    /// Anyone.
+    Anonymous,
+}
+
 /// A publication root's write policies; a root none configures takes no writes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PublishRoot {
@@ -109,6 +119,10 @@ pub struct PublishRoot {
     /// Quotas by top directory, by path below one (a subquota, charged inside its top
     /// directory's own), and `*` for each top directory none names.
     pub quota: BTreeMap<String, Quota>,
+    /// Who reads it on the distribution listener.
+    pub access: Access,
+    /// Whether the plain HTTP distribution listener serves it too (anonymous roots only).
+    pub http: bool,
 }
 
 impl PublishRoot {

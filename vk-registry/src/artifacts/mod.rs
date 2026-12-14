@@ -40,6 +40,8 @@ pub struct ArtifactsSpec {
     pub maintenance_keys: Option<PathBuf>,
     /// `quota`: what each pipeline and each project may hold.
     pub quota: quota::PipelineQuotas,
+    /// `[dist]`: the listener serving the publication roots read-only, if any.
+    pub dist: Option<dist::DistSpec>,
 }
 
 /// Why the store took no write.
@@ -131,6 +133,12 @@ pub struct Artifacts {
     drained: Condvar,
     /// Chunk uploads whose bodies may be held in memory now.
     uploads: tokio::sync::Semaphore,
+    /// The distribution listener's state, when `[dist]` configures one.
+    dist: Option<dist::Dist>,
+    /// Reads being resolved on the distribution surfaces ([`dist::READ_SLOTS`]).
+    read_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// File bodies being sent on the distribution surfaces ([`dist::BODY_SLOTS`]).
+    body_slots: std::sync::Arc<dist::BodySlots>,
 }
 
 /// Bytes held against the cap for a write, released on drop unless charged.
@@ -224,6 +232,10 @@ impl Artifacts {
             }
             None => maintenance::MaintenanceKeys::default(),
         };
+        let dist = match &spec.dist {
+            Some(d) => Some(dist::Dist::open(d, roots.keys().cloned())?),
+            None => None,
+        };
         let artifacts = Artifacts {
             store,
             cap: spec.cap,
@@ -245,6 +257,9 @@ impl Artifacts {
             writes: Mutex::default(),
             drained: Condvar::new(),
             uploads: tokio::sync::Semaphore::new(routes::CHUNK_UPLOADS),
+            dist,
+            read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
+            body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
         };
         artifacts.recount()?;
         Ok(artifacts)
@@ -279,6 +294,9 @@ impl Artifacts {
             writes: Mutex::default(),
             drained: Condvar::new(),
             uploads: tokio::sync::Semaphore::new(routes::CHUNK_UPLOADS),
+            dist: None,
+            read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
+            body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
         })
     }
 
@@ -306,6 +324,16 @@ impl Artifacts {
     /// The key's name if the store accepts `presented`.
     pub fn maintenance_key(&self, presented: &str) -> Option<&str> {
         self.maintenance.check(presented)
+    }
+
+    /// The distribution listener's state, when `[dist]` configures one.
+    pub fn dist(&self) -> Option<&dist::Dist> {
+        self.dist.as_ref()
+    }
+
+    /// Every publication root, in name order.
+    pub fn publish_roots(&self) -> impl Iterator<Item = &policy::PublishRoot> {
+        self.roots.values()
     }
 
     /// The policies of publication root `name`, `None` for one that takes no writes.

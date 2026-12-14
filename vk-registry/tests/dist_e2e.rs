@@ -1,0 +1,987 @@
+//! The distribution listener over real sockets: publication roots served read-only over
+//! HTTPS (real TLS) and plain HTTP, admitted by transport, host, root and key alone.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use vk_registry::artifacts::dirs::Directory;
+use vk_registry::artifacts::dist::stall::Pace;
+use vk_registry::artifacts::dist::{DistSpec, HostSpec, Limits, MIN_PROGRESS};
+use vk_registry::artifacts::files::Staging;
+use vk_registry::artifacts::objects::{
+    self, Entry, Kind, MANIFEST, ObjectRef, Provenance, Retention, Source,
+};
+use vk_registry::artifacts::policy::{Access, PublishRoot};
+use vk_registry::artifacts::{Artifacts, ArtifactsSpec};
+use vk_registry::lock::LockManager;
+use vk_registry::{Authenticator, ServerState, Store};
+
+const GITLAB: &str = "0123456789abcdef0123456789abcdef";
+const TLS_CA: &[u8] = include_bytes!("../src/testdata/tls-ca.pem");
+const TLS_CERT: &[u8] = include_bytes!("../src/testdata/tls-cert.pem");
+const TLS_KEY: &[u8] = include_bytes!("../src/testdata/tls-key.pem");
+const MAINTENANCE_KEY: &str =
+    "vkm_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn tmp(tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "vk-registry-dist-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn acceptor() -> tokio_rustls::TlsAcceptor {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let _ = vk_tls::install_default();
+    let certs = CertificateDer::pem_slice_iter(TLS_CERT)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(TLS_KEY).unwrap();
+    let mut sc = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    sc.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tokio_rustls::TlsAcceptor::from(Arc::new(sc))
+}
+
+/// A served store: its state, the HTTPS and plain listeners' addresses, and the keys.
+struct Served {
+    a: Arc<Artifacts>,
+    state: Arc<ServerState>,
+    tls: SocketAddr,
+    plain: SocketAddr,
+    /// Reads `secret`.
+    key: String,
+    /// Reads `anon` only.
+    other: String,
+}
+
+impl Served {
+    fn https(&self, path: &str) -> String {
+        format!("https://localhost:{}{path}", self.tls.port())
+    }
+
+    fn client(&self) -> reqwest::Client {
+        reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(TLS_CA).unwrap())
+            .resolve("localhost", self.tls)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+}
+
+fn spawn_dist(state: Arc<ServerState>, tls: Option<tokio_rustls::TlsAcceptor>) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::from_std(listener).unwrap();
+            let _ = vk_registry::serve_dist_on(l, state, tls).await;
+        });
+    });
+    addr
+}
+
+fn spawn_registry(state: Arc<ServerState>) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::from_std(listener).unwrap();
+            let _ = vk_registry::serve_on(l, state).await;
+        });
+    });
+    addr
+}
+
+/// Roots `product` (anonymous, plain HTTP too), `anon` (anonymous), `secret` (a key) and
+/// `s3` (anonymous, plain HTTP too), served as `dist` says, `hosts` default unless given.
+fn serve(tag: &str, adjust: impl FnOnce(&mut DistSpec)) -> Served {
+    let dir = tmp(tag);
+    let new = |scope: Option<&[String]>| {
+        vk_registry::artifacts::dist::keys::new_key("e2e", scope).unwrap()
+    };
+    let (key, key_line) = new(Some(&["secret".to_string()]));
+    let (other, other_line) = new(Some(&["anon".to_string()]));
+    let keys = dir.join("dist-keys");
+    std::fs::write(&keys, format!("{key_line}\n{other_line}\n")).unwrap();
+    let maintenance = dir.join("maintenance-keys");
+    std::fs::write(
+        &maintenance,
+        format!("sha256:{} e2e\n", sha256(MAINTENANCE_KEY.as_bytes())),
+    )
+    .unwrap();
+    let root = |name: &str, access, http| PublishRoot {
+        name: name.into(),
+        access,
+        http,
+        ..Default::default()
+    };
+    let mut dist = DistSpec {
+        addr: Some("127.0.0.1:0".parse().unwrap()),
+        http_addr: Some("127.0.0.1:0".parse().unwrap()),
+        keys: Some(keys),
+        ..Default::default()
+    };
+    adjust(&mut dist);
+    let spec = ArtifactsSpec {
+        root: dir.join("artifacts"),
+        cap: 1 << 32,
+        publish: vec![
+            root("product", Access::Anonymous, true),
+            root("anon", Access::Anonymous, false),
+            root("secret", Access::Key, false),
+            root("s3", Access::Anonymous, true),
+        ],
+        maintenance_keys: Some(maintenance),
+        dist: Some(dist),
+        ..Default::default()
+    };
+    let store = Arc::new(Store::new(dir.join("store")).unwrap());
+    let a = Arc::new(Artifacts::open(&spec, &dir.join("store")).unwrap());
+    store.bind_artifacts(Arc::clone(&a)).unwrap();
+    let state = Arc::new(ServerState {
+        store,
+        upstreams: vec![],
+        locks: LockManager::new(),
+        auth: Authenticator::Shared(vk_registry::auth::Auth::None),
+        tls: None,
+        s3: true,
+        tokens: Default::default(),
+        handover: Default::default(),
+    });
+    let tls = spawn_dist(Arc::clone(&state), Some(acceptor()));
+    let plain = spawn_dist(Arc::clone(&state), None);
+    Served {
+        a,
+        state,
+        tls,
+        plain,
+        key,
+        other,
+    }
+}
+
+/// Store a file of `chunks`; its file object's digest.
+fn stored(a: &Artifacts, chunks: &[&[u8]]) -> String {
+    let staging = Staging {
+        gitlab: GITLAB.into(),
+        project_id: 7,
+        pipeline: 100,
+    };
+    let digests: Vec<String> = chunks
+        .iter()
+        .map(|c| {
+            let d = format!("sha256:{}", sha256(c));
+            a.put_chunk(&staging, &d, c).unwrap().unwrap();
+            d
+        })
+        .collect();
+    a.complete_file(&staging, &digests, &[])
+        .unwrap()
+        .unwrap()
+        .digest
+}
+
+/// Make `<root>:<top>`'s tree `files` (path, file digest, mtime) and `links` (path,
+/// target), paths one or two names deep.
+fn publish(
+    a: &Artifacts,
+    root: &str,
+    top: &str,
+    files: &[(&str, &str, u64)],
+    links: &[(&str, &str)],
+) {
+    let dir = Directory::Publish {
+        root: root.into(),
+        top: top.into(),
+    };
+    let txn = a.begin(&dir).unwrap();
+    let sets = txn
+        .put_sets(&Provenance {
+            published: None,
+            owner: None,
+            sources: files
+                .iter()
+                .map(|(n, _, _)| *n)
+                .chain(links.iter().map(|(n, _)| *n))
+                .map(|n| (n.to_string(), Source::Writer))
+                .collect(),
+        })
+        .unwrap();
+    let set = |n: &str| sets.of(n).unwrap().clone();
+    let mut top_entries: Vec<Entry> = Vec::new();
+    let mut subs: std::collections::BTreeMap<String, Vec<Entry>> = Default::default();
+    let mut place = |path: &str, entry: Entry| match path.split_once('/') {
+        Some((sub, _)) => subs.entry(sub.to_string()).or_default().push(entry),
+        None => top_entries.push(entry),
+    };
+    for (path, file, mtime) in files {
+        let object = ObjectRef {
+            media_type: MANIFEST.into(),
+            digest: file.to_string(),
+            size: 0,
+        };
+        let (info, _) = a.file(&object).unwrap();
+        let name = path.rsplit('/').next().unwrap();
+        place(
+            path,
+            Entry {
+                name: name.into(),
+                kind: Kind::File(info),
+                object,
+                mode: 0o644,
+                mtime: *mtime,
+                set: set(path),
+                owner: None,
+                order: None,
+                origin: None,
+            },
+        );
+    }
+    for (path, target) in links {
+        let name = path.rsplit('/').next().unwrap();
+        place(
+            path,
+            Entry {
+                name: name.into(),
+                kind: Kind::Link {
+                    target: target.to_string(),
+                },
+                object: txn.put_link(target).unwrap(),
+                mode: 0o777,
+                mtime: 1,
+                set: set(path),
+                owner: None,
+                order: None,
+                origin: None,
+            },
+        );
+    }
+    let any = files.first().map_or_else(|| links[0].0, |f| f.0);
+    for (sub, entries) in subs {
+        let t = txn.put_tree(&objects::tree(entries).unwrap()).unwrap();
+        top_entries.push(t.entry(&sub, 0o755, 1, set(any)));
+    }
+    let tree = txn.put_tree(&objects::tree(top_entries).unwrap()).unwrap();
+    txn.commit(&tree, Retention::Keep, None, false, 0).unwrap();
+}
+
+/// Three chunks of 3, 4 and 5 bytes.
+const A: [&[u8]; 3] = [b"abc", b"defg", b"hijkl"];
+const A_BYTES: &[u8] = b"abcdefghijkl";
+const B_BYTES: &[u8] = b"the b file";
+
+/// `product:iso` holds `a.iso`, `d/b.iso`, and links `latest.iso` → `a.iso`, `dl` → `d`,
+/// `gone` → `nope`; `secret:iso` and `anon:iso` and `s3:iso` hold `a.iso` too.
+fn seeded(tag: &str, adjust: impl FnOnce(&mut DistSpec)) -> Served {
+    let s = serve(tag, adjust);
+    let a = stored(&s.a, &A);
+    let b = stored(&s.a, &[B_BYTES]);
+    for root in ["product", "secret", "anon", "s3"] {
+        publish(
+            &s.a,
+            root,
+            "iso",
+            &[("a.iso", &a, 1_000_000_000), ("d/b.iso", &b, 1_000_000_000)],
+            &[("latest.iso", "a.iso"), ("dl", "d"), ("gone", "nope")],
+        );
+    }
+    s
+}
+
+/// A raw HTTP/1.1 exchange on plain TCP, for request lines a client library would
+/// normalize: the status and the headers, lowercase, and the body.
+async fn raw(addr: SocketAddr, request: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(request.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(out[..split].to_vec()).unwrap();
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap()[9..12].parse().unwrap();
+    let headers = lines
+        .map(|l| {
+            let (k, v) = l.split_once(':').unwrap();
+            (k.trim().to_ascii_lowercase(), v.trim().to_string())
+        })
+        .collect();
+    (status, headers, out[split + 4..].to_vec())
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+fn get(path: &str, host: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_published_file_is_served_by_name() {
+    let s = seeded("file", |_| {});
+    let http = s.client();
+    let resp = http
+        .get(s.https("/product/iso/a.iso"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let h = resp.headers().clone();
+    let sha = sha256(A_BYTES);
+    for (name, want) in [
+        ("content-type", "application/octet-stream"),
+        ("content-disposition", "attachment"),
+        ("accept-ranges", "bytes"),
+        ("x-content-type-options", "nosniff"),
+        ("cache-control", "no-cache"),
+        ("vary", "Accept"),
+        ("content-length", "12"),
+        ("last-modified", "Sun, 09 Sep 2001 01:46:40 GMT"),
+    ] {
+        assert_eq!(h.get(name).unwrap(), want, "{name}");
+    }
+    assert_eq!(h.get("etag").unwrap(), &format!("\"{sha}\""));
+    assert_eq!(h.get("x-vk-sha256").unwrap(), &sha);
+    // no HSTS on the listener: a plain-HTTP host must stay reachable over HTTP
+    assert!(h.get("strict-transport-security").is_none());
+    assert_eq!(resp.bytes().await.unwrap(), A_BYTES);
+    // HEAD answers the same headers and no body
+    let head = http
+        .head(s.https("/product/iso/a.iso"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    for name in [
+        "etag",
+        "content-length",
+        "last-modified",
+        "cache-control",
+        "x-vk-sha256",
+    ] {
+        assert_eq!(head.headers().get(name), h.get(name), "{name}");
+    }
+    assert!(head.bytes().await.unwrap().is_empty());
+    // and over plain HTTP, for a root that asks for it
+    let (status, _, body) = raw(s.plain, &get("/product/iso/a.iso", "localhost")).await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+    // a key root's answers are private
+    let resp = http
+        .get(s.https("/secret/iso/a.iso"))
+        .bearer_auth(&s.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("cache-control").unwrap(),
+        "private, no-cache"
+    );
+    // the icons are public
+    let resp = http.get(s.https("/icons/folder.gif")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("content-type").unwrap(), "image/gif");
+    assert_eq!(
+        resp.headers().get("cache-control").unwrap(),
+        "public, max-age=86400"
+    );
+    // a method other than GET and HEAD is not
+    let resp = http
+        .post(s.https("/product/iso/a.iso"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    assert_eq!(resp.headers().get("allow").unwrap(), "GET, HEAD");
+    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    // nor, with a body it never reads, does it offer to keep the connection
+    let resp = http
+        .post(s.https("/product/iso/a.iso"))
+        .body(vec![0u8; 64])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    assert_eq!(resp.headers().get("connection").unwrap(), "close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_answers_its_target_inside_its_directory() {
+    let s = seeded("link", |_| {});
+    let http = s.client();
+    for (path, want) in [
+        ("/product/iso/latest.iso", A_BYTES),
+        ("/product/iso/dl/b.iso", B_BYTES),
+        ("/product/iso/d/b.iso", B_BYTES),
+    ] {
+        let resp = http.get(s.https(path)).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        assert_eq!(resp.bytes().await.unwrap(), want, "{path}");
+    }
+    for path in [
+        "/product/iso/gone",
+        "/product/iso/nothing",
+        "/product/other/a.iso",
+    ] {
+        let resp = http.get(s.https(path)).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_redirects_to_its_slash() {
+    let s = seeded("redirect", |_| {});
+    let http = s.client();
+    for (path, location) in [
+        ("/product/iso/d?x=1", "/product/iso/d/?x=1"),
+        ("/product/iso/dl", "/product/iso/dl/"),
+        ("/product/iso", "/product/iso/"),
+        ("/product", "/product/"),
+    ] {
+        let resp = http.get(s.https(path)).send().await.unwrap();
+        assert_eq!(resp.status(), 301, "{path}");
+        assert_eq!(resp.headers().get("location").unwrap(), location, "{path}");
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-cache");
+    }
+    // a file asked as a directory is not one
+    let resp = http
+        .get(s.https("/product/iso/a.iso/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    // listings are not served by this build
+    for path in ["/product/iso/d/", "/product/"] {
+        let resp = http.get(s.https(path)).send().await.unwrap();
+        assert_eq!(resp.status(), 501, "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_names_no_host() {
+    let s = seeded("redirect-host", |_| {});
+    let (status, headers, _) = raw(s.plain, &get("//product/iso/d", "evil.example")).await;
+    assert_eq!(status, 301);
+    assert_eq!(header(&headers, "location"), Some("/product/iso/d/"));
+    let (status, headers, _) = raw(s.plain, &get("/product/iso/d%20", "evil.example")).await;
+    assert_eq!((status, header(&headers, "location")), (404, None));
+    let (status, _, _) = raw(s.plain, &get("//evil.example/product/iso/d", "localhost")).await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_slashes_are_one() {
+    let s = seeded("slashes", |_| {});
+    for path in ["/product/iso//d///b.iso", "//product//iso/dl/b.iso"] {
+        let (status, _, body) = raw(s.plain, &get(path, "localhost")).await;
+        assert_eq!((status, body.as_slice()), (200, B_BYTES), "{path}");
+    }
+    for (path, status) in [
+        ("/product/iso/../iso/a.iso", 400),
+        ("/product/iso/%2e%2e/iso/a.iso", 400),
+        ("/product/iso/d%2Fb.iso", 400),
+        ("/product/iso/./a.iso", 400),
+    ] {
+        let (got, headers, _) = raw(s.plain, &get(path, "localhost")).await;
+        assert_eq!(got, status, "{path}");
+        assert_eq!(header(&headers, "cache-control"), Some("no-store"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ranges_and_conditions_over_http() {
+    let s = seeded("ranges", |_| {});
+    let http = s.client();
+    let url = s.https("/product/iso/a.iso");
+    let etag = format!("\"{}\"", sha256(A_BYTES));
+    let ask = |headers: &[(&str, &str)]| {
+        let mut r = http.get(&url);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.send()
+    };
+    // ranges inside a chunk, across a boundary, the last byte
+    for (range, want, content_range) in [
+        ("bytes=0-1", &b"ab"[..], "bytes 0-1/12"),
+        ("bytes=2-8", b"cdefghi", "bytes 2-8/12"),
+        ("bytes=-1", b"l", "bytes 11-11/12"),
+        ("bytes=10-", b"kl", "bytes 10-11/12"),
+    ] {
+        let resp = ask(&[("range", range)]).await.unwrap();
+        assert_eq!(resp.status(), 206, "{range}");
+        assert_eq!(resp.headers().get("content-range").unwrap(), content_range);
+        assert_eq!(resp.headers().get("etag").unwrap(), etag.as_str());
+        assert_eq!(resp.bytes().await.unwrap(), want, "{range}");
+    }
+    let resp = ask(&[("range", "bytes=12-")]).await.unwrap();
+    assert_eq!(resp.status(), 416);
+    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes */12");
+    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-cache");
+    let resp = ask(&[("if-match", "\"other\"")]).await.unwrap();
+    assert_eq!(resp.status(), 412);
+    let resp = ask(&[("if-none-match", &etag)]).await.unwrap();
+    assert_eq!(resp.status(), 304);
+    assert_eq!(resp.headers().get("etag").unwrap(), etag.as_str());
+    assert!(resp.bytes().await.unwrap().is_empty());
+    // by name, a date validates nothing: the whole file
+    let future = "Sat, 01 Jan 2050 00:00:00 GMT";
+    let resp = ask(&[("if-modified-since", future)]).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = ask(&[
+        ("range", "bytes=0-0"),
+        ("if-range", "Sun, 09 Sep 2001 01:46:40 GMT"),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = ask(&[("range", "bytes=0-0"), ("if-range", &etag)])
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 206);
+}
+
+/// A name replaced by other bytes in the same second: a resume naming the old file's tag
+/// gets the new file whole, not a splice of the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_across_a_replacement_restarts() {
+    let s = seeded("resume", |_| {});
+    let http = s.client();
+    let old = format!("\"{}\"", sha256(A_BYTES));
+    let b = stored(&s.a, &[B_BYTES]);
+    // `a.iso` replaced, and `latest.iso` moved to an older file, same dates
+    publish(
+        &s.a,
+        "product",
+        "iso",
+        &[("a.iso", &b, 1_000_000_000), ("old.iso", &b, 999_999_999)],
+        &[("latest.iso", "old.iso")],
+    );
+    for path in ["/product/iso/a.iso", "/product/iso/latest.iso"] {
+        for if_range in [old.as_str(), "Sun, 09 Sep 2001 01:46:40 GMT"] {
+            let resp = http
+                .get(s.https(path))
+                .header("range", "bytes=3-")
+                .header("if-range", if_range)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "{path} {if_range}");
+            assert_eq!(resp.bytes().await.unwrap(), B_BYTES);
+        }
+    }
+}
+
+/// For a key root, every request is refused alike without the right key, and answers as
+/// it would otherwise with it, as a bearer token or a basic-auth password.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_representation_is_refused_alike() {
+    let s = seeded("refused", |_| {});
+    let http = s.client();
+    let etag = format!("\"{}\"", sha256(A_BYTES));
+    // Path, method, headers, and the status with the right key.
+    type Ask<'a> = (&'a str, reqwest::Method, Vec<(&'a str, String)>, u16);
+    let asks: Vec<Ask> = vec![
+        ("/secret/iso/a.iso", reqwest::Method::GET, vec![], 200),
+        ("/secret/iso/a.iso", reqwest::Method::HEAD, vec![], 200),
+        (
+            "/secret/iso/a.iso",
+            reqwest::Method::GET,
+            vec![("range", "bytes=0-0".into())],
+            206,
+        ),
+        (
+            "/secret/iso/a.iso",
+            reqwest::Method::GET,
+            vec![("if-none-match", etag.clone())],
+            304,
+        ),
+        ("/secret/iso/latest.iso", reqwest::Method::GET, vec![], 200),
+        ("/secret/iso/d", reqwest::Method::GET, vec![], 301),
+        ("/secret/iso/d/", reqwest::Method::GET, vec![], 501),
+        ("/secret/", reqwest::Method::GET, vec![], 501),
+        ("/secret", reqwest::Method::GET, vec![], 301),
+        ("/secret/iso/missing", reqwest::Method::GET, vec![], 404),
+        ("/secret/missing/x", reqwest::Method::GET, vec![], 404),
+    ];
+    let basic = |key: &str| {
+        let mut r = String::new();
+        let bytes = format!("anyone:{key}").into_bytes();
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for c in bytes.chunks(3) {
+            let n = (c[0] as u32) << 16
+                | (*c.get(1).unwrap_or(&0) as u32) << 8
+                | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                if i <= c.len() {
+                    r.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    r.push('=');
+                }
+            }
+        }
+        format!("Basic {r}")
+    };
+    for (path, method, headers, status) in &asks {
+        let send = |auth: Option<String>| {
+            let mut r = http.request(method.clone(), s.https(path));
+            for (k, v) in headers {
+                r = r.header(*k, v);
+            }
+            if let Some(a) = auth {
+                r = r.header("authorization", a);
+            }
+            r.send()
+        };
+        for (auth, want) in [
+            (None, 401),
+            (Some(format!("Bearer vkp_{}", "0".repeat(64))), 401),
+            (Some(format!("Bearer {MAINTENANCE_KEY}")), 401),
+            (Some(format!("Bearer {}", s.other)), 403),
+        ] {
+            let resp = send(auth.clone()).await.unwrap();
+            assert_eq!(resp.status(), want, "{method} {path} {auth:?}");
+            assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+            assert_eq!(
+                resp.headers().get("www-authenticate").is_some(),
+                want == 401,
+                "{method} {path}"
+            );
+        }
+        for auth in [format!("Bearer {}", s.key), basic(&s.key)] {
+            let resp = send(Some(auth)).await.unwrap();
+            assert_eq!(resp.status(), *status, "{method} {path}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_http_serves_anonymous_http_roots_only() {
+    let s = seeded("plain", |_| {});
+    let auth = format!("Authorization: Bearer {}\r\n", s.key);
+    for (path, extra, status) in [
+        ("/product/iso/a.iso", "", 200),
+        ("/anon/iso/a.iso", "", 404),
+        ("/secret/iso/a.iso", "", 404),
+        ("/secret/iso/a.iso", auth.as_str(), 404),
+        ("/secret/", auth.as_str(), 404),
+        ("/icons/unknown.gif", "", 200),
+    ] {
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Connection: close\r\n\r\n");
+        let (got, headers, _) = raw(s.plain, &req).await;
+        assert_eq!(got, status, "{path} {extra}");
+        assert!(header(&headers, "www-authenticate").is_none());
+    }
+    let handle = format!("vkc_{GITLAB}_7_100_{}", "ab".repeat(32));
+    let (got, headers, _) = raw(s.plain, &get(&format!("/c/{handle}/x"), "localhost")).await;
+    assert_eq!(got, 404);
+    assert_eq!(header(&headers, "cache-control"), Some("private, no-store"));
+    assert_eq!(header(&headers, "referrer-policy"), Some("no-referrer"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_serves_its_roots_only() {
+    let s = seeded("hosts", |d| {
+        d.hosts = vec![
+            HostSpec {
+                name: "repositories.example".into(),
+                roots: vec!["product".into()],
+            },
+            HostSpec {
+                name: "*".into(),
+                roots: vec!["s3".into()],
+            },
+        ];
+    });
+    for (host, path, status) in [
+        ("repositories.example", "/product/iso/a.iso", 200),
+        ("Repositories.Example.:80", "/product/iso/a.iso", 200),
+        ("other.example", "/product/iso/a.iso", 404),
+        ("repositories.example", "/s3/iso/a.iso", 200),
+        ("other.example", "/s3/iso/a.iso", 200),
+        ("other.example", "/icons/folder.gif", 200),
+    ] {
+        let (got, _, _) = raw(s.plain, &get(path, host)).await;
+        assert_eq!(got, status, "{host} {path}");
+    }
+    // the absolute form's authority is the host
+    let req = "GET http://repositories.example/product/iso/a.iso HTTP/1.1\r\n\
+               Host: other.example\r\nConnection: close\r\n\r\n";
+    assert_eq!(raw(s.plain, req).await.0, 200);
+    // a request must name one host
+    let req = "GET /product/iso/a.iso HTTP/1.1\r\nHost: repositories.example\r\n\
+               Host: other.example\r\nConnection: close\r\n\r\n";
+    assert_eq!(raw(s.plain, req).await.0, 400);
+    // HTTP/1.0 without one sees the `*` entry's roots
+    let req = "GET /s3/iso/a.iso HTTP/1.0\r\n\r\n";
+    assert_eq!(raw(s.plain, req).await.0, 200);
+    let req = "GET /product/iso/a.iso HTTP/1.0\r\n\r\n";
+    assert_eq!(raw(s.plain, req).await.0, 404);
+}
+
+/// Neither the registry's own listener nor any credential of the registry reads a
+/// publication root's files; a root named `s3` is a root on the listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_registry_listener_serves_no_publication_root() {
+    let s = seeded("registry", |_| {});
+    let registry = spawn_registry(Arc::clone(&s.state));
+    for path in [
+        "/product/iso/a.iso",
+        "/secret/iso/a.iso",
+        "/s3/iso/a.iso",
+        "/icons/folder.gif",
+    ] {
+        let (status, _, body) = raw(registry, &get(path, "localhost")).await;
+        assert_ne!(status, 200, "{path}");
+        assert_ne!(body.as_slice(), A_BYTES, "{path}");
+    }
+    let (status, _, body) = raw(s.plain, &get("/s3/iso/a.iso", "localhost")).await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_file_is_gone_on_the_listener() {
+    let s = seeded("revoked", |_| {});
+    s.a.revoke(&sha256(A_BYTES), "e2e").unwrap().unwrap();
+    let http = s.client();
+    for path in ["/product/iso/a.iso", "/product/iso/latest.iso"] {
+        let resp = http.get(s.https(path)).send().await.unwrap();
+        assert_eq!(resp.status(), 410, "{path}");
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-cache");
+    }
+    let resp = http
+        .get(s.https("/product/iso/d/b.iso"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+/// A reader that stops reading a large body is disconnected once its connection makes no
+/// progress for the stall limit, with what it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_reader_is_dropped() {
+    let s = serve("stall", |_| {});
+    let chunk = vec![7u8; 4 << 20];
+    let chunks: Vec<&[u8]> = (0..16).map(|_| chunk.as_slice()).collect();
+    let big = stored(&s.a, &chunks);
+    let total = 16 * chunk.len();
+    publish(&s.a, "product", "big", &[("f", &big, 1)], &[]);
+    s.a.dist().unwrap().set_limits(Limits {
+        pace: Pace {
+            stall: Duration::from_secs(1),
+            min: MIN_PROGRESS,
+        },
+    });
+    let mut conn = tokio::net::TcpStream::connect(s.plain).await.unwrap();
+    conn.write_all(get("/product/big/f", "localhost").as_bytes())
+        .await
+        .unwrap();
+    // Read nothing until the server has given up on the connection.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let (read, got) = read_until_closed(&mut conn, 1 << 20, Duration::ZERO).await;
+    assert!(read.is_ok(), "the connection was not closed");
+    assert!(got < total, "the whole body arrived: {got}");
+    // its body slot comes back
+    let all = vk_registry::artifacts::dist::BODY_SLOTS;
+    let mut back = false;
+    for _ in 0..50 {
+        if s.a.hold_body_slots(all, None).is_some() {
+            back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(back, "the body slot was kept");
+}
+
+/// A reader that keeps reading, but too little per stall limit, is disconnected too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trickling_reader_is_dropped() {
+    let s = serve("trickle", |_| {});
+    let chunk = vec![7u8; 4 << 20];
+    let chunks: Vec<&[u8]> = (0..16).map(|_| chunk.as_slice()).collect();
+    let big = stored(&s.a, &chunks);
+    let total = 16 * chunk.len();
+    publish(&s.a, "product", "big", &[("f", &big, 1)], &[]);
+    s.a.dist().unwrap().set_limits(Limits {
+        pace: Pace {
+            stall: Duration::from_secs(1),
+            min: 4 << 20,
+        },
+    });
+    let mut conn = tokio::net::TcpStream::connect(s.plain).await.unwrap();
+    conn.write_all(get("/product/big/f", "localhost").as_bytes())
+        .await
+        .unwrap();
+    // 64 KiB every 100 ms: progress all along, at a sixth of the pace asked.
+    let (read, got) = read_until_closed(&mut conn, 64 << 10, Duration::from_millis(100)).await;
+    assert!(read.is_ok(), "the connection was not closed");
+    assert!(got < total, "the whole body arrived: {got}");
+}
+
+/// Read `conn` until it closes, `size` bytes at a time with `pause` after each read, for 60
+/// seconds at most: whether it closed, and the bytes read, checked to begin a 200 answer.
+async fn read_until_closed(
+    conn: &mut tokio::net::TcpStream,
+    size: usize,
+    pause: Duration,
+) -> (Result<(), tokio::time::error::Elapsed>, usize) {
+    let mut got = 0usize;
+    let mut start = Vec::new();
+    let mut buf = vec![0u8; size];
+    let read = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match conn.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if start.len() < 12 {
+                        start.extend_from_slice(&buf[..n.min(12)]);
+                    }
+                    got += n;
+                }
+            }
+            tokio::time::sleep(pause).await;
+        }
+    })
+    .await;
+    assert!(
+        start.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&start)
+    );
+    (read, got)
+}
+
+/// Every body slot taken, the next download is turned away at once, while a HEAD and a
+/// revalidation, which send no body, still answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bodies_take_a_slot_or_are_turned_away() {
+    let s = seeded("bodies", |_| {});
+    let held =
+        s.a.hold_body_slots(vk_registry::artifacts::dist::BODY_SLOTS, None)
+            .unwrap();
+    let http = s.client();
+    let url = s.https("/product/iso/a.iso");
+    let started = std::time::Instant::now();
+    let resp = http.get(&url).send().await.unwrap();
+    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(http.head(&url).send().await.unwrap().status(), 200);
+    let etag = format!("\"{}\"", sha256(A_BYTES));
+    let resp = http
+        .get(&url)
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 304);
+    // Downloads turned away hold no read slot: with more of them at once than there are
+    // read slots, a HEAD and a revalidation sent meanwhile still answer at once.
+    let started = std::time::Instant::now();
+    let turned: Vec<_> = (0..vk_registry::artifacts::dist::READ_SLOTS + 8)
+        .map(|_| {
+            let (http, url) = (http.clone(), url.clone());
+            tokio::spawn(async move { http.get(&url).send().await.unwrap().status() })
+        })
+        .collect();
+    let head = http.head(&url).send();
+    let revalidated = http.get(&url).header("if-none-match", &etag).send();
+    let (head, revalidated) = tokio::join!(head, revalidated);
+    assert_eq!(head.unwrap().status(), 200);
+    assert_eq!(revalidated.unwrap().status(), 304);
+    for t in turned {
+        assert_eq!(t.await.unwrap(), 503);
+    }
+    assert!(started.elapsed() < Duration::from_secs(4));
+    drop(held);
+    assert_eq!(http.get(&url).send().await.unwrap().status(), 200);
+}
+
+/// One client address holds at most its share of the body slots: past it, its next download
+/// is turned away while another address's is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_holds_its_share_of_the_body_slots() {
+    use vk_registry::artifacts::dist::{BODY_SLOTS, BODY_SLOTS_PER_CLIENT_SHARE};
+    let s = seeded("share", |_| {});
+    let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let share = BODY_SLOTS / BODY_SLOTS_PER_CLIENT_SHARE;
+    let held = s.a.hold_body_slots(share, Some(local)).unwrap();
+    assert!(s.a.hold_body_slots(1, Some(local)).is_none());
+    let from = |ip: &str| {
+        let ip: std::net::IpAddr = ip.parse().unwrap();
+        let addr = s.plain;
+        async move {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(SocketAddr::new(ip, 0)).unwrap();
+            let mut conn = socket.connect(addr).await.unwrap();
+            conn.write_all(get("/product/iso/a.iso", "localhost").as_bytes())
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            conn.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out[..12]).to_string()
+        }
+    };
+    assert_eq!(from("127.0.0.1").await, "HTTP/1.1 503");
+    assert_eq!(from("127.0.0.2").await, "HTTP/1.1 200");
+    drop(held);
+    assert_eq!(from("127.0.0.1").await, "HTTP/1.1 200");
+}
+
+/// A connection refused at the per-client cap is answered as a capability URL's answers
+/// are: never stored, no referrer, and no challenge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_connection_keeps_capability_privacy() {
+    let s = seeded("refusal", |d| {
+        d.max_connections = 4;
+        d.max_connections_per_client = 1;
+    });
+    let _held = tokio::net::TcpStream::connect(s.plain).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, headers, _) = raw(s.plain, &get("/product/iso/a.iso", "localhost")).await;
+    assert_eq!(status, 503);
+    assert_eq!(header(&headers, "cache-control"), Some("private, no-store"));
+    assert_eq!(header(&headers, "referrer-policy"), Some("no-referrer"));
+    assert!(header(&headers, "www-authenticate").is_none());
+}

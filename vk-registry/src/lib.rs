@@ -4098,6 +4098,34 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
             listen(addr).with_context(|| format!("binding {addr}"))?
         }
     };
+    // The distribution listener's sockets, taken or bound like the registry's: a bind
+    // failure is fatal, so a release that cannot serve them leaves its predecessor serving.
+    let dist = cfg.artifacts.as_ref().and_then(|a| a.dist.clone());
+    let mut dist_listeners = Vec::new();
+    if let Some(d) = &dist {
+        let tls = match &d.tls {
+            Some((cert, key)) => Some(config::tls_acceptor(cert, key)?),
+            None => None,
+        };
+        for (name, addr, tls) in [
+            (handover::DIST_SOCKET, d.addr, tls),
+            (handover::DIST_HTTP_SOCKET, d.http_addr, None),
+        ] {
+            let Some(addr) = addr else { continue };
+            let listener = match taken.sockets.take_tcp(name, addr) {
+                Some(Ok(l)) => {
+                    TcpListener::from_std(l).context("serving the socket handed over")?
+                }
+                other => {
+                    if let Some(Err(e)) = other {
+                        eprintln!("vk-registry: the {name} socket handed over is not used: {e:#}");
+                    }
+                    listen(addr).with_context(|| format!("binding [dist] {addr}"))?
+                }
+            };
+            dist_listeners.push((name, listener, tls));
+        }
+    }
     let tls = cfg.build_tls()?;
     // Resolved before `into_state` consumes the config; bound after it, because the
     // listener is only worth having once the db behind it is open.
@@ -4107,7 +4135,8 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
         per_peer: cfg.max_connections_per_client,
         ..CONN_LIMITS
     };
-    raise_nofile_limit(limits.connections);
+    let dist_connections = dist.as_ref().map_or(0, |d| d.max_connections);
+    raise_nofile_limit(limits.connections + dist_connections * dist_listeners.len());
     let mut state = cfg.into_state()?;
     state.tls = tls;
     if let Some(carried) = taken.carried.take() {
@@ -4119,6 +4148,9 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
             .handover
             .passing
             .add(handover::SOCKET, listener.as_fd())?;
+        for (name, listener, _) in &dist_listeners {
+            state.handover.passing.add(name, listener.as_fd())?;
+        }
     }
     // A release started beside the registry it updates accepts nothing until told to serve.
     if taken.overlapping() {
@@ -4184,8 +4216,48 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
         bail!("{e:#}; the registry this release was to update serves on");
     }
     state.handover.gate.open();
+    // After any wait for a hand-over: the registry handing over keeps its own until then.
+    if let Some(keys) = state.store.artifacts().and_then(|a| a.dist()?.keys()) {
+        keys.spawn_reloader()?;
+    }
     hub::start(state.clone(), facts)?;
-    serve_limited(listener, state, limits).await
+    // One loop per socket; the first to end ends the process, as the registry's alone did.
+    let mut loops = tokio::task::JoinSet::new();
+    for (_, listener, tls) in dist_listeners {
+        announce_dist(&listener, &state, tls.is_some());
+        loops.spawn(serve_dist_on(listener, state.clone(), tls));
+    }
+    let main = serve_limited(listener, state, limits);
+    if loops.is_empty() {
+        return main.await;
+    }
+    tokio::select! {
+        r = main => r,
+        Some(r) = loops.join_next() => r.context("the distribution listener stopped")?,
+    }
+}
+
+/// Say on stderr what a distribution socket serves.
+fn announce_dist(listener: &TcpListener, state: &ServerState, secure: bool) {
+    let (Ok(addr), Some(a)) = (listener.local_addr(), state.store.artifacts()) else {
+        return;
+    };
+    let names: Vec<&str> = a
+        .publish_roots()
+        .filter(|r| secure || (r.access == artifacts::policy::Access::Anonymous && r.http))
+        .map(|r| r.name.as_str())
+        .collect();
+    if secure {
+        eprintln!(
+            "vk-registry: distributing {} publication root(s) on https://{addr}",
+            names.len()
+        );
+    } else {
+        eprintln!(
+            "vk-registry: distributing anonymous root(s) ({}) on http://{addr}",
+            names.join(", ")
+        );
+    }
 }
 
 /// The line a server announces itself with: the store it serves, whether it mirrors, and
@@ -4398,11 +4470,69 @@ pub async fn serve_on(listener: TcpListener, state: Arc<ServerState>) -> Result<
     serve_limited(listener, state, CONN_LIMITS).await
 }
 
+/// What one listening socket serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Surface {
+    /// The registry: its API, the jobs' artifact routes, capability URLs.
+    Registry,
+    /// The distribution listener for read-only access to publication roots.
+    Dist,
+}
+
+/// The TLS acceptor determines whether the socket is secure. Distribution
+/// credentials and capability paths require TLS.
+pub(crate) struct Served {
+    surface: Surface,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+}
+
+impl Served {
+    fn secure(&self) -> bool {
+        self.tls.is_some()
+    }
+}
+
+/// Serve the distribution listener on `listener`, over TLS with `tls`, plain HTTP without:
+/// what [`serve_config`] does for each `[dist]` socket, for tests.
+pub async fn serve_dist_on(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Result<()> {
+    let limits = dist_limits(&state);
+    let refusals = Arc::new(tokio::sync::Semaphore::new(limits.refusals));
+    let served = Arc::new(Served {
+        surface: Surface::Dist,
+        tls,
+    });
+    serve_refusing(listener, state, limits, refusals, served).await
+}
+
+/// The connection limits of the distribution listener: `[dist]`'s caps, the registry's
+/// timeouts.
+fn dist_limits(state: &ServerState) -> ConnLimits {
+    let spec = state
+        .store
+        .artifacts()
+        .and_then(|a| a.dist())
+        .map(|d| d.spec());
+    ConnLimits {
+        connections: spec.map_or(artifacts::dist::DEFAULT_MAX_CONNECTIONS, |s| {
+            s.max_connections
+        }),
+        per_peer: spec.map_or(artifacts::dist::DEFAULT_MAX_CONNECTIONS_PER_CLIENT, |s| {
+            s.max_connections_per_client
+        }),
+        ..CONN_LIMITS
+    }
+}
+
 /// [`serve_on`] without the lines a server announces itself with: for a process that serves
 /// a store to itself, whose user never asked for a server.
 pub async fn serve_unannounced_on(listener: TcpListener, state: Arc<ServerState>) -> Result<()> {
     let refusals = Arc::new(tokio::sync::Semaphore::new(CONN_LIMITS.refusals));
-    serve_refusing(listener, state, CONN_LIMITS, refusals).await
+    let served = registry_served(&state);
+    serve_refusing(listener, state, CONN_LIMITS, refusals, served).await
 }
 
 async fn serve_limited(
@@ -4412,7 +4542,16 @@ async fn serve_limited(
 ) -> Result<()> {
     announce(&listener, &state);
     let refusals = Arc::new(tokio::sync::Semaphore::new(limits.refusals));
-    serve_refusing(listener, state, limits, refusals).await
+    let served = registry_served(&state);
+    serve_refusing(listener, state, limits, refusals, served).await
+}
+
+/// The registry's own listener: its surface, over the state's TLS.
+fn registry_served(state: &ServerState) -> Arc<Served> {
+    Arc::new(Served {
+        surface: Surface::Registry,
+        tls: state.tls.clone(),
+    })
 }
 
 /// Say on stderr what is about to be served, and what an operator should know of it.
@@ -4444,6 +4583,7 @@ async fn serve_refusing(
     state: Arc<ServerState>,
     limits: ConnLimits,
     refusals: Arc<tokio::sync::Semaphore>,
+    served: Arc<Served>,
 ) -> Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.connections));
     let peers = PeerCounts::default();
@@ -4507,27 +4647,62 @@ async fn serve_refusing(
             // Past `refusals` the client is not even told: it is closed with nothing read.
             if let Ok(permit) = refusals.clone().try_acquire_owned() {
                 let state = state.clone();
+                let served = served.clone();
                 tokio::spawn(async move {
                     let _permit = (permit, live);
-                    refuse(stream, &state, limits).await;
+                    refuse(stream, &state, limits, &served).await;
                 });
             }
             continue;
         };
         let state = state.clone();
+        let served = served.clone();
+        let client = Some(artifacts::dist::Client(peer_key(peer.ip())));
         tokio::spawn(async move {
             let _slots = (slot, peer_slot, state.store.count_connection(), live);
-            match &state.tls {
-                Some(acceptor) => {
-                    match tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await {
-                        Ok(Ok(tls)) => serve_conn(TokioIo::new(tls), state.clone(), limits).await,
-                        Ok(Err(e)) => eprintln!("vk-registry: TLS handshake error: {e}"),
-                        Err(_) => eprintln!("vk-registry: TLS handshake timed out"),
-                    }
+            match served.surface {
+                Surface::Registry => {
+                    serve_over(stream, state.clone(), limits, served, client).await
                 }
-                None => serve_conn(TokioIo::new(stream), state.clone(), limits).await,
+                // Beneath TLS, so its records, alerts and shutdown are guarded too.
+                Surface::Dist => {
+                    let pace = state.store.artifacts().and_then(|a| a.dist()).map_or_else(
+                        || artifacts::dist::Limits::default().pace,
+                        |d| d.limits().pace,
+                    );
+                    let stream = artifacts::dist::stall::Stalled::new(stream, pace);
+                    serve_over(stream, state.clone(), limits, served, client).await
+                }
             }
         });
+    }
+}
+
+/// Serve one accepted connection from `client` over `served`'s TLS, if it has any.
+async fn serve_over<S>(
+    stream: S,
+    state: Arc<ServerState>,
+    limits: ConnLimits,
+    served: Arc<Served>,
+    client: Option<artifacts::dist::Client>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match &served.tls {
+        Some(acceptor) => {
+            match tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await {
+                Ok(Ok(tls)) => {
+                    let io = TokioIo::new(tls);
+                    serve_conn(io, state, limits, served.clone(), client).await
+                }
+                Ok(Err(e)) => connection_failed(&served, format_args!("TLS handshake error: {e}")),
+                Err(_) => connection_failed(&served, format_args!("TLS handshake timed out")),
+            }
+        }
+        None => {
+            let io = TokioIo::new(stream);
+            serve_conn(io, state, limits, served.clone(), client).await
+        }
     }
 }
 
@@ -4539,27 +4714,38 @@ async fn serve_refusing(
 /// The 503 carries the server's authentication challenge, as a 401 would: oci-client learns
 /// how to authenticate from its first `GET /v2/`, and without a challenge there it sends
 /// the requests that follow anonymously.
-async fn refuse(stream: tokio::net::TcpStream, state: &ServerState, limits: ConnLimits) {
-    let challenge = state.auth.challenge_value();
-    match &state.tls {
+///
+/// Distribution refusals omit the challenge. They and registry refusals for
+/// capability URLs forbid caching and suppress the referrer.
+async fn refuse(
+    stream: tokio::net::TcpStream,
+    state: &ServerState,
+    limits: ConnLimits,
+    served: &Served,
+) {
+    let (challenge, surface) = match served.surface {
+        Surface::Registry => (state.auth.challenge_value(), Surface::Registry),
+        Surface::Dist => (None, Surface::Dist),
+    };
+    match &served.tls {
         Some(acceptor) => {
             if let Ok(Ok(tls)) =
                 tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await
             {
-                refuse_on(tls, challenge).await;
+                refuse_on(tls, challenge, surface).await;
             }
         }
-        None => refuse_on(stream, challenge).await,
+        None => refuse_on(stream, challenge, surface).await,
     }
 }
 
 /// [`refuse`] over any transport.
-async fn refuse_on<S>(stream: S, challenge: Option<&'static str>)
+async fn refuse_on<S>(stream: S, challenge: Option<&'static str>, surface: Surface)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let svc = service_fn(move |_req| async move {
+    let svc = service_fn(move |req: Request<Incoming>| async move {
         let mut resp = error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "TOOMANYREQUESTS",
@@ -4575,6 +4761,9 @@ where
                 hyper::header::WWW_AUTHENTICATE,
                 hyper::header::HeaderValue::from_static(challenge),
             );
+        }
+        if surface == Surface::Dist || artifacts::capabilities::is_path(req.uri().path()) {
+            artifacts::capabilities::private(&mut resp);
         }
         Ok::<_, Infallible>(resp)
     });
@@ -4611,17 +4800,26 @@ where
 /// Serve one HTTP/1 connection over plain TCP or TLS. On [`handover`], finish the current
 /// request, even an hours-long transfer, then close. Close idle connections immediately;
 /// connections without a request yet close after their first response.
-async fn serve_conn<I>(io: I, state: Arc<ServerState>, limits: ConnLimits)
-where
+async fn serve_conn<I>(
+    io: I,
+    state: Arc<ServerState>,
+    limits: ConnLimits,
+    served: Arc<Served>,
+    client: Option<artifacts::dist::Client>,
+) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let gate = state.handover.gate.clone();
     let started = vk_peer::handoff::Started::new();
+    let served_by = served.clone();
     let svc = {
         let started = started.clone();
-        service_fn(move |req| {
+        service_fn(move |mut req: Request<Incoming>| {
             started.mark();
-            handle(req, state.clone())
+            if let Some(client) = client {
+                req.extensions_mut().insert(client);
+            }
+            handle(req, state.clone(), served.clone())
         })
     };
     // hyper requires a timer to enforce the header read timeout.
@@ -4633,8 +4831,57 @@ where
         // The header timeout also ends every kept-alive connection left idle, so logging it
         // would log every pooled client every 30 s.
         Err(e) if e.is_timeout() => {}
-        Err(e) => eprintln!("vk-registry: connection error: {e}"),
+        Err(e) => connection_failed(&served_by, format_args!("connection error: {e}")),
         Ok(()) => {}
+    }
+}
+
+/// The last time a distribution surface logged a failed connection, and how many it did not
+/// log since.
+static DIST_FAILURES: Mutex<FailureLog> = Mutex::new(FailureLog {
+    logged: None,
+    unlogged: 0,
+});
+
+/// When failed connections were last logged, and how many went unlogged since.
+struct FailureLog {
+    logged: Option<Instant>,
+    unlogged: u64,
+}
+
+impl FailureLog {
+    /// Count a failure at `now`: when it is time to log one, how many went unlogged before.
+    fn failed(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .logged
+            .is_some_and(|at| now.duration_since(at) < CAP_LOG_EVERY)
+        {
+            self.unlogged += 1;
+            return None;
+        }
+        self.logged = Some(now);
+        Some(std::mem::take(&mut self.unlogged))
+    }
+}
+
+/// Log a connection's failure: on a distribution surface at most once per [`CAP_LOG_EVERY`],
+/// with how many went unlogged since, as any peer there fails its connections at will.
+fn connection_failed(served: &Served, what: std::fmt::Arguments<'_>) {
+    if served.surface == Surface::Registry {
+        eprintln!("vk-registry: {what}");
+        return;
+    }
+    let unlogged = DIST_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .failed(Instant::now());
+    match unlogged {
+        None => {}
+        Some(0) => eprintln!("vk-registry: distribution: {what}"),
+        Some(n) => eprintln!(
+            "vk-registry: distribution: {what} ({n} failed connections unlogged since the \
+             last notice)"
+        ),
     }
 }
 
@@ -4723,7 +4970,11 @@ async fn manifests_exist(
 async fn handle(
     req: Request<Incoming>,
     state: Arc<ServerState>,
+    served: Arc<Served>,
 ) -> Result<Response<Body>, Infallible> {
+    if served.surface == Surface::Dist {
+        return Ok(artifacts::dist::handle(req, state, served.secure()).await);
+    }
     // Kept for the log line; `route` consumes the request.
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     let has_body = !hyper::body::Body::is_end_stream(req.body());
@@ -4757,7 +5008,7 @@ async fn handle(
         resp
     };
     // Whatever a capability URL is answered with, a failure included.
-    if path.starts_with(artifacts::capabilities::PREFIX) {
+    if artifacts::capabilities::is_path(&path) {
         artifacts::capabilities::private(&mut resp);
     }
     Ok(with_hsts(closing_after_refusal(resp, has_body), tls))
@@ -4795,7 +5046,7 @@ pub(crate) fn ask_again(mut resp: Response<Body>) -> Response<Body> {
 /// after writing a head that still offered keep-alive, so a client pools it and sees its
 /// next request reset. A refusal that did read the body costs the client a reconnect. A 303
 /// is how a form POST that succeeded answers (`forms::see_other`), after reading its body.
-fn closing_after_refusal(mut resp: Response<Body>, has_body: bool) -> Response<Body> {
+pub(crate) fn closing_after_refusal(mut resp: Response<Body>, has_body: bool) -> Response<Body> {
     let status = resp.status();
     if has_body && !(status.is_success() || status == StatusCode::SEE_OTHER) {
         resp.headers_mut().insert(
@@ -7272,6 +7523,8 @@ pub struct UnitFacts {
     tls: bool,
     /// the `[artifacts]` store the config file names, outside the image store
     artifacts: Option<PathBuf>,
+    /// the ports `[dist]` listens on
+    dist_ports: Vec<u16>,
 }
 
 impl UnitFacts {
@@ -7287,6 +7540,7 @@ impl UnitFacts {
                 root,
                 tls: false,
                 artifacts: None,
+                dist_ports: Vec::new(),
             });
         };
         let v = ServerConfig::file_view(path)?;
@@ -7298,6 +7552,7 @@ impl UnitFacts {
             root: v.root,
             tls: v.tls,
             artifacts: v.artifacts,
+            dist_ports: v.dist_ports,
         })
     }
 
@@ -7416,7 +7671,10 @@ pub fn system_unit(facts: &UnitFacts, account: &str, exe: &Path) -> Result<Strin
     // Binding below 1024 is the one thing an ordinary account cannot do. Granting the
     // capability only when the port actually needs it keeps the common case at none, and
     // the bounding set stops any other from ever being acquired either way.
-    let privileged_port = if facts.addr().port() < 1024 {
+    let privileged_port = if std::iter::once(facts.addr().port())
+        .chain(facts.dist_ports.iter().copied())
+        .any(|p| p < 1024)
+    {
         "AmbientCapabilities=CAP_NET_BIND_SERVICE\n\
          CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"
     } else {
@@ -7586,7 +7844,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let refusals = Arc::new(tokio::sync::Semaphore::new(limits.refusals));
-        tokio::spawn(serve_refusing(listener, state, limits, refusals.clone()));
+        let served = registry_served(&state);
+        tokio::spawn(serve_refusing(
+            listener,
+            state,
+            limits,
+            refusals.clone(),
+            served,
+        ));
         (addr, dir, refusals)
     }
 
@@ -7677,6 +7942,48 @@ mod tests {
         .expect("the idle connection was never closed")
         .unwrap();
         assert!(all.starts_with(b"HTTP/1.1 200"), "{all:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A capability URL refused at the per-address cap on the registry's listener is answered
+    /// as its answers are: never stored, no referrer; another refused path is not.
+    #[tokio::test]
+    async fn a_capability_url_refused_at_the_cap_stays_private() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let limits = ConnLimits {
+            handshake: Duration::from_secs(5),
+            headers: Duration::from_secs(5),
+            connections: 4,
+            per_peer: 1,
+            refusals: 4,
+        };
+        let (addr, dir, _) = serve_test_with("capcap", limits, auth::Auth::None, None).await;
+        let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        held.write_all(b"GET /v2/ HTTP/1.1\r\n").await.unwrap();
+        let refused = |path: &'static str| async move {
+            let mut over = tokio::net::TcpStream::connect(addr).await.unwrap();
+            over.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut all = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), over.read_to_end(&mut all))
+                .await
+                .expect("a refusal was kept open")
+                .unwrap();
+            String::from_utf8_lossy(&all).to_ascii_lowercase()
+        };
+        let answer = refused("/c/vkc_x/a.iso").await;
+        assert!(answer.starts_with("http/1.1 503"), "{answer}");
+        assert!(
+            answer.contains("cache-control: private, no-store"),
+            "{answer}"
+        );
+        assert!(answer.contains("referrer-policy: no-referrer"), "{answer}");
+        let answer = refused("/v2/").await;
+        assert!(answer.starts_with("http/1.1 503"), "{answer}");
+        assert!(!answer.contains("referrer-policy"), "{answer}");
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7924,6 +8231,23 @@ mod tests {
         assert_eq!(log.0.len(), 1);
     }
 
+    /// A distribution surface's failed connections are logged at most once per
+    /// `CAP_LOG_EVERY`, the next line counting those in between.
+    #[test]
+    fn failed_connections_are_logged_at_most_once_a_period() {
+        let t0 = Instant::now();
+        let mut log = FailureLog {
+            logged: None,
+            unlogged: 0,
+        };
+        assert_eq!(log.failed(t0), Some(0));
+        for s in 1..60 {
+            assert_eq!(log.failed(t0 + Duration::from_secs(s)), None);
+        }
+        assert_eq!(log.failed(t0 + CAP_LOG_EVERY), Some(59));
+        assert_eq!(log.failed(t0 + CAP_LOG_EVERY * 2), Some(0));
+    }
+
     /// IPv6 clients count by /64, and an IPv4-mapped address as its IPv4 address.
     #[test]
     fn peers_are_keyed_by_ipv4_address_or_ipv6_64() {
@@ -8028,7 +8352,8 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
-                serve_conn(TokioIo::new(stream), state, CONN_LIMITS).await;
+                let served = registry_served(&state);
+                serve_conn(TokioIo::new(stream), state, CONN_LIMITS, served, None).await;
             });
             let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
             conn.write_all(request.as_bytes()).await.unwrap();
@@ -8208,6 +8533,31 @@ mod tests {
             err.contains("the artifact store") && err.contains("ProtectHome"),
             "{err}"
         );
+
+        // a distribution listener on a privileged port needs the capability too
+        let with_dist = dir.join("dist.toml");
+        for (dist, privileged) in [
+            ("addr = \"0.0.0.0:443\"", true),
+            ("http_addr = \"0.0.0.0:8080\"", false),
+        ] {
+            std::fs::write(
+                &with_dist,
+                format!(
+                    "addr = \"127.0.0.1:5000\"\nroot = \"/srv/images\"\n\
+                     [artifacts]\nroot = \"/srv/artifacts\"\ncap = \"1G\"\n[dist]\n{dist}\n"
+                ),
+            )
+            .unwrap();
+            let facts =
+                UnitFacts::resolve(Some(&with_dist), "127.0.0.1:5000".parse().unwrap(), None)
+                    .unwrap();
+            let unit = system_unit(&facts, "vk-registry", installed).unwrap();
+            assert_eq!(
+                unit.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE\n"),
+                privileged,
+                "{unit}"
+            );
+        }
 
         // a file naming no store leaves the per-user default, which this shape refuses
         let bare = dir.join("bare.toml");

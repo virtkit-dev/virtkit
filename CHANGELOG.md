@@ -69,6 +69,14 @@ All notable changes to virtkit will be documented in this file.
   several, name one, as granted jobs wait otherwise. Nodes of an earlier release reach it only
   where it is their own registry. Remove `[artifacts]` from the hub's config before
   downgrading the hub.
+- **Registry operators can serve publication roots read-only to apt, wget or a browser.**
+  `[dist]` opens an HTTPS listener and, for anonymous roots with `http = true`, a plain HTTP
+  one, with their own connection caps and host names (`hosts`). A root is `access = "key"` by
+  default: it is read with a distribution key from `vk-registry dist-key` that names it,
+  listed in the `[dist] keys` file, which is read again every few seconds. Files are served
+  with ranges and `ETag` revalidation, links resolved inside their directory. See
+  [docs/artifact-distribution.md](docs/artifact-distribution.md). Remove `[dist]`, `access`
+  and `http` before downgrading.
 - **Registry operators can give pipeline artifacts a separate, size-limited store.**
   `[artifacts]` names its root and cap, and registry gc collects it alongside images;
   `install-service --system` lets the service write it. Remove it and every
