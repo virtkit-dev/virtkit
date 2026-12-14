@@ -15,6 +15,7 @@ pub mod batch;
 pub mod capabilities;
 pub mod delegations;
 pub mod dirs;
+pub mod dist;
 pub(crate) mod durable;
 pub mod exports;
 pub mod files;
