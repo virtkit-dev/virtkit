@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -224,6 +224,8 @@ struct Selection {
     warn_incomplete: bool,
     // Keep the root and service directory locks through preview, confirmation and removal.
     _locks: Vec<LockFile>,
+    /// The root's `run::HOLD_LOCK`, held exclusive as long as the locks.
+    _hold: Option<LockFile>,
 }
 
 impl Selection {
@@ -335,6 +337,7 @@ fn select(env: &Env, opts: &Options, live: &[crate::vms::VmEntry]) -> Result<Sel
                 external: Vec::new(),
                 warn_incomplete: false,
                 _locks: Vec::new(),
+                _hold: None,
             });
         }
         Err(e) => return Err(e).context("opening environment state for pruning"),
@@ -342,6 +345,13 @@ fn select(env: &Env, opts: &Options, live: &[crate::vms::VmEntry]) -> Result<Sel
     // Read liveness before locking the environment root and service state directories.
     // Each lock excludes starts in that state directory and makes its registration look live.
     lock(&root)?;
+    // Runs on it and below it hold its hold lock shared: none runs while this is held. A dry
+    // run creates no hold lock; a missing one has no holder.
+    let hold = match opts.dry_run {
+        true => crate::run::hold_if_made(root.as_fd(), &env.state_dir),
+        false => crate::run::hold_dir_for_removal(&env.state_dir, root.as_fd(), None),
+    }
+    .context("environment is in use by a VM run on its state directory or below it")?;
     let canonical = std::fs::canonicalize(fd_path(&root))?;
     ensure!(
         !live
@@ -450,6 +460,7 @@ fn select(env: &Env, opts: &Options, live: &[crate::vms::VmEntry]) -> Result<Sel
         external,
         warn_incomplete,
         _locks: locks,
+        _hold: hold,
     })
 }
 
@@ -604,6 +615,7 @@ pub fn reclaim_images(
     }
     let opts = Options {
         images: true,
+        dry_run,
         ..Options::default()
     };
     // Preserve stale registrations during a dry run.
@@ -864,6 +876,29 @@ mod tests {
             dir,
             plan,
         }
+    }
+
+    /// A run on a dir below the environment's holds its hold lock shared: reset takes nothing
+    /// while it does, `--storage` included.
+    #[test]
+    fn a_run_below_the_state_dir_keeps_its_storage() {
+        let f = fixture("nested-run");
+        let dir = &f.plan.state_dir;
+        let nested = (File::options().write(true).create(true).truncate(false))
+            .open(dir.join(crate::run::HOLD_LOCK))
+            .unwrap();
+        nested.try_lock_shared().unwrap();
+        let opts = Options {
+            all: true,
+            yes: true,
+            ..Default::default()
+        };
+        let e = run(&f.plan, &opts).unwrap_err();
+        assert!(format!("{e:#}").contains(IN_USE), "{e:#}");
+        assert!(dir.join("roots/devcontainer.qcow2").exists());
+        drop(nested);
+        run(&f.plan, &opts).unwrap();
+        assert!(!dir.join("roots/devcontainer.qcow2").exists());
     }
 
     #[test]

@@ -380,6 +380,22 @@ pub async fn reset(plan: &Plan, name: &str, yes: bool) -> Result<String> {
             return Ok(format!("{name}: kept"));
         }
     }
+    // Runs on the state dir and below it hold its hold lock shared: none starts while this
+    // holds it, and a run below the backing refuses it. Not taken while the environment is
+    // up, whose run holds it shared; then, and for runs of an older `vk`, a VM in use below
+    // the backing is looked for instead.
+    let _hold = match &lock {
+        Some(l) => {
+            crate::run::hold_dir_for_removal(&plan.state_dir, std::os::fd::AsFd::as_fd(l), None)?
+        }
+        None => None,
+    };
+    if let Some(nested) = crate::vms::nested_in_use(&item.backing) {
+        bail!(
+            "{name}: {backing} holds {}, the state dir of a VM in use — stop that first",
+            nested.display()
+        );
+    }
     remove_backing(&item.backing)?;
     drop(lock);
     Ok(format!(
@@ -831,6 +847,46 @@ mod tests {
             "the managed dir was removed under the boot"
         );
         drop(held);
+    }
+
+    /// A run below a backing holds the state dir's hold lock shared: the backing stays.
+    #[test]
+    fn reset_keeps_a_backing_a_run_below_it_uses() {
+        let (t, plan) = fixture("nested-backing");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let backing = t.0.join("state/vscode-server");
+        std::fs::create_dir_all(backing.join("inner")).unwrap();
+        let below = (std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false))
+        .open(plan.state_dir.join(crate::run::HOLD_LOCK))
+        .unwrap();
+        below.try_lock_shared().unwrap();
+        let e = rt
+            .block_on(reset(&plan, "${state}/vscode-server", true))
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("in use by a VM run on it"),
+            "{e:#}"
+        );
+        assert!(backing.join("inner").is_dir());
+        drop(below);
+        // A run of an older `vk` there holds only its own dir's lock.
+        let older = crate::dev::list::try_lock_state_dir(&backing.join("inner")).unwrap();
+        let e = rt
+            .block_on(reset(&plan, "${state}/vscode-server", true))
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("the state dir of a VM in use"),
+            "{e:#}"
+        );
+        drop(older);
+        rt.block_on(reset(&plan, "${state}/vscode-server", true))
+            .unwrap();
+        assert!(!backing.exists());
     }
 
     #[test]

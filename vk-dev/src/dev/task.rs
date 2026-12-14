@@ -166,13 +166,15 @@ async fn ephemeral(
             false => "building what the cache misses",
         }
     );
-    let args = crate::dev::task_args(&env_plan, over, cfg, task, extra, None, None)?;
+    let mut args = crate::dev::task_args(&env_plan, over, cfg, task, extra, None, None)?;
     // The scratch directory is this run's alone. The guard removes it however run_ephemeral
     // returns — the command failing, the run refusing, an error on the way out; `exec::exit`
     // below would end the process before any destructor runs, so the guard is dropped first
     // on every return path. On SIGINT, SIGTERM or SIGQUIT, `vk` attempts to remove the directory
     // too (see `termclean`); one it cannot catch leaves it, marked for `vk gc` to sweep.
     let _scratch = args.state_dir.clone().map(Scratch::new);
+    // Its runs hold the scratch dir through the guard's lock, which its removal converts.
+    args.state_lock = _scratch.as_ref().and_then(|s| s.lock.clone());
     let outcome = run_ephemeral(&env_plan, task, extra, cfg, over, args).await;
     drop(_scratch);
     Ok(match outcome? {
@@ -211,15 +213,19 @@ enum Outcome {
 pub(crate) const THROWAWAY_MARKER: &str = ".virtkit-throwaway";
 
 /// A throwaway run owns its sockets, logs and root image. Dropping the guard removes
-/// them. Built stages stay in the shared cache.
+/// them, unless a run below the dir holds it. Built stages stay in the shared cache.
 struct Scratch {
     path: std::path::PathBuf,
+    /// The dir's lock, held for the guard's life and lent to the runs on it.
+    lock: Option<std::sync::Arc<crate::run::StateDirLock>>,
     _on_signal: Option<crate::termclean::Registration>,
 }
 
 impl Scratch {
-    /// Create `path`, private and marked as a throwaway, and register it for removal on a
-    /// signal. Best-effort: the run creates it anyway, and the guard still removes it.
+    /// Create `path`, private and marked as a throwaway, lock it, and register it for removal
+    /// on a signal, which then holds its hold lock exclusive. Best-effort: the run creates it
+    /// anyway. One this cannot lock is not the guard's to remove, on a signal or on drop:
+    /// `vk gc` collects it once it settles.
     fn new(path: std::path::PathBuf) -> Self {
         use std::os::unix::fs::DirBuilderExt;
         let _ = std::fs::DirBuilder::new()
@@ -227,19 +233,48 @@ impl Scratch {
             .mode(0o700)
             .create(&path);
         let _ = std::fs::write(path.join(THROWAWAY_MARKER), b"");
-        let on_signal = vk_fs::open_dir(&path)
+        let lock = crate::run::lock_state_dir(&path)
             .ok()
-            .map(|dir| crate::termclean::remove_on_signal(&path, std::os::fd::AsFd::as_fd(&dir)));
+            .map(std::sync::Arc::new);
+        let on_signal = lock.as_ref().and_then(|l| signal_removal(&path, l));
         Self {
             path,
+            lock,
             _on_signal: on_signal,
         }
     }
 }
 
+/// Register `path`, which `lock` holds, for removal on a signal, holding the hold lock of the
+/// state dir that holds it: none when that is not `path`'s own, which a signal then leaves.
+fn signal_removal(
+    path: &std::path::Path,
+    lock: &crate::run::StateDirLock,
+) -> Option<crate::termclean::Registration> {
+    let (top, hold) = lock.hold()?;
+    if top != crate::vms::canonical(path) {
+        return None;
+    }
+    let dir = vk_fs::open_dir(path).ok()?;
+    let name = std::ffi::OsStr::new(crate::run::HOLD_LOCK);
+    let hold = Some((std::os::fd::AsFd::as_fd(hold), name));
+    Some(crate::termclean::remove_on_signal_held(
+        path,
+        std::os::fd::AsFd::as_fd(&dir),
+        hold,
+    ))
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        let Some(lock) = self.lock.as_deref() else {
+            return;
+        };
+        if let Err(e) = crate::run::remove_state_dir(&self.path, Some(lock))
+            && e.downcast_ref::<crate::run::InUseBelow>().is_some()
+        {
+            eprintln!("vk: keeping {}: {e:#}", self.path.display());
+        }
     }
 }
 
@@ -270,6 +305,10 @@ async fn run_ephemeral(
                     Some(target),
                     args.state_dir.as_deref(),
                 )?;
+                let fallback = crate::run::RunArgs {
+                    state_lock: args.state_lock.clone(),
+                    ..fallback
+                };
                 match crate::run::run_or_exit_on_stop(&fallback, cfg).await {
                     Ok(()) => Ok(Outcome::Done),
                     Err(e) => match crate::run::guest_exit(&e) {
@@ -288,6 +327,48 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+
+    /// A run below the scratch dir holds its hold lock: the guard keeps the dir for it.
+    #[test]
+    fn scratch_guard_keeps_a_dir_holding_a_run_below_it() {
+        let dir = std::env::temp_dir().join(format!("vk-task-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = Scratch::new(dir.clone());
+        assert!(scratch.lock.is_some(), "the guard holds the dir");
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        let below = crate::run::lock_state_dir(&dir.join("inner")).unwrap();
+        drop(scratch);
+        assert!(dir.join("inner").exists());
+        drop(below);
+        drop(Scratch::new(dir.clone()));
+        assert!(!dir.exists());
+    }
+
+    /// Only a dir the guard locked, and holds the hold lock of, goes on a signal; one it
+    /// could not lock is not its to remove at all.
+    #[test]
+    fn scratch_guard_removes_on_a_signal_only_what_it_holds() {
+        let dir = std::env::temp_dir().join(format!("vk-task-sig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let own = Scratch::new(dir.join("own"));
+        assert!(own._on_signal.is_some());
+        drop(own);
+
+        std::fs::create_dir_all(dir.join("outer")).unwrap();
+        std::fs::write(dir.join("outer").join(crate::run::HOLD_LOCK), b"").unwrap();
+        let below = Scratch::new(dir.join("outer/tw"));
+        assert!(below.lock.is_some() && below._on_signal.is_none());
+        drop(below);
+
+        std::fs::create_dir_all(dir.join("taken")).unwrap();
+        let other = crate::devlist::try_lock_state_dir(&dir.join("taken")).unwrap();
+        let refused = Scratch::new(dir.join("taken"));
+        assert!(refused.lock.is_none() && refused._on_signal.is_none());
+        drop(refused);
+        assert!(dir.join("taken").exists(), "not the guard's to remove");
+        drop(other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scratch_guard_removes_the_dir_on_drop() {

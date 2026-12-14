@@ -425,6 +425,42 @@ pub fn dir_locked(dir: &Path) -> bool {
     }
 }
 
+/// A VM's state dir below `dir`, not `dir` itself, that is in use: a running VM registered it,
+/// or a run holds its lock, as one does from before it pulls, builds or boots. Removing `dir`
+/// whole would take that VM's storage from under it. The walk does not follow links or leave
+/// `dir`'s filesystem, which a removal leaves alone too.
+///
+/// A run of this `vk` also holds the [`crate::run::HOLD_LOCK`] of the state dir holding it
+/// shared, which keeps a removal from starting and a run from starting during one; this finds
+/// the runs of an older `vk`, which hold none.
+pub fn nested_in_use(dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let root = canonical(dir);
+    let mut registered = registered().0.into_iter().map(|e| canonical(&e.state_dir));
+    if let Some(vm) = registered.find(|d| *d != root && d.starts_with(&root)) {
+        return Some(vm);
+    }
+    let dev = std::fs::symlink_metadata(&root).ok()?.dev();
+    let mut walk = vec![root];
+    while let Some(d) = walk.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            // `DirEntry::metadata` does not follow a link.
+            if !e.metadata().is_ok_and(|m| m.is_dir() && m.dev() == dev) {
+                continue;
+            }
+            let path = e.path();
+            if dir_locked(&path) {
+                return Some(path);
+            }
+            walk.push(path);
+        }
+    }
+    None
+}
+
 /// All recorded VMs that are still alive, pruning any stale (dead-owner) entries as a
 /// side effect. Sorted oldest-first.
 pub fn running() -> Vec<VmEntry> {

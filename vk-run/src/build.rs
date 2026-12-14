@@ -847,20 +847,36 @@ fn sibling_tmp_path(out: &Path) -> PathBuf {
 /// termination signals. On success, error or unwind, the guard removes stage images
 /// and any export staged in scratch (see [`export_tmp_path`]). Steps already
 /// committed to the build cache survive.
+///
+/// The scratch is marked a state dir ([`crate::run::holding_state_dirs`]): a VM run below it
+/// keeps it, the removal on a signal included. One that could not be marked is not removed
+/// on a signal.
 struct ScratchGuard {
     path: PathBuf,
+    _on_signal: Option<crate::termclean::Registration>,
+    /// The scratch's hold lock, open and unlocked, with the scratch's real path: its removal
+    /// locks it.
+    hold: Option<(PathBuf, std::fs::File)>,
     // Keep the lock through directory removal so a concurrent sweep skips it.
-    _on_signal: crate::termclean::Registration,
     _owner: vk_fs::LockFile,
 }
 
 impl ScratchGuard {
     fn claim(path: &Path) -> Result<Self> {
+        use std::os::fd::AsFd;
         let owner = claim_scratch(path)?;
-        let on_signal = crate::termclean::remove_on_signal(path, std::os::fd::AsFd::as_fd(&owner));
+        let hold = crate::run::open_hold(owner.as_fd(), true)
+            .ok()
+            .map(|f| (crate::vms::canonical(path), f))
+            .filter(|(at, _)| *at == crate::run::holding_state_dir(path));
+        let on_signal = hold.as_ref().map(|(_, f)| {
+            let name = std::ffi::OsStr::new(crate::run::HOLD_LOCK);
+            crate::termclean::remove_on_signal_held(path, owner.as_fd(), Some((f.as_fd(), name)))
+        });
         Ok(Self {
             path: path.to_path_buf(),
             _on_signal: on_signal,
+            hold,
             _owner: owner,
         })
     }
@@ -868,7 +884,13 @@ impl ScratchGuard {
 
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path); // best-effort
+        // Best-effort; `vk gc` removes what is left.
+        let held = self.hold.as_ref().map(|(at, f)| (at.as_path(), f));
+        if let Err(e) = crate::run::remove_state_dir_held(&self.path, held)
+            && e.downcast_ref::<crate::run::InUseBelow>().is_some()
+        {
+            crate::quiet::enote!("virtkit: keeping {}: {e:#}", self.path.display());
+        }
     }
 }
 
@@ -3635,7 +3657,8 @@ fn sweep_stale_scratch(dir: &Path, prefix: &str) {
         let Some(_owner) = claim_if_abandoned(&path) else {
             continue;
         };
-        let _ = std::fs::remove_dir_all(&path);
+        // Kept while a VM run below it holds it.
+        let _ = crate::run::remove_state_dir(&path, None);
     }
 }
 
@@ -3702,11 +3725,16 @@ fn claim_if_abandoned(path: &Path) -> Option<vk_fs::LockFile> {
 
 /// Return the reclaimable bytes in abandoned scratch. Hold the [`claim_if_abandoned`]
 /// lock through removal so concurrent claimants wait. A dry run only measures the directory.
-/// Return `None` if the claim or removal fails.
+/// Return `None` if the claim or removal fails, or while a VM run below it holds it.
 pub fn remove_if_abandoned(path: &Path, dry_run: bool) -> Option<u64> {
-    let _claim = claim_if_abandoned(path)?;
+    use std::os::fd::AsFd;
+    let claim = claim_if_abandoned(path)?;
+    if crate::run::in_use_below(path, claim.as_fd()) {
+        return None;
+    }
     let size = crate::usage::removable_bytes_at(path);
-    (dry_run || std::fs::remove_dir_all(path).is_ok()).then_some(size)
+    (dry_run || crate::run::remove_state_dir(path, None).is_ok_and(|r| r.skipped.is_empty()))
+        .then_some(size)
 }
 
 /// The stage indices an instruction list references via `COPY --from` / `RUN
@@ -4823,6 +4851,28 @@ mod tests {
             "once nobody holds the lock the scratch is collectable"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A build's scratch is marked a state dir: a VM run below it keeps it from the build's
+    /// own cleanup and from a sweep, which take it once that run ends.
+    #[test]
+    fn a_scratch_holding_a_run_below_it_is_kept() {
+        let root = tmpdir("scratch-held");
+        let scratch = root.join(format!("{SCRATCH_PREFIX}{}-0-x", std::process::id()));
+        let guard = ScratchGuard::claim(&scratch).unwrap();
+        assert!(guard._on_signal.is_some());
+        let inner = scratch.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let below = crate::run::lock_state_dir(&inner).unwrap();
+        drop(guard);
+        assert!(inner.exists(), "the build's cleanup keeps it");
+        assert_eq!(remove_if_abandoned(&scratch, true), None, "not counted");
+        assert_eq!(remove_if_abandoned(&scratch, false), None);
+        assert!(inner.exists(), "a sweep keeps it");
+        drop(below);
+        assert!(remove_if_abandoned(&scratch, false).is_some());
+        assert!(!scratch.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

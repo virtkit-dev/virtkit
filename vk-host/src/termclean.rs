@@ -44,6 +44,9 @@ struct Target {
     name: OsString,
     dir: OwnedFd,
     path: PathBuf,
+    /// A lock file in `dir` its owner holds open, shared or unlocked, and its name: locked
+    /// exclusive for the removal, which unlinks it last, or the dir is kept.
+    hold: Option<(OwnedFd, OsString)>,
 }
 
 /// Open the parent of `dir` and clone `opened`; return `None` if either fails.
@@ -54,6 +57,7 @@ fn open_target(dir: &Path, opened: BorrowedFd<'_>) -> Option<Target> {
         name: name.to_os_string(),
         dir: opened.try_clone_to_owned().ok()?,
         path: dir.to_path_buf(),
+        hold: None,
     })
 }
 
@@ -91,10 +95,27 @@ pub struct Registration(u64);
 /// process before the returned registration drops. Register a dir only while this process owns
 /// it outright. A dir whose parent cannot be opened now is not registered.
 pub fn remove_on_signal(dir: &Path, opened: BorrowedFd<'_>) -> Registration {
+    remove_on_signal_held(dir, opened, None)
+}
+
+/// [`remove_on_signal`] for a dir with a lock file the caller holds open, shared or unlocked,
+/// through `hold`, as `(descriptor, name in dir)`: the removal locks it exclusive and unlinks
+/// the file last, and keeps the dir if another holder refuses that.
+pub fn remove_on_signal_held(
+    dir: &Path,
+    opened: BorrowedFd<'_>,
+    hold: Option<(BorrowedFd<'_>, &std::ffi::OsStr)>,
+) -> Registration {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let Some(target) = open_target(dir, opened) else {
+    let Some(mut target) = open_target(dir, opened) else {
         return Registration(id);
     };
+    if let Some((fd, name)) = hold {
+        let Ok(fd) = fd.try_clone_to_owned() else {
+            return Registration(id);
+        };
+        target.hold = Some((fd, name.to_os_string()));
+    }
     let mut state = lock();
     if state.is_empty() {
         install(&mut state);
@@ -360,9 +381,21 @@ fn errno(e: &anyhow::Error) -> Option<i32> {
 /// removes entries during cleanup. Report failures and retained entries for the next sweep.
 fn remove(target: &Target) {
     let shown = target.path.display();
+    if let Some((hold, _)) = &target.hold {
+        // SAFETY: the fd is owned by `target`, open across the call; LOCK_NB never waits.
+        if unsafe { libc::flock(hold.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            say(&format!("keeping {shown}: a VM below it is in use"));
+            return;
+        }
+    }
+    let last = target.hold.as_ref().map(|(_, name)| name.as_os_str());
     for attempt in 1..=3 {
-        let e = match vk_fs::remove_tree_in(target.parent.as_fd(), &target.name, target.dir.as_fd())
-        {
+        let e = match vk_fs::remove_tree_in_last(
+            target.parent.as_fd(),
+            &target.name,
+            target.dir.as_fd(),
+            last,
+        ) {
             Ok(done) => {
                 if !done.skipped.is_empty() {
                     let kept: Vec<_> = done

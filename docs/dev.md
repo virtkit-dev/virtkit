@@ -733,10 +733,17 @@ it from its workspace, or boot it once to record it.
 Every deletion previews its paths. The confirmation defaults to no; without a
 terminal, `--yes` is required. `--dry-run` removes nothing even with `--yes`.
 Refusing confirmation exits nonzero; an empty selection succeeds. Prune locks the
-environment and its service state directories through removal. Before deleting the
-selected files, it checks again for VMs with their own state directory anywhere
-under the environment. Such a VM can still start after this check. The next start
-recreates the missing data and reruns the creation hook if one is configured.
+environment and its service state directories through removal, and checks again for a
+running VM with its own state directory under the environment before deleting. The next
+start recreates the missing data and reruns the creation hook if one is configured.
+
+A VM this `vk` starts with its `--state-dir` inside an environment's or run's state
+directory, a build's scratch or a launch directory holds that directory: while the VM
+runs, `vk delete`, `vk dev gc` and `vk gc` do not remove it and no reset touches it, and the
+VM does not start while one of them is working on it. Outside vk's own state directories,
+the directory held is the nearest one at or above its `--state-dir` that `vk` has run on.
+A VM started by an earlier `vk`, or below a directory before `vk` first ran on it, is
+checked for only once, before `vk delete`, `vk dev gc` or a reset removes a directory.
 
 `vk gc` does the images part on its own for environments stopped for 14 days
 (`[gc] dev_image_idle_days`; `0` turns it off), dated by when their VM last ran. It skips an

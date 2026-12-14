@@ -10,7 +10,7 @@
 //! first `app` keeps its name.
 
 use std::ffi::{OsStr, OsString};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -40,18 +40,36 @@ pub fn run_base() -> Result<PathBuf> {
 /// directory directly under the run base. Other run directories may contain user files.
 pub const MADE: &str = ".virtkit-made";
 
-/// Best-effort cleanup of an empty directory or one containing only [`MADE`]. A concurrent
-/// addition keeps the directory. If its mark was already removed, `vk delete` preserves it.
+/// Best-effort cleanup of an empty directory or one containing only [`MADE`] and an
+/// unheld [`crate::run::HOLD_LOCK`]. A concurrent addition keeps the directory. If its mark was
+/// already removed, `vk delete` preserves it.
 pub fn remove_bare(dir: &Path) {
-    let Ok(mut entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let only_mark = match (entries.next(), entries.next()) {
-        (None, _) => false,
-        (Some(Ok(e)), None) if e.file_name() == MADE => true,
-        _ => return,
+    let mut mark = false;
+    let mut hold = false;
+    for e in entries {
+        match e.map(|e| e.file_name()) {
+            Ok(name) if name == MADE => mark = true,
+            Ok(name) if name == crate::run::HOLD_LOCK => hold = true,
+            _ => return,
+        }
+    }
+    // Unlinked only while held, so no run is left holding a lock that guards nothing.
+    let _held = match hold {
+        true => {
+            match vk_fs::open_dir(dir).and_then(|d| crate::run::hold_for_removal(d.as_fd(), dir)) {
+                Ok(held) => {
+                    let _ = std::fs::remove_file(dir.join(crate::run::HOLD_LOCK));
+                    Some(held)
+                }
+                Err(_) => return,
+            }
+        }
+        false => None,
     };
-    if only_mark {
+    if mark {
         let _ = std::fs::remove_file(dir.join(MADE));
     }
     let _ = std::fs::remove_dir(dir);
@@ -584,7 +602,7 @@ impl Index {
 #[derive(Debug)]
 pub struct Remembered {
     dir: PathBuf,
-    lock: std::fs::File,
+    lock: crate::run::StateDirLock,
     index: Index,
     name: String,
     /// `None` for a run `vk start` replays, which keeps the recipe it was replayed from
@@ -598,7 +616,7 @@ impl Remembered {
     /// in `recipe` are still the caller's.
     pub fn new(
         dir: PathBuf,
-        lock: std::fs::File,
+        lock: crate::run::StateDirLock,
         index: Index,
         name: String,
         recipe: Option<Recipe>,
@@ -629,7 +647,7 @@ impl Remembered {
     }
 
     /// Another handle on the state dir's lock, for the run to hold.
-    pub fn lock(&self) -> std::io::Result<std::fs::File> {
+    pub fn lock(&self) -> std::io::Result<crate::run::StateDirLock> {
         self.lock.try_clone()
     }
 
@@ -1169,21 +1187,35 @@ mod tests {
         assert!(idx.all().is_empty());
     }
 
-    /// Only a dir holding nothing, or nothing but its mark, is removed.
+    /// Only a dir holding nothing, or nothing but its mark and a hold lock no run holds, is
+    /// removed.
     #[test]
     fn a_bare_dir_goes_and_one_with_anything_in_it_stays() {
         let t = tmp("bare");
-        let (empty, marked, used) = (t.0.join("e"), t.0.join("m"), t.0.join("u"));
-        for d in [&empty, &marked, &used] {
+        let [empty, marked, unheld, held, used] = ["e", "m", "f", "h", "u"].map(|d| t.0.join(d));
+        for d in [&empty, &marked, &unheld, &held, &used] {
             std::fs::create_dir(d).unwrap();
         }
-        std::fs::write(marked.join(MADE), b"").unwrap();
-        std::fs::write(used.join(MADE), b"").unwrap();
+        for d in [&marked, &unheld, &held, &used] {
+            std::fs::write(d.join(MADE), b"").unwrap();
+        }
+        let hold = |d: &Path| {
+            (std::fs::File::options()
+                .write(true)
+                .create(true)
+                .truncate(false))
+            .open(d.join(crate::run::HOLD_LOCK))
+            .unwrap()
+        };
+        drop(hold(&unheld));
+        let run = hold(&held);
+        run.try_lock_shared().unwrap();
         std::fs::write(used.join("root.ext4"), b"disk").unwrap();
-        for d in [&empty, &marked, &used] {
+        for d in [&empty, &marked, &unheld, &held, &used] {
             remove_bare(d);
         }
-        assert!(!empty.exists() && !marked.exists());
+        assert!(!empty.exists() && !marked.exists() && !unheld.exists());
+        assert!(held.join(MADE).exists() && held.join(crate::run::HOLD_LOCK).exists());
         assert!(used.join(MADE).exists() && used.join("root.ext4").exists());
     }
 }

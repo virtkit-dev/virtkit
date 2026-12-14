@@ -563,7 +563,7 @@ pub struct RunArgs {
     /// the state directory lock and the name and recipe to publish at readiness
     pub remembered: Option<std::sync::Arc<crate::names::Remembered>>,
     /// `vk dev start` holds this `state_dir` lock across identity removal and restoration on a miss
-    pub state_lock: Option<std::sync::Arc<std::fs::File>>,
+    pub state_lock: Option<std::sync::Arc<StateDirLock>>,
     /// the run's workspace root, which a compose file reads as `${VK_WORKSPACE}`;
     /// None = the launch cwd
     pub workspace: Option<PathBuf>,
@@ -1091,13 +1091,21 @@ fn dead_launch_dirs_in(base: &Path, grace: Duration, dry_run: bool) -> DeadLaunc
             continue;
         }
         let at = base.join(&name);
+        // A run below it holds it: it stays while one does, and is not counted.
+        if dry_run && in_use_below(&at, dir.as_fd()) {
+            continue;
+        }
         if dry_run {
             done.dirs += 1;
             let held = crate::usage::allocated_bytes(&at).unwrap_or(0);
             done.bytes = done.bytes.saturating_add(held);
             continue;
         }
-        match vk_fs::remove_tree_in(top.as_fd(), &name, dir.as_fd()) {
+        let Ok(_hold) = hold_dir_for_removal(&at, dir.as_fd(), None) else {
+            continue;
+        };
+        let last = Some(std::ffi::OsStr::new(HOLD_LOCK));
+        match vk_fs::remove_tree_in_last(top.as_fd(), &name, dir.as_fd(), last) {
             Ok(removed) => {
                 done.bytes = done.bytes.saturating_add(removed.bytes);
                 if removed.skipped.is_empty() {
@@ -1223,12 +1231,17 @@ struct WorkDir {
     /// dir's from the start, so a second `--state-dir` run on the same path fails fast
     /// instead of unlinking the live run's sockets; a temporary dir's once [`WorkDir::lock`]
     /// takes it. The registry tells a live run by it ([`crate::vms::alive`]).
-    _lock: Option<std::fs::File>,
+    _lock: Option<StateDirLock>,
 }
 
 impl WorkDir {
     fn create(path: PathBuf) -> Result<WorkDir> {
         std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
+        // Marked a state dir from the start, so a run below it holds it before [`WorkDir::lock`].
+        let _ = vk_fs::open_dir(&path).and_then(|d| {
+            use std::os::fd::AsFd;
+            open_hold(d.as_fd(), true).map_err(Into::into)
+        });
         Ok(WorkDir {
             path,
             pinned: false,
@@ -1238,7 +1251,7 @@ impl WorkDir {
 
     /// Create-or-reuse a caller-pinned scratch dir (`--state-dir`), taking its lock unless
     /// `held` is it already (a remembered run's, taken before its name was claimed).
-    fn pinned(path: PathBuf, held: Option<std::fs::File>) -> Result<WorkDir> {
+    fn pinned(path: PathBuf, held: Option<StateDirLock>) -> Result<WorkDir> {
         // Make the path absolute so the registered run and derived paths work from any cwd.
         let path =
             std::path::absolute(&path).with_context(|| format!("resolving {}", path.display()))?;
@@ -1342,24 +1355,357 @@ pub const STATE_DIR_LOCK_GRACE: Duration = Duration::from_millis(100);
 /// How often [`lock_state_dir`] retries within [`STATE_DIR_LOCK_GRACE`].
 const STATE_DIR_LOCK_RETRY: Duration = Duration::from_millis(5);
 
+/// A run's hold on its state dir: the dir's own lock, and shared locks on the [`HOLD_LOCK`]s
+/// of the state dirs that hold it (see [`holding_state_dirs`]). All last as long as this.
+#[derive(Debug)]
+pub struct StateDirLock {
+    dir: std::fs::File,
+    /// Innermost first, each with the state dir it is the lock of.
+    holding: Vec<(PathBuf, std::fs::File)>,
+}
+
+impl std::ops::Deref for StateDirLock {
+    type Target = std::fs::File;
+    fn deref(&self) -> &std::fs::File {
+        &self.dir
+    }
+}
+
+impl From<std::fs::File> for StateDirLock {
+    /// A lock on `dir` alone.
+    fn from(dir: std::fs::File) -> StateDirLock {
+        StateDirLock {
+            dir,
+            holding: Vec::new(),
+        }
+    }
+}
+
+impl StateDirLock {
+    /// The innermost held [`HOLD_LOCK`], with its state dir: a removal of the run's dir
+    /// converts it to exclusive ([`remove_state_dir`]).
+    pub fn hold(&self) -> Option<(&Path, &std::fs::File)> {
+        self.holding.first().map(|(p, f)| (p.as_path(), f))
+    }
+
+    /// Another handle on all its locks, which hold while either handle lives.
+    pub fn try_clone(&self) -> std::io::Result<StateDirLock> {
+        Ok(StateDirLock {
+            dir: self.dir.try_clone()?,
+            holding: (self.holding.iter())
+                .map(|(p, f)| Ok((p.clone(), f.try_clone()?)))
+                .collect::<std::io::Result<_>>()?,
+        })
+    }
+}
+
+/// `<state-dir>/.virtkit-hold.lock`, which marks a state dir ([`holding_state_dirs`]): every
+/// run on that dir or below it holds it shared for as long as it runs, and a removal or reset
+/// holds it exclusive for as long as it works. Not the dir's own lock, which only a run on the
+/// dir itself takes, so that run and those below it run side by side. A removal unlinks it last
+/// ([`vk_fs::remove_tree_in_last`]).
+pub const HOLD_LOCK: &str = ".virtkit-hold.lock";
+
+/// The state dirs whose [`HOLD_LOCK`]s a run on `dir` holds shared, innermost first; a
+/// removal of `dir` holds the first exclusive ([`holding_state_dir`]). Every run and every
+/// removal of a state dir resolves them here, by one rule:
+///
+/// - A state dir is marked by its `HOLD_LOCK`, which `vk` makes when it creates a launch dir
+///   or a build's scratch, and when a run first locks a state dir no marked dir holds.
+/// - Walking up from `dir`, itself included, the first marked dir holds it. The walk never
+///   reaches `/` or `$HOME`, and outside the dev and run state bases it stops there.
+/// - Inside one of those bases the walk goes on to the direct child of the base, the
+///   environment's or run's own state dir, which holds `dir` too, marked or not; a run below
+///   a build's scratch in an environment so keeps both from removal.
+/// - With nothing marked, `dir` itself.
+///
+/// A run on a dir no marked dir held when it started, such as one an earlier `vk` started or
+/// one below a `--state-dir` that this `vk` has not yet run on, holds only its own: removals
+/// look for it once, through [`crate::vms::nested_in_use`].
+pub fn holding_state_dirs(dir: &Path) -> Vec<PathBuf> {
+    let bases = [crate::devstate::dev_state_base(), crate::names::run_base()];
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| crate::vms::canonical(Path::new(&h)));
+    holding_state_dirs_in(
+        dir,
+        &bases.into_iter().flatten().collect::<Vec<_>>(),
+        home.as_deref(),
+    )
+}
+
+/// The state dir a removal of `dir` holds the [`HOLD_LOCK`] of: the first of
+/// [`holding_state_dirs`].
+pub fn holding_state_dir(dir: &Path) -> PathBuf {
+    holding_state_dirs(dir).swap_remove(0)
+}
+
+/// [`holding_state_dirs`] among `bases`, below `home`.
+fn holding_state_dirs_in(dir: &Path, bases: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
+    let dir = crate::vms::canonical(dir);
+    let base_child = bases.iter().find_map(|base| {
+        let base = crate::vms::canonical(base);
+        let top = dir.strip_prefix(&base).ok()?.components().next()?;
+        Some(base.join(top))
+    });
+    let mut held = Vec::new();
+    for d in dir.ancestors() {
+        if base_child.as_deref() == Some(d) {
+            held.push(d.to_path_buf());
+            break;
+        }
+        if d.parent().is_none() || Some(d) == home {
+            break;
+        }
+        if std::fs::symlink_metadata(d.join(HOLD_LOCK)).is_ok() {
+            held.push(d.to_path_buf());
+            if base_child.is_none() {
+                break;
+            }
+        }
+    }
+    if held.is_empty() {
+        held.push(dir);
+    }
+    held
+}
+
+/// What [`hold_for_removal`] refuses with: a run on the state dir or below it holds its
+/// [`HOLD_LOCK`].
+#[derive(Debug)]
+pub struct InUseBelow(String);
+
+impl std::fmt::Display for InUseBelow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InUseBelow {}
+
+/// Open the [`HOLD_LOCK`] of the dir open as `top`, creating it if `create`, never following a
+/// link.
+pub(crate) fn open_hold(
+    top: std::os::fd::BorrowedFd<'_>,
+    create: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = std::ffi::CString::new(HOLD_LOCK).expect("no NUL in the name");
+    // SAFETY: the descriptor is live and the name NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            top.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDWR
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | if create { libc::O_CREAT } else { 0 },
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor this call owns.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Hold the [`HOLD_LOCK`] of `top`, the state dir open as `dir`, exclusive, for its removal or
+/// reset: refused while a run on it or below it holds it. Unlocked as it drops.
+pub fn hold_for_removal(dir: std::os::fd::BorrowedFd<'_>, top: &Path) -> Result<vk_fs::LockFile> {
+    let f = open_hold(dir, true)
+        .with_context(|| format!("opening {}", top.join(HOLD_LOCK).display()))?;
+    lock_hold_exclusive(f, top)
+}
+
+/// Whether a run on the state dir `dir`, open as `opened`, or below it holds the lock its
+/// removal would take ([`hold_dir_for_removal`]): what a dry run leaves out. Makes nothing.
+pub fn in_use_below(dir: &Path, opened: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsFd;
+    let top = holding_state_dir(dir);
+    let f = match top == crate::vms::canonical(dir) {
+        true => open_hold(opened, false).ok(),
+        false => vk_fs::open_dir(&top)
+            .ok()
+            .and_then(|d| open_hold(d.as_fd(), false).ok()),
+    };
+    f.is_some_and(|f| {
+        lock_hold_exclusive(f, &top)
+            .err()
+            .is_some_and(|e| e.downcast_ref::<InUseBelow>().is_some())
+    })
+}
+
+/// [`hold_for_removal`] for a dry run, which makes nothing: `None` when `top` has no
+/// [`HOLD_LOCK`], which no run of this `vk` has held.
+pub fn hold_if_made(
+    dir: std::os::fd::BorrowedFd<'_>,
+    top: &Path,
+) -> Result<Option<vk_fs::LockFile>> {
+    match open_hold(dir, false) {
+        Ok(f) => lock_hold_exclusive(f, top).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("opening {}", top.join(HOLD_LOCK).display())),
+    }
+}
+
+/// Lock `f`, the [`HOLD_LOCK`] of `top`, exclusive without waiting.
+fn lock_hold_exclusive(f: std::fs::File, top: &Path) -> Result<vk_fs::LockFile> {
+    use std::os::unix::io::AsRawFd;
+    let f = vk_fs::LockFile::new(f);
+    // SAFETY: the fd is owned by `f`, which the caller keeps alive; LOCK_NB does not block.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(err).with_context(|| format!("locking {}", top.join(HOLD_LOCK).display()));
+        }
+        let who = flock_holder(&f).map_or_else(String::new, |h| format!(" ({h})"));
+        return Err(anyhow::Error::new(InUseBelow(format!(
+            "{} is in use by a VM run on it or below it{who} — stop that first",
+            top.display()
+        ))));
+    }
+    Ok(f)
+}
+
+/// Hold the [`HOLD_LOCK`] of the state dir that holds `dir` ([`holding_state_dir`]) exclusive,
+/// for its removal or reset: `opened` is `dir`, open. `held` is the caller's own open handle on
+/// a state dir's [`HOLD_LOCK`], as `(that dir, handle)`, shared or not: when that dir is the
+/// one, it is converted rather than refused and `None` is returned, the lock being the
+/// caller's. Fails with
+/// [`InUseBelow`] while a run on or below that state dir holds it.
+pub fn hold_dir_for_removal(
+    dir: &Path,
+    opened: std::os::fd::BorrowedFd<'_>,
+    held: Option<(&Path, &std::fs::File)>,
+) -> Result<Option<vk_fs::LockFile>> {
+    use std::os::fd::AsFd;
+    let top = holding_state_dir(dir);
+    if let Some((_, held)) = held.filter(|(p, _)| *p == top) {
+        use std::os::unix::io::AsRawFd;
+        // The run's own open file: converted, not refused by it. A refused conversion may drop
+        // the shared lock (flock(2)), which the caller is giving up anyway.
+        // SAFETY: the fd is owned by `held`, open across the call; LOCK_NB never waits.
+        if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let who = flock_holder(held).map_or_else(String::new, |h| format!(" ({h})"));
+            return Err(anyhow::Error::new(InUseBelow(format!(
+                "{} is in use by a VM run on it or below it{who} — stop that first",
+                top.display()
+            ))));
+        }
+        return Ok(None);
+    }
+    match top == crate::vms::canonical(dir) {
+        true => hold_for_removal(opened, &top).map(Some),
+        false => hold_for_removal(vk_fs::open_dir(&top)?.as_fd(), &top).map(Some),
+    }
+}
+
+/// Remove the state dir `dir` whole, through descriptors, holding the [`HOLD_LOCK`] of the
+/// state dir that holds it exclusive until it is gone ([`hold_dir_for_removal`]); its
+/// [`HOLD_LOCK`], if any, is unlinked last. `own` is the caller's own run's lock on `dir`,
+/// whose shared hold is converted rather than refused. Fails with [`InUseBelow`], removing
+/// nothing, while another
+/// run on or below that state dir holds it.
+pub fn remove_state_dir(dir: &Path, own: Option<&StateDirLock>) -> Result<vk_fs::RemoveTree> {
+    remove_state_dir_held(dir, own.and_then(StateDirLock::hold))
+}
+
+/// [`remove_state_dir`] with the caller's own handle on a state dir's [`HOLD_LOCK`] (see
+/// [`hold_dir_for_removal`]).
+pub fn remove_state_dir_held(
+    dir: &Path,
+    held: Option<(&Path, &std::fs::File)>,
+) -> Result<vk_fs::RemoveTree> {
+    use std::os::fd::AsFd;
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        bail!("{} is not a directory to remove", dir.display());
+    };
+    let parent = vk_fs::open_dir(parent)?;
+    let opened = vk_fs::open_dir_in(parent.as_fd(), name)?;
+    let _hold = hold_dir_for_removal(dir, opened.as_fd(), held)?;
+    let last = Some(std::ffi::OsStr::new(HOLD_LOCK));
+    vk_fs::remove_tree_in_last(parent.as_fd(), name, opened.as_fd(), last)
+}
+
+/// A shared lock on the [`HOLD_LOCK`] of `top`, the state dir that holds `dir`, for a run on
+/// `dir`: refused while a removal or reset of `top` holds it, past `grace`, and when `top` or
+/// its lock was removed meanwhile.
+fn lock_hold(
+    top: &Path,
+    dir: &Path,
+    grace: Duration,
+    after_refusal: &mut impl FnMut(),
+) -> Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    let opened = std::fs::File::from(vk_fs::open_dir(top)?);
+    let f = open_hold(opened.as_fd(), true)
+        .with_context(|| format!("opening {}", top.join(HOLD_LOCK).display()))?;
+    let mut deadline = Instant::now() + grace;
+    let mut waited_for_gc = false;
+    // SAFETY: the fd is owned by `f`, which the caller keeps alive; flock returns 0 or
+    // -1/errno and does not block under LOCK_NB.
+    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(err).with_context(|| format!("locking {}", top.join(HOLD_LOCK).display()));
+        }
+        if Instant::now() < deadline {
+            after_refusal();
+            continue;
+        }
+        // A `vk gc` reclaiming its images holds it only for the renames: wait for it, once.
+        if !waited_for_gc && gc_holds(top, &f) {
+            waited_for_gc = true;
+            deadline = Instant::now() + GC_HOLD_WAIT;
+            continue;
+        }
+        let who = flock_holder(&f).map_or_else(String::new, |h| format!(" ({h})"));
+        bail!(
+            "state-dir {} is in {}, which is being removed or reset{who} — try again once that \
+             is done",
+            dir.display(),
+            top.display()
+        );
+    }
+    // A removal that held it meanwhile unlinked it last: the lock now guards nothing.
+    same_dir(&opened, top)?;
+    let held = f.metadata().context("reading a held lock")?;
+    let now = std::fs::symlink_metadata(top.join(HOLD_LOCK)).ok();
+    if !now.is_some_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino())) {
+        bail!(
+            "state-dir {} was removed or replaced while this run waited for it — run it again",
+            top.display()
+        );
+    }
+    Ok(f)
+}
+
 /// Exclusive `flock` on the state dir itself: a second run on the same `--state-dir` would
 /// unlink the live run's sockets and fight over the binds, so refuse it up front, once the
 /// lock has stayed held for [`STATE_DIR_LOCK_GRACE`]. Advisory and filesystem-local, like the
-/// other locks in the tree.
-pub fn lock_state_dir(dir: &Path) -> Result<std::fs::File> {
-    lock_state_dir_within(dir, STATE_DIR_LOCK_GRACE, || {
+/// other locks in the tree. It first takes the [`HOLD_LOCK`]s of the state dirs holding `dir`
+/// ([`holding_state_dirs`]) shared.
+pub fn lock_state_dir(dir: &Path) -> Result<StateDirLock> {
+    lock_state_dir_within(dir, holding_state_dirs(dir), STATE_DIR_LOCK_GRACE, || {
         std::thread::sleep(STATE_DIR_LOCK_RETRY)
     })
 }
 
-/// [`lock_state_dir`] with a supplied grace and action after each refusal.
-/// Tests release the holder in that action, after a definite refusal.
+/// [`lock_state_dir`] with the state dirs holding `dir`, a supplied grace and action after
+/// each refusal. Tests release the holder in that action, after a definite refusal.
 fn lock_state_dir_within(
     dir: &Path,
+    holding: Vec<PathBuf>,
     grace: Duration,
     mut after_refusal: impl FnMut(),
-) -> Result<std::fs::File> {
+) -> Result<StateDirLock> {
     use std::os::unix::io::AsRawFd;
+    let holding = (holding.into_iter())
+        .map(|h| lock_hold(&h, dir, grace, &mut after_refusal).map(|f| (h, f)))
+        .collect::<Result<Vec<_>>>()?;
     let f = std::fs::File::open(dir).with_context(|| format!("opening {}", dir.display()))?;
     let mut deadline = Instant::now() + grace;
     let mut waited_for_gc = false;
@@ -1391,7 +1737,7 @@ fn lock_state_dir_within(
     // Locked while waiting is a dir that may since have been removed (by `vk dev gc`) and
     // made again: its lock says nothing about the dir now at the path.
     same_dir(&f, dir)?;
-    Ok(f)
+    Ok(StateDirLock { dir: f, holding })
 }
 
 /// Whether `locked`, a dir's open handle, is still the dir at `dir`: same device and inode.
@@ -1497,8 +1843,10 @@ impl Drop for WorkDir {
             mark_active(&self.path);
             // At rest again, whether it ran, was stopped or never came up.
             crate::vmstate::clear_own(&self.path);
-        } else {
-            let _ = std::fs::remove_dir_all(&self.path);
+        } else if let Err(e) = remove_state_dir(&self.path, self._lock.as_ref())
+            && e.downcast_ref::<InUseBelow>().is_some()
+        {
+            eprintln!("vk: keeping {}: {e:#}", self.path.display());
         }
     }
 }
@@ -6839,14 +7187,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let held = std::cell::RefCell::new(Some(lock_state_dir(&dir).unwrap()));
         // Without the note: refused once the grace is out.
-        assert!(lock_state_dir_within(&dir, Duration::ZERO, || {}).is_err());
+        assert!(lock_state_dir_within(&dir, vec![], Duration::ZERO, || {}).is_err());
 
         let note = GcHolder::mark(held.borrow().as_ref().unwrap()).unwrap();
         // `/proc/locks` must name this process for the note to count, which a btrfs `TMPDIR`
         // defeats (see the test above); there the run fails as on any holder.
         if flock_holder_pid(held.borrow().as_ref().unwrap()) == Some(std::process::id() as i32) {
             let refusals = std::cell::Cell::new(0);
-            let got = lock_state_dir_within(&dir, Duration::ZERO, || {
+            let got = lock_state_dir_within(&dir, vec![], Duration::ZERO, || {
                 refusals.set(refusals.get() + 1);
                 if refusals.get() == 3 {
                     held.borrow_mut().take();
@@ -6888,7 +7236,8 @@ mod tests {
     }
 
     /// A dead run's launch dir goes; one whose pid lives, whose lock is held, that changed
-    /// within the grace, or that is a symlink stays, as does a name that is not a launch dir.
+    /// within the grace, that is a symlink or that holds a run below it stays, uncounted, as
+    /// does a name that is not a launch dir.
     #[test]
     fn only_dead_launch_dirs_are_collected() {
         use std::os::unix::io::AsRawFd;
@@ -6926,6 +7275,26 @@ mod tests {
             unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
+        // A run below it holds its hold lock shared, with a `~/.virtkit-active` above it.
+        let nested = launch(dead_pid());
+        std::fs::write(nested.join(HOLD_LOCK), b"").unwrap();
+        std::fs::write(base.join(ACTIVE_STAMP), b"").unwrap();
+        std::fs::create_dir_all(nested.join("inner")).unwrap();
+        let below = lock_state_dir_within(
+            &nested.join("inner"),
+            holding_state_dirs(&nested.join("inner")),
+            Duration::ZERO,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            holding_state_dirs(&nested.join("inner")),
+            [crate::vms::canonical(&nested)]
+        );
+        std::fs::File::open(&nested)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         let fresh = base.join(format!("launch-{}", dead_pid()));
         std::fs::create_dir_all(&fresh).unwrap();
         let other = base.join("launch-notapid");
@@ -6942,10 +7311,10 @@ mod tests {
         let real = dead_launch_dirs_in(&base, DEAD_LAUNCH_GRACE, false);
         assert_eq!((real.dirs, real.left.len()), (1, 0));
         assert!(!dead.exists());
-        for kept in [&live, &held, &fresh, &other, &linked] {
+        for kept in [&live, &held, &fresh, &other, &linked, &nested.join("inner")] {
             assert!(kept.symlink_metadata().is_ok(), "{}", kept.display());
         }
-        drop(holder);
+        drop((holder, below));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -9459,6 +9828,166 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A run holds the nearest marked state dir at or above its own, and inside a base the
+    /// base's direct child too; outside the bases nothing further up, never `$HOME`, and with
+    /// nothing marked its own dir.
+    #[test]
+    fn a_state_dir_is_held_by_the_state_dir_it_is_in() {
+        let t = crate::testutil::scratch("holding");
+        let canon = |p: &Path| crate::vms::canonical(p);
+        let bases = [t.0.join("dev"), t.0.join("run")];
+        let held = |d: &Path| holding_state_dirs_in(d, &bases, None);
+        let nested = t.0.join("dev/env-1/cache/vm");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(t.0.join("run/r-1")).unwrap();
+        let env = canon(&t.0.join("dev/env-1"));
+        assert_eq!(held(&nested), std::slice::from_ref(&env));
+        assert_eq!(held(&env), std::slice::from_ref(&env));
+        let run = canon(&t.0.join("run/r-1"));
+        assert_eq!(held(&t.0.join("run/r-1")), [run]);
+        // A build's scratch in an environment is marked: a run below it holds both.
+        let build = env.join(".build-1-0-x");
+        std::fs::create_dir_all(build.join("inner")).unwrap();
+        std::fs::write(build.join(HOLD_LOCK), b"").unwrap();
+        assert_eq!(held(&build.join("inner")), [build.clone(), env.clone()]);
+        assert_eq!(held(&build), [build.clone(), env.clone()]);
+
+        let own = t.0.join("own");
+        let inner = own.join("svc-db/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        assert_eq!(held(&inner), [canon(&inner)]);
+        // Only the hold lock marks a state dir.
+        std::fs::write(own.join(ACTIVE_STAMP), b"").unwrap();
+        assert_eq!(held(&inner), [canon(&inner)]);
+        std::fs::write(own.join(HOLD_LOCK), b"").unwrap();
+        assert_eq!(held(&inner), [canon(&own)]);
+        assert_eq!(held(&own), [canon(&own)]);
+        // The nearest marked one, nothing above it.
+        std::fs::write(own.join("svc-db").join(HOLD_LOCK), b"").unwrap();
+        assert_eq!(held(&inner), [canon(&own.join("svc-db"))]);
+        // `$HOME` is never one, nor anything above it.
+        assert_eq!(
+            holding_state_dirs_in(&own.join("x"), &bases, Some(&canon(&own))),
+            [canon(&own.join("x"))]
+        );
+        assert_eq!(
+            holding_state_dirs_in(&inner, &bases, Some(&canon(&own))),
+            [canon(&own.join("svc-db"))]
+        );
+    }
+
+    /// The run of a state dir and runs below it hold their locks side by side; a removal of
+    /// that dir is refused while any of them runs, and none starts while a removal holds it.
+    #[test]
+    fn runs_on_and_below_a_state_dir_coexist_and_exclude_its_removal() {
+        use std::os::fd::AsFd;
+        let t = crate::testutil::scratch("nested-run");
+        let env = t.0.join("env");
+        let nested = env.join("cache/vm");
+        std::fs::create_dir_all(&nested).unwrap();
+        let lock =
+            |dir: &Path| lock_state_dir_within(dir, vec![env.clone()], Duration::ZERO, || {});
+        let removal = || hold_for_removal(vk_fs::open_dir(&env).unwrap().as_fd(), &env);
+
+        let primary = lock(&env).unwrap();
+        let below = lock(&nested).unwrap();
+        let other = env.join("cache/other");
+        std::fs::create_dir_all(&other).unwrap();
+        let second = lock(&other).unwrap();
+        let refused = removal().unwrap_err().to_string();
+        assert!(
+            refused.contains("is in use by a VM run on it or below it"),
+            "{refused}"
+        );
+        drop((primary, second));
+        assert!(removal().is_err(), "a run below it alone keeps it");
+        drop(below);
+        let primary = lock(&env).unwrap();
+        assert!(removal().is_err(), "its own run alone keeps it");
+        drop(primary);
+
+        let held = removal().expect("free once the runs end");
+        for dir in [&env, &nested] {
+            let refused = lock(dir).unwrap_err().to_string();
+            assert!(refused.contains("is being removed or reset"), "{refused}");
+        }
+        drop(held);
+        lock(&env).unwrap();
+        lock(&nested).unwrap();
+    }
+
+    /// A state dir's removal holds its hold lock: refused while a run below holds it, the
+    /// run's own lock converted, and the lock file unlinked with the rest.
+    #[test]
+    fn a_state_dir_goes_only_while_no_run_below_it_holds_it() {
+        let t = crate::testutil::scratch("remove-held");
+        let env = t.0.join("env");
+        let nested = env.join("cache/vm");
+        std::fs::create_dir_all(&nested).unwrap();
+        let lock =
+            |dir: &Path| lock_state_dir_within(dir, vec![env.clone()], Duration::ZERO, || {});
+        let own = lock(&env).unwrap();
+        let below = lock(&nested).unwrap();
+        let e = remove_state_dir(&env, Some(&own)).unwrap_err();
+        assert!(e.downcast_ref::<InUseBelow>().is_some(), "{e:#}");
+        assert!(nested.exists());
+        drop((own, below));
+
+        let own = lock(&env).unwrap();
+        let below = lock(&nested).unwrap();
+        // Below it, the state dir's lock is taken.
+        let e = remove_state_dir(&env.join("cache"), None).unwrap_err();
+        assert!(e.downcast_ref::<InUseBelow>().is_some(), "{e:#}");
+        drop(below);
+        let e = remove_state_dir(&env.join("cache"), None).unwrap_err();
+        assert!(
+            e.downcast_ref::<InUseBelow>().is_some(),
+            "its own run holds it too: {e:#}"
+        );
+        let done = remove_state_dir(&env, Some(&own)).unwrap();
+        assert!(done.skipped.is_empty());
+        assert!(!env.exists());
+    }
+
+    /// A temporary run dir with a run below it outlives its own run.
+    #[test]
+    fn a_temporary_dir_holding_a_run_below_it_is_kept() {
+        let t = crate::testutil::scratch("tmp-held");
+        let path = t.0.join("launch-1");
+        let mut work = WorkDir::create(path.clone()).unwrap();
+        work.lock().unwrap();
+        let nested = path.join("inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        let below =
+            lock_state_dir_within(&nested, holding_state_dirs(&nested), Duration::ZERO, || {})
+                .unwrap();
+        drop(work);
+        assert!(nested.exists());
+        drop(below);
+        let work = WorkDir::create(path.clone()).unwrap();
+        drop(work);
+        assert!(!path.exists());
+    }
+
+    /// A run that waited out a removal of the dir holding it does not start on what is left.
+    #[test]
+    fn a_run_that_waited_out_a_removal_does_not_start() {
+        use std::os::fd::AsFd;
+        let t = crate::testutil::scratch("removed-hold");
+        let env = t.0.join("env");
+        std::fs::create_dir_all(&env).unwrap();
+        let mut held =
+            Some(hold_for_removal(vk_fs::open_dir(&env).unwrap().as_fd(), &env).unwrap());
+        let got = lock_state_dir_within(&env, vec![env.clone()], Duration::from_secs(5), || {
+            if let Some(held) = held.take() {
+                std::fs::remove_file(env.join(HOLD_LOCK)).unwrap();
+                drop(held);
+            }
+        });
+        let err = got.unwrap_err().to_string();
+        assert!(err.contains("was removed or replaced"), "{err}");
+    }
+
     #[test]
     fn a_locked_temporary_dir_reads_as_a_live_run() {
         let path = std::env::temp_dir().join(format!("vk-tmplock-{}", std::process::id()));
@@ -9466,7 +9995,7 @@ mod tests {
         work.lock().unwrap();
         // Idempotent: a second lock through another descriptor would refuse itself.
         work.lock().unwrap();
-        assert!(lock_state_dir_within(&path, Duration::ZERO, || {}).is_err());
+        assert!(lock_state_dir_within(&path, vec![], Duration::ZERO, || {}).is_err());
 
         drop(work);
         assert!(!path.exists());
@@ -9510,7 +10039,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let held = std::fs::File::open(&dir).unwrap();
         std::fs::remove_dir(&dir).unwrap();
-        assert!(WorkDir::pinned(dir.clone(), Some(held)).is_err());
+        assert!(WorkDir::pinned(dir.clone(), Some(held.into())).is_err());
         assert!(!dir.exists());
     }
 
@@ -9531,7 +10060,8 @@ mod tests {
             0
         );
         let mut probe = Some(probe);
-        let held = lock_state_dir_within(&dir, Duration::from_secs(5), || drop(probe.take()));
+        let held =
+            lock_state_dir_within(&dir, vec![], Duration::from_secs(5), || drop(probe.take()));
         assert!(
             held.is_ok(),
             "a probe must not read as a live run: {:#}",

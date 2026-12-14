@@ -3377,8 +3377,14 @@ impl Prepared {
             eprintln!("vk: warning: giving back the name {}: {e:#}", r.name());
         }
         if self.dir_made {
-            // Name release is independent of this best-effort directory cleanup.
-            let _ = std::fs::remove_dir_all(r.dir());
+            // Name release is independent of this best-effort directory cleanup, which keeps a
+            // dir a run below it holds.
+            let own = r.lock().ok();
+            if let Err(e) = run::remove_state_dir(r.dir(), own.as_ref())
+                && e.downcast_ref::<run::InUseBelow>().is_some()
+            {
+                eprintln!("vk: keeping {}: {e:#}", r.dir().display());
+            }
         }
     }
 }

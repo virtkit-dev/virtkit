@@ -1461,6 +1461,18 @@ pub fn remove_tree_in(
     name: &OsStr,
     dir: BorrowedFd<'_>,
 ) -> Result<RemoveTree, anyhow::Error> {
+    remove_tree_in_last(parent, name, dir, None)
+}
+
+/// [`remove_tree_in`], unlinking the entry `last` of `dir` only once everything else in `dir`
+/// is gone, just before `dir` itself, and not at all while anything is left in place. `last`
+/// is one name, not a directory: a lock file, say, whose holder must outlast the rest.
+pub fn remove_tree_in_last(
+    parent: BorrowedFd<'_>,
+    name: &OsStr,
+    dir: BorrowedFd<'_>,
+    last: Option<&OsStr>,
+) -> Result<RemoveTree, anyhow::Error> {
     if name == "." || name == ".." {
         bail!("{name:?} is not an entry of its own");
     }
@@ -1476,6 +1488,7 @@ pub fn remove_tree_in(
         dev: (above.stx_dev_major, above.stx_dev_minor),
         // SAFETY: `geteuid` reads this process's own id and cannot fail.
         uid: unsafe { libc::geteuid() },
+        last: last.map(one_name).transpose()?,
         done: RemoveTree::default(),
     };
     if walk.foreign(&st) {
@@ -1484,8 +1497,20 @@ pub fn remove_tree_in(
     }
     let listing = open_listing(dir)
         .map_err(|e| anyhow!(e).context(format!("opening {}", shown.display())))?;
-    walk.entries(listing, shown, 1)?;
+    walk.entries(listing.try_clone()?, shown, 1)?;
     if walk.done.skipped.is_empty() {
+        if let Some(last) = walk.last.take() {
+            let shown = shown.join(OsStr::from_bytes(last.as_bytes()));
+            match openat_entry(listing.as_fd(), &last) {
+                Ok(entry) => {
+                    let st = statx_fd(entry.as_fd())
+                        .with_context(|| format!("inspecting {}", shown.display()))?;
+                    walk.unlink(listing.as_fd(), &last, &st, &shown)?;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(e) => return Err(anyhow!(e).context(format!("opening {}", shown.display()))),
+            }
+        }
         still_named(parent, &c_name, &st, shown)?;
         walk.unlink(parent, &c_name, &st, shown)?;
     }
@@ -1515,6 +1540,8 @@ struct RemoveWalk {
     dev: (u32, u32),
     /// This user, the only one whose entries the walk removes.
     uid: u32,
+    /// The entry of the root that goes after everything else in it.
+    last: Option<CString>,
     done: RemoveTree,
 }
 
@@ -1565,6 +1592,9 @@ impl RemoveWalk {
         let names = list_dir(&dir).with_context(|| format!("listing {}", path.display()))?;
         for name in names {
             let c_name = one_name(&name)?;
+            if depth == 1 && self.last.as_ref() == Some(&c_name) {
+                continue;
+            }
             let shown = path.join(&name);
             let entry = match openat_entry(dir.as_fd(), &c_name) {
                 Ok(entry) => entry,
@@ -2117,6 +2147,27 @@ mod tests {
         assert_eq!(got.len(), contents.len());
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The entry kept for last goes too, with the tree, and is no error when it is missing.
+    #[test]
+    fn remove_tree_in_last_removes_the_last_entry_with_the_tree() {
+        let root = scratch("remove-tree-last");
+        for tree in ["with", "without"] {
+            std::fs::create_dir_all(root.join(tree).join("sub")).unwrap();
+            std::fs::write(root.join(tree).join("sub/f"), b"x").unwrap();
+        }
+        std::fs::write(root.join("with/.lock"), b"").unwrap();
+        let parent = open_dir(&root).unwrap();
+        for tree in ["with", "without"] {
+            let dir = openat_entry(parent.as_fd(), &CString::new(tree).unwrap()).unwrap();
+            let last = Some(OsStr::new(".lock"));
+            let done =
+                remove_tree_in_last(parent.as_fd(), OsStr::new(tree), dir.as_fd(), last).unwrap();
+            assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+            assert!(!root.join(tree).exists(), "{tree}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The tree goes with its links, and nothing a link names; the space counted is the

@@ -965,13 +965,25 @@ pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<String> {
                 row.name
             );
         };
-        locked.push((row, lock));
+        // Runs on the dir and below it hold its hold lock shared: none runs while this is held.
+        let hold =
+            crate::run::hold_dir_for_removal(&row.dir, std::os::fd::AsFd::as_fd(&lock), None)?;
+        locked.push((row, (lock, hold)));
     }
     let running = running_dirs();
     for (row, _) in &locked {
         let canonical = std::fs::canonicalize(&row.dir).unwrap_or_else(|_| row.dir.clone());
         if running.iter().any(|r| *r == row.dir || *r == canonical) {
             bail!("{} is running — `vk stop {}` first", row.name, row.name);
+        }
+        // A run of this `vk` on a dir below it holds its hold lock shared, refused above; one
+        // of an older `vk` holds only its own dir's.
+        if let Some(nested) = crate::vms::nested_in_use(&row.dir) {
+            bail!(
+                "{} holds {}, the state dir of a VM in use — stop that first",
+                row.name,
+                nested.display()
+            );
         }
     }
     let mut out = String::new();
@@ -1860,6 +1872,60 @@ mod tests {
         drop(held);
         let removed = remove(&selected, &index(&base)).unwrap();
         assert!(removed.starts_with("removed gone-bbbb"));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_directory_holding_a_vm_in_use_below_it_is_not_removed() {
+        let tmp = scratch("nested");
+        let _registry = crate::vms::ThreadRegistry::set(&tmp.0.join("vms"));
+        let base = tmp.0.join("state");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = booted(&base, "gone-aaaa", &tmp.0.join("removed"), "vk 1");
+        let nested = dir.join("cache/vm");
+        std::fs::create_dir_all(&nested).unwrap();
+        let selected =
+            select_gc(scan(&base, &[], true).unwrap(), &[], true, resolver(&base)).unwrap();
+
+        // A `vk run --state-dir` there, starting or running, holds that dir's lock alone.
+        let held = try_lock_state_dir(&nested).expect("free to begin with");
+        let e = remove(&selected, &index(&base)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("the state dir of a VM in use"),
+            "{e:#}"
+        );
+        assert!(nested.exists());
+        drop(held);
+        remove(&selected, &index(&base)).unwrap();
+        assert!(!dir.exists());
+    }
+
+    /// A run of this `vk` on the dir or below it holds its hold lock shared: the dir stays
+    /// while it does, and goes with that lock once it ends.
+    #[test]
+    fn a_directory_whose_hold_lock_a_run_holds_is_not_removed() {
+        let tmp = scratch("held");
+        let _registry = crate::vms::ThreadRegistry::set(&tmp.0.join("vms"));
+        let base = tmp.0.join("state");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = booted(&base, "gone-aaaa", &tmp.0.join("removed"), "vk 1");
+        let selected =
+            select_gc(scan(&base, &[], true).unwrap(), &[], true, resolver(&base)).unwrap();
+        let held = (std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false))
+        .open(dir.join(crate::run::HOLD_LOCK))
+        .unwrap();
+        held.try_lock_shared().unwrap();
+        let e = remove(&selected, &index(&base)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("in use by a VM run on it"),
+            "{e:#}"
+        );
+        assert!(dir.join("dev.json").exists());
+        drop(held);
+        remove(&selected, &index(&base)).unwrap();
         assert!(!dir.exists());
     }
 

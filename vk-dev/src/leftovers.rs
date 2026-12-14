@@ -55,6 +55,13 @@ fn collect_in(dir: &Path, dry_run: bool, now: SystemTime, out: &mut Collected) {
     };
     if dir.join(crate::dev::task::THROWAWAY_MARKER).is_file() {
         if settled(dir) {
+            // A run below it holds it: kept, and not counted.
+            if dry_run
+                && vk_fs::open_dir(dir)
+                    .is_ok_and(|d| crate::run::in_use_below(dir, std::os::fd::AsFd::as_fd(&d)))
+            {
+                return;
+            }
             let bytes = crate::usage::removable_bytes_at(dir);
             if dry_run {
                 out.dirs += 1;
@@ -67,7 +74,14 @@ fn collect_in(dir: &Path, dry_run: bool, now: SystemTime, out: &mut Collected) {
                 let names = idx.lock()?;
                 Ok((idx, names))
             });
-            if std::fs::remove_dir_all(dir).is_ok() {
+            // A run below it holds its hold lock: it stays, with that run, while one does.
+            let removed = crate::run::remove_state_dir(dir, None);
+            if let Err(e) = &removed
+                && e.downcast_ref::<crate::run::InUseBelow>().is_some()
+            {
+                eprintln!("vk: keeping {}: {e:#}", dir.display());
+            }
+            if removed.is_ok_and(|r| r.skipped.is_empty()) {
                 if let Err(e) = held.and_then(|(idx, _names)| idx.release_locked(dir)) {
                     eprintln!(
                         "vk: warning: forgetting the name of {}: {e:#}",
@@ -219,6 +233,34 @@ mod tests {
         assert_eq!(left, want, "a live parent's note and everything else stay");
     }
 
+    /// An unfinished build's scratch with a VM run below it is left and not counted.
+    #[test]
+    fn a_build_scratch_holding_a_run_below_it_stays() {
+        let tmp = scratch("build-held");
+        let dir = tmp.to_path_buf();
+        let build = dir.join(".build-1-0-x");
+        std::fs::create_dir_all(build.join("inner")).unwrap();
+        std::fs::write(build.join(crate::run::HOLD_LOCK), b"").unwrap();
+        let below = crate::run::lock_state_dir(&build.join("inner")).unwrap();
+        let mut got = Collected::default();
+        collect_in(&dir, true, SystemTime::now(), &mut got);
+        assert_eq!(got, Collected::default());
+        collect_in(&dir, false, SystemTime::now(), &mut got);
+        assert_eq!(got, Collected::default());
+        assert!(build.join("inner").exists());
+        drop(below);
+        // A child another test forks meanwhile may share the dropped lock for an instant.
+        for _ in 0..50 {
+            collect_in(&dir, false, SystemTime::now(), &mut got);
+            if !build.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!build.exists());
+        assert_eq!(got.dirs, 1);
+    }
+
     #[test]
     fn a_settled_throwaway_dir_goes_whole_and_a_held_one_stays() {
         let tmp = scratch("throwaway");
@@ -236,6 +278,25 @@ mod tests {
         assert!(dir.exists(), "a dir a run holds is left");
         assert_eq!(got, Collected::default());
         drop(held);
+
+        // A run below it holds its hold lock shared.
+        std::fs::create_dir_all(dir.join("cache/vm")).unwrap();
+        let below = (std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false))
+        .open(dir.join(crate::run::HOLD_LOCK))
+        .unwrap();
+        below.try_lock_shared().unwrap();
+        collect_in(&dir, true, later, &mut got);
+        assert_eq!(got, Collected::default(), "nor counted in a dry run");
+        collect_in(&dir, false, later, &mut got);
+        assert!(
+            dir.join("cache/vm").exists(),
+            "a dir holding a run below it is left"
+        );
+        assert_eq!(got, Collected::default());
+        drop(below);
 
         collect_in(&dir, false, later, &mut got);
         assert!(!dir.exists());

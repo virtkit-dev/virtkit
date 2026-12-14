@@ -1101,6 +1101,10 @@ struct Planned {
     dir: Option<Rc<LockFile>>,
     /// the service directory opened during planning, if present
     svc: Option<LockFile>,
+    /// The state dir whose `run::HOLD_LOCK` the removal holds (`run::holding_state_dir`).
+    top: PathBuf,
+    /// That lock, once [`hold`] takes it; shared by the targets with the same `top`.
+    hold: Rc<std::cell::OnceCell<LockFile>>,
 }
 
 impl Planned {
@@ -1134,11 +1138,13 @@ fn plan_one(r: &OsStr, force: bool) -> Result<Planned> {
         }
     }
     Ok(Planned {
+        top: crate::run::holding_state_dir(&t.dir),
         t,
         stop,
         removal,
         dir,
         svc,
+        hold: Rc::default(),
     })
 }
 
@@ -1203,6 +1209,15 @@ fn hold(p: &Planned) -> Result<Option<&LockFile>> {
     // A second target in the same dir shares this descriptor, which already holds the lock.
     lock(dir, &t.dir, t)?;
     still_at(t, dir)?;
+    // Runs on the state dir that holds it, and below that, hold its hold lock shared: none
+    // runs while this is held.
+    if p.removal != Removal::Forget && p.hold.get().is_none() {
+        let held = match p.top == vms::canonical(&t.dir) {
+            true => crate::run::hold_for_removal(dir.as_fd(), &p.top)?,
+            false => crate::run::hold_for_removal(vk_fs::open_dir(&p.top)?.as_fd(), &p.top)?,
+        };
+        let _ = p.hold.set(held);
+    }
     if p.removal == Removal::Service {
         declared(t)?;
         // A run given it as its own `--state-dir` holds the service's dir's lock alone.
@@ -1336,7 +1351,9 @@ fn remove_tree(dir: &Path, lock: &std::fs::File) -> Result<()> {
         bail!("{} is not a directory to remove", dir.display());
     };
     let parent_fd = vk_fs::open_dir(parent)?;
-    let done = vk_fs::remove_tree_in(parent_fd.as_fd(), name, lock.as_fd())?;
+    // The hold lock goes last: a run that finds it gone afterwards does not start.
+    let last = Some(OsStr::new(crate::run::HOLD_LOCK));
+    let done = vk_fs::remove_tree_in_last(parent_fd.as_fd(), name, lock.as_fd(), last)?;
     kept(parent, &done)
 }
 
@@ -1400,6 +1417,10 @@ pub fn delete_within(
                 if let Some(q) = planned.iter().find(|q| q.same_dir(&p)) {
                     p.dir = q.dir.clone();
                 }
+                // Two targets under one state dir take its hold lock once.
+                if let Some(q) = planned.iter().find(|q| q.top == p.top) {
+                    p.hold = q.hold.clone();
+                }
                 planned.push(p);
             }
             Err(e) => {
@@ -1452,6 +1473,24 @@ pub fn delete_within(
     for p in &planned {
         ok &= report(execute(&p.t, &p.stop, o));
         repair(&p.t.dir);
+    }
+    // A run of this `vk` below one of them holds its hold lock shared, so [`hold`] is refused;
+    // one of an older `vk` holds only its own dir's lock. Checked before [`hold`] locks a
+    // service's dir, which this walk would then find in use.
+    for p in &planned {
+        let removed = match p.removal {
+            Removal::DevDir | Removal::RunDir => p.t.dir.clone(),
+            Removal::Service => p.t.dir.join(service_dir(&p.t)),
+            Removal::Forget => continue,
+        };
+        if let Some(nested) = vms::nested_in_use(&removed) {
+            eprintln!(
+                "vk: {} holds {}, the state dir of a VM in use — stop that first",
+                p.t.shown(),
+                nested.display()
+            );
+            ok = false;
+        }
     }
     let mut held = Vec::new();
     for p in &planned {
@@ -2157,6 +2196,40 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// A VM in use on a dir below the state dir, starting or running, keeps it whole.
+    #[test]
+    fn a_vm_in_use_below_a_state_dir_keeps_it() {
+        let homes = crate::testutil::Homes::new("rm-nested");
+        let dir = stopped_run(&homes, "outer", &[]);
+        let nested = dir.join("data/inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        let held = std::fs::File::open(&nested).unwrap();
+        held.try_lock().unwrap();
+        assert!(!deleted(&[os("outer")]));
+        assert!(nested.exists());
+        drop(held);
+        assert!(deleted(&[os("outer")]));
+        assert!(!dir.exists());
+    }
+
+    /// A run below a state dir holds that dir's hold lock shared while it runs or starts:
+    /// neither the dir nor one of its services goes meanwhile.
+    #[test]
+    fn a_run_below_a_state_dir_keeps_it_and_its_services() {
+        let homes = crate::testutil::Homes::new("rm-shared");
+        let dir = stopped_run(&homes, "outer", &["db"]);
+        std::fs::create_dir_all(dir.join("svc-db")).unwrap();
+        std::fs::create_dir_all(dir.join("cache/vm")).unwrap();
+        let run = crate::run::lock_state_dir(&dir.join("cache/vm")).unwrap();
+        assert!(dir.join(crate::run::HOLD_LOCK).exists());
+        assert!(!deleted(&[os("outer/db")]));
+        assert!(!deleted(&[os("outer")]));
+        assert!(dir.join("svc-db").exists());
+        drop(run);
+        assert!(deleted(&[os("outer/db"), os("outer")]));
+        assert!(!dir.exists());
+    }
+
     /// With one allowed directory, a name that resolves elsewhere leaves both directories intact.
     #[test]
     fn a_name_that_moved_since_it_was_picked_deletes_nothing() {
@@ -2201,6 +2274,61 @@ mod tests {
             ExitCode::SUCCESS
         );
         assert!(!picked.exists() && other.exists());
+    }
+
+    /// Outside vk's bases, a service's state goes only while nothing runs below it: a run on
+    /// a dir below the service's holds the state dir's hold lock shared.
+    #[test]
+    fn a_run_below_a_service_outside_the_bases_keeps_it() {
+        let homes = crate::testutil::Homes::new("rm-svc-own");
+        let dir = homes.dir().join("own-state");
+        std::fs::create_dir_all(dir.join("svc-db/inner")).unwrap();
+        let dir = vms::canonical(&dir);
+        std::fs::write(
+            dir.join(vms::LAST),
+            serde_json::to_vec(&entry(&dir, 1, &["db"])).unwrap(),
+        )
+        .unwrap();
+        // Marked as a state dir, as a run of this `vk` on it leaves it.
+        std::fs::write(dir.join(crate::run::HOLD_LOCK), b"").unwrap();
+        homes.name(&dir, "own");
+        let inner = crate::run::lock_state_dir(&dir.join("svc-db/inner")).unwrap();
+        assert!(
+            dir.join(crate::run::HOLD_LOCK).exists(),
+            "held at the marked state dir"
+        );
+        assert!(!deleted(&[os("own/db")]));
+        assert!(dir.join("svc-db/inner").exists());
+        drop(inner);
+        // A run of an older `vk` there holds only its own dir's lock.
+        let older = crate::dev::list::try_lock_state_dir(&dir.join("svc-db/inner")).unwrap();
+        assert!(!deleted(&[os("own/db")]));
+        assert!(dir.join("svc-db/inner").exists());
+        drop(older);
+        assert!(deleted(&[os("own/db")]));
+        assert!(!dir.join("svc-db").exists() && dir.exists());
+    }
+
+    /// Targets held by one state dir take its hold lock once, not against each other.
+    #[test]
+    fn targets_under_one_state_dir_share_its_hold() {
+        let homes = crate::testutil::Homes::new("rm-one-top");
+        let top = homes.dir().join("top");
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::write(top.join(crate::run::HOLD_LOCK), b"").unwrap();
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(top.join(name).join("svc-db")).unwrap();
+            let dir = vms::canonical(&top.join(name));
+            std::fs::write(
+                dir.join(vms::LAST),
+                serde_json::to_vec(&entry(&dir, 1, &["db"])).unwrap(),
+            )
+            .unwrap();
+            homes.name(&dir, name);
+        }
+        assert!(deleted(&[os("a/db"), os("b/db")]));
+        assert!(!top.join("a/svc-db").exists() && !top.join("b/svc-db").exists());
+        assert!(top.join("a").exists() && top.join("b").exists());
     }
 
     /// A state dir in vk's run base goes whole, marked as made by vk or not; any other only

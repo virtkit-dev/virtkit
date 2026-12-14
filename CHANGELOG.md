@@ -6,6 +6,15 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **`vk` no longer removes a state directory while a VM runs inside it.** When a VM this
+  `vk` starts has its `--state-dir` inside an environment's or run's state directory, a
+  build's scratch or a launch directory, `vk delete` (of a VM or one of its services),
+  `vk reset`, `vk dev gc` and `vk gc` refuse to remove or reset that directory while the VM
+  runs, a run, build or task that ends leaves it in place, and the VM does not start while
+  one of them is working on it. Below a `--state-dir` of your own, this applies once `vk`
+  has run on that directory. A VM started by an earlier `vk`, or below your directory before
+  that, is checked for only once, before `vk delete`, `vk dev gc` or a reset removes a
+  directory.
 - **`vk dev gc --all-stale` no longer removes a stale environment's directory that also
   holds a run's state.** Like `vk delete`, it leaves such a directory in place.
 - **`vk dev gc --all-stale` no longer removes an environment whose workspace it cannot
