@@ -1196,8 +1196,9 @@ pub struct ChownTree {
 /// every multiply-linked file is left alone and reported.
 ///
 /// Entries on another device and mount roots, bind mounts of the same filesystem included,
-/// are neither changed nor entered; mount roots are told by `STATX_ATTR_MOUNT_ROOT`, which
-/// kernels before 5.8 do not report, leaving the device check alone there.
+/// are neither changed nor entered. Without `STATX_ATTR_MOUNT_ROOT` (including before
+/// Linux 5.8), treat an entry as a mount root if its mount ID differs from its parent's
+/// or either ID is unavailable.
 ///
 /// The walk recurses holding one directory descriptor per level besides the linked inodes
 /// it holds, and fails on a tree nested deeper than 512 levels, which keeps it within the
@@ -1353,6 +1354,7 @@ impl ChownWalk {
         // walk holds one directory stream at a time however deep the tree, and one descriptor
         // per level.
         let names = list_dir(&dir).with_context(|| format!("listing {}", path.display()))?;
+        let above = Above::new(dir.as_fd());
         for name in names {
             let c_name = one_name(&name)?;
             // SAFETY: the descriptor is live and the name NUL-terminated.
@@ -1375,9 +1377,9 @@ impl ChownWalk {
             let entry = unsafe { OwnedFd::from_raw_fd(fd) };
             let st = statx_fd(entry.as_fd()).map_err(|e| fail(e, "inspecting", &name))?;
             let is_dir = u32::from(st.stx_mode) & libc::S_IFMT == libc::S_IFDIR;
-            let mount_root =
-                st.stx_attributes_mask & st.stx_attributes & STATX_ATTR_MOUNT_ROOT != 0;
-            if (st.stx_dev_major, st.stx_dev_minor) != self.dev || mount_root {
+            if (st.stx_dev_major, st.stx_dev_minor) != self.dev
+                || above.mount_root(&st, entry.as_fd())
+            {
                 self.done.skipped.push(path.join(&name));
                 continue;
             }
@@ -1449,7 +1451,9 @@ const REMOVE_TREE_MAX_DEPTH: usize = 512;
 ///
 /// Mount roots, entries on another device (bind mounts of the same filesystem included) and
 /// entries another user owns are neither entered nor removed, and the directories holding them
-/// stay; all are reported. `dir` itself is refused if it is not a directory, and reported
+/// stay. Report all skipped entries. Without mount root information (before Linux 5.8),
+/// treat an unreadable mount ID for either the entry or its parent as a mount boundary.
+/// Refuse `dir` if it is not a directory. Report it
 /// untouched if it is one of those. `name` is one name: not empty, `.` or `..`, and without a
 /// `/`.
 ///
@@ -1491,7 +1495,7 @@ pub fn remove_tree_in_last(
         last: last.map(one_name).transpose()?,
         done: RemoveTree::default(),
     };
-    if walk.foreign(&st) {
+    if walk.foreign(&st, dir, &Above::new(parent)) {
         walk.done.skipped.push(shown.to_path_buf());
         return Ok(walk.done);
     }
@@ -1546,12 +1550,12 @@ struct RemoveWalk {
 }
 
 impl RemoveWalk {
-    /// Whether the inode inspected as `st` is a mount root, on another device, or another
-    /// user's.
-    fn foreign(&self, st: &Statx) -> bool {
+    /// Whether `entry`, an entry of `above` inspected as `st`, is a mount root, on another
+    /// device, or another user's.
+    fn foreign(&self, st: &Statx, entry: BorrowedFd<'_>, above: &Above<'_>) -> bool {
         (st.stx_dev_major, st.stx_dev_minor) != self.dev
             || st.stx_uid != self.uid
-            || st.stx_attributes_mask & st.stx_attributes & STATX_ATTR_MOUNT_ROOT != 0
+            || above.mount_root(st, entry)
     }
 
     /// Unlink `name`, inspected as `st`, from `dir` — a directory with `AT_REMOVEDIR` — and
@@ -1590,6 +1594,7 @@ impl RemoveWalk {
         }
         // The names first, then the removals: the stream is closed before descending.
         let names = list_dir(&dir).with_context(|| format!("listing {}", path.display()))?;
+        let above = Above::new(dir.as_fd());
         for name in names {
             let c_name = one_name(&name)?;
             if depth == 1 && self.last.as_ref() == Some(&c_name) {
@@ -1604,7 +1609,7 @@ impl RemoveWalk {
             };
             let st = statx_fd(entry.as_fd())
                 .with_context(|| format!("inspecting {}", shown.display()))?;
-            if self.foreign(&st) {
+            if self.foreign(&st, entry.as_fd(), &above) {
                 self.done.skipped.push(shown);
                 continue;
             }
@@ -1694,8 +1699,104 @@ const STATX_NEEDED: u32 = 0x010f;
 const STATX_BLOCKS: u32 = 0x0400;
 const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 
-/// Inspect the inode held by `fd` with `statx(2)`.
+/// Set once `statx(2)` has failed as unsupported: later inodes are inspected with `fstat(2)`
+/// without trying it again.
+static NO_STATX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Inspect the inode held by `fd` with `statx(2)`, or `fstat(2)` where the kernel has no
+/// `statx` (before Linux 4.11) or a filter denies it.
 fn statx_fd(fd: BorrowedFd<'_>) -> std::io::Result<Statx> {
+    use std::sync::atomic::Ordering;
+    if !NO_STATX.load(Ordering::Relaxed) {
+        match statx_raw(fd) {
+            // `statx` itself never fails with EPERM: that is a seccomp filter.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                NO_STATX.store(true, Ordering::Relaxed);
+            }
+            done => return done,
+        }
+    }
+    fstat_fd(fd)
+}
+
+/// [`statx_fd`] by `fstat(2)`: the fields the walks read, and no attributes, so a mount root
+/// is told as [`Above::mount_root`] tells it on a kernel that does not report one.
+fn fstat_fd(fd: BorrowedFd<'_>) -> std::io::Result<Statx> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is open for the borrow, and the kernel writes one `struct stat` through
+    // `st`, which is exactly that size.
+    if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a successful `fstat` filled the whole struct.
+    let st = unsafe { st.assume_init() };
+    let range = |what| std::io::Error::other(format!("fstat reported a {what} out of range"));
+    Ok(Statx {
+        stx_mask: STATX_NEEDED | STATX_BLOCKS,
+        _blksize: 0,
+        stx_attributes: 0,
+        stx_nlink: u32::try_from(st.st_nlink).map_err(|_| range("link count"))?,
+        stx_uid: st.st_uid,
+        _gid: 0,
+        stx_mode: u16::try_from(st.st_mode).map_err(|_| range("mode"))?,
+        _spare0: 0,
+        stx_ino: st.st_ino,
+        _size: 0,
+        stx_blocks: u64::try_from(st.st_blocks).map_err(|_| range("block count"))?,
+        stx_attributes_mask: 0,
+        _times: [0; 8],
+        _rdev: [0; 2],
+        stx_dev_major: libc::major(st.st_dev),
+        stx_dev_minor: libc::minor(st.st_dev),
+        _rest: [0; 14],
+    })
+}
+
+/// The mount ID of what `fd` holds, as `/proc/self/fdinfo` gives it: `None` when that cannot
+/// be read.
+fn mount_id(fd: BorrowedFd<'_>) -> Option<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The directory a walk reads entries from, to tell which of them are mount roots.
+struct Above<'a> {
+    fd: BorrowedFd<'a>,
+    /// its mount ID, read once and only when needed
+    mount: std::cell::OnceCell<Option<u64>>,
+}
+
+impl<'a> Above<'a> {
+    fn new(fd: BorrowedFd<'a>) -> Self {
+        Above {
+            fd,
+            mount: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Use the mount root attribute when available. With `fstat` or before Linux 5.8,
+    /// compare mount IDs to catch even bind mounts on the same filesystem.
+    fn mount_root(&self, st: &Statx, entry: BorrowedFd<'_>) -> bool {
+        if st.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT != 0 {
+            return st.stx_attributes & STATX_ATTR_MOUNT_ROOT != 0;
+        }
+        let above = *self.mount.get_or_init(|| mount_id(self.fd));
+        other_mount(above, mount_id(entry))
+    }
+}
+
+/// Stop the walk unless both mount IDs are known and equal. Otherwise the entry
+/// could be a bind mount.
+fn other_mount(above: Option<u64>, entry: Option<u64>) -> bool {
+    !matches!((above, entry), (Some(a), Some(b)) if a == b)
+}
+
+/// [`statx_fd`] by `statx(2)` alone.
+fn statx_raw(fd: BorrowedFd<'_>) -> std::io::Result<Statx> {
     let mut buf = std::mem::MaybeUninit::<Statx>::uninit();
     // SAFETY: `fd` is open for the borrow, the empty name is NUL-terminated, and the kernel
     // writes one `struct statx` through `buf`, which is exactly that size.
@@ -3001,5 +3102,97 @@ mod tests {
         let left: Vec<_> = dotted().difference(&before).cloned().collect();
         assert!(left.is_empty(), "staging left behind in /tmp: {left:?}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// An `O_PATH` descriptor on `path` itself, as the walks open their entries.
+    fn entry(path: &Path) -> OwnedFd {
+        let c = cstr(path.as_os_str()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(
+            fd >= 0,
+            "{}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: a fresh descriptor this test owns.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    /// `statx(2)` on `fd`, or `None` where the kernel has none or a filter denies it.
+    fn statx_if_any(fd: BorrowedFd<'_>) -> Option<Statx> {
+        match statx_raw(fd) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
+            st => Some(st.unwrap()),
+        }
+    }
+
+    #[test]
+    fn fstat_reads_what_statx_reads() {
+        let dir = scratch("fstat");
+        std::fs::write(dir.join("file"), vec![7u8; 10_000]).unwrap();
+        std::fs::hard_link(dir.join("file"), dir.join("link")).unwrap();
+        for path in [dir.clone(), dir.join("file")] {
+            let fd = entry(&path);
+            let f = fstat_fd(fd.as_fd()).unwrap();
+            assert_eq!(f.stx_mask & STATX_NEEDED, STATX_NEEDED);
+            assert_eq!(f.stx_mask & STATX_BLOCKS, STATX_BLOCKS);
+            // Nothing to compare against without statx.
+            let Some(x) = statx_if_any(fd.as_fd()) else {
+                continue;
+            };
+            let fields = |s: &Statx| {
+                let dev = (s.stx_dev_major, s.stx_dev_minor);
+                (
+                    s.stx_mode,
+                    s.stx_nlink,
+                    s.stx_uid,
+                    s.stx_ino,
+                    s.stx_blocks,
+                    dev,
+                )
+            };
+            assert_eq!(fields(&x), fields(&f), "{}", path.display());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_mount_root_is_told_with_or_without_statx() {
+        let dir = scratch("mount-root");
+        std::fs::create_dir(dir.join("plain")).unwrap();
+        for (parent, child, mounted) in [
+            (Path::new("/"), Path::new("/proc"), true),
+            (dir.as_path(), &*dir.join("plain"), false),
+        ] {
+            let (parent, child_fd) = (entry(parent), entry(child));
+            let above = Above::new(parent.as_fd());
+            let f = fstat_fd(child_fd.as_fd()).unwrap();
+            assert_eq!(f.stx_attributes_mask, 0);
+            // Without statx, or before Linux 5.8, both go by the mount IDs.
+            for st in statx_if_any(child_fd.as_fd()).iter().chain([&f]) {
+                assert_eq!(
+                    above.mount_root(st, child_fd.as_fd()),
+                    mounted,
+                    "{}",
+                    child.display()
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_mount_id_that_cannot_be_read_counts_as_another_mount() {
+        assert!(!other_mount(Some(7), Some(7)));
+        assert!(other_mount(Some(7), Some(8)));
+        assert!(other_mount(None, Some(7)));
+        assert!(other_mount(Some(7), None));
+        assert!(other_mount(None, None));
     }
 }

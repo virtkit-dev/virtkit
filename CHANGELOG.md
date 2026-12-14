@@ -15,6 +15,8 @@ All notable changes to virtkit will be documented in this file.
   `vk stop` failed and a reset could remove job directories still in use. If the node
   cannot inspect a potential job process or one of its own releases, reset fails before
   cleanup and the node stays drained.
+- **Deleting runs and clearing caches work on Linux kernels before 4.11.** Kernels before
+  5.8 now also leave bind mounts untouched during directory removal or handover.
 
 ## [0.133.0] - 2026-12-14
 
