@@ -203,7 +203,9 @@ pub fn arch_memory_regions(
         // To be filled later using GuestMemory.
         guest_last_addr: 0,
         page_size,
-        initrd_addr: ram_last_addr.min(MMIO_MEM_START) - initrd_size,
+        // Page-aligned: x86 Linux frees the initrd's pages once it is unpacked, and warns
+        // from free_init_pages when its start is not on a page boundary.
+        initrd_addr: (ram_last_addr.min(MMIO_MEM_START) - initrd_size) & !(page_size as u64 - 1),
         firmware_addr,
     };
     (info, regions)
@@ -662,6 +664,23 @@ mod tests {
 
         assert_initrd_in_low_ram(3330usize << 20, INITRD_SIZE);
         assert_initrd_in_low_ram(4096usize << 20, INITRD_SIZE);
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[test]
+    fn initrd_start_is_page_aligned() {
+        // An initrd's size is rarely a whole number of pages; its start still is. vk loads
+        // an external kernel (no load address); RAM ends below, then past, the MMIO gap.
+        const INITRD_SIZE: u64 = (32 << 20) + 0x123;
+
+        for memory_size in [512usize << 20, 3330usize << 20] {
+            let top = (memory_size as u64).min(MMIO_MEM_START);
+            let (info, _) = arch_memory_regions(memory_size, None, 0, INITRD_SIZE, None);
+
+            assert_eq!(info.initrd_addr % 4096, 0);
+            assert!(info.initrd_addr + INITRD_SIZE <= top);
+            assert!(top - INITRD_SIZE - info.initrd_addr < 4096);
+        }
     }
 
     #[test]

@@ -1055,3 +1055,9 @@ VMM, with zeroed RAM). Windows Server 2025 then reports the TPM present, ready a
 
 `src/devices/src/legacy/x86_64/serial.rs` — a test buffer is written as a byte string, as the
 pinned clippy requires (`byte_char_slices`).
+
+### Page-aligned initrd
+
+`src/arch/src/x86_64/mod.rs` — the initrd is loaded at a page-aligned address, below the top of
+low RAM. Linux frees its pages once it is unpacked, and `free_init_pages` prints a WARNING with
+a stack trace on every boot when the start is not on a page boundary.

@@ -4,6 +4,10 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Guests on x86_64 no longer print a kernel WARNING with a stack trace at boot.**
+
 ## [0.133.2] - 2026-12-15
 
 ### Fixed
