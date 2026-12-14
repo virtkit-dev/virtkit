@@ -388,7 +388,7 @@ fn remove(target: &Target) {
             return;
         }
     }
-    let last = target.hold.as_ref().map(|(_, name)| name.as_os_str());
+    let last = (target.hold.as_ref()).map(|(fd, name)| (name.as_os_str(), fd.as_fd()));
     for attempt in 1..=3 {
         let e = match vk_fs::remove_tree_in_last(
             target.parent.as_fd(),
@@ -398,11 +398,7 @@ fn remove(target: &Target) {
         ) {
             Ok(done) => {
                 if !done.skipped.is_empty() {
-                    let kept: Vec<_> = done
-                        .skipped
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect();
+                    let kept = done.kept(Path::new(""));
                     say(&format!("left in place under {shown}: {}", kept.join(", ")));
                 }
                 return;

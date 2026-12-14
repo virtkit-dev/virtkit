@@ -1317,7 +1317,8 @@ fn remove(p: &Planned, lock: Option<&LockFile>) -> Result<String> {
             // holds it, so a run that makes the dir again meanwhile keeps the name it claims.
             let _names = idx.lock()?;
             let freed = removable_bytes_at(&t.dir);
-            remove_tree(&t.dir, lock)?;
+            let hold = p.hold.get().context("the removal holds no hold lock")?;
+            remove_tree(&t.dir, lock, hold)?;
             idx.release_locked(&t.dir)?;
             Ok(format!(
                 "removed {} ({} freed)\n",
@@ -1362,14 +1363,14 @@ fn remove(p: &Planned, lock: Option<&LockFile>) -> Result<String> {
 }
 
 /// Remove the locked tree through its parent without following symlinks. [`vk_fs::remove_tree_in`]
-/// checks its identity and reports entries it skips.
-fn remove_tree(dir: &Path, lock: &std::fs::File) -> Result<()> {
+/// checks its identity and reports entries it skips. `hold` identifies the lock to unlink last.
+fn remove_tree(dir: &Path, lock: &std::fs::File, hold: &std::fs::File) -> Result<()> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         bail!("{} is not a directory to remove", dir.display());
     };
     let parent_fd = vk_fs::open_dir(parent)?;
     // The hold lock goes last: a run that finds it gone afterwards does not start.
-    let last = Some(OsStr::new(crate::run::HOLD_LOCK));
+    let last = Some((OsStr::new(crate::run::HOLD_LOCK), hold.as_fd()));
     let done = vk_fs::remove_tree_in_last(parent_fd.as_fd(), name, lock.as_fd(), last)?;
     kept(parent, &done)
 }
@@ -1379,15 +1380,7 @@ fn kept(at: &Path, done: &vk_fs::RemoveTree) -> Result<()> {
     if done.skipped.is_empty() {
         return Ok(());
     }
-    let kept: Vec<String> = done
-        .skipped
-        .iter()
-        .map(|p| at.join(p).display().to_string())
-        .collect();
-    bail!(
-        "left in place, as a mount, on another device or another user's: {}",
-        kept.join(", ")
-    )
+    bail!("left in place: {}", done.kept(at).join(", "))
 }
 
 /// Plan every REF before prompting. After any forced stops, lock and check every state

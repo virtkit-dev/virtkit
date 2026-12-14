@@ -985,7 +985,7 @@ pub fn try_lock_state_dir(dir: &Path) -> Option<vk_fs::LockFile> {
 struct Held {
     parent: std::os::fd::OwnedFd,
     lock: vk_fs::LockFile,
-    _hold: Option<vk_fs::LockFile>,
+    hold: Option<vk_fs::LockFile>,
 }
 
 /// Open and lock `row`'s state dir, refused unless it is the dir that was scanned: one made at
@@ -1020,11 +1020,7 @@ fn hold(row: &Row) -> Result<Held> {
     }
     // Runs on the dir and below it hold its hold lock shared: none runs while this is held.
     let hold = crate::run::hold_dir_for_removal(&row.dir, lock.as_fd(), None)?;
-    Ok(Held {
-        parent,
-        lock,
-        _hold: hold,
-    })
+    Ok(Held { parent, lock, hold })
 }
 
 /// What [`remove`] did: a line per selected directory.
@@ -1089,17 +1085,15 @@ pub fn remove(selected: &[Row], index: &crate::names::Index) -> Result<Removed> 
         crate::publish::stop_all_quietly(&row.dir, PUBLISH_STOP);
         let names = index.lock()?;
         let name = row.dir.file_name().unwrap_or_default();
-        let last = Some(std::ffi::OsStr::new(crate::run::HOLD_LOCK));
+        let last =
+            (held.hold.as_ref()).map(|h| (std::ffi::OsStr::new(crate::run::HOLD_LOCK), h.as_fd()));
         let done = vk_fs::remove_tree_in_last(held.parent.as_fd(), name, held.lock.as_fd(), last)
             .with_context(|| format!("removing {}", row.dir.display()))?;
         if !done.skipped.is_empty() {
             // Its names stay on what is left, as `vk delete` keeps them.
-            let kept: Vec<String> = (done.skipped.iter())
-                .map(|p| row.dir.with_file_name(p).display().to_string())
-                .collect();
+            let kept = done.kept(row.dir.parent().unwrap_or(Path::new("")));
             out.push_str(&format!(
-                "kept part of {}: left in place, as a mount, on another device or another \
-                 user's: {}\n",
+                "kept part of {}: left in place: {}\n",
                 row.name,
                 kept.join(", ")
             ));

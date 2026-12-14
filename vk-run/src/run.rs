@@ -1101,19 +1101,21 @@ fn dead_launch_dirs_in(base: &Path, grace: Duration, dry_run: bool) -> DeadLaunc
             done.bytes = done.bytes.saturating_add(held);
             continue;
         }
-        let Ok(_hold) = hold_dir_for_removal(&at, dir.as_fd(), None) else {
+        let Ok(hold) = hold_dir_for_removal(&at, dir.as_fd(), None) else {
             continue;
         };
-        let last = Some(std::ffi::OsStr::new(HOLD_LOCK));
+        let last = (hold.as_ref()).map(|h| (std::ffi::OsStr::new(HOLD_LOCK), h.as_fd()));
         match vk_fs::remove_tree_in_last(top.as_fd(), &name, dir.as_fd(), last) {
             Ok(removed) => {
                 done.bytes = done.bytes.saturating_add(removed.bytes);
                 if removed.skipped.is_empty() {
                     done.dirs += 1;
                 } else {
+                    let kept = removed.kept(base);
                     done.left.push(format!(
-                        "{}: left in place (a mount, another filesystem or another user's)",
-                        at.display()
+                        "{}: left in place: {}",
+                        at.display(),
+                        kept.join(", ")
                     ));
                 }
             }
@@ -1510,11 +1512,27 @@ pub(crate) fn open_hold(
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
+/// Name the [`HOLD_LOCK`] that [`open_hold`] could not open for a run or removal.
+/// For symlinks, directories and access or device errors, explain when to remove it.
+fn hold_error(e: std::io::Error, top: &Path) -> anyhow::Error {
+    let path = top.join(HOLD_LOCK);
+    match e.raw_os_error() {
+        Some(libc::ELOOP | libc::EACCES | libc::EPERM | libc::EISDIR | libc::ENXIO) => {
+            anyhow::Error::new(e).context(format!(
+                "opening {}: it is not a lock file this user can open; remove it once nothing \
+                 runs on {}",
+                path.display(),
+                top.display()
+            ))
+        }
+        _ => anyhow::Error::new(e).context(format!("opening {}", path.display())),
+    }
+}
+
 /// Hold the [`HOLD_LOCK`] of `top`, the state dir open as `dir`, exclusive, for its removal or
 /// reset: refused while a run on it or below it holds it. Unlocked as it drops.
 pub fn hold_for_removal(dir: std::os::fd::BorrowedFd<'_>, top: &Path) -> Result<vk_fs::LockFile> {
-    let f = open_hold(dir, true)
-        .with_context(|| format!("opening {}", top.join(HOLD_LOCK).display()))?;
+    let f = open_hold(dir, true).map_err(|e| hold_error(e, top))?;
     lock_hold_exclusive(f, top)
 }
 
@@ -1545,7 +1563,7 @@ pub fn hold_if_made(
     match open_hold(dir, false) {
         Ok(f) => lock_hold_exclusive(f, top).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("opening {}", top.join(HOLD_LOCK).display())),
+        Err(e) => Err(hold_error(e, top)),
     }
 }
 
@@ -1603,7 +1621,8 @@ pub fn hold_dir_for_removal(
 
 /// Remove the state dir `dir` whole, through descriptors, holding the [`HOLD_LOCK`] of the
 /// state dir that holds it exclusive until it is gone ([`hold_dir_for_removal`]); its
-/// [`HOLD_LOCK`], if any, is unlinked last. `own` is the caller's own run's lock on `dir`,
+/// [`HOLD_LOCK`], if any, is unlinked last, and left with `dir` unless it is the file held.
+/// `own` is the caller's own run's lock on `dir`,
 /// whose shared hold is converted rather than refused. Fails with [`InUseBelow`], removing
 /// nothing, while another
 /// run on or below that state dir holds it.
@@ -1623,8 +1642,10 @@ pub fn remove_state_dir_held(
     };
     let parent = vk_fs::open_dir(parent)?;
     let opened = vk_fs::open_dir_in(parent.as_fd(), name)?;
-    let _hold = hold_dir_for_removal(dir, opened.as_fd(), held)?;
-    let last = Some(std::ffi::OsStr::new(HOLD_LOCK));
+    let hold = hold_dir_for_removal(dir, opened.as_fd(), held)?;
+    // The lock taken, or the caller's own when it was converted.
+    let lock = hold.as_deref().or(held.map(|(_, f)| f));
+    let last = lock.map(|f| (std::ffi::OsStr::new(HOLD_LOCK), f.as_fd()));
     vk_fs::remove_tree_in_last(parent.as_fd(), name, opened.as_fd(), last)
 }
 
@@ -1641,8 +1662,7 @@ fn lock_hold(
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
     let opened = std::fs::File::from(vk_fs::open_dir(top)?);
-    let f = open_hold(opened.as_fd(), true)
-        .with_context(|| format!("opening {}", top.join(HOLD_LOCK).display()))?;
+    let f = open_hold(opened.as_fd(), true).map_err(|e| hold_error(e, top))?;
     let mut deadline = Instant::now() + grace;
     let mut waited_for_gc = false;
     // SAFETY: the fd is owned by `f`, which the caller keeps alive; flock returns 0 or
@@ -9874,6 +9894,30 @@ mod tests {
             holding_state_dirs_in(&inner, &bases, Some(&canon(&own))),
             [canon(&own.join("svc-db"))]
         );
+    }
+
+    /// A hold lock replaced by a link, or by anything this user cannot open, is never followed:
+    /// runs and removals of its state dir are refused, naming the file to remove, and go on
+    /// once it is removed.
+    #[test]
+    fn a_hold_lock_that_cannot_be_opened_names_itself() {
+        use std::os::fd::AsFd;
+        let t = crate::testutil::scratch("hold-link");
+        let env = t.0.join("env");
+        std::fs::create_dir_all(&env).unwrap();
+        let target = t.0.join("elsewhere");
+        std::os::unix::fs::symlink(&target, env.join(HOLD_LOCK)).unwrap();
+        let removal = || hold_for_removal(vk_fs::open_dir(&env).unwrap().as_fd(), &env);
+        let run = || lock_state_dir_within(&env, vec![env.clone()], Duration::ZERO, || {});
+        let path = env.join(HOLD_LOCK).display().to_string();
+        for e in [removal().unwrap_err(), run().map(|_| ()).unwrap_err()] {
+            let e = format!("{e:#}");
+            assert!(e.contains(&path) && e.contains("remove it"), "{e}");
+        }
+        assert!(!target.exists(), "the link was followed");
+        std::fs::remove_file(env.join(HOLD_LOCK)).unwrap();
+        drop(run().unwrap());
+        removal().unwrap();
     }
 
     /// The run of a state dir and runs below it hold their locks side by side; a removal of

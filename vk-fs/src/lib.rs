@@ -1426,9 +1426,31 @@ pub struct RemoveTree {
     /// space stays in use, is not counted.
     pub bytes: u64,
     /// Entries left in place, relative to the parent: mount roots, entries on another device
-    /// and entries another user owns, none of which is entered either. The directories above
+    /// and entries another user owns, none of which is entered either, and the entry kept for
+    /// last when it is not the file held ([`RemoveTree::not_held`]). The directories above
     /// one are left too.
     pub skipped: Vec<PathBuf>,
+    /// The deferred entry in [`RemoveTree::skipped`] if the walk could not set it aside,
+    /// verify it against the held descriptor or safely unlink it.
+    pub not_held: Option<PathBuf>,
+}
+
+impl RemoveTree {
+    /// Each entry left in place, with why, for a message: `<entry> (<why>)`, the entry under
+    /// `at`, the directory the tree was in.
+    pub fn kept(&self, at: &Path) -> Vec<String> {
+        self.skipped
+            .iter()
+            .map(|p| {
+                let why = if self.not_held.as_deref() == Some(p.as_path()) {
+                    "not the lock this removal held: remove it once nothing uses it"
+                } else {
+                    "a mount, on another device or another user's"
+                };
+                format!("{} ({why})", at.join(p).display())
+            })
+            .collect()
+    }
 }
 
 /// How many directory levels below its root [`remove_tree_in`] enters, one descriptor each.
@@ -1470,12 +1492,17 @@ pub fn remove_tree_in(
 
 /// [`remove_tree_in`], unlinking the entry `last` of `dir` only once everything else in `dir`
 /// is gone, just before `dir` itself, and not at all while anything is left in place. `last`
-/// is one name, not a directory: a lock file, say, whose holder must outlast the rest.
+/// pairs a single file name with its open descriptor, typically for a lock that must
+/// outlast the other entries. Rename it aside in `dir` with `RENAME_NOREPLACE` before
+/// checking the inode, device, owner and mount. Unlink only a matching, eligible file.
+/// Otherwise restore it if possible and report its remaining name in [`RemoveTree::not_held`].
+/// Keep the directory in that case and when a mount or lack of exclusive rename support
+/// prevents setting the file aside.
 pub fn remove_tree_in_last(
     parent: BorrowedFd<'_>,
     name: &OsStr,
     dir: BorrowedFd<'_>,
-    last: Option<&OsStr>,
+    last: Option<(&OsStr, BorrowedFd<'_>)>,
 ) -> Result<RemoveTree, anyhow::Error> {
     if name == "." || name == ".." {
         bail!("{name:?} is not an entry of its own");
@@ -1492,7 +1519,7 @@ pub fn remove_tree_in_last(
         dev: (above.stx_dev_major, above.stx_dev_minor),
         // SAFETY: `geteuid` reads this process's own id and cannot fail.
         uid: unsafe { libc::geteuid() },
-        last: last.map(one_name).transpose()?,
+        last: last.map(|(name, _)| one_name(name)).transpose()?,
         done: RemoveTree::default(),
     };
     if walk.foreign(&st, dir, &Above::new(parent)) {
@@ -1502,23 +1529,56 @@ pub fn remove_tree_in_last(
     let listing = open_listing(dir)
         .map_err(|e| anyhow!(e).context(format!("opening {}", shown.display())))?;
     walk.entries(listing.try_clone()?, shown, 1)?;
+    if let (true, Some(name), Some((_, held))) =
+        (walk.done.skipped.is_empty(), walk.last.take(), last)
+    {
+        walk.remove_last(listing.as_fd(), &name, held, shown)?;
+    }
     if walk.done.skipped.is_empty() {
-        if let Some(last) = walk.last.take() {
-            let shown = shown.join(OsStr::from_bytes(last.as_bytes()));
-            match openat_entry(listing.as_fd(), &last) {
-                Ok(entry) => {
-                    let st = statx_fd(entry.as_fd())
-                        .with_context(|| format!("inspecting {}", shown.display()))?;
-                    walk.unlink(listing.as_fd(), &last, &st, &shown)?;
-                }
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-                Err(e) => return Err(anyhow!(e).context(format!("opening {}", shown.display()))),
-            }
-        }
         still_named(parent, &c_name, &st, shown)?;
         walk.unlink(parent, &c_name, &st, shown)?;
     }
     Ok(walk.done)
+}
+
+/// Move `name` to an unused name in `dir` and return it, or `None` if the source is
+/// missing. [`rename_exclusive`] can fail with `EINVAL` on unsupported filesystems
+/// or `ENOSYS` before Linux 3.15.
+fn set_aside(dir: BorrowedFd<'_>, name: &CString) -> std::io::Result<Option<CString>> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut aside = name.as_bytes().to_vec();
+        aside.extend_from_slice(format!(".{}-{n}.removing", std::process::id()).as_bytes());
+        let aside = CString::new(aside).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        match rename_exclusive(dir, name, &aside) {
+            Ok(()) => return Ok(Some(aside)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `renameat2(RENAME_NOREPLACE)` of `from` to `to`, both in `dir`, with none of
+/// [`rename_noreplace`]'s fallback: linking `to` and then unlinking `from` by name would unlink
+/// whatever `from` names by then.
+fn rename_exclusive(dir: BorrowedFd<'_>, from: &CString, to: &CString) -> std::io::Result<()> {
+    // SAFETY: the descriptor is live and both names NUL-terminated.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dir.as_raw_fd(),
+            from.as_ptr(),
+            dir.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Refuse unless `name` in `parent` is, unfollowed, the inode inspected as `st`.
@@ -1550,6 +1610,57 @@ struct RemoveWalk {
 }
 
 impl RemoveWalk {
+    /// Unlink `name` from `dir`, the tree's root, if it is the inode the caller holds open as
+    /// `held` ([`remove_tree_in_last`]); `root` is the root's name, for the report. Set aside
+    /// under a name of its own first, so what is checked is what is unlinked, whatever is
+    /// made under `name` meanwhile.
+    fn remove_last(
+        &mut self,
+        dir: BorrowedFd<'_>,
+        name: &CString,
+        held: BorrowedFd<'_>,
+        root: &Path,
+    ) -> Result<(), anyhow::Error> {
+        let shown = root.join(OsStr::from_bytes(name.as_bytes()));
+        let held = statx_fd(held).context("inspecting the file held open")?;
+        let aside = match set_aside(dir, name) {
+            Ok(Some(aside)) => aside,
+            Ok(None) => return Ok(()),
+            // A mount root, or a filesystem that cannot rename without replacing: left.
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EBUSY | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+                ) =>
+            {
+                self.keep_last(shown);
+                return Ok(());
+            }
+            Err(e) => return Err(anyhow!(e).context(format!("setting {} aside", shown.display()))),
+        };
+        let shown_aside = root.join(OsStr::from_bytes(aside.as_bytes()));
+        let entry = openat_entry(dir, &aside)
+            .map_err(|e| anyhow!(e).context(format!("opening {}", shown_aside.display())))?;
+        let st = statx_fd(entry.as_fd())
+            .with_context(|| format!("inspecting {}", shown_aside.display()))?;
+        let id = |s: &Statx| (s.stx_dev_major, s.stx_dev_minor, s.stx_ino);
+        if id(&st) == id(&held) && !self.foreign(&st, entry.as_fd(), &Above::new(dir)) {
+            return self.unlink(dir, &aside, &st, &shown_aside);
+        }
+        // Try to restore the original name without replacing a new entry.
+        match rename_exclusive(dir, &aside, name) {
+            Ok(()) => self.keep_last(shown),
+            Err(_) => self.keep_last(shown_aside),
+        }
+        Ok(())
+    }
+
+    /// Leave `shown`, the entry kept for last, as not the file held.
+    fn keep_last(&mut self, shown: PathBuf) {
+        self.done.not_held = Some(shown.clone());
+        self.done.skipped.push(shown);
+    }
+
     /// Whether `entry`, an entry of `above` inspected as `st`, is a mount root, on another
     /// device, or another user's.
     fn foreign(&self, st: &Statx, entry: BorrowedFd<'_>, above: &Above<'_>) -> bool {
@@ -2259,15 +2370,71 @@ mod tests {
             std::fs::write(root.join(tree).join("sub/f"), b"x").unwrap();
         }
         std::fs::write(root.join("with/.lock"), b"").unwrap();
+        let held = std::fs::File::open(root.join("with/.lock")).unwrap();
         let parent = open_dir(&root).unwrap();
         for tree in ["with", "without"] {
             let dir = openat_entry(parent.as_fd(), &CString::new(tree).unwrap()).unwrap();
-            let last = Some(OsStr::new(".lock"));
+            let last = Some((OsStr::new(".lock"), held.as_fd()));
             let done =
                 remove_tree_in_last(parent.as_fd(), OsStr::new(tree), dir.as_fd(), last).unwrap();
             assert!(done.skipped.is_empty(), "{:?}", done.skipped);
             assert!(!root.join(tree).exists(), "{tree}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An entry kept for last that is not the file held open, a replacement made under its
+    /// name say, stays with the tree, and is reported.
+    #[test]
+    fn remove_tree_in_last_keeps_a_last_entry_that_is_not_the_one_held() {
+        let root = scratch("remove-tree-last-other");
+        std::fs::create_dir_all(root.join("tree/sub")).unwrap();
+        std::fs::write(root.join("tree/sub/f"), b"x").unwrap();
+        std::fs::write(root.join("tree/.lock"), b"").unwrap();
+        let held = std::fs::File::open(root.join("tree/.lock")).unwrap();
+        std::fs::remove_file(root.join("tree/.lock")).unwrap();
+        std::fs::write(root.join("tree/.lock"), b"").unwrap();
+        let parent = open_dir(&root).unwrap();
+        let dir = openat_entry(parent.as_fd(), &CString::new("tree").unwrap()).unwrap();
+        let last = Some((OsStr::new(".lock"), held.as_fd()));
+        let done =
+            remove_tree_in_last(parent.as_fd(), OsStr::new("tree"), dir.as_fd(), last).unwrap();
+        assert_eq!(done.skipped, [Path::new("tree/.lock")]);
+        assert_eq!(done.not_held.as_deref(), Some(Path::new("tree/.lock")));
+        assert!(done.kept(Path::new("/at"))[0].contains("not the lock this removal held"));
+        assert!(root.join("tree/.lock").exists());
+        assert!(!root.join("tree/sub").exists());
+        // Put back under its own name: nothing is left set aside.
+        let names: Vec<_> = std::fs::read_dir(root.join("tree")).unwrap().collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+
+        // Nor does a link under its name go, or what it names.
+        std::fs::remove_file(root.join("tree/.lock")).unwrap();
+        std::os::unix::fs::symlink(root.join("tree/.target"), root.join("tree/.lock")).unwrap();
+        let done =
+            remove_tree_in_last(parent.as_fd(), OsStr::new("tree"), dir.as_fd(), last).unwrap();
+        assert_eq!(done.not_held.as_deref(), Some(Path::new("tree/.lock")));
+        assert!(root.join("tree/.lock").symlink_metadata().is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An entry set aside goes to a name no entry has, never over one.
+    #[test]
+    fn set_aside_renames_to_a_free_name_and_never_over_one() {
+        let root = scratch("set-aside");
+        std::fs::write(root.join("lock"), b"a").unwrap();
+        let dir = open_dir(&root).unwrap();
+        let name = CString::new("lock").unwrap();
+        let aside = set_aside(dir.as_fd(), &name).unwrap().unwrap();
+        let aside = root.join(OsStr::from_bytes(aside.as_bytes()));
+        assert_eq!(std::fs::read(&aside).unwrap(), b"a");
+        assert!(!root.join("lock").exists());
+        assert!(set_aside(dir.as_fd(), &name).unwrap().is_none());
+        std::fs::write(root.join("lock"), b"b").unwrap();
+        let to = CString::new(aside.file_name().unwrap().as_bytes()).unwrap();
+        let e = rename_exclusive(dir.as_fd(), &name, &to).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read(&aside).unwrap(), b"a");
         let _ = std::fs::remove_dir_all(&root);
     }
 
