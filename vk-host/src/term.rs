@@ -98,6 +98,10 @@ pub enum Press {
     /// Shift-Tab, which has no byte of its own: terminals send `ESC [ Z`.
     BackTab,
     Backspace,
+    Delete,
+    ClearLine,
+    Eof,
+    NonAscii,
     Escape,
     /// Ctrl-C, which raw mode delivers as a byte rather than as a signal.
     Interrupt,
@@ -110,25 +114,37 @@ const ESC_WAIT: Duration = Duration::from_millis(60);
 
 /// The bytes of a terminal turned into presses. An escape sequence arrives in pieces, so a
 /// sequence in progress is held until it completes or [`Keys::flush`] gives up on it.
+/// Keep one `Keys` per reader so escape sequences can span calls to [`read_key`].
 #[derive(Default)]
-struct Keys {
+pub struct Keys {
     /// The escape sequence read so far, empty when no sequence is in progress.
     pending: Vec<u8>,
+    /// The last byte was a CR: a pasted line ends in CR LF, which is one Enter, not two.
+    after_cr: bool,
 }
 
 impl Keys {
     /// The press this byte completes, if any.
     fn feed(&mut self, byte: u8) -> Option<Press> {
+        let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
         if self.pending.is_empty() {
             return match byte {
+                b'\n' if after_cr => None,
                 0x1b => {
                     self.pending.push(byte);
                     None
                 }
+                0x01 => Some(Press::Home),
+                0x04 => Some(Press::Eof),
+                0x05 => Some(Press::End),
+                0x15 => Some(Press::ClearLine),
                 0x03 => Some(Press::Interrupt),
                 b'\r' | b'\n' => Some(Press::Enter),
                 b'\t' => Some(Press::Tab),
                 0x7f | 0x08 => Some(Press::Backspace),
+                // One press per character: a UTF-8 lead byte, its continuation bytes dropped.
+                0x80..=0xbf => None,
+                0xc0..=0xff => Some(Press::NonAscii),
                 b if b.is_ascii_graphic() || b == b' ' => Some(Press::Char(b as char)),
                 _ => None,
             };
@@ -174,6 +190,7 @@ impl Keys {
             // rxvt send, 5/6 the VT220 PageUp and PageDown.
             ([0x1b, b'[', params @ .., b'~'], _) => match params.split(|&b| b == b';').next() {
                 Some(b"1" | b"7") => Some(Press::Home),
+                Some(b"3") => Some(Press::Delete),
                 Some(b"4" | b"8") => Some(Press::End),
                 Some(b"5") => Some(Press::PageUp),
                 Some(b"6") => Some(Press::PageDown),
@@ -192,50 +209,61 @@ impl Keys {
     }
 }
 
+/// Read one key from raw terminal `fd` or return `None` at EOF. Reuse `keys` to
+/// preserve any pending escape sequence.
+pub fn read_key(fd: libc::c_int, keys: &mut Keys) -> std::io::Result<Option<Press>> {
+    let mut byte = [0u8; 1];
+    loop {
+        // Limit the wait only while an escape sequence is pending.
+        let timeout = match keys.pending.is_empty() {
+            true => -1,
+            false => ESC_WAIT.as_millis() as libc::c_int,
+        };
+        let mut fds = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one caller-owned pollfd, and the count matches.
+        let ready = unsafe { libc::poll(&mut fds, 1, timeout) };
+        if ready == 0 {
+            // Only a lone Escape produces a key on timeout.
+            if let Some(press) = keys.flush() {
+                return Ok(Some(press));
+            }
+            continue;
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a one-byte buffer this thread owns.
+        let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Ok(None); // stdin closed: nobody is left to drive the panel
+        }
+        if let Some(press) = keys.feed(byte[0]) {
+            return Ok(Some(press));
+        }
+    }
+}
+
 /// Presses from a thread of its own: reading a byte blocks, and a panel's own work must not
 /// wait for it, so a channel joins the two.
 pub fn key_thread() -> Receiver<Press> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut keys = Keys::default();
-        let mut byte = [0u8; 1];
-        loop {
-            // A sequence in progress waits only a moment for the rest of itself; anything
-            // else waits for as long as it takes.
-            let timeout = match keys.pending.is_empty() {
-                true => -1,
-                false => ESC_WAIT.as_millis() as libc::c_int,
-            };
-            let mut fds = libc::pollfd {
-                fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one caller-owned pollfd, and the count matches.
-            let ready = unsafe { libc::poll(&mut fds, 1, timeout) };
-            if ready == 0 {
-                // Nothing followed: an escape sequence that never completed was a bare Escape.
-                if let Some(press) = keys.flush()
-                    && tx.send(press).is_err()
-                {
-                    return;
-                }
-                continue;
-            }
-            if ready < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                return;
-            }
-            // SAFETY: a one-byte buffer this thread owns.
-            let n = unsafe { libc::read(libc::STDIN_FILENO, byte.as_mut_ptr().cast(), 1) };
-            if n <= 0 {
-                return; // stdin closed: nobody is left to drive the panel
-            }
-            if let Some(press) = keys.feed(byte[0])
-                && tx.send(press).is_err()
-            {
+        while let Ok(Some(press)) = read_key(libc::STDIN_FILENO, &mut keys) {
+            if tx.send(press).is_err() {
                 return;
             }
         }
@@ -354,9 +382,15 @@ mod tests {
         assert_eq!(feed(b"\x1b[4~").0, vec![Press::End]);
         assert_eq!(feed(b"\x1b[7~").0, vec![Press::Home]);
         assert_eq!(feed(b"\x1b[8~").0, vec![Press::End]);
-        // the keys a list is walked with, Tab and Shift-Tab
         assert_eq!(feed(b"\x1b[5~").0, vec![Press::PageUp]);
         assert_eq!(feed(b"\x1b[6~").0, vec![Press::PageDown]);
+        // the keys a line is edited with, Ctrl-A and Ctrl-E as Home and End
+        assert_eq!(feed(b"\x1b[3~").0, vec![Press::Delete]);
+        assert_eq!(
+            feed(&[1, 5, 21, 4]).0,
+            vec![Press::Home, Press::End, Press::ClearLine, Press::Eof]
+        );
+        // the keys a list is walked with, Tab and Shift-Tab
         assert_eq!(feed(b"\t").0, vec![Press::Tab]);
         assert_eq!(feed(b"\x1b[Z").0, vec![Press::BackTab]);
         // a modifier changes the parameters, not the key
@@ -375,9 +409,17 @@ mod tests {
             vec![Press::Left, Press::Char('q')],
             "a sequence does not swallow the key after it"
         );
+        assert_eq!(feed("é".as_bytes()).0, vec![Press::NonAscii]);
+        assert_eq!(
+            feed("€x".as_bytes()).0,
+            vec![Press::NonAscii, Press::Char('x')]
+        );
         assert_eq!(feed(b"cmd/a").0.len(), 5);
         assert_eq!(feed(b"\r").0, vec![Press::Enter]);
         assert_eq!(feed(b"\n").0, vec![Press::Enter]);
+        assert_eq!(feed(b"\r\n").0, vec![Press::Enter], "a pasted line's CR LF");
+        assert_eq!(feed(b"\n\n\r\r").0, vec![Press::Enter; 4]);
+        assert_eq!(feed(b"\r1\n").0.len(), 3);
         assert_eq!(feed(&[0x7f]).0, vec![Press::Backspace]);
         assert_eq!(feed(&[0x03]).0, vec![Press::Interrupt]);
         // A sequence in progress yields nothing until it completes...
@@ -401,6 +443,47 @@ mod tests {
         let (presses, mut unknown) = feed(b"\x1b[200~");
         assert!(presses.is_empty(), "{presses:?}");
         assert_eq!(unknown.flush(), None);
+    }
+
+    /// The second Escape starts the next sequence or times out as another Escape.
+    #[test]
+    fn a_reader_carries_a_sequence_across_keys() {
+        // Read `bytes` from a pipe whose write end stays open, so a wait times out.
+        let read = |bytes: &[u8], count: usize| {
+            let mut fds = [0; 2];
+            // SAFETY: a two-int array for the pipe's ends.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // SAFETY: a caller-owned buffer, written to the pipe this test made.
+            let n = unsafe { libc::write(fds[1], bytes.as_ptr().cast(), bytes.len()) };
+            assert_eq!(n, bytes.len() as isize);
+            let mut keys = Keys::default();
+            let presses: Vec<_> = (0..count)
+                .map(|_| read_key(fds[0], &mut keys).unwrap())
+                .collect();
+            // SAFETY: both ends are this test's, each closed once.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            presses
+        };
+        assert_eq!(
+            read(b"\x1b\x1b", 2),
+            [Some(Press::Escape), Some(Press::Escape)]
+        );
+        assert_eq!(
+            read(b"\x1b\x1b[A", 2),
+            [Some(Press::Escape), Some(Press::Up)]
+        );
+        assert_eq!(
+            read(b"\x1b[Dx\r\nq", 4),
+            [
+                Some(Press::Left),
+                Some(Press::Char('x')),
+                Some(Press::Enter),
+                Some(Press::Char('q'))
+            ]
+        );
     }
 
     /// The bars are a panel's only picture, and a reader compares them against each other:

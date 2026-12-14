@@ -329,6 +329,7 @@ impl View {
                     self.filter.pop();
                 }
                 Press::Char(c) => self.filter.push(c),
+                Press::ClearLine => self.filter.clear(),
                 _ => {}
             }
             return Flow::Continue;
@@ -977,6 +978,11 @@ mod tests {
         );
         assert_eq!(state.samples.len(), 9);
 
+        for key in [Press::Delete, Press::ClearLine, Press::Eof, Press::NonAscii] {
+            assert_eq!(state.key(key), Flow::Continue);
+        }
+        assert_eq!((state.cursor, state.live, state.editing), (4, false, false));
+
         assert_eq!(state.key(Press::Char('q')), Flow::Quit);
         assert_eq!(state.key(Press::Interrupt), Flow::Quit);
         assert_eq!(state.key(Press::Escape), Flow::Quit);
@@ -1114,6 +1120,13 @@ mod tests {
             frame(&state, 24, 100).contains("/dd"),
             "the filter is on screen"
         );
+
+        // Ctrl-U clears what is being typed.
+        state.key(Press::Char('/'));
+        state.key(Press::Char('x'));
+        state.key(Press::ClearLine);
+        assert_eq!((state.editing, state.filter.as_str()), (true, ""));
+        state.key(Press::Escape);
 
         // Backspacing it away brings the rest back.
         state.key(Press::Char('/'));
