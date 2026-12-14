@@ -46,11 +46,13 @@ push_scenario() {
   }
 }
 
-# Save a job's trace and JSON as evidence under $RUN/jobs.
+# Save the job's trace and JSON under $RUN/jobs. A failed fetch preserves the last copy.
 keep_job() {
   mkdir -p "$RUN/jobs"
-  gl_job "$1" >"$RUN/jobs/$1.json" 2>/dev/null || true
-  gl_trace "$1" >"$RUN/jobs/$1.log" 2>/dev/null || true
+  local f=$RUN/jobs/$1
+  if gl_job "$1" >"$f.json.new" 2>/dev/null; then mv "$f.json.new" "$f.json"; fi
+  if gl_trace "$1" >"$f.log.new" 2>/dev/null; then mv "$f.log.new" "$f.log"; fi
+  rm -f "$f.json.new" "$f.log.new"
 }
 
 # trace_has <job> <fixed string>...
@@ -78,14 +80,22 @@ job_field_is() {
   [ "$got" = "$3" ] || bad "job $1: $2 is '$got', want '$3'"
 }
 
-# wait_pipeline <pipeline> <want status> [timeout]: and keep every job's evidence.
+# keep_pipeline <pipeline>: save evidence for each listed job.
+keep_pipeline() {
+  local j
+  for j in $(gl_pipeline_jobs "$1" | jq -r '.[].id'); do keep_job "$j"; done
+}
+
+# wait_pipeline <pipeline> <want status> [timeout]
+# Save job evidence on completion or timeout.
 wait_pipeline() {
-  local p=$1 want=$2 status j
+  local p=$1 want=$2 status
   status=$(gl_wait_pipeline "$p" "${3:-900}") || {
     bad "pipeline $p still $status after ${3:-900}s"
+    keep_pipeline "$p"
     return 1
   }
-  for j in $(gl_pipeline_jobs "$p" | jq -r '.[].id'); do keep_job "$j"; done
+  keep_pipeline "$p"
   [ "$status" = "$want" ] || bad "pipeline $p ended $status, want $want"
 }
 
@@ -536,6 +546,7 @@ EOF
   j=$(job "$p" canceled)
   wait_for 600 eval "gl_trace $j 2>/dev/null | grep -E '${LINE}cancel-start' >/dev/null" || {
     bad "job $j never printed cancel-start"
+    keep_job "$j"
     return 1
   }
   local t0
@@ -561,6 +572,7 @@ EOF
   j=$(job "$p" survives)
   wait_for 600 eval "gl_trace $j 2>/dev/null | grep -E '${LINE}restart-start' >/dev/null" || {
     bad "job $j never printed restart-start"
+    keep_job "$j"
     return 1
   }
   log "  restart: killing vk-gitlab (SIGKILL) under job $j"
