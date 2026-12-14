@@ -1834,29 +1834,65 @@ fn serve_file(
     if head {
         return Ok(builder.body(body_of(Bytes::new()))?);
     }
-    let reader = ChunkReader::open(a, &shared, chunks)?;
+    let reader = ChunkReader::open_range(a, &shared, chunks, 0, info.size)?;
     drop(shared);
     Ok(builder.body(crate::stream_body(reader, "an artifact file"))?)
 }
 
 /// A file's bytes, read a chunk at a time from the store at `artifacts`, its chunks leased
-/// for as long as it reads them.
+/// for the reader's lifetime. Stream each blob from disk, decompressing as needed.
+/// Fail on early EOF or extra bytes at a chunk boundary. A range ending inside
+/// a chunk leaves the rest unchecked.
 pub(crate) struct ChunkReader {
     artifacts: Arc<Artifacts>,
+    /// The chunks still to open, as recorded: digest and size, nothing read yet.
     chunks: VecDeque<Chunk>,
-    current: std::io::Cursor<Vec<u8>>,
+    /// The chunk being read, and what is left of it by its recorded size.
+    current: Option<(Box<dyn Read + Send + Sync>, u64, String)>,
+    /// Bytes to skip in the first chunk to reach the range start.
+    skip: u64,
+    /// Bytes still to hand out.
+    left: u64,
     _lease: crate::Lease,
 }
 
 impl ChunkReader {
     /// A reader of `chunks`, leased under `held`, the store lock shared they were resolved
     /// under; refused if one is gone already.
+    #[cfg(test)]
     pub(crate) fn open(
         artifacts: &Arc<Artifacts>,
         held: &crate::LockGuard,
         chunks: Vec<Chunk>,
     ) -> Result<Self> {
-        let hexes: Vec<&str> = chunks
+        let size = chunks.iter().map(|c| c.size).sum();
+        Self::open_range(artifacts, held, chunks, 0, size)
+    }
+
+    /// Read `len` bytes from offset `start`. For a nonempty range, lease only the
+    /// chunks it spans under the shared store lock `held`.
+    pub(crate) fn open_range(
+        artifacts: &Arc<Artifacts>,
+        held: &crate::LockGuard,
+        chunks: Vec<Chunk>,
+        start: u64,
+        len: u64,
+    ) -> Result<Self> {
+        let end = start.saturating_add(len);
+        let mut at = 0u64;
+        let mut skip = 0;
+        let mut touched = VecDeque::new();
+        for c in chunks {
+            let next = at.saturating_add(c.size);
+            if next > start && at < end {
+                if touched.is_empty() {
+                    skip = start - at;
+                }
+                touched.push_back(c);
+            }
+            at = next;
+        }
+        let hexes: Vec<&str> = touched
             .iter()
             .map(|c| digest_hex(&c.digest).context("a chunk's digest"))
             .collect::<Result<_>>()?;
@@ -1870,39 +1906,75 @@ impl ChunkReader {
         lease.add(held, hexes)?;
         Ok(ChunkReader {
             artifacts: Arc::clone(artifacts),
-            chunks: chunks.into(),
-            current: std::io::Cursor::new(Vec::new()),
+            chunks: touched,
+            current: None,
+            skip,
+            left: len,
             _lease: lease,
         })
     }
+
+    /// Open the next chunk's blob, positioned past the bytes to skip.
+    fn next_chunk(&mut self) -> std::io::Result<bool> {
+        let Some(next) = self.chunks.pop_front() else {
+            return Ok(false);
+        };
+        let gone = || std::io::Error::other(format!("the chunk {} is gone", next.digest));
+        let hex = digest_hex(&next.digest).ok_or_else(gone)?;
+        let (path, zstd) = self.artifacts.store.find_blob(hex).ok_or_else(gone)?;
+        let file = std::fs::File::open(&path)?;
+        let mut reader: Box<dyn Read + Send + Sync> = if zstd {
+            Box::new(crate::zctx::decoder(file)?)
+        } else {
+            Box::new(file)
+        };
+        let skip = std::mem::take(&mut self.skip);
+        let skipped = std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink())?;
+        if skipped != skip {
+            return Err(short(&next.digest));
+        }
+        self.current = Some((reader, next.size - skip, next.digest));
+        Ok(true)
+    }
+}
+
+fn short(digest: &str) -> std::io::Error {
+    std::io::Error::other(format!(
+        "the chunk {digest} is shorter than its recorded size"
+    ))
 }
 
 impl Read for ChunkReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            let n = self.current.read(buf)?;
-            if n > 0 || buf.is_empty() {
-                return Ok(n);
-            }
-            let Some(next) = self.chunks.pop_front() else {
+            if self.left == 0 || buf.is_empty() {
                 return Ok(0);
-            };
-            let hex = digest_hex(&next.digest).unwrap_or_default();
-            let raw = self
-                .artifacts
-                .store
-                .get_blob(hex)
-                .map_err(std::io::Error::other)?
-                .ok_or_else(|| {
-                    std::io::Error::other(format!("the chunk {} is gone", next.digest))
-                })?;
-            if raw.len() as u64 != next.size {
-                return Err(std::io::Error::other(format!(
-                    "the chunk {} is not its recorded size",
-                    next.digest
-                )));
             }
-            self.current = std::io::Cursor::new(raw);
+            let Some((reader, remaining, digest)) = &mut self.current else {
+                if !self.next_chunk()? {
+                    return Ok(0);
+                }
+                continue;
+            };
+            let want = (buf.len() as u64).min(*remaining).min(self.left) as usize;
+            let n = reader.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(short(digest));
+            }
+            *remaining -= n as u64;
+            self.left -= n as u64;
+            if *remaining == 0 {
+                // Check for extra bytes now. A caller that knows the body length
+                // may never read again.
+                let mut one = [0u8; 1];
+                if reader.read(&mut one)? != 0 {
+                    return Err(std::io::Error::other(format!(
+                        "the chunk {digest} is longer than its recorded size"
+                    )));
+                }
+                self.current = None;
+            }
+            return Ok(n);
         }
     }
 }
@@ -1915,8 +1987,8 @@ mod tests {
     use crate::artifacts::dirs::tests::{file, open, publish};
     use crate::artifacts::objects::{self, Provenance, Retention, Source};
 
-    /// A gc that takes a file's tree away while it streams leaves the stream its chunks; once
-    /// the stream ends, the next gc takes them.
+    /// After gc removes the tree, each reader keeps its chunks leased until it
+    /// drops. The next gc collects any chunks no other reader holds.
     #[test]
     fn a_stream_keeps_its_chunks_through_a_gc() {
         let a = Arc::new(open("stream"));
@@ -1948,6 +2020,11 @@ mod tests {
         };
         let mut first = [0u8; 4];
         reader.read_exact(&mut first).unwrap();
+        let size = bytes.len() as u64;
+        let mut tail = {
+            let shared = a.store.lock_shared().unwrap();
+            ChunkReader::open_range(&a, &shared, chunks.clone(), size - 2, 2).unwrap()
+        };
         // The tree goes, and everything idles past the grace.
         commit(Vec::new());
         let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
@@ -1975,7 +2052,104 @@ mod tests {
         drop(reader);
         a.gc(Duration::ZERO, Duration::from_secs(60), false)
             .unwrap();
+        assert_eq!(gone(&a), chunks.len() - 1, "the range's chunk is leased");
+        let mut last = Vec::new();
+        tail.read_to_end(&mut last).unwrap();
+        assert_eq!(last, bytes[bytes.len() - 2..]);
+        drop(tail);
+        a.gc(Duration::ZERO, Duration::from_secs(60), false)
+            .unwrap();
         assert_eq!(gone(&a), chunks.len());
+    }
+
+    /// Store `bytes` in four-byte chunks and return the chunk list.
+    fn chunked(a: &Arc<Artifacts>, bytes: &[u8]) -> Vec<Chunk> {
+        let (_, digest) = crate::artifacts::dirs::tests::store_file(a, bytes).unwrap();
+        let (_, chunks) = a
+            .file(&objects::ObjectRef {
+                digest,
+                size: 0,
+                media_type: objects::MANIFEST.into(),
+            })
+            .unwrap();
+        chunks
+    }
+
+    /// The chunks a lease holds, by digest.
+    fn leased(a: &Artifacts, chunks: &[Chunk]) -> Vec<bool> {
+        let marks = a.store.leased_blobs(true).unwrap();
+        chunks
+            .iter()
+            .map(|c| marks.contains(digest_hex(&c.digest).unwrap()))
+            .collect()
+    }
+
+    /// A range reads its bytes and leases the chunks they are in, and only those.
+    #[test]
+    fn a_range_reads_and_leases_only_its_chunks() {
+        let a = Arc::new(open("range"));
+        let bytes = b"0123456789ab";
+        let chunks = chunked(&a, bytes);
+        assert_eq!(chunks.len(), 3);
+        for (start, len, held) in [
+            (1u64, 2u64, [true, false, false]),
+            (3, 2, [true, true, false]),
+            (11, 1, [false, false, true]),
+            (0, 12, [true, true, true]),
+        ] {
+            let shared = a.store.lock_shared().unwrap();
+            let mut reader =
+                ChunkReader::open_range(&a, &shared, chunks.clone(), start, len).unwrap();
+            drop(shared);
+            assert_eq!(leased(&a, &chunks), held, "{start}+{len}");
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).unwrap();
+            let (s, e) = (start as usize, (start + len) as usize);
+            assert_eq!(got, bytes[s..e], "{start}+{len}");
+            drop(reader);
+            assert_eq!(leased(&a, &chunks), [false; 3]);
+        }
+    }
+
+    /// A truncated or oversized blob on disk fails the stream.
+    #[test]
+    fn a_stream_reads_chunks_from_disk() {
+        let a = Arc::new(open("from-disk"));
+        let bytes = b"0123456789ab";
+        let chunks = chunked(&a, bytes);
+        let blob = |i: usize| {
+            a.store
+                .find_blob(digest_hex(&chunks[i].digest).unwrap())
+                .unwrap()
+                .0
+        };
+        let read = || {
+            let shared = a.store.lock_shared().unwrap();
+            let mut reader = ChunkReader::open(&a, &shared, chunks.clone()).unwrap();
+            drop(shared);
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).map(|_| got)
+        };
+        assert_eq!(read().unwrap(), bytes);
+        // Truncate the middle chunk before opening the next reader.
+        std::fs::write(blob(1), b"45").unwrap();
+        let err = read().unwrap_err();
+        assert!(err.to_string().contains("shorter"), "{err}");
+        // Extend the same chunk.
+        std::fs::write(blob(1), b"456789").unwrap();
+        let err = read().unwrap_err();
+        assert!(err.to_string().contains("longer"), "{err}");
+        // An oversized final chunk must fail even with an exact-length read.
+        std::fs::write(blob(1), b"4567").unwrap();
+        std::fs::write(blob(2), b"89abc").unwrap();
+        let err = read().unwrap_err();
+        assert!(err.to_string().contains("longer"), "{err}");
+        let shared = a.store.lock_shared().unwrap();
+        let mut reader = ChunkReader::open(&a, &shared, chunks.clone()).unwrap();
+        drop(shared);
+        let mut exact = vec![0u8; bytes.len()];
+        let err = reader.read_exact(&mut exact).unwrap_err();
+        assert!(err.to_string().contains("longer"), "{err}");
     }
 
     /// `If-Match` names one record, quoted or bare, nothing else.

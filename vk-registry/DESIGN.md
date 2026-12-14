@@ -1261,7 +1261,8 @@ chunk at a time, with the file object's digest as `ETag` and the whole file's SH
 in `x-vk-sha256`. Listings and files carry `Cache-Control: no-cache`. Both name the
 directory's record in
 `x-vk-record`, for a batch's `If-Match`. The file's chunks are leased for the whole response,
-so a gc meanwhile leaves them.
+so gc cannot remove them. The registry streams each blob from disk, decompressing it
+as needed. A chunk size mismatch fails the response.
 
 ### Batches
 
