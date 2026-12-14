@@ -12,6 +12,7 @@ All notable changes to virtkit will be documented in this file.
 - **Select items in `vk clean` on one line and press Enter to review.** Numbers or ranges
   such as `1-3` select VMs for deletion, `2 r` resets boot images and `c` collects unused
   caches. Review the names and space to reclaim before confirming.
+  Use Left, Right, Home, End and Ctrl-U to edit the line, even after a rejected selection.
 
 ### Fixed
 

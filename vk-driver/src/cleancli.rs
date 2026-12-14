@@ -2,7 +2,6 @@
 //! carries it out through `vk delete`, `vk reset` and a `vk gc --all-unused` pass.
 
 use std::ffi::OsString;
-use std::io::BufRead;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,6 +11,7 @@ use anyhow::{Context, Result};
 use crate::clean::{self, Caches, Item, Plan};
 use crate::config::Config;
 use crate::lifecycle;
+use crate::term::{self, Press};
 use crate::vmlist::{self, Kind};
 use crate::vms;
 
@@ -49,12 +49,19 @@ pub fn clean(cfg: &Config, dry_run: bool, o: lifecycle::Opts) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     eprint!("{}", clean::hint(&items, &caches));
-    let plan = match select(&items, &caches) {
-        Ok(Some(plan)) => plan,
-        Ok(None) => {
-            eprintln!("vk: nothing was removed");
-            return ExitCode::SUCCESS;
-        }
+    // Raw mode turns SIGINT into a key; the others would leave the terminal raw.
+    if let Some(saved) = term::current_termios(libc::STDIN_FILENO) {
+        term::catch_terminating_signals(saved);
+    }
+    let nothing_removed = |code: u8| {
+        eprintln!("vk: nothing was removed");
+        ExitCode::from(code)
+    };
+    let stdin = libc::STDIN_FILENO;
+    let mut line = Line::new("select> ");
+    let plan = match select(&mut line, stdin, &items, &caches) {
+        Ok(Outcome::Done(plan)) => plan,
+        Ok(stopped) => return nothing_removed(stopped.status(false)),
         Err(e) => return crate::fail(&e, 1),
     };
     eprint!("{}", clean::summary(&plan, &items, &caches));
@@ -62,13 +69,13 @@ pub fn clean(cfg: &Config, dry_run: bool, o: lifecycle::Opts) -> ExitCode {
         eprintln!("vk: dry run: nothing was removed");
         return ExitCode::SUCCESS;
     }
-    match crate::dev::ask_on_terminal("go ahead?") {
-        Ok(true) => {}
-        Ok(false) => {
-            eprintln!("vk: nothing was removed");
-            return crate::exit_code(1);
+    match confirm(&mut line, stdin) {
+        Ok(Outcome::Done(true)) => {}
+        Ok(stopped) => return nothing_removed(stopped.status(true)),
+        Err(e) => {
+            eprintln!("vk: {e:#}");
+            return nothing_removed(1);
         }
-        Err(e) => return crate::fail(&e, 1),
     }
     let watched = watched_dirs(cfg, &state_dir);
     let before = free_space(&watched);
@@ -147,26 +154,197 @@ fn in_use_below(dir: &Path) -> bool {
     vk_fs::open_dir(dir).is_ok_and(|d| crate::run::in_use_below(dir, std::os::fd::AsFd::as_fd(&d)))
 }
 
-/// Retry invalid selections and return `None` to quit.
-fn select(items: &[Item], caches: &Caches) -> Result<Option<Plan>> {
-    let stdin = std::io::stdin();
-    loop {
-        eprint!("select> ");
-        let mut line = String::new();
-        if stdin
-            .lock()
-            .read_line(&mut line)
-            .context("reading the answer")?
-            == 0
-        {
-            eprintln!();
-            return Ok(None);
+/// How the reader left a prompt.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome<T> {
+    Done(T),
+    /// Escape, Ctrl-D on an empty line, end of input, or `q` at the selection
+    Quit,
+    /// Ctrl-C, which raw mode delivers as a key rather than as SIGINT
+    Interrupted,
+}
+
+impl<T> Outcome<T> {
+    /// The exit status of stopping here: Ctrl-C is 130 at either prompt, and anything else
+    /// is 0 at the selection and 1 at the confirmation, where it declines.
+    fn status(&self, confirming: bool) -> u8 {
+        match (self, confirming) {
+            (Outcome::Interrupted, _) => 130,
+            (_, false) => 0,
+            (_, true) => 1,
         }
-        match clean::parse(&line, items, caches) {
-            Ok(plan) => return Ok(plan),
+    }
+}
+
+/// The selection and confirmation use ASCII prompts and text, so byte offsets
+/// match screen columns.
+struct Line {
+    prompt: &'static str,
+    text: String,
+    cursor: usize,
+    /// Kept from one key to the next, so a sequence split across reads still decodes.
+    keys: term::Keys,
+    /// `TERM=dumb`: read the line as typed, without editing.
+    plain: bool,
+}
+
+impl Line {
+    fn new(prompt: &'static str) -> Line {
+        Line {
+            prompt,
+            text: String::new(),
+            cursor: 0,
+            keys: term::Keys::default(),
+            plain: std::env::var_os("TERM").is_some_and(|t| t == "dumb"),
+        }
+    }
+
+    fn edit(&mut self, key: Press) {
+        match key {
+            Press::Left => self.cursor = self.cursor.saturating_sub(1),
+            Press::Right if self.cursor < self.text.len() => self.cursor += 1,
+            Press::Home => self.cursor = 0,
+            Press::End => self.cursor = self.text.len(),
+            Press::ClearLine => {
+                self.text.clear();
+                self.cursor = 0;
+            }
+            Press::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.text.remove(self.cursor);
+            }
+            Press::Delete | Press::Eof if self.cursor < self.text.len() => {
+                self.text.remove(self.cursor);
+            }
+            Press::Char(c) if c.is_ascii() => {
+                self.text.insert(self.cursor, c);
+                self.cursor += 1;
+            }
+            // Dropping an unsupported separator could turn two row numbers into one.
+            Press::NonAscii => self.edit(Press::Char('?')),
+            Press::Tab => self.edit(Press::Char(' ')),
+            _ => {}
+        }
+    }
+
+    /// Leave the last column blank to prevent wrapping. Scroll long lines to keep
+    /// the cursor and some following text visible.
+    fn draw(&self, cols: usize) -> String {
+        let room = cols.saturating_sub(1);
+        let prompt = &self.prompt[..self.prompt.len().min(room)];
+        let width = room - prompt.len();
+        let after = (self.text.len() - self.cursor).min(width / 4);
+        let start = (self.cursor + 1 + after)
+            .saturating_sub(width.max(1))
+            .min(self.cursor);
+        let end = (start + width).min(self.text.len());
+        let visible = &self.text[start..end];
+        let col = prompt.len() + self.cursor - start + 1;
+        format!("\r\x1b[K{prompt}{visible}\x1b[{col}G")
+    }
+
+    /// Read a line from the terminal `fd` into `text`. A resize shows at the next key.
+    fn read(&mut self, fd: libc::c_int) -> Result<Outcome<()>> {
+        if self.plain {
+            return self.read_plain(fd);
+        }
+        let _raw = vk_core::pty::RawModeGuard::enable(fd)?;
+        loop {
+            let cols = match vk_core::pty::get_winsize(libc::STDERR_FILENO) {
+                Ok((_, cols)) if cols > 0 => usize::from(cols),
+                _ => 80,
+            };
+            eprint!("{}", self.draw(cols));
+            let ended = match term::read_key(fd, &mut self.keys)? {
+                Some(Press::Enter) => Outcome::Done(()),
+                Some(Press::Interrupt) => Outcome::Interrupted,
+                Some(Press::Eof) if !self.text.is_empty() => {
+                    self.edit(Press::Eof);
+                    continue;
+                }
+                None | Some(Press::Escape | Press::Eof) => Outcome::Quit,
+                Some(key) => {
+                    self.edit(key);
+                    continue;
+                }
+            };
+            eprint!("\r\n");
+            return Ok(ended);
+        }
+    }
+
+    /// The line as the terminal's own line discipline reads it, its non-ASCII characters
+    /// each a `?` as in the editor, so they are rejected rather than ending the prompt.
+    fn read_plain(&mut self, fd: libc::c_int) -> Result<Outcome<()>> {
+        eprint!("{}", self.prompt);
+        let mut bytes = Vec::new();
+        loop {
+            let mut byte = 0u8;
+            // SAFETY: a one-byte buffer this function owns.
+            match unsafe { libc::read(fd, (&raw mut byte).cast(), 1) } {
+                1 if byte == b'\n' => break,
+                1 => bytes.push(byte),
+                0 if bytes.is_empty() => {
+                    eprintln!();
+                    return Ok(Outcome::Quit);
+                }
+                0 => break,
+                _ => {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+        self.text = (bytes.iter())
+            .filter(|b| !(0x80..0xc0).contains(*b))
+            .map(|&b| if b.is_ascii() { char::from(b) } else { '?' })
+            .collect();
+        self.cursor = self.text.len();
+        Ok(Outcome::Done(()))
+    }
+}
+
+/// Read the selection from the terminal `fd`, keeping a rejected one in the editor for
+/// correction.
+fn select(
+    line: &mut Line,
+    fd: libc::c_int,
+    items: &[Item],
+    caches: &Caches,
+) -> Result<Outcome<Plan>> {
+    loop {
+        match line.read(fd).context("reading the answer")? {
+            Outcome::Done(()) => {}
+            Outcome::Quit => return Ok(Outcome::Quit),
+            Outcome::Interrupted => return Ok(Outcome::Interrupted),
+        }
+        match clean::parse(&line.text, items, caches) {
+            Ok(Some(plan)) => return Ok(Outcome::Done(plan)),
+            Ok(None) => return Ok(Outcome::Quit),
             Err(e) => eprintln!("vk: {e:#}"),
         }
     }
+}
+
+/// Reuse the editor for confirmation. Accept only `y`, `Y` or `yes`.
+fn confirm(line: &mut Line, fd: libc::c_int) -> Result<Outcome<bool>> {
+    line.prompt = "virtkit: go ahead? [y/N] ";
+    line.edit(Press::ClearLine);
+    // Discard pasted input and keys typed during the summary before asking. Input that
+    // cannot be discarded could answer the question, so that is an error, nothing removed.
+    // SAFETY: tcflush only discards the fd's pending input.
+    if unsafe { libc::tcflush(fd, libc::TCIFLUSH) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("discarding what was typed before the confirmation");
+    }
+    line.keys = term::Keys::default();
+    Ok(match line.read(fd).context("reading the answer")? {
+        Outcome::Done(()) => Outcome::Done(matches!(line.text.trim(), "y" | "Y" | "yes")),
+        Outcome::Quit => Outcome::Quit,
+        Outcome::Interrupted => Outcome::Interrupted,
+    })
 }
 
 /// Delete, then reset, then collect the caches, each through its own command's code and
@@ -276,6 +454,202 @@ fn free_space(dirs: &[PathBuf]) -> Vec<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn typed(text: &str) -> Line {
+        let mut line = Line::new("select> ");
+        line.plain = false;
+        for c in text.chars() {
+            line.edit(Press::Char(c));
+        }
+        line
+    }
+
+    #[test]
+    fn correct_a_range_without_retyping_the_action() {
+        let mut line = typed("2-4 d");
+        for key in [
+            Press::Home,
+            Press::Delete,
+            Press::Char('1'),
+            Press::Right,
+            Press::Right,
+            Press::Backspace,
+            Press::Char('3'),
+        ] {
+            line.edit(key);
+        }
+        assert_eq!(line.text, "1-3 d");
+        assert_eq!(line.cursor, 3);
+        line.edit(Press::Home);
+        line.edit(Press::Right);
+        line.edit(Press::NonAscii);
+        assert_eq!(line.text, "1?-3 d");
+        line.edit(Press::ClearLine);
+        assert_eq!((line.cursor, line.text.as_str()), (0, ""));
+    }
+
+    #[test]
+    fn delete_keys_take_the_byte_under_the_cursor() {
+        let mut line = typed("1 2");
+        line.edit(Press::Delete);
+        line.edit(Press::Eof);
+        assert_eq!(
+            (line.text.as_str(), line.cursor),
+            ("1 2", 3),
+            "nothing under it"
+        );
+        line.edit(Press::Left);
+        line.edit(Press::Eof);
+        assert_eq!((line.text.as_str(), line.cursor), ("1 ", 2));
+        line.edit(Press::Home);
+        line.edit(Press::Delete);
+        line.edit(Press::Tab);
+        assert_eq!(
+            (line.text.as_str(), line.cursor),
+            ("  ", 1),
+            "Tab is a separator"
+        );
+    }
+
+    #[test]
+    fn a_long_line_scrolls_to_keep_the_cursor_in_view() {
+        let mut line = typed("1 2 3 4 5 6");
+        assert_eq!(line.draw(12), "\r\x1b[Kselect>  6\x1b[11G");
+        assert_eq!(line.draw(80), "\r\x1b[Kselect> 1 2 3 4 5 6\x1b[20G");
+        for _ in 0..5 {
+            line.edit(Press::Left);
+        }
+        // the cursor on the `4`, which stays in view, with a column of what follows when
+        // there is room for one
+        assert_eq!(line.draw(12), "\r\x1b[Kselect> 3 4\x1b[11G");
+        assert_eq!(line.draw(16), "\r\x1b[Kselect>  2 3 4 \x1b[14G");
+        line.edit(Press::Home);
+        assert_eq!(line.draw(12), "\r\x1b[Kselect> 1 2\x1b[9G");
+        // Narrower than the prompt: the prompt is cut, and nothing wraps.
+        assert_eq!(line.draw(5), "\r\x1b[Ksele\x1b[5G");
+        assert_eq!(line.draw(0), "\r\x1b[K\x1b[1G");
+    }
+
+    /// A pseudo-terminal: what is written to the first fd is typed on the second.
+    fn pty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        // SAFETY: each fd is checked, then owned once.
+        unsafe {
+            let master = libc::posix_openpt(flags);
+            assert!(master >= 0);
+            assert_eq!(libc::grantpt(master), 0);
+            assert_eq!(libc::unlockpt(master), 0);
+            let slave = libc::ioctl(master, libc::TIOCGPTPEER, flags);
+            assert!(slave >= 0);
+            (
+                std::os::fd::OwnedFd::from_raw_fd(master),
+                std::os::fd::OwnedFd::from_raw_fd(slave),
+            )
+        }
+    }
+
+    /// Run `prompt` on a terminal where `early` was typed before it started and `keys` are
+    /// typed once it reads in raw mode: after the confirmation has discarded what came before.
+    /// Raw mode not seen within [`TYPIST_WAIT`] fails the test; the keys are typed then
+    /// anyway, ending with Ctrl-C, so the prompt returns rather than hang.
+    fn typing<T>(early: &[u8], keys: &'static [u8], prompt: impl FnOnce(i32) -> T) -> T {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (master, slave) = pty();
+        let mut master = std::fs::File::from(master);
+        master.write_all(early).unwrap();
+        let mut late = master.try_clone().unwrap();
+        let watched = slave.try_clone().unwrap();
+        let typist = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + TYPIST_WAIT;
+            let raw = loop {
+                // SAFETY: `termios` is plain old data, for which all-zero bytes are valid.
+                let mut t: libc::termios = unsafe { std::mem::zeroed() };
+                // SAFETY: a live fd and a writable `termios`.
+                if unsafe { libc::tcgetattr(watched.as_raw_fd(), &mut t) } == 0
+                    && t.c_lflag & libc::ICANON == 0
+                {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            late.write_all(keys).unwrap();
+            if !raw {
+                late.write_all(b"\x03\r\n\x04").unwrap();
+            }
+            raw
+        });
+        let out = prompt(slave.as_raw_fd());
+        assert!(
+            typist.join().unwrap(),
+            "the prompt did not read in raw mode within {TYPIST_WAIT:?}"
+        );
+        out
+    }
+
+    /// How long [`typing`] waits for the prompt to read.
+    const TYPIST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn confirmed(early: &[u8], keys: &'static [u8]) -> Outcome<bool> {
+        typing(early, keys, |fd| confirm(&mut typed(""), fd).unwrap())
+    }
+
+    #[test]
+    fn only_y_or_yes_typed_after_the_question_goes_ahead() {
+        assert_eq!(confirmed(b"", b"y\r"), Outcome::Done(true));
+        assert_eq!(confirmed(b"", b"yes\r"), Outcome::Done(true));
+        assert_eq!(confirmed(b"", b"n\r"), Outcome::Done(false));
+        assert_eq!(confirmed(b"", b"\r"), Outcome::Done(false));
+        assert_eq!(confirmed(b"", b"\x1b"), Outcome::Quit);
+        assert_eq!(confirmed(b"", b"\x04"), Outcome::Quit);
+        assert_eq!(confirmed(b"", b"\x03"), Outcome::Interrupted);
+        // What was typed before the question, a pasted LF included, is dropped unread.
+        assert_eq!(confirmed(b"y\n", b"\r"), Outcome::Done(false));
+    }
+
+    /// Input that cannot be discarded before the question might answer it.
+    #[test]
+    fn a_confirmation_that_cannot_discard_earlier_input_fails() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (read, mut write) = std::io::pipe().unwrap();
+        write.write_all(b"y\r").unwrap();
+        assert!(confirm(&mut typed(""), read.as_raw_fd()).is_err());
+    }
+
+    #[test]
+    fn the_selection_is_read_until_one_parses() {
+        let caches = Caches {
+            parts: vec![("images", 1 << 20)],
+            images: Vec::new(),
+        };
+        let selected = |keys: &'static [u8]| {
+            typing(b"", keys, |fd| {
+                select(&mut typed(""), fd, &[], &caches).unwrap()
+            })
+        };
+        let plan = Plan {
+            caches: true,
+            ..Plan::default()
+        };
+        assert_eq!(selected(b"1\r\x15c\r"), Outcome::Done(plan));
+        assert_eq!(selected(b"q\r"), Outcome::Quit);
+        assert_eq!(selected(b"\r"), Outcome::Quit);
+        assert_eq!(selected(b"1\r\x03"), Outcome::Interrupted);
+    }
+
+    #[test]
+    fn stopping_at_a_prompt_sets_the_exit_status() {
+        assert_eq!(Outcome::<Plan>::Quit.status(false), 0);
+        assert_eq!(Outcome::<Plan>::Interrupted.status(false), 130);
+        assert_eq!(Outcome::Done(false).status(true), 1);
+        assert_eq!(Outcome::<bool>::Quit.status(true), 1);
+        assert_eq!(Outcome::<bool>::Interrupted.status(true), 130);
+    }
 
     /// A state dir a run below it holds reads as in use; a free one does not.
     #[test]

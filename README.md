@@ -792,8 +792,15 @@ unused caches. Each `d` or `r` applies to rows since the last `d`, `r` or `c`. B
 the end of the line mark pending rows for deletion. For example, `1,3 c 2 r` deletes
 1 and 3, collects caches and resets VM 2's boot images. Press Enter to review the names
 and total space to reclaim before confirming.
-Invalid selections print an explanation and prompt again. An empty selection or `q`
-quits. Only `y`, `Y` or `yes` confirms. Other answers exit with status 1.
+
+Use Left, Right, Home and End to move, Delete to remove a character and Ctrl-U to clear
+the line. You can edit a rejected selection in place. With `TERM=dumb`, the terminal
+reads the line directly and you must retype a rejected selection.
+
+An empty selection or `q` exits with status 0. Only `y`, `Y` or `yes` confirms. Other
+answers exit with status 1. In the editor, Escape leaves either prompt, as does Ctrl-D
+on an empty line. This exits 0 at selection and 1 at confirmation. On a nonempty line,
+Ctrl-D deletes the character under the cursor. Ctrl-C exits 130 at either prompt.
 
 A terminal is required. `-n`/`--dry-run` stops after review. `vk clean --stale` skips the
 table and selects stopped dev environments whose workspace is gone or that have no record

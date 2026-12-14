@@ -859,8 +859,13 @@ enum Cmd {
     /// Enter one line and press Enter to review before confirming. Numbers or ranges
     /// (`1,3-5`) delete VMs, `2 r` resets row 2's boot images and `c` collects unused caches.
     /// A `d` or `r` takes the rows since the previous `d`, `r` or `c`; `c` and the end of the
-    /// line delete the rows still pending, so `1,3 c 2 r` deletes 1 and 3. An empty selection
-    /// or `q` quits; at the confirmation, anything but `y` or `yes` declines with status 1.
+    /// line delete the rows still pending, so `1,3 c 2 r` deletes 1 and 3. Edit with Left,
+    /// Right, Home, End, Delete and Ctrl-U to clear; a rejected selection stays for
+    /// correction, but with `TERM=dumb` the terminal reads the line and it is typed again. An
+    /// empty selection or `q` quits with status 0; at the confirmation only `y`, `Y` or `yes`
+    /// goes ahead, and anything else declines with status 1. Escape, or Ctrl-D on an empty
+    /// line, leaves either prompt the same way; Ctrl-D on a nonempty line deletes the character
+    /// under the cursor. Ctrl-C exits 130 at either prompt.
     /// Needs a terminal, and exits 2 without one: scripts use `vk delete`, `vk reset`, `vk gc`
     /// and `vk clean --stale --yes`.
     ///
