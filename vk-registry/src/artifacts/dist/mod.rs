@@ -9,6 +9,7 @@
 
 pub mod file;
 pub mod keys;
+pub mod listing;
 pub mod stall;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -20,9 +21,9 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, ETAG, HeaderValue, LAST_MODIFIED, LOCATION, RETRY_AFTER, VARY, WWW_AUTHENTICATE,
-    X_CONTENT_TYPE_OPTIONS,
+    ACCEPT, ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderValue, LAST_MODIFIED, LOCATION, RETRY_AFTER, VARY,
+    WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Method, Request, Response, StatusCode, Version};
 
@@ -57,8 +58,25 @@ pub const BODY_SLOTS: usize = 256;
 pub const BODY_SLOTS_PER_CLIENT_SHARE: usize = 4;
 /// A body takes one slot more per this many chunks it leased.
 pub const BODY_WEIGHT_CHUNKS: usize = 16_384;
+/// The most entries one listing shows.
+pub const MAX_LISTED: usize = 65_536;
+/// The most bytes of names and link targets one listing enumerates.
+pub const MAX_LISTED_TEXT: usize = 4 << 20;
+/// The most links one listing resolves.
+pub const MAX_LISTED_LINKS: usize = 1_024;
+/// The most sets one JSON listing reads the provenance of.
+pub const MAX_LISTED_SETS: usize = 256;
+/// The most bytes of one rendered listing.
+pub const MAX_LISTING: usize = 16 << 20;
+/// How long one request may work under the store lock, checked between units of work.
+pub const RESOLVE_BUDGET: Duration = Duration::from_secs(10);
+/// The media type of one entry's own listing row.
+pub const ENTRY_INFO: &str = "application/vnd.virtkit.entry+json";
+/// The media type of a directory's own description.
+pub const DIR_INFO: &str = "application/vnd.virtkit.dir+json";
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_MAX_CONNECTIONS_PER_CLIENT: usize = 64;
+
 /// `[dist]`, as configured.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DistSpec {
@@ -112,6 +130,10 @@ pub fn any_host() -> Vec<HostSpec> {
 pub struct Limits {
     /// [`STALL`] and [`MIN_PROGRESS`].
     pub pace: stall::Pace,
+    /// [`RESOLVE_BUDGET`].
+    pub resolve: Duration,
+    /// [`MAX_LISTED`] and the other listing caps.
+    pub listing: listing::Caps,
 }
 
 impl Default for Limits {
@@ -120,6 +142,14 @@ impl Default for Limits {
             pace: stall::Pace {
                 stall: STALL,
                 min: MIN_PROGRESS,
+            },
+            resolve: RESOLVE_BUDGET,
+            listing: listing::Caps {
+                entries: MAX_LISTED,
+                text: MAX_LISTED_TEXT,
+                links: MAX_LISTED_LINKS,
+                sets: MAX_LISTED_SETS,
+                rendered: MAX_LISTING,
             },
         }
     }
@@ -635,13 +665,37 @@ async fn route(
         Ok(admitted) => admitted,
         Err(refusal) => return Ok((refusal, None)),
     };
+    let conditions = Conditions::of(req.headers());
+    let accept: Vec<String> = req
+        .headers()
+        .get_all(ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    let limits = dist.limits();
     let client = req.extensions().get::<Client>().copied();
+    let answer = Answer {
+        target: &target,
+        query: req.uri().query(),
+        head,
+        conditions: &conditions,
+        limits: &limits,
+    };
     let resp = match &target {
         Target::Icon => icon(head)?,
         // Served once capabilities move to this listener.
         Target::Capability { .. } => not_found(),
         Target::Root { slash: false, .. } => redirect(&target, req.uri().query())?,
-        Target::Root { slash: true, .. } => listings_not_served(),
+        Target::Root { root, slash: true } => {
+            let rep = listing::representation(accept.iter().map(String::as_str), false);
+            let root = root.clone();
+            let render = Render::of(&target, &limits);
+            let rendered = move |found| render.apply(found);
+            match blocking(&a, move |a| tops(a, &root, rep, &limits), rendered).await? {
+                None => unavailable("too many reads at once: try again"),
+                Some(found) => respond(found, &answer)?,
+            }
+        }
         Target::Path {
             root,
             top,
@@ -658,16 +712,29 @@ async fn route(
                 names: names.clone(),
                 slash: *slash,
                 head,
-                conditions: Conditions::of(req.headers()),
+                conditions: conditions.clone(),
+                accept,
+                limits,
                 client,
             };
-            match blocking(&a, move |a| resolve(a, ask)).await? {
+            let render = Render::of(&target, &limits);
+            let rendered = move |found| render.apply(found);
+            match blocking(&a, move |a| resolve(a, ask), rendered).await? {
                 None => unavailable("too many reads at once: try again"),
-                Some(found) => respond(found, &target, req.uri().query(), head)?,
+                Some(found) => respond(found, &answer)?,
             }
         }
     };
     Ok((resp, Some(admitted)))
+}
+
+/// What answering a resolved request takes from the request.
+struct Answer<'a> {
+    target: &'a Target,
+    query: Option<&'a str>,
+    head: bool,
+    conditions: &'a Conditions,
+    limits: &'a Limits,
 }
 
 fn icon(head: bool) -> Result<Response<Body>> {
@@ -695,22 +762,41 @@ fn redirect(target: &Target, query: Option<&str>) -> Result<Response<Body>> {
         .body(body_of(Bytes::new()))?)
 }
 
-fn listings_not_served() -> Response<Body> {
+/// When a listing past its budget was last logged, in seconds since the epoch.
+static TOO_LARGE_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 501 for a directory past what a listing shows, logged once a minute at most.
+fn too_large(target: &Target) -> Response<Body> {
+    use std::sync::atomic::Ordering;
+    let now = vk_peer::now_secs();
+    let last = TOO_LARGE_LOGGED.load(Ordering::Relaxed);
+    if now >= last + 60
+        && TOO_LARGE_LOGGED
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let shown = match target {
+            Target::Capability { .. } => "/c/…".to_string(),
+            t => directory_path(t),
+        };
+        eprintln!("vk-registry: distribution: {shown} holds more than a listing shows");
+    }
     error_response(
         StatusCode::NOT_IMPLEMENTED,
         "UNSUPPORTED",
-        "listings are not served by this build",
+        "this directory holds more than a listing shows",
     )
 }
 
 /// Run `f` on the blocking pool once it holds a read slot and one of the store's lock
 /// waiters, both waited for under one [`READ_WAIT`] deadline: `None` past it. Both are held
-/// while `f` resolves, never while a body is sent; a request dropped while it waits holds
-/// neither.
-pub(crate) async fn blocking<T: Send + 'static>(
+/// while `f` resolves, the read slot alone while `then` renders what it resolved, and
+/// neither while a body is sent; a request dropped while it waits holds neither.
+pub(crate) async fn blocking<T, U: Send + 'static>(
     a: &Arc<Artifacts>,
     f: impl FnOnce(&Arc<Artifacts>) -> Result<T> + Send + 'static,
-) -> Result<Option<T>> {
+    then: impl FnOnce(T) -> Result<U> + Send + 'static,
+) -> Result<Option<U>> {
     let slots = Arc::clone(&a.read_slots);
     let taken = tokio::time::timeout(READ_WAIT, async {
         let slot = slots.acquire_owned().await?;
@@ -724,8 +810,11 @@ pub(crate) async fn blocking<T: Send + 'static>(
     let permits = permits?;
     let a = Arc::clone(a);
     let resolved = tokio::task::spawn_blocking(move || {
-        let _permits = permits;
-        f(&a)
+        let (slot, waiter) = permits;
+        let resolved = f(&a);
+        drop(waiter);
+        let _slot = slot;
+        then(resolved?)
     })
     .await
     .context("a distribution read did not complete")??;
@@ -740,6 +829,9 @@ struct Ask {
     slash: bool,
     head: bool,
     conditions: Conditions,
+    /// The `Accept` field values.
+    accept: Vec<String>,
+    limits: Limits,
     client: Option<Client>,
 }
 
@@ -757,8 +849,24 @@ enum Found {
     Gone,
     /// A directory asked without its slash.
     Redirect,
-    /// A directory asked with it.
-    Dir,
+    /// A directory's listing, and whether some rows go without their provenance.
+    Listing {
+        rows: Vec<listing::Row>,
+        partial: bool,
+        rep: listing::Rep,
+    },
+    /// A listing or an entry's row, rendered: its bytes, their sha256 as an `ETag`, and its
+    /// media type, an HTML page's or not.
+    Memory {
+        body: Bytes,
+        etag: String,
+        content_type: &'static str,
+        html: bool,
+    },
+    /// One entry's own row.
+    Entry(Box<listing::Row>),
+    /// A listing not built.
+    Refused(listing::Refused),
     Missing,
     /// No body slot was free.
     Busy,
@@ -775,8 +883,24 @@ fn resolve(a: &Arc<Artifacts>, ask: Ask) -> Result<Found> {
     if ask.snapshot.is_some() {
         return Ok(Found::Missing);
     }
-    let entry = match a.walk(&record.current, &ask.names.join("/"))? {
-        Walk::Found(Resolved::Dir(_), _) if ask.slash => return Ok(Found::Dir),
+    let base = &record.current;
+    let budget = listing::Budget::new(ask.limits.resolve);
+    let accept = || ask.accept.iter().map(String::as_str);
+    if !ask.slash && !ask.names.is_empty() && listing::wants_entry_info(accept()) {
+        return entry_info(a, base, &ask.names);
+    }
+    let entry = match a.walk(base, &ask.names.join("/"))? {
+        Walk::Found(Resolved::Dir(tree), resolved) if ask.slash => {
+            let rep = listing::representation(accept(), false);
+            let caps = &ask.limits.listing;
+            let json = rep == listing::Rep::Json;
+            return Ok(
+                match listing::rows(a, base, &ask.names, &resolved, &tree, caps, &budget, json)? {
+                    Ok((rows, partial)) => Found::Listing { rows, partial, rep },
+                    Err(r) => Found::Refused(r),
+                },
+            );
+        }
         Walk::Found(Resolved::Dir(_), _) => return Ok(Found::Redirect),
         Walk::Found(Resolved::File(_), _) if ask.slash => return Ok(Found::Missing),
         Walk::Found(Resolved::File(entry), _) => entry,
@@ -792,6 +916,79 @@ fn resolve(a: &Arc<Artifacts>, ask: Ask) -> Result<Found> {
         &a.body_slots,
         ask.client,
     )
+}
+
+/// Follow links in the parent path, then look up the final entry itself.
+/// Read file and link provenance even when the parent listing omits it.
+/// An unreadable set gives `null`.
+fn entry_info(a: &Arc<Artifacts>, base: &objects::ObjectRef, names: &[String]) -> Result<Found> {
+    let (last, parent) = names.split_last().expect("a name below the top");
+    let (tree, resolved) = match a.walk(base, &parent.join("/"))? {
+        Walk::Found(Resolved::Dir(tree), resolved) => (tree, resolved),
+        _ => return Ok(Found::Missing),
+    };
+    let Some(entry) = a.lookup(&tree, last)? else {
+        return Ok(Found::Missing);
+    };
+    let rev = a.revocations()?;
+    let mut row = listing::row_of(a, base, parent, &entry, &rev)?;
+    // A directory has no set, and shows none.
+    if let Some(set) = &row.set {
+        row.provenance = Some(match listing::provenance_of(a, set) {
+            Some(p) => {
+                let path: Vec<&str> = resolved
+                    .iter()
+                    .map(String::as_str)
+                    .chain([last.as_str()])
+                    .collect();
+                listing::projection(&p, &path.join("/"))
+            }
+            None => serde_json::Value::Null,
+        });
+    }
+    Ok(Found::Entry(Box::new(row)))
+}
+
+/// The top directories of `root` with a record, each read on its own: no one snapshot.
+fn tops(a: &Arc<Artifacts>, root: &str, rep: listing::Rep, limits: &Limits) -> Result<Found> {
+    let budget = listing::Budget::new(limits.resolve);
+    let _shared = a.store.lock_shared()?;
+    let names = match listing::tops_of(a, root, &limits.listing, &budget)? {
+        Ok(names) => names,
+        Err(r) => return Ok(Found::Refused(r)),
+    };
+    let mut rows = Vec::new();
+    for top in names {
+        if budget.spent() {
+            return Ok(Found::Refused(listing::Refused::OutOfTime));
+        }
+        let dir = Directory::Publish {
+            root: root.to_string(),
+            top: top.clone(),
+        };
+        if dir.repository().is_err() {
+            continue;
+        }
+        if let Some((_, record)) = a.current(&dir)? {
+            rows.push(listing::Row {
+                name: top,
+                target: None,
+                shown: listing::Shown::Dir {
+                    size: record.totals.size,
+                    entries: record.totals.entries,
+                    mtime: None,
+                },
+                tree: Some(record.current.digest),
+                set: None,
+                provenance: None,
+            });
+        }
+    }
+    Ok(Found::Listing {
+        rows,
+        partial: false,
+        rep,
+    })
 }
 
 /// What a request with `conditions` gets of the file `entry`, under a URL whose bytes never
@@ -954,18 +1151,202 @@ fn touched(chunks: &[objects::Chunk], start: u64, len: u64) -> usize {
     n
 }
 
-fn respond(
-    found: Found,
-    target: &Target,
-    query: Option<&str>,
-    head: bool,
+/// The request's path as a page shows it: its names, HTML-escaped, without a trailing
+/// slash; a capability's handle left out.
+fn shown_path(target: &Target) -> String {
+    let names: Vec<String> = match target {
+        Target::Icon => Vec::new(),
+        Target::Root { root, .. } => vec![root.clone()],
+        Target::Path {
+            root,
+            top,
+            snapshot,
+            names,
+            ..
+        } => [root.clone(), top.clone()]
+            .into_iter()
+            .chain(snapshot.iter().map(|s| format!("@{s}")))
+            .chain(names.iter().cloned())
+            .collect(),
+        Target::Capability { names, .. } => ["c".to_string(), "…".to_string()]
+            .into_iter()
+            .chain(names.iter().cloned())
+            .collect(),
+    };
+    format!("/{}", crate::html_escape(&names.join("/")))
+}
+
+/// The JSON listing's members before its entries.
+fn listing_head(target: &Target) -> serde_json::Map<String, serde_json::Value> {
+    let mut head = serde_json::Map::new();
+    match target {
+        Target::Root { root, .. } => {
+            head.insert("root".into(), root.clone().into());
+        }
+        Target::Path {
+            root, top, names, ..
+        } => {
+            head.insert("root".into(), root.clone().into());
+            head.insert("top".into(), top.clone().into());
+            head.insert("path".into(), names.join("/").into());
+        }
+        Target::Icon | Target::Capability { .. } => {}
+    }
+    head
+}
+
+/// What rendering a listing takes from the request: the path a page shows, the JSON
+/// listing's members before its entries, whether rows show their provenance, and the most
+/// bytes a listing renders to.
+struct Render {
+    shown: String,
+    head: serde_json::Map<String, serde_json::Value>,
+    provenance: bool,
+    cap: usize,
+}
+
+impl Render {
+    fn of(target: &Target, limits: &Limits) -> Render {
+        Render {
+            shown: shown_path(target),
+            head: listing_head(target),
+            provenance: matches!(target, Target::Path { .. }),
+            cap: limits.listing.rendered,
+        }
+    }
+
+    /// `found`, a listing or an entry's row rendered in memory and hashed; anything else as
+    /// it is.
+    fn apply(&self, found: Found) -> Result<Found> {
+        let (body, content_type, html) = match found {
+            Found::Entry(row) => (
+                serde_json::to_vec(&listing::row_json(&row, true))?,
+                "application/json",
+                false,
+            ),
+            Found::Listing { rows, partial, rep } => {
+                let rendered = match rep {
+                    listing::Rep::Json | listing::Rep::DirInfo => {
+                        let mut head = self.head.clone();
+                        if partial {
+                            head.insert("provenance_partial".into(), true.into());
+                        }
+                        listing::json_listing(head, &rows, self.provenance, self.cap)
+                            .map(|b| (b, "application/json", false))
+                    }
+                    listing::Rep::Html => listing::html_listing(&self.shown, &rows, self.cap)
+                        .map(|b| (b, "text/html; charset=utf-8", true)),
+                };
+                match rendered {
+                    Some(rendered) => rendered,
+                    None => return Ok(Found::Refused(listing::Refused::TooLarge)),
+                }
+            }
+            found => return Ok(found),
+        };
+        Ok(Found::Memory {
+            etag: format!("\"{}\"", crate::sha256_hex_raw(&body)),
+            body: Bytes::from(body),
+            content_type,
+            html,
+        })
+    }
+}
+
+/// Serve the rendered body with its SHA-256 as the `ETag`. Apply file range and
+/// conditional request rules.
+fn in_memory(
+    body: Bytes,
+    etag: String,
+    content_type: &'static str,
+    html: bool,
+    answer: &Answer,
 ) -> Result<Response<Body>> {
+    let len = body.len() as u64;
+    let outcome = file::evaluate(
+        answer.head,
+        answer.conditions,
+        &Validators {
+            etag: etag.clone(),
+            mtime: None,
+            len,
+            immutable: false,
+        },
+    );
+    let mut b = Response::builder()
+        .status(status_of(outcome))
+        .header(ETAG, etag)
+        .header(ACCEPT_RANGES, "bytes");
+    if matches!(outcome, Outcome::Full | Outcome::Partial { .. }) {
+        b = b.header(CONTENT_TYPE, content_type);
+        if html {
+            b = b
+                .header(
+                    "content-security-policy",
+                    "default-src 'none'; img-src 'self'",
+                )
+                .header(hyper::header::REFERRER_POLICY, "no-referrer");
+        }
+    }
+    let body = match outcome {
+        Outcome::Full => {
+            b = b.header(CONTENT_LENGTH, len);
+            body
+        }
+        Outcome::Partial { start, len: n } => {
+            b = b.header(CONTENT_LENGTH, n).header(
+                CONTENT_RANGE,
+                format!("bytes {start}-{}/{len}", start + n - 1),
+            );
+            body.slice(start as usize..(start + n) as usize)
+        }
+        Outcome::Unsatisfiable => {
+            b = b
+                .header(CONTENT_RANGE, format!("bytes */{len}"))
+                .header(CONTENT_LENGTH, 0);
+            Bytes::new()
+        }
+        Outcome::PreconditionFailed => {
+            b = b.header(CONTENT_LENGTH, 0);
+            Bytes::new()
+        }
+        Outcome::NotModified => Bytes::new(),
+    };
+    Ok(b.body(body_of(if answer.head { Bytes::new() } else { body }))?)
+}
+
+fn status_of(outcome: Outcome) -> StatusCode {
+    match outcome {
+        Outcome::Full => StatusCode::OK,
+        Outcome::Partial { .. } => StatusCode::PARTIAL_CONTENT,
+        Outcome::NotModified => StatusCode::NOT_MODIFIED,
+        Outcome::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
+        Outcome::Unsatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
+    }
+}
+
+fn respond(found: Found, answer: &Answer) -> Result<Response<Body>> {
+    let target = answer.target;
+    let head = answer.head;
     Ok(match found {
         Found::Missing => not_found(),
         Found::Busy => unavailable("too many downloads at once: try again"),
         Found::Gone => error_response(StatusCode::GONE, "REVOKED", "this file is revoked"),
-        Found::Redirect => redirect(target, query)?,
-        Found::Dir => listings_not_served(),
+        Found::Redirect => redirect(target, answer.query)?,
+        Found::Refused(listing::Refused::TooLarge) => too_large(target),
+        Found::Refused(listing::Refused::OutOfTime) => {
+            unavailable("this directory takes too long to list now: try again")
+        }
+        Found::Memory {
+            body,
+            etag,
+            content_type,
+            html,
+        } => in_memory(body, etag, content_type, html, answer)?,
+        // Rendered here only if resolution did not.
+        found @ (Found::Listing { .. } | Found::Entry(_)) => {
+            respond(Render::of(target, answer.limits).apply(found)?, answer)?
+        }
         Found::File {
             entry,
             info,
@@ -973,14 +1354,9 @@ fn respond(
             body,
         } => {
             let etag = format!("\"{}\"", info.sha256);
-            let status = match outcome {
-                Outcome::Full => StatusCode::OK,
-                Outcome::Partial { .. } => StatusCode::PARTIAL_CONTENT,
-                Outcome::NotModified => StatusCode::NOT_MODIFIED,
-                Outcome::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
-                Outcome::Unsatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
-            };
-            let mut b = Response::builder().status(status).header(ETAG, &etag);
+            let mut b = Response::builder()
+                .status(status_of(outcome))
+                .header(ETAG, &etag);
             match outcome {
                 Outcome::Full | Outcome::Partial { .. } => {
                     b = b
@@ -1432,19 +1808,36 @@ mod tests {
             .await
             .unwrap();
         let started = tokio::time::Instant::now();
-        assert!(blocking(&a, |_| Ok(())).await.unwrap().is_none());
+        assert!(blocking(&a, |_| Ok(()), Ok).await.unwrap().is_none());
         assert!(started.elapsed() >= READ_WAIT);
         let waiting = {
             let a = Arc::clone(&a);
-            tokio::spawn(async move { blocking(&a, |_| Ok(())).await })
+            tokio::spawn(async move { blocking(&a, |_| Ok(()), Ok).await })
         };
         tokio::time::sleep(READ_WAIT / 2).await;
         waiting.abort();
         let _ = waiting.await;
         drop(held);
         assert_eq!(a.read_slots.available_permits(), READ_SLOTS);
-        assert_eq!(blocking(&a, |_| Ok(7)).await.unwrap(), Some(7));
+        assert_eq!(blocking(&a, |_| Ok(7), Ok).await.unwrap(), Some(7));
         assert_eq!(a.read_slots.available_permits(), READ_SLOTS);
+        // what was resolved is rendered under the read slot, the lock waiter let go
+        let (slots, waiters) = (Arc::clone(&a.read_slots), Arc::clone(&a.store.lock_waiters));
+        let all_waiters = waiters.available_permits();
+        let seen = blocking(
+            &a,
+            |a| Ok(Arc::clone(&a.store.lock_waiters).available_permits()),
+            move |resolving| {
+                Ok((
+                    resolving,
+                    slots.available_permits(),
+                    waiters.available_permits(),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, Some((all_waiters - 1, READ_SLOTS - 1, all_waiters)));
     }
 
     /// Every lock waiter of the store taken, a read is turned away after [`READ_WAIT`]
@@ -1457,12 +1850,12 @@ mod tests {
             waiters.push(a.store.lock_waiter().await.unwrap());
         }
         let started = tokio::time::Instant::now();
-        assert!(blocking(&a, |_| Ok(())).await.unwrap().is_none());
+        assert!(blocking(&a, |_| Ok(()), Ok).await.unwrap().is_none());
         let waited = started.elapsed();
         assert!(waited >= READ_WAIT && waited < READ_WAIT * 2, "{waited:?}");
         assert_eq!(a.read_slots.available_permits(), READ_SLOTS);
         drop(waiters);
-        assert_eq!(blocking(&a, |_| Ok(1)).await.unwrap(), Some(1));
+        assert_eq!(blocking(&a, |_| Ok(1), Ok).await.unwrap(), Some(1));
     }
 
     #[test]

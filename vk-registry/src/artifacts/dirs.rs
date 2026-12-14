@@ -1307,7 +1307,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn provenance(paths: &[&str]) -> Provenance {
+    pub(crate) fn provenance(paths: &[&str]) -> Provenance {
         Provenance {
             published: Some(job()),
             owner: Some(DirOwner {
@@ -1323,7 +1323,7 @@ pub(crate) mod tests {
     }
 
     /// The set holding the provenance of `paths`.
-    fn set(txn: &Txn<'_>, paths: &[&str]) -> ObjectRef {
+    pub(crate) fn set(txn: &Txn<'_>, paths: &[&str]) -> ObjectRef {
         txn.put_sets(&provenance(paths))
             .unwrap()
             .of(paths[0])

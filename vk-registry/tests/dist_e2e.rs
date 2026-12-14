@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vk_registry::artifacts::dirs::Directory;
 use vk_registry::artifacts::dist::stall::Pace;
-use vk_registry::artifacts::dist::{DistSpec, HostSpec, Limits, MIN_PROGRESS};
+use vk_registry::artifacts::dist::{DistSpec, ENTRY_INFO, HostSpec, Limits, MIN_PROGRESS};
 use vk_registry::artifacts::files::Staging;
 use vk_registry::artifacts::objects::{
     self, Entry, Kind, MANIFEST, ObjectRef, Provenance, Retention, Source,
@@ -488,11 +488,6 @@ async fn a_directory_redirects_to_its_slash() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404);
-    // listings are not served by this build
-    for path in ["/product/iso/d/", "/product/"] {
-        let resp = http.get(s.https(path)).send().await.unwrap();
-        assert_eq!(resp.status(), 501, "{path}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -636,8 +631,21 @@ async fn every_representation_is_refused_alike() {
         ),
         ("/secret/iso/latest.iso", reqwest::Method::GET, vec![], 200),
         ("/secret/iso/d", reqwest::Method::GET, vec![], 301),
-        ("/secret/iso/d/", reqwest::Method::GET, vec![], 501),
-        ("/secret/", reqwest::Method::GET, vec![], 501),
+        ("/secret/iso/d/", reqwest::Method::GET, vec![], 200),
+        ("/secret/iso/", reqwest::Method::HEAD, vec![], 200),
+        (
+            "/secret/iso/",
+            reqwest::Method::GET,
+            vec![("accept", "application/json".into())],
+            200,
+        ),
+        (
+            "/secret/iso/latest.iso",
+            reqwest::Method::GET,
+            vec![("accept", ENTRY_INFO.into())],
+            200,
+        ),
+        ("/secret/", reqwest::Method::GET, vec![], 200),
         ("/secret", reqwest::Method::GET, vec![], 301),
         ("/secret/iso/missing", reqwest::Method::GET, vec![], 404),
         ("/secret/missing/x", reqwest::Method::GET, vec![], 404),
@@ -811,6 +819,7 @@ async fn a_stalled_reader_is_dropped() {
             stall: Duration::from_secs(1),
             min: MIN_PROGRESS,
         },
+        ..Limits::default()
     });
     let mut conn = tokio::net::TcpStream::connect(s.plain).await.unwrap();
     conn.write_all(get("/product/big/f", "localhost").as_bytes())
@@ -848,6 +857,7 @@ async fn a_trickling_reader_is_dropped() {
             stall: Duration::from_secs(1),
             min: 4 << 20,
         },
+        ..Limits::default()
     });
     let mut conn = tokio::net::TcpStream::connect(s.plain).await.unwrap();
     conn.write_all(get("/product/big/f", "localhost").as_bytes())
@@ -984,4 +994,370 @@ async fn a_refused_connection_keeps_capability_privacy() {
     assert_eq!(header(&headers, "cache-control"), Some("private, no-store"));
     assert_eq!(header(&headers, "referrer-policy"), Some("no-referrer"));
     assert!(header(&headers, "www-authenticate").is_none());
+}
+
+/// The four-cell rows of an HTML listing: each row's href and its last cell.
+fn listed_rows(html: &str) -> Vec<(String, String)> {
+    html.lines()
+        .filter(|l| l.starts_with("<tr><td"))
+        .map(|l| {
+            let href = l.split("href=\"").nth(1).unwrap();
+            let href = &href[..href.find('"').unwrap()];
+            let size = l.rsplit("<td align=\"right\">").next().unwrap();
+            let size = size.strip_suffix("</td></tr>").unwrap();
+            (href.to_string(), size.to_string())
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_is_listed_as_html() {
+    let s = seeded("html", |_| {});
+    let http = s.client();
+    let resp = http.get(s.https("/product/iso/")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let h = resp.headers().clone();
+    assert_eq!(h["content-type"], "text/html; charset=utf-8");
+    assert_eq!(
+        h["content-security-policy"],
+        "default-src 'none'; img-src 'self'"
+    );
+    assert_eq!(h["referrer-policy"], "no-referrer");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["vary"], "Accept");
+    assert_eq!(h["accept-ranges"], "bytes");
+    assert!(h.get("last-modified").is_none());
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(h["etag"], format!("\"{}\"", sha256(&body)).as_str());
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("<title>Index of /product/iso</title>"));
+    // a link shows its target; the dangling one is left out
+    assert_eq!(
+        listed_rows(&html),
+        [
+            ("a.iso".to_string(), A_BYTES.len().to_string()),
+            ("d/".to_string(), "  - ".to_string()),
+            ("dl/".to_string(), "  - ".to_string()),
+            ("latest.iso".to_string(), A_BYTES.len().to_string()),
+        ]
+    );
+    assert!(html.contains(">2001-09-09 01:46<"));
+    // every href answers relative to the page, and a directory's lists again
+    for (href, _) in listed_rows(&html) {
+        let resp = http
+            .get(s.https(&format!("/product/iso/{href}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{href}");
+    }
+    let sub = http.get(s.https("/product/iso/dl/")).send().await.unwrap();
+    let sub = sub.text().await.unwrap();
+    assert!(sub.contains("<title>Index of /product/iso/dl</title>"));
+    assert_eq!(
+        listed_rows(&sub),
+        [("b.iso".to_string(), B_BYTES.len().to_string())]
+    );
+    // the icons a page names
+    for icon in ["/icons/folder.gif", "/icons/unknown.gif"] {
+        let resp = http.get(s.https(icon)).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-type"], "image/gif");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_takes_ranges_and_conditions() {
+    let s = seeded("listing-conditions", |_| {});
+    let http = s.client();
+    let url = s.https("/product/iso/");
+    let full = http.get(&url).send().await.unwrap();
+    let etag = full.headers()["etag"].to_str().unwrap().to_string();
+    let full = full.bytes().await.unwrap();
+    let resp = http
+        .get(&url)
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 304);
+    assert_eq!(resp.headers()["etag"], etag.as_str());
+    let resp = http
+        .get(&url)
+        .header("range", "bytes=0-14")
+        .header("if-range", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 206);
+    assert_eq!(
+        resp.headers()["content-range"],
+        format!("bytes 0-14/{}", full.len()).as_str()
+    );
+    assert_eq!(resp.bytes().await.unwrap(), full.slice(0..15));
+    // a date never validates a listing
+    let resp = http
+        .get(&url)
+        .header("if-modified-since", "Fri, 31 Dec 9999 23:59:59 GMT")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    // HEAD: the same headers, no body
+    let resp = http.head(&url).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["etag"], etag.as_str());
+    assert_eq!(
+        resp.headers()["content-length"],
+        full.len().to_string().as_str()
+    );
+    // JSON is another representation: another tag
+    let resp = http
+        .get(&url)
+        .header("accept", "application/json")
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_ne!(resp.headers()["etag"], etag.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_is_listed_as_json() {
+    let s = seeded("json", |_| {});
+    let http = s.client();
+    let resp = http
+        .get(s.https("/product/iso/"))
+        .header("accept", "text/html;q=0.5, application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    assert!(resp.headers().get("content-security-policy").is_none());
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        (&v["root"], &v["top"], &v["path"]),
+        (&"product".into(), &"iso".into(), &"".into())
+    );
+    let e = v["entries"].as_array().unwrap();
+    let names: Vec<&str> = e.iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["a.iso", "d", "dl", "gone", "latest.iso"]);
+    assert_eq!(e[0]["kind"], "file");
+    assert_eq!(e[0]["size"], A_BYTES.len());
+    assert_eq!(e[0]["sha256"], sha256(A_BYTES));
+    assert_eq!(e[0]["mtime"], 1_000_000_000);
+    assert_eq!(e[0]["date"], "2001-09-09T01:46:40Z");
+    assert_eq!(
+        e[0]["provenance"],
+        serde_json::json!({ "source": "legacy" })
+    );
+    assert!(e[0].get("mode").is_none());
+    assert_eq!(
+        (&e[1]["kind"], &e[1]["entries"], &e[1]["size"]),
+        (&"dir".into(), &1.into(), &B_BYTES.len().into())
+    );
+    assert!(e[1].get("provenance").is_none());
+    assert_eq!(
+        (&e[2]["kind"], &e[2]["target"], &e[2]["resolved"]),
+        (&"link".into(), &"d".into(), &"dir".into())
+    );
+    assert_eq!(
+        (&e[3]["dangling"], &e[3]["target"]),
+        (&true.into(), &"nope".into())
+    );
+    assert_eq!(e[4]["resolved"], "file");
+    assert_eq!(e[4]["sha256"], sha256(A_BYTES));
+    // through a link, the listing names what was asked
+    let v: serde_json::Value = http
+        .get(s.https("/product/iso/dl/"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["path"], "dl");
+    assert_eq!(v["entries"][0]["name"], "b.iso");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_answers_its_own_row() {
+    let s = seeded("entry", |_| {});
+    let http = s.client();
+    let listing: serde_json::Value = http
+        .get(s.https("/product/iso/"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (i, name) in ["a.iso", "d", "dl", "gone", "latest.iso"]
+        .iter()
+        .enumerate()
+    {
+        let resp = http
+            .get(s.https(&format!("/product/iso/{name}")))
+            .header("accept", ENTRY_INFO)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{name}");
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        assert_eq!(resp.headers()["vary"], "Accept");
+        let row: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(row, listing["entries"][i], "{name}");
+    }
+    // below a link to a directory, and missing names
+    let row: serde_json::Value = http
+        .get(s.https("/product/iso/dl/b.iso"))
+        .header("accept", ENTRY_INFO)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(row["name"], "b.iso");
+    assert_eq!(row["provenance"], serde_json::json!({ "source": "legacy" }));
+    for path in ["/product/iso/nope", "/product/iso/a.iso/x"] {
+        let resp = http
+            .get(s.https(path))
+            .header("accept", ENTRY_INFO)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+    }
+    // a wildcard never asks for it; on the top it is ignored
+    let resp = http
+        .get(s.https("/product/iso/a.iso"))
+        .header("accept", "*/*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["content-type"], "application/octet-stream");
+    let resp = http
+        .get(s.https("/product/iso"))
+        .header("accept", ENTRY_INFO)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 301);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_root_lists_its_tops() {
+    let s = seeded("tops", |_| {});
+    let a = stored(&s.a, &[b"x"]);
+    publish(&s.a, "product", "repo", &[("x", &a, 5)], &[]);
+    // a directory without a record is not a top
+    std::fs::create_dir_all(s.a.root().join("repos/publish/product/empty")).unwrap();
+    let http = s.client();
+    let v: serde_json::Value = http
+        .get(s.https("/product/"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["entries", "root"]);
+    let e = v["entries"].as_array().unwrap();
+    let names: Vec<&str> = e.iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["iso", "repo"]);
+    assert_eq!(e[1]["kind"], "dir");
+    assert_eq!((&e[1]["size"], &e[1]["entries"]), (&1.into(), &1.into()));
+    assert!(e[1]["tree"].as_str().unwrap().starts_with("sha256:"));
+    assert!(e[1].get("provenance").is_none() && e[1].get("date").is_none());
+    let html = http.get(s.https("/product/")).send().await.unwrap();
+    let html = html.text().await.unwrap();
+    assert_eq!(
+        listed_rows(&html)
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect::<Vec<_>>(),
+        ["iso/", "repo/"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_past_its_caps_is_refused_but_files_are_served() {
+    let s = seeded("caps", |_| {});
+    let http = s.client();
+    let mut limits = Limits::default();
+    limits.listing.entries = 2;
+    s.a.dist().unwrap().set_limits(limits);
+    for (path, accept) in [
+        ("/product/iso/", "text/html"),
+        ("/product/iso/", "application/json"),
+    ] {
+        let resp = http
+            .get(s.https(path))
+            .header("accept", accept)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 501, "{path} {accept}");
+    }
+    let resp = http
+        .get(s.https("/product/iso/a.iso"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    // a root with more tops than a listing shows, counted before any record is read
+    let x = stored(&s.a, &[b"x"]);
+    for top in ["more", "most"] {
+        publish(&s.a, "product", top, &[("x", &x, 5)], &[]);
+    }
+    let resp = http.get(s.https("/product/")).send().await.unwrap();
+    assert_eq!(resp.status(), 501);
+    // past the set budget, rows go without provenance and the entry still answers it
+    let mut limits = Limits::default();
+    limits.listing.sets = 0;
+    s.a.dist().unwrap().set_limits(limits);
+    let v: serde_json::Value = http
+        .get(s.https("/product/iso/"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["provenance_partial"], true);
+    assert!(v["entries"][0].get("provenance").is_none());
+    let row: serde_json::Value = http
+        .get(s.https("/product/iso/a.iso"))
+        .header("accept", ENTRY_INFO)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(row["provenance"], serde_json::json!({ "source": "legacy" }));
+    // a body past its cap is refused too
+    let mut limits = Limits::default();
+    limits.listing.rendered = 100;
+    s.a.dist().unwrap().set_limits(limits);
+    let resp = http.get(s.https("/product/iso/")).send().await.unwrap();
+    assert_eq!(resp.status(), 501);
+    // and a listing out of time is turned away for now
+    s.a.dist().unwrap().set_limits(Limits {
+        resolve: Duration::ZERO,
+        ..Limits::default()
+    });
+    let resp = http.get(s.https("/product/iso/")).send().await.unwrap();
+    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.headers()["retry-after"], "1");
+    let resp = http.get(s.https("/product/")).send().await.unwrap();
+    assert_eq!(resp.status(), 503);
 }

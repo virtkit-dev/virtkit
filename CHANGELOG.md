@@ -74,7 +74,9 @@ All notable changes to virtkit will be documented in this file.
   one, with their own connection caps and host names (`hosts`). A root is `access = "key"` by
   default: it is read with a distribution key from `vk-registry dist-key` that names it,
   listed in the `[dist] keys` file, which is read again every few seconds. Files are served
-  with ranges and `ETag` revalidation, links resolved inside their directory. See
+  with ranges and `ETag` revalidation, links resolved inside their directory. Directories
+  are listed as HTML pages scrapers read, or as JSON with sizes, digests and who published
+  each file from which ref; `/<root>/` lists its top directories. See
   [docs/artifact-distribution.md](docs/artifact-distribution.md). Remove `[dist]`, `access`
   and `http` before downgrading.
 - **Registry operators can give pipeline artifacts a separate, size-limited store.**

@@ -1745,7 +1745,36 @@ Copies preserve mtimes, names can change twice in a second and links can move to
 files. To avoid a false `304` or a spliced download, named files ignore `If-Modified-Since`,
 `If-Unmodified-Since` and dates in `If-Range`. A revoked file returns `410`. A
 directory without its trailing `/` is `301` to the request's own path encoded again, never
-to another host, its query kept; with it, `501` until listings are served. Answers of an
+to another host, with its query intact. With the slash, the registry reads rows under
+the store lock. JSON requires an explicit `application/json` in `Accept`. HTML takes the
+`q` of the most specific match among `text/html`, `text/*` and `*/*`. The highest positive
+`q` wins, with ties going to JSON. HTML is the fallback if neither qualifies.
+
+Scrapers rely on one four-cell `<tr>` per line. The first cell starts with an `<img>`
+(`/icons/folder.gif` for directories), the second with the entry's `<a>`. Directories
+show `-` for size. Each `href` is relative, percent-encoded outside `[A-Za-z0-9._~+-]`,
+with a trailing `/` for directories. Links resolve from the requested path so hops
+already taken count as they do for a `GET`. Only JSON shows dangling links.
+
+JSON adds file hashes (SHA-256), directory entry counts and the publishing job, ref
+and source (written, exported or promoted). It omits export IDs, tickets and the
+sealer's claims. The registry parses one set at a time, up to 256 sets per listing.
+It omits provenance for later sets and flags `provenance_partial`. Below the top
+directory, `Accept: application/vnd.virtkit.entry+json` on a path without a trailing
+`/` returns one row. The lookup follows links in the parent path and preserves the
+final entry.
+
+The registry scans one shard at a time. Listings allow 65,536 entries, 4 MiB of
+names and link targets, 1,024 links and a 16 MiB body. Exceeding a limit returns
+`501`, logged at most once a minute. Exhausting the 10-second resolution budget
+returns `503`. After rendering, the registry evaluates ranges and conditions as for
+files, using the body's SHA-256 as the `ETag`. HTML responses carry a
+`Content-Security-Policy` allowing only same-origin images and
+`Referrer-Policy: no-referrer`.
+
+`/<root>/` lists top directories with a record. The scan counts candidate directories
+against the 65,536 limit before checking records. Each record is read independently,
+so the listing can span multiple snapshots. Answers of an
 anonymous root are `Cache-Control: no-cache`, a key root's `private, no-cache`, so a
 revocation or a removal takes effect through any cache. Icons cache for one day.
 Other responses use `no-store`.
@@ -1761,7 +1790,8 @@ credential of the registry reads a root here, and a distribution key works nowhe
 
 What a reader costs is bounded apart from the connection caps. A read waits at most 5
 seconds, together, for one of 32 read slots and one of the store's lock waiters, and is
-503 past that; it holds both while it resolves, not while it sends. A body takes one of 256
+503 past that; it holds both while it resolves, the read slot alone while it renders and
+hashes a listing, and neither while it sends. A body takes one of 256
 body slots, and one more per 16384 chunks it leases, at once or 503: a `HEAD`, `304` or
 refusal takes none. One IPv4 address or IPv6 /64 can hold at most a quarter of the
 slots, and each body's weight is capped at that share. One HTTP client therefore

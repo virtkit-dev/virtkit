@@ -94,9 +94,28 @@ here, and a distribution key reads nothing anywhere else.
   name: two files of one name can share an mtime, so `If-Modified-Since` and a date in
   `If-Range` answer the whole current file.
 - A link: what it resolves to, inside its top directory; never a redirect.
-- A directory without its trailing `/`: a `301` to it with the slash. Directory listings
-  are `501` in this release.
-- A revoked file: `410`.
+- A directory without a trailing `/` redirects to the path with `/` (`301`).
+- With the slash, the default listing is HTML. For scrapers and grep, the four-column
+  table has one entry per line in byte order. Every `href` is relative. Directory
+  links end in `/`. HTML shows each link as the file or directory it resolves to.
+  Only JSON lists dangling links.
+- Request JSON with `Accept: application/json`. Rows include `name`, `kind` (`file`,
+  `dir`, `link`) and, where applicable, `size`, `mtime`, `date`, `sha256` for files,
+  `entries` for directories and `revoked` for revoked files. Links include `target`
+  and either `resolved` or `dangling`.
+  File and link `provenance` identifies the publishing GitLab project, ref, commit,
+  pipeline and job, and whether the content was written, exported or promoted.
+  Listings read at most 256 sets and report `"provenance_partial": true` beyond
+  that limit. For one row, request the entry's path below the top directory
+  without a trailing `/` and send `Accept: application/vnd.virtkit.entry+json`.
+- Listings support ranges and conditions like files. The `ETag` is the body's SHA-256.
+- `/<root>/` lists top directories with a published tree. JSON includes each size,
+  entry count and current tree digest.
+- A directory past 65,536 entries, 4 MiB of names, 1,024 links, or a 16 MiB page is not
+  listed (`501`). Link targets count toward the 4 MiB limit. Files remain readable by
+  name. A listing returns `503` if it exhausts its 10-second resolution budget.
+- A revoked file returns `410` but stays in listings. JSON includes its size, the
+  `sha256` used for revocation and `revoked`.
 - Repeated `/` in a path count as one; `.`, `..` and an encoded `/` are refused (400).
 
 ## Caching
