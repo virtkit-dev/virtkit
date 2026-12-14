@@ -210,7 +210,10 @@ bytes = "1.9"
 # process default. json/stream are pulled in by oci-client too, kept here explicitly.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "stream"] }
 # vk-tls builds its provider on ring's; graviola only adds the hybrid key exchange.
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
+# Pin 0.23.48. In 0.23.49 the server prefers P-384 over vk-tls's initial X25519
+# share between ring peers. The HelloRetryRequest fails the TLS 1.3 handshake tests.
+# That release also deprecates `ServerConfig::builder()`.
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "tls12", "logging", "std"] }
 # the `switch` subcommand: a userspace L2 gateway for microVMs. etherparse parses
 # and builds ethernet/ARP/IPv4/UDP (checksums); ipstack terminates arbitrary guest
 # TCP/UDP for transparent egress through the host's sockets (the gvproxy replacement).
