@@ -499,9 +499,10 @@ vk-agent artifact rm -r qa/
   removing the published directory blocks access. Removing a file leaves it readable
   through the URL. Revoke the file or run `url --revoke <url>`. Operators can revoke any URL
   with a maintenance key. `--origin`, or `VK_ARTIFACT_ORIGIN`, is the registry's address as
-  the machine reaches it; without it the command prints the path alone, `/c/<handle>/`. It
-  supports range requests so `curl -C -` can resume a download. The
-  [distribution listener](artifact-distribution.md) also lists directories over HTTPS.
+  the machine reaches it. Without either, the command uses `[dist] url` if configured
+  or prints just `/c/<handle>/`. Both listeners support range requests so `curl -C -`
+  can resume a download. The [distribution listener](artifact-distribution.md) also
+  lists directories over HTTPS.
 
   The URL is a secret: capture it into a variable, as above, and keep it out of job logs.
   Its handle also names the GitLab instance's enrollment ID, the project and the pipeline,

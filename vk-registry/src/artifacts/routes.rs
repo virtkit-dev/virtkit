@@ -1164,14 +1164,19 @@ async fn capabilities_route(
     })
     .await?;
     match minted {
-        Ok(Ok(m)) => json(
-            StatusCode::CREATED,
-            &serde_json::json!({
+        Ok(Ok(m)) => {
+            let path = format!("{}{}/", capabilities::PREFIX, m.handle);
+            let mut answer = serde_json::json!({
                 "capability": m.handle,
-                "path": format!("{}{}/", capabilities::PREFIX, m.handle),
+                "path": path,
                 "expires": m.expires,
-            }),
-        ),
+            });
+            // Include the full URL when the operator sets `[dist] url`.
+            if let Some(url) = artifacts.dist().and_then(|d| d.spec().url.as_deref()) {
+                answer["url"] = format!("{url}{path}").into();
+            }
+            json(StatusCode::CREATED, &answer)
+        }
         Ok(Err(r)) => Ok(capability_refused(r)),
         Err(refused) => Ok(refused),
     }

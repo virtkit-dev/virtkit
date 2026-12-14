@@ -79,8 +79,10 @@ All notable changes to virtkit will be documented in this file.
   each file from which ref; `/<root>/` lists its top directories. A tree replaced within the
   last day stays readable under `/<root>/<top>/@sha256:<tree>/`, every answer naming its
   tree in `x-vk-tree`, and a directory tells the tree a ref's last publication made current.
-  Both listeners support range requests on capability URLs. The HTTPS distribution
-  listener also lists directories. See
+  Both listeners support range requests on capability URLs. On the registry's listener, an
+  encoded dot segment or slash in their path now returns 400. The HTTPS distribution
+  listener also lists directories. With `[dist] url`, `vk-agent artifact url` prints the
+  listener's URL. See
   [docs/artifact-distribution.md](docs/artifact-distribution.md). Remove `[dist]`, `access`
   and `http` before downgrading.
 - **Registry operators can give pipeline artifacts a separate, size-limited store.**

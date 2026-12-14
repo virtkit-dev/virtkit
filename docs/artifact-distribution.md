@@ -18,6 +18,7 @@ hosts = [
   { name = "*", roots = ["*"] },
 ]
 keys = "/etc/vk-registry/dist-keys"
+url = "https://repositories.example"       # the HTTPS listener's address, for capability URLs
 max_connections = 256
 max_connections_per_client = 64
 
@@ -42,6 +43,9 @@ http = true            # also over plain HTTP; anonymous roots only
 - `access = "key"` (the default) serves a root over HTTPS to a distribution key naming it;
   `access = "anonymous"` to anyone. `http = true` also serves an anonymous root over plain
   HTTP. Plain HTTP never takes a credential.
+- Set `url` to the HTTPS address readers use, `https://host[:port]`. Jobs then receive
+  the full capability URL. `vk-agent artifact url` prints it unless `--origin` or
+  `VK_ARTIFACT_ORIGIN` overrides it.
 - With `[dist]`, no publication root may be named `c` or `icons`: the listener answers
   those paths itself.
 - `access` and `http` are inert without `[dist]`. Releases before this one refuse `[dist]`,

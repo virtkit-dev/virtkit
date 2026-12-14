@@ -156,15 +156,16 @@ enum ArtifactCmd {
     /// SOURCE is an export (`export:<id>/<path>`) or a publication directory this job
     /// reads. The URL serves that directory's files as they are now, to whoever holds it, for
     /// an hour or --ttl, 24 hours at most and never longer than an export lasts, nor than a
-    /// delegation it was read through. It prints `/c/<handle>/`, after --origin when given:
-    /// append a file's path. The URL is a secret: capture it into a variable, and keep it out
-    /// of the job's log.
+    /// delegation it was read through. It prints `/c/<handle>/` after --origin,
+    /// $VK_ARTIFACT_ORIGIN or the registry's distribution listener address, the first one
+    /// set, or that path alone: append a file's path. The URL is a secret: capture it into a
+    /// variable, and keep it out of the job's log.
     #[command(arg_required_else_help = true)]
     Url {
         /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: 1h]
         #[arg(long, value_name = "DURATION")]
         ttl: Option<String>,
-        /// The registry's address for that machine [default: $VK_ARTIFACT_ORIGIN]
+        /// Address to print it under [default: $VK_ARTIFACT_ORIGIN, else the listener's]
         #[arg(long, value_name = "URL")]
         origin: Option<String>,
         /// Revoke a URL this pipeline minted instead
@@ -838,11 +839,9 @@ fn artifact(cmd: ArtifactCmd) -> i32 {
                     .as_deref()
                     .map(vk_agent::artifact::parse_ttl)
                     .transpose()?;
-                let path = artifacts.url(&source, ttl).await?;
-                let origin = origin
-                    .or_else(|| std::env::var("VK_ARTIFACT_ORIGIN").ok())
-                    .unwrap_or_default();
-                println!("{}{path}", origin.trim_end_matches('/'));
+                let minted = artifacts.url(&source, ttl).await?;
+                let env = std::env::var("VK_ARTIFACT_ORIGIN").ok();
+                println!("{}", minted.printed(origin.as_deref(), env.as_deref()));
             }
             ArtifactCmd::Handoff {
                 base,

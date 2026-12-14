@@ -134,6 +134,16 @@ fn artifacts_quota(
     cap: u64,
     quota: vk_registry::artifacts::quota::PipelineQuotas,
 ) -> Arc<Artifacts> {
+    artifacts_dist(dir, cap, quota, None)
+}
+
+/// [`artifacts_quota`] with optional `[dist]` settings.
+fn artifacts_dist(
+    dir: &std::path::Path,
+    cap: u64,
+    quota: vk_registry::artifacts::quota::PipelineQuotas,
+    dist: Option<vk_registry::artifacts::dist::DistSpec>,
+) -> Arc<Artifacts> {
     use vk_registry::artifacts::quota::Quota;
     let bytes = |n| Quota {
         bytes: Some(n),
@@ -158,7 +168,7 @@ fn artifacts_quota(
             ..Default::default()
         }],
         maintenance_keys: Some(maintenance_keys(dir)),
-        ..Default::default()
+        dist,
     };
     Arc::new(Artifacts::open(&spec, &dir.join("store")).unwrap())
 }
@@ -186,8 +196,17 @@ fn state_quota(
     } else {
         Signer::generate(&key).unwrap()
     };
+    state_of(dir, signer, artifacts_quota(dir, cap, quota), auth)
+}
+
+/// A registry serving `artifacts`, taking the tokens `signer` signs.
+fn state_of(
+    dir: &std::path::Path,
+    signer: Signer,
+    artifacts: Arc<Artifacts>,
+    auth: vk_registry::auth::Auth,
+) -> (Arc<ServerState>, Signer, Arc<Artifacts>) {
     let store = Arc::new(Store::new(dir.join("store")).unwrap());
-    let artifacts = artifacts_quota(dir, cap, quota);
     store.bind_artifacts(Arc::clone(&artifacts)).unwrap();
     let state = Arc::new(ServerState {
         store,
@@ -3174,6 +3193,7 @@ async fn a_capability_url_reads_one_tree_and_nothing_else() {
     let expires = minted["expires"].as_u64().unwrap();
     assert!((before + 6 * 3600..=before + 6 * 3600 + 60).contains(&expires));
     let handle = minted["capability"].as_str().unwrap();
+    assert!(minted.get("url").is_none(), "no listener named: {minted}");
     let base = format!("{url}{}", minted["path"].as_str().unwrap());
     assert_eq!(base, format!("{url}/c/{handle}/"));
 
@@ -3544,4 +3564,42 @@ async fn an_integration_branch_hands_its_build_to_the_target_s_pipeline() {
         post_batch(&redeeming, &url, &second, "release:iso/main", publish, None).await;
     assert_eq!(status, 403, "{body}");
     assert!(body.to_string().contains("another pipeline"), "{body}");
+}
+
+/// With `[dist] url`, the registry returns both the capability path and the full URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_minted_capability_names_its_url() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("capability-url");
+    let dist = vk_registry::artifacts::dist::DistSpec {
+        url: Some("https://repositories.example".into()),
+        ..Default::default()
+    };
+    let artifacts = artifacts_dist(&dir, 1 << 30, Default::default(), Some(dist));
+    let (state, signer, _) = state_of(
+        &dir,
+        Signer::generate(&dir.join("token-key")).unwrap(),
+        artifacts,
+        vk_registry::auth::Auth::None,
+    );
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(branch_ci(100, "main", false)), Vec::new());
+    let image = upload(&http, &url, &job, &[b"the image".as_slice()]).await;
+    let ops = serde_json::json!([
+        { "op": "add", "path": "out/a.iso", "source": format!("file:{image}") },
+    ]);
+    let (status, body) = post_batch(&http, &url, &job, "space", ops, None).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, sealed) = seal(&http, &url, &job, serde_json::json!({ "path": "out" })).await;
+    assert_eq!(status, 201, "{sealed}");
+    let source = format!("export:{}/", sealed["export"].as_str().unwrap());
+    let (status, minted) =
+        capability(&http, &url, &job, serde_json::json!({ "source": source })).await;
+    assert_eq!(status, 201, "{minted}");
+    let path = minted["path"].as_str().unwrap();
+    assert_eq!(
+        minted["url"].as_str().unwrap(),
+        format!("https://repositories.example{path}")
+    );
 }

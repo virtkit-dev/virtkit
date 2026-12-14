@@ -1202,7 +1202,7 @@ read-only registry refuses their writes as it refuses the image store's.
 | `POST /artifacts/revoke` | `{"sha256"}` → `{"sha256", "generation", "blocked", "new"}`: a maintenance key revokes a file, below |
 | `POST /artifacts/exports` | `{"path", "ttl"}` → 201 `{"export", "tree", "expires"}`: seal a directory of the job's pipeline's space, below |
 | `GET`/`HEAD /artifacts/dir/export:<id>/<path>` | an export of the job's pipeline |
-| `POST /artifacts/capabilities` | `{"source", "ttl"}` → 201 `{"capability", "path", "expires"}`: a capability URL reading a directory the job reads, below |
+| `POST /artifacts/capabilities` | `{"source", "ttl"}` → 201 `{"capability", "path", "expires"[, "url"]}`: a capability URL reading a directory the job reads, below |
 | `POST /artifacts/capabilities/revoke` | `{"capability"}` or `{"all": true}` → `{"revoked": <count>}`; a maintenance key's `{"capability"}` or `{"gitlab", "project", "pipeline"}`, below |
 | `GET`/`HEAD /c/<handle>/<path>` | The handle grants access to a file in its tree. `GET` supports a single byte range |
 | `POST /artifacts/handoffs` | `{"export", "target", "base"}` → 201 `{"ticket", "target", "expires"}`: a handoff ticket for an export of the job's pipeline, below |
@@ -1527,7 +1527,8 @@ that tree. `ttl` defaults to one hour and must be between 1 and 86,400 seconds (
 otherwise). The registry caps the lifetime at the export's expiry or the 24 hours of
 publication history, and at the expiry of any delegation the job needed. The response
 includes the handle, `vkc_<gitlab>_<project>_<pipeline>_<64 hex digits>`, and `path`,
-`/c/<handle>/`. Append `path` to the registry URL the machine uses.
+`/c/<handle>/`. Append `path` to the registry URL the machine uses. With `[dist] url`,
+the response also includes `url`, the distribution listener's address followed by `path`.
 
 Each read requires a live export or a publication path that still resolves to a directory,
 and any required delegation must still be valid. Removing a published file leaves it

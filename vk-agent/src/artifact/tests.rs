@@ -1101,7 +1101,11 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
     assert!(format!("{:#}", refused.unwrap_err()).contains("a source is"));
 
     // A URL for a machine with no token, until the pipeline revokes it.
-    let path = job.url(&format!("{export}/"), Some(600)).await.unwrap();
+    let minted = job.url(&format!("{export}/"), Some(600)).await.unwrap();
+    // A registry that names no listener answers the path alone.
+    assert_eq!(minted.url, None);
+    assert_eq!(minted.printed(None, None), minted.path);
+    let path = minted.path;
     assert!(path.starts_with("/c/vkc_") && path.ends_with('/'), "{path}");
     assert!(
         job.url("out/", None).await.is_err(),
@@ -1360,4 +1364,28 @@ async fn a_creation_whose_answer_is_lost_is_not_sent_again() {
     assert!(cut().revoke_url(None).await.is_err());
     assert_eq!(taken.load(Ordering::SeqCst), 4);
     assert!(!kept("capabilities").join("100.json").exists());
+}
+
+/// An explicit origin overrides the registry's URL. Without either, print the path.
+#[test]
+fn a_capability_url_is_printed_after_the_origin_asked() {
+    use super::CapabilityUrl;
+    let minted = |url: Option<&str>| CapabilityUrl {
+        path: "/c/vkc_x/".into(),
+        url: url.map(str::to_string),
+    };
+    let named = minted(Some("https://repositories.example/c/vkc_x/"));
+    let (flag, env) = (Some("https://flag.example/"), Some("https://env.example"));
+    assert_eq!(named.printed(flag, env), "https://flag.example/c/vkc_x/");
+    assert_eq!(named.printed(None, env), "https://env.example/c/vkc_x/");
+    assert_eq!(named.printed(flag, None), "https://flag.example/c/vkc_x/");
+    assert_eq!(
+        named.printed(None, None),
+        "https://repositories.example/c/vkc_x/"
+    );
+    assert_eq!(
+        minted(None).printed(Some("http://10.0.0.1:5000"), None),
+        "http://10.0.0.1:5000/c/vkc_x/"
+    );
+    assert_eq!(minted(None).printed(None, None), "/c/vkc_x/");
 }

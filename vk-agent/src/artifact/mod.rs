@@ -447,6 +447,25 @@ impl Needs {
     }
 }
 
+/// A job's capability path, `/c/<handle>/`, and the full URL if `[dist] url` is set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityUrl {
+    pub path: String,
+    pub url: Option<String>,
+}
+
+impl CapabilityUrl {
+    /// Prefix the path with `--origin` or `VK_ARTIFACT_ORIGIN`, in that order.
+    /// Otherwise use the registry's full URL or fall back to the path alone.
+    pub fn printed(&self, flag: Option<&str>, env: Option<&str>) -> String {
+        match (flag.or(env), &self.url) {
+            (Some(origin), _) => format!("{}{}", origin.trim_end_matches('/'), self.path),
+            (None, Some(url)) => url.clone(),
+            (None, None) => self.path.clone(),
+        }
+    }
+}
+
 /// How long a delegation lasts, from `<n>`, `<n>s`, `<n>m`, `<n>h` or `<n>d`, in seconds.
 pub fn parse_ttl(s: &str) -> Result<u64> {
     let (digits, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
@@ -743,10 +762,11 @@ impl Artifacts {
         Ok(done)
     }
 
-    /// Mint a capability URL's path, `/c/<handle>/`, for the directory `source`, an export
-    /// or a publication directory the job reads, lasting `ttl` seconds or an hour: what a
-    /// machine with no token appends a file's path to, after the registry's address.
-    pub async fn url(&self, source: &str, ttl: Option<u64>) -> Result<String> {
+    /// Mint a capability URL for `source`, an export or publication directory the job
+    /// can read. `ttl` is in seconds and defaults to one hour. A machine without a token
+    /// appends the file's path to the full URL or to `/c/<handle>/` under the registry's
+    /// address.
+    pub async fn url(&self, source: &str, ttl: Option<u64>) -> Result<CapabilityUrl> {
         let t = Target::parse(source)?;
         if t.in_space() || t.delegated() {
             bail!(
@@ -771,10 +791,16 @@ impl Artifacts {
         if a.status != StatusCode::CREATED {
             return Err(refused("minting a URL", &a));
         }
-        match a.json()["path"].as_str() {
-            Some(path) => Ok(path.to_string()),
-            None => bail!("the registry's answer names no URL"),
-        }
+        let answer = a.json();
+        let Some(path) = answer["path"].as_str() else {
+            bail!("the registry's answer names no URL");
+        };
+        // An earlier registry names the path alone.
+        let url = answer["url"].as_str().map(str::to_string);
+        Ok(CapabilityUrl {
+            path: path.to_string(),
+            url,
+        })
     }
 
     /// Revoke the capability URL `url` names, which this job's pipeline minted, or with
