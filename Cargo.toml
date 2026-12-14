@@ -225,8 +225,23 @@ listenfd = "1"
 log = "0"
 rand = "0.10"
 # Disable russh's default aws-lc-rs backend and reuse vk-tls's ring fallback.
-# Keep `rsa` so the SSH server accepts clients' RSA keys.
-russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
+# Keep the other default algorithms. The guest generates its host key, so it
+# needs no private key encryption.
+russh = { version = "0.66", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "hash-sha1",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+] }
 russh-sftp = "3"
 # /run/vk control filesystem (`ctlfs`, vk-agent): pure-Rust FUSE, mounted by
 # PID-1 root directly through the mount syscall (no fusermount, no libfuse).
