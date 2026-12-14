@@ -111,7 +111,7 @@ libc = "0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # compose-subset parsing for `vk run --compose` (safe-Rust YAML parser)
-serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 # read a `docker export` stream and transcode it into a cpio initramfs (cpio.rs)
 tar = "0.4"
 # pull OCI images straight from a registry (no docker daemon); rustls so the
@@ -180,7 +180,7 @@ bzip2 = "0.6"
 # The xz payload of a distribution kernel (bzImage) uses the x86 BCJ filter, which lzma-rs
 # does not decode: lzma-rust2 does, in pure Rust too. The decoder alone ("encoder" is for
 # tests).
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 # tokio features are member-specific; only the version is pinned here.
 tokio = { version = "1" }
 # vk-gitlab notes SIGTERM and SIGINT the moment they arrive, beside tokio's own handling

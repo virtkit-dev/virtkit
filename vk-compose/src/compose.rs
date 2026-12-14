@@ -977,12 +977,14 @@ pub fn parse(
 }
 
 /// Shared parsing options for `vk run` and `vk dev init`. Only YAML 1.2's `true`/`false`
-/// are booleans, so `off` stays a string for `x-virtkit` axes. Unknown tags
+/// are booleans, so `off` stays a string for `x-virtkit` axes. Radix prefixes must be
+/// lowercase, so `0XFF` stays a string. Unknown tags
 /// (`!reset`) are errors; `!!binary` keeps its text, `.inf` and `.nan` stay strings,
 /// and errors are one line.
 fn yaml_options() -> serde_saphyr::Options {
     serde_saphyr::options! {
         strict_booleans: true,
+        lowercase_radix_prefixes_only: true,
         reject_unsupported_tags: true,
         ignore_binary_tag_for_string: true,
         non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::AsString,
@@ -992,7 +994,28 @@ fn yaml_options() -> serde_saphyr::Options {
 
 /// A YAML document as a node tree, its mapping keys all strings.
 pub fn yaml_node(yaml: &str) -> Result<YamlNode> {
-    serde_saphyr::from_str_with_options(yaml, yaml_options()).map_err(plain_error)
+    let mut node =
+        serde_saphyr::from_str_with_options(yaml, yaml_options()).map_err(plain_error)?;
+    spell_wide_keys(&mut node, yaml);
+    Ok(node)
+}
+
+/// Give each key read as an integer beyond 64 bits its spelling in `yaml`.
+fn spell_wide_keys(node: &mut YamlNode, yaml: &str) {
+    match node {
+        YamlNode::Leaf(_) | YamlNode::Big(_) => {}
+        YamlNode::Seq(items) => items
+            .iter_mut()
+            .for_each(|item| spell_wide_keys(&mut item.value, yaml)),
+        YamlNode::Map(entries) => {
+            for (key, value) in entries {
+                if let Some(text) = key.1.take().and_then(|at| source_text(yaml, at)) {
+                    key.0 = text.to_string();
+                }
+                spell_wide_keys(&mut value.value, yaml);
+            }
+        }
+    }
 }
 
 /// The error without the advice serde-saphyr appends for its own callers (`, set
@@ -1026,12 +1049,22 @@ pub fn yaml_value(yaml: &str) -> Result<serde_json::Value> {
 /// A parsed YAML node whose children retain source locations to recover number spellings.
 pub enum YamlNode {
     Leaf(serde_json::Value),
+    /// Decimal fallback for integers outside both `i64` and `u64`. A JSON number cannot
+    /// represent them exactly in general. Use the source spelling when available.
+    Big(String),
     Seq(Vec<serde_saphyr::Spanned<YamlNode>>),
     Map(Vec<(YamlKey, serde_saphyr::Spanned<YamlNode>)>),
 }
 
-/// Mapping keys must be strings: `1:` and `true:` are refused, not coerced to strings.
-pub struct YamlKey(pub String);
+/// Mapping keys must be strings. Reject `1:` and `true:`, but preserve the spelling of
+/// integers outside both 64-bit ranges, such as `0x10000000000000000`.
+pub struct YamlKey(pub String, Option<serde_saphyr::Location>);
+
+/// For integers beyond 64 bits, `wide` is true and `text` holds the decimal value.
+struct KeyRead {
+    text: String,
+    wide: bool,
+}
 
 impl YamlNode {
     /// `at` is where the node is defined: an alias or a merged key points at its anchor.
@@ -1049,6 +1082,10 @@ impl YamlNode {
                 _ => Value::Bool(b),
             },
             YamlNode::Leaf(v) => v,
+            YamlNode::Big(decimal) => Value::String(
+                at.and_then(|at| source_text(yaml, at))
+                    .map_or(decimal, str::to_string),
+            ),
             YamlNode::Seq(items) => items
                 .into_iter()
                 .map(|item| item.value.into_json(yaml, Some(item.defined)))
@@ -1084,19 +1121,30 @@ fn integer_shaped(number: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-impl<'de> Deserialize<'de> for YamlKey {
+impl<'de> Deserialize<'de> for KeyRead {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Visitor;
         impl serde::de::Visitor<'_> for Visitor {
-            type Value = YamlKey;
+            type Value = KeyRead;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a string key")
             }
-            fn visit_str<E>(self, s: &str) -> Result<YamlKey, E> {
-                Ok(YamlKey(s.to_string()))
+            fn visit_str<E>(self, s: &str) -> Result<KeyRead, E> {
+                let text = s.to_string();
+                Ok(KeyRead { text, wide: false })
             }
-            fn visit_string<E>(self, s: String) -> Result<YamlKey, E> {
-                Ok(YamlKey(s))
+            fn visit_string<E>(self, text: String) -> Result<KeyRead, E> {
+                Ok(KeyRead { text, wide: false })
+            }
+            // Only integers outside `i64` and `u64` reach these: the others go to
+            // `visit_i64` and `visit_u64`, which refuse them.
+            fn visit_i128<E>(self, n: i128) -> Result<KeyRead, E> {
+                let text = n.to_string();
+                Ok(KeyRead { text, wide: true })
+            }
+            fn visit_u128<E>(self, n: u128) -> Result<KeyRead, E> {
+                let text = n.to_string();
+                Ok(KeyRead { text, wide: true })
             }
         }
         d.deserialize_any(Visitor)
@@ -1122,6 +1170,18 @@ impl<'de> Deserialize<'de> for YamlNode {
             }
             fn visit_u64<E>(self, n: u64) -> Result<YamlNode, E> {
                 Ok(YamlNode::Leaf(n.into()))
+            }
+            fn visit_i128<E>(self, n: i128) -> Result<YamlNode, E> {
+                Ok(i64::try_from(n).map_or_else(
+                    |_| YamlNode::Big(n.to_string()),
+                    |n| YamlNode::Leaf(n.into()),
+                ))
+            }
+            fn visit_u128<E>(self, n: u128) -> Result<YamlNode, E> {
+                Ok(u64::try_from(n).map_or_else(
+                    |_| YamlNode::Big(n.to_string()),
+                    |n| YamlNode::Leaf(n.into()),
+                ))
             }
             fn visit_f64<E: Error>(self, n: f64) -> Result<YamlNode, E> {
                 serde_json::Number::from_f64(n)
@@ -1149,8 +1209,11 @@ impl<'de> Deserialize<'de> for YamlNode {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<YamlNode, A::Error> {
                 let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry()? {
-                    entries.push(entry);
+                while let Some((key, value)) =
+                    map.next_entry::<serde_saphyr::Spanned<KeyRead>, _>()?
+                {
+                    let at = key.value.wide.then_some(key.defined);
+                    entries.push((YamlKey(key.value.text, at), value));
                 }
                 Ok(YamlNode::Map(entries))
             }
@@ -3411,6 +3474,40 @@ mod tests {
         assert_eq!(env["NINF"], "-.inf");
         assert_eq!(env["NAN"], ".nan");
         assert_eq!(env["BIN"], "aGk=");
+    }
+
+    #[test]
+    fn uppercase_radix_prefixes_are_strings() {
+        let u = one(
+            "services:\n  a:\n    image: x\n    environment:\n      HEX: 0XFF\n\
+             \x20     OCT: 0O17\n      BIN: 0B101\n      ANCHORED: &h 0XfF\n      ALIAS: *h\n",
+        );
+        let env: BTreeMap<_, _> = u.environment.into_iter().collect();
+        assert_eq!(env["HEX"], "0XFF");
+        assert_eq!(env["OCT"], "0O17");
+        assert_eq!(env["BIN"], "0B101");
+        assert_eq!(env["ANCHORED"], "0XfF");
+        assert_eq!(env["ALIAS"], "0XfF");
+    }
+
+    #[test]
+    fn keys_beyond_64_bits_keep_their_spelling() {
+        let u = one(
+            "services:\n  a:\n    image: x\n    environment:\n      0x10000000000000001: hex\n\
+             \x20     18446744073709551616: big\n      -9223372036854775809: low\n",
+        );
+        let env: BTreeMap<_, _> = u.environment.into_iter().collect();
+        assert_eq!(env["0x10000000000000001"], "hex");
+        assert_eq!(env["18446744073709551616"], "big");
+        assert_eq!(env["-9223372036854775809"], "low");
+        let names = |yaml: &str| match yaml_node(yaml).unwrap() {
+            YamlNode::Map(entries) => entries.into_iter().map(|(k, _)| k.0).collect::<Vec<_>>(),
+            _ => panic!("not a mapping"),
+        };
+        assert_eq!(
+            names("0X10000000000000000: a\n0x10000000000000000: b\n"),
+            ["0X10000000000000000", "0x10000000000000000"]
+        );
     }
 
     #[test]
