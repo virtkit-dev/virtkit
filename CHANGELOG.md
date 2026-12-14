@@ -4,6 +4,10 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **The hidden `vk image-digest IMAGE` command prints the digest `vk build` uses for `FROM IMAGE`.**
+
 ### Fixed
 
 - **Guests on x86_64 no longer print a kernel WARNING with a stack trace at boot.**

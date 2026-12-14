@@ -45,6 +45,8 @@ pub mod parser;
 // Disk-device naming (0 = vda, 1 = vdb, …) — also used by `run::boot_session` to name the
 // build guest's ephemeral /tmp scratch disk.
 pub use exec::vd_name;
+// Expose `FROM` digest resolution to `vk image-digest`.
+pub use exec::base_image_digest;
 mod plan;
 mod progress;
 // The heartbeat cadence, wait format and plain-mode test, shared with the waits that run

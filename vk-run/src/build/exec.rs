@@ -567,6 +567,18 @@ fn base_creds(
         .with_context(|| format!("the credential for {image}"))
 }
 
+/// Resolve the `FROM` manifest digest afresh with the build's credential ([`base_creds`]).
+/// Propagate errors that make [`base_digest`] fall back to the image reference as the cache key.
+pub async fn base_image_digest(
+    registry: Option<&crate::config::Registry>,
+    image: &str,
+) -> Result<String> {
+    match base_creds(registry, image)? {
+        Some(creds) => crate::oci::resolve_digest_auth(image, &creds).await,
+        None => crate::oci::resolve_digest(image).await,
+    }
+}
+
 /// [`base_creds`], or anonymous.
 fn pull_creds(
     registry: Option<&crate::config::Registry>,
@@ -3647,6 +3659,40 @@ mod tests {
         crate::registry_access::testutil::held(&dir, "vkt_late", vk_peer::now_secs());
         assert!(base_creds(Some(&rg), "reg.example.com/images/base:1").is_err());
         assert_eq!(token_free(&rg), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pinned images return their digest without a registry request on any host.
+    /// An expired credential still fails resolution on the configured registry's host.
+    #[test]
+    fn base_image_digest_takes_a_pinned_digest_as_is() {
+        let dir = tmpdir("base-image-digest");
+        let mut rg = crate::config::Registry::for_share(
+            "reg.example.com/ci".into(),
+            false,
+            None,
+            String::new(),
+            None,
+            None,
+            None,
+        );
+        rg.node_access = Some(crate::registry_access::testutil::held(
+            &dir,
+            "vkt_node",
+            u64::MAX,
+        ));
+        let digest = format!("sha256:{}", "0".repeat(64));
+        for image in [
+            format!("reg.example.com/images/base:1@{digest}"),
+            format!("alpine@{digest}"),
+        ] {
+            let got = block_on(base_image_digest(Some(&rg), &image)).unwrap();
+            assert_eq!(got, digest, "{image}");
+        }
+        crate::registry_access::testutil::held(&dir, "vkt_late", vk_peer::now_secs());
+        let pinned = format!("reg.example.com/images/base@{digest}");
+        let err = block_on(base_image_digest(Some(&rg), &pinned)).unwrap_err();
+        assert!(format!("{err:#}").contains("the credential for"), "{err:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

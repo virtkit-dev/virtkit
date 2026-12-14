@@ -954,6 +954,20 @@ enum Cmd {
               value_parser = clap::value_parser!(u64).range(1..))]
         mem_secs: u64,
     },
+    /// plumbing: the manifest digest an image reference resolves to in its registry
+    ///
+    /// Prints the manifest digest (e.g. `sha256:…`) that `vk build` uses for `FROM IMAGE`.
+    /// For a multi-platform image, this is the image index digest. Use `FROM IMAGE@DIGEST`
+    /// to build on the same image even if the tag moves.
+    ///
+    /// Uses the `[registry]` credential for that host and anonymous access elsewhere.
+    /// Resolution times out after 30s. A pinned reference skips the registry request,
+    /// but an expired credential for that host still causes an error.
+    #[command(hide = true)]
+    ImageDigest {
+        /// image reference, <name>[:tag][@digest]
+        reference: String,
+    },
     /// Keys that sign vk, vk-registry and vk-gitlab releases for a fleet (experimental)
     ///
     /// `generate` makes a key and prints the public half for `[node] release_keys` (or a
@@ -5491,6 +5505,25 @@ async fn cli_main(cli: Cli) -> ExitCode {
         }
         return exit_code(1);
     }
+    if let Cmd::ImageDigest { reference } = &cli.cmd {
+        // An unreachable registry must not block callers indefinitely.
+        const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        let resolve = build::base_image_digest(cfg.registry.as_ref(), reference);
+        let resolved = match tokio::time::timeout(RESOLVE_TIMEOUT, resolve).await {
+            Ok(resolved) => resolved,
+            Err(_) => Err(anyhow::anyhow!(
+                "resolving the manifest digest for {reference}: no answer in {}s",
+                RESOLVE_TIMEOUT.as_secs()
+            )),
+        };
+        return match resolved {
+            Ok(digest) => {
+                println!("{digest}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&e, 1),
+        };
+    }
     if let Cmd::OciPull {
         reference,
         out,
@@ -6403,6 +6436,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         | Cmd::MkextOci { .. }
         | Cmd::Build { .. }
         | Cmd::OciPull { .. }
+        | Cmd::ImageDigest { .. }
         | Cmd::DockerHash { .. }
         | Cmd::Fingerprint { .. }
         | Cmd::List { .. }
@@ -7854,6 +7888,18 @@ mod tests {
                 .unwrap_err()
                 .contains("port")
         );
+    }
+
+    #[test]
+    fn image_digest_is_hidden_plumbing_taking_one_reference() {
+        let digest = format!("sha256:{}", "0".repeat(64));
+        let image = format!("alpine:3.20@{digest}");
+        let cli = Cli::try_parse_from(["vk", "image-digest", &image]).unwrap();
+        assert!(matches!(&cli.cmd, Cmd::ImageDigest { reference } if *reference == image));
+        assert!(Cli::try_parse_from(["vk", "image-digest"]).is_err());
+        let cmd = <Cli as clap::CommandFactory>::command();
+        let sub = cmd.find_subcommand("image-digest").unwrap();
+        assert!(sub.is_hide_set());
     }
 
     #[test]
