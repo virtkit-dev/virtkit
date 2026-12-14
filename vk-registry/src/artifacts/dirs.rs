@@ -11,8 +11,8 @@ use anyhow::{Context, Result, bail};
 
 use super::objects::{
     self, BuiltTree, Chunk, DirOwner, Entry, FileBody, FileInfo, INDEX, Kind, MANIFEST, MAX_OBJECT,
-    Object, ObjectRef, ParsedTree, Provenance, Record, RefOwner, Released, Retention, TreeTotals,
-    Usage,
+    Object, ObjectRef, ParsedTree, Provenance, Record, RefOwner, Released, Retention, Stamp,
+    TreeTotals, Usage,
 };
 use super::{Artifacts, Reservation, WriteRefused, Writing, durable};
 use crate::{LockGuard, digest_hex};
@@ -854,12 +854,13 @@ impl Txn<'_> {
             }
             (true, None) => Some(Released::new()),
         };
-        self.commit_owned(tree, retention, (owner, None), released, now)
+        self.commit_owned(tree, retention, (owner, None), released, now, Stamp::None)
     }
 
     /// [`Txn::commit`], the record naming the pipeline and the ref owning the directory; with
     /// `history`, what the current tree, as this transaction reads it, holds that `tree` does
-    /// not ([`Artifacts::released`]), which its history keeps.
+    /// not ([`Artifacts::released`]), which its history keeps; `published` says who made
+    /// `tree` current.
     pub(crate) fn commit_owned(
         self,
         tree: &StoredTree,
@@ -867,11 +868,18 @@ impl Txn<'_> {
         owner: (Option<DirOwner>, Option<RefOwner>),
         history: Option<Released>,
         now: u64,
+        published: Stamp,
     ) -> Result<String> {
-        self.commit_locked(tree, retention, owner, history, now)
+        self.commit_locked(tree, retention, owner, history, now, published)
     }
 
     /// [`Txn::commit_owned`], the directory still locked until the transaction is dropped.
+    /// Use `published` for a new tree. A record-only change keeps the tree's stamp.
+    ///
+    /// Build the record and shards in memory. If an object exceeds the size limit or the
+    /// store is full, retry without stamps on new objects. Missing stamps read as
+    /// [`Stamp::Unknown`]. If the record is still too large, rewrite retained shards
+    /// without stamps too, so their descriptors match the unstamped format.
     pub(crate) fn commit_locked(
         &self,
         tree: &StoredTree,
@@ -879,56 +887,104 @@ impl Txn<'_> {
         (owner, ref_owner): (Option<DirOwner>, Option<RefOwner>),
         history: Option<Released>,
         now: u64,
+        published: Stamp,
     ) -> Result<String> {
         if tree.txn != self.id {
             bail!("a tree stored by another transaction");
         }
         let current = self.current()?;
         let root = tree.root.clone();
-        let store = &self.artifacts.store;
+        let a = self.artifacts;
+        let store = &a.store;
         let tags = Path::new("repos").join(&self.repository).join("tags");
         let tag = store.tag_path(&self.repository, CURRENT);
-        let mut kept = Vec::new();
-        if let Some((digest, old)) = &current {
-            if old.current == root
-                && old.retention == retention
-                && old.owner == owner
-                && old.ref_owner == ref_owner
-            {
-                // A retry of a commit that may have failed past its rename: make it durable.
-                self.artifacts.sync_tag(&self.repository)?;
-                return Ok(digest.clone());
-            }
-            match history {
-                Some(released) if old.current != root => {
-                    let (h, shards) = objects::supersede_releasing(
-                        &old.history,
-                        |r| objects::parse_history(&self.artifacts.object(r)?),
-                        old.current.clone(),
-                        released,
-                        now,
-                    )?;
-                    self.put(&shards)?;
-                    kept = h;
-                }
-                Some(_) => kept = old.history.clone(),
-                None => {}
-            }
+        if let Some((digest, old)) = &current
+            && old.current == root
+            && old.retention == retention
+            && old.owner == owner
+            && old.ref_owner == ref_owner
+        {
+            // A retry of a commit that may have failed past its rename: make it durable.
+            a.sync_tag(&self.repository)?;
+            return Ok(digest.clone());
         }
         self.flush()?;
         let old_root = current.as_ref().map(|(_, r)| r.current.clone());
-        Verifier::new(self.artifacts).tree(&root, old_root.as_ref())?;
-        let record = objects::record(&Record {
-            current: root,
-            totals: tree.totals,
-            history: kept,
-            retention,
-            owner,
-            ref_owner,
-            sealer: None,
-        })?;
-        self.put(std::slice::from_ref(&record))?;
-        self.flush()?;
+        Verifier::new(a).tree(&root, old_root.as_ref())?;
+        let read = |r: &ObjectRef| objects::parse_history(&a.object(r)?);
+        // Level 0 keeps stamps. Level 1 omits them on new objects. Level 2 also strips
+        // them from retained shards.
+        let build = |level: u8| -> Result<Vec<Object>> {
+            let stamped = level == 0;
+            let mut written = Vec::new();
+            let mut kept = Vec::new();
+            let mut stamp = published.clone();
+            if let Some((_, old)) = &current {
+                match &history {
+                    Some(released) if old.current != root => {
+                        let (h, shards) = objects::supersede_releasing(
+                            &old.history,
+                            read,
+                            (old.current.clone(), old.published.clone()),
+                            released.clone(),
+                            now,
+                            stamped,
+                        )?;
+                        written = shards;
+                        kept = h;
+                    }
+                    Some(_) => kept = old.history.clone(),
+                    None => {}
+                }
+                if old.current == root {
+                    stamp = old.published.clone();
+                }
+            }
+            if level >= 2 {
+                for h in &mut kept {
+                    if written.iter().any(|o| o.digest == h.shard.digest) {
+                        continue;
+                    }
+                    let shard = objects::history_stamped(&read(&h.shard)?, false)?;
+                    h.shard = shard.at(INDEX);
+                    written.push(shard);
+                }
+            }
+            written.push(objects::record(&Record {
+                current: root.clone(),
+                totals: tree.totals,
+                history: kept,
+                retention,
+                owner: owner.clone(),
+                ref_owner: ref_owner.clone(),
+                sealer: None,
+                published: if stamped { stamp } else { Stamp::Unknown },
+            })?);
+            Ok(written)
+        };
+        let mut level = 0;
+        let record = loop {
+            let built = match build(level) {
+                Err(e) if level < 2 && objects::TooLarge::of(&e).is_some() => {
+                    level += 1;
+                    continue;
+                }
+                b => b?,
+            };
+            let mut held = match a.reserve(a.needed(&built), false) {
+                // Unstamped objects are smaller; rewriting the shards kept is not.
+                Err(WriteRefused::Full) if level == 0 => {
+                    level = 1;
+                    continue;
+                }
+                r => r?,
+            };
+            a.put_objects(&built, &mut held)?;
+            break built
+                .into_iter()
+                .last()
+                .context("a commit writes its record")?;
+        };
         durable::mkdirs(&store.root, &tags)?;
         durable::replace(&tag, record.digest.as_bytes(), &store.uploads_dir())?;
         Ok(record.digest)
@@ -959,6 +1015,7 @@ impl Txn<'_> {
             owner: Some(owner),
             ref_owner: None,
             sealer: Some(Box::new(sealer.clone())),
+            published: Stamp::None,
         })?;
         self.put(std::slice::from_ref(&record))?;
         self.flush()?;
@@ -1690,6 +1747,301 @@ pub(crate) mod tests {
         whole(&a, &recent);
     }
 
+    fn by(git_ref: &str, pipeline: u64) -> Stamp {
+        Stamp::By(objects::tests::published(git_ref, pipeline))
+    }
+
+    /// A record carries its current tree's stamp, which goes into the history with the tree
+    /// once another replaces it. A record changed with its tree kept, for a claim, keeps that
+    /// stamp whatever the commit says; a space and an export carry none.
+    #[test]
+    fn a_stamp_follows_its_tree_and_a_claim_keeps_it() {
+        let a = open("stamps");
+        let dir = publish("docs");
+        let commit = |content: &[u8], ref_owner: Option<RefOwner>, stamp: Stamp| {
+            let txn = a.begin(&dir).unwrap();
+            let set = set(&txn, &["f"]);
+            drop(txn);
+            let f = file(&a, "f", content, &set);
+            let txn = a.begin(&dir).unwrap();
+            let tree = txn.put_tree(&objects::tree(vec![f]).unwrap()).unwrap();
+            txn.commit_owned(
+                &tree,
+                Retention::Keep,
+                (None, ref_owner),
+                Some(Released::new()),
+                now(),
+                stamp,
+            )
+            .unwrap();
+        };
+        let record = || a.current(&dir).unwrap().unwrap().1;
+        commit(b"one", None, by("refs/heads/main", 1));
+        let first = record();
+        assert_eq!(first.published, by("refs/heads/main", 1));
+        let owner = RefOwner {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            git_ref: "refs/heads/main".into(),
+            protected: true,
+        };
+        commit(b"one", Some(owner.clone()), by("refs/heads/other", 2));
+        let claimed = record();
+        assert_eq!(claimed.current, first.current);
+        assert_eq!(claimed.ref_owner, Some(owner.clone()));
+        assert_eq!(claimed.published, by("refs/heads/main", 1));
+        assert!(claimed.history.is_empty());
+        commit(b"two", Some(owner), Stamp::None);
+        let second = record();
+        assert_eq!(second.published, Stamp::None);
+        let shard = objects::parse_history(&a.object(&second.history[0].shard).unwrap()).unwrap();
+        assert_eq!(shard[0].tree, first.current);
+        assert_eq!(shard[0].published, by("refs/heads/main", 1));
+
+        let space = Directory::Space {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            pipeline: 100,
+        };
+        let txn = a.begin(&space).unwrap();
+        let set = set(&txn, &["f"]);
+        drop(txn);
+        let f = file(&a, "f", b"space", &set);
+        let txn = a.begin(&space).unwrap();
+        let tree = txn.put_tree(&objects::tree(vec![f]).unwrap()).unwrap();
+        txn.commit(&tree, Retention::Keep, None, false, now())
+            .unwrap();
+        assert_eq!(a.current(&space).unwrap().unwrap().1.published, Stamp::None);
+        let export = Directory::Export {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            pipeline: 100,
+            id: "e".repeat(32),
+        };
+        let txn = a.begin(&export).unwrap();
+        txn.commit_export(
+            (&second.current, second.totals),
+            now() + 60,
+            DirOwner {
+                gitlab: "ab".repeat(16),
+                project_id: 7,
+                pipeline: 100,
+            },
+            &job(),
+        )
+        .unwrap();
+        assert_eq!(
+            a.current(&export).unwrap().unwrap().1.published,
+            Stamp::None
+        );
+    }
+
+    /// A failed sync after rename leaves the stamped tree current even if the writer
+    /// received no confirmation. A retry preserves the record.
+    #[test]
+    fn a_failed_sync_leaves_its_stamp() {
+        let renamed_tag = |events: &[Event]| {
+            events
+                .iter()
+                .position(|e| matches!(e, Event::Renamed(p) if p.ends_with("tags/current")))
+                .unwrap()
+        };
+        let stamp = by("refs/heads/main", 1);
+        let probe = open("failed-sync-stamp-probe");
+        log::start();
+        change_by(&probe, &publish("docs"), b"a release", stamp.clone()).unwrap();
+        let at = renamed_tag(&log::take()) + 1;
+        let a = open("failed-sync-stamp");
+        let dir = publish("docs");
+        log::start();
+        log::crash_after(at);
+        change_by(&a, &dir, b"a release", stamp.clone()).unwrap_err();
+        log::take();
+        let (landed, record) = a.current(&dir).unwrap().unwrap();
+        assert_eq!(record.published, stamp);
+        let retried = change_by(&a, &dir, b"a release", by("refs/heads/other", 2)).unwrap();
+        assert_eq!(retried, landed);
+        assert_eq!(a.current(&dir).unwrap().unwrap().1.published, stamp);
+    }
+
+    /// Stamps never fail a commit, nor move a shard boundary: objects that would pass their
+    /// limit with them are written without, as a release keeping none would write them, and
+    /// what they lose reads as unknown.
+    #[test]
+    fn a_stamp_never_fails_a_write() {
+        let a = open("stamp-fits");
+        let dir = publish("docs");
+        let repo = dir.repository().unwrap();
+        let day = DAY.as_secs();
+        let t = now();
+        let stored = |objects: &[Object]| {
+            let _shared = a.store.lock_shared().unwrap();
+            a.put_objects(objects, &mut a.past_cap()).unwrap();
+        };
+        let tree_ref = |n: u64| ObjectRef {
+            media_type: INDEX.into(),
+            digest: format!("sha256:{}", crate::sha256_hex_raw(&n.to_le_bytes())),
+            size: 10,
+        };
+        // Install `history` and a record of it, as an earlier commit would have left them.
+        let install = |history: Vec<objects::HistoryRef>, published: Stamp, current: ObjectRef| {
+            let record = objects::record(&Record {
+                current,
+                totals: TreeTotals::default(),
+                history,
+                retention: Retention::Keep,
+                owner: None,
+                ref_owner: None,
+                sealer: None,
+                published,
+            })
+            .unwrap();
+            stored(std::slice::from_ref(&record));
+            durable::mkdirs(&a.store.root, &Path::new("repos").join(&repo).join("tags")).unwrap();
+            crate::atomic_write(&a.store.tag_path(&repo, CURRENT), record.digest.as_bytes())
+                .unwrap();
+        };
+        let commit = |content: &[u8], stamp: Stamp| {
+            let txn = a.begin(&dir).unwrap();
+            let set = set(&txn, &["f"]);
+            drop(txn);
+            let f = file(&a, "f", content, &set);
+            let txn = a.begin(&dir).unwrap();
+            let tree = txn.put_tree(&objects::tree(vec![f]).unwrap()).unwrap();
+            txn.commit_owned(
+                &tree,
+                Retention::Keep,
+                (None, None),
+                Some(Released::new()),
+                t,
+                stamp,
+            )
+        };
+        let read = |r: &ObjectRef| objects::parse_history(&a.object(r).unwrap()).unwrap();
+        // The tree each installed record names current: one the commit can read.
+        let current = {
+            let txn = a.begin(&dir).unwrap();
+            txn.put_tree(&objects::tree(vec![]).unwrap())
+                .unwrap()
+                .root()
+                .clone()
+        };
+
+        // A shard of stamped trees that only fits as it is: one more stamped tree passes
+        // what an object holds, though the shard is far under its target unstamped.
+        let stamp = by(&format!("refs/heads/{}", "b".repeat(280)), 1);
+        let tree = |n: u64, published: Stamp| objects::Superseded {
+            tree: tree_ref(n),
+            at: t - day / 2,
+            released: Released::new(),
+            published,
+        };
+        let trees = |n: u64| -> Vec<objects::Superseded> {
+            (0..n).map(|i| tree(i, stamp.clone())).collect()
+        };
+        // What one shard of `n` such trees takes; past an object, more than it holds.
+        let len = |n: u64| {
+            objects::history(&trees(n)).map_or(MAX_OBJECT as u64 + 1, |h| h.bytes.len() as u64)
+        };
+        let per = (len(200) - len(100)) / 100;
+        let mut n = (MAX_OBJECT as u64 - len(0)) / per;
+        while len(n) > MAX_OBJECT as u64 {
+            n -= 1;
+        }
+        while len(n + 1) <= MAX_OBJECT as u64 {
+            n += 1;
+        }
+        let trees = trees(n);
+        let shard = objects::history(&trees).unwrap();
+        assert!(
+            objects::history_stamped(&trees, false).unwrap().bytes.len() < objects::SHARD_TARGET
+        );
+        stored(std::slice::from_ref(&shard));
+        let history = vec![objects::HistoryRef {
+            shard: shard.at(INDEX),
+            oldest: t - day / 2,
+            newest: t - day / 2,
+            released: Released::new(),
+        }];
+        install(history, stamp.clone(), current.clone());
+        commit(b"one", stamp.clone()).unwrap();
+        let r = a.current(&dir).unwrap().unwrap().1;
+        assert_eq!(r.history.len(), 1, "no shard boundary moved");
+        let kept = read(&r.history[0].shard);
+        assert_eq!(kept.len(), trees.len() + 1);
+        assert!(kept.iter().all(|t| t.published == Stamp::Unknown));
+        assert_eq!(r.published, Stamp::Unknown);
+        // The next commit stamps again.
+        commit(b"two", stamp.clone()).unwrap();
+        assert_eq!(a.current(&dir).unwrap().unwrap().1.published, stamp);
+
+        // A record that only fits unstamped: its history's released paths fill it.
+        let fill = |len: usize| {
+            let released = Released::from([("p".repeat(len), objects::Usage::default())]);
+            let shard = objects::history(&[objects::Superseded {
+                tree: tree_ref(7),
+                at: t - day / 2,
+                released: released.clone(),
+                published: Stamp::Unknown,
+            }])
+            .unwrap();
+            (
+                shard.clone(),
+                vec![objects::HistoryRef {
+                    shard: shard.at(INDEX),
+                    oldest: t - day / 2,
+                    newest: t - day / 2,
+                    released,
+                }],
+            )
+        };
+        // The record the commit writes, unstamped, for a fill of `len`: as long as can be.
+        let after = |len: usize| {
+            let (shard, history) = fill(len);
+            let (h, _) = objects::supersede_releasing(
+                &history,
+                |_| objects::parse_history(&shard.bytes),
+                (current.clone(), Stamp::Unknown),
+                Released::new(),
+                t,
+                false,
+            )
+            .unwrap();
+            let record = objects::record(&Record {
+                current: tree_ref(1 << 42),
+                totals: TreeTotals::default(),
+                history: h,
+                retention: Retention::Keep,
+                owner: None,
+                ref_owner: None,
+                sealer: None,
+                published: Stamp::Unknown,
+            });
+            record.map_or(usize::MAX, |r| r.bytes.len())
+        };
+        let mut len = MAX_OBJECT - 4096;
+        len += MAX_OBJECT - after(len);
+        while after(len) > MAX_OBJECT {
+            len -= 1;
+        }
+        // Room for the digits the tree's actual totals may take.
+        len -= 16;
+        let (shard, history) = fill(len);
+        stored(std::slice::from_ref(&shard));
+        install(history, Stamp::Unknown, current.clone());
+        commit(b"three", stamp.clone()).unwrap();
+        let (_, r) = a.current(&dir).unwrap().unwrap();
+        assert_eq!(r.published, Stamp::Unknown);
+        assert_eq!(r.history.len(), 2);
+        assert!(
+            objects::record(&Record {
+                published: stamp.clone(),
+                ..r
+            })
+            .is_err()
+        );
+    }
+
     /// Paths resolve through subtrees and links, `..` included, never above the root nor
     /// past the hops, and say where they led, or whether they led out.
     #[test]
@@ -1788,6 +2140,16 @@ pub(crate) mod tests {
     /// One change of every kind a directory sees: chunks and a file stored, sets, a link, a
     /// subtree, a tree, a commit with history.
     fn change(a: &Artifacts, dir: &Directory, content: &[u8]) -> Result<String> {
+        change_by(a, dir, content, Stamp::None)
+    }
+
+    /// [`change`], its tree stamped `published`.
+    fn change_by(
+        a: &Artifacts,
+        dir: &Directory,
+        content: &[u8],
+        published: Stamp,
+    ) -> Result<String> {
         let (info, digest) = store_file(a, content)?;
         let txn = a.begin(dir)?;
         let sets = txn.put_sets(&provenance(&["sub/new.iso", "latest"]))?;
@@ -1808,7 +2170,18 @@ pub(crate) mod tests {
             origin: None,
         };
         let tree = txn.put_tree(&objects::tree(vec![sub.entry("sub", 0o755, 0, set), link])?)?;
-        txn.commit(&tree, Retention::Keep, None, true, now())
+        let released = match txn.current()? {
+            Some((_, old)) => a.released(&old.current, &tree.root, &[])?,
+            None => Released::new(),
+        };
+        txn.commit_owned(
+            &tree,
+            Retention::Keep,
+            (None, None),
+            Some(released),
+            now(),
+            published,
+        )
     }
 
     /// Whether each name an operation published survives a power cut: synced into a directory
@@ -2055,8 +2428,15 @@ pub(crate) mod tests {
                     .unwrap(),
                 None => Released::new(),
             };
-            txn.commit_owned(&tree, retention, (None, None), Some(released), now())
-                .unwrap();
+            txn.commit_owned(
+                &tree,
+                retention,
+                (None, None),
+                Some(released),
+                now(),
+                Stamp::None,
+            )
+            .unwrap();
         }
 
         /// Everything the kept directory and the revocation list reach.

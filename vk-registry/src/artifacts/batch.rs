@@ -15,7 +15,8 @@ use super::files::Staging;
 use super::handoffs::Handed;
 use super::objects::{
     self, DirOwner, Entry, FileBody, INDEX, Kind, MANIFEST, MAX_DEPTH, ObjectRef, Origin,
-    ParsedTree, Provenance, RefOwner, Retention, ShardRef, Source, TreeTotals, Usage,
+    ParsedTree, Provenance, Published, RefOwner, Retention, ShardRef, Source, Stamp, TreeTotals,
+    Usage,
 };
 use super::policy::PublishRoot;
 use super::quota::{exceeded, plus};
@@ -1097,6 +1098,7 @@ impl Artifacts {
                 (None, ref_owner),
                 Some(released),
                 now,
+                stamp(ci, stale, &steps, now),
             ),
             None => txn.commit_locked(
                 &built,
@@ -1104,6 +1106,7 @@ impl Artifacts {
                 (pipeline, None),
                 None,
                 now,
+                Stamp::None,
             ),
         };
         // Settle under the directory lock to preserve commit order. A failed commit may
@@ -1323,6 +1326,28 @@ impl Artifacts {
             size: 0,
         };
         Ok(objects::parse_provenance(&self.object(&config)?)?.owner)
+    }
+}
+
+/// Who makes the tree a publication batch builds current: the job `ci` that wrote it, when its
+/// ref kind is confirmed, the batch is not `stale` and it does more than remove. A remove-only
+/// batch is cleanup, and moves no ref's last publication onto a tree another ref filled.
+fn stamp(ci: Option<&CiClaims>, stale: bool, steps: &[Step], now: u64) -> Stamp {
+    let Some(ci) = ci else {
+        return Stamp::None;
+    };
+    let publishes = steps.iter().any(|s| !matches!(s.planned, Planned::Remove));
+    match RefOwner::of_job(ci) {
+        Some(r) if !stale && publishes => Stamp::by(Published {
+            gitlab: r.gitlab,
+            project_id: r.project_id,
+            git_ref: r.git_ref,
+            sha: ci.sha.clone(),
+            pipeline: ci.pipeline,
+            job_id: ci.job_id,
+            at: now,
+        }),
+        _ => Stamp::None,
     }
 }
 
@@ -2856,6 +2881,113 @@ pub(crate) mod tests {
         assert_eq!(done.record, before.record, "nothing lands");
         assert_eq!(listing(&a, &repo, "snapshots"), ["2"]);
         assert_eq!(content(&a, &repo, "pool/p.deb"), sha(b"pool v2"));
+    }
+
+    /// The stamp of a publication directory's current tree.
+    fn stamp_of(a: &Artifacts, dir: &Directory) -> Stamp {
+        a.current(dir).unwrap().unwrap().1.published
+    }
+
+    fn stamped(ci: &CiClaims, at: u64) -> Stamp {
+        Stamp::By(Published {
+            gitlab: ci.gitlab.clone(),
+            project_id: ci.project_id,
+            git_ref: format!("refs/heads/{}", ci.git_ref),
+            sha: ci.sha.clone(),
+            pipeline: ci.pipeline,
+            job_id: ci.job_id,
+            at,
+        })
+    }
+
+    /// A job's batch that makes a tree current stamps it as that job's publication of its
+    /// ref; a stale or remove-only batch, a maintenance key, and a job whose ref kind is not
+    /// confirmed stamp it as no publication.
+    #[test]
+    fn a_batch_stamps_the_tree_it_makes() {
+        let a = open("stamp");
+        let iso = top("iso");
+        let grants = [grant("release:iso/")];
+        let (old, new) = (job(10, "main", false), job(20, "main", false));
+        let f = upload(&a, &new, b"new");
+        let before = vk_peer::now_secs();
+        run(
+            &a,
+            &iso,
+            "",
+            &new,
+            &grants,
+            &[add("a", &f), link("x/latest", "../a")],
+        )
+        .unwrap();
+        let Stamp::By(p) = stamp_of(&a, &iso) else {
+            panic!("{:?}", stamp_of(&a, &iso));
+        };
+        assert!(p.at >= before);
+        assert_eq!(Stamp::By(p.clone()), stamped(&new, p.at));
+        // remove-only
+        run(&a, &iso, "", &new, &grants, &[remove("a")]).unwrap();
+        assert_eq!(stamp_of(&a, &iso), Stamp::None);
+        // The stale batch adds a name but earns no publication stamp for its ref.
+        let o = upload(&a, &old, b"old");
+        let done = run(
+            &a,
+            &iso,
+            "",
+            &old,
+            &grants,
+            &[add("b", &o), link("x/latest", "../b")],
+        )
+        .unwrap();
+        assert!(done.stale);
+        assert_eq!(stamp_of(&a, &iso), Stamp::None);
+        // a ref of unconfirmed kind
+        let unconfirmed = CiClaims {
+            ref_type: None,
+            ..job(30, "main", false)
+        };
+        let u = upload(&a, &unconfirmed, b"unconfirmed");
+        run(&a, &iso, "", &unconfirmed, &grants, &[add("c", &u)]).unwrap();
+        assert_eq!(stamp_of(&a, &iso), Stamp::None);
+        // a maintenance key
+        run(&a, &iso, "", &new, &grants, &[add("d", &f)]).unwrap();
+        assert!(matches!(stamp_of(&a, &iso), Stamp::By(_)));
+        a.apply(&iso, "", &[remove("d")], &Writer::Maintenance, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stamp_of(&a, &iso), Stamp::None);
+    }
+
+    /// A batch that changes nothing writes nothing, a retry or another ref's identical batch:
+    /// the record and its stamp stay as the batch that made the tree current left them.
+    #[test]
+    fn a_batch_that_changes_nothing_writes_nothing() {
+        let a = open("stamp-retry");
+        let repo = top("repo");
+        let grants = [grant("release:repo/")];
+        let (one, other) = (job(10, "main", false), job(20, "other", false));
+        let pool = upload(&a, &one, b"pool");
+        let ops = [
+            replace("pool/p.deb", &pool),
+            add("snapshots/1/Release", &pool),
+        ];
+        let first = run(&a, &repo, "", &one, &grants, &ops).unwrap();
+        let stamp = stamp_of(&a, &repo);
+        assert!(matches!(&stamp, Stamp::By(p) if p.git_ref == "refs/heads/main"));
+        let retry = run(&a, &repo, "", &one, &grants, &ops).unwrap();
+        assert_eq!(retry.record, first.record);
+        let pool = upload(&a, &other, b"pool");
+        let same = run(
+            &a,
+            &repo,
+            "",
+            &other,
+            &grants,
+            &[replace("pool/p.deb", &pool)],
+        )
+        .unwrap();
+        assert_eq!(same.record, first.record);
+        assert_eq!(stamp_of(&a, &repo), stamp);
     }
 
     /// What a create-once path holds is added in one batch; the identical add again is a

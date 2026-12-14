@@ -71,6 +71,11 @@ const A_ORIGIN: &str = "org.virtkit.origin";
 const A_COPY: &str = "org.virtkit.origin.copy";
 const A_GENERATION: &str = "org.virtkit.generation";
 const A_RELEASED: &str = "org.virtkit.released";
+const A_PUBLISHED: &str = "org.virtkit.published";
+
+/// The most bytes a [`Stamp::By`] takes as its annotation: a longer one is written as
+/// [`Stamp::Unknown`].
+pub const MAX_STAMP: usize = 512;
 
 type Annotations = BTreeMap<String, String>;
 
@@ -1191,13 +1196,82 @@ fn released_of(a: &Annotations) -> Result<Released> {
     })
 }
 
-/// A tree a record superseded, when, and what it released.
+/// The job whose batch made a tree its publication directory's current one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Published {
+    pub gitlab: String,
+    pub project_id: u64,
+    /// `refs/heads/<branch>` or `refs/tags/<tag>`, as [`RefOwner::git_ref`].
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    pub pipeline: u64,
+    pub job_id: u64,
+    /// Seconds since the epoch: the batch's clock.
+    pub at: u64,
+}
+
+/// What a tree's descriptor in a record or a history says of who made it current.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Stamp {
+    /// The stamp is missing or unreadable, for example after an older write or a size
+    /// fallback. A lookup by ref must stop here to avoid returning an older publication.
+    #[default]
+    Unknown,
+    /// Made current by something that is no publication of a ref.
+    None,
+    By(Published),
+}
+
+impl Stamp {
+    /// `p`, or [`Stamp::Unknown`] when it is too long to annotate.
+    pub fn by(p: Published) -> Stamp {
+        let len = serde_json::to_string(&p).map_or(usize::MAX, |s| annotated_len(&s));
+        if len > MAX_STAMP {
+            eprintln!(
+                "vk-registry: the publication of {} by job {} is too long to record ({len} \
+                 bytes): its tree is stamped as of unknown origin",
+                p.git_ref, p.job_id
+            );
+            return Stamp::Unknown;
+        }
+        Stamp::By(p)
+    }
+
+    fn annotate(&self, a: &mut Annotations) {
+        let value = match self {
+            Stamp::Unknown => return,
+            Stamp::None => "null".to_string(),
+            Stamp::By(p) => serde_json::to_string(p).expect("a stamp serializes"),
+        };
+        a.insert(A_PUBLISHED.to_string(), value);
+    }
+
+    /// What `a` says; anything unreadable is [`Stamp::Unknown`], as a later release may say
+    /// more.
+    fn of(a: &Annotations) -> Stamp {
+        match a.get(A_PUBLISHED).map(String::as_str) {
+            None => Stamp::Unknown,
+            Some("null") => Stamp::None,
+            Some(v) => serde_json::from_str(v).map_or(Stamp::Unknown, Stamp::By),
+        }
+    }
+}
+
+/// The bytes `value` takes as a JSON string, escaping included.
+fn annotated_len(value: &str) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |s| s.len())
+}
+
+/// A tree a record superseded, when, what it released, and who had made it current.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Superseded {
     pub tree: ObjectRef,
     /// Seconds since the epoch.
     pub at: u64,
     pub released: Released,
+    pub published: Stamp,
 }
 
 /// A history shard of a record: what it names, when its oldest and newest trees were
@@ -1264,11 +1338,15 @@ pub struct Record {
     pub ref_owner: Option<RefOwner>,
     /// The job that sealed it, for an export.
     pub sealer: Option<Box<CiClaims>>,
+    /// Who made the current tree current.
+    pub published: Stamp,
 }
 
 /// A record object.
 pub fn record(r: &Record) -> Result<Object> {
-    let mut manifests = vec![r.current.descriptor(TREE, r.totals.annotations())];
+    let mut current = r.totals.annotations();
+    r.published.annotate(&mut current);
+    let mut manifests = vec![r.current.descriptor(TREE, current)];
     manifests.extend(r.history.iter().map(|h| {
         let mut a = Annotations::from([
             (A_SUPERSEDED.to_string(), h.newest.to_string()),
@@ -1349,11 +1427,18 @@ pub fn parse_record(bytes: &[u8]) -> Result<Record> {
             .get(A_SEALER)
             .map(|s| serde_json::from_str(s).context("an export's sealer"))
             .transpose()?,
+        published: Stamp::of(&current.annotations),
     })
 }
 
 /// A history shard of `trees`.
 pub fn history(trees: &[Superseded]) -> Result<Object> {
+    history_stamped(trees, true)
+}
+
+/// [`history`], with each tree's stamp, or with none (so each reads as [`Stamp::Unknown`]):
+/// the bytes a release that keeps no stamps writes.
+pub fn history_stamped(trees: &[Superseded], stamped: bool) -> Result<Object> {
     index(
         HISTORY,
         trees
@@ -1361,6 +1446,9 @@ pub fn history(trees: &[Superseded]) -> Result<Object> {
             .map(|t| {
                 let mut a = Annotations::from([(A_SUPERSEDED.to_string(), t.at.to_string())]);
                 released_annotation(&t.released, &mut a);
+                if stamped {
+                    t.published.annotate(&mut a);
+                }
                 t.tree.descriptor(TREE, a)
             })
             .collect(),
@@ -1378,6 +1466,7 @@ pub fn parse_history(bytes: &[u8]) -> Result<Vec<Superseded>> {
                 tree: ObjectRef::of(d)?,
                 at: number(&d.annotations, A_SUPERSEDED)?,
                 released: released_of(&d.annotations)?,
+                published: Stamp::of(&d.annotations),
             })
         })
         .collect()
@@ -1391,6 +1480,7 @@ fn prune(
     prev: &[HistoryRef],
     read: &impl Fn(&ObjectRef) -> Result<Vec<Superseded>>,
     horizon: u64,
+    stamped: bool,
 ) -> Result<(Vec<HistoryRef>, Option<(Object, Vec<Superseded>)>)> {
     let mut kept: Vec<HistoryRef> = prev
         .iter()
@@ -1406,7 +1496,7 @@ fn prune(
             .into_iter()
             .filter(|t| t.at >= horizon)
             .collect();
-        let shard = history(&trees)?;
+        let shard = history_stamped(&trees, stamped)?;
         *first = HistoryRef {
             shard: shard.at(INDEX),
             oldest: trees.iter().map(|t| t.at).min().unwrap_or(first.newest),
@@ -1430,38 +1520,41 @@ pub fn compact(
     if prev.iter().all(|h| h.oldest >= horizon) {
         return Ok(None);
     }
-    let (kept, rewritten) = prune(prev, &read, horizon)?;
+    let (kept, rewritten) = prune(prev, &read, horizon, true)?;
     Ok(Some((
         kept,
         rewritten.map(|(o, _)| vec![o]).unwrap_or_default(),
     )))
 }
 
-/// [`supersede_releasing`] of a tree that released nothing.
+/// [`supersede_releasing`] of a tree that released nothing, stamps written.
 pub fn supersede(
     prev: &[HistoryRef],
     read: impl Fn(&ObjectRef) -> Result<Vec<Superseded>>,
-    old: ObjectRef,
+    old: (ObjectRef, Stamp),
     now: u64,
 ) -> Result<(Vec<HistoryRef>, Vec<Object>)> {
-    supersede_releasing(prev, read, old, Released::new(), now)
+    supersede_releasing(prev, read, old, Released::new(), now, true)
 }
 
 /// Record `old` and the usage its successor released at `now`. Read shards with `read`
 /// and prune as in [`compact`]. Append to the newest shard if it fits [`SHARD_TARGET`],
 /// otherwise start a new one. Clamp `now` to at least the latest supersession time so the
 /// history stays in order however the clock moves. Returns the history and the shards it
-/// wrote, which the record names.
+/// wrote, which the record names. `old` carries its stamp; the shards written carry every
+/// tree's when `stamped`, none otherwise. Whether a shard fits is decided on its size
+/// without stamps, so stamps never move a shard boundary.
 pub fn supersede_releasing(
     prev: &[HistoryRef],
     read: impl Fn(&ObjectRef) -> Result<Vec<Superseded>>,
-    old: ObjectRef,
+    (old, published): (ObjectRef, Stamp),
     released: Released,
     now: u64,
+    stamped: bool,
 ) -> Result<(Vec<HistoryRef>, Vec<Object>)> {
     let now = now.max(prev.last().map_or(0, |h| h.newest));
     let horizon = now.saturating_sub(HISTORY_WINDOW.as_secs());
-    let (mut kept, rewritten) = prune(prev, &read, horizon)?;
+    let (mut kept, rewritten) = prune(prev, &read, horizon, stamped)?;
     let mut written = Vec::new();
     let mut newest_trees = None;
     if let Some((shard, trees)) = rewritten {
@@ -1479,9 +1572,10 @@ pub fn supersede_releasing(
             tree: old.clone(),
             at: now,
             released: released.clone(),
+            published: published.clone(),
         });
-        let shard = history(&trees)?;
-        if shard.bytes.len() <= SHARD_TARGET {
+        if history_stamped(&trees, false)?.bytes.len() <= SHARD_TARGET {
+            let shard = history_stamped(&trees, stamped)?;
             let oldest = last.oldest.min(now);
             kept.pop();
             if written.len() == 1 && kept.is_empty() {
@@ -1497,11 +1591,15 @@ pub fn supersede_releasing(
             return Ok((kept, written));
         }
     }
-    let shard = history(&[Superseded {
-        tree: old,
-        at: now,
-        released: released.clone(),
-    }])?;
+    let shard = history_stamped(
+        &[Superseded {
+            tree: old,
+            at: now,
+            released: released.clone(),
+            published,
+        }],
+        stamped,
+    )?;
     kept.push(HistoryRef {
         shard: shard.at(INDEX),
         oldest: now,
@@ -1638,7 +1736,7 @@ pub fn parse_revocation_list(bytes: &[u8]) -> Result<RevocationList> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn digest(n: u64) -> String {
@@ -2054,6 +2152,7 @@ mod tests {
             tree: tree_ref.clone(),
             at: 5,
             released: released.clone(),
+            published: Stamp::None,
         }])
         .unwrap();
         let ref_owner = RefOwner {
@@ -2091,6 +2190,7 @@ mod tests {
                 owner,
                 ref_owner,
                 sealer: None,
+                published: Stamp::None,
             };
             let o = record(&r).unwrap();
             assert_eq!(parse_record(&o.bytes).unwrap(), r);
@@ -2106,7 +2206,8 @@ mod tests {
             [Superseded {
                 tree: tree_ref,
                 at: 5,
-                released
+                released,
+                published: Stamp::None,
             }]
         );
     }
@@ -2143,12 +2244,35 @@ mod tests {
             ])
         };
         let now = 10 * day;
-        let (h, w) =
-            supersede_releasing(&[], read, tree_ref(1), released(5, 0), now - day).unwrap();
+        let (h, w) = supersede_releasing(
+            &[],
+            read,
+            (tree_ref(1), Stamp::None),
+            released(5, 0),
+            now - day,
+            true,
+        )
+        .unwrap();
         keep(&w);
-        let (h, w) = supersede_releasing(&h, read, tree_ref(2), released(7, 7), now - 10).unwrap();
+        let (h, w) = supersede_releasing(
+            &h,
+            read,
+            (tree_ref(2), Stamp::None),
+            released(7, 7),
+            now - 10,
+            true,
+        )
+        .unwrap();
         keep(&w);
-        let (h, w) = supersede_releasing(&h, read, tree_ref(3), released(1, 0), now).unwrap();
+        let (h, w) = supersede_releasing(
+            &h,
+            read,
+            (tree_ref(3), Stamp::None),
+            released(1, 0),
+            now,
+            true,
+        )
+        .unwrap();
         keep(&w);
         assert_eq!(h.len(), 1);
         assert_eq!(
@@ -2221,11 +2345,11 @@ mod tests {
         };
         let read = |r: &ObjectRef| parse_history(&stored.borrow()[&r.digest]);
         let now = 10 * day;
-        let (h, w) = supersede(&[], read, tree_ref(1), now - 2 * day).unwrap();
+        let (h, w) = supersede(&[], read, (tree_ref(1), Stamp::None), now - 2 * day).unwrap();
         keep(&w);
         assert_eq!(h.len(), 1);
         // Past the window: the old shard goes, unread.
-        let (h, w) = supersede(&h, |_| panic!("read"), tree_ref(2), now).unwrap();
+        let (h, w) = supersede(&h, |_| panic!("read"), (tree_ref(2), Stamp::None), now).unwrap();
         keep(&w);
         assert_eq!((h.len(), w.len()), (1, 1));
         assert_eq!(parse_history(&w[0].bytes).unwrap().len(), 1);
@@ -2236,6 +2360,7 @@ mod tests {
                     tree: tree_ref(100 + i),
                     at: at + i,
                     released: Released::new(),
+                    published: Stamp::Unknown,
                 })
                 .collect()
         };
@@ -2252,7 +2377,7 @@ mod tests {
             newest: now - day / 2 + most - 1,
             released: Released::new(),
         }];
-        let (h, w) = supersede(&prev, read, tree_ref(3999), now).unwrap();
+        let (h, w) = supersede(&prev, read, (tree_ref(3999), Stamp::None), now).unwrap();
         keep(&w);
         assert_eq!(h.len(), 2);
         assert_eq!(h[0], prev[0]);
@@ -2261,7 +2386,7 @@ mod tests {
         // Half a day on, the full shard crosses the window: rewritten with only what is
         // within it, the newest grown.
         let later = now + day / 2 + most / 2;
-        let (h2, w) = supersede(&h, read, tree_ref(4000), later).unwrap();
+        let (h2, w) = supersede(&h, read, (tree_ref(4000), Stamp::None), later).unwrap();
         keep(&w);
         assert_eq!(h2.len(), 2);
         assert_eq!(w.len(), 2);
@@ -2284,7 +2409,216 @@ mod tests {
             Some((Vec::new(), Vec::new()))
         );
         // A clock gone back keeps the history in order.
-        let (h4, _) = supersede(&h3, read, tree_ref(5000), later - 100).unwrap();
+        let (h4, _) = supersede(&h3, read, (tree_ref(5000), Stamp::None), later - 100).unwrap();
         assert_eq!(h4.last().unwrap().newest, later);
+    }
+
+    pub(crate) fn published(git_ref: &str, pipeline: u64) -> Published {
+        Published {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            git_ref: git_ref.into(),
+            sha: Some("cd".repeat(20)),
+            pipeline,
+            job_id: pipeline * 10,
+            at: 1_800_000_000,
+        }
+    }
+
+    /// A tree's stamp goes with it from the record into the history, as an append to the
+    /// newest shard and into a shard of its own, and reads back as written: a job's, none,
+    /// or unknown.
+    #[test]
+    fn a_stamp_follows_its_tree_into_history() {
+        let tree_ref = |n: u64| ObjectRef {
+            media_type: INDEX.into(),
+            digest: digest(n),
+            size: 10,
+        };
+        let stored = std::cell::RefCell::new(BTreeMap::<String, Vec<u8>>::new());
+        let keep = |written: &[Object]| {
+            for o in written {
+                stored
+                    .borrow_mut()
+                    .insert(o.digest.clone(), o.bytes.clone());
+            }
+        };
+        let read = |r: &ObjectRef| parse_history(&stored.borrow()[&r.digest]);
+        let now = 10 * HISTORY_WINDOW.as_secs();
+        let stamps = [
+            Stamp::By(published("refs/heads/main", 1)),
+            Stamp::None,
+            Stamp::Unknown,
+            Stamp::By(published("refs/tags/v1", 2)),
+        ];
+        let mut h = Vec::new();
+        for (i, stamp) in stamps.iter().enumerate() {
+            let (next, w) = supersede(&h, read, (tree_ref(i as u64), stamp.clone()), now).unwrap();
+            keep(&w);
+            h = next;
+        }
+        assert_eq!(h.len(), 1);
+        let trees = read(&h[0].shard).unwrap();
+        assert_eq!(
+            trees
+                .iter()
+                .map(|t| t.published.clone())
+                .collect::<Vec<_>>(),
+            stamps
+        );
+        // A full newest shard: the next tree starts another, its stamp with it.
+        let full: Vec<Superseded> = (0..3000)
+            .map(|i| Superseded {
+                tree: tree_ref(100 + i),
+                at: now,
+                released: Released::new(),
+                published: Stamp::Unknown,
+            })
+            .collect();
+        let shard = history(&full).unwrap();
+        assert!(shard.bytes.len() > SHARD_TARGET);
+        keep(std::slice::from_ref(&shard));
+        let prev = vec![HistoryRef {
+            shard: shard.at(INDEX),
+            oldest: now,
+            newest: now,
+            released: Released::new(),
+        }];
+        let stamp = Stamp::By(published("refs/heads/main", 3));
+        let (h, w) = supersede(&prev, read, (tree_ref(9), stamp.clone()), now).unwrap();
+        keep(&w);
+        assert_eq!(h.len(), 2);
+        assert_eq!(read(&h[1].shard).unwrap()[0].published, stamp);
+        // And a record says its current tree's.
+        for published in stamps {
+            let r = Record {
+                current: tree_ref(1),
+                totals: TreeTotals::default(),
+                history: h.clone(),
+                retention: Retention::Keep,
+                owner: None,
+                ref_owner: None,
+                sealer: None,
+                published,
+            };
+            assert_eq!(parse_record(&record(&r).unwrap().bytes).unwrap(), r);
+        }
+    }
+
+    /// Bytes written without the annotation, as a release that keeps no stamps writes them,
+    /// read as unknown; so does an annotation this release cannot read, which a later one
+    /// may write.
+    #[test]
+    fn a_record_without_stamps_reads_as_unknown() {
+        let tree = ObjectRef {
+            media_type: INDEX.into(),
+            digest: digest(1),
+            size: 10,
+        };
+        let r = Record {
+            current: tree.clone(),
+            totals: TreeTotals::default(),
+            history: Vec::new(),
+            retention: Retention::Keep,
+            owner: None,
+            ref_owner: None,
+            sealer: None,
+            published: Stamp::By(published("refs/heads/main", 1)),
+        };
+        let bytes = record(&r).unwrap().bytes;
+        let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let annotations = v["manifests"][0]["annotations"].as_object_mut().unwrap();
+        assert!(annotations.remove(A_PUBLISHED).is_some());
+        let older = serde_json::to_vec(&v).unwrap();
+        assert_eq!(parse_record(&older).unwrap().published, Stamp::Unknown);
+        for unreadable in ["", "{}", "1", "\"x\"", "[null]", "{\"gitlab\":1}"] {
+            v["manifests"][0]["annotations"][A_PUBLISHED] = unreadable.into();
+            let bytes = serde_json::to_vec(&v).unwrap();
+            assert_eq!(
+                parse_record(&bytes).unwrap().published,
+                Stamp::Unknown,
+                "{unreadable}"
+            );
+        }
+        // A field this release does not know is ignored, not a reason to read none.
+        let mut p = serde_json::to_value(published("refs/heads/main", 1)).unwrap();
+        p["later"] = 1.into();
+        v["manifests"][0]["annotations"][A_PUBLISHED] = p.to_string().into();
+        assert_eq!(
+            parse_record(&serde_json::to_vec(&v).unwrap())
+                .unwrap()
+                .published,
+            Stamp::By(published("refs/heads/main", 1))
+        );
+        // Unknown round-trips as absence: rewriting keeps it unknown, never none.
+        let unknown = Record {
+            published: Stamp::Unknown,
+            ..r
+        };
+        let bytes = record(&unknown).unwrap().bytes;
+        assert!(!String::from_utf8_lossy(&bytes).contains(A_PUBLISHED));
+        assert_eq!(parse_record(&bytes).unwrap(), unknown);
+    }
+
+    /// An oversized stamp must leave the origin unknown so a lookup cannot safely
+    /// skip this tree and return an older publication.
+    #[test]
+    fn a_stamp_too_long_is_unknown() {
+        let fits = published("refs/heads/main", 1);
+        assert_eq!(Stamp::by(fits.clone()), Stamp::By(fits));
+        let mut long = published(&format!("refs/heads/{}", "b".repeat(MAX_STAMP)), 1);
+        assert_eq!(Stamp::by(long.clone()), Stamp::Unknown);
+        // Quotes are escaped twice, first in the stamp and then in its annotation.
+        long.git_ref = format!("refs/heads/{}", "\"".repeat(MAX_STAMP / 3));
+        assert!(serde_json::to_string(&long).unwrap().len() < MAX_STAMP);
+        assert_eq!(Stamp::by(long), Stamp::Unknown);
+    }
+
+    /// Pruning and compaction carry every tree's stamp as it was: a job's, none and unknown.
+    #[test]
+    fn compaction_keeps_stamps() {
+        let day = HISTORY_WINDOW.as_secs();
+        let tree_ref = |n: u64| ObjectRef {
+            media_type: INDEX.into(),
+            digest: digest(n),
+            size: 10,
+        };
+        let stored = std::cell::RefCell::new(BTreeMap::<String, Vec<u8>>::new());
+        let keep = |written: &[Object]| {
+            for o in written {
+                stored
+                    .borrow_mut()
+                    .insert(o.digest.clone(), o.bytes.clone());
+            }
+        };
+        let read = |r: &ObjectRef| parse_history(&stored.borrow()[&r.digest]);
+        let now = 10 * day;
+        let stamps = [
+            Stamp::By(published("refs/heads/main", 1)),
+            Stamp::None,
+            Stamp::Unknown,
+        ];
+        let mut h = Vec::new();
+        // A tree the window drops, then the three in the same shard, then a compaction that
+        // rewrites that shard as it crosses the window.
+        let (next, w) = supersede(&h, read, (tree_ref(99), Stamp::None), now - day - 10).unwrap();
+        keep(&w);
+        h = next;
+        for (i, stamp) in stamps.iter().enumerate() {
+            let at = now - day / 2 + i as u64;
+            let (next, w) = supersede(&h, read, (tree_ref(i as u64), stamp.clone()), at).unwrap();
+            keep(&w);
+            h = next;
+        }
+        let (h, w) = compact(&h, read, now).unwrap().unwrap();
+        keep(&w);
+        let trees = read(&h[0].shard).unwrap();
+        assert_eq!(
+            trees
+                .iter()
+                .map(|t| t.published.clone())
+                .collect::<Vec<_>>(),
+            stamps
+        );
     }
 }

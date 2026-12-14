@@ -1149,7 +1149,7 @@ to 16 MiB.
 | link | manifest, `…link.v1`, no layers, `org.virtkit.link.target` a relative path |
 | set | manifest, `…set.v1`, whose config is the provenance of what one batch added: the publishing job, the pipeline owning the entries, and each entry's source, each source once and each path by index; every entry of a subtree a batch copies is the batch's, at its new path. A tree entry, or a publication directory's record, names the ref owning it separately, when a placeholder grant resolved to it. A batch whose provenance passes 1 MiB is split across sets |
 | tree | index, `…tree.v1`: one descriptor per entry sorted by name (name, mode, mtime, set, size, and the owning ref, the order and, for a copied subtree, the tree it was copied from and the copy made of it, where set, in annotations), then the sets they name; size, entry count and depth (at most 32) of everything below annotated. Past 1 MiB it is an index of shards packed to up to 512 KiB, each a name range with its own sets and totals |
-| record | index, `…dir.v1`: the current tree first, then history shards (`…history.v1`) of the trees superseded within 24 hours, each annotated with its oldest and newest; `org.virtkit.retention=keep` or `org.virtkit.expires`, and a space's or an export's owning pipeline, an export's sealer, or the ref owning a whole publication directory |
+| record | index, `…dir.v1`: the current tree first, then history shards (`…history.v1`) of the trees superseded within 24 hours, each annotated with its oldest and newest; `org.virtkit.retention=keep` or `org.virtkit.expires`, and a space's or an export's owning pipeline, an export's sealer, or the ref owning a whole publication directory. The current tree, and each tree in a history shard, carries the stamp of who made it current (`org.virtkit.published`, below) |
 
 A change to a sharded tree rewrites only the shards it touches: existing name ranges are
 kept, a shard grown past 1 MiB splits into shards of up to 512 KiB, and an emptied one goes.
@@ -1338,6 +1338,24 @@ anything, through the latter. Within that:
   the job's grants. The registry rejects links that escape the final tree. If a link resolves,
   it checks the destination and every link followed against the grants. Later batches need
   not recheck existing links that pass through changed paths. Reads check each link anew.
+
+**Stamps.** Each top directory records the job whose batch made its tree current.
+The `org.virtkit.published` annotation follows the tree into history. It identifies the
+GitLab instance, project, branch (`refs/heads/…`) or tag (`refs/tags/…`), commit if known,
+pipeline and job. Maintenance writes, stale or remove-only batches and jobs without a
+confirmed ref kind record `null`. A claim that preserves the tree keeps its stamp.
+A no-op retry writes nothing.
+
+A missing stamp means the origin is unknown. The registry omits stamps over 512 bytes
+and retries without stamps if a shard or record would exceed 1 MiB or the storage cap.
+Shard boundaries depend on the unstamped size. Older releases can read these records
+and drop stamps on rewrite.
+
+A stamp identifies the batch that produced the tree, even if the publisher lost the
+reply after commit. The publisher must ensure the tree is consistent for that ref.
+For example, a repository batch must name every pool file its indexes list, even
+unchanged files. A `replace` with identical bytes changes nothing. Omitting a file
+can leave another ref's replacement in the stamped tree.
 
 ### Delegations
 
