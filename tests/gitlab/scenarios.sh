@@ -362,6 +362,9 @@ test:
     - vk-agent artifact get "product:ci/e2e/$name" published.iso
     - echo "published=$(sha256sum published.iso | cut -d' ' -f1)"
     - rc=0; vk-agent artifact publish "product:ci-iso/$HANDOFF_TARGET/" add "$name" "$export/product-1.1.iso" || rc=$?; echo "ungranted-rc=$rc"
+    - |
+      u=$(vk-agent artifact url "$export/"); p=vk; p="${p}c"
+      case "$u" in https://localhost:*/c/"$p"_*/) echo "url-form=ok";; *) echo "url-form=bad";; esac
 EOF
   })
   p=$(push_scenario pipeline_artifacts <<<"${ci//\$HANDOFF_TARGET/$HANDOFF_TARGET}") || return 1
@@ -387,7 +390,11 @@ EOF
     bad "job $t published into a directory the hub grants another branch"
   trace_lacks "$b" vkt_
   trace_lacks "$t" vkt_
-  SC_DETAIL="pipeline $p: a changed ISO uploads one or two chunks; read back, removed, and published from its export"
+  # Check the distribution URL's form without logging the capability handle.
+  grep -qE "${LINE}url-form=ok\$" "$RUN/jobs/$t.log" ||
+    bad "job $t's capability URL is not the distribution listener's"
+  trace_lacks "$t" vkc_
+  SC_DETAIL="pipeline $p: a changed ISO uploads one or two chunks; read back, removed, published from its export, and lent by a URL on the distribution listener"
 }
 
 # pipeline_of_ref <sha> <ref> [timeout] returns the pipeline ID for this commit and ref.

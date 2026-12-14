@@ -49,9 +49,12 @@ fleet_certs() {
 
 # A plain-HTTP vk-registry on loopback: the node's [registry], where caches go. Enrolled with
 # the hub, which mints job tokens for it ([hub] tokens = true), and serving pipeline
-# artifacts with a publication root, `product`, unless E2E_TOKENS=0.
+# artifacts under `product` unless E2E_TOKENS=0. The HTTPS distribution listener uses
+# the run's certificate and supplies the origin for capability URLs.
 registry_up() {
   REG_PORT=$(free_port)
+  DIST_PORT=$(free_port)
+  while [ "$DIST_PORT" = "$REG_PORT" ]; do DIST_PORT=$(free_port); done
   mkdir -p "$RUN/registry/store"
   {
     printf 'addr = "127.0.0.1:%s"\nroot = "%s"\n' "$REG_PORT" "$RUN/registry/store"
@@ -59,6 +62,9 @@ registry_up() {
     [ "$E2E_TOKENS" = 0 ] ||
       printf '\n[artifacts]\nroot = "%s"\ncap = "4G"\n\n[[publish.root]]\nname = "product"\n' \
         "$RUN/registry/artifacts"
+    [ "$E2E_TOKENS" = 0 ] ||
+      printf '\n[dist]\naddr = "127.0.0.1:%s"\ntls_cert = "%s"\ntls_key = "%s"\nurl = "https://localhost:%s"\n' \
+        "$DIST_PORT" "$RUN/pki/hub.pem" "$RUN/pki/hub.key" "$DIST_PORT"
   } >"$RUN/registry/registry.toml"
   if [ "$E2E_TOKENS" != 0 ]; then
     hub token create --kind registry --url "http://127.0.0.1:$REG_PORT" 2>>"$LOGS/hub-cli.log" |

@@ -43,7 +43,8 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   lists, downloads and verifies the ISO, then removes the files and checks that the
   pipeline space is empty. It publishes the ISO from the sealed export to the directory
   granted to the project's branches and checks the published copy. Publication to
-  another branch's directory fails),
+  another branch's directory fails. The job checks the format of the distribution
+  listener's HTTPS URL for the export. Its trace must contain no capability handle),
   `child_pipeline_artifacts` (`vk-agent artifact delegate` of a path of the pipeline's space,
   the handle passed to a child pipeline, whose job writes `delegated:` there and is refused
   the rest of the space and a forged handle; a later job of the parent reads it, and again
