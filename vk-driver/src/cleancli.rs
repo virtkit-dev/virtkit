@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 
-use crate::clean::{self, Answer, Caches, Item, Plan};
+use crate::clean::{self, Caches, Item, Plan};
 use crate::config::Config;
 use crate::lifecycle;
 use crate::vmlist::{self, Kind};
@@ -147,10 +147,8 @@ fn in_use_below(dir: &Path) -> bool {
     vk_fs::open_dir(dir).is_ok_and(|d| crate::run::in_use_below(dir, std::os::fd::AsFd::as_fd(&d)))
 }
 
-/// Read answers until one asks for the review (`Some`) or to quit (`None`). A bad answer
-/// prints why and the prompt repeats.
+/// Retry invalid selections and return `None` to quit.
 fn select(items: &[Item], caches: &Caches) -> Result<Option<Plan>> {
-    let mut plan = Plan::default();
     let stdin = std::io::stdin();
     loop {
         eprint!("select> ");
@@ -164,13 +162,8 @@ fn select(items: &[Item], caches: &Caches) -> Result<Option<Plan>> {
             eprintln!();
             return Ok(None);
         }
-        match clean::parse(&line, items, caches, &plan) {
-            Ok(Answer::Selected(more)) => {
-                plan = more;
-                eprint!("{}", clean::selected(&plan));
-            }
-            Ok(Answer::Review) => return Ok(Some(plan)),
-            Ok(Answer::Quit) => return Ok(None),
+        match clean::parse(&line, items, caches) {
+            Ok(plan) => return Ok(plan),
             Err(e) => eprintln!("vk: {e:#}"),
         }
     }

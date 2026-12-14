@@ -786,13 +786,19 @@ some targets deleted.
 takes on disk, what `vk reset` would free of it, how long since a run last held it and
 whether its workspace is gone. Below them is what `vk gc --all-unused` would reclaim.
 Stopped and never-booted VMs are numbered unless a run below holds them, which reads
-`in use below`; the others are listed without one. Answer with `1,3-5 d` to delete, `2 r`
-to reset boot images and `c` to collect the caches, on one line or several; an empty line
-shows the total and asks before anything goes, and `q` quits. It needs a terminal;
-`-n`/`--dry-run` stops after the review. `vk clean --stale` skips the table and selects the
-stopped dev environments whose workspace is gone or that hold no record of an environment
-boot, such as a throwaway task's leftovers; `--yes` removes them without asking, as a
-script needs.
+`in use below`; the others are listed without one. Enter your selection on one line.
+Use `1-3` to delete three VMs, `2 r` to reset only VM 2's boot images and `c` to collect
+unused caches. Each `d` or `r` applies to rows since the last `d`, `r` or `c`. Both `c` and
+the end of the line mark pending rows for deletion. For example, `1,3 c 2 r` deletes
+1 and 3, collects caches and resets VM 2's boot images. Press Enter to review the names
+and total space to reclaim before confirming.
+Invalid selections print an explanation and prompt again. An empty selection or `q`
+quits. Only `y`, `Y` or `yes` confirms. Other answers exit with status 1.
+
+A terminal is required. `-n`/`--dry-run` stops after review. `vk clean --stale` skips the
+table and selects stopped dev environments whose workspace is gone or that have no record
+of a boot, such as a throwaway task's leftovers. Scripts can use `--yes` to remove them
+without prompting.
 
 `vk list` defaults to the table even for one match. With `--detail` (`-d`), each primary
 gets a record. A service gets its own record when its primary is absent, as in

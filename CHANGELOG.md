@@ -9,6 +9,9 @@ All notable changes to virtkit will be documented in this file.
 - `vk`, its guest agent, `vk-registry`, `vk-hub` and `vk-gitlab` now use rsalloc,
   a Rust port of mimalloc, in place of jemalloc on musl.
 - `vk clean` hides IMAGES when no VM has boot images and lists unused caches below the table.
+- **Select items in `vk clean` on one line and press Enter to review.** Numbers or ranges
+  such as `1-3` select VMs for deletion, `2 r` resets boot images and `c` collects unused
+  caches. Review the names and space to reclaim before confirming.
 
 ### Fixed
 

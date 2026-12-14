@@ -856,9 +856,11 @@ enum Cmd {
     /// listed without a number. The `c` line below the table is what `vk gc --all-unused`
     /// would reclaim.
     ///
-    /// Answer with clauses, on one line or several: `1,3-5 d` deletes rows 1 and 3 to 5,
-    /// `2 r` resets row 2's boot images, `c` collects the caches. An empty line reviews the
-    /// selection, with what each part frees, and asks before removing anything; `q` quits.
+    /// Enter one line and press Enter to review before confirming. Numbers or ranges
+    /// (`1,3-5`) delete VMs, `2 r` resets row 2's boot images and `c` collects unused caches.
+    /// A `d` or `r` takes the rows since the previous `d`, `r` or `c`; `c` and the end of the
+    /// line delete the rows still pending, so `1,3 c 2 r` deletes 1 and 3. An empty selection
+    /// or `q` quits; at the confirmation, anything but `y` or `yes` declines with status 1.
     /// Needs a terminal, and exits 2 without one: scripts use `vk delete`, `vk reset`, `vk gc`
     /// and `vk clean --stale --yes`.
     ///

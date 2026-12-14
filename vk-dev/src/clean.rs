@@ -70,20 +70,32 @@ pub struct Plan {
 }
 
 impl Plan {
+    fn add_rows(
+        &mut self,
+        items: &[Item],
+        rows: impl IntoIterator<Item = usize>,
+        reset: bool,
+    ) -> Result<()> {
+        let (into, other) = match reset {
+            true => (&mut self.reset, &self.delete),
+            false => (&mut self.delete, &self.reset),
+        };
+        for i in rows {
+            let item = &items[i];
+            if reset && item.images.is_none() {
+                bail!("{} ({}) has no boot images to reset", i + 1, item.name);
+            }
+            if other.contains(&i) {
+                bail!("{} ({}) cannot be both deleted and reset", i + 1, item.name);
+            }
+            into.insert(i);
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.delete.is_empty() && self.reset.is_empty() && !self.caches
     }
-}
-
-/// What one answer means.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Answer {
-    /// the selection so far, with this answer's added
-    Selected(Plan),
-    /// review the selection: an empty answer
-    Review,
-    /// leave without doing anything
-    Quit,
 }
 
 /// Put the items in the order they are numbered: those at rest by size, largest first, then
@@ -172,8 +184,8 @@ pub fn hint(items: &[Item], caches: &Caches) -> String {
     let n = numbered(items);
     if n > 0 {
         choices.push(match n {
-            1 => "1 d delete VM".into(),
-            _ => format!("1-{n} d delete VMs"),
+            1 => "1 delete VM".into(),
+            _ => format!("1-{n} delete VMs"),
         });
         if let Some(i) = items[..n].iter().position(|i| i.images.is_some()) {
             choices.push(format!("{} r reset images", i + 1));
@@ -187,60 +199,38 @@ pub fn hint(items: &[Item], caches: &Caches) -> String {
     format!("{}\n", choices.join("  |  "))
 }
 
-/// Read one answer against the selection so far: clauses `<rows> d` (delete), `<rows> r` (reset
-/// boot images), `c` (collect the caches), each row a number or a range (`3-5`), separated by
-/// commas or spaces. An answer that does not parse leaves the selection as it was.
-pub fn parse(line: &str, items: &[Item], caches: &Caches, so_far: &Plan) -> Result<Answer> {
-    let line = line.trim();
-    if line.is_empty() {
-        return Ok(match so_far.is_empty() {
-            true => Answer::Quit,
-            false => Answer::Review,
-        });
-    }
+/// Parse one line for review. Each `d` or `r` applies to rows since the last `d`, `r`
+/// or `c`. Both `c` and the end of the line select pending rows for deletion.
+/// An empty selection or `q` quits.
+pub fn parse(line: &str, items: &[Item], caches: &Caches) -> Result<Option<Plan>> {
     let n = numbered(items);
-    let mut plan = so_far.clone();
+    let mut plan = Plan::default();
     let mut rows: Vec<usize> = Vec::new();
     for word in line.split(|c: char| c.is_whitespace() || c == ',') {
         match word {
             "" => {}
-            "q" | "quit" => return Ok(Answer::Quit),
+            "q" | "quit" => return Ok(None),
             "c" | "caches" => {
                 if caches.total() == 0 {
                     bail!("the caches hold nothing to collect");
                 }
+                plan.add_rows(items, rows.drain(..), false)?;
                 plan.caches = true;
             }
             "d" | "delete" | "r" | "reset" => {
                 if rows.is_empty() {
-                    bail!("`{word}` takes the rows before it, as in `1,3-5 {word}`");
+                    bail!(
+                        "`{word}` has no rows: it takes those since the previous d, r or c, \
+                         as in `1 {word}`"
+                    );
                 }
-                let reset = word.starts_with('r');
-                for i in rows.drain(..) {
-                    let item = &items[i];
-                    if reset && item.images.is_none() {
-                        bail!("{} ({}) has no boot images to reset", i + 1, item.name);
-                    }
-                    let (into, other) = match reset {
-                        true => (&mut plan.reset, &plan.delete),
-                        false => (&mut plan.delete, &plan.reset),
-                    };
-                    if other.contains(&i) {
-                        bail!("{} ({}) cannot be both deleted and reset", i + 1, item.name);
-                    }
-                    into.insert(i);
-                }
+                plan.add_rows(items, rows.drain(..), word.starts_with('r'))?;
             }
             _ => rows.extend(range(word, n)?),
         }
     }
-    if !rows.is_empty() {
-        bail!(
-            "say what to do with rows {}: `d` deletes, `r` resets",
-            spans(&rows)
-        );
-    }
-    Ok(Answer::Selected(plan))
+    plan.add_rows(items, rows, false)?;
+    Ok((!plan.is_empty()).then_some(plan))
 }
 
 /// The 0-based indices a row word names: `4`, or `3-5`, among rows `1..=n`.
@@ -261,44 +251,6 @@ fn range(word: &str, n: usize) -> Result<std::ops::RangeInclusive<usize>> {
         bail!("`{word}` runs backwards");
     }
     Ok(from..=to)
-}
-
-/// 0-based indices as the rows they number, runs folded: `1,3-5`.
-fn spans(indices: &[usize]) -> String {
-    let mut sorted = indices.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while let Some(&start) = sorted.get(i) {
-        let mut end = start;
-        while sorted.get(i + 1) == Some(&(end + 1)) {
-            end += 1;
-            i += 1;
-        }
-        out.push(match start == end {
-            true => (start + 1).to_string(),
-            false => format!("{}-{}", start + 1, end + 1),
-        });
-        i += 1;
-    }
-    out.join(",")
-}
-
-/// One line saying what the answers so far selected.
-pub fn selected(plan: &Plan) -> String {
-    let mut parts = Vec::new();
-    let rows = |set: &BTreeSet<usize>| spans(&set.iter().copied().collect::<Vec<_>>());
-    if !plan.delete.is_empty() {
-        parts.push(format!("delete {}", rows(&plan.delete)));
-    }
-    if !plan.reset.is_empty() {
-        parts.push(format!("reset {}", rows(&plan.reset)));
-    }
-    if plan.caches {
-        parts.push("collect the caches".into());
-    }
-    format!("selected: {}\n", parts.join("; "))
 }
 
 /// What the plan will do, each item with what it frees, and the total, to be confirmed. The
@@ -433,7 +385,7 @@ c  Unused caches  3.0G  (build cache 2.0G, images 1.0G)
         assert_eq!(table, expected);
         assert_eq!(
             hint(&items, &caches),
-            "1-4 d delete VMs  |  1 r reset images  |  c collect caches  |  Enter review  |  q quit\n"
+            "1-4 delete VMs  |  1 r reset images  |  c collect caches  |  Enter review  |  q quit\n"
         );
     }
 
@@ -443,18 +395,12 @@ c  Unused caches  3.0G  (build cache 2.0G, images 1.0G)
         let caches = Caches::default();
         assert_eq!(render(&[], &caches, None), "");
         assert_eq!(hint(&[], &caches), "Enter review  |  q quit\n");
-        assert_eq!(
-            parse("", &[], &caches, &Plan::default()).unwrap(),
-            Answer::Quit
-        );
+        assert_eq!(parse("", &[], &caches).unwrap(), None);
     }
 
     fn select(line: &str) -> Result<Plan> {
         let (items, caches) = host();
-        match parse(line, &items, &caches, &Plan::default())? {
-            Answer::Selected(plan) => Ok(plan),
-            other => bail!("{other:?}"),
-        }
+        parse(line, &items, &caches)?.ok_or_else(|| anyhow::anyhow!("no selection"))
     }
 
     fn set(rows: &[usize]) -> BTreeSet<usize> {
@@ -479,28 +425,28 @@ c  Unused caches  3.0G  (build cache 2.0G, images 1.0G)
     }
 
     #[test]
-    fn answers_add_up_until_an_empty_one() {
+    fn one_line_goes_straight_to_review() {
         let (items, caches) = host();
-        let Answer::Selected(first) = parse("1 d", &items, &caches, &Plan::default()).unwrap()
-        else {
-            panic!("not a selection");
-        };
-        let Answer::Selected(both) = parse("3 r", &items, &caches, &first).unwrap() else {
-            panic!("not a selection");
-        };
+        assert_eq!(select("1-3").unwrap(), select("1-3 d").unwrap());
+        assert_eq!(select("1,3 c").unwrap(), select("1,3 d c").unwrap());
+        assert_eq!(select("3 r 1").unwrap(), select("1 d 3 r").unwrap());
+        assert!(select("3 r 3").is_err());
+        // A letter takes only the rows since the one before it; the rest are deleted.
+        assert_eq!(select("1 c 3 r").unwrap(), select("1 d c 3 r").unwrap());
+        assert_eq!(select("1 3 r").unwrap().reset, set(&[0, 2]));
+        assert_eq!(select("1 r 2").unwrap(), select("1 r 2 d").unwrap());
+        let err = |line: &str| select(line).unwrap_err().to_string();
+        assert_eq!(err("1 2 r"), "2 (scratch) has no boot images to reset");
+        assert_eq!(err("1-3 d 4 r"), "4 (leftover) has no boot images to reset");
         assert_eq!(
-            (both.delete.clone(), both.reset.clone()),
-            (set(&[0]), set(&[2]))
+            err("2-4 d 3 r"),
+            "3 (small) cannot be both deleted and reset"
         );
-        assert_eq!(selected(&both), "selected: delete 1; reset 3\n");
-        assert_eq!(parse("", &items, &caches, &both).unwrap(), Answer::Review);
-        assert_eq!(parse(" q ", &items, &caches, &both).unwrap(), Answer::Quit);
-        assert_eq!(
-            parse("1 d q", &items, &caches, &both).unwrap(),
-            Answer::Quit
-        );
-        // A bad answer leaves the selection as it was, for the next one.
-        assert!(parse("2 r", &items, &caches, &both).is_err());
+        let plan = select("2-4 d 1 r 3").unwrap();
+        assert_eq!((plan.delete, plan.reset), (set(&[1, 2, 3]), set(&[0])));
+        for line in ["", " , ", " q ", "1 d q"] {
+            assert_eq!(parse(line, &items, &caches).unwrap(), None);
+        }
     }
 
     /// An IMAGES column with nothing in it and caches that hold nothing are left out.
@@ -519,13 +465,13 @@ c  Unused caches  3.0G  (build cache 2.0G, images 1.0G)
         let (items, caches) = host();
         assert_eq!(
             hint(&items[1..2], &Caches::default()),
-            "1 d delete VM  |  Enter review  |  q quit\n"
+            "1 delete VM  |  Enter review  |  q quit\n"
         );
         assert_eq!(
             hint(&[], &caches),
             "c collect caches  |  Enter review  |  q quit\n"
         );
-        assert!(hint(&items[1..], &caches).contains("1-3 d delete VMs  |  2 r"));
+        assert!(hint(&items[1..], &caches).contains("1-3 delete VMs  |  2 r"));
     }
 
     #[test]
@@ -539,26 +485,17 @@ c  Unused caches  3.0G  (build cache 2.0G, images 1.0G)
             err("1-x d"),
             "`1-x` is not a row, a range or one of d, r, c, q"
         );
-        assert_eq!(err("d"), "`d` takes the rows before it, as in `1,3-5 d`");
-        assert_eq!(
-            err("1 2-3"),
-            "say what to do with rows 1-3: `d` deletes, `r` resets"
-        );
+        let none = "has no rows: it takes those since the previous d, r or c";
+        assert_eq!(err("d"), format!("`d` {none}, as in `1 d`"));
+        assert_eq!(err("1 c r"), format!("`r` {none}, as in `1 r`"));
         assert_eq!(err("2 r"), "2 (scratch) has no boot images to reset");
         assert_eq!(err("4 r"), "4 (leftover) has no boot images to reset");
         assert_eq!(err("1 d 1 r"), "1 (big) cannot be both deleted and reset");
-        let no_caches = parse("c", &host().0, &Caches::default(), &Plan::default());
+        let no_caches = parse("c", &host().0, &Caches::default());
         assert_eq!(
             no_caches.unwrap_err().to_string(),
             "the caches hold nothing to collect"
         );
-    }
-
-    #[test]
-    fn spans_fold_runs() {
-        assert_eq!(spans(&[4, 0, 2, 3, 3]), "1,3-5");
-        assert_eq!(spans(&[]), "");
-        assert_eq!(spans(&[7]), "8");
     }
 
     #[test]
