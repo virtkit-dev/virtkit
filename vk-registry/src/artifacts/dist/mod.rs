@@ -10,6 +10,7 @@
 pub mod file;
 pub mod keys;
 pub mod listing;
+pub mod snapshot;
 pub mod stall;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -74,6 +75,8 @@ pub const RESOLVE_BUDGET: Duration = Duration::from_secs(10);
 pub const ENTRY_INFO: &str = "application/vnd.virtkit.entry+json";
 /// The media type of a directory's own description.
 pub const DIR_INFO: &str = "application/vnd.virtkit.dir+json";
+/// The header naming the top directory's tree an answer was read from.
+pub const TREE_HEADER: &str = "x-vk-tree";
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_MAX_CONNECTIONS_PER_CLIENT: usize = 64;
 
@@ -160,6 +163,8 @@ pub struct Dist {
     spec: DistSpec,
     keys: Option<Arc<Keys>>,
     limits: Mutex<Limits>,
+    /// Snapshots and publications found in histories.
+    snapshots: snapshot::Cache,
 }
 
 impl Dist {
@@ -174,6 +179,7 @@ impl Dist {
             spec: spec.clone(),
             keys,
             limits: Mutex::new(Limits::default()),
+            snapshots: snapshot::Cache::default(),
         })
     }
 
@@ -693,7 +699,7 @@ async fn route(
             let rendered = move |found| render.apply(found);
             match blocking(&a, move |a| tops(a, &root, rep, &limits), rendered).await? {
                 None => unavailable("too many reads at once: try again"),
-                Some(found) => respond(found, &answer)?,
+                Some(found) => respond(found, None, &answer)?,
             }
         }
         Target::Path {
@@ -714,14 +720,15 @@ async fn route(
                 head,
                 conditions: conditions.clone(),
                 accept,
+                want: snapshot::Want::of_query(req.uri().query()),
                 limits,
                 client,
             };
             let render = Render::of(&target, &limits);
-            let rendered = move |found| render.apply(found);
+            let rendered = move |(found, base)| Ok((render.apply(found)?, base));
             match blocking(&a, move |a| resolve(a, ask), rendered).await? {
                 None => unavailable("too many reads at once: try again"),
-                Some(found) => respond(found, &answer)?,
+                Some((found, base)) => respond(found, base.as_ref(), &answer)?,
             }
         }
     };
@@ -831,8 +838,21 @@ struct Ask {
     conditions: Conditions,
     /// The `Accept` field values.
     accept: Vec<String>,
+    /// The publication directory information asks after, if the query is well formed.
+    want: Result<Option<snapshot::Want>, &'static str>,
     limits: Limits,
     client: Option<Client>,
+}
+
+/// The tree of a publication directory a request reads in, from one read of its record.
+struct Base {
+    tree: objects::ObjectRef,
+    /// The record's current tree.
+    current: bool,
+    /// When it was superseded, for a tree that no longer is current.
+    superseded: Option<u64>,
+    /// Whether the URL names the tree: its bytes never change.
+    immutable: bool,
 }
 
 /// What a request resolved to.
@@ -849,20 +869,26 @@ enum Found {
     Gone,
     /// A directory asked without its slash.
     Redirect,
-    /// A directory's listing, and whether some rows go without their provenance.
+    /// A directory's listing, its JSON members before the entries, and whether some rows go
+    /// without their provenance.
     Listing {
+        head: serde_json::Map<String, serde_json::Value>,
         rows: Vec<listing::Row>,
         partial: bool,
         rep: listing::Rep,
     },
-    /// A listing or an entry's row, rendered: its bytes, their sha256 as an `ETag`, and its
-    /// media type, an HTML page's or not.
+    /// A directory's own description.
+    DirInfo(serde_json::Value),
+    /// A listing, a directory's description or an entry's row, rendered: its bytes, their
+    /// sha256 as an `ETag`, and its media type, an HTML page's or not.
     Memory {
         body: Bytes,
         etag: String,
         content_type: &'static str,
         html: bool,
     },
+    /// A query that asks nothing a directory answers.
+    BadQuery(&'static str),
     /// One entry's own row.
     Entry(Box<listing::Row>),
     /// A listing not built.
@@ -872,50 +898,189 @@ enum Found {
     Busy,
 }
 
-/// Resolve `ask` under the store lock shared, reading the directory's record once: links
-/// followed inside the directory, a file's conditions evaluated and its body leased before
-/// the lock is let go.
-fn resolve(a: &Arc<Artifacts>, ask: Ask) -> Result<Found> {
-    let shared = a.store.lock_shared()?;
-    let Some((_, record)) = a.current(&ask.dir)? else {
-        return Ok(Found::Missing);
-    };
-    if ask.snapshot.is_some() {
-        return Ok(Found::Missing);
-    }
-    let base = &record.current;
+/// Read the record and clock once under the shared store lock. Select the tree, follow
+/// links within it and read listing rows or check file conditions and lease the body
+/// before releasing the lock. Return the selected tree for the response header.
+fn resolve(a: &Arc<Artifacts>, ask: Ask) -> Result<(Found, Option<Base>)> {
+    let dist = a.dist.as_ref().context("no distribution listener")?;
+    // From before the store lock is waited for: reading the record spends it too.
     let budget = listing::Budget::new(ask.limits.resolve);
-    let accept = || ask.accept.iter().map(String::as_str);
-    if !ask.slash && !ask.names.is_empty() && listing::wants_entry_info(accept()) {
-        return entry_info(a, base, &ask.names);
-    }
-    let entry = match a.walk(base, &ask.names.join("/"))? {
-        Walk::Found(Resolved::Dir(tree), resolved) if ask.slash => {
-            let rep = listing::representation(accept(), false);
-            let caps = &ask.limits.listing;
-            let json = rep == listing::Rep::Json;
-            return Ok(
-                match listing::rows(a, base, &ask.names, &resolved, &tree, caps, &budget, json)? {
-                    Ok((rows, partial)) => Found::Listing { rows, partial, rep },
-                    Err(r) => Found::Refused(r),
-                },
-            );
-        }
-        Walk::Found(Resolved::Dir(_), _) => return Ok(Found::Redirect),
-        Walk::Found(Resolved::File(_), _) if ask.slash => return Ok(Found::Missing),
-        Walk::Found(Resolved::File(entry), _) => entry,
-        Walk::Missing | Walk::Escapes => return Ok(Found::Missing),
+    let shared = a.store.lock_shared()?;
+    let now = vk_peer::now_secs();
+    let Some((record_digest, record)) = a.current(&ask.dir)? else {
+        return Ok((Found::Missing, None));
     };
-    file(
-        a,
-        shared,
-        entry,
-        false,
-        ask.head,
-        &ask.conditions,
-        &a.body_slots,
-        ask.client,
-    )
+    let repo = ask.dir.repository()?;
+    let read = |r: &objects::ObjectRef| objects::parse_history(&a.object(r)?);
+    let base = match &ask.snapshot {
+        None => Base {
+            tree: record.current.clone(),
+            current: true,
+            superseded: None,
+            immutable: false,
+        },
+        Some(digest) => match snapshot::select(
+            &dist.snapshots,
+            &repo,
+            &record_digest,
+            &record,
+            digest,
+            now,
+            &budget,
+            read,
+        )? {
+            snapshot::Scan::Found(f) => Base {
+                tree: f.tree,
+                current: f.superseded.is_none(),
+                superseded: f.superseded,
+                immutable: true,
+            },
+            snapshot::Scan::None => return Ok((Found::Missing, None)),
+            snapshot::Scan::OutOfTime => {
+                return Ok((Found::Refused(listing::Refused::OutOfTime), None));
+            }
+        },
+    };
+    let found = (|| {
+        let tree = &base.tree;
+        let accept = || ask.accept.iter().map(String::as_str);
+        if !ask.slash && !ask.names.is_empty() && listing::wants_entry_info(accept()) {
+            return entry_info(a, tree, &ask.names);
+        }
+        let entry = match a.walk(tree, &ask.names.join("/"))? {
+            Walk::Found(Resolved::Dir(dir), resolved) if ask.slash => {
+                let rep = listing::representation(accept(), true);
+                let head = dir_head(&ask, &base, now);
+                if rep == listing::Rep::DirInfo {
+                    let want = match &ask.want {
+                        Ok(want) => want,
+                        Err(why) => return Ok(Found::BadQuery(why)),
+                    };
+                    let mut info = head;
+                    if let Some(want) = want {
+                        let published = snapshot::published(
+                            &dist.snapshots,
+                            &repo,
+                            &record_digest,
+                            &record,
+                            want,
+                            now,
+                            &budget,
+                            read,
+                        )?;
+                        match published {
+                            snapshot::Scan::Found(f) => {
+                                // Only a tree holding the asked directory vouches for it.
+                                let names = ask.names.join("/");
+                                if let Walk::Found(Resolved::Dir(_), _) = a.walk(&f.tree, &names)? {
+                                    info.insert("published".into(), publication(&ask, &f, now));
+                                }
+                            }
+                            snapshot::Scan::None => {}
+                            snapshot::Scan::OutOfTime => {
+                                return Ok(Found::Refused(listing::Refused::OutOfTime));
+                            }
+                        }
+                    }
+                    return Ok(Found::DirInfo(serde_json::Value::Object(info)));
+                }
+                let caps = &ask.limits.listing;
+                let json = rep == listing::Rep::Json;
+                return Ok(
+                    match listing::rows(a, tree, &ask.names, &resolved, &dir, caps, &budget, json)?
+                    {
+                        Ok((rows, partial)) => Found::Listing {
+                            head,
+                            rows,
+                            partial,
+                            rep,
+                        },
+                        Err(r) => Found::Refused(r),
+                    },
+                );
+            }
+            Walk::Found(Resolved::Dir(_), _) => return Ok(Found::Redirect),
+            Walk::Found(Resolved::File(_), _) if ask.slash => return Ok(Found::Missing),
+            Walk::Found(Resolved::File(entry), _) => entry,
+            Walk::Missing | Walk::Escapes => return Ok(Found::Missing),
+        };
+        file(
+            a,
+            &shared,
+            entry,
+            base.immutable,
+            ask.head,
+            &ask.conditions,
+            &a.body_slots,
+            ask.client,
+        )
+    })()?;
+    Ok((found, Some(base)))
+}
+
+/// `/<root>/<top>/@<tree>/<names>/`, each name encoded as a listing's href.
+fn pinned(ask: &Ask, tree: &str) -> String {
+    let Directory::Publish { root, top } = &ask.dir else {
+        unreachable!("a distribution path names a publication directory");
+    };
+    let target = Target::Path {
+        root: root.clone(),
+        top: top.clone(),
+        snapshot: Some(tree.to_string()),
+        names: ask.names.clone(),
+        slash: true,
+    };
+    directory_path(&target)
+}
+
+/// When a tree superseded at `superseded` stops being served, and how long it has left.
+fn expiry(map: &mut serde_json::Map<String, serde_json::Value>, superseded: u64, now: u64) {
+    let expires = superseded.saturating_add(objects::HISTORY_WINDOW.as_secs());
+    map.insert("superseded".into(), superseded.into());
+    map.insert("expires".into(), expires.into());
+    map.insert("remaining".into(), expires.saturating_sub(now).into());
+}
+
+/// What a directory's JSON listing and its information say of where it was read.
+fn dir_head(ask: &Ask, base: &Base, now: u64) -> serde_json::Map<String, serde_json::Value> {
+    let Directory::Publish { root, top } = &ask.dir else {
+        unreachable!("a distribution path names a publication directory");
+    };
+    let mut head = serde_json::Map::new();
+    head.insert("root".into(), root.clone().into());
+    head.insert("top".into(), top.clone().into());
+    head.insert("path".into(), ask.names.join("/").into());
+    head.insert("tree".into(), base.tree.digest.clone().into());
+    head.insert("current".into(), base.current.into());
+    head.insert("pinned".into(), pinned(ask, &base.tree.digest).into());
+    if let Some(at) = base.superseded {
+        expiry(&mut head, at, now);
+    }
+    head
+}
+
+/// The `published` member of a directory's information: the tree a ref's publication made
+/// current, and who published it.
+fn publication(ask: &Ask, f: &snapshot::Found, now: u64) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    out.insert("tree".into(), f.tree.digest.clone().into());
+    out.insert("current".into(), f.superseded.is_none().into());
+    out.insert("pinned".into(), pinned(ask, &f.tree.digest).into());
+    if let Some(at) = f.superseded {
+        expiry(&mut out, at, now);
+    }
+    if let Some(p) = &f.published {
+        out.insert("gitlab".into(), p.gitlab.clone().into());
+        out.insert("project_id".into(), p.project_id.into());
+        out.insert("ref".into(), p.git_ref.clone().into());
+        if let Some(sha) = &p.sha {
+            out.insert("sha".into(), sha.clone().into());
+        }
+        out.insert("pipeline".into(), p.pipeline.into());
+        out.insert("job_id".into(), p.job_id.into());
+        out.insert("at".into(), p.at.into());
+    }
+    serde_json::Value::Object(out)
 }
 
 /// Follow links in the parent path, then look up the final entry itself.
@@ -984,7 +1149,10 @@ fn tops(a: &Arc<Artifacts>, root: &str, rep: listing::Rep, limits: &Limits) -> R
             });
         }
     }
+    let mut head = serde_json::Map::new();
+    head.insert("root".into(), root.into());
     Ok(Found::Listing {
+        head,
         rows,
         partial: false,
         rep,
@@ -997,7 +1165,7 @@ fn tops(a: &Arc<Artifacts>, root: &str, rep: listing::Rep, limits: &Limits) -> R
 #[allow(clippy::too_many_arguments)]
 fn file(
     a: &Arc<Artifacts>,
-    shared: crate::LockGuard,
+    shared: &crate::LockGuard,
     entry: Box<Entry>,
     immutable: bool,
     head: bool,
@@ -1042,7 +1210,7 @@ fn file(
     let Some(slots) = slots.take(client, 1 + touched / BODY_WEIGHT_CHUNKS) else {
         return Ok(Found::Busy);
     };
-    let body = Box::new(ChunkReader::open_range(a, &shared, chunks, start, len)?.holding(slots));
+    let body = Box::new(ChunkReader::open_range(a, shared, chunks, start, len)?.holding(slots));
     Ok(Found::File {
         entry,
         info,
@@ -1176,31 +1344,10 @@ fn shown_path(target: &Target) -> String {
     format!("/{}", crate::html_escape(&names.join("/")))
 }
 
-/// The JSON listing's members before its entries.
-fn listing_head(target: &Target) -> serde_json::Map<String, serde_json::Value> {
-    let mut head = serde_json::Map::new();
-    match target {
-        Target::Root { root, .. } => {
-            head.insert("root".into(), root.clone().into());
-        }
-        Target::Path {
-            root, top, names, ..
-        } => {
-            head.insert("root".into(), root.clone().into());
-            head.insert("top".into(), top.clone().into());
-            head.insert("path".into(), names.join("/").into());
-        }
-        Target::Icon | Target::Capability { .. } => {}
-    }
-    head
-}
-
-/// What rendering a listing takes from the request: the path a page shows, the JSON
-/// listing's members before its entries, whether rows show their provenance, and the most
-/// bytes a listing renders to.
+/// What rendering a listing takes from the request: the path a page shows, whether rows show
+/// their provenance, and the most bytes a listing renders to.
 struct Render {
     shown: String,
-    head: serde_json::Map<String, serde_json::Value>,
     provenance: bool,
     cap: usize,
 }
@@ -1209,25 +1356,30 @@ impl Render {
     fn of(target: &Target, limits: &Limits) -> Render {
         Render {
             shown: shown_path(target),
-            head: listing_head(target),
             provenance: matches!(target, Target::Path { .. }),
             cap: limits.listing.rendered,
         }
     }
 
-    /// `found`, a listing or an entry's row rendered in memory and hashed; anything else as
-    /// it is.
+    /// `found`, a listing, a directory's description or an entry's row rendered in memory
+    /// and hashed; anything else as it is.
     fn apply(&self, found: Found) -> Result<Found> {
         let (body, content_type, html) = match found {
+            Found::DirInfo(info) => (serde_json::to_vec(&info)?, DIR_INFO, false),
             Found::Entry(row) => (
                 serde_json::to_vec(&listing::row_json(&row, true))?,
                 "application/json",
                 false,
             ),
-            Found::Listing { rows, partial, rep } => {
+            Found::Listing {
+                head: members,
+                rows,
+                partial,
+                rep,
+            } => {
                 let rendered = match rep {
                     listing::Rep::Json | listing::Rep::DirInfo => {
-                        let mut head = self.head.clone();
+                        let mut head = members;
                         if partial {
                             head.insert("provenance_partial".into(), true.into());
                         }
@@ -1325,7 +1477,25 @@ fn status_of(outcome: Outcome) -> StatusCode {
     }
 }
 
-fn respond(found: Found, answer: &Answer) -> Result<Response<Body>> {
+/// The answer to `found`, read in `base`, whose tree it names on the statuses that answer
+/// from it.
+fn respond(found: Found, base: Option<&Base>, answer: &Answer) -> Result<Response<Body>> {
+    let mut resp = respond_found(found, answer)?;
+    if let Some(base) = base
+        && matches!(
+            resp.status().as_u16(),
+            200 | 206 | 301 | 304 | 410 | 412 | 416
+        )
+    {
+        resp.headers_mut().insert(
+            TREE_HEADER,
+            hyper::header::HeaderValue::from_str(&base.tree.digest)?,
+        );
+    }
+    Ok(resp)
+}
+
+fn respond_found(found: Found, answer: &Answer) -> Result<Response<Body>> {
     let target = answer.target;
     let head = answer.head;
     Ok(match found {
@@ -1337,6 +1507,7 @@ fn respond(found: Found, answer: &Answer) -> Result<Response<Body>> {
         Found::Refused(listing::Refused::OutOfTime) => {
             unavailable("this directory takes too long to list now: try again")
         }
+        Found::BadQuery(why) => error_response(StatusCode::BAD_REQUEST, "UNSUPPORTED", why),
         Found::Memory {
             body,
             etag,
@@ -1344,8 +1515,8 @@ fn respond(found: Found, answer: &Answer) -> Result<Response<Body>> {
             html,
         } => in_memory(body, etag, content_type, html, answer)?,
         // Rendered here only if resolution did not.
-        found @ (Found::Listing { .. } | Found::Entry(_)) => {
-            respond(Render::of(target, answer.limits).apply(found)?, answer)?
+        found @ (Found::DirInfo(_) | Found::Listing { .. } | Found::Entry(_)) => {
+            respond_found(Render::of(target, answer.limits).apply(found)?, answer)?
         }
         Found::File {
             entry,
@@ -1530,6 +1701,58 @@ mod tests {
 
     /// A redirect's `Location` is the target's own canonical path: it parses back to the
     /// same directory, and is never a path to another host.
+    /// Every URL the listener emits for the deepest tree of the longest names, each byte of
+    /// them encoded, fits [`MAX_PATH`] and reads back as what it names: a directory's pin and
+    /// redirect, a child's href joined to it; and a path through links, deeper than any tree
+    /// stores, is accepted while it fits.
+    #[test]
+    fn every_emitted_url_is_accepted() {
+        // 255 bytes, each percent-encoded
+        let longest = "é".repeat(objects::MAX_NAME / 2) + "%";
+        assert_eq!(longest.len(), objects::MAX_NAME);
+        let names = vec![longest.clone(); objects::MAX_DEPTH as usize - 1];
+        let dir = Target::Path {
+            root: "r".into(),
+            top: "t".into(),
+            snapshot: Some(format!("sha256:{HEX}")),
+            names: names.clone(),
+            slash: true,
+        };
+        let pinned = directory_path(&dir);
+        assert!(pinned.len() <= MAX_PATH, "{}", pinned.len());
+        assert_eq!(parse(&pinned).unwrap(), dir);
+        let child = format!("{pinned}{}", href_name(&longest));
+        assert!(child.len() <= MAX_PATH, "{}", child.len());
+        let mut deeper = names;
+        deeper.push(longest.clone());
+        let Target::Path {
+            root,
+            top,
+            snapshot,
+            ..
+        } = dir.clone()
+        else {
+            unreachable!()
+        };
+        let want = Target::Path {
+            root,
+            top,
+            snapshot,
+            names: deeper,
+            slash: false,
+        };
+        assert_eq!(parse(&child).unwrap(), want);
+        // a redirect to the child, were it a directory, names it with its slash
+        let location = directory_path(&parse(&child).unwrap());
+        assert_eq!(location, format!("{child}/"));
+        // through links a path can be deeper than a tree: accepted while it fits
+        let deep = format!("/r/t/{}", "a/".repeat((MAX_PATH - 6) / 2));
+        assert!(deep.len() <= MAX_PATH);
+        assert!(matches!(parse(&deep), Ok(Target::Path { names, .. }) if names.len() > 10_000));
+        let over = format!("{deep}{}", "a".repeat(MAX_PATH + 1 - deep.len()));
+        assert_eq!(parse(&over), Err(StatusCode::URI_TOO_LONG));
+    }
+
     #[test]
     fn a_redirect_is_the_canonical_path() {
         for raw in [

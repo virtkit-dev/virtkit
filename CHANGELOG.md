@@ -76,7 +76,10 @@ All notable changes to virtkit will be documented in this file.
   listed in the `[dist] keys` file, which is read again every few seconds. Files are served
   with ranges and `ETag` revalidation, links resolved inside their directory. Directories
   are listed as HTML pages scrapers read, or as JSON with sizes, digests and who published
-  each file from which ref; `/<root>/` lists its top directories. See
+  each file from which ref; `/<root>/` lists its top directories. A tree replaced within the
+  last day stays readable under `/<root>/<top>/@sha256:<tree>/`, every answer naming its
+  tree in `x-vk-tree`, and a directory tells the tree a ref's last publication made current.
+  See
   [docs/artifact-distribution.md](docs/artifact-distribution.md). Remove `[dist]`, `access`
   and `http` before downgrading.
 - **Registry operators can give pipeline artifacts a separate, size-limited store.**

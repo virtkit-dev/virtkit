@@ -8,7 +8,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vk_registry::artifacts::dirs::Directory;
 use vk_registry::artifacts::dist::stall::Pace;
-use vk_registry::artifacts::dist::{DistSpec, ENTRY_INFO, HostSpec, Limits, MIN_PROGRESS};
+use vk_registry::artifacts::dist::{
+    DIR_INFO, DistSpec, ENTRY_INFO, HostSpec, Limits, MIN_PROGRESS, TREE_HEADER,
+};
 use vk_registry::artifacts::files::Staging;
 use vk_registry::artifacts::objects::{
     self, Entry, Kind, MANIFEST, ObjectRef, Provenance, Retention, Source,
@@ -143,10 +145,12 @@ fn serve(tag: &str, adjust: impl FnOnce(&mut DistSpec)) -> Served {
         format!("sha256:{} e2e\n", sha256(MAINTENANCE_KEY.as_bytes())),
     )
     .unwrap();
+    // Any pipeline may replace what another published.
     let root = |name: &str, access, http| PublishRoot {
         name: name.into(),
         access,
         http,
+        mutable: vec![vk_registry::artifacts::policy::PathGlob::parse("**").unwrap()],
         ..Default::default()
     };
     let mut dist = DistSpec {
@@ -612,6 +616,20 @@ async fn every_representation_is_refused_alike() {
     let s = seeded("refused", |_| {});
     let http = s.client();
     let etag = format!("\"{}\"", sha256(A_BYTES));
+    let tree =
+        s.a.current(&Directory::Publish {
+            root: "secret".into(),
+            top: "iso".into(),
+        })
+        .unwrap()
+        .unwrap()
+        .1
+        .current
+        .digest;
+    let (pinned_file, pinned_dir) = (
+        format!("/secret/iso/@{tree}/a.iso"),
+        format!("/secret/iso/@{tree}/"),
+    );
     // Path, method, headers, and the status with the right key.
     type Ask<'a> = (&'a str, reqwest::Method, Vec<(&'a str, String)>, u16);
     let asks: Vec<Ask> = vec![
@@ -649,6 +667,19 @@ async fn every_representation_is_refused_alike() {
         ("/secret", reqwest::Method::GET, vec![], 301),
         ("/secret/iso/missing", reqwest::Method::GET, vec![], 404),
         ("/secret/missing/x", reqwest::Method::GET, vec![], 404),
+        (&pinned_file, reqwest::Method::GET, vec![], 200),
+        (
+            &pinned_dir,
+            reqwest::Method::GET,
+            vec![("accept", DIR_INFO.into())],
+            200,
+        ),
+        (
+            "/secret/iso/",
+            reqwest::Method::GET,
+            vec![("accept", DIR_INFO.into())],
+            200,
+        ),
     ];
     let basic = |key: &str| {
         let mut r = String::new();
@@ -1360,4 +1391,478 @@ async fn a_listing_past_its_caps_is_refused_but_files_are_served() {
     assert_eq!(resp.headers()["retry-after"], "1");
     let resp = http.get(s.https("/product/")).send().await.unwrap();
     assert_eq!(resp.status(), 503);
+}
+
+/// A job of pipeline `pipeline` on branch `branch` of project 7.
+fn job(pipeline: u64, branch: &str) -> vk_hub_proto::token::CiClaims {
+    vk_hub_proto::token::CiClaims {
+        gitlab: GITLAB.into(),
+        project_id: 7,
+        ref_type: Some(vk_hub_proto::job::RefType::Branch),
+        git_ref: branch.into(),
+        sha: Some("ab".repeat(20)),
+        before_sha: None,
+        protected: false,
+        pipeline,
+        job_id: pipeline * 10,
+        job_name: "build".into(),
+    }
+}
+
+/// `files` (path, bytes) staged by `ci`'s pipeline and published by it into `<root>:<top>`
+/// in one batch: the tree it made.
+fn publish_as(
+    a: &Artifacts,
+    root: &str,
+    top: &str,
+    ci: &vk_hub_proto::token::CiClaims,
+    files: &[(&str, &[u8])],
+) -> String {
+    use vk_registry::artifacts::batch::{Op, Writer};
+    let staging = Staging {
+        gitlab: ci.gitlab.clone(),
+        project_id: ci.project_id,
+        pipeline: ci.pipeline,
+    };
+    let ops: Vec<Op> = files
+        .iter()
+        .map(|(path, bytes)| {
+            let d = format!("sha256:{}", sha256(bytes));
+            a.put_chunk(&staging, &d, bytes).unwrap().unwrap();
+            let file = a.complete_file(&staging, &[d], &[]).unwrap().unwrap();
+            Op::Replace {
+                path: path.to_string(),
+                source: format!("file:{}", file.digest),
+            }
+        })
+        .collect();
+    let grants = [vk_hub_proto::token::DirGrant {
+        dir: format!("{root}:{top}/"),
+        owned: None,
+        via: None,
+        trust: Vec::new(),
+    }];
+    let writer = Writer::Job {
+        ci,
+        grants: &grants,
+        delegation: None,
+        handoff: None,
+    };
+    let dir = Directory::Publish {
+        root: root.into(),
+        top: top.into(),
+    };
+    a.apply(&dir, "", &ops, &writer, None)
+        .unwrap()
+        .unwrap()
+        .tree
+        .unwrap()
+}
+
+async fn dir_info(s: &Served, path: &str) -> (u16, serde_json::Value) {
+    let resp = s
+        .client()
+        .get(s.https(path))
+        .header("accept", DIR_INFO)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return (status, serde_json::Value::Null);
+    }
+    assert_eq!(resp.headers()["content-type"], DIR_INFO);
+    (status, resp.json().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_tells_its_tree_and_pin() {
+    let s = serve("dir-info", |_| {});
+    let v1 = publish_as(
+        &s.a,
+        "product",
+        "repo",
+        &job(10, "main"),
+        &[("dists/Release", b"r1"), ("pool/p", b"p1")],
+    );
+    let v2 = publish_as(
+        &s.a,
+        "product",
+        "repo",
+        &job(20, "dev"),
+        &[("dists/Release", b"r2")],
+    );
+    let (status, info) = dir_info(&s, "/product/repo/dists/").await;
+    assert_eq!(status, 200);
+    assert_eq!(info["root"], "product");
+    assert_eq!(info["top"], "repo");
+    assert_eq!(info["path"], "dists");
+    assert_eq!(info["tree"], v2.as_str());
+    assert_eq!(info["current"], true);
+    let pinned = format!("/product/repo/@{v2}/dists/");
+    assert_eq!(info["pinned"], pinned.as_str());
+    assert!(info.get("published").is_none());
+    // the last publication of a ref, superseded or current
+    let (status, info) = dir_info(&s, "/product/repo/dists/?ref=main&project=7").await;
+    assert_eq!(status, 200);
+    let p = &info["published"];
+    assert_eq!(p["tree"], v1.as_str());
+    assert_eq!(p["current"], false);
+    assert_eq!(p["ref"], "refs/heads/main");
+    assert_eq!((&p["project_id"], &p["pipeline"]), (&7.into(), &10.into()));
+    let remaining = p["remaining"].as_u64().unwrap();
+    assert!(
+        remaining > 23 * 3600 && remaining <= 24 * 3600,
+        "{remaining}"
+    );
+    assert_eq!(
+        p["expires"].as_u64().unwrap(),
+        p["superseded"].as_u64().unwrap() + 24 * 3600
+    );
+    let v1_pin = format!("/product/repo/@{v1}/dists/");
+    assert_eq!(p["pinned"], v1_pin.as_str());
+    let (status, info) = dir_info(&s, "/product/repo/?ref=refs/heads/dev&project=7").await;
+    assert_eq!(status, 200);
+    assert_eq!(info["published"]["tree"], v2.as_str());
+    assert_eq!(info["published"]["current"], true);
+    // no publication of a ref, or the path not a directory in it: no member
+    for query in ["ref=other&project=7", "ref=main&project=8"] {
+        let (status, info) = dir_info(&s, &format!("/product/repo/?{query}")).await;
+        assert_eq!(status, 200);
+        assert!(info.get("published").is_none(), "{query}");
+    }
+    let v3 = publish_as(
+        &s.a,
+        "product",
+        "repo",
+        &job(30, "next"),
+        &[("next/x", b"x")],
+    );
+    let (status, info) = dir_info(&s, "/product/repo/next/?ref=main&project=7").await;
+    assert_eq!(status, 200);
+    assert_eq!(info["tree"], v3.as_str());
+    assert!(info.get("published").is_none());
+    // a malformed question
+    for query in [
+        "ref=main",
+        "ref=main&project=x",
+        "ref=main&project=7&gitlab=no",
+    ] {
+        let (status, _) = dir_info(&s, &format!("/product/repo/?{query}")).await;
+        assert_eq!(status, 400, "{query}");
+    }
+    // the pinned tree reads as it was, and says so
+    let http = s.client();
+    let resp = http
+        .get(s.https(&format!("{v1_pin}Release")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()[TREE_HEADER], v1.as_str());
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"r1");
+    let resp = http
+        .get(s.https("/product/repo/dists/Release"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()[TREE_HEADER], v3.as_str());
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"r2");
+    let (status, info) = dir_info(&s, &v1_pin).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (&info["tree"], &info["current"]),
+        (&v1.as_str().into(), &false.into())
+    );
+    assert!(info["remaining"].as_u64().unwrap() > 0);
+    let listed: serde_json::Value = http
+        .get(s.https(&v1_pin))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["pinned"], v1_pin.as_str());
+    assert_eq!(listed["current"], false);
+    assert_eq!(listed["entries"][0]["name"], "Release");
+    // the current tree by its digest, and digests it never held or no longer does
+    let resp = http
+        .get(s.https(&format!("/product/repo/@{v3}/next/x")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let unknown = format!("sha256:{}", "0".repeat(64));
+    for path in [
+        format!("/product/repo/@{unknown}/dists/Release"),
+        format!("/product/iso/@{v1}/dists/Release"),
+    ] {
+        let resp = http.get(s.https(&path)).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+        assert!(resp.headers().get(TREE_HEADER).is_none());
+    }
+    // a redirect under a pin keeps it
+    let resp = http
+        .get(s.https(&format!("/product/repo/@{v1}/dists")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 301);
+    assert_eq!(resp.headers()["location"], v1_pin.as_str());
+    assert_eq!(resp.headers()[TREE_HEADER], v1.as_str());
+    // the root listing names no tree in a header
+    let resp = http.get(s.https("/product/")).send().await.unwrap();
+    assert!(resp.headers().get(TREE_HEADER).is_none());
+}
+
+/// GET and HEAD name the same tree, for a file, a listing and a directory's description,
+/// by name and under a pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_and_head_name_the_same_tree() {
+    let s = serve("tree-head", |_| {});
+    let v1 = publish_as(&s.a, "product", "repo", &job(10, "main"), &[("d/f", b"1")]);
+    let v2 = publish_as(&s.a, "product", "repo", &job(20, "main"), &[("d/f", b"2")]);
+    let http = s.client();
+    for (path, accept, tree) in [
+        ("/product/repo/d/f".to_string(), "*/*", &v2),
+        ("/product/repo/d/".into(), "text/html", &v2),
+        ("/product/repo/d/".into(), "application/json", &v2),
+        ("/product/repo/d/".into(), DIR_INFO, &v2),
+        ("/product/repo/d".into(), "*/*", &v2),
+        (format!("/product/repo/@{v1}/d/f"), "*/*", &v1),
+        (format!("/product/repo/@{v1}/d/"), DIR_INFO, &v1),
+    ] {
+        let get = http
+            .get(s.https(&path))
+            .header("accept", accept)
+            .send()
+            .await
+            .unwrap();
+        let head = http
+            .head(s.https(&path))
+            .header("accept", accept)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get.status(), head.status(), "{path} {accept}");
+        assert_eq!(get.headers()[TREE_HEADER], tree.as_str(), "{path} {accept}");
+        assert_eq!(
+            head.headers().get(TREE_HEADER),
+            get.headers().get(TREE_HEADER),
+            "{path} {accept}"
+        );
+        // a superseded tree's description counts its time down: its tag may move between
+        if !(accept == DIR_INFO && tree == &v1) {
+            assert_eq!(head.headers().get("etag"), get.headers().get("etag"));
+        }
+    }
+}
+
+/// A directory's description takes a range and conditions as a file does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_description_takes_ranges_and_conditions() {
+    let s = serve("dir-info-range", |_| {});
+    let v1 = publish_as(&s.a, "product", "repo", &job(10, "main"), &[("d/f", b"1")]);
+    let http = s.client();
+    let url = s.https("/product/repo/d/");
+    let ask = |headers: &[(&str, &str)]| {
+        let mut r = http.get(&url).header("accept", DIR_INFO);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.send()
+    };
+    let whole = ask(&[]).await.unwrap();
+    assert_eq!(whole.status(), 200);
+    let etag = whole.headers()["etag"].to_str().unwrap().to_string();
+    let body = whole.bytes().await.unwrap();
+    let resp = ask(&[("range", "bytes=0-0")]).await.unwrap();
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.headers()[TREE_HEADER], v1.as_str());
+    assert_eq!(
+        resp.headers()["content-range"],
+        format!("bytes 0-0/{}", body.len()).as_str()
+    );
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), &body[..1]);
+    let resp = ask(&[("range", "bytes=100000-")]).await.unwrap();
+    assert_eq!(resp.status(), 416);
+    assert_eq!(
+        resp.headers()["content-range"],
+        format!("bytes */{}", body.len()).as_str()
+    );
+    let resp = ask(&[("if-none-match", &etag)]).await.unwrap();
+    assert_eq!(resp.status(), 304);
+    assert_eq!(resp.headers()[TREE_HEADER], v1.as_str());
+    // its ETag is its own, not the listing's
+    let listing = http
+        .get(&url)
+        .header("accept", "application/json")
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listing.status(), 200);
+}
+
+/// A new record invalidates the cached answer. Another ref can supersede the tree,
+/// but a no-op retry leaves both refs' pins unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ref_s_tree_follows_the_record() {
+    let s = serve("ref-follows", |_| {});
+    let dev = publish_as(&s.a, "product", "repo", &job(10, "dev"), &[("d/a", b"a")]);
+    let ask = "/product/repo/d/?ref=dev&project=7";
+    let (_, info) = dir_info(&s, ask).await;
+    assert_eq!(info["published"]["tree"], dev.as_str());
+    assert_eq!(info["published"]["current"], true);
+    let next = publish_as(&s.a, "product", "repo", &job(20, "next"), &[("d/b", b"b")]);
+    let (_, info) = dir_info(&s, ask).await;
+    assert_eq!(info["published"]["tree"], dev.as_str());
+    assert_eq!(info["published"]["current"], false);
+    assert!(info["published"]["remaining"].as_u64().unwrap() > 0);
+    // dev's batch again, which `next`'s tree already holds: nothing is written
+    let again = publish_as(&s.a, "product", "repo", &job(11, "dev"), &[("d/a", b"a")]);
+    assert_eq!(again, next);
+    let (_, info) = dir_info(&s, ask).await;
+    assert_eq!(info["published"]["tree"], dev.as_str());
+    assert_eq!(info["published"]["pipeline"], 10);
+    let (_, info) = dir_info(&s, "/product/repo/d/?ref=next&project=7").await;
+    assert_eq!(info["published"]["tree"], next.as_str());
+    assert_eq!(info["published"]["current"], true);
+}
+
+/// A date validates a file only under a URL naming its tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_date_validates_a_pinned_file_only() {
+    let s = serve("pinned-dates", |_| {});
+    let v1 = publish_as(&s.a, "product", "repo", &job(10, "main"), &[("f", b"one")]);
+    let http = s.client();
+    let by_name = s.https("/product/repo/f");
+    let pinned = s.https(&format!("/product/repo/@{v1}/f"));
+    let last_modified = http.get(&pinned).send().await.unwrap().headers()["last-modified"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    for (url, ims, ifrange_status) in [(&by_name, 200, 200), (&pinned, 304, 206)] {
+        let resp = http
+            .get(url)
+            .header("if-modified-since", &last_modified)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), ims, "{url}");
+        let resp = http
+            .get(url)
+            .header("range", "bytes=1-")
+            .header("if-range", &last_modified)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), ifrange_status, "{url}");
+    }
+}
+
+/// A repository replaced while a client reads it: its first answer names the tree, and the
+/// rest read through the pin are that tree's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_reads_one_tree_across_a_swap() {
+    let s = serve("swap", |_| {});
+    let files = |v: &'static [u8; 2]| -> Vec<(&'static str, &'static [u8])> {
+        vec![
+            ("dists/stable/Release", v),
+            ("dists/stable/Release.gpg", v),
+            ("pool/main/p.deb", v),
+        ]
+    };
+    publish_as(&s.a, "product", "repo", &job(10, "main"), &files(b"v1"));
+    let http = s.client();
+    let resp = http
+        .get(s.https("/product/repo/dists/stable/Release"))
+        .send()
+        .await
+        .unwrap();
+    let tree = resp.headers()[TREE_HEADER].to_str().unwrap().to_string();
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"v1");
+    publish_as(&s.a, "product", "repo", &job(11, "main"), &files(b"v2"));
+    for path in ["dists/stable/Release.gpg", "pool/main/p.deb"] {
+        let now = http
+            .get(s.https(&format!("/product/repo/{path}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(now.bytes().await.unwrap().as_ref(), b"v2");
+        let then = http
+            .get(s.https(&format!("/product/repo/@{tree}/{path}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(then.status(), 200);
+        assert_eq!(then.bytes().await.unwrap().as_ref(), b"v1");
+    }
+}
+
+/// While a writer alternates two batches, every answer comes from a tree one of them made,
+/// and its bytes are that tree's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_is_seen_whole() {
+    let s = serve("whole", |_| {});
+    let a = Arc::clone(&s.a);
+    let versions: [&[u8]; 2] = [b"even", b"odd"];
+    let trees = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let t = publish_as(
+        &a,
+        "product",
+        "repo",
+        &job(1, "main"),
+        &[
+            ("x", versions[0]),
+            ("d/y", versions[0]),
+            ("d/e/z", versions[0]),
+        ],
+    );
+    trees.lock().unwrap().insert(t, 0usize);
+    let writer = {
+        let trees = Arc::clone(&trees);
+        std::thread::spawn(move || {
+            for i in 1..40u64 {
+                let v = versions[(i % 2) as usize];
+                let t = publish_as(
+                    &a,
+                    "product",
+                    "repo",
+                    &job(1 + i, "main"),
+                    &[("x", v), ("d/y", v), ("d/e/z", v)],
+                );
+                trees.lock().unwrap().insert(t, (i % 2) as usize);
+            }
+        })
+    };
+    let http = s.client();
+    // Read while the writer writes, and some at least however fast it is.
+    let mut reads = 0;
+    while !writer.is_finished() || reads < 30 {
+        reads += 1;
+        for path in ["x", "d/y", "d/e/z"] {
+            let resp = http
+                .get(s.https(&format!("/product/repo/{path}")))
+                .send()
+                .await
+                .unwrap();
+            let tree = resp.headers()[TREE_HEADER].to_str().unwrap().to_string();
+            let body = resp.bytes().await.unwrap();
+            // the writer records a tree once its batch returned: wait for it, not past the
+            // writer's end
+            let v = loop {
+                let done = writer.is_finished();
+                if let Some(v) = trees.lock().unwrap().get(&tree) {
+                    break *v;
+                }
+                assert!(!done, "{path} in {tree}, a tree no batch made");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert_eq!(body.as_ref(), versions[v], "{path} in {tree}");
+        }
+    }
+    writer.join().unwrap();
 }

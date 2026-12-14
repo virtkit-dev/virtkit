@@ -111,6 +111,22 @@ here, and a distribution key reads nothing anywhere else.
 - Listings support ranges and conditions like files. The `ETag` is the body's SHA-256.
 - `/<root>/` lists top directories with a published tree. JSON includes each size,
   entry count and current tree digest.
+- Use `/<root>/<top>/@sha256:<hex>/<path>` to read the current tree or one replaced
+  within the last 24 hours, measured from the replacing batch's timestamp. Responses
+  from a tree identify it in `x-vk-tree`. Pin subsequent requests to the first response's
+  tree to avoid mixing repository versions. Pinned file URLs serve immutable bytes and
+  support date conditions. Directory descriptions ignore dates because `remaining`
+  counts down. Removing a path leaves it readable in retained trees, by digest or
+  through `published`, until they expire. Revoke a file to withdraw it immediately.
+- Request `Accept: application/vnd.virtkit.dir+json` for a directory's `tree`, `current`
+  status and `pinned` path. Add `?ref=<branch or refs/…>&project=<id>` to request
+  `published`. Include `&gitlab=<instance>` to distinguish GitLab instances. The registry
+  reports the ref's latest publication only if the tree is still available and contains
+  the directory. Superseded trees include an expiry. If a pin is required and `published`
+  is absent, fail the request. A publication identifies the ref whose batch produced
+  the tree. Include every file the repository indexes list, even unchanged files, so
+  another ref's replacements cannot persist. An identical batch leaves the pin in place, and
+  a job that needs the exact tree it published uses the `tree` its batch answered.
 - A directory past 65,536 entries, 4 MiB of names, 1,024 links, or a 16 MiB page is not
   listed (`501`). Link targets count toward the 4 MiB limit. Files remain readable by
   name. A listing returns `503` if it exhausts its 10-second resolution budget.

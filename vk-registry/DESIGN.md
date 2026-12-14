@@ -1780,6 +1780,36 @@ revocation or a removal takes effect through any cache. Icons cache for one day.
 Other responses use `no-store`.
 Every answer carries `x-content-type-options: nosniff`, none carries HSTS.
 
+Use `/<root>/<top>/@sha256:<hex>/…` to select the current tree or one superseded within
+24 hours. Only the literal selector counts. `%40sha256…` is a name. The replacing batch
+samples the clock under the directory lock. If the clock moves backwards, history uses
+the latest supersession time as a lower bound.
+
+Scan history newest first, one shard at a time. Stop at the first matching digest or
+the first shard entirely outside the window. The cache holds up to 1,024 entries keyed
+by directory, record digest and query. Each hit is checked for expiry. Evict the least
+recently used miss first to protect scan progress, then the least recently used entry.
+If the resolution budget runs out, return `503`. A retry for the same record resumes at
+the next unread shard while the cache retains its place. Unknown and expired digests
+return `404`.
+
+Pinned files have immutable bytes, so `If-Modified-Since`, `If-Unmodified-Since` and
+dates in `If-Range` apply. Responses from a tree under `/<root>/<top>/` (`200`, `206`,
+`301`, `304`, `410`, `412`, `416`) include `x-vk-tree`. Pin subsequent reads to the first
+response's tree to keep the repository consistent across publications.
+
+A directory asked with `Accept: application/vnd.virtkit.dir+json` answers its own
+description instead of a listing: `root`, `top`, `path`, the tree read (`tree`, `current`),
+`pinned`, the path-absolute URL of the directory under that tree, and, for a superseded
+tree, when it was superseded, when it expires and the seconds remaining by the server's
+clock. With `?ref=<ref>&project=<id>[&gitlab=<instance>]` it adds `published`: the tree the
+last publication of that ref made current, by the stamps, if it is still served and holds
+the asked directory, with its pin, expiry and who published it. The scan goes from the
+current tree back through the history and stops at the first tree stamped by that ref, or
+at the first of unknown origin, which may hide a newer one: then there is no `published`,
+never an older tree. A `ref` not under `refs/heads/` or `refs/tags/` is a branch; a `ref`
+without a decimal `project`, or longer than a stamp can hold (512 bytes), is 400.
+
 Keys are 256 random bits, `vkp_` and 64 hex digits, made by `vk-registry dist-key`; the
 keys file lists the sha256 of each with a name and the roots it reads, or `*`. A key is
 presented as a bearer token or as the password of basic authentication, the user ignored. The
