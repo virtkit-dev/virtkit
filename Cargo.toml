@@ -242,7 +242,7 @@ russh = { version = "0.66", default-features = false, features = [
     "key-mldsa",
     "key-rsa",
 ] }
-russh-sftp = "3"
+russh-sftp = "4"
 # /run/vk control filesystem (`ctlfs`, vk-agent): pure-Rust FUSE, mounted by
 # PID-1 root directly through the mount syscall (no fusermount, no libfuse).
 fuser = { version = "0.18", default-features = false }

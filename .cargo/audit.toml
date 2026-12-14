@@ -6,13 +6,8 @@
 # structs. imago 0.2.4 (the vendored release) still depends on it, so there is no upstream fix to take.
 # bincode 2 is pure safe Rust and the usage is internal struct coding, not a network-facing
 # format. Revisit and drop this entry when imago releases a version off bincode.
-#
-# RUSTSEC-2026-0543 — `chrono` is unmaintained (informational, no vulnerability; no
-# patched version). Only vk-agent's SSH dependencies pull in chrono: russh-sftp
-# 3.0.1 and russh-util 0.52.0. russh-sftp 4 uses jiff, but russh-util still needs
-# chrono. Drop this entry when both paths are gone. The advisory recommends jiff or time.
+
 [advisories]
 ignore = [
     "RUSTSEC-2025-0141", # bincode: unmaintained (see above)
-    "RUSTSEC-2026-0543", # chrono: unmaintained, via vk-agent's SSH dependencies
 ]
