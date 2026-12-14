@@ -274,6 +274,7 @@ impl Filesystem for CtlFs {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         match self.attr(ino.0) {
@@ -284,7 +285,14 @@ impl Filesystem for CtlFs {
 
     /// Direct I/O: content is generated per read (the attr size is 0, which
     /// would otherwise clamp reads to nothing under the page cache).
-    fn open(&self, _req: &fuser::Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &fuser::Request,
+        _ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO);
     }
 
