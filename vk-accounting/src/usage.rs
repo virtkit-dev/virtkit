@@ -559,20 +559,49 @@ pub fn proc_starttime(pid: i32) -> Option<u64> {
     parse_starttime(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
+/// Like [`proc_starttime`], but distinguish exit (`Ok(None)`) from an unreadable or
+/// malformed procfs entry (`Err`), which gives no evidence of exit.
+pub fn proc_start(pid: i32) -> std::io::Result<Option<u64>> {
+    let line = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(line) => line,
+        Err(e) if proc_gone(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if exited_state(&line) {
+        return Ok(None);
+    }
+    parse_starttime(&line).map(Some).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("no start time in /proc/{pid}/stat"),
+        )
+    })
+}
+
 /// In the same pid namespace, a missing procfs entry, zombie or dead state, or changed
 /// start ticks confirm exit. Other read errors and inconclusive stat data do not.
 pub fn proc_exited(pid: i32, started: u64) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Err(e) => proc_gone(&e),
         Ok(line) => {
-            let state = line
-                .rfind(')')
-                .and_then(|end| line.get(end + 1..))
-                .and_then(|rest| rest.split_whitespace().next());
-            matches!(state, Some("Z" | "X"))
-                || parse_starttime(&line).is_some_and(|ticks| ticks != started)
+            exited_state(&line) || parse_starttime(&line).is_some_and(|ticks| ticks != started)
         }
     }
+}
+
+/// Whether reading a process's procfs entry failed because there is no such process: no
+/// entry (`ENOENT`), or one whose task went away once opened (`ESRCH`).
+fn proc_gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Whether a `/proc/<pid>/stat` line is a zombie's or a dead process's (state `Z` or `X`).
+fn exited_state(line: &str) -> bool {
+    let state = line
+        .rfind(')')
+        .and_then(|end| line.get(end + 1..))
+        .and_then(|rest| rest.split_whitespace().next());
+    matches!(state, Some("Z" | "X"))
 }
 
 /// `starttime` — the clock ticks since boot at which the process started. Indexed from the
@@ -1092,6 +1121,22 @@ mod tests {
         // a pid that cannot exist has none.
         assert!(proc_age(std::process::id() as i32).is_some());
         assert!(proc_age(-1).is_none());
+    }
+
+    #[test]
+    fn a_process_start_is_gone_only_when_procfs_says_so() {
+        let me = std::process::id() as i32;
+        assert!(proc_start(me).unwrap().is_some());
+        assert_eq!(proc_start(me).unwrap(), proc_starttime(me));
+        // No such pid: gone.
+        assert_eq!(proc_start(-1).unwrap(), None);
+        assert!(proc_gone(&std::io::Error::from_raw_os_error(libc::ESRCH)));
+        assert!(proc_gone(&std::io::Error::from_raw_os_error(libc::ENOENT)));
+        // A procfs that does not answer says nothing about the process.
+        assert!(!proc_gone(&std::io::Error::from_raw_os_error(libc::EACCES)));
+        assert!(!proc_gone(&std::io::Error::from_raw_os_error(libc::EIO)));
+        assert!(exited_state(&STAT_LINE.replace(") S ", ") Z ")));
+        assert!(!exited_state(STAT_LINE));
     }
 
     #[test]

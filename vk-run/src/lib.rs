@@ -2,7 +2,8 @@
 //! services it boots (`run`, `units`, `services`, `manager`, `ensure`), image builds from a
 //! Dockerfile (`build`), Windows and UEFI guests (`uefi`, `winbuild`, `winiso`, `wincache`,
 //! `winsvc`, `snapshot`, `console`), the registry of running VMs and the names they go by
-//! (`vms`, `vmstate`, `vmlist`, `names`, `publish`), the filters and columns `vk list` and
+//! (`vms`, `vmstate`, `vmlist`, `names`, `publish`), the processes a stop holds while it
+//! signals them and waits (`held`), the filters and columns `vk list` and
 //! `vk dev list` share (`namematch`, `columns`), what `vk dev` keeps of an environment that
 //! the runs and the registry read back (`devlist`, `devstate`), the host checks (`check`), the
 //! embedded guest assets (`embed`), the background gc a run starts (`autogc`), and the
@@ -20,6 +21,7 @@ pub mod devstate;
 pub mod dockerhash;
 pub mod embed;
 pub mod ensure;
+pub mod held;
 pub mod hostexec;
 pub mod manager;
 pub mod mkoci;

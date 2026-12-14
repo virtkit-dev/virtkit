@@ -15,13 +15,15 @@
 //! user whose binary is a `vk` — this one, the installed one, a release under the node dir, or
 //! any file named `vk` — a `cloud-hypervisor` or a `virtiofsd`, and whose arguments name a
 //! path inside one of the job dirs, whole or as a `--flag=<path>` value. A shell or a `tail` of
-//! a job's log is left alone. Each is held by a pidfd opened before it is looked at and
-//! signalled through it, and kept only if it is still alive once looked at: the pid was its
-//! own throughout, so a pid reused meanwhile is never hit. One that outlives `SIGKILL` fails
-//! the reset before anything is removed.
+//! a job's log is left alone. Hold each process before inspection and check for exit
+//! afterwards. A pidfd keeps signals tied to that process. The start-time fallback can
+//! miss PID reuse within a clock tick or between the check and `kill(2)`.
+//! Fail before cleanup if a process survives `SIGKILL`, if listing `/proc` fails, or if
+//! a required entry is unreadable. Skip processes known to have exited or to belong to
+//! another user.
 
 use std::collections::HashSet;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +35,7 @@ use vk_hub_proto::{NodeState, Outcome, UpdatePhase};
 use super::core::Core;
 use super::state::Work;
 use crate::config::Config;
+use crate::held::Held;
 
 /// How long what is signalled has to exit before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -51,11 +54,13 @@ pub async fn run(core: &Core, cfg: &Arc<Config>, state: NodeState) {
     };
     let ended = if state == NodeState::Maintenance {
         let clearing = cfg.clone();
-        let ours = Binaries::of(core);
-        let cleared = tokio::task::spawn_blocking(move || clear(&clearing, images, &ours))
-            .await
-            .map_err(|e| anyhow!("clearing the node: {e}"))
-            .and_then(|r| r);
+        let cleared = match Binaries::of(core) {
+            Ok(ours) => tokio::task::spawn_blocking(move || clear(&clearing, images, &ours))
+                .await
+                .map_err(|e| anyhow!("clearing the node: {e}"))
+                .and_then(|r| r),
+            Err(e) => Err(e),
+        };
         match cleared {
             Ok(said) => {
                 say!("reset: {said}; validating");
@@ -112,40 +117,86 @@ fn stay_drained(core: &Core, message: String) -> Result<()> {
 }
 
 /// The binaries whose processes a reset may stop beside those named `vk`, `cloud-hypervisor`
-/// and `virtiofsd`, by device and inode.
-struct Binaries(HashSet<(u64, u64)>);
+/// and `virtiofsd`: by device and inode, by the path of one gone from its place, and anything
+/// run from the node's releases dir.
+struct Binaries {
+    files: HashSet<(u64, u64)>,
+    /// Binaries no longer at their path, and the releases dir, matched as the path a process's
+    /// `/proc/<pid>/exe` names, ` (deleted)` or not.
+    paths: Vec<PathBuf>,
+    releases: Option<PathBuf>,
+}
 
 impl Binaries {
-    /// This `vk`, the installed one, and every release under the node dir.
-    fn of(core: &Core) -> Self {
-        let mut files = vec![PathBuf::from("/proc/self/exe")];
-        files.extend(core.persisted().installed);
-        if let Ok(releases) = std::fs::read_dir(core.dir().join("releases")) {
-            files.extend(releases.filter_map(Result::ok).map(|e| e.path()));
-        }
-        Binaries(
-            files
-                .iter()
-                .filter_map(|f| std::fs::metadata(f).ok())
-                .map(|m| (m.dev(), m.ino()))
-                .collect(),
-        )
+    /// This `vk`, the installed one, and every release under the node dir. A release is named
+    /// by its SHA-256, not `vk`, so one missed here would leave its processes running and their
+    /// job dirs removed under them: any error reading these is the reset's. A file gone from
+    /// its path (a release pruned meanwhile, an installed binary replaced) is no error: a
+    /// process still running it names that path, and a release any path in the releases dir.
+    fn of(core: &Core) -> Result<Self> {
+        Self::of_files(core.persisted().installed, &core.dir().join("releases"))
     }
 
-    /// Whether process `pid` runs one of them.
-    fn cover(&self, pid: i32) -> bool {
+    /// [`Binaries::of`] for the installed binary `installed` and releases dir `releases`.
+    fn of_files(installed: Option<PathBuf>, releases: &Path) -> Result<Self> {
+        let mut files = vec![PathBuf::from("/proc/self/exe")];
+        files.extend(installed);
+        match std::fs::read_dir(releases) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.with_context(|| format!("listing {}", releases.display()))?;
+                    files.push(entry.path());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("listing {}", releases.display())),
+        }
+        let mut out = Binaries {
+            files: HashSet::new(),
+            paths: Vec::new(),
+            releases: Some(releases.to_path_buf()),
+        };
+        for f in files {
+            match std::fs::metadata(&f) {
+                Ok(m) => {
+                    out.files.insert((m.dev(), m.ino()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => out.paths.push(f),
+                Err(e) => return Err(e).with_context(|| format!("inspecting {}", f.display())),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether process `pid` runs one of them. One gone, or with no binary (a kernel thread),
+    /// runs none; one whose binary cannot be read is an error.
+    fn cover(&self, pid: i32) -> std::io::Result<bool> {
         let exe = format!("/proc/{pid}/exe");
         // The file the process runs, deleted or not: the link is magic, not a path.
-        if std::fs::metadata(&exe).is_ok_and(|m| self.0.contains(&(m.dev(), m.ino()))) {
-            return true;
+        if let Some(m) = unless_gone(std::fs::metadata(&exe))?
+            && self.files.contains(&(m.dev(), m.ino()))
+        {
+            return Ok(true);
         }
-        let Ok(path) = std::fs::read_link(&exe) else {
-            return false;
+        let Some(path) = unless_gone(std::fs::read_link(&exe))? else {
+            return Ok(false);
         };
         let bytes = path.as_os_str().as_encoded_bytes();
         let bytes = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
+        let at = Path::new(std::ffi::OsStr::from_bytes(bytes));
+        if self.paths.iter().any(|p| p == at)
+            || self
+                .releases
+                .as_deref()
+                .is_some_and(|r| at.parent() == Some(r))
+        {
+            return Ok(true);
+        }
         let name = bytes.rsplit(|&b| b == b'/').next();
-        matches!(name, Some(b"vk" | b"cloud-hypervisor" | b"virtiofsd"))
+        Ok(matches!(
+            name,
+            Some(b"vk" | b"cloud-hypervisor" | b"virtiofsd")
+        ))
     }
 }
 
@@ -242,63 +293,13 @@ fn job_dirs(jobs: &Path) -> Result<JobsDir> {
     Ok(out)
 }
 
-/// A process to stop, held by its pidfd.
-struct Leftover {
-    pid: i32,
-    fd: OwnedFd,
-}
-
-impl Leftover {
-    /// Process `pid`, held from now on whatever its pid comes to name.
-    fn open(pid: i32) -> Option<Self> {
-        // SAFETY: `pidfd_open` takes a pid and flags and returns a new descriptor or -1.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        let fd = i32::try_from(fd).ok().filter(|&fd| fd >= 0)?;
-        // SAFETY: a fresh descriptor nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Some(Leftover { pid, fd })
-    }
-
-    fn signal(&self, signal: libc::c_int) {
-        // SAFETY: `pidfd_send_signal` on a pidfd this value owns, with no siginfo. It fails
-        // only for a process already gone, which is what is wanted.
-        unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.fd.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-    }
-
-    /// Whether it has exited, waiting up to `timeout` for it to.
-    fn gone(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let mut poll = libc::pollfd {
-                fd: self.fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let left = deadline.saturating_duration_since(Instant::now());
-            let ms = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
-            // SAFETY: one pollfd on the stack, for the duration of the call.
-            let n = unsafe { libc::poll(&mut poll, 1, ms) };
-            if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                return n > 0;
-            }
-        }
-    }
-}
-
 /// Signal what [`leftovers`] finds, and kill what has not exited after [`STOP_GRACE`]. How
 /// many there were, and the pids of those still alive [`KILL_WAIT`] after being killed.
 fn stop_leftovers(dirs: &[PathBuf], ours: &Binaries) -> Result<(usize, Vec<i32>)> {
     let found = leftovers(dirs, ours)?;
+    // A signal that fails leaves the process running, which the waits below report.
     for p in &found {
-        p.signal(libc::SIGTERM);
+        let _ = p.signal(libc::SIGTERM);
     }
     let deadline = Instant::now() + STOP_GRACE;
     let mut survivors = Vec::new();
@@ -306,12 +307,12 @@ fn stop_leftovers(dirs: &[PathBuf], ours: &Binaries) -> Result<(usize, Vec<i32>)
         if !p.gone(deadline.saturating_duration_since(Instant::now())) {
             say!(
                 "reset: killing pid {}, still running {}s after it was told to stop",
-                p.pid,
+                p.pid(),
                 STOP_GRACE.as_secs()
             );
-            p.signal(libc::SIGKILL);
+            let _ = p.signal(libc::SIGKILL);
             if !p.gone(KILL_WAIT) {
-                survivors.push(p.pid);
+                survivors.push(p.pid());
             }
         }
     }
@@ -337,26 +338,49 @@ fn names_a_job_dir(args: &[u8], dirs: &[PathBuf]) -> bool {
     })
 }
 
-/// This user's processes of [`Binaries`] whose arguments name a job dir, each held by a pidfd
-/// opened before it was looked at and alive after: what is held is what matched. A `/proc`
-/// this process cannot list is an error: without it, nothing would be found and job dirs
-/// would be removed under live processes.
-fn leftovers(dirs: &[PathBuf], ours: &Binaries) -> Result<Vec<Leftover>> {
+/// `r`, a read of a process's `/proc` entry, or `None` when the process is gone (`ENOENT`,
+/// or `ESRCH` from an entry opened before it went).
+fn unless_gone<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Match `uid`, a job directory in the arguments and a binary in `ours`. Ignore vanished
+/// processes and propagate other read errors. Check arguments first because even this
+/// user's undumpable processes (such as `ssh-agent`) can hide their executable path
+/// while leaving their arguments readable.
+fn job_process(pid: i32, uid: u32, dirs: &[PathBuf], ours: &Binaries) -> std::io::Result<bool> {
+    let Some(meta) = unless_gone(std::fs::metadata(format!("/proc/{pid}")))? else {
+        return Ok(false);
+    };
+    if meta.uid() != uid {
+        return Ok(false);
+    }
+    let Some(args) = unless_gone(std::fs::read(format!("/proc/{pid}/cmdline")))? else {
+        return Ok(false);
+    };
+    Ok(names_a_job_dir(&args, dirs) && ours.cover(pid)?)
+}
+
+/// Hold each candidate before [`job_process`] inspects it and retain only live matches.
+/// Listing, inspection or hold failures could hide a process still using its job
+/// directory. Abort unless the process has gone or belongs to another user.
+fn leftovers(dirs: &[PathBuf], ours: &Binaries) -> Result<Vec<Held>> {
     if dirs.is_empty() {
         return Ok(Vec::new());
     }
     // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
     let uid = unsafe { libc::geteuid() };
     let own = std::process::id();
-    let procs = std::fs::read_dir("/proc").context("listing /proc to find what past jobs left")?;
-    let matches = |pid: i32| -> bool {
-        std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == uid)
-            && ours.cover(pid)
-            && std::fs::read(format!("/proc/{pid}/cmdline"))
-                .is_ok_and(|args| names_a_job_dir(&args, dirs))
-    };
+    let listing = "listing /proc to find what past jobs left";
+    let procs = std::fs::read_dir("/proc").context(listing)?;
     let mut out = Vec::new();
-    for entry in procs.filter_map(Result::ok) {
+    for entry in procs {
+        let entry = entry.context(listing)?;
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -367,11 +391,22 @@ fn leftovers(dirs: &[PathBuf], ours: &Binaries) -> Result<Vec<Leftover>> {
         if u32::try_from(pid).ok() == Some(own) {
             continue;
         }
-        let Some(held) = Leftover::open(pid) else {
-            continue;
+        let held = match Held::open(pid) {
+            Ok(Some(held)) => held,
+            Ok(None) => continue,
+            // Another user's process may be unreadable here; one of this user's must not be,
+            // nor one whose owner cannot be read.
+            Err(e) => match unless_gone(std::fs::metadata(format!("/proc/{pid}"))) {
+                Ok(None) => continue,
+                Ok(Some(m)) if m.uid() != uid => continue,
+                Ok(Some(_)) => return Err(e).with_context(|| format!("holding pid {pid}")),
+                Err(e) => return Err(e).with_context(|| format!("inspecting pid {pid}")),
+            },
         };
+        let stop =
+            job_process(pid, uid, dirs, ours).with_context(|| format!("inspecting pid {pid}"))?;
         // Alive once looked at, it held `pid` all along: what was read was its own.
-        if matches(pid) && !held.gone(Duration::ZERO) {
+        if stop && !held.gone(Duration::ZERO) {
             out.push(held);
         }
     }
@@ -401,7 +436,11 @@ mod tests {
 
     fn ours() -> Binaries {
         let me = std::fs::metadata("/proc/self/exe").unwrap();
-        Binaries(HashSet::from([(me.dev(), me.ino())]))
+        Binaries {
+            files: HashSet::from([(me.dev(), me.ino())]),
+            paths: Vec::new(),
+            releases: None,
+        }
     }
 
     #[test]
@@ -444,7 +483,7 @@ mod tests {
         assert_eq!(dirs.len(), 2);
         let found = leftovers(&dirs, &ours()).unwrap();
         assert_eq!(
-            found.iter().map(|l| l.pid).collect::<Vec<_>>(),
+            found.iter().map(Held::pid).collect::<Vec<_>>(),
             [i32::try_from(child.id()).unwrap()]
         );
         drop(found);
@@ -569,15 +608,90 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A release removed since the reset listed them, or before, still names the processes
+    /// running it; a releases dir that is not there is none, one that cannot be listed fails.
+    #[test]
+    fn a_release_gone_from_its_place_still_covers_its_processes() {
+        let root = std::env::temp_dir().join(format!("vk-node-reset-rel-{}", std::process::id()));
+        let releases = root.join("releases");
+        std::fs::create_dir_all(&releases).unwrap();
+        let release = releases.join("0123abcd");
+        std::fs::copy(std::env::current_exe().unwrap(), &release).unwrap();
+        // A child another test forks while the copy is open for writing holds it so for a
+        // moment, and executing it fails with ETXTBSY meanwhile.
+        let mut tries = 0;
+        let mut child = loop {
+            match std::process::Command::new(&release)
+                .args(["--ignored", "--exact", "node::reset::tests::stand_in"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+            {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                spawned => break spawned.unwrap(),
+            }
+        };
+        let pid = i32::try_from(child.id()).unwrap();
+        std::fs::remove_file(&release).unwrap();
+        let ours = Binaries::of_files(None, &releases).unwrap();
+        assert!(
+            ours.cover(pid).unwrap(),
+            "a pruned release is not one of ours"
+        );
+        // The installed binary replaced: matched by the path it was run from.
+        let installed = root.join("vk-installed");
+        let ours = Binaries::of_files(Some(installed.clone()), &root.join("none")).unwrap();
+        assert_eq!(ours.paths, [installed]);
+        assert!(!ours.cover(pid).unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // SAFETY: `geteuid` cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&releases, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(Binaries::of_files(None, &releases).is_err());
+            std::fs::set_permissions(&releases, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// An exited process still held is not a leftover: its pid may name another by now.
     #[test]
     fn a_process_gone_once_looked_at_is_not_held() {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let pid = i32::try_from(child.id()).unwrap();
-        let held = Leftover::open(pid).unwrap();
+        let held = Held::open(pid).unwrap().unwrap();
+        child.kill().unwrap();
         child.wait().unwrap();
         assert!(held.gone(Duration::ZERO));
         // Signalling what has gone is harmless.
-        held.signal(libc::SIGTERM);
+        assert!(!held.signal(libc::SIGTERM).unwrap());
+    }
+
+    /// Only a process that has gone may go unread; any other failure to read its `/proc`
+    /// entry stops the reset.
+    #[test]
+    fn a_proc_entry_that_cannot_be_read_is_an_error_unless_its_process_is_gone() {
+        let err = |errno| std::io::Result::<()>::Err(std::io::Error::from_raw_os_error(errno));
+        assert_eq!(unless_gone(err(libc::ENOENT)).unwrap(), None);
+        assert_eq!(unless_gone(err(libc::ESRCH)).unwrap(), None);
+        assert!(unless_gone(err(libc::EACCES)).is_err());
+        assert!(unless_gone(err(libc::EIO)).is_err());
+        assert_eq!(unless_gone(Ok(7)).unwrap(), Some(7));
+        // A pid with no process is not one to stop, and no error.
+        // SAFETY: `geteuid` cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let dirs = [PathBuf::from("/nonexistent/jobs/1")];
+        assert!(!job_process(i32::MAX, uid, &dirs, &ours()).unwrap());
+        assert!(!ours().cover(i32::MAX).unwrap());
+        // This process names no job dir; its binary is among `ours`.
+        let me = i32::try_from(std::process::id()).unwrap();
+        assert!(!job_process(me, uid, &dirs, &ours()).unwrap());
+        assert!(ours().cover(me).unwrap());
     }
 }

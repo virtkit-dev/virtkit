@@ -28,6 +28,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use vk_core::fleetctl::{Frame, Reply, Request, UnitStatus};
 
+pub use crate::held::Held;
+
 /// One running VM's record. Serialized as `<slug(state_dir)>.json` in the registry dir.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmEntry {
@@ -850,12 +852,12 @@ impl Control {
         let stream = vk_core::unixpath::connect_within(ctl, bound)
             .with_context(|| format!("control: connect {}", ctl.display()))?;
         if let Some(run) = run
-            && !run.serves(&stream).context("control: reading its peer")?
+            && !serves(run, &stream).context("control: reading its peer")?
         {
             bail!(
                 "control: {} is no longer served by the run selected (pid {})",
                 ctl.display(),
-                run.pid
+                run.pid()
             );
         }
         Ok(Control {
@@ -1895,99 +1897,31 @@ impl Deadline {
 /// How often a stop looks whether its runs are gone.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
-/// A process held by its pidfd: a signal sent through it reaches the process it was opened
-/// on or nothing, whatever its pid has come to name since, and it reads as exited once that
-/// process has, reaped or not.
-pub struct Held {
-    fd: std::os::fd::OwnedFd,
-    pid: i32,
-}
-
-impl Held {
-    /// Process `pid`, or `None` when it is gone. Any other failure — no pidfds before Linux
-    /// 5.3, or a filter denying them — is the caller's to report.
-    fn open(pid: i32) -> std::io::Result<Option<Self>> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: `pidfd_open` takes a pid and flags and returns a new descriptor or -1.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            let e = std::io::Error::last_os_error();
-            return match e.raw_os_error() {
-                Some(libc::ESRCH) => Ok(None),
-                _ => Err(e),
-            };
-        }
-        let fd = i32::try_from(fd).map_err(|_| std::io::Error::other("pidfd out of range"))?;
-        // SAFETY: a fresh descriptor nothing else owns.
-        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        Ok(Some(Held { fd, pid }))
+/// Whether `stream` is connected to a listener `run` opened, and `run` is still running: a
+/// listener's credentials are those of whoever called `listen`, and a pid is not reused while
+/// its process lives.
+fn serves(run: &Held, stream: &std::os::unix::net::UnixStream) -> std::io::Result<bool> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED writes one `ucred` through a pointer to a local of that size, and
+    // the descriptor is `stream`'s, live for the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-
-    /// Another handle on the same process.
-    fn try_clone(&self) -> std::io::Result<Self> {
-        let fd = self.fd.try_clone()?;
-        Ok(Held { fd, pid: self.pid })
-    }
-
-    /// Send it `signal`: `Ok(false)` when it is gone already.
-    fn signal(&self, signal: libc::c_int) -> std::io::Result<bool> {
-        // SAFETY: `pidfd_send_signal` on a pidfd this value owns, with no siginfo.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.fd.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let e = std::io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(libc::ESRCH) => Ok(false),
-            _ => Err(e),
-        }
-    }
-
-    /// Whether it has exited: its pidfd reads as ready.
-    pub fn exited(&self) -> bool {
-        let mut fd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one pollfd this frame owns, and a zero timeout: it never blocks.
-        unsafe { libc::poll(&raw mut fd, 1, 0) > 0 }
-    }
-
-    /// Whether `stream` is connected to a listener this process opened, and the process is
-    /// still running: a listener's credentials are those of whoever called `listen`, and a
-    /// pid is not reused while its process lives.
-    fn serves(&self, stream: &std::os::unix::net::UnixStream) -> std::io::Result<bool> {
-        let mut cred = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: SO_PEERCRED writes one `ucred` through a pointer to a local of that size,
-        // and the descriptor is `stream`'s, live for the call.
-        let rc = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut cred).cast(),
-                &mut len,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(cred.pid == self.pid && !self.exited())
-    }
+    Ok(cred.pid == run.pid() && !run.exited())
 }
 
 /// What a pid is to the run a [`VmEntry`] records.
@@ -2012,9 +1946,9 @@ fn identity(entry: &VmEntry, pid: i32) -> Identity {
         .map_or(Identity::Unknown, |holder| of(holder == pid))
 }
 
-/// The run `entry` records, held by its pidfd once identified, so neither a signal nor the
-/// wait for its exit can reach another process: `Ok(None)` when it is gone, or an error
-/// saying why it is not signalled. A run whose identity cannot be told is never signalled.
+/// Hold the process before checking it against `entry`. Return `Ok(None)` for a departed
+/// run and an error if its identity is uncertain. Only a confirmed run may be signalled.
+/// See [`Held`] for the limits of tracking by start time without a pidfd.
 pub fn held_run(entry: &VmEntry) -> std::result::Result<Option<Held>, String> {
     let pid = i32::try_from(entry.pid)
         .ok()

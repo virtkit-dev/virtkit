@@ -33,8 +33,8 @@ use vk_peer::release_key;
 #[cfg(test)]
 use vk_run::testutil;
 use vk_run::{
-    build, check, devlist, devstate, embed, ensure, hostexec, names, run, services, sshclient,
-    uefi, units, vms, winbuild, wincache, winiso, winsvc,
+    build, check, devlist, devstate, embed, ensure, held, hostexec, names, run, services,
+    sshclient, uefi, units, vms, winbuild, wincache, winiso, winsvc,
 };
 use vk_switch::{egress_report, switch};
 #[cfg(test)]

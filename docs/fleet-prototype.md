@@ -1224,8 +1224,12 @@ one, the installed one, a release under the node dir, or any file so named), a
 whole or as a `--flag=` value — a shell or a `tail` of a job's log is not one of them. Each is
 held by a pidfd opened before its `/proc` entry is read and kept only if still alive after, sent
 `SIGTERM` through it, and `SIGKILL` if it has not exited ten seconds later; one still alive five
-seconds after that, or a `/proc` the node cannot list, fails the reset before anything is
-removed. The node then gives back each job dir's network lease, removes the job dirs under
+seconds after that fails the reset before cleanup. So does a failure to list `/proc` or read
+a required process entry, unless the process has exited or belongs to another user.
+When pidfds are unavailable (before Linux 5.3 or under a filter), the node checks the PID's
+start time again before signalling. This catches PID reuse unless the new process started
+in the same clock tick or took the PID between the check and the signal.
+The node then returns each job dir's network lease, removes the job dirs under
 `<state_dir>/jobs` and anything else there but its dot-entries, a symlink removed as itself and
 never followed, sweeps the host checkouts no job uses and the dead builds' staging dirs (see
 *Dead builds* below), and, unless `--keep-images` is given or "Keep cached images" is ticked, evicts

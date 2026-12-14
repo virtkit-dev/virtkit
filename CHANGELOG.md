@@ -9,6 +9,13 @@ All notable changes to virtkit will be documented in this file.
 - `vk`, its guest agent, `vk-registry`, `vk-hub` and `vk-gitlab` now use rsalloc,
   a Rust port of mimalloc, in place of jemalloc on musl.
 
+### Fixed
+
+- **Stopping runs and resetting nodes work on Linux kernels before 5.3.** Previously,
+  `vk stop` failed and a reset could remove job directories still in use. If the node
+  cannot inspect a potential job process or one of its own releases, reset fails before
+  cleanup and the node stays drained.
+
 ## [0.133.0] - 2026-12-14
 
 ### Added
