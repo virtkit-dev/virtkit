@@ -4660,18 +4660,22 @@ async fn serve_refusing(
         let client = Some(artifacts::dist::Client(peer_key(peer.ip())));
         tokio::spawn(async move {
             let _slots = (slot, peer_slot, state.store.count_connection(), live);
+            let pace = state.store.artifacts().and_then(|a| a.dist()).map_or_else(
+                || artifacts::dist::Limits::default().pace,
+                |d| d.limits().pace,
+            );
+            // Beneath TLS, so its records, alerts and shutdown are guarded too.
             match served.surface {
+                // Only while a capability URL's body holds its body slots.
                 Surface::Registry => {
-                    serve_over(stream, state.clone(), limits, served, client).await
+                    let watch = artifacts::dist::stall::Watch::default();
+                    let stream =
+                        artifacts::dist::stall::Stalled::watching(stream, pace, watch.clone());
+                    serve_over(stream, state.clone(), limits, served, client, Some(watch)).await
                 }
-                // Beneath TLS, so its records, alerts and shutdown are guarded too.
                 Surface::Dist => {
-                    let pace = state.store.artifacts().and_then(|a| a.dist()).map_or_else(
-                        || artifacts::dist::Limits::default().pace,
-                        |d| d.limits().pace,
-                    );
                     let stream = artifacts::dist::stall::Stalled::new(stream, pace);
-                    serve_over(stream, state.clone(), limits, served, client).await
+                    serve_over(stream, state.clone(), limits, served, client, None).await
                 }
             }
         });
@@ -4685,6 +4689,7 @@ async fn serve_over<S>(
     limits: ConnLimits,
     served: Arc<Served>,
     client: Option<artifacts::dist::Client>,
+    watch: Option<artifacts::dist::stall::Watch>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -4693,7 +4698,7 @@ async fn serve_over<S>(
             match tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await {
                 Ok(Ok(tls)) => {
                     let io = TokioIo::new(tls);
-                    serve_conn(io, state, limits, served.clone(), client).await
+                    serve_conn(io, state, limits, served.clone(), client, watch).await
                 }
                 Ok(Err(e)) => connection_failed(&served, format_args!("TLS handshake error: {e}")),
                 Err(_) => connection_failed(&served, format_args!("TLS handshake timed out")),
@@ -4701,7 +4706,7 @@ async fn serve_over<S>(
         }
         None => {
             let io = TokioIo::new(stream);
-            serve_conn(io, state, limits, served.clone(), client).await
+            serve_conn(io, state, limits, served.clone(), client, watch).await
         }
     }
 }
@@ -4806,6 +4811,7 @@ async fn serve_conn<I>(
     limits: ConnLimits,
     served: Arc<Served>,
     client: Option<artifacts::dist::Client>,
+    watch: Option<artifacts::dist::stall::Watch>,
 ) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -4818,6 +4824,9 @@ async fn serve_conn<I>(
             started.mark();
             if let Some(client) = client {
                 req.extensions_mut().insert(client);
+            }
+            if let Some(watch) = &watch {
+                req.extensions_mut().insert(watch.clone());
             }
             handle(req, state.clone(), served.clone())
         })
@@ -5098,8 +5107,8 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Result<Respon
 
     // A capability URL carries its own credential, the handle in its path, and reads the
     // artifact store alone.
-    if let Some(rest) = path.strip_prefix(artifacts::capabilities::PREFIX) {
-        return artifacts::routes::capability(&state.store, rest, req).await;
+    if artifacts::capabilities::is_path(&path) {
+        return artifacts::dist::capability(&state.store, req).await;
     }
 
     // Client auth on every other path, including the `/v2/` version probe. Returning
@@ -8353,7 +8362,7 @@ mod tests {
             tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let served = registry_served(&state);
-                serve_conn(TokioIo::new(stream), state, CONN_LIMITS, served, None).await;
+                serve_conn(TokioIo::new(stream), state, CONN_LIMITS, served, None, None).await;
             });
             let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
             conn.write_all(request.as_bytes()).await.unwrap();

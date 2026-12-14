@@ -127,6 +127,9 @@ here, and a distribution key reads nothing anywhere else.
   the tree. Include every file the repository indexes list, even unchanged files, so
   another ref's replacements cannot persist. An identical batch leaves the pin in place, and
   a job that needs the exact tree it published uses the `tree` its batch answered.
+- Over HTTPS, a job's capability URL (`/c/<handle>/…`) serves files as above and lists
+  directories without provenance. Pages display `…` for the handle. Every response sets
+  `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer`.
 - A directory past 65,536 entries, 4 MiB of names, 1,024 links, or a 16 MiB page is not
   listed (`501`). Link targets count toward the 4 MiB limit. Files remain readable by
   name. A listing returns `503` if it exhausts its 10-second resolution budget.

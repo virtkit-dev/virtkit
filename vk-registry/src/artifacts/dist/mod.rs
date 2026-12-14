@@ -77,6 +77,9 @@ pub const ENTRY_INFO: &str = "application/vnd.virtkit.entry+json";
 pub const DIR_INFO: &str = "application/vnd.virtkit.dir+json";
 /// The header naming the top directory's tree an answer was read from.
 pub const TREE_HEADER: &str = "x-vk-tree";
+/// Separate [`BODY_SLOTS`] for capability downloads on the registry listener.
+/// Other registry responses have no minimum transfer rate.
+pub const REGISTRY_BODY_SLOTS: usize = 64;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_MAX_CONNECTIONS_PER_CLIENT: usize = 64;
 
@@ -610,6 +613,9 @@ pub(crate) async fn handle(
         .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     if capabilities::is_path(&path) {
         capabilities::private(&mut resp);
+        // Its listings are negotiated as a root's are.
+        resp.headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept"));
     }
     crate::closing_after_refusal(resp, has_body)
 }
@@ -679,7 +685,7 @@ async fn route(
         .filter_map(|v| v.to_str().ok().map(str::to_string))
         .collect();
     let limits = dist.limits();
-    let client = req.extensions().get::<Client>().copied();
+    let peer = Peer::of(&req);
     let answer = Answer {
         target: &target,
         query: req.uri().query(),
@@ -689,8 +695,9 @@ async fn route(
     };
     let resp = match &target {
         Target::Icon => icon(head)?,
-        // Served once capabilities move to this listener.
-        Target::Capability { .. } => not_found(),
+        Target::Capability { .. } => {
+            through_capability(&a, &answer, accept, Listings::Yes, peer).await?
+        }
         Target::Root { slash: false, .. } => redirect(&target, req.uri().query())?,
         Target::Root { root, slash: true } => {
             let rep = listing::representation(accept.iter().map(String::as_str), false);
@@ -722,7 +729,7 @@ async fn route(
                 accept,
                 want: snapshot::Want::of_query(req.uri().query()),
                 limits,
-                client,
+                client: peer.client,
             };
             let render = Render::of(&target, &limits);
             let rendered = move |(found, base)| Ok((render.apply(found)?, base));
@@ -733,6 +740,152 @@ async fn route(
         }
     };
     Ok((resp, Some(admitted)))
+}
+
+/// Whether a capability URL lists the directories it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listings {
+    /// On the distribution listener over HTTPS.
+    Yes,
+    /// On the registry's own listener: a directory is not found.
+    No,
+}
+
+/// Serve files at `GET`/`HEAD /c/<handle>/<path>` on the registry listener. The handle
+/// authenticates the request. Use the distribution listener's path, range and condition
+/// rules, but return 404 for directories. The caller adds [`capabilities::private`]
+/// headers to every response.
+pub(crate) async fn capability(
+    store: &crate::Store,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let Some(a) = store.artifacts().cloned() else {
+        return Ok(not_found());
+    };
+    let head = match *req.method() {
+        Method::GET => false,
+        Method::HEAD => true,
+        _ => return Ok(not_allowed()),
+    };
+    let target = match parse(req.uri().path()) {
+        Ok(t @ Target::Capability { .. }) => t,
+        Ok(_) => return Ok(not_found()),
+        Err(status) => return Ok(refused_path(status)),
+    };
+    let conditions = Conditions::of(req.headers());
+    let limits = a.dist.as_ref().map(Dist::limits).unwrap_or_default();
+    let answer = Answer {
+        target: &target,
+        query: req.uri().query(),
+        head,
+        conditions: &conditions,
+        limits: &limits,
+    };
+    let peer = Peer::of(&req);
+    let mut resp = through_capability(&a, &answer, Vec::new(), Listings::No, peer).await?;
+    resp.headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    Ok(resp)
+}
+
+/// What a capability URL answers: the tree its handle reads, links followed inside it, read
+/// with the shared read slots.
+async fn through_capability(
+    a: &Arc<Artifacts>,
+    answer: &Answer<'_>,
+    accept: Vec<String>,
+    listings: Listings,
+    peer: Peer,
+) -> Result<Response<Body>> {
+    let Target::Capability {
+        handle,
+        names,
+        slash,
+    } = answer.target
+    else {
+        unreachable!("a capability's target");
+    };
+    let ask = CapabilityAsk {
+        handle: handle.clone(),
+        names: names.clone(),
+        slash: *slash,
+        head: answer.head,
+        conditions: answer.conditions.clone(),
+        accept,
+        limits: *answer.limits,
+        listings,
+        peer,
+    };
+    let render = Render::of(answer.target, answer.limits);
+    let rendered = move |found| render.apply(found);
+    Ok(
+        match blocking(a, move |a| resolve_capability(a, ask), rendered).await? {
+            None => unavailable("too many reads at once: try again"),
+            Some(found) => respond(found, None, answer)?,
+        },
+    )
+}
+
+/// A request through a capability URL, as resolution takes it.
+struct CapabilityAsk {
+    handle: String,
+    names: Vec<String>,
+    slash: bool,
+    head: bool,
+    conditions: Conditions,
+    accept: Vec<String>,
+    limits: Limits,
+    listings: Listings,
+    peer: Peer,
+}
+
+/// Resolve `ask` under the store lock shared: the capability's tree, the path in it, and a
+/// listing without provenance, which a capability does not lend.
+fn resolve_capability(a: &Arc<Artifacts>, ask: CapabilityAsk) -> Result<Found> {
+    // From before the store lock is waited for: the lookup and the walk spend it too.
+    let budget = listing::Budget::new(ask.limits.resolve);
+    let shared = a.store.lock_shared()?;
+    let Some(tree) = a.capability(&ask.handle, vk_peer::now_secs())? else {
+        return Ok(Found::Missing);
+    };
+    let entry = match a.walk(&tree, &ask.names.join("/"))? {
+        Walk::Found(Resolved::Dir(_), _) if ask.listings == Listings::No => {
+            return Ok(Found::Missing);
+        }
+        Walk::Found(Resolved::Dir(dir), resolved) if ask.slash => {
+            let rep = listing::representation(ask.accept.iter().map(String::as_str), false);
+            let caps = &ask.limits.listing;
+            return Ok(
+                match listing::rows(a, &tree, &ask.names, &resolved, &dir, caps, &budget, false)? {
+                    Ok((rows, partial)) => Found::Listing {
+                        head: serde_json::Map::new(),
+                        rows,
+                        partial,
+                        rep,
+                    },
+                    Err(r) => Found::Refused(r),
+                },
+            );
+        }
+        Walk::Found(Resolved::Dir(_), _) => return Ok(Found::Redirect),
+        Walk::Found(Resolved::File(_), _) if ask.slash => return Ok(Found::Missing),
+        Walk::Found(Resolved::File(entry), _) => entry,
+        Walk::Missing | Walk::Escapes => return Ok(Found::Missing),
+    };
+    let slots = match ask.listings {
+        Listings::Yes => &a.body_slots,
+        Listings::No => &a.registry_body_slots,
+    };
+    file(
+        a,
+        &shared,
+        entry,
+        true,
+        ask.head,
+        &ask.conditions,
+        slots,
+        &ask.peer,
+    )
 }
 
 /// What answering a resolved request takes from the request.
@@ -1012,7 +1165,10 @@ fn resolve(a: &Arc<Artifacts>, ask: Ask) -> Result<(Found, Option<Base>)> {
             ask.head,
             &ask.conditions,
             &a.body_slots,
-            ask.client,
+            &Peer {
+                client: ask.client,
+                watch: None,
+            },
         )
     })()?;
     Ok((found, Some(base)))
@@ -1161,7 +1317,7 @@ fn tops(a: &Arc<Artifacts>, root: &str, rep: listing::Rep, limits: &Limits) -> R
 
 /// What a request with `conditions` gets of the file `entry`, under a URL whose bytes never
 /// change when `immutable`: its body leased, after it took its weight of `slots` for
-/// `client`, for a GET that sends bytes.
+/// `peer`, for a GET that sends bytes; the body holds `peer`'s watch, if any.
 #[allow(clippy::too_many_arguments)]
 fn file(
     a: &Arc<Artifacts>,
@@ -1171,7 +1327,7 @@ fn file(
     head: bool,
     conditions: &Conditions,
     slots: &Arc<BodySlots>,
-    client: Option<Client>,
+    peer: &Peer,
 ) -> Result<Found> {
     let Some((info, chunks)) = a.readable_file(&entry.object)? else {
         return Ok(Found::Gone);
@@ -1207,10 +1363,13 @@ fn file(
         }
     };
     let touched = touched(&chunks, start, len);
-    let Some(slots) = slots.take(client, 1 + touched / BODY_WEIGHT_CHUNKS) else {
+    let Some(slots) = slots.take(peer.client, 1 + touched / BODY_WEIGHT_CHUNKS) else {
         return Ok(Found::Busy);
     };
-    let body = Box::new(ChunkReader::open_range(a, shared, chunks, start, len)?.holding(slots));
+    // The connection's reader is held to its pace while the body holds its slots.
+    let watched = peer.watch.as_ref().map(stall::Watch::hold);
+    let body =
+        Box::new(ChunkReader::open_range(a, shared, chunks, start, len)?.holding((slots, watched)));
     Ok(Found::File {
         entry,
         info,
@@ -1239,10 +1398,35 @@ impl Artifacts {
     }
 }
 
+impl Artifacts {
+    /// The body slots free on the registry's own listener.
+    #[doc(hidden)]
+    pub fn registry_body_slots_free(&self) -> usize {
+        self.registry_body_slots.all.available_permits()
+    }
+}
+
 /// The client address a request came from, as its connections are counted: an IPv4
 /// address, or an IPv6 /64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Client(pub IpAddr);
+
+/// The client's address and optional connection watch. On the registry listener,
+/// a file body holds the watch for as long as it holds body slots.
+#[derive(Clone, Default)]
+struct Peer {
+    client: Option<Client>,
+    watch: Option<stall::Watch>,
+}
+
+impl Peer {
+    fn of<B>(req: &Request<B>) -> Self {
+        Peer {
+            client: req.extensions().get::<Client>().copied(),
+            watch: req.extensions().get::<stall::Watch>().cloned(),
+        }
+    }
+}
 
 /// Weighted slots of the file bodies being sent, a client address holding at most
 /// [`BODY_SLOTS_PER_CLIENT_SHARE`]'s share of them.

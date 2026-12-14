@@ -1866,3 +1866,325 @@ async fn a_batch_is_seen_whole() {
     }
     writer.join().unwrap();
 }
+
+/// A capability reading `<root>:<top>`'s current tree whole: its handle.
+fn capability(s: &Served, root: &str, top: &str) -> String {
+    use vk_registry::artifacts::capabilities::Origin;
+    let dir = Directory::Publish {
+        root: root.into(),
+        top: top.into(),
+    };
+    let tree = s.a.current(&dir).unwrap().unwrap().1.current;
+    let now = vk_peer::now_secs();
+    s.a.mint_capability(
+        &job(100, "main"),
+        (&tree, &format!("{root}:{top}/")),
+        (
+            Origin::Publish {
+                root: root.into(),
+                top: top.into(),
+                path: String::new(),
+            },
+            None,
+        ),
+        Some(3600),
+        (now, u64::MAX),
+    )
+    .unwrap()
+    .unwrap()
+    .handle
+}
+
+fn assert_private(headers: &reqwest::header::HeaderMap, what: &str) {
+    assert_eq!(headers["cache-control"], "private, no-store", "{what}");
+    assert_eq!(headers["referrer-policy"], "no-referrer", "{what}");
+    assert!(headers.get(TREE_HEADER).is_none(), "{what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capability_reads_on_the_listener() {
+    let s = seeded("capability", |_| {});
+    let handle = capability(&s, "secret", "iso");
+    let http = s.client();
+    let base = s.https(&format!("/c/{handle}/"));
+    // no key: the handle is the credential
+    let resp = http.get(format!("{base}a.iso")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_private(resp.headers(), "file");
+    let etag = resp.headers()["etag"].to_str().unwrap().to_string();
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), A_BYTES);
+    let ask = |path: &str, headers: &[(&str, &str)]| {
+        let mut r = http.get(format!("{base}{path}"));
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.send()
+    };
+    let resp = ask("a.iso", &[("range", "bytes=1-2")]).await.unwrap();
+    assert_eq!(resp.status(), 206);
+    assert_private(resp.headers(), "range");
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"bc");
+    for (path, headers, status) in [
+        ("a.iso", vec![("if-none-match", etag.as_str())], 304),
+        ("a.iso", vec![("range", "bytes=100-")], 416),
+        ("latest.iso", vec![], 200),
+        ("dl/b.iso", vec![], 200),
+        ("nope", vec![], 404),
+        ("a.iso/", vec![], 404),
+    ] {
+        let resp = ask(path, &headers).await.unwrap();
+        assert_eq!(resp.status(), status, "{path}");
+        assert_private(resp.headers(), path);
+    }
+    let resp = ask("d", &[]).await.unwrap();
+    assert_eq!(resp.status(), 301);
+    assert_eq!(
+        resp.headers()["location"],
+        format!("/c/{handle}/d/").as_str()
+    );
+    assert_private(resp.headers(), "redirect");
+    let resp = http.post(format!("{base}a.iso")).send().await.unwrap();
+    assert_eq!(resp.status(), 405);
+    assert_private(resp.headers(), "post");
+    // listings, which hold no handle and no provenance
+    let resp = ask("", &[]).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["vary"], "Accept");
+    assert_private(resp.headers(), "listing");
+    let html = resp.text().await.unwrap();
+    assert!(html.contains("<title>Index of /c/…</title>"));
+    assert!(!html.contains(&handle));
+    assert_eq!(listed_rows(&html).len(), 4);
+    let resp = ask("dl/", &[("accept", "application/json")]).await.unwrap();
+    assert_private(resp.headers(), "json");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["entries"]
+    );
+    assert_eq!(v["entries"][0]["name"], "b.iso");
+    assert!(v["entries"][0].get("provenance").is_none());
+    // no directory or entry information
+    let resp = ask("", &[("accept", DIR_INFO)]).await.unwrap();
+    assert_eq!(resp.headers()["content-type"], "text/html; charset=utf-8");
+    let resp = ask("a.iso", &[("accept", ENTRY_INFO)]).await.unwrap();
+    assert_eq!(resp.headers()["content-type"], "application/octet-stream");
+    // another handle reads nothing
+    let other = format!("{}x", &handle[..handle.len() - 1]);
+    let resp = http
+        .get(s.https(&format!("/c/{other}/a.iso")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    assert_private(resp.headers(), "other");
+    // never on plain HTTP
+    let (status, headers, _) = raw(s.plain, &get(&format!("/c/{handle}/a.iso"), "localhost")).await;
+    assert_eq!(status, 404);
+    assert_eq!(header(&headers, "cache-control"), Some("private, no-store"));
+}
+
+/// Revocation covers named files, pins and capability URLs on both listeners.
+/// Listings retain the revoked file's size and sha256.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revocation_reaches_pins_and_capabilities() {
+    let s = seeded("revoked-everywhere", |_| {});
+    let tree =
+        s.a.current(&Directory::Publish {
+            root: "product".into(),
+            top: "iso".into(),
+        })
+        .unwrap()
+        .unwrap()
+        .1
+        .current
+        .digest;
+    let handle = capability(&s, "product", "iso");
+    let registry = spawn_registry(Arc::clone(&s.state));
+    let sha = sha256(A_BYTES);
+    s.a.revoke(&sha, "e2e").unwrap().unwrap();
+    let http = s.client();
+    for path in [
+        format!("/product/iso/@{tree}/a.iso"),
+        format!("/product/iso/@{tree}/latest.iso"),
+        format!("/c/{handle}/a.iso"),
+        format!("/c/{handle}/latest.iso"),
+    ] {
+        let resp = http.get(s.https(&path)).send().await.unwrap();
+        assert_eq!(resp.status(), 410, "{path}");
+    }
+    let (status, _, _) = raw(registry, &get(&format!("/c/{handle}/a.iso"), "localhost")).await;
+    assert_eq!(status, 410);
+    for path in [
+        "/product/iso/".to_string(),
+        format!("/product/iso/@{tree}/"),
+    ] {
+        let listed: serde_json::Value = http
+            .get(s.https(&path))
+            .header("accept", "application/json")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let row = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "a.iso")
+            .unwrap();
+        assert_eq!(row["revoked"], true, "{path}");
+        assert_eq!(row["sha256"], sha.as_str(), "{path}");
+        assert_eq!(row["size"], A_BYTES.len(), "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capability_reads_files_on_the_registry_listener() {
+    let s = seeded("capability-registry", |_| {});
+    let handle = capability(&s, "secret", "iso");
+    let registry = spawn_registry(Arc::clone(&s.state));
+    let url = |path: &str| format!("http://{registry}/c/{handle}/{path}");
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let resp = http.get(url("a.iso")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["accept-ranges"], "bytes");
+    assert_eq!(resp.headers()["cache-control"], "private, no-store");
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), A_BYTES);
+    let resp = http
+        .get(url("a.iso"))
+        .header("range", "bytes=-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"jkl");
+    // directories are not listed there, with or without their slash
+    for path in ["", "d", "d/", "dl/"] {
+        let resp = http.get(url(path)).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+        assert_eq!(resp.headers()["cache-control"], "private, no-store");
+    }
+    // the path is read as the listener reads it
+    let (status, headers, _) = raw(
+        registry,
+        &get(&format!("/c/{handle}/%2e%2e/x"), "localhost"),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(header(&headers, "cache-control"), Some("private, no-store"));
+    let (status, _, _) = raw(registry, &get(&format!("/c/{handle}//a.iso"), "localhost")).await;
+    assert_eq!(status, 200);
+    // an answer without a file body keeps its length: only bodies are watched
+    let (status, headers, body) =
+        raw(registry, &get(&format!("/c/{handle}/missing"), "localhost")).await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        header(&headers, "content-length"),
+        Some(body.len().to_string().as_str())
+    );
+}
+
+/// Body slots of the registry's listener are its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_bodies_on_the_registry_take_their_own_slots() {
+    let s = seeded("capability-slots", |_| {});
+    let handle = capability(&s, "secret", "iso");
+    let registry = spawn_registry(Arc::clone(&s.state));
+    let _held =
+        s.a.hold_body_slots(vk_registry::artifacts::dist::BODY_SLOTS, None)
+            .unwrap();
+    let http = s.client();
+    let resp = http
+        .get(s.https(&format!("/c/{handle}/a.iso")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let (status, _, body) = raw(registry, &get(&format!("/c/{handle}/a.iso"), "localhost")).await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+}
+
+/// Dropping a stalled capability download on the registry listener frees its body slots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_capability_reader_on_the_registry_is_dropped() {
+    let s = serve("capability-stall", |_| {});
+    let chunk = vec![7u8; 4 << 20];
+    let chunks: Vec<&[u8]> = (0..16).map(|_| chunk.as_slice()).collect();
+    let big = stored(&s.a, &chunks);
+    let total = 16 * chunk.len();
+    publish(&s.a, "secret", "big", &[("f", &big, 1)], &[]);
+    let handle = capability(&s, "secret", "big");
+    s.a.dist().unwrap().set_limits(Limits {
+        pace: Pace {
+            stall: Duration::from_secs(1),
+            min: MIN_PROGRESS,
+        },
+        ..Limits::default()
+    });
+    let registry = spawn_registry(Arc::clone(&s.state));
+    let free = s.a.registry_body_slots_free();
+    let mut conn = tokio::net::TcpStream::connect(registry).await.unwrap();
+    conn.write_all(get(&format!("/c/{handle}/f"), "localhost").as_bytes())
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    while s.a.registry_body_slots_free() == free {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "no body slot taken"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let (read, got) = read_until_closed(&mut conn, 1 << 20, Duration::ZERO).await;
+    assert!(read.is_ok(), "the connection was not closed");
+    assert!(got < total, "the whole body arrived: {got}");
+    let mut back = false;
+    for _ in 0..50 {
+        if s.a.registry_body_slots_free() == free {
+            back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(back, "the body slots were kept");
+    // a connection that sent its answer is not held to the pace: idle past the stall
+    // limit, it still serves its next request
+    let mut conn = tokio::net::TcpStream::connect(registry).await.unwrap();
+    let ask = "GET /v2/ HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    conn.write_all(ask.as_bytes()).await.unwrap();
+    let answer = one_response(&mut conn).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    conn.write_all(ask.as_bytes()).await.unwrap();
+    let answer = one_response(&mut conn).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+/// One whole answer, of a known length, read from `conn`.
+async fn one_response(conn: &mut tokio::net::TcpStream) -> String {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            if got.len() >= end + 4 + len {
+                assert_eq!(got.len(), end + 4 + len, "more than one answer");
+                return String::from_utf8_lossy(&got).into_owned();
+            }
+        }
+        let n = conn.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed: {}", String::from_utf8_lossy(&got));
+        got.extend_from_slice(&buf[..n]);
+    }
+}

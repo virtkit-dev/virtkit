@@ -139,6 +139,9 @@ pub struct Artifacts {
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     /// File bodies being sent on the distribution surfaces ([`dist::BODY_SLOTS`]).
     body_slots: std::sync::Arc<dist::BodySlots>,
+    /// File bodies being sent through capability URLs on the registry's own listener
+    /// ([`dist::REGISTRY_BODY_SLOTS`]).
+    registry_body_slots: std::sync::Arc<dist::BodySlots>,
 }
 
 /// Bytes held against the cap for a write, released on drop unless charged.
@@ -260,6 +263,7 @@ impl Artifacts {
             dist,
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
+            registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
         };
         artifacts.recount()?;
         Ok(artifacts)
@@ -297,6 +301,7 @@ impl Artifacts {
             dist: None,
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
+            registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
         })
     }
 

@@ -500,7 +500,8 @@ vk-agent artifact rm -r qa/
   through the URL. Revoke the file or run `url --revoke <url>`. Operators can revoke any URL
   with a maintenance key. `--origin`, or `VK_ARTIFACT_ORIGIN`, is the registry's address as
   the machine reaches it; without it the command prints the path alone, `/c/<handle>/`. It
-  serves whole files: no listing and no range request yet.
+  supports range requests so `curl -C -` can resume a download. The
+  [distribution listener](artifact-distribution.md) also lists directories over HTTPS.
 
   The URL is a secret: capture it into a variable, as above, and keep it out of job logs.
   Its handle also names the GitLab instance's enrollment ID, the project and the pipeline,

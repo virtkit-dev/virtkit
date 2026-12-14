@@ -27,10 +27,6 @@ pub const DEFAULT_TTL: u64 = 3600;
 /// The most live capabilities one pipeline holds.
 pub const MAX_PER_PIPELINE: usize = 256;
 
-/// The most reads through capabilities resolved at once: they take no credential, and each
-/// holds a thread and the store's lock while its handle and path are looked up.
-pub const MAX_READS: usize = 16;
-
 const KIND: Kind = Kind {
     dir: "capabilities",
     prefix: "vkc_",

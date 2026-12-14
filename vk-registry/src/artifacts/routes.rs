@@ -1260,85 +1260,6 @@ async fn revoke_capabilities(
     }
 }
 
-/// The reads through capabilities being resolved, of [`capabilities::MAX_READS`].
-static CAPABILITY_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// One of the [`capabilities::MAX_READS`] slots, held while a read is resolved.
-struct ReadSlot;
-
-impl ReadSlot {
-    /// A slot, unless all are taken.
-    fn take() -> Option<ReadSlot> {
-        use std::sync::atomic::Ordering;
-        CAPABILITY_READS
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < capabilities::MAX_READS).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| ReadSlot)
-    }
-}
-
-impl Drop for ReadSlot {
-    fn drop(&mut self) {
-        CAPABILITY_READS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-/// `GET`/`HEAD /c/<handle>/<path>`, `rest` being what follows `/c/`: the file `path` names in
-/// the tree the capability reads, links followed within that tree only. It takes no
-/// credential: the handle is one. Anything else it could name, a directory included, is not
-/// found. What is no handle takes no lookup, and lookups past
-/// [`capabilities::MAX_READS`] at once are turned away (503) before they take a thread: the
-/// route is open to anyone who reaches the listener. The caller adds
-/// [`capabilities::private`]'s headers to every answer, its own included.
-pub(crate) async fn capability(
-    store: &crate::Store,
-    rest: &str,
-    req: Request<Incoming>,
-) -> Result<Response<Body>> {
-    let Some(artifacts) = store.artifacts().cloned() else {
-        return Ok(not_found());
-    };
-    let head = match *req.method() {
-        Method::GET => false,
-        Method::HEAD => true,
-        _ => return Ok(not_allowed()),
-    };
-    let (handle, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (Some(path), handle) = (path_decode(path), handle.to_string()) else {
-        return Ok(not_found());
-    };
-    if !capabilities::well_formed(&handle) || path.is_empty() || names(&path).is_err() {
-        return Ok(not_found());
-    }
-    let Some(slot) = ReadSlot::take() else {
-        let mut busy = error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "UNAVAILABLE",
-            "too many reads through capability URLs at once: try again",
-        );
-        busy.headers_mut().insert(
-            hyper::header::RETRY_AFTER,
-            hyper::header::HeaderValue::from_static("1"),
-        );
-        return Ok(busy);
-    };
-    blocking(&artifacts, "reading through a capability", move |a| {
-        // Held until the file is found, not while it is sent.
-        let _slot = slot;
-        let shared = a.store.lock_shared()?;
-        let Some(tree) = a.capability(&handle, vk_peer::now_secs())? else {
-            return Ok(not_found());
-        };
-        match a.walk(&tree, &path)? {
-            Walk::Found(Resolved::File(entry), _) => serve_file(a, shared, &entry, head, None),
-            _ => Ok(not_found()),
-        }
-    })
-    .await
-}
-
 /// Where a job creates a delegation of its pipeline, and where it revokes one.
 pub const DELEGATIONS_PATH: &str = "/artifacts/delegations";
 pub const UNDELEGATE_PATH: &str = "/artifacts/delegations/revoke";
@@ -2179,16 +2100,5 @@ mod tests {
         ] {
             assert_eq!(record_condition(&bad), None, "{bad}");
         }
-    }
-
-    /// So many reads through capabilities are resolved at once, and no more: a slot is
-    /// taken without waiting, and given back when its read is found.
-    #[test]
-    fn reads_through_capabilities_are_bounded() {
-        let held: Vec<ReadSlot> = std::iter::from_fn(ReadSlot::take).collect();
-        assert_eq!(held.len(), capabilities::MAX_READS);
-        assert!(ReadSlot::take().is_none());
-        drop(held);
-        assert!(ReadSlot::take().is_some());
     }
 }

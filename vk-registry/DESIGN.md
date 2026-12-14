@@ -1204,7 +1204,7 @@ read-only registry refuses their writes as it refuses the image store's.
 | `GET`/`HEAD /artifacts/dir/export:<id>/<path>` | an export of the job's pipeline |
 | `POST /artifacts/capabilities` | `{"source", "ttl"}` → 201 `{"capability", "path", "expires"}`: a capability URL reading a directory the job reads, below |
 | `POST /artifacts/capabilities/revoke` | `{"capability"}` or `{"all": true}` → `{"revoked": <count>}`; a maintenance key's `{"capability"}` or `{"gitlab", "project", "pipeline"}`, below |
-| `GET`/`HEAD /c/<handle>/<path>` | no credential: a file of the tree the capability reads |
+| `GET`/`HEAD /c/<handle>/<path>` | The handle grants access to a file in its tree. `GET` supports a single byte range |
 | `POST /artifacts/handoffs` | `{"export", "target", "base"}` → 201 `{"ticket", "target", "expires"}`: a handoff ticket for an export of the job's pipeline, below |
 | `GET`/`HEAD /artifacts/dir/handoff/<path>` | with `x-vk-handoff`, the export the ticket hands over |
 | `POST /artifacts/delegations` | `{"write", "publish", "read", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
@@ -1536,14 +1536,26 @@ blocks access, but recreating it can restore access to the original tree. Revoke
 capability to withdraw access permanently.
 
 `GET` or `HEAD` on `/c/<handle>/<path>` takes no credential and answers with the file `path`
-names in that tree, as `dir/` serves a file, without its record. Links are followed inside
-the tree only: one leading above its root, like any path that does, is 404, as are a
-directory, an unknown, expired or revoked handle, and any other method is 405. A revoked
-file is 410 here too. Every answer, a failure of the registry's own included, carries
-`Referrer-Policy: no-referrer` and `Cache-Control: private, no-store`, and a request that
-fails is logged as `/c/…/<path>`, without the handle. The route takes no credential, so
-what is no handle is answered without a lookup, and 16 lookups run at once: past that it is
-503 with `Retry-After`, before the request takes a thread.
+names in that tree. Both listeners honour `ETag` and date conditions because file contents
+at that URL are immutable. `GET` supports one byte range. The handle is the raw segment
+immediately after `/c/`. Only the path after the handle collapses repeated slashes and
+decodes each segment separately. A decoded `.`, `..` or encoded slash returns 400.
+Links stay within the tree. Escaping links and unknown, expired or revoked handles return
+404. Other methods return 405. A revoked file returns 410.
+
+The registry returns 404 for directories with or without a trailing slash. Over HTTPS the
+[distribution listener](#distribution) redirects `/c/<handle>/dir` to its trailing-slash
+URL and lists directories as HTML or JSON without provenance. Its plain HTTP listener
+serves no capabilities. Every response, including errors and connection-limit refusals,
+sets `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store`. Pages show
+the handle as `…`. Error logs use `/c/…/<path>` for well-formed handles and `/c/…` otherwise.
+
+Malformed handles require no lookup. Both listeners share 32 read slots. A request waits
+up to 5 seconds total for a slot and a store lock waiter. The registry has 64 separate
+body slots, weighted as on the distribution listener, with a quarter per client address.
+A read timeout returns 503. A shortage of body slots returns 503 immediately. While a
+body holds these slots, a blocked write starts a 60-second timer. The connection must
+write 64 KiB or complete a flush before the deadline to avoid a timeout.
 
 Handles are kept hashed, one file a pipeline under `capabilities/` of the artifact store,
 replaced whole under one of 256 locks the files share; gc drops the expired ones, and a row
@@ -1558,9 +1570,7 @@ The handle names the instance's enrollment ID, the project and the pipeline besi
 random bytes, and it is in the URL's path: a proxy fronting the registry writes it to its
 access log, which then holds credentials until they expire.
 
-The route is on the registry's own listener, behind whatever fronts it. Not served yet:
-ranges, directory listings, snapshots of a publication directory by tree digest, and
-capability URLs on the [distribution listener](#distribution).
+The registry also serves this route behind any proxy in front of it.
 
 ### Maintenance keys
 
@@ -1829,7 +1839,8 @@ cannot exhaust the slots shared with HTTPS. Once a write blocks, the connection 
 60 seconds to transfer 64 KiB or finish flushing. Timeout releases the body, leases
 and slots. There is no overall time limit. Each
 active body holds its chunk list, one lease, one open blob and, for a compressed chunk, one
-streaming decoder of about 5.5 MiB: at the defaults, file bodies hold about 1.5 GiB at most.
+streaming decoder of about 5.5 MiB: at the defaults, with the 64 body slots of capability
+reads on the registry's listener, file bodies hold about 1.8 GiB at most.
 Nothing is logged per request; errors are, with a capability's handle left out. A failed
 connection (a TLS handshake that fails or times out, a malformed request, a reader cut) is
 logged once a minute at most, with the count of those not logged.
@@ -1842,9 +1853,7 @@ logged once a minute at most, with the count of those not logged.
 - `files/` entries expire through `gc`'s store-wide retention unless their manifest keeps or
   expires them, or `[[gc.prefix]]` sets a window; only a `[[flat]]` store has a size cap (see
   "Lifecycle" and "Flat stores").
-- A capability URL serves whole files only, on the registry's own listener; pipeline and
-  project
-  quota holds live in the serving registry's memory, not in a database, which suits the one
+- Pipeline and project quota holds live in the serving registry's memory, not in a database, which suits the one
   serving process a hand-over drains.
 - Retention annotations are trusted from any account with push rights: a pusher can keep its
   tags past the operator's window, and image repositories have no quota.

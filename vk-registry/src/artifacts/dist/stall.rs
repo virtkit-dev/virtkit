@@ -6,6 +6,8 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -20,10 +22,38 @@ pub struct Pace {
     pub min: u64,
 }
 
+/// Enable the stalled-write guard on the registry listener only while a capability
+/// download holds body slots. Other registry responses have no minimum transfer rate.
+#[derive(Clone, Debug, Default)]
+pub struct Watch(Arc<AtomicUsize>);
+
+impl Watch {
+    /// Apply the guard until the returned value is dropped.
+    pub fn hold(&self) -> Watched {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Watched(Arc::clone(&self.0))
+    }
+
+    fn held(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// [`Watch::hold`]'s hold, let go on drop.
+pub struct Watched(Arc<AtomicUsize>);
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// `T`, its writes failed once a peer reads slower than its [`Pace`].
 pub struct Stalled<T> {
     inner: T,
     pace: Pace,
+    /// When set, the guard applies only while it is held.
+    watch: Option<Watch>,
     /// Armed by the first write that could not progress, dropped once `min` bytes moved since,
     /// or once a flush completes: the peer took all there was.
     deadline: Option<Pin<Box<Sleep>>>,
@@ -37,9 +67,18 @@ impl<T> Stalled<T> {
         Stalled {
             inner,
             pace,
+            watch: None,
             deadline: None,
             moved: 0,
             timed_out: false,
+        }
+    }
+
+    /// [`Stalled::new`], guarded only while `watch` is held.
+    pub fn watching(inner: T, pace: Pace, watch: Watch) -> Self {
+        Stalled {
+            watch: Some(watch),
+            ..Stalled::new(inner, pace)
         }
     }
 
@@ -55,6 +94,10 @@ impl<T> Stalled<T> {
     ) -> Poll<io::Result<R>> {
         if self.timed_out {
             return Poll::Ready(Err(stalled()));
+        }
+        if self.watch.as_ref().is_some_and(|w| !w.held()) {
+            self.disarm();
+            return polled;
         }
         match polled {
             Poll::Ready(Ok(r)) => {
@@ -325,6 +368,35 @@ mod tests {
         gate.open(false);
         let opener = trickle(&gate, 0, STALL - Duration::from_secs(1), 0);
         w.write_all(b"y").await.unwrap();
+        opener.await.unwrap();
+    }
+
+    /// Watched, a connection is guarded only while its watch is held.
+    #[tokio::test(start_paused = true)]
+    async fn a_watched_connection_is_guarded_while_held() {
+        let gate = Gate::default();
+        let watch = Watch::default();
+        let mut w = Stalled::watching(gate.clone(), PACE, watch.clone());
+        let opener = trickle(&gate, 0, 3 * STALL, 0);
+        w.write_all(b"x").await.unwrap();
+        opener.await.unwrap();
+        gate.open(false);
+        let held = watch.hold();
+        assert_eq!(
+            w.write_all(b"x").await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(held);
+        // let go while a wait was running: the wait ends with it
+        let mut w = Stalled::watching(gate.clone(), PACE, watch.clone());
+        let held = watch.hold();
+        let letgo = tokio::spawn(async move {
+            tokio::time::sleep(STALL / 2).await;
+            drop(held);
+        });
+        let opener = trickle(&gate, 0, 2 * STALL, 0);
+        w.write_all(b"x").await.unwrap();
+        letgo.await.unwrap();
         opener.await.unwrap();
     }
 
