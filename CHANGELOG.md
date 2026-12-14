@@ -17,6 +17,10 @@ All notable changes to virtkit will be documented in this file.
   cleanup and the node stays drained.
 - **Deleting runs and clearing caches work on Linux kernels before 4.11.** Kernels before
   5.8 now also leave bind mounts untouched during directory removal or handover.
+- **`vk gc` and CI host checkouts work on Linux kernels before 4.11.** Previously,
+  `vk gc` counted each path as a separate filesystem and host checkouts failed.
+  Outside tmpfs, idle cleanup keeps checkouts without a creation time because a
+  replacement directory can inherit the same inode.
 
 ## [0.133.0] - 2026-12-14
 

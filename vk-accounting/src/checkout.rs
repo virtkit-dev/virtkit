@@ -21,7 +21,7 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -89,9 +89,8 @@ pub fn claim(dest: &Path) -> Result<()> {
 /// two directories created inside one tick share one — a tree that has sat out its idle window is
 /// far older than that. Written and compared as one opaque line, never parsed back into fields.
 fn tree_id(sx: &Statx) -> String {
-    // A filesystem that records no birth time leaves the check as strong as device and inode
-    // alone. Recorded rather than assumed, so a record made with one never matches one made
-    // without.
+    // Record a missing birth time explicitly so it never matches a known one.
+    // Without it, told_apart trusts device and inode only on tmpfs.
     let born = match sx.stx_mask & STATX_BTIME {
         0 => "-".to_string(),
         _ => format!("{}.{:09}", sx.stx_btime.tv_sec, sx.stx_btime.tv_nsec),
@@ -106,6 +105,28 @@ fn is_dir(sx: &Statx) -> bool {
     u32::from(sx.stx_mode) & libc::S_IFMT == libc::S_IFDIR
 }
 
+/// Can [`tree_id`] distinguish this checkout from a replacement? Without a birth time
+/// (before Linux 4.11 or on filesystems that omit it), ext4 can reuse the same device
+/// and inode. Trust that pair only on tmpfs, which assigns inode numbers from a counter.
+fn told_apart(sx: &Statx, dir: BorrowedFd<'_>) -> bool {
+    sx.stx_mask & STATX_BTIME != 0 || on_tmpfs(dir)
+}
+
+/// Whether what `fd` holds is on a tmpfs; `false` when that cannot be told.
+fn on_tmpfs(fd: BorrowedFd<'_>) -> bool {
+    // SAFETY: `statfs` is plain old data, for which all-zero bytes are a valid value.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open for the borrow and `st` is a writable `statfs`.
+    if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut st) } != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)] // f_type's width differs between libcs
+    let fs = st.f_type as i64;
+    #[allow(clippy::unnecessary_cast)]
+    let tmpfs = libc::TMPFS_MAGIC as i64;
+    fs == tmpfs
+}
+
 /// One `statx(2)` on `dest`, never following a final symlink. Used in place of
 /// `symlink_metadata` because `Metadata::created()` answers "not available on this platform" on
 /// the musl target virtkit ships, which would leave [`tree_id`] nothing but a device and inode to
@@ -114,19 +135,124 @@ fn statx(dest: &Path, mask: u32) -> std::io::Result<Statx> {
     statx_at(dest, libc::AT_SYMLINK_NOFOLLOW, mask)
 }
 
-/// Call `statx(2)` on `path` with `AT_*` flags and the requested `mask`.
+/// Set once `statx(2)` has failed as unsupported: later paths are inspected with `fstatat(2)`
+/// without trying it again.
+static NO_STATX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call `statx(2)` on `path` with `AT_*` flags and the requested `mask`, or `fstatat(2)` where
+/// the kernel has no `statx` (before Linux 4.11) or a filter denies it. That reply has no birth
+/// time or mount ID, as its `stx_mask` says.
 pub fn statx_at(path: &Path, flags: libc::c_int, mask: u32) -> std::io::Result<Statx> {
     use std::os::unix::ffi::OsStrExt;
 
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    statx_in(libc::AT_FDCWD, &path, flags, mask)
+}
+
+/// [`statx_at`] on what `fd` holds.
+fn statx_fd(fd: BorrowedFd<'_>, mask: u32) -> std::io::Result<Statx> {
+    statx_in(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH, mask)
+}
+
+/// [`statx_at`] on `path` relative to `dirfd`.
+fn statx_in(
+    dirfd: libc::c_int,
+    path: &std::ffi::CStr,
+    flags: libc::c_int,
+    mask: u32,
+) -> std::io::Result<Statx> {
+    use std::sync::atomic::Ordering;
+    if !NO_STATX.load(Ordering::Relaxed) {
+        match statx_raw_in(dirfd, path, flags, mask) {
+            // `statx` itself never fails with EPERM: that is a seccomp filter.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                NO_STATX.store(true, Ordering::Relaxed);
+            }
+            done => return done,
+        }
+    }
+    fstatat_in(dirfd, path, flags)
+}
+
+/// [`statx_at`] by `fstatat(2)`: the basic fields, no birth time and no mount ID.
+#[cfg(test)]
+fn fstatat(path: &std::ffi::CStr, flags: libc::c_int) -> std::io::Result<Statx> {
+    fstatat_in(libc::AT_FDCWD, path, flags)
+}
+
+/// [`fstatat`] on `path` relative to `dirfd`.
+fn fstatat_in(
+    dirfd: libc::c_int,
+    path: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> std::io::Result<Statx> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `path` is NUL-terminated and alive for the call, `dirfd` is `AT_FDCWD` or open,
+    // and the kernel writes one `struct stat` through `st`, which is exactly that size.
+    if unsafe { libc::fstatat(dirfd, path.as_ptr(), st.as_mut_ptr(), flags) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a successful `fstatat` filled the whole struct.
+    let st = unsafe { st.assume_init() };
+    let range = |what| std::io::Error::other(format!("fstatat reported a {what} out of range"));
+    let time = |tv_sec: i64, tv_nsec: i64| -> std::io::Result<StatxTimestamp> {
+        Ok(StatxTimestamp {
+            tv_sec,
+            tv_nsec: u32::try_from(tv_nsec).map_err(|_| range("timestamp"))?,
+            _reserved: 0,
+        })
+    };
+    Ok(Statx {
+        stx_mask: STATX_BASIC_STATS,
+        stx_blksize: u32::try_from(st.st_blksize).map_err(|_| range("block size"))?,
+        stx_attributes: 0,
+        stx_nlink: u32::try_from(st.st_nlink).map_err(|_| range("link count"))?,
+        stx_uid: st.st_uid,
+        stx_gid: st.st_gid,
+        stx_mode: u16::try_from(st.st_mode).map_err(|_| range("mode"))?,
+        _spare0: [0],
+        stx_ino: st.st_ino,
+        stx_size: u64::try_from(st.st_size).map_err(|_| range("size"))?,
+        stx_blocks: u64::try_from(st.st_blocks).map_err(|_| range("block count"))?,
+        stx_attributes_mask: 0,
+        stx_atime: time(st.st_atime, st.st_atime_nsec)?,
+        stx_btime: time(0, 0)?,
+        stx_ctime: time(st.st_ctime, st.st_ctime_nsec)?,
+        stx_mtime: time(st.st_mtime, st.st_mtime_nsec)?,
+        stx_rdev_major: libc::major(st.st_rdev),
+        stx_rdev_minor: libc::minor(st.st_rdev),
+        stx_dev_major: libc::major(st.st_dev),
+        stx_dev_minor: libc::minor(st.st_dev),
+        stx_mnt_id: 0,
+        stx_dio_mem_align: 0,
+        stx_dio_offset_align: 0,
+        _spare3: [0; 12],
+    })
+}
+
+/// `STATX_BASIC_STATS`: what `fstatat(2)` fills, everything but the birth time and mount ID.
+const STATX_BASIC_STATS: u32 = 0x07ff;
+
+#[cfg(test)]
+fn statx_raw(path: &std::ffi::CStr, flags: libc::c_int, mask: u32) -> std::io::Result<Statx> {
+    statx_raw_in(libc::AT_FDCWD, path, flags, mask)
+}
+
+fn statx_raw_in(
+    dirfd: libc::c_int,
+    path: &std::ffi::CStr,
+    flags: libc::c_int,
+    mask: u32,
+) -> std::io::Result<Statx> {
     let mut buf = std::mem::MaybeUninit::<Statx>::uninit();
     // SAFETY: the kernel writes one `struct statx` through `buf`, which is exactly that size and
-    // outlives the call, and reads `path` (NUL-terminated, alive here) only for its duration.
+    // outlives the call, and reads `path` (NUL-terminated, alive here) only for its duration;
+    // `dirfd` is `AT_FDCWD` or open.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_statx,
-            libc::AT_FDCWD,
+            dirfd,
             path.as_ptr(),
             flags,
             mask,
@@ -191,30 +317,67 @@ pub struct Statx {
 
 /// What sits at a checkout's path, relative to the bookkeeping that dates it.
 enum Tree {
-    /// The directory [`claim`] recorded, so this is the tree the idle window was measured for.
-    Same,
+    /// The directory [`claim`] recorded, held open for removal after its idle window.
+    Same(OpenTree),
     /// Nothing is there any more: removed from outside virtkit, leaving nothing to reclaim.
     Gone,
     /// A different directory, or one whose identity was never recorded — another executor's
-    /// tree, or a replacement made after ours went away.
+    /// tree, or a replacement made after ours went away — or one whose record cannot tell it
+    /// from such a replacement ([`told_apart`]).
     Other,
+}
+
+/// Open descriptors for the checkout and its parent. The checkout itself cannot be a symlink.
+struct OpenTree {
+    parent: OwnedFd,
+    dir: OwnedFd,
+}
+
+/// Open the parent, then refuse a symlink at `dest` itself. Missing paths yield `Ok(None)`.
+fn open_tree(dest: &Path) -> std::io::Result<Option<OpenTree>> {
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let io = |e: anyhow::Error| match e.root_cause().downcast_ref::<std::io::Error>() {
+        Some(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Some(e) => Some(e.raw_os_error().map_or_else(
+            || std::io::Error::other(e.to_string()),
+            std::io::Error::from_raw_os_error,
+        )),
+        None => Some(std::io::Error::other(e.to_string())),
+    };
+    let parent = match vk_fs::open_dir(parent) {
+        Ok(parent) => parent,
+        Err(e) => return io(e).map_or(Ok(None), Err),
+    };
+    match vk_fs::open_dir_in(parent.as_fd(), name) {
+        Ok(dir) => Ok(Some(OpenTree { parent, dir })),
+        Err(e) => io(e).map_or(Ok(None), Err),
+    }
 }
 
 /// Whether `id` still names the directory now at `dest`. Anything unreadable, unrecorded or
 /// mismatched answers [`Tree::Other`]: keeping a tree one sweep too long costs a re-clone, while
-/// guessing costs someone else's checkout.
+/// guessing costs someone else's checkout. Read identity and filesystem from the same
+/// descriptor and pass it to the removal walk in [`Tree::Same`].
 fn tree_at(dest: &Path, id: &Path) -> Tree {
-    let sx = match statx(dest, IDENTITY) {
-        Ok(sx) => sx,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Tree::Gone,
-        // Unreadable for any other reason is not proof the tree is gone.
+    let tree = match open_tree(dest) {
+        Ok(Some(tree)) => tree,
+        Ok(None) => return Tree::Gone,
+        // A symlink or a file at the path, or unreadable for any other reason, which is not
+        // proof the tree is gone.
         Err(_) => return Tree::Other,
+    };
+    let Ok(sx) = statx_fd(tree.dir.as_fd(), IDENTITY) else {
+        return Tree::Other;
     };
     if !is_dir(&sx) {
         return Tree::Other;
     }
     match std::fs::read_to_string(id) {
-        Ok(recorded) if recorded.trim() == tree_id(&sx) => Tree::Same,
+        Ok(recorded) if recorded.trim() == tree_id(&sx) && told_apart(&sx, tree.dir.as_fd()) => {
+            Tree::Same(tree)
+        }
         _ => Tree::Other,
     }
 }
@@ -267,7 +430,7 @@ fn sweep(root: &Path, idle: Duration, how: Sweep) -> Reclaimed {
     for (dest, s) in checkouts(root) {
         let mut counted = false;
         vk_host::cachelock::try_reclaim(&s.lock, &s.used, idle, now, || {
-            match tree_at(&dest, &s.id) {
+            let tree = match tree_at(&dest, &s.id) {
                 // Not the tree this bookkeeping dates, so removing it is not ours to do — and
                 // nothing ties the markers to the stranger standing in its place, so retiring
                 // them on its account would be a guess of the same kind. Both stay.
@@ -281,8 +444,8 @@ fn sweep(root: &Path, idle: Duration, how: Sweep) -> Reclaimed {
                     }
                     return;
                 }
-                Tree::Same => {}
-            }
+                Tree::Same(tree) => tree,
+            };
             // Measured once the lock is let go.
             if how == Sweep::Count {
                 counted = true;
@@ -291,7 +454,7 @@ fn sweep(root: &Path, idle: Duration, how: Sweep) -> Reclaimed {
             if how == Sweep::Evict {
                 println!("virtkit: evicting idle host checkout {}", dest.display());
             }
-            let (removed, held) = match remove_tree_counted(&dest) {
+            let (removed, held) = match remove_tree_counted(&dest, &tree) {
                 Ok(Removal::Done(held)) => (true, held),
                 Ok(Removal::Left(what)) => {
                     let what = format!("{}: left in place: {what}", dest.display());
@@ -334,19 +497,16 @@ enum Removal {
     Left(String),
 }
 
-/// [`remove_tree`], with what it freed: through [`vk_fs::remove_tree_in`], which counts it and
-/// enters no mount, nor another filesystem; what that leaves is reported, not removed. Only
-/// when it cannot work at all (a tree a guest left unreadable, say) does the plain removal
-/// take over, which enters mounts as it always did.
-fn remove_tree_counted(dest: &Path) -> std::io::Result<Removal> {
-    use std::os::fd::AsFd;
+/// Count freed bytes with [`vk_fs::remove_tree_in`] on the open checkout. The walk
+/// skips mounts and other filesystems and reports what it leaves. If it fails (for
+/// example, on an unreadable tree left by a guest), recheck the device and inode
+/// before calling [`remove_tree`] by path. That fallback can cross mounts.
+fn remove_tree_counted(dest: &Path, tree: &OpenTree) -> std::io::Result<Removal> {
     let counted = (|| -> Result<vk_fs::RemoveTree> {
-        let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+        let Some(name) = dest.file_name() else {
             anyhow::bail!("{} names no entry", dest.display());
         };
-        let parent = vk_fs::open_dir(parent)?;
-        let dir = vk_fs::open_dir_in(parent.as_fd(), name)?;
-        vk_fs::remove_tree_in(parent.as_fd(), name, dir.as_fd())
+        vk_fs::remove_tree_in(tree.parent.as_fd(), name, tree.dir.as_fd())
     })();
     match counted {
         Ok(done) if done.skipped.is_empty() => Ok(Removal::Done(done.bytes)),
@@ -360,7 +520,19 @@ fn remove_tree_counted(dest: &Path) -> std::io::Result<Removal> {
         }
         Err(_) => match std::fs::symlink_metadata(dest) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Removal::Done(0)),
-            _ => remove_tree(dest).map(|()| Removal::Done(0)),
+            Ok(now) => {
+                use std::os::unix::fs::MetadataExt;
+                let held = statx_fd(tree.dir.as_fd(), STATX_INO)?;
+                let dev = libc::makedev(held.stx_dev_major, held.stx_dev_minor);
+                if (now.dev(), now.ino()) != (dev, held.stx_ino) {
+                    return Err(std::io::Error::other(format!(
+                        "{} is no longer the tree identified",
+                        dest.display()
+                    )));
+                }
+                remove_tree(dest).map(|()| Removal::Done(0))
+            }
+            Err(e) => Err(e),
         },
     }
 }
@@ -1176,14 +1348,26 @@ mod tests {
         root
     }
 
-    /// Sweep with a zero window, which must take `dest`.
-    fn evicted(root: &Path, dest: &Path) {
+    /// Whether a sweep may take the claimed tree at `dest`: one whose record tells it apart
+    /// from a replacement ([`told_apart`]), which without a birth time only a tmpfs's does.
+    fn sweepable(dest: &Path) -> bool {
+        let dir = vk_fs::open_dir_nofollow(dest).unwrap();
+        told_apart(&statx_fd(dir.as_fd(), IDENTITY).unwrap(), dir.as_fd())
+    }
+
+    /// Sweep with a zero window, which must take `dest` where it is [`sweepable`] and keep it
+    /// elsewhere (before Linux 4.11, off a tmpfs): whether it took it.
+    fn evicted(root: &Path, dest: &Path) -> bool {
+        let sweepable = sweepable(dest);
         gc_idle(root, Duration::ZERO);
-        assert!(
+        assert_eq!(
             !dest.exists(),
-            "checkout {} was not reclaimed",
-            dest.display()
+            sweepable,
+            "checkout {} reclaimed: {}",
+            dest.display(),
+            !dest.exists()
         );
+        sweepable
     }
 
     #[test]
@@ -1232,6 +1416,13 @@ mod tests {
         claim(&dest).unwrap();
 
         let dry = collect_idle(&root, Duration::ZERO, true);
+        if !sweepable(&dest) {
+            // Kept, and so not counted either.
+            assert_eq!(dry.trees, 0);
+            assert!(dest.join("file").is_file());
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
         assert_eq!(dry.trees, 1);
         assert!(dry.bytes >= 16 * 1024, "{}", dry.bytes);
         assert!(dest.join("file").is_file(), "a dry run removes nothing");
@@ -1323,7 +1514,10 @@ mod tests {
         mark_guest_writable(&dest).unwrap();
         drop(guard);
 
-        evicted(&root, &dest);
+        if !evicted(&root, &dest) {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
         assert!(lock.exists(), "the synchronization inode stays stable");
         // The markers go with the tree, so a slot's metadata does not grow a file per project
         // forever — and the reclaimed tree is not a candidate again either way.
@@ -1392,16 +1586,129 @@ mod tests {
         // every identity record to a device and inode, which ext4 hands straight to a
         // replacement. Both tmpfs and ext4 — anything a `checkout_dir` realistically is —
         // record a birth time.
+        // Where there is no `statx` there is nothing to check, and before Linux 4.11 ext4
+        // reports no birth time either.
         let root = root("statx");
         std::fs::create_dir_all(&root).unwrap();
-        let sx = statx(&root, IDENTITY).unwrap();
-        assert!(is_dir(&sx));
-        assert!(
-            sx.stx_mask & STATX_BTIME != 0,
-            "statx reported no birth time for {}",
-            root.display()
-        );
+        if let Some(sx) = statx_if_any(&root, libc::AT_SYMLINK_NOFOLLOW, IDENTITY) {
+            assert!(is_dir(&sx));
+            assert_eq!(
+                sx.stx_mask & (STATX_TYPE | STATX_INO),
+                STATX_TYPE | STATX_INO
+            );
+            assert!(
+                sx.stx_mask & STATX_BTIME != 0 || !on_ext4(&root),
+                "statx reported no birth time for {}",
+                root.display()
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fstatat_reads_what_statx_reads() {
+        let root = root("fstatat");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, b"twelve bytes").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        for (path, flags) in [
+            (&root, 0),
+            (&file, 0),
+            (&link, libc::AT_SYMLINK_NOFOLLOW),
+            (&link, 0),
+        ] {
+            let st = fstatat(&cstr(path), flags).unwrap();
+            assert_eq!(st.stx_mask, STATX_BASIC_STATS, "{}", path.display());
+            // Nothing to compare against without statx.
+            let Some(sx) = statx_if_any(path, flags, STATX_BASIC_STATS) else {
+                continue;
+            };
+            let fields = |s: &Statx| {
+                (
+                    s.stx_mode,
+                    s.stx_ino,
+                    s.stx_nlink,
+                    s.stx_uid,
+                    s.stx_size,
+                    s.stx_blocks,
+                    s.stx_dev_major,
+                    s.stx_dev_minor,
+                    s.stx_mtime.tv_sec,
+                    s.stx_mtime.tv_nsec,
+                )
+            };
+            assert_eq!(fields(&sx), fields(&st), "{} {flags}", path.display());
+        }
+        // No birth time, so a tree recorded by it is told by device and inode alone, which
+        // is trusted only on a tmpfs.
+        let st = fstatat(&cstr(&root), 0).unwrap();
+        assert!(tree_id(&st).ends_with(" -"));
+        let dir = vk_fs::open_dir(&root).unwrap();
+        assert_eq!(told_apart(&st, dir.as_fd()), on_tmpfs(dir.as_fd()));
+        let proc = vk_fs::open_dir(Path::new("/proc")).unwrap();
+        assert!(!told_apart(
+            &fstatat(&cstr(Path::new("/proc")), 0).unwrap(),
+            proc.as_fd()
+        ));
+        // The sweep reads the same identity through the open descriptor.
+        let by_fd = statx_fd(dir.as_fd(), IDENTITY).unwrap();
+        let by_path = statx(&root, IDENTITY).unwrap();
+        assert_eq!(tree_id(&by_fd), tree_id(&by_path));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tree_recorded_without_a_birth_time_is_swept_only_on_a_tmpfs() {
+        let root = root("no-btime");
+        let dest = root.join("0").join("project");
+        let guard = acquire_use_lock(&dest).unwrap();
+        claim(&dest).unwrap();
+        drop(guard);
+        let s = sidecars(&dest).unwrap();
+        // The record `claim` would have written without `statx`.
+        let st = fstatat(&cstr(&dest), libc::AT_SYMLINK_NOFOLLOW).unwrap();
+        std::fs::write(&s.id, format!("{}\n", tree_id(&st))).unwrap();
+        let tmpfs = on_tmpfs(vk_fs::open_dir(&dest).unwrap().as_fd());
+        let same = matches!(tree_at(&dest, &s.id), Tree::Same(_));
+        if statx_if_any(&dest, libc::AT_SYMLINK_NOFOLLOW, IDENTITY)
+            .is_some_and(|sx| sx.stx_mask & STATX_BTIME != 0)
+        {
+            // The tree now reports a birth time its record lacks: not the one recorded.
+            assert!(!same);
+        } else {
+            assert_eq!(same, tmpfs);
+        }
+        gc_idle(&root, Duration::ZERO);
+        assert_eq!(dest.exists(), !same, "swept only when told apart");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `statx(2)` on `path` with `flags`, or `None` where the kernel has none or a filter
+    /// denies it.
+    fn statx_if_any(path: &Path, flags: libc::c_int, mask: u32) -> Option<Statx> {
+        match statx_raw(&cstr(path), flags, mask) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
+            sx => Some(sx.unwrap()),
+        }
+    }
+
+    fn on_ext4(path: &Path) -> bool {
+        // SAFETY: `statfs` is plain old data, for which all-zero bytes are a valid value.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: the path is NUL-terminated and `st` is a writable `statfs`.
+        assert_eq!(unsafe { libc::statfs(cstr(path).as_ptr(), &mut st) }, 0);
+        #[allow(clippy::unnecessary_cast)] // f_type's width differs between libcs
+        let fs = st.f_type as i64;
+        #[allow(clippy::unnecessary_cast)]
+        let ext4 = libc::EXT4_SUPER_MAGIC as i64;
+        fs == ext4
+    }
+
+    fn cstr(path: &Path) -> std::ffi::CString {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
     }
 
     #[test]
@@ -1415,7 +1722,19 @@ mod tests {
         claim(&dest).unwrap();
         drop(guard);
         let s = sidecars(&dest).unwrap();
-        assert!(matches!(tree_at(&dest, &s.id), Tree::Same));
+        // Without a birth time, only a tmpfs's record is trusted to name its tree.
+        assert_eq!(
+            matches!(tree_at(&dest, &s.id), Tree::Same(_)),
+            sweepable(&dest)
+        );
+
+        // A link in the tree's place is not the tree, wherever it leads.
+        let real = root.join("0").join("real");
+        std::fs::rename(&dest, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &dest).unwrap();
+        assert!(matches!(tree_at(&dest, &s.id), Tree::Other));
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::rename(&real, &dest).unwrap();
 
         std::fs::remove_dir_all(&dest).unwrap();
         assert!(matches!(tree_at(&dest, &s.id), Tree::Gone));
@@ -1490,9 +1809,10 @@ mod tests {
 
         // Once the obstruction is gone the next sweep finishes the job.
         std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
-        evicted(&root, &dest);
-        assert!(!s.used.exists());
-        assert!(!s.id.exists());
+        if evicted(&root, &dest) {
+            assert!(!s.used.exists());
+            assert!(!s.id.exists());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
