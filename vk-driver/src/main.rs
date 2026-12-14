@@ -13,7 +13,7 @@
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
-static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
+static ALLOC: rsalloc::RsAlloc = rsalloc::RsAlloc;
 
 vk_hub_proto::version_mark!("vk");
 

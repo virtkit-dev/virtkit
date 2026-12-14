@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `vk`, its guest agent, `vk-registry`, `vk-hub` and `vk-gitlab` now use rsalloc,
+  a Rust port of mimalloc, in place of jemalloc on musl.
+
 ## [0.133.0] - 2026-12-14
 
 ### Added

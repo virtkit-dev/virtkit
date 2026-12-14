@@ -1,6 +1,6 @@
 #[cfg(target_env = "musl")]
 #[global_allocator]
-static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
+static ALLOC: rsalloc::RsAlloc = rsalloc::RsAlloc;
 
 use clap::{Parser, Subcommand};
 use log::{LevelFilter, error, info};

@@ -15,7 +15,7 @@
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
-static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;
+static GLOBAL: rsalloc::RsAlloc = rsalloc::RsAlloc;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};

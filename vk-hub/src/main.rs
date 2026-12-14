@@ -67,10 +67,10 @@ mod workloads;
 use config::HubConfig;
 use vk_hub_proto::{Acquisition, Operation};
 
-// Match vk-registry: jemalloc under musl for a long-lived server.
+// Match vk-registry: rsalloc under musl for a long-lived server.
 #[cfg(target_env = "musl")]
 #[global_allocator]
-static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
+static ALLOC: rsalloc::RsAlloc = rsalloc::RsAlloc;
 
 vk_hub_proto::version_mark!("vk-hub");
 

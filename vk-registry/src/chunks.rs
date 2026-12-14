@@ -1,10 +1,9 @@
 //! Reusable buffers for the registry's chunked reads.
 //!
-//! Allocating a zeroed [`STREAM_CHUNK`] buffer per chunk is costly under
-//! jemalloc (the allocator of musl builds). It can zero recycled memory by
-//! returning its pages to the kernel with `madvise`, so the chunk refaults the
-//! pages it fills. The pool zeroes each buffer once, at allocation. On reuse,
-//! only the prefix reported by the reader is exposed.
+//! On musl, zeroing a [`STREAM_CHUNK`] buffer per chunk requires clearing
+//! a recycled rsalloc block or faulting in each page the reader fills after
+//! `madvise` returns it to the kernel. The pool zeroes buffers only on
+//! allocation. On reuse it exposes only the prefix the reader filled.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

@@ -50,7 +50,7 @@ futures.workspace = true
 tokio-tungstenite.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
-jemallocator.workspace = true
+rsalloc.workspace = true
 
 [dev-dependencies]
 # kill(2): the SIGTERM a test stops a relay with.

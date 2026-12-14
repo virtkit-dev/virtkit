@@ -22,11 +22,10 @@ use vk_selfupdate::{Outcome, Tool};
 /// part of the store API `vk-driver` links.
 mod accounts_cli;
 
-// Match vk-driver: jemalloc under musl (the glibc allocator fragments on the
-// long-lived, many-small-allocation server workload).
+// Like vk-driver, use rsalloc on musl. This long-lived server makes many small allocations.
 #[cfg(target_env = "musl")]
 #[global_allocator]
-static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
+static ALLOC: rsalloc::RsAlloc = rsalloc::RsAlloc;
 
 /// Central OCI-distribution server: build-once dedup, pull-through relay, build lock
 #[derive(Parser)]

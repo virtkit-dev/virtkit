@@ -7,7 +7,7 @@
   # `buildEnv` provides, for the static-musl release build:
   #   - Rust (channel pinned inline — ./update.sh keeps it in step with rust-toolchain.toml;
   #     see the note at rustToolchain) with the x86_64-unknown-linux-musl target + clippy/rustfmt;
-  #   - a musl cross gcc for the vendored C in ring / zstd-sys / jemalloc-sys, and a host gcc
+  #   - a musl cross gcc for the vendored C in ring / zstd-sys, and a host gcc
   #     for build scripts and proc-macros (.cargo/config.toml names which is used where);
   #   - mold, make, git, ca-certificates, file, cargo-audit, cargo-sweep, sccache, the dev
   #     search tools;
@@ -56,7 +56,7 @@
 
         muslTarget = "x86_64-unknown-linux-musl";
 
-        # The crux of the migration: the vendored C (ring, zstd, jemalloc) must be compiled
+        # The crux of the migration: the vendored C (ring, zstd) must be compiled
         # for musl, exactly as Alpine's musl-native gcc does today. On a glibc host we point
         # cargo's cc-crate at a musl-targeting compiler for that target triple only; rustc
         # itself runs from the (glibc) host toolchain and cross-compiles the Rust to musl.
@@ -89,7 +89,7 @@
         buildTools = with pkgs; [
           rustToolchain
           mold          # the linker every build.sh/dev.sh link runs through
-          gnumake       # jemalloc-sys builds vendored jemalloc through it
+          gnumake       # the guest kernel build (kernel/Dockerfile) runs it
           git
           cacert
           file
@@ -106,7 +106,7 @@
           e2fsprogs     # e2fsck/debugfs/dumpe2fs: the ext4 builder is checked against them
           # clippy + rustfmt come with rustToolchain.
           # The musl cross cc: `x86_64-unknown-linux-musl-{cc,gcc,ar,...}` land in the merged
-          # /bin. .cargo/config.toml points CC_<triple> (the vendored C in ring/zstd/jemalloc)
+          # /bin. .cargo/config.toml points CC_<triple> (the vendored C in ring/zstd)
           # and the musl target's linker at it, so nothing musl goes through the glibc driver.
           muslPkgs.stdenv.cc
           # A HOST (glibc) cc as well: cargo compiles build scripts and proc-macros for the

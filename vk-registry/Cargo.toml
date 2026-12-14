@@ -59,4 +59,4 @@ tokio = { workspace = true, features = ["test-util"] }
 zstd.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
-jemallocator.workspace = true
+rsalloc.workspace = true

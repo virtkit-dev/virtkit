@@ -42,7 +42,7 @@ tokio = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_env = "musl")'.dependencies]
-jemallocator.workspace = true
+rsalloc.workspace = true
 
 [features]
 # Embedded SSH server (`ssh-serve`), for the VS Code Remote-SSH path. ON by

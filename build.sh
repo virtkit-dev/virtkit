@@ -209,14 +209,14 @@ fi
 # it saves comes from the incremental links that dominate the edit loop. Fat LTO with one
 # codegen unit leaves the release link little to do either way.
 # Not the LLD the toolchain bundles: that copy is built without zlib support, and Alpine's
-# gcc compresses the debug sections of the C that ring and jemalloc-sys vendor.
+# gcc compresses the debug sections of the C that ring vendors.
 # Release and dev both leave dependencies debuginfo-free, but one RUSTFLAGS serves
 # --profile debugging too, where [profile.debugging.package."*"] turns that C debuginfo
 # back on and the compressed sections appear.
 RUSTFLAGS_VAL="--remap-path-prefix=/work=/src --remap-path-prefix=/work/target/.cargo-home=/cargo -C link-arg=-fuse-ld=mold"
 # Safe ICF preserves address-taken functions. In objects without .llvm_addrsig,
 # including rustc's, mold also treats all data as address-taken. Rust permits distinct
-# functions to share an address. C code in musl, jemalloc or ring can compare pointers
+# functions to share an address. C code in musl or ring can compare pointers
 # to distinct functions and must get an unequal result. --icf=all can break that guarantee.
 # Releases have their own target directory. --fast and dev builds share flags and
 # artifacts. Leaving ICF off in both avoids ambiguity from linker folding in backtraces.

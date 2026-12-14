@@ -69,7 +69,7 @@ vk-hub-proto = { path = "../vk-hub-proto" }
 log.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
-jemallocator.workspace = true
+rsalloc.workspace = true
 
 [dev-dependencies]
 # Scratch dirs, isolated homes and the `vk run` stand-in (`testutil`).
