@@ -27,7 +27,7 @@ pub(crate) mod ingest;
 pub(crate) mod source;
 mod sums;
 
-pub(crate) use identity::Identity;
+pub(crate) use identity::{Identity, MAX_IDENTITY, parse as parse_identity};
 pub(crate) use ingest::{Control, Stop};
 use ingest::{Got, Ingest, Ingested};
 pub(crate) use source::Anchor;
@@ -1387,7 +1387,7 @@ impl Run<'_, '_> {
             let Some(line) = line else {
                 continue;
             };
-            if line.action == "added" {
+            if matches!(line.action.as_str(), "added" | "add") {
                 summary.bytes += line.size.unwrap_or(0);
             }
             incomplete |= line.incomplete();
@@ -1454,6 +1454,9 @@ impl Run<'_, '_> {
                     line.size = Some(ing.info.size);
                     line.sha256 = Some(ing.info.sha256.clone());
                     line.identity = self.identity_of(p).map(|_| true);
+                } else if plan && p.kind == PKind::File {
+                    // As scanned: what the run would read.
+                    line.size = p.item.map(|i| self.scan.items[i].stat.size);
                 }
                 match (plan, p.dangling) {
                     (_, true) => "dangling",

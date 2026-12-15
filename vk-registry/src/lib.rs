@@ -64,6 +64,7 @@ pub mod hostlock;
 pub(crate) mod html;
 pub mod hub;
 pub mod hubtoken;
+pub mod import_socket;
 pub(crate) mod keys;
 pub mod lock;
 pub(crate) mod objects;
@@ -4130,6 +4131,7 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
     // Resolved before `into_state` consumes the config; bound after it, because the
     // listener is only worth having once the db behind it is open.
     let admin_socket = cfg.resolved_admin_socket();
+    let import_from = cfg.import.clone();
     let limits = ConnLimits {
         connections: cfg.max_connections,
         per_peer: cfg.max_connections_per_client,
@@ -4210,6 +4212,7 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
             ),
         }
     }
+    let (importer, unused_import) = serve_imports(&state, &mut taken, &import_from);
     // A release started beside the registry it updates serves once that one has handed over;
     // until then it holds the sockets and what it was handed, and takes no connection.
     if let Err(e) = tokio::task::spawn_blocking(move || taken.prepared()).await? {
@@ -4221,6 +4224,15 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
         keys.spawn_reloader()?;
     }
     hub::start(state.clone(), facts)?;
+    // Restore any permitted read-only setting from the hub before accepting imports.
+    if let Some(i) = &importer {
+        i.serving();
+    }
+    // Handed over, not configured: the socket goes once this release serves, so an update
+    // that does not take over leaves the old registry's.
+    if let Some(path) = unused_import {
+        let _ = std::fs::remove_file(&path);
+    }
     // One loop per socket; the first to end ends the process, as the registry's alone did.
     let mut loops = tokio::task::JoinSet::new();
     for (_, listener, tls) in dist_listeners {
@@ -4234,6 +4246,78 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
     tokio::select! {
         r = main => r,
         Some(r) = loops.join_next() => r.context("the distribution listener stopped")?,
+    }
+}
+
+/// Serve the import socket when `[artifacts] import_from` is set: taken over from the
+/// registry this release updates, else bound afresh unless that one holds it. A failure is a
+/// warning. With it unset, the path of a socket handed over, to remove once serving.
+fn serve_imports(
+    state: &Arc<ServerState>,
+    taken: &mut handover::Taken,
+    from: &config::ImportFrom,
+) -> (Option<Arc<import_socket::Importer>>, Option<PathBuf>) {
+    let Some(a) = state.store.artifacts() else {
+        return (None, None);
+    };
+    let path = import_socket::socket_path(a.root());
+    if from.dirs.is_empty() {
+        return match taken.sockets.take_unix(handover::IMPORT_SOCKET, &path) {
+            Some(Ok(listener)) => {
+                drop(listener);
+                (None, Some(path))
+            }
+            _ => (None, None),
+        };
+    }
+    let importer = match import_socket::Importer::open(state.store.clone(), from) {
+        Ok(i) => Arc::new(i),
+        Err(e) => {
+            eprintln!("vk-registry: warning: no import socket: {e:#}");
+            return (None, None);
+        }
+    };
+    let bound = match taken.sockets.take_unix(handover::IMPORT_SOCKET, &path) {
+        Some(Ok(listener)) => Ok(listener),
+        other => {
+            if let Some(Err(e)) = other {
+                eprintln!("vk-registry: the import socket handed over is not used: {e:#}");
+            }
+            if taken.overlapping() {
+                Err(anyhow::anyhow!(
+                    "none was handed over, and the registry this release updates holds its path"
+                ))
+            } else {
+                admin::bind_as(&path, "import socket")
+            }
+        }
+    };
+    match bound {
+        Ok(listener) => {
+            use std::os::fd::AsFd;
+            eprintln!(
+                "vk-registry: import socket on {} — `vk-registry artifact-import`",
+                path.display()
+            );
+            if let Err(e) =
+                state
+                    .handover
+                    .passing
+                    .add_unix(handover::IMPORT_SOCKET, listener.as_fd(), &path)
+            {
+                eprintln!("vk-registry: the import socket is not handed to releases: {e:#}");
+            }
+            tokio::spawn(import_socket::serve(
+                listener,
+                importer.clone(),
+                state.handover.gate.clone(),
+            ));
+            (Some(importer), None)
+        }
+        Err(e) => {
+            eprintln!("vk-registry: warning: no import socket: {e:#}");
+            (None, None)
+        }
     }
 }
 

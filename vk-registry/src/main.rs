@@ -211,6 +211,66 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Import a directory of this host into a publication directory of the running registry
+    ///
+    /// Strictly additive: adds what the destination lacks and changes nothing that is
+    /// there. The registry reads the source itself, beneath a directory its `[artifacts]
+    /// import_from` names, through `<artifacts root>/.import.sock`; run this as its service
+    /// account or root. Every path's outcome goes to --report, one JSON object a line; those
+    /// that leave something unserved are printed too. Exit: 0 complete; 3 incomplete (the
+    /// report says what); 1 failed or refused; 2 usage; 4 not now or interrupted (busy,
+    /// starting, read-only, handing over, cancelled, connection lost): run it again.
+    #[command(group(clap::ArgGroup::new("at").required(true).args(["config", "socket"])))]
+    ArtifactImport {
+        /// The `serve` config file of the registry: its socket is in its artifact root
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+        /// The import socket itself
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// Say whether an import runs, and with what parameters
+        #[arg(long, conflicts_with_all = ["source", "to", "plan"])]
+        status: bool,
+        /// The directory to import: absolute, at or below an `import_from` directory
+        #[arg(long, value_name = "DIR", required_unless_present = "status")]
+        source: Option<PathBuf>,
+        /// Where its content goes: `<root>:<top>/[<path>/]`
+        #[arg(long, value_name = "DEST", required_unless_present = "status")]
+        to: Option<String>,
+        /// Leave out paths of the top, from its root, matching this glob; repeatable
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
+        /// Leave younger files for a later run: `90s`, `30m`, `12h`, `1d`
+        #[arg(long, value_name = "DURATION", value_parser = parse_age)]
+        min_age: Option<u64>,
+        /// Bring what only its owner may read too
+        #[arg(long)]
+        include_private: bool,
+        /// Read a file the registry holds at the same size, and tell same from other bytes
+        #[arg(long, conflicts_with = "plan")]
+        compare: bool,
+        /// Do not check the checksum lines naming a path matching this glob; repeatable
+        #[arg(long, value_name = "GLOB")]
+        accept_mismatch: Vec<String>,
+        /// Check no checksum file
+        #[arg(long)]
+        no_verify: bool,
+        /// JSON lines naming the job that built each file (docs/artifact-import.md)
+        #[arg(long, value_name = "FILE", requires = "gitlab")]
+        identity: Option<PathBuf>,
+        /// The enrollment ID of the GitLab instance the identity's jobs ran on
+        #[arg(long, value_name = "ID", requires = "identity")]
+        gitlab: Option<String>,
+        /// Files read and stored at once [default: 4, at most 16]
+        #[arg(long, value_name = "N")]
+        jobs: Option<usize>,
+        /// Classify only: read no file body, write nothing
+        #[arg(long)]
+        plan: bool,
+        /// Write every path's outcome here; the file must not exist
+        #[arg(long, value_name = "FILE")]
+        report: Option<PathBuf>,
+    },
     /// Replace this `vk-registry` with a GitHub release build
     ///
     /// Installs the latest release, or the VERSION given. Prints what it is about to install
@@ -653,10 +713,110 @@ async fn main() -> ExitCode {
     {
         return update(version.as_deref(), *yes, *check).await;
     }
+    if let Cmd::ArtifactImport { .. } = &cli.cmd {
+        return ExitCode::from(artifact_import(cli.cmd).await);
+    }
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e, 1),
     }
+}
+
+/// `--min-age`: seconds, or a number of `s`, `m`, `h` or `d`.
+fn parse_age(s: &str) -> Result<u64, String> {
+    let (n, unit) = match s.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => (&s[..i], c),
+        _ => (s, 's'),
+    };
+    let unit = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        _ => return Err(format!("{s:?}: a duration such as 90s, 30m, 12h or 1d")),
+    };
+    n.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| format!("{s:?}: a duration such as 90s, 30m, 12h or 1d"))
+}
+
+/// `vk-registry artifact-import`, to its exit status.
+async fn artifact_import(cmd: Cmd) -> u8 {
+    use vk_registry::import_socket::{self, Params, Wire, exit};
+    let Cmd::ArtifactImport {
+        config,
+        socket,
+        status,
+        source,
+        to,
+        exclude,
+        min_age,
+        include_private,
+        compare,
+        accept_mismatch,
+        no_verify,
+        identity,
+        gitlab,
+        jobs,
+        plan,
+        report,
+    } = cmd
+    else {
+        return exit::USAGE;
+    };
+    let failed = |e: anyhow::Error| {
+        eprintln!("vk-registry: artifact-import: {e:#}");
+        exit::FAILED
+    };
+    let socket = match (socket, config) {
+        (Some(s), _) => s,
+        (None, Some(c)) => match vk_registry::ServerConfig::file_view(&c) {
+            Ok(v) => match v.artifacts {
+                Some(root) => import_socket::socket_path(&root),
+                None => return failed(anyhow::anyhow!("{} has no [artifacts] store", c.display())),
+            },
+            Err(e) => return failed(e),
+        },
+        (None, None) => return exit::USAGE,
+    };
+    let wire = if status {
+        Wire {
+            v: import_socket::PROTOCOL_VERSION,
+            op: "status".into(),
+            params: None,
+        }
+    } else {
+        let identity = match identity {
+            Some(p) => match std::fs::read_to_string(&p) {
+                Ok(m) => Some(m),
+                Err(e) => return failed(anyhow::Error::new(e).context(p.display().to_string())),
+            },
+            None => None,
+        };
+        Wire {
+            v: import_socket::PROTOCOL_VERSION,
+            op: if plan { "plan" } else { "import" }.into(),
+            params: Some(Params {
+                source: source.unwrap_or_default(),
+                to: to.unwrap_or_default(),
+                exclude,
+                min_age: min_age.unwrap_or(0),
+                include_private,
+                compare,
+                accept_mismatch,
+                no_verify,
+                identity,
+                gitlab,
+                jobs,
+            }),
+        }
+    };
+    let report = match report.map(|p| import_socket::create_report(&p)).transpose() {
+        Ok(r) => r,
+        Err(e) => return failed(e),
+    };
+    import_socket::request(&socket, &wire, report).await
 }
 
 fn fail(e: &anyhow::Error, code: u8) -> ExitCode {
@@ -826,6 +986,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         // handled in `main`, before this dispatch
         Cmd::Update { .. } => unreachable!("update is handled in main"),
+        Cmd::ArtifactImport { .. } => unreachable!("artifact-import is handled in main"),
         Cmd::Accounts { store, cmd } => run_accounts(store, cmd),
         Cmd::MaintenanceKey { name } => {
             let (key, line) = vk_registry::artifacts::maintenance::new_key(&name)?;

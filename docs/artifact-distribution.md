@@ -108,7 +108,9 @@ here, and a distribution key reads nothing anywhere else.
   `entries` for directories and `revoked` for revoked files. Links include `target`
   and either `resolved` or `dangling`.
   File and link `provenance` identifies the publishing GitLab project, ref, commit,
-  pipeline and job, and whether the content was written, exported or promoted.
+  pipeline and job, and whether the content was written, exported or promoted. An
+  [imported](artifact-import.md) entry has `"source": "legacy"`, plus the job an identity
+  mapping named, if any. A link's provenance is its own row's, not its target's.
   Listings read at most 256 sets and report `"provenance_partial": true` beyond
   that limit. For one row, request the entry's path below the top directory
   without a trailing `/` and send `Accept: application/vnd.virtkit.entry+json`.

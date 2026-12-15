@@ -11,7 +11,7 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -99,6 +99,9 @@ pub struct ServerConfig {
     pub flat: Vec<crate::flat::FlatBinding>,
     /// `[artifacts]`: the pipeline artifact store served beside the image store.
     pub artifacts: Option<crate::artifacts::ArtifactsSpec>,
+    /// `[artifacts] import_from`: the directories an import may read, and the directories none
+    /// may be, hold or lie in. Empty: no import.
+    pub import: ImportFrom,
     /// Raw blob compression favors smaller frames for remote readers and faster decoding
     /// for readers on this host.
     pub stored_frames: crate::StoredFrames,
@@ -477,6 +480,17 @@ struct FileArtifacts {
     cap: FileSize,
     maintenance_keys: Option<PathBuf>,
     quota: Option<FileQuotas>,
+    import_from: Option<Vec<PathBuf>>,
+}
+
+/// `[artifacts] import_from`, checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportFrom {
+    /// The directories an import may read below.
+    pub dirs: Vec<PathBuf>,
+    /// The directories none of them may be, hold or lie in: the stores, the config file's,
+    /// the accounts db's. An import does not descend into them either.
+    pub protected: Vec<PathBuf>,
 }
 
 impl FileArtifacts {
@@ -883,6 +897,7 @@ impl ServerConfig {
             gc_prefixes: Vec::new(),
             flat: Vec::new(),
             artifacts: None,
+            import: ImportFrom::default(),
             stored_frames: crate::StoredFrames::Local,
         }
     }
@@ -1093,6 +1108,10 @@ impl ServerConfig {
                     d.max_connections_per_client
                 ));
             }
+            // Only when set; its paths are this host's own, left out.
+            if !self.import.dirs.is_empty() {
+                described.push_str(" import=true");
+            }
         }
         crate::hub::Facts {
             listen: self.addr.to_string(),
@@ -1273,7 +1292,7 @@ impl ServerConfig {
     /// address falls back to [`DEFAULT_ADDR`] and the store root to the shared default when
     /// neither names one.
     pub fn load(path: &Path, addr: Option<SocketAddr>, root: Option<PathBuf>) -> Result<Self> {
-        let f = read_file(path)?;
+        let mut f = read_file(path)?;
         if f.webdav.is_some() {
             eprintln!("{}", webdav_ignored(path));
         }
@@ -1303,6 +1322,7 @@ impl ServerConfig {
                 bail!("unknown auth mode {other:?} (expected \"shared-secret\" or \"accounts\")")
             }
         };
+        let import_from = f.artifacts.as_mut().and_then(|a| a.import_from.take());
         let artifacts = match (f.artifacts, f.publish, f.dist) {
             (Some(a), publish, dist) => {
                 let mut spec = a.spec(publish)?;
@@ -1360,6 +1380,7 @@ impl ServerConfig {
             gc_prefixes: f.gc.map(|g| g.prefix).unwrap_or_default(),
             flat: flat_bindings(f.flat)?,
             artifacts,
+            import: ImportFrom::default(),
             // A registry with a config file is taken to serve other hosts.
             stored_frames: crate::StoredFrames::Served,
         };
@@ -1372,7 +1393,64 @@ impl ServerConfig {
         // operator sees moves — what it buys is a file settled by `load` alone, as the
         // help examples' test does.
         cfg.check_auth_exclusions()?;
+        let mut cfg = cfg;
+        if let Some(from) = import_from {
+            cfg.import = cfg.import_from(path, from)?;
+        }
         Ok(cfg)
+    }
+
+    /// `[artifacts] import_from` checked: each entry absolute, normal and an existing
+    /// directory, apart from the image and artifact stores, the directory of the config file
+    /// `path` and the accounts db's — as written, resolved, and by filesystem identity.
+    fn import_from(&self, path: &Path, from: Vec<PathBuf>) -> Result<ImportFrom> {
+        let Some(a) = &self.artifacts else {
+            bail!("[artifacts] import_from needs the [artifacts] store");
+        };
+        let config_dir = std::path::absolute(path)
+            .with_context(|| path.display().to_string())?
+            .parent()
+            .map(Path::to_path_buf)
+            .context("the config file is in no directory")?;
+        let mut protected = vec![
+            ("the image store", self.root.clone()),
+            ("the artifact store", a.root.clone()),
+            ("the config file's directory", config_dir),
+        ];
+        if self.mode == AuthMode::Accounts
+            && let Some(dir) = self.resolved_accounts_db().parent()
+        {
+            protected.push(("the accounts db's directory", dir.to_path_buf()));
+        }
+        for dir in &from {
+            let normal = dir.is_absolute()
+                && dir
+                    .components()
+                    .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+                && !dir.as_os_str().as_encoded_bytes().ends_with(b"/");
+            if !normal || dir == Path::new("/") {
+                bail!(
+                    "[artifacts] import_from {}: not an absolute, normal directory path",
+                    dir.display()
+                );
+            }
+            if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+                bail!("[artifacts] import_from {}: not a directory", dir.display());
+            }
+            for (what, other) in &protected {
+                crate::artifacts::check_apart_from(dir, other).with_context(|| {
+                    format!(
+                        "[artifacts] import_from {} overlaps {what} at {}",
+                        dir.display(),
+                        other.display()
+                    )
+                })?;
+            }
+        }
+        Ok(ImportFrom {
+            dirs: from,
+            protected: protected.into_iter().map(|(_, p)| p).collect(),
+        })
     }
 
     /// Reject zero caps, which serve no clients, and a per-client cap above the total,
@@ -2604,6 +2682,60 @@ mod tests {
         ] {
             assert!(load(bad).is_err(), "{bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `import_from` names existing absolute directories apart from the stores and the
+    /// config's directory, and enters the hash only when set.
+    #[test]
+    fn import_from_is_checked() {
+        let dir = crate::testtmp::root().join("config-import-from");
+        let _ = std::fs::remove_dir_all(&dir);
+        let etc = dir.join("etc");
+        let (store, artifacts, import) =
+            (dir.join("store"), dir.join("artifacts"), dir.join("import"));
+        for d in [&etc, &store, &artifacts, &import, &import.join("sub")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&store, dir.join("link")).unwrap();
+        let p = etc.join("c.toml");
+        let load = |from: Option<&str>| {
+            let mut body =
+                format!("root = {store:?}\n[artifacts]\nroot = {artifacts:?}\ncap = 1\n");
+            if let Some(f) = from {
+                body.push_str(&format!("import_from = [{f}]\n"));
+            }
+            std::fs::write(&p, body).unwrap();
+            ServerConfig::load(&p, None, None)
+        };
+        let q = |p: &Path| format!("{:?}", p.display().to_string());
+        let cfg = load(Some(&q(&import))).unwrap();
+        assert_eq!(cfg.import.dirs, std::slice::from_ref(&import));
+        assert!(cfg.import.protected.contains(&store) && cfg.import.protected.contains(&etc));
+        let off = load(None).unwrap();
+        assert!(off.import.dirs.is_empty());
+        assert_ne!(off.hub_facts().config_hash, cfg.hub_facts().config_hash);
+        let elsewhere = load(Some(&q(&import.join("sub")))).unwrap();
+        assert_eq!(
+            elsewhere.hub_facts().config_hash,
+            cfg.hub_facts().config_hash
+        );
+        for bad in [
+            "\"relative\"".to_string(),
+            q(&import.join("../import")),
+            q(&dir.join("missing")),
+            format!("\"{}/\"", import.display()),
+            q(&store),
+            q(&store.join("blobs")),
+            q(&dir),
+            q(&artifacts),
+            q(&etc),
+            q(&dir.join("link")),
+            "\"/\"".to_string(),
+        ] {
+            assert!(load(Some(&bad)).is_err(), "{bad}");
+        }
+        std::fs::write(&p, format!("root = {store:?}\n")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

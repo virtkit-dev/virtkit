@@ -22,8 +22,6 @@ pub mod exports;
 pub mod files;
 mod handles;
 pub mod handoffs;
-// Reached by its tests only, until the registry serves imports.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod import;
 pub mod maintenance;
 pub mod objects;
@@ -623,6 +621,22 @@ fn check_apart(image: &Path, artifacts: &Path) -> Result<()> {
             artifacts.display(),
             image.display()
         );
+    }
+    Ok(())
+}
+
+/// Refuse `a` and `b` being one directory, or one holding the other: as given, with symlinks
+/// resolved as far as the paths exist, and by filesystem identity.
+pub(crate) fn check_apart_from(a: &Path, b: &Path) -> Result<()> {
+    let absolute = |p: &Path| std::path::absolute(p).with_context(|| p.display().to_string());
+    let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    let (a, b) = (absolute(a)?, absolute(b)?);
+    let (ra, rb) = (resolved(&a)?, resolved(&b)?);
+    let (ia, ib) = (identities(&ra)?, identities(&rb)?);
+    let inside =
+        |own: &[(u64, u64)], all: &[(u64, u64)]| own.first().is_some_and(|id| all.contains(id));
+    if overlap(&a, &b) || overlap(&ra, &rb) || inside(&ia.0, &ib.1) || inside(&ib.0, &ia.1) {
+        bail!("one is the other, or holds it");
     }
     Ok(())
 }

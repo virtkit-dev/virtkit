@@ -346,6 +346,15 @@ const KEYS: &[Key] = &[
                entries = N } [default: none]",
     },
     Key {
+        table: Table::Artifacts,
+        name: "import_from",
+        help: "absolute directories `vk-registry artifact-import` may\n\
+               read, apart from the stores, the config's and the\n\
+               accounts db's directories; opened once at start, so\n\
+               setting it takes a restart; enables the socket\n\
+               <root>/.import.sock [default: none, no import]",
+    },
+    Key {
         table: Table::PublishRoot,
         name: "name",
         help: "required root name, as directory grants name it",

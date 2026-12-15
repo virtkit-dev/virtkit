@@ -1713,6 +1713,13 @@ directory's retained history is understated.
 
 ### Import
 
+`vk-registry artifact-import` connects to `<artifacts root>/.import.sock`
+(`docs/artifact-import.md`). The registry opens the `[artifacts] import_from` directories
+once at startup. The socket uses the accounts admin socket's mode (`0600`), peer UID
+check (registry user or root) and handover. A registry running as root refuses imports.
+One import or plan runs at a time on its own threads. A disconnect or a 30 s stall
+writing or queueing an event requests cancellation during the scan or before commit.
+
 An import adds a directory of the registry's host to a publication directory, for content
 published before CI published natively. It is strictly additive: it adds entries at absent
 paths and nothing else. Every entry in the tree before a run is in the tree after it with the

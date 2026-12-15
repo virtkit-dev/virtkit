@@ -6,6 +6,14 @@ All notable changes to virtkit will be documented in this file.
 
 ### Added
 
+- **`vk-registry artifact-import` adds a directory of the registry's host to a publication
+  root.** With `[artifacts] import_from` naming the directories it may read, the running
+  registry imports one into `<root>:<top>/[<path>/]`, through a socket in its artifact root
+  only its own user and root reach. Existing entries stay intact. Listings mark imports
+  as `source: legacy` and show the job if an identity mapping matches. The registry checks
+  adjacent checksum files by default. Use `--report` for per-path results. Enabling
+  `import_from` requires a restart. Registries running as root refuse imports.
+  See [docs/artifact-import.md](docs/artifact-import.md).
 - **`vk-hub gitlabs list` shows each GitLab instance's enrollment ID.** Re-enrolling under the
   same name or URL assigns a fresh ID.
 - **The hub's `[[subject]]` tables configure publication grants.** Operators can grant them by

@@ -275,12 +275,17 @@ fn from_epoch(secs: i64) -> SystemTime {
 /// untouched: a `connect` to a regular file also fails with `ECONNREFUSED`, so "nobody
 /// answered" is not evidence that the file is a socket to throw away.
 pub fn bind(path: &Path) -> Result<std::os::unix::net::UnixListener> {
+    bind_as(path, "admin socket")
+}
+
+/// [`bind`] for the socket `what` names in its messages.
+pub fn bind_as(path: &Path, what: &str) -> Result<std::os::unix::net::UnixListener> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
         && !dir.is_dir()
     {
         bail!(
-            "no directory {} for the admin socket — create it, owned by the user \
+            "no directory {} for the {what} — create it, owned by the user \
              vk-registry runs as",
             dir.display()
         );
@@ -289,14 +294,14 @@ pub fn bind(path: &Path) -> Result<std::os::unix::net::UnixListener> {
     // link planted over the name cannot make the target below look replaceable.
     match std::fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_socket() => bail!(
-            "{} is not a socket — admin_socket must name a path of its own, and this one \
+            "{} is not a socket — the {what} must have a path of its own, and this one \
              is left alone rather than replaced",
             path.display()
         ),
         Ok(_) => match std::os::unix::net::UnixStream::connect(path) {
             Ok(_) => bail!(
-                "something is already listening on {} — only one server may serve an \
-                 admin socket at a path",
+                "something is already listening on {} — only one server may serve a \
+                 {what} at a path",
                 path.display()
             ),
             // Nobody is listening: the socket outlived the server that made it, and the
@@ -316,12 +321,13 @@ pub fn bind(path: &Path) -> Result<std::os::unix::net::UnixListener> {
     }
     // Atomically replace the stale socket admitted above.
     let listener = vk_fs::bind_private(path)
-        .with_context(|| format!("binding the admin socket at {}", path.display()))?;
-    if let Some(dir) = path.parent() {
+        .with_context(|| format!("binding the {what} at {}", path.display()))?;
+    // The import socket lives in the artifact store's root, whose mode is the store's.
+    if let Some(dir) = path.parent().filter(|_| what == "admin socket") {
         crate::warn_if_mode(
             dir,
             0o077,
-            "the admin socket's directory",
+            &format!("the {what}'s directory"),
             "the socket's own 0600 and the peer-uid check still hold, but restrict it to 0700",
         );
     }
@@ -329,7 +335,7 @@ pub fn bind(path: &Path) -> Result<std::os::unix::net::UnixListener> {
     // stays callable outside a runtime — a startup failure should not need a reactor.
     listener
         .set_nonblocking(true)
-        .context("making the admin socket non-blocking")?;
+        .with_context(|| format!("making the {what} non-blocking"))?;
     Ok(listener)
 }
 

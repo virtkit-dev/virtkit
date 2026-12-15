@@ -93,6 +93,11 @@ impl Anchor {
         })
     }
 
+    /// The directory's filesystem identity: its device and inode.
+    pub fn identity(&self) -> (u64, u64) {
+        self.stat.identity()
+    }
+
     /// `rel`, names below the anchor, opened with `flags`: beneath the anchor, no symlink
     /// followed, no mount crossed.
     pub fn open_beneath(&self, rel: &[String], flags: i32) -> std::io::Result<OwnedFd> {

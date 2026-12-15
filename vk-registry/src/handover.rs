@@ -54,6 +54,9 @@ pub const DIST_HTTP_SOCKET: &str = "dist-http";
 /// The accounts admin socket, as [`vk_peer::handoff`] names it.
 pub const ADMIN_SOCKET: &str = "admin";
 
+/// The import socket, as [`vk_peer::handoff`] names it.
+pub const IMPORT_SOCKET: &str = "import";
+
 /// The variable naming the memory file [`Carried`] is read from.
 const CARRIED_ENV: &str = "VK_REGISTRY_CARRIED_FD";
 
