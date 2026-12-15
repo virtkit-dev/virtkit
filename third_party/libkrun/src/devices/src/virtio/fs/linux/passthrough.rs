@@ -20,6 +20,7 @@ use nix::request_code_read;
 
 use vm_memory::ByteValued;
 
+use super::super::fd_pressure;
 use super::super::filesystem::{
     Context, DirEntry, Entry, ExportTable, Extensions, FileSystem, FsOptions, GetxattrReply,
     ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
@@ -138,6 +139,7 @@ impl InodeData {
 impl Drop for InodeData {
     fn drop(&mut self) {
         HELD_INODES.fetch_sub(1, Ordering::Relaxed);
+        fd_pressure::release();
     }
 }
 
@@ -818,7 +820,11 @@ impl PassthroughFs {
             )
         };
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if fd_pressure::is_starved(&err) {
+                fd_pressure::kick();
+            }
+            return Err(err);
         }
 
         // Safe because we just opened this fd.
@@ -851,6 +857,7 @@ impl PassthroughFs {
     /// Look `name` up in `parent`, holding a descriptor for it until the guest forgets it.
     /// When `capped`, a lookup of a new inode past [`PassthroughFs::max_held`] fails with
     /// `EMFILE`; lookups that complete a change already made (a create, a link) pass `false`.
+    /// Lacking a descriptor, the reclaimer is asked to have the guest forget inodes.
     fn do_lookup(&self, parent: Inode, name: &CStr, capped: bool) -> io::Result<Entry> {
         let p = self
             .inodes
@@ -885,6 +892,9 @@ impl PassthroughFs {
                     attr_timeout: Duration::ZERO,
                     entry_timeout: self.cfg.negative_timeout,
                 });
+            }
+            if fd_pressure::is_starved(&err) {
+                fd_pressure::kick();
             }
             return Err(err);
         }
@@ -925,6 +935,7 @@ impl PassthroughFs {
             data.refcount.fetch_add(1, Ordering::Acquire);
             data.inode
         } else if capped && held_inodes() >= self.max_held {
+            fd_pressure::kick();
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         } else {
             // There is a possible race here where 2 threads end up adding the same file
@@ -975,9 +986,16 @@ impl PassthroughFs {
             // The guest never sent an OPENDIR, so there is no handle to read through. The
             // request carries the offset the kernel wants, so an fd opened for this request
             // alone answers it.
+            let file = self
+                .open_inode(inode, libc::O_RDONLY | libc::O_DIRECTORY)
+                .inspect_err(|e| {
+                    if fd_pressure::is_starved(e) {
+                        fd_pressure::starved();
+                    }
+                })?;
             Arc::new(HandleData {
                 inode,
-                file: RwLock::new(self.open_inode(inode, libc::O_RDONLY | libc::O_DIRECTORY)?),
+                file: RwLock::new(file),
                 exported: Default::default(),
             })
         } else {
@@ -1149,7 +1167,12 @@ impl PassthroughFs {
             } else {
                 None
             };
-            self.open_inode(inode, flags as i32)?
+            // Nothing has changed yet: the worker may serve the request again.
+            self.open_inode(inode, flags as i32).inspect_err(|e| {
+                if fd_pressure::is_starved(e) {
+                    fd_pressure::starved();
+                }
+            })?
         };
         let no_flush = self.reads_need_no_flush(inode, flags, &file);
         let file = RwLock::new(file);
@@ -1439,7 +1462,12 @@ impl FileSystem for PassthroughFs {
     }
 
     fn lookup(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        self.do_lookup(parent, name, true)
+        // A lookup that fails changes nothing: the worker may serve it again.
+        self.do_lookup(parent, name, true).inspect_err(|e| {
+            if fd_pressure::is_starved(e) {
+                fd_pressure::starved();
+            }
+        })
     }
 
     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
@@ -2970,11 +2998,14 @@ mod tests {
         assert_held(held_inodes(), held, "after looking each up again");
 
         // Forgetting one of the two lookups keeps the inode.
+        let released = fd_pressure::released();
         fs.batch_forget(ctx(), inodes.iter().map(|&i| (i, 1)).collect());
         assert_held(held_inodes(), held, "after forgetting one lookup of two");
 
         fs.batch_forget(ctx(), inodes.into_iter().map(|i| (i, 1)).collect());
         assert_held(held_inodes() + HELD_FILES, held, "after forgetting both");
+        // The released count only grows, whatever other tests look up meanwhile.
+        assert!(fd_pressure::released() >= released + HELD_FILES);
 
         // Tearing the share down releases the inodes its guest never forgot.
         lookup_new_files(&fs, &root, "g", HELD_FILES);
@@ -3031,7 +3062,8 @@ mod tests {
     }
 
     /// Past its cap, a share lists the entries it can no longer look up without attributes
-    /// rather than end the listing, and a LOOKUP of one fails with `EMFILE`.
+    /// rather than end the listing, and a LOOKUP of one fails with `EMFILE`, marked for the
+    /// worker to serve again.
     #[test]
     fn a_share_past_its_cap_lists_every_entry_and_refuses_lookups() {
         const FILES: usize = 20;
@@ -3043,11 +3075,17 @@ mod tests {
         let entries = readdirplus_all(&fs);
         assert_eq!(names(&entries), listing(FILES));
         assert!(entries.iter().all(|&(_, inode)| inode == 0), "{entries:?}");
+        assert!(
+            !fd_pressure::take_starved(),
+            "a listing is never served again"
+        );
 
         let err = fs.lookup(ctx(), fuse::ROOT_ID, c"f0").err().unwrap();
         assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+        assert!(fd_pressure::take_starved());
         // An inode already held costs no new descriptor.
         let root_entry = fs.lookup(ctx(), fuse::ROOT_ID, c".").unwrap();
+        assert!(!fd_pressure::take_starved());
         fs.forget(ctx(), root_entry.inode, 1);
         // A change already made is looked up past the cap: refusing it would leave the guest
         // without the inode it just made.
@@ -3077,6 +3115,10 @@ mod tests {
             assert_ne!(entry.inode, 0);
             fs.forget(ctx(), entry.inode, 1);
         }
+        assert!(
+            !fd_pressure::take_starved(),
+            "a change made is never served again"
+        );
 
         fs.max_held = u64::MAX;
         let entry = fs.lookup(ctx(), fuse::ROOT_ID, c"f0").unwrap();
@@ -3164,6 +3206,7 @@ mod tests {
         let bare = CString::new(bare.clone()).unwrap();
         let err = fs.lookup(ctx(), fuse::ROOT_ID, &bare).err().unwrap();
         assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+        assert!(fd_pressure::take_starved());
 
         // Once the guest forgets them, the descriptors serve again.
         forget_listed(&fs, &entries);
@@ -3183,10 +3226,8 @@ mod tests {
         // Closing the directory freed a descriptor or two: take them back.
         let taken: Vec<File> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
         let err = fs.lookup(ctx(), fuse::ROOT_ID, &bare).err().unwrap();
-        assert!(
-            matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)),
-            "{err}"
-        );
+        assert!(fd_pressure::is_starved(&err), "{err}");
+        assert!(fd_pressure::take_starved());
         drop(taken);
         forget_listed(&fs, &entries);
 

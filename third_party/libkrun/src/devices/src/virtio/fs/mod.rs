@@ -1,5 +1,7 @@
 mod augment_fs;
 mod device;
+// Descriptor starvation and its reclaimer (local patch, see VENDOR.md).
+pub mod fd_pressure;
 #[allow(dead_code)]
 mod filesystem;
 pub mod fuse;

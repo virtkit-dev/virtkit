@@ -3,6 +3,7 @@ use crossbeam_channel::Sender;
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 
+use std::collections::VecDeque;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -21,6 +22,7 @@ use super::super::{FsError, Queue};
 use super::augment_fs::AugmentFs;
 use super::defs::{HPQ_INDEX, NUM_QUEUES, REQ_INDEX};
 use super::descriptor_utils::{Reader, Writer};
+use super::fd_pressure;
 use super::idmap::{IdMap, IdMapFs, IdTable};
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
@@ -28,7 +30,9 @@ use super::passthrough::{self, PassthroughFs};
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use super::virtual_entry::VirtualDirEntry;
-use crate::virtio::queue::{AvailPosition, Error as QueueError, UsedPosition};
+use crate::virtio::queue::{
+    AvailPosition, DescriptorChain, DetachedChain, Error as QueueError, UsedPosition,
+};
 use crate::virtio::{InterruptTransport, VirtioShmRegion};
 
 enum FsServer {
@@ -138,6 +142,19 @@ pub struct FsWorker {
     /// When the worker started the watch of the request ring that found nothing, before it
     /// asked the guest for a kick. `None` when the next kick says nothing of that watch.
     armed: Option<Instant>,
+    /// Requests that failed for lack of host descriptors and changed nothing, popped and not
+    /// yet answered, oldest first: served again as the guest forgets inodes.
+    deferred: VecDeque<Deferred>,
+    /// The released-inode count the deferred requests were last served at.
+    deferred_seen: u64,
+    /// When they are served again even if that count has not moved.
+    deferred_retry: Instant,
+}
+
+/// A request set aside until descriptors are free again.
+struct Deferred {
+    chain: DetachedChain,
+    hold: fd_pressure::Hold,
 }
 
 /// What a stall check reads of one queue: where the avail ring stands, and with `EVENT_IDX`
@@ -435,6 +452,9 @@ impl FsWorker {
             full_ring_test: std::env::var_os("VK_TEST_VIRTIOFS_ENQUEUE_PC").is_some(),
             poll: PollWindow::from_env(),
             armed: None,
+            deferred: VecDeque::new(),
+            deferred_seen: 0,
+            deferred_retry: Instant::now(),
         })
     }
 
@@ -478,7 +498,13 @@ impl FsWorker {
                 self.check_stalled();
                 next_check = Instant::now() + STALL_CHECK;
             }
-            let timeout = next_check.saturating_duration_since(Instant::now());
+            self.serve_deferred();
+            let wake = if self.deferred.is_empty() {
+                next_check
+            } else {
+                next_check.min(self.deferred_retry)
+            };
+            let timeout = wake.saturating_duration_since(Instant::now());
             let timeout_ms = timeout.as_millis() as i32 + 1;
             match epoll.wait(epoll_events.len(), timeout_ms, epoll_events.as_mut_slice()) {
                 Ok(ev_cnt) => {
@@ -702,44 +728,125 @@ impl FsWorker {
     }
 
     fn process_queue(&mut self, queue_index: usize) {
-        let queue = &mut self.queues[queue_index];
-        while let Some(head) = queue.pop(&self.mem) {
+        loop {
+            // Deferred requests first, once inodes were released: a new request must not
+            // take the descriptor a FORGET just freed from one that has waited.
+            if queue_index == REQ_INDEX {
+                self.serve_deferred();
+            }
+            let Some(head) = self.queues[queue_index].pop(&self.mem) else {
+                break;
+            };
             if self.full_ring_test
                 && queue_index == REQ_INDEX
                 && head.clone().into_iter().count() >= 256
             {
                 thread::sleep(Duration::from_millis(20));
             }
-            let reader = Reader::new(&self.mem, head.clone())
-                .map_err(FsError::QueueReader)
-                .unwrap();
-            let writer = Writer::new(&self.mem, head.clone())
-                .map_err(FsError::QueueWriter)
-                .unwrap();
-
-            let len = match self.server.handle_message(
-                reader,
-                writer,
-                self.allow_idmap,
-                &self.shm_region,
-                &self.exit_code,
-                #[cfg(target_os = "macos")]
-                &self.map_sender,
-            ) {
-                Ok(len) => len,
-                Err(e) => {
-                    error!("error handling message: {e:?}");
-                    0
+            let (len, starved) = self.serve(&head);
+            // Out of descriptors, and nothing changed: rather than fail, set the request
+            // aside until the guest has forgotten inodes. Its ring slot stays taken, and
+            // this thread goes on serving both queues: the guest's FORGETs come on one, and
+            // what it does to drop its caches may need the other.
+            if starved
+                && queue_index == REQ_INDEX
+                && self.deferred.len() < fd_pressure::MAX_DEFERRED
+                && fd_pressure::may_wait()
+            {
+                let now = Instant::now();
+                if self.deferred.is_empty() {
+                    self.deferred_seen = fd_pressure::released();
+                    self.deferred_retry = now + fd_pressure::RETRY;
                 }
+                self.deferred.push_back(Deferred {
+                    chain: head.detach(),
+                    hold: fd_pressure::Hold::new(now),
+                });
+                continue;
+            }
+            self.complete(queue_index, head.index, len);
+        }
+    }
+
+    /// Serve the request in `head`, writing its reply. Returns the reply's length, and
+    /// whether the request failed for lack of host descriptors before changing anything, so
+    /// that serving it again later is safe.
+    fn serve(&self, head: &DescriptorChain) -> (usize, bool) {
+        let reader = Reader::new(&self.mem, head.clone())
+            .map_err(FsError::QueueReader)
+            .unwrap();
+        let writer = Writer::new(&self.mem, head.clone())
+            .map_err(FsError::QueueWriter)
+            .unwrap();
+
+        let len = match self.server.handle_message(
+            reader,
+            writer,
+            self.allow_idmap,
+            &self.shm_region,
+            &self.exit_code,
+            #[cfg(target_os = "macos")]
+            &self.map_sender,
+        ) {
+            Ok(len) => len,
+            Err(e) => {
+                error!("error handling message: {e:?}");
+                0
+            }
+        };
+        (len, fd_pressure::take_starved())
+    }
+
+    /// Hand the chain at `index` back to the guest with a reply of `len` bytes.
+    fn complete(&mut self, queue_index: usize, index: u16, len: usize) {
+        let queue = &mut self.queues[queue_index];
+        if let Err(e) = queue.add_used(&self.mem, index, len as u32) {
+            error!("failed to add used elements to the queue: {e:?}");
+        }
+
+        if queue.needs_notification(&self.mem).unwrap() {
+            self.interrupt.signal_used_queue();
+        }
+    }
+
+    /// Serve the deferred requests again, oldest first, if inodes were released since the
+    /// last time or the retry period is over. One still starved goes on waiting while inodes
+    /// keep being released, and otherwise gets its `EMFILE` once it has waited
+    /// `fd_pressure::WAIT`.
+    fn serve_deferred(&mut self) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let released = fd_pressure::released();
+        let progress = released != self.deferred_seen;
+        if !progress && now < self.deferred_retry {
+            return;
+        }
+        self.deferred_seen = released;
+        self.deferred_retry = now + fd_pressure::RETRY;
+        for _ in 0..self.deferred.len() {
+            let Some(mut waiting) = self.deferred.pop_front() else {
+                break;
             };
-
-            if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
-                error!("failed to add used elements to the queue: {e:?}");
+            let head = waiting.chain.attach(&self.mem);
+            let (len, starved) = self.serve(&head);
+            let index = head.index;
+            if starved {
+                if waiting.hold.renew(now, progress) {
+                    self.deferred.push_back(waiting);
+                    continue;
+                }
+                if fd_pressure::gave_up() {
+                    log::warn!(
+                        "virtio-fs {}: out of host file descriptors, and the guest released \
+                         none for {}s: failing requests with EMFILE",
+                        self.label,
+                        fd_pressure::WAIT.as_secs()
+                    );
+                }
             }
-
-            if queue.needs_notification(&self.mem).unwrap() {
-                self.interrupt.signal_used_queue();
-            }
+            self.complete(REQ_INDEX, index, len);
         }
     }
 }

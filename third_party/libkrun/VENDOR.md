@@ -660,22 +660,41 @@ Covered by `held_inodes_follow_lookups_forgets_and_teardown`.
 
 ### virtio-fs descriptor starvation
 
-`src/devices/src/virtio/fs/linux/passthrough.rs` — a walk of a large tree under a low
-`RLIMIT_NOFILE` no longer ends a listing early without an error:
+`src/devices/src/virtio/fs/{fd_pressure.rs,mod.rs,worker.rs,linux/passthrough.rs}` +
+`src/libkrun/src/api/{device_builders.rs,mod.rs}` — under a low `RLIMIT_NOFILE`, walks of
+large trees no longer silently truncate directory listings. With a reclaimer, requests can
+wait for the guest to forget inodes.
 
 - READDIRPLUS lists an entry it cannot look up (out of descriptors, or gone) with inode 0,
   which the guest takes as an entry without attributes and looks up when it needs one.
   Failing the request instead ended the guest's `getdents` early (busybox `find` and `ls`
   ignore that error) and leaked the references of the entries already looked up for the
-  reply. The guest's own LOOKUP then fails with `EMFILE`, which the walker reports.
+  reply. The guest's subsequent LOOKUP can wait for a descriptor. If it fails, the
+  walker reports the error.
 - A lookup of a new inode past three quarters of the soft limit (held inodes across the
   process) fails with `EMFILE`, leaving the rest to open files, to the directories a
   handle-less READDIR opens, and to the VMM. Lookups that finish a create, mkdir, mknod,
   symlink or link are not capped.
+- An embedder can wait in `fs_wait_starved()` to ask the guest to drop its caches when
+  descriptors run out. LOOKUP, OPEN, OPENDIR and handle-less READDIR and READDIRPLUS wake
+  the reclaimer if they run out of descriptors before changing anything. The worker can
+  defer up to 64 such requests. It keeps both queues running so the guest can send FORGET
+  on one and flush data on the other during a cache drop (`sync()` sends SYNCFS).
+- When `fs_released_inodes()` advances, the worker retries deferred requests before new
+  ones so they get first use of descriptors freed by FORGET. It also retries every 10 ms
+  in case other descriptors have closed. The counter tracks inode descriptors released
+  across the process since startup, even if new lookups bring the held count back up.
+- Each inode release restarts the 5 s wait. A FUSE INTERRUPT leaves it unchanged. After
+  5 s without a release, a request still short of descriptors returns the last descriptor
+  error (`EMFILE` or `ENFILE`). New requests that run out of descriptors then fail immediately
+  for 30 s or until an inode is released, whichever comes first. Without a reclaimer,
+  they always fail immediately.
 
 Covered by `a_share_past_its_cap_lists_every_entry_and_refuses_lookups`,
-`a_share_out_of_descriptors_lists_every_entry` (in a child under a soft limit of 128) and
-virtkit's `tests/virtiofs-fd-limit-e2e.sh`.
+`a_share_out_of_descriptors_lists_every_entry` (in a child under a soft limit of 128),
+`a_deferred_request_waits_while_inodes_are_released`,
+`giving_up_lasts_until_its_time_or_a_released_inode` and virtkit's
+`tests/virtiofs-fd-limit-e2e.sh`.
 
 ### Per-request allocations
 

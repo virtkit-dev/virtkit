@@ -40,6 +40,11 @@ use devices::virtio::passthrough::PermissionSemantics;
 pub use devices::virtio::passthrough::held_inodes as fs_held_inodes;
 // Local patch, see VENDOR.md.
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+pub use devices::virtio::fs::fd_pressure::{
+    released as fs_released_inodes, wait as fs_wait_starved,
+};
+// Local patch, see VENDOR.md.
+#[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
 pub use devices::virtio::fs::nested_poll_window as fs_nested_poll_window;
 use devices::virtio::{PortDescription, VirtioDevice, VirtioShmRegion, VmmExitObserver, port_io};
 #[cfg(feature = "input")]
