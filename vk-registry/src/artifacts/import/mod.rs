@@ -23,6 +23,7 @@ use super::{Artifacts, WriteRefused};
 
 pub(crate) mod ingest;
 pub(crate) mod source;
+mod sums;
 
 pub(crate) use ingest::{Control, Stop};
 use ingest::{Got, Ingest, Ingested};
@@ -53,6 +54,10 @@ pub(crate) struct Request {
     pub jobs: usize,
     /// Classify only: read no file, write nothing.
     pub plan: bool,
+    /// Paths inside the top whose checksum lines are not checked.
+    pub accept_mismatch: Vec<PathGlob>,
+    /// Check no checksum file.
+    pub no_verify: bool,
 }
 
 impl Request {
@@ -109,6 +114,14 @@ pub(crate) struct Line {
     pub have: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Checksum file for a withheld path or orphan, with expected and actual values
+    /// when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub want: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub got: Option<String>,
 }
 
 impl Line {
@@ -116,7 +129,7 @@ impl Line {
     /// skipped only for their age do not count.
     pub fn incomplete(&self) -> bool {
         match self.action.as_str() {
-            "added" | "add" | "present" | "dangling" => false,
+            "added" | "add" | "present" | "dangling" | "sums-orphan" => false,
             "skipped" => self.reason.as_deref() != Some("young"),
             _ => true,
         }
@@ -221,6 +234,15 @@ enum Class {
     Skipped(Skip),
     LinkOut,
     IncompleteUnit,
+    /// A failed checksum withholds the bundle. Only the path on the failing line
+    /// carries the expected and actual values.
+    Withheld {
+        file: String,
+        want: Option<String>,
+        got: Option<String>,
+        /// The checksum file is not `sha256sum` output.
+        unrecognized: bool,
+    },
 }
 
 impl Class {
@@ -233,7 +255,7 @@ impl Class {
     fn dropped(&self) -> bool {
         matches!(
             self,
-            Class::Skipped(_) | Class::LinkOut | Class::IncompleteUnit
+            Class::Skipped(_) | Class::LinkOut | Class::IncompleteUnit | Class::Withheld { .. }
         )
     }
 }
@@ -266,6 +288,7 @@ struct View<'a> {
     a: &'a Artifacts,
     root: Option<ObjectRef>,
     cache: HashMap<Vec<String>, Option<Entry>>,
+    lists: HashMap<Vec<String>, Vec<Entry>>,
     owners: HashMap<String, Option<DirOwner>>,
 }
 
@@ -275,6 +298,7 @@ impl<'a> View<'a> {
             a,
             root,
             cache: HashMap::new(),
+            lists: HashMap::new(),
             owners: HashMap::new(),
         }
     }
@@ -304,6 +328,30 @@ impl<'a> View<'a> {
         };
         self.cache.insert(names.to_vec(), e.clone());
         Ok(e)
+    }
+
+    /// List the top directory for empty `names`. A non-directory yields an empty list.
+    fn list(&mut self, names: &[String]) -> Result<Vec<Entry>> {
+        if let Some(l) = self.lists.get(names) {
+            return Ok(l.clone());
+        }
+        let tree = match names.is_empty() {
+            true => self.root.clone(),
+            false => match self.entry(names)? {
+                Some(Entry {
+                    kind: Kind::Dir(_),
+                    object,
+                    ..
+                }) => Some(object),
+                _ => None,
+            },
+        };
+        let list = match tree {
+            Some(t) => self.a.entries(&t)?,
+            None => Vec::new(),
+        };
+        self.lists.insert(names.to_vec(), list.clone());
+        Ok(list)
     }
 
     /// Who holds `e`: a job, when its set names a pipeline.
@@ -345,6 +393,10 @@ struct Run<'a, 'c> {
     by_dest: HashMap<Vec<String>, usize>,
     /// Whether the run creates the top itself, at a created-once path: then it is a unit.
     top_unit: bool,
+    /// Lines from the last check whose paths were absent from both source and tree.
+    orphans: Vec<Line>,
+    /// The checksum files read, by object digest.
+    sums: HashMap<String, std::sync::Arc<sums::Sums>>,
 }
 
 /// Import as `req` asks, reporting through `cx`.
@@ -403,6 +455,8 @@ pub(crate) fn run(a: &Artifacts, req: &Request, cx: &Caller<'_>) -> Result<(Stat
         planned: Vec::new(),
         by_dest: HashMap::new(),
         top_unit: false,
+        orphans: Vec::new(),
+        sums: HashMap::new(),
     };
     // The plan reads the tree under the store lock, as the listener does, so no gc sweeps
     // a tree it is reading.
@@ -414,7 +468,9 @@ pub(crate) fn run(a: &Artifacts, req: &Request, cx: &Caller<'_>) -> Result<(Stat
             return refused(why);
         }
         run.plan(&mut view)?;
-        run.settle(&mut view, None)?;
+        if let Some(why) = run.settle(&mut view, None)? {
+            return refused(why);
+        }
         run.over_quota(record.as_ref())?
     };
     if let Some(stop) = cx.control.stop(a) {
@@ -433,6 +489,9 @@ pub(crate) fn run(a: &Artifacts, req: &Request, cx: &Caller<'_>) -> Result<(Stat
     let ingest = Ingest::new(a, cx.control);
     if let Some(stop) = run.ingest(&ingest)? {
         return Ok((stopped(stop), summary));
+    }
+    if !req.no_verify {
+        run.read_added_sums()?;
     }
     let mut retried = false;
     loop {
@@ -540,7 +599,8 @@ enum Attempted {
         not_durable: Option<String>,
     },
     Stopped(Stop),
-    /// A created-once ancestor of the destination went missing since the plan.
+    /// A created-once ancestor disappeared after planning, or the checksum file count
+    /// or byte total exceeds the limit.
     Refused(String),
     Quota(String),
     Full,
@@ -713,12 +773,12 @@ impl Run<'_, '_> {
     /// is neither a directory of the tree nor a remaining add; the rest of a created-once
     /// unit a member of which is not added; a link whose target is a path the source has and
     /// the run does not bring, or that leads out of the top. With `revocations`, a file
-    /// revoked, or holding a revoked file's chunks, first.
+    /// revoked, or holding a revoked file's chunks, first. Return any reason for refusal.
     fn settle(
         &mut self,
         view: &mut View<'_>,
         revocations: Option<&super::revoke::Revocations>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if let Some(r) = revocations {
             for p in &mut self.planned {
                 let Some(ing) = &p.ingested else { continue };
@@ -759,9 +819,13 @@ impl Run<'_, '_> {
                 }
             }
             changed |= self.drop_links(view)?;
+            changed |= match self.drop_unverified(view)? {
+                Ok(c) => c,
+                Err(why) => return Ok(Some(why)),
+            };
             changed |= self.drop_incomplete_units();
             if !changed {
-                return Ok(());
+                return Ok(None);
             }
         }
     }
@@ -844,8 +908,9 @@ impl Run<'_, '_> {
                 at.push(c.to_string());
             }
         }
-        Ok(match self.walk(view, from, target)? {
-            Walked::Found => Link::Found,
+        // The link itself is the first hop.
+        Ok(match self.walk(view, from, target, 1, &mut Vec::new())? {
+            Walked::Found(..) => Link::Found,
             Walked::Escapes => Link::Out,
             Walked::Missing(at) => match self.by_dest.get(&at) {
                 Some(&j) if self.planned[j].class.dropped() => Link::TargetMissing,
@@ -871,12 +936,20 @@ impl Run<'_, '_> {
 
     /// Resolve `target` from the directory `from` of the candidate tree as
     /// [`Artifacts::walk`] resolves a link: `..` never above the root, at most [`MAX_HOPS`]
-    /// links, the link itself included. Where it stopped, when it names nothing.
-    fn walk(&self, view: &mut View<'_>, from: &[String], target: &str) -> Result<Walked> {
+    /// links, including the initial link if any. Record existing paths in `touched`
+    /// and return the stopping point for a missing target.
+    fn walk(
+        &self,
+        view: &mut View<'_>,
+        from: &[String],
+        target: &str,
+        hops: usize,
+        touched: &mut Vec<Vec<String>>,
+    ) -> Result<Walked> {
         let mut todo: std::collections::VecDeque<String> =
             target.split('/').map(str::to_string).collect();
         let mut at = from.to_vec();
-        let mut hops = 1;
+        let mut hops = hops;
         while let Some(name) = todo.pop_front() {
             if name == ".." {
                 if at.pop().is_none() {
@@ -885,10 +958,14 @@ impl Run<'_, '_> {
                 continue;
             }
             at.push(name);
-            match self.candidate(view, &at)? {
+            let here = self.candidate(view, &at)?;
+            if here.is_some() {
+                touched.push(at.clone());
+            }
+            match here {
                 None => return Ok(Walked::Missing(at)),
                 Some(PKind::Dir) => {}
-                Some(PKind::File) if todo.is_empty() => return Ok(Walked::Found),
+                Some(PKind::File) if todo.is_empty() => return Ok(Walked::Found(at, PKind::File)),
                 Some(PKind::File) => return Ok(Walked::Missing(at)),
                 Some(PKind::Link(t)) => {
                     hops += 1;
@@ -902,7 +979,7 @@ impl Run<'_, '_> {
                 }
             }
         }
-        Ok(Walked::Found)
+        Ok(Walked::Found(at, PKind::Dir))
     }
 
     /// Store every file the run adds, `jobs` at a time, and with `compare` read every file
@@ -1009,7 +1086,9 @@ impl Run<'_, '_> {
         }
         self.recheck(&mut view)?;
         let revocations = a.revocations()?;
-        self.settle(&mut view, Some(&revocations))?;
+        if let Some(why) = self.settle(&mut view, Some(&revocations))? {
+            return Ok(Attempted::Refused(why));
+        }
         let adds: Vec<usize> = {
             let mut v: Vec<usize> = (0..self.planned.len())
                 .filter(|&i| self.planned[i].class.adds())
@@ -1252,8 +1331,10 @@ impl Run<'_, '_> {
         let mut order: Vec<&Planned> = self.planned.iter().collect();
         order.sort_by(|x, y| x.shown.cmp(&y.shown));
         let mut incomplete = false;
-        for p in order {
-            let Some(line) = self.line(p, plan) else {
+        let orphans = self.orphans.iter().map(|l| Some(l.clone()));
+        let lines = order.into_iter().map(|p| self.line(p, plan)).chain(orphans);
+        for line in lines {
+            let Some(line) = line else {
                 continue;
             };
             if line.action == "added" {
@@ -1317,6 +1398,24 @@ impl Run<'_, '_> {
             }
             Class::LinkOut => "link-out",
             Class::IncompleteUnit => "incomplete-unit",
+            Class::Withheld {
+                file,
+                want,
+                got,
+                unrecognized,
+            } => {
+                line.reason = Some(
+                    match unrecognized {
+                        true => "sums-unrecognized",
+                        false => "sha256sum",
+                    }
+                    .into(),
+                );
+                line.file = Some(file.clone());
+                line.want = want.clone();
+                line.got = got.clone();
+                "withheld"
+            }
         }
         .to_string();
         Some(line)
@@ -1338,7 +1437,8 @@ enum Link {
 }
 
 enum Walked {
-    Found,
+    /// What it names, and what that is: a file or a directory.
+    Found(Vec<String>, PKind),
     Missing(Vec<String>),
     Escapes,
 }

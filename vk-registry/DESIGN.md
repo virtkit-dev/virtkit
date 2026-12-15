@@ -1743,6 +1743,35 @@ absent from both trees leaves a dangling link. The import adds new created-once 
 in full or skips them entirely. It refuses destinations below a missing created-once
 directory.
 
+An import looks for regular files named `*.sha256sum`, `*.sha256` or `SHA256SUMS`
+beside or above each addition in the candidate tree. A checksum file must fit in
+1 MiB and contain at least one nonempty line. Each nonempty line must be newline-
+terminated `sha256sum` output naming a path in or below the file's directory. The
+import strips one leading `./`.
+
+The import checks a line if it adds the checksum file or any entry it encounters
+while resolving the path. It follows links and compares the file's SHA-256. A
+mismatch, a directory or a missing target whose path exists in the source fails
+the check. If neither tree supplies the path, the import reports an orphan and
+ignores the line.
+
+A failure withholds the bundle's additions for this run. The bundle includes the
+checksum file, the files and links its lines name or traverse, and each adjacent
+`.sig` file. Bundles that share a member merge.
+
+An empty, oversized, malformed or unterminated checksum file is unrecognized.
+If the import adds it or a file or link it may name, it withholds the bundle.
+Possible names include `<name>` for `<name>.sha256sum` or `<name>.sha256`, paths
+recoverable from the lines and paths matching a truncated final name. With no
+name to go on, the import covers all files and links below that directory.
+
+The import caches each checksum file by digest and reads new ones before locking
+the directory. It checks the limits before ingestion and again at commit. More
+than 16,384 checksum files or more than 16 MiB to read cause refusal, even for
+a plan. An exception matches the path on a recognized line, or the checksum file
+itself or its stem for an unrecognized file. A run can skip verification entirely.
+The import does not verify signatures, apt indexes or MD5 files.
+
 A run whose adds, at the sizes the scan found, would pass a quota of the top fails before it
 stores anything, a plan with it.
 
@@ -1751,7 +1780,8 @@ guarded write: reserved against the cap, refused once the registry hands over or
 it read-only, under the store lock shared, and recorded in the run's lease files, which every
 gc reads. The commit attempt then takes the directory's lock, looks every path up again,
 drops what can no longer stand until nothing more drops (a parent gone, a revoked file, a
-link whose target was dropped, the rest of an incomplete created-once directory), builds the
+link whose target was dropped, a failing checksum's bundle, the rest of an incomplete
+created-once directory), builds the
 tree as a batch does, holds it to the top's quotas and commits it with history, its owners
 unchanged and no stamp. Imported entries' sets record no publisher and no owner, every path
 `legacy`. A cap refusal counts the store again once if a gc ran since; an object the store

@@ -1051,6 +1051,46 @@ fn an_import_and_an_upload_share_the_cap() {
     );
 }
 
+/// A failed checksum withholds the bundle, including the link to the payload.
+/// The incomplete created-once directory then drops out, leaving an external
+/// link without its target.
+#[test]
+fn the_commit_settles_what_stands_on_what_drops() {
+    let fx = fx("chain", |_| {});
+    let s = &fx.src;
+    put(s, "u/x.iso", b"x", 1);
+    put(
+        s,
+        "u/x.iso.sha256sum",
+        format!("{}  x.iso\n", crate::sha256_hex_raw(b"y")).as_bytes(),
+        1,
+    );
+    std::os::unix::fs::symlink("x.iso", s.join("u/cur")).unwrap();
+    put(
+        s,
+        "u/cur.sha256sum",
+        format!("{}  cur\n", crate::sha256_hex_raw(b"x")).as_bytes(),
+        1,
+    );
+    std::os::unix::fs::symlink("u/cur", s.join("alias")).unwrap();
+    put(s, "u/readme", b"r", 1);
+    let ran = go(&fx, &req(&fx, "", "release:delivery/"));
+    assert_eq!(ran.status, Status::Incomplete);
+    for (path, action) in [
+        ("u/x.iso", "withheld"),
+        ("u/x.iso.sha256sum", "withheld"),
+        ("u/cur", "withheld"),
+        ("u/cur.sha256sum", "withheld"),
+        ("alias", "skipped"),
+        ("u/readme", "incomplete-unit"),
+        ("u", "incomplete-unit"),
+    ] {
+        assert_eq!(ran.action(path), Some(action), "{path}: {:?}", ran.lines);
+    }
+    assert_eq!(ran.line("alias").reason.as_deref(), Some("target-missing"));
+    assert!(fx.a.current(&top("delivery")).unwrap().is_none());
+}
+
 /// A directory the plan would create that a job made a link, or a copied subtree, before
 /// the commit: nothing is added at or below it.
 #[test]
