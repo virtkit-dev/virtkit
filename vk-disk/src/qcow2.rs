@@ -79,47 +79,13 @@ impl Qcow2 {
     /// Like [`Qcow2::open`], using an already-open file. `path` identifies the image in
     /// errors, and its parent directory anchors relative backing names.
     pub fn open_file(file: File, path: &Path) -> Result<Qcow2> {
-        let mut h = [0u8; 104];
-        file.read_exact_at(&mut h, 0)
-            .with_context(|| format!("reading qcow2 header of {}", path.display()))?;
-        if be32(&h, 0) != MAGIC {
-            bail!("{}: not a qcow2 image", path.display());
-        }
-        let version = be32(&h, 4);
-        if version != 2 && version != 3 {
-            bail!("{}: unsupported qcow2 version {version}", path.display());
-        }
-        if be32(&h, 32) != 0 {
-            bail!("{}: encrypted qcow2 unsupported", path.display());
-        }
-        if version >= 3 && be64(&h, 72) & INCOMPAT_EXTENDED_L2 != 0 {
-            bail!("{}: extended-L2 qcow2 unsupported", path.display());
-        }
-        let cluster_bits = be32(&h, 20);
-        if !(9..=21).contains(&cluster_bits) {
-            bail!(
-                "{}: implausible cluster_bits {cluster_bits}",
-                path.display()
-            );
-        }
+        let Layer {
+            header: h,
+            cluster_bits,
+            virtual_size,
+            l1,
+        } = read_layer(&file, path)?;
         let cluster_size = 1u64 << cluster_bits;
-        let virtual_size = be64(&h, 24);
-        let l1_size = be32(&h, 36) as usize;
-        let l1_offset = be64(&h, 40);
-
-        // Bound the L1 table against the image's virtual size before allocating: a corrupt
-        // `l1_size` (an untrusted u32, up to ~4e9) must be rejected, not turned into a
-        // multi-GiB allocation (which would also overflow `l1_size * 8` on a 32-bit usize).
-        let l2_span = cluster_size * (cluster_size / 8); // guest bytes one L2 table maps
-        let max_l1 = virtual_size.div_ceil(l2_span).max(1) * 2;
-        if l1_size as u64 > max_l1 {
-            bail!("{}: implausible L1 table size {l1_size}", path.display());
-        }
-        let mut l1_raw = vec![0u8; l1_size * 8];
-        file.read_exact_at(&mut l1_raw, l1_offset)
-            .with_context(|| format!("reading L1 table of {}", path.display()))?;
-        let (l1_entries, _) = l1_raw.as_chunks::<8>();
-        let l1: Vec<u64> = l1_entries.iter().map(|c| be64(c, 0)).collect();
 
         let backing_path = read_backing_name(&file, &h, path)?;
         let backing = match &backing_path {
@@ -451,6 +417,65 @@ pub fn flatten_to_raw(src: &Path, out: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A qcow2 layer's header, geometry and L1 table, read without its backing chain.
+struct Layer {
+    header: [u8; 104],
+    cluster_bits: u32,
+    virtual_size: u64,
+    l1: Vec<u64>,
+}
+
+/// Validate and read the qcow2 header and L1 table. Use `path` in errors.
+fn read_layer(file: &File, path: &Path) -> Result<Layer> {
+    let mut h = [0u8; 104];
+    file.read_exact_at(&mut h, 0)
+        .with_context(|| format!("reading qcow2 header of {}", path.display()))?;
+    if be32(&h, 0) != MAGIC {
+        bail!("{}: not a qcow2 image", path.display());
+    }
+    let version = be32(&h, 4);
+    if version != 2 && version != 3 {
+        bail!("{}: unsupported qcow2 version {version}", path.display());
+    }
+    if be32(&h, 32) != 0 {
+        bail!("{}: encrypted qcow2 unsupported", path.display());
+    }
+    if version >= 3 && be64(&h, 72) & INCOMPAT_EXTENDED_L2 != 0 {
+        bail!("{}: extended-L2 qcow2 unsupported", path.display());
+    }
+    let cluster_bits = be32(&h, 20);
+    if !(9..=21).contains(&cluster_bits) {
+        bail!(
+            "{}: implausible cluster_bits {cluster_bits}",
+            path.display()
+        );
+    }
+    let cluster_size = 1u64 << cluster_bits;
+    let virtual_size = be64(&h, 24);
+    let l1_size = be32(&h, 36) as usize;
+    let l1_offset = be64(&h, 40);
+
+    // Bound the L1 table against the image's virtual size before allocating: a corrupt
+    // `l1_size` (an untrusted u32, up to ~4e9) must be rejected, not turned into a
+    // multi-GiB allocation (which would also overflow `l1_size * 8` on a 32-bit usize).
+    let l2_span = cluster_size * (cluster_size / 8); // guest bytes one L2 table maps
+    let max_l1 = virtual_size.div_ceil(l2_span).max(1) * 2;
+    if l1_size as u64 > max_l1 {
+        bail!("{}: implausible L1 table size {l1_size}", path.display());
+    }
+    let mut l1_raw = vec![0u8; l1_size * 8];
+    file.read_exact_at(&mut l1_raw, l1_offset)
+        .with_context(|| format!("reading L1 table of {}", path.display()))?;
+    let (l1_entries, _) = l1_raw.as_chunks::<8>();
+    let l1: Vec<u64> = l1_entries.iter().map(|c| be64(c, 0)).collect();
+    Ok(Layer {
+        header: h,
+        cluster_bits,
+        virtual_size,
+        l1,
+    })
 }
 
 const OFLAG_COPIED: u64 = 1 << 63;
