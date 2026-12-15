@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! USB host device passthrough (local patch, see VENDOR.md): an xHCI host controller
-//! ([`xhci`]) on the PCI bus ([`xhci_pci`]) whose root ports carry [`UsbDevice`]s.
+//! ([`xhci`]) on the PCI bus ([`xhci_pci`]) whose root ports carry [`UsbDevice`]s, and the
+//! device that relays transfers to a host device through Linux usbfs ([`usbfs`]).
 //!
 //! Control, bulk and interrupt transfers are relayed. Isochronous endpoints can be
 //! configured but every transfer on them fails; streams and hubs behind a root port are
@@ -10,6 +11,8 @@
 
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+pub mod usbfs;
 pub mod xhci;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod xhci_pci;
@@ -100,7 +103,7 @@ pub type EventSink = Arc<dyn Fn(DeviceEvent) + Send + Sync>;
 pub trait UsbDevice: Send {
     fn speed(&self) -> Speed;
     /// Called once, before any other request.
-    fn start(&mut self, sink: EventSink);
+    fn start(&mut self, sink: EventSink) -> std::io::Result<()>;
     /// Every transfer submitted gets one [`Completion`], unless the device detaches first.
     /// Transfers of one endpoint complete in the order submitted.
     fn submit(&mut self, transfer: Transfer);

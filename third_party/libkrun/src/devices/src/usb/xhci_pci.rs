@@ -166,13 +166,15 @@ impl XhciPci {
             .free_port(device.speed())
             .ok_or("every root port of that speed is taken")?;
         let weak: Weak<Mutex<Self>> = Arc::downgrade(this);
-        device.start(Arc::new(move |event| {
-            let gone = match weak.upgrade() {
-                Some(function) => function.lock().unwrap().xhci.device_event(port, event),
-                None => None,
-            };
-            drop(gone);
-        }));
+        device
+            .start(Arc::new(move |event| {
+                let gone = match weak.upgrade() {
+                    Some(function) => function.lock().unwrap().xhci.device_event(port, event),
+                    None => None,
+                };
+                drop(gone);
+            }))
+            .map_err(|e| format!("starting the USB device: {e}"))?;
         function.xhci.attach(device);
         Ok(())
     }

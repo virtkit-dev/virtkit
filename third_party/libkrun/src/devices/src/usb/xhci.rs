@@ -2046,7 +2046,9 @@ mod tests {
             self.0
         }
 
-        fn start(&mut self, _sink: EventSink) {}
+        fn start(&mut self, _sink: EventSink) -> std::io::Result<()> {
+            Ok(())
+        }
 
         fn submit(&mut self, transfer: Transfer) {
             self.1.lock().unwrap().submitted.push(transfer);
