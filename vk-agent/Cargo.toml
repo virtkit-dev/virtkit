@@ -13,7 +13,6 @@ vk-fs = { path = "../vk-fs" }
 anyhow.workspace = true
 # `vk-agent artifact`: plain HTTP/1.1 to the guest's registry proxy, FastCDC chunks, sha256.
 bytes.workspace = true
-fastcdc.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true

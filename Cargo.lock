@@ -3942,7 +3942,6 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
- "fastcdc",
  "fuser",
  "http-body-util",
  "hyper",
@@ -4010,6 +4009,7 @@ version = "0.135.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "fastcdc",
  "futures",
  "libc",
  "listenfd",
@@ -4018,6 +4018,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-util",

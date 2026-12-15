@@ -25,9 +25,7 @@ pub mod http;
 use http::{Answer, Client, Retry};
 
 /// FastCDC's sizes, as the registry's other chunked content uses them.
-pub const CDC_MIN: usize = 1 << 20;
-pub const CDC_AVG: usize = 4 << 20;
-pub const CDC_MAX: usize = 16 << 20;
+pub use vk_core::cdc::{AVG as CDC_AVG, MAX as CDC_MAX, MIN as CDC_MIN};
 
 /// The variable naming the job's space: set only where the node routes `/artifacts/` for it.
 pub const SPACE_VAR: &str = "VK_ARTIFACTS";
@@ -241,17 +239,17 @@ pub struct Chunk {
     pub digest: String,
 }
 
-/// `reader`'s chunks, as FastCDC cuts them with the registry's sizes.
+/// Chunk `reader` with the shared FastCDC parameters ([`vk_core::cdc`]).
 pub fn chunks(reader: impl Read) -> Result<Vec<Chunk>> {
     let mut out = Vec::new();
-    for c in fastcdc::v2020::StreamCDC::new(reader, CDC_MIN, CDC_AVG, CDC_MAX) {
-        let c = c.context("reading the file")?;
+    vk_core::cdc::cut(reader, |c| {
         out.push(Chunk {
             offset: c.offset,
-            len: c.length,
-            digest: format!("sha256:{}", hex(&Sha256::digest(&c.data))),
+            len: c.data.len(),
+            digest: c.digest,
         });
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 

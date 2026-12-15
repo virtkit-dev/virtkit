@@ -91,6 +91,14 @@ pub(crate) fn mtime(meta: &std::fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Build the objects that accompany the chunks, in order. The shared empty config
+/// comes first, followed by any parts and finally the file object.
+pub(crate) fn file_objects(chunks: &[Chunk], info: &FileInfo) -> Result<Vec<objects::Object>> {
+    let mut file = vec![objects::empty_config()];
+    file.extend(objects::file(chunks, info)?);
+    Ok(file)
+}
+
 /// A completed file: its object's digest, size and sha256.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completed {
@@ -371,9 +379,7 @@ impl Artifacts {
             size: chunks.iter().map(|c| c.size).sum(),
             sha256: crate::hex_of(&hash.finalize()),
         };
-        let mut file = vec![objects::empty_config()];
-        file.extend(objects::file(&chunks, &info)?);
-        Ok(Ok((file, info)))
+        Ok(Ok((file_objects(&chunks, &info)?, info)))
     }
 
     /// Store `file`, of `info` from `digests`, durably, and record it in `completed`: when

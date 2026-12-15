@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
+fastcdc.workspace = true
 futures.workspace = true
 libc.workspace = true
 # The private-bind primitive. vk-registry's admin socket still has its own copy.
@@ -18,6 +19,7 @@ rmp-serde.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = [
     "net",
     "process",
