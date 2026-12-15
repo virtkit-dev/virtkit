@@ -1614,7 +1614,7 @@ async fn writer_task<S: Sink<Message, Error = std::io::Error> + Unpin + Send + '
         }
 
         if let Err(e) = sink.send(msg).await {
-            error!("command [{req_id}] error in network writer: {e}");
+            log_client_gone(req_id, &e);
             break;
         }
     }
@@ -1622,6 +1622,18 @@ async fn writer_task<S: Sink<Message, Error = std::io::Error> + Unpin + Send + '
         "command [{req_id}] network writer done (stdout:{written_stdout}, stderr:{written_stderr})"
     );
     sink
+}
+
+/// Client disconnects are expected. For example, a player may close the connection
+/// when seeking in a published stream.
+fn log_client_gone(req_id: usize, e: &std::io::Error) {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+    match e.kind() {
+        BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected => {
+            debug!("command [{req_id}] client disconnected: {e}")
+        }
+        _ => error!("command [{req_id}] error in network writer: {e}"),
+    }
 }
 
 #[cfg(test)]
