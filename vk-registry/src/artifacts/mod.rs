@@ -22,6 +22,9 @@ pub mod exports;
 pub mod files;
 mod handles;
 pub mod handoffs;
+// Reached by its tests only, until the registry serves imports.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) mod import;
 pub mod maintenance;
 pub mod objects;
 pub mod policy;

@@ -240,4 +240,49 @@ impl Artifacts {
         }
         Ok(Ok(released))
     }
+
+    /// Estimate which quota [`Artifacts::publication_change`] would reject before building
+    /// an additive change. `grow` gives the increase below each quota path, with an empty
+    /// path for the top itself.
+    pub(super) fn publication_growth(
+        &self,
+        policy: &PublishRoot,
+        top: &str,
+        record: Option<&Record>,
+        grow: &dyn Fn(&[String]) -> Usage,
+        now: u64,
+    ) -> Result<Option<String>> {
+        let (quota, subs) = policy.quotas(top);
+        if quota.is_none() && subs.is_empty() {
+            return Ok(None);
+        }
+        let held = match record {
+            Some(r) => objects::history_held_exact(
+                &r.history,
+                |s| objects::parse_history(&self.object(s)?),
+                now,
+            )?,
+            None => Released::new(),
+        };
+        let of = |path: &str| held.get(path).copied().unwrap_or_default();
+        let before = plus(record.map_or(Usage::default(), |r| r.totals.into()), of(""));
+        if let Some(over) = quota.passed(before, plus(before, grow(&[]))) {
+            return Ok(Some(exceeded(&format!("{}:{top}", policy.name), &over)));
+        }
+        for (names, quota) in &subs {
+            let path = names.join("/");
+            let at = match record {
+                Some(r) => self
+                    .entry_at(&r.current, names)?
+                    .map_or(Usage::default(), |e| e.totals().into()),
+                None => Usage::default(),
+            };
+            let before = plus(at, of(&path));
+            if let Some(over) = quota.passed(before, plus(before, grow(names))) {
+                let scope = format!("{}:{top}/{path}", policy.name);
+                return Ok(Some(exceeded(&scope, &over)));
+            }
+        }
+        Ok(None)
+    }
 }

@@ -1711,6 +1711,52 @@ History recorded before these counts, or before a subquota was configured, count
 until it leaves the 24-hour window: for at most a day after an upgrade or a new subquota, a
 directory's retained history is understated.
 
+### Import
+
+An import adds a directory of the registry's host to a publication directory, for content
+published before CI published natively. It is strictly additive: it adds entries at absent
+paths and nothing else. Every entry in the tree before a run is in the tree after it with the
+same name, kind, mode, mtime, set, owner, order and origin, and a file or link keeps its
+object. Ancestor directories get new tree objects and totals. Conflicts leave existing
+entries intact. To correct an import, use a maintenance key to remove the added entries,
+then rerun the import.
+
+The registry opens the anchor directory once at startup. Each `openat2` uses the full
+relative path beneath that anchor without following symlinks or magic links or crossing
+mounts. Imports accept only regular files, directories and links. By default, everyone
+must be able to read each file and to read and search every directory from the anchor
+down. The scan skips invalid names, paths beyond the tree's depth limit, the registry's
+stores, configuration and accounts directories, and files younger than the minimum age.
+A single pass uses the same chunker as `vk-agent artifact put`, so identical bytes yield
+identical chunks and file objects. The import skips files whose identity, size or times
+change between the scan and the end of the read.
+
+The import checks every path prefix from the top's root without following links. It adds
+missing entries and descends into existing directories. Files count as present if their
+sizes match (`compare` also checks SHA-256), links if their targets match. Other entries
+conflict, as do paths below files or links and paths at or below copied subtrees or
+existing created-once paths, including the top itself.
+
+Links must be valid, relative and stay inside the top when a reader follows them in the
+resulting tree. A missing target skipped by the import also excludes the link. A target
+absent from both trees leaves a dangling link. The import adds new created-once directories
+in full or skips them entirely. It refuses destinations below a missing created-once
+directory.
+
+A run whose adds, at the sizes the scan found, would pass a quota of the top fails before it
+stores anything, a plan with it.
+
+Files are stored before any directory lock. Each chunk and file object is written by one
+guarded write: reserved against the cap, refused once the registry hands over or a hub makes
+it read-only, under the store lock shared, and recorded in the run's lease files, which every
+gc reads. The commit attempt then takes the directory's lock, looks every path up again,
+drops what can no longer stand until nothing more drops (a parent gone, a revoked file, a
+link whose target was dropped, the rest of an incomplete created-once directory), builds the
+tree as a batch does, holds it to the top's quotas and commits it with history, its owners
+unchanged and no stamp. Imported entries' sets record no publisher and no owner, every path
+`legacy`. A cap refusal counts the store again once if a gc ran since; an object the store
+lost since it was written is stored again once. A run that adds nothing commits nothing.
+
 ### Distribution
 
 `[dist]` gives apt, wget, browsers and mirroring scripts read-only access to publication

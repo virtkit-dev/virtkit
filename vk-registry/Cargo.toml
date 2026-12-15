@@ -44,6 +44,8 @@ vk-fs = { path = "../vk-fs" }
 zstd-codec.workspace = true
 zstd-codec-cpu.workspace = true
 vk-hub-proto = { path = "../vk-hub-proto" }
+# The chunking `vk-agent artifact put` uses, for imported files.
+vk-core = { path = "../vk-core" }
 vk-peer = { path = "../vk-peer" }
 tokio-tungstenite.workspace = true
 # the OIDC relying party, shared with vk-hub

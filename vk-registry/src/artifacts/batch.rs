@@ -1174,7 +1174,7 @@ impl Artifacts {
     }
 
     /// The pipeline owning what the set `set` added; `None` for imported content.
-    fn set_owner(&self, set: &ObjectRef) -> Result<Option<DirOwner>> {
+    pub(super) fn set_owner(&self, set: &ObjectRef) -> Result<Option<DirOwner>> {
         let config = objects::parse_set(&self.object(set)?)?;
         let config = ObjectRef {
             media_type: objects::SET_CONFIG.to_string(),
@@ -2959,7 +2959,7 @@ pub(crate) mod tests {
     }
 
     /// The provenance of the set `dir`'s entry at `path` names.
-    fn provenance_at(a: &Artifacts, dir: &Directory, path: &str) -> (Provenance, Entry) {
+    pub(crate) fn provenance_at(a: &Artifacts, dir: &Directory, path: &str) -> (Provenance, Entry) {
         let (_, r) = a.current(dir).unwrap().unwrap();
         let (names, last) = {
             let mut n: Vec<&str> = path.split('/').collect();

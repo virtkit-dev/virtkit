@@ -4387,6 +4387,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "toml",
+ "vk-core",
  "vk-fs",
  "vk-hub-proto",
  "vk-oidc",
