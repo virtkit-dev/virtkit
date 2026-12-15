@@ -449,6 +449,32 @@ packets and on the following control packets, which also retained other fields.
 
 Linux updates peer credit from each packet, so a stale `fwd_cnt` could skew the guest's credit.
 
+`src/devices/src/virtio/vsock/{unix_proxy/{mod.rs,unix.rs,windows.rs},mod.rs,muxer.rs,
+muxer_thread.rs}` — use nonblocking sends to host Unix sockets on Unix hosts. Upstream's
+blocking `send` let one slow reader, such as a paused `vk publish` client, stall the device
+thread and every vsock connection in the VM. On Windows, `do_shutdown` now returns the
+required update, but `send` still blocks.
+
+Queue unsent guest data per connection and retry when the socket becomes writable. Credit
+only bytes the socket accepts. The advertised window (`CONN_TX_BUF_SIZE`) drops from 8 MiB
+to 1 MiB for all connections, including TSI, and bounds the queue. Reset the connection if
+the unsent data would exceed that limit, a packet exceeds its buffer or the host peer is
+gone. The queue limit relies on the accurate credit updates described above.
+
+Send a credit update after each quarter window. Upstream waited for half the guest's buffer,
+which deadlocked guests with buffers larger than twice the window. TSI stream proxies
+(`tsi_stream/{unix.rs,windows.rs}`) and the Windows Unix proxy still use that threshold,
+so guest buffers over 2 MiB can stall them. Virtkit uses none of these proxies.
+
+Drain the queue before completing a guest send shutdown or resetting on host EOF. Full
+guest shutdown starts the reaper's 5 s timeout. Stop polling for input when the guest stops
+reading because a socket shut for reading reports readable and returns EOF.
+
+Both the muxer thread and the device thread (via `locked_update`) update polling before
+unlocking the proxy so a stale change cannot overwrite a newer one. Apply the rest of the
+update after unlocking the proxy map because it may remove the proxy. Ignore events the
+proxy no longer polls for and guest shutdowns after reset. See `unix_proxy::unix::tests`.
+
 ### Guest PMU (forward-ported from the 1.19 tree)
 
 `src/cpuid/src/transformer/{mod.rs,intel.rs}` + `src/libkrun/src/vmm/{resources.rs,

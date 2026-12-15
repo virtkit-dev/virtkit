@@ -253,6 +253,24 @@ impl VsockMuxer {
         }
     }
 
+    /// Run `f` on proxy `id`, applying the polling it asks for before the proxy is unlocked:
+    /// the muxer thread repolls proxies too, and a change applied once the lock is gone could
+    /// undo a later one. The rest of the update is for [`Self::process_proxy_update`], once the
+    /// proxy map is unlocked, as it may remove the proxy (local patch).
+    fn locked_update(
+        &self,
+        id: u64,
+        f: impl FnOnce(&mut dyn Proxy) -> ProxyUpdate,
+    ) -> Option<ProxyUpdate> {
+        let map = self.proxy_map.read().unwrap();
+        let mut proxy = map.get(&id)?.lock().unwrap();
+        let mut update = f(proxy.as_mut());
+        if let Some((id, fd, evset)) = update.polling.take() {
+            self.update_polling(id, fd, evset);
+        }
+        Some(update)
+    }
+
     fn process_proxy_update(&self, id: u64, update: ProxyUpdate) {
         if let Some(polling) = update.polling {
             self.update_polling(polling.0, polling.1, polling.2);
@@ -630,12 +648,7 @@ impl VsockMuxer {
     fn process_op_response(&self, pkt: &VsockPacket) {
         debug!("OP_RESPONSE");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = self
-            .proxy_map
-            .read()
-            .unwrap()
-            .get(&id)
-            .map(|proxy| proxy.lock().unwrap().process_op_response(pkt));
+        let update = self.locked_update(id, |proxy| proxy.process_op_response(pkt));
         update
             .as_ref()
             .and_then(|u| u.push_accept)
@@ -655,12 +668,7 @@ impl VsockMuxer {
     fn process_op_shutdown(&self, pkt: &VsockPacket) {
         debug!("OP_SHUTDOWN");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = self
-            .proxy_map
-            .read()
-            .unwrap()
-            .get(&id)
-            .map(|proxy| proxy.lock().unwrap().shutdown(pkt));
+        let update = self.locked_update(id, |proxy| proxy.shutdown(pkt));
         if let Some(update) = update {
             self.process_proxy_update(id, update);
         }
@@ -669,12 +677,7 @@ impl VsockMuxer {
     fn process_op_credit_update(&self, pkt: &VsockPacket) {
         debug!("OP_CREDIT_UPDATE");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = self
-            .proxy_map
-            .read()
-            .unwrap()
-            .get(&id)
-            .map(|proxy| proxy.lock().unwrap().update_peer_credit(pkt));
+        let update = self.locked_update(id, |proxy| proxy.update_peer_credit(pkt));
         if let Some(update) = update {
             self.process_proxy_update(id, update);
         }
@@ -683,14 +686,14 @@ impl VsockMuxer {
     fn process_stream_rw(&self, pkt: &VsockPacket) {
         debug!("OP_RW");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        if let Some(proxy_lock) = self.proxy_map.read().unwrap().get(&id) {
+        if let Some(update) = self.locked_update(id, |proxy| {
             debug!(
                 "allowing OP_RW: src={} dst={}",
                 pkt.src_port(),
                 pkt.dst_port()
             );
-            let mut proxy = proxy_lock.lock().unwrap();
-            let update = proxy.sendmsg(pkt);
+            proxy.sendmsg(pkt)
+        }) {
             self.process_proxy_update(id, update);
         } else {
             debug!("invalid OP_RW for {}, sending reset", pkt.src_port());
@@ -721,21 +724,20 @@ impl VsockMuxer {
     fn process_stream_rst(&self, pkt: &VsockPacket) {
         debug!("OP_RST");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = if let Some(proxy_lock) = self.proxy_map.read().unwrap().get(&id) {
+        let update = self.locked_update(id, |proxy| {
             debug!(
                 "allowing OP_RST: id={} src={} dst={}",
                 id,
                 pkt.src_port(),
                 pkt.dst_port()
             );
-            Some(proxy_lock.lock().unwrap().release())
-        } else {
-            debug!("invalid OP_RST for {}", pkt.src_port());
-            None
-        };
+            proxy.release()
+        });
 
         if let Some(update) = update {
             self.process_proxy_update(id, update);
+        } else {
+            debug!("invalid OP_RST for {}", pkt.src_port());
         }
     }
 

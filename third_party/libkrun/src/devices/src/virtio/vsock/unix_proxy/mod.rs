@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::Wrapping;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,17 @@ pub struct UnixProxy {
     pub(crate) last_tx_cnt_sent: Wrapping<u32>,
     pub(crate) push_cnt: Wrapping<u32>,
     pub(crate) rx_cnt: Wrapping<u32>,
+    /// Guest data the host socket did not take yet, sent once it polls writable. `tx_cnt`,
+    /// the credit given back to the guest, counts only what the socket took, so this holds
+    /// at most `CONN_TX_BUF_SIZE` (local patch).
+    pub(crate) tx_queue: VecDeque<u8>,
+    /// The events the muxer polls the socket for (local patch).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) polled: EventSet,
+    /// The host peer closed its write side with guest data still queued for it: the
+    /// connection resets once that is sent (local patch).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) host_eof: bool,
 }
 
 impl UnixProxy {
@@ -79,6 +90,9 @@ impl UnixProxy {
             last_tx_cnt_sent: Wrapping(0),
             push_cnt: Wrapping(0),
             rx_cnt: Wrapping(0),
+            tx_queue: VecDeque::new(),
+            polled: EventSet::empty(),
+            host_eof: false,
         })
     }
 
@@ -113,6 +127,9 @@ impl UnixProxy {
             peer_fwd_cnt: Wrapping(0),
             push_cnt: Wrapping(0),
             path: Default::default(),
+            tx_queue: VecDeque::new(),
+            polled: EventSet::empty(),
+            host_eof: false,
         }
     }
 
@@ -264,19 +281,27 @@ impl Proxy for UnixProxy {
         const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
 
         let shutdown = pkt.flags() & SHUTDOWN_MASK;
-        if shutdown == 0 || self.peer_shutdown == SHUTDOWN_MASK {
+        // A connection already reset, by the host peer or the guest, has nothing to shut down
+        // (local patch).
+        if shutdown == 0
+            || self.peer_shutdown == SHUTDOWN_MASK
+            || self.status == ProxyStatus::Closed
+        {
             return ProxyUpdate::default();
         }
 
         self.peer_shutdown |= shutdown;
-        sys::do_shutdown(self, pkt);
+        let mut update = sys::do_shutdown(self, pkt);
 
-        if self.peer_shutdown != SHUTDOWN_MASK {
-            return ProxyUpdate::default();
+        // With guest data still queued for the socket, the reset waits for it to be sent.
+        if self.peer_shutdown != SHUTDOWN_MASK || !self.tx_queue.is_empty() {
+            return update;
         }
 
         self.push_reset();
-        let mut update = self.release();
+        let released = self.release();
+        update.polling = released.polling.or(update.polling);
+        update.remove_proxy = released.remove_proxy;
         self.status = ProxyStatus::Closed;
         update.signal_queue = true;
         update

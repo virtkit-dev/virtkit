@@ -81,7 +81,10 @@ mod defs {
 
     // Kernel side doesn't play nice with us supporting so many bytes
     //pub const CONN_TX_BUF_SIZE: usize = i32::MAX as usize;
-    pub const CONN_TX_BUF_SIZE: usize = 8 * 1024 * 1024;
+    /// The receive window the host advertises to the guest on every connection, a TSI stream
+    /// or dgram proxy's (TSI is unused by virtkit) as well as a unix proxy's. It bounds what a
+    /// unix proxy queues when its host peer reads slowly (8 MiB upstream; local patch).
+    pub const CONN_TX_BUF_SIZE: usize = 1024 * 1024;
     pub const SOCK_STREAM: u16 = 1;
     pub const SOCK_DGRAM: u16 = 2;
 

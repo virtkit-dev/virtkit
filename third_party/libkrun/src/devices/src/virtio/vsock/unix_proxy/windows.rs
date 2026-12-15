@@ -264,7 +264,7 @@ pub(crate) fn process_op_response(proxy: &mut super::UnixProxy, pkt: &VsockPacke
     }
 }
 
-pub(crate) fn do_shutdown(proxy: &mut super::UnixProxy, pkt: &VsockPacket) {
+pub(crate) fn do_shutdown(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
     let recv_off = pkt.flags() & super::uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
     let send_off = pkt.flags() & super::uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
 
@@ -277,6 +277,7 @@ pub(crate) fn do_shutdown(proxy: &mut super::UnixProxy, pkt: &VsockPacket) {
     };
 
     let _ret = unsafe { shutdown(proxy.fd.as_raw_socket() as SOCKET, how) };
+    ProxyUpdate::default()
 }
 
 pub(crate) fn release(proxy: &mut super::UnixProxy) -> ProxyUpdate {

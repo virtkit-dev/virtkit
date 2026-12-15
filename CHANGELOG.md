@@ -9,6 +9,9 @@ All notable changes to virtkit will be documented in this file.
 - **Published ports now release sockets when clients disconnect first.** Previously,
   those sockets stayed open until the VM stopped, so long-running VMs could hit
   the open-file limit.
+- **A client that stops reading from a published port no longer stalls other
+  connections.** Pausing a video player could stall every published port, `vk exec`
+  and the publisher's liveness check for as long as it stayed paused.
 
 ## [0.133.3] - 2026-12-15
 
