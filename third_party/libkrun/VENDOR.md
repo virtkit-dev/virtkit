@@ -438,6 +438,17 @@ and resumed polling their sockets for input.
 on host EOF. Upstream reset the guest connection and stopped polling the socket. Without
 a hang-up event, the proxy and socket could stay open until the VM stopped.
 
+`src/devices/src/virtio/vsock/{muxer_rxq.rs,timesync.rs,unix_proxy/mod.rs,tsi_stream/mod.rs,
+tsi_dgram/{unix.rs,windows.rs}}` — initialize every header field when writing a packet to a
+guest RX buffer. These buffers can retain stale values. Upstream left `flags` unset on data
+packets and on the following control packets, which also retained other fields.
+
+- `OP_REQUEST` and `OP_RESPONSE` retained `fwd_cnt`.
+- Credit packets retained `len`.
+- TSI responses and time-sync packets retained `buf_alloc` and `fwd_cnt`.
+
+Linux updates peer credit from each packet, so a stale `fwd_cnt` could skew the guest's credit.
+
 ### Guest PMU (forward-ported from the 1.19 tree)
 
 `src/cpuid/src/transformer/{mod.rs,intel.rs}` + `src/libkrun/src/vmm/{resources.rs,

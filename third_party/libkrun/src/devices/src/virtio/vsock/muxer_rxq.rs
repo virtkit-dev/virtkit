@@ -90,6 +90,8 @@ impl MuxerRxQ {
     }
 }
 
+/// Write `rx` into `pkt`, a guest RX buffer that still holds whatever the guest left there:
+/// every header field is set (local patch).
 pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
     match rx {
         MuxerRx::Reset {
@@ -117,7 +119,10 @@ pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
                 .set_dst_cid(cid)
                 .set_src_port(local_port)
                 .set_dst_port(peer_port)
-                .set_type(uapi::VSOCK_TYPE_DGRAM);
+                .set_type(uapi::VSOCK_TYPE_DGRAM)
+                .set_flags(0)
+                .set_buf_alloc(0)
+                .set_fwd_cnt(0);
 
             pkt.write_connect_rsp(TsiConnectRsp { result });
             pkt.set_len(pkt.buf().unwrap().len() as u32);
@@ -132,7 +137,9 @@ pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
                 .set_src_port(local_port)
                 .set_dst_port(peer_port)
                 .set_type(uapi::VSOCK_TYPE_STREAM)
-                .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32);
+                .set_flags(0)
+                .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32)
+                .set_fwd_cnt(0);
 
             pkt.set_len(0);
         }
@@ -146,7 +153,9 @@ pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
                 .set_src_port(local_port)
                 .set_dst_port(peer_port)
                 .set_type(uapi::VSOCK_TYPE_STREAM)
-                .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32);
+                .set_flags(0)
+                .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32)
+                .set_fwd_cnt(0);
 
             pkt.set_len(0);
         }
@@ -160,7 +169,10 @@ pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
                 .set_dst_cid(cid)
                 .set_src_port(local_port)
                 .set_dst_port(peer_port)
-                .set_type(uapi::VSOCK_TYPE_DGRAM);
+                .set_type(uapi::VSOCK_TYPE_DGRAM)
+                .set_flags(0)
+                .set_buf_alloc(0)
+                .set_fwd_cnt(0);
 
             pkt.write_getname_rsp(data);
             pkt.set_len(pkt.buf().unwrap().len() as u32);
@@ -175,7 +187,9 @@ pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
                 .set_dst_cid(cid)
                 .set_src_port(local_port)
                 .set_dst_port(peer_port)
+                .set_len(0)
                 .set_type(uapi::VSOCK_TYPE_STREAM)
+                .set_flags(0)
                 .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32)
                 .set_fwd_cnt(fwd_cnt);
         }
@@ -189,7 +203,9 @@ pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
                 .set_dst_cid(cid)
                 .set_src_port(local_port)
                 .set_dst_port(peer_port)
+                .set_len(0)
                 .set_type(uapi::VSOCK_TYPE_STREAM)
+                .set_flags(0)
                 .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32)
                 .set_fwd_cnt(fwd_cnt);
         }
@@ -203,7 +219,10 @@ pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
                 .set_dst_cid(cid)
                 .set_src_port(local_port)
                 .set_dst_port(peer_port)
-                .set_type(uapi::VSOCK_TYPE_DGRAM);
+                .set_type(uapi::VSOCK_TYPE_DGRAM)
+                .set_flags(0)
+                .set_buf_alloc(0)
+                .set_fwd_cnt(0);
 
             pkt.write_listen_rsp(TsiListenRsp { result });
             pkt.set_len(pkt.buf().unwrap().len() as u32);
@@ -218,7 +237,10 @@ pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
                 .set_dst_cid(cid)
                 .set_src_port(local_port)
                 .set_dst_port(peer_port)
-                .set_type(uapi::VSOCK_TYPE_DGRAM);
+                .set_type(uapi::VSOCK_TYPE_DGRAM)
+                .set_flags(0)
+                .set_buf_alloc(0)
+                .set_fwd_cnt(0);
 
             pkt.write_accept_rsp(TsiAcceptRsp { result });
             pkt.set_len(pkt.buf().unwrap().len() as u32);

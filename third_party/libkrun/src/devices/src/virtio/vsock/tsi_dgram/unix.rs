@@ -102,6 +102,7 @@ pub(crate) fn init_pkt(proxy: &super::TsiDgramProxy, pkt: &mut VsockPacket) {
         .set_dst_port(proxy.peer_port)
         .set_src_port(0)
         .set_type(uapi::VSOCK_TYPE_DGRAM)
+        .set_flags(0)
         .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32)
         .set_fwd_cnt(proxy.tx_cnt.0);
 }

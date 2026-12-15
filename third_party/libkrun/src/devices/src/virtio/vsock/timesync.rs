@@ -45,7 +45,10 @@ impl TimesyncThread {
                 .set_dst_cid(self.cid)
                 .set_src_port(TSYNC_PORT)
                 .set_dst_port(TSYNC_PORT)
-                .set_type(uapi::VSOCK_TYPE_DGRAM);
+                .set_type(uapi::VSOCK_TYPE_DGRAM)
+                .set_flags(0)
+                .set_buf_alloc(0)
+                .set_fwd_cnt(0);
 
             pkt.write_time_sync(time);
             pkt.set_len(pkt.buf().unwrap().len() as u32);
