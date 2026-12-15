@@ -7,14 +7,16 @@
 //! and command lines.
 //!
 //! [`child_test`] reruns one test in a process of its own, and [`child_marker`] keeps the
-//! branch such a child takes from running anywhere else. [`Homes`] gives a test XDG homes of
-//! its own.
+//! child branch from running elsewhere. [`rerun_alone`] isolates a test from concurrent
+//! forks by other tests. [`Homes`] gives a test its own XDG homes.
 
 mod homes;
 mod marker;
 
 pub use homes::Homes;
-pub use marker::{child_marker, child_test, env_guard, in_child, mark_child, ran_alone, runs_only};
+pub use marker::{
+    child_marker, child_test, env_guard, in_child, mark_child, ran_alone, rerun_alone, runs_only,
+};
 
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};

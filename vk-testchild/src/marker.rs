@@ -78,6 +78,25 @@ pub fn in_child(name: &str, var: &str, dir: &Path) {
     ran_alone(name, &output);
 }
 
+/// Rerun `name` in its own process. Returns `false` in the child so it runs the test
+/// body. In the parent, returns `true` after the test passes or panics on failure.
+///
+/// Use this when closing a descriptor must release a lock immediately. A flock belongs
+/// to the open file description. Between fork and exec, a sibling test's child can
+/// keep the lock alive through its inherited descriptor.
+pub fn rerun_alone(name: &str) -> bool {
+    const ALONE: &str = "VK_TEST_ALONE";
+    if child_marker(ALONE).is_some() {
+        return false;
+    }
+    let output = {
+        let _guard = env_guard();
+        child_test(name).env(ALONE, "1").output().unwrap()
+    };
+    ran_alone(name, &output);
+    true
+}
+
 /// Require a successful run of one test. A filter matching no tests also exits 0.
 pub fn ran_alone(name: &str, output: &std::process::Output) {
     assert!(output.status.success(), "{output:?}");
