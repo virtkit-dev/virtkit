@@ -870,7 +870,7 @@ impl Store {
 
     /// Return the tag's manifest hex and mtime without refreshing retention. Listings must not
     /// keep tags alive.
-    pub(crate) fn tag_target(&self, name: &str, tag: &str) -> Option<(String, SystemTime)> {
+    pub fn tag_target(&self, name: &str, tag: &str) -> Option<(String, SystemTime)> {
         if !valid_name(name) || !valid_tag(tag) {
             return None;
         }
@@ -1383,7 +1383,7 @@ impl Store {
     /// Best-effort: an invalid name, an absent repo, an unreadable directory and a
     /// non-UTF-8 entry all just yield fewer tags. No caller is on the pull path, so this
     /// never fails one.
-    pub(crate) fn list_tags(&self, name: &str) -> Vec<String> {
+    pub fn list_tags(&self, name: &str) -> Vec<String> {
         if !valid_name(name) {
             return Vec::new();
         }
@@ -1453,7 +1453,7 @@ impl Store {
     /// tags counted once. Lock-free best-effort, and it reads tag files *without* bumping
     /// their mtime — the "last used" record [`Store::gc`] keys tag retention on, which a
     /// listing must not renew (a resolve through [`Store::get_manifest`] would).
-    pub(crate) fn repo_size_report(&self, name: &str, tags: &[String]) -> (Vec<Option<u64>>, u64) {
+    pub fn repo_size_report(&self, name: &str, tags: &[String]) -> (Vec<Option<u64>>, u64) {
         if !valid_name(name) {
             return (vec![None; tags.len()], 0);
         }

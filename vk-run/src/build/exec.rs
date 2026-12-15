@@ -1335,6 +1335,27 @@ pub(super) fn base_cache_key(image: &str) -> String {
     Ns::Base.key(&super::hex(&h.finalize()))
 }
 
+/// Key a `FROM` image by its reference and resolved manifest digest, or by the reference
+/// alone if resolution fails.
+fn base_image_key(image: &str, digest: Option<&str>) -> String {
+    match digest {
+        Some(d) => base_cache_key(&format!("{image}@{d}")),
+        None => base_cache_key(image),
+    }
+}
+
+/// Compute the build cache key for `name[:tag]@sha256:…` without querying the registry.
+/// Reject unpinned references because their keys depend on tag resolution at build time.
+pub fn pinned_base_key(image: &str) -> Result<String> {
+    let reference: oci_client::Reference = image
+        .parse()
+        .with_context(|| format!("parsing OCI reference {image:?}"))?;
+    let Some(digest) = reference.digest() else {
+        bail!("{image} carries no digest (want IMAGE@sha256:…)");
+    };
+    Ok(base_image_key(image, Some(digest)))
+}
+
 /// The host's logical CPU count (fallback 4) — what [`BuildCpus::Shared`] shares out.
 pub fn host_cpus() -> u32 {
     std::thread::available_parallelism()
@@ -2018,12 +2039,8 @@ impl MicroVm {
         // base region against them, so only the RUN's diff is compressed and uploaded.
         // Digest-keyed so a moved tag is not served a stale base (matching the chain-key seed).
         let digest = self.resolve_base_digest(image);
-        let base_id = match &digest {
-            Some(d) => format!("{image}@{d}"),
-            None => image.to_string(),
-        };
         let fetch = base_fetch_ref(image, digest.as_deref())?;
-        let base_key = base_cache_key(&base_id);
+        let base_key = base_image_key(image, digest.as_deref());
         if let Some(rg) = self.cache.clone()
             && crate::registry::exists(&rg, CACHE_REPO, &base_key)
             && let Some((restored, digest, lazy)) =
@@ -3888,6 +3905,32 @@ mod tests {
             Ns::Base.key(&super::super::hex(&h.finalize()))
         };
         assert_ne!(base_cache_key("alpine:3.20"), unsalted);
+    }
+
+    /// A pinned `FROM` resolves to its own digest, so the build hashes `IMAGE@DIGEST@DIGEST`.
+    /// `vk image-cache` must list and remove that same tag.
+    #[test]
+    fn pinned_base_key_names_the_tag_a_build_caches() {
+        use super::super::CACHE_KEY_VERSION;
+        use sha2::{Digest, Sha256};
+        let digest = "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc";
+        let image = format!("alpine:3.20@{digest}");
+        let key = pinned_base_key(&image).unwrap();
+        assert_eq!(key, base_image_key(&image, Some(digest)));
+        let mut h = Sha256::new();
+        h.update(format!("{CACHE_KEY_VERSION}\nbase\nFROM image {image}@{digest}").as_bytes());
+        let hex = super::super::hex(&h.finalize());
+        assert_eq!(key, format!("base-g{CACHE_KEY_VERSION}-{hex}"));
+        // A real generation-7 store held this tag. After a version bump, the assertion
+        // above still checks the format.
+        if CACHE_KEY_VERSION == 7 {
+            assert_eq!(
+                key,
+                "base-g7-c274352f4ddb54d4b61809b07a32fb516cde274dfced6e319ef2369e0ca2c1a6"
+            );
+        }
+        assert!(pinned_base_key("alpine:3.20").is_err());
+        assert!(pinned_base_key("not a reference").is_err());
     }
 
     // `DryRun` never overrides `check_build_failure`/`report_build_failure`, so it exercises

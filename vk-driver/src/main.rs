@@ -20,6 +20,7 @@ vk_hub_proto::version_mark!("vk");
 mod cleancli;
 mod complete;
 mod devcli;
+mod imagecache;
 mod lifecycle;
 #[cfg(test)]
 use vk_run::testutil;
@@ -453,6 +454,41 @@ enum GitlabCmd {
     Supervise {
         /// the job dir (pid-reuse guard on the cmdline; must match the environment)
         job_dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCacheCmd {
+    /// List the cached base images: tag, bytes on disk, last use (unix seconds)
+    ///
+    /// Reading leaves each tag's last use, which the store's gc keeps it by, as it was.
+    List {
+        /// print JSON
+        ///
+        /// `{"bytes", "images": [{"tag", "current", "bytes", "last_used"}],
+        /// "refs": [{"image", "tag", "cached"}]}`
+        #[arg(long)]
+        json: bool,
+        /// also give the tag each IMAGE@sha256:… is cached under, and whether it is
+        ///
+        /// The tag a build of `FROM IMAGE@sha256:…` caches its base under, with IMAGE
+        /// spelled as that `FROM` writes it: the key is not normalized.
+        images: Vec<String>,
+    },
+    /// Remove cached base images and reclaim the space only they took
+    ///
+    /// Blobs another tag references stay, and so do those used in the last 10 minutes,
+    /// for a later gc (`vk gc`): rerunning this once the tags are gone reclaims nothing.
+    /// Removing an image that is not cached is not an error.
+    Remove {
+        /// print JSON
+        ///
+        /// `{"removed", "absent", "blobs_freed", "bytes_freed", "incomplete"}`
+        #[arg(long)]
+        json: bool,
+        /// IMAGE@sha256:… as a `FROM` spells it, or a `base-…` tag
+        #[arg(required = true)]
+        names: Vec<String>,
     },
 }
 
@@ -967,6 +1003,16 @@ enum Cmd {
     ImageDigest {
         /// image reference, <name>[:tag][@digest]
         reference: String,
+    },
+    /// plumbing: the base images builds keep in the build cache
+    ///
+    /// A build keeps each `FROM` image it materializes as a `base-…` tag in the build
+    /// cache's store, restored by the next build of that image instead of a pull. Only a
+    /// store on this host: not a build cache that is a registry server.
+    #[command(hide = true)]
+    ImageCache {
+        #[command(subcommand)]
+        cmd: ImageCacheCmd,
     },
     /// Keys that sign vk, vk-registry and vk-gitlab releases for a fleet (experimental)
     ///
@@ -5524,6 +5570,9 @@ async fn cli_main(cli: Cli) -> ExitCode {
             Err(e) => fail(&e, 1),
         };
     }
+    if let Cmd::ImageCache { cmd } = &cli.cmd {
+        return image_cache_cmd(&cfg, cmd);
+    }
     if let Cmd::OciPull {
         reference,
         out,
@@ -6437,6 +6486,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         | Cmd::Build { .. }
         | Cmd::OciPull { .. }
         | Cmd::ImageDigest { .. }
+        | Cmd::ImageCache { .. }
         | Cmd::DockerHash { .. }
         | Cmd::Fingerprint { .. }
         | Cmd::List { .. }
@@ -6517,6 +6567,39 @@ fn store_root(cfg: &Config, root: &Option<PathBuf>) -> anyhow::Result<PathBuf> {
                 |d| d.display().to_string()
             )
         ),
+    }
+}
+
+fn image_cache_cmd(cfg: &Config, cmd: &ImageCacheCmd) -> ExitCode {
+    use std::io::Write;
+    let store = match build::cache_store(cfg.build.cache_registry.as_deref()) {
+        Ok(build::CacheStore::Dir(dir)) => vk_registry::Store::open(&dir),
+        Ok(build::CacheStore::Server(repo)) => Err(anyhow::anyhow!(
+            "the build cache is the registry {repo}: its base images are on that host"
+        )),
+        Err(e) => Err(e),
+    };
+    let store = match store {
+        Ok(s) => s,
+        Err(e) => return fail(&e, 1),
+    };
+    let mut out = std::io::stdout().lock();
+    let done = match cmd {
+        ImageCacheCmd::List { json, images } => {
+            imagecache::list(store.as_ref(), images).and_then(|r| match json {
+                true => Ok(writeln!(out, "{r}")?),
+                false => imagecache::print_list(&mut out, &r),
+            })
+        }
+        ImageCacheCmd::Remove { json, names } => imagecache::remove(store.as_ref(), names)
+            .and_then(|r| match json {
+                true => Ok(writeln!(out, "{}", r.json())?),
+                false => r.print(&mut out),
+            }),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e, 1),
     }
 }
 
@@ -7900,6 +7983,25 @@ mod tests {
         let cmd = <Cli as clap::CommandFactory>::command();
         let sub = cmd.find_subcommand("image-digest").unwrap();
         assert!(sub.is_hide_set());
+    }
+
+    #[test]
+    fn image_cache_is_hidden_plumbing_and_remove_needs_a_name() {
+        let cmd = <Cli as clap::CommandFactory>::command();
+        assert!(cmd.find_subcommand("image-cache").unwrap().is_hide_set());
+        assert!(Cli::try_parse_from(["vk", "image-cache", "remove"]).is_err());
+        let cli = Cli::try_parse_from(["vk", "image-cache", "list", "--json", "img"]).unwrap();
+        assert!(matches!(
+            &cli.cmd,
+            Cmd::ImageCache { cmd: ImageCacheCmd::List { json: true, images } }
+                if *images == ["img"]
+        ));
+        let cli = Cli::try_parse_from(["vk", "image-cache", "remove", "a", "b"]).unwrap();
+        assert!(matches!(
+            &cli.cmd,
+            Cmd::ImageCache { cmd: ImageCacheCmd::Remove { json: false, names } }
+                if *names == ["a", "b"]
+        ));
     }
 
     #[test]
