@@ -2760,6 +2760,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Load the sandbox example from `docs/artifact-import.md` with a store and TLS paths.
+    #[test]
+    fn the_sandbox_example_loads() {
+        let doc = include_str!("../../docs/artifact-import.md");
+        let example = doc
+            .split("```toml\n")
+            .find_map(|b| b.strip_prefix("# registry\n"))
+            .and_then(|b| b.split("```").next())
+            .expect("the registry's sandbox example");
+        let dir = crate::testtmp::root().join("config-sandbox-example");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("registry.toml");
+        let tls = format!(
+            "root = {:?}\ntls_cert = {:?}\ntls_key = {:?}\n",
+            dir.join("store"),
+            dir.join("cert.pem"),
+            dir.join("key.pem")
+        );
+        std::fs::write(&p, tls + example).unwrap();
+        let cfg = ServerConfig::load(&p, None, None).unwrap();
+        let a = cfg.artifacts.as_ref().unwrap();
+        assert_eq!(a.publish[0].name, "sandbox");
+        assert!(a.dist.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `[[dist.alias]]` names a free first segment and a configured root or top; it enters
     /// the hash only when set.
     #[test]

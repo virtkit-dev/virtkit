@@ -771,6 +771,13 @@ though within them it can claim protection.
   `[artifacts] registry` and restart the hub. Remove `[artifacts]` before downgrading
   the hub because earlier releases reject the table.
 
+  Upgrade the registry first and the hub last. Even without `[[subject]]` grants,
+  the hub includes valid job identities (`ci`) in tokens for registries advertising
+  `job_claims`. Older registries reject these tokens. A job gets a pipeline space
+  when its node reaches the artifact registry and its token carries `ci`. The
+  registry's `[artifacts] quota` and `cap` apply. See the
+  [upgrade order, sandbox and migration guide](artifact-import.md#moving-a-file-servers-tree-to-publication-roots).
+
   The node must announce `job_tokens`, `dir_grants` and `artifact_space` in its current
   session. The artifact registry must announce `job_claims` and `artifacts` in its current
   session and have applied a signing key.

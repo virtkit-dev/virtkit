@@ -833,6 +833,21 @@ mod tests {
         HubConfig::from_file(toml::from_str(text)?)
     }
 
+    /// The hub's sandbox example of `docs/artifact-import.md` parses, its IDs filled in.
+    #[test]
+    fn the_sandbox_example_parses() {
+        let doc = include_str!("../../docs/artifact-import.md");
+        let example = doc
+            .split("```toml\n")
+            .find_map(|b| b.strip_prefix("# hub\n"))
+            .and_then(|b| b.split("```").next())
+            .expect("the hub's sandbox example");
+        let example = example
+            .replace("<registry ID>", "fedcba9876543210fedcba9876543210")
+            .replace("<enrollment ID>", "0123456789abcdef0123456789abcdef");
+        parse(&example).unwrap();
+    }
+
     /// `[update]` defaults off. Configured keys require a signature by default; invalid keys
     /// and required signatures without keys are refused.
     #[test]

@@ -194,3 +194,140 @@ unit to remove is the whole directory: removing one file leaves a frozen directo
 completes. A created-once top, its record, and a created-once directory once the top changed
 after its import or without its report, cannot be corrected, only revoked: import into them
 only from a verified copy, check such an import right after it ran, and keep the reports.
+
+## Moving a file server's tree to publication roots
+
+Keep the old server as the reference until readers switch. Have CI publish to both
+servers and import only the history readers still need. Moving the old host names
+to the distribution listener does not require a complete import.
+
+### 1. Upgrade, then try it on a sandbox
+
+Stage the release on the hub. Upgrade the artifact registry with `vk-hub registries
+update`, then a canary node, the remaining nodes, the relays and finally the hub.
+Wait for queued jobs to finish before relying on `{branch}` grants. Jobs submitted
+before the relay and hub upgrades lack the required branch confirmation.
+
+Two changes affect the fleet even without `[[subject]]` grants. The upgraded hub
+includes valid job identities in tokens for registries that advertise `job_claims`.
+Older registries reject tokens with these claims. Jobs get a pipeline space when
+the node can reach the artifact registry and the token carries the job's identity.
+The registry's `[artifacts] quota` and `cap` apply.
+
+Configure the sandbox on the hub first to prevent automatic registry selection.
+
+```toml
+# registry
+[artifacts]
+root = "/srv/vk-registry/artifacts"
+cap = "200G"
+quota = { pipeline = "50G", project = "200G" }
+maintenance_keys = "/etc/vk-registry/maintenance-keys"
+
+[[publish.root]]
+name = "sandbox"
+access = "key"
+mutable = ["iso/*/latest*"]
+ordered = ["**/latest*"]
+quota = { "*" = "50G" }
+
+[dist]
+addr = "192.0.2.10:443"
+url = "https://next.repositories.example"
+hosts = [{ name = "next.repositories.example", roots = ["sandbox"] }]
+keys = "/etc/vk-registry/dist-keys"
+```
+
+```toml
+# hub
+[artifacts]
+registry = "<registry ID>"
+
+[[subject]]
+gitlab = "<enrollment ID>"
+project = 4242
+ref_type = "branch"
+grant = [{ dir = "sandbox:iso/others/" }]
+
+[[subject]]
+gitlab = "<enrollment ID>"
+project = 4242
+ref_type = "branch"
+protected = true
+refs = ["main"]
+grant = [{ dir = "sandbox:iso/{branch}/" }]
+```
+
+Replace the ID placeholders. Keep the registry's TLS pair, `[hub]` settings and token
+signing key, and ensure the nodes supply job tokens. For an installed system service,
+create the artifact directory with the service account as owner. Reinstall the unit
+printed by `install-service --system` before restarting.
+
+After each step, check that an unrelated project's ordinary pipeline still runs as
+before. Publish from a test project and read the result with a distribution key.
+Update the registry during a publishing pipeline. Import a small copy of the old
+tree into `sandbox:iso/others/` while a job publishes there.
+
+### 2. Dual publication
+
+Configure the production roots and subjects. Have each publishing job upload to the
+old server and publish to the registry. While the old server is authoritative, a
+registry failure can leave the pipeline green. **Require registry publication before
+the switch.** Readers on the distribution listener cannot see uploads to the old
+server alone.
+
+### 3. Imports
+
+Import from an idle copy or snapshot that only root or the registry's service account
+can modify. Reads stay beneath the configured directory, but moving entries during
+an import can invalidate the checks for world-readable files and directories. If
+others can rearrange the tree, everything in it must be safe to publish. The import
+cannot distinguish hard links to files elsewhere on the same filesystem or detect
+what a bind mount exposes at the `import_from` directory itself.
+
+Set `import_from` and restart the registry. For each directory, run `--plan`, review
+the report, import and review the new report. Start with static inputs and deliveries,
+then import as much CI history as readers need. Let native publication repopulate
+repositories. For files directly under an old URL prefix, import into a top directory
+such as `--to tools:java/` and preserve the old URLs with an
+[alias](artifact-distribution.md#aliases).
+
+Import each top directory separately. Use `--exclude` for active upload directories,
+links jobs move and names old pipelines removed. Skip directories that stage another
+top's files.
+
+```sh
+for d in /srv/files/product/*/; do
+  top=$(basename "$d")
+  case $top in staging|staging-test) continue ;; esac
+  vk-registry artifact-import --config /etc/vk-registry/registry.toml \
+    --source "$d" --to "product:$top/" --min-age 1d \
+    --exclude 'pending-integration' --exclude 'pending-integration/**' \
+    --report "/var/tmp/import-$top.jsonl"
+done
+```
+
+### 4. The host switch
+
+Switch only after mandatory native publication covers the files and ref pins readers
+use. For each ref, query the directory with `?ref=&project=` and check that the
+response includes a `published` tree.
+
+1. Add the old names to `[dist] hosts` and list the roots each serves. `"*"` also
+   exposes future roots. Configure the aliases and include every name in the certificate.
+2. Keep plain HTTP on a separate host name from the registry API, which sends HSTS.
+   `http = true` exposes every top in an anonymous root over plain HTTP.
+3. Test readers' URLs with `curl --resolve <name>:443:<listener>` (and `:80`) and
+   with the readers' own tools.
+4. Move SSH clients to another name for the old server before changing DNS.
+   Keep publishing to both servers.
+
+### Rollback
+
+| Phase | Rollback |
+| --- | --- |
+| dual publication, imports | Stop using native publication while readers still use the old server. Keep imports off the listener or [remove eligible entries](#correcting-an-import) with a maintenance key. |
+| host switch | Restore the old DNS records. Dual publication kept the old server current. Keep a registry host name for readers using tree selectors, ref pins, JSON listings or alias-only paths. |
+| after updates to the old server stop | No rollback. Stop updates only once the switch has proved stable. |
+| sandbox | Let pipelines using spaces finish. Remove the subjects and restart the hub, then remove `[dist]`, `[[publish.root]]` and `[artifacts]` from the registry. |
+| the release | Remove `import_from` and `[[dist.alias]]` before reverting to a release that rejects them. Authorize the registry downgrade with `[hub] allow_downgrade`. Stored data needs no conversion. |
