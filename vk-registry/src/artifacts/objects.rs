@@ -485,10 +485,12 @@ pub fn parse_link(bytes: &[u8]) -> Result<String> {
 
 /// Where the entries one batch added came from, from tokens, never from the request. It
 /// holds everything trust and ownership are decided on, so it outlives what it was derived
-/// from.
+/// from. Imports use `legacy` sources. Their optional `published` identity comes
+/// from the operator's mapping and is for display only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Provenance {
-    /// The job that published; `None` for imported content.
+    /// The job that published; for imported content, the job an identity mapping names, or
+    /// `None`. Never an owner or a stamp: [`Provenance::owner`] decides who may change it.
     pub published: Option<CiClaims>,
     /// The pipeline owning what the batch added: the publisher's, or for a write through a
     /// delegation, its parent's. `None` for imported content.

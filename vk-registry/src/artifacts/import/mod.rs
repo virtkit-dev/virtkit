@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::dirs::{Directory, MAX_HOPS, MissingObject, Txn};
+use super::dirs::{Directory, MAX_HOPS, MissingObject, Sets, Txn};
 use super::edit::{self, Node};
 use super::objects::{
     DirOwner, Entry, FileInfo, Kind, MANIFEST, ObjectRef, Provenance, Retention, Source, Stamp,
@@ -20,11 +20,14 @@ use super::objects::{
 };
 use super::policy::{PathGlob, PublishRoot};
 use super::{Artifacts, WriteRefused};
+use vk_hub_proto::token::CiClaims;
 
+mod identity;
 pub(crate) mod ingest;
 pub(crate) mod source;
 mod sums;
 
+pub(crate) use identity::Identity;
 pub(crate) use ingest::{Control, Stop};
 use ingest::{Got, Ingest, Ingested};
 pub(crate) use source::Anchor;
@@ -58,6 +61,8 @@ pub(crate) struct Request {
     pub accept_mismatch: Vec<PathGlob>,
     /// Check no checksum file.
     pub no_verify: bool,
+    /// The identity of the files it adds, from a mapping.
+    pub identity: Option<Identity>,
 }
 
 impl Request {
@@ -122,6 +127,9 @@ pub(crate) struct Line {
     pub want: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub got: Option<String>,
+    /// For an added file: whether it carries an identity from the mapping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<bool>,
 }
 
 impl Line {
@@ -129,7 +137,7 @@ impl Line {
     /// skipped only for their age do not count.
     pub fn incomplete(&self) -> bool {
         match self.action.as_str() {
-            "added" | "add" | "present" | "dangling" | "sums-orphan" => false,
+            "added" | "add" | "present" | "dangling" | "sums-orphan" | "identity-unused" => false,
             "skipped" => self.reason.as_deref() != Some("young"),
             _ => true,
         }
@@ -243,6 +251,11 @@ enum Class {
         /// The checksum file is not `sha256sum` output.
         unrecognized: bool,
     },
+    /// Expected and actual SHA-256 for a file that fails the identity check.
+    IdentityMismatch {
+        want: String,
+        got: String,
+    },
 }
 
 impl Class {
@@ -255,7 +268,11 @@ impl Class {
     fn dropped(&self) -> bool {
         matches!(
             self,
-            Class::Skipped(_) | Class::LinkOut | Class::IncompleteUnit | Class::Withheld { .. }
+            Class::Skipped(_)
+                | Class::LinkOut
+                | Class::IncompleteUnit
+                | Class::Withheld { .. }
+                | Class::IdentityMismatch { .. }
         )
     }
 }
@@ -789,6 +806,21 @@ impl Run<'_, '_> {
                 }
             }
         }
+        if let Some(id) = &self.req.identity {
+            for p in &mut self.planned {
+                let (Some(ing), Class::Add) = (&p.ingested, &p.class) else {
+                    continue;
+                };
+                if let Some((want, _)) = id.by_path.get(&p.dest.join("/"))
+                    && *want != ing.info.sha256
+                {
+                    p.class = Class::IdentityMismatch {
+                        want: want.clone(),
+                        got: ing.info.sha256.clone(),
+                    };
+                }
+            }
+        }
         let mut order: Vec<usize> = (0..self.planned.len()).collect();
         order.sort_by(|x, y| self.planned[*x].dest.cmp(&self.planned[*y].dest));
         loop {
@@ -1212,15 +1244,28 @@ impl Run<'_, '_> {
         // Defer this transaction's objects until the quota check passes.
         // The run has already stored and leased the file data.
         txn.defer();
-        let sources: BTreeMap<String, Source> = adds
-            .iter()
-            .map(|&i| (self.planned[i].dest.join("/"), Source::Legacy))
-            .collect();
-        let sets = txn.put_sets(&Provenance {
-            published: None,
-            owner: None,
-            sources,
-        })?;
+        // One provenance per job the mapping names, one for the rest.
+        let mut groups: Vec<(Option<&CiClaims>, BTreeMap<String, Source>)> = Vec::new();
+        for &i in adds {
+            let path = self.planned[i].dest.join("/");
+            let job = self.identity_of(&self.planned[i]);
+            let at = match groups.iter().position(|(j, _)| *j == job) {
+                Some(at) => at,
+                None => {
+                    groups.push((job, BTreeMap::new()));
+                    groups.len() - 1
+                }
+            };
+            groups[at].1.insert(path, Source::Legacy);
+        }
+        let mut sets = Sets::default();
+        for (job, sources) in groups {
+            sets.extend(txn.put_sets(&Provenance {
+                published: job.cloned(),
+                owner: None,
+                sources,
+            })?);
+        }
         let mut root = match record {
             Some(r) => Node::open(a, &r.current)?,
             None => Node::default(),
@@ -1331,7 +1376,12 @@ impl Run<'_, '_> {
         let mut order: Vec<&Planned> = self.planned.iter().collect();
         order.sort_by(|x, y| x.shown.cmp(&y.shown));
         let mut incomplete = false;
-        let orphans = self.orphans.iter().map(|l| Some(l.clone()));
+        let orphans = self
+            .orphans
+            .iter()
+            .cloned()
+            .chain(self.unused_identities())
+            .map(Some);
         let lines = order.into_iter().map(|p| self.line(p, plan)).chain(orphans);
         for line in lines {
             let Some(line) = line else {
@@ -1349,6 +1399,37 @@ impl Run<'_, '_> {
             false => Status::Complete,
         };
         (status, summary.clone())
+    }
+
+    /// The mapped job if the file's path and SHA-256 match.
+    fn identity_of(&self, p: &Planned) -> Option<&CiClaims> {
+        let ing = p.ingested.as_ref()?;
+        let (want, job) = self.req.identity.as_ref()?.by_path.get(&p.dest.join("/"))?;
+        (p.kind == PKind::File && *want == ing.info.sha256).then_some(job)
+    }
+
+    /// Report mapped paths without a file to add. Mismatches have their own report.
+    fn unused_identities(&self) -> Vec<Line> {
+        let Some(id) = &self.req.identity else {
+            return Vec::new();
+        };
+        id.by_path
+            .iter()
+            .filter(|(path, _)| {
+                let names: Vec<String> = path.split('/').map(str::to_string).collect();
+                !self.by_dest.get(&names).is_some_and(|&i| {
+                    let p = &self.planned[i];
+                    p.kind == PKind::File
+                        && matches!(p.class, Class::Add | Class::IdentityMismatch { .. })
+                })
+            })
+            .map(|(path, (want, _))| Line {
+                path: path.clone(),
+                action: "identity-unused".into(),
+                want: Some(want.clone()),
+                ..Line::default()
+            })
+            .collect()
     }
 
     fn line(&self, p: &Planned, plan: bool) -> Option<Line> {
@@ -1372,6 +1453,7 @@ impl Run<'_, '_> {
                 if let Some(ing) = &p.ingested {
                     line.size = Some(ing.info.size);
                     line.sha256 = Some(ing.info.sha256.clone());
+                    line.identity = self.identity_of(p).map(|_| true);
                 }
                 match (plan, p.dangling) {
                     (_, true) => "dangling",
@@ -1398,6 +1480,11 @@ impl Run<'_, '_> {
             }
             Class::LinkOut => "link-out",
             Class::IncompleteUnit => "incomplete-unit",
+            Class::IdentityMismatch { want, got } => {
+                line.want = Some(want.clone());
+                line.got = Some(got.clone());
+                "identity-mismatch"
+            }
             Class::Withheld {
                 file,
                 want,

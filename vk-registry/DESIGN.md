@@ -1783,8 +1783,21 @@ drops what can no longer stand until nothing more drops (a parent gone, a revoke
 link whose target was dropped, a failing checksum's bundle, the rest of an incomplete
 created-once directory), builds the
 tree as a batch does, holds it to the top's quotas and commits it with history, its owners
-unchanged and no stamp. Imported entries' sets record no publisher and no owner, every path
-`legacy`. A cap refusal counts the store again once if a gc ran since; an object the store
+unchanged and no stamp. Imported entries have no owner and every source is `legacy`.
+
+An external script can derive a JSON Lines mapping from old pipelines. Each line gives
+a file's path from the root, its SHA-256 and the job that built it (project, ref kind
+and name, commit, protection, pipeline, job ID and name). The run supplies the GitLab
+instance. A malformed line, incomplete identity or duplicate path invalidates the mapping.
+
+For each added file whose SHA-256 matches, the import records the mapped job as publisher,
+grouping entries by job. A mismatch skips the file (`identity-mismatch`). Other paths
+in the selected top with no file to add get `identity-unused`. Listings show the job
+alongside `source: legacy`. The mapping grants no ownership, sets no order and supplies
+no stamp. Existing entries keep their identity.
+
+A commit has one retry. A cap refusal triggers a recount if gc ran or the count expired.
+If the retry is for a missing object, the object the store
 lost since it was written is stored again once. A run that adds nothing commits nothing.
 
 ### Distribution

@@ -711,7 +711,7 @@ impl StoredTree {
 }
 
 /// The sets a batch's provenance is stored in, and which holds each path.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Sets {
     by_path: HashMap<String, ObjectRef>,
 }
@@ -720,6 +720,10 @@ impl Sets {
     /// The set holding `path`'s provenance.
     pub fn of(&self, path: &str) -> Option<&ObjectRef> {
         self.by_path.get(path)
+    }
+    /// Merge the paths and provenance sets from `other`.
+    pub fn extend(&mut self, other: Sets) {
+        self.by_path.extend(other.by_path);
     }
 }
 
@@ -2357,6 +2361,8 @@ pub(crate) mod tests {
     /// collect the expired space and blobs reachable only from it.
     struct GcFixture {
         kept: Directory,
+        /// A directory as an import leaves it: legacy sets, one naming a publisher.
+        imported: Directory,
         space: Directory,
         big: Vec<objects::Object>,
         info: FileInfo,
@@ -2383,6 +2389,7 @@ pub(crate) mod tests {
             assert!(big.len() > 2, "parts");
             let f = GcFixture {
                 kept: publish("delivery"),
+                imported: publish("imported"),
                 space: Directory::Space {
                     gitlab: "ab".repeat(16),
                     project_id: 7,
@@ -2396,6 +2403,7 @@ pub(crate) mod tests {
             f.commit(a, &f.kept, Retention::Keep, "v1");
             f.commit(a, &f.kept, Retention::Keep, "v2");
             f.commit_space(a);
+            f.commit_imported(a);
             let (_, r) = a.current(&f.kept).unwrap().unwrap();
             assert_eq!(r.history.len(), 1);
             assert!(!r.history[0].released.is_empty());
@@ -2404,6 +2412,38 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(a.store.find_blob(&f.only_space).is_some());
             f
+        }
+
+        /// Two files imported, with and without the identity of the job that built them.
+        fn commit_imported(&self, a: &Artifacts) {
+            let legacy = |path: &str, published| Provenance {
+                published,
+                owner: None,
+                sources: [(path.to_string(), Source::Legacy)].into(),
+            };
+            let txn = a.begin(&self.imported).unwrap();
+            let plain = txn.put_sets(&legacy("plain", None)).unwrap();
+            let named = txn.put_sets(&legacy("named", Some(job()))).unwrap();
+            let (plain, named) = (
+                plain.of("plain").unwrap().clone(),
+                named.of("named").unwrap().clone(),
+            );
+            drop(txn);
+            let files = vec![
+                file(a, "plain", b"imported", &plain),
+                file(a, "named", b"identified", &named),
+            ];
+            let txn = a.begin(&self.imported).unwrap();
+            let tree = txn.put_tree(&objects::tree(files).unwrap()).unwrap();
+            txn.commit_owned(
+                &tree,
+                Retention::Keep,
+                (None, None),
+                Some(Released::new()),
+                now(),
+                Stamp::None,
+            )
+            .unwrap();
         }
 
         fn commit_space(&self, a: &Artifacts) {
@@ -2498,6 +2538,8 @@ pub(crate) mod tests {
                 .join(super::super::revoke::REPOSITORY)
                 .join("tags/current");
             reach(a, std::fs::read_to_string(tag).unwrap().trim(), &mut seen);
+            let (imported, _) = a.current(&self.imported).unwrap().unwrap();
+            reach(a, &imported, &mut seen);
             seen
         }
 
@@ -2529,6 +2571,15 @@ pub(crate) mod tests {
                 );
             }
             assert_eq!(read, self.bytes);
+            let (_, r) = a.current(&self.imported).unwrap().unwrap();
+            for (name, published) in [("plain", None), ("named", Some(job()))] {
+                let Some((Resolved::File(e), _)) = a.resolve(&r.current, name).unwrap() else {
+                    panic!("{name} is gone");
+                };
+                let p = super::super::dist::listing::provenance_of(a, &e.set).unwrap();
+                assert_eq!((p.published, p.owner), (published, None), "{name}");
+                assert_eq!(p.sources.get(name), Some(&Source::Legacy));
+            }
         }
     }
 
