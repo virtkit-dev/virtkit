@@ -19,6 +19,9 @@ pub mod display;
 pub mod fdt;
 pub mod legacy;
 pub mod pci;
+// USB host device passthrough (local patch, see VENDOR.md).
+#[cfg(unix)]
+pub mod usb;
 pub mod virtio;
 
 pub use self::bus::{Bus, BusDevice, Error as BusError};
