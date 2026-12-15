@@ -5278,16 +5278,22 @@ fn spawn_ssh_agent_proxy(
 /// guest exactly as typed.
 fn user_script(command: &[String]) -> String {
     match command {
-        [] => {
-            "echo PID1=$(cat /proc/1/comm); id; uname -a; cat /etc/os-release | head -1".to_string()
-        }
+        [] => BOOT_INFO_PROBE.to_string(),
         [script] => script.clone(),
-        argv => argv
-            .iter()
-            .map(|a| crate::shell::quote(a))
-            .collect::<Vec<_>>()
-            .join(" "),
+        argv => quote_argv(argv),
     }
+}
+
+/// Show what booted and who ran the probe when no command is available.
+const BOOT_INFO_PROBE: &str =
+    "echo PID1=$(cat /proc/1/comm); id; uname -a; cat /etc/os-release | head -1";
+
+/// Quote each argument to preserve its boundaries in the shell.
+fn quote_argv<'a>(argv: impl IntoIterator<Item = &'a String>) -> String {
+    argv.into_iter()
+        .map(|a| crate::shell::quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What the exec channel starts from: the entrypoint a trailing command is wrapped in, and
@@ -5312,8 +5318,9 @@ fn exec_channel_argv<'a>(
 }
 
 /// The shell body a run executes in the guest, `docker run`-style. With no trailing
-/// command the fallback runs (a `--primary` service's entrypoint+cmd, else the boot-info
-/// probe). A trailing command has the image's entrypoint prepended and is quoted as an
+/// command, quote each argument in the `--primary` service's entrypoint and CMD.
+/// Without a fallback, run the boot-info probe. A trailing command has the
+/// image's entrypoint prepended and is quoted as an
 /// argv; with no entrypoint a single word stays a shell one-liner (the CLI's documented
 /// shorthand). It runs in the effective cwd: the `--workdir` share (WORKDIR_MOUNT, so its
 /// outputs land back on the host), else the image's WORKDIR — `/` is the default either
@@ -5325,17 +5332,14 @@ fn guest_command_body(
     workdir_share: bool,
     fallback_argv: &[String],
 ) -> String {
-    let script = if command.is_empty() {
-        user_script(fallback_argv)
-    } else if image_entrypoint.is_empty() {
+    let script = if !command.is_empty() && image_entrypoint.is_empty() {
         user_script(command)
+    } else if !command.is_empty() {
+        quote_argv(image_entrypoint.iter().chain(command))
+    } else if fallback_argv.is_empty() {
+        BOOT_INFO_PROBE.to_string()
     } else {
-        image_entrypoint
-            .iter()
-            .chain(command)
-            .map(|a| crate::shell::quote(a))
-            .collect::<Vec<_>>()
-            .join(" ")
+        quote_argv(fallback_argv)
     };
     let cwd = if workdir_share {
         Some(WORKDIR_MOUNT)
@@ -9593,6 +9597,29 @@ mod tests {
         assert_eq!(
             user_script(&["echo", "it's"].map(String::from)),
             "'echo' 'it'\\''s'"
+        );
+    }
+
+    /// A lone exec-form CMD with no entrypoint names the program. As in `docker run`,
+    /// spaces and shell operators in that name are literal.
+    #[test]
+    fn guest_command_body_quotes_a_fallback_argv_word_by_word() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            guest_command_body(&[], &[], "/", false, &s(&["cd /x && run"])),
+            "'cd /x && run'"
+        );
+        assert_eq!(
+            guest_command_body(&[], &[], "/root", false, &s(&["stash"])),
+            "cd '/root' && 'stash'"
+        );
+        assert_eq!(
+            guest_command_body(&[], &[], "/", false, &s(&["sh", "-c", "a | b"])),
+            "'sh' '-c' 'a | b'"
+        );
+        assert_eq!(
+            guest_command_body(&[], &[], "/", false, &[]),
+            BOOT_INFO_PROBE
         );
     }
 

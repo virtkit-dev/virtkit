@@ -16,6 +16,9 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **`vk run --primary` now handles program names with spaces as Docker does.**
+  Without an entrypoint, vk used to interpret a single exec-form CMD element
+  as a shell command line.
 - **Guests on x86_64 no longer print a kernel WARNING with a stack trace at boot.**
 
 ## [0.133.2] - 2026-12-15
