@@ -23,7 +23,7 @@ pub fn scratch(tag: &str) -> TmpDir {
 }
 
 pub use vk_testchild::{
-    child_marker, child_test, env_guard, in_child, mark_child, ran_alone, runs_only,
+    child_marker, child_test, env_guard, in_child, mark_child, ran_alone, rerun_alone, runs_only,
 };
 
 /// Isolates VM lookups with an empty name index and registry: [`vk_testchild::Homes`],

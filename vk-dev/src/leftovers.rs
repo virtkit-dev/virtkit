@@ -236,6 +236,11 @@ mod tests {
     /// An unfinished build's scratch with a VM run below it is left and not counted.
     #[test]
     fn a_build_scratch_holding_a_run_below_it_stays() {
+        if crate::testutil::rerun_alone(
+            "leftovers::tests::a_build_scratch_holding_a_run_below_it_stays",
+        ) {
+            return;
+        }
         let tmp = scratch("build-held");
         let dir = tmp.to_path_buf();
         let build = dir.join(".build-1-0-x");
@@ -249,14 +254,7 @@ mod tests {
         assert_eq!(got, Collected::default());
         assert!(build.join("inner").exists());
         drop(below);
-        // A child another test forks meanwhile may share the dropped lock for an instant.
-        for _ in 0..50 {
-            collect_in(&dir, false, SystemTime::now(), &mut got);
-            if !build.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        collect_in(&dir, false, SystemTime::now(), &mut got);
         assert!(!build.exists());
         assert_eq!(got.dirs, 1);
     }
@@ -296,6 +294,9 @@ mod tests {
             "a dir holding a run below it is left"
         );
         assert_eq!(got, Collected::default());
+        // Unlock before closing. A sibling test's child can hold the lock
+        // via the inherited descriptor between fork and exec.
+        below.unlock().unwrap();
         drop(below);
 
         collect_in(&dir, false, later, &mut got);

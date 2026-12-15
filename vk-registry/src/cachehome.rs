@@ -1551,6 +1551,9 @@ mod tests {
         );
 
         // Across filesystems it stays too, then moves once it can.
+        // Unlock before closing. A sibling test's child can hold the lock
+        // via the inherited descriptor between fork and exec.
+        running.unlock().unwrap();
         drop(running);
         fail_next(libc::EXDEV);
         adopt_in(&b.old, &b.new, &store);

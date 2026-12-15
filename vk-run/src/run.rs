@@ -9940,6 +9940,11 @@ mod tests {
     #[test]
     fn a_hold_lock_that_cannot_be_opened_names_itself() {
         use std::os::fd::AsFd;
+        if crate::testutil::rerun_alone(
+            "run::tests::a_hold_lock_that_cannot_be_opened_names_itself",
+        ) {
+            return;
+        }
         let t = crate::testutil::scratch("hold-link");
         let env = t.0.join("env");
         std::fs::create_dir_all(&env).unwrap();
@@ -9963,6 +9968,11 @@ mod tests {
     #[test]
     fn runs_on_and_below_a_state_dir_coexist_and_exclude_its_removal() {
         use std::os::fd::AsFd;
+        if crate::testutil::rerun_alone(
+            "run::tests::runs_on_and_below_a_state_dir_coexist_and_exclude_its_removal",
+        ) {
+            return;
+        }
         let t = crate::testutil::scratch("nested-run");
         let env = t.0.join("env");
         let nested = env.join("cache/vm");
@@ -10002,6 +10012,11 @@ mod tests {
     /// run's own lock converted, and the lock file unlinked with the rest.
     #[test]
     fn a_state_dir_goes_only_while_no_run_below_it_holds_it() {
+        if crate::testutil::rerun_alone(
+            "run::tests::a_state_dir_goes_only_while_no_run_below_it_holds_it",
+        ) {
+            return;
+        }
         let t = crate::testutil::scratch("remove-held");
         let env = t.0.join("env");
         let nested = env.join("cache/vm");
@@ -10034,6 +10049,11 @@ mod tests {
     /// A temporary run dir with a run below it outlives its own run.
     #[test]
     fn a_temporary_dir_holding_a_run_below_it_is_kept() {
+        if crate::testutil::rerun_alone(
+            "run::tests::a_temporary_dir_holding_a_run_below_it_is_kept",
+        ) {
+            return;
+        }
         let t = crate::testutil::scratch("tmp-held");
         let path = t.0.join("launch-1");
         let mut work = WorkDir::create(path.clone()).unwrap();

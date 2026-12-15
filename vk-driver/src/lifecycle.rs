@@ -2268,6 +2268,9 @@ mod tests {
         held.try_lock().unwrap();
         assert!(!deleted(&[os("outer")]));
         assert!(nested.exists());
+        // Unlock before closing. A sibling test's child can hold the lock
+        // via the inherited descriptor between fork and exec.
+        held.unlock().unwrap();
         drop(held);
         assert!(deleted(&[os("outer")]));
         assert!(!dir.exists());
@@ -2277,6 +2280,11 @@ mod tests {
     /// neither the dir nor one of its services goes meanwhile.
     #[test]
     fn a_run_below_a_state_dir_keeps_it_and_its_services() {
+        if crate::testutil::rerun_alone(
+            "lifecycle::tests::a_run_below_a_state_dir_keeps_it_and_its_services",
+        ) {
+            return;
+        }
         let homes = crate::testutil::Homes::new("rm-shared");
         let dir = stopped_run(&homes, "outer", &["db"]);
         std::fs::create_dir_all(dir.join("svc-db")).unwrap();
@@ -2393,6 +2401,11 @@ mod tests {
     /// a dir below the service's holds the state dir's hold lock shared.
     #[test]
     fn a_run_below_a_service_outside_the_bases_keeps_it() {
+        if crate::testutil::rerun_alone(
+            "lifecycle::tests::a_run_below_a_service_outside_the_bases_keeps_it",
+        ) {
+            return;
+        }
         let homes = crate::testutil::Homes::new("rm-svc-own");
         let dir = homes.dir().join("own-state");
         std::fs::create_dir_all(dir.join("svc-db/inner")).unwrap();

@@ -2071,6 +2071,9 @@ mod tests {
             "{e:#}"
         );
         assert!(dir.join("dev.json").exists());
+        // Unlock before closing. A sibling test's child can hold the lock
+        // via the inherited descriptor between fork and exec.
+        held.unlock().unwrap();
         drop(held);
         remove(&selected, &index(&base)).unwrap();
         assert!(!dir.exists());

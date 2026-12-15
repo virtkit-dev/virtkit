@@ -4858,6 +4858,9 @@ mod tests {
     /// own cleanup and from a sweep, which take it once that run ends.
     #[test]
     fn a_scratch_holding_a_run_below_it_is_kept() {
+        if crate::testutil::rerun_alone("build::tests::a_scratch_holding_a_run_below_it_is_kept") {
+            return;
+        }
         let root = tmpdir("scratch-held");
         let scratch = root.join(format!("{SCRATCH_PREFIX}{}-0-x", std::process::id()));
         let guard = ScratchGuard::claim(&scratch).unwrap();

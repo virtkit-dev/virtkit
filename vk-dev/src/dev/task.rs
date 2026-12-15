@@ -331,6 +331,11 @@ mod tests {
     /// A run below the scratch dir holds its hold lock: the guard keeps the dir for it.
     #[test]
     fn scratch_guard_keeps_a_dir_holding_a_run_below_it() {
+        if crate::testutil::rerun_alone(
+            "dev::task::tests::scratch_guard_keeps_a_dir_holding_a_run_below_it",
+        ) {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("vk-task-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let scratch = Scratch::new(dir.clone());

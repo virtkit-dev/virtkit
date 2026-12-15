@@ -55,6 +55,8 @@ rand.workspace = true
 [dev-dependencies]
 # Paused time for the idle-body test.
 tokio = { workspace = true, features = ["test-util"] }
+# Isolate the lease test so its child cannot inherit other tests' locks.
+vk-testchild = { path = "../vk-testchild" }
 # The reference zstd codec, for test fixtures.
 zstd.workspace = true
 

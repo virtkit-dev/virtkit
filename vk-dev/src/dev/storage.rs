@@ -873,6 +873,9 @@ mod tests {
             "{e:#}"
         );
         assert!(backing.join("inner").is_dir());
+        // Unlock before closing. A sibling test's child can hold the lock
+        // via the inherited descriptor between fork and exec.
+        below.unlock().unwrap();
         drop(below);
         // A run of an older `vk` there holds only its own dir's lock.
         let older = crate::dev::list::try_lock_state_dir(&backing.join("inner")).unwrap();

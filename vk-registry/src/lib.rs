@@ -9742,6 +9742,9 @@ mod tests {
     #[test]
     fn a_lease_lives_as_long_as_any_holder_of_its_lock() {
         use std::os::unix::io::AsRawFd;
+        if vk_testchild::rerun_alone("tests::a_lease_lives_as_long_as_any_holder_of_its_lock") {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("vk-regserve-gcfork-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::new(dir.clone()).unwrap();

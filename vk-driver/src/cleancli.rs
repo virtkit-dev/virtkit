@@ -654,6 +654,9 @@ mod tests {
     /// A state dir a run below it holds reads as in use; a free one does not.
     #[test]
     fn a_state_dir_held_below_reads_as_in_use() {
+        if crate::testutil::rerun_alone("cleancli::tests::a_state_dir_held_below_reads_as_in_use") {
+            return;
+        }
         let homes = crate::testutil::Homes::new("clean-in-use");
         let dir = homes.dir().join("env");
         std::fs::create_dir_all(dir.join("inner")).unwrap();

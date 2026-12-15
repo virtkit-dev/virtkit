@@ -927,6 +927,9 @@ mod tests {
         let e = run(&f.plan, &opts).unwrap_err();
         assert!(format!("{e:#}").contains(IN_USE), "{e:#}");
         assert!(dir.join("roots/devcontainer.qcow2").exists());
+        // Unlock before closing. A sibling test's child can hold the lock
+        // via the inherited descriptor between fork and exec.
+        nested.unlock().unwrap();
         drop(nested);
         run(&f.plan, &opts).unwrap();
         assert!(!dir.join("roots/devcontainer.qcow2").exists());

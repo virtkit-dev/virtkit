@@ -4446,6 +4446,7 @@ dependencies = [
  "vk-oidc",
  "vk-peer",
  "vk-selfupdate",
+ "vk-testchild",
  "vk-tls",
  "zstd",
  "zstd-codec",
