@@ -11,6 +11,8 @@ use devices::legacy::GsiRoutes;
 use devices::pci::{
     BarWindow, ConfigMechanism1, Ecam, PciAddress, PciFunction, PciIntxLine, PciRootError,
 };
+use devices::usb::UsbDevice;
+use devices::usb::xhci_pci::{XHCI_BAR_SIZE, XhciPci};
 use devices::virtio::{
     CreatePciTransportError, VIRTIO_PCI_BAR0_SIZE, VirtioDevice, VirtioPciTransport,
 };
@@ -37,7 +39,12 @@ pub enum Error {
     PciRoot(PciRootError),
     RegisterIoEvent(kvm_ioctls::Error),
     RegisterIrqFd(kvm_ioctls::Error),
+    /// A USB device found no free root port on the controller.
+    UsbAttach(String),
 }
+
+// Every function's BAR0 has the size of its slot in the BAR window.
+const _: () = assert!(XHCI_BAR_SIZE == VIRTIO_PCI_BAR0_SIZE);
 
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -49,6 +56,7 @@ impl Display for Error {
             Self::PciRoot(err) => write!(f, "failed to register PCI function: {err}"),
             Self::RegisterIoEvent(err) => write!(f, "failed to register queue ioeventfd: {err}"),
             Self::RegisterIrqFd(err) => write!(f, "failed to register MSI-X irqfd: {err}"),
+            Self::UsbAttach(err) => write!(f, "failed to attach a USB device: {err}"),
         }
     }
 }
@@ -70,6 +78,8 @@ pub struct PciHostManager {
     /// Every virtio-pci transport, in registration order: what a snapshot saves and a
     /// restore of the same device list puts back (local patch).
     transports: Vec<Arc<Mutex<VirtioPciTransport>>>,
+    #[cfg(feature = "snapshot")]
+    has_usb: bool,
 }
 
 struct KvmPciIntxLine {
@@ -107,6 +117,8 @@ impl PciHostManager {
             next_msi_gsi: IOAPIC_NUM_PINS,
             msi_routes: None,
             transports: Vec::new(),
+            #[cfg(feature = "snapshot")]
+            has_usb: false,
         }
     }
 
@@ -262,6 +274,91 @@ impl PciHostManager {
         Ok(Some(info))
     }
 
+    /// Put an xHCI controller carrying `usb_devices` on the bus (local patch, see VENDOR.md).
+    /// It takes a device slot, BAR window slot, INTx GSI and MSI GSIs as a virtio function
+    /// does.
+    pub fn register_xhci(
+        &mut self,
+        vm: Arc<VmFd>,
+        guest_memory: GuestMemoryMmap,
+        usb_devices: Vec<Box<dyn UsbDevice>>,
+    ) -> Result<()> {
+        if self.next_device > 31 {
+            return Err(Error::BusFull);
+        }
+        let intx_gsi = (self.irq <= arch::x86_64::layout::IRQ_MAX).then_some(self.irq);
+        let address = PciAddress::new(PCI_BUS0, self.next_device, 0);
+        let bar_base =
+            arch::x86_64::layout::PCI_BAR_START + u64::from(self.next_device - 1) * XHCI_BAR_SIZE;
+        if bar_base + XHCI_BAR_SIZE > arch::x86_64::layout::PCI_BAR_END {
+            return Err(Error::BusFull);
+        }
+        let intx_line = Arc::new(KvmPciIntxLine {
+            vm: vm.clone(),
+            gsi: intx_gsi,
+        });
+        let xhci = XhciPci::new(
+            guest_memory,
+            intx_gsi.map(|gsi| gsi as u8),
+            intx_line,
+            bar_base as u32,
+        );
+        let routes = self
+            .msi_routes
+            .get_or_insert_with(|| Arc::new(Mutex::new(GsiRoutes::new(vm.clone()))))
+            .clone();
+        let mut gsis = Vec::new();
+        for irqfd in xhci.msix_irqfds() {
+            let gsi = self.next_msi_gsi;
+            if gsi + PIC_ALIAS_ROUTES >= KVM_MAX_IRQ_ROUTES {
+                return Err(Error::MsiGsisExhausted);
+            }
+            vm.register_irqfd(&irqfd, gsi)
+                .map_err(Error::RegisterIrqFd)?;
+            gsis.push(gsi);
+            self.next_msi_gsi += 1;
+        }
+        xhci.set_msix_gsis(&gsis, routes);
+
+        let xhci = Arc::new(Mutex::new(xhci));
+        for device in usb_devices {
+            XhciPci::attach(&xhci, device).map_err(Error::UsbAttach)?;
+        }
+        let function: Arc<Mutex<dyn PciFunction>> = xhci;
+        self.root
+            .lock()
+            .expect("Poisoned PCI root lock")
+            .insert(address, function)
+            .map_err(Error::PciRoot)?;
+        #[cfg(feature = "snapshot")]
+        {
+            self.has_usb = true;
+        }
+
+        self.next_device += 1;
+        if let Some(gsi) = intx_gsi {
+            self.functions.push(arch::x86_64::PciFunctionInfo {
+                device: address.device,
+                function: address.function,
+                gsi,
+            });
+            self.irq += 1;
+            if self.irq == arch::x86_64::layout::SCI_GSI {
+                self.irq += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check before saving or restoring. Snapshots contain only virtio PCI state.
+    #[cfg(feature = "snapshot")]
+    pub fn check_snapshot_support(&self) -> std::result::Result<(), String> {
+        if self.has_usb {
+            return Err("a snapshot does not keep a USB controller".into());
+        }
+        Ok(())
+    }
+
     /// The virtio-pci transports, in registration order.
     #[cfg(feature = "snapshot")]
     pub fn transports(&self) -> &[Arc<Mutex<VirtioPciTransport>>] {
@@ -279,4 +376,13 @@ impl PciHostManager {
             shm_window,
         }
     }
+}
+
+#[cfg(all(test, feature = "snapshot"))]
+#[test]
+fn a_usb_controller_precludes_snapshots() {
+    let mut pci = PciHostManager::new();
+    assert!(pci.check_snapshot_support().is_ok());
+    pci.has_usb = true;
+    assert!(pci.check_snapshot_support().is_err());
 }

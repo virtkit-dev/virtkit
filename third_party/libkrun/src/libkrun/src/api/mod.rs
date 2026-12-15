@@ -42,6 +42,8 @@ pub use device_builders::NetFlags;
 pub use device_builders::PciDeviceManager;
 #[cfg(not(feature = "tee"))]
 pub use device_builders::RngDevice;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use device_builders::UsbController;
 #[cfg(all(feature = "vhost-user", target_os = "linux"))]
 pub use device_builders::VhostUserDevice;
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]

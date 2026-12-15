@@ -1148,6 +1148,33 @@ VMM, with zeroed RAM). Windows Server 2025 then reports the TPM present, ready a
 `src/devices/src/legacy/x86_64/serial.rs` — a test buffer is written as a byte string, as the
 pinned clippy requires (`byte_char_slices`).
 
+### USB host device passthrough
+
+`src/devices/src/usb/{mod.rs,xhci.rs,xhci_pci.rs,usbfs.rs}` (new) + `src/devices/src/lib.rs` +
+`src/libkrun/src/{api/{device_builders.rs,mod.rs},vmm/{mod.rs,device_manager/kvm/pci.rs}}` —
+host USB devices for a guest, QEMU's `-device qemu-xhci -device usb-host`. `UsbController`
+(API) puts one xHCI function on the PCI bus (`PciHostManager::register_xhci`, allocated like
+a virtio function: device slot, BAR0 slot, INTx GSI while they last, MSI GSIs) with QEMU's
+`1b36:000d` IDs, class 0c/03/30 and an MSI-X capability on the existing `MsixConfig` (vector
+0 is interrupter 0); INTx serves a driver that leaves MSI-X off. The controller (`xhci.rs`)
+implements xHCI 1.0 with 32-byte contexts, one interrupter, a one-segment event ring (events
+are held while it is full), four USB 2 and four USB 3 root ports, no hubs behind them and no
+streams. A doorbell hands each TD to the port's `UsbDevice`, several per bulk or interrupt
+endpoint at once; completions come back on the device's thread and post events in ring
+order. Stop Endpoint cancels newest first and completes once every transfer is back, so data
+a transfer had already received is delivered rather than lost; a failed transfer halts its
+endpoint and calls back what was queued behind it. Isochronous endpoints configure, and
+their transfers fail without halting. `usbfs.rs` is the device: `/dev/bus/usb/BBB/DDD`
+opened read-write, the host's drivers disconnected and the interfaces claimed, one worker
+thread that submits URBs and reaps them on `POLLOUT`, with SET_CONFIGURATION, SET_INTERFACE,
+CLEAR_FEATURE(ENDPOINT_HALT) and the port reset going through their usbfs ioctls. Queued
+bulk URBs carry `USBDEVFS_URB_BULK_CONTINUATION`, so the kernel cancels them when an earlier
+one fails. Only ioctls of Linux 4.4 are used; speed and active configuration come from
+sysfs. A disconnect (`POLLERR`/`POLLHUP`, or `ENODEV` reaping) fails the transfers in flight
+and unplugs the port; there is no hot-plug. VMs with a controller cannot save or restore snapshots.
+Linux x86_64 only, like the PCI bus. Covered by the `usb::xhci`, `usb::xhci_pci` and
+`usb::usbfs` tests.
+
 ### Page-aligned initrd
 
 `src/arch/src/x86_64/mod.rs` — the initrd is loaded at a page-aligned address, below the top of

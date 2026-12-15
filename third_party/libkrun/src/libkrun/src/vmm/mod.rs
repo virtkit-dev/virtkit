@@ -504,6 +504,9 @@ impl Vmm {
         if !self.mmio_device_manager.virtio_mmio_devices().is_empty() {
             return Err("a snapshot does not keep virtio-mmio devices".into());
         }
+        if let Some(pci) = &self.pci_device_manager {
+            pci.check_snapshot_support()?;
+        }
         for transport in self
             .pci_device_manager
             .as_ref()
@@ -535,6 +538,9 @@ impl Vmm {
     pub fn restore(&mut self, dir: &std::path::Path) -> std::result::Result<(), String> {
         use vm_memory::{Bytes, GuestAddress};
 
+        if let Some(pci) = &self.pci_device_manager {
+            pci.check_snapshot_support()?;
+        }
         let saved = snapshot::read_state(dir).map_err(|e| format!("reading the snapshot: {e}"))?;
         match (saved.vm_generation_id, self.vm_generation_id) {
             (true, None) => {

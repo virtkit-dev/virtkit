@@ -178,6 +178,23 @@ impl<'a> AttachContext<'a> {
         &self.vmm.exit_code
     }
 
+    /// Put an xHCI controller carrying `devices` on the PCI bus (local patch, see
+    /// VENDOR.md). Only a [`PciDeviceManager`]'s devices can.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub fn register_usb_controller(
+        &mut self,
+        devices: Vec<Box<dyn devices::usb::UsbDevice>>,
+    ) -> Result<(), VmmError> {
+        let vm = self.vmm.vm.fd_shared();
+        let guest_memory = self.vmm.guest_memory.clone();
+        self.vmm
+            .pci_device_manager
+            .as_mut()
+            .ok_or_else(|| VmmError::Internal("a USB controller needs the PCI bus".into()))?
+            .register_xhci(vm, guest_memory, devices)
+            .map_err(|e| VmmError::Internal(e.to_string()))
+    }
+
     /// The VM's guest memory map.
     pub fn guest_memory(&self) -> &GuestMemoryMmap {
         &self.vmm.guest_memory
@@ -1380,6 +1397,36 @@ impl<'a> AttachDevice<'a> for BalloonDevice {
     fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
         ctx.subscribe_events(self.inner.clone())?;
         ctx.register("balloon", self.inner)
+    }
+}
+
+/// An xHCI USB host controller whose root ports carry host USB devices, driven through
+/// usbfs with no host driver (local patch, see VENDOR.md).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[derive(Default)]
+pub struct UsbController {
+    devices: Vec<Box<dyn devices::usb::UsbDevice>>,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl UsbController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pass the host device at the usbfs node `path` (`/dev/bus/usb/BBB/DDD`) to the
+    /// guest. Its interfaces are taken from the host's drivers now.
+    pub fn add_host_device(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let device = devices::usb::usbfs::UsbfsDevice::open(path)?;
+        self.devices.push(Box::new(device));
+        Ok(())
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl<'a> AttachDevice<'a> for UsbController {
+    fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
+        ctx.register_usb_controller(self.devices)
     }
 }
 
