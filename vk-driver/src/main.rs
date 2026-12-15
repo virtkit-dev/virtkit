@@ -2215,6 +2215,19 @@ enum Cmd {
         /// Requires a terminal; ignores any trailing command.
         #[arg(long, help_heading = "Running the command")]
         shell: bool,
+        /// With no trailing command, run the image's ENTRYPOINT+CMD, as docker run does
+        ///
+        /// Instead of the boot-info probe: for a service image, run detached. It runs like a
+        /// trailing command, as the image's USER in its WORKDIR with its env, and by default
+        /// the run ends when it exits; vk-agent stays PID 1, so vk exec and vk stop keep working.
+        /// Refused with --init image|entrypoint and for an image declaring neither.
+        /// A --primary service already runs its own.
+        #[arg(
+            long,
+            conflicts_with_all = ["command", "shell", "primary"],
+            help_heading = "Running the command"
+        )]
+        image_command: bool,
         /// Allocate a pty for the trailing command, so it runs interactively
         ///
         /// `docker run -t`, wired to the local terminal; requires a terminal.
@@ -4649,6 +4662,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         init_argv,
         prepare,
         root,
+        image_command,
         shell,
         tty,
         net,
@@ -4923,6 +4937,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             init_argv,
             prepare,
             root: *root,
+            image_command: *image_command,
             shell: *shell,
             tty: *tty,
             net: run_net,

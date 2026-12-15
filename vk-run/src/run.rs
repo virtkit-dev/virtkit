@@ -481,6 +481,10 @@ pub struct RunArgs {
     /// `--root`: how `/` is mounted when `init: image` hands PID 1 over; `None` = the --primary
     /// service's `x-virtkit.root`, else rw
     pub root: Option<RootMode>,
+    /// `--image-command` runs the image's ENTRYPOINT and CMD in place of the boot
+    /// probe when there's no trailing command, as in `docker run`. It requires at
+    /// least one of the two and rejects init modes that give the image PID 1.
+    pub image_command: bool,
     /// attach an interactive shell once the guest is up (needs a terminal)
     pub shell: bool,
     /// allocate a pty for the command and wire it to the local terminal, so it runs
@@ -669,6 +673,7 @@ impl Default for RunArgs {
             init_argv: Vec::new(),
             prepare: Vec::new(),
             root: None,
+            image_command: false,
             shell: false,
             tty: false,
             net: false,
@@ -820,6 +825,9 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
         if !args.kernel_args.is_empty() {
             bail!("--kernel-arg is for a Linux kernel, not a UEFI bundle");
         }
+        if args.image_command {
+            bail!("--image-command runs an image's ENTRYPOINT and CMD, not a UEFI bundle");
+        }
         work.lock()?;
         return crate::uefi::run(args, cfg, &work.path, bundle).await;
     }
@@ -874,6 +882,12 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
         }
         if args.atop.is_some() {
             bail!("--atop records the primary VM, and a services-only compose run boots none");
+        }
+        if args.image_command {
+            bail!(
+                "--image-command runs the primary VM's image, and a services-only compose run \
+                 boots none"
+            );
         }
         // A host `--kernel PATH` still boots the siblings; an image kernel is the primary's.
         if args.kernel.is_image() {
@@ -2181,6 +2195,12 @@ async fn build_and_boot(
             args.init
         );
     }
+    if args.init.is_image() && args.image_command {
+        bail!(
+            "--image-command needs vk-agent as PID 1; `--init {}` hands PID 1 to the image",
+            args.init
+        );
+    }
     if args.init.is_image() {
         let unsupported = [
             (args.host_exec, "--host-exec"),
@@ -2229,8 +2249,8 @@ async fn build_and_boot(
     let mut image_env: Vec<(String, String)> = Vec::new();
     // The image's entrypoint, cmd and workdir, applied to the guest command like
     // `docker run`: the entrypoint is prepended to a trailing command, the workdir is
-    // its cwd. `--init entrypoint` boots entrypoint+cmd as PID 1, which is the only
-    // consumer of `image_cmd` — every other path takes its argv from the CLI.
+    // its cwd. `--init entrypoint` runs ENTRYPOINT and CMD as PID 1.
+    // `--image-command` runs them through the agent when there's no trailing command.
     let mut image_entrypoint: Vec<String> = Vec::new();
     let mut image_cmd: Vec<String> = Vec::new();
     let mut image_workdir = String::new();
@@ -2519,6 +2539,13 @@ async fn build_and_boot(
             "a service's x-virtkit `init: entrypoint`"
         };
         bail!("{axis} needs an image with an ENTRYPOINT or CMD — this one declares neither");
+    }
+    // We reject `--init image|entrypoint` before the build. Only `--primary` can
+    // also set the init mode, and the CLI forbids it with `--image-command`.
+    if args.image_command && image_entrypoint.is_empty() && image_cmd.is_empty() {
+        bail!(
+            "--image-command needs an image with an ENTRYPOINT or CMD — this one declares neither"
+        );
     }
     // --env/--env-file extras, upserted so they win over the image env — both in
     // `drive`'s exports and in the guest's own env (the media below carry the
@@ -3742,8 +3769,12 @@ async fn build_and_boot(
         }
     }
 
-    let (cmd_entrypoint, fallback_argv) =
-        exec_channel_argv(eff_init, &image_entrypoint, primary.as_ref());
+    let (cmd_entrypoint, fallback_argv) = exec_channel_argv(
+        eff_init,
+        &image_entrypoint,
+        args.image_command.then_some(&image_cmd[..]),
+        primary.as_ref(),
+    );
     // Include the SSH server in the readiness check when it is requested.
     let ssh_probe = args
         .ssh
@@ -5296,35 +5327,40 @@ fn quote_argv<'a>(argv: impl IntoIterator<Item = &'a String>) -> String {
         .join(" ")
 }
 
-/// What the exec channel starts from: the entrypoint a trailing command is wrapped in, and
-/// the argv a run with no trailing command gets. Normally the image's entrypoint and — with
-/// a `--primary` primary — that service's own entrypoint+cmd, `docker compose run <svc>`
-/// semantics. Both are empty under `--init entrypoint`, where that argv is PID 1 already:
-/// running it again would repeat the machine preparation inside the machine it just
-/// prepared, so a trailing command runs on its own and a run without one gets the boot-info
-/// probe, which is what there is to look at.
+/// Return the entrypoint to prepend to a trailing command and the fallback argv
+/// to use without one. The fallback is the `--primary` service's entrypoint and
+/// CMD, as in `docker compose run <svc>`, or the image's own pair when
+/// `--image-command` supplies `image_cmd`, as in `docker run`.
+///
+/// With `--init entrypoint`, PID 1 already runs that command. Return two empty
+/// values to avoid repeating machine setup. A trailing command runs on its own,
+/// and without one the guest runs the boot-info probe.
 fn exec_channel_argv<'a>(
     init: InitSource,
     image_entrypoint: &'a [String],
+    image_cmd: Option<&[String]>,
     primary: Option<&vk_core::runcfg::RunConfig>,
 ) -> (&'a [String], Vec<String>) {
     if init == InitSource::Entrypoint {
         return (&[], Vec::new());
     }
-    (
-        image_entrypoint,
-        primary.map(|c| c.argv()).unwrap_or_default(),
-    )
+    let fallback = match (primary, image_cmd) {
+        (Some(c), _) => c.argv(),
+        (None, Some(cmd)) => image_entrypoint.iter().chain(cmd).cloned().collect(),
+        (None, None) => Vec::new(),
+    };
+    (image_entrypoint, fallback)
 }
 
-/// The shell body a run executes in the guest, `docker run`-style. With no trailing
-/// command, quote each argument in the `--primary` service's entrypoint and CMD.
-/// Without a fallback, run the boot-info probe. A trailing command has the
-/// image's entrypoint prepended and is quoted as an
-/// argv; with no entrypoint a single word stays a shell one-liner (the CLI's documented
-/// shorthand). It runs in the effective cwd: the `--workdir` share (WORKDIR_MOUNT, so its
-/// outputs land back on the host), else the image's WORKDIR — `/` is the default either
-/// way, so no `cd` is emitted for it.
+/// Build the guest's shell script. Without a trailing command, quote each argument
+/// from `--primary` or `--image-command`, or run the boot-info probe if neither
+/// supplies a command. A lone exec-form CMD with no entrypoint names the program.
+///
+/// Prepend the image's entrypoint to a trailing command and quote each argument.
+/// Without an entrypoint, the CLI treats a single argument as a shell one-liner.
+///
+/// Use the `--workdir` share (WORKDIR_MOUNT) so output reaches the host, or the
+/// image's WORKDIR otherwise. The default `/` needs no `cd`.
 fn guest_command_body(
     command: &[String],
     image_entrypoint: &[String],
@@ -8550,13 +8586,18 @@ mod tests {
         // the axes that keep the agent (or the image's init) at PID 1 wrap a trailing
         // command in the image's entrypoint and fall back to a --primary service's own argv
         for init in [InitSource::Default, InitSource::Image] {
-            let (entrypoint, fallback) = exec_channel_argv(init, &image_entrypoint, Some(&primary));
+            let (entrypoint, fallback) =
+                exec_channel_argv(init, &image_entrypoint, None, Some(&primary));
             assert_eq!(entrypoint, image_entrypoint);
             assert_eq!(fallback, ["/prepare-machine.sh", "serve"]);
         }
         // under `--init entrypoint` that argv is PID 1 already, so neither runs again
-        let (entrypoint, fallback) =
-            exec_channel_argv(InitSource::Entrypoint, &image_entrypoint, Some(&primary));
+        let (entrypoint, fallback) = exec_channel_argv(
+            InitSource::Entrypoint,
+            &image_entrypoint,
+            None,
+            Some(&primary),
+        );
         assert!(entrypoint.is_empty(), "a trailing command runs unwrapped");
         assert!(
             fallback.is_empty(),
@@ -8564,13 +8605,43 @@ mod tests {
         );
         // the `-f`/plain-image shape: no --primary config, so only the entrypoint differs
         assert_eq!(
-            exec_channel_argv(InitSource::Image, &image_entrypoint, None),
+            exec_channel_argv(InitSource::Image, &image_entrypoint, None, None),
             (&image_entrypoint[..], Vec::new())
         );
         assert_eq!(
-            exec_channel_argv(InitSource::Entrypoint, &image_entrypoint, None),
+            exec_channel_argv(InitSource::Entrypoint, &image_entrypoint, None, None),
             (&[][..], Vec::new())
         );
+    }
+
+    #[test]
+    fn image_command_falls_back_to_the_images_entrypoint_and_cmd() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Plain images and `-f` builds use the same `docker run` argument order.
+        let image_entrypoint = s(&["/entry.sh"]);
+        let (entrypoint, fallback) = exec_channel_argv(
+            InitSource::Default,
+            &image_entrypoint,
+            Some(&s(&["serve", "--port", "80"])),
+            None,
+        );
+        assert_eq!(entrypoint, image_entrypoint);
+        assert_eq!(fallback, s(&["/entry.sh", "serve", "--port", "80"]));
+        // CMD alone (stashapp/stash).
+        let (_, fallback) = exec_channel_argv(InitSource::Default, &[], Some(&s(&["stash"])), None);
+        assert_eq!(fallback, s(&["stash"]));
+        // `--primary` takes precedence even though the CLI rejects the combination.
+        let primary = vk_core::runcfg::RunConfig {
+            cmd: s(&["svc"]),
+            ..Default::default()
+        };
+        let (_, fallback) = exec_channel_argv(
+            InitSource::Default,
+            &[],
+            Some(&s(&["stash"])),
+            Some(&primary),
+        );
+        assert_eq!(fallback, s(&["svc"]));
     }
 
     #[test]

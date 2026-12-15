@@ -132,6 +132,13 @@ kept intentionally compact.
 starts a microVM, and executes either the requested command or a shell. By default the
 guest uses virtkit's embedded kernel and runs `vk-agent` as PID 1.
 
+By default, `vk run IMAGE` prints boot information and exits. Use `--image-command`
+to run the image's ENTRYPOINT and CMD as `docker run` does. For example, to start
+Grafana in the background, run
+`vk run --detach --name grafana --net --image-command grafana/grafana`.
+As with a trailing command, `vk-agent` stays PID 1. By default, the run ends when
+the command exits.
+
 The image's `ENV`, with `--env` and `--env-file` over it, reaches commands the agent
 starts. Its `USER` sets their default identity. Login shells recover the environment
 through `/etc/profile.d/zz-virtkit-env.sh`, mounted from `/run` without writing the

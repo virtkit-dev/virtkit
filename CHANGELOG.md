@@ -13,6 +13,10 @@ All notable changes to virtkit will be documented in this file.
   received in `publish/NAME.bytes` under the run's state directory.
 - **`vk gc --json` prints one JSON object.** It reports counts, bytes reclaimed or
   projected, and reasons by category, plus what was kept and free space before and after.
+- **`vk run --image-command` runs the image's ENTRYPOINT and CMD** in place of
+  the default boot probe, as in `docker run`. Omit the trailing command to run
+  a service such as a web app until it exits or you stop the VM. Works with
+  existing images and `-f` builds.
 
 ### Fixed
 
