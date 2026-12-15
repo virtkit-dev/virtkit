@@ -9,8 +9,16 @@
 //! Cached pages can keep inodes resident, so a trim that leaves the count high is followed
 //! by one that drops the page cache too.
 //!
-//! Trimming is not a ceiling: open files stay held, lookups can outpace reclamation, and
-//! guests without a reachable agent cannot be trimmed.
+//! Lookups can outpace polling. At three quarters of the descriptor limit, a share
+//! refuses ordinary lookups of new inodes and wakes the watcher for an early trim.
+//! Each worker can defer up to 64 requests and retry them as the guest forgets inodes.
+//! After 5 s without a release, a still-starved request returns `EMFILE` or `ENFILE`.
+//! New requests short of descriptors then fail immediately for 30 s or until a release.
+//!
+//! A walk can refill the cache between polls, so the watcher also counts inodes
+//! released since the trim request.
+//!
+//! Open files stay held, and guests without a reachable agent cannot be trimmed.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,6 +41,17 @@ const SETTLE: Duration = Duration::from_secs(5);
 
 /// Delay after a full trim leaves the count high, or retries keep failing.
 const BACKOFF: Duration = Duration::from_secs(300);
+
+/// Minimum interval between dentry-only reports. Full trims are always logged.
+/// A long walk can trigger a trim every few hundred milliseconds.
+const REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// Time to allow for FORGETs before a starved share escalates to a full trim.
+const FORGETS: Duration = Duration::from_millis(100);
+
+/// Releasing one eighth of the inodes held at the request (at least one)
+/// counts as enough progress for deferred requests.
+const WORKED: u64 = 8;
 
 /// Retry delay for a failed trim: the guest may be paused or its agent not ready.
 const RETRY: Duration = Duration::from_secs(10);
@@ -68,7 +87,8 @@ impl Trim {
 /// Held-inode thresholds derived from the process's descriptor limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Limits {
-    /// Below this count, the next trim drops only dentries and inodes.
+    /// Below this count, assume descriptor pressure comes from elsewhere and
+    /// reset the next trim to dentries and inodes only.
     low: u64,
     /// Start trimming here, reserving half the limit for uncounted descriptors:
     /// open file and directory handles, and the VMM's own descriptors.
@@ -94,17 +114,44 @@ struct Policy {
     last: Option<Instant>,
     /// Consecutive failed trims.
     failed: u32,
-    /// Trims the guest carried out since the count was last under [`Limits::low`].
+    /// Completed trims since the held count fell below [`Limits::low`] or a trim
+    /// released enough inodes.
     tried: u32,
+    /// Held and released counts at the last trim request, until enough inodes are freed.
+    asked: Option<(u64, u64)>,
+    /// After [`Policy::next`] declines, the next trim deadline. `now` means wait
+    /// only for a fresh signal. `None` means no trim is needed.
+    due: Option<Instant>,
 }
 
 impl Policy {
     /// The trim to ask for now, if any. The caller reports how it went with [`Policy::done`].
-    fn next(&mut self, held: u64, limits: Limits, now: Instant) -> Option<Trim> {
-        if held < limits.low {
+    /// `released` counts inode releases across all shares since startup.
+    /// `starved` signals descriptor pressure that may have left requests waiting.
+    fn next(
+        &mut self,
+        held: u64,
+        released: u64,
+        limits: Limits,
+        now: Instant,
+        starved: bool,
+    ) -> Option<Trim> {
+        let proved = self.worked(released);
+        if held < limits.low || proved {
             self.tried = 0;
         }
-        if held < limits.high {
+        if proved {
+            self.asked = None;
+            // FORGETs may have satisfied the requests behind this signal.
+            // A request still waiting signals again within milliseconds.
+            if starved {
+                self.due = Some(now);
+                return None;
+            }
+        }
+        let floor = if starved { limits.low } else { limits.high };
+        if held < floor {
+            self.due = None;
             return None;
         }
         let wait = if self.failed > RETRIES {
@@ -113,22 +160,35 @@ impl Policy {
             RETRY
         } else if self.tried >= 2 {
             BACKOFF
+        } else if starved && self.tried == 0 {
+            Duration::ZERO
+        } else if starved {
+            FORGETS
         } else if held >= limits.urgent {
             SETTLE
         } else {
             COOLDOWN
         };
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) < wait)
+        if let Some(last) = self.last
+            && now.duration_since(last) < wait
         {
+            self.due = Some(last + wait);
             return None;
         }
+        self.due = None;
+        self.asked = Some((held, released));
         Some(if self.tried == 0 {
             Trim::Dentries
         } else {
             Trim::All
         })
+    }
+
+    /// Count releases across all shares since the latest trim request, even if new
+    /// lookups have already brought the held count back up.
+    fn worked(&self, released: u64) -> bool {
+        self.asked
+            .is_some_and(|(held, before)| released.wrapping_sub(before) >= (held / WORKED).max(1))
     }
 
     /// Record completion at `now`. Failed trims are retried without escalation.
@@ -140,6 +200,50 @@ impl Policy {
         } else {
             self.failed = self.failed.saturating_add(1);
         }
+    }
+}
+
+/// Count dentry-only trims within [`REPORT_EVERY`] of the last report and include
+/// them in the next report.
+#[derive(Debug, Default)]
+struct Reports {
+    last: Option<Instant>,
+    held_back: u32,
+}
+
+impl Reports {
+    /// Return the pending count if this completed trim should be logged.
+    fn report(&mut self, what: Trim, now: Instant) -> Option<u32> {
+        if what == Trim::Dentries
+            && self
+                .last
+                .is_some_and(|at| now.duration_since(at) < REPORT_EVERY)
+        {
+            self.held_back = self.held_back.saturating_add(1);
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.held_back))
+    }
+
+    /// Report pending trims when due, even if no further trim occurs.
+    fn flush(&mut self, now: Instant) -> Option<u32> {
+        if self.held_back == 0
+            || self
+                .last
+                .is_some_and(|at| now.duration_since(at) < REPORT_EVERY)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.held_back))
+    }
+}
+
+fn held_back(n: u32) -> String {
+    match n {
+        1 => "1 more trim".to_owned(),
+        n => format!("{n} more trims"),
     }
 }
 
@@ -218,23 +322,51 @@ pub fn watch(agent: &Path) -> Result<()> {
         .name("vk-fd-pressure".into())
         .spawn(move || {
             let mut policy = Policy::default();
+            let mut reports = Reports::default();
             loop {
-                std::thread::sleep(POLL);
+                let starved = krun::fs_wait_starved(POLL);
                 let held = krun::fs_held_inodes();
-                let Some(what) = policy.next(held, limits, Instant::now()) else {
+                let released = krun::fs_released_inodes();
+                let now = Instant::now();
+                let Some(what) = policy.next(held, released, limits, now, starved) else {
+                    if let Some(n) = reports.flush(now) {
+                        eprintln!(
+                            "virtkit: had the guest drop its cached directory entries {} \
+                             since the last report",
+                            held_back(n)
+                        );
+                    }
+                    // Sleep until the next poll or trim to avoid waking on every refusal.
+                    if starved {
+                        let due = policy
+                            .due
+                            .map_or(POLL, |due| due.saturating_duration_since(now));
+                        std::thread::sleep(due.min(POLL));
+                    }
                     continue;
                 };
                 let outcome = rt.block_on(trim(&agent, what));
-                policy.done(outcome.is_ok(), Instant::now());
+                let ended = Instant::now();
+                policy.done(outcome.is_ok(), ended);
+                // Clear signals raised during the trim. Pending requests signal again on retry.
+                krun::fs_wait_starved(Duration::ZERO);
                 match outcome {
-                    Ok(()) => eprintln!(
-                        "virtkit: the guest's shares held {held} files open on the host: \
-                         had it drop its {}",
-                        match what {
-                            Trim::Dentries => "cached directory entries",
-                            Trim::All => "page cache",
+                    Ok(()) => {
+                        if let Some(n) = reports.report(what, ended) {
+                            let since = match n {
+                                0 => String::new(),
+                                n => format!(" ({} since the last report)", held_back(n)),
+                            };
+                            eprintln!(
+                                "virtkit: the guest's shares held {held} files open on the host: \
+                                 had it drop its {}{since}",
+                                match what {
+                                    Trim::Dentries => "cached directory entries",
+                                    Trim::All => "page cache",
+                                }
+                            );
                         }
-                    ),
+                    }
                     Err(e) => eprintln!(
                         "virtkit: the guest's shares hold {held} files open on the host, and \
                          it could not be made to drop its caches: {e:#}"
@@ -260,6 +392,9 @@ mod tests {
     struct Guest {
         policy: Policy,
         ok: bool,
+        starved: bool,
+        /// Inodes released so far.
+        released: u64,
     }
 
     impl Guest {
@@ -267,11 +402,15 @@ mod tests {
             Guest {
                 policy: Policy::default(),
                 ok,
+                starved: false,
+                released: 0,
             }
         }
 
         fn next(&mut self, held: u64, now: Instant) -> Option<Trim> {
-            let trim = self.policy.next(held, LIMITS, now);
+            let trim = self
+                .policy
+                .next(held, self.released, LIMITS, now, self.starved);
             if trim.is_some() {
                 self.policy.done(self.ok, now);
             }
@@ -382,6 +521,115 @@ mod tests {
     }
 
     #[test]
+    fn a_starved_share_is_trimmed_at_once_while_trims_release_inodes() {
+        let mut guest = Guest::new(true);
+        guest.starved = true;
+        let t0 = Instant::now();
+        // Under `low`, the descriptors went elsewhere.
+        assert_eq!(guest.next(349, t0), None);
+        assert_eq!(guest.next(400, t0), Some(Trim::Dentries));
+        // The walk replaced the eighth of the inodes just released. A fresh signal
+        // still triggers a dentry trim without delay or escalation.
+        guest.released += 50;
+        assert_eq!(guest.next(400, t0), None);
+        assert_eq!(guest.policy.due, Some(t0));
+        assert_eq!(guest.next(400, t0), Some(Trim::Dentries));
+        guest.released += 400;
+        assert_eq!(guest.next(400, t0), None);
+        assert_eq!(guest.next(400, t0), Some(Trim::Dentries));
+    }
+
+    /// FORGETs may have satisfied the requests behind a signal. Between `low` and `high`,
+    /// wait for a fresh signal before trimming again.
+    #[test]
+    fn a_trim_that_worked_needs_a_fresh_signal_for_the_next() {
+        let mut guest = Guest::new(true);
+        guest.starved = true;
+        let t0 = Instant::now();
+        assert_eq!(guest.next(450, t0), Some(Trim::Dentries));
+        guest.released += 60;
+        assert_eq!(guest.next(450, t0 + POLL), None);
+        guest.starved = false;
+        assert_eq!(guest.next(450, t0 + POLL * 2), None);
+        assert_eq!(guest.policy.due, None);
+    }
+
+    #[test]
+    fn a_declined_trim_says_when_it_is_due() {
+        let mut guest = Guest::new(true);
+        guest.starved = true;
+        let t0 = Instant::now();
+        assert_eq!(guest.next(400, t0), Some(Trim::Dentries));
+        assert_eq!(guest.next(400, t0), None);
+        assert_eq!(guest.policy.due, Some(t0 + FORGETS));
+        assert_eq!(guest.next(349, t0), None);
+        assert_eq!(guest.policy.due, None);
+    }
+
+    #[test]
+    fn a_starved_share_whose_trims_release_too_little_escalates_then_backs_off() {
+        let mut guest = Guest::new(true);
+        guest.starved = true;
+        let t0 = Instant::now();
+        assert_eq!(guest.next(400, t0), Some(Trim::Dentries));
+        // The guest's FORGETs get a moment to arrive.
+        guest.released += 49;
+        assert_eq!(guest.next(400, t0 + FORGETS / 2), None);
+        let t1 = t0 + FORGETS;
+        assert_eq!(guest.next(400, t1), Some(Trim::All));
+        // The second trim starts with a fresh release count.
+        guest.released += 49;
+        assert_eq!(guest.next(400, t1 + FORGETS), None);
+        assert_eq!(guest.next(400, t1 + BACKOFF - POLL), None);
+        assert_eq!(guest.next(400, t1 + BACKOFF), Some(Trim::All));
+        // Releasing enough inodes ends the backoff.
+        guest.released += 50;
+        assert_eq!(guest.next(400, t1 + BACKOFF), None);
+        assert_eq!(guest.next(400, t1 + BACKOFF), Some(Trim::Dentries));
+    }
+
+    #[test]
+    fn released_inodes_spare_a_polled_guest_the_escalation() {
+        let mut guest = Guest::new(true);
+        let t0 = Instant::now();
+        assert_eq!(guest.next(600, t0), Some(Trim::Dentries));
+        guest.released += 75;
+        // No requests are waiting, so the cooldown still applies.
+        assert_eq!(guest.next(600, t0 + POLL), None);
+        assert_eq!(guest.next(600, t0 + COOLDOWN), Some(Trim::Dentries));
+        assert_eq!(guest.next(600, t0 + COOLDOWN * 2), Some(Trim::All));
+    }
+
+    #[test]
+    fn a_starved_share_waits_out_failed_trims() {
+        let mut guest = Guest::new(false);
+        guest.starved = true;
+        let t0 = Instant::now();
+        assert_eq!(guest.next(600, t0), Some(Trim::Dentries));
+        assert_eq!(guest.next(600, t0 + POLL), None);
+        assert_eq!(guest.next(600, t0 + RETRY), Some(Trim::Dentries));
+    }
+
+    /// Full trims always include the pending count. Flush any remaining dentry-only
+    /// reports once the minute is up, even if the walk has ended.
+    #[test]
+    fn trims_are_reported_once_a_minute_and_page_cache_ones_always() {
+        let mut reports = Reports::default();
+        let t0 = Instant::now();
+        assert_eq!(reports.flush(t0), None);
+        assert_eq!(reports.report(Trim::Dentries, t0), Some(0));
+        assert_eq!(reports.report(Trim::Dentries, t0 + POLL), None);
+        assert_eq!(reports.report(Trim::Dentries, t0 + POLL * 2), None);
+        assert_eq!(reports.report(Trim::All, t0 + POLL * 3), Some(2));
+        assert_eq!(reports.report(Trim::Dentries, t0 + POLL * 4), None);
+        assert_eq!(reports.flush(t0 + POLL * 5), None);
+        assert_eq!(reports.flush(t0 + POLL * 3 + REPORT_EVERY), Some(1));
+        assert_eq!(reports.flush(t0 + POLL * 3 + REPORT_EVERY * 3), None);
+        assert_eq!(held_back(1), "1 more trim");
+        assert_eq!(held_back(2), "2 more trims");
+    }
+
+    #[test]
     fn the_agents_last_complaint_fits_one_line() {
         assert_eq!(last_line(""), None);
         assert_eq!(last_line(" \n\n"), None);
@@ -396,10 +644,13 @@ mod tests {
     fn the_cooldown_counts_from_the_trims_end() {
         let mut policy = Policy::default();
         let t0 = Instant::now();
-        assert_eq!(policy.next(600, LIMITS, t0), Some(Trim::Dentries));
+        assert_eq!(policy.next(600, 0, LIMITS, t0, false), Some(Trim::Dentries));
         let ended = t0 + COOLDOWN * 2;
         policy.done(true, ended);
-        assert_eq!(policy.next(600, LIMITS, ended + POLL), None);
-        assert_eq!(policy.next(600, LIMITS, ended + COOLDOWN), Some(Trim::All));
+        assert_eq!(policy.next(600, 0, LIMITS, ended + POLL, false), None);
+        assert_eq!(
+            policy.next(600, 0, LIMITS, ended + COOLDOWN, false),
+            Some(Trim::All)
+        );
     }
 }

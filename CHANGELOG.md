@@ -21,8 +21,11 @@ All notable changes to virtkit will be documented in this file.
 ### Fixed
 
 - **Large `--volume` directory listings no longer stop early without warning.**
-  With a low open-file limit (4096 on some NAS systems), directory walks now list
-  every name and report "No file descriptors available" for files vk cannot open.
+  A low open-file limit (4096 on some NAS systems) could silently cut a listing short.
+  At the share's inode cap, vk can ask the guest to drop caches. File accesses can wait
+  for descriptors to become available. If the guest keeps too many files in use,
+  listings still include every name and tools such as `find` report "too many open
+  files" (`EMFILE`) for files vk cannot open.
 - **`vk run --primary` now handles program names with spaces as Docker does.**
   Without an entrypoint, vk used to interpret a single exec-form CMD element
   as a shell command line.
