@@ -279,11 +279,11 @@ impl VsockMuxer {
         match update.remove_proxy {
             ProxyRemoval::Keep => {}
             ProxyRemoval::Immediate => {
-                info!("immediately removing proxy: {id}");
+                debug!("immediately removing proxy: {id}");
                 self.proxy_map.write().unwrap().remove(&id);
             }
             ProxyRemoval::Deferred => {
-                info!("deferring proxy removal: {id}");
+                debug!("deferring proxy removal: {id}");
                 if let Some(reaper_sender) = &self.reaper_sender
                     && reaper_sender.send(id).is_err()
                 {

@@ -475,6 +475,11 @@ unlocking the proxy so a stale change cannot overwrite a newer one. Apply the re
 update after unlocking the proxy map because it may remove the proxy. Ignore events the
 proxy no longer polls for and guest shutdowns after reset. See `unix_proxy::unix::tests`.
 
+`src/devices/src/virtio/vsock/{muxer.rs,muxer_thread.rs}` — log "deferring proxy removal"
+and "immediately removing proxy" at debug. Upstream logs once per closed connection at
+info on the device thread and warn on the muxer thread. The `vk publish` VM probe alone
+triggered a warning every 5 s.
+
 ### Guest PMU (forward-ported from the 1.19 tree)
 
 `src/cpuid/src/transformer/{mod.rs,intel.rs}` + `src/libkrun/src/vmm/{resources.rs,
