@@ -204,7 +204,8 @@ pub(crate) fn confirm_connect(
 pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
     let mut update = ProxyUpdate::default();
 
-    let ret = if let Some(buf) = pkt.buf() {
+    // The descriptor may hold more than the packet carries (local patch).
+    let ret = if let Some(buf) = pkt.buf().and_then(|buf| buf.get(..pkt.len() as usize)) {
         #[cfg(target_os = "macos")]
         let flags = MsgFlags::empty();
 
