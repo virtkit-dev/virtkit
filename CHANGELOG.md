@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.133.3] - 2026-12-15
+
 ### Added
 
 - **The hidden `vk image-digest IMAGE` command prints the digest `vk build` uses for `FROM IMAGE`.**
@@ -6799,7 +6801,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.133.2...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.133.3...HEAD
+[0.133.3]: https://github.com/virtkit-dev/virtkit/compare/v0.133.2...v0.133.3
 [0.133.2]: https://github.com/virtkit-dev/virtkit/compare/v0.133.1...v0.133.2
 [0.133.1]: https://github.com/virtkit-dev/virtkit/compare/v0.133.0...v0.133.1
 [0.133.0]: https://github.com/virtkit-dev/virtkit/compare/v0.132.2...v0.133.0
