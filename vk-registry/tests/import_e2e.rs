@@ -91,6 +91,8 @@ struct Registry {
     artifacts: PathBuf,
     import: PathBuf,
     url: String,
+    /// The plain HTTP distribution listener.
+    dist: String,
     hold: PathBuf,
     child: Option<Child>,
 }
@@ -110,6 +112,7 @@ impl Registry {
         )
         .unwrap();
         let port = free_port();
+        let dist_port = free_port();
         let artifacts = dir.join("artifacts");
         let config = etc.join("registry.toml");
         std::fs::write(
@@ -118,7 +121,15 @@ impl Registry {
                 "addr = \"127.0.0.1:{port}\"\nroot = {:?}\n\n[artifacts]\nroot = {artifacts:?}\n\
                  cap = \"4G\"\nmaintenance_keys = {keys:?}\nimport_from = [{import:?}]\n\n\
                  [[publish.root]]\nname = \"release\"\nmutable = [\"iso/*/latest*\"]\n\
-                 ordered = [\"**/latest*\"]\ncreate_once = [\"delivery/*\"]\n",
+                 ordered = [\"**/latest*\"]\ncreate_once = [\"delivery/*\"]\n\n\
+                 [[publish.root]]\nname = \"product\"\naccess = \"anonymous\"\nhttp = true\n\
+                 [[publish.root]]\nname = \"tools\"\naccess = \"anonymous\"\nhttp = true\n\
+                 [[publish.root]]\nname = \"repositories\"\naccess = \"anonymous\"\nhttp = true\n\n\
+                 [dist]\nhttp_addr = \"127.0.0.1:{dist_port}\"\nhosts = [\n\
+                 {{ name = \"repositories.example\", roots = [\"product\", \"tools\", \"repositories\"] }},\n\
+                 {{ name = \"old.example\", roots = [\"product\", \"tools\", \"repositories\"] }},\n]\n\n\
+                 [[dist.alias]]\nfrom = \"java\"\nto = \"tools/java\"\n\n\
+                 [[dist.alias]]\nfrom = \"packages\"\nto = \"tools/packages\"\n",
                 dir.join("store")
             ),
         )
@@ -130,6 +141,7 @@ impl Registry {
             artifacts,
             import,
             url: format!("http://127.0.0.1:{port}"),
+            dist: format!("http://127.0.0.1:{dist_port}"),
             child: None,
         }
     }
@@ -248,6 +260,13 @@ impl Drop for Registry {
 fn top(name: &str) -> Directory {
     Directory::Publish {
         root: "release".into(),
+        top: name.into(),
+    }
+}
+
+fn top_of(root: &str, name: &str) -> Directory {
+    Directory::Publish {
+        root: root.into(),
         top: name.into(),
     }
 }
@@ -772,4 +791,143 @@ async fn a_correction_loses_to_a_claim_made_since() {
     let resp = remove("v/file", imported).await.unwrap();
     assert_eq!(resp.status().as_u16(), 412);
     assert!(a.current(&top("tools")).unwrap().is_some());
+}
+
+/// Check old URLs after import on both hosts, including `latest` links, files directly
+/// under an alias, a root named after the server, trailing-slash redirects that preserve
+/// the alias, listings and a sort query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_urls_are_answered() {
+    let mut r = Registry::new("old-urls");
+    let iso = noise(100 << 10, 7);
+    let src = r.import.join("old");
+    put(
+        &src,
+        "product/ci-iso/master/product-1.2.iso",
+        &iso,
+        1_600_000_000,
+    );
+    std::os::unix::fs::symlink(
+        "product-1.2.iso",
+        src.join("product/ci-iso/master/latest.iso"),
+    )
+    .unwrap();
+    put(&src, "product/qa/backups/b.wbk", b"backup", 1_600_000_000);
+    put(
+        &src,
+        "product/RDPClient/rdpclient_1.0.tar.gz",
+        b"rdp",
+        1_600_000_000,
+    );
+    put(
+        &src,
+        "java/apache-maven-3.9-bin.tar.gz",
+        b"maven",
+        1_600_000_000,
+    );
+    put(&src, "java/tool~1.0.tar.gz", b"a tool", 1_600_000_000);
+    put(&src, "packages/pool/a_1.0_amd64.deb", b"deb", 1_600_000_000);
+    put(&src, "repositories/iso/x.iso", b"x", 1_600_000_000);
+    r.start();
+    for (from, to) in [
+        ("old/product/ci-iso", "product:ci-iso/"),
+        ("old/product/qa", "product:qa/"),
+        ("old/product/RDPClient", "product:RDPClient/"),
+        ("old/java", "tools:java/"),
+        ("old/packages", "tools:packages/"),
+        ("old/repositories/iso", "repositories:iso/"),
+    ] {
+        let (code, out, err) = r.import(from, to, &[]);
+        assert_eq!(code, 0, "{from}: {out}{err}");
+    }
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let file = |b: &[u8]| format!("sha256 {}", sha256(b));
+    let moved = |to: &str| format!("301 {to}");
+    let table: Vec<(&str, String)> = vec![
+        ("/product/ci-iso/master/latest.iso", file(&iso)),
+        ("/product/ci-iso/master/product-1.2.iso", file(&iso)),
+        ("/product/qa/backups/b.wbk", file(b"backup")),
+        ("/product/RDPClient/rdpclient_1.0.tar.gz", file(b"rdp")),
+        ("/java/apache-maven-3.9-bin.tar.gz", file(b"maven")),
+        ("/java/tool~1.0.tar.gz", file(b"a tool")),
+        ("/java/tool%7E1.0.tar.gz", file(b"a tool")),
+        ("/packages/pool/a_1.0_amd64.deb", file(b"deb")),
+        ("/repositories/iso/x.iso", file(b"x")),
+        ("/product/ci-iso/master", moved("/product/ci-iso/master/")),
+        ("/product", moved("/product/")),
+        ("/java", moved("/java/")),
+        ("//java", moved("/java/")),
+        ("/packages/pool", moved("/packages/pool/")),
+        (
+            "/product/ci-iso/master/?C=N;O=D",
+            "listing latest.iso product-1.2.iso".into(),
+        ),
+        ("/product/", "listing RDPClient ci-iso qa".into()),
+        (
+            "/java/",
+            "listing apache-maven-3.9-bin.tar.gz tool~1.0.tar.gz".into(),
+        ),
+        ("/nothing/here", "404".into()),
+    ];
+    for host in ["repositories.example", "old.example"] {
+        for (path, want) in &table {
+            let resp = http
+                .get(format!("{}{path}", r.dist))
+                .header("host", host)
+                .header("accept", "application/json")
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let location = resp
+                .headers()
+                .get("location")
+                .map(|l| l.to_str().unwrap().to_string());
+            let body = resp.bytes().await.unwrap();
+            let got = match status {
+                200 if want.starts_with("listing") => {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let names: Vec<&str> = v["entries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e["name"].as_str().unwrap())
+                        .collect();
+                    format!("listing {}", names.join(" "))
+                }
+                200 => file(&body),
+                301 => moved(&location.unwrap_or_default()),
+                s => s.to_string(),
+            };
+            assert_eq!(&got, want, "{host} {path}");
+        }
+    }
+    // A tree selector through the alias reads the tree it names.
+    let tree = r
+        .open()
+        .current(&top_of("tools", "java"))
+        .unwrap()
+        .unwrap()
+        .1
+        .current
+        .digest;
+    let resp = http
+        .get(format!("{}/java/@{tree}/tool~1.0.tar.gz", r.dist))
+        .header("host", "old.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"a tool");
+    // A host that sees none of the roots, alias included.
+    let resp = http
+        .get(format!("{}/java/apache-maven-3.9-bin.tar.gz", r.dist))
+        .header("host", "elsewhere.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 404);
 }

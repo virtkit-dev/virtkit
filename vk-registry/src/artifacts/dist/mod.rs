@@ -99,6 +99,56 @@ pub struct DistSpec {
     pub keys: Option<PathBuf>,
     pub max_connections: usize,
     pub max_connections_per_client: usize,
+    /// `[[dist.alias]]`: first path segments answered as a root or a top directory.
+    pub aliases: Vec<Alias>,
+}
+
+/// The most `[[dist.alias]]` tables.
+pub const MAX_ALIASES: usize = 64;
+
+/// `[[dist.alias]]` maps the first path segment `from` to `root` or `root/top`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alias {
+    pub from: String,
+    pub root: String,
+    pub top: Option<String>,
+}
+
+impl Alias {
+    /// The names `from` stands for.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.root.as_str()).chain(self.top.as_deref())
+    }
+
+    /// Restore `from` in the canonical target path built by [`directory_path`] or
+    /// [`shown_path`]. Only replace whole path segments.
+    fn as_sent(&self, path: String, encode: fn(&str) -> String) -> String {
+        let prefix: String = self.names().map(|n| format!("/{}", encode(n))).collect();
+        match path.strip_prefix(&prefix) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                format!("/{}{rest}", encode(&self.from))
+            }
+            _ => path,
+        }
+    }
+}
+
+/// Match the first non-empty decoded segment against `from`. Return the rewritten path
+/// and matching alias, or `None` if no alias applies.
+pub fn aliased<'a>(aliases: &'a [Alias], raw: &str) -> Option<(String, &'a Alias)> {
+    let rest = raw.strip_prefix('/')?;
+    let start = rest.len() - rest.trim_start_matches('/').len();
+    let first = &rest[start..];
+    let end = first.find('/').unwrap_or(first.len());
+    let name = super::routes::path_decode(&first[..end])?;
+    let alias = aliases.iter().find(|a| a.from == name)?;
+    let mut out = String::new();
+    for n in alias.names() {
+        out.push('/');
+        out.push_str(&href_name(n));
+    }
+    out.push_str(&first[end..]);
+    Some((out, alias))
 }
 
 impl Default for DistSpec {
@@ -112,6 +162,7 @@ impl Default for DistSpec {
             keys: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_connections_per_client: DEFAULT_MAX_CONNECTIONS_PER_CLIENT,
+            aliases: Vec::new(),
         }
     }
 }
@@ -651,7 +702,20 @@ async fn route(
         Method::HEAD => true,
         _ => return Ok((not_allowed(), None)),
     };
-    let target = match parse(req.uri().path()) {
+    // Enforce MAX_PATH on the original path too. Parsing and admission use the target
+    // so aliases grant exactly the same access as direct requests.
+    let raw = req.uri().path();
+    let aliases = state
+        .store
+        .artifacts()
+        .and_then(|a| a.dist.as_ref())
+        .map_or(&[][..], |d| &d.spec.aliases[..]);
+    let (parsed, alias) = match aliased(aliases, raw) {
+        Some(_) if raw.len() > MAX_PATH => (Err(StatusCode::URI_TOO_LONG), None),
+        Some((rewritten, a)) => (parse(&rewritten), Some(a)),
+        None => (parse(raw), None),
+    };
+    let target = match parsed {
         Ok(t) => t,
         Err(status) => return Ok((refused_path(status), None)),
     };
@@ -692,17 +756,18 @@ async fn route(
         head,
         conditions: &conditions,
         limits: &limits,
+        alias,
     };
     let resp = match &target {
         Target::Icon => icon(head)?,
         Target::Capability { .. } => {
             through_capability(&a, &answer, accept, Listings::Yes, peer).await?
         }
-        Target::Root { slash: false, .. } => redirect(&target, req.uri().query())?,
+        Target::Root { slash: false, .. } => redirect(&target, req.uri().query(), alias)?,
         Target::Root { root, slash: true } => {
             let rep = listing::representation(accept.iter().map(String::as_str), false);
             let root = root.clone();
-            let render = Render::of(&target, &limits);
+            let render = Render::of(&target, &limits, alias);
             let rendered = move |found| render.apply(found);
             match blocking(&a, move |a| tops(a, &root, rep, &limits), rendered).await? {
                 None => unavailable("too many reads at once: try again"),
@@ -731,7 +796,7 @@ async fn route(
                 limits,
                 client: peer.client,
             };
-            let render = Render::of(&target, &limits);
+            let render = Render::of(&target, &limits, alias);
             let rendered = move |(found, base)| Ok((render.apply(found)?, base));
             match blocking(&a, move |a| resolve(a, ask), rendered).await? {
                 None => unavailable("too many reads at once: try again"),
@@ -780,6 +845,7 @@ pub(crate) async fn capability(
         head,
         conditions: &conditions,
         limits: &limits,
+        alias: None,
     };
     let peer = Peer::of(&req);
     let mut resp = through_capability(&a, &answer, Vec::new(), Listings::No, peer).await?;
@@ -816,7 +882,7 @@ async fn through_capability(
         listings,
         peer,
     };
-    let render = Render::of(answer.target, answer.limits);
+    let render = Render::of(answer.target, answer.limits, None);
     let rendered = move |found| render.apply(found);
     Ok(
         match blocking(a, move |a| resolve_capability(a, ask), rendered).await? {
@@ -895,6 +961,8 @@ struct Answer<'a> {
     head: bool,
     conditions: &'a Conditions,
     limits: &'a Limits,
+    /// The alias the request named, if any: a redirect and a page's title keep its name.
+    alias: Option<&'a Alias>,
 }
 
 fn icon(head: bool) -> Result<Response<Body>> {
@@ -909,8 +977,11 @@ fn icon(head: bool) -> Result<Response<Body>> {
         }))?)
 }
 
-fn redirect(target: &Target, query: Option<&str>) -> Result<Response<Body>> {
+fn redirect(target: &Target, query: Option<&str>, alias: Option<&Alias>) -> Result<Response<Body>> {
     let mut location = directory_path(target);
+    if let Some(a) = alias {
+        location = a.as_sent(location, href_name);
+    }
     if let Some(q) = query {
         location.push('?');
         location.push_str(q);
@@ -1537,9 +1608,13 @@ struct Render {
 }
 
 impl Render {
-    fn of(target: &Target, limits: &Limits) -> Render {
+    fn of(target: &Target, limits: &Limits, alias: Option<&Alias>) -> Render {
+        let shown = shown_path(target);
         Render {
-            shown: shown_path(target),
+            shown: match alias {
+                Some(a) => a.as_sent(shown, crate::html_escape),
+                None => shown,
+            },
             provenance: matches!(target, Target::Path { .. }),
             cap: limits.listing.rendered,
         }
@@ -1686,7 +1761,7 @@ fn respond_found(found: Found, answer: &Answer) -> Result<Response<Body>> {
         Found::Missing => not_found(),
         Found::Busy => unavailable("too many downloads at once: try again"),
         Found::Gone => error_response(StatusCode::GONE, "REVOKED", "this file is revoked"),
-        Found::Redirect => redirect(target, answer.query)?,
+        Found::Redirect => redirect(target, answer.query, answer.alias)?,
         Found::Refused(listing::Refused::TooLarge) => too_large(target),
         Found::Refused(listing::Refused::OutOfTime) => {
             unavailable("this directory takes too long to list now: try again")
@@ -1699,9 +1774,10 @@ fn respond_found(found: Found, answer: &Answer) -> Result<Response<Body>> {
             html,
         } => in_memory(body, etag, content_type, html, answer)?,
         // Rendered here only if resolution did not.
-        found @ (Found::DirInfo(_) | Found::Listing { .. } | Found::Entry(_)) => {
-            respond_found(Render::of(target, answer.limits).apply(found)?, answer)?
-        }
+        found @ (Found::DirInfo(_) | Found::Listing { .. } | Found::Entry(_)) => respond_found(
+            Render::of(target, answer.limits, answer.alias).apply(found)?,
+            answer,
+        )?,
         Found::File {
             entry,
             info,
@@ -1766,6 +1842,84 @@ mod tests {
             names: names.iter().map(|n| n.to_string()).collect(),
             slash,
         }
+    }
+
+    /// Rewriting preserves the raw suffix and parses like a direct request.
+    /// Redirects and HTML titles restore the alias from the decoded names.
+    #[test]
+    fn an_alias_is_its_target_under_another_name() {
+        let alias = |from: &str, root: &str, top: Option<&str>| Alias {
+            from: from.into(),
+            root: root.into(),
+            top: top.map(str::to_string),
+        };
+        let aliases = [
+            alias("java", "tools", Some("java")),
+            alias("packages", "upload", None),
+        ];
+        let hex = "a".repeat(64);
+        for (raw, direct) in [
+            ("/java/a.tar.gz", "/tools/java/a.tar.gz".to_string()),
+            ("//java//sub/", "/tools/java//sub/".to_string()),
+            ("/java", "/tools/java".to_string()),
+            ("/%6Aava/x", "/tools/java/x".to_string()),
+            ("/packages/pool/x.deb", "/upload/pool/x.deb".to_string()),
+            ("/packages", "/upload".to_string()),
+            (
+                &format!("/java/@sha256:{hex}/x"),
+                format!("/tools/java/@sha256:{hex}/x"),
+            ),
+        ] {
+            let (rewritten, _) = aliased(&aliases, raw).unwrap();
+            assert_eq!(rewritten, direct, "{raw}");
+            assert_eq!(parse(&rewritten), parse(&direct));
+        }
+        assert!(matches!(
+            parse(
+                &aliased(&aliases, &format!("/java/@sha256:{hex}/x"))
+                    .unwrap()
+                    .0
+            ),
+            Ok(Target::Path {
+                snapshot: Some(_),
+                ..
+            })
+        ));
+        for raw in ["/tools/java/x", "/javas/x", "/c/x", "/", "", "/%zz/x"] {
+            assert!(aliased(&aliases, raw).is_none(), "{raw}");
+        }
+        // Where a redirect and a page send the client: the alias, encoded from names.
+        let java = &aliases[0];
+        let sub = path("tools", "java", None, &["sub dir"], false);
+        assert_eq!(
+            java.as_sent(directory_path(&sub), href_name),
+            "/java/sub%20dir/"
+        );
+        assert_eq!(
+            java.as_sent(shown_path(&sub), crate::html_escape),
+            "/java/sub dir"
+        );
+        let top = path("tools", "java", None, &[], false);
+        assert_eq!(java.as_sent(directory_path(&top), href_name), "/java/");
+        let root = Target::Root {
+            root: "upload".into(),
+            slash: false,
+        };
+        assert_eq!(
+            aliases[1].as_sent(directory_path(&root), href_name),
+            "/packages/"
+        );
+        let other = path("upload", "pool", None, &[], false);
+        assert_eq!(
+            aliases[1].as_sent(directory_path(&other), href_name),
+            "/packages/pool/"
+        );
+        // `java` must not match `javascript`.
+        let near = path("tools", "javascript", None, &[], false);
+        assert_eq!(
+            java.as_sent(directory_path(&near), href_name),
+            "/tools/javascript/"
+        );
     }
 
     #[test]

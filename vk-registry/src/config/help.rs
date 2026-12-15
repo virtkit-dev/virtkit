@@ -34,6 +34,8 @@ enum Table {
     Dist,
     /// `[dist] hosts` entries
     DistHost,
+    /// `[[dist.alias]]`, repeatable
+    DistAlias,
 }
 
 /// One config-file key: where it lives, what it is called, and what it does. The order
@@ -471,6 +473,24 @@ const KEYS: &[Key] = &[
         name: "roots",
         help: "the publication roots it sees, or [\"*\"] for all",
     },
+    Key {
+        table: Table::Dist,
+        name: "alias",
+        help: "the [[dist.alias]] tables below; without them,\n\
+               publication URLs start with a root name",
+    },
+    Key {
+        table: Table::DistAlias,
+        name: "from",
+        help: "required first path segment answered as `to`: a root\n\
+               name no root, alias, `c` or `icons` takes",
+    },
+    Key {
+        table: Table::DistAlias,
+        name: "to",
+        help: "required `<root>` or `<root>/<top>` it stands for;\n\
+               hosts, access and keys are the target's",
+    },
 ];
 
 /// A shared-secret deployment, TLS terminated here, relaying what it does not hold.
@@ -564,6 +584,10 @@ fn render() -> String {
             "[dist] — the listener serving publication roots read-only:",
         ),
         (Table::DistHost, "[dist] hosts — each entry:"),
+        (
+            Table::DistAlias,
+            "[[dist.alias]] — a published directory under another first segment:",
+        ),
     ] {
         let _ = writeln!(out, "\n{heading}");
         for key in KEYS.iter().filter(|k| k.table == table) {
@@ -589,8 +613,8 @@ fn render() -> String {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        FileArtifacts, FileConfig, FileDist, FileDistHost, FileFlat, FileGcPrefix, FileHub,
-        FileOidc, FilePublishRoot, FileUpstream,
+        FileArtifacts, FileConfig, FileDist, FileDistAlias, FileDistHost, FileFlat, FileGcPrefix,
+        FileHub, FileOidc, FilePublishRoot, FileUpstream,
     };
     use super::*;
 
@@ -638,6 +662,7 @@ mod tests {
         let publish_root = toml::from_str::<FilePublishRoot>("nope = 1\n").map(|_| ());
         let dist = toml::from_str::<FileDist>("nope = 1\n").map(|_| ());
         let dist_host = toml::from_str::<FileDistHost>("nope = 1\n").map(|_| ());
+        let dist_alias = toml::from_str::<FileDistAlias>("nope = 1\n").map(|_| ());
         for (table, err) in [
             (Table::Top, top.unwrap_err()),
             (Table::Oidc, oidc.unwrap_err()),
@@ -649,6 +674,7 @@ mod tests {
             (Table::PublishRoot, publish_root.unwrap_err()),
             (Table::Dist, dist.unwrap_err()),
             (Table::DistHost, dist_host.unwrap_err()),
+            (Table::DistAlias, dist_alias.unwrap_err()),
         ] {
             let mut accepted = accepted(&err.to_string());
             let mut documented = documented(table);

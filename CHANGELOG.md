@@ -6,6 +6,10 @@ All notable changes to virtkit will be documented in this file.
 
 ### Added
 
+- **Keep existing file server URLs with `[[dist.alias]]`.** For example, `from = "java"`
+  and `to = "tools/java"` serve `/tools/java/<path>` at `/java/<path>`. The target's
+  host, access and key rules apply. Older releases reject this table. See
+  [docs/artifact-distribution.md](docs/artifact-distribution.md#aliases).
 - **`vk-registry artifact-import` adds a directory of the registry's host to a publication
   root.** With `[artifacts] import_from` naming the directories it may read, the running
   registry imports one into `<root>:<top>/[<path>/]`, through a socket in its artifact root

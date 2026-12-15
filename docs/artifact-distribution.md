@@ -89,6 +89,35 @@ wget --user mirror --password "$(cat mirror.key)" https://repositories.example/d
 No other credential of the registry (a hub token, an API key, a maintenance key) reads a root
 here, and a distribution key reads nothing anywhere else.
 
+## Aliases
+
+Use an alias to keep a URL like `/java/apache-maven-3.9-bin.tar.gz` or to serve one
+directory under two prefixes. Publish the files in a top directory such as `tools:java/`
+and make the old first segment an alias for it.
+
+```toml
+[[dist.alias]]
+from = "java"          # a URL's first segment
+to   = "tools/java"    # <root> or <root>/<top>
+```
+
+`/java/<path>` is then answered as `/tools/java/<path>`, and `/java/` lists that directory.
+
+- Choose a unique root name for `from`. It cannot match a `[[publish.root]]`, `c` or
+  `icons`. Set `to` to a configured root, optionally followed by one top name. You can
+  configure up to 64 aliases.
+- The path length limit applies to both the original and rewritten paths. The listener
+  parses the rewritten path as a direct request to the target. **The target's rules
+  apply** to hosts, `access`, `http` and keys. An alias grants no additional access
+  and needs no `hosts` entry for `from`.
+- A redirect for a missing slash and an HTML page's title keep the alias's name; listings
+  use relative links, so they work under it. A tree selector (`/java/@sha256:<hex>/…`), the
+  `x-vk-tree` header and a directory's description name the target as it is.
+- `/c/…` and `/icons/…` are never aliased; aliases do not exist on the registry's own
+  listener.
+- Aliases are read at start; changing them takes a restart or an update. Releases before
+  this one refuse `[[dist.alias]]`.
+
 ## What is served
 
 - A file: its bytes as a download (`application/octet-stream`, `Content-Disposition:

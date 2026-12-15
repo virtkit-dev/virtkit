@@ -757,6 +757,59 @@ async fn plain_http_serves_anonymous_http_roots_only() {
     assert_eq!(header(&headers, "referrer-policy"), Some("no-referrer"));
 }
 
+/// An alias is admitted as its target, on either transport, with no key, the target's,
+/// or another root's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alias_is_admitted_as_its_target() {
+    let roots = [("p", "product"), ("a", "anon"), ("s", "secret")];
+    let s = seeded("alias-matrix", |d| {
+        d.aliases = roots
+            .iter()
+            .map(|(from, root)| vk_registry::artifacts::dist::Alias {
+                from: from.to_string(),
+                root: root.to_string(),
+                top: Some("iso".into()),
+            })
+            .collect();
+    });
+    let http = s.client();
+    let mut statuses = std::collections::BTreeSet::new();
+    for (from, root) in roots {
+        for key in [None, Some(&s.key), Some(&s.other)] {
+            let (via, direct) = (format!("/{from}/a.iso"), format!("/{root}/iso/a.iso"));
+            let tls = |path: &str| {
+                let mut r = http.get(s.https(path));
+                if let Some(k) = key {
+                    r = r.bearer_auth(k);
+                }
+                r.send()
+            };
+            let want = tls(&direct).await.unwrap().status().as_u16();
+            assert_eq!(
+                tls(&via).await.unwrap().status().as_u16(),
+                want,
+                "https {via} {key:?}"
+            );
+            statuses.insert(want);
+            let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+            let plain = |path: &str| {
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n")
+            };
+            let want = raw(s.plain, &plain(&direct)).await.0;
+            assert_eq!(
+                raw(s.plain, &plain(&via)).await.0,
+                want,
+                "http {via} {key:?}"
+            );
+            statuses.insert(want);
+        }
+    }
+    assert!(
+        statuses.len() > 2,
+        "the matrix admits and refuses: {statuses:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_serves_its_roots_only() {
     let s = seeded("hosts", |d| {

@@ -338,6 +338,15 @@ struct FileDist {
     keys: Option<PathBuf>,
     max_connections: Option<usize>,
     max_connections_per_client: Option<usize>,
+    alias: Option<Vec<FileDistAlias>>,
+}
+
+/// `[[dist.alias]]`: a first path segment answered as a root, or a top directory of one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDistAlias {
+    from: String,
+    to: String,
 }
 
 /// `[dist] hosts`: the roots requests naming a host see.
@@ -663,6 +672,7 @@ impl FileDist {
                 "vk-registry: warning: [dist] sets no keys file: no request reads a root with access = \"key\""
             );
         }
+        let aliases = dist_aliases(self.alias.unwrap_or_default(), roots)?;
         Ok(DistSpec {
             addr: dist_addr,
             http_addr,
@@ -672,8 +682,67 @@ impl FileDist {
             keys: self.keys,
             max_connections,
             max_connections_per_client,
+            aliases,
         })
     }
+}
+
+/// `[[dist.alias]]`, checked: each `from` a root name no root, other alias or the listener's
+/// own paths take; each `to` a configured root, optionally with one top name; at most
+/// [`dist::MAX_ALIASES`].
+fn dist_aliases(
+    aliases: Vec<FileDistAlias>,
+    roots: &[crate::artifacts::policy::PublishRoot],
+) -> Result<Vec<crate::artifacts::dist::Alias>> {
+    use crate::artifacts::dist::{Alias, MAX_ALIASES};
+    if aliases.len() > MAX_ALIASES {
+        bail!("[[dist.alias]]: at most {MAX_ALIASES}");
+    }
+    let mut out: Vec<Alias> = Vec::new();
+    for a in aliases {
+        let named = |n: &str| n.len() <= crate::artifacts::objects::MAX_NAME;
+        if !vk_hub_proto::token::valid_root_name(&a.from) || !named(&a.from) {
+            bail!("[[dist.alias]] from = {:?} is not a root name", a.from);
+        }
+        if ["c", "icons"].contains(&a.from.as_str()) {
+            bail!(
+                "[[dist.alias]] from = {:?}: the listener answers that path itself",
+                a.from
+            );
+        }
+        if roots.iter().any(|r| r.name == a.from) {
+            bail!("[[dist.alias]] from = {:?} is a [[publish.root]]", a.from);
+        }
+        if out.iter().any(|o| o.from == a.from) {
+            bail!("[[dist.alias]] from = {:?} is configured twice", a.from);
+        }
+        let (root, top) = match a.to.split_once('/') {
+            Some((r, t)) => (r, Some(t)),
+            None => (a.to.as_str(), None),
+        };
+        if !roots.iter().any(|r| r.name == root) {
+            bail!(
+                "[[dist.alias]] {:?}: to = {:?} names no [[publish.root]]",
+                a.from,
+                a.to
+            );
+        }
+        if let Some(t) = top
+            && (vk_hub_proto::token::publication_repository(root, t).is_none() || !named(t))
+        {
+            bail!(
+                "[[dist.alias]] {:?}: to = {:?} is not <root> or <root>/<top>",
+                a.from,
+                a.to
+            );
+        }
+        out.push(Alias {
+            from: a.from,
+            root: root.to_string(),
+            top: top.map(str::to_string),
+        });
+    }
+    Ok(out)
 }
 
 /// `[dist] url`, checked: `https://host[:port]` and nothing after, one trailing `/` trimmed.
@@ -1107,6 +1176,12 @@ impl ServerConfig {
                     d.max_connections,
                     d.max_connections_per_client
                 ));
+                // Only when set, in `from` order.
+                if !d.aliases.is_empty() {
+                    let mut aliases = d.aliases.clone();
+                    aliases.sort_by(|x, y| x.from.cmp(&y.from));
+                    described.push_str(&format!(" aliases={aliases:?}"));
+                }
             }
             // Only when set; its paths are this host's own, left out.
             if !self.import.dirs.is_empty() {
@@ -2681,6 +2756,64 @@ mod tests {
             "[[flat]]\nprefix = \"a\"\ncap = 1\n[[flat]]\nprefix = \"a/b\"\ncap = 1\n",
         ] {
             assert!(load(bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[[dist.alias]]` names a free first segment and a configured root or top; it enters
+    /// the hash only when set.
+    #[test]
+    fn dist_aliases_are_checked() {
+        let dir = crate::testtmp::root().join("config-dist-alias");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("c.toml");
+        let load = |aliases: &str| {
+            std::fs::write(
+                &p,
+                format!(
+                    "root = {:?}\n[artifacts]\nroot = {:?}\ncap = 1\n\
+                     [[publish.root]]\nname = \"tools\"\naccess = \"anonymous\"\nhttp = true\n\
+                     [[publish.root]]\nname = \"upload\"\n\
+                     [dist]\nhttp_addr = \"127.0.0.1:0\"\n{aliases}",
+                    dir.join("store"),
+                    dir.join("artifacts")
+                ),
+            )
+            .unwrap();
+            ServerConfig::load(&p, None, None)
+        };
+        let alias =
+            |from: &str, to: &str| format!("[[dist.alias]]\nfrom = {from:?}\nto = {to:?}\n");
+        let cfg = load(&(alias("java", "tools/java") + &alias("packages", "upload"))).unwrap();
+        let d = cfg.artifacts.as_ref().unwrap().dist.as_ref().unwrap();
+        assert_eq!(d.aliases.len(), 2);
+        assert_eq!(
+            (d.aliases[0].root.as_str(), d.aliases[0].top.as_deref()),
+            ("tools", Some("java"))
+        );
+        let none = load("").unwrap();
+        assert_ne!(none.hub_facts().config_hash, cfg.hub_facts().config_hash);
+        let swapped = load(&(alias("packages", "upload") + &alias("java", "tools/java"))).unwrap();
+        assert_eq!(swapped.hub_facts().config_hash, cfg.hub_facts().config_hash);
+        let many: String = (0..=crate::artifacts::dist::MAX_ALIASES)
+            .map(|i| alias(&format!("a{i}"), "tools"))
+            .collect();
+        for bad in [
+            alias("tools", "upload"),
+            alias("c", "tools"),
+            alias("icons", "tools"),
+            alias("Java", "tools"),
+            alias("ja/va", "tools"),
+            alias("java", "nope"),
+            alias("java", "tools/"),
+            alias("java", "tools/a/b"),
+            alias("java", "tools") + &alias("java", "upload"),
+            "[[dist.alias]]\nfrom = \"java\"\n".to_string(),
+            "[[dist.alias]]\nfrom = \"java\"\nto = \"tools\"\nnope = 1\n".to_string(),
+            many,
+        ] {
+            assert!(load(&bad).is_err(), "{bad}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

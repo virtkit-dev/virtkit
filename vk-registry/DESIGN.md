@@ -1828,6 +1828,14 @@ access = "anonymous"   # or "key", the default
 http = true            # also on http_addr; anonymous roots only
 ```
 
+For `[[dist.alias]] from = "java", to = "tools/java"`, the listener replaces the first
+non-empty path segment if it decodes to `java`. It checks the original path's length,
+then parses the rewritten path and applies the same length, name and access checks as
+for a direct request to `tools/java`. An alias grants no additional access. Aliases cannot
+chain or be shadowed by writers because `from` cannot be a root and `to` must start with
+one. The listener rebuilds the alias from path names for trailing-slash redirects and
+HTML listing titles and headings.
+
 For publication roots the listener processes GET and HEAD in order.
 
 1. Split the raw path on `/`, drop empty segments and percent-decode each name
