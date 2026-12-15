@@ -1774,9 +1774,10 @@ pub fn same_dir(locked: &std::fs::File, dir: &Path) -> Result<()> {
     )
 }
 
-/// Best-effort identity of whoever holds `f`'s `flock`, as `pid 1234, up 19m`.
-/// `/proc/locks` lists every FLOCK holder by pid and `<major>:<minor>:<inode>`
-/// (major/minor in hex), which pins the owner without scanning each process's fds.
+/// Best-effort identity of the process that took `f`'s `flock`, as `pid 1234, up 19m`.
+/// Look up `<major>:<minor>:<inode>` (major/minor in hex) in `/proc/locks` to avoid
+/// scanning every process's fds. Each FLOCK names the original process even after it
+/// exits, so an inheriting child such as a `--detach` run won't appear there.
 /// The VM registry would name it better, but a run records itself there only once its
 /// VMM is up, and the run holding the lock may still be building — so procfs is
 /// the only source that covers the case, and `vk stop` has no entry to act on either.
@@ -1788,8 +1789,9 @@ pub fn same_dir(locked: &std::fs::File, dir: &Path) -> Result<()> {
 ///
 /// Callers use `Some` to wait for an existing environment (`dev::lock_holder`) or join a
 /// running editor reconciliation (`vk dev code`) instead of starting another. The text is
-/// for display only. `vms::stop_entry` uses the pid from [`flock_holder_pid`]: it signals
-/// the registered VM when the pid matches its run, or when `None` leaves the holder unknown.
+/// for display only. An unknown lock holder passes `vms::stop_entry`'s initial check.
+/// `vms::held_run` still requires a matching start time or, if none was recorded, a
+/// matching lock holder before signalling.
 pub fn flock_holder(f: &std::fs::File) -> Option<String> {
     let pid = flock_holder_pid(f)?;
     Some(match crate::usage::proc_age(pid) {
@@ -1800,10 +1802,14 @@ pub fn flock_holder(f: &std::fs::File) -> Option<String> {
 
 /// The pid [`flock_holder`] names, under the same caveats: the process that took the lock.
 pub fn flock_holder_pid(f: &std::fs::File) -> Option<i32> {
-    let want = proc_locks_key(f)?;
+    taker_pid(&proc_locks_key(f)?)
+}
+
+/// [`flock_holder_pid`] for the `/proc/locks` key `want`.
+fn taker_pid(want: &str) -> Option<i32> {
     // A lock released between reads can shift a live holder out of the listing.
     // Retry before concluding that nobody holds the lock.
-    (0..PROC_LOCKS_PASSES).find_map(|_| holder_pid(&proc_locks()?, &want))
+    (0..PROC_LOCKS_PASSES).find_map(|_| holder_pid(&proc_locks()?, want))
 }
 
 /// `/proc/locks` key for `f`: `<major>:<minor>:<inode>`, major/minor in hex.
@@ -1854,6 +1860,38 @@ fn holder_pid(locks: &str, want: &str) -> Option<i32> {
             }
             _ => None,
         }
+    })
+}
+
+/// Whether `pid` holds `f`'s `flock`. Return `None` if procfs names no holder (see
+/// [`flock_holder`]).
+///
+/// A flock belongs to the open file description. With `--detach`, the foreground process
+/// takes the lock before `fork` and exits once the VM is up. The child keeps the lock
+/// through the inherited descriptor, so check its fds when `/proc/locks` names another pid.
+pub fn flock_held_by(f: &std::fs::File, pid: i32) -> Option<bool> {
+    let want = proc_locks_key(f)?;
+    let taker = taker_pid(&want)?;
+    Some(taker == pid || holds_through_fd(pid, &want))
+}
+
+/// Check the descriptors of `pid` for an `FLOCK` on `want` (`<major>:<minor>:<inode>`).
+/// Each `/proc/<pid>/fdinfo/<fd>` lists locks on the open file description under `lock:`
+/// in `/proc/locks` format. Unreadable entries count as misses.
+fn holds_through_fd(pid: i32, want: &str) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
+        return false;
+    };
+    fds.flatten()
+        .any(|fd| std::fs::read_to_string(fd.path()).is_ok_and(|info| fdinfo_holds(&info, want)))
+}
+
+/// Whether the text of a `/proc/<pid>/fdinfo/<fd>` lists an `FLOCK` held on `want`.
+fn fdinfo_holds(info: &str, want: &str) -> bool {
+    info.lines().any(|line| {
+        // `lock:	1: FLOCK  ADVISORY  WRITE 1909494 fc:01:22151305 0 EOF`
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        matches!(fields.as_slice(), ["lock:", _, "FLOCK", _, _, _, ino, ..] if *ino == want)
     })
 }
 
@@ -10240,6 +10278,54 @@ mod tests {
         }
         // A truncated line yields nothing rather than a wrong pid.
         assert_eq!(holder_pid("6: FLOCK  ADVISORY\n", want), None);
+    }
+
+    #[test]
+    fn reads_the_flocks_a_descriptor_holds_out_of_its_fdinfo() {
+        let want = "fc:01:22151305";
+        let info = "\
+pos:\t0
+flags:\t02100000
+mnt_id:\t36
+ino:\t22151305
+lock:\t1: FLOCK  ADVISORY  WRITE 2512596 fc:01:22151305 0 EOF
+";
+        assert!(fdinfo_holds(info, want));
+        assert!(!fdinfo_holds(info, "fc:01:99999999"));
+        // A POSIX lock on the same inode is not the state dir's flock.
+        assert!(!fdinfo_holds(
+            "lock:\t1: POSIX  ADVISORY  WRITE 2512596 fc:01:22151305 0 EOF\n",
+            want
+        ));
+        assert!(!fdinfo_holds("pos:\t0\nino:\t22151305\n", want));
+    }
+
+    /// After the original process exits, only processes that kept the open file
+    /// description still hold the lock, as in a `--detach` run.
+    #[test]
+    fn a_lock_inherited_from_an_exited_taker_is_held_by_its_heir() {
+        let dir = crate::testutil::scratch("inherited-lock");
+        let f = std::fs::File::open(&dir.0).unwrap();
+        let taker = crate::testutil::lock_from_exited_child(&f);
+        let Some(named) = flock_holder_pid(&f) else {
+            // See `a_refused_state_dir_names_the_run_holding_it`: a btrfs `TMPDIR`.
+            eprintln!(
+                "skipped: /proc/locks names no holder for {}",
+                dir.0.display()
+            );
+            return;
+        };
+        assert_eq!(
+            named, taker,
+            "/proc/locks names the process that took the lock"
+        );
+        let me = i32::try_from(std::process::id()).unwrap();
+        assert_eq!(flock_held_by(&f, me), Some(true));
+        let other = crate::testutil::StandIn::spawn();
+        assert_eq!(
+            flock_held_by(&f, i32::try_from(other.id()).unwrap()),
+            Some(false)
+        );
     }
 
     #[test]

@@ -1942,8 +1942,8 @@ fn identity(entry: &VmEntry, pid: i32) -> Identity {
     }
     std::fs::File::open(&entry.state_dir)
         .ok()
-        .and_then(|f| crate::run::flock_holder_pid(&f))
-        .map_or(Identity::Unknown, |holder| of(holder == pid))
+        .and_then(|f| crate::run::flock_held_by(&f, pid))
+        .map_or(Identity::Unknown, of)
 }
 
 /// Hold the process before checking it against `entry`. Return `Ok(None)` for a departed
@@ -2766,13 +2766,18 @@ pub fn stop_cmd(
     Ok(Stops::begin(selected, Vec::new(), deadline, how).finish())
 }
 
-/// Whether procfs identifies a different pid holding the state-directory lock. An unknown
+/// Whether procfs attributes the state-directory lock to another run. An unknown
 /// holder passes this check. [`held_run`] still verifies identity before signalling.
 pub fn held_by_another(entry: &VmEntry) -> bool {
+    // If the pid doesn't fit in i32, any holder procfs names is another process.
+    let pid = i32::try_from(entry.pid).unwrap_or(-1);
     std::fs::File::open(&entry.state_dir)
         .ok()
-        .and_then(|f| crate::run::flock_holder_pid(&f))
-        .is_some_and(|pid| u32::try_from(pid) != Ok(entry.pid))
+        .and_then(|f| crate::run::flock_held_by(&f, pid))
+        == Some(false)
+        // The run may exit between reading `/proc/locks` and checking `fdinfo`.
+        // If the directory is now unlocked, the run has exited and there is no other holder.
+        && dir_locked(&entry.state_dir)
 }
 
 /// Stop the VM `entry` records, and only it: `None`, with nothing stopped or signalled,
@@ -4778,6 +4783,39 @@ PUBLISHED     -
         assert!(run.alive(), "the entry's run was signalled");
         assert!(relay.alive(), "its relay was stopped");
         assert!(dir.join("publish/web.json").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A detached run holds the lock even though `/proc/locks` names its exited
+    /// foreground process. An unrelated live process must still fail the identity check.
+    #[test]
+    fn a_detached_runs_lock_from_its_exited_foreground_is_its_own() {
+        let dir = tmpdir("detached-lock");
+        let lock = std::fs::File::open(&dir).unwrap();
+        let taker = crate::testutil::lock_from_exited_child(&lock);
+        if crate::run::flock_holder_pid(&lock) != Some(taker) {
+            eprintln!(
+                "skipped: /proc/locks does not name the taker for {}",
+                dir.display()
+            );
+            return;
+        }
+        let own = entry(dir.clone(), None);
+        assert!(
+            !held_by_another(&own),
+            "the run's own lock read as another's"
+        );
+        assert_eq!(
+            identity(&own, i32::try_from(own.pid).unwrap()),
+            Identity::Run
+        );
+
+        let other = crate::testutil::StandIn::spawn();
+        let mut e = entry(dir.clone(), None);
+        e.pid = other.id();
+        assert!(held_by_another(&e));
+        assert_eq!(identity(&e, i32::try_from(e.pid).unwrap()), Identity::Other);
+        drop(lock);
         std::fs::remove_dir_all(&dir).ok();
     }
 

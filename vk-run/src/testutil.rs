@@ -99,3 +99,27 @@ impl StandIn {
         self.try_wait().is_none()
     }
 }
+
+/// Have a child lock the open directory `dir`, wait for it to exit and return its pid.
+/// As with `--detach`, the surviving process keeps the lock through the shared open file
+/// description while `/proc/locks` still names the process that took it.
+pub fn lock_from_exited_child(dir: &std::fs::File) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let fd = dir.as_raw_fd();
+    let mut cmd = std::process::Command::new("true");
+    // SAFETY: only `flock`, async-signal-safe, runs between fork and exec, on a descriptor
+    // the child inherited and the exec closes again.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    assert!(child.wait().unwrap().success());
+    pid
+}

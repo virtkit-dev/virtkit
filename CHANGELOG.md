@@ -13,6 +13,8 @@ All notable changes to virtkit will be documented in this file.
   Each cached step copied the stage's whole, growing disk image, which could fill the host
   disk during a long stage. A step with a cached parent now copies only the disk image
   metadata and the data it needs to upload.
+- **`vk stop NAME` and `vk delete -f NAME` stop runs started with `--detach`.** Previously
+  they reported "held by another run" and left the VM running.
 
 ## [0.133.1] - 2026-12-14
 
