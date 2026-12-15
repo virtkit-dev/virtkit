@@ -430,6 +430,10 @@ from 256 to 1024 slots; a full queue drops host->guest packets, including a conn
 in the guest stream packet's header to the host Unix socket. Upstream sent the entire
 descriptor, including any bytes beyond the payload.
 
+`src/devices/src/virtio/vsock/unix_proxy/unix.rs` — resume a Unix proxy on a guest credit
+update only if it was waiting for credit. Upstream marked even closed proxies as connected
+and resumed polling their sockets for input.
+
 ### Guest PMU (forward-ported from the 1.19 tree)
 
 `src/cpuid/src/transformer/{mod.rs,intel.rs}` + `src/libkrun/src/vmm/{resources.rs,

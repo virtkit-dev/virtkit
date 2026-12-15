@@ -265,7 +265,13 @@ pub(crate) fn update_peer_credit(proxy: &mut super::UnixProxy, pkt: &VsockPacket
     proxy.peer_buf_alloc = pkt.buf_alloc();
     proxy.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
 
-    proxy.status = ProxyStatus::Connected;
+    // Only a connection waiting on credit resumes: a closed one stays closed (local patch).
+    if proxy.status == ProxyStatus::WaitingCreditUpdate {
+        proxy.status = ProxyStatus::Connected;
+    }
+    if proxy.status != ProxyStatus::Connected {
+        return ProxyUpdate::default();
+    }
 
     ProxyUpdate {
         polling: Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::IN)),
