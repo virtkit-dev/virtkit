@@ -184,7 +184,7 @@ suite_of() { # <script name>
     fleet-* | registry-hub-* | hub-media-* | node-job-* | gitlab-*) echo fleet ;;
     dirty-tracking-* | reboot-flush-* | virtiofs-* | boot-disk-* | root-ro-* | fsx-*) echo storage ;;
     dev-* | ci-service-* | concurrent-cache-* | service-ondemand-build-* | toolchain-* | \
-      s3-sccache-* | executor-tools-dir-* | gc-* | artifact-dist-*) echo dev ;;
+      s3-sccache-* | executor-tools-dir-* | gc-* | artifact-dist-* | artifact-import-*) echo dev ;;
     *) echo runtime ;;
   esac
 }
