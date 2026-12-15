@@ -7,7 +7,8 @@
 //! Scope: the qcow2 images this tool itself produces (the rw overlays it creates natively)
 //! — version 2/3, 64 KiB clusters, no compression, no encryption, no extended L2, standard
 //! refcounts. Anything outside that is rejected rather than mis-read. Overlay creation is
-//! native too (`create_overlay`) — no `qemu-img` at runtime.
+//! native (`create_overlay`), as are stable snapshots for cache pushes (`snapshot`). Neither
+//! needs `qemu-img` at runtime. Snapshots use a reflink, sparse copy or full copy.
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -476,6 +477,272 @@ fn read_layer(file: &File, path: &Path) -> Result<Layer> {
         virtual_size,
         l1,
     })
+}
+
+/// How [`snapshot`] made its copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotCopy {
+    /// A reflink shares the whole image's extents without copying file data.
+    Reflink,
+    /// A sparse copy keeps metadata and data clusters for the requested guest ranges.
+    /// Holes in the host file read as zeros.
+    Sparse,
+    /// A full byte copy.
+    Full,
+}
+
+/// Copy `src` to a new qcow2 file `dst` with mode `0600`. Another push may still be reading
+/// an existing `dst`, so creation fails if it exists. On failure, cleanup is best effort
+/// and checks that `dst` still names the new file.
+///
+/// Try a reflink (`FICLONE`) first. If unavailable, use `keep` to make a sparse copy at the
+/// original offsets. Copy the header, L1 and L2 tables, refcount table and blocks, and the
+/// data clusters covering the requested guest ranges. Without `keep`, copy the whole file.
+/// Also copy it whole for unsupported layouts or damaged metadata, including internal
+/// snapshots, external data files, compressed clusters, unsupported header extensions,
+/// encryption, extended L2 and truncated L2 tables.
+///
+/// Reads within `keep` match `src` if both images resolve the same backing file for
+/// unallocated clusters. [`create_overlay`] writes an absolute backing path. For relative
+/// paths, put `dst` in the same directory as `src`.
+///
+/// Keep `src` stable throughout the call. A write between reading metadata and copying
+/// clusters can leave `dst` pointing to data the snapshot missed.
+pub fn snapshot(src: &Path, dst: &Path, keep: Option<&[(u64, u64)]>) -> Result<SnapshotCopy> {
+    snapshot_with(src, dst, keep, reflink)
+}
+
+/// Skip the reflink in [`snapshot`] so tests exercise the sparse or full copy even on filesystems
+/// that support reflinks.
+#[cfg(any(test, feature = "test-util"))]
+pub fn copy_sparse(src: &Path, dst: &Path, keep: &[(u64, u64)]) -> Result<SnapshotCopy> {
+    snapshot_with(src, dst, Some(keep), no_reflink)
+}
+
+/// A `FICLONE` stand-in that fails as a filesystem without reflinks does.
+#[cfg(any(test, feature = "test-util"))]
+fn no_reflink(_: &File, _: &File) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+}
+
+fn snapshot_with(
+    src: &Path,
+    dst: &Path,
+    keep: Option<&[(u64, u64)]>,
+    clone: fn(&File, &File) -> io::Result<()>,
+) -> Result<SnapshotCopy> {
+    let from = File::open(src).with_context(|| format!("opening {}", src.display()))?;
+    let to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)
+        .with_context(|| format!("creating {}", dst.display()))?;
+    let made = (|| -> Result<SnapshotCopy> {
+        match clone(&from, &to) {
+            Ok(()) => return Ok(SnapshotCopy::Reflink),
+            Err(e) if reflink_unsupported(&e) => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("reflinking {} to {}", src.display(), dst.display()));
+            }
+        }
+        if let Some(keep) = keep
+            && let Some(ranges) = sparse_ranges(&from, src, keep)?
+        {
+            copy_ranges(&from, &to, &ranges)
+                .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
+            return Ok(SnapshotCopy::Sparse);
+        }
+        // Through the open descriptors, so neither name is resolved again; std copies a file
+        // to a file with copy_file_range where the kernel offers it.
+        io::copy(&mut &from, &mut &to)
+            .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
+        Ok(SnapshotCopy::Full)
+    })();
+    if made.is_err() {
+        remove_if_same(dst, &to);
+    }
+    made
+}
+
+/// Check the file identity before unlinking. Another file may have replaced the one
+/// `create_new` opened. A failed check or unlink can leave an unused scratch file,
+/// which the owner removes with the directory.
+fn remove_if_same(path: &Path, file: &File) {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(named), Ok(open)) = (std::fs::symlink_metadata(path), file.metadata()) else {
+        return;
+    };
+    if (named.dev(), named.ino()) == (open.dev(), open.ino()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Make `dst` share `src`'s extents (`FICLONE`).
+fn reflink(src: &File, dst: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: both descriptors stay open across the call; FICLONE takes the source descriptor
+    // as its argument and touches no memory of ours.
+    let r = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether a `FICLONE` failure only means this filesystem, or this pair of files, cannot share
+/// extents: no reflink support (ext4, tmpfs), different filesystems, or no such ioctl.
+fn reflink_unsupported(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL | libc::ENOTTY | libc::ENOSYS)
+    )
+}
+
+/// Header extensions that reference nothing outside the header cluster: backing file format,
+/// feature name table.
+const EXT_BACKING_FORMAT: u32 = 0xE279_2ACA;
+const EXT_FEATURE_NAMES: u32 = 0x6803_f857;
+/// Incompatible features a sparse copy may carry: dirty (bit 0), compression type (bit 3).
+const INCOMPAT_SPARSE_OK: u64 = 1 | (1 << 3);
+
+/// Return the host ranges needed to serve guest ranges `keep`, sorted, coalesced and
+/// clamped to the file length. Return `None` if the layout prevents a reliable sparse copy.
+fn sparse_ranges(file: &File, path: &Path, keep: &[(u64, u64)]) -> Result<Option<Vec<(u64, u64)>>> {
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    // This layer's own metadata only: the backing chain holds nothing this copy needs. A
+    // header the reader refuses (encryption, extended L2, damage) is left to the full copy.
+    let Ok(layer) = read_layer(file, path) else {
+        return Ok(None);
+    };
+    let (cb, cs) = (layer.cluster_bits, 1u64 << layer.cluster_bits);
+    let l2_entries = cs / 8;
+    let mut h = vec![0u8; cs as usize];
+    read_at_or_zero(file, 0, &mut h).with_context(|| format!("reading {}", path.display()))?;
+    let version = be32(&h, 4);
+    if be32(&h, 60) != 0 {
+        return Ok(None); // internal snapshots: their tables reference clusters of their own
+    }
+    let ext_start = if version >= 3 {
+        if be64(&h, 72) & !INCOMPAT_SPARSE_OK != 0 || be64(&h, 88) != 0 {
+            return Ok(None); // external data file, bitmaps, a corrupt mark, unknown features
+        }
+        be32(&h, 100) as usize
+    } else {
+        72
+    };
+    // Header extensions must all fit in the first cluster; anything that points elsewhere
+    // (bitmaps, encryption, an external data file) is a layout this cannot account for.
+    let mut p = ext_start.next_multiple_of(8);
+    loop {
+        if p + 8 > h.len() {
+            return Ok(None);
+        }
+        let (kind, len) = (be32(&h, p), be32(&h, p + 4) as usize);
+        if kind == 0 {
+            break;
+        }
+        if kind != EXT_BACKING_FORMAT && kind != EXT_FEATURE_NAMES {
+            return Ok(None);
+        }
+        p += 8 + len.next_multiple_of(8);
+    }
+    // Header-derived ranges that overflow are damage, left to the full copy like any other
+    // layout this cannot account for.
+    let Some(backing_end) = be64(&h, 8).checked_add(u64::from(be32(&h, 16))) else {
+        return Ok(None);
+    };
+    let mut out = vec![(0, cs.max(backing_end))];
+
+    let l1_offset = be64(&h, 40);
+    let l1_len = layer.l1.len() as u64 * 8;
+    let rt_offset = be64(&h, 48);
+    let rt_len = u64::from(be32(&h, 56)) << cb;
+    if rt_len > file_len
+        || l1_offset.checked_add(l1_len).is_none()
+        || rt_offset.checked_add(rt_len).is_none()
+    {
+        return Ok(None); // a corrupt size; do not allocate it
+    }
+    out.push((l1_offset, l1_len));
+    out.push((rt_offset, rt_len));
+    let mut rt = vec![0u8; rt_len as usize];
+    read_at_or_zero(file, rt_offset, &mut rt)
+        .with_context(|| format!("reading the refcount table of {}", path.display()))?;
+    for entry in rt.as_chunks::<8>().0 {
+        let block = be64(entry, 0) & !0x1ff;
+        if block.checked_add(cs).is_none() {
+            return Ok(None);
+        }
+        if block != 0 {
+            out.push((block, cs));
+        }
+    }
+
+    let keep = merge_extents(keep.to_vec());
+    // Whether guest bytes `[start, start + len)` meet `keep` (sorted, disjoint).
+    let wanted = |start: u64, len: u64| {
+        let i = keep.partition_point(|&(o, l)| o + l <= start);
+        keep.get(i).is_some_and(|&(o, _)| o < start + len)
+    };
+    let mut l2 = vec![0u8; cs as usize];
+    for (l1_idx, &l1_entry) in layer.l1.iter().enumerate() {
+        let l2_off = l1_entry & OFFSET_MASK;
+        if l2_off == 0 {
+            continue;
+        }
+        out.push((l2_off, cs));
+        // An L2 table cut short by the end of the file: the reader would fail on it too.
+        if file.read_exact_at(&mut l2, l2_off).is_err() {
+            return Ok(None);
+        }
+        for (l2_idx, raw) in l2.as_chunks::<8>().0.iter().enumerate() {
+            let entry = be64(raw, 0);
+            if entry & L2_COMPRESSED != 0 {
+                return Ok(None);
+            }
+            // A zero cluster reads as zeros whatever it points at; only data clusters are read.
+            let host = entry & OFFSET_MASK;
+            if host == 0 || entry & L2_ZERO != 0 {
+                continue;
+            }
+            let guest = (l1_idx as u64 * l2_entries + l2_idx as u64) << cb;
+            if wanted(guest, cs) {
+                out.push((host, cs));
+            }
+        }
+    }
+    let out = merge_extents(out)
+        .into_iter()
+        .filter(|&(o, _)| o < file_len)
+        .map(|(o, l)| (o, l.min(file_len - o)))
+        .collect();
+    Ok(Some(out))
+}
+
+/// Preserve the source length and offsets, leaving holes between sorted, disjoint ranges
+/// within the file. Read every requested byte directly because `SEEK_DATA` can miss data
+/// still in the page cache.
+fn copy_ranges(from: &File, to: &File, ranges: &[(u64, u64)]) -> Result<()> {
+    let len = from.metadata()?.len();
+    to.set_len(len)?;
+    let mut buf = vec![0u8; 1 << 20];
+    for &(start, n) in ranges {
+        let end = start.saturating_add(n).min(len);
+        let mut pos = start;
+        while pos < end {
+            let n = ((end - pos) as usize).min(buf.len());
+            from.read_exact_at(&mut buf[..n], pos)?;
+            to.write_all_at(&buf[..n], pos)?;
+            pos += n as u64;
+        }
+    }
+    Ok(())
 }
 
 const OFLAG_COPIED: u64 = 1 << 63;
@@ -3321,5 +3588,382 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const SNAP_CS: u64 = 1 << 16;
+
+    /// Write each `(guest cluster, fill byte)` into the empty overlay at `path` the way imago
+    /// grows one: data clusters appended in write order, an L2 table appended after the first
+    /// data cluster it maps. Refcounts are left alone; no reader here consults them.
+    fn write_overlay_clusters(path: &Path, clusters: &[(u64, u8)]) {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut h = [0u8; 104];
+        f.read_exact_at(&mut h, 0).unwrap();
+        let l1_off = be64(&h, 40);
+        let entries = SNAP_CS / 8;
+        let mut next = f.metadata().unwrap().len().next_multiple_of(SNAP_CS);
+        let mut l2s: HashMap<u64, u64> = HashMap::new();
+        for &(cluster, byte) in clusters {
+            let host = next;
+            next += SNAP_CS;
+            f.write_all_at(&vec![byte; SNAP_CS as usize], host).unwrap();
+            let l1_idx = cluster / entries;
+            let l2 = *l2s.entry(l1_idx).or_insert_with(|| {
+                let at = next;
+                next += SNAP_CS;
+                f.write_all_at(&vec![0u8; SNAP_CS as usize], at).unwrap();
+                f.write_all_at(&(at | OFLAG_COPIED).to_be_bytes(), l1_off + l1_idx * 8)
+                    .unwrap();
+                at
+            });
+            f.write_all_at(
+                &(host | OFLAG_COPIED).to_be_bytes(),
+                l2 + (cluster % entries) * 8,
+            )
+            .unwrap();
+        }
+    }
+
+    /// An overlay over a sparse 1.5 GiB raw backing (three L2 tables' worth) holding 40
+    /// written clusters spread over two L2 tables, each filled with its own byte.
+    fn snapshot_fixture(dir: &Path) -> (PathBuf, Vec<u64>) {
+        let backing = dir.join("base.raw");
+        let f = File::create(&backing).unwrap();
+        f.set_len(3 << 29).unwrap();
+        f.write_all_at(&[0xAA; 3 * 65536], 200 * SNAP_CS).unwrap();
+        drop(f);
+        let overlay = dir.join("ovl.qcow2");
+        create_overlay(&overlay, &backing).unwrap();
+        let mut clusters: Vec<u64> = (0..30).map(|i| i * 7 + 3).collect();
+        clusters.extend((0..10).map(|i| 8192 + 40 + i * 3));
+        let writes: Vec<(u64, u8)> = clusters
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i as u8 + 1))
+            .collect();
+        write_overlay_clusters(&overlay, &writes);
+        (overlay, clusters)
+    }
+
+    fn read_ranges(path: &Path, ranges: &[(u64, u64)]) -> Vec<Vec<u8>> {
+        let mut q = Qcow2::open(path).unwrap();
+        ranges
+            .iter()
+            .map(|&(o, l)| {
+                let mut buf = vec![0x55u8; l as usize];
+                q.read_at(o, &mut buf).unwrap();
+                buf
+            })
+            .collect()
+    }
+
+    /// Allocated bytes and reported block size for `path`.
+    fn allocated(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).unwrap();
+        (m.blocks() * 512, m.blksize())
+    }
+
+    /// Check that a sparse snapshot preserves offsets, unaligned reads and backing data.
+    /// An omitted data cluster reads as zeros. Only metadata and kept clusters need space.
+    #[test]
+    fn sparse_snapshot_serves_kept_ranges_and_allocates_only_them() {
+        let dir = crate::testtmp::Scratch::dir("qcow2-sparse-snapshot");
+        let (src, clusters) = snapshot_fixture(&dir);
+        let at = |c: u64| c * SNAP_CS;
+        let keep = vec![
+            // written clusters 3 and 10 and the unwritten ones between, entered and left
+            // mid-cluster
+            (at(3) + 100, at(10) - at(3) + 5),
+            // a written cluster in the second L2 table
+            (at(8192 + 43), SNAP_CS),
+            // unwritten: the backing's bytes show through
+            (at(200) + 7, 2 * SNAP_CS),
+        ];
+        let snap = dir.join("snap.qcow2");
+        assert_eq!(
+            snapshot_with(&src, &snap, Some(&keep), no_reflink).unwrap(),
+            SnapshotCopy::Sparse
+        );
+        assert_eq!(read_ranges(&snap, &keep), read_ranges(&src, &keep));
+        assert_eq!(
+            std::fs::metadata(&snap).unwrap().len(),
+            std::fs::metadata(&src).unwrap().len(),
+            "laid out at the source's offsets"
+        );
+        // A written cluster nobody asked for is a hole now.
+        let dropped = [(at(clusters[5]), SNAP_CS)];
+        assert_eq!(read_ranges(&src, &dropped)[0], vec![6u8; SNAP_CS as usize]);
+        assert_eq!(read_ranges(&snap, &dropped)[0], vec![0u8; SNAP_CS as usize]);
+
+        // Header, refcount table, refcount block, L1, two L2 tables, and clusters 3, 10 and
+        // 8192+43, each rounded up to the reported block size, plus one block of slack. The
+        // source also holds the other 37 data clusters.
+        let (got, unit) = allocated(&snap);
+        let want = 9 * SNAP_CS.next_multiple_of(unit.max(1)) + unit;
+        assert!(
+            got <= want,
+            "sparse snapshot allocates {got} bytes, at most {want} expected"
+        );
+        let (whole, _) = allocated(&src);
+        assert!(got < whole, "{got} of the source's {whole} bytes");
+    }
+
+    /// Unsupported reflinks fall back to a sparse copy with `keep` or a full copy without it.
+    /// Check cleanup on I/O error, refusal to overwrite and readback after a real clone
+    /// attempt, whether it succeeds or falls back.
+    #[test]
+    fn snapshot_falls_back_only_when_reflink_is_unsupported() {
+        let dir = crate::testtmp::Scratch::dir("qcow2-snapshot-fallback");
+        let (src, _) = snapshot_fixture(&dir);
+        let all = [(0, Qcow2::open(&src).unwrap().virtual_size())];
+
+        for errno in [
+            libc::EOPNOTSUPP,
+            libc::EXDEV,
+            libc::EINVAL,
+            libc::ENOTTY,
+            libc::ENOSYS,
+        ] {
+            assert!(reflink_unsupported(&io::Error::from_raw_os_error(errno)));
+        }
+        assert!(!reflink_unsupported(&io::Error::from_raw_os_error(
+            libc::EIO
+        )));
+        let full = dir.join("full.qcow2");
+        assert_eq!(
+            snapshot_with(&src, &full, None, no_reflink).unwrap(),
+            SnapshotCopy::Full
+        );
+        assert_eq!(std::fs::read(&full).unwrap(), std::fs::read(&src).unwrap());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&full).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+        }
+        assert!(
+            snapshot_with(&src, &full, None, no_reflink).is_err(),
+            "an existing destination is refused"
+        );
+        assert_eq!(std::fs::read(&full).unwrap(), std::fs::read(&src).unwrap());
+
+        fn eio(_: &File, _: &File) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }
+        let failed = dir.join("failed.qcow2");
+        assert!(snapshot_with(&src, &failed, Some(&all), eio).is_err());
+        assert!(!failed.exists(), "a failed snapshot leaves nothing behind");
+
+        let real = dir.join("real.qcow2");
+        let kind = snapshot(&src, &real, Some(&all)).unwrap();
+        assert!(
+            matches!(kind, SnapshotCopy::Reflink | SnapshotCopy::Sparse),
+            "{kind:?}"
+        );
+        assert_eq!(read_ranges(&real, &all), read_ranges(&src, &all));
+    }
+
+    /// Patch `src` at each `(offset, bytes)`.
+    fn patch(src: &Path, edits: &[(u64, &[u8])]) {
+        let f = std::fs::OpenOptions::new().write(true).open(src).unwrap();
+        for &(at, bytes) in edits {
+            f.write_all_at(bytes, at).unwrap();
+        }
+    }
+
+    /// A layout the sparse copy cannot fully account for is copied whole: an internal
+    /// snapshot, whose tables reference clusters the active L1 does not; an autoclear feature
+    /// such as bitmaps; a header extension other than the backing format and feature names.
+    #[test]
+    fn sparse_snapshot_copies_an_unaccounted_layout_whole() {
+        let dir = crate::testtmp::Scratch::dir("qcow2-snapshot-unaccounted");
+        let bitmaps_ext = 0x2385_2875u32.to_be_bytes();
+        let cases: [(&str, (u64, &[u8])); 3] = [
+            ("snapshots", (60, &1u32.to_be_bytes())),
+            ("autoclear", (88, &1u64.to_be_bytes())),
+            // `create_overlay` puts the backing-format extension first, at the v3 header's end.
+            ("extension", (112, &bitmaps_ext)),
+        ];
+        for (name, edit) in cases {
+            let sub = dir.join(name);
+            std::fs::create_dir(&sub).unwrap();
+            let (src, _) = snapshot_fixture(&sub);
+            patch(&src, &[edit]);
+            let snap = sub.join("snap.qcow2");
+            assert_eq!(
+                snapshot_with(&src, &snap, Some(&[(0, SNAP_CS)]), no_reflink).unwrap(),
+                SnapshotCopy::Full,
+                "{name}"
+            );
+            assert_eq!(std::fs::read(&snap).unwrap(), std::fs::read(&src).unwrap());
+        }
+    }
+
+    /// Set the raw L2 entry of guest `cluster` in the overlay at `path`; its L2 table must
+    /// exist.
+    fn set_l2_entry(path: &Path, cluster: u64, entry: u64) {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut h = [0u8; 104];
+        f.read_exact_at(&mut h, 0).unwrap();
+        let entries = SNAP_CS / 8;
+        let mut l1 = [0u8; 8];
+        f.read_exact_at(&mut l1, be64(&h, 40) + cluster / entries * 8)
+            .unwrap();
+        let l2 = u64::from_be_bytes(l1) & OFFSET_MASK;
+        assert_ne!(l2, 0);
+        f.write_all_at(&entry.to_be_bytes(), l2 + cluster % entries * 8)
+            .unwrap();
+    }
+
+    /// Kept ranges read the same from the sparse copy whatever backs them: a data cluster cut
+    /// short by the end of the file (imago leaves an unwritten tail unmaterialized), zero
+    /// clusters with and without a host cluster, and a v2 header, whose extensions start
+    /// earlier. A zero cluster's host cluster is never read, so it is not copied.
+    #[test]
+    fn sparse_snapshot_handles_tails_zero_clusters_and_v2() {
+        let dir = crate::testtmp::Scratch::dir("qcow2-snapshot-edges");
+        let at = |c: u64| c * SNAP_CS;
+        for v2 in [false, true] {
+            let sub = dir.join(if v2 { "v2" } else { "v3" });
+            std::fs::create_dir(&sub).unwrap();
+            let (src, clusters) = snapshot_fixture(&sub);
+            // The last cluster written is the file's last cluster: cut half of it off.
+            let last = *clusters.last().unwrap();
+            let len = std::fs::metadata(&src).unwrap().len();
+            File::options()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_len(len - SNAP_CS / 2)
+                .unwrap();
+            // Cluster 10 becomes a zero cluster that keeps its host cluster; the unwritten
+            // cluster 11 a zero cluster without one, masking nothing here but still read as
+            // zero.
+            let zeroed_host = {
+                let mut q = Qcow2::open(&src).unwrap();
+                match q.locate(10).unwrap() {
+                    Cluster::Data(host) => host,
+                    _ => panic!("cluster 10 is written"),
+                }
+            };
+            set_l2_entry(&src, 10, zeroed_host | OFLAG_COPIED | L2_ZERO);
+            set_l2_entry(&src, 11, L2_ZERO);
+            if v2 {
+                patch(&src, &[(4, &2u32.to_be_bytes())]);
+            }
+            let keep = [(at(last), SNAP_CS), (at(10), 2 * SNAP_CS), (at(3), SNAP_CS)];
+            let snap = sub.join("snap.qcow2");
+            assert_eq!(
+                copy_sparse(&src, &snap, &keep).unwrap(),
+                SnapshotCopy::Sparse
+            );
+            let got = read_ranges(&snap, &keep);
+            assert_eq!(got, read_ranges(&src, &keep));
+            let half = (SNAP_CS / 2) as usize;
+            assert!(got[0][..half].iter().all(|&b| b == clusters.len() as u8));
+            assert!(got[0][half..].iter().all(|&b| b == 0));
+            assert!(got[1].iter().all(|&b| b == 0));
+            assert_eq!(std::fs::metadata(&snap).unwrap().len(), len - SNAP_CS / 2);
+            let mut host = vec![0u8; SNAP_CS as usize];
+            File::open(&snap)
+                .unwrap()
+                .read_exact_at(&mut host, zeroed_host)
+                .unwrap();
+            assert!(
+                host.iter().all(|&b| b == 0),
+                "a zero cluster's host cluster is not copied"
+            );
+        }
+    }
+
+    /// Layouts and damage the sparse copy cannot account for get a full copy rather than an
+    /// error or a guess: a compressed cluster, an unknown incompatible feature, an external
+    /// data file, an encrypted header, an L2 table cut short by the end of the file, and
+    /// header-derived ranges that overflow.
+    #[test]
+    fn sparse_snapshot_copies_damage_and_unknown_features_whole() {
+        let dir = crate::testtmp::Scratch::dir("qcow2-snapshot-damage");
+        let compressed = |src: &Path| set_l2_entry(src, 10, L2_COMPRESSED | (SNAP_CS * 9));
+        let past_eof = |src: &Path| {
+            // The third L1 entry, unused by the fixture, names an L2 table past the end.
+            let mut h = [0u8; 104];
+            File::open(src).unwrap().read_exact_at(&mut h, 0).unwrap();
+            let len = std::fs::metadata(src).unwrap().len();
+            patch(src, &[(be64(&h, 40) + 16, &(len + SNAP_CS).to_be_bytes())]);
+        };
+        let header = |at: u64, bytes: Vec<u8>| move |src: &Path| patch(src, &[(at, &bytes)]);
+        type Damage = Box<dyn Fn(&Path)>;
+        let cases: Vec<(&str, Damage)> = vec![
+            ("compressed", Box::new(compressed)),
+            (
+                "unknown-incompat",
+                Box::new(header(72, (1u64 << 5).to_be_bytes().to_vec())),
+            ),
+            (
+                "external-data",
+                Box::new(header(72, (1u64 << 2).to_be_bytes().to_vec())),
+            ),
+            (
+                "encrypted",
+                Box::new(header(32, 1u32.to_be_bytes().to_vec())),
+            ),
+            ("l2-past-eof", Box::new(past_eof)),
+            (
+                "backing-overflow",
+                Box::new(header(8, u64::MAX.to_be_bytes().to_vec())),
+            ),
+            (
+                "refcount-overflow",
+                Box::new(header(48, (!0x1ffu64).to_be_bytes().to_vec())),
+            ),
+        ];
+        for (name, damage) in cases {
+            let sub = dir.join(name);
+            std::fs::create_dir(&sub).unwrap();
+            let (src, _) = snapshot_fixture(&sub);
+            damage(&src);
+            let snap = sub.join("snap.qcow2");
+            assert_eq!(
+                copy_sparse(&src, &snap, &[(0, SNAP_CS)]).unwrap(),
+                SnapshotCopy::Full,
+                "{name}"
+            );
+            assert_eq!(std::fs::read(&snap).unwrap(), std::fs::read(&src).unwrap());
+        }
+    }
+
+    /// A v2 header's extensions start right after its 72 bytes: a backing-format extension
+    /// there is parsed and accepted, an unknown one there forces a full copy.
+    #[test]
+    fn sparse_snapshot_parses_v2_header_extensions() {
+        let dir = crate::testtmp::Scratch::dir("qcow2-snapshot-v2-ext");
+        for (name, kind, want) in [
+            ("backing-format", EXT_BACKING_FORMAT, SnapshotCopy::Sparse),
+            ("bitmaps", 0x2385_2875, SnapshotCopy::Full),
+        ] {
+            let sub = dir.join(name);
+            std::fs::create_dir(&sub).unwrap();
+            let (src, _) = snapshot_fixture(&sub);
+            // Version 2; at 72 the extension ("raw", padded to 8), then the end marker. The v3
+            // fields it overwrites mean nothing to a v2 reader.
+            let mut ext = Vec::new();
+            ext.extend(kind.to_be_bytes());
+            ext.extend(3u32.to_be_bytes());
+            ext.extend(b"raw\0\0\0\0\0");
+            ext.extend([0u8; 8]);
+            patch(&src, &[(4, &2u32.to_be_bytes()), (72, &ext)]);
+            let keep = [(3 * SNAP_CS, SNAP_CS)];
+            let snap = sub.join("snap.qcow2");
+            assert_eq!(copy_sparse(&src, &snap, &keep).unwrap(), want, "{name}");
+            assert_eq!(read_ranges(&snap, &keep), read_ranges(&src, &keep));
+        }
     }
 }
