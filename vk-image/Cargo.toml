@@ -54,6 +54,8 @@ zstd.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 toml.workspace = true
 vk-config = { path = "../vk-config", features = ["test-util"] }
+# Use `qcow2::copy_sparse` to test partial pushes even when reflinks are available.
+vk-disk = { path = "../vk-disk", features = ["test-util"] }
 vk-host = { path = "../vk-host", features = ["test-util"] }
 vk-testchild = { path = "../vk-testchild" }
 vk-testtmp = { path = "../vk-testtmp" }

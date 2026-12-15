@@ -1225,7 +1225,7 @@ pub fn push_ext4_diff(
     holes: &[(u64, u64)],
     parent_layers: &[OciDescriptor],
 ) -> Result<(Vec<OciDescriptor>, u64, String)> {
-    push_disk_diff(
+    push_disk_diff_within(
         rg,
         name,
         tag,
@@ -1236,7 +1236,111 @@ pub fn push_ext4_diff(
         holes,
         parent_layers,
         None,
+        None,
     )
+}
+
+/// Run [`push_ext4_diff`] on a partial snapshot. Pass the sorted, disjoint `readable` ranges
+/// from [`diff_push_reads`] for the same parent, `dirty` and `holes`. Reads outside those
+/// ranges fail. A rejected manifest cannot trigger a retry that reads every chunk.
+#[allow(clippy::too_many_arguments)]
+pub fn push_ext4_diff_partial(
+    rg: &Registry,
+    name: &str,
+    tag: &str,
+    ext4: &Path,
+    boot_kind: &str,
+    total_size: u64,
+    dirty: &[(u64, u64)],
+    holes: &[(u64, u64)],
+    parent_layers: &[OciDescriptor],
+    readable: &[(u64, u64)],
+) -> Result<(Vec<OciDescriptor>, u64, String)> {
+    push_disk_diff_within(
+        rg,
+        name,
+        tag,
+        ext4,
+        boot_kind,
+        total_size,
+        dirty,
+        holes,
+        parent_layers,
+        None,
+        Some(readable),
+    )
+}
+
+/// Return the sorted, coalesced ranges [`push_ext4_diff_partial`] needs. Regenerating a
+/// parent chunk that overlaps `dirty` or `holes` requires the entire chunk. Include dirty
+/// bytes outside parent chunks too. Return an error for invalid chunk placements.
+///
+/// Without a parent, return `None` because the push re-chunks the whole backing chain.
+pub fn diff_push_reads(
+    parent_layers: &[OciDescriptor],
+    dirty: &[(u64, u64)],
+    holes: &[(u64, u64)],
+) -> Result<Option<Vec<(u64, u64)>>> {
+    if parent_layers.is_empty() {
+        return Ok(None);
+    }
+    let touched = touched_ranges(dirty, holes);
+    let mut reads = Vec::new();
+    let mut covered = Vec::with_capacity(parent_layers.len());
+    for layer in parent_layers {
+        let (offset, length) = chunk_placement(layer)?;
+        if offset.checked_add(length).is_none() {
+            bail!("chunk {} ends past the largest offset", layer.digest);
+        }
+        covered.push((offset, length));
+        if chunk_regenerates(offset, length, &touched) {
+            reads.push((offset, length));
+        }
+    }
+    let dirty = coalesce_extents(dirty.to_vec());
+    reads.extend(subtract_extents(&dirty, &coalesce_extents(covered)));
+    reads.retain(|&(_, l)| l > 0);
+    Ok(Some(coalesce_extents(reads)))
+}
+
+/// Sort `ranges` and merge the overlapping or touching ones.
+fn coalesce_extents(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (o, l) in ranges {
+        let end = o.saturating_add(l);
+        match out.last_mut() {
+            Some(last) if o <= last.0 + last.1 => last.1 = (last.0 + last.1).max(end) - last.0,
+            _ => out.push((o, end - o)),
+        }
+    }
+    out
+}
+
+/// Fail unless `[offset, offset + len)` lies within `readable` (sorted, disjoint), the ranges a
+/// partial snapshot holds; `None` means the whole disk is readable.
+fn ensure_readable(
+    readable: Option<&[(u64, u64)]>,
+    offset: u64,
+    len: u64,
+    disk: &Path,
+) -> Result<()> {
+    let Some(readable) = readable else {
+        return Ok(());
+    };
+    let Some(end) = offset.checked_add(len) else {
+        bail!(
+            "{}: a read at {offset} of {len} bytes ends past the largest offset",
+            disk.display()
+        );
+    };
+    if len > 0 && !subtract_extents(&[(offset, len)], readable).is_empty() {
+        bail!(
+            "{} is a partial snapshot missing bytes {offset}..{end} required for this push",
+            disk.display()
+        );
+    }
+    Ok(())
 }
 
 /// Push `disk` as `<name>:<tag>` using [`push_ext4_diff`]'s format, with `meta` in the bundle
@@ -1255,6 +1359,37 @@ pub fn push_disk_diff(
     parent_layers: &[OciDescriptor],
     meta: Option<serde_json::Value>,
 ) -> Result<(Vec<OciDescriptor>, u64, String)> {
+    push_disk_diff_within(
+        rg,
+        name,
+        tag,
+        disk,
+        boot_kind,
+        total_size,
+        dirty,
+        holes,
+        parent_layers,
+        meta,
+        None,
+    )
+}
+
+/// [`push_disk_diff`] reading only `readable` of `disk` when given (see
+/// [`push_ext4_diff_partial`]).
+#[allow(clippy::too_many_arguments)]
+fn push_disk_diff_within(
+    rg: &Registry,
+    name: &str,
+    tag: &str,
+    disk: &Path,
+    boot_kind: &str,
+    total_size: u64,
+    dirty: &[(u64, u64)],
+    holes: &[(u64, u64)],
+    parent_layers: &[OciDescriptor],
+    meta: Option<serde_json::Value>,
+    readable: Option<&[(u64, u64)]>,
+) -> Result<(Vec<OciDescriptor>, u64, String)> {
     if let Some(root) = rg.local_root() {
         return local::push_disk_diff(
             &root,
@@ -1267,9 +1402,10 @@ pub fn push_disk_diff(
             holes,
             parent_layers,
             meta,
+            readable,
         );
     }
-    block_on(with_upload_retry("diff push", |force| {
+    let attempt = |force: bool| {
         push_disk_diff_async(
             rg,
             name,
@@ -1281,9 +1417,30 @@ pub fn push_disk_diff(
             holes,
             parent_layers,
             meta.clone(),
+            readable,
             force,
         )
-    }))
+    };
+    block_on(diff_push_retry(readable.is_some(), attempt))
+}
+
+/// Use [`with_upload_retry`] for full snapshots. For partial snapshots, explain why a
+/// missing blob prevents a retry without deduplication. It would require every chunk.
+async fn diff_push_retry<T, F, Fut>(partial: bool, mut attempt: F) -> Result<T>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    if !partial {
+        return with_upload_retry("diff push", attempt).await;
+    }
+    match attempt(false).await {
+        Err(e) if is_manifest_blob_unknown(&e) => Err(e).context(
+            "the registry refused the deduplicated manifest, and this push reads a partial \
+             snapshot that cannot be re-pushed without dedup",
+        ),
+        r => r,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1298,8 +1455,15 @@ async fn push_disk_diff_async(
     holes: &[(u64, u64)],
     parent_layers: &[OciDescriptor],
     meta: Option<serde_json::Value>,
+    readable: Option<&[(u64, u64)]>,
     force: bool,
 ) -> Result<(Vec<OciDescriptor>, u64, String)> {
+    if force && readable.is_some() {
+        bail!(
+            "{} is a partial snapshot; a re-push without dedup reads every chunk",
+            disk.display()
+        );
+    }
     let (client, auth) = client(rg)?;
     let image = make_ref(rg, name, tag)?;
     client
@@ -1343,6 +1507,7 @@ async fn push_disk_diff_async(
             reused += 1;
             continue;
         }
+        ensure_readable(readable, offset, length, disk)?;
         // Written and/or partly freed (a content-defined chunk can straddle both): regenerate
         // from the overlay — the read resolves written bytes as data and untouched bytes through
         // the backing chain — then force the fully-freed sub-ranges to zero so a hole never
@@ -1380,6 +1545,7 @@ async fn push_disk_diff_async(
     // parent) would cache only the dirty overlay clusters and omit untouched disk metadata
     // inherited from its backing image.
     let new_regions = if parent_layers.is_empty() {
+        ensure_readable(readable, 0, q.virtual_size(), disk)?;
         q.chain_data_extents()?
     } else {
         covered.sort_unstable();
@@ -1388,6 +1554,7 @@ async fn push_disk_diff_async(
         subtract_extents(&dirty_sorted, &covered)
     };
     for (start, len) in new_regions {
+        ensure_readable(readable, start, len, disk)?;
         // stream this region from the captured overlay (qcow2) via the native reader.
         let reader: Box<dyn std::io::Read + Send> = Box::new(crate::qcow2::RegionReader::new(
             crate::qcow2::Qcow2::open(disk)?,
@@ -4519,6 +4686,7 @@ mod local {
         holes: &[(u64, u64)],
         parent_layers: &[OciDescriptor],
         meta: Option<serde_json::Value>,
+        readable: Option<&[(u64, u64)]>,
     ) -> Result<(Vec<OciDescriptor>, u64, String)> {
         let store = Store::new(root.to_path_buf())?;
         let _lock = store.lock_shared()?;
@@ -4536,6 +4704,7 @@ mod local {
                 layers.push(layer.clone());
                 continue;
             }
+            ensure_readable(readable, offset, length, disk)?;
             // Written and/or partly freed: regenerate from the overlay, then force the
             // fully-freed sub-ranges to zero so a straddling chunk keeps its live bytes while a
             // hole never reassembles as the parent's stale data.
@@ -4557,6 +4726,7 @@ mod local {
             ));
         }
         let new_regions = if parent_layers.is_empty() {
+            ensure_readable(readable, 0, q.virtual_size(), disk)?;
             q.chain_data_extents()?
         } else {
             covered.sort_unstable();
@@ -4564,6 +4734,9 @@ mod local {
             dirty_sorted.sort_unstable();
             subtract_extents(&dirty_sorted, &covered)
         };
+        for &(start, len) in &new_regions {
+            ensure_readable(readable, start, len, disk)?;
+        }
         chunk_regions_into(
             &store,
             &new_regions,
@@ -6962,6 +7135,39 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![false], "no retry");
     }
 
+    /// A missing blob triggers a full retry only for a complete snapshot. A partial push
+    /// reports why it cannot retry.
+    #[test]
+    fn a_partial_diff_push_does_not_re_push_a_refused_manifest() {
+        let envelope = r#"{"errors":[{"code":"MANIFEST_BLOB_UNKNOWN","message":"sha256:abc"}]}"#;
+        let seen = std::sync::Mutex::new(Vec::new());
+        let err = crate::blockrt::block_on(diff_push_retry(true, |force| {
+            seen.lock().unwrap().push(force);
+            async move { Err::<&str, _>(server_error(400, envelope)) }
+        }))
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot be re-pushed without dedup"),
+            "{err:#}"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![false], "no re-push");
+
+        let seen = std::sync::Mutex::new(Vec::new());
+        let out = crate::blockrt::block_on(diff_push_retry(false, |force| {
+            seen.lock().unwrap().push(force);
+            async move {
+                if force {
+                    Ok("pushed")
+                } else {
+                    Err(server_error(400, envelope))
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(out, "pushed");
+        assert_eq!(*seen.lock().unwrap(), vec![false, true]);
+    }
+
     fn retry_tmpdir(tag: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(
             "vk-push-{tag}-{}-{:?}",
@@ -8465,6 +8671,61 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An HTTP push succeeds with the ranges from `diff_push_reads` and rejects other reads.
+    #[test]
+    fn remote_partial_diff_push_reads_only_its_ranges() {
+        let _ = vk_tls::install_default();
+        let dir = retry_tmpdir("remote-diff-partial");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = vk_registry::BUILD_CACHE_REPO;
+        let store = std::sync::Arc::new(vk_registry::Store::new(dir.join("store")).unwrap());
+        let url = spawn_registry(std::sync::Arc::new(vk_registry::ServerState {
+            store: store.clone(),
+            upstreams: vec![],
+            locks: vk_registry::lock::LockManager::new(),
+            auth: vk_registry::Authenticator::Shared(vk_registry::auth::Auth::None),
+            tls: None,
+            s3: false,
+            tokens: Default::default(),
+            handover: Default::default(),
+        }));
+        let remote = Registry::for_share(url, true, None, String::new(), None, None, None);
+        let base = dir.join("base.ext4");
+        std::fs::write(&base, pseudo_random(16 << 20, 0x7a11)).unwrap();
+        push_ext4(&remote, name, "parent", &base, "generic-disk").unwrap();
+        let (parent_layers, total) = fetch_chunks(&remote, name, "parent").unwrap().unwrap();
+        let overlay = dir.join("child.qcow2");
+        crate::qcow2::create_overlay(&overlay, &base).unwrap();
+        let dirty = [(0u64, 1u64 << 20)];
+        let reads = diff_push_reads(&parent_layers, &dirty, &[])
+            .unwrap()
+            .unwrap();
+        let snap = dir.join("snap.qcow2");
+        crate::qcow2::copy_sparse(&overlay, &snap, &reads).unwrap();
+        let push = |tag: &str, readable: &[(u64, u64)]| {
+            push_ext4_diff_partial(
+                &remote,
+                name,
+                tag,
+                &snap,
+                "generic-disk",
+                total,
+                &dirty,
+                &[],
+                &parent_layers,
+                readable,
+            )
+        };
+        let err = format!("{:#}", push("short", &[]).unwrap_err());
+        assert!(err.contains("is a partial snapshot missing bytes"), "{err}");
+        let (_, _, digest) = push("child", &reads).unwrap();
+        assert_eq!(
+            store.get_manifest(name, "child").unwrap().unwrap().0,
+            digest
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Build a `Registry` with the auth-relevant fields set (the rest defaulted).
     fn auth_registry(
         username: &str,
@@ -8734,6 +8995,227 @@ mod tests {
         );
     }
 
+    /// A write into a parent hole needs only the new region. Check the resulting layer
+    /// digests against a full-image push and verify the restored bytes.
+    #[test]
+    fn local_partial_diff_push_reads_writes_into_parent_holes() {
+        let root = crate::testtmp::Scratch::path(format!(
+            "vk-localreg-partial-hole-{}",
+            std::process::id()
+        ));
+        let rg = local_registry(&root);
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A 64 MiB base whose middle 16 MiB is a hole: the parent has no chunk there.
+        let size = 64u64 << 20;
+        let (gap, gap_len) = (24u64 << 20, 16u64 << 20);
+        let base = dir.join("base.ext4");
+        let mut want = vec![0u8; size as usize];
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::File::create(&base).unwrap();
+            f.set_len(size).unwrap();
+            for (o, l) in [(0, gap), (gap + gap_len, size - gap - gap_len)] {
+                let bytes = pseudo_random(l as usize, o ^ 0x401e);
+                f.write_all_at(&bytes, o).unwrap();
+                want[o as usize..(o + l) as usize].copy_from_slice(&bytes);
+            }
+        }
+        push_ext4(&rg, "build-cache", "parent", &base, "generic-disk").unwrap();
+        let (parent_layers, total) = fetch_chunks(&rg, "build-cache", "parent").unwrap().unwrap();
+        let covered: Vec<(u64, u64)> = parent_layers
+            .iter()
+            .map(|l| chunk_placement(l).unwrap())
+            .collect();
+        let dirty = [(gap + (4 << 20), 200_000u64)];
+        assert!(
+            covered
+                .iter()
+                .all(|&(o, l)| o + l <= dirty[0].0 || o >= dirty[0].0 + dirty[0].1),
+            "the write must land where the parent has no chunk"
+        );
+
+        let image = dir.join("stage.qcow2");
+        let mut w = crate::qcow2::Qcow2Writer::create(&image, size, 0o600).unwrap();
+        w.import_raw(&base).unwrap();
+        let fresh = pseudo_random(dirty[0].1 as usize, 0xbeef);
+        w.write_at(dirty[0].0, &fresh).unwrap();
+        want[dirty[0].0 as usize..(dirty[0].0 + dirty[0].1) as usize].copy_from_slice(&fresh);
+        w.finish().unwrap();
+
+        let reads = diff_push_reads(&parent_layers, &dirty, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(reads, dirty.to_vec(), "only the new region is read");
+        let snap = dir.join("snap.qcow2");
+        assert_eq!(
+            crate::qcow2::copy_sparse(&image, &snap, &reads).unwrap(),
+            crate::qcow2::SnapshotCopy::Sparse
+        );
+        let push = |tag: &str, disk: &Path, readable: Option<&[(u64, u64)]>| match readable {
+            Some(r) => push_ext4_diff_partial(
+                &rg,
+                "build-cache",
+                tag,
+                disk,
+                "generic-disk",
+                total,
+                &dirty,
+                &[],
+                &parent_layers,
+                r,
+            ),
+            None => push_ext4_diff(
+                &rg,
+                "build-cache",
+                tag,
+                disk,
+                "generic-disk",
+                total,
+                &dirty,
+                &[],
+                &parent_layers,
+            ),
+        };
+        let (whole, _, _) = push("whole", &image, None).unwrap();
+        let (partial, _, _) = push("partial", &snap, Some(&reads)).unwrap();
+        let digests = |l: &[OciDescriptor]| l.iter().map(|d| d.digest.clone()).collect::<Vec<_>>();
+        assert_eq!(digests(&partial), digests(&whole));
+        let dest = dir.join("partial.ext4");
+        try_pull_ext4(&rg, "build-cache", "partial", &dest, "build-cache")
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), want);
+    }
+
+    /// Push only the ranges from `diff_push_reads`. Check for the same layer digests and
+    /// restored bytes as a whole-image push, and verify that other reads fail.
+    #[test]
+    fn local_diff_push_from_a_partial_snapshot_matches_the_whole_image() {
+        let root =
+            crate::testtmp::Scratch::path(format!("vk-localreg-partial-{}", std::process::id()));
+        let rg = local_registry(&root);
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let size = 64usize << 20;
+        let base = dir.join("base.ext4");
+        let mut want = pseudo_random(size, 0x5eed);
+        std::fs::write(&base, &want).unwrap();
+        push_ext4(&rg, "build-cache", "parent", &base, "generic-disk").unwrap();
+        let (parent_layers, total) = fetch_chunks(&rg, "build-cache", "parent").unwrap().unwrap();
+        assert!(
+            parent_layers.len() > 6,
+            "need chunks the push leaves unread"
+        );
+
+        // The stage image as a qcow2 holding every cluster, then this instruction's writes:
+        // two written ranges and one freed one.
+        let image = dir.join("stage.qcow2");
+        let mut w = crate::qcow2::Qcow2Writer::create(&image, size as u64, 0o600).unwrap();
+        w.import_raw(&base).unwrap();
+        let dirty = [(3u64 << 20, 70_000u64), (40 << 20, 4096)];
+        for &(o, l) in &dirty {
+            let fresh = pseudo_random(l as usize, o);
+            w.write_at(o, &fresh).unwrap();
+            want[o as usize..(o + l) as usize].copy_from_slice(&fresh);
+        }
+        let holes = [(20u64 << 20, 1u64 << 16)];
+        want[20 << 20..(20 << 20) + (1 << 16)].fill(0);
+        w.finish().unwrap();
+
+        let reads = diff_push_reads(&parent_layers, &dirty, &holes)
+            .unwrap()
+            .unwrap();
+        let read: u64 = reads.iter().map(|&(_, l)| l).sum();
+        assert!(read < total, "reads {read} of {total} bytes");
+        let snap = dir.join("snap.qcow2");
+        assert_eq!(
+            crate::qcow2::copy_sparse(&image, &snap, &reads).unwrap(),
+            crate::qcow2::SnapshotCopy::Sparse
+        );
+        let push = |tag: &str, disk: &Path, readable: Option<&[(u64, u64)]>| match readable {
+            Some(r) => push_ext4_diff_partial(
+                &rg,
+                "build-cache",
+                tag,
+                disk,
+                "generic-disk",
+                total,
+                &dirty,
+                &holes,
+                &parent_layers,
+                r,
+            ),
+            None => push_ext4_diff(
+                &rg,
+                "build-cache",
+                tag,
+                disk,
+                "generic-disk",
+                total,
+                &dirty,
+                &holes,
+                &parent_layers,
+            ),
+        };
+        let (whole, _, _) = push("whole", &image, None).unwrap();
+        let (partial, _, _) = push("partial", &snap, Some(&reads)).unwrap();
+        let digests = |l: &[OciDescriptor]| l.iter().map(|d| d.digest.clone()).collect::<Vec<_>>();
+        assert_eq!(digests(&partial), digests(&whole));
+        let dest = dir.join("partial.ext4");
+        try_pull_ext4(&rg, "build-cache", "partial", &dest, "build-cache")
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), want);
+
+        // Reject uncovered chunks. Without a parent, the push needs the whole disk.
+        let refused = |r: Result<(Vec<OciDescriptor>, u64, String)>| {
+            let err = format!("{:#}", r.unwrap_err());
+            assert!(err.contains("is a partial snapshot missing bytes"), "{err}");
+        };
+        refused(push("short", &snap, Some(&reads[1..])));
+        refused(push_ext4_diff_partial(
+            &rg,
+            "build-cache",
+            "orphan",
+            &snap,
+            "generic-disk",
+            total,
+            &dirty,
+            &holes,
+            &[],
+            &reads,
+        ));
+        let err = ensure_readable(Some(&reads), u64::MAX, 2, &snap).unwrap_err();
+        assert!(err.to_string().contains("past the largest offset"), "{err}");
+        assert_eq!(diff_push_reads(&[], &dirty, &holes).unwrap(), None);
+
+        // The same through an empty overlay on the stage image, as a checkpoint sees a stage
+        // restored from the cache: the partial snapshot holds only metadata, and every read
+        // resolves through the backing file it names.
+        let overlay = dir.join("ovl.qcow2");
+        crate::qcow2::create_overlay(&overlay, &image).unwrap();
+        let osnap = dir.join("ovl-snap.qcow2");
+        assert_eq!(
+            crate::qcow2::copy_sparse(&overlay, &osnap, &reads).unwrap(),
+            crate::qcow2::SnapshotCopy::Sparse
+        );
+        let (backed, _, _) = push("backed", &osnap, Some(&reads)).unwrap();
+        assert_eq!(digests(&backed), digests(&whole));
+
+        // Placement requires numeric offsets and lengths whose sum fits in a u64.
+        let mut bad = parent_layers[0].clone();
+        bad.annotations.as_mut().unwrap().remove(ANN_OFFSET);
+        assert!(diff_push_reads(&[bad], &dirty, &holes).is_err());
+        let mut bad = parent_layers[0].clone();
+        let ann = bad.annotations.as_mut().unwrap();
+        ann.insert(ANN_OFFSET.to_string(), u64::MAX.to_string());
+        ann.insert(ANN_LENGTH.to_string(), "2".to_string());
+        assert!(diff_push_reads(&[bad], &dirty, &holes).is_err());
+    }
+
     /// Compare the overlap lookup with a linear scan. Include empty chunks and empty
     /// ranges even though the qcow2 walk never emits empty ranges.
     #[test]
@@ -8809,6 +9291,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn coalesce_extents_merges_overlapping_and_touching_ranges() {
+        assert_eq!(
+            coalesce_extents(vec![(30, 5), (0, 10), (10, 5), (32, 1)]),
+            vec![(0, 15), (30, 5)]
+        );
     }
 
     /// Compare with a full scan of `b` for each sorted range in `a`, including overlapping
