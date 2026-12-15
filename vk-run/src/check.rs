@@ -840,13 +840,13 @@ fn group_gid(name: &str) -> Option<libc::gid_t> {
 /// the user to log in again.
 fn in_group(gid: libc::gid_t) -> bool {
     // SAFETY: a size of 0 asks for the count and writes nothing; the second call fills a
-    // buffer of exactly the length it is given. `getegid` cannot fail.
+    // buffer of exactly the length it is given. `getgid` cannot fail.
     let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
     let mut groups = vec![0; usize::try_from(count).unwrap_or(0)];
     let len = libc::c_int::try_from(groups.len()).unwrap_or(0);
     let filled = unsafe { libc::getgroups(len, groups.as_mut_ptr()) };
-    let egid = unsafe { libc::getegid() };
-    egid == gid
+    let rgid = unsafe { libc::getgid() };
+    rgid == gid
         || groups
             .iter()
             .take(usize::try_from(filled).unwrap_or(0))
@@ -901,6 +901,192 @@ pub fn require_kvm() -> anyhow::Result<()> {
     kvm_ready(Path::new(KVM_DEV)).map_err(|why| anyhow::anyhow!("{why} — see `vk check`"))
 }
 
+/// Explain a failed read/write check, falling back to the path if metadata is unavailable.
+fn no_access(dev: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = std::fs::metadata(dev) else {
+        return format!("no rw access to {}", dev.display());
+    };
+    let group = group_entry(md.gid());
+    // `access(2)`, which refused the device, checks the real uid.
+    // SAFETY: getuid reads a thread-safe global and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let login = passwd_entry(uid);
+    let device = Device {
+        uid: md.uid(),
+        owner: passwd_entry(md.uid()).map(|(name, _)| name),
+        gid: md.gid(),
+        group: group.as_ref().map(|(name, _)| name.clone()),
+        mode: md.mode() & 0o7777,
+        mapped: ids_mapped(md.uid(), md.gid()),
+    };
+    let caller = Caller {
+        uid,
+        in_group: in_group(md.gid()),
+        listed_in_group: listed_in(login.as_ref(), md.gid(), group.as_ref()),
+    };
+    no_access_reason(&dev.display().to_string(), &device, &caller)
+}
+
+/// Does `login` have `gid` as its primary group or appear in the group's member list?
+fn listed_in(
+    login: Option<&(String, libc::gid_t)>,
+    gid: libc::gid_t,
+    group: Option<&(String, Vec<String>)>,
+) -> bool {
+    login.is_some_and(|(name, primary)| {
+        *primary == gid || group.is_some_and(|(_, members)| members.contains(name))
+    })
+}
+
+/// A device node's ownership and permission bits, names resolved where the host has them.
+struct Device {
+    uid: libc::uid_t,
+    owner: Option<String>,
+    gid: libc::gid_t,
+    group: Option<String>,
+    mode: u32,
+    /// Root needs both IDs mapped to override mode bits. For host devices in rootless
+    /// containers, either ID may be unmapped. In that case, check the ordinary permission
+    /// classes.
+    mapped: bool,
+}
+
+/// The caller's real UID and device group membership in the session and account databases.
+struct Caller {
+    uid: libc::uid_t,
+    in_group: bool,
+    listed_in_group: bool,
+}
+
+/// Match the caller's real IDs to the permission class used by `access(2)`. For root with
+/// mapped IDs, look beyond the mode bits. Otherwise check owner, group, then other.
+/// An LSM, ACL or device cgroup can still block access. With an extended ACL the group bits
+/// are the mask, so a named user or group entry can grant less access than the bits suggest.
+///
+/// Suggest only a non-root group with read and write access when both IDs appear mapped.
+/// If only the session lacks the group, suggest logging in again or using `newgrp`.
+fn no_access_reason(name: &str, dev: &Device, caller: &Caller) -> String {
+    let owner = dev.owner.clone().unwrap_or_else(|| dev.uid.to_string());
+    let group = dev.group.clone().unwrap_or_else(|| dev.gid.to_string());
+    let facts = format!("{owner}:{group}, mode {:04o}", dev.mode);
+    let blocked = "refused anyway: an LSM, an ACL or a device cgroup (container)?";
+    let (group_rw, other_rw) = (dev.mode & 0o060 == 0o060, dev.mode & 0o006 == 0o006);
+    let joinable = match &dev.group {
+        Some(g) => format!("the {g} group"),
+        None => format!("gid {}", dev.gid),
+    };
+    let why = if caller.uid == 0 && dev.mapped {
+        format!("{facts}; root is {blocked}")
+    } else if caller.uid == dev.uid {
+        match dev.mode & 0o600 == 0o600 {
+            true => format!("{facts}; its owner is {blocked}"),
+            false => format!("{facts}; its owner, this user, lacks read or write permission"),
+        }
+    } else if caller.in_group {
+        match group_rw {
+            true => format!("{facts}; a member of its group is {blocked}"),
+            false => format!("{facts}; its group lacks read or write permission"),
+        }
+    } else if other_rw {
+        format!("{facts}; {blocked}")
+    } else if group_rw && dev.gid != 0 && dev.mapped {
+        match caller.listed_in_group {
+            true => format!(
+                "this user is in {joinable}, but this session lacks that group: log in again, \
+                 or run `newgrp {group}`"
+            ),
+            false => format!("is the user in {joinable}?"),
+        }
+    } else {
+        format!(
+            "{facts}; to share it, give it a group that may read and write it, e.g. \
+             `sudo chgrp kvm {name} && sudo chmod 660 {name}`, and join that group"
+        )
+    };
+    format!("no rw access to {name} ({why})")
+}
+
+/// Estimate whether both device IDs map into this user namespace. `stat` reports unmapped
+/// IDs as `/proc/sys/kernel/overflow{uid,gid}` (default 65534). Treat those values as
+/// unmapped unless both maps cover the full range, as in the initial namespace.
+fn ids_mapped(uid: libc::uid_t, gid: libc::gid_t) -> bool {
+    let identity = |map: &str| {
+        std::fs::read_to_string(map)
+            .is_ok_and(|m| m.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"])
+    };
+    if identity("/proc/self/uid_map") && identity("/proc/self/gid_map") {
+        return true;
+    }
+    let overflow = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(65534)
+    };
+    uid != overflow("/proc/sys/kernel/overflowuid")
+        && gid != overflow("/proc/sys/kernel/overflowgid")
+}
+
+/// Look up the login name and primary GID, returning `None` if unavailable.
+/// Use reentrant passwd and group lookups because the executor runs `prepare` on a
+/// multithreaded runtime.
+fn passwd_entry(uid: libc::uid_t) -> Option<(String, libc::gid_t)> {
+    // SAFETY: `passwd` is a plain C struct of pointers and integers, for which all-zero is a
+    // valid value; `getpwuid_r` fills it in before anything reads it.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `pwd`, `buf` and `result` are live and exclusively borrowed for the call, and
+    // `buf.len()` is the buffer's size; the entry's strings point into `buf`.
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null field of a filled-in entry is a NUL-terminated string in `buf`.
+    let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
+    Some((name.to_str().ok()?.to_string(), pwd.pw_gid))
+}
+
+/// Look up the group name and member logins, returning `None` if unavailable.
+/// Retry large entries with a larger buffer, up to 1 MiB.
+fn group_entry(gid: libc::gid_t) -> Option<(String, Vec<String>)> {
+    let mut size = 4096;
+    loop {
+        // SAFETY: As in `passwd_entry`, the pointers and integers in `group` can be zeroed.
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0 as libc::c_char; size];
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: As in `passwd_entry`, the call has exclusive access to the struct, result
+        // and buffer. The strings and member array point into `buf`.
+        let rc =
+            unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result) };
+        if rc == libc::ERANGE && size < 1 << 20 {
+            size *= 4;
+            continue;
+        }
+        if rc != 0 || result.is_null() || grp.gr_name.is_null() {
+            return None;
+        }
+        let text = |p: *const libc::c_char| {
+            // SAFETY: a non-null string of a filled-in entry is NUL-terminated in `buf`.
+            unsafe { std::ffi::CStr::from_ptr(p) }
+                .to_str()
+                .ok()
+                .map(str::to_string)
+        };
+        let name = text(grp.gr_name)?;
+        let mut members = Vec::new();
+        let mut at = grp.gr_mem;
+        // SAFETY: `gr_mem` is a null-terminated array of strings in `buf`, or null.
+        while !at.is_null() && unsafe { !(*at).is_null() } {
+            members.extend(text(unsafe { *at }));
+            at = unsafe { at.add(1) };
+        }
+        return Some((name, members));
+    }
+}
+
 /// Whether `dev` (normally `/dev/kvm`) is a usable KVM device for this process: present,
 /// readable and writable, and answering KVM_GET_API_VERSION with the stable API. `Err` is
 /// the user-facing reason it is not.
@@ -912,9 +1098,7 @@ fn kvm_ready(dev: &Path) -> Result<(), String> {
         ));
     }
     if !access_ok(dev, libc::R_OK | libc::W_OK) {
-        return Err(format!(
-            "no rw access to {name} (is the user in the kvm group?)"
-        ));
+        return Err(no_access(dev));
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -1216,6 +1400,135 @@ mod tests {
         std::fs::write(&dev, b"").unwrap();
         assert!(kvm_ready(&dev).unwrap_err().contains("KVM_GET_API_VERSION"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Group advice depends on the caller's permission class and the device's group and mode.
+    #[test]
+    fn no_access_names_the_group_only_when_it_would_help() {
+        let dev = |uid, gid, group: Option<&str>, mode| Device {
+            uid,
+            owner: (uid == 0).then(|| "root".to_string()),
+            gid,
+            group: group.map(str::to_string),
+            mode,
+            mapped: true,
+        };
+        let user = Caller {
+            uid: 1000,
+            in_group: false,
+            listed_in_group: false,
+        };
+        let r = |d: &Device, c: &Caller| no_access_reason("/dev/kvm", d, c);
+        assert_eq!(
+            r(&dev(0, 108, Some("kvm"), 0o660), &user),
+            "no rw access to /dev/kvm (is the user in the kvm group?)"
+        );
+        assert_eq!(
+            r(&dev(0, 108, None, 0o660), &user),
+            "no rw access to /dev/kvm (is the user in gid 108?)"
+        );
+        // The account belongs to the group, but the session lacks it.
+        let listed = Caller {
+            listed_in_group: true,
+            ..user
+        };
+        assert_eq!(
+            r(&dev(0, 108, Some("kvm"), 0o660), &listed),
+            "no rw access to /dev/kvm (this user is in the kvm group, but this session \
+             lacks that group: log in again, or run `newgrp kvm`)"
+        );
+        // Skip GID 0 and groups without both permissions.
+        let share = "to share it, give it a group that may read and write it, e.g. \
+                     `sudo chgrp kvm /dev/kvm && sudo chmod 660 /dev/kvm`, and join that group)";
+        for (group, mode) in [(0, 0o660), (0, 0o600), (108, 0o640)] {
+            let name = if group == 0 { "root" } else { "kvm" };
+            let got = r(&dev(0, group, Some(name), mode), &user);
+            assert_eq!(
+                got,
+                format!("no rw access to /dev/kvm (root:{name}, mode {mode:04o}; {share}")
+            );
+        }
+        // World read-write: the bits allow it, so something else refuses.
+        assert_eq!(
+            r(&dev(0, 108, Some("kvm"), 0o666), &user),
+            "no rw access to /dev/kvm (root:kvm, mode 0666; refused anyway: an LSM, an ACL or \
+             a device cgroup (container)?)"
+        );
+        // The owner's bits decide for the owner, whatever the group's say.
+        let owner = dev(1000, 108, Some("kvm"), 0o460);
+        assert_eq!(
+            r(&owner, &user),
+            "no rw access to /dev/kvm (1000:kvm, mode 0460; its owner, this user, lacks read \
+             or write permission)"
+        );
+        // Root is refused by something other than the bits.
+        let root = Caller {
+            uid: 0,
+            in_group: true,
+            listed_in_group: true,
+        };
+        assert_eq!(
+            r(&dev(0, 0, Some("root"), 0o600), &root),
+            "no rw access to /dev/kvm (root:root, mode 0600; root is refused anyway: an LSM, \
+             an ACL or a device cgroup (container)?)"
+        );
+        // A member whose group may read and write is refused by something else.
+        let member = Caller {
+            in_group: true,
+            ..user
+        };
+        assert_eq!(
+            r(&dev(0, 108, Some("kvm"), 0o660), &member),
+            "no rw access to /dev/kvm (root:kvm, mode 0660; a member of its group is refused \
+             anyway: an LSM, an ACL or a device cgroup (container)?)"
+        );
+        assert_eq!(
+            r(&dev(0, 108, Some("kvm"), 0o606), &member),
+            "no rw access to /dev/kvm (root:kvm, mode 0606; its group lacks read or write permission)"
+        );
+        // With both IDs unmapped, namespace root falls through to the other bits.
+        // Never suggest joining the overflow group.
+        let unmapped = |mode| Device {
+            owner: None,
+            group: None,
+            mapped: false,
+            ..dev(65534, 65534, None, mode)
+        };
+        let ns_root = Caller { uid: 0, ..user };
+        assert_eq!(
+            r(&unmapped(0o666), &ns_root),
+            "no rw access to /dev/kvm (65534:65534, mode 0666; refused anyway: an LSM, an ACL \
+             or a device cgroup (container)?)"
+        );
+        assert_eq!(
+            r(&unmapped(0o660), &ns_root),
+            format!("no rw access to /dev/kvm (65534:65534, mode 0660; {share}")
+        );
+    }
+
+    /// Primary membership counts even without a group entry.
+    #[test]
+    fn listed_in_counts_the_primary_group() {
+        let login = ("alice".to_string(), 1000);
+        let kvm = ("kvm".to_string(), vec!["bob".to_string()]);
+        assert!(listed_in(Some(&login), 1000, None));
+        assert!(!listed_in(Some(&login), 108, Some(&kvm)));
+        let kvm = ("kvm".to_string(), vec!["alice".to_string()]);
+        assert!(listed_in(Some(&login), 108, Some(&kvm)));
+        assert!(!listed_in(None, 108, Some(&kvm)));
+    }
+
+    /// Device ownership resolves to names through the reentrant lookups.
+    #[test]
+    fn device_owners_resolve_to_names() {
+        assert_eq!(
+            passwd_entry(0).map(|(name, _)| name).as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            group_entry(0).map(|(name, _)| name).as_deref(),
+            Some("root")
+        );
     }
 
     /// Keep the crate version compatible with `Version::own`.

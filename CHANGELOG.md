@@ -15,6 +15,10 @@ All notable changes to virtkit will be documented in this file.
   metadata and the data it needs to upload.
 - **`vk stop NAME` and `vk delete -f NAME` stop runs started with `--detach`.** Previously
   they reported "held by another run" and left the VM running.
+- **`vk check` and `vk run` explain `/dev/kvm` permission failures.** They suggest joining
+  the device's group only when its permissions could help. If the current session lacks a
+  group you already belong to, they suggest logging in again or using `newgrp`. Other
+  diagnostics show the device's owner, group and mode when available.
 
 ## [0.133.1] - 2026-12-14
 
