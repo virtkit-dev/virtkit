@@ -7,6 +7,8 @@ All notable changes to virtkit will be documented in this file.
 ### Added
 
 - **The hidden `vk image-digest IMAGE` command prints the digest `vk build` uses for `FROM IMAGE`.**
+- **`vk publish ensure` tracks traffic per port.** Each publisher records bytes sent and
+  received in `publish/NAME.bytes` under the run's state directory.
 
 ### Fixed
 

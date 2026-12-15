@@ -3,8 +3,14 @@
 //! own network and splice raw bytes — reusing `vk_core::exec::client` the same way
 //! `vk exec` does, so the published port rides the agent's existing control channel.
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
+
 use anyhow::{Context, Result, bail};
 use log::{error, info, warn};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use vk_core::addr::SocketAddr;
 use vk_core::exec::client::client_run_connect;
 use vk_core::net::{RawListener, connect, raw_listen};
@@ -23,15 +29,17 @@ pub async fn run(agent_addr: &SocketAddr, listen: &SocketAddr, to: &str) -> Resu
     let listener = raw_listen(listen)
         .await
         .with_context(|| format!("publish: binding {listen}"))?;
-    serve_on(listener, agent_addr, listen, to).await
+    serve_on(listener, agent_addr, listen, to, None).await
 }
 
-/// Serve a listener bound by this process or inherited through [`ensure`].
+/// Serve a locally bound listener or one inherited through [`ensure`].
+/// If supplied, `relayed` counts bytes across all connections.
 async fn serve_on(
     listener: RawListener,
     agent_addr: &SocketAddr,
     listen: &SocketAddr,
     to: &str,
+    relayed: Option<Arc<Relayed>>,
 ) -> Result<()> {
     info!("publish: {listen} -> {to} (agent {agent_addr})");
     // Retry transient errors such as a disappearing peer or momentary EMFILE, but stop
@@ -55,10 +63,22 @@ async fn serve_on(
         };
         let agent_addr = agent_addr.clone();
         let target = to.to_string();
+        let relayed = relayed.clone();
         tokio::spawn(async move {
             match connect(&agent_addr).await {
                 Ok((stream, sink)) => {
-                    if let Err(e) = client_run_connect(stream, sink, target, local).await {
+                    // The wrapped and unwrapped streams have different types.
+                    let session = match relayed {
+                        Some(relayed) => {
+                            let local = Counted {
+                                inner: local,
+                                relayed,
+                            };
+                            client_run_connect(stream, sink, target, local).await
+                        }
+                        None => client_run_connect(stream, sink, target, local).await,
+                    };
+                    if let Err(e) = session {
                         error!("publish: session to {agent_addr}: {e}");
                     }
                 }
@@ -68,18 +88,116 @@ async fn serve_on(
     }
 }
 
+/// Like the switch, count bytes from the guest's perspective.
+/// The guest sends bytes to the client and receives bytes from it.
+#[derive(Debug, Default)]
+struct Relayed {
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+impl Relayed {
+    fn totals(&self) -> (u64, u64) {
+        (
+            self.sent.load(Ordering::Relaxed),
+            self.received.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// An accepted local connection that adds its byte counts to [`Relayed`].
+struct Counted<S> {
+    inner: S,
+    relayed: Arc<Relayed>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        let n = buf.filled().len() - before;
+        if n > 0 {
+            this.relayed.received.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> Counted<S> {
+    fn wrote(&self, poll: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
+        if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+        {
+            self.relayed.sent.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.wrote(poll)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.wrote(poll)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Managed publishers
 //
 // Managed publishers keep a port available without making callers background the
 // foreground `vk publish`, track its pid, or detect pid reuse.
 //
-// Each managed publisher owns two files under `<state-dir>/publish/`:
+// Each managed publisher owns these files under `<state-dir>/publish/`:
 //
 //   <name>.lock   flock held for the publisher's lifetime. The parent acquires it before
 //                 spawning and transfers the descriptor, claiming the name without a
 //                 gap. The lock, rather than the recorded pid, proves liveness.
 //   <name>.json   what it publishes, and the pid to signal.
+//   <name>.log    the publisher's stdout and stderr.
+//   <name>.bytes  byte counts in the switch's `net.bytes` format. Each publisher starts
+//                 a fresh file with `0 0`. Every 500 ms, if traffic flowed, it appends
+//                 `SENT RECEIVED` deltas since the last line, from the guest's perspective.
+//                 Once the file reaches 1 MiB, the next append replaces it and the
+//                 totals restart. Readers track the inode, drain the old file and read
+//                 the replacement from the start.
 //
 // `.op.lock` serializes the commands themselves, so two `ensure`s racing on one name
 // cannot both decide to spawn.
@@ -300,6 +418,116 @@ fn forget_entry(state_dir: &Path, name: &str) {
     let dir = dir_of(state_dir);
     let _ = std::fs::remove_file(dir.join(format!("{name}.lock")));
     let _ = std::fs::remove_file(dir.join(format!("{name}.log")));
+    let _ = std::fs::remove_file(bytes_path(state_dir, name));
+}
+
+fn bytes_path(state_dir: &Path, name: &str) -> PathBuf {
+    dir_of(state_dir).join(format!("{name}.bytes"))
+}
+
+/// Match the switch's `net.bytes` reporting interval.
+const BYTES_PUBLISH: Duration = Duration::from_millis(500);
+/// Rotate before appending to a file at or above this size.
+const BYTES_MAX: u64 = 1 << 20;
+
+/// Best-effort log of [`Relayed`] deltas in `<name>.bytes`. Failed writes carry over to
+/// the next update. Traffic after the final update goes unrecorded, including any
+/// pending bytes when the publisher is killed.
+/// Like the switch, the accept task blocks for one small append per active interval.
+struct BytesLog {
+    path: PathBuf,
+    relayed: Arc<Relayed>,
+    published: (u64, u64),
+    warned: bool,
+}
+
+impl BytesLog {
+    /// Start with `0 0` so readers can distinguish an idle publisher from one without
+    /// counters. If the file disappears, the next delta alone recreates it.
+    fn open(path: PathBuf, relayed: Arc<Relayed>) -> BytesLog {
+        let mut log = BytesLog {
+            path,
+            relayed,
+            published: (0, 0),
+            warned: false,
+        };
+        let opened = log.append(b"0 0\n");
+        log.note(opened);
+        log
+    }
+
+    /// Append any traffic since the last successful update.
+    fn publish(&mut self) {
+        let now = self.relayed.totals();
+        let (sent, received) = (now.0 - self.published.0, now.1 - self.published.1);
+        if sent == 0 && received == 0 {
+            return;
+        }
+        let appended = self.append(format!("{sent} {received}\n").as_bytes());
+        if appended.is_ok() {
+            self.published = now;
+        }
+        self.note(appended);
+    }
+
+    /// Publish every [`BYTES_PUBLISH`], until dropped.
+    async fn keep_publishing(&mut self) -> std::convert::Infallible {
+        loop {
+            tokio::time::sleep(BYTES_PUBLISH).await;
+            self.publish();
+        }
+    }
+
+    /// Append `line` with one `write_all` on an `O_APPEND` descriptor. A short write
+    /// can expose a partial line. At or above [`BYTES_MAX`], replace the file with
+    /// `0 0` followed by `line`.
+    fn append(&self, line: &[u8]) -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.path)
+            .with_context(|| format!("opening {}", self.path.display()))?;
+        if f.metadata()?.len() >= BYTES_MAX {
+            return self.replace(line);
+        }
+        f.write_all(line)
+            .with_context(|| format!("appending to {}", self.path.display()))
+    }
+
+    /// Write a fresh file aside and rename it over the full one.
+    fn replace(&self, line: &[u8]) -> Result<()> {
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = self
+            .path
+            .with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        let mut fresh = b"0 0\n".to_vec();
+        fresh.extend_from_slice(line);
+        f.write_all(&fresh)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("replacing {}", self.path.display()));
+        }
+        Ok(())
+    }
+
+    /// Warn once to avoid flooding an unattended log twice a second.
+    fn note(&mut self, r: Result<()>) {
+        if let Err(e) = r
+            && !std::mem::replace(&mut self.warned, true)
+        {
+            warn!("publish: counting relayed bytes: {e:#}");
+        }
+    }
 }
 
 /// Whether a record's publisher was shown to be running.
@@ -470,9 +698,10 @@ pub async fn ensure(
         return Ok(Ensured::AlreadyRunning(running));
     };
 
-    // Owning the lock proves any old record stale. Remove it before `live_entries`, which
-    // would otherwise mistake our own refused claim for a live publisher.
+    // The lock proves the old record is stale. Remove it before `live_entries` mistakes
+    // our own lock for a live publisher, and clear the previous publisher's counts.
     forget_record(state_dir, name);
+    let _ = std::fs::remove_file(bytes_path(state_dir, name));
 
     // Fail in the foreground if there is no VM to receive relayed connections.
     if let Err(e) = vk_core::status::get_status(agent_addr).await {
@@ -541,6 +770,7 @@ pub async fn ensure(
         // Remove state but retain the log as the only account of the early failure.
         forget_record(state_dir, name);
         let _ = std::fs::remove_file(dir_of(state_dir).join(format!("{name}.lock")));
+        let _ = std::fs::remove_file(bytes_path(state_dir, name));
         bail!(
             "publisher {name:?} exited immediately — see {}",
             dir_of(state_dir).join(format!("{name}.log")).display()
@@ -681,8 +911,11 @@ pub async fn serve(
         _ => None,
     };
 
+    let relayed = Arc::new(Relayed::default());
+    let mut bytes = BytesLog::open(bytes_path(state_dir, name), relayed.clone());
     let result = tokio::select! {
-        r = serve_on(listener, agent_addr, listen, to) => r,
+        r = serve_on(listener, agent_addr, listen, to, Some(relayed)) => r,
+        never = bytes.keep_publishing() => match never {},
         () = vm_gone(agent_addr) => {
             info!("publish {name}: its VM stopped answering — stopping too");
             Ok(())
@@ -692,6 +925,8 @@ pub async fn serve(
             Ok(())
         }
     };
+    // Include traffic since the last update before exiting.
+    bytes.publish();
     forget_record(state_dir, name);
     // A Unix socket node outlives its process. Remove it only if `(dev, ino)` still matches.
     if let SocketAddr::Unix(path) = listen
@@ -1160,11 +1395,27 @@ mod tests {
     /// `agent_addr` on a listener bound here and handed over: a port freed for `run` to bind
     /// could be taken by any socket meanwhile, and the client would reach that instead.
     async fn relay(agent_addr: SocketAddr, target: String) -> std::net::SocketAddr {
+        relay_counted(agent_addr, target, None).await
+    }
+
+    /// Like [`relay`], with optional byte counters as in a managed publisher.
+    async fn relay_counted(
+        agent_addr: SocketAddr,
+        target: String,
+        relayed: Option<Arc<Relayed>>,
+    ) -> std::net::SocketAddr {
         let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let front_addr = front.local_addr().unwrap();
         let listen: SocketAddr = format!("tcp://{front_addr}").parse().unwrap();
         tokio::spawn(async move {
-            let _ = serve_on(RawListener::Tcp(front), &agent_addr, &listen, &target).await;
+            let _ = serve_on(
+                RawListener::Tcp(front),
+                &agent_addr,
+                &listen,
+                &target,
+                relayed,
+            )
+            .await;
         });
         front_addr
     }
@@ -1212,6 +1463,30 @@ mod tests {
         let mut buf = [0u8; 4];
         client.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
+    }
+
+    /// The managed accept loop counts traffic in both directions on each connection.
+    #[tokio::test]
+    async fn a_managed_relay_counts_what_it_relays() {
+        let (_agent_path, agent_addr) = agent(format!(
+            "virtkit-publish-count-test-{}.socket",
+            std::process::id()
+        ));
+        let echo_addr = echo_server().await;
+        let relayed = Arc::new(Relayed::default());
+        let front_addr = relay_counted(
+            agent_addr,
+            format!("tcp://{echo_addr}"),
+            Some(relayed.clone()),
+        )
+        .await;
+        let mut client = TcpStream::connect(front_addr).await.unwrap();
+        client.write_all(b"ping!").await.unwrap();
+        let mut buf = [0u8; 5];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping!");
+        // By the time the client reads the echo, the relay has counted both directions.
+        assert_eq!(relayed.totals(), (5, 5));
     }
 
     async fn greeter_server() -> std::net::SocketAddr {
@@ -1273,6 +1548,130 @@ mod tests {
             .expect("timed out — the hostname was never resolved")
             .unwrap();
         assert_eq!(&buf, b"ping");
+    }
+
+    #[tokio::test]
+    async fn a_counted_connection_counts_both_directions() {
+        let (local, mut client) = tokio::io::duplex(64);
+        let relayed = Arc::new(Relayed::default());
+        let mut counted = Counted {
+            inner: local,
+            relayed: relayed.clone(),
+        };
+        counted.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        client.read_exact(&mut buf).await.unwrap();
+        client.write_all(b"abc").await.unwrap();
+        let mut buf = [0u8; 3];
+        counted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(relayed.totals(), (5, 3));
+        let slices = [std::io::IoSlice::new(b"ab"), std::io::IoSlice::new(b"cd")];
+        let n = counted.write_vectored(&slices).await.unwrap();
+        assert!(n > 0);
+        assert_eq!(relayed.totals(), (5 + n as u64, 3));
+    }
+
+    /// The bytes log of publisher `p` in `t`, and the counters it publishes.
+    fn bytes_log(t: &TmpDir) -> (BytesLog, Arc<Relayed>) {
+        make_dir(&t.0).unwrap();
+        let relayed = Arc::new(Relayed::default());
+        let log = BytesLog::open(bytes_path(&t.0, "p"), relayed.clone());
+        (log, relayed)
+    }
+
+    #[test]
+    fn the_bytes_file_starts_at_zero_and_takes_only_what_moved() {
+        let t = state("bytes");
+        let (mut log, relayed) = bytes_log(&t);
+        let path = bytes_path(&t.0, "p");
+        let read = || std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read(), "0 0\n");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        log.publish();
+        assert_eq!(read(), "0 0\n");
+        relayed.sent.fetch_add(10, Ordering::Relaxed);
+        relayed.received.fetch_add(4, Ordering::Relaxed);
+        log.publish();
+        log.publish();
+        assert_eq!(read(), "0 0\n10 4\n");
+        relayed.received.fetch_add(1, Ordering::Relaxed);
+        log.publish();
+        assert_eq!(read(), "0 0\n10 4\n0 1\n");
+        forget_entry(&t.0, "p");
+        assert!(!path.exists());
+    }
+
+    /// The next successful update includes bytes from the failed append.
+    #[test]
+    fn a_failed_line_is_carried_into_the_next() {
+        let t = state("bytes-carry");
+        let (mut log, relayed) = bytes_log(&t);
+        let path = bytes_path(&t.0, "p");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        relayed.sent.fetch_add(3, Ordering::Relaxed);
+        log.publish();
+        std::fs::remove_dir(&path).unwrap();
+        relayed.received.fetch_add(2, Ordering::Relaxed);
+        log.publish();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "3 2\n");
+    }
+
+    /// A new publisher starts without its predecessor's byte counts.
+    #[tokio::test]
+    async fn ensure_drops_a_stale_publishers_count() {
+        let t = state("bytes-stale");
+        make_dir(&t.0).unwrap();
+        let path = bytes_path(&t.0, "runner");
+        std::fs::write(&path, "0 0\n10 4\n").unwrap();
+        let agent: SocketAddr = "tcp://127.0.0.1:9".parse().unwrap();
+        let listen: SocketAddr = "tcp://127.0.0.1:1".parse().unwrap();
+        // No VM answers, so `ensure` stops after taking the name over.
+        ensure(&t.0, "runner", &agent, &listen, "tcp://runner:443", None)
+            .await
+            .unwrap_err();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_full_bytes_file_is_replaced_by_a_new_one() {
+        use std::os::unix::fs::MetadataExt;
+        let t = state("bytes-full");
+        let (mut log, relayed) = bytes_log(&t);
+        let path = bytes_path(&t.0, "p");
+        let mut full = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        full.write_all(&vec![b'\n'; BYTES_MAX as usize]).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+        relayed.sent.fetch_add(7, Ordering::Relaxed);
+        log.publish();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_ne!(after.ino(), before);
+        assert_eq!(after.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0 0\n7 0\n");
+        let names: Vec<_> = std::fs::read_dir(dir_of(&t.0))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["p.bytes"], "no staging file left behind");
+    }
+
+    #[test]
+    fn the_bytes_file_is_never_written_through_a_symlink() {
+        let t = state("bytes-link");
+        make_dir(&t.0).unwrap();
+        let victim = t.0.join("victim");
+        std::fs::write(&victim, "").unwrap();
+        std::os::unix::fs::symlink(&victim, bytes_path(&t.0, "p")).unwrap();
+        let relayed = Arc::new(Relayed::default());
+        let mut log = BytesLog::open(bytes_path(&t.0, "p"), relayed.clone());
+        relayed.sent.fetch_add(1, Ordering::Relaxed);
+        log.publish();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "");
     }
 
     // ---- managed publishers ----
