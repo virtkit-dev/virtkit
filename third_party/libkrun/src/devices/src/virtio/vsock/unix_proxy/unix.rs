@@ -410,6 +410,9 @@ pub(crate) fn process_event(proxy: &mut super::UnixProxy, evset: EventSet) -> Pr
                 proxy.push_reset();
                 update.signal_queue = true;
                 update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
+                // Nothing polls the socket from now on, so no hang-up will release it
+                // (local patch).
+                update.remove_proxy = ProxyRemoval::Deferred;
                 return update;
             } else if proxy.status == ProxyStatus::WaitingCreditUpdate {
                 debug!("process_event: WaitingCreditUpdate");

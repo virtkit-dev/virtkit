@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Published ports now release sockets when clients disconnect first.** Previously,
+  those sockets stayed open until the VM stopped, so long-running VMs could hit
+  the open-file limit.
+
 ## [0.133.3] - 2026-12-15
 
 ### Added

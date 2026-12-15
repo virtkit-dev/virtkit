@@ -434,6 +434,10 @@ descriptor, including any bytes beyond the payload.
 update only if it was waiting for credit. Upstream marked even closed proxies as connected
 and resumed polling their sockets for input.
 
+`src/devices/src/virtio/vsock/unix_proxy/unix.rs` — hand the Unix proxy to the reaper
+on host EOF. Upstream reset the guest connection and stopped polling the socket. Without
+a hang-up event, the proxy and socket could stay open until the VM stopped.
+
 ### Guest PMU (forward-ported from the 1.19 tree)
 
 `src/cpuid/src/transformer/{mod.rs,intel.rs}` + `src/libkrun/src/vmm/{resources.rs,
