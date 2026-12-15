@@ -17,6 +17,7 @@ pub mod delegations;
 pub mod dirs;
 pub mod dist;
 pub(crate) mod durable;
+mod edit;
 pub mod exports;
 pub mod files;
 mod handles;

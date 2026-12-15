@@ -10,16 +10,15 @@ use vk_hub_proto::token::{CiClaims, DirGrant, Trust};
 
 use super::delegations::Delegation;
 use super::dirs::{Directory, Resolved, StoredTree, Txn, Walk, names};
+use super::edit::{self, Node};
 use super::exports::Export;
 use super::files::Staging;
 use super::handoffs::Handed;
 use super::objects::{
     self, DirOwner, Entry, FileBody, INDEX, Kind, MANIFEST, MAX_DEPTH, ObjectRef, Origin,
-    ParsedTree, Provenance, Published, RefOwner, Retention, ShardRef, Source, Stamp, TreeTotals,
-    Usage,
+    ParsedTree, Provenance, Published, RefOwner, Retention, Source, Stamp, TreeTotals, Usage,
 };
 use super::policy::PublishRoot;
-use super::quota::{exceeded, plus};
 use super::{Artifacts, WriteRefused};
 use crate::digest_hex;
 
@@ -258,110 +257,6 @@ pub(super) struct Content {
     pub(super) kind: Kind,
     pub(super) object: ObjectRef,
     pub(super) mode: u32,
-}
-
-/// A directory of the tree a batch changes: what of it has been read, and what changed.
-#[derive(Default)]
-struct Node {
-    /// The shards of a sharded tree, by first name; `None` for a whole or new one.
-    shards: Option<Vec<ShardRef>>,
-    /// The shards read into `entries`.
-    loaded: BTreeSet<usize>,
-    /// Every entry of a whole tree; of a sharded one, those of the shards read.
-    entries: BTreeMap<String, Entry>,
-    /// The shards that changed.
-    changed: BTreeSet<usize>,
-    /// Whether anything of it changed.
-    dirty: bool,
-    /// Subdirectories descended into.
-    children: BTreeMap<String, Node>,
-    /// Names this batch set, whose entry takes the batch's set.
-    fresh: BTreeSet<String>,
-}
-
-impl Node {
-    fn open(a: &Artifacts, tree: &ObjectRef) -> Result<Node> {
-        Ok(match objects::parse_tree(&a.object(tree)?)? {
-            ParsedTree::Whole(entries, _) => Node {
-                entries: entries.into_iter().map(|e| (e.name.clone(), e)).collect(),
-                ..Node::default()
-            },
-            ParsedTree::Sharded(shards, _) => Node {
-                shards: Some(shards),
-                ..Node::default()
-            },
-        })
-    }
-
-    fn new_dir() -> Node {
-        Node {
-            dirty: true,
-            ..Node::default()
-        }
-    }
-
-    /// Read the shard that would hold `name`, if the tree is sharded; its index.
-    fn load(&mut self, a: &Artifacts, name: &str) -> Result<Option<usize>> {
-        let Some(shards) = &self.shards else {
-            return Ok(None);
-        };
-        let i = objects::shard_for(shards, name);
-        if self.loaded.insert(i) {
-            for e in objects::parse_shard(&a.object(&shards[i].object)?)? {
-                self.entries.insert(e.name.clone(), e);
-            }
-        }
-        Ok(Some(i))
-    }
-
-    fn get(&mut self, a: &Artifacts, name: &str) -> Result<Option<Entry>> {
-        self.load(a, name)?;
-        Ok(self.entries.get(name).cloned())
-    }
-
-    /// Set `name` to `entry`, or remove it.
-    fn set(&mut self, a: &Artifacts, name: &str, entry: Option<Entry>) -> Result<()> {
-        if let Some(i) = self.load(a, name)? {
-            self.changed.insert(i);
-        }
-        self.dirty = true;
-        match entry {
-            Some(e) => {
-                self.entries.insert(name.to_string(), e);
-            }
-            None => {
-                self.entries.remove(name);
-                self.children.remove(name);
-                self.fresh.remove(name);
-            }
-        }
-        Ok(())
-    }
-
-    /// The subdirectory `name`, which must be a directory entry.
-    fn child(&mut self, a: &Artifacts, name: &str) -> Result<&mut Node> {
-        if !self.children.contains_key(name) {
-            let e = self.entries.get(name).context("no such directory")?;
-            let node = Node::open(a, &e.object)?;
-            self.children.insert(name.to_string(), node);
-        }
-        Ok(self.children.get_mut(name).expect("just inserted"))
-    }
-
-    /// Whether it holds no entry, every shard read to tell.
-    fn is_empty(&mut self, a: &Artifacts) -> Result<bool> {
-        if let Some(shards) = &self.shards {
-            let firsts: Vec<String> = shards.iter().map(|s| s.first.clone()).collect();
-            for first in firsts {
-                self.load(a, &first)?;
-            }
-        }
-        Ok(self.entries.is_empty())
-    }
-
-    fn changed_below(&self) -> bool {
-        self.dirty || self.children.values().any(Node::changed_below)
-    }
 }
 
 /// A batch under way: its directory's tree as changed so far, and what it added.
@@ -1024,56 +919,17 @@ impl Artifacts {
         let after = Usage::from(built.totals());
         let released = match (policy, top) {
             (Some(policy), Some(top)) => {
-                // Charge history for content the new tree drops, overall and per subquota.
-                let (quota, subs) = policy.quotas(top);
-                let paths: Vec<Vec<String>> = subs.iter().map(|(p, _)| p.clone()).collect();
-                let released = match &before {
-                    Some(old) => self.released(old, built.root(), &paths)?,
-                    None => objects::Released::new(),
-                };
-                if !maintenance {
-                    let held = match &record {
-                        Some(r) => objects::history_held_exact(
-                            &r.history,
-                            |s| objects::parse_history(&self.object(s)?),
-                            now,
-                        )?,
-                        None => objects::Released::new(),
-                    };
-                    let of = |r: &objects::Released, path: &str| {
-                        r.get(path).copied().unwrap_or_default()
-                    };
-                    let was = record
-                        .as_ref()
-                        .map_or(Usage::default(), |r| r.totals.into());
-                    let before_all = plus(was, of(&held, ""));
-                    let after_all = plus(plus(after, of(&held, "")), of(&released, ""));
-                    if let Some(over) = quota.passed(before_all, after_all) {
-                        let scope = format!("{}:{top}", policy.name);
-                        return Ok(Err(Refused::Quota(exceeded(&scope, &over))));
-                    }
-                    for (names, quota) in &subs {
-                        let path = names.join("/");
-                        let at = |tree: Option<&ObjectRef>| -> Result<Usage> {
-                            Ok(match tree {
-                                Some(t) => self
-                                    .entry_at(t, names)?
-                                    .map_or(Usage::default(), |e| e.totals().into()),
-                                None => Usage::default(),
-                            })
-                        };
-                        let before_sub = plus(at(before.as_ref())?, of(&held, &path));
-                        let after_sub = plus(
-                            plus(at(Some(built.root()))?, of(&held, &path)),
-                            of(&released, &path),
-                        );
-                        if let Some(over) = quota.passed(before_sub, after_sub) {
-                            let scope = format!("{}:{top}/{path}", policy.name);
-                            return Ok(Err(Refused::Quota(exceeded(&scope, &over))));
-                        }
-                    }
+                match self.publication_change(
+                    policy,
+                    top,
+                    record.as_ref(),
+                    &built,
+                    now,
+                    !maintenance,
+                )? {
+                    Ok(released) => released,
+                    Err(over) => return Ok(Err(Refused::Quota(over))),
                 }
-                released
             }
             _ => {
                 // A space: what it grows by, on top of what it held, counted from the start.
@@ -1825,66 +1681,8 @@ impl Work<'_, '_> {
             })?)
         };
         let mut root = std::mem::take(&mut self.root);
-        let (built, _) = self.build_node(&mut root, &mut Vec::new(), sets.as_ref())?;
+        let (built, _) = edit::build(self.a, self.txn, &mut root, &mut Vec::new(), sets.as_ref())?;
         Ok(built)
-    }
-
-    fn build_node(
-        &mut self,
-        node: &mut Node,
-        at: &mut Vec<String>,
-        sets: Option<&super::dirs::Sets>,
-    ) -> Result<(StoredTree, TreeTotals)> {
-        let a = self.a;
-        let names: Vec<String> = node.children.keys().cloned().collect();
-        for name in names {
-            let mut child = node.children.remove(&name).expect("listed");
-            if !child.changed_below() {
-                continue;
-            }
-            at.push(name.clone());
-            let (stored, totals) = self.build_node(&mut child, at, sets)?;
-            at.pop();
-            let mut e = node.get(a, &name)?.expect("a subdirectory has its entry");
-            e.kind = Kind::Dir(totals);
-            e.object = stored.root().clone();
-            // A copy changed since it was made is no longer one to retry.
-            if !node.fresh.contains(&name) {
-                e.origin = None;
-            }
-            node.set(a, &name, Some(e))?;
-        }
-        for name in std::mem::take(&mut node.fresh) {
-            at.push(name.clone());
-            let path = at.join("/");
-            at.pop();
-            let set = sets
-                .and_then(|s| s.of(&path))
-                .with_context(|| format!("no set holds {path:?}"))?
-                .clone();
-            let mut e = node.get(a, &name)?.expect("a fresh name has its entry");
-            e.set = set;
-            if let Some(o) = &mut e.origin {
-                o.copy = e.object.digest.clone();
-            }
-            node.set(a, &name, Some(e))?;
-        }
-        let built = match &node.shards {
-            None => objects::tree(node.entries.values().cloned().collect())?,
-            Some(shards) => {
-                let mut changed: BTreeMap<usize, Vec<Entry>> =
-                    node.changed.iter().map(|i| (*i, Vec::new())).collect();
-                for e in node.entries.values() {
-                    let i = objects::shard_for(shards, &e.name);
-                    if let Some(list) = changed.get_mut(&i) {
-                        list.push(e.clone());
-                    }
-                }
-                objects::update_tree(shards, changed)?
-            }
-        };
-        let stored = self.txn.put_tree(&built)?;
-        Ok((stored, built.totals))
     }
 }
 

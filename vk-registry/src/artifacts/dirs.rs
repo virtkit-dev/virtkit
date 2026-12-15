@@ -1071,6 +1071,30 @@ impl Artifacts {
     }
 }
 
+/// Digest of a missing object that blocks the commit. Gc may have collected it
+/// between the write and the commit.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MissingObject(pub String);
+
+impl std::fmt::Display for MissingObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the tree reaches {}, which the store does not hold",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for MissingObject {}
+
+impl MissingObject {
+    /// The missing object `e` reports, if it reports one.
+    pub fn of(e: &anyhow::Error) -> Option<&MissingObject> {
+        e.downcast_ref::<MissingObject>()
+    }
+}
+
 /// Checks, under the store lock shared, that everything a new tree reaches is stored,
 /// touching it so gc's grace counts from now: what it shares with the tree it replaces was
 /// checked when that one was committed.
@@ -1094,7 +1118,7 @@ impl<'a> Verifier<'a> {
         }
         let hex = digest_hex(digest).with_context(|| format!("{digest:?} is no digest"))?;
         if !self.artifacts.store.has_blob(hex) {
-            bail!("the tree reaches {digest}, which the store does not hold");
+            return Err(MissingObject(digest.to_string()).into());
         }
         self.checked.insert(digest.to_string());
         Ok(())
@@ -1400,6 +1424,24 @@ pub(crate) mod tests {
     }
 
     const DAY: Duration = Duration::from_secs(86_400);
+
+    /// The caller needs the missing object's digest to restore it and retry the commit.
+    #[test]
+    fn a_commit_names_the_object_it_misses() {
+        let a = open("missing");
+        let dir = publish("iso");
+        let txn = a.begin(&dir).unwrap();
+        let set = set(&txn, &["a.iso"]);
+        let (info, _) = store_file(&a, b"stored").unwrap();
+        let absent = format!("sha256:{}", "0".repeat(64));
+        let tree = objects::tree(vec![entry("a.iso", info, &absent, &set)]).unwrap();
+        let stored = txn.put_tree(&tree).unwrap();
+        let e = txn
+            .commit(&stored, Retention::Keep, None, true, now())
+            .unwrap_err();
+        assert_eq!(MissingObject::of(&e), Some(&MissingObject(absent)));
+        assert!(a.current(&dir).unwrap().is_none());
+    }
 
     /// Every object a commit makes reachable is synced, with its name, before the tag is: the
     /// chunks and file a job completed, the sets, the link and its config, the trees, the
