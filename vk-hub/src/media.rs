@@ -1552,6 +1552,8 @@ pub(crate) mod tests {
         // Bytes trickling in forever still end.
         let mut slow = fake_target(fake_registry(Answer::Honest).await);
         slow.limits.total = Duration::from_secs(2);
+        // The total timeout must fire first even if load delays the first byte.
+        slow.limits.stall = Duration::from_secs(10);
         let trickle = futures::stream::unfold((), |()| async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             Some((Ok(Bytes::from_static(b"x")), ()))
