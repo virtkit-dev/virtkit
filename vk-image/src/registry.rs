@@ -1676,10 +1676,15 @@ fn file_data_extents(path: &Path, total_size: u64) -> Result<Vec<(u64, u64)>> {
     let mut pos: libc::off_t = 0;
     let total = total_size as libc::off_t;
     while pos < total {
-        // next data at/after pos; ENXIO (or -1) => no more data before EOF.
+        // Only ENXIO means no data remains at or after pos.
         let data = unsafe { libc::lseek(fd, pos, libc::SEEK_DATA) };
         if data < 0 {
-            break;
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            // Treating any other error as a hole could discard the remaining data.
+            return Err(err).with_context(|| format!("finding the data in {}", path.display()));
         }
         // end of that data run = the next hole (clamped to EOF).
         let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };

@@ -957,7 +957,12 @@ fn raw_data_extents(f: &File) -> Result<Vec<(u64, u64)>> {
     while (pos as u64) < size {
         let data = unsafe { libc::lseek(fd, pos, SEEK_DATA) };
         if data < 0 {
-            break; // ENXIO: no more data
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break; // no more data
+            }
+            // Treating any other error as a hole could discard the remaining data.
+            return Err(err).context("finding the data extents of a raw image");
         }
         let hole = unsafe { libc::lseek(fd, data, SEEK_HOLE) };
         let end = if hole < 0 { size as i64 } else { hole };

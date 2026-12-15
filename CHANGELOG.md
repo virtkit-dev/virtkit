@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Disk image operations now stop on errors while locating data in raw images.**
+  Previously, flattening, converting or pushing an image to a build cache or registry could
+  silently replace the remaining data with zeros.
+
 ## [0.133.1] - 2026-12-14
 
 ### Changed
