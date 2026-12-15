@@ -875,11 +875,22 @@ enum Cmd {
         /// environment's images or a run state dir's root image is.
         #[arg(long)]
         all_unused: bool,
+        /// Print the summary as one JSON object
+        ///
+        /// `{"dry_run", "bytes", "categories": {NAME: {"count", "bytes", "why"}}, "kept",
+        /// "free": [{"path", "before", "after"}], "complete"}`. NAME is the category in
+        /// snake_case (`build_cache`, `run_images`, …), absent when it found nothing and has
+        /// no store here. `kept` holds the text's human-readable notes. `free` covers each
+        /// filesystem the text shows, `after` estimated after a dry run; a path that is not
+        /// UTF-8 is `{"bytes": [...]}`. `complete` is false when a category was left for the
+        /// next pass.
+        #[arg(long)]
+        json: bool,
         /// Run as the background pass a command starts (`[gc] auto`)
         ///
         /// Waits for no lock another holds, and goes past the idle windows while the data
         /// dir's filesystem is under `[gc] min_free`.
-        #[arg(long, hide = true, conflicts_with_all = ["dry_run", "all_unused", "idle_secs"])]
+        #[arg(long, hide = true, conflicts_with_all = ["dry_run", "all_unused", "idle_secs", "json"])]
         auto: bool,
     },
     /// Pick what to remove from a table of the host's VMs and caches
@@ -4531,6 +4542,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         idle_secs,
         dry_run,
         all_unused,
+        json,
         auto,
     } = &cli.cmd
     {
@@ -4573,7 +4585,11 @@ async fn cli_main(cli: Cli) -> ExitCode {
             println!("virtkit: background gc at {} (unix time)", vms::unix_now());
         }
         let sum = gc::run(&cfg, &state_dir, &req);
-        print!("{}", sum.render());
+        if *json {
+            println!("{}", sum.to_json());
+        } else {
+            print!("{}", sum.render());
+        }
         if !*dry_run {
             autogc::finished(&state_dir, sum.complete, sum.still_short);
         }

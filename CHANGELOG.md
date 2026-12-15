@@ -11,6 +11,8 @@ All notable changes to virtkit will be documented in this file.
   `vk build` caches locally and lets you remove them to free disk space.**
 - **`vk publish ensure` tracks traffic per port.** Each publisher records bytes sent and
   received in `publish/NAME.bytes` under the run's state directory.
+- **`vk gc --json` prints one JSON object.** It reports counts, bytes reclaimed or
+  projected, and reasons by category, plus what was kept and free space before and after.
 
 ### Fixed
 

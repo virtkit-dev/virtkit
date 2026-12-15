@@ -920,16 +920,7 @@ impl Summary {
                 let _ = writeln!(out, "  {k}");
             }
         }
-        // The filesystems something came off; with nothing freed, the first one registered.
-        let freed = |i: usize| self.freed_on(i) > 0;
-        let any = (0..self.space.len()).any(freed);
-        for (i, s) in self.space.iter().enumerate() {
-            if !(freed(i) || (!any && i == 0)) {
-                continue;
-            }
-            let (Some(before), Some(after)) = (s.before, s.after) else {
-                continue;
-            };
+        for (s, before, after) in self.shown_space() {
             let then = if self.dry_run { "after, est." } else { "after" };
             let _ = writeln!(
                 out,
@@ -940,6 +931,50 @@ impl Summary {
             );
         }
         out
+    }
+
+    /// `vk gc --json` returns one object with the dry-run flag and total bytes freed or projected.
+    /// Each snake_case category lists a count, bytes and reason. Categories with no local
+    /// store and nothing to report are omitted. `kept` and `free` use the same notes and
+    /// filesystems as [`Self::render`]. Dry runs estimate free space after collection.
+    /// `complete` indicates whether the pass collected every category.
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let categories: serde_json::Map<String, serde_json::Value> = (self.rows.iter())
+            .map(|r| {
+                (
+                    r.category.replace(' ', "_"),
+                    json!({ "count": r.count, "bytes": r.bytes, "why": r.why }),
+                )
+            })
+            .collect();
+        let free: Vec<_> = (self.shown_space())
+            .map(|(s, before, after)| {
+                // A string or an object containing a byte array always serializes to a Value.
+                let path =
+                    vk_run::names::os_string::serialize(&s.path, serde_json::value::Serializer)
+                        .unwrap_or(serde_json::Value::Null);
+                json!({ "path": path, "before": before, "after": after })
+            })
+            .collect();
+        json!({
+            "dry_run": self.dry_run,
+            "bytes": self.total(),
+            "categories": categories,
+            "kept": self.kept,
+            "free": free,
+            "complete": self.complete,
+        })
+    }
+
+    /// Show free space before and after on filesystems where the pass reclaims space.
+    /// If none qualify, use the first registered filesystem. Skip filesystems missing either value.
+    fn shown_space(&self) -> impl Iterator<Item = (&Space, u64, u64)> {
+        let freed = |i: usize| self.freed_on(i) > 0;
+        let any = (0..self.space.len()).any(freed);
+        (self.space.iter().enumerate())
+            .filter(move |&(i, _)| freed(i) || (!any && i == 0))
+            .filter_map(|(_, s)| Some((s, s.before?, s.after?)))
     }
 }
 
@@ -1294,6 +1329,65 @@ mod tests {
              kept:\n\
              \x20 /data/virtkit/build/x.tmp: another user's\n\
              free on /data/virtkit: 10.0 GiB before, 13.0 GiB after, est.\n"
+        );
+    }
+
+    /// JSON uses snake_case keys for the text summary's categories and preserves its
+    /// notes and filesystem selection.
+    #[test]
+    fn the_json_report_matches_the_text() {
+        let mut sum = summary(true);
+        sum.complete = true;
+        sum.rows.push(Row {
+            category: "build cache",
+            count: 1,
+            bytes: 5,
+            on: vec![(Some(0), 5)],
+            why: "unused for 1h".into(),
+        });
+        sum.finish();
+        assert_eq!(
+            sum.to_json(),
+            serde_json::json!({
+                "dry_run": true,
+                "bytes": (3u64 << 30) + 5,
+                "categories": {
+                    "images": {"count": 2, "bytes": 3u64 << 30, "why": "unused for 30m"},
+                    "checkouts": {"count": 0, "bytes": 0, "why": "unused for 30m"},
+                    "build_cache": {"count": 1, "bytes": 5, "why": "unused for 1h"},
+                },
+                "kept": ["/data/virtkit/build/x.tmp: another user's"],
+                "free": [{
+                    "path": "/data/virtkit",
+                    "before": 10u64 << 30,
+                    "after": (13u64 << 30) + 5,
+                }],
+                "complete": true,
+            })
+        );
+    }
+
+    /// A real pass measures free space after collection. Like `vk list --json`, the report
+    /// preserves non-UTF-8 paths as bytes.
+    #[test]
+    fn the_json_report_after_a_pass_reads_the_space_and_keeps_a_raw_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut sum = summary(false);
+        sum.space[0].path = "/".into();
+        sum.complete = true;
+        sum.finish();
+        let report = sum.to_json();
+        assert_eq!(report["dry_run"], false);
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["free"][0]["path"], "/");
+        assert!(report["free"][0]["after"].is_u64(), "{report}");
+
+        let mut sum = summary(true);
+        sum.space[0].path = std::ffi::OsStr::from_bytes(b"/x\xff").into();
+        sum.finish();
+        assert_eq!(
+            sum.to_json()["free"][0]["path"],
+            serde_json::json!({ "bytes": [47, 120, 255] })
         );
     }
 
