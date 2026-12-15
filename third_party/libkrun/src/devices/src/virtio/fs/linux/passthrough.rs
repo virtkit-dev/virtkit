@@ -677,7 +677,31 @@ pub struct PassthroughFs {
     my_gid: Option<libc::gid_t>,
     cap_fowner: bool,
 
+    /// Above this many held inodes across the process, a lookup of a new inode fails with
+    /// `EMFILE`, leaving the rest of `RLIMIT_NOFILE` to open files and directories and to the
+    /// rest of the VMM. A soft reserve: the check is not atomic with the insert, so
+    /// concurrent workers can pass it by up to their number.
+    max_held: u64,
+
     cfg: Config,
+}
+
+/// The [`PassthroughFs::max_held`] of a soft `RLIMIT_NOFILE`: three quarters of it.
+fn max_held(nofile: Option<u64>) -> u64 {
+    nofile.map_or(u64::MAX, |n| n - n / 4)
+}
+
+/// The process's soft `RLIMIT_NOFILE`, or `None` if unlimited or unreadable.
+fn nofile() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes only the `rlimit` passed to it.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return None;
+    }
+    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur)
 }
 
 /// Some operations can only be performed on opened FDs without O_PATH, or on symlink paths.
@@ -747,6 +771,7 @@ impl PassthroughFs {
             my_uid,
             my_gid,
             cap_fowner,
+            max_held: max_held(nofile()),
             cfg,
         })
     }
@@ -821,6 +846,114 @@ impl PassthroughFs {
                 }
             }
         }
+    }
+
+    /// Look `name` up in `parent`, holding a descriptor for it until the guest forgets it.
+    /// When `capped`, a lookup of a new inode past [`PassthroughFs::max_held`] fails with
+    /// `EMFILE`; lookups that complete a change already made (a create, a link) pass `false`.
+    fn do_lookup(&self, parent: Inode, name: &CStr, capped: bool) -> io::Result<Entry> {
+        let p = self
+            .inodes
+            .read()
+            .unwrap()
+            .get(&parent)
+            .cloned()
+            .ok_or_else(ebadf)?;
+
+        // Safe because this doesn't modify any memory and we check the return value.
+        let fd = unsafe {
+            libc::openat(
+                p.file.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            // A zero-inode entry with a timeout lets the FUSE client cache the
+            // ENOENT (the kernel sends no FORGET for nodeid 0); a plain error
+            // reply creates a negative dentry the client must revalidate on
+            // every touch.
+            if !self.cfg.negative_timeout.is_zero() && err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(Entry {
+                    inode: 0,
+                    generation: 0,
+                    // Safe: a fully-zeroed stat64 is a valid value of the C
+                    // struct; the client ignores attrs on a negative entry.
+                    attr: unsafe { std::mem::zeroed() },
+                    attr_flags: 0,
+                    attr_timeout: Duration::ZERO,
+                    entry_timeout: self.cfg.negative_timeout,
+                });
+            }
+            return Err(err);
+        }
+
+        // Safe because we just opened this fd.
+        let f = unsafe { File::from_raw_fd(fd) };
+
+        let (st, mnt_id) = statx(&f)?;
+
+        let mut attr_flags: u32 = 0;
+
+        if st.st_mode & libc::S_IFMT == libc::S_IFDIR
+            && self.announce_submounts.load(Ordering::Relaxed)
+            && (st.st_dev != p.dev || mnt_id != p.mnt_id)
+        {
+            attr_flags |= fuse::ATTR_SUBMOUNT;
+        }
+        // Per-inode DAX by size: mapping a 2 MiB range costs the same for a 2 KiB file as for
+        // a large one, and only the large one repays it. The kernel decides DAX for an inode
+        // from the entry that instantiates it, and every entry-creating path (lookup,
+        // readdirplus, create) comes through here.
+        if let Some(min) = self.cfg.dax_inode_min
+            && st.st_mode & libc::S_IFMT == libc::S_IFREG
+            && u64::try_from(st.st_size).is_ok_and(|size| size >= min)
+        {
+            attr_flags |= fuse::ATTR_DAX;
+        }
+
+        let altkey = InodeAltKey {
+            ino: st.st_ino,
+            dev: st.st_dev,
+            mnt_id,
+        };
+        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
+
+        let inode = if let Some(data) = data {
+            // Matches with the release store in `forget`.
+            data.refcount.fetch_add(1, Ordering::Acquire);
+            data.inode
+        } else if capped && held_inodes() >= self.max_held {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        } else {
+            // There is a possible race here where 2 threads end up adding the same file
+            // into the inode list.  However, since each of those will get a unique Inode
+            // value and unique file descriptors this shouldn't be that much of a problem.
+            let inode = self.inode_alloc.next();
+            self.inodes.write().unwrap().insert(
+                inode,
+                InodeAltKey {
+                    ino: st.st_ino,
+                    dev: st.st_dev,
+                    mnt_id,
+                },
+                Arc::new(InodeData::new(inode, f, st.st_dev, mnt_id, 1)),
+            );
+
+            inode
+        };
+
+        debug!("lookup: {}, inode: {:?}", name.to_string_lossy(), inode);
+
+        Ok(Entry {
+            inode,
+            generation: 0,
+            attr: st,
+            attr_flags,
+            attr_timeout: self.cfg.attr_timeout,
+            entry_timeout: self.cfg.entry_timeout,
+        })
     }
 
     fn do_readdir<F>(
@@ -1306,106 +1439,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn lookup(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        let p = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .cloned()
-            .ok_or_else(ebadf)?;
-
-        // Safe because this doesn't modify any memory and we check the return value.
-        let fd = unsafe {
-            libc::openat(
-                p.file.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let err = io::Error::last_os_error();
-            // A zero-inode entry with a timeout lets the FUSE client cache the
-            // ENOENT (the kernel sends no FORGET for nodeid 0); a plain error
-            // reply creates a negative dentry the client must revalidate on
-            // every touch.
-            if !self.cfg.negative_timeout.is_zero() && err.raw_os_error() == Some(libc::ENOENT) {
-                return Ok(Entry {
-                    inode: 0,
-                    generation: 0,
-                    // Safe: a fully-zeroed stat64 is a valid value of the C
-                    // struct; the client ignores attrs on a negative entry.
-                    attr: unsafe { std::mem::zeroed() },
-                    attr_flags: 0,
-                    attr_timeout: Duration::ZERO,
-                    entry_timeout: self.cfg.negative_timeout,
-                });
-            }
-            return Err(err);
-        }
-
-        // Safe because we just opened this fd.
-        let f = unsafe { File::from_raw_fd(fd) };
-
-        let (st, mnt_id) = statx(&f)?;
-
-        let mut attr_flags: u32 = 0;
-
-        if st.st_mode & libc::S_IFMT == libc::S_IFDIR
-            && self.announce_submounts.load(Ordering::Relaxed)
-            && (st.st_dev != p.dev || mnt_id != p.mnt_id)
-        {
-            attr_flags |= fuse::ATTR_SUBMOUNT;
-        }
-        // Per-inode DAX by size: mapping a 2 MiB range costs the same for a 2 KiB file as for
-        // a large one, and only the large one repays it. The kernel decides DAX for an inode
-        // from the entry that instantiates it, and every entry-creating path (lookup,
-        // readdirplus, create) comes through here.
-        if let Some(min) = self.cfg.dax_inode_min
-            && st.st_mode & libc::S_IFMT == libc::S_IFREG
-            && u64::try_from(st.st_size).is_ok_and(|size| size >= min)
-        {
-            attr_flags |= fuse::ATTR_DAX;
-        }
-
-        let altkey = InodeAltKey {
-            ino: st.st_ino,
-            dev: st.st_dev,
-            mnt_id,
-        };
-        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
-
-        let inode = if let Some(data) = data {
-            // Matches with the release store in `forget`.
-            data.refcount.fetch_add(1, Ordering::Acquire);
-            data.inode
-        } else {
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
-            let inode = self.inode_alloc.next();
-            self.inodes.write().unwrap().insert(
-                inode,
-                InodeAltKey {
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                    mnt_id,
-                },
-                Arc::new(InodeData::new(inode, f, st.st_dev, mnt_id, 1)),
-            );
-
-            inode
-        };
-
-        debug!("lookup: {}, inode: {:?}", name.to_str().unwrap(), inode);
-
-        Ok(Entry {
-            inode,
-            generation: 0,
-            attr: st,
-            attr_flags,
-            attr_timeout: self.cfg.attr_timeout,
-            entry_timeout: self.cfg.entry_timeout,
-        })
+        self.do_lookup(parent, name, true)
     }
 
     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
@@ -1475,7 +1509,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::mkdirat(data.file.as_raw_fd(), name.as_ptr(), mode & !umask) };
         if res == 0 {
-            self.lookup(ctx, parent, name)
+            self.do_lookup(parent, name, false)
         } else {
             Err(io::Error::last_os_error())
         }
@@ -1504,7 +1538,7 @@ impl FileSystem for PassthroughFs {
 
     fn readdirplus<F>(
         &self,
-        ctx: Context,
+        _ctx: Context,
         inode: Inode,
         handle: Handle,
         size: u32,
@@ -1514,23 +1548,26 @@ impl FileSystem for PassthroughFs {
     where
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
+        // Listed without attributes, as the guest takes an inode 0: it counts no lookup for
+        // it, and looks the name up itself when it needs one.
+        let bare = || Entry {
+            inode: 0,
+            generation: 0,
+            // Safe because an all-zero `stat64` is a valid value.
+            attr: unsafe { mem::zeroed() },
+            attr_flags: 0,
+            attr_timeout: Duration::ZERO,
+            entry_timeout: Duration::ZERO,
+        };
         self.do_readdir(inode, handle, size, offset, |dir_entry, name| {
-            // `.` and `..` are listed without attributes: the guest counts no lookup for
-            // them, and `..` of the root is outside the share.
+            // `.` and `..` are listed bare: `..` of the root is outside the share.
             if dir_entry.name == b"." || dir_entry.name == b".." {
-                let entry = Entry {
-                    inode: 0,
-                    generation: 0,
-                    // Safe because an all-zero `stat64` is a valid value.
-                    attr: unsafe { mem::zeroed() },
-                    attr_flags: 0,
-                    attr_timeout: Duration::ZERO,
-                    entry_timeout: Duration::ZERO,
-                };
-                return add_entry(dir_entry, entry);
+                return add_entry(dir_entry, bare());
             }
-            let entry = self.lookup(ctx, inode, name)?;
-
+            // So is an entry that cannot be looked up, for lack of a descriptor or because it
+            // went away: failing the request would end the guest's listing early, and lose
+            // the references of the entries already looked up for this reply.
+            let entry = self.do_lookup(inode, name, true).unwrap_or_else(|_| bare());
             add_entry(dir_entry, entry)
         })
     }
@@ -1606,7 +1643,7 @@ impl FileSystem for PassthroughFs {
         // Safe because we just opened this fd.
         let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
 
-        let entry = self.lookup(ctx, parent, name)?;
+        let entry = self.do_lookup(parent, name, false)?;
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
@@ -1926,13 +1963,13 @@ impl FileSystem for PassthroughFs {
         if res < 0 {
             Err(io::Error::last_os_error())
         } else {
-            self.lookup(ctx, parent, name)
+            self.do_lookup(parent, name, false)
         }
     }
 
     fn link(
         &self,
-        ctx: Context,
+        _ctx: Context,
         inode: Inode,
         newparent: Inode,
         newname: &CStr,
@@ -1965,7 +2002,7 @@ impl FileSystem for PassthroughFs {
             )
         };
         if res == 0 {
-            self.lookup(ctx, newparent, newname)
+            self.do_lookup(newparent, newname, false)
         } else {
             Err(io::Error::last_os_error())
         }
@@ -1997,7 +2034,7 @@ impl FileSystem for PassthroughFs {
         let res =
             unsafe { libc::symlinkat(linkname.as_ptr(), data.file.as_raw_fd(), name.as_ptr()) };
         if res == 0 {
-            self.lookup(ctx, parent, name)
+            self.do_lookup(parent, name, false)
         } else {
             Err(io::Error::last_os_error())
         }
@@ -2946,6 +2983,214 @@ mod tests {
         assert_held(held_inodes() + HELD_FILES, held, "after destroy");
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Every entry of the share's root through READDIRPLUS from the start: its name and the
+    /// inode it came with.
+    fn readdirplus_all(fs: &PassthroughFs) -> Vec<(Vec<u8>, Inode)> {
+        let handle = fs.opendir(ctx(), fuse::ROOT_ID, 0).unwrap().0.unwrap();
+        let mut entries = Vec::new();
+        let mut offset = 0;
+        loop {
+            let before = entries.len();
+            fs.readdirplus(ctx(), fuse::ROOT_ID, handle, 4096, offset, |d, e| {
+                entries.push((d.name.to_vec(), e.inode));
+                offset = d.offset;
+                Ok(1)
+            })
+            .unwrap();
+            if entries.len() == before {
+                break;
+            }
+        }
+        fs.releasedir(ctx(), fuse::ROOT_ID, 0, handle).unwrap();
+        entries
+    }
+
+    /// The names a listing must hold: `.`, `..` and `count` files `f<i>`.
+    fn listing(count: usize) -> Vec<Vec<u8>> {
+        let mut names: Vec<Vec<u8>> = (0..count).map(|i| format!("f{i}").into_bytes()).collect();
+        names.extend([b".".to_vec(), b"..".to_vec()]);
+        names.sort();
+        names
+    }
+
+    fn names(entries: &[(Vec<u8>, Inode)]) -> Vec<Vec<u8>> {
+        let mut names: Vec<_> = entries.iter().map(|(n, _)| n.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// Forget every lookup READDIRPLUS made for `entries`.
+    fn forget_listed(fs: &PassthroughFs, entries: &[(Vec<u8>, Inode)]) {
+        let looked_up = entries
+            .iter()
+            .filter(|(_, i)| *i != 0)
+            .map(|&(_, i)| (i, 1));
+        fs.batch_forget(ctx(), looked_up.collect());
+    }
+
+    /// Past its cap, a share lists the entries it can no longer look up without attributes
+    /// rather than end the listing, and a LOOKUP of one fails with `EMFILE`.
+    #[test]
+    fn a_share_past_its_cap_lists_every_entry_and_refuses_lookups() {
+        const FILES: usize = 20;
+        let (mut fs, root) = rooted_fs(Duration::ZERO);
+        for i in 0..FILES {
+            std::fs::write(std::path::Path::new(&root).join(format!("f{i}")), b"").unwrap();
+        }
+        fs.max_held = 0;
+        let entries = readdirplus_all(&fs);
+        assert_eq!(names(&entries), listing(FILES));
+        assert!(entries.iter().all(|&(_, inode)| inode == 0), "{entries:?}");
+
+        let err = fs.lookup(ctx(), fuse::ROOT_ID, c"f0").err().unwrap();
+        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+        // An inode already held costs no new descriptor.
+        let root_entry = fs.lookup(ctx(), fuse::ROOT_ID, c".").unwrap();
+        fs.forget(ctx(), root_entry.inode, 1);
+        // A change already made is looked up past the cap: refusing it would leave the guest
+        // without the inode it just made.
+        let made = [
+            fs.mkdir(ctx(), fuse::ROOT_ID, c"d", 0o755, 0, Extensions::default()),
+            fs.symlink(ctx(), c"f0", fuse::ROOT_ID, c"l", Extensions::default()),
+            fs.create(
+                ctx(),
+                fuse::ROOT_ID,
+                c"c",
+                0o644,
+                false,
+                libc::O_RDWR as u32,
+                0,
+                Extensions::default(),
+            )
+            .map(|(entry, handle, _)| {
+                if let Some(h) = handle {
+                    fs.release(ctx(), entry.inode, 0, h, false, false, None)
+                        .unwrap();
+                }
+                entry
+            }),
+        ];
+        for entry in made {
+            let entry = entry.unwrap();
+            assert_ne!(entry.inode, 0);
+            fs.forget(ctx(), entry.inode, 1);
+        }
+
+        fs.max_held = u64::MAX;
+        let entry = fs.lookup(ctx(), fuse::ROOT_ID, c"f0").unwrap();
+        assert_ne!(entry.inode, 0);
+        fs.forget(ctx(), entry.inode, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_cap_is_three_quarters_of_the_soft_limit() {
+        assert_eq!(max_held(None), u64::MAX);
+        assert_eq!(max_held(Some(4)), 3);
+        assert_eq!(max_held(Some(128)), 96);
+        assert_eq!(max_held(Some(0)), 0);
+    }
+
+    /// Set in the child [`a_share_out_of_descriptors_lists_every_entry`] reruns itself in.
+    const LOW_NOFILE_CHILD: &str = "VK_PTF_LOW_NOFILE_CHILD";
+
+    /// Under a soft `RLIMIT_NOFILE` far below the share's file count, READDIRPLUS lists every
+    /// entry, up to the cap and past it when the process runs out of descriptors before the
+    /// cap, and a LOOKUP that cannot be served fails with `EMFILE`. Lowering the limit is
+    /// process-wide, so the test reruns itself alone in a child.
+    #[test]
+    fn a_share_out_of_descriptors_lists_every_entry() {
+        if std::env::var_os(LOW_NOFILE_CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    &format!("{module}::a_share_out_of_descriptors_lists_every_entry"),
+                    "--exact",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(LOW_NOFILE_CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "the child test failed: {}\n{stdout}",
+                out.status
+            );
+            // A renamed test matches nothing, and libtest passes that too.
+            assert!(
+                stdout.contains("test result: ok. 1 passed"),
+                "the child ran no test:\n{stdout}"
+            );
+            return;
+        }
+
+        const NOFILE: u64 = 128;
+        const FILES: usize = 600;
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit and setrlimit only read or write the `rlimit` passed to them.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+        lim.rlim_cur = NOFILE;
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0);
+
+        let (mut fs, root) = rooted_fs(Duration::ZERO);
+        assert_eq!(fs.max_held, NOFILE - NOFILE / 4);
+        for i in 0..FILES {
+            std::fs::write(std::path::Path::new(&root).join(format!("f{i}")), b"").unwrap();
+        }
+
+        // Up to the cap.
+        let entries = readdirplus_all(&fs);
+        assert_eq!(names(&entries), listing(FILES));
+        let looked_up = entries.iter().filter(|&&(_, i)| i != 0).count() as u64;
+        assert!(
+            looked_up > 0 && looked_up < fs.max_held,
+            "{looked_up} entries looked up"
+        );
+        // The cap stopped the lookups, not the limit: the child runs alone, so the count is
+        // exact.
+        assert_eq!(held_inodes(), fs.max_held);
+        let (bare, _) = entries
+            .iter()
+            .find(|(n, i)| *i == 0 && n.starts_with(b"f"))
+            .unwrap();
+        let bare = CString::new(bare.clone()).unwrap();
+        let err = fs.lookup(ctx(), fuse::ROOT_ID, &bare).err().unwrap();
+        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+
+        // Once the guest forgets them, the descriptors serve again.
+        forget_listed(&fs, &entries);
+        let entry = fs.lookup(ctx(), fuse::ROOT_ID, &bare).unwrap();
+        fs.forget(ctx(), entry.inode, 1);
+
+        // Out of descriptors before the cap.
+        fs.max_held = u64::MAX;
+        let entries = readdirplus_all(&fs);
+        assert_eq!(names(&entries), listing(FILES));
+        assert!(entries.iter().any(|&(_, i)| i == 0));
+        let (bare, _) = entries
+            .iter()
+            .find(|(n, i)| *i == 0 && n.starts_with(b"f"))
+            .unwrap();
+        let bare = CString::new(bare.clone()).unwrap();
+        // Closing the directory freed a descriptor or two: take them back.
+        let taken: Vec<File> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
+        let err = fs.lookup(ctx(), fuse::ROOT_ID, &bare).err().unwrap();
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)),
+            "{err}"
+        );
+        drop(taken);
+        forget_listed(&fs, &entries);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -658,6 +658,25 @@ when it leaves its dentry and inode caches, so a long-lived guest with spare mem
 exhaust `RLIMIT_NOFILE`. The count lets virtkit request cache drops before that.
 Covered by `held_inodes_follow_lookups_forgets_and_teardown`.
 
+### virtio-fs descriptor starvation
+
+`src/devices/src/virtio/fs/linux/passthrough.rs` — a walk of a large tree under a low
+`RLIMIT_NOFILE` no longer ends a listing early without an error:
+
+- READDIRPLUS lists an entry it cannot look up (out of descriptors, or gone) with inode 0,
+  which the guest takes as an entry without attributes and looks up when it needs one.
+  Failing the request instead ended the guest's `getdents` early (busybox `find` and `ls`
+  ignore that error) and leaked the references of the entries already looked up for the
+  reply. The guest's own LOOKUP then fails with `EMFILE`, which the walker reports.
+- A lookup of a new inode past three quarters of the soft limit (held inodes across the
+  process) fails with `EMFILE`, leaving the rest to open files, to the directories a
+  handle-less READDIR opens, and to the VMM. Lookups that finish a create, mkdir, mknod,
+  symlink or link are not capped.
+
+Covered by `a_share_past_its_cap_lists_every_entry_and_refuses_lookups`,
+`a_share_out_of_descriptors_lists_every_entry` (in a child under a soft limit of 128) and
+virtkit's `tests/virtiofs-fd-limit-e2e.sh`.
+
 ### Per-request allocations
 
 `src/devices/src/virtio/{descriptor_utils.rs,file_traits.rs}` — a transfer that fits the
