@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.133.2] - 2026-12-15
+
 ### Fixed
 
 - **Disk image operations now stop on errors while locating data in raw images.**
@@ -6770,7 +6772,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.133.1...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.133.2...HEAD
+[0.133.2]: https://github.com/virtkit-dev/virtkit/compare/v0.133.1...v0.133.2
 [0.133.1]: https://github.com/virtkit-dev/virtkit/compare/v0.133.0...v0.133.1
 [0.133.0]: https://github.com/virtkit-dev/virtkit/compare/v0.132.2...v0.133.0
 [0.132.2]: https://github.com/virtkit-dev/virtkit/compare/v0.132.1...v0.132.2
