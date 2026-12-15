@@ -1725,24 +1725,22 @@ fn chunk_regenerates(offset: u64, length: u64, touched: &[(u64, u64)]) -> bool {
     touched.get(i).is_some_and(|&(s, _)| s < end)
 }
 
-/// `a − b` over half-open `(start, len)` interval lists (inputs sorted, disjoint).
+/// Compute `a − b` for half-open `(start, len)` ranges. Both lists must be sorted by start.
 fn subtract_extents(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
-    for &(s, l) in a {
-        let mut cur = s;
-        let end = s + l;
-        for &(bs, bl) in b {
-            let (bs, be) = (bs, bs + bl);
-            if be <= cur || bs >= end {
-                continue;
-            }
+    // Once a range in `b` ends at or before `start`, no later range in `a` can overlap it.
+    let mut first = 0;
+    for &(start, len) in a {
+        let end = start.saturating_add(len);
+        while first < b.len() && b[first].0.saturating_add(b[first].1) <= start {
+            first += 1;
+        }
+        let mut cur = start;
+        for &(bs, bl) in b[first..].iter().take_while(|&&(bs, _)| bs < end) {
             if bs > cur {
                 out.push((cur, bs - cur));
             }
-            cur = cur.max(be);
-            if cur >= end {
-                break;
-            }
+            cur = cur.max(bs.saturating_add(bl));
         }
         if cur < end {
             out.push((cur, end - cur));
@@ -8810,6 +8808,51 @@ mod tests {
                     "{offset}+{length} over {dirty:?} {holes:?}"
                 );
             }
+        }
+    }
+
+    /// Compare with a full scan of `b` for each sorted range in `a`, including overlapping
+    /// and empty ranges.
+    #[test]
+    fn subtract_extents_matches_a_scan_per_range() {
+        fn scan(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+            let mut out = Vec::new();
+            for &(s, l) in a {
+                let (mut cur, end) = (s, s + l);
+                for &(bs, bl) in b {
+                    if bs + bl <= cur || bs >= end {
+                        continue;
+                    }
+                    if bs > cur {
+                        out.push((cur, bs - cur));
+                    }
+                    cur = cur.max(bs + bl);
+                }
+                if cur < end {
+                    out.push((cur, end - cur));
+                }
+            }
+            out
+        }
+        let a = [(0, 10), (20, 10), (50, 30)];
+        let b = [(5, 20), (55, 5), (70, 5)];
+        assert_eq!(
+            subtract_extents(&a, &b),
+            vec![(0, 5), (25, 5), (50, 5), (60, 10), (75, 5)]
+        );
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        for _ in 0..5000 {
+            let mut a: Vec<(u64, u64)> = (0..next(5)).map(|_| (next(60), next(12))).collect();
+            let mut b: Vec<(u64, u64)> = (0..next(6)).map(|_| (next(60), next(12))).collect();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(subtract_extents(&a, &b), scan(&a, &b), "{a:?} - {b:?}");
         }
     }
 
