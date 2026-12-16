@@ -18,7 +18,10 @@ description: Build virtkit-build from .devcontainer/ through the Actions cache a
 runs:
   using: composite
   steps:
-    # BuildKit itself pinned by digest, like every other build input.
+    # BuildKit itself pinned by digest, like every other build input. It and the Dockerfile's
+    # base are pulled through mirror.gcr.io, Google's Docker Hub mirror: anonymous Docker Hub
+    # pulls from the shared runners hit its rate limit (429), and the digests pin the bytes
+    # whichever registry serves them.
     - name: Set up a BuildKit builder
       id: buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -26,7 +29,10 @@ runs:
         use: false
         # Removed by the step after the build instead, once the image is loaded.
         cleanup: false
-        driver-opts: image=moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
+        driver-opts: image=mirror.gcr.io/moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
+        buildkitd-config-inline: |
+          [registry."docker.io"]
+            mirrors = ["mirror.gcr.io"]
 
     # The Dockerfile has one stage, so the default cache mode already exports every layer.
     - name: Build virtkit-build
