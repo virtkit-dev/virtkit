@@ -112,7 +112,18 @@ pub async fn client_run_cmd(
         let mut stdout = std::io::stdout();
         while let Some(data) = stdout_rx.blocking_recv() {
             debug!("copy_stdout_thread, writing {} bytes", data.len());
-            if std::io::Write::write_all(&mut stdout, &data).is_err() {
+            // Flush line-buffered stdout when the queue drains so prompts need no newline.
+            if stdout
+                .write_all(&data)
+                .and_then(|()| {
+                    if stdout_rx.is_empty() {
+                        stdout.flush()
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err()
+            {
                 // downstream is gone (e.g. `... | head`): draining forever would let
                 // the remote command run unattended; disconnect instead — the server
                 // kills the remote process group on EOF. 141 = 128 + SIGPIPE.
