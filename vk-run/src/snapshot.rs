@@ -46,6 +46,12 @@ pub fn snapshot_vm(
         .take_while(|p| p.exists())
         .collect();
     if disks.is_empty() {
+        if work.join(crate::uefi::PERSISTENT).exists() {
+            bail!(
+                "the VM writes its persistent bundle's own disks, which a snapshot would depend \
+                 on: it cannot be snapshotted"
+            );
+        }
         bail!("the VM's disks are not in {}", work.display());
     }
     let vars = Some(work.join(crate::uefi::UEFI_VARS)).filter(|p| p.is_file());
@@ -504,6 +510,19 @@ mod tests {
         assert!(run.asked().is_empty());
         assert!(out.is_dir());
         assert!(run.has_disks());
+    }
+
+    #[test]
+    fn a_vm_on_its_persistent_bundles_disks_is_refused_before_it_is_asked_anything() {
+        let run = Run::new("persistent", false);
+        let work = run.dir.join("run");
+        crate::uefi::remove_files(&work, ["disk0.qcow2", "disk1.qcow2"]).unwrap();
+        std::fs::write(work.join(crate::uefi::PERSISTENT), "").unwrap();
+        let out = run.dir.join("out");
+        let err = run.snapshot(&out).unwrap_err();
+        assert!(format!("{err:#}").contains("persistent"), "{err:#}");
+        assert!(run.asked().is_empty());
+        assert!(!out.exists());
     }
 
     #[test]

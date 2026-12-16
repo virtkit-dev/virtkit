@@ -9,11 +9,14 @@
 //!
 //! The guest runs no vk-agent: the firmware is the boot payload (an ELF with a PVH entry,
 //! which libkrun hands the memory map and ACPI tables), each disk is attached as a qcow2
-//! overlay in the run's work dir so the bundle itself is never written, and `--net` puts the
-//! guest on the run's switch, whose DHCP reserves the run address for the NIC's MAC. The run
-//! lasts until the guest powers off; a stop presses the ACPI power button.
+//! overlay in the run's work dir so the bundle itself is never written (unless the bundle is
+//! `"persistent"`: [`persistent_disks`]), and `--net` puts the guest on the run's switch, whose
+//! DHCP reserves the run address for the NIC's MAC. The run lasts until the guest powers off; a
+//! stop presses the ACPI power button.
 
+use std::fs::File;
 use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -51,6 +54,9 @@ pub const UEFI_VARS: &str = "uefi-vars.fd";
 const UEFI_VARS_LEN: u64 = 0x84000;
 /// The machine's permanent TPM state, kept in its run directory beside its disks.
 pub const TPM_STATE: &str = "tpm-state";
+/// Present in a run directory whose guest writes its persistent bundle's disks
+/// ([`persistent_disks`]) rather than overlays there.
+pub const PERSISTENT: &str = "persistent";
 
 /// How long a guest has to answer the ACPI power button before vk asks its qemu-ga to shut it
 /// down instead. Windows starts shutting down within a second or two of the button, unless it
@@ -108,6 +114,10 @@ pub struct Manifest {
     /// a size, a share of the RAM); none is `auto`. Only read with `balloon`.
     #[serde(default)]
     pub reclaim: Option<String>,
+    /// The machine writes the bundle's disks themselves, with no overlay ([`persistent_disks`]):
+    /// the bundle is its one copy, which a run holds locked and a guest's discards shrink.
+    #[serde(default)]
+    pub persistent: bool,
     /// Set for a snapshot (`vk snapshot`): the bundle also holds the VM's state and memory,
     /// which a run starts from instead of booting.
     #[serde(default)]
@@ -240,6 +250,12 @@ impl Bundle {
                 path.display()
             );
         }
+        if manifest.persistent && manifest.snapshot.is_some() {
+            bail!(
+                "{}: a snapshot is not `persistent`: its disks must stay as it was taken",
+                path.display()
+            );
+        }
         Ok(manifest)
     }
 
@@ -302,25 +318,14 @@ pub fn firmware() -> Result<crate::embed::Resolved> {
 /// One overlay per bundle disk in `work`, reused when it is already there (a `--state-dir`
 /// run picks up the guest's disk where the last one left it) and over the same disk.
 pub fn overlays(disks: &[PathBuf], work: &Path) -> Result<Vec<Disk>> {
+    remove_files(work, [PERSISTENT])?;
     disks
         .iter()
         .enumerate()
         .map(|(i, base)| {
             let overlay = work.join(format!("disk{i}.qcow2"));
             if overlay.exists() {
-                let kept = crate::qcow2::Qcow2::open(&overlay)
-                    .with_context(|| format!("opening {}", overlay.display()))?;
-                if kept.backing_path() != Some(base.as_path()) {
-                    bail!(
-                        "{} is an overlay over {}, not {}: this run directory holds another \
-                         bundle's disks",
-                        overlay.display(),
-                        kept.backing_path()
-                            .unwrap_or(Path::new("nothing"))
-                            .display(),
-                        base.display()
-                    );
-                }
+                check_overlay(&overlay, base)?;
             } else {
                 // Whole or not at all: a torn overlay would otherwise be reused for good.
                 let tmp = overlay.with_extension("qcow2.tmp");
@@ -332,6 +337,126 @@ pub fn overlays(disks: &[PathBuf], work: &Path) -> Result<Vec<Disk>> {
             Ok(Disk::overlay(overlay))
         })
         .collect()
+}
+
+/// Refuse the overlay `overlay` unless it is over `base`.
+fn check_overlay(overlay: &Path, base: &Path) -> Result<()> {
+    let kept = crate::qcow2::Qcow2::open(overlay)
+        .with_context(|| format!("opening {}", overlay.display()))?;
+    if kept.backing_path() != Some(base) {
+        bail!(
+            "{} is an overlay over {}, not {}: this run directory holds another bundle's disks",
+            overlay.display(),
+            kept.backing_path()
+                .unwrap_or(Path::new("nothing"))
+                .display(),
+            base.display()
+        );
+    }
+    Ok(())
+}
+
+/// A persistent bundle's disks, attached writable as they are, each locked for as long as the
+/// returned files stay open ([`lock_disk`]). An overlay a run kept in `work` before the bundle
+/// was persistent is merged into its disk first ([`merge_overlay`]), so the machine goes on from
+/// where it was.
+pub fn persistent_disks(disks: &[PathBuf], work: &Path) -> Result<(Vec<Disk>, Vec<File>)> {
+    let mut attached = Vec::new();
+    let mut locks = Vec::new();
+    for (i, base) in disks.iter().enumerate() {
+        let mut lock = lock_disk(base)?;
+        let overlay = work.join(format!("disk{i}.qcow2"));
+        if overlay.exists() {
+            check_overlay(&overlay, base)?;
+            lock = merge_overlay(&overlay, base, work)?;
+        }
+        attached.push(Disk::for_image(base.clone(), false)?);
+        locks.push(lock);
+    }
+    std::fs::write(work.join(PERSISTENT), b"")
+        .with_context(|| format!("writing {}", work.join(PERSISTENT).display()))?;
+    Ok((attached, locks))
+}
+
+/// Open `disk` holding an exclusive `flock` on it, refused while another run holds one.
+fn lock_disk(disk: &Path) -> Result<File> {
+    use std::os::fd::AsRawFd;
+    let file = File::open(disk).with_context(|| format!("opening {}", disk.display()))?;
+    // SAFETY: flock takes the descriptor `file` keeps open and an integer.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            bail!(
+                "{} is in use by another run: a persistent bundle runs once at a time",
+                disk.display()
+            );
+        }
+        return Err(e).with_context(|| format!("locking {}", disk.display()));
+    }
+    Ok(file)
+}
+
+/// Merge `overlay`, kept in `work`, into `base`, the disk it is over, and remove it. The merged
+/// disk is made beside `base` from a reflink (else a copy) of it, or as a new qcow2 for a qcow2
+/// `base`, synced, locked ([`lock_disk`]) and renamed over `base`: a crash leaves `base` or the
+/// merged disk, and the overlay, which merges again into either to the same result. Returns
+/// the merged disk, locked.
+fn merge_overlay(overlay: &Path, base: &Path, work: &Path) -> Result<File> {
+    let name = base
+        .file_name()
+        .context("a disk file name")?
+        .to_string_lossy();
+    let tmp_name = format!(".{name}.merge");
+    let dir = base.parent().context("a disk in a directory")?;
+    let tmp = dir.join(&tmp_name);
+    remove_files(dir, [&tmp_name])?;
+    crate::quiet::note!(
+        "virtkit: merging {} into {} (the bundle is persistent)",
+        overlay.display(),
+        base.display()
+    );
+    let merged = (|| -> Result<File> {
+        let kind = crate::qcow2::sniff_kind(&File::open(base)?);
+        if kind == crate::qcow2::ImageKind::Qcow2 {
+            let size = crate::qcow2::virtual_size(overlay)?;
+            let mut w = crate::qcow2::Qcow2Writer::create(&tmp, size, 0o600)?;
+            crate::qcow2::flatten_into(overlay, &mut w)?;
+            w.finish()?;
+        } else {
+            crate::qcow2::snapshot(base, &tmp, None)
+                .with_context(|| format!("copying {}", base.display()))?;
+            let raw = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp)
+                .with_context(|| format!("opening {}", tmp.display()))?;
+            crate::qcow2::commit_to_raw(overlay, &raw)
+                .with_context(|| format!("merging {}", overlay.display()))?;
+        }
+        let mode = std::fs::metadata(base)?.permissions();
+        std::fs::set_permissions(&tmp, mode)?;
+        File::open(&tmp)?.sync_all()?;
+        lock_disk(&tmp)
+    })();
+    let lock = match merged {
+        Ok(lock) => lock,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    std::fs::rename(&tmp, base).with_context(|| format!("renaming into {}", base.display()))?;
+    sync_dir(dir)?;
+    std::fs::remove_file(overlay).with_context(|| format!("removing {}", overlay.display()))?;
+    sync_dir(work)?;
+    Ok(lock)
+}
+
+/// Sync the directory `dir`, so the renames and removals in it are durable.
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
 }
 
 /// The `vk run` flags a bundle run cannot honour: its guest runs no vk-agent, so nothing
@@ -389,11 +514,24 @@ fn refuse_unsupported(args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
-/// Prepare `bundle`'s disk overlays ([`overlays`]) and variable store ([`seed_uefi_vars`]) in
-/// `work`. `fresh` first removes the previous overlays, store and TPM state to start from the
-/// bundle (a TPM then starts new, or on a snapshot's state).
-pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<Vec<Disk>> {
+/// Prepare `bundle`'s disk overlays ([`overlays`]), or its own disks if it is persistent
+/// ([`persistent_disks`], whose locks come back with them), and variable store
+/// ([`seed_uefi_vars`]) in `work`. `fresh` first removes the previous overlays, store and TPM
+/// state to start from the bundle (a TPM then starts new, or on a snapshot's state); a
+/// persistent bundle, whose disks are its machine's, refuses it.
+pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<(Vec<Disk>, Vec<File>)> {
     let bundle_disks = bundle.disks()?;
+    if bundle.manifest.persistent {
+        if fresh {
+            bail!(
+                "{}: a persistent bundle's disks are its one machine's: it cannot start a new one",
+                bundle.dir.display()
+            );
+        }
+        let disks = persistent_disks(&bundle_disks, work)?;
+        seed_uefi_vars(work, bundle)?;
+        return Ok(disks);
+    }
     if fresh {
         let kept = (0..bundle_disks.len()).map(|i| format!("disk{i}.qcow2"));
         remove_files(
@@ -403,7 +541,7 @@ pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<Vec<Di
     }
     let disks = overlays(&bundle_disks, work)?;
     seed_uefi_vars(work, bundle)?;
-    Ok(disks)
+    Ok((disks, Vec::new()))
 }
 
 /// Remove the files `names` from `dir`, ignoring missing files.
@@ -1017,7 +1155,8 @@ pub async fn run(
     record_tap(work, args.tap.as_ref())?;
     // A snapshot's memory goes with its disks, variable store and TPM state as they were:
     // never with a previous run's.
-    let disks = machine_files(work, &bundle, restore)?;
+    // Held until the VMM, which inherits them, is gone too.
+    let (disks, disk_locks) = machine_files(work, &bundle, restore)?;
     let name = bundle.name();
     let cpus = args.cpus.or(bundle.manifest.cpus).unwrap_or(2);
     let mem = args
@@ -1074,6 +1213,7 @@ pub async fn run(
     spec.tpm_state = tpm_state(work, &bundle.manifest);
     spec.usb = usb;
     spec.balloon = bundle.manifest.balloon;
+    spec.pass_fds = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
     let vmm = crate::vmm::selected();
     let mut ch = match crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal) {
         Ok(ch) => ch,
@@ -1800,6 +1940,11 @@ mod tests {
                 r#"{"firmware": "uefi", "disks": ["d"], "gpu": true}"#,
                 "unknown field",
             ),
+            (
+                r#"{"firmware": "uefi", "disks": ["d"], "persistent": true,
+                    "snapshot": {"addr": null}}"#,
+                "not `persistent`",
+            ),
         ] {
             std::fs::write(tmp.path().join(MANIFEST), body).unwrap();
             let err = Bundle::detect(tmp.path().to_str().unwrap()).unwrap_err();
@@ -1917,6 +2062,116 @@ mod tests {
             panic!("an overlay over another disk was reused");
         };
         assert!(format!("{err:#}").contains("another bundle"), "{err:#}");
+    }
+
+    #[test]
+    fn a_persistent_bundle_runs_on_its_own_disks_locked_and_never_fresh() {
+        let tmp = Scratch::new("persistent");
+        let bundle = vars_bundle(
+            &tmp,
+            r#"{"firmware": "uefi", "disks": ["d"], "persistent": true}"#,
+        );
+        let work = tmp.path().join("run");
+        let (disks, locks) = machine_files(&work, &bundle, false).unwrap();
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].path, bundle.dir.join("d"));
+        assert!(disks[0].format == crate::vmm::DiskFormat::Raw);
+        assert!(!disks[0].readonly);
+        assert!(!work.join("disk0.qcow2").exists());
+        assert!(work.join(PERSISTENT).exists());
+
+        // No second run while the first holds its disks, from any run directory.
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let Err(err) = machine_files(&other, &bundle, false) else {
+            panic!("machine_files(&other, &bundle, false) went through");
+        };
+        assert!(format!("{err:#}").contains("in use"), "{err:#}");
+        drop(locks);
+        let (_, locks) = machine_files(&other, &bundle, false).unwrap();
+        drop(locks);
+
+        let Err(err) = machine_files(&work, &bundle, true) else {
+            panic!("machine_files(&work, &bundle, true) went through");
+        };
+        assert!(
+            format!("{err:#}").contains("cannot start a new one"),
+            "{err:#}"
+        );
+
+        // Made not persistent again, the bundle runs on overlays over the disks as they are.
+        std::fs::write(
+            bundle.dir.join(MANIFEST),
+            r#"{"firmware": "uefi", "disks": ["d"]}"#,
+        )
+        .unwrap();
+        let bundle = Bundle::open(&bundle.dir).unwrap();
+        let (disks, locks) = machine_files(&work, &bundle, false).unwrap();
+        assert_eq!(disks[0].path, work.join("disk0.qcow2"));
+        assert!(locks.is_empty());
+        assert!(!work.join(PERSISTENT).exists());
+    }
+
+    /// The bytes `f` reads as through its qcow2 chain, or as a raw file.
+    fn disk_bytes(f: &Path) -> Vec<u8> {
+        let size = crate::qcow2::virtual_size(f);
+        match size {
+            Ok(size) => {
+                let mut q = crate::qcow2::Qcow2::open(f).unwrap();
+                let mut buf = vec![0u8; size as usize];
+                q.read_at(0, &mut buf).unwrap();
+                buf
+            }
+            Err(_) => std::fs::read(f).unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_overlay_kept_from_before_is_merged_into_the_persistent_disk_once() {
+        let tmp = Scratch::new("merge");
+        let work = tmp.path().join("run");
+        std::fs::create_dir(&work).unwrap();
+        // A raw disk, and a qcow2 one, each with a pattern, under the overlays a run made.
+        let raw = tmp.path().join("d0.raw");
+        let mut bytes = vec![0x5au8; 1 << 20];
+        bytes.extend(vec![0u8; 1 << 20]);
+        std::fs::write(&raw, &bytes).unwrap();
+        let qcow2 = tmp.path().join("d1.qcow2");
+        let mut w = crate::qcow2::Qcow2Writer::create(&qcow2, 2 << 20, 0o600).unwrap();
+        w.write_at(65536, &[0xa5u8; 65536]).unwrap();
+        w.finish().unwrap();
+        let bases = [raw.clone(), qcow2.clone()];
+        let before: Vec<Vec<u8>> = overlays(&bases, &work)
+            .unwrap()
+            .iter()
+            .map(|d| disk_bytes(&d.path))
+            .collect();
+
+        let (disks, locks) = persistent_disks(&bases, &work).unwrap();
+        assert_eq!(locks.len(), 2);
+        assert_eq!(disks[0].path, raw);
+        assert_eq!(disks[1].path, qcow2);
+        assert!(disks[1].format == crate::vmm::DiskFormat::Qcow2);
+        for (i, base) in bases.iter().enumerate() {
+            assert!(!work.join(format!("disk{i}.qcow2")).exists());
+            assert_eq!(
+                disk_bytes(base),
+                before[i],
+                "{} reads as its overlay",
+                base.display()
+            );
+        }
+        let left: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().ends_with(".merge"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        // The merged disks are the ones locked.
+        let Err(err) = persistent_disks(&bases[..1], &work) else {
+            panic!("persistent_disks(&bases[..1], &work) went through");
+        };
+        assert!(format!("{err:#}").contains("in use"), "{err:#}");
     }
 
     /// A VMM whose control socket cannot be reached is killed at once, not after the quit

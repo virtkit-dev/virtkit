@@ -4,6 +4,14 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **A UEFI bundle can be its own machine.** With `"persistent": true` in its `vm.json`,
+  `vk run` writes the bundle's disks themselves instead of copy-on-write overlays beside the
+  run, so they stay as compact as the guest keeps them and a guest's trims give the space back.
+  A second run of the bundle is refused while one runs. Overlays a `--state-dir` run kept
+  from before are merged into the disks at the next start.
+
 ### Fixed
 
 - **Trimming a guest's qcow2 disk gives the space back to the host.** The clusters a guest

@@ -1153,6 +1153,15 @@ it was snapshotted with. A restored guest's clock is set through qemu-ga; until 
 may fail. A snapshot depends on the bundle it was taken from and must be written on the
 run's filesystem.
 
+**Persistent bundles.** With `"persistent": true` in its `vm.json`, a bundle is its machine: a
+run writes the bundle's disks themselves instead of overlays, so they hold what the guest
+wrote and a guest's trims (`fstrim`) give the space back to the host. A run holds each disk
+locked, so no second run of the bundle starts meanwhile. Such a VM cannot be snapshotted
+(`vk snapshot` refuses it), nor be a compose service, whose every start is a new machine. An
+overlay a `--state-dir` run kept from before is merged into its disk at the next start and
+removed (a reflink of the disk where the filesystem has them, synced, then renamed into place).
+Without the option, a run starts overlays over the disks as they are.
+
 **Firmware, Secure Boot and TPM.** Released `vk` embeds edk2's CloudHv firmware; a source
 build embeds `dist/CLOUDHV.fd` from `./build-firmware.sh` (`VIRTKIT_UEFI_FIRMWARE` selects
 another). A bundle's `vm.json` says whether its machine has Secure Boot (`"secure_boot"`)

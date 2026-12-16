@@ -130,7 +130,8 @@ pub fn boot(
 /// `bundle`.
 fn new_machine(dir: &Path, bundle: &Bundle) -> Result<Vec<crate::vmm::Disk>> {
     crate::uefi::remove_files(dir, [crate::uefi::GENERATION_ID, crate::uefi::SYSTEM_UUID])?;
-    crate::uefi::machine_files(dir, bundle, true)
+    // A persistent bundle is refused: its disks are one machine's.
+    crate::uefi::machine_files(dir, bundle, true).map(|(disks, _)| disks)
 }
 
 /// What one start's provisioning runs, gathered so it can run without the units lock.
