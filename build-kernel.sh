@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # build-kernel.sh — build the microVM guest kernel (vmlinux) into ./dist.
 #
-# The guest kernel is vanilla Linux + a vendored config (kernel/kernel-fragment.config:
-# virtio blk/net/vsock/pci + ext4 + virtio-fs/FUSE + IP autoconfig, all built in, no
-# modules) — the pinned kernel every microVM guest boots. Built in a docker container
-# (the kernel version + sha are pinned in kernel/Dockerfile), extracted as a bare file.
+# Build the default guest kernel with vk or Docker and extract a single vmlinux file.
+# kernel/Dockerfile pins the vanilla Linux version and SHA and applies local patches.
+# kernel/kernel-fragment.config builds in virtio blk/net/vsock/pci, ext4, virtio-fs/FUSE
+# and IP autoconfig. The appended image holds the less common features listed in
+# kernel/kernel-modules.config.
 #
 # Kept separate from build.sh (the Rust artifacts): the kernel changes rarely, so it is
 # rebuilt only on a pin bump. The docker layer cache makes an unchanged rerun a no-op;

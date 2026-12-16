@@ -2,7 +2,7 @@
 //! no gitlab-runner. The rootfs comes from a `source::Source` (a registry pull or
 //! `docker export`, chosen by `--source`); it is turned into a cpio initramfs (RAM) or a
 //! native ext4 disk, with the static virtkit-agent injected as PID 1; and booted on
-//! an all-built-in kernel (the pinned `vmlinux`) — no modules, and no initrd
+//! the pinned `vmlinux` with built-in boot drivers. No initrd is needed
 //! for the disk path (virtio-blk + ext4 are built in). docker aside (only with
 //! `--source docker`/`auto`), nothing else is needed.
 

@@ -1,12 +1,13 @@
-# The microVM guest kernel (vmlinux): vanilla Linux + kernel/patches/ + a vendored config fragment
-# (kernel-fragment.config — kata's non-confidential x86_64 set: virtio blk/net/vsock/pci
-# + ext4 + virtio-fs/FUSE + IP autoconfig, all built in, CONFIG_MODULES off) + virtkit's
-# removals overlay (kernel-removals.config — drops options virtkit never uses:
-# Mellanox/VFIO/SGX/NVDIMM-pmem/CIFS/9p/XFS/SCSI/FIPS, debug, exotic netfilter, CPU-freq/
-# thermal/NUMA, unprivileged eBPF, and WireGuard/IPsec/VXLAN/tunnels — networking is
-# host-side via the switch, and jobs needing those ship their own per-bundle kernel —
-# and turns Landlock on). The result is the pinned vmlinux a generic guest boots — no
-# per-image kernel, initrd or modules.
+# Generic guests boot the pinned vmlinux without a per-image kernel or initrd.
+# Apply kernel/patches/ to vanilla Linux and merge three configs in order.
+# - kernel-fragment.config is Kata's non-confidential x86_64 set. It builds in
+#   virtio blk/net/vsock/pci, ext4, virtio-fs/FUSE and IP autoconfig.
+# - kernel-removals.config enables Landlock and drops Mellanox/VFIO/SGX/NVDIMM-pmem,
+#   CIFS/9p/XFS/SCSI/FIPS, debug, exotic netfilter, CPU-freq/thermal/NUMA and unprivileged
+#   eBPF. The host switch handles networking. Jobs needing IPsec, VXLAN or other removed
+#   tunnels supply a kernel in their bundle.
+# - kernel-modules.config enables LoadPin and puts less common networking, netfilter,
+#   filesystem and crypto features in a module image appended to vmlinux.
 #
 # Built in the SAME image as the binaries (virtkit-build, the .devcontainer Nix image —
 # base digest- and flake.lock-pinned, and it carries the rust toolchain recent kernels want
@@ -68,6 +69,8 @@ COPY kernel-fragment.config /build/kernel-fragment.config
 # Merged AFTER the base fragment so it overrides those defaults (see
 # kernel-removals.config).
 COPY kernel-removals.config /build/kernel-removals.config
+# Merge module and LoadPin settings last.
+COPY kernel-modules.config /build/kernel-modules.config
 
 WORKDIR /build/linux-${KERNEL_VERSION}
 # Local patches on top of the pinned vanilla source, applied with -p1 in lexical order.
@@ -86,17 +89,24 @@ ENV KBUILD_BUILD_TIMESTAMP="@0" KBUILD_BUILD_USER=virtkit KBUILD_BUILD_HOST=virt
 # dependencies. Verify before the (long) compile that the load-bearing options survived
 # AND that the removed options stayed disabled (olddefconfig can resurrect a symbol that
 # something still selects) — so either failure is loud here, not at boot.
-RUN export ARCH=x86_64 \
+#
+# RO_LIMIT caps the first LOAD segment (text, then read-only data aligned to 2 MiB).
+# Exceeding it by one byte moves .data to the next 2 MiB boundary, adding 2 MiB
+# to both the file and guest memory. Fail the build before that happens.
+RUN export ARCH=x86_64 RO_LIMIT=$(( 12 * 1024 * 1024 )) \
     && scripts/kconfig/merge_config.sh -n /build/kernel-fragment.config /build/kernel-removals.config \
+           /build/kernel-modules.config \
     && make ARCH=x86_64 olddefconfig \
     && for opt in CONFIG_64BIT CONFIG_SMP CONFIG_EXT4_FS CONFIG_VIRTIO_BLK \
                   CONFIG_VIRTIO_NET CONFIG_VIRTIO_PCI CONFIG_VIRTIO_VSOCKETS \
                   CONFIG_VIRTIO_FS CONFIG_FUSE_FS CONFIG_IP_PNP CONFIG_OVERLAY_FS \
+                  CONFIG_CRAMFS CONFIG_CRAMFS_BLOCKDEV \
                   CONFIG_DAX CONFIG_FS_DAX CONFIG_FUSE_DAX \
                   CONFIG_BLK_DEV_INITRD CONFIG_DEVTMPFS_MOUNT \
                   CONFIG_KVM CONFIG_KVM_INTEL CONFIG_KVM_AMD CONFIG_KVM_IOAPIC \
                   CONFIG_ACPI CONFIG_ACPI_BUTTON CONFIG_INPUT_EVDEV \
-                  CONFIG_DUMMY CONFIG_IPV6 CONFIG_WIREGUARD \
+                  CONFIG_DUMMY CONFIG_IPV6 \
+                  CONFIG_SECURITY_LOADPIN CONFIG_SECURITY_LOADPIN_ENFORCE \
                   CONFIG_DEBUG_FS CONFIG_LRU_GEN CONFIG_STACKTRACE \
                   CONFIG_BPF_UNPRIV_DEFAULT_OFF CONFIG_SECURITY_LANDLOCK \
                   CONFIG_CROSS_MEMORY_ATTACH CONFIG_X86_VSYSCALL_EMULATION \
@@ -110,11 +120,77 @@ RUN export ARCH=x86_64 \
                   CONFIG_NETFILTER_XT_MATCH_RECENT CONFIG_CPU_FREQ \
                   CONFIG_NUMA CONFIG_VIRTIO_MEM CONFIG_XFRM \
                   CONFIG_VXLAN CONFIG_LIBNVDIMM; do \
-           grep -q "^${opt}=y" .config && { echo "removed option ${opt} resurrected by olddefconfig"; exit 1; } || true; \
+           grep -q "^${opt}=[ym]" .config && { echo "removed option ${opt} resurrected by olddefconfig"; exit 1; } || true; \
        done \
-    && make ARCH=x86_64 -j"$(nproc)" vmlinux \
+    && { ! grep -q '^CONFIG_MODULE_SIG=y\|^CONFIG_MODULE_UNLOAD=y\|^CONFIG_MODVERSIONS=y' .config \
+         || { echo "a module option the modules overlay turns off is on"; exit 1; }; } \
+    && { grep -q '^CONFIG_MODPROBE_PATH=""' .config || { echo "CONFIG_MODPROBE_PATH is not empty"; exit 1; }; } \
+    && { grep -q '^CONFIG_LSM=".*loadpin' .config || { echo "loadpin missing from CONFIG_LSM"; exit 1; }; } \
+    && for opt in $(sed -n 's/^\(CONFIG_[A-Z0-9_]*\)=m$/\1/p' /build/kernel-modules.config); do \
+           grep -q "^${opt}=m" .config || { echo "${opt} is not a module: something built in selects it"; exit 1; }; \
+       done \
+    && make ARCH=x86_64 -j"$(nproc)" vmlinux modules \
+    && ro=$(( $(readelf -lW vmlinux | awk '$1 == "LOAD" { print $5; exit }') )) \
+    && { [ "$ro" -gt 0 ] || { echo "vmlinux: no LOAD segment in readelf's output"; exit 1; }; } \
+    && echo "vmlinux: text and read-only data end $(( RO_LIMIT - ro )) bytes under the 2 MiB boundary" \
+    && { [ "$ro" -le "$RO_LIMIT" ] || { echo "vmlinux: text and read-only data are $ro bytes, over" \
+         "$RO_LIMIT: .data moves up to the next 2 MiB boundary and the file grows by 2 MiB." \
+         "Build a feature few guests use as a module (kernel-modules.config; size -A on the" \
+         "built-in.a archives shows what is large), or raise RO_LIMIT by 2 MiB if the growth" \
+         "is meant."; exit 1; }; } \
     && strip --strip-all vmlinux \
     && cp vmlinux /build/vmlinux
+# Append the cramfs image to vmlinux to keep modules paired with their kernel.
+# The trailer "VKMODULES2 <offset> <length>\n" gives both values in 16 hex digits each.
+# Both image and trailer lie outside the ELF segments. The loader ignores them,
+# and vk exposes the image as a read-only guest disk.
+#
+# Keep the /lib/modules/<release> layout from make modules_install and depmod.
+# Add modules.builtin.alias so vk-agent can resolve built-in aliases as text
+# (depmod provides only a binary index). virtkit/with lists companion modules
+# as "<module> <companion>...". dockerd expects br_netfilter with bridge but
+# does not request it.
+#
+# cramfs exposes plain .ko files so modprobe can load from disk as LoadPin requires.
+# It compresses each page with zlib, reusing the kernel's initramfs decoder, and
+# stores no timestamps, so the same tree produces the same image.
+#
+# Run modules_install with kmod's depmod. BusyBox depmod in the build image omits
+# the .bin indexes and modules.devname needed by kmod's modprobe and vk-agent.
+# The build flake pins nixpkgs for both kmod and util-linux's mkfs.cramfs.
+# Nix links util-linux's .bin output at /opt/util-linux-bin.
+RUN nix build --inputs-from path:/src/nix nixpkgs#kmod --out-link /opt/kmod \
+ && nix build --inputs-from path:/src/nix nixpkgs#util-linux.bin --out-link /opt/util-linux \
+ && test -x /opt/util-linux-bin/bin/mkfs.cramfs
+RUN set -e; \
+    release=$(make -s ARCH=x86_64 kernelrelease); \
+    rm -rf /build/modroot; \
+    make ARCH=x86_64 INSTALL_MOD_PATH=/build/modroot INSTALL_MOD_STRIP=1 \
+        DEPMOD=/opt/kmod/bin/depmod modules_install >/dev/null; \
+    root=/build/modroot/lib/modules/$release; \
+    for index in modules.dep.bin modules.alias.bin modules.builtin modules.devname; do \
+        test -s "$root/$index" || { echo "depmod wrote no $index"; exit 1; }; \
+    done; \
+    tr '\0' '\n' < "$root/modules.builtin.modinfo" \
+        | sed -n 's/^\([^.]*\)\.alias=\(.*\)/alias \2 \1/p' > "$root/modules.builtin.alias"; \
+    grep -q '^alias fs-ext4 ext4$' "$root/modules.builtin.alias" \
+        || { echo "no built-in alias for ext4 in modules.builtin.alias"; exit 1; }; \
+    grep -q '^tun net/tun c10:200$' "$root/modules.devname" \
+        || { echo "no /dev/net/tun in modules.devname"; exit 1; }; \
+    rm -f "$root/build" "$root/source"; \
+    for m in wireguard macvlan bridge \
+             br_netfilter nf_conntrack_netlink tun; do \
+        grep -q "/$m\.ko:" "$root/modules.dep" || { echo "no $m module was built"; exit 1; }; \
+    done; \
+    mkdir "$root/virtkit"; \
+    echo 'bridge br_netfilter' > "$root/virtkit/with"; \
+    rm -f /build/modules.img; \
+    /opt/util-linux-bin/bin/mkfs.cramfs -b 4096 -N little -n vk-modules "$root" /build/modules.img; \
+    truncate -s %4096 /build/modules.img; \
+    offset=$(stat -c %s /build/vmlinux); length=$(stat -c %s /build/modules.img); \
+    cat /build/modules.img >> /build/vmlinux; \
+    printf 'VKMODULES2 %016x %016x\n' "$offset" "$length" >> /build/vmlinux; \
+    echo "vmlinux: $offset bytes of kernel, $length of modules ($(grep -c . "$root/modules.dep") modules)"
 # Keep the resolved config for provenance / auditing (separate layer, so it does not
 # invalidate the compile cache): `docker build --target config` extracts it.
 RUN cp .config /build/kernel.config

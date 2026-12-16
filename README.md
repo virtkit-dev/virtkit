@@ -223,6 +223,37 @@ KVM nesting enabled (`kvm_intel.nested=1` or `kvm_amd.nested=1`), which the flag
 before pulling or building anything. Treat this as a grant for trusted guests: nested
 virtualization reaches the host kernel's KVM paths.
 
+#### Kernel modules
+
+vk's kernel loads the following features on first use. You don't need to declare
+them or install modules in the guest image.
+
+- links and tunnels: `ip link add wg0 type wireguard`, bridges, veth pairs, macvlan and
+  macvtap, TUN/TAP, packet sockets;
+- netfilter: nf_tables (`nft`, `iptables-nft`), the less common iptables matches and
+  targets (`owner`, `iprange`, `mac`, `physdev`, `TCPMSS`, `LOG`, `CONNMARK`, `CT`, `NETMAP`,
+  `TTL`/`HL`, ...), the security tables, arptables, conntrack's netlink interface and FTP
+  helper, NFLOG, NFQUEUE;
+- the `fq`, `fq_codel` and `multiq` qdiscs and the cgroup classifier;
+- erofs, binfmt_misc;
+- the crypto API's AES-NI ciphers and modes (`gcm`, `ctr`, ...) and `AF_ALG`.
+
+The first use adds a few milliseconds per module.
+
+vk attaches a small read-only disk containing the kernel's modules after the guest's
+own disks. The kernel command line identifies it with `VIRTKIT_MODULES=/dev/vdX`.
+Before guest workloads start, vk-agent pins LoadPin to that filesystem. The guest
+cannot write to the disk. Loading a module from memory or using `insmod` on a file
+from another filesystem fails with `Operation not permitted`. If vk cannot verify
+the pin, it stops the VM.
+
+If no device slot remains or the kernel command line has no room for the disk name,
+vk warns and boots without the disk. Module loading is then disabled, so the features
+above are unavailable.
+
+For other modules, boot a guest kernel that supplies them with `--kernel image`,
+`--boot-disk` or a UEFI bundle.
+
 ### Build a Dockerfile
 
 `vk build` evaluates Dockerfiles directly; it does not call Docker. Each `RUN` executes

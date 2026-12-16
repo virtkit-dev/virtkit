@@ -6,6 +6,13 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- **vk's guest kernel loads rarely used features on demand.** WireGuard,
+  the bridge, veth, macvlan and macvtap, TUN/TAP, packet sockets, nf_tables, the less common
+  iptables matches and targets, the security tables, arptables, conntrack's netlink
+  interface and FTP helper, NFLOG, NFQUEUE, some tc qdiscs and classifiers, erofs,
+  binfmt_misc, the crypto API's AES-NI ciphers and `AF_ALG` now load as modules.
+  No configuration is needed. First use takes a few extra milliseconds. The kernel
+  is 2.5 MB smaller, and guests still cannot load their own code into it.
 - **vk now rejects the kernel arguments `loadpin.enforce` and `loadpin.exclude`.**
   vk reserves these settings so its kernel can use LoadPin to load only its own modules.
   Compose's `x-virtkit.kernel_args` and the CLI's `--kernel-arg` still come last, in that order.
