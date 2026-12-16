@@ -834,9 +834,11 @@ pub fn removable_bytes_at(path: &std::path::Path) -> u64 {
 /// `vk list` reports what a VM is costing the host at this moment, not the demand it once
 /// passed through.
 ///
-/// Proportional (`Pss`), because the tree shares pages with itself: the driver, the libkrun
-/// keeper and the boot child it forked all map this binary's text, and summing their `VmRSS`
-/// would charge it three times. Reading Pss requires a page-table walk per process.
+/// Only a process's own memory counts: anonymous and shared-memory pages, the latter
+/// proportionally (`Pss`) since the tree may share them with itself. File pages are left
+/// out: they are page cache the host can reclaim, and a VMM mapping the shared files a guest
+/// reads (virtio-fs) would otherwise be charged gigabytes of them. Reading them requires a
+/// page-table walk per process.
 ///
 /// Processes that exit during the walk are skipped. Returns `None` when `root` is gone
 /// or no process has a readable memory measurement.
@@ -857,29 +859,74 @@ pub fn tree_resident_in(root: i32, links: &Links) -> Option<u64> {
         .reduce(u64::saturating_add)
 }
 
-/// One process's proportional share of resident memory, in bytes. `smaps_rollup` where the
-/// kernel publishes it, else `VmRSS` — which over-counts that process's share of anything
-/// shared rather than dropping it from the tree, the safer way to be wrong about a figure
-/// the caller is summing. `None` for a process that is gone.
+/// One process's own resident memory, in bytes: its anonymous pages and its share of shared
+/// memory. `smaps_rollup` where the kernel breaks it down, else `smaps`, else
+/// `VmRSS` — which over-counts rather than dropping the process from the tree, the safer
+/// way to be wrong about a figure the caller is summing. `None` for a process that is gone.
 fn resident(pid: i32) -> Option<u64> {
     std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
         .ok()
-        .and_then(|rollup| parse_pss(&rollup))
+        .and_then(|rollup| parse_rollup(&rollup))
+        .or_else(|| {
+            std::fs::read(format!("/proc/{pid}/smaps"))
+                .ok()
+                .and_then(|smaps| parse_smaps(&smaps))
+        })
         .or_else(|| mem(pid).map(|(rss, _)| rss))
 }
 
-/// `Pss` from `smaps_rollup`, in bytes. Match the colon to exclude the `Pss_Anon` and
-/// `Pss_Dirty` subtotals.
-fn parse_pss(rollup: &str) -> Option<u64> {
-    rollup.lines().find_map(|l| {
-        let kb: u64 = l
-            .strip_prefix("Pss:")?
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()?;
-        kb.checked_mul(1024)
-    })
+/// A `Name:   123 kB` line's value in bytes, for `name` with its colon.
+fn kib_field(line: &str, name: &str) -> Option<u64> {
+    let kb: u64 = line
+        .strip_prefix(name)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    kb.checked_mul(1024)
+}
+
+/// `Pss_Anon` plus `Pss_Shmem` from `smaps_rollup`; `None` from a kernel that prints
+/// an incomplete breakdown.
+fn parse_rollup(rollup: &str) -> Option<u64> {
+    let (mut anon, mut shmem) = (None, None);
+    for l in rollup.lines() {
+        anon = anon.or_else(|| kib_field(l, "Pss_Anon:"));
+        shmem = shmem.or_else(|| kib_field(l, "Pss_Shmem:"));
+    }
+    Some(anon?.saturating_add(shmem?))
+}
+
+/// Estimate the same total on older kernels. Use Pss for known shared memory
+/// mappings and Anonymous elsewhere. The latter counts fork-shared anonymous
+/// pages in each process. Mapped filenames may contain arbitrary bytes.
+fn parse_smaps(smaps: &[u8]) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    let mut shmem = false;
+    for line in smaps.split(|&byte| byte == b'\n') {
+        // A mapping's header: start-end perms offset dev inode [path].
+        let mut words = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|w| !w.is_empty());
+        if words
+            .next()
+            .is_some_and(|word| word.contains(&b'-') && !word.ends_with(b":"))
+        {
+            let path = words.nth(4).unwrap_or_default();
+            shmem = path == b"/dev/zero"
+                || path.starts_with(b"/memfd:")
+                || path.starts_with(b"/SYSV")
+                || path.starts_with(b"/dev/shm/");
+            continue;
+        }
+        let field = if shmem { "Pss:" } else { "Anonymous:" };
+        if let Ok(text) = std::str::from_utf8(line)
+            && let Some(bytes) = kib_field(text, field)
+        {
+            total = Some(total.unwrap_or(0).saturating_add(bytes));
+        }
+    }
+    total
 }
 
 /// A filesystem's size and what is left of it for an unprivileged writer, in bytes and in
@@ -1669,17 +1716,50 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_proportional_share_and_not_the_subtotals_beside_it() {
+    fn counts_anonymous_and_shared_memory_but_not_file_pages() {
         let rollup = "55d0-7ffc ---p 00000000 00:00 0  [rollup]\n\
                       Rss:                8148 kB\n\
                       Pss:                7736 kB\n\
                       Pss_Dirty:           128 kB\n\
-                      Pss_Anon:            128 kB\n";
-        // Pss, not the Pss_Dirty/Pss_Anon subsets printed under it.
-        assert_eq!(parse_pss(rollup), Some(7736 * 1024));
-        assert_eq!(parse_pss("Rss:  8148 kB\n"), None);
-        assert_eq!(parse_pss("Pss:  notanumber\n"), None);
-        assert_eq!(parse_pss("Pss:  18446744073709551615 kB\n"), None);
+                      Pss_Anon:            128 kB\n\
+                      Pss_File:           7600 kB\n\
+                      Pss_Shmem:             8 kB\n";
+        assert_eq!(parse_rollup(rollup), Some(136 * 1024));
+        // Fall back to smaps if either subtotal is missing.
+        assert_eq!(parse_rollup("Pss_Anon: 128 kB\n"), None);
+        assert_eq!(parse_rollup("Rss:  8148 kB\nPss:  7736 kB\n"), None);
+        assert_eq!(
+            parse_rollup("Pss_Anon:  18446744073709551615 kB\nPss_Shmem: 0 kB\n"),
+            None
+        );
+
+        // A 4.4 VMM: its guest RAM anonymous, a shared file a guest reads mapped, a
+        // copied-on-write page of its binary, and guest RAM in a memfd it shares.
+        let smaps = b"\
+55d0a000-55d0b000 r-xp 00000000 08:03 1234                       /usr/bin/vk
+Rss:                 400 kB
+Pss:                 200 kB
+Anonymous:             4 kB
+7f0000000000-7f0100000000 rw-p 00000000 00:00 0
+Rss:             1213472 kB
+Pss:             1213466 kB
+Anonymous:       1213472 kB
+7f2000000000-7f2100000000 r--s 00000000 00:2e 99                 /volume1/media/film-\xff.mp4
+Rss:             3600000 kB
+Pss:             3600000 kB
+Anonymous:             0 kB
+7f3000000000-7f3000100000 rw-s 00000000 00:05 7                  /memfd:guest (deleted)
+Rss:                2048 kB
+Pss:                1024 kB
+Anonymous:             0 kB
+7f4000000000-7f4000001000 rw-s 00000000 00:05 8                  /dev/zero (deleted)
+Rss:                  20 kB
+Pss:                  20 kB
+Anonymous:             0 kB
+VmFlags: rd wr sh mr mw me ms sd
+";
+        assert_eq!(parse_smaps(smaps), Some((4 + 1213472 + 1024 + 20) * 1024));
+        assert_eq!(parse_smaps(b""), None);
     }
 
     /// A shell that holds nothing itself and waits on children that each hold `mib`.

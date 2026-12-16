@@ -1463,10 +1463,12 @@ that is not a plain web URL is dropped too: it must be `https://` or `http://`, 
 no userinfo, printable ASCII without quotes, angle brackets, backslashes or backticks, and at
 most 256 bytes. Every entry left out is counted, and the hub shows the count.
 
-Each VM's host memory travels beside the list — on a node, on the heartbeat — keyed by the
-entry's ID, which derives from its state dir. It is the managing process's whole tree — guest,
-compose services, switch, forwards — counted proportionally (`Pss` from `smaps_rollup`, else
-`VmRSS`), the figure `vk list` and `vk dev list` show. Reading it walks every page table of
+Each node reports VM memory in the heartbeat, keyed by the ID derived from the VM's
+state directory. As in `vk list` and `vk dev list`, the total includes the managing
+process, guests, compose services, switch and forwards. It sums `Pss_Anon` and
+`Pss_Shmem` from `smaps_rollup`, excluding reclaimable mapped file cache. The `smaps`
+fallback can count fork-shared anonymous pages more than once. If neither source is
+readable, `VmRSS` includes mapped files too. Measurement walks the page tables of
 every process, so it is measured as a VM appears and every `[node] workload_mem_secs`
 (`--mem-secs` for `vk workloads`; 30 by default). Between measurements, and while a new
 reading stays within a sixteenth of the last, the last figures repeat.

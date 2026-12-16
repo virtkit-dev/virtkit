@@ -45,9 +45,13 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **`vk list` and the NAS package exclude mapped file cache from VM memory usage.**
+  Reading large files through a shared folder could make a VM appear to use more
+  memory than it was assigned.
 - **vk no longer prints "still waiting for Windows" for non-Windows UEFI guests on DHCP
   taps.** The message could repeat for minutes. vk resets the tap address only if the
   guest agent reports Windows.
+
 
 ## [0.134.0] - 2026-12-16
 
