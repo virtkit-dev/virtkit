@@ -109,6 +109,7 @@ clap_complete = { version = "~4.6.12", features = ["unstable-dynamic"] }
 futures = "0"
 libc = "0"
 serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
 serde_json = "1"
 # compose-subset parsing for `vk run --compose` (safe-Rust YAML parser)
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
@@ -248,10 +249,9 @@ russh-sftp = "4"
 fuser = { version = "0.20", default-features = false }
 simplelog = "0"
 thiserror = "2"
-tokio-serde = { version = "0", features = ["messagepack"] }
 tokio-util = { version = "0", features = ["codec"] }
 tokio-vsock = "0.7"
-# the messagepack codec tokio-serde uses, to assert the on-wire Status layout
+# the agent protocol's messagepack encoding (vk-core framing)
 rmp-serde = "1"
 # fleet identities: `vk node` signs with an ed25519 key and `vk-hub` verifies against the
 # pinned public half. Already used by rustls and russh.

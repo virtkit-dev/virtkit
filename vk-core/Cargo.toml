@@ -7,13 +7,16 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 futures.workspace = true
 libc.workspace = true
 # The private-bind primitive. vk-registry's admin socket still has its own copy.
 vk-fs = { path = "../vk-fs" }
 listenfd.workspace = true
 log.workspace = true
+rmp-serde.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = [
     "net",
@@ -26,10 +29,6 @@ tokio = { workspace = true, features = [
     "io-util",
     "io-std",
 ] }
-tokio-serde.workspace = true
 tokio-util.workspace = true
 tokio-vsock.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-rmp-serde.workspace = true

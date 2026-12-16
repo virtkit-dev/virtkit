@@ -168,7 +168,7 @@ pub async fn exec_script_env(
         for chunk in script.chunks(STDIN_CHUNK) {
             sink.send(Message::Data {
                 fd: Fd::Stdin,
-                msg: chunk.to_vec(),
+                msg: chunk.to_vec().into(),
             })
             .await?;
         }

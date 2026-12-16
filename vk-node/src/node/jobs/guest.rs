@@ -202,7 +202,7 @@ async fn run(
                         sink.send(Message::Close { fd: Fd::Stdin, error: None }).await?;
                     } else {
                         let msg = buf.get(..n).unwrap_or_default().to_vec();
-                        sink.send(Message::Data { fd: Fd::Stdin, msg }).await?;
+                        sink.send(Message::Data { fd: Fd::Stdin, msg: msg.into() }).await?;
                     }
                     continue;
                 }

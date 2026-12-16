@@ -5,6 +5,7 @@ use crate::net::{Listeners, listen, raw_connect_any};
 use crate::pty;
 use crate::status::get_status;
 use anyhow::anyhow;
+use bytes::Bytes;
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use log::{debug, error, info, warn};
 use std::num::NonZeroUsize;
@@ -1277,7 +1278,7 @@ async fn srv_run_cmd(
     });
 
     // stdin writing thread
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(super::DATA_CHANNEL_CAPACITY);
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Bytes>(super::DATA_CHANNEL_CAPACITY);
 
     let mut stdin_tx = Some(stdin_tx);
 
@@ -1527,7 +1528,7 @@ async fn reader_task<T: AsyncRead + Unpin>(
                 match tx
                     .send(Message::Data {
                         fd: fd_kind,
-                        msg: data.into(),
+                        msg: Bytes::copy_from_slice(data),
                     })
                     .await
                 {

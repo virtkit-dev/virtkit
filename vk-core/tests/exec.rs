@@ -1,6 +1,7 @@
 //! End-to-end tests over a unix socket. Real AF_VSOCK needs a VM (or the vsock_loopback
 //! module), so the vsock:// transport itself is not covered here.
 
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
@@ -235,7 +236,7 @@ async fn connect_roundtrip_echoes_bytes() {
 
     sink.send(Message::Data {
         fd: Fd::Stdin,
-        msg: b"ping".to_vec(),
+        msg: Bytes::from_static(b"ping"),
     })
     .await
     .unwrap();
@@ -253,7 +254,7 @@ async fn connect_roundtrip_echoes_bytes() {
     })
     .await
     .unwrap();
-    assert_eq!(echoed, b"ping");
+    assert_eq!(echoed, &b"ping"[..]);
 
     sink.send(Message::Close {
         fd: Fd::Stdin,
@@ -495,7 +496,7 @@ async fn a_routed_channel_sends_only_vk_to_the_vk_route() {
     held_sink
         .send(Message::Data {
             fd: Fd::Stdin,
-            msg: b"\n".to_vec(),
+            msg: Bytes::from_static(b"\n"),
         })
         .await
         .unwrap();
@@ -571,7 +572,7 @@ async fn a_routed_channel_counts_vk_within_the_channel_cap() {
     held_sink
         .send(Message::Data {
             fd: Fd::Stdin,
-            msg: b"\n".to_vec(),
+            msg: Bytes::from_static(b"\n"),
         })
         .await
         .unwrap();
@@ -1098,7 +1099,7 @@ async fn a_capped_channel_refuses_a_request_past_its_cap() {
         first_sink
             .send(Message::Data {
                 fd: Fd::Stdin,
-                msg: b"\n".to_vec(),
+                msg: Bytes::from_static(b"\n"),
             })
             .await
             .unwrap();
@@ -1455,7 +1456,7 @@ async fn exec_done_despite_unread_stdin(tag: &str, script: &str, tty: Option<Tty
         while sink
             .send(Message::Data {
                 fd: Fd::Stdin,
-                msg: chunk.clone(),
+                msg: chunk.clone().into(),
             })
             .await
             .is_ok()

@@ -207,7 +207,7 @@ fn socket_family(fd: RawFd) -> Result<i32, anyhow::Error> {
 
 // ---- Raw (unframed) byte streams, for forwarding ----
 //
-// Everything above wraps each stream in the virtkit-agent MessagePack framing. A
+// Everything above wraps each stream in the virtkit-agent msgpack framing. A
 // forward instead splices opaque bytes between a local listener and a target, so
 // it can carry any protocol (a docker registry pull, ...). `RawConn` unifies the
 // kinds so a single `tokio::io::copy_bidirectional` drives any pairing.

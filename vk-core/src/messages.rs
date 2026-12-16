@@ -1,6 +1,7 @@
 use core::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol version, reported in [`Status`]. The host (virtkit) checks
@@ -42,9 +43,11 @@ pub enum Message {
     RespStatus {
         status: Status,
     },
+    /// Bytes of a stream, as a msgpack array of integers.
     Data {
         fd: Fd,
-        msg: Vec<u8>,
+        #[serde(with = "legacy_bytes")]
+        msg: Bytes,
     },
     Close {
         fd: Fd,
@@ -56,6 +59,21 @@ pub enum Message {
         rows: u16,
         cols: u16,
     },
+}
+
+/// Encode [`Message::Data`] as a MessagePack integer array for protocol 4.
+/// Decode both integer arrays and binary payloads.
+mod legacy_bytes {
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(msg: &Bytes, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(msg.iter())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
+        Ok(serde_bytes::ByteBuf::deserialize(d)?.into_vec().into())
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -150,7 +168,29 @@ pub struct CmdResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{CmdExec, HandoffState, PROTOCOL_VERSION, RunMode, SHOWN_MAX, Status};
+    use super::{CmdExec, Fd, HandoffState, Message, PROTOCOL_VERSION, RunMode, SHOWN_MAX, Status};
+
+    /// Encode an array for protocol 4. Accept either an array or a bin on input.
+    #[test]
+    fn data_encodes_as_protocol_4_and_reads_bin_too() {
+        let data = Message::Data {
+            fd: Fd::Stdin,
+            msg: vec![1, 200].into(),
+        };
+        assert_eq!(
+            rmp_serde::to_vec(&data).unwrap(),
+            b"\x81\xa4Data\x92\xa5Stdin\x92\x01\xcc\xc8"
+        );
+        for wire in [
+            &b"\x81\xa4Data\x92\xa5Stdin\x92\x01\xcc\xc8"[..],
+            b"\x81\xa4Data\x92\xa5Stdin\xc4\x02\x01\xc8",
+        ] {
+            match rmp_serde::from_slice(wire).unwrap() {
+                Message::Data { fd, msg } => assert_eq!((fd, &msg[..]), (Fd::Stdin, &[1, 200][..])),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
 
     /// A request is shown at most [`SHOWN_MAX`] bytes long, cut on a character boundary.
     #[test]

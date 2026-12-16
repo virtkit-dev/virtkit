@@ -416,7 +416,7 @@ mod tests {
             gsink
                 .send(Message::Data {
                     fd: Fd::Stdout,
-                    msg,
+                    msg: msg.into(),
                 })
                 .await
                 .unwrap();
@@ -425,7 +425,7 @@ mod tests {
         gsink
             .send(Message::Data {
                 fd: Fd::Stderr,
-                msg: b"vk-agent atop: sampling\n".to_vec(),
+                msg: bytes::Bytes::from_static(b"vk-agent atop: sampling\n"),
             })
             .await
             .unwrap();
@@ -465,7 +465,7 @@ mod tests {
         gsink
             .send(Message::Data {
                 fd: Fd::Stdout,
-                msg: b"SEP last\n".to_vec(),
+                msg: bytes::Bytes::from_static(b"SEP last\n"),
             })
             .await
             .unwrap();

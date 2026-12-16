@@ -6,6 +6,7 @@ use std::thread;
 use crate::messages;
 use crate::messages::CmdResult;
 use anyhow::anyhow;
+use bytes::Bytes;
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use log::{debug, error, info};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -58,7 +59,7 @@ pub async fn client_run_cmd(
         _ => return Err(RunCmdError::InvalidMessage(srv_msg).into()),
     }
 
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(super::DATA_CHANNEL_CAPACITY);
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Bytes>(super::DATA_CHANNEL_CAPACITY);
 
     match stdin {
         Stdin::Forward => {
@@ -103,7 +104,7 @@ pub async fn client_run_cmd(
     });
 
     // stdout writing thread
-    let (stdout_tx, mut stdout_rx) = mpsc::channel::<Vec<u8>>(super::DATA_CHANNEL_CAPACITY);
+    let (stdout_tx, mut stdout_rx) = mpsc::channel::<Bytes>(super::DATA_CHANNEL_CAPACITY);
 
     let mut stdout_tx = Some(stdout_tx);
 
@@ -124,7 +125,7 @@ pub async fn client_run_cmd(
     });
 
     // stderr writing thread
-    let (stderr_tx, mut stderr_rx) = mpsc::channel::<Vec<u8>>(super::DATA_CHANNEL_CAPACITY);
+    let (stderr_tx, mut stderr_rx) = mpsc::channel::<Bytes>(super::DATA_CHANNEL_CAPACITY);
 
     let mut stderr_tx = Some(stderr_tx);
 
@@ -263,7 +264,7 @@ pub async fn client_run_tty(
             }
             let data = Message::Data {
                 fd: messages::Fd::Stdin,
-                msg: buf[..size].into(),
+                msg: Bytes::copy_from_slice(&buf[..size]),
             };
             if stdin_tx.blocking_send(data).is_err() {
                 break;
@@ -354,7 +355,7 @@ pub async fn client_run_connect(
                 Ok(n) => {
                     let msg = Message::Data {
                         fd: messages::Fd::Stdin,
-                        msg: buf[..n].to_vec(),
+                        msg: Bytes::copy_from_slice(&buf[..n]),
                     };
                     if sink.send(msg).await.is_err() {
                         break;
@@ -394,7 +395,7 @@ pub async fn client_run_connect(
     Ok(())
 }
 
-fn read_stdin(stdin_tx: &mpsc::Sender<Vec<u8>>) {
+fn read_stdin(stdin_tx: &mpsc::Sender<Bytes>) {
     use std::io::Read;
 
     let mut buf = [0u8; 4096];
@@ -405,7 +406,7 @@ fn read_stdin(stdin_tx: &mpsc::Sender<Vec<u8>>) {
             break;
         };
         let data = &buf[0..size];
-        if let Err(e) = stdin_tx.blocking_send(data.into()) {
+        if let Err(e) = stdin_tx.blocking_send(Bytes::copy_from_slice(data)) {
             error!("error writing stdin to channel {e}");
             break;
         }
