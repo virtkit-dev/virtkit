@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Trimming a guest's qcow2 disk gives the space back to the host.** The clusters a guest
+  discards (`fstrim`, a filesystem mounted with `discard`) leave the image file instead of
+  staying allocated in it.
+
 ## [0.138.0] - 2026-12-17
 
 ### Added

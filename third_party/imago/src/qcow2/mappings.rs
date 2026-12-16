@@ -244,7 +244,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
             .await;
 
         for alloc in leaked_allocations {
-            self.free_data_clusters(alloc.0, alloc.1).await;
+            self.discard_data_clusters(alloc.0, alloc.1).await;
         }
 
         let count = res?;

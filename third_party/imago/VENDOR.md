@@ -171,3 +171,18 @@ Suspected (not confirmed upstream) root cause of a `vk build` corruption inciden
 `Input/output error`s from ext4 on unrelated later operations touching the same region. Image is
 tmpfs-backed, so likely trigger is `ENOSPC` under concurrent build load, not a disk fault. Not
 reported upstream yet.
+
+**Gap:** a discard (or a write-zeroes with unmap) on a qcow2 image unmaps its clusters and drops
+their refcount, but leaves their bytes allocated in the image file: a trimmed guest filesystem
+never gives the host its space back.
+
+**Fix:** `qcow2/mappings.rs`' `ensure_fixed_mapping()` frees the clusters it unmaps through
+`Qcow2::discard_data_clusters()` (`qcow2/allocation.rs`), which discards the file range of each
+cluster whose refcount drops to zero (`FALLOC_FL_PUNCH_HOLE` for a file) while it still holds the
+allocator, so no new allocation can take the cluster first. A cluster another reference still
+holds keeps its bytes. After a crash before the L2 table is written back, the guest cluster maps
+to the hole and reads as zeros, which a discard allows.
+
+**Test:** `qcow2::allocation::discard_tests::a_discard_gives_the_freed_clusters_back_to_the_host`
+checks that the file's allocated size drops by the discarded clusters; it fails without the
+discard.

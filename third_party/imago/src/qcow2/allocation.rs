@@ -141,6 +141,26 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
             }
         }
     }
+
+    /// Free data clusters a discard unmapped, and discard the file range of each one no longer
+    /// referenced, so the host gets its space back.
+    ///
+    /// Best-effort, as [`Qcow2::free_data_clusters()`].  The ranges are discarded while the
+    /// allocator is held, before a new allocation can take them.
+    pub(super) async fn discard_data_clusters(&self, cluster: HostCluster, count: ClusterCount) {
+        if !self.header.external_data_file() {
+            if let Ok(mut allocator) = self.allocator().await {
+                // Clear L2 entries before deallocating cluster
+                if let Err(err) = self.caches.rb_depends_on_l2().await {
+                    warn!("Leaking clusters; cannot set up cache dependency: {err}");
+                    return;
+                }
+
+                let unused = allocator.free_clusters_unused(cluster, count).await;
+                allocator.discard_ranges(&unused).await;
+            }
+        }
+    }
 }
 
 #[maybe_async]
@@ -502,9 +522,19 @@ impl<S: Storage> Allocator<S> {
     ///
     /// Best-effort operation.  On error, the given clusters may be leaked, but no errors are ever
     /// returned (because there is no good way to handle such errors anyway).
-    async fn free_clusters(&mut self, start: HostCluster, mut count: ClusterCount) {
+    async fn free_clusters(&mut self, start: HostCluster, count: ClusterCount) {
+        self.free_clusters_unused(start, count).await;
+    }
+
+    /// [`Self::free_clusters()`], returning the runs of clusters whose refcount dropped to 0.
+    async fn free_clusters_unused(
+        &mut self,
+        start: HostCluster,
+        mut count: ClusterCount,
+    ) -> Vec<(HostCluster, ClusterCount)> {
+        let mut unused = Vec::<(HostCluster, ClusterCount)>::new();
         if count.0 == 0 {
-            return;
+            return unused;
         }
 
         if start < self.first_free_cluster {
@@ -522,8 +552,18 @@ impl<S: Storage> Allocator<S> {
                 Ok(Some(rb)) => {
                     let mut rb = rb.lock_write().await;
                     for i in rb_index..(rb_index + in_rb_count) {
-                        if let Err(err) = rb.decrement(i) {
-                            event!(Level::WARN, "Failed to free cluster: {err}");
+                        match rb.decrement(i) {
+                            Ok(1) => {
+                                let cluster = HostCluster::from_ref_indices(rt_index, i, rb_bits);
+                                match unused.last_mut() {
+                                    Some((first, n)) if HostCluster(first.0 + n.0) == cluster => {
+                                        *n += ClusterCount(1)
+                                    }
+                                    _ => unused.push((cluster, ClusterCount(1))),
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => event!(Level::WARN, "Failed to free cluster: {err}"),
                         }
                     }
                 }
@@ -541,5 +581,107 @@ impl<S: Storage> Allocator<S> {
             rb_index = 0;
             rt_index += 1;
         }
+        unused
+    }
+
+    /// Discard the file range of each run of clusters in `runs`.  Best-effort: a range the file
+    /// cannot discard keeps its data, which nothing references any more.
+    async fn discard_ranges(&self, runs: &[(HostCluster, ClusterCount)]) {
+        let cb = self.header.cluster_bits();
+        for &(cluster, count) in runs {
+            let offset = cluster.offset(cb).0;
+            if let Err(err) = self.file.discard(offset, count.byte_size(cb)).await {
+                event!(Level::WARN, "Failed to discard freed clusters: {err}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use crate::file::File as ImagoFile;
+    use crate::format::builder::{FormatCreateBuilder, FormatDriverBuilder};
+    use crate::format::gate::PermissiveImplicitOpenGate;
+    use crate::qcow2::Qcow2;
+    use crate::FormatAccess;
+    use maybe_async::maybe_async;
+    use std::os::unix::fs::MetadataExt;
+
+    /// Runs `$body` (a call to a `#[maybe_async]` test function) to completion, as in
+    /// `format::access::writev_failure_tests`.
+    macro_rules! block_on_test {
+        ($body:expr) => {{
+            #[cfg(feature = "async")]
+            {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on($body);
+            }
+            #[cfg(feature = "sync")]
+            {
+                $body;
+            }
+        }};
+    }
+
+    #[maybe_async]
+    async fn a_discard_gives_the_freed_clusters_back_to_the_host_impl() {
+        const CLUSTER: usize = 65536;
+        let path = std::env::temp_dir().join(format!("imago-discard-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        Qcow2::<ImagoFile>::create_builder(ImagoFile::try_from(open()).unwrap())
+            .size(16 << 20)
+            .create()
+            .await
+            .unwrap();
+        let qcow2 = Qcow2::<ImagoFile>::builder(ImagoFile::try_from(open()).unwrap())
+            .write(true)
+            .open(PermissiveImplicitOpenGate())
+            .await
+            .unwrap();
+        let mut image = FormatAccess::new(qcow2);
+
+        image
+            .write(vec![0x5au8; 8 * CLUSTER].as_slice(), 0)
+            .await
+            .unwrap();
+        image.flush().await.unwrap();
+        let blocks = || std::fs::metadata(&path).unwrap().blocks() * 512;
+        let written = blocks();
+
+        image
+            .discard_to_zero(2 * CLUSTER as u64, 4 * CLUSTER as u64)
+            .await
+            .unwrap();
+        image.flush().await.unwrap();
+        let after = blocks();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            written - after >= 4 * CLUSTER as u64,
+            "4 discarded clusters must leave the file: {written} -> {after} bytes allocated"
+        );
+        let mut back = vec![1u8; 8 * CLUSTER];
+        image.read(back.as_mut_slice(), 0).await.unwrap();
+        assert!(back[..2 * CLUSTER].iter().all(|&b| b == 0x5a));
+        assert!(back[2 * CLUSTER..6 * CLUSTER].iter().all(|&b| b == 0));
+        assert!(back[6 * CLUSTER..].iter().all(|&b| b == 0x5a));
+    }
+
+    /// A discard frees the clusters it unmaps in the image file too: a trimmed guest filesystem
+    /// shrinks the space its qcow2 takes on the host.
+    #[test]
+    fn a_discard_gives_the_freed_clusters_back_to_the_host() {
+        block_on_test!(a_discard_gives_the_freed_clusters_back_to_the_host_impl());
     }
 }
