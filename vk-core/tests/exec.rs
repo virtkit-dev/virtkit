@@ -628,6 +628,191 @@ async fn client_run_connect_relays_between_local_and_target() {
         .unwrap();
 }
 
+/// The target still receives the full upload after it half-closes.
+#[tokio::test]
+async fn client_run_connect_uploads_past_the_target_end() {
+    let addr = start_server("connect-target-end").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let served = tokio::spawn(async move {
+        let (mut conn, _) = target.accept().await.unwrap();
+        conn.write_all(b"hello").await.unwrap();
+        conn.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        conn.read_to_end(&mut got).await.unwrap();
+        got.len()
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+    let caller = TcpStream::connect(listener_addr).await.unwrap();
+    let local = accept.await.unwrap();
+    let (stream, sink) = connect(&addr).await.unwrap();
+    let target = format!("tcp://{target_addr}");
+    let relay = tokio::spawn(client_run_connect(stream, sink, target, local));
+
+    let (mut read, mut write) = caller.into_split();
+    let mut greeting = Vec::new();
+    timeout(Duration::from_secs(10), read.read_to_end(&mut greeting))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(greeting, b"hello");
+    write.write_all(&vec![7; 1 << 20]).await.unwrap();
+    write.shutdown().await.unwrap();
+    let got = timeout(Duration::from_secs(10), served)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, 1 << 20);
+    timeout(Duration::from_secs(10), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// The fake agent sends `StartOK` and no further replies.
+/// Read the relay's requests and keep the reply channel open.
+type FakeAgent = (
+    futures::channel::mpsc::Receiver<Message>,
+    futures::channel::mpsc::Sender<std::io::Result<Message>>,
+);
+
+/// Start `client_run_connect` on `local` and wait for the fake agent to receive `CmdConnect`.
+async fn fake_connect(
+    local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+) -> (tokio::task::JoinHandle<anyhow::Result<()>>, FakeAgent) {
+    let (sink, mut requests) = futures::channel::mpsc::channel(16);
+    let (mut replies, stream) = futures::channel::mpsc::channel(16);
+    replies.send(Ok(Message::StartOK)).await.unwrap();
+    let sink = sink.sink_map_err(|_| std::io::Error::other("agent gone"));
+    let relay = tokio::spawn(client_run_connect(
+        stream,
+        sink,
+        "tcp://target".into(),
+        local,
+    ));
+    let connect = timeout(Duration::from_secs(10), requests.next()).await;
+    assert!(matches!(connect.unwrap(), Some(Message::CmdConnect { .. })));
+    (relay, (requests, replies))
+}
+
+/// A local TCP connection: the caller's end and the relay's.
+async fn local_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let caller = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    (caller, listener.accept().await.unwrap().0)
+}
+
+/// A failed upload ends the relay even while a reply is pending.
+#[tokio::test]
+async fn client_run_connect_ends_when_the_upload_fails() {
+    let (mut caller, local) = local_pair().await;
+    let (relay, (requests, _replies)) = fake_connect(local).await;
+    drop(requests);
+    caller.write_all(b"hello").await.unwrap();
+    timeout(Duration::from_secs(10), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// The relay ends if it cannot notify the agent of local EOF.
+#[tokio::test]
+async fn client_run_connect_ends_when_the_close_fails() {
+    let (mut caller, local) = local_pair().await;
+    let (relay, (requests, _replies)) = fake_connect(local).await;
+    drop(requests);
+    caller.shutdown().await.unwrap();
+    timeout(Duration::from_secs(10), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// Cancelling the relay closes the local connection.
+#[tokio::test]
+async fn client_run_connect_cancelled_releases_the_local_connection() {
+    let (mut caller, local) = local_pair().await;
+    let (relay, (mut requests, _replies)) = fake_connect(local).await;
+    caller.write_all(b"hello").await.unwrap();
+    let data = timeout(Duration::from_secs(10), requests.next()).await;
+    assert!(matches!(
+        data.unwrap(),
+        Some(Message::Data { fd: Fd::Stdin, .. })
+    ));
+    relay.abort();
+    assert!(relay.await.unwrap_err().is_cancelled());
+    let mut buf = [0u8; 1];
+    let n = timeout(Duration::from_secs(10), caller.read(&mut buf))
+        .await
+        .expect("the local connection outlived the relay")
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+/// A local connection that fails every read.
+struct FailingRead;
+
+impl tokio::io::AsyncRead for FailingRead {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::other("read failed")))
+    }
+}
+
+impl tokio::io::AsyncWrite for FailingRead {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A local read error reaches the agent and ends the relay.
+#[tokio::test]
+async fn client_run_connect_reports_a_local_read_error() {
+    let (relay, (mut requests, _replies)) = fake_connect(FailingRead).await;
+    let close = timeout(Duration::from_secs(10), requests.next()).await;
+    assert!(matches!(
+        close.unwrap(),
+        Some(Message::Close {
+            fd: Fd::Stdin,
+            error: Some(_),
+        })
+    ));
+    timeout(Duration::from_secs(10), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn exec_drops_to_user() {
     // setgroups/setgid/setuid need root; most dev/CI runs are not, so skip then.

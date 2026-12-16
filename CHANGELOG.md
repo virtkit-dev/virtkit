@@ -6,6 +6,9 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **Published ports now relay half-closes in both directions.** After the service
+  finishes its reply, clients can keep uploading. The connection closes after
+  5 minutes without new client data or progress writing it to the service.
 - **Published ports now release sockets when clients disconnect first.** Previously,
   those sockets stayed open until the VM stopped, so long-running VMs could hit
   the open-file limit.

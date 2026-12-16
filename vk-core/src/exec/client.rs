@@ -326,12 +326,14 @@ pub async fn client_run_tty(
 /// `local` is the host's own already-accepted end of the connection being published
 /// (see `vk publish`); this is the client-side counterpart of the agent's
 /// `srv_run_connect`, using the same `Data{Fd::Stdin/Stdout}` framing
-/// `client_run_cmd` uses for a command's stdio.
+/// `client_run_cmd` uses for a command's stdio. Relay EOF in either direction as a
+/// half-close. End the session when both sides finish, either fails or the agent times
+/// out an idle upload after target EOF (see `srv_run_connect`).
 pub async fn client_run_connect(
     mut stream: impl Stream<Item = Result<Message, std::io::Error>> + Unpin,
-    mut sink: impl Sink<Message, Error = std::io::Error> + Unpin + Send + 'static,
+    mut sink: impl Sink<Message, Error = std::io::Error> + Unpin,
     target: String,
-    local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 ) -> Result<(), anyhow::Error> {
     info!("connect: {target}");
     sink.send(Message::CmdConnect { target }).await?;
@@ -347,50 +349,89 @@ pub async fn client_run_connect(
     }
 
     let (mut local_read, mut local_write) = tokio::io::split(local);
-    let upload = tokio::spawn(async move {
+    // Return true only after local EOF and a successful close notification.
+    let upload = async {
         let mut buf = [0u8; 4096];
-        loop {
+        // A read error ends the session rather than half-closing the target.
+        let error = loop {
             match local_read.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break None,
                 Ok(n) => {
                     let msg = Message::Data {
                         fd: messages::Fd::Stdin,
                         msg: Bytes::copy_from_slice(&buf[..n]),
                     };
                     if sink.send(msg).await.is_err() {
-                        break;
+                        return false;
                     }
                 }
+                Err(e) => break Some(e.to_string()),
+            }
+        };
+        let clean = error.is_none();
+        let close = Message::Close {
+            fd: messages::Fd::Stdin,
+            error,
+        };
+        sink.send(close).await.is_ok() && clean
+    };
+
+    let download = async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Data {
+                    fd: messages::Fd::Stdout,
+                    msg,
+                })) => {
+                    if local_write.write_all(&msg).await.is_err() {
+                        return false;
+                    }
+                }
+                // the target's end of output: pass it on, keep uploading
+                Some(Ok(Message::Close {
+                    fd: messages::Fd::Stdout,
+                    error: None,
+                })) => {
+                    // A failed shutdown need not interrupt the upload. The agent bounds idle time.
+                    let _ = local_write.shutdown().await;
+                    return true;
+                }
+                // the agent failed reading the target: end the session, no half-close
+                Some(Ok(Message::Close {
+                    fd: messages::Fd::Stdout,
+                    error: Some(e),
+                })) => {
+                    debug!("connect: target read error: {e}");
+                    return false;
+                }
+                None | Some(Err(_)) => return false,
+                Some(Ok(_)) => {}
             }
         }
-        let _ = sink
-            .send(Message::Close {
-                fd: messages::Fd::Stdin,
-                error: None,
-            })
-            .await;
-    });
-
-    loop {
-        match stream.next().await {
-            Some(Ok(Message::Data {
-                fd: messages::Fd::Stdout,
-                msg,
-            })) => {
-                if local_write.write_all(&msg).await.is_err() {
-                    break;
+    };
+    // Both directions run in this future, so dropping it releases `local`.
+    let mut upload = std::pin::pin!(upload);
+    let target_done = {
+        let download = std::pin::pin!(download);
+        match futures::future::select(download, upload.as_mut()).await {
+            futures::future::Either::Left((target_done, _)) => target_done,
+            // After local EOF, wait for the reply. A failed upload ends the session.
+            futures::future::Either::Right((local_done, download)) => {
+                if local_done {
+                    download.await;
                 }
+                false
             }
-            Some(Ok(Message::Close {
-                fd: messages::Fd::Stdout,
-                ..
-            }))
-            | None
-            | Some(Err(_)) => break,
-            Some(Ok(_)) => {}
+        }
+    };
+    // After target EOF, upload until local EOF or the agent disconnects.
+    if target_done {
+        let ended = async { while let Some(Ok(_)) = stream.next().await {} };
+        tokio::select! {
+            _ = upload => {}
+            () = ended => {}
         }
     }
-    upload.abort();
     debug!("connect: closed");
     Ok(())
 }

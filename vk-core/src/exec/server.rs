@@ -627,7 +627,8 @@ async fn do_handle_conn(
                     return Err(anyhow!("connect [{req_id}] {msg}"));
                 }
             };
-            srv_run_connect(req_id, stream, sink, &addrs, permits)
+            let idle = HALF_CLOSED_IDLE;
+            srv_run_connect(req_id, stream, sink, &addrs, permits, idle)
                 .await
                 .and(Ok(false))
         }
@@ -1428,21 +1429,31 @@ async fn end_session<S: Sink<Message, Error = std::io::Error> + Unpin>(
     Ok(())
 }
 
+/// Start a five-minute idle timer when the target half-closes. Nonempty client data
+/// and each partial write to the target restart it, so slow uploads can continue
+/// after a short reply. Empty data and other messages do not count.
+/// An idle client, such as an HTTP keep-alive pool whose backend closes idle connections,
+/// could otherwise hold both sockets, the session task and a `--max-concurrent` slot
+/// indefinitely. Guest agents serving `vk publish` run without that limit.
+const HALF_CLOSED_IDLE: Duration = Duration::from_secs(300);
+
 /// `CmdConnect`: dial `targets` — the addresses the target name resolved to, tried in
 /// order (see [`raw_connect_any`]) — and splice raw bytes to the one that accepts,
-/// framed the same way a `CmdExec`'s stdio is (see [`Message::CmdConnect`]). Reuses
-/// the exec session's `reader_task`/`writer_task` pump against the dialed connection
-/// instead of a child process's stdio — one stream each way (Stdout out, Stdin in),
-/// no exit code.
+/// using `CmdExec` stdio framing (see [`Message::CmdConnect`]). Relay Stdin to the target
+/// and Stdout to the client directly, with no exit code. Forward EOF as a half-close.
+/// End the session when both sides finish, the client disconnects or either side fails,
+/// including on a read error.
+///
+/// A client that half-closes first can wait indefinitely for a reply. Once the target
+/// half-closes, `half_closed_idle` bounds upload inactivity (see [`HALF_CLOSED_IDLE`]).
+/// Ending the session releases its permits.
 async fn srv_run_connect(
     req_id: usize,
-    mut stream: impl Stream<Item = Result<Message, std::io::Error>>
-    + std::marker::Unpin
-    + Send
-    + 'static,
+    stream: impl Stream<Item = Result<Message, std::io::Error>> + std::marker::Unpin + Send + 'static,
     mut sink: impl Sink<Message, Error = std::io::Error> + Unpin + Send + 'static,
     targets: &[SocketAddr],
     permits: Permits,
+    half_closed_idle: Duration,
 ) -> Result<(), anyhow::Error> {
     let conn = match raw_connect_any(targets).await {
         Ok((conn, target)) => {
@@ -1456,47 +1467,120 @@ async fn srv_run_connect(
         }
     };
     sink.send(Message::StartOK).await?;
+    relay_connect(req_id, stream, sink, conn, permits, half_closed_idle).await
+}
 
-    let (read_half, mut write_half) = tokio::io::split(conn);
-    let (tx, rx) = mpsc::channel(super::DATA_CHANNEL_CAPACITY);
+/// The relay of [`srv_run_connect`] over the established target connection `conn`.
+async fn relay_connect(
+    req_id: usize,
+    mut stream: impl Stream<Item = Result<Message, std::io::Error>> + Unpin,
+    mut sink: impl Sink<Message, Error = std::io::Error> + Unpin,
+    conn: impl AsyncRead + tokio::io::AsyncWrite,
+    permits: Permits,
+    half_closed_idle: Duration,
+) -> Result<(), anyhow::Error> {
+    let (mut read_half, mut write_half) = tokio::io::split(conn);
+    // Share the last activity time through a mutex so the session future stays Send.
+    let client_active = Mutex::new(time::Instant::now());
+    let touch = || *client_active.lock().unwrap_or_else(|e| e.into_inner()) = time::Instant::now();
 
-    let writer = tokio::spawn(writer_task(rx, sink, req_id));
-
-    let copy_out = tokio::spawn(async move {
-        reader_task(req_id, messages::Fd::Stdout, read_half, tx).await;
-    });
-
-    let client_stream_reader = tokio::spawn(async move {
+    // Return true only after target EOF and a successful close notification.
+    let download = async {
+        let mut buf = [0u8; 4096];
+        let error = loop {
+            match read_half.read(&mut buf).await {
+                Ok(0) => break None,
+                Ok(n) => {
+                    let msg = Message::Data {
+                        fd: messages::Fd::Stdout,
+                        msg: Bytes::copy_from_slice(buf.get(..n).unwrap_or_default()),
+                    };
+                    if let Err(e) = sink.send(msg).await {
+                        log_client_gone(req_id, &e);
+                        return false;
+                    }
+                }
+                Err(e) => break Some(e.to_string()),
+            }
+        };
+        let clean = error.is_none();
+        let close = Message::Close {
+            fd: messages::Fd::Stdout,
+            error,
+        };
+        sink.send(close).await.is_ok() && clean
+    };
+    // Set once the client has half-closed: its input is done.
+    let client_done = tokio::sync::Notify::new();
+    // Stop on client disconnect or either I/O failure. After a client half-close, keep
+    // watching for disconnects while the target replies.
+    let upload = async {
         loop {
             match stream.next().await {
                 Some(Ok(Message::Data {
                     fd: messages::Fd::Stdin,
-                    msg,
+                    mut msg,
                 })) => {
-                    if write_half.write_all(&msg).await.is_err() {
-                        break;
+                    if msg.is_empty() {
+                        continue;
+                    }
+                    touch();
+                    // a target slow to take the bytes is not an idle client
+                    while !msg.is_empty() {
+                        match write_half.write_buf(&mut msg).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => touch(),
+                        }
                     }
                 }
                 Some(Ok(Message::Close {
                     fd: messages::Fd::Stdin,
-                    ..
+                    error: None,
                 })) => {
-                    let _ = write_half.shutdown().await;
+                    if write_half.shutdown().await.is_err() {
+                        return;
+                    }
+                    client_done.notify_one();
+                    while let Some(Ok(_)) = stream.next().await {}
+                    return;
+                }
+                Some(Ok(Message::Close {
+                    fd: messages::Fd::Stdin,
+                    error: Some(e),
+                })) => {
+                    debug!("connect [{req_id}] client read error: {e}");
+                    return;
                 }
                 Some(Ok(_)) => {}
-                None | Some(Err(_)) => break,
+                None | Some(Err(_)) => return,
             }
         }
-    });
-
-    // The target closing (EOF on read_half) ends the session: reader_task has queued
-    // Close{Stdout} and dropped its tx by the time this returns, so the writer below
-    // sees the channel close on its own. No linger after that Close: CmdConnect is only
-    // served host→guest, not over the guest→host bridge [`linger`] works around.
-    copy_out.await?;
-    client_stream_reader.abort();
-    drop(client_stream_reader);
-    writer.await?;
+    };
+    // Time out if neither client data nor write progress resets the deadline.
+    let client_idle = async {
+        loop {
+            let since = *client_active.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = since + half_closed_idle;
+            if time::Instant::now() >= deadline {
+                return;
+            }
+            time::sleep_until(deadline).await;
+        }
+    };
+    let (download, upload) = (std::pin::pin!(download), std::pin::pin!(upload));
+    // Only a clean target half-close leaves the upload running.
+    if let futures::future::Either::Left((true, upload)) =
+        futures::future::select(download, upload).await
+    {
+        touch();
+        select! {
+            () = upload => {}
+            () = client_done.notified() => {}
+            () = client_idle => {
+                debug!("connect [{req_id}] client idle past the target's end, closing");
+            }
+        }
+    }
     drop(permits);
     debug!("connect [{req_id}] done");
 
@@ -1631,9 +1715,9 @@ fn log_client_gone(req_id: usize, e: &std::io::Error) {
     use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
     match e.kind() {
         BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected => {
-            debug!("command [{req_id}] client disconnected: {e}")
+            debug!("session [{req_id}] client disconnected: {e}")
         }
-        _ => error!("command [{req_id}] error in network writer: {e}"),
+        _ => error!("session [{req_id}] error in network writer: {e}"),
     }
 }
 
@@ -1647,6 +1731,269 @@ mod tests {
     use crate::messages::{CmdExec, RunMode};
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// Test channels for client requests and agent replies, plus the session and its permit.
+    struct ConnectSession {
+        client: futures::channel::mpsc::Sender<crate::messages::Message>,
+        agent: futures::channel::mpsc::Receiver<crate::messages::Message>,
+        semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+        session: tokio::task::JoinHandle<anyhow::Result<()>>,
+    }
+
+    /// The target of a test session: an address to dial or an established connection.
+    enum Target {
+        Addr(std::net::SocketAddr),
+        Conn(tokio::io::DuplexStream),
+    }
+
+    fn connect_session(target: Target, idle: Duration) -> ConnectSession {
+        use futures::{SinkExt, StreamExt};
+        let (client, client_rx) = futures::channel::mpsc::channel(16);
+        let (agent_tx, agent) = futures::channel::mpsc::channel(16);
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permits = vec![semaphore.clone().try_acquire_owned().unwrap()];
+        let session = tokio::spawn(async move {
+            let (stream, sink) = (
+                client_rx.map(Ok),
+                agent_tx.sink_map_err(|_| std::io::Error::other("closed")),
+            );
+            match target {
+                Target::Addr(addr) => {
+                    let addrs = [crate::addr::SocketAddr::Tcp(addr)];
+                    super::srv_run_connect(0, stream, sink, &addrs, permits, idle).await
+                }
+                Target::Conn(conn) => {
+                    super::relay_connect(0, stream, sink, conn, permits, idle).await
+                }
+            }
+        });
+        ConnectSession {
+            client,
+            agent,
+            semaphore,
+            session,
+        }
+    }
+
+    impl ConnectSession {
+        /// The target's output, up to its clean end.
+        async fn reply(&mut self) -> Vec<u8> {
+            use crate::messages::{Fd, Message};
+            use futures::StreamExt;
+            let reply = async {
+                let mut reply = Vec::new();
+                loop {
+                    match self.agent.next().await.unwrap() {
+                        Message::Data { msg, .. } => reply.extend_from_slice(&msg),
+                        Message::Close {
+                            fd: Fd::Stdout,
+                            error,
+                        } => {
+                            assert_eq!(error, None, "target read error");
+                            return reply;
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), reply)
+                .await
+                .expect("timed out waiting for the target's end")
+        }
+
+        /// Send `msg` as client data.
+        async fn send(&mut self, msg: &[u8]) {
+            use crate::messages::{Fd, Message};
+            use futures::SinkExt;
+            let msg = Message::Data {
+                fd: Fd::Stdin,
+                msg: bytes::Bytes::copy_from_slice(msg),
+            };
+            self.client.send(msg).await.unwrap();
+        }
+
+        /// Wait for the session to end, and check it gave its permit back.
+        async fn ended(self) -> futures::channel::mpsc::Sender<crate::messages::Message> {
+            tokio::time::timeout(Duration::from_secs(10), self.session)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(self.semaphore.available_permits(), 1);
+            self.client
+        }
+    }
+
+    /// After target EOF, activity keeps the session alive. Idling releases its permit.
+    #[tokio::test]
+    async fn a_connect_past_the_target_end_ends_when_the_client_idles() {
+        use crate::messages::{Fd, Message};
+        use futures::SinkExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = target.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (mut conn, _) = target.accept().await.unwrap();
+            conn.write_all(b"hi").await.unwrap();
+            conn.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let idle = Duration::from_secs(2);
+        let mut session = connect_session(Target::Addr(addr), idle);
+        assert_eq!(session.reply().await, b"hi");
+
+        // Send every tenth of the timeout for 1.5 timeout periods.
+        for _ in 0..15 {
+            let msg = Message::Data {
+                fd: Fd::Stdin,
+                msg: bytes::Bytes::from_static(b"x"),
+            };
+            session.client.send(msg).await.unwrap();
+            tokio::time::sleep(idle / 10).await;
+        }
+        assert!(
+            !session.session.is_finished(),
+            "an active client lost its session"
+        );
+
+        let _client = session.ended().await;
+        let got = tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"x".repeat(15));
+    }
+
+    /// A client can wait past the idle timeout for a reply. Reply EOF ends the session.
+    #[tokio::test]
+    async fn a_connect_half_closed_by_the_client_waits_for_a_slow_reply() {
+        use crate::messages::{Fd, Message};
+        use futures::SinkExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let idle = Duration::from_millis(200);
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = target.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut conn, _) = target.accept().await.unwrap();
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).await.unwrap();
+            tokio::time::sleep(idle * 2).await;
+            conn.write_all(b"late").await.unwrap();
+        });
+        let mut session = connect_session(Target::Addr(addr), idle);
+        let close = Message::Close {
+            fd: Fd::Stdin,
+            error: None,
+        };
+        session.client.send(close).await.unwrap();
+        assert_eq!(session.reply().await, b"late");
+        let _client = session.ended().await;
+    }
+
+    /// Partial writes to a slow target keep the session alive past the idle timeout.
+    #[tokio::test]
+    async fn a_connect_past_the_target_end_survives_a_slow_write() {
+        use crate::messages::{Fd, Message};
+        use futures::SinkExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let idle = Duration::from_secs(1);
+        let (mut target, conn) = tokio::io::duplex(64);
+        let mut session = connect_session(Target::Conn(conn), idle);
+        target.shutdown().await.unwrap();
+        assert_eq!(session.reply().await, b"");
+
+        // Take 64 bytes every tenth of the timeout for 1.5 timeout periods.
+        session.send(&[7; 64 * 15]).await;
+        let mut got = Vec::new();
+        let mut buf = [0; 64];
+        while got.len() < 64 * 15 {
+            tokio::time::sleep(idle / 10).await;
+            let n = target.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "the session closed the target mid-upload");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(
+            !session.session.is_finished(),
+            "a slow write lost its session"
+        );
+
+        let close = Message::Close {
+            fd: Fd::Stdin,
+            error: None,
+        };
+        session.client.send(close).await.unwrap();
+        let _client = session.ended().await;
+        assert_eq!(target.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(got, [7; 64 * 15]);
+    }
+
+    /// A target that stops taking bytes mid-write times out and releases the permit.
+    #[tokio::test]
+    async fn a_connect_past_the_target_end_ends_when_a_write_stalls() {
+        let (mut target, conn) = tokio::io::duplex(64);
+        let mut session = connect_session(Target::Conn(conn), Duration::from_millis(200));
+        tokio::io::AsyncWriteExt::shutdown(&mut target)
+            .await
+            .unwrap();
+        assert_eq!(session.reply().await, b"");
+        session.send(&[7; 128]).await;
+        let _client = session.ended().await;
+        drop(target);
+    }
+
+    /// Empty data and other messages after the target's end do not count as activity.
+    #[tokio::test]
+    async fn a_connect_past_the_target_end_ignores_empty_and_other_messages() {
+        use crate::messages::{Fd, Message};
+        use futures::SinkExt;
+        use tokio::io::AsyncWriteExt;
+
+        let idle = Duration::from_millis(500);
+        let (mut target, conn) = tokio::io::duplex(64);
+        target.write_all(b"hi").await.unwrap();
+        target.shutdown().await.unwrap();
+        let mut session = connect_session(Target::Conn(conn), idle);
+        assert_eq!(session.reply().await, b"hi");
+        let start = tokio::time::Instant::now();
+        while !session.session.is_finished() {
+            assert!(start.elapsed() < idle * 4, "idle client kept its session");
+            let empty = Message::Data {
+                fd: Fd::Stdin,
+                msg: bytes::Bytes::new(),
+            };
+            // the session may end between the check and the sends
+            let _ = session.client.send(empty).await;
+            let _ = session.client.send(Message::CmdStatus).await;
+            tokio::time::sleep(idle / 10).await;
+        }
+        let _client = session.ended().await;
+        drop(target);
+    }
+
+    /// Disconnecting after a half-close ends the session even if the target never replies.
+    #[tokio::test]
+    async fn a_connect_ends_when_the_half_closed_client_goes_away() {
+        use crate::messages::{Fd, Message};
+        use futures::SinkExt;
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = target.local_addr().unwrap();
+        let held = tokio::spawn(async move { target.accept().await.unwrap().0 });
+        let mut session = connect_session(Target::Addr(addr), Duration::from_secs(300));
+        let close = Message::Close {
+            fd: Fd::Stdin,
+            error: None,
+        };
+        session.client.send(close).await.unwrap();
+        session.client.close_channel();
+        drop(session.ended().await);
+        drop(held.await.unwrap());
+    }
 
     #[test]
     fn limit_beyond_semaphore_capacity_builds() {
