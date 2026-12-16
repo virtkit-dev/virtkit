@@ -172,6 +172,9 @@ pub fn run_init(socket: &SocketAddr, inactivity_timeout: Option<u64>) -> Result<
     if std::path::Path::new("/virtkit-modules").exists() {
         load_preinit_modules();
     }
+    // Restrict vk's kernel before starting guest workloads. Abort the boot
+    // if we cannot rule out loading arbitrary modules.
+    restrict_modules(&raw_cmdline, Path::new("/proc")).context("vk-agent preinit")?;
     // For `vk run --boot-disk`, vk's archive lists the module names. The guest initrd
     // beneath it supplies the modules and the modprobe that resolves their dependencies.
     if matches!(
@@ -348,6 +351,7 @@ fn pivot_to_real_root(layout: Option<&DiskLayout>) -> Result<bool> {
     };
     let _ = std::fs::create_dir_all("/dev");
     let _ = mount("devtmpfs", "/dev", "devtmpfs", 0);
+    publish_modprobe();
     // devtmpfs alone leaves /dev/fd and friends absent, and the entrypoint this path
     // hands PID 1 to is a shell script as often as not: a `<(…)` in it would fail on
     // /dev/fd/<n> until the image's own init got around to creating the links.
@@ -602,6 +606,7 @@ fn run_full_vm(
         let _ = mount("proc", "/proc", "proc", 0);
         let _ = std::fs::create_dir_all("/dev");
         let _ = mount("devtmpfs", "/dev", "devtmpfs", 0);
+        publish_modprobe();
     }
     // Re-create the /dev/fd links directly rather than relying on the pre-pivot
     // devtmpfs (which carries them across this remount only because devtmpfs is a
@@ -1237,6 +1242,222 @@ fn modprobe_listed() -> Result<()> {
     Ok(())
 }
 
+/// The `KBUILD_BUILD_USER@KBUILD_BUILD_HOST` from kernel/Dockerfile as it
+/// appears in `/proc/version`.
+const VK_KERNEL_BUILDER: &str = "(virtkit@virtkit)";
+/// `BLKROGET` of <linux/fs.h>: whether a block device is read-only.
+const BLKROGET: libc::c_ulong = 0x125e;
+/// The program the kernel runs to load a module (`kernel.modprobe`).
+const MODPROBE_SYSCTL: &str = "/proc/sys/kernel/modprobe";
+
+/// Restrict vk's kernel to its own modules before starting guest workloads.
+///
+/// With `VIRTKIT_MODULES=<device>` on `cmdline`, [`pin_modules`] pins LoadPin
+/// to the disk. Then [`publish_modprobe`] installs the agent as the on-demand
+/// loader and [`make_module_nodes`] creates nodes that trigger module requests.
+/// Both steps warn on failure. Without the disk, [`lock_modules`] disables loading.
+///
+/// Other kernels from an image, a disk or `--kernel` keep their own module
+/// policy. `proc` is the path to `/proc`.
+fn restrict_modules(cmdline: &str, proc: &Path) -> Result<()> {
+    let Some(device) = crate::modprobe::disk_of(cmdline) else {
+        return lock_modules(proc);
+    };
+    if !vk_kernel(proc)? {
+        return Ok(());
+    }
+    let root = Path::new(crate::modprobe::BOOT_MOUNT);
+    pin_modules(device, root)?;
+    MODULES_PINNED.store(true, std::sync::atomic::Ordering::Relaxed);
+    publish_modprobe();
+    make_module_nodes(root);
+    Ok(())
+}
+
+/// Mount the module image on `device` at `root` and pin LoadPin to it.
+///
+/// LoadPin pins the first file's filesystem before the kernel checks the module
+/// format. Try `modules.dep` first so its filesystem gets pinned even though the
+/// index is invalid as a module. LoadPin then rejects other filesystems and
+/// in-memory loads via `init_module(2)`. Loading the agent from another filesystem
+/// must fail with `EPERM`. Abort if the probes indicate a missing or misplaced pin.
+///
+/// Check that the device is read-only so the pin lasts until reboot. A writable
+/// device would leave `kernel.loadpin.enforce` writable. We can check and mount
+/// by path because no other guest process can change it yet.
+fn pin_modules(device: &str, root: &Path) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // The initramfs needs devtmpfs. It may already be mounted (EBUSY).
+    // If the device is still inaccessible, open reports its name.
+    let _ = std::fs::create_dir_all("/dev");
+    let _ = mount("devtmpfs", "/dev", "devtmpfs", 0);
+    let disk = std::fs::File::open(device).with_context(|| format!("opening {device}"))?;
+    let mut read_only: libc::c_int = 0;
+    // SAFETY: BLKROGET writes one int through the pointer, which outlives the call.
+    if unsafe { libc::ioctl(disk.as_raw_fd(), BLKROGET as _, &raw mut read_only) } != 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("BLKROGET on {device}"));
+    }
+    if read_only == 0 {
+        bail!("the module disk {device} is writable");
+    }
+    std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+    let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    mount(device, &root.to_string_lossy(), "cramfs", flags)
+        .with_context(|| format!("mounting the module disk {device}"))?;
+
+    let try_load = |path: &Path| -> Result<io::Error> {
+        let file =
+            std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: `file` outlives the call and the parameters are a NUL-terminated string.
+        let rc =
+            unsafe { libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), c"".as_ptr(), 0) };
+        if rc == 0 {
+            bail!("{} loaded as a module", path.display());
+        }
+        Ok(io::Error::last_os_error())
+    };
+    let pinned = try_load(&root.join("modules.dep"))?;
+    if pinned.raw_os_error() == Some(libc::EPERM) {
+        bail!("the kernel refuses to read the module disk: LoadPin is pinned elsewhere");
+    }
+    let refused = try_load(Path::new("/proc/self/exe"))?;
+    if refused.raw_os_error() != Some(libc::EPERM) {
+        bail!("LoadPin does not hold: a load from another filesystem failed with {refused}");
+    }
+    Ok(())
+}
+
+/// Whether this boot pinned LoadPin to the kernel's module image.
+static MODULES_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Install the agent as the kernel's loader at [`crate::modprobe::HELPER_PATH`].
+/// Repeat for each new `/dev`. The file is shared across devtmpfs mounts, but
+/// the bind mount that exposes the agent belongs to just one of them.
+///
+/// The kernel resolves the loader in PID 1's root and mount namespace even
+/// after PID 1 changes programs. In a container with a private `/dev`, the path
+/// is absent. A separate devtmpfs mount shows only the empty file. In either
+/// case, programs such as iptables cannot run the helper directly via `kernel.modprobe`.
+fn publish_modprobe() {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if !MODULES_PINNED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let path = crate::modprobe::HELPER_PATH;
+    let publish = || -> io::Result<()> {
+        let agent = std::fs::metadata("/proc/self/exe")?;
+        let created = std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .mode(0o444)
+            .open(path);
+        match created {
+            Ok(_) => {}
+            // Another devtmpfs mount may have created the file. Check whether
+            // this mount already exposes the agent.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let there = std::fs::symlink_metadata(path)?;
+                if (there.dev(), there.ino()) == (agent.dev(), agent.ino()) {
+                    return Ok(());
+                }
+                if !there.file_type().is_file() {
+                    return Err(io::Error::other("not a regular file"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        mount("/proc/self/exe", path, "", libc::MS_BIND)?;
+        // Read-only, so that nothing written to the path reaches the agent's file.
+        let read_only = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
+        mount("", path, "", read_only)?;
+        std::fs::write(MODPROBE_SYSCTL, path)
+    };
+    if let Err(e) = publish() {
+        warn!("vk-agent: no module loader at {path}: {e}");
+    }
+}
+
+/// Create the nodes listed under `root` in the shared devtmpfs. Opening a node
+/// requests its module, so the node already exists when the driver registers.
+fn make_module_nodes(root: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let devname = match std::fs::read_to_string(root.join("modules.devname")) {
+        Ok(devname) => devname,
+        Err(e) => {
+            warn!(
+                "vk-agent preinit: no device nodes for the kernel's modules: modules.devname: {e}"
+            );
+            return;
+        }
+    };
+    for node in crate::modprobe::device_nodes(&devname) {
+        let path = Path::new("/dev").join(&node.name);
+        if let Some(parent) = path.parent() {
+            // A failure shows in mknod below.
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let kind = if node.block {
+            libc::S_IFBLK
+        } else {
+            libc::S_IFCHR
+        };
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // Clear the umask just for mknod to preserve the requested mode.
+        // No other thread can create files yet.
+        // SAFETY: umask(2) cannot fail; a NUL-terminated path that outlives the call.
+        let rc = unsafe {
+            let umask = libc::umask(0);
+            let rc = libc::mknod(
+                c_path.as_ptr(),
+                kind | node.mode,
+                libc::makedev(node.major, node.minor),
+            );
+            libc::umask(umask);
+            rc
+        };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EEXIST) {
+                warn!("vk-agent preinit: mknod {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+/// Identify vk's kernel under `proc`. Fail if `/proc/version` is unreadable.
+fn vk_kernel(proc: &Path) -> Result<bool> {
+    let version = std::fs::read_to_string(proc.join("version"))
+        .context("reading /proc/version to tell whose kernel this is")?;
+    Ok(version.contains(VK_KERNEL_BUILDER))
+}
+
+/// Without a module disk, set `kernel.modules_disabled=1` on vk's kernel
+/// until reboot. Fail if [`vk_kernel`] cannot identify the kernel or if the
+/// switch does not read back as 1.
+///
+/// Skip other kernels and builds of vk's kernel without module support.
+fn lock_modules(proc: &Path) -> Result<()> {
+    if !vk_kernel(proc)? {
+        return Ok(());
+    }
+    // Use /proc/modules to detect module support.
+    if !proc.join("modules").exists() {
+        return Ok(());
+    }
+    let switch = proc.join("sys/kernel/modules_disabled");
+    std::fs::write(&switch, "1").context("writing kernel.modules_disabled=1")?;
+    let state = std::fs::read_to_string(&switch).context("reading kernel.modules_disabled")?;
+    if state.trim() != "1" {
+        bail!(
+            "kernel.modules_disabled reads {:?} after writing 1",
+            state.trim()
+        );
+    }
+    Ok(())
+}
+
 /// Load the boot-critical modules listed (one absolute `.ko` path per line) in the
 /// preinit's `/virtkit-modules`, in order. Runs while the initramfs is still the
 /// root, so both the list and the `.ko` files are present. A single module failing
@@ -1355,6 +1576,7 @@ fn mount_api_filesystems() -> Result<()> {
         }
     }
     link_dev_std_fds();
+    publish_modprobe();
     // /dev/kvm, when nested virtualization gave this guest one: devtmpfs creates it
     // root-only and there is no udev here to widen it, so an unprivileged in-guest
     // process (a `vk exec --user` shell, a CI job) could not boot a microVM of its own.
@@ -4234,6 +4456,78 @@ fn cstr(s: &str) -> CString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mock `/proc` with a version, an optional module list and the initial
+    /// `modules_disabled` value, if supplied.
+    fn proc_of(test: &str, version: &str, modules: bool, switch: Option<&str>) -> PathBuf {
+        let dir = vk_testtmp::root().join(format!("lock-modules-{test}"));
+        std::fs::create_dir_all(dir.join("sys/kernel")).unwrap();
+        std::fs::write(dir.join("version"), version).unwrap();
+        if modules {
+            std::fs::write(dir.join("modules"), "").unwrap();
+        }
+        if let Some(state) = switch {
+            std::fs::write(dir.join("sys/kernel/modules_disabled"), state).unwrap();
+        }
+        dir
+    }
+
+    const VK_VERSION: &str = "Linux version 6.18.67 (virtkit@virtkit) (gcc 14.3.0) #1 SMP\n";
+    const DEBIAN_VERSION: &str =
+        "Linux version 6.12.121+deb13-amd64 (debian-kernel@lists.debian.org) (gcc-14) #1 SMP\n";
+
+    #[test]
+    fn module_loading_ends_on_vks_kernel() {
+        let proc = proc_of("vk", VK_VERSION, true, Some("0\n"));
+        lock_modules(&proc).unwrap();
+        let state = std::fs::read_to_string(proc.join("sys/kernel/modules_disabled")).unwrap();
+        assert_eq!(state, "1");
+    }
+
+    #[test]
+    fn another_kernel_keeps_loading_its_modules() {
+        let proc = proc_of("debian", DEBIAN_VERSION, true, Some("0\n"));
+        lock_modules(&proc).unwrap();
+        let state = std::fs::read_to_string(proc.join("sys/kernel/modules_disabled")).unwrap();
+        assert_eq!(state, "0\n");
+    }
+
+    #[test]
+    fn a_kernel_of_vks_without_modules_has_nothing_to_lock() {
+        let proc = proc_of("no-modules", VK_VERSION, false, None);
+        lock_modules(&proc).unwrap();
+        assert!(!proc.join("sys/kernel/modules_disabled").exists());
+    }
+
+    #[test]
+    fn module_restriction_follows_the_kernel_and_its_disk() {
+        let switch = |proc: &Path| {
+            std::fs::read_to_string(proc.join("sys/kernel/modules_disabled")).unwrap()
+        };
+        // vk's kernel without its module disk: locked.
+        let proc = proc_of("restrict-vk", VK_VERSION, true, Some("0\n"));
+        restrict_modules("console=hvc0", &proc).unwrap();
+        assert_eq!(switch(&proc), "1");
+        // Another kernel, with a module disk named or not: left alone, nothing mounted.
+        let proc = proc_of("restrict-debian", DEBIAN_VERSION, true, Some("0\n"));
+        restrict_modules("console=hvc0", &proc).unwrap();
+        restrict_modules("console=hvc0 VIRTKIT_MODULES=/dev/vdz", &proc).unwrap();
+        assert_eq!(switch(&proc), "0\n");
+        assert!(!MODULES_PINNED.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_switch_that_cannot_be_set_is_an_error() {
+        // The kernel supports modules but lacks the switch to disable them.
+        let proc = proc_of("no-switch", VK_VERSION, true, None);
+        std::fs::remove_dir(proc.join("sys/kernel")).unwrap();
+        let err = format!("{:#}", lock_modules(&proc).unwrap_err());
+        assert!(err.contains("writing kernel.modules_disabled=1"), "{err}");
+        // Without /proc/version the agent cannot identify the kernel.
+        let proc = vk_testtmp::root().join("lock-modules-no-proc");
+        let err = format!("{:#}", lock_modules(&proc).unwrap_err());
+        assert!(err.contains("/proc/version"), "{err}");
+    }
 
     #[test]
     fn statvfs_flags_map_to_mount_flags() {

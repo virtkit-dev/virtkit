@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **vk now rejects the kernel arguments `loadpin.enforce` and `loadpin.exclude`.**
+  vk reserves these settings so its kernel can use LoadPin to load only its own modules.
+  Compose's `x-virtkit.kernel_args` and the CLI's `--kernel-arg` still come last, in that order.
+
 ### Fixed
 
 - **vk no longer prints "still waiting for Windows" for non-Windows UEFI guests on DHCP

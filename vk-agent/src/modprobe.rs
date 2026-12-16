@@ -19,6 +19,10 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
+/// This initramfs mount keeps the filesystem pinned by LoadPin alive.
+/// The guest root hides it, or a tmpfs over `/run` does if the guest
+/// stays in the initramfs.
+pub const BOOT_MOUNT: &str = "/run/vk-modules";
 /// The kernel command line's name for the module disk.
 pub const DISK_TOKEN: &str = "VIRTKIT_MODULES";
 
@@ -440,6 +444,58 @@ pub fn load(root: &Path, request: &str, parameters: &[&str]) -> io::Result<()> {
     })
 }
 
+/// A device node that asks for its module when it is first opened.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeviceNode {
+    pub module: String,
+    /// Relative path confined to `/dev`.
+    pub name: String,
+    pub block: bool,
+    pub major: u32,
+    pub minor: u32,
+    /// Initial permissions. devtmpfs keeps them when the driver registers
+    /// the device, and there is no udev to widen them.
+    pub mode: u32,
+}
+
+/// Parse depmod's `modules.devname` entries (`<module> <name> c|b<major>:<minor>`)
+/// for static nodes, as in `kmod static-nodes`. Opening a node without a driver
+/// triggers a module request by device number. Leave `/dev/kvm` to its driver
+/// so its presence signals that the CPU supports virtualization.
+pub fn device_nodes(devname: &str) -> Vec<DeviceNode> {
+    devname
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (module, name, numbers) = (words.next()?, words.next()?, words.next()?);
+            let (block, numbers) = match numbers.split_at_checked(1)? {
+                ("c", numbers) => (false, numbers),
+                ("b", numbers) => (true, numbers),
+                _ => return None,
+            };
+            let (major, minor) = numbers.split_once(':')?;
+            let module = normalized(module);
+            if module == "kvm" || !inside(name) {
+                return None;
+            }
+            // Allow all users to open tun and fuse. Other nodes start out root-only.
+            let mode = match name {
+                "net/tun" | "fuse" => 0o666,
+                _ => 0o600,
+            };
+            Some(DeviceNode {
+                module,
+                name: name.to_string(),
+                block,
+                major: major.parse().ok()?,
+                minor: minor.parse().ok()?,
+                mode,
+            })
+        })
+        .collect()
+}
+
 /// Use the last `VIRTKIT_MODULES=` token so the host can override earlier values.
 pub fn disk_of(cmdline: &str) -> Option<&str> {
     cmdline
@@ -680,6 +736,38 @@ alias usb:v*p*d*dc*dsc*dp*ic*isc*ip*in* cp210x
         // Option keys use normalized names.
         let index = self::index("", "kvm-intel nested=1\n");
         assert_eq!(index.options("kvm_intel"), "nested=1");
+    }
+
+    #[test]
+    fn device_nodes_come_from_modules_devname() {
+        let nodes = device_nodes(
+            "# Device nodes to trigger on-demand module loading.\n\
+             tun net/tun c10:200\n\
+             dm-mod mapper/control c10:236\n\
+             fuse fuse c10:229\n\
+             kvm kvm c10:232\n\
+             md_mod md0 b9:0\n\
+             bad ../etc/passwd c1:1\n\
+             bad /abs c1:1\n\
+             short c10:1\n\
+             odd odd x10:1\n\
+             nonum nonum c10\n",
+        );
+        let names: Vec<_> = nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, ["net/tun", "mapper/control", "fuse", "md0"]);
+        assert_eq!(
+            nodes[1],
+            DeviceNode {
+                module: "dm_mod".into(),
+                name: "mapper/control".into(),
+                block: false,
+                major: 10,
+                minor: 236,
+                mode: 0o600,
+            }
+        );
+        assert_eq!((nodes[0].mode, nodes[2].mode), (0o666, 0o666));
+        assert!(nodes[3].block && (nodes[3].major, nodes[3].minor) == (9, 0));
     }
 
     #[test]

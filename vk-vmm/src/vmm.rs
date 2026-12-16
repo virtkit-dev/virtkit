@@ -95,7 +95,7 @@ pub enum DiskFormat {
 }
 
 /// A virtio-blk disk, attached in order (first = `/dev/vda`, then `vdb`, …).
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Disk {
     pub path: PathBuf,
     pub format: DiskFormat,
@@ -366,7 +366,7 @@ impl std::fmt::Display for Dax {
 
 /// A virtio-fs share: the tag the guest mounts by and the host directory libkrun's
 /// built-in virtio-fs serves under it.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FsShare {
     pub tag: String,
     pub host_dir: PathBuf,
@@ -493,8 +493,8 @@ impl ShareCache {
 
 /// The most NICs one guest may ask for (compose `x-virtkit.nics`, `vk run --nics`).
 /// Each NIC consumes a static address, switch port, and a libkrun virtio-pci slot. Eight
-/// NICs plus a service guest's fixed devices (rootfs, console, vsock, rng, and balloon)
-/// leave 18 of PCI bus 0's 31 usable slots for virtiofs shares and disks. No current
+/// NICs, rootfs, console, vsock, rng, balloon and the optional module disk
+/// leave 17 of PCI bus 0's 31 usable slots for virtiofs shares and other disks. No current
 /// appliance needs more; reject larger values explicitly instead of exhausting the LAN.
 pub const MAX_NICS: u32 = 8;
 
@@ -565,7 +565,7 @@ pub fn apply_dax_budget(shares: &mut [FsShare], mem: &str) {
 /// Guest networking outside the switch: a host tap by name (CI `net.mode = tap|pool`,
 /// `vk run --tap`, compose `x-virtkit.tap`), or nothing. With a tap, the switch NICs in
 /// [`VmSpec::nics`] (attached through [`switch_attach`]) follow it as eth1 upward.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Net {
     None,
     Tap { tap: String, mac: String },
@@ -574,7 +574,7 @@ pub enum Net {
 /// A libkrun virtio-net device backed by one switch-port unix stream. The switch natively
 /// speaks its qemu/passt framing: a 4-byte big-endian length followed by one ethernet frame.
 /// Attached with `NetDevice::new_unixstream_path`. Attach order sets interface order.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Nic {
     pub socket: PathBuf,
     /// `aa:bb:cc:dd:ee:ff`, the switch's per-MAC identity for this NIC ([`mac_for_ip`]).
@@ -648,7 +648,7 @@ fn net_extra_ips_env(extra_ips: &[std::net::Ipv4Addr], prefix: u8) -> Option<Str
 
 /// A guest vsock port mapped to a host-side unix socket. This is how the libkrun
 /// backend is told about vsock channels.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct VsockPort {
     pub port: u32,
     pub socket: PathBuf,
@@ -688,7 +688,7 @@ impl VsockPort {
 pub use vk_core::net::hybrid_socket;
 
 /// Everything needed to boot one microVM, independent of the VMM.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct VmSpec {
     pub kernel: PathBuf,
     pub cmdline: String,
@@ -827,6 +827,12 @@ impl Vmm for Libkrun {
     fn command(&self, spec: &VmSpec) -> Command {
         use std::os::unix::process::CommandExt;
 
+        // Attach the module disk before serializing the boot spec if it fits.
+        let modules = crate::kmods::attach(spec);
+        let (spec, modules) = match &modules {
+            Some((with_modules, fd)) => (with_modules, Some(*fd)),
+            None => (spec, None),
+        };
         let json = serde_json::to_string(spec).expect("serializing VmSpec to JSON");
         // self_exe() is always the running binary — never a different `vk` resolved
         // from $PATH — and survives the on-disk binary being replaced mid-run.
@@ -836,6 +842,10 @@ impl Vmm for Libkrun {
         // BOOT_SPEC_ENV off argv (so `ps` stays clean), and the boot child sets its 15-char
         // `comm` from the spec's `proc_name`. `main` dispatches on BOOT_SPEC_ENV's presence.
         cmd.arg0(&spec.proc_name).env(BOOT_SPEC_ENV, json);
+        if let Some(fd) = modules {
+            // SAFETY: the hook only calls fcntl(2), which is async-signal-safe.
+            unsafe { cmd.pre_exec(move || crate::kmods::inherit(fd)) };
+        }
         // A quiet run's VMM is quiet too; set here so no other child inherits it.
         if crate::quiet::on() {
             cmd.env(crate::quiet::ENV, "1");

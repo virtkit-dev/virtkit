@@ -10,6 +10,7 @@ pub mod bootdisk;
 pub mod fdpressure;
 pub mod fullvm;
 pub mod guestexec;
+pub mod kmods;
 pub mod libkrun_sys;
 pub mod net;
 pub mod oomkills;

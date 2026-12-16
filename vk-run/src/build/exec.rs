@@ -1188,7 +1188,7 @@ const CACHE_REPO: &str = vk_registry::BUILD_CACHE_REPO;
 /// Source-disk budget for a build guest. libkrun has 31 usable PCI bus 0 slots (slot 0 is
 /// the host bridge), replacing the old MMIO/INTx IOAPIC limit. Six fixed devices (rootfs,
 /// context-fs, vsock, console, rng, and balloon), one reserved scratch slot (`/tmp` or
-/// `--mount=from=scratch`), and one switch-NIC slot leave 23; cap at 22 for headroom.
+/// `--mount=from=scratch`), one switch-NIC slot and the kernel's module disk leave 22.
 /// Reserve those slots regardless of scratch/network use or backend so the budget stays
 /// constant. A boot with both `/tmp` and scratch disks subtracts one in
 /// `ensure_session_with`.

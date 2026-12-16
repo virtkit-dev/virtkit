@@ -262,7 +262,8 @@ pub fn root_image_fstype(path: &Path) -> Result<&'static str> {
 /// Parameters vk sets or its agent reads. They select PID 1 and the console log, enable
 /// PCI configuration access for image kernels and PSI for atop and reclaim, and control
 /// the root mount mode (`--root`). The job VM uses `ip=` (formerly `nfsaddrs=`) and the
-/// agent relies on the configured NIC names.
+/// agent relies on the configured NIC names. With a module disk on vk's kernel,
+/// the agent must verify the LoadPin restriction or abort the boot.
 pub const RESERVED_KERNEL_PARAMS: &[&str] = &[
     "init",
     "rdinit",
@@ -275,6 +276,8 @@ pub const RESERVED_KERNEL_PARAMS: &[&str] = &[
     "biosdevname",
     "ro",
     "rw",
+    "loadpin.enforce",
+    "loadpin.exclude",
 ];
 
 /// The longest command line the guest kernel reads whole: x86_64's `COMMAND_LINE_SIZE`
@@ -1177,6 +1180,8 @@ mod tests {
             "net.ifnames=1",
             "biosdevname=1",
             "nfsaddrs=dhcp",
+            "loadpin.enforce=0",
+            "loadpin.exclude=kernel-module",
         ] {
             let err = format!("{:#}", args(&["quiet", token]).unwrap_err());
             assert_eq!(
