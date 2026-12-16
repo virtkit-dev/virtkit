@@ -2,6 +2,7 @@
 # Check that vk-agent loads WireGuard, an iptables match, TUN and btrfs on first
 # use across init modes. With the default init, storage.sh also checks the device
 # mapper with LUKS and LVM, MD RAID, NBD, FAT, ISO 9660 and squashfs.
+# Test dm_crypt, NBD and squashfs with current and older kmod and BusyBox modprobe.
 # LoadPin must reject modules from other filesystems or memory, and the module
 # disk must stay read-only. A private /dev hides the helper from containers
 # while still allowing kernel requests.
@@ -29,6 +30,10 @@ check_modules "the default init"
 check_modules "--ram" --ram
 check_modules "--init entrypoint" --init entrypoint
 check_modules "--init image" --init image --init-argv '/bin/sleep infinity'
+
+for stage in old-kmod busybox; do
+  run_in --target "$stage" -- /ctx/modprobe.sh || { echo "FAIL: modprobe of $stage"; exit 1; }
+done
 
 # Argon2id sizes its memory cost to the guest's.
 run_in --mem 4G -- /ctx/storage.sh || { echo "FAIL: storage on vk's kernel"; exit 1; }

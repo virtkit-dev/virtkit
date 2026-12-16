@@ -607,6 +607,7 @@ fn run_full_vm(
         let _ = std::fs::create_dir_all("/dev");
         let _ = mount("devtmpfs", "/dev", "devtmpfs", 0);
         publish_modprobe();
+        mount_module_tree();
     }
     // Re-create the /dev/fd links directly rather than relying on the pre-pivot
     // devtmpfs (which carries them across this remount only because devtmpfs is a
@@ -1268,7 +1269,11 @@ fn restrict_modules(cmdline: &str, proc: &Path) -> Result<()> {
     }
     let root = Path::new(crate::modprobe::BOOT_MOUNT);
     pin_modules(device, root)?;
-    MODULES_PINNED.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Preinit pins the disk once per boot, before guest workloads start.
+    let _ = PINNED.set(Pinned {
+        device: device.to_string(),
+        tree: crate::modprobe::tree_of(cmdline),
+    });
     publish_modprobe();
     make_module_nodes(root);
     Ok(())
@@ -1328,7 +1333,14 @@ fn pin_modules(device: &str, root: &Path) -> Result<()> {
 }
 
 /// Whether this boot pinned LoadPin to the kernel's module image.
-static MODULES_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PINNED: OnceLock<Pinned> = OnceLock::new();
+
+/// The disk pinned by LoadPin and whether the host requested a second mount
+/// at `/lib/modules/<release>`.
+struct Pinned {
+    device: String,
+    tree: bool,
+}
 
 /// Install the agent as the kernel's loader at [`crate::modprobe::HELPER_PATH`].
 /// Repeat for each new `/dev`. The file is shared across devtmpfs mounts, but
@@ -1340,7 +1352,7 @@ static MODULES_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// case, programs such as iptables cannot run the helper directly via `kernel.modprobe`.
 fn publish_modprobe() {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    if !MODULES_PINNED.load(std::sync::atomic::Ordering::Relaxed) {
+    if PINNED.get().is_none() {
         return;
     }
     let path = crate::modprobe::HELPER_PATH;
@@ -1423,6 +1435,83 @@ fn make_module_nodes(root: &Path) {
                 warn!("vk-agent preinit: mknod {}: {e}", path.display());
             }
         }
+    }
+}
+
+/// Mount vk's modules at `/lib/modules/<release>` so LVM, dockerd and scripts can
+/// load them by name with the guest's `modprobe`. The mount covers only this release.
+/// LoadPin already prevents loading modules from the underlying directory.
+///
+/// The host omits [`crate::modprobe::TREE_TOKEN`] during builds so creating the
+/// mount point cannot leave a directory in the output image. Skip the mount if
+/// a read-only root lacks the directory or symlinks redirect it away from the
+/// expected paths under `/lib/modules` or `/usr/lib/modules`. Kernel requests
+/// still work without this mount.
+fn mount_module_tree() {
+    let Some(pinned) = PINNED.get().filter(|pinned| pinned.tree) else {
+        return;
+    };
+    let release = match std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        Ok(release) => release,
+        Err(e) => {
+            warn!("vk-agent init: no module tree: reading the kernel release: {e}");
+            return;
+        }
+    };
+    let target = Path::new("/lib/modules").join(release.trim());
+    // Allow /lib -> usr/lib on merged-/usr systems. A link into /proc or /dev
+    // could hide files the agent runs from. Check the deepest existing path
+    // before creating anything, then check the completed directory.
+    let in_place = |path: &Path, real: &Path| {
+        real == path || real == Path::new("/usr").join(path.strip_prefix("/").unwrap_or(path))
+    };
+    let existing = target
+        .ancestors()
+        .find(|path| path.exists())
+        .unwrap_or(Path::new("/"));
+    match std::fs::canonicalize(existing) {
+        Ok(real) if in_place(existing, &real) => {}
+        Ok(real) => {
+            info!(
+                "vk-agent init: no module tree: {} leads to {}",
+                existing.display(),
+                real.display()
+            );
+            return;
+        }
+        Err(e) => {
+            warn!("vk-agent init: no module tree: {}: {e}", existing.display());
+            return;
+        }
+    }
+    if let Err(e) = std::fs::create_dir_all(&target) {
+        info!(
+            "vk-agent init: no {} for the kernel's modules: {e}",
+            target.display()
+        );
+        return;
+    }
+    let real = match std::fs::canonicalize(&target) {
+        Ok(real) if in_place(&target, &real) => real,
+        Ok(real) => {
+            info!(
+                "vk-agent init: no module tree: {} leads to {}",
+                target.display(),
+                real.display()
+            );
+            return;
+        }
+        Err(e) => {
+            warn!("vk-agent init: no module tree: {}: {e}", target.display());
+            return;
+        }
+    };
+    let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    if let Err(e) = mount(&pinned.device, &real.to_string_lossy(), "cramfs", flags) {
+        warn!(
+            "vk-agent init: mounting the kernel's modules at {}: {e}",
+            real.display()
+        );
     }
 }
 
@@ -1577,6 +1666,8 @@ fn mount_api_filesystems() -> Result<()> {
     }
     link_dev_std_fds();
     publish_modprobe();
+    // Before the volumes: one at /lib/modules hides the tree.
+    mount_module_tree();
     // /dev/kvm, when nested virtualization gave this guest one: devtmpfs creates it
     // root-only and there is no udev here to widen it, so an unprivileged in-guest
     // process (a `vk exec --user` shell, a CI job) could not boot a microVM of its own.
@@ -4513,7 +4604,7 @@ mod tests {
         restrict_modules("console=hvc0", &proc).unwrap();
         restrict_modules("console=hvc0 VIRTKIT_MODULES=/dev/vdz", &proc).unwrap();
         assert_eq!(switch(&proc), "0\n");
-        assert!(!MODULES_PINNED.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(PINNED.get().is_none());
     }
 
     #[test]

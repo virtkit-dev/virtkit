@@ -243,6 +243,28 @@ them or install modules in the guest image.
 
 The first use adds a few milliseconds per module.
 
+vk mounts its modules at `/lib/modules/$(uname -r)` so LVM, dockerd and scripts can
+load them by name with the image's own `modprobe` (kmod or BusyBox).
+
+```sh
+modprobe nbd max_part=16
+```
+
+With `--init image`, udev and systemd-modules-load can find the modules there too.
+vk creates the directory if needed, even if the image lacks `/lib/modules`, and leaves
+other kernel releases untouched. On a persistent root, the empty directory remains
+after unmounting.
+
+vk skips this mount in three cases.
+
+- A `vk build` stage uses its root as the output image, so creating the directory
+  would add it to the image.
+- The root is read-only at boot and lacks the directory.
+- Symlinks redirect the release directory away from both `/lib/modules/$(uname -r)`
+  and `/usr/lib/modules/$(uname -r)`.
+
+The kernel can still request modules without this mount.
+
 vk attaches a small read-only disk containing the kernel's modules after the guest's
 own disks. The kernel command line identifies it with `VIRTKIT_MODULES=/dev/vdX`.
 Before guest workloads start, vk-agent pins LoadPin to that filesystem. The guest

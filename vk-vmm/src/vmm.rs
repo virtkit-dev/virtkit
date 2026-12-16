@@ -102,6 +102,7 @@ pub struct Disk {
     pub readonly: bool,
     /// If set (libkrun build stages only), the VMM serves a dirty-drain control protocol
     /// on this Unix socket so a checkpoint captures only the delta. `None` = untracked.
+    /// `kmods::attach` uses this socket to identify build stages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_control_socket: Option<PathBuf>,
     /// Guest FLUSH handling; see [`DiskSync`]. Defaults to `Full` for non-throwaway disks.

@@ -25,6 +25,9 @@ use std::path::{Component, Path, PathBuf};
 pub const BOOT_MOUNT: &str = "/run/vk-modules";
 /// The kernel command line's name for the module disk.
 pub const DISK_TOKEN: &str = "VIRTKIT_MODULES";
+/// `VIRTKIT_MODULES_TREE=1` requests a mount at `/lib/modules/<release>`
+/// for the guest's `modprobe`.
+pub const TREE_TOKEN: &str = "VIRTKIT_MODULES_TREE";
 
 /// Guest path for the agent when it serves as `kernel.modprobe`.
 pub const HELPER_PATH: &str = "/dev/vk-modprobe";
@@ -496,6 +499,16 @@ pub fn device_nodes(devname: &str) -> Vec<DeviceNode> {
         .collect()
 }
 
+/// Whether the kernel command line requests the [`TREE_TOKEN`] mount.
+pub fn tree_of(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|token| {
+        token
+            .strip_prefix(TREE_TOKEN)
+            .and_then(|v| v.strip_prefix('='))
+            == Some("1")
+    })
+}
+
 /// Use the last `VIRTKIT_MODULES=` token so the host can override earlier values.
 pub fn disk_of(cmdline: &str) -> Option<&str> {
     cmdline
@@ -946,6 +959,16 @@ alias usb:v*p*d*dc*dsc*dp*ic*isc*ip*in* cp210x
         // Many stars against a long text that does not match: no exponential backtracking.
         let text = format!("{}b", "a".repeat(200));
         assert!(!matches("*a*a*a*a*a*a*a*a*a*a*c", &text));
+    }
+
+    #[test]
+    fn the_module_tree_is_asked_for_on_the_kernel_command_line() {
+        assert!(tree_of(
+            "VIRTKIT_MODULES=/dev/vdc VIRTKIT_MODULES_TREE=1 quiet"
+        ));
+        assert!(!tree_of("VIRTKIT_MODULES=/dev/vdc"));
+        assert!(!tree_of("VIRTKIT_MODULES_TREE=0"));
+        assert!(!tree_of("VIRTKIT_MODULES_TREEX=1 VIRTKIT_MODULES_TREE"));
     }
 
     #[test]

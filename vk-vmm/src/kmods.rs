@@ -23,6 +23,9 @@ const FOOTER_LEN: u64 = (MARKER.len() + 16 + 1 + 16 + 1) as u64;
 
 /// Tells the agent which disk holds the kernel's modules.
 pub const DISK_TOKEN: &str = "VIRTKIT_MODULES";
+/// Ask the agent to mount modules at `/lib/modules/<release>` for the guest's
+/// `modprobe`. Omit this during builds to keep the mount point out of the image.
+pub const TREE_TOKEN: &str = "VIRTKIT_MODULES_TREE";
 
 /// Return the module image's `(offset, length)`, or `None` if the kernel file
 /// has no module footer.
@@ -153,7 +156,14 @@ pub fn attach(spec: &VmSpec) -> Option<(VmSpec, RawFd)> {
         true,
     ));
     // User arguments already end the command line and must stay last.
-    let prefix = format!("{DISK_TOKEN}=/dev/vd{letter} ");
+    let mut prefix = format!("{DISK_TOKEN}=/dev/vd{letter} ");
+    if spec
+        .disks
+        .iter()
+        .all(|disk| disk.dirty_control_socket.is_none())
+    {
+        prefix.push_str(&format!("{TREE_TOKEN}=1 "));
+    }
     spec.cmdline.insert_str(0, &prefix);
     // Skip the module disk if its arguments would truncate the original command line.
     if let Err(e) = crate::fullvm::check_kernel_cmdline_len(&spec.cmdline) {
@@ -308,8 +318,15 @@ mod tests {
         assert_eq!(last.path, PathBuf::from(format!("/proc/self/fd/{fd}")));
         assert_eq!(
             attached.cmdline,
-            "VIRTKIT_MODULES=/dev/vdc console=hvc0 quiet poweroff"
+            "VIRTKIT_MODULES=/dev/vdc VIRTKIT_MODULES_TREE=1 console=hvc0 quiet poweroff"
         );
+        // Build stages still need the module disk for kernel requests.
+        let mut stage = spec(&kernel, 2, 0, 0);
+        stage.disks[0] = stage.disks[0]
+            .clone()
+            .with_dirty_control("/run/dirty".into());
+        let (attached, _) = attach(&stage).unwrap();
+        assert_eq!(attached.cmdline, "VIRTKIT_MODULES=/dev/vdc console=hvc0");
         // A kernel without an image, a guest without a slot or command line room: unchanged.
         let (_dir, plain) = kernel_with("attach-plain", b"");
         assert!(attach(&spec(&plain, 2, 0, 0)).is_none());

@@ -127,3 +127,8 @@ echo "ok: the module disk cannot be written"
 insmod "$module" || fail "the module on the disk does not load"
 loaded binfmt_misc || fail "binfmt_misc is not loaded"
 echo "ok: the module on the disk loads"
+
+# The guest's modprobe must find vk's modules without disturbing another release.
+/ctx/modprobe.sh
+[ "$(cat /lib/modules/6.1.0-vk-other/marker)" = other ] || fail "another kernel's modules changed"
+[ "$(ls /lib/modules/6.1.0-vk-other)" = marker ] || fail "another kernel's modules changed"
