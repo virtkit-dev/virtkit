@@ -218,8 +218,10 @@ gl_push() {
 }
 
 # gl_pipeline_for <sha> [timeout]: the ID of the pipeline GitLab created for a commit.
+# The scenarios push together just after GitLab boots. On nested KVM the last pipeline
+# in that batch can take over two minutes to appear, before the runner sees any job.
 gl_pipeline_for() {
-  local sha=$1 id='' deadline=$(($(date +%s) + ${2:-120}))
+  local sha=$1 id='' deadline=$(($(date +%s) + ${2:-300}))
   while [ "$(date +%s)" -lt "$deadline" ]; do
     id=$(api GET "/projects/$GL_PROJECT_ID/pipelines?sha=$sha" | jq -r '.[0].id // empty') || id=
     [ -n "$id" ] && {
