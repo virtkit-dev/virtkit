@@ -974,19 +974,130 @@ async fn public_serves_the_roots_on_the_registry_listener() {
     let (status, _, body) = raw(registry, &get("/public/anon/", "localhost")).await;
     assert_eq!(status, 200);
     assert!(String::from_utf8(body).unwrap().contains("href=\"iso/\""));
-    // /public serves roots and icons. Capabilities keep their own route.
-    for path in [
-        "/public/c/x/a.iso",
-        "/public",
-        "/public/",
-        "/public/nope/iso/a.iso",
-    ] {
+    // /public serves the index, roots and icons. Capabilities keep their own route.
+    for path in ["/public/c/x/a.iso", "/public/nope/iso/a.iso"] {
         let (status, _, _) = raw(registry, &get(path, "localhost")).await;
         assert_eq!(status, 404, "{path}");
     }
     // The distribution listener still serves the original paths.
     let (status, _, body) = raw(s.plain, &get("/s3/iso/a.iso", "localhost")).await;
     assert_eq!((status, body.as_slice()), (200, A_BYTES));
+}
+
+/// The names an index lists, from its JSON.
+fn listed(body: &[u8]) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_index_lists_the_roots_a_request_reads() {
+    let s = seeded("index", |d| d.public = true);
+    let auth = vk_registry::auth::Auth::Bearer {
+        token: "t0ken".into(),
+    };
+    let registry = spawn_registry(with_auth(&s, auth));
+    let json = ("Accept", "application/json");
+    // Anonymous requests see the anonymous roots, and the key root only with the secret.
+    let (status, headers, body) = raw(registry, &get_with("/public/", &[json])).await;
+    assert_eq!(status, 200);
+    assert_eq!(listed(&body), ["anon", "product", "s3"]);
+    assert_eq!(header(&headers, "cache-control"), Some("no-cache"));
+    let (status, headers, body) = raw(
+        registry,
+        &get_with("/public/", &[json, ("Authorization", "Bearer t0ken")]),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(listed(&body), ["anon", "product", "s3", "secret"]);
+    assert_eq!(header(&headers, "cache-control"), Some("private, no-cache"));
+    // Names only: the index reads nothing of the store.
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v["entries"][0],
+        serde_json::json!({"name": "anon", "kind": "dir"})
+    );
+    // The page links each root under /public, and /public itself redirects to it.
+    let (status, _, body) = raw(registry, &get("/public/", "localhost")).await;
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("Index of /public/"), "{html}");
+    assert!(html.contains("href=\"anon/\""), "{html}");
+    assert!(!html.contains("secret"), "{html}");
+    let (status, headers, _) = raw(registry, &get("/public?x=1", "localhost")).await;
+    assert_eq!(
+        (status, header(&headers, "location")),
+        (301, Some("/public/?x=1"))
+    );
+    // HEAD and conditions apply as to any listing.
+    let (_, headers, _) = raw(registry, &get("/public/", "localhost")).await;
+    let etag = header(&headers, "etag").unwrap().to_string();
+    let (status, _, _) = raw(registry, &get_with("/public/", &[("If-None-Match", &etag)])).await;
+    assert_eq!(status, 304);
+    let head = "HEAD /public/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let (status, _, body) = raw(registry, head).await;
+    assert_eq!((status, body.len()), (200, 0));
+    // The distribution listener lists what it would serve: over plain HTTP the `http`
+    // roots, over HTTPS the key root only with a key that reads it.
+    let as_key = format!("Bearer {}", s.key);
+    let (status, headers, body) =
+        raw(s.plain, &get_with("/", &[json, ("Authorization", &as_key)])).await;
+    assert_eq!(status, 200);
+    assert_eq!(listed(&body), ["product", "s3"]);
+    assert_eq!(header(&headers, "cache-control"), Some("no-cache"));
+    let http = s.client();
+    for (key, want, cache) in [
+        (None, vec!["anon", "product", "s3"], "no-cache"),
+        (Some(&s.other), vec!["anon", "product", "s3"], "no-cache"),
+        (
+            Some(&s.key),
+            vec!["anon", "product", "s3", "secret"],
+            "private, no-cache",
+        ),
+    ] {
+        let mut req = http.get(s.https("/")).header("Accept", "application/json");
+        if let Some(k) = key {
+            req = req.bearer_auth(k);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let h = resp.headers();
+        assert_eq!(h["cache-control"], cache, "{key:?}");
+        assert_eq!(h["vary"], "Accept");
+        assert_eq!(listed(&resp.bytes().await.unwrap()), want);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_index_lists_only_the_roots_a_host_serves() {
+    let s = seeded("index-hosts", |d| {
+        d.public = true;
+        d.hosts = vec![HostSpec {
+            name: "repositories.example".into(),
+            roots: vec!["anon".into()],
+        }];
+    });
+    let registry = spawn_registry(Arc::clone(&s.state));
+    for (host, want) in [
+        ("repositories.example", vec!["anon"]),
+        ("other.example", vec![]),
+    ] {
+        let request = format!(
+            "GET /public/ HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let (status, _, body) = raw(registry, &request).await;
+        assert_eq!(status, 200, "{host}");
+        assert_eq!(listed(&body), want, "{host}");
+        let (status, _, body) = raw(s.plain, &request.replace("/public/", "/")).await;
+        assert_eq!(status, 200, "{host}");
+        assert!(listed(&body).is_empty(), "{host}: anon takes no plain HTTP");
+    }
 }
 
 /// Reuse the store from `s` with a fresh accounts database.
@@ -1068,6 +1179,25 @@ async fn public_reads_key_roots_with_the_accounts_credentials() {
         assert_eq!((code, body.as_slice()), (200, A_BYTES));
         let (code, _, _) = status("/public/secret/", vec![("Authorization", bearer(k))]).await;
         assert_eq!(code, root_listing);
+    }
+    // The index lists a key root for a session and a key that reads the root, not for a
+    // key that reads one of its top directories or another root.
+    let json = || ("Accept", "application/json".to_string());
+    for (credential, secret) in [
+        (("Cookie", cookie.clone()), true),
+        (("Authorization", bearer(&root_key)), true),
+        (("Authorization", bearer(&top_key)), false),
+        (("Authorization", bearer(&other_key)), false),
+    ] {
+        let (code, _, body) = status("/public/", vec![json(), credential.clone()]).await;
+        assert_eq!(code, 200);
+        let names = listed(&body);
+        assert_eq!(
+            names.contains(&"secret".to_string()),
+            secret,
+            "{credential:?}"
+        );
+        assert!(names.contains(&"anon".to_string()));
     }
     // Out-of-scope roots and sibling directories look absent.
     let (code, _, _) = status(file, vec![("Authorization", bearer(&other_key))]).await;

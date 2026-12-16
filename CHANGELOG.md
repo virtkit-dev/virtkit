@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`/public/` and the distribution listener's `/` list the publication roots.** The
+  index names the roots visible to the host that the request can read, in HTML or JSON.
+  Key roots appear only for a credential that reads the whole root. Previously both paths returned 404. See
+  [docs/artifact-distribution.md](docs/artifact-distribution.md#on-the-registrys-listener).
+
 ## [0.136.1] - 2026-12-16
 
 ### Added

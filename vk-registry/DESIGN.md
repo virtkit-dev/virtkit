@@ -1908,6 +1908,12 @@ files, using the body's SHA-256 as the `ETag`. HTML responses carry a
 `Content-Security-Policy` allowing only same-origin images and
 `Referrer-Policy: no-referrer`.
 
+`/` (`/public/` on the registry socket) lists the names of the roots visible to the
+request's host that it can read, from the configuration alone: it reads nothing of the
+store, so no root's size or state slows or refuses it. It challenges for no credential: a
+key root is listed for a distribution key, session, API key or shared secret that reads the
+root, and left out otherwise. Listing a key root makes the answer `private, no-cache`.
+
 `/<root>/` lists top directories with a record. The scan counts candidate directories
 against the 65,536 limit before checking records. Each record is read independently,
 so the listing can span multiple snapshots. Answers of an

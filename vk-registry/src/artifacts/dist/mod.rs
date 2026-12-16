@@ -282,6 +282,10 @@ impl Dist {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Icon,
+    /// `/`: the roots the request may read.
+    Index {
+        slash: bool,
+    },
     /// `/<root>/`: its top directories.
     Root {
         root: String,
@@ -322,10 +326,14 @@ fn selector(raw: &str) -> Option<String> {
 /// past [`MAX_PATH`]; 400 for a segment that does not decode to a name, `.` and `..`
 /// included, so a path is never normalized; 404 for what names nothing the listener serves.
 /// Empty segments are dropped (`a//b` is `a/b`), but for the handle of a capability, which is
-/// the raw segment right after `/c/`, as logs leave it out.
+/// the raw segment right after `/c/`, as logs leave it out. The empty path, [`PUBLIC`]
+/// without its slash, is the index without its slash.
 pub fn parse(raw: &str) -> Result<Target, StatusCode> {
     if raw.len() > MAX_PATH {
         return Err(StatusCode::URI_TOO_LONG);
+    }
+    if raw.is_empty() {
+        return Ok(Target::Index { slash: false });
     }
     let Some(rest) = raw.strip_prefix('/') else {
         return Err(StatusCode::BAD_REQUEST);
@@ -359,7 +367,7 @@ pub fn parse(raw: &str) -> Result<Target, StatusCode> {
         });
     }
     let Some(first) = names.first() else {
-        return Err(StatusCode::NOT_FOUND);
+        return Ok(Target::Index { slash: true });
     };
     match first.as_str() {
         "c" => Err(StatusCode::NOT_FOUND),
@@ -417,6 +425,7 @@ pub fn href_name(name: &str) -> String {
 fn directory_path(target: &Target) -> String {
     let mut parts: Vec<String> = Vec::new();
     let names = match target {
+        Target::Index { .. } => return "/".to_string(),
         Target::Icon => &Vec::new(),
         Target::Root { root, .. } => {
             parts.push(href_name(root));
@@ -614,6 +623,8 @@ pub fn admit(
         Target::Icon => return Ok(Admitted::Static),
         Target::Capability { .. } if secure => return Ok(Admitted::Capability),
         Target::Capability { .. } => return Err(not_found()),
+        // `route` admits the index itself, by what it lists.
+        Target::Index { .. } => return Err(not_found()),
         Target::Root { root, .. } | Target::Path { root, .. } => root,
     };
     if !dist.visible(host, root) {
@@ -668,6 +679,8 @@ fn admit_public(
     let (root, repo) = match target {
         Target::Icon => return Ok(Admitted::Static),
         Target::Capability { .. } => return Err(not_found()),
+        // `route` admits the index itself, by what it lists.
+        Target::Index { .. } => return Err(not_found()),
         Target::Root { root, .. } => (root, format!("publish/{root}")),
         Target::Path { root, top, .. } => {
             match vk_hub_proto::token::publication_repository(root, top) {
@@ -690,6 +703,40 @@ fn admit_public(
         Reader::Nobody => Err(login()),
         _ => Err(not_found()),
     }
+}
+
+/// The roots the index lists: those visible to `host` that a request on `mount` reads with
+/// what it presents. A key root is left out, never challenged, when the request cannot read
+/// it, and the index takes no credential of its own: so it shows no root a request could not
+/// open.
+fn listed_roots(
+    a: &Artifacts,
+    dist: &Dist,
+    host: Option<&str>,
+    mount: &Mount,
+    headers: &hyper::HeaderMap,
+) -> Vec<String> {
+    let key = match mount {
+        Mount::Listener { secure: true } => {
+            keys::presented(headers).and_then(|key| Some((key, dist.keys.as_ref()?.fresh()?)))
+        }
+        _ => None,
+    };
+    a.publish_roots()
+        .filter(|p| dist.visible(host, &p.name))
+        .filter(|p| {
+            let anonymous = p.access == Access::Anonymous;
+            match mount {
+                Mount::Listener { secure: false } => anonymous && p.http,
+                _ if anonymous => true,
+                Mount::Listener { secure: true } => key.as_ref().is_some_and(|(key, set)| {
+                    matches!(set.check(key, &p.name), Checked::Admitted(_))
+                }),
+                Mount::Public { reader, .. } => reader.reads(&format!("publish/{}", p.name)),
+            }
+        })
+        .map(|p| p.name.clone())
+        .collect()
 }
 
 pub(crate) fn not_found() -> Response<Body> {
@@ -831,10 +878,7 @@ async fn route(
     // distribution listener expands aliases.
     let raw = match via {
         Via::Listener => req.uri().path(),
-        Via::Public => match req.uri().path().strip_prefix(PUBLIC) {
-            Some("") | None => "/",
-            Some(rest) => rest,
-        },
+        Via::Public => req.uri().path().strip_prefix(PUBLIC).unwrap_or_default(),
     };
     let aliases = match via {
         Via::Listener => state
@@ -863,18 +907,37 @@ async fn route(
         return Ok((not_found(), None));
     }
     let host = match &target {
-        Target::Root { .. } | Target::Path { .. } => match request_host(&req) {
-            Ok(h) => h,
-            Err(BadHost) => {
-                return Ok((
-                    error_response(StatusCode::BAD_REQUEST, "UNSUPPORTED", "bad Host"),
-                    None,
-                ));
+        Target::Index { .. } | Target::Root { .. } | Target::Path { .. } => {
+            match request_host(&req) {
+                Ok(h) => h,
+                Err(BadHost) => {
+                    return Ok((
+                        error_response(StatusCode::BAD_REQUEST, "UNSUPPORTED", "bad Host"),
+                        None,
+                    ));
+                }
             }
-        },
+        }
         Target::Icon | Target::Capability { .. } => None,
     };
+    let listed = match &target {
+        Target::Index { slash: true } => {
+            listed_roots(&a, dist, host.as_deref(), &mount, req.headers())
+        }
+        _ => Vec::new(),
+    };
     let admitted = match mount {
+        // Listing a key root makes the page the reader's own.
+        _ if matches!(target, Target::Index { .. }) => Ok(
+            if listed.iter().any(|r| {
+                a.publish_root(r)
+                    .is_some_and(|p| p.access != Access::Anonymous)
+            }) {
+                Admitted::Private
+            } else {
+                Admitted::Public
+            },
+        ),
         Mount::Listener { secure } => {
             admit(&a, dist, secure, host.as_deref(), &target, req.headers())
         }
@@ -909,7 +972,14 @@ async fn route(
         Target::Capability { .. } => {
             through_capability(&a, &answer, accept, Listings::Yes, peer).await?
         }
-        Target::Root { slash: false, .. } => redirect(&target, req.uri().query(), alias, via)?,
+        Target::Index { slash: false } | Target::Root { slash: false, .. } => {
+            redirect(&target, req.uri().query(), alias, via)?
+        }
+        Target::Index { slash: true } => {
+            let rep = listing::representation(accept.iter().map(String::as_str), false);
+            let found = Render::of(&target, &limits, alias, via).apply(index(listed, rep))?;
+            respond(found, None, &answer)?
+        }
         Target::Root { root, slash: true } => {
             let rep = listing::representation(accept.iter().map(String::as_str), false);
             let root = root.clone();
@@ -1539,6 +1609,32 @@ fn tops(a: &Arc<Artifacts>, root: &str, rep: listing::Rep, limits: &Limits) -> R
     })
 }
 
+/// `roots` as a listing of directories, by name only: an index reads nothing of the store,
+/// so no one root's size or its record's state makes it slow or refuses it.
+fn index(roots: Vec<String>, rep: listing::Rep) -> Found {
+    let rows = roots
+        .into_iter()
+        .map(|name| listing::Row {
+            name,
+            target: None,
+            shown: listing::Shown::Dir {
+                size: 0,
+                entries: 0,
+                mtime: None,
+            },
+            tree: None,
+            set: None,
+            provenance: None,
+        })
+        .collect();
+    Found::Listing {
+        head: serde_json::Map::new(),
+        rows,
+        partial: false,
+        rep,
+    }
+}
+
 /// What a request with `conditions` gets of the file `entry`, under a URL whose bytes never
 /// change when `immutable`: its body leased, after it took its weight of `slots` for
 /// `peer`, for a GET that sends bytes; the body holds `peer`'s watch, if any.
@@ -1731,7 +1827,7 @@ fn touched(chunks: &[objects::Chunk], start: u64, len: u64) -> usize {
 /// slash; a capability's handle left out.
 fn shown_path(target: &Target) -> String {
     let names: Vec<String> = match target {
-        Target::Icon => Vec::new(),
+        Target::Icon | Target::Index { .. } => Vec::new(),
         Target::Root { root, .. } => vec![root.clone()],
         Target::Path {
             root,
@@ -1756,6 +1852,8 @@ fn shown_path(target: &Target) -> String {
 /// their provenance, and the most bytes a listing renders to.
 struct Render {
     shown: String,
+    /// An index's rows are names only: its JSON carries no sizes.
+    index: bool,
     base: &'static str,
     provenance: bool,
     cap: usize,
@@ -1771,6 +1869,7 @@ impl Render {
         Render {
             shown: format!("{}{shown}", via.base()),
             base: via.base(),
+            index: matches!(target, Target::Index { .. }),
             provenance: matches!(target, Target::Path { .. }),
             cap: limits.listing.rendered,
         }
@@ -1798,8 +1897,12 @@ impl Render {
                         if partial {
                             head.insert("provenance_partial".into(), true.into());
                         }
-                        listing::json_listing(head, &rows, self.provenance, self.cap)
-                            .map(|b| (b, "application/json", false))
+                        let listed = if self.index {
+                            listing::json_names(head, &rows, self.cap)
+                        } else {
+                            listing::json_listing(head, &rows, self.provenance, self.cap)
+                        };
+                        listed.map(|b| (b, "application/json", false))
                     }
                     listing::Rep::Html => {
                         listing::html_listing(&self.shown, self.base, &rows, self.cap)
@@ -2096,7 +2199,9 @@ mod tests {
         let max = format!("/r/t{}", "/a".repeat((MAX_PATH - 4) / 2));
         assert_eq!(max.len(), MAX_PATH);
         for (raw, want) in [
-            ("/".to_string(), Err(S::NOT_FOUND)),
+            ("/".to_string(), Ok(Target::Index { slash: true })),
+            ("//".to_string(), Ok(Target::Index { slash: true })),
+            (String::new(), Ok(Target::Index { slash: false })),
             (
                 "/r".into(),
                 Ok(Target::Root {

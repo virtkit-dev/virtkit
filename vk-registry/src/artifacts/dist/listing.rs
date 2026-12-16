@@ -487,6 +487,26 @@ pub fn json_listing(
     Some(w.out)
 }
 
+/// Encode `head` and the names of `rows`, each a directory, in one JSON object of at most
+/// `cap` bytes.
+pub fn json_names(head: Map<String, Value>, rows: &[Row], cap: usize) -> Option<Vec<u8>> {
+    let mut o = head;
+    o.insert(
+        "entries".into(),
+        Value::Array(
+            rows.iter()
+                .map(|r| json!({ "name": r.name, "kind": "dir" }))
+                .collect(),
+        ),
+    );
+    let mut w = Capped {
+        out: Vec::new(),
+        cap,
+    };
+    serde_json::to_writer(&mut w, &Value::Object(o)).ok()?;
+    Some(w.out)
+}
+
 /// List `rows` under the pre-escaped heading `shown`, omitting dangling links.
 /// The HTML page uses icons from `{base}/icons/` and fits in `cap` bytes.
 pub fn html_listing(shown: &str, base: &str, rows: &[Row], cap: usize) -> Option<Vec<u8>> {

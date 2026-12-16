@@ -129,6 +129,15 @@ curl -u me:"$API_KEY" -fO https://registry.example/public/product/iso/product-1.
 
 Aliases do not apply under `/public/`. Capability URLs stay at `/c/<handle>/`.
 
+`/public/` lists the names of the roots the request can read, as HTML or as JSON
+(`{"entries": [{"name": "<root>", "kind": "dir"}, …]}`): the anonymous roots for anyone,
+a key root only for a credential that reads the whole root, not just one of its top
+directories. It asks for no credential itself, so a browser that is not signed in sees the
+anonymous roots only.
+The distribution listener's `/` lists its roots the same way: over plain HTTP the
+anonymous `http` roots, over HTTPS the key roots only for a distribution key that reads
+them.
+
 ## Aliases
 
 Use an alias to keep a URL like `/java/apache-maven-3.9-bin.tar.gz` or to serve one
