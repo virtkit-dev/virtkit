@@ -41,6 +41,9 @@ tokio = { workspace = true, features = [
     "fs",
 ] }
 
+[dev-dependencies]
+vk-testtmp = { path = "../vk-testtmp" }
+
 [target.'cfg(target_env = "musl")'.dependencies]
 rsalloc.workspace = true
 

@@ -3954,6 +3954,7 @@ dependencies = [
  "tokio",
  "vk-core",
  "vk-fs",
+ "vk-testtmp",
 ]
 
 [[package]]

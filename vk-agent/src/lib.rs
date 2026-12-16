@@ -23,6 +23,7 @@ pub mod handoff;
 pub mod init;
 pub(crate) mod mark;
 pub mod memmark;
+pub mod modprobe;
 pub mod netcfg;
 pub mod oomkills;
 pub mod poweroff;

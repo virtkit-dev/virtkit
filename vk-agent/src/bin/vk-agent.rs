@@ -231,6 +231,15 @@ enum Commands {
 }
 
 fn main() {
+    // Check argv[0] before PID 1 because the helper can be PID 1 in a new namespace
+    // (`unshare -pf modprobe …`). Use args_os so init can receive unknown kernel
+    // arguments without panicking on invalid UTF-8.
+    if std::env::args_os()
+        .next()
+        .is_some_and(|argv0| vk_agent::modprobe::invoked_as_helper(&argv0))
+    {
+        std::process::exit(vk_agent::modprobe::main(std::env::args_os()));
+    }
     // As rdinit or the preinit initramfs's /init, the agent gets unknown dotless bare
     // kernel arguments in argv. Enter init directly so `--kernel-arg reboot` cannot
     // select a subcommand. Read the vsock address from the kernel command line.
