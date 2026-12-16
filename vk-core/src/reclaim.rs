@@ -116,11 +116,18 @@ pub struct Request {
 /// `psi=1` because the guest kernel is built with pressure stall information available but
 /// off, and the loop reclaims only while memory pressure is low.
 pub fn cmdline_knob(policy: Policy, mem_mib: u64) -> String {
-    let Some(floor_mib) = policy.floor_mib(mem_mib) else {
-        return String::new();
-    };
+    match request_value(policy, mem_mib) {
+        Some(value) => format!(" {CMDLINE_KEY}={value} psi=1"),
+        None => String::new(),
+    }
+}
+
+/// What `vk-agent reclaim` takes to trim a guest of `mem_mib` under `policy`: `auto:<mib>` or
+/// `<mib>`, as [`parse_cmdline_value`] reads it; `None` for `off`.
+pub fn request_value(policy: Policy, mem_mib: u64) -> Option<String> {
+    let floor_mib = policy.floor_mib(mem_mib)?;
     let mode = if policy == Policy::Auto { "auto:" } else { "" };
-    format!(" {CMDLINE_KEY}={mode}{floor_mib} psi=1")
+    Some(format!("{mode}{floor_mib}"))
 }
 
 /// Parse [`cmdline_knob`]'s `auto:<mib>` or `<mib>` value; return `None` otherwise.

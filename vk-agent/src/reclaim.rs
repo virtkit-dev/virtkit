@@ -91,26 +91,82 @@ const MAX_GENS: usize = 4;
 /// The flag that keeps the trimmer's debugfs mount out of the guest's view.
 pub const PRIVATE_MOUNTS: &str = "--private-mounts";
 
-/// Init forks `vk-agent reclaim [--private-mounts] <spec>` with the kernel cmdline value.
-/// Errors go to the guest console and boot continues.
+/// Exit if another exclusive trimmer holds the same executable open and locked.
+pub const EXCLUSIVE: &str = "--exclusive";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    private_mounts: bool,
+    exclusive: bool,
+    req: vk_core::reclaim::Request,
+}
+
+/// `[--private-mounts] [--exclusive] [auto:]<floor_mib>`, the flags in any order.
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let (spec, flags) = args.split_last().ok_or_else(|| {
+        format!("usage: vk-agent reclaim [{PRIVATE_MOUNTS}] [{EXCLUSIVE}] [auto:]<floor_mib>")
+    })?;
+    if let Some(unknown) = flags
+        .iter()
+        .find(|f| *f != PRIVATE_MOUNTS && *f != EXCLUSIVE)
+    {
+        return Err(format!("vk-agent reclaim: unknown flag {unknown:?}"));
+    }
+    let req = vk_core::reclaim::parse_cmdline_value(spec)
+        .ok_or_else(|| format!("vk-agent reclaim: {spec:?} is not [auto:]<floor_mib>"))?;
+    Ok(Args {
+        private_mounts: flags.iter().any(|f| f == PRIVATE_MOUNTS),
+        exclusive: flags.iter().any(|f| f == EXCLUSIVE),
+        req,
+    })
+}
+
+/// Take the lock an exclusive trimmer holds for as long as it runs: one on its own
+/// executable, so the trimmers started from one file exclude each other with nothing to
+/// clean up. `None`: another holds it.
+fn exclusive_lock() -> Result<Option<std::fs::File>> {
+    let exe = std::fs::File::open("/proc/self/exe").context("opening /proc/self/exe")?;
+    match exe.try_lock() {
+        Ok(()) => Ok(Some(exe)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).context("locking /proc/self/exe"),
+    }
+}
+
+/// Init forks `vk-agent reclaim [--private-mounts] <spec>` with the kernel cmdline value;
+/// the host starts `vk-agent reclaim --exclusive --private-mounts <spec>` through qemu-ga in
+/// a guest with an init of its own, where a second one exits 0. Errors go to the guest
+/// console and boot continues.
 pub fn main(args: &[String]) -> i32 {
-    let (private, spec) = match args {
-        [flag, spec] if flag == PRIVATE_MOUNTS => (true, spec),
-        [spec] => (false, spec),
-        _ => {
-            eprintln!("usage: vk-agent reclaim [{PRIVATE_MOUNTS}] [auto:]<floor_mib>");
+    let args = match parse_args(args) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
             return 2;
         }
     };
-    let Some(req) = vk_core::reclaim::parse_cmdline_value(spec) else {
-        eprintln!("vk-agent reclaim: {spec:?} is not [auto:]<floor_mib>");
-        return 2;
+    let _lock = if args.exclusive {
+        match exclusive_lock() {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                eprintln!("vk-agent reclaim: already running");
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("vk-agent reclaim: {e:#}");
+                return 1;
+            }
+        }
+    } else {
+        None
     };
-    if private && let Err(e) = private_mount_ns() {
+    if args.private_mounts
+        && let Err(e) = private_mount_ns()
+    {
         eprintln!("vk-agent reclaim: {e:#}");
         return 1;
     }
-    match run(req) {
+    match run(args.req) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("vk-agent reclaim: {e:#}");
@@ -877,6 +933,42 @@ mod tests {
                                     \x20node     0\n\
                                     \x20        12     183042        512     262144 \n\
                                     \x20        13         10       4096        128 \n";
+
+    #[test]
+    fn arguments_are_flags_then_the_request() {
+        let args =
+            |words: &[&str]| parse_args(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        let req = vk_core::reclaim::Request {
+            by_age: true,
+            floor_mib: 256,
+        };
+        let plain = args(&["auto:256"]).unwrap();
+        assert_eq!(
+            (plain.private_mounts, plain.exclusive, plain.req),
+            (false, false, req)
+        );
+        let both = args(&[EXCLUSIVE, PRIVATE_MOUNTS, "auto:256"]).unwrap();
+        assert!(both.private_mounts && both.exclusive);
+        assert!(args(&[PRIVATE_MOUNTS, "64"]).unwrap().private_mounts);
+        for bad in [
+            &[][..],
+            &["--other", "64"],
+            &["auto:256", EXCLUSIVE],
+            &["big"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn an_exclusive_lock_is_held_once() {
+        let held = exclusive_lock().unwrap();
+        assert!(held.is_some());
+        assert!(exclusive_lock().unwrap().is_none());
+        assert_eq!(main(&[EXCLUSIVE.into(), "64".into()]), 0);
+        drop(held);
+        assert!(exclusive_lock().unwrap().is_some());
+    }
 
     #[test]
     fn meminfo_counts_droppable_file_cache() {
