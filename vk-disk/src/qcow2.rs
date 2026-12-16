@@ -420,6 +420,80 @@ pub fn flatten_to_raw(src: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Write into the raw image `raw` what the overlay `overlay` holds itself, at the same offsets,
+/// then sync it: its data clusters are written and its zero clusters, like any all-zero block
+/// of its data, become holes. `raw` then reads as the overlay did, when it held what the
+/// overlay's backing held (the backing itself, or a copy of it): the native `qemu-img commit`.
+pub fn commit_to_raw(overlay: &Path, raw: &File) -> Result<()> {
+    const BLOCK: usize = 64 << 10;
+    let mut q = Qcow2::open(overlay)?;
+    let size = q.virtual_size();
+    let len = raw.metadata().context("stat the raw image")?.len();
+    if len != size {
+        bail!(
+            "{} is a disk of {size} bytes, its raw base {len}",
+            overlay.display()
+        );
+    }
+    let (data, zero) = q.own_extents()?;
+    for (off, len) in zero {
+        punch_hole(raw, off, len)?;
+    }
+    let mut buf = vec![0u8; 1 << 20];
+    for (off, len) in data {
+        let mut pos = off;
+        let end = off + len;
+        while pos < end {
+            let n = ((end - pos) as usize).min(buf.len());
+            q.read_at(pos, &mut buf[..n])?;
+            for (i, block) in buf[..n].chunks(BLOCK).enumerate() {
+                let at = pos + (i * BLOCK) as u64;
+                if block.iter().all(|&b| b == 0) {
+                    punch_hole(raw, at, block.len() as u64)?;
+                } else {
+                    raw.write_all_at(block, at)
+                        .context("writing into the raw image")?;
+                }
+            }
+            pos += n as u64;
+        }
+    }
+    raw.sync_all().context("syncing the raw image")
+}
+
+/// Make `[off, off + len)` of `f` read as zeros, as a hole where the filesystem can punch one.
+fn punch_hole(f: &File, off: u64, len: u64) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let (Ok(o), Ok(l)) = (libc::off_t::try_from(off), libc::off_t::try_from(len)) else {
+        bail!("a range of {len} bytes at {off} is out of range");
+    };
+    // SAFETY: fallocate takes the descriptor and integers only.
+    let rc = unsafe {
+        libc::fallocate(
+            f.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            o,
+            l,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() != Some(libc::EOPNOTSUPP) {
+        return Err(e).context("punching a hole in the raw image");
+    }
+    let zeros = vec![0u8; 1 << 20];
+    let mut pos = off;
+    while pos < off + len {
+        let n = ((off + len - pos) as usize).min(zeros.len());
+        f.write_all_at(&zeros[..n], pos)
+            .context("zeroing the raw image")?;
+        pos += n as u64;
+    }
+    Ok(())
+}
+
 /// A qcow2 layer's header, geometry and L1 table, read without its backing chain.
 struct Layer {
     header: [u8; 104],
@@ -2102,6 +2176,73 @@ mod tests {
             std::fs::read(&flat).unwrap(),
             std::fs::read(&want).unwrap(),
             "a flattened trimmed overlay must match qemu-img convert"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A commit into a copy of the raw base reads as the overlay: written clusters carry the
+    // overlay's bytes, zeroed ones and all-zero data become holes, the rest stays the base's.
+    #[test]
+    fn a_commit_into_the_raw_base_reads_as_the_overlay() {
+        if !have("qemu-img") || !have("qemu-io") {
+            eprintln!("skipping: qemu-img/qemu-io not available");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vk-qcow2-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("base.raw");
+        let mut bytes = vec![0xAAu8; 3 * 65536];
+        bytes.resize(6 * 65536, 0);
+        std::fs::write(&base, &bytes).unwrap();
+        let overlay = dir.join("ovl.qcow2");
+        create_overlay(&overlay, &base).unwrap();
+        assert!(
+            Command::new("qemu-io")
+                .args([
+                    "-c",
+                    "write -P 0xBB 65536 65536",
+                    "-c",
+                    "write -z 131072 65536",
+                    "-c",
+                    "write -P 0 196608 65536",
+                    "-c",
+                    "write -P 0xCC 327680 4096",
+                ])
+                .arg(&overlay)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let want = dir.join("want.raw");
+        assert!(
+            Command::new("qemu-img")
+                .args(["convert", "-O", "raw"])
+                .arg(&overlay)
+                .arg(&want)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let copy = dir.join("copy.raw");
+        std::fs::copy(&base, &copy).unwrap();
+        let raw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&copy)
+            .unwrap();
+        commit_to_raw(&overlay, &raw).unwrap();
+        assert_eq!(
+            std::fs::read(&copy).unwrap(),
+            std::fs::read(&want).unwrap(),
+            "the committed base must read as the overlay"
+        );
+        let data = raw_data_extents(&raw).unwrap();
+        assert!(
+            data.iter().all(|&(o, l)| o + l <= 131072 || o >= 262144),
+            "the zeroed cluster and the all-zero one are holes: {data:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
