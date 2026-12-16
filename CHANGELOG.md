@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.135.0] - 2026-12-16
+
 ### Added
 
 - **`vk run --usb DEVICE` passes a host USB device to the guest.** The guest drives a
@@ -6878,7 +6880,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.134.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.135.0...HEAD
+[0.135.0]: https://github.com/virtkit-dev/virtkit/compare/v0.134.0...v0.135.0
 [0.134.0]: https://github.com/virtkit-dev/virtkit/compare/v0.133.3...v0.134.0
 [0.133.3]: https://github.com/virtkit-dev/virtkit/compare/v0.133.2...v0.133.3
 [0.133.2]: https://github.com/virtkit-dev/virtkit/compare/v0.133.1...v0.133.2
