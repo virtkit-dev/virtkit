@@ -6,11 +6,11 @@ name: CI
 # matches branches, not tags), and release.yml's own pushes of `main` and the tag
 # are made with the workflow token, which triggers no workflow at all.
 #
-# Quality, build and next-build run in parallel. Build embeds the kernel and UEFI
+# Quality, build, next-build and testkit run in parallel. Build embeds the kernel and UEFI
 # firmware from the same commit, each built in its own job alongside the binaries.
 # Its binaries are available as a workflow artifact for one day.
 #
-# fleet-e2e waits for all three jobs, then runs tests/fleet-*.sh with a hub and nodes
+# fleet-e2e waits for these jobs, then runs tests/fleet-*.sh with a hub and nodes
 # in KVM guests. The update tests install binaries built as the next minor version.
 
 on:
@@ -40,9 +40,14 @@ jobs:
       artifact-prefix: ci
       retention-days: 1
 
+  testkit:
+    uses: ./.github/workflows/testkit.yml
+    with:
+      artifact-prefix: ci
+
   # The scripts also run before every release, with the rest of tests/ (release.yml).
   fleet-e2e:
-    needs: [quality, build, next-build]
+    needs: [quality, build, next-build, testkit]
     runs-on: ubuntu-26.04
     # Several scripts hitting their 900 s limits can exhaust the job timeout before
     # cleanup. The mixed-version test skips without protocol-v1 vk and vk-hub.
@@ -55,6 +60,12 @@ jobs:
         with:
           name: ci-binaries-${{ github.sha }}
           path: dist
+
+      - name: Download vk-testkit
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-testkit-${{ github.sha }}
+          path: testkit
 
       - name: Download and assemble the next binaries
         uses: ./.github/actions/next-binaries
@@ -73,6 +84,8 @@ jobs:
           E2E_REQUIRE_KVM: 1
         run: |
           chmod +x dist/vk dist/vk-agent dist/vk-registry dist/vk-hub dist/vk-gitlab dist/vk-runnerctl
+          chmod +x testkit/vk-testkit
+          export VK_TESTKIT=$PWD/testkit/vk-testkit
           df -h /
           free -m
           failed=0

@@ -136,34 +136,11 @@ jobs:
     with:
       artifact-prefix: release
 
-  # Some tests copy this static helper into guests. Only the end-to-end suites use
-  # this artifact. The published release excludes it.
   testkit:
     needs: [prepare]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build the toolchain image
-        uses: ./.github/actions/build-image
-
-      - name: Build vk-testkit
-        run: |
-          docker run --rm --init \
-            --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            -e CARGO_HOME=/work/target/.cargo-home \
-            -e CARGO_TARGET_DIR=/work/target \
-            -v "$PWD":/work -w /work \
-            virtkit-build \
-            cargo build -p vk-testkit --locked
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-testkit-${{ github.sha }}
-          path: target/x86_64-unknown-linux-musl/debug/vk-testkit
-          if-no-files-found: error
-          retention-days: 1
+    uses: ./.github/workflows/testkit.yml
+    with:
+      artifact-prefix: release
 
   # Gate: the end-to-end suite, on the very binaries publish uploads. The artifact build
   # uploaded is downloaded rather than rebuilt, and the script checks them against their
