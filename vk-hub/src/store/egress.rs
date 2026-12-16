@@ -755,17 +755,41 @@ impl Db {
         Ok(out)
     }
 
+    pub fn egress_snapshot(&self) -> Result<EgressSnapshot> {
+        Ok(EgressSnapshot(self.db.begin_read()?))
+    }
+}
+
+/// Read the rows and all their counts at the same revision, even if a job reports or an
+/// operator acknowledges a row between the scan and the count lookups.
+pub struct EgressSnapshot(redb::ReadTransaction);
+
+impl EgressSnapshot {
+    /// The mutes in force at `now`, by subject ([`Subject::param`]).
+    pub fn mutes(&self, now: u64) -> Result<HashMap<String, Mute>> {
+        let table = self.0.open_table(EGRESS_MUTES)?;
+        let mut out = HashMap::new();
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            let mute: Mute = decode(v.value())?;
+            if mute.live(now) {
+                out.insert(k.value().to_string(), mute);
+            }
+        }
+        Ok(out)
+    }
+
     /// Visit the rows of `ranges`, merged the latest first and those of one time by ID, decoding
     /// at most `budget` of them (taken from it), until `visit` breaks: whether rows were left
     /// unread for the budget.
-    pub fn egress_scan(
+    pub fn scan(
         &self,
         ranges: &[RowRange],
         budget: &mut usize,
         mut visit: impl FnMut(&str, BlockedRow) -> ControlFlow<()>,
     ) -> Result<bool> {
         type Cursor<'c> = Box<dyn Iterator<Item = Result<(u64, String)>> + 'c>;
-        let txn = self.db.begin_read()?;
+        let txn = &self.0;
         let rows = txn.open_table(EGRESS_ROWS)?;
         let order = txn.open_table(EGRESS_ORDER)?;
         let by_subject = txn.open_table(EGRESS_SUBJECT_ORDER)?;
@@ -830,8 +854,8 @@ impl Db {
     }
 
     /// How many rows there are of each view and state: every subject's, or `subject`'s.
-    pub fn egress_counts(&self, subject: Option<&str>) -> Result<HashMap<(View, Stored), u64>> {
-        let txn = self.db.begin_read()?;
+    pub fn counts(&self, subject: Option<&str>) -> Result<HashMap<(View, Stored), u64>> {
+        let txn = &self.0;
         let mut out = HashMap::new();
         let counts = txn.open_table(EGRESS_COUNTS)?;
         let totals = txn.open_table(EGRESS_TOTALS)?;
@@ -847,7 +871,9 @@ impl Db {
         }
         Ok(out)
     }
+}
 
+impl Db {
     /// Every subject with rows, by [`Subject::param`], in its words.
     pub fn egress_subjects(&self) -> Result<Vec<(String, String)>> {
         let txn = self.db.begin_read()?;
@@ -897,26 +923,15 @@ impl Db {
         Ok(out)
     }
 
-    /// The mutes in force at `now`, by subject ([`Subject::param`]).
     pub fn egress_mutes(&self, now: u64) -> Result<HashMap<String, Mute>> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(EGRESS_MUTES)?;
-        let mut out = HashMap::new();
-        for entry in table.iter()? {
-            let (k, v) = entry?;
-            let mute: Mute = decode(v.value())?;
-            if mute.live(now) {
-                out.insert(k.value().to_string(), mute);
-            }
-        }
-        Ok(out)
+        self.egress_snapshot()?.mutes(now)
     }
 
     /// How many rows are New and not muted at `now`: the Egress link's count.
     pub fn egress_new(&self, now: u64) -> Result<u64> {
-        let muted = self.egress_mutes(now)?;
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(EGRESS_NEW)?;
+        let snapshot = self.egress_snapshot()?;
+        let muted = snapshot.mutes(now)?;
+        let table = snapshot.0.open_table(EGRESS_NEW)?;
         let mut n = 0u64;
         for entry in table.iter()? {
             let (subject, count) = entry?;
@@ -1294,11 +1309,12 @@ mod tests {
             .map(|(s, _)| s)
             .collect();
         assert_eq!(listed, subjects);
+        let snapshot = db.egress_snapshot().unwrap();
         let scan = |range: RowRange| {
             let mut got = Vec::new();
             let mut budget = usize::MAX;
-            let cut = db
-                .egress_scan(&[range], &mut budget, |id, _| {
+            let cut = snapshot
+                .scan(&[range], &mut budget, |id, _| {
                     got.push(id.to_string());
                     ControlFlow::Continue(())
                 })
@@ -1306,7 +1322,7 @@ mod tests {
             assert!(!cut);
             got
         };
-        let totals = db.egress_counts(None).unwrap();
+        let totals = snapshot.counts(None).unwrap();
         for view in View::ALL {
             for stored in Stored::ALL {
                 let of = |subject: Option<&str>| {
@@ -1337,10 +1353,39 @@ mod tests {
                         subject: Some(subject),
                     };
                     assert_eq!(scan(range), one);
-                    let counts = db.egress_counts(Some(subject)).unwrap();
+                    let counts = snapshot.counts(Some(subject)).unwrap();
                     assert_eq!(counts[&(view, stored)], one.len() as u64);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_triage_during_a_scan_changes_only_the_next_snapshot() {
+        let db = Db::open_memory().unwrap();
+        ended(&db, 1, denied(1));
+        let (id, row) = only_row(&db);
+        let subject = row.subject.param();
+        let range = RowRange {
+            view: View::Blocked,
+            stored: Stored::New,
+            subject: Some(&subject),
+        };
+        let snapshot = db.egress_snapshot().unwrap();
+        let mut budget = 1;
+        snapshot
+            .scan(&[range], &mut budget, |found, _| {
+                assert_eq!(found, id);
+                db.egress_triage(found, true, "ops", 20).unwrap().unwrap();
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(budget, 0);
+        let next = db.egress_snapshot().unwrap();
+        for filter in [None, Some(subject.as_str())] {
+            let key = (View::Blocked, Stored::New);
+            assert_eq!(snapshot.counts(filter).unwrap()[&key], 1);
+            assert_eq!(next.counts(filter).unwrap()[&key], 0);
         }
     }
 
@@ -1376,18 +1421,20 @@ mod tests {
         });
         let mut all = Vec::new();
         let mut budget = usize::MAX;
-        db.egress_scan(&ranges, &mut budget, |id, r| {
-            all.push((r.latest_at, id.to_string()));
-            ControlFlow::Continue(())
-        })
-        .unwrap();
+        let snapshot = db.egress_snapshot().unwrap();
+        snapshot
+            .scan(&ranges, &mut budget, |id, r| {
+                all.push((r.latest_at, id.to_string()));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
         assert!(all.windows(2).all(|w| w[0].0 >= w[1].0), "{all:?}");
         assert_eq!(all.len(), db.egress_rows().unwrap().len());
         // Within a budget: no more rows read, and the scan says it was cut.
         let mut budget = 3;
         let mut read = Vec::new();
-        let cut = db
-            .egress_scan(&ranges, &mut budget, |id, r| {
+        let cut = snapshot
+            .scan(&ranges, &mut budget, |id, r| {
                 read.push((r.latest_at, id.to_string()));
                 ControlFlow::Continue(())
             })

@@ -51,7 +51,8 @@ All notable changes to virtkit will be documented in this file.
 - **vk no longer prints "still waiting for Windows" for non-Windows UEFI guests on DHCP
   taps.** The message could repeat for minutes. vk resets the tap address only if the
   guest agent reports Windows.
-
+- **The hub's Egress page keeps each view's count in sync with its rows** when a job
+  reports or an operator acknowledges a row during a refresh.
 
 ## [0.134.0] - 2026-12-16
 

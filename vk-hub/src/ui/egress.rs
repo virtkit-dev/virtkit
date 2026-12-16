@@ -412,20 +412,19 @@ fn unreported(hub: &Hub) -> Result<Vec<(String, String)>> {
 }
 
 /// What the page shows for `filter`, reading at most [`ROW_BUDGET`] rows: those of the view
-/// and state it asks for, from the indexes, the latest first ([`Db::egress_scan`]); a job's by
+/// and state it asks for, from the indexes, the latest first; a job's by
 /// their IDs. A view's count is read from the counts kept when nothing but the state and the
 /// project narrows it, else counted within the budget.
-///
-/// [`Db::egress_scan`]: crate::store::Db::egress_scan
 fn listing(hub: &Hub, filter: &Filter) -> Result<Listing> {
     let now = crate::now_secs();
-    let mutes = hub.db.egress_mutes(now)?;
+    let snapshot = hub.db.egress_snapshot()?;
+    let mutes = snapshot.mutes(now)?;
     let rules = hub.db.egress_rules()?.1;
     let job = match &filter.job {
         Some(id) => hub.db.job(id)?,
         None => None,
     };
-    let totals = hub.db.egress_counts(None)?;
+    let totals = snapshot.counts(None)?;
     let any = totals.values().any(|n| *n > 0);
     let admits = |id: &str, row: &BlockedRow| {
         let muted = mutes.contains_key(&row.subject.param());
@@ -494,7 +493,7 @@ fn listing(hub: &Hub, filter: &Filter) -> Result<Listing> {
         };
         let mut budget = ROW_BUDGET;
         let mut shown = Vec::new();
-        l.cut = hub.db.egress_scan(&ranges(view), &mut budget, |id, row| {
+        l.cut = snapshot.scan(&ranges(view), &mut budget, |id, row| {
             if !admits(id, &row) {
                 return ControlFlow::Continue(());
             }
@@ -517,13 +516,13 @@ fn listing(hub: &Hub, filter: &Filter) -> Result<Listing> {
             for s in &subjects {
                 added.push(match s {
                     None => totals.clone(),
-                    Some(s) => hub.db.egress_counts(Some(s))?,
+                    Some(s) => snapshot.counts(Some(s))?,
                 });
             }
             // A state but Muted's and All's leaves the muted out.
             if subject.is_none() && !matches!(filter.state, State::Muted | State::All) {
                 for m in mutes.keys() {
-                    taken.push(hub.db.egress_counts(Some(m))?);
+                    taken.push(snapshot.counts(Some(m))?);
                 }
             }
         }
@@ -547,7 +546,7 @@ fn listing(hub: &Hub, filter: &Filter) -> Result<Listing> {
                 Count { n, partial: l.cut }
             } else {
                 let mut n = 0u64;
-                let partial = hub.db.egress_scan(&ranges(v), &mut budget, |id, row| {
+                let partial = snapshot.scan(&ranges(v), &mut budget, |id, row| {
                     if admits(id, &row) {
                         n = n.saturating_add(1);
                     }
