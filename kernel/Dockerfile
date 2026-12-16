@@ -109,7 +109,7 @@ RUN export ARCH=x86_64 \
                   CONFIG_SCSI CONFIG_IP_VS CONFIG_IP_SET \
                   CONFIG_NETFILTER_XT_MATCH_RECENT CONFIG_CPU_FREQ \
                   CONFIG_NUMA CONFIG_VIRTIO_MEM CONFIG_XFRM \
-                  CONFIG_VXLAN; do \
+                  CONFIG_VXLAN CONFIG_LIBNVDIMM; do \
            grep -q "^${opt}=y" .config && { echo "removed option ${opt} resurrected by olddefconfig"; exit 1; } || true; \
        done \
     && make ARCH=x86_64 -j"$(nproc)" vmlinux \
