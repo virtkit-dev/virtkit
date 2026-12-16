@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **vk no longer prints "still waiting for Windows" for non-Windows UEFI guests on DHCP
+  taps.** The message could repeat for minutes. vk resets the tap address only if the
+  guest agent reports Windows.
+
 ## [0.134.0] - 2026-12-16
 
 ### Changed

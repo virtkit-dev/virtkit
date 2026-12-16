@@ -1128,7 +1128,8 @@ fn set_tap_address_when_up(work: PathBuf, tap: TapNet, vmm: u32) {
         .name("vk-tap-address".into())
         .spawn(
             move || match set_tap_address(&work, &tap, &mut || crate::spawn::pid_alive(vmm)) {
-                Ok(()) => crate::quiet::note!("virtkit: the guest's tap address is set"),
+                Ok(true) => crate::quiet::note!("virtkit: the guest's tap address is set"),
+                Ok(false) => {}
                 Err(e) => eprintln!("virtkit: warning: the guest's tap address is not set: {e:#}"),
             },
         );
@@ -1136,16 +1137,52 @@ fn set_tap_address_when_up(work: PathBuf, tap: TapNet, vmm: u32) {
 
 /// Configure the tap address of the guest in run directory `work` once Windows has started
 /// ([`wait_started`]); until then a static address is not on the tap. `running` says whether
-/// the guest is still up.
-fn set_tap_address(work: &Path, tap: &TapNet, running: &mut dyn FnMut() -> bool) -> Result<()> {
+/// the guest is still up. On a DHCP tap, only Windows needs a reset to clear a previous
+/// static address. Return `Ok(false)` if the agent doesn't identify the guest as Windows.
+fn set_tap_address(work: &Path, tap: &TapNet, running: &mut dyn FnMut() -> bool) -> Result<bool> {
+    let socket = work.join(GUEST_AGENT_SOCKET);
+    // Allow the full Windows startup timeout. The agent can answer before setup finishes.
+    if tap.addr.is_none() && !guest_is_windows(&socket, crate::winsvc::START_TIMEOUT, running) {
+        return Ok(false);
+    }
     let mut ga = wait_started(
-        &work.join(GUEST_AGENT_SOCKET),
+        &socket,
         &work.join(crate::run::CONSOLE_LOG),
         crate::winsvc::START_TIMEOUT,
         "the guest",
         running,
     )?;
-    crate::wintap::configure(&mut ga, tap, &[])
+    crate::wintap::configure(&mut ga, tap, &[])?;
+    Ok(true)
+}
+
+/// Quietly ask the agent at `socket` whether the guest runs Windows. Retry connection
+/// failures while the guest is running and time remains. This assumes Windows agents
+/// support `guest-get-osinfo`. An agent error ends the probe and returns false.
+fn guest_is_windows(socket: &Path, timeout: Duration, running: &mut dyn FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while running() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let slice = |left: Duration| left.min(Duration::from_secs(10));
+        let answer = crate::qga::Client::connect(socket, slice(left)).and_then(|mut ga| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            ga.call("guest-get-osinfo", None, slice(left))
+        });
+        match answer {
+            Ok(info) => return osinfo_is_windows(&info),
+            Err(e) if e.downcast_ref::<crate::qga::AgentError>().is_some() => return false,
+            Err(_) => std::thread::sleep(Duration::from_secs(2)),
+        }
+    }
+    false
+}
+
+/// Windows reports `"id": "mswindows"` in its `guest-get-osinfo` reply.
+fn osinfo_is_windows(info: &serde_json::Value) -> bool {
+    info.get("id").and_then(|v| v.as_str()) == Some("mswindows")
 }
 
 /// Set the clock of the guest behind `ga` to the host's.
@@ -1205,6 +1242,66 @@ async fn hold(ch: &mut Child, console: &Path, args: &crate::run::RunArgs) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osinfo_names_windows() {
+        let windows = serde_json::json!({"id": "mswindows", "name": "Microsoft Windows"});
+        let linux = serde_json::json!({"id": "haos", "name": "Home Assistant OS"});
+        assert!(osinfo_is_windows(&windows));
+        assert!(!osinfo_is_windows(&linux));
+        assert!(!osinfo_is_windows(&serde_json::json!({})));
+    }
+
+    /// Probe a mock agent that drops the first `drops` OS queries to simulate startup,
+    /// then replies with `osinfo` or rejects the command if `osinfo` is `None`.
+    fn agent_says_windows(name: &str, drops: usize, osinfo: Option<serde_json::Value>) -> bool {
+        use crate::qga::testutil::{HANG_UP, agent_socket, synced};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let work = Scratch::new(name);
+        let socket = work.path().join(GUEST_AGENT_SOCKET);
+        let asked = AtomicUsize::new(0);
+        agent_socket(&socket, move |request| match request["execute"].as_str() {
+            Some("guest-sync-delimited") => synced(request),
+            _ if asked.fetch_add(1, Ordering::SeqCst) < drops => HANG_UP.to_vec(),
+            _ => match &osinfo {
+                Some(info) => format!("{}\n", serde_json::json!({ "return": info })),
+                None => {
+                    "{\"error\": {\"class\": \"CommandNotFound\", \"desc\": \"no\"}}\n".to_string()
+                }
+            }
+            .into_bytes(),
+        });
+        let started = Instant::now();
+        let windows = guest_is_windows(&socket, Duration::from_secs(30), &mut || true);
+        assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+        windows
+    }
+
+    #[test]
+    fn the_guest_agent_says_whether_it_is_windows() {
+        let windows = serde_json::json!({"id": "mswindows"});
+        assert!(agent_says_windows(
+            "osinfo-windows",
+            0,
+            Some(windows.clone())
+        ));
+        // Retry a lost connection.
+        assert!(agent_says_windows("osinfo-retried", 1, Some(windows)));
+        let linux = serde_json::json!({"id": "haos"});
+        assert!(!agent_says_windows("osinfo-linux", 0, Some(linux)));
+        // Stop immediately if the agent rejects the query.
+        assert!(!agent_says_windows("osinfo-refused", 0, None));
+        // Without an agent, return false as soon as the guest exits.
+        let work = Scratch::new("osinfo-none");
+        let started = Instant::now();
+        let socket = work.path().join(GUEST_AGENT_SOCKET);
+        assert!(!guest_is_windows(
+            &socket,
+            Duration::from_secs(30),
+            &mut || false
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     /// A fresh scratch directory for one test, removed when dropped.
     struct Scratch(PathBuf);
@@ -1347,9 +1444,16 @@ mod tests {
     #[test]
     fn the_tap_address_is_not_waited_for_once_the_guest_is_gone() {
         let work = Scratch::new("tap-gone");
-        let tap = TapNet::new("vktap0", Some("52:54:00:00:00:01"), None, None, &[]).unwrap();
-        let err = set_tap_address(work.path(), &tap, &mut || false).unwrap_err();
+        let mac = Some("52:54:00:00:00:01");
+        // For a static address, report an error if the guest exits before Windows starts.
+        let router = Ipv4Addr::new(192, 168, 77, 1);
+        let ip = Some("192.168.77.10/24");
+        let fixed = TapNet::new("vktap0", mac, ip, Some(router), &[router]).unwrap();
+        let err = set_tap_address(work.path(), &fixed, &mut || false).unwrap_err();
         assert!(err.to_string().contains("powered off"), "{err:#}");
+        // On DHCP, skip configuration unless the agent reports Windows.
+        let dhcp = TapNet::new("vktap0", mac, None, None, &[]).unwrap();
+        assert!(!set_tap_address(work.path(), &dhcp, &mut || false).unwrap());
     }
 
     #[test]
