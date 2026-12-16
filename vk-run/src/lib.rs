@@ -67,4 +67,6 @@ use vk_switch::{egress_report, switch};
 use vk_testchild as testchild;
 #[cfg(test)]
 use vk_testtmp as testtmp;
-use vk_vmm::{bootdisk, fullvm, guestexec, libkrun_sys, net, oomkills, shutdown, vmm, wintap};
+use vk_vmm::{
+    bootdisk, fullvm, guestexec, kmods, libkrun_sys, net, oomkills, shutdown, usb, vmm, wintap,
+};

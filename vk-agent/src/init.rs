@@ -1256,7 +1256,7 @@ const MODPROBE_SYSCTL: &str = "/proc/sys/kernel/modprobe";
 /// With `VIRTKIT_MODULES=<device>` on `cmdline`, [`pin_modules`] pins LoadPin
 /// to the disk. Then [`publish_modprobe`] installs the agent as the on-demand
 /// loader and [`make_module_nodes`] creates nodes that trigger module requests.
-/// Both steps warn on failure. The agent then loads the boot modules (KVM)
+/// Both steps warn on failure. The agent then loads the boot modules (USB drivers and KVM)
 /// selected by [`crate::modprobe::sets_of`]. Without the disk, [`lock_modules`]
 /// disables loading.
 ///

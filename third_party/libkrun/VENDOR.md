@@ -1173,7 +1173,7 @@ one fails. Only ioctls of Linux 4.4 are used; speed and active configuration com
 sysfs. A disconnect (`POLLERR`/`POLLHUP`, or `ENODEV` reaping) fails the transfers in flight
 and unplugs the port; there is no hot-plug. VMs with a controller cannot save or restore snapshots.
 Linux x86_64 only, like the PCI bus. Covered by the `usb::xhci`, `usb::xhci_pci` and
-`usb::usbfs` tests.
+`usb::usbfs` tests and by virtkit’s `tests/usb-passthrough-e2e.sh`.
 
 ### Page-aligned initrd
 

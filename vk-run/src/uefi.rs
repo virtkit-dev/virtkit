@@ -94,6 +94,10 @@ pub struct Manifest {
     /// which libkrun writes there.
     #[serde(default)]
     pub tpm: bool,
+    /// Host USB devices the machine takes over, each as `vk run --usb` takes it; a run's
+    /// own `--usb` adds to them.
+    #[serde(default)]
+    pub usb: Vec<String>,
     /// Set for a snapshot (`vk snapshot`): the bundle also holds the VM's state and memory,
     /// which a run starts from instead of booting.
     #[serde(default)]
@@ -650,11 +654,23 @@ pub fn guest_spec(
         uefi_vars,
         // A TPM only for a machine that asks for one ([`tpm_state`]).
         tpm_state: None,
+        usb: Vec::new(),
         serial_input: Some(work.join(CONSOLE_SOCKET)),
         control: Some(work.join(CONTROL_SOCKET)),
         restore_from: restore.map(Path::to_path_buf),
         boot_disk: None,
     })
+}
+
+/// The host USB devices of a machine made from `manifest` and given `more` besides (`--usb`,
+/// `x-virtkit.usb`), by sysfs name. A snapshot is restored without any: the guest it holds
+/// has no way to notice a controller it did not boot with.
+pub fn usb_devices(manifest: &Manifest, more: &[String]) -> Result<Vec<String>> {
+    let selectors: Vec<String> = manifest.usb.iter().chain(more).cloned().collect();
+    if manifest.snapshot.is_some() && !selectors.is_empty() {
+        bail!("a snapshot is restored without USB devices: drop --usb");
+    }
+    crate::run::usb_devices(&selectors)
 }
 
 /// The first NIC of a guest on `tap`: none without one. Its switch ports follow it.
@@ -946,6 +962,7 @@ pub async fn run(
         guest_ip,
         args.tap.as_ref(),
     )?;
+    let usb = usb_devices(&bundle.manifest, &args.usb)?;
     record_tap(work, args.tap.as_ref())?;
     // A snapshot's memory goes with its disks, variable store and TPM state as they were:
     // never with a previous run's.
@@ -1003,6 +1020,7 @@ pub async fn run(
     spec.net = tap_net(args.tap.as_ref());
     spec.numa = args.numa.clone();
     spec.tpm_state = tpm_state(work, &bundle.manifest);
+    spec.usb = usb;
     let vmm = crate::vmm::selected();
     let mut ch = match crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal) {
         Ok(ch) => ch,
@@ -1559,6 +1577,23 @@ mod tests {
         assert_eq!(std::fs::read(work.join(UEFI_VARS)).unwrap(), store(b'b'));
         // Nor with the run's TPM: a new one, or the snapshot's, which libkrun writes there.
         assert!(!work.join(TPM_STATE).exists());
+    }
+
+    #[test]
+    fn a_machine_takes_its_manifest_usb_devices_but_a_snapshot_none() {
+        let plain = manifest(r#"{"firmware": "uefi", "disks": ["d"]}"#).unwrap();
+        assert!(usb_devices(&plain, &[]).unwrap().is_empty());
+        // Validate selectors from the manifest before boot.
+        let dongle =
+            manifest(r#"{"firmware": "uefi", "disks": ["d"], "usb": ["invalid-selector"]}"#);
+        let err = usb_devices(&dongle.unwrap(), &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("--usb invalid-selector: expected VID:PID"));
+        let snapshot =
+            manifest(r#"{"firmware": "uefi", "disks": ["d"], "snapshot": {"addr": null}}"#)
+                .unwrap();
+        assert!(usb_devices(&snapshot, &[]).unwrap().is_empty());
+        let err = usb_devices(&snapshot, &["1-2".to_string()]).unwrap_err();
+        assert!(format!("{err:#}").contains("restored without USB devices"));
     }
 
     #[test]

@@ -29,8 +29,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use krun::{
     AttachDevice, BalloonDevice, BlockDevice, ConsoleDevice, DiskFormat, FsCachePolicy, FsDevice,
     KRUN_EXIT_GUEST_RESET, KernelFormat, LogLevel, LogOptions, LogStyle, MmioDeviceManager,
-    NetDevice, NetFlags, Payload, PciDeviceManager, RngDevice, SyncMode, TsiFlags, VmmBuilder,
-    VmmError, VmmHandle, VsockDevice, port_io,
+    NetDevice, NetFlags, Payload, PciDeviceManager, RngDevice, SyncMode, TsiFlags, UsbController,
+    VmmBuilder, VmmError, VmmHandle, VsockDevice, port_io,
 };
 use vk_core::unixpath::SocketPath;
 
@@ -321,6 +321,19 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
     // virtio-balloon with free-page reporting; libkrun 2.0 attaches nothing implicitly.
     if spec.balloon {
         devices.add(BalloonDevice::new().map_err(krun("balloon"))?);
+    }
+
+    // Host USB devices, on an xHCI controller: the last function, so that the others sit
+    // where they do without it.
+    if !spec.usb.is_empty() {
+        crate::kmods::check_usb_drivers(spec)?;
+        let mut usb = UsbController::new();
+        for name in &spec.usb {
+            let node = crate::usb::node(name)?;
+            usb.add_host_device(&node)
+                .with_context(|| format!("USB device {name} ({})", node.display()))?;
+        }
+        devices.add(usb);
     }
 
     // Our own kernel and cmdline; PID 1 is chosen by `init=`. An image kernel

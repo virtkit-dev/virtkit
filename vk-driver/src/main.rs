@@ -2096,6 +2096,18 @@ enum Cmd {
         /// Default off.
         #[arg(long, help_heading = "Guest")]
         nested: bool,
+        /// pass a host USB device to the guest: VID:PID, a port path BUS-PORT, or BUS/ADDR
+        ///
+        /// The guest sees the device on an xHCI controller and drives it with its own
+        /// driver; the host's driver lets go of it. Repeatable. `10c4:ea60` is an ID as
+        /// `lsusb` prints it, `1-2` the port the device is plugged into (it stays valid when
+        /// the device is plugged in again), `1/4` its bus and address. This user needs
+        /// read-write access to the device's /dev/bus/usb node. vk's own kernel drives
+        /// USB-serial (CP210x, FTDI, CH341, PL2303) and CDC-ACM devices; for another device
+        /// boot a kernel with its driver (--kernel image, a kernel file, a --boot-disk or a
+        /// UEFI bundle). Applies to the primary VM; services use x-virtkit.usb.
+        #[arg(long = "usb", value_name = "DEVICE", help_heading = "Guest")]
+        usb: Vec<String>,
         /// static (musl) vk-agent injected as PID 1
         ///
         /// Default: the copy embedded in `vk`.
@@ -4645,6 +4657,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         console_serial,
         pmu,
         nested,
+        usb,
         source,
         ca,
         username,
@@ -4915,6 +4928,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             console_serial: *console_serial,
             pmu: *pmu,
             nested: *nested,
+            usb: usb.clone(),
             agent: agent.clone(),
             source: *source,
             ca: ca.clone(),

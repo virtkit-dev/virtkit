@@ -76,6 +76,9 @@ pub struct Provisioned {
     /// Whether this service's guest gets VMX/SVM and so a `/dev/kvm` of its own (its
     /// compose `x-virtkit.nested`). Uniform with the primary path.
     pub nested: bool,
+    /// Host USB devices this service's guest takes over (its compose `x-virtkit.usb`), as
+    /// written there. Uniform with the primary path.
+    pub usb: Vec<String>,
     /// Addresses of this service's NICs after eth0 (its compose `x-virtkit.nics`), in
     /// interface order — eth1 first. Empty for the one-NIC default. The owner allocates
     /// them from the LAN's static region ([`ExtraNics`]) because they have to be unique
@@ -406,6 +409,7 @@ pub fn provisioned(
         reclaim: unit.reclaim,
         dax: unit.dax,
         nested: unit.nested,
+        usb: unit.usb.clone(),
         extra_ips,
         persist_root_backing: unit.persist_root_backing.clone(),
         tap: unit.tap.clone(),
@@ -889,6 +893,12 @@ pub fn boot_unit(
         for port in &socket_ports {
             vsock_ports.push(crate::vmm::VsockPort::bridge(&vsock, *port));
         }
+        let usb =
+            crate::run::usb_devices(&svc.usb).with_context(|| format!("service {}", svc.name))?;
+        if svc.kernel == crate::run::KernelSource::Default {
+            crate::run::check_usb_kernel(&usb, &boot_kernel)
+                .with_context(|| format!("service {}", svc.name))?;
+        }
         let spec = crate::vmm::VmSpec {
             kernel: boot_kernel,
             cmdline,
@@ -923,6 +933,7 @@ pub fn boot_unit(
             system_uuid: None,
             uefi_vars: None,
             tpm_state: None,
+            usb,
             serial_input: None,
             control: None,
             restore_from: None,

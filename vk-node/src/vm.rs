@@ -1480,10 +1480,19 @@ const PROVISION_FAILED: &str = "provision-failed";
 /// included): a service still starting by then fails the job rather than hold prepare for hours.
 const WINDOWS_READY: Duration = Duration::from_secs(30 * 60);
 
+/// A CI job may not take over a USB device on the runner.
+fn refuse_job_usb(service: &str, usb: &[String]) -> Result<()> {
+    if !usb.is_empty() {
+        bail!("service {service}: USB passthrough is not available to a CI job");
+    }
+    Ok(())
+}
+
 /// Resolve one compose unit to boot media: a `build:` unit is built into the shared build tier
 /// (from the host checkout), an `image:` unit resolves through the shared image cache. Its
 /// compose `environment`/`user` overrides are merged into the boot config either way.
 fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootPlan> {
+    refuse_job_usb(&unit.name, &unit.usb)?;
     if windows_build(unit)?.is_some() {
         bail!(
             "service {}: the job VM runs the script and is Linux; a Windows service runs beside it",
@@ -2135,6 +2144,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         system_uuid: None,
         uefi_vars: None,
         tpm_state: None,
+        usb: Vec::new(),
         serial_input: None,
         control: None,
         restore_from: None,
@@ -2674,6 +2684,7 @@ fn plan_services(
         unit.reclaim = unit.reclaim.or(Some(reclaim));
         // Likewise for its shares' DAX window.
         unit.dax = unit.dax.or(dax);
+        refuse_job_usb(&unit.name, &unit.usb)?;
         let extra_ips = extra.take(gateway, prefix, unit.nics.saturating_sub(1))?;
         // The three media paths resolve the image differently but site the unit identically.
         let siting = |slot: usize, extra_ips: Vec<Ipv4Addr>| crate::units::Siting {
@@ -2687,6 +2698,7 @@ fn plan_services(
             // Held for the job's life: its machine's overlays stand on these layers.
             guards.extend(refs);
             let manifest = crate::uefi::Bundle::open(&bundle)?.manifest;
+            refuse_job_usb(&unit.name, &manifest.usb)?;
             size_windows_service(&ctx.cfg, &mut unit, manifest.cpus, manifest.mem)?;
             let config = crate::compose::merged_config(&Default::default(), &unit);
             let prov =
@@ -7017,6 +7029,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("`root: ro` has no init to reach"), "{err}");
+    }
+
+    #[test]
+    fn a_job_cannot_claim_host_usb_devices() {
+        let unit = crate::compose::parse(
+            "services:\n  db:\n    image: x\n    x-virtkit: { usb: ['1-2'] }\n",
+            std::path::Path::new("/b"),
+            &|_| None,
+            None,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let err = compose_unit_media(&ctx(None, None), &unit).err().unwrap();
+        assert!(err.to_string().contains("USB passthrough"), "{err}");
+        refuse_job_usb(&unit.name, &[]).unwrap();
     }
 
     /// A job-authored fleet cannot grant itself host KVM. Checked where the fleet loads, so

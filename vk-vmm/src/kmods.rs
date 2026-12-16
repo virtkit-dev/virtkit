@@ -23,9 +23,9 @@ const FOOTER_LEN: u64 = (MARKER.len() + 16 + 1 + 16 + 1) as u64;
 
 /// Tells the agent which disk holds the kernel's modules.
 pub const DISK_TOKEN: &str = "VIRTKIT_MODULES";
-/// Ask the agent to load module sets at boot. For nested guests, `kvm-intel` or
-/// `kvm-amd` makes `/dev/kvm` available from the first command if the driver
-/// registers the device.
+/// Ask the agent to load USB drivers at boot for guests with USB devices.
+/// For nested guests, `kvm-intel` or `kvm-amd` makes `/dev/kvm` available from
+/// the first command if the driver registers the device.
 pub const LOAD_TOKEN: &str = "VIRTKIT_MODPROBE";
 /// Ask the agent to mount modules at `/lib/modules/<release>` for the guest's
 /// `modprobe`. Omit this during builds to keep the mount point out of the image.
@@ -33,15 +33,17 @@ pub const TREE_TOKEN: &str = "VIRTKIT_MODULES_TREE";
 
 /// A nested guest shares the host's CPU vendor. Select the matching boot set
 /// only if [`crate::vmm::nesting_module_in`] finds a host module that allows nesting.
-fn boot_sets(nested: bool, host_module: Option<&str>) -> Vec<&'static str> {
-    if !nested {
-        return Vec::new();
+fn boot_sets(usb: bool, host_module: Option<&str>) -> Vec<&'static str> {
+    let mut sets = Vec::new();
+    if usb {
+        sets.push("usb");
     }
     match host_module {
-        Some("kvm_amd") => vec!["kvm-amd"],
-        Some("kvm_intel") => vec!["kvm-intel"],
-        _ => Vec::new(),
+        Some("kvm_amd") => sets.push("kvm-amd"),
+        Some("kvm_intel") => sets.push("kvm-intel"),
+        _ => {}
     }
+    sets
 }
 
 /// Return the module image's `(offset, length)`, or `None` if the kernel file
@@ -183,8 +185,8 @@ fn attach_in(spec: &VmSpec, sys_module: &Path) -> Option<(VmSpec, RawFd)> {
         .nested
         .then(|| crate::vmm::nesting_module_in(sys_module))
         .flatten();
-    let sets = boot_sets(spec.nested, host_module);
-    if spec.nested && sets.is_empty() {
+    let sets = boot_sets(!spec.usb.is_empty(), host_module);
+    if spec.nested && host_module.is_none() {
         eprintln!("virtkit: warning: the host allows no nesting: the guest gets no /dev/kvm");
     }
     if !sets.is_empty() {
@@ -206,16 +208,32 @@ fn attach_in(spec: &VmSpec, sys_module: &Path) -> Option<(VmSpec, RawFd)> {
     Some((spec, fd))
 }
 
+/// Check the final boot command line before taking USB devices from the host.
+/// A kernel without a module image supplies its own drivers.
+pub(crate) fn check_usb_drivers(spec: &VmSpec) -> Result<()> {
+    let loads_usb = spec.cmdline.split_whitespace().any(|token| {
+        token
+            .strip_prefix(LOAD_TOKEN)
+            .and_then(|value| value.strip_prefix('='))
+            .is_some_and(|sets| sets.split(',').any(|set| set == "usb"))
+    });
+    if !loads_usb && image_span(&spec.kernel)?.is_some() {
+        bail!("--usb requires the kernel module disk, but it could not be attached");
+    }
+    Ok(())
+}
+
 /// Usable device slots on the VMM's PCI bus 0.
 const DEVICE_SLOTS: usize = 31;
 
 /// The device slots the VMM gives `spec`'s guest, as `libkrun_sys` attaches its devices:
-/// console, disks, shares, a tap NIC, switch NICs, vsock, rng and balloon.
+/// console, disks, shares, a tap NIC, switch NICs, vsock, rng, balloon and xHCI.
 fn devices(spec: &VmSpec) -> usize {
     1 + spec.disks.len()
         + spec.shares.len()
         + usize::from(matches!(spec.net, Net::Tap { .. }))
         + spec.nics.len()
+        + usize::from(!spec.usb.is_empty())
         + usize::from(!spec.vsock_ports.is_empty())
         + usize::from(spec.rng)
         + usize::from(spec.balloon)
@@ -280,7 +298,7 @@ mod tests {
     }
 
     /// A guest's spec on `kernel`, with `disks` disks, `shares` shares and `nics` switch
-    /// NICs, vsock, rng and balloon.
+    /// NICs, vsock, rng, balloon and xHCI.
     fn spec(kernel: &Path, disks: usize, shares: usize, nics: usize) -> VmSpec {
         let mut spec: VmSpec = serde_json::from_value(serde_json::json!({
             "kernel": kernel,
@@ -316,10 +334,11 @@ mod tests {
 
     #[test]
     fn a_guest_that_may_virtualize_loads_kvm_for_the_hosts_cpu() {
-        assert!(boot_sets(false, Some("kvm_intel")).is_empty());
-        assert_eq!(boot_sets(true, Some("kvm_intel")), ["kvm-intel"]);
-        assert_eq!(boot_sets(true, Some("kvm_amd")), ["kvm-amd"]);
-        assert!(boot_sets(true, None).is_empty());
+        assert!(boot_sets(false, None).is_empty());
+        assert_eq!(boot_sets(false, Some("kvm_intel")), ["kvm-intel"]);
+        assert_eq!(boot_sets(false, Some("kvm_amd")), ["kvm-amd"]);
+        assert_eq!(boot_sets(true, Some("kvm_amd")), ["usb", "kvm-amd"]);
+        assert_eq!(boot_sets(true, None), ["usb"]);
     }
 
     #[test]
@@ -332,6 +351,11 @@ mod tests {
         assert_eq!(devices(&build), 30);
         assert!(has_room(&build));
         assert!(!has_room(&spec(kernel, 24, 2, 1)));
+        // All USB devices share one controller.
+        let mut usb = build;
+        usb.usb = vec!["1-1".into(), "1-2".into()];
+        assert_eq!(devices(&usb), 31);
+        assert!(!has_room(&usb));
         // A tap NIC takes a slot too.
         let mut tap = spec(kernel, 24, 1, 1);
         tap.net = Net::Tap {
@@ -344,6 +368,21 @@ mod tests {
         lettered.vsock_ports.clear();
         assert!(devices(&lettered) < DEVICE_SLOTS);
         assert!(!has_room(&lettered));
+    }
+
+    #[test]
+    fn usb_needs_the_module_disk_when_the_kernel_supplies_one() {
+        let (_dir, kernel) = kernel_with("usb", &with_image(&sectors(b"modules", 512)));
+        let mut guest = spec(&kernel, 24, 1, 1);
+        guest.usb.push("1-2".into());
+        assert!(attach(&guest).is_none());
+        assert!(check_usb_drivers(&guest).is_err());
+        guest.shares.clear();
+        let (attached, _) = attach(&guest).unwrap();
+        check_usb_drivers(&attached).unwrap();
+        let (_dir, other) = kernel_with("other", b"standalone");
+        guest.kernel = other;
+        check_usb_drivers(&guest).unwrap();
     }
 
     #[test]

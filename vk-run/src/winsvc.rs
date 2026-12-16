@@ -101,6 +101,8 @@ pub fn boot(
     let mut spec =
         crate::uefi::guest_spec(&firmware.path, dir, &svc.name, disks, cpus, &mem, restore)?;
     spec.tpm_state = crate::uefi::tpm_state(dir, &bundle.manifest);
+    spec.usb = crate::uefi::usb_devices(&bundle.manifest, &svc.usb)
+        .with_context(|| format!("service {}", svc.name))?;
     // A tap is the first NIC, the switch port the next, which the switch leases without a route.
     spec.net = crate::uefi::tap_net(svc.tap.as_ref());
     spec.nics = crate::vmm::switch_attach(

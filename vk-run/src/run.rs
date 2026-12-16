@@ -82,6 +82,36 @@ fn primary_init(args: &RunArgs, primary: Option<&crate::compose::Unit>) -> InitS
     }
 }
 
+/// The host USB devices a guest takes over, by sysfs name: what `--usb`, `x-virtkit.usb` or
+/// a bundle's `usb` name in `selectors` ([`crate::usb::resolve`]).
+pub fn usb_devices(selectors: &[String]) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for selector in selectors {
+        let name = crate::usb::resolve(selector)?;
+        if names.contains(&name) {
+            bail!("--usb {selector}: USB device {name} is named twice");
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// Refuse the USB devices `usb` to a guest on vk's own kernel when the file `kernel` has no
+/// modules ([`crate::kmods`]): it was built before that kernel had USB drivers, and would
+/// take the devices from their host drivers for a guest that can never see them. Another
+/// kernel brings its own drivers, built in or loaded by the guest.
+pub fn check_usb_kernel(usb: &[String], kernel: &Path) -> Result<()> {
+    if !usb.is_empty() && crate::kmods::image_span(kernel)?.is_none() {
+        bail!(
+            "--usb: vk's kernel {} has no USB drivers: use a vk that embeds a newer kernel, or \
+             boot a kernel with USB support (--kernel image, --kernel <path>, a --boot-disk or \
+             a UEFI bundle)",
+            kernel.display()
+        );
+    }
+    Ok(())
+}
+
 /// Use the primary service's kernel when the CLI selects `Default`. A bare `--kernel image`
 /// also preserves an image kernel the service names (a file, another image, or both). Other
 /// CLI selections override it.
@@ -427,6 +457,9 @@ pub struct RunArgs {
     /// `--primary` service that declares nesting gets it whether or not the flag is
     /// passed. See [`effective_nested`] and [`crate::vmm::VmSpec::nested`].
     pub nested: bool,
+    /// `--usb`: host USB devices the primary VM takes over, as the user named them
+    /// ([`usb_devices`]), on top of a `--primary` service's `x-virtkit.usb`.
+    pub usb: Vec<String>,
     /// `None` uses the vk-agent embedded in `vk` (or the on-disk default).
     pub agent: Option<PathBuf>,
     /// where the rootfs comes from for an image boot (registry pull / docker export / auto)
@@ -651,6 +684,7 @@ impl Default for RunArgs {
             console_serial: false,
             pmu: false,
             nested: false,
+            usb: Vec::new(),
             agent: None,
             source: SourceMode::Auto,
             ca: None,
@@ -831,6 +865,8 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
         work.lock()?;
         return crate::uefi::run(args, cfg, &work.path, bundle).await;
     }
+    // --usb is checked before anything is pulled or built.
+    let usb = usb_devices(&args.usb)?;
     // Resolve the agent and kernel: an explicit flag wins, else the copy embedded
     // in `vk` (served from a memfd), else the on-disk default.
     // Held for the VM's lifetime: an embedded asset lives in a memfd whose
@@ -866,6 +902,11 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
     // usually has no config file, so defaults apply; its cache then lives under
     // $XDG_CACHE_HOME rather than the CI default /var/lib/virtkit (unwritable for a dev),
     // unless the config pins a state_dir.
+    // As far as the flags decide the kernel: a --primary service can bring its own, which
+    // is known once compose is read.
+    if args.primary.is_none() && args.boot_disk.is_none() && args.kernel == KernelSource::Default {
+        check_usb_kernel(&usb, &kernel.path)?;
+    }
     let state_dir = cache_root(cfg)?;
     // Started once this run holds its work dir — its state dir, for a `vk dev` boot — so the
     // pass finds it in use rather than an environment to reclaim.
@@ -3489,6 +3530,16 @@ async fn build_and_boot(
         .any(|v| v.disk && !v.read_only)
         || args.extra_disks.iter().any(|(_, readonly)| !readonly)
         || boot_disk.is_some();
+    let usb_selectors: Vec<String> = primary_idx
+        .into_iter()
+        .flat_map(|i| compose_units[i].usb.iter())
+        .chain(&args.usb)
+        .cloned()
+        .collect();
+    let usb = usb_devices(&usb_selectors)?;
+    if boot_disk.is_none() && eff_kernel == KernelSource::Default {
+        check_usb_kernel(&usb, &boot_kernel)?;
+    }
     let spec = crate::vmm::VmSpec {
         kernel: boot_kernel,
         cmdline,
@@ -3523,6 +3574,7 @@ async fn build_and_boot(
         system_uuid: None,
         uefi_vars: None,
         tpm_state: None,
+        usb,
         serial_input: None,
         control: None,
         restore_from: None,
@@ -6814,6 +6866,7 @@ pub async fn boot_session(
         system_uuid: None,
         uefi_vars: None,
         tpm_state: None,
+        usb: Vec::new(),
         serial_input: None,
         control: None,
         restore_from: None,
@@ -7653,6 +7706,30 @@ mod tests {
             [planned.units[0].0.addr],
             "only a tap guest's switch port is leased without a route"
         );
+    }
+
+    #[test]
+    fn usb_devices_need_a_kernel_of_vks_with_modules() {
+        let dir = vk_testtmp::Scratch::dir("usb-kernel");
+        let kernel = dir.join("vmlinux");
+        std::fs::write(&kernel, vec![0x7f; 4096]).unwrap();
+        let dongle = ["1-2".to_string()];
+        let err = check_usb_kernel(&dongle, &kernel).unwrap_err().to_string();
+        assert!(err.contains("has no USB drivers"), "{err}");
+        check_usb_kernel(&[], &kernel).unwrap();
+
+        let mut image = vec![0x7f; 4096];
+        image.extend_from_slice(&[0; 512]);
+        image.extend_from_slice(format!("VKMODULES2 {:016x} {:016x}\n", 4096, 512).as_bytes());
+        std::fs::write(&kernel, &image).unwrap();
+        check_usb_kernel(&dongle, &kernel).unwrap();
+
+        assert!(usb_devices(&[]).unwrap().is_empty());
+        let err = format!(
+            "{:#}",
+            usb_devices(&["invalid-selector".to_string()]).unwrap_err()
+        );
+        assert!(err.contains("expected VID:PID"), "{err}");
     }
 
     /// Minimal `RunArgs` for option-builder tests. It is not bootable: the CLI normally fills
@@ -9923,6 +10000,7 @@ mod tests {
             system_uuid: None,
             uefi_vars: None,
             tpm_state: None,
+            usb: Vec::new(),
             serial_input: None,
             control: None,
             restore_from: None,

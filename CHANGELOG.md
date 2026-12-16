@@ -6,6 +6,14 @@ All notable changes to virtkit will be documented in this file.
 
 ### Added
 
+- **`vk run --usb DEVICE` passes a host USB device to the guest.** The guest drives a
+  Zigbee stick, a USB-serial adapter or a Bluetooth dongle with its own driver, on an xHCI
+  controller; the host needs no driver for it. Name the device by ID (`10c4:ea60`), port
+  path (`1-2`) or bus and address (`1/4`); compose services use `x-virtkit.usb` and UEFI
+  bundles a `"usb"` list in `vm.json`. vk's own kernel drives CP210x, FTDI, CH341, PL2303
+  and CDC-ACM devices; for others, boot a kernel with the driver (an image's own, a kernel
+  file, a boot disk or a UEFI bundle). Isochronous devices (audio, video) are not supported.
+
 - **Guests can partition, encrypt and install to disks or open existing installations
   without `--kernel image`.** vk's kernel supports `cryptsetup` (LUKS2), `lvm`, `mdadm`
   and `qemu-nbd`. It loads the device mapper, MD RAID, btrfs, FAT, ISO 9660, UDF and

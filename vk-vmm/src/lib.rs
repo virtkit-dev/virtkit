@@ -4,7 +4,8 @@
 //! the preinit initramfs an image's own kernel boots from (`bootdisk`, `fullvm`); tap
 //! networking, the CI pool's leases and a Windows guest's static address (`net`, `wintap`);
 //! and the commands the host runs in a guest over its agent's exec channel (`guestexec`),
-//! stopping it (`shutdown`) and asking it what the OOM killer ended (`oomkills`).
+//! stopping it (`shutdown`) and asking it what the OOM killer ended (`oomkills`); and the
+//! host USB devices a guest takes over (`usb`).
 
 pub mod bootdisk;
 pub mod fdpressure;
@@ -15,6 +16,7 @@ pub mod libkrun_sys;
 pub mod net;
 pub mod oomkills;
 pub mod shutdown;
+pub mod usb;
 pub mod vmm;
 pub mod wintap;
 

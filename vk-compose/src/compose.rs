@@ -107,6 +107,10 @@ pub struct Unit {
     /// applied identically primary or sibling — a service that is itself a hypervisor
     /// (a vk builder, a nested test runner). `false` = no nesting, the default.
     pub nested: bool,
+    /// Host USB devices this unit's guest takes over (compose `x-virtkit.usb`), as written:
+    /// `VID:PID`, a port path or `BUS/ADDR` each, resolved when the guest boots. Applied
+    /// identically primary or sibling.
+    pub usb: Vec<String>,
     /// How many NICs this unit's guest gets on the run LAN (compose `x-virtkit.nics`),
     /// applied identically primary or sibling. `1` (the default) is eth0 alone; more adds
     /// eth1 upward, each with its own address on the same segment — what an appliance that
@@ -1394,6 +1398,7 @@ fn map_service(
         reclaim,
         dax,
         nested,
+        usb,
         nics,
         persist_root,
         tap,
@@ -1409,6 +1414,7 @@ fn map_service(
             x.reclaim()?,
             x.dax()?,
             x.nested()?,
+            x.usb()?,
             x.nics()?,
             x.persist_root()?,
             x.tap()?,
@@ -1424,6 +1430,7 @@ fn map_service(
             None,
             None,
             false,
+            Vec::new(),
             1,
             false,
             None,
@@ -1531,6 +1538,7 @@ fn map_service(
         reclaim,
         dax,
         nested,
+        usb,
         nics,
         persist_root_backing,
         tap,
@@ -2525,7 +2533,8 @@ struct ComposeService {
 /// The kernel string or `{from, path}` map selects a [`crate::fullvm::KernelSource`], and
 /// `kernel_args` adds guest kernel arguments. `cpus` and `mem` size the guest. `reclaim` trims
 /// idle page cache, `dax` sizes the shares' DAX window, `nested` enables nested
-/// virtualization, `nics` sets the NIC count, and `tap` attaches eth0 to a host tap.
+/// virtualization, `usb` passes host USB devices through, `nics` sets the NIC count, and
+/// `tap` attaches eth0 to a host tap.
 /// `persist_root` keeps the root across starts. With `init: image`, the guest runs `prepare`,
 /// applies the `root` mount mode, then executes `init_argv` (default `/sbin/init`) as PID 1.
 /// Missing settings default to `Default`/unset/off/rw, and to one NIC.
@@ -2551,6 +2560,8 @@ struct XVirtkit {
     /// into a string, and both spellings must reach the same parse
     #[serde(default)]
     nested: Option<Scalar>,
+    #[serde(default)]
+    usb: Option<Vec<String>>,
     /// scalar, not u32: a `${VAR}` reference interpolates into a YAML string
     #[serde(default)]
     nics: Option<Scalar>,
@@ -2654,6 +2665,18 @@ impl XVirtkit {
             init: argv(&self.init_argv, "init_argv")?,
             prepare: argv(&self.prepare, "prepare")?,
         })
+    }
+
+    /// `usb: [<device>…]` → host USB devices the guest takes over (absent = none), each as
+    /// `vk run --usb` takes it. One blank after interpolation (`"${DONGLE:-}"`) adds none.
+    fn usb(&self) -> Result<Vec<String>> {
+        Ok(self
+            .usb
+            .iter()
+            .flatten()
+            .map(|entry| entry.trim().to_string())
+            .filter(|entry| !entry.is_empty())
+            .collect())
     }
 
     /// `kernel_args: [<arg>…]` → extra guest kernel arguments (absent = none). Each entry may
@@ -5001,6 +5024,25 @@ mod tests {
                 "{marker} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn x_virtkit_usb_lists_the_devices_as_written() {
+        assert!(one("services:\n  s:\n    image: x\n").usb.is_empty());
+        let u =
+            one("services:\n  s:\n    image: x\n    x-virtkit: { usb: [\"10c4:ea60\", 1-2] }\n");
+        assert_eq!(u.usb, ["10c4:ea60", "1-2"]);
+        // An entry that interpolates to nothing adds no device.
+        let u = super::parse(
+            "services:\n  s:\n    image: x\n    x-virtkit: { usb: [\"${DONGLE:-}\", \" 1/4 \"] }\n",
+            Path::new("/b"),
+            &vars(&[]),
+            None,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(u.usb, ["1/4"]);
     }
 
     #[test]

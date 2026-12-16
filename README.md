@@ -223,6 +223,39 @@ KVM nesting enabled (`kvm_intel.nested=1` or `kvm_amd.nested=1`), which the flag
 before pulling or building anything. Treat this as a grant for trusted guests: nested
 virtualization reaches the host kernel's KVM paths.
 
+`--usb DEVICE` passes a host USB device to the guest: a Zigbee or Z-Wave stick, a USB-serial
+adapter, a Bluetooth dongle. The guest finds it on an xHCI controller and drives it with its
+own driver; the host needs none, and its driver lets go of the device for the run. DEVICE is
+an ID as `lsusb` prints it (`10c4:ea60`), a port path (`1-2`, the device's name under
+`/sys/bus/usb/devices`, which stays the same when the device is plugged in again) or a bus
+and address (`1/4`). Repeat the flag for more devices, up to four USB 1.1/2.0 ones and four
+USB 3 ones.
+
+```sh
+vk run --usb 10c4:ea60 local/zigbee2mqtt
+```
+
+vk's own kernel drives USB-serial and CDC-ACM devices: CP210x, FTDI, CH341 and PL2303
+adapters (`/dev/ttyUSB0`) and modems or sticks that appear as `/dev/ttyACM0`. Their drivers
+are [modules](#kernel-modules) that a `--usb` guest gets loaded before anything runs in it. For another
+device, boot a kernel with its driver: the image's (`--kernel image`), a kernel file
+(`--kernel <path>`), a `--boot-disk` or a [UEFI bundle](#windows-guests), whose `vm.json`
+can also list its devices (`"usb": ["10c4:ea60"]`). A compose service names its devices in
+`x-virtkit.usb`, a list. CI jobs get none.
+
+The user running `vk` needs read-write access to the device's `/dev/bus/usb/BBB/DDD` node.
+vk checks it before booting and prints the node; a udev rule grants it for good:
+
+```
+SUBSYSTEM=="usb", ATTR{idVendor}=="10c4", ATTR{idProduct}=="ea60", OWNER="<user>", MODE="0600"
+```
+
+Control, bulk and interrupt transfers are relayed; isochronous ones (audio, video) fail.
+Hubs are refused: pass the devices behind them. A device that is unplugged disappears from
+the guest and is found again when the guest next boots (`vk reboot`), as is one that changes
+identity on reset, such as a device loading firmware. After the run the device stays without
+a host driver until it is plugged in again. A VM with a USB device cannot be snapshotted.
+
 #### Kernel modules
 
 vk's kernel loads the following features on first use. You don't need to declare

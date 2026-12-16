@@ -82,6 +82,7 @@ pub fn to_units(services: Vec<Service>) -> Vec<crate::compose::Unit> {
             reclaim: None,
             dax: None,
             nested: false,
+            usb: Vec::new(),
             nics: 1,
             persist_root_backing: None,
             tap: None,
