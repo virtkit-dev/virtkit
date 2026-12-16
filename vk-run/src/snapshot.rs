@@ -108,6 +108,11 @@ fn save(
         let tap = crate::uefi::recorded_tap(work)?;
         // A restored VM must have the snapshot's TPM.
         let tpm = !snapshot_state(&out)?["legacy"]["tpm"].is_null();
+        let balloon = has_device(&out, VIRTIO_ID_BALLOON)?;
+        let reclaim = balloon
+            .then(|| std::fs::read_to_string(work.join(crate::uefi::RECLAIM_POLICY)))
+            .transpose()
+            .context("reading the running guest's reclaim policy")?;
         let manifest = serde_json::json!({
             "firmware": "uefi",
             "cpus": machine.cpus,
@@ -115,6 +120,8 @@ fn save(
             "disks": names,
             "uefi_vars": vars.map(|_| crate::uefi::UEFI_VARS),
             "tpm": tpm,
+            "balloon": balloon,
+            "reclaim": reclaim,
             "snapshot": crate::uefi::SnapshotInfo { addr: machine.addr, tap },
         });
         std::fs::write(&manifest_tmp, serde_json::to_string_pretty(&manifest)?)
@@ -166,19 +173,25 @@ fn create_private_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", dir.display()))
 }
 
-/// The virtio device ID of an entropy source (virtio 1.2 § 5).
+/// The virtio device IDs of an entropy source and of a balloon (virtio 1.2 § 5).
 const VIRTIO_ID_RNG: u64 = 4;
+const VIRTIO_ID_BALLOON: u64 = 5;
 
 /// Whether the VM `snapshot` was taken of had a virtio-rng, which its restore must then have,
 /// and only then: libkrun restores the virtio-pci functions in order.
 pub fn has_rng(snapshot: &Path) -> Result<bool> {
+    has_device(snapshot, VIRTIO_ID_RNG)
+}
+
+/// Whether the VM `snapshot` was taken of had a virtio device of type `id`.
+fn has_device(snapshot: &Path, id: u64) -> Result<bool> {
     let state = snapshot_state(snapshot)?;
     let pci = state["pci"]
         .as_array()
         .context("the snapshot's state.json has no `pci` list")?;
     Ok(pci
         .iter()
-        .any(|function| function["device_type"].as_u64() == Some(VIRTIO_ID_RNG)))
+        .any(|function| function["device_type"].as_u64() == Some(id)))
 }
 
 /// The `state.json` libkrun wrote in `snapshot`.
@@ -349,7 +362,10 @@ mod tests {
                 bail!("no space left");
             }
             // A VM with a TPM, whose state libkrun keeps in the snapshot.
-            std::fs::write(dir.join("state.json"), r#"{"legacy": {"tpm": {}}}"#)?;
+            std::fs::write(
+                dir.join("state.json"),
+                r#"{"legacy": {"tpm": {}}, "pci": [{"device_type": 5}]}"#,
+            )?;
             Ok(())
         }
 
@@ -377,6 +393,7 @@ mod tests {
             std::fs::write(work.join(crate::uefi::SYSTEM_UUID), [7u8; 16]).unwrap();
             std::fs::write(work.join(crate::uefi::UEFI_VARS), "vars").unwrap();
             std::fs::write(work.join(crate::uefi::TPM_STATE), "tpm").unwrap();
+            std::fs::write(work.join(crate::uefi::RECLAIM_POLICY), "25%").unwrap();
             let control = work.join(crate::uefi::CONTROL_SOCKET);
             let asked = Arc::new(Mutex::new(Vec::new()));
             let fake = Fake {
@@ -447,6 +464,8 @@ mod tests {
             Some(Path::new(crate::uefi::UEFI_VARS))
         );
         assert!(bundle.manifest.tpm);
+        assert!(bundle.manifest.balloon);
+        assert_eq!(bundle.manifest.reclaim.as_deref(), Some("25%"));
         assert_eq!(bundle.manifest.cpus, Some(2));
         assert_eq!(bundle.manifest.mem.as_deref(), Some("4G"));
         assert_eq!(

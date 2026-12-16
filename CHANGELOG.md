@@ -19,6 +19,14 @@ All notable changes to virtkit will be documented in this file.
   and `qemu-nbd`. It loads the device mapper, MD RAID, btrfs, FAT, ISO 9660, UDF and
   squashfs on demand. For NBD, run `/dev/vk-modprobe nbd` before `qemu-nbd`.
 
+- **A Linux UEFI bundle gives its idle memory back with `"balloon": true` in `vm.json`.**
+  The machine gets a virtio-balloon with free-page reporting, and a guest that runs qemu-ga
+  (with `guest-exec` and `guest-file-*` allowed) also has its idle file cache trimmed as
+  vk's own guests do: `vk` writes its vk-agent to a tmpfs of the guest and starts the trimmer
+  there, again after each reboot. `"reclaim"` in `vm.json`, `vk run --reclaim` and
+  `x-virtkit.reclaim` set the policy. Snapshots keep that policy. Use `off` for the
+  balloon alone. Windows guests and bundles without the setting are unchanged.
+
 ### Changed
 
 - **vk's guest kernel loads features on first use.** WireGuard, the bridge, veth, macvlan

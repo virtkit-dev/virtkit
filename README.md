@@ -508,6 +508,17 @@ primary and services unless they set `x-virtkit.reclaim`. The GitLab executor us
 started by systemd in the guest. `vk build` stages skip trimming to preserve their peak-memory
 measurements.
 
+A [UEFI bundle](#windows-guests) boots a system of its own, and has a balloon only if its
+`vm.json` says `"balloon": true` (Windows has no driver for it unless the image installs
+virtio-win's). A Linux guest then returns the pages it frees, and if it runs qemu-ga with
+`guest-exec` and the `guest-file-*` commands allowed, `vk` also trims its file cache: it
+uses the guest's shell and `stat` to find a tmpfs under `/run`, `/tmp` or `/dev/shm`.
+It installs vk-agent in a private directory there and starts the trimmer after each boot.
+Set `"reclaim"` in `vm.json` to one of the values above (`"off"` leaves the balloon alone).
+`vk run --reclaim` and `x-virtkit.reclaim` override that setting on a fresh boot.
+A snapshot resumes the saved policy and reuses the guest's copy of vk-agent until reboot.
+A guest without qemu-ga or a usable tmpfs keeps its cache. vk reports this once.
+
 Directory virtio-fs shares — `--workdir`, `-v` directory binds and compose volumes — use
 DAX windows to read the host page cache directly. The host maps shared files into guest
 address space, avoiding a second copy through the filesystem protocol. Several VMs cache a

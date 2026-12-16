@@ -98,9 +98,12 @@ pub fn boot(
         .snapshot
         .as_ref()
         .map(|_| bundle.dir.as_path());
+    let trim = crate::uefi::trim_spec(dir, &bundle.manifest, svc.reclaim, &mem)
+        .with_context(|| format!("service {}", svc.name))?;
     let mut spec =
         crate::uefi::guest_spec(&firmware.path, dir, &svc.name, disks, cpus, &mem, restore)?;
     spec.tpm_state = crate::uefi::tpm_state(dir, &bundle.manifest);
+    spec.balloon = bundle.manifest.balloon;
     spec.usb = crate::uefi::usb_devices(&bundle.manifest, &svc.usb)
         .with_context(|| format!("service {}", svc.name))?;
     // A tap is the first NIC, the switch port the next, which the switch leases without a route.
@@ -115,6 +118,10 @@ pub fn boot(
     .nics;
     let vmm = crate::vmm::selected();
     let child = crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal)?;
+    if let Some(trim) = trim {
+        let socket = dir.join(crate::uefi::GUEST_AGENT_SOCKET);
+        crate::guesttrim::trim_when_up(svc.name.clone(), socket, trim, None, child.id());
+    }
     Ok((child, firmware))
 }
 

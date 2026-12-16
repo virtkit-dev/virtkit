@@ -98,6 +98,16 @@ pub struct Manifest {
     /// own `--usb` adds to them.
     #[serde(default)]
     pub usb: Vec<String>,
+    /// The machine has a virtio-balloon with free-page reporting, through which a guest with
+    /// the driver (Linux; Windows only with virtio-win's) returns the memory it frees. A run
+    /// then also trims the idle file cache of a Linux guest that answers on qemu-ga
+    /// ([`crate::guesttrim`]).
+    #[serde(default)]
+    pub balloon: bool,
+    /// How much file cache the trimmer leaves, as `vk run --reclaim` takes it (`auto`, `off`,
+    /// a size, a share of the RAM); none is `auto`. Only read with `balloon`.
+    #[serde(default)]
+    pub reclaim: Option<String>,
     /// Set for a snapshot (`vk snapshot`): the bundle also holds the VM's state and memory,
     /// which a run starts from instead of booting.
     #[serde(default)]
@@ -631,7 +641,8 @@ pub fn guest_spec(
         mem: mem.to_string(),
         net: Net::None,
         nics: Vec::new(),
-        // Windows has no balloon driver unless the image installs one.
+        // Windows has no balloon driver unless the image installs one: only a machine that
+        // asks for one has it ([`balloon`]).
         balloon: false,
         serial_log: work.join(crate::run::CONSOLE_LOG),
         // The firmware and Windows' EMS console write COM1.
@@ -671,6 +682,46 @@ pub fn usb_devices(manifest: &Manifest, more: &[String]) -> Result<Vec<String>> 
         bail!("a snapshot is restored without USB devices: drop --usb");
     }
     crate::run::usb_devices(&selectors)
+}
+
+/// Keep the policy with the VM so a snapshot can resume its running trimmer.
+pub(crate) const RECLAIM_POLICY: &str = "reclaim-policy";
+
+fn trim_policy(
+    manifest: &Manifest,
+    asked: Option<vk_core::reclaim::Policy>,
+) -> Result<Option<vk_core::reclaim::Policy>> {
+    let declared = manifest
+        .reclaim
+        .as_deref()
+        .map(str::parse::<vk_core::reclaim::Policy>)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("vm.json: \"reclaim\": {e}"))?;
+    if !manifest.balloon {
+        return Ok(None);
+    }
+    let policy = crate::run::effective_reclaim(asked, declared);
+    if manifest.snapshot.is_some() && declared.is_some_and(|saved| policy != saved) {
+        bail!("a snapshot resumes its running guest with the saved reclaim policy");
+    }
+    Ok(Some(policy))
+}
+
+pub(crate) fn trim_spec(
+    work: &Path,
+    manifest: &Manifest,
+    asked: Option<vk_core::reclaim::Policy>,
+    mem: &str,
+) -> Result<Option<String>> {
+    let Some(policy) = trim_policy(manifest, asked)? else {
+        return Ok(None);
+    };
+    vk_fs::write_atomic(
+        &work.join(RECLAIM_POLICY),
+        policy.to_string().as_bytes(),
+        0o600,
+    )?;
+    Ok(crate::guesttrim::spec(policy, mem))
 }
 
 /// The first NIC of a guest on `tap`: none without one. Its switch ports follow it.
@@ -974,6 +1025,7 @@ pub async fn run(
         .clone()
         .or_else(|| bundle.manifest.mem.clone())
         .unwrap_or_else(|| "4G".to_string());
+    let trim = trim_spec(work, &bundle.manifest, args.reclaim, &mem)?;
     let console = work.join(crate::run::CONSOLE_LOG);
     let vsock = work.join("vsock.sock");
 
@@ -1021,6 +1073,7 @@ pub async fn run(
     spec.numa = args.numa.clone();
     spec.tpm_state = tpm_state(work, &bundle.manifest);
     spec.usb = usb;
+    spec.balloon = bundle.manifest.balloon;
     let vmm = crate::vmm::selected();
     let mut ch = match crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal) {
         Ok(ch) => ch,
@@ -1050,6 +1103,15 @@ pub async fn run(
         set_clock_when_up(work.join(GUEST_AGENT_SOCKET));
     } else if let Some(tap) = args.tap.clone() {
         set_tap_address_when_up(work.to_path_buf(), tap, ch.id());
+    }
+    if let Some(trim) = trim {
+        crate::guesttrim::trim_when_up(
+            name.clone(),
+            work.join(GUEST_AGENT_SOCKET),
+            trim,
+            args.agent.clone(),
+            ch.id(),
+        );
     }
 
     let _registration = crate::vms::register(crate::vms::VmEntry {
@@ -1199,7 +1261,7 @@ fn guest_is_windows(socket: &Path, timeout: Duration, running: &mut dyn FnMut() 
 }
 
 /// Windows reports `"id": "mswindows"` in its `guest-get-osinfo` reply.
-fn osinfo_is_windows(info: &serde_json::Value) -> bool {
+pub(crate) fn osinfo_is_windows(info: &serde_json::Value) -> bool {
     info.get("id").and_then(|v| v.as_str()) == Some("mswindows")
 }
 
@@ -1594,6 +1656,49 @@ mod tests {
         assert!(usb_devices(&snapshot, &[]).unwrap().is_empty());
         let err = usb_devices(&snapshot, &["1-2".to_string()]).unwrap_err();
         assert!(format!("{err:#}").contains("restored without USB devices"));
+    }
+
+    #[test]
+    fn only_a_machine_with_a_balloon_is_trimmed_and_the_runs_policy_goes_first() {
+        use vk_core::reclaim::Policy;
+        let plain = manifest(r#"{"firmware": "uefi", "disks": ["d"]}"#).unwrap();
+        assert!(!plain.balloon);
+        let work = vk_testtmp::Scratch::dir("uefi-trim");
+        assert_eq!(
+            trim_spec(&work, &plain, Some(Policy::Auto), "4G").unwrap(),
+            None
+        );
+        let balloon = manifest(r#"{"firmware": "uefi", "disks": ["d"], "balloon": true}"#).unwrap();
+        assert!(balloon.balloon);
+        let spec = |m: &Manifest, asked| trim_spec(&work, m, asked, "4G").unwrap();
+        assert_eq!(spec(&balloon, None).as_deref(), Some("auto:256"));
+        assert_eq!(spec(&balloon, Some(Policy::Off)), None);
+        let floor =
+            manifest(r#"{"firmware": "uefi", "disks": ["d"], "balloon": true, "reclaim": "1G"}"#)
+                .unwrap();
+        assert_eq!(spec(&floor, None).as_deref(), Some("1024"));
+        assert_eq!(
+            spec(&floor, Some(Policy::Auto)).as_deref(),
+            Some("auto:256")
+        );
+        let off =
+            manifest(r#"{"firmware": "uefi", "disks": ["d"], "balloon": true, "reclaim": "off"}"#)
+                .unwrap();
+        assert_eq!(spec(&off, None), None);
+        let saved = manifest(r#"{"firmware":"uefi","disks":["d"],"balloon":true,"reclaim":"1G","snapshot":{"addr":null}}"#).unwrap();
+        assert_eq!(spec(&saved, None).as_deref(), Some("1024"));
+        assert!(trim_policy(&saved, Some(Policy::Off)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(work.join(RECLAIM_POLICY)).unwrap(),
+            "1024M"
+        );
+        // A policy that does not parse is an error with or without a balloon.
+        let bad = manifest(r#"{"firmware": "uefi", "disks": ["d"], "reclaim": "lots"}"#).unwrap();
+        let err = trim_spec(&work, &bad, None, "4G").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("vm.json: \"reclaim\""),
+            "{err:#}"
+        );
     }
 
     #[test]

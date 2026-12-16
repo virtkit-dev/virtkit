@@ -21,6 +21,7 @@ pub mod devstate;
 pub mod dockerhash;
 pub mod embed;
 pub mod ensure;
+pub mod guesttrim;
 pub mod held;
 pub mod hostexec;
 pub mod manager;
