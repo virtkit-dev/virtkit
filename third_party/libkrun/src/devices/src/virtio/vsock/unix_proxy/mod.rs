@@ -29,6 +29,9 @@ use windows as sys;
 pub struct UnixProxy {
     pub(crate) id: u64,
     pub(crate) cid: u64,
+    #[cfg(unix)]
+    pub(crate) fd: Option<OwnedFd>,
+    #[cfg(windows)]
     pub(crate) fd: OwnedFd,
     pub status: ProxyStatus,
     pub(crate) mem: GuestMemoryMmap,
@@ -74,6 +77,9 @@ impl UnixProxy {
         Ok(UnixProxy {
             id,
             cid,
+            #[cfg(unix)]
+            fd: Some(fd),
+            #[cfg(windows)]
             fd,
             status: ProxyStatus::Idle,
             mem,
@@ -115,6 +121,9 @@ impl UnixProxy {
             peer_port,
             control_port: 0,
             peer_shutdown: 0,
+            #[cfg(unix)]
+            fd: Some(fd),
+            #[cfg(windows)]
             fd,
             status: ProxyStatus::ReverseInit,
             mem,
@@ -301,6 +310,10 @@ impl Proxy for UnixProxy {
         self.push_reset();
         let released = self.release();
         update.polling = released.polling.or(update.polling);
+        #[cfg(unix)]
+        {
+            update.closed_socket = released.closed_socket;
+        }
         update.remove_proxy = released.remove_proxy;
         self.status = ProxyStatus::Closed;
         update.signal_queue = true;

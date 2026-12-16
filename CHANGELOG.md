@@ -51,6 +51,9 @@ All notable changes to virtkit will be documented in this file.
 - **vk no longer prints "still waiting for Windows" for non-Windows UEFI guests on DHCP
   taps.** The message could repeat for minutes. vk resets the tap address only if the
   guest agent reports Windows.
+- **Walking a shared directory under a low file descriptor limit could fail even when
+  the guest could free cached files.** The VMM now closes finished agent connections
+  promptly so it can keep asking the guest to free those files.
 - **The hub's Egress page keeps each view's count in sync with its rows** when a job
   reports or an operator acknowledges a row during a refresh.
 

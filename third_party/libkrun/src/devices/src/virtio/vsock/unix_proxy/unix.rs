@@ -64,11 +64,14 @@ pub(crate) fn create_socket(id: u64) -> Result<PlatformHandle, ProxyError> {
 }
 
 pub(crate) fn switch_to_connected(proxy: &mut super::UnixProxy) {
+    let Some(fd) = &proxy.fd else {
+        return;
+    };
     proxy.status = ProxyStatus::Connected;
-    match fcntl(&proxy.fd, FcntlArg::F_GETFL) {
+    match fcntl(fd, FcntlArg::F_GETFL) {
         Ok(flags) => match OFlag::from_bits(flags) {
             Some(flags) => {
-                if let Err(e) = fcntl(&proxy.fd, FcntlArg::F_SETFL(flags & !OFlag::O_NONBLOCK)) {
+                if let Err(e) = fcntl(fd, FcntlArg::F_SETFL(flags & !OFlag::O_NONBLOCK)) {
                     warn!("error switching to blocking: id={}, err={}", proxy.id, e);
                 }
             }
@@ -110,7 +113,7 @@ pub(crate) fn recv_to_pkt(proxy: &super::UnixProxy, pkt: &mut VsockPacket) -> Re
         }
 
         match recv(
-            proxy.fd.as_raw_fd(),
+            proxy.as_raw_fd(),
             &mut buf[..max_len],
             MsgFlags::MSG_DONTWAIT,
         ) {
@@ -141,9 +144,12 @@ pub(crate) fn do_connect(
 ) -> ProxyUpdate {
     let mut update = ProxyUpdate::default();
 
+    if proxy.fd.is_none() {
+        return update;
+    }
     let addr = UnixAddr::new(&proxy.path).unwrap();
 
-    let result = match connect(proxy.fd.as_raw_fd(), &addr) {
+    let result = match connect(proxy.as_raw_fd(), &addr) {
         Ok(()) => {
             debug!("connect: Connected");
             switch_to_connected(proxy);
@@ -183,6 +189,7 @@ pub(crate) fn confirm_connect(
         proxy.peer_port,
     );
 
+    proxy.fd.as_ref()?;
     proxy.peer_buf_alloc = pkt.buf_alloc();
     proxy.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
 
@@ -303,7 +310,15 @@ fn repoll(proxy: &mut super::UnixProxy, update: &mut ProxyUpdate) {
     );
     if want != proxy.polled {
         proxy.polled = want;
-        update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), want));
+        update.polling = Some((proxy.id, proxy.as_raw_fd(), want));
+    }
+    // A burst of short-lived execs (notably virtio-fs cache trims) can exhaust the
+    // VMM's descriptors before the reaper runs. Only the ID needs to linger. Take
+    // the socket once, after any queued writes have drained or been reset.
+    if proxy.status == ProxyStatus::Closed
+        && let Some(fd) = proxy.fd.take()
+    {
+        update.closed_socket = Some(fd);
     }
 }
 
@@ -332,6 +347,7 @@ fn reset(proxy: &mut super::UnixProxy, update: &mut ProxyUpdate) {
     proxy.push_reset();
     let released = release(proxy);
     update.polling = released.polling.or(update.polling.take());
+    update.closed_socket = released.closed_socket;
     update.remove_proxy = released.remove_proxy;
     update.signal_queue = true;
 }
@@ -353,7 +369,7 @@ pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyU
         reset(proxy, &mut update);
         return update;
     };
-    let fd = proxy.fd.as_raw_fd();
+    let fd = proxy.as_raw_fd();
     match send_queued(fd, &mut proxy.tx_queue, buf, defs::CONN_TX_BUF_SIZE) {
         Ok(sent) => took(proxy, sent, &mut update),
         Err(TxError::Overrun) => {
@@ -377,7 +393,7 @@ pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyU
 
 /// Send what waits in `tx_queue` once the socket polls writable.
 fn flush_tx(proxy: &mut super::UnixProxy, update: &mut ProxyUpdate) {
-    match flush_queued(proxy.fd.as_raw_fd(), &mut proxy.tx_queue) {
+    match flush_queued(proxy.as_raw_fd(), &mut proxy.tx_queue) {
         Ok(sent) => took(proxy, sent, update),
         Err(e) => {
             debug!(
@@ -406,7 +422,7 @@ fn settle(proxy: &mut super::UnixProxy, update: &mut ProxyUpdate) {
     if proxy.peer_shutdown & super::uapi::VSOCK_FLAGS_SHUTDOWN_SEND == 0 {
         return;
     }
-    if let Err(e) = shutdown(proxy.fd.as_raw_fd(), Shutdown::Write) {
+    if let Err(e) = shutdown(proxy.as_raw_fd(), Shutdown::Write) {
         debug!("settle: shutdown failed: {e}");
     }
     if proxy.peer_shutdown == SHUTDOWN_MASK {
@@ -483,7 +499,7 @@ pub(crate) fn do_shutdown(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> Pr
     };
 
     if let Some(how) = how
-        && let Err(e) = shutdown(proxy.fd.as_raw_fd(), how)
+        && let Err(e) = shutdown(proxy.as_raw_fd(), how)
     {
         warn!("error sending shutdown to socket: {e}");
     }
@@ -520,11 +536,8 @@ pub(crate) fn release(proxy: &mut super::UnixProxy) -> ProxyUpdate {
         };
     }
 
-    // The guest reset or fully shut down an established connection. Tell the host peer now:
-    // with the socket left open it would only read EOF once the reaper drops this proxy, 5 s
-    // from now (local patch).
-    if let Err(e) = shutdown(proxy.fd.as_raw_fd(), Shutdown::Both) {
-        debug!("release: shutdown failed: {e}");
+    if proxy.fd.is_none() {
+        return ProxyUpdate::default();
     }
     proxy.status = ProxyStatus::Closed;
     proxy.tx_queue = VecDeque::new();
@@ -629,7 +642,7 @@ pub(crate) fn process_event(proxy: &mut super::UnixProxy, evset: EventSet) -> Pr
 }
 
 pub(crate) fn as_raw_fd(proxy: &super::UnixProxy) -> RawFd {
-    proxy.fd.as_raw_fd()
+    proxy.fd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
 }
 
 pub(crate) fn new_acceptor_proxy(
@@ -951,6 +964,7 @@ mod tests {
         let update = proxy.shutdown(&shutdown);
         assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
         assert_eq!(proxy.polled, EventSet::OUT);
+        assert!(proxy.fd.is_some());
         assert!(!pushed_ops(&mem, &rx).contains(&uapi::VSOCK_OP_RST));
 
         // The socket shut for reading polls readable: an IN reported with it reads nothing.
@@ -959,6 +973,7 @@ mod tests {
         assert!(host_eof(&theirs));
         assert_eq!(pushed_ops(&mem, &rx).last(), Some(&uapi::VSOCK_OP_RST));
         assert_eq!(proxy.status, ProxyStatus::Closed);
+        assert!(proxy.fd.is_none());
     }
 
     /// A host peer that shuts its write side still reads the guest data queued for it.
@@ -975,12 +990,14 @@ mod tests {
         proxy.process_event(EventSet::IN);
         assert_eq!(proxy.status, ProxyStatus::Connected);
         assert_eq!(proxy.polled, EventSet::OUT);
+        assert!(proxy.fd.is_some());
         assert!(!pushed_ops(&mem, &rx).contains(&uapi::VSOCK_OP_RST));
 
         let got = host_reads(&mut proxy, &theirs, EventSet::OUT);
         assert!(got == sent, "{} of {} bytes", got.len(), sent.len());
         assert_eq!(pushed_ops(&mem, &rx).last(), Some(&uapi::VSOCK_OP_RST));
         assert_eq!(proxy.status, ProxyStatus::Closed);
+        assert!(proxy.fd.is_none());
     }
 
     /// A guest that sends past its credit is reset.
@@ -1012,6 +1029,29 @@ mod tests {
         assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
         assert_eq!(proxy.polled, EventSet::empty());
         assert_eq!(pushed_ops(&mem, &rx), [uapi::VSOCK_OP_RST]);
+        assert!(proxy.fd.is_none());
+        assert!(update.closed_socket.is_some());
+        drop(update);
+        assert!(host_eof(&theirs));
+    }
+
+    /// The muxer can deregister the socket before its descriptor is reused. A late
+    /// response cannot reopen the proxy while its ID is still reserved.
+    #[test]
+    fn a_reset_releases_the_socket_before_the_proxy_id() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
+        let (ours, theirs) = pair();
+        let fd = ours.as_raw_fd();
+        let (mut proxy, _rx, tx) = connected_proxy(&mem, ours);
+        let update = proxy.release();
+        assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
+        assert_eq!(update.polling, Some((proxy.id, fd, EventSet::empty())));
+        assert_eq!(update.closed_socket.as_ref().unwrap().as_raw_fd(), fd);
+        drop(update);
+        assert!(host_eof(&theirs));
+        let response = guest_pkt(&mem, &tx, uapi::VSOCK_OP_RESPONSE, 0, &[]);
+        assert!(proxy.process_op_response(&response).polling.is_none());
+        assert_eq!(proxy.status, ProxyStatus::Closed);
     }
 
     /// Once reset, a connection ignores a credit update, a guest shutdown and the events

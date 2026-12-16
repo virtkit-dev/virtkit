@@ -72,6 +72,10 @@ pub struct ProxyUpdate {
     pub signal_queue: bool,
     pub remove_proxy: ProxyRemoval,
     pub polling: Option<(u64, RawFd, EventSet)>,
+    /// Keep a closed Unix socket alive until the muxer has removed its fd from polling.
+    /// The proxy ID stays reserved for longer, until the reaper runs (local patch).
+    #[cfg(unix)]
+    pub closed_socket: Option<OwnedFd>,
     pub new_proxy: Option<(u32, OwnedFd, AddressFamily, NewProxyType)>,
     pub push_accept: Option<(u64, u64)>,
     pub push_credit_req: Option<MuxerRx>,

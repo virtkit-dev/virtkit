@@ -413,12 +413,12 @@ by `a_reset_keeps_the_backend_for_the_next_activation`,
 
 ### virtio-vsock (forward-ported from the 1.19 tree)
 
-`src/devices/src/virtio/vsock/unix_proxy/unix.rs` — `release` shuts down the host socket and
-stops polling on an established connection's guest `OP_RST` or bidirectional `OP_SHUTDOWN`.
-Removal stays deferred; otherwise the host peer reads EOF only when the reaper drops the
-proxy 5 s later. Upstream already removes not-yet-connected proxies immediately. The 1.19
-patch originally covered those connections (a readiness probe during boot). Unix hosts
-only; Windows `release` remains upstream's.
+`src/devices/src/virtio/vsock/{proxy.rs,unix_proxy/{mod.rs,unix.rs}}` — on Unix, a closed
+connection gives its socket to the muxer update so it closes as soon as polling stops.
+The reaper keeps the proxy ID reserved for 5 s. Keeping the socket that long too could
+exhaust the VMM's descriptors during a burst of guest commands such as virtio-fs cache
+trims. A connection with queued writes still gets time to drain. Upstream already removes
+not-yet-connected proxies immediately. Windows `release` remains upstream's.
 
 `src/devices/src/virtio/vsock/{muxer.rs,mod.rs}` — `UnixProxy::new` failure (host `socket()`
 under fd or memory exhaustion) resets the guest's connect instead of panicking the device
