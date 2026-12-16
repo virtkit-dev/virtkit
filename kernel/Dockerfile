@@ -6,8 +6,9 @@
 #   CIFS/9p/XFS/SCSI/FIPS, debug, exotic netfilter, CPU-freq/thermal/NUMA and unprivileged
 #   eBPF. The host switch handles networking. Jobs needing IPsec, VXLAN or other removed
 #   tunnels supply a kernel in their bundle.
-# - kernel-modules.config enables LoadPin and puts less common networking, netfilter,
-#   storage, filesystem and crypto features in a module image appended to vmlinux.
+# - kernel-modules.config enables LoadPin and packages less frequently used
+#   networking, netfilter, storage, filesystem and crypto features in a module image
+#   appended to vmlinux.
 #
 # Built in the SAME image as the binaries (virtkit-build, the .devcontainer Nix image —
 # base digest- and flake.lock-pinned, and it carries the rust toolchain recent kernels want
@@ -182,10 +183,14 @@ RUN set -e; \
         || { echo "no /dev/net/tun in modules.devname"; exit 1; }; \
     grep -q '^dm[-_]mod mapper/control c10:236$' "$root/modules.devname" \
         || { echo "no /dev/mapper/control in modules.devname"; exit 1; }; \
+    grep -q '^autofs4 autofs c10:235$' "$root/modules.devname" \
+        || { echo "no /dev/autofs in modules.devname"; exit 1; }; \
     rm -f "$root/build" "$root/source"; \
     for m in wireguard macvlan btrfs bridge \
              br_netfilter nf_conntrack_netlink tun kvm kvm-intel kvm-amd dm-mod dm-crypt \
-             dm-snapshot dm-thin-pool dm-mirror dm-raid nbd raid1 xts vfat isofs squashfs; do \
+             dm-snapshot dm-thin-pool dm-mirror dm-raid nbd raid1 xts vfat isofs squashfs \
+             nf_conntrack nf_nat iptable_filter iptable_nat xt_conntrack xt_nat xt_MASQUERADE \
+             autofs4; do \
         grep -q "/$m\.ko:" "$root/modules.dep" || { echo "no $m module was built"; exit 1; }; \
     done; \
     mkdir "$root/virtkit"; \

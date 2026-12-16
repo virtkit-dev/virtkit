@@ -230,15 +230,16 @@ them or install modules in the guest image.
 
 - links and tunnels: `ip link add wg0 type wireguard`, bridges, veth pairs, macvlan and
   macvtap, TUN/TAP, packet sockets;
-- netfilter: nf_tables (`nft`, `iptables-nft`), the less common iptables matches and
-  targets (`owner`, `iprange`, `mac`, `physdev`, `TCPMSS`, `LOG`, `CONNMARK`, `CT`, `NETMAP`,
-  `TTL`/`HL`, ...), the security tables, arptables, conntrack's netlink interface and FTP
-  helper, NFLOG, NFQUEUE;
+- netfilter: connection tracking and NAT, nf_tables (`nft`, `iptables-nft`), iptables
+  tables, matches and targets, arptables, conntrack's netlink interface and FTP helper,
+  NFLOG, NFQUEUE. The `nf_conntrack` sysctls appear only after the module loads.
+  Before setting them, list `nf_conntrack` in `/etc/modules-load.d` or run
+  `modprobe nf_conntrack`;
 - the `fq`, `fq_codel` and `multiq` qdiscs and the cgroup classifier;
 - storage: device mapper targets for LUKS and LVM (`cryptsetup`, `lvm`), MD RAID 0, 1,
   10 and 4/5/6 (`mdadm`), and NBD (`qemu-nbd`). `/dev/nbd0` appears only after `nbd`
   loads. Load it with `/dev/vk-modprobe nbd` or by looking up its netlink family;
-- filesystems: btrfs, FAT, ISO 9660, UDF, squashfs, erofs, binfmt_misc;
+- filesystems: btrfs, FAT, ISO 9660, UDF, squashfs, erofs, autofs, binfmt_misc;
 - KVM, loaded at boot only for `--nested` guests;
 - the crypto API's AES-NI ciphers and modes (`xts`, `cbc`, `gcm`, ...) and `AF_ALG`.
 

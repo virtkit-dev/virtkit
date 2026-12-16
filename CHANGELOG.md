@@ -13,14 +13,15 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
-- **vk's guest kernel loads rarely used features on demand.** WireGuard, the bridge, veth,
-  macvlan and macvtap, TUN/TAP, packet sockets, nf_tables, the less common iptables matches
-  and targets, the security tables, arptables, conntrack's netlink interface and FTP
-  helper, NFLOG, NFQUEUE, some tc qdiscs and classifiers, erofs, binfmt_misc, the crypto
-  API's AES-NI ciphers and `AF_ALG` now load as modules. No configuration is needed. First
-  use takes a few extra milliseconds. KVM loads at boot in a `--nested` guest. Outside
-  `vk build`, the image's own `modprobe` and udev can find the modules at
-  `/lib/modules/$(uname -r)`. The kernel is 2.5 MB smaller, and guests still cannot load
+- **vk's guest kernel loads features on first use.** WireGuard, the bridge, veth, macvlan
+  and macvtap, TUN/TAP, packet sockets, connection tracking and NAT, nf_tables,
+  iptables tables, matches and targets, arptables, conntrack's netlink interface and
+  FTP helper, NFLOG, NFQUEUE, some tc qdiscs and classifiers, erofs, autofs, binfmt_misc,
+  the crypto API's AES-NI ciphers and `AF_ALG` now load as modules. No configuration is
+  needed. First use takes a few extra milliseconds. The `nf_conntrack` sysctls appear
+  only after connection tracking loads. KVM loads at boot in a `--nested` guest.
+  Outside `vk build`, vk normally mounts the modules at `/lib/modules/$(uname -r)` for
+  the image's `modprobe` and udev. The kernel is smaller, and guests still cannot load
   their own code into it.
 - **vk now rejects the kernel arguments `loadpin.enforce` and `loadpin.exclude`.**
   vk reserves these settings so its kernel can use LoadPin to load only its own modules.

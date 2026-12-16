@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Check that vk-agent loads WireGuard, an iptables match, TUN and btrfs on first
-# use across init modes. With the default init, storage.sh also checks the device
-# mapper with LUKS and LVM, MD RAID, NBD, FAT, ISO 9660 and squashfs.
+# Across init modes, check that vk-agent loads WireGuard, an iptables match,
+# conntrack, NAT, TUN, autofs and btrfs on first use. With the default init,
+# storage.sh also checks device mapper with LUKS and LVM, MD RAID, NBD, FAT,
+# ISO 9660 and squashfs.
 # Only --nested guests should boot with KVM loaded and /dev/kvm available.
 # Test dm_crypt, NBD and squashfs with current and older kmod and BusyBox modprobe.
 # LoadPin must reject modules from other filesystems or memory, and the module
