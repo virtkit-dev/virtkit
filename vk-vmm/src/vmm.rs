@@ -894,14 +894,14 @@ fn cloud_hypervisor_requested(
 /// `nested` module parameter — the same two files libkrun's own `krun_check_nested_virt`
 /// reads.
 pub fn host_nesting_enabled() -> bool {
-    nesting_enabled_in(Path::new("/sys/module"))
+    nesting_module_in(Path::new("/sys/module")).is_some()
 }
 
-/// [`host_nesting_enabled`] against an arbitrary `/sys/module` root, so the parse is
-/// testable. Absent files mean no nesting: a module that is not loaded (or a host
-/// that is not x86) exposes no parameter to read.
-fn nesting_enabled_in(sys_module: &Path) -> bool {
-    ["kvm_intel", "kvm_amd"].iter().any(|module| {
+/// Find the host KVM module (`kvm_intel` or `kvm_amd`) with `nested` enabled.
+/// Tests can substitute their own `/sys/module` root. Treat a missing parameter
+/// as disabled, as when the module is unloaded or the host is non-x86.
+pub(crate) fn nesting_module_in(sys_module: &Path) -> Option<&'static str> {
+    ["kvm_intel", "kvm_amd"].into_iter().find(|module| {
         std::fs::read_to_string(sys_module.join(module).join("parameters/nested"))
             .is_ok_and(|enabled| matches!(enabled.trim(), "1" | "Y" | "y"))
     })
@@ -1034,21 +1034,22 @@ mod tests {
         };
         // neither module present: nothing to read, so no nesting
         std::fs::create_dir_all(&root).unwrap();
-        assert!(!nesting_enabled_in(&root));
+        assert_eq!(nesting_module_in(&root), None);
         // "1" or "Y" (kvm_amd vs kvm_intel), matched case-insensitively as libkrun does,
         // with the newline sysfs writes
         for enabled in ["1", "Y\n", "y"] {
             write("kvm_intel", enabled);
-            assert!(
-                nesting_enabled_in(&root),
+            assert_eq!(
+                nesting_module_in(&root),
+                Some("kvm_intel"),
                 "{enabled:?} should read as nested"
             );
         }
         write("kvm_intel", "0\n");
-        assert!(!nesting_enabled_in(&root));
+        assert_eq!(nesting_module_in(&root), None);
         // either vendor's module is enough — only one matches the host CPU
         write("kvm_amd", "1\n");
-        assert!(nesting_enabled_in(&root));
+        assert_eq!(nesting_module_in(&root), Some("kvm_amd"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

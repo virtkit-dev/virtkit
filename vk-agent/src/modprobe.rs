@@ -28,6 +28,10 @@ pub const DISK_TOKEN: &str = "VIRTKIT_MODULES";
 /// `VIRTKIT_MODULES_TREE=1` requests a mount at `/lib/modules/<release>`
 /// for the guest's `modprobe`.
 pub const TREE_TOKEN: &str = "VIRTKIT_MODULES_TREE";
+/// `VIRTKIT_MODPROBE=<set>,...` selects module sets to load at boot. Each set
+/// names a file under `virtkit/` in the image listing modules such as `kvm-intel`
+/// or `kvm-amd`.
+pub const LOAD_TOKEN: &str = "VIRTKIT_MODPROBE";
 
 /// Guest path for the agent when it serves as `kernel.modprobe`.
 pub const HELPER_PATH: &str = "/dev/vk-modprobe";
@@ -509,6 +513,24 @@ pub fn tree_of(cmdline: &str) -> bool {
     })
 }
 
+/// Read boot sets from the last [`LOAD_TOKEN`] assignment on `cmdline`, as [`disk_of`]
+/// does for the disk. Only accept `[a-z0-9-]+` because each name becomes a path
+/// under the module image.
+pub fn sets_of(cmdline: &str) -> impl Iterator<Item = &str> {
+    cmdline
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix(LOAD_TOKEN)?.strip_prefix('='))
+        .next_back()
+        .unwrap_or_default()
+        .split(',')
+        .filter(|set| {
+            !set.is_empty()
+                && set
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
 /// Use the last `VIRTKIT_MODULES=` token so the host can override earlier values.
 pub fn disk_of(cmdline: &str) -> Option<&str> {
     cmdline
@@ -959,6 +981,23 @@ alias usb:v*p*d*dc*dsc*dp*ic*isc*ip*in* cp210x
         // Many stars against a long text that does not match: no exponential backtracking.
         let text = format!("{}b", "a".repeat(200));
         assert!(!matches("*a*a*a*a*a*a*a*a*a*a*c", &text));
+    }
+
+    #[test]
+    fn the_boot_module_sets_are_named_on_the_kernel_command_line() {
+        let sets = |cmdline| sets_of(cmdline).collect::<Vec<_>>();
+        assert!(sets("VIRTKIT_MODULES=/dev/vdc").is_empty());
+        assert!(sets("VIRTKIT_MODPROBE=").is_empty());
+        assert_eq!(sets("VIRTKIT_MODPROBE=a,b-2"), ["a", "b-2"]);
+        assert_eq!(
+            sets("VIRTKIT_MODPROBE=a VIRTKIT_MODPROBE=kvm-amd"),
+            ["kvm-amd"]
+        );
+        assert_eq!(
+            sets("VIRTKIT_MODPROBE=../x,,a/b,Kvm,kvm-intel"),
+            ["kvm-intel"]
+        );
+        assert!(sets("VIRTKIT_MODPROBEX=a").is_empty());
     }
 
     #[test]

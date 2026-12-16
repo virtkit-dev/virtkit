@@ -239,6 +239,7 @@ them or install modules in the guest image.
   10 and 4/5/6 (`mdadm`), and NBD (`qemu-nbd`). `/dev/nbd0` appears only after `nbd`
   loads. Load it with `/dev/vk-modprobe nbd` or by looking up its netlink family;
 - filesystems: btrfs, FAT, ISO 9660, UDF, squashfs, erofs, binfmt_misc;
+- KVM, loaded at boot only for `--nested` guests;
 - the crypto API's AES-NI ciphers and modes (`xts`, `cbc`, `gcm`, ...) and `AF_ALG`.
 
 The first use adds a few milliseconds per module.

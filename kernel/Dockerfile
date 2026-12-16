@@ -103,7 +103,7 @@ RUN export ARCH=x86_64 RO_LIMIT=$(( 12 * 1024 * 1024 )) \
                   CONFIG_CRAMFS CONFIG_CRAMFS_BLOCKDEV \
                   CONFIG_DAX CONFIG_FS_DAX CONFIG_FUSE_DAX \
                   CONFIG_BLK_DEV_INITRD CONFIG_DEVTMPFS_MOUNT \
-                  CONFIG_KVM CONFIG_KVM_INTEL CONFIG_KVM_AMD CONFIG_KVM_IOAPIC \
+                  CONFIG_KVM_IOAPIC \
                   CONFIG_ACPI CONFIG_ACPI_BUTTON CONFIG_INPUT_EVDEV \
                   CONFIG_DUMMY CONFIG_IPV6 \
                   CONFIG_SECURITY_LOADPIN CONFIG_SECURITY_LOADPIN_ENFORCE \
@@ -151,6 +151,8 @@ RUN export ARCH=x86_64 RO_LIMIT=$(( 12 * 1024 * 1024 )) \
 # as "<module> <companion>...". dockerd expects br_netfilter with bridge but
 # does not request it. virtkit/options lists defaults as "<module> <parameter>...".
 # These enable NBD partitions unless the caller supplies explicit parameters.
+# virtkit/kvm-intel and virtkit/kvm-amd list the modules loaded at boot for a guest
+# with nested virtualization.
 #
 # cramfs exposes plain .ko files so modprobe can load from disk as LoadPin requires.
 # It compresses each page with zlib, reusing the kernel's initramfs decoder, and
@@ -182,11 +184,13 @@ RUN set -e; \
         || { echo "no /dev/mapper/control in modules.devname"; exit 1; }; \
     rm -f "$root/build" "$root/source"; \
     for m in wireguard macvlan btrfs bridge \
-             br_netfilter nf_conntrack_netlink tun dm-mod dm-crypt \
+             br_netfilter nf_conntrack_netlink tun kvm kvm-intel kvm-amd dm-mod dm-crypt \
              dm-snapshot dm-thin-pool dm-mirror dm-raid nbd raid1 xts vfat isofs squashfs; do \
         grep -q "/$m\.ko:" "$root/modules.dep" || { echo "no $m module was built"; exit 1; }; \
     done; \
     mkdir "$root/virtkit"; \
+    echo kvm-intel > "$root/virtkit/kvm-intel"; \
+    echo kvm-amd > "$root/virtkit/kvm-amd"; \
     echo 'bridge br_netfilter' > "$root/virtkit/with"; \
     echo 'nbd max_part=16' > "$root/virtkit/options"; \
     rm -f /build/modules.img; \

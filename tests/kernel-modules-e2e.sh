@@ -2,6 +2,7 @@
 # Check that vk-agent loads WireGuard, an iptables match, TUN and btrfs on first
 # use across init modes. With the default init, storage.sh also checks the device
 # mapper with LUKS and LVM, MD RAID, NBD, FAT, ISO 9660 and squashfs.
+# Only --nested guests should boot with KVM loaded and /dev/kvm available.
 # Test dm_crypt, NBD and squashfs with current and older kmod and BusyBox modprobe.
 # LoadPin must reject modules from other filesystems or memory, and the module
 # disk must stay read-only. A private /dev hides the helper from containers
@@ -30,6 +31,11 @@ check_modules "the default init"
 check_modules "--ram" --ram
 check_modules "--init entrypoint" --init entrypoint
 check_modules "--init image" --init image --init-argv '/bin/sleep infinity'
+case $(cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested \
+  2>/dev/null || true) in
+  Y | 1) check_modules "--nested" --nested ;;
+  *) echo "skip: KVM nesting is off, /dev/kvm in a guest is not checked" ;;
+esac
 
 for stage in old-kmod busybox; do
   run_in --target "$stage" -- /ctx/modprobe.sh || { echo "FAIL: modprobe of $stage"; exit 1; }

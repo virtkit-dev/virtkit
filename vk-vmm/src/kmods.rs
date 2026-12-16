@@ -23,9 +23,26 @@ const FOOTER_LEN: u64 = (MARKER.len() + 16 + 1 + 16 + 1) as u64;
 
 /// Tells the agent which disk holds the kernel's modules.
 pub const DISK_TOKEN: &str = "VIRTKIT_MODULES";
+/// Ask the agent to load module sets at boot. For nested guests, `kvm-intel` or
+/// `kvm-amd` makes `/dev/kvm` available from the first command if the driver
+/// registers the device.
+pub const LOAD_TOKEN: &str = "VIRTKIT_MODPROBE";
 /// Ask the agent to mount modules at `/lib/modules/<release>` for the guest's
 /// `modprobe`. Omit this during builds to keep the mount point out of the image.
 pub const TREE_TOKEN: &str = "VIRTKIT_MODULES_TREE";
+
+/// A nested guest shares the host's CPU vendor. Select the matching boot set
+/// only if [`crate::vmm::nesting_module_in`] finds a host module that allows nesting.
+fn boot_sets(nested: bool, host_module: Option<&str>) -> Vec<&'static str> {
+    if !nested {
+        return Vec::new();
+    }
+    match host_module {
+        Some("kvm_amd") => vec!["kvm-amd"],
+        Some("kvm_intel") => vec!["kvm-intel"],
+        _ => Vec::new(),
+    }
+}
 
 /// Return the module image's `(offset, length)`, or `None` if the kernel file
 /// has no module footer.
@@ -135,6 +152,11 @@ fn image(kernel: &Path) -> Result<Option<RawFd>> {
 /// or disk name remains, or the token would exceed the command line limit.
 /// Without the disk, the agent disables module loading on vk's kernel.
 pub fn attach(spec: &VmSpec) -> Option<(VmSpec, RawFd)> {
+    attach_in(spec, Path::new("/sys/module"))
+}
+
+/// [`attach`], with the host's module parameters under `sys_module`.
+fn attach_in(spec: &VmSpec, sys_module: &Path) -> Option<(VmSpec, RawFd)> {
     let fd = match image(&spec.kernel) {
         Ok(fd) => fd?,
         Err(e) => {
@@ -157,6 +179,17 @@ pub fn attach(spec: &VmSpec) -> Option<(VmSpec, RawFd)> {
     ));
     // User arguments already end the command line and must stay last.
     let mut prefix = format!("{DISK_TOKEN}=/dev/vd{letter} ");
+    let host_module = spec
+        .nested
+        .then(|| crate::vmm::nesting_module_in(sys_module))
+        .flatten();
+    let sets = boot_sets(spec.nested, host_module);
+    if spec.nested && sets.is_empty() {
+        eprintln!("virtkit: warning: the host allows no nesting: the guest gets no /dev/kvm");
+    }
+    if !sets.is_empty() {
+        prefix.push_str(&format!("{LOAD_TOKEN}={} ", sets.join(",")));
+    }
     if spec
         .disks
         .iter()
@@ -282,6 +315,14 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_that_may_virtualize_loads_kvm_for_the_hosts_cpu() {
+        assert!(boot_sets(false, Some("kvm_intel")).is_empty());
+        assert_eq!(boot_sets(true, Some("kvm_intel")), ["kvm-intel"]);
+        assert_eq!(boot_sets(true, Some("kvm_amd")), ["kvm-amd"]);
+        assert!(boot_sets(true, None).is_empty());
+    }
+
+    #[test]
     fn the_module_disk_needs_a_device_slot() {
         let kernel = Path::new("/vmlinux");
         assert!(has_room(&spec(kernel, 1, 0, 0)));
@@ -327,6 +368,16 @@ mod tests {
             .with_dirty_control("/run/dirty".into());
         let (attached, _) = attach(&stage).unwrap();
         assert_eq!(attached.cmdline, "VIRTKIT_MODULES=/dev/vdc console=hvc0");
+        // Request the KVM driver for the host CPU at guest boot.
+        let sys_module = vk_testtmp::Scratch::dir("kmods-nested");
+        let nested_dir = sys_module.join("kvm_amd/parameters");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(nested_dir.join("nested"), "1\n").unwrap();
+        let mut nested = spec(&kernel, 2, 0, 0);
+        nested.nested = true;
+        let (attached, _) = attach_in(&nested, &sys_module).unwrap();
+        let tokens = "VIRTKIT_MODULES=/dev/vdc VIRTKIT_MODPROBE=kvm-amd VIRTKIT_MODULES_TREE=1";
+        assert_eq!(attached.cmdline, format!("{tokens} console=hvc0"));
         // A kernel without an image, a guest without a slot or command line room: unchanged.
         let (_dir, plain) = kernel_with("attach-plain", b"");
         assert!(attach(&spec(&plain, 2, 0, 0)).is_none());

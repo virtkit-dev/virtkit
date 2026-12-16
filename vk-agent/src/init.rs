@@ -1256,7 +1256,9 @@ const MODPROBE_SYSCTL: &str = "/proc/sys/kernel/modprobe";
 /// With `VIRTKIT_MODULES=<device>` on `cmdline`, [`pin_modules`] pins LoadPin
 /// to the disk. Then [`publish_modprobe`] installs the agent as the on-demand
 /// loader and [`make_module_nodes`] creates nodes that trigger module requests.
-/// Both steps warn on failure. Without the disk, [`lock_modules`] disables loading.
+/// Both steps warn on failure. The agent then loads the boot modules (KVM)
+/// selected by [`crate::modprobe::sets_of`]. Without the disk, [`lock_modules`]
+/// disables loading.
 ///
 /// Other kernels from an image, a disk or `--kernel` keep their own module
 /// policy. `proc` is the path to `/proc`.
@@ -1276,6 +1278,21 @@ fn restrict_modules(cmdline: &str, proc: &Path) -> Result<()> {
     });
     publish_modprobe();
     make_module_nodes(root);
+    for set in crate::modprobe::sets_of(cmdline) {
+        // A missing driver leaves the device unavailable but should not prevent boot.
+        let names = std::fs::read_to_string(root.join("virtkit").join(set))
+            .with_context(|| format!("the module set {set}"));
+        match names {
+            Ok(names) => {
+                for name in names.split_whitespace() {
+                    if let Err(e) = crate::modprobe::load(root, name, &[]) {
+                        warn!("vk-agent preinit: loading {name} ({set}): {e}");
+                    }
+                }
+            }
+            Err(e) => warn!("vk-agent preinit: {e:#}"),
+        }
+    }
     Ok(())
 }
 
@@ -1671,8 +1688,8 @@ fn mount_api_filesystems() -> Result<()> {
     // /dev/kvm, when nested virtualization gave this guest one: devtmpfs creates it
     // root-only and there is no udev here to widen it, so an unprivileged in-guest
     // process (a `vk exec --user` shell, a CI job) could not boot a microVM of its own.
-    // Absent on a guest whose CPUID carries no VMX/SVM — its kvm module then registers
-    // no node, which is the NotFound below. Widening it is harmless: the isolation
+    // On vk's kernel, `restrict_modules` runs first and loads KVM for `--nested` guests.
+    // Expect NotFound if KVM registered no device. Widening it is harmless: the isolation
     // boundary is the VM around this and no host access is handed out here.
     {
         use std::os::unix::fs::PermissionsExt;

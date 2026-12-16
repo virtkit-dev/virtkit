@@ -55,6 +55,17 @@ ip tuntap add dev vktun0 mode tun || fail "no TUN device"
 loaded tun || fail "a TUN device without the module"
 [ "$(stat -c %a /dev/net/tun)" = 666 ] || fail "/dev/net/tun is $(stat -c %a /dev/net/tun), not 666"
 echo "ok: tun loaded when /dev/net/tun was opened"
+# Expect KVM and /dev/kvm at boot only if the guest CPU exposes VMX or SVM.
+if grep -Eq '^flags.* (vmx|svm)( |$)' /proc/cpuinfo; then
+  loaded kvm_intel || loaded kvm_amd || fail "a guest that may virtualize without kvm"
+  : </dev/kvm || fail "/dev/kvm does not open"
+  [ "$(stat -c %a /dev/kvm)" = 666 ] || fail "/dev/kvm is $(stat -c %a /dev/kvm), not 666"
+  echo "ok: kvm is loaded and /dev/kvm opens"
+else
+  [ -e /dev/kvm ] && fail "/dev/kvm on a CPU that cannot virtualize"
+  loaded kvm && fail "kvm is loaded on a CPU that cannot virtualize"
+  echo "ok: no /dev/kvm, the CPU cannot virtualize"
+fi
 
 # A PID namespace alone still sees the agent in the guest's /dev. A private
 # /dev hides the helper from the container, but the kernel can still invoke it.
