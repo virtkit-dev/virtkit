@@ -7,7 +7,7 @@
 #   eBPF. The host switch handles networking. Jobs needing IPsec, VXLAN or other removed
 #   tunnels supply a kernel in their bundle.
 # - kernel-modules.config enables LoadPin and puts less common networking, netfilter,
-#   filesystem and crypto features in a module image appended to vmlinux.
+#   storage, filesystem and crypto features in a module image appended to vmlinux.
 #
 # Built in the SAME image as the binaries (virtkit-build, the .devcontainer Nix image —
 # base digest- and flake.lock-pinned, and it carries the rust toolchain recent kernels want
@@ -149,7 +149,8 @@ RUN export ARCH=x86_64 RO_LIMIT=$(( 12 * 1024 * 1024 )) \
 # Add modules.builtin.alias so vk-agent can resolve built-in aliases as text
 # (depmod provides only a binary index). virtkit/with lists companion modules
 # as "<module> <companion>...". dockerd expects br_netfilter with bridge but
-# does not request it.
+# does not request it. virtkit/options lists defaults as "<module> <parameter>...".
+# These enable NBD partitions unless the caller supplies explicit parameters.
 #
 # cramfs exposes plain .ko files so modprobe can load from disk as LoadPin requires.
 # It compresses each page with zlib, reusing the kernel's initramfs decoder, and
@@ -177,13 +178,17 @@ RUN set -e; \
         || { echo "no built-in alias for ext4 in modules.builtin.alias"; exit 1; }; \
     grep -q '^tun net/tun c10:200$' "$root/modules.devname" \
         || { echo "no /dev/net/tun in modules.devname"; exit 1; }; \
+    grep -q '^dm[-_]mod mapper/control c10:236$' "$root/modules.devname" \
+        || { echo "no /dev/mapper/control in modules.devname"; exit 1; }; \
     rm -f "$root/build" "$root/source"; \
-    for m in wireguard macvlan bridge \
-             br_netfilter nf_conntrack_netlink tun; do \
+    for m in wireguard macvlan btrfs bridge \
+             br_netfilter nf_conntrack_netlink tun dm-mod dm-crypt \
+             dm-snapshot dm-thin-pool dm-mirror dm-raid nbd raid1 xts vfat isofs squashfs; do \
         grep -q "/$m\.ko:" "$root/modules.dep" || { echo "no $m module was built"; exit 1; }; \
     done; \
     mkdir "$root/virtkit"; \
     echo 'bridge br_netfilter' > "$root/virtkit/with"; \
+    echo 'nbd max_part=16' > "$root/virtkit/options"; \
     rm -f /build/modules.img; \
     /opt/util-linux-bin/bin/mkfs.cramfs -b 4096 -N little -n vk-modules "$root" /build/modules.img; \
     truncate -s %4096 /build/modules.img; \

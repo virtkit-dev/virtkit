@@ -37,6 +37,18 @@ perl -e 'socket(my $s, 17, 3, 0) or die "$!\n"' || fail "no packet socket"
 loaded af_packet || fail "a packet socket without af_packet"
 echo "ok: af_packet loaded on first use"
 
+loaded btrfs && fail "btrfs is loaded before anything used it"
+truncate -s 256M /var/tmp/btrfs.img
+mkfs.btrfs -q /var/tmp/btrfs.img
+mkdir -p /mnt/btrfs
+start=$(date +%s%N)
+mount -o loop /var/tmp/btrfs.img /mnt/btrfs || fail "no btrfs mount"
+took=$(ms "$start")
+echo hello >/mnt/btrfs/file
+[ "$(cat /mnt/btrfs/file)" = hello ] && loaded btrfs || fail "btrfs does not hold a file"
+umount /mnt/btrfs
+echo "ok: btrfs loaded on first mount (${took} ms)"
+
 # A device node that exists before its module: the first open loads it.
 loaded tun && fail "tun is loaded before anything used it"
 ip tuntap add dev vktun0 mode tun || fail "no TUN device"

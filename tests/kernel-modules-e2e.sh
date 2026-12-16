@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Check that vk-agent handles first-use requests for WireGuard, an iptables match
-# and TUN across init modes. LoadPin must reject modules from other filesystems
-# or memory, and the module disk must stay read-only. A container with a private
-# /dev cannot invoke the helper directly, but kernel requests still work.
+# Check that vk-agent loads WireGuard, an iptables match, TUN and btrfs on first
+# use across init modes. With the default init, storage.sh also checks the device
+# mapper with LUKS and LVM, MD RAID, NBD, FAT, ISO 9660 and squashfs.
+# LoadPin must reject modules from other filesystems or memory, and the module
+# disk must stay read-only. A private /dev hides the helper from containers
+# while still allowing kernel requests.
 #
 # Run:  VK=./dist/vk tests/kernel-modules-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent, KVM, and network to pull Debian.
@@ -27,5 +29,8 @@ check_modules "the default init"
 check_modules "--ram" --ram
 check_modules "--init entrypoint" --init entrypoint
 check_modules "--init image" --init image --init-argv '/bin/sleep infinity'
+
+# Argon2id sizes its memory cost to the guest's.
+run_in --mem 4G -- /ctx/storage.sh || { echo "FAIL: storage on vk's kernel"; exit 1; }
 
 echo "PASS: kernel-modules-e2e"

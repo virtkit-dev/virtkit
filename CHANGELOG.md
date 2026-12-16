@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Guests can partition, encrypt and install to disks or open existing installations
+  without `--kernel image`.** vk's kernel supports `cryptsetup` (LUKS2), `lvm`, `mdadm`
+  and `qemu-nbd`. It loads the device mapper, MD RAID, btrfs, FAT, ISO 9660, UDF and
+  squashfs on demand. For NBD, run `/dev/vk-modprobe nbd` before `qemu-nbd`.
+
 ### Changed
 
 - **vk's guest kernel loads rarely used features on demand.** WireGuard,

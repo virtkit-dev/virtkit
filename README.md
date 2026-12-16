@@ -235,8 +235,11 @@ them or install modules in the guest image.
   `TTL`/`HL`, ...), the security tables, arptables, conntrack's netlink interface and FTP
   helper, NFLOG, NFQUEUE;
 - the `fq`, `fq_codel` and `multiq` qdiscs and the cgroup classifier;
-- erofs, binfmt_misc;
-- the crypto API's AES-NI ciphers and modes (`gcm`, `ctr`, ...) and `AF_ALG`.
+- storage: device mapper targets for LUKS and LVM (`cryptsetup`, `lvm`), MD RAID 0, 1,
+  10 and 4/5/6 (`mdadm`), and NBD (`qemu-nbd`). `/dev/nbd0` appears only after `nbd`
+  loads. Load it with `/dev/vk-modprobe nbd` or by looking up its netlink family;
+- filesystems: btrfs, FAT, ISO 9660, UDF, squashfs, erofs, binfmt_misc;
+- the crypto API's AES-NI ciphers and modes (`xts`, `cbc`, `gcm`, ...) and `AF_ALG`.
 
 The first use adds a few milliseconds per module.
 
