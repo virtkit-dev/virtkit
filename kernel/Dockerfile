@@ -7,7 +7,7 @@
 #   eBPF. The host switch handles networking. Jobs needing IPsec, VXLAN or other removed
 #   tunnels supply a kernel in their bundle.
 # - kernel-modules.config enables LoadPin and packages less frequently used
-#   networking, netfilter, storage, filesystem and crypto features in a module image
+#   USB, networking, netfilter, storage, filesystem and crypto features in a module image
 #   appended to vmlinux.
 #
 # Built in the SAME image as the binaries (virtkit-build, the .devcontainer Nix image —
@@ -153,7 +153,7 @@ RUN export ARCH=x86_64 RO_LIMIT=$(( 12 * 1024 * 1024 )) \
 # does not request it. virtkit/options lists defaults as "<module> <parameter>...".
 # These enable NBD partitions unless the caller supplies explicit parameters.
 # virtkit/kvm-intel and virtkit/kvm-amd list the modules loaded at boot for a guest
-# with nested virtualization.
+# with nested virtualization. virtkit/usb lists drivers for USB passthrough.
 #
 # cramfs exposes plain .ko files so modprobe can load from disk as LoadPin requires.
 # It compresses each page with zlib, reusing the kernel's initramfs decoder, and
@@ -186,7 +186,7 @@ RUN set -e; \
     grep -q '^autofs4 autofs c10:235$' "$root/modules.devname" \
         || { echo "no /dev/autofs in modules.devname"; exit 1; }; \
     rm -f "$root/build" "$root/source"; \
-    for m in wireguard macvlan btrfs bridge \
+    for m in usb-common xhci-pci cp210x ftdi_sio ch341 pl2303 cdc-acm wireguard macvlan btrfs bridge \
              br_netfilter nf_conntrack_netlink tun kvm kvm-intel kvm-amd dm-mod dm-crypt \
              dm-snapshot dm-thin-pool dm-mirror dm-raid nbd raid1 xts vfat isofs squashfs \
              nf_conntrack nf_nat iptable_filter iptable_nat xt_conntrack xt_nat xt_MASQUERADE \
@@ -194,6 +194,7 @@ RUN set -e; \
         grep -q "/$m\.ko:" "$root/modules.dep" || { echo "no $m module was built"; exit 1; }; \
     done; \
     mkdir "$root/virtkit"; \
+    printf '%s\n' xhci-pci cdc-acm cp210x ftdi_sio ch341 pl2303 > "$root/virtkit/usb"; \
     echo kvm-intel > "$root/virtkit/kvm-intel"; \
     echo kvm-amd > "$root/virtkit/kvm-amd"; \
     echo 'bridge br_netfilter' > "$root/virtkit/with"; \

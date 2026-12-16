@@ -122,15 +122,15 @@ disk=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^VIRTKIT_MODULES=//p' | tail -n1)
 [ -b "$disk" ] || fail "no module disk named on the command line"
 mkdir -p /mnt/modules
 mount -t cramfs -o ro "$disk" /mnt/modules || fail "the module disk does not mount"
-# binfmt_misc has no module dependencies.
-module=$(find /mnt/modules -name 'binfmt_misc.ko')
-[ -n "$module" ] || fail "no binfmt_misc module on the disk"
+# usb-common has no module dependencies.
+module=$(find /mnt/modules -name 'usb-common.ko')
+[ -n "$module" ] || fail "no usb-common module on the disk"
 
 # A copy on another filesystem, through finit_module(2).
 mkdir -p /mnt/copy
 mount -t tmpfs none /mnt/copy
-cp "$module" /mnt/copy/binfmt_misc.ko
-if out=$(insmod /mnt/copy/binfmt_misc.ko 2>&1); then
+cp "$module" /mnt/copy/usb-common.ko
+if out=$(insmod /mnt/copy/usb-common.ko 2>&1); then
   fail "insmod of a copy worked"
 fi
 case $out in
@@ -139,12 +139,12 @@ case $out in
 esac
 # From memory, through init_module(2).
 out=$(perl -e '
-  open(my $f, "<", "/mnt/copy/binfmt_misc.ko") or die; binmode $f; local $/; my $image = <$f>;
+  open(my $f, "<", "/mnt/copy/usb-common.ko") or die; binmode $f; local $/; my $image = <$f>;
   my $params = "";
   my $rc = syscall(175, $image, length($image), $params);
   print $rc == 0 ? "loaded" : "$!";')
 [ "$out" = "Operation not permitted" ] || fail "init_module from memory: $out"
-loaded binfmt_misc && fail "binfmt_misc loaded from a copy"
+loaded usb_common && fail "usb_common loaded from a copy"
 echo "ok: a module from another filesystem or from memory is refused"
 
 # The disk cannot be written, by the filesystem or underneath it.
@@ -158,7 +158,7 @@ echo "ok: the module disk cannot be written"
 
 # The file on the disk itself loads, by whatever path it is reached.
 insmod "$module" || fail "the module on the disk does not load"
-loaded binfmt_misc || fail "binfmt_misc is not loaded"
+loaded usb_common || fail "usb_common is not loaded"
 echo "ok: the module on the disk loads"
 
 # The guest's modprobe must find vk's modules without disturbing another release.
