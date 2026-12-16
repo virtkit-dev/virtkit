@@ -1,9 +1,11 @@
-//! HTML and JSON directory listings on the distribution listener.
+//! HTML and JSON directory listings on the distribution listener and at `/public/`
+//! on the registry listener.
 //!
 //! Scrapers rely on these rules.
 //!
 //! - (a) Each entry has one `<tr>` with four nonempty `<td>` cells. The first starts
-//!   with an `<img>` (`src="/icons/folder.gif"` for directories), the second with
+//!   with an `<img>` (directories use `/icons/folder.gif` on the distribution listener
+//!   and `/public/icons/folder.gif` on the registry listener), the second with
 //!   the entry's `<a>` and the fourth with the size (`-` for directories).
 //!   Other rows use only `<th>`.
 //! - (b) Every `href` is relative, with no scheme, leading `/`, `?` or `..` segment.
@@ -485,9 +487,9 @@ pub fn json_listing(
     Some(w.out)
 }
 
-/// The HTML page listing `rows` under the heading `shown` (already escaped), of at most
-/// `cap` bytes. A dangling link is not shown.
-pub fn html_listing(shown: &str, rows: &[Row], cap: usize) -> Option<Vec<u8>> {
+/// List `rows` under the pre-escaped heading `shown`, omitting dangling links.
+/// The HTML page uses icons from `{base}/icons/` and fits in `cap` bytes.
+pub fn html_listing(shown: &str, base: &str, rows: &[Row], cap: usize) -> Option<Vec<u8>> {
     let mut w = Capped {
         out: Vec::new(),
         cap,
@@ -507,14 +509,14 @@ pub fn html_listing(shown: &str, rows: &[Row], cap: usize) -> Option<Vec<u8>> {
         match &r.shown {
             Shown::Dir { mtime, .. } => writeln!(
                 w,
-                "<tr><td valign=\"top\"><img src=\"/icons/folder.gif\" alt=\"[DIR]\"></td>\
+                "<tr><td valign=\"top\"><img src=\"{base}/icons/folder.gif\" alt=\"[DIR]\"></td>\
                  <td><a href=\"{href}/\">{text}/</a></td><td align=\"right\">{}</td>\
                  <td align=\"right\">  - </td></tr>",
                 date(mtime)
             ),
             Shown::File { size, mtime, .. } => writeln!(
                 w,
-                "<tr><td valign=\"top\"><img src=\"/icons/unknown.gif\" alt=\"[   ]\"></td>\
+                "<tr><td valign=\"top\"><img src=\"{base}/icons/unknown.gif\" alt=\"[   ]\"></td>\
                  <td><a href=\"{href}\">{text}</a></td><td align=\"right\">{}</td>\
                  <td align=\"right\">{size}</td></tr>",
                 date(mtime)
@@ -794,7 +796,7 @@ mod tests {
     fn page(tag: &str) -> (Vec<Row>, String) {
         let (a, base) = fixture(tag);
         let (rows, _) = listed(&a, &base, &[], false);
-        let html = html_listing("/release/iso", &rows, caps().rendered).unwrap();
+        let html = html_listing("/release/iso", "", &rows, caps().rendered).unwrap();
         (rows, String::from_utf8(html).unwrap())
     }
 
@@ -992,7 +994,7 @@ mod tests {
     fn a_dangling_link_is_listed_in_json_only() {
         let (a, base) = fixture("listing-dangling");
         let (rows, _) = listed(&a, &base, &[], true);
-        let html = String::from_utf8(html_listing("/x", &rows, usize::MAX).unwrap()).unwrap();
+        let html = String::from_utf8(html_listing("/x", "", &rows, usize::MAX).unwrap()).unwrap();
         assert!(!html.contains("gone"));
         let json: Value =
             serde_json::from_slice(&json_listing(Map::new(), &rows, true, usize::MAX).unwrap())
@@ -1130,7 +1132,7 @@ mod tests {
             );
         }
         let (rows_all, _) = listed(&a, &base, &[], false);
-        assert!(html_listing("/x", &rows_all, 1024).is_none());
+        assert!(html_listing("/x", "", &rows_all, 1024).is_none());
         assert!(json_listing(Map::new(), &rows_all, false, 1024).is_none());
         // a sharded tree stops at the shard that passes the cap
         let big: Vec<Entry> = {

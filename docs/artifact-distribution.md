@@ -89,6 +89,46 @@ wget --user mirror --password "$(cat mirror.key)" https://repositories.example/d
 No other credential of the registry (a hub token, an API key, a maintenance key) reads a root
 here, and a distribution key reads nothing anywhere else.
 
+## On the registry's listener
+
+Set `public = true` in `[dist]` to serve publication roots under `/public/` without
+a second address, port or certificate. Older releases reject `public`.
+
+```toml
+[dist]
+public = true          # alone, or alongside addr or http_addr
+```
+
+`https://<registry>/public/<root>/<top>/<path>` serves the same files, HTML and JSON
+listings and snapshots as `/<root>/<top>/<path>` on the distribution listener.
+Both support byte ranges and conditional requests.
+
+The registry's HTTP or HTTPS settings apply regardless of the root's `http` flag.
+If you set `hosts`, include the registry's host name or `*` to avoid a 404 for
+every root on that host.
+
+**Anonymous roots** ignore credentials except for hub tokens, which get 403 on
+every `/public/` path.
+
+For **key roots**, use the registry's credentials. Distribution keys grant no access
+here.
+
+- **Accounts mode.** A signed-in OIDC session can read every root. Give an API key
+  `read` on `publish/<root>/*` for the whole root or `publish/<root>/<top>` for one
+  top directory without the root listing. A valid key outside its scope gets 404
+  to hide the root's existence. Without a valid credential, requests with `text/html`
+  in `Accept` go to `/login` with the requested path as the return target. Other
+  clients get 401.
+- **Shared-secret mode.** The shared secret grants access to every root. A missing
+  or incorrect secret gets 401. If the registry has no secret configured, it serves
+  only anonymous roots and returns 404 for key roots.
+
+```sh
+curl -u me:"$API_KEY" -fO https://registry.example/public/product/iso/product-1.1.iso
+```
+
+Aliases do not apply under `/public/`. Capability URLs stay at `/c/<handle>/`.
+
 ## Aliases
 
 Use an alias to keep a URL like `/java/apache-maven-3.9-bin.tar.gz` or to serve one

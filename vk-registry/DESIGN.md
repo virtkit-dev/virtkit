@@ -1813,7 +1813,28 @@ lost since it was written is stored again once. A run that adds nothing commits 
 roots on separate sockets in the registry process. `addr` serves HTTPS with the
 `[dist]` certificate or the registry's. `http_addr` serves plain HTTP. Each listener
 has its own connection limits. Both sockets (`dist`, `dist-http`) pass to the next
-process with the registry socket, which serves no publication roots by name.
+process with the registry socket. By default the registry socket serves no publication
+roots by name and applies its usual authentication to `/public/` requests.
+
+Set `public = true` in `[dist]` to serve the same paths under `/public/` on the registry
+socket, even without `addr` or `http_addr`. The registry's transport settings apply
+regardless of the root's `http` flag. Redirects, listing headings, icons
+(`/public/icons/`) and `pinned` paths keep the prefix. Aliases do not apply, and
+`/public/c/…` cannot redeem a capability. File downloads share the registry's body
+slots and stall guard with capability downloads.
+
+The registry rejects hub tokens with 403 throughout `/public/`. Distribution keys
+grant no access here. Anonymous roots need no credentials. For key roots the
+registry checks its own credentials.
+
+- In accounts mode, a session can read every repository. An API key needs read
+  access to `publish/<root>` to list the root's top directories or to
+  `publish/<root>/<top>` to read one. As in `/browse`, an out-of-scope key gets 404.
+  Without a valid credential, requests with `text/html` in `Accept` go to `/login`
+  with the requested path as the return target. Other clients get a 401 challenge.
+- In shared-secret mode, the secret grants access to all roots. A missing or
+  incorrect secret gets a 401 challenge. If no secret is configured, key roots
+  return the same 404 as missing roots.
 
 ```toml
 [dist]
@@ -1945,7 +1966,7 @@ cannot exhaust the slots shared with HTTPS. Once a write blocks, the connection 
 and slots. There is no overall time limit. Each
 active body holds its chunk list, one lease, one open blob and, for a compressed chunk, one
 streaming decoder of about 5.5 MiB: at the defaults, with the 64 body slots of capability
-reads on the registry's listener, file bodies hold about 1.8 GiB at most.
+and `/public/` reads on the registry's listener, file bodies hold about 1.8 GiB at most.
 Nothing is logged per request; errors are, with a capability's handle left out. A failed
 connection (a TLS handshake that fails or times out, a malformed request, a reader cut) is
 logged once a minute at most, with the count of those not logged.

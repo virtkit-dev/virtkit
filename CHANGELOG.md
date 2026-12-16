@@ -4,6 +4,17 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Serve publication roots under `/public/` on the registry's own listener.**
+  Set `public = true` in `[dist]` to reuse the registry's address and certificate.
+  Anyone can read anonymous roots. Key roots accept a signed-in session, an API key
+  with read access to `publish/<root>[/<top>]` or the shared secret. In accounts mode,
+  browsers can sign in and return to the requested path. Distribution keys still
+  work only on the distribution listener.
+  You can set `public` alone in `[dist]`. Older releases reject it. See
+  [docs/artifact-distribution.md](docs/artifact-distribution.md#on-the-registrys-listener).
+
 ## [0.136.0] - 2026-12-16
 
 ### Added

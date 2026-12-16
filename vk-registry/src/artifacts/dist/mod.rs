@@ -1,5 +1,6 @@
 //! Read-only access to publication roots for apt, wget, browsers and mirroring scripts.
-//! HTTPS serves all roots. Plain HTTP serves anonymous roots that opt in.
+//! The HTTPS distribution listener serves all roots. Plain HTTP serves only anonymous
+//! roots that opt in. With `[dist] public`, the registry listener serves roots under [`PUBLIC`].
 //! See "Distribution" in `DESIGN.md`.
 //!
 //! Parse the raw path into a [`Target`] and check transport, host, root and key before
@@ -34,9 +35,18 @@ use super::dirs::{Directory, Resolved, Walk};
 use super::objects::{self, Entry, FileInfo};
 use super::policy::Access;
 use super::routes::ChunkReader;
+use crate::accounts::{Action, Scope};
 use crate::{Body, ServerState, body_of, error_response};
 use file::{Conditions, Outcome, Validators};
 use keys::{Checked, Keys};
+
+/// Registry path prefix for publication roots when `[dist] public` is enabled.
+pub const PUBLIC: &str = "/public";
+
+/// Whether `path` is [`PUBLIC`] itself or a path below it.
+pub fn is_public_path(path: &str) -> bool {
+    path == PUBLIC || path.starts_with("/public/")
+}
 
 /// Reads resolved at once on the distribution surfaces: fewer than the store's lock
 /// waiters, so these readers alone never hold all of them.
@@ -77,7 +87,7 @@ pub const ENTRY_INFO: &str = "application/vnd.virtkit.entry+json";
 pub const DIR_INFO: &str = "application/vnd.virtkit.dir+json";
 /// The header naming the top directory's tree an answer was read from.
 pub const TREE_HEADER: &str = "x-vk-tree";
-/// Separate [`BODY_SLOTS`] for capability downloads on the registry listener.
+/// Capability and [`PUBLIC`] downloads share this pool, separate from [`BODY_SLOTS`].
 /// Other registry responses have no minimum transfer rate.
 pub const REGISTRY_BODY_SLOTS: usize = 64;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
@@ -101,6 +111,8 @@ pub struct DistSpec {
     pub max_connections_per_client: usize,
     /// `[[dist.alias]]`: first path segments answered as a root or a top directory.
     pub aliases: Vec<Alias>,
+    /// Whether the registry's own listener serves the roots under [`PUBLIC`].
+    pub public: bool,
 }
 
 /// The most `[[dist.alias]]` tables.
@@ -163,6 +175,7 @@ impl Default for DistSpec {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_connections_per_client: DEFAULT_MAX_CONNECTIONS_PER_CLIENT,
             aliases: Vec::new(),
+            public: false,
         }
     }
 }
@@ -523,6 +536,67 @@ pub enum Admitted {
     Capability,
 }
 
+/// Access granted by the registry credential under [`PUBLIC`].
+/// Distribution keys work only on the distribution listener.
+#[derive(Clone, Debug)]
+pub enum Reader {
+    /// No valid credential. Only anonymous roots are readable.
+    Nobody,
+    /// A signed-in session, which reads every repository, or the shared secret.
+    All,
+    /// An API key's scopes, checked as in `accounts::authorize`.
+    Scoped(Vec<Scope>),
+}
+
+impl Reader {
+    /// Check read access to `publish/<root>` for the root listing or
+    /// `publish/<root>/<top>` for a top directory's contents.
+    fn reads(&self, repo: &str) -> bool {
+        match self {
+            Reader::Nobody => false,
+            Reader::All => true,
+            Reader::Scoped(scopes) => scopes.iter().any(|s| s.allows(Action::Read, repo)),
+        }
+    }
+}
+
+/// Where the request arrived and how to authenticate it.
+pub enum Mount {
+    /// The distribution listener, over TLS when `secure`.
+    Listener { secure: bool },
+    /// The registry resolves `reader` for [`PUBLIC`]. For key roots, `login`
+    /// supplies the response when the request lacks a valid credential.
+    Public {
+        reader: Reader,
+        login: Box<dyn FnOnce() -> Response<Body> + Send>,
+    },
+}
+
+/// The listener determines the response's path prefix and file body slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    Listener,
+    Public,
+}
+
+impl Via {
+    /// Path prefix for publication roots.
+    fn base(self) -> &'static str {
+        match self {
+            Via::Listener => "",
+            Via::Public => PUBLIC,
+        }
+    }
+
+    /// [`PUBLIC`] and capability downloads share the registry listener's slots.
+    fn slots(self, a: &Artifacts) -> &Arc<BodySlots> {
+        match self {
+            Via::Listener => &a.body_slots,
+            Via::Public => &a.registry_body_slots,
+        }
+    }
+}
+
 /// Whether a request for `target` is served, decided before anything is read, on the
 /// listener's transport (`secure`), the request's `host`, the root and the key its
 /// `Authorization` header presents: never on the path below the root, the representation,
@@ -579,7 +653,46 @@ pub fn admit(
     }
 }
 
-fn not_found() -> Response<Body> {
+/// As in [`admit`], check the root's visibility to the host before checking access.
+/// Under [`PUBLIC`], anonymous roots need no credentials. Key roots require repository
+/// read access. Call `login` for missing credentials and hide out-of-scope roots with
+/// a 404, as `/browse` does for repositories. Capabilities have a separate route.
+fn admit_public(
+    a: &Artifacts,
+    dist: &Dist,
+    host: Option<&str>,
+    target: &Target,
+    reader: &Reader,
+    login: Box<dyn FnOnce() -> Response<Body> + Send>,
+) -> Result<Admitted, Response<Body>> {
+    let (root, repo) = match target {
+        Target::Icon => return Ok(Admitted::Static),
+        Target::Capability { .. } => return Err(not_found()),
+        Target::Root { root, .. } => (root, format!("publish/{root}")),
+        Target::Path { root, top, .. } => {
+            match vk_hub_proto::token::publication_repository(root, top) {
+                Some(repo) => (root, repo),
+                None => return Err(not_found()),
+            }
+        }
+    };
+    if !dist.visible(host, root) {
+        return Err(not_found());
+    }
+    let Some(policies) = a.publish_root(root) else {
+        return Err(not_found());
+    };
+    if policies.access == Access::Anonymous {
+        return Ok(Admitted::Public);
+    }
+    match reader {
+        _ if reader.reads(&repo) => Ok(Admitted::Private),
+        Reader::Nobody => Err(login()),
+        _ => Err(not_found()),
+    }
+}
+
+pub(crate) fn not_found() -> Response<Body> {
     error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "no such path")
 }
 
@@ -630,21 +743,28 @@ fn refused_path(status: StatusCode) -> Response<Body> {
     }
 }
 
-/// Answer a request on a distribution surface, over TLS when `secure`. Owns every answer's
-/// tail: the 500 an error becomes, its log line (a capability's handle left out), what
-/// caches may keep, and a capability's privacy headers.
+/// Serve publication roots on `mount`. Log internal errors without capability handles
+/// and return 500. Apply cache policy and capability privacy headers here.
 pub(crate) async fn handle(
     req: Request<Incoming>,
     state: Arc<ServerState>,
-    secure: bool,
+    mount: Mount,
 ) -> Response<Body> {
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     let has_body = !hyper::body::Body::is_end_stream(req.body());
-    let (mut resp, admitted) = match route(req, &state, secure).await {
+    let public = matches!(mount, Mount::Public { .. });
+    let (mut resp, admitted) = match route(req, &state, mount).await {
         Ok(answered) => answered,
         Err(e) => {
             if crate::accounts::is_handed_over_error(&e) {
-                (unavailable("the registry is handing over; retry"), None)
+                // As on other registry routes, close the connection so the client
+                // reconnects to the new release.
+                let resp = if public {
+                    crate::updating()
+                } else {
+                    unavailable("the registry is handing over; retry")
+                };
+                (resp, None)
             } else {
                 let logged = capabilities::logged(&path);
                 eprintln!("vk-registry: distribution: {method} {logged}: {e:#}");
@@ -695,21 +815,35 @@ fn cache(resp: &mut Response<Body>, admitted: Option<Admitted>) {
 async fn route(
     req: Request<Incoming>,
     state: &Arc<ServerState>,
-    secure: bool,
+    mount: Mount,
 ) -> Result<(Response<Body>, Option<Admitted>)> {
     let head = match *req.method() {
         Method::GET => false,
         Method::HEAD => true,
         _ => return Ok((not_allowed(), None)),
     };
+    let via = match mount {
+        Mount::Listener { .. } => Via::Listener,
+        Mount::Public { .. } => Via::Public,
+    };
     // Enforce MAX_PATH on the original path too. Parsing and admission use the target
-    // so aliases grant exactly the same access as direct requests.
-    let raw = req.uri().path();
-    let aliases = state
-        .store
-        .artifacts()
-        .and_then(|a| a.dist.as_ref())
-        .map_or(&[][..], |d| &d.spec.aliases[..]);
+    // so aliases grant exactly the same access as direct requests. Only the
+    // distribution listener expands aliases.
+    let raw = match via {
+        Via::Listener => req.uri().path(),
+        Via::Public => match req.uri().path().strip_prefix(PUBLIC) {
+            Some("") | None => "/",
+            Some(rest) => rest,
+        },
+    };
+    let aliases = match via {
+        Via::Listener => state
+            .store
+            .artifacts()
+            .and_then(|a| a.dist.as_ref())
+            .map_or(&[][..], |d| &d.spec.aliases[..]),
+        Via::Public => &[][..],
+    };
     let (parsed, alias) = match aliased(aliases, raw) {
         Some(_) if raw.len() > MAX_PATH => (Err(StatusCode::URI_TOO_LONG), None),
         Some((rewritten, a)) => (parse(&rewritten), Some(a)),
@@ -725,6 +859,9 @@ async fn route(
     let Some(dist) = a.dist.as_ref() else {
         return Ok((not_found(), None));
     };
+    if via == Via::Public && !dist.spec.public {
+        return Ok((not_found(), None));
+    }
     let host = match &target {
         Target::Root { .. } | Target::Path { .. } => match request_host(&req) {
             Ok(h) => h,
@@ -737,7 +874,15 @@ async fn route(
         },
         Target::Icon | Target::Capability { .. } => None,
     };
-    let admitted = match admit(&a, dist, secure, host.as_deref(), &target, req.headers()) {
+    let admitted = match mount {
+        Mount::Listener { secure } => {
+            admit(&a, dist, secure, host.as_deref(), &target, req.headers())
+        }
+        Mount::Public { reader, login } => {
+            admit_public(&a, dist, host.as_deref(), &target, &reader, login)
+        }
+    };
+    let admitted = match admitted {
         Ok(admitted) => admitted,
         Err(refusal) => return Ok((refusal, None)),
     };
@@ -757,17 +902,18 @@ async fn route(
         conditions: &conditions,
         limits: &limits,
         alias,
+        via,
     };
     let resp = match &target {
         Target::Icon => icon(head)?,
         Target::Capability { .. } => {
             through_capability(&a, &answer, accept, Listings::Yes, peer).await?
         }
-        Target::Root { slash: false, .. } => redirect(&target, req.uri().query(), alias)?,
+        Target::Root { slash: false, .. } => redirect(&target, req.uri().query(), alias, via)?,
         Target::Root { root, slash: true } => {
             let rep = listing::representation(accept.iter().map(String::as_str), false);
             let root = root.clone();
-            let render = Render::of(&target, &limits, alias);
+            let render = Render::of(&target, &limits, alias, via);
             let rendered = move |found| render.apply(found);
             match blocking(&a, move |a| tops(a, &root, rep, &limits), rendered).await? {
                 None => unavailable("too many reads at once: try again"),
@@ -794,9 +940,10 @@ async fn route(
                 accept,
                 want: snapshot::Want::of_query(req.uri().query()),
                 limits,
-                client: peer.client,
+                peer,
+                via,
             };
-            let render = Render::of(&target, &limits, alias);
+            let render = Render::of(&target, &limits, alias, via);
             let rendered = move |(found, base)| Ok((render.apply(found)?, base));
             match blocking(&a, move |a| resolve(a, ask), rendered).await? {
                 None => unavailable("too many reads at once: try again"),
@@ -846,6 +993,7 @@ pub(crate) async fn capability(
         conditions: &conditions,
         limits: &limits,
         alias: None,
+        via: Via::Listener,
     };
     let peer = Peer::of(&req);
     let mut resp = through_capability(&a, &answer, Vec::new(), Listings::No, peer).await?;
@@ -882,7 +1030,7 @@ async fn through_capability(
         listings,
         peer,
     };
-    let render = Render::of(answer.target, answer.limits, None);
+    let render = Render::of(answer.target, answer.limits, None, Via::Listener);
     let rendered = move |found| render.apply(found);
     Ok(
         match blocking(a, move |a| resolve_capability(a, ask), rendered).await? {
@@ -963,6 +1111,7 @@ struct Answer<'a> {
     limits: &'a Limits,
     /// The alias the request named, if any: a redirect and a page's title keep its name.
     alias: Option<&'a Alias>,
+    via: Via,
 }
 
 fn icon(head: bool) -> Result<Response<Body>> {
@@ -977,11 +1126,17 @@ fn icon(head: bool) -> Result<Response<Body>> {
         }))?)
 }
 
-fn redirect(target: &Target, query: Option<&str>, alias: Option<&Alias>) -> Result<Response<Body>> {
+fn redirect(
+    target: &Target,
+    query: Option<&str>,
+    alias: Option<&Alias>,
+    via: Via,
+) -> Result<Response<Body>> {
     let mut location = directory_path(target);
     if let Some(a) = alias {
         location = a.as_sent(location, href_name);
     }
+    location.insert_str(0, via.base());
     if let Some(q) = query {
         location.push('?');
         location.push_str(q);
@@ -1065,7 +1220,8 @@ struct Ask {
     /// The publication directory information asks after, if the query is well formed.
     want: Result<Option<snapshot::Want>, &'static str>,
     limits: Limits,
-    client: Option<Client>,
+    peer: Peer,
+    via: Via,
 }
 
 /// The tree of a publication directory a request reads in, from one read of its record.
@@ -1235,11 +1391,8 @@ fn resolve(a: &Arc<Artifacts>, ask: Ask) -> Result<(Found, Option<Base>)> {
             base.immutable,
             ask.head,
             &ask.conditions,
-            &a.body_slots,
-            &Peer {
-                client: ask.client,
-                watch: None,
-            },
+            ask.via.slots(a),
+            &ask.peer,
         )
     })()?;
     Ok((found, Some(base)))
@@ -1257,7 +1410,7 @@ fn pinned(ask: &Ask, tree: &str) -> String {
         names: ask.names.clone(),
         slash: true,
     };
-    directory_path(&target)
+    format!("{}{}", ask.via.base(), directory_path(&target))
 }
 
 /// When a tree superseded at `superseded` stops being served, and how long it has left.
@@ -1603,18 +1756,21 @@ fn shown_path(target: &Target) -> String {
 /// their provenance, and the most bytes a listing renders to.
 struct Render {
     shown: String,
+    base: &'static str,
     provenance: bool,
     cap: usize,
 }
 
 impl Render {
-    fn of(target: &Target, limits: &Limits, alias: Option<&Alias>) -> Render {
+    fn of(target: &Target, limits: &Limits, alias: Option<&Alias>, via: Via) -> Render {
         let shown = shown_path(target);
+        let shown = match alias {
+            Some(a) => a.as_sent(shown, crate::html_escape),
+            None => shown,
+        };
         Render {
-            shown: match alias {
-                Some(a) => a.as_sent(shown, crate::html_escape),
-                None => shown,
-            },
+            shown: format!("{}{shown}", via.base()),
+            base: via.base(),
             provenance: matches!(target, Target::Path { .. }),
             cap: limits.listing.rendered,
         }
@@ -1645,8 +1801,10 @@ impl Render {
                         listing::json_listing(head, &rows, self.provenance, self.cap)
                             .map(|b| (b, "application/json", false))
                     }
-                    listing::Rep::Html => listing::html_listing(&self.shown, &rows, self.cap)
-                        .map(|b| (b, "text/html; charset=utf-8", true)),
+                    listing::Rep::Html => {
+                        listing::html_listing(&self.shown, self.base, &rows, self.cap)
+                            .map(|b| (b, "text/html; charset=utf-8", true))
+                    }
                 };
                 match rendered {
                     Some(rendered) => rendered,
@@ -1761,7 +1919,7 @@ fn respond_found(found: Found, answer: &Answer) -> Result<Response<Body>> {
         Found::Missing => not_found(),
         Found::Busy => unavailable("too many downloads at once: try again"),
         Found::Gone => error_response(StatusCode::GONE, "REVOKED", "this file is revoked"),
-        Found::Redirect => redirect(target, answer.query, answer.alias)?,
+        Found::Redirect => redirect(target, answer.query, answer.alias, answer.via)?,
         Found::Refused(listing::Refused::TooLarge) => too_large(target),
         Found::Refused(listing::Refused::OutOfTime) => {
             unavailable("this directory takes too long to list now: try again")
@@ -1775,7 +1933,7 @@ fn respond_found(found: Found, answer: &Answer) -> Result<Response<Body>> {
         } => in_memory(body, etag, content_type, html, answer)?,
         // Rendered here only if resolution did not.
         found @ (Found::DirInfo(_) | Found::Listing { .. } | Found::Entry(_)) => respond_found(
-            Render::of(target, answer.limits, answer.alias).apply(found)?,
+            Render::of(target, answer.limits, answer.alias, answer.via).apply(found)?,
             answer,
         )?,
         Found::File {
@@ -2431,5 +2589,50 @@ mod tests {
         assert_eq!(touched(&chunks, 3, 2), 2);
         assert_eq!(touched(&chunks, 11, 1), 1);
         assert_eq!(touched(&chunks, 0, 0), 0);
+    }
+
+    #[test]
+    fn a_reader_reads_what_its_credential_reads() {
+        let scope = |action, repo_pattern: &str| Scope {
+            action,
+            repo_pattern: repo_pattern.into(),
+        };
+        assert!(!Reader::Nobody.reads("publish/product/iso"));
+        assert!(Reader::All.reads("publish/product/iso"));
+        let key = Reader::Scoped(vec![
+            scope(Action::Read, "publish/product/*"),
+            scope(Action::Write, "publish/docs/manual"),
+        ]);
+        // The wildcard covers the root listing and its top directories. Write implies read.
+        assert!(key.reads("publish/product"));
+        assert!(key.reads("publish/product/iso"));
+        assert!(key.reads("publish/docs/manual"));
+        // Exclude other roots, the parent listing, siblings and similar prefixes.
+        assert!(!key.reads("publish/secret/iso"));
+        assert!(!key.reads("publish/docs"));
+        assert!(!key.reads("publish/docs/other"));
+        assert!(!key.reads("publish/productx/iso"));
+    }
+
+    #[test]
+    fn a_public_redirect_and_listing_stay_under_public() {
+        let target = path("product", "iso", None, &["d"], false);
+        let resp = redirect(&target, Some("a=1"), None, Via::Public).unwrap();
+        assert_eq!(resp.headers()[LOCATION], "/public/product/iso/d/?a=1");
+        let resp = redirect(&target, None, None, Via::Listener).unwrap();
+        assert_eq!(resp.headers()[LOCATION], "/product/iso/d/");
+        let render = Render::of(&target, &Limits::default(), None, Via::Public);
+        assert_eq!(render.shown, "/public/product/iso/d");
+        assert_eq!(render.base, PUBLIC);
+    }
+
+    #[test]
+    fn only_public_paths_are_public() {
+        for p in ["/public", "/public/", "/public/product/iso/a.iso"] {
+            assert!(is_public_path(p), "{p}");
+        }
+        for p in ["/publicity", "/", "/browse", "/product/public"] {
+            assert!(!is_public_path(p), "{p}");
+        }
     }
 }

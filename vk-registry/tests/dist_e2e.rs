@@ -870,6 +870,302 @@ async fn the_registry_listener_serves_no_publication_root() {
     assert_eq!((status, body.as_slice()), (200, A_BYTES));
 }
 
+/// Reuse the store from `s` with shared-secret authentication.
+fn with_auth(s: &Served, auth: vk_registry::auth::Auth) -> Arc<ServerState> {
+    Arc::new(ServerState {
+        store: Arc::clone(&s.state.store),
+        upstreams: vec![],
+        locks: LockManager::new(),
+        auth: Authenticator::Shared(auth),
+        tls: None,
+        s3: true,
+        tokens: Default::default(),
+        handover: Default::default(),
+    })
+}
+
+fn get_as(path: &str, authorization: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {authorization}\r\n\
+         Connection: close\r\n\r\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_is_off_unless_configured() {
+    let s = seeded("public-off", |_| {});
+    let registry = spawn_registry(Arc::clone(&s.state));
+    let (status, _, body) = raw(registry, &get("/public/anon/iso/a.iso", "localhost")).await;
+    assert_eq!(status, 404);
+    assert_ne!(body.as_slice(), A_BYTES);
+    // With public off, the registry applies its usual authentication to /public.
+    let auth = vk_registry::auth::Auth::Bearer {
+        token: "t0ken".into(),
+    };
+    let gated = spawn_registry(with_auth(&s, auth));
+    let (status, _, _) = raw(gated, &get("/public/anon/iso/a.iso", "localhost")).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_takes_hosts_but_no_alias() {
+    let s = seeded("public-hosts", |d| {
+        d.public = true;
+        d.hosts = vec![HostSpec {
+            name: "repositories.example".into(),
+            roots: vec!["anon".into()],
+        }];
+        d.aliases = vec![vk_registry::artifacts::dist::Alias {
+            from: "a".into(),
+            root: "anon".into(),
+            top: Some("iso".into()),
+        }];
+    });
+    let registry = spawn_registry(Arc::clone(&s.state));
+    for (host, path, status) in [
+        ("repositories.example", "/public/anon/iso/a.iso", 200),
+        ("other.example", "/public/anon/iso/a.iso", 404),
+        ("repositories.example", "/public/a/a.iso", 404),
+    ] {
+        let (got, _, _) = raw(registry, &get(path, host)).await;
+        assert_eq!(got, status, "{host} {path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_serves_the_roots_on_the_registry_listener() {
+    let s = seeded("public", |d| d.public = true);
+    let auth = vk_registry::auth::Auth::Bearer {
+        token: "t0ken".into(),
+    };
+    let registry = spawn_registry(with_auth(&s, auth));
+    // Anonymous roots need no credentials.
+    let (status, headers, body) = raw(registry, &get("/public/anon/iso/a.iso", "localhost")).await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+    assert_eq!(header(&headers, "cache-control"), Some("no-cache"));
+    // The registry challenges requests for a key root without the shared secret.
+    let (status, headers, _) = raw(registry, &get("/public/secret/iso/a.iso", "localhost")).await;
+    assert_eq!(status, 401);
+    assert!(header(&headers, "www-authenticate").is_some());
+    let (status, headers, body) = raw(
+        registry,
+        &get_as("/public/secret/iso/a.iso", "Bearer t0ken"),
+    )
+    .await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+    assert_eq!(header(&headers, "cache-control"), Some("private, no-cache"));
+    // Distribution keys work only on the distribution listener.
+    let as_key = format!("Bearer {}", s.key);
+    let (status, _, _) = raw(registry, &get_as("/public/secret/iso/a.iso", &as_key)).await;
+    assert_eq!(status, 401);
+    // Redirects, listings and icons keep the /public prefix.
+    let (status, headers, _) = raw(registry, &get("/public/anon/iso/d", "localhost")).await;
+    assert_eq!(
+        (status, header(&headers, "location")),
+        (301, Some("/public/anon/iso/d/"))
+    );
+    let (status, _, body) = raw(registry, &get("/public/anon/iso/", "localhost")).await;
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("Index of /public/anon/iso"), "{html}");
+    assert!(html.contains("src=\"/public/icons/folder.gif\""), "{html}");
+    let (status, _, _) = raw(registry, &get("/public/icons/folder.gif", "localhost")).await;
+    assert_eq!(status, 200);
+    let (status, _, body) = raw(registry, &get("/public/anon/", "localhost")).await;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8(body).unwrap().contains("href=\"iso/\""));
+    // /public serves roots and icons. Capabilities keep their own route.
+    for path in [
+        "/public/c/x/a.iso",
+        "/public",
+        "/public/",
+        "/public/nope/iso/a.iso",
+    ] {
+        let (status, _, _) = raw(registry, &get(path, "localhost")).await;
+        assert_eq!(status, 404, "{path}");
+    }
+    // The distribution listener still serves the original paths.
+    let (status, _, body) = raw(s.plain, &get("/s3/iso/a.iso", "localhost")).await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+}
+
+/// Reuse the store from `s` with a fresh accounts database.
+fn with_accounts(s: &Served, tag: &str) -> Arc<ServerState> {
+    use vk_registry::config::{AuthMode, OidcSpec};
+    let _ = vk_tls::install_default();
+    let dir = tmp(tag);
+    let secret = dir.join("oidc-secret");
+    std::fs::write(&secret, "s3cr3t\n").unwrap();
+    let mut cfg =
+        vk_registry::ServerConfig::local("127.0.0.1:5000".parse().unwrap(), dir.join("store"));
+    cfg.mode = AuthMode::Accounts;
+    cfg.oidc = Some(OidcSpec {
+        issuer: "https://login.example.com".into(),
+        client_id: "vk-registry".into(),
+        client_secret_file: secret,
+        public_url: "https://registry.internal".into(),
+    });
+    let accounts = cfg.into_state().unwrap();
+    Arc::new(ServerState {
+        store: Arc::clone(&s.state.store),
+        ..accounts
+    })
+}
+
+fn get_with(path: &str, headers: &[(&str, &str)]) -> String {
+    let mut out = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n");
+    for (k, v) in headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_reads_key_roots_with_the_accounts_credentials() {
+    use vk_registry::accounts::{Action, EmailUpdate, Scope};
+    let s = seeded("public-accounts", |d| d.public = true);
+    let state = with_accounts(&s, "public-accounts-db");
+    let vk_registry::Authenticator::Accounts { db, .. } = &state.auth else {
+        unreachable!()
+    };
+    let user = db
+        .upsert_user("https://issuer", "plain", EmailUpdate::Keep, None)
+        .unwrap();
+    let session = db
+        .create_session(&user.id, Duration::from_secs(3600))
+        .unwrap();
+    let key = |pattern: &str| {
+        let scope = Scope {
+            action: Action::Read,
+            repo_pattern: pattern.into(),
+        };
+        db.create_api_key(Some(&user.id), pattern, &[scope], None)
+            .unwrap()
+            .1
+    };
+    let (root_key, top_key, other_key) = (
+        key("publish/secret/*"),
+        key("publish/secret/iso"),
+        key("publish/anon/*"),
+    );
+    let registry = spawn_registry(Arc::clone(&state));
+    let file = "/public/secret/iso/a.iso";
+    let status = |path: &'static str, headers: Vec<(&'static str, String)>| {
+        let headers: Vec<(&str, String)> = headers;
+        async move {
+            let h: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            raw(registry, &get_with(path, &h)).await
+        }
+    };
+    let cookie = format!("__Host-vk_session={session}");
+    let bearer = |k: &str| format!("Bearer {k}");
+    // Sessions cover every root. A key for one top directory cannot list its root.
+    let (code, _, body) = status(file, vec![("Cookie", cookie.clone())]).await;
+    assert_eq!((code, body.as_slice()), (200, A_BYTES));
+    for (k, root_listing) in [(&root_key, 200), (&top_key, 404)] {
+        let (code, _, body) = status(file, vec![("Authorization", bearer(k))]).await;
+        assert_eq!((code, body.as_slice()), (200, A_BYTES));
+        let (code, _, _) = status("/public/secret/", vec![("Authorization", bearer(k))]).await;
+        assert_eq!(code, root_listing);
+    }
+    // Out-of-scope roots and sibling directories look absent.
+    let (code, _, _) = status(file, vec![("Authorization", bearer(&other_key))]).await;
+    assert_eq!(code, 404);
+    let (code, _, _) = status(
+        "/public/secret/other/x",
+        vec![("Authorization", bearer(&top_key))],
+    )
+    .await;
+    assert_eq!(code, 404);
+    // Anonymous roots need no credentials.
+    let (code, _, body) = status("/public/anon/iso/a.iso", vec![]).await;
+    assert_eq!((code, body.as_slice()), (200, A_BYTES));
+    // Without credentials, browsers get a login redirect with a return path.
+    // Other clients get a challenge.
+    let (code, headers, _) = status(file, vec![("Accept", "text/html".into())]).await;
+    assert_eq!(code, 302);
+    assert_eq!(
+        header(&headers, "location"),
+        Some("/login?target=%2Fpublic%2Fsecret%2Fiso%2Fa.iso")
+    );
+    let (code, headers, _) = status(file, vec![]).await;
+    assert_eq!(code, 401);
+    assert!(
+        header(&headers, "www-authenticate")
+            .unwrap()
+            .starts_with("Basic")
+    );
+    // Unknown keys count as missing credentials. Hub tokens are forbidden.
+    let (code, _, _) = status(file, vec![("Authorization", bearer("vkr_bogus"))]).await;
+    assert_eq!(code, 401);
+    let (code, _, _) = status(file, vec![("Authorization", bearer("vkt_x"))]).await;
+    assert_eq!(code, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_without_a_shared_secret_serves_anonymous_roots_only() {
+    let s = seeded("public-open", |d| d.public = true);
+    let registry = spawn_registry(Arc::clone(&s.state));
+    let (status, _, body) = raw(registry, &get("/public/anon/iso/a.iso", "localhost")).await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+    let (status, headers, key_root) =
+        raw(registry, &get("/public/secret/iso/a.iso", "localhost")).await;
+    assert_eq!(status, 404);
+    assert!(header(&headers, "www-authenticate").is_none());
+    // The response body also matches a missing root.
+    let (_, _, missing) = raw(registry, &get("/public/nope/iso/a.iso", "localhost")).await;
+    assert_eq!(key_root, missing);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_takes_basic_ranges_head_snapshots_and_pins() {
+    let s = seeded("public-more", |d| d.public = true);
+    let auth = vk_registry::auth::Auth::Basic {
+        user: "ci".into(),
+        pass: "pw".into(),
+    };
+    let registry = spawn_registry(with_auth(&s, auth));
+    // "ci:pw"
+    let basic = "Basic Y2k6cHc=";
+    let (status, _, body) = raw(registry, &get_as("/public/secret/iso/a.iso", basic)).await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+    let (status, _, body) = raw(
+        registry,
+        &get_with("/public/anon/iso/a.iso", &[("Range", "bytes=3-6")]),
+    )
+    .await;
+    assert_eq!((status, body.as_slice()), (206, &A_BYTES[3..7]));
+    let head = "HEAD /public/anon/iso/a.iso HTTP/1.1\r\nHost: localhost\r\n\
+                Connection: close\r\n\r\n";
+    let (status, headers, body) = raw(registry, head).await;
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "content-length"), Some("12"));
+    assert!(body.is_empty());
+    // The JSON listing's pinned tree is readable under /public.
+    let (status, _, body) = raw(
+        registry,
+        &get_with("/public/anon/iso/", &[("Accept", "application/json")]),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let pinned = json["pinned"].as_str().unwrap().to_string();
+    assert!(pinned.starts_with("/public/anon/iso/@sha256:"), "{pinned}");
+    let (status, _, body) = raw(registry, &get(&format!("{pinned}a.iso"), "localhost")).await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+    // Repeated slashes collapse. Even a well-formed capability gets 404 here.
+    let (status, _, body) = raw(registry, &get("/public//anon//iso/a.iso", "localhost")).await;
+    assert_eq!((status, body.as_slice()), (200, A_BYTES));
+    let handle = format!("vkc_{GITLAB}_7_100_{}", "b".repeat(64));
+    let (status, _, _) = raw(
+        registry,
+        &get(&format!("/public/c/{handle}/a.iso"), "localhost"),
+    )
+    .await;
+    assert_eq!(status, 404);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoked_file_is_gone_on_the_listener() {
     let s = seeded("revoked", |_| {});

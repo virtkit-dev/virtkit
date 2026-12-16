@@ -141,7 +141,7 @@ pub struct Artifacts {
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     /// File bodies being sent on the distribution surfaces ([`dist::BODY_SLOTS`]).
     body_slots: std::sync::Arc<dist::BodySlots>,
-    /// File bodies being sent through capability URLs on the registry's own listener
+    /// Slots shared by capability and `/public/` downloads on the registry listener
     /// ([`dist::REGISTRY_BODY_SLOTS`]).
     registry_body_slots: std::sync::Arc<dist::BodySlots>,
 }

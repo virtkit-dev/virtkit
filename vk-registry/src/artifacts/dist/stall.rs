@@ -22,8 +22,8 @@ pub struct Pace {
     pub min: u64,
 }
 
-/// Enable the stalled-write guard on the registry listener only while a capability
-/// download holds body slots. Other registry responses have no minimum transfer rate.
+/// Guard registry writes against stalls only while a capability or `/public/` download
+/// holds body slots. Other registry responses have no minimum transfer rate.
 #[derive(Clone, Debug, Default)]
 pub struct Watch(Arc<AtomicUsize>);
 

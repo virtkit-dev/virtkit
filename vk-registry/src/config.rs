@@ -339,6 +339,7 @@ struct FileDist {
     max_connections: Option<usize>,
     max_connections_per_client: Option<usize>,
     alias: Option<Vec<FileDistAlias>>,
+    public: Option<bool>,
 }
 
 /// `[[dist.alias]]`: a first path segment answered as a root, or a top directory of one.
@@ -558,9 +559,11 @@ impl FileDist {
         use crate::artifacts::policy::Access;
         let dist_addr = parse_addr(self.addr).context("[dist] addr")?;
         let http_addr = parse_addr(self.http_addr).context("[dist] http_addr")?;
-        if dist_addr.is_none() && http_addr.is_none() {
-            bail!("[dist] names no address: addr (HTTPS) or http_addr");
+        let public = self.public.unwrap_or(false);
+        if dist_addr.is_none() && http_addr.is_none() && !public {
+            bail!("[dist] serves nowhere: set addr (HTTPS), http_addr or public = true");
         }
+        let own_pair = self.tls_cert.is_some() || self.tls_key.is_some();
         let pair = match (self.tls_cert, self.tls_key) {
             (Some(c), Some(k)) => Some((c, k)),
             (None, None) => match tls {
@@ -669,7 +672,20 @@ impl FileDist {
             && roots.iter().any(|r| r.access == Access::Key)
         {
             eprintln!(
-                "vk-registry: warning: [dist] sets no keys file: no request reads a root with access = \"key\""
+                "vk-registry: warning: [dist] sets no keys file: no request on the distribution listener reads a root with access = \"key\""
+            );
+        }
+        let listening = dist_addr.is_some() || http_addr.is_some();
+        if !listening
+            && (self.alias.is_some()
+                || self.keys.is_some()
+                || self.max_connections.is_some()
+                || self.max_connections_per_client.is_some()
+                || own_pair)
+        {
+            eprintln!(
+                "vk-registry: warning: [dist] alias, keys, max_connections and tls_cert/tls_key \
+                 apply to the distribution listeners only: set addr or http_addr"
             );
         }
         let aliases = dist_aliases(self.alias.unwrap_or_default(), roots)?;
@@ -683,6 +699,7 @@ impl FileDist {
             max_connections,
             max_connections_per_client,
             aliases,
+            public,
         })
     }
 }
@@ -1176,6 +1193,9 @@ impl ServerConfig {
                     d.max_connections,
                     d.max_connections_per_client
                 ));
+                if d.public {
+                    described.push_str(" public");
+                }
                 // Only when set, in `from` order.
                 if !d.aliases.is_empty() {
                     let mut aliases = d.aliases.clone();
@@ -3390,7 +3410,16 @@ mod tests {
             "[dist]\nhttp_addr = \"0.0.0.0:8080\"\n".into(),
             "needs the [artifacts] store it serves",
         );
-        refused(with("max_connections = 1\n"), "names no address");
+        refused(with("max_connections = 1\n"), "serves nowhere");
+        // /public alone needs no separate socket or TLS pair.
+        let d = load(&with("public = true\n"))
+            .unwrap()
+            .artifacts
+            .unwrap()
+            .dist
+            .unwrap();
+        assert!(d.public);
+        assert_eq!((d.addr, d.http_addr), (None, None));
         refused(with("addr = \"0.0.0.0:8443\"\n"), "addr serves HTTPS");
         refused(
             with("addr = \"0.0.0.0:8443\"\ntls_cert = \"/etc/c.pem\"\n"),

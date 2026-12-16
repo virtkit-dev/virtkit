@@ -4750,7 +4750,7 @@ async fn serve_refusing(
             );
             // Beneath TLS, so its records, alerts and shutdown are guarded too.
             match served.surface {
-                // Only while a capability URL's body holds its body slots.
+                // Guard writes only while a capability or /public download holds slots.
                 Surface::Registry => {
                     let watch = artifacts::dist::stall::Watch::default();
                     let stream =
@@ -5066,7 +5066,10 @@ async fn handle(
     served: Arc<Served>,
 ) -> Result<Response<Body>, Infallible> {
     if served.surface == Surface::Dist {
-        return Ok(artifacts::dist::handle(req, state, served.secure()).await);
+        let mount = artifacts::dist::Mount::Listener {
+            secure: served.secure(),
+        };
+        return Ok(artifacts::dist::handle(req, state, mount).await);
     }
     // Kept for the log line; `route` consumes the request.
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
@@ -5193,6 +5196,17 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Result<Respon
     // artifact store alone.
     if artifacts::capabilities::is_path(&path) {
         return artifacts::dist::capability(&state.store, req).await;
+    }
+
+    // Anonymous roots need no credential, so handle /public before requiring one.
+    // With `[dist] public` off, the usual authentication checks apply.
+    let serves_public = state
+        .store
+        .artifacts()
+        .and_then(|a| a.dist())
+        .is_some_and(|d| d.spec().public);
+    if serves_public && artifacts::dist::is_public_path(&path) {
+        return serve_public(req, state, &path).await;
     }
 
     // Client auth on every other path, including the `/v2/` version probe. Returning
@@ -6818,6 +6832,73 @@ fn is_settings_path(path: &str) -> bool {
 
 fn is_upload_path(path: &str) -> bool {
     path == "/upload"
+}
+
+/// Reject hub tokens before serving even anonymous roots under `/public`.
+/// Sessions and the shared secret grant access to all roots. API keys need read
+/// access for key roots. Without credentials, only anonymous roots are readable.
+/// In shared-secret mode with no secret set, clients cannot answer a challenge,
+/// so key roots return the same 404 as missing roots.
+async fn serve_public(
+    req: Request<Incoming>,
+    state: Arc<ServerState>,
+    path: &str,
+) -> Result<Response<Body>> {
+    use artifacts::dist::{Mount, Reader};
+    if hubtoken::presented(req.headers()).is_some() {
+        return Ok(error_response(
+            StatusCode::FORBIDDEN,
+            "DENIED",
+            "a hub token reaches no page of this registry",
+        ));
+    }
+    let (reader, login) = match &state.auth {
+        Authenticator::Accounts { db, .. } => {
+            let reader = match accounts::resolve_principal(db, &req, state.cookies_are_secure()) {
+                Ok(None) => Reader::Nobody,
+                Ok(Some(accounts::Principal::Session(_))) => Reader::All,
+                Ok(Some(accounts::Principal::ApiKey(key))) => Reader::Scoped(key.scopes),
+                Err(e) if accounts::is_handed_over_error(&e) => return Ok(updating()),
+                Err(e) => return Err(e.context("resolving a credential")),
+            };
+            // Send browsers to sign in with a return path. Challenge other clients.
+            let login: Box<dyn FnOnce() -> Response<Body> + Send> = if accepts_html(req.headers()) {
+                let path = path.to_string();
+                Box::new(move || redirect_to_login(&path))
+            } else {
+                Box::new(accounts::challenge)
+            };
+            (reader, login)
+        }
+        Authenticator::Shared(auth) if auth.enabled() => {
+            let reader = if auth.allows(&req) {
+                Reader::All
+            } else {
+                Reader::Nobody
+            };
+            let auth = auth.clone();
+            let login: Box<dyn FnOnce() -> Response<Body> + Send> =
+                Box::new(move || auth.challenge());
+            (reader, login)
+        }
+        Authenticator::Shared(_) => {
+            let login: Box<dyn FnOnce() -> Response<Body> + Send> =
+                Box::new(artifacts::dist::not_found);
+            (Reader::Nobody, login)
+        }
+    };
+    let mount = Mount::Public { reader, login };
+    Ok(artifacts::dist::handle(req, state, mount).await)
+}
+
+/// Treat any `Accept` containing `text/html` as browser navigation. Even
+/// `text/html;q=0` matches, so the client may get a login redirect instead of a challenge.
+fn accepts_html(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get_all(hyper::header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.contains("text/html"))
 }
 
 /// Send an unauthenticated browser to `/login`, remembering `target` so it lands back

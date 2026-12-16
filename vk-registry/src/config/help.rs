@@ -454,6 +454,15 @@ const KEYS: &[Key] = &[
     },
     Key {
         table: Table::Dist,
+        name: "public",
+        help: "serve the roots on the registry's own listener too,\n\
+               under /public/: an anonymous root to anyone, a key\n\
+               root to a session, an API key reading\n\
+               publish/<root>[/<top>] or the shared secret\n\
+               [default: false]",
+    },
+    Key {
+        table: Table::Dist,
         name: "max_connections",
         help: "connections each listener serves at once\n\
                [default: 256]",

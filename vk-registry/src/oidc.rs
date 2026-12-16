@@ -456,13 +456,21 @@ fn upstream_failure(what: &str, e: &anyhow::Error) -> Response<Body> {
 /// its own browser-facing pages, and a denylist has to anticipate every form a browser
 /// treats as off-origin — `//host`, `/\host` (browsers read `\` as `/`), a tab or newline
 /// before either, an embedded scheme. Enumerating what is allowed does not — so a page
-/// added later has to be added here too, or it is simply not a landing target.
+/// added later must be listed here to serve as a landing target.
+/// Under the fixed `/public/` prefix, `@` (snapshots), `+`, `~` and percent-encoded
+/// bytes in publication paths cannot change the origin. Reject encoded dots because
+/// browsers treat `%2e%2e` as `..`.
 fn is_safe_redirect_target(t: &str) -> bool {
-    let known = t == DEFAULT_TARGET || t.starts_with("/browse/") || t == "/settings/keys";
+    let public = t.starts_with("/public/");
+    let known = t == DEFAULT_TARGET || t.starts_with("/browse/") || t == "/settings/keys" || public;
     known
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b':'))
+        && t.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'-' | b'_' | b'.' | b':')
+                || (public && matches!(b, b'@' | b'+' | b'~' | b'%'))
+        })
         && !t.contains("..")
+        && !t.to_ascii_lowercase().contains("%2e")
 }
 
 /// What a sign-in says of the user's email. Operators promote a user by email (`accounts
@@ -532,6 +540,18 @@ mod tests {
         assert!(is_safe_redirect_target(
             "/browse/team-a/app/manifests/sha256:abc"
         ));
+        assert!(is_safe_redirect_target("/public/product/iso/"));
+        assert!(is_safe_redirect_target(
+            "/public/product/iso/@sha256:abc/a%20b+c~1.iso"
+        ));
+        assert!(!is_safe_redirect_target("/browse/a@b"));
+        assert!(!is_safe_redirect_target("/public/../evil"));
+        assert!(!is_safe_redirect_target(
+            "/public/%2e%2e/settings/keys/x/revoke"
+        ));
+        assert!(!is_safe_redirect_target("/public/%2E./settings/keys"));
+        assert!(!is_safe_redirect_target("/publicx/a"));
+        assert!(!is_safe_redirect_target("/public"));
 
         // off-origin, in every form a browser accepts
         assert!(!is_safe_redirect_target("//evil.example/x"));
