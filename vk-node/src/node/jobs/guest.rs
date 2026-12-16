@@ -157,7 +157,7 @@ async fn run(
     user: Option<&str>,
     program: &str,
     args: Vec<String>,
-    mut input: Option<&mut (dyn tokio::io::AsyncRead + Unpin + Send)>,
+    input: Option<&mut (dyn tokio::io::AsyncRead + Unpin + Send)>,
     mut output: Option<Output<'_>>,
     trace: Option<&Trace>,
 ) -> Result<Ended> {
@@ -180,67 +180,84 @@ async fn run(
         Message::StartErr { msg } => bail!("starting vk-agent in the VM: {msg}"),
         other => bail!("unexpected reply to exec: {other:?}"),
     }
-    if input.is_none() {
+    // Set once the command has closed its stdin: nothing more to feed it.
+    let stdin_closed = tokio::sync::Notify::new();
+    // Drain output independently. A guest writing to a full pipe may stop reading stdin.
+    let feed = async {
+        if let Some(reader) = input {
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                let step = async {
+                    let n = reader
+                        .read(&mut buf)
+                        .await
+                        .context("reading the archive for the guest")?;
+                    if n > 0 {
+                        let msg = buf.get(..n).unwrap_or_default().to_vec();
+                        sink.send(Message::Data {
+                            fd: Fd::Stdin,
+                            msg: msg.into(),
+                        })
+                        .await?;
+                    }
+                    Ok::<_, anyhow::Error>(n > 0)
+                };
+                tokio::select! {
+                    biased;
+                    () = stdin_closed.notified() => return Ok(()),
+                    more = step => if !more? { break },
+                }
+            }
+        }
         sink.send(Message::Close {
             fd: Fd::Stdin,
             error: None,
         })
         .await?;
-    }
+        Ok(())
+    };
     let mut stderr = Vec::new();
     let mut line = Vec::new();
-    let mut buf = vec![0u8; CHUNK];
-    let result = loop {
-        let msg = match input.as_mut() {
-            // Fed while the output is read, so neither side waits on a full pipe. A read is
-            // cancel-safe: a chunk read is sent before the next select.
-            Some(reader) => tokio::select! {
-                read = reader.read(&mut buf) => {
-                    let n = read.context("reading the archive for the guest")?;
-                    if n == 0 {
-                        input = None;
-                        sink.send(Message::Close { fd: Fd::Stdin, error: None }).await?;
-                    } else {
-                        let msg = buf.get(..n).unwrap_or_default().to_vec();
-                        sink.send(Message::Data { fd: Fd::Stdin, msg: msg.into() }).await?;
+    let read = async {
+        loop {
+            match next(&mut stream).await? {
+                Message::Data {
+                    fd: Fd::Stdout,
+                    msg,
+                } => {
+                    if let Some((out, tap)) = output.as_mut() {
+                        tap(&msg)?;
+                        out.write_all(&msg)
+                            .await
+                            .context("writing the guest's archive")?;
                     }
-                    continue;
                 }
-                m = next(&mut stream) => m?,
-            },
-            None => next(&mut stream).await?,
-        };
-        match msg {
-            Message::Data {
-                fd: Fd::Stdout,
-                msg,
-            } => {
-                if let Some((out, tap)) = output.as_mut() {
-                    tap(&msg)?;
-                    out.write_all(&msg)
-                        .await
-                        .context("writing the guest's archive")?;
-                }
+                Message::Data {
+                    fd: Fd::Stderr,
+                    msg,
+                } => match trace {
+                    Some(trace) => {
+                        line.extend_from_slice(&msg);
+                        while let Some(end) = line.iter().position(|&b| b == b'\n') {
+                            let text: Vec<u8> = line.drain(..=end).collect();
+                            report(trace, &text, &mut stderr);
+                        }
+                    }
+                    None => keep(&mut stderr, &msg),
+                },
+                // The command exited and may have left input unread.
+                Message::Close { fd: Fd::Stdin, .. } => stdin_closed.notify_one(),
+                Message::Close { .. } => {}
+                Message::ExecDone(result) => return Ok::<_, anyhow::Error>(result),
+                other => bail!("unexpected message: {other:?}"),
             }
-            Message::Data {
-                fd: Fd::Stderr,
-                msg,
-            } => match trace {
-                Some(trace) => {
-                    line.extend_from_slice(&msg);
-                    while let Some(end) = line.iter().position(|&b| b == b'\n') {
-                        let text: Vec<u8> = line.drain(..=end).collect();
-                        report(trace, &text, &mut stderr);
-                    }
-                }
-                None => keep(&mut stderr, &msg),
-            },
-            // The command exited without draining its stdin: stop feeding it.
-            Message::Close { fd: Fd::Stdin, .. } => input = None,
-            Message::Close { .. } => {}
-            Message::ExecDone(result) => break result,
-            other => bail!("unexpected message: {other:?}"),
         }
+    };
+    // Keep reading after a successful feed. A ready result takes priority over a feed error.
+    let result = tokio::select! {
+        biased;
+        result = read => result?,
+        Err(e) = feed => return Err(e),
     };
     if let Some(trace) = trace
         && !line.is_empty()
