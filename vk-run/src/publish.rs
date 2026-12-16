@@ -5,7 +5,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::task::Poll;
 
 use anyhow::{Context, Result, bail};
@@ -29,7 +29,52 @@ pub async fn run(agent_addr: &SocketAddr, listen: &SocketAddr, to: &str) -> Resu
     let listener = raw_listen(listen)
         .await
         .with_context(|| format!("publish: binding {listen}"))?;
-    serve_on(listener, agent_addr, listen, to, None).await
+    serve_on(listener, agent_addr, listen, to, None, &Arc::default()).await
+}
+
+/// Cache raw frame support once the agent reports its status. A VM can restart
+/// at the same address with an older agent that rejects raw requests.
+#[derive(Debug)]
+struct AgentProtocol(AtomicU8);
+
+impl AgentProtocol {
+    const UNKNOWN: u8 = u8::MAX;
+
+    fn note(&self, status: &vk_core::messages::Status) {
+        self.0
+            .store(u8::from(status.serves_raw()), Ordering::Relaxed);
+    }
+
+    /// Forget the answer, so the next session asks again.
+    fn forget(&self) {
+        self.0.store(Self::UNKNOWN, Ordering::Relaxed);
+    }
+
+    /// Probe only on a cache miss. A failed probe disables raw frames for this session
+    /// and leaves the next session free to retry.
+    async fn raw(&self, agent_addr: &SocketAddr) -> bool {
+        match self.0.load(Ordering::Relaxed) {
+            Self::UNKNOWN => {}
+            known => return known == 1,
+        }
+        let budget = vk_core::status::RAW_PROBE_BUDGET;
+        match vk_core::status::get_status_within(agent_addr, budget).await {
+            Ok(status) => {
+                self.note(&status);
+                status.serves_raw()
+            }
+            Err(e) => {
+                warn!("publish: asking agent {agent_addr} for its protocol: {e}");
+                false
+            }
+        }
+    }
+}
+
+impl Default for AgentProtocol {
+    fn default() -> Self {
+        AgentProtocol(AtomicU8::new(Self::UNKNOWN))
+    }
 }
 
 /// Serve a locally bound listener or one inherited through [`ensure`].
@@ -40,6 +85,7 @@ async fn serve_on(
     listen: &SocketAddr,
     to: &str,
     relayed: Option<Arc<Relayed>>,
+    agent: &Arc<AgentProtocol>,
 ) -> Result<()> {
     info!("publish: {listen} -> {to} (agent {agent_addr})");
     // Retry transient errors such as a disappearing peer or momentary EMFILE, but stop
@@ -64,7 +110,9 @@ async fn serve_on(
         let agent_addr = agent_addr.clone();
         let target = to.to_string();
         let relayed = relayed.clone();
+        let agent = agent.clone();
         tokio::spawn(async move {
+            let raw = agent.raw(&agent_addr).await;
             match connect(&agent_addr).await {
                 Ok((stream, sink)) => {
                     // The wrapped and unwrapped streams have different types.
@@ -74,11 +122,15 @@ async fn serve_on(
                                 inner: local,
                                 relayed,
                             };
-                            client_run_connect(stream, sink, target, local).await
+                            client_run_connect(stream, sink, target, local, raw).await
                         }
-                        None => client_run_connect(stream, sink, target, local).await,
+                        None => client_run_connect(stream, sink, target, local, raw).await,
                     };
                     if let Err(e) = session {
+                        // Perhaps an older agent now answers at this address.
+                        if raw {
+                            agent.forget();
+                        }
                         error!("publish: session to {agent_addr}: {e}");
                     }
                 }
@@ -913,10 +965,11 @@ pub async fn serve(
 
     let relayed = Arc::new(Relayed::default());
     let mut bytes = BytesLog::open(bytes_path(state_dir, name), relayed.clone());
+    let agent = Arc::new(AgentProtocol::default());
     let result = tokio::select! {
-        r = serve_on(listener, agent_addr, listen, to, Some(relayed)) => r,
+        r = serve_on(listener, agent_addr, listen, to, Some(relayed), &agent) => r,
         never = bytes.keep_publishing() => match never {},
-        () = vm_gone(agent_addr) => {
+        () = vm_gone(agent_addr, &agent) => {
             info!("publish {name}: its VM stopped answering — stopping too");
             Ok(())
         }
@@ -939,11 +992,13 @@ pub async fn serve(
 }
 
 /// Resolve when the target VM is gone, preventing an unusable address from remaining bound.
-async fn vm_gone(agent_addr: &SocketAddr) {
+/// Each answer refreshes `agent`'s protocol.
+async fn vm_gone(agent_addr: &SocketAddr, agent: &AgentProtocol) {
     let mut misses = 0;
     loop {
         tokio::time::sleep(VM_PROBE_EVERY).await;
-        if vk_core::status::get_status(agent_addr).await.is_ok() {
+        if let Ok(status) = vk_core::status::get_status(agent_addr).await {
+            agent.note(&status);
             misses = 0;
             continue;
         }
@@ -1414,6 +1469,7 @@ mod tests {
                 &listen,
                 &target,
                 relayed,
+                &Arc::default(),
             )
             .await;
         });

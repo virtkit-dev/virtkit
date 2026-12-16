@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Guest transfers are faster.** This includes ports published by `vk publish` or
+  `vk run`, `vk exec` input and output, build `RUN` steps, and job caches and artifacts.
+  VMs started by older versions of `vk` still work with the existing transfer format.
+
 ### Fixed
 
 - **Published ports now relay half-closes in both directions.** After the service

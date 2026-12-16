@@ -3,6 +3,7 @@
 //! channel, so no archiver needs to be in the job's image. The node does the network side.
 
 use anyhow::{Context, Result, anyhow, bail};
+use bytes::{BufMut, BytesMut};
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vk_core::addr::SocketAddr;
@@ -161,6 +162,7 @@ async fn run(
     mut output: Option<Output<'_>>,
     trace: Option<&Trace>,
 ) -> Result<Ended> {
+    let raw = vk_core::status::raw_data(addr).await;
     let (mut stream, mut sink) = vk_core::net::connect(addr)
         .await
         .context("connecting to the VM's vk-agent")?;
@@ -173,6 +175,7 @@ async fn run(
         dir: None,
         tty: None,
         user: user.map(str::to_string),
+        raw,
     }))
     .await?;
     match next(&mut stream).await? {
@@ -180,25 +183,27 @@ async fn run(
         Message::StartErr { msg } => bail!("starting vk-agent in the VM: {msg}"),
         other => bail!("unexpected reply to exec: {other:?}"),
     }
+    // Drain output independently. A guest writing to a full pipe may stop reading stdin.
+    let chunk = if raw {
+        vk_core::exec::CLIENT_CHUNK
+    } else {
+        CHUNK
+    };
     // Set once the command has closed its stdin: nothing more to feed it.
     let stdin_closed = tokio::sync::Notify::new();
-    // Drain output independently. A guest writing to a full pipe may stop reading stdin.
     let feed = async {
         if let Some(reader) = input {
-            let mut buf = vec![0u8; CHUNK];
+            let mut buf = BytesMut::new();
             loop {
                 let step = async {
+                    buf.reserve(chunk);
                     let n = reader
-                        .read(&mut buf)
+                        .read_buf(&mut (&mut buf).limit(chunk))
                         .await
                         .context("reading the archive for the guest")?;
                     if n > 0 {
-                        let msg = buf.get(..n).unwrap_or_default().to_vec();
-                        sink.send(Message::Data {
-                            fd: Fd::Stdin,
-                            msg: msg.into(),
-                        })
-                        .await?;
+                        let msg = buf.split().freeze();
+                        sink.send(Message::Data { fd: Fd::Stdin, msg }).await?;
                     }
                     Ok::<_, anyhow::Error>(n > 0)
                 };

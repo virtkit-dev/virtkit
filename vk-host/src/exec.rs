@@ -61,6 +61,7 @@ pub async fn run(
         None
     };
 
+    let raw = vk_core::status::raw_data(&addr).await;
     let (stream, sink) = connect(&addr).await?;
     let exec = CmdExec {
         name: cmd,
@@ -71,6 +72,7 @@ pub async fn run(
         dir,
         tty,
         user,
+        raw,
     };
     if exec.tty.is_some() {
         client_run_tty(stream, sink, exec).await

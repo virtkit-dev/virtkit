@@ -60,3 +60,19 @@ async fn get_status_inner(socket: &SocketAddr) -> Result<Status, Box<dyn std::er
         _ => Err("invalid response".into()),
     }
 }
+
+/// How long [`raw_data`], or a caller probing the same way, waits for the agent's status.
+pub const RAW_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
+/// Check for [`crate::messages::RAW_DATA_PROTOCOL`] or later in one status round trip
+/// on a separate connection. If the probe fails or exceeds [`RAW_PROBE_BUDGET`],
+/// warn and fall back to slower MessagePack framing.
+pub async fn raw_data(socket: &SocketAddr) -> bool {
+    match get_status_within(socket, RAW_PROBE_BUDGET).await {
+        Ok(status) => status.serves_raw(),
+        Err(e) => {
+            log::warn!("asking {socket} for its protocol: {e}; using the older, slower framing");
+            false
+        }
+    }
+}

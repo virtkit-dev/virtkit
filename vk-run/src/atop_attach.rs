@@ -152,6 +152,7 @@ pub async fn attach(entry: &vms::VmEntry, interval_secs: u64, summary: bool) -> 
         .try_clone()
         .with_context(|| format!("reopening {}", log.display()))?;
 
+    let raw = vk_core::status::raw_data(&addr).await;
     let (mut stream, mut sink) = vk_core::net::connect(&addr)
         .await
         .context("connecting to the VM's vk-agent")?;
@@ -165,6 +166,7 @@ pub async fn attach(entry: &vms::VmEntry, interval_secs: u64, summary: bool) -> 
         tty: None,
         // The sampler reads every process's /proc entries.
         user: Some(crate::guestexec::GUEST_ROOT.into()),
+        raw,
     }))
     .await?;
     match crate::guestexec::next(&mut stream).await? {

@@ -6021,6 +6021,7 @@ async fn run_tty(
     args: Vec<String>,
 ) -> Result<vk_core::messages::CmdResult> {
     use vk_core::messages::{CmdExec, RunMode, Tty};
+    let raw = vk_core::status::raw_data(addr).await;
     let (stream, sink) = vk_core::net::connect(addr)
         .await
         .context("connecting to the VM's vk-agent")?;
@@ -6033,6 +6034,7 @@ async fn run_tty(
         dir: None,
         tty: Some(Tty::local()),
         user: None,
+        raw,
     };
     vk_core::exec::client::client_run_tty(stream, sink, exec).await
 }

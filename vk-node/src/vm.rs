@@ -595,21 +595,7 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
         }
         match vk_core::status::get_status_within(&addr, vk_core::status::BOOT_PROBE_BUDGET).await {
             Ok(status) => {
-                // Fail fast on a wire-protocol skew (the guest bundle's virtkit-agent
-                // predates this virtkit, or vice versa): rmp_serde structs are
-                // fixed-length arrays, so a mismatched virtkit-agent cannot decode our
-                // commands and would otherwise drop the connection mid-command with
-                // an opaque "connection to the VM lost". A pre-versioning virtkit-agent
-                // reports protocol 0.
-                let want = vk_core::messages::PROTOCOL_VERSION;
-                if status.protocol() != want {
-                    bail!(
-                        "guest vk-agent wire protocol v{} != vk v{want} — the guest \
-                         bundle and the host are out of sync; rebuild/republish the guest \
-                         bundle with a matching vk-agent",
-                        status.protocol(),
-                    );
-                }
+                check_agent_protocol(status.protocol())?;
                 println!(
                     "vk: VM ready in {:.1}s (vk-agent {status})",
                     start.elapsed().as_secs_f32()
@@ -640,6 +626,23 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// Require an exact protocol match at job boot, even for compatible capability bumps.
+/// The host checks `[build].agent` first, then the embedded agent, then
+/// `/usr/local/lib/vk/vk-agent`. Report a stale override or installation at boot
+/// to avoid an opaque "connection to the VM lost" mid-command. Agents predating
+/// versioning report protocol 0.
+fn check_agent_protocol(got: u32) -> Result<()> {
+    let want = vk_core::messages::PROTOCOL_VERSION;
+    if got != want {
+        bail!(
+            "guest vk-agent wire protocol v{got} != vk v{want} — job VMs need the vk-agent \
+             built with this vk; check [build].agent in the host config, or install vk \
+             with its matching vk-agent"
+        );
+    }
+    Ok(())
 }
 
 /// Gate `prepare` on every declared service's readiness. Each service boots concurrently in
@@ -5069,6 +5072,20 @@ fn log_tail(path: &Path, lines: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A protocol mismatch must report both versions and the fix.
+    #[test]
+    fn a_job_agent_must_speak_this_protocol() {
+        let want = vk_core::messages::PROTOCOL_VERSION;
+        check_agent_protocol(want).unwrap();
+        for got in [0, 4, want + 1] {
+            let err = check_agent_protocol(got).unwrap_err().to_string();
+            assert!(err.contains(&format!("v{got} ")), "{err}");
+            assert!(err.contains(&format!("vk v{want} ")), "{err}");
+            assert!(err.contains("[build].agent"), "{err}");
+            assert!(!err.contains("bundle"), "{err}");
+        }
+    }
 
     /// A job says why its build cache is off once, whatever builds follow.
     #[test]

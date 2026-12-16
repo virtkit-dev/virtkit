@@ -881,6 +881,7 @@ async fn execute(
     tty: Option<Tty>,
     user: Option<String>,
 ) -> Result<CmdResult, anyhow::Error> {
+    let raw = vk_core::status::raw_data(&socket).await;
     let (stream, sink) = connect(&socket).await?;
 
     info!("Connected to {socket}");
@@ -894,6 +895,7 @@ async fn execute(
         dir,
         tty,
         user,
+        raw,
     };
     if exec.tty.is_some() {
         client_run_tty(stream, sink, exec).await

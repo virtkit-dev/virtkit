@@ -1,3 +1,4 @@
+use super::{CLIENT_CHUNK, Chunks, read_chunk, read_chunk_blocking};
 use crate::messages::{CmdExec, Message};
 use std::io::Write;
 use std::process;
@@ -6,10 +7,10 @@ use std::thread;
 use crate::messages;
 use crate::messages::CmdResult;
 use anyhow::anyhow;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use log::{debug, error, info};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 /// Where a guest command's standard input comes from.
@@ -36,6 +37,7 @@ pub async fn client_run_cmd(
     stdin: Stdin,
 ) -> Result<CmdResult, anyhow::Error> {
     let background = cmd.mode == messages::RunMode::Background;
+    let chunks = Chunks::of(cmd.raw, CLIENT_CHUNK);
     sink.send(Message::CmdExec(cmd)).await?;
     debug!("Wrote payload");
 
@@ -59,12 +61,12 @@ pub async fn client_run_cmd(
         _ => return Err(RunCmdError::InvalidMessage(srv_msg).into()),
     }
 
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Bytes>(super::DATA_CHANNEL_CAPACITY);
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Bytes>(chunks.capacity);
 
     match stdin {
         Stdin::Forward => {
             thread::spawn(move || {
-                read_stdin(&stdin_tx);
+                read_stdin(&stdin_tx, chunks.size);
             });
         }
         Stdin::Closed => {
@@ -104,7 +106,7 @@ pub async fn client_run_cmd(
     });
 
     // stdout writing thread
-    let (stdout_tx, mut stdout_rx) = mpsc::channel::<Bytes>(super::DATA_CHANNEL_CAPACITY);
+    let (stdout_tx, mut stdout_rx) = mpsc::channel::<Bytes>(chunks.capacity);
 
     let mut stdout_tx = Some(stdout_tx);
 
@@ -136,7 +138,7 @@ pub async fn client_run_cmd(
     });
 
     // stderr writing thread
-    let (stderr_tx, mut stderr_rx) = mpsc::channel::<Bytes>(super::DATA_CHANNEL_CAPACITY);
+    let (stderr_tx, mut stderr_rx) = mpsc::channel::<Bytes>(chunks.capacity);
 
     let mut stderr_tx = Some(stderr_tx);
 
@@ -240,6 +242,7 @@ pub async fn client_run_tty(
     mut sink: impl Sink<Message, Error = std::io::Error> + Unpin + Send + 'static,
     cmd: CmdExec,
 ) -> Result<CmdResult, anyhow::Error> {
+    let chunks = Chunks::of(cmd.raw, CLIENT_CHUNK);
     sink.send(Message::CmdExec(cmd)).await?;
 
     let srv_msg = stream
@@ -255,7 +258,7 @@ pub async fn client_run_tty(
     let _raw = crate::pty::RawModeGuard::enable(0)?;
 
     // single owner of the sink: stdin bytes and resize events funnel through it
-    let (msg_tx, mut msg_rx) = mpsc::channel::<Message>(super::DATA_CHANNEL_CAPACITY);
+    let (msg_tx, mut msg_rx) = mpsc::channel::<Message>(chunks.capacity);
     let sink_writer = tokio::spawn(async move {
         while let Some(msg) = msg_rx.recv().await {
             if sink.send(msg).await.is_err() {
@@ -266,16 +269,12 @@ pub async fn client_run_tty(
 
     let stdin_tx = msg_tx.clone();
     let _stdin_pump = thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = [0u8; 4096];
+        let mut buf = BytesMut::new();
         let mut stdin = std::io::stdin();
-        while let Ok(size) = stdin.read(&mut buf) {
-            if size == 0 {
-                break;
-            }
+        while let Ok(Some(msg)) = read_chunk_blocking(&mut stdin, &mut buf, chunks.size) {
             let data = Message::Data {
                 fd: messages::Fd::Stdin,
-                msg: Bytes::copy_from_slice(&buf[..size]),
+                msg,
             };
             if stdin_tx.blocking_send(data).is_err() {
                 break;
@@ -340,14 +339,18 @@ pub async fn client_run_tty(
 /// `client_run_cmd` uses for a command's stdio. Relay EOF in either direction as a
 /// half-close. End the session when both sides finish, either fails or the agent times
 /// out an idle upload after target EOF (see `srv_run_connect`).
+///
+/// Set `raw` to request raw frames only for agents running [`messages::RAW_DATA_PROTOCOL`]
+/// or later.
 pub async fn client_run_connect(
     mut stream: impl Stream<Item = Result<Message, std::io::Error>> + Unpin,
     mut sink: impl Sink<Message, Error = std::io::Error> + Unpin,
     target: String,
     local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    raw: bool,
 ) -> Result<(), anyhow::Error> {
     info!("connect: {target}");
-    sink.send(Message::CmdConnect { target }).await?;
+    sink.send(Message::CmdConnect { target, raw }).await?;
 
     let srv_msg = stream
         .next()
@@ -360,22 +363,23 @@ pub async fn client_run_connect(
     }
 
     let (mut local_read, mut local_write) = tokio::io::split(local);
+    let chunk = Chunks::of(raw, CLIENT_CHUNK).size;
     // Return true only after local EOF and a successful close notification.
     let upload = async {
-        let mut buf = [0u8; 4096];
+        let mut buf = BytesMut::new();
         // A read error ends the session rather than half-closing the target.
         let error = loop {
-            match local_read.read(&mut buf).await {
-                Ok(0) => break None,
-                Ok(n) => {
+            match read_chunk(&mut local_read, &mut buf, chunk).await {
+                Ok(Some(msg)) => {
                     let msg = Message::Data {
                         fd: messages::Fd::Stdin,
-                        msg: Bytes::copy_from_slice(&buf[..n]),
+                        msg,
                     };
                     if sink.send(msg).await.is_err() {
                         return false;
                     }
                 }
+                Ok(None) => break None,
                 Err(e) => break Some(e.to_string()),
             }
         };
@@ -447,19 +451,24 @@ pub async fn client_run_connect(
     Ok(())
 }
 
-fn read_stdin(stdin_tx: &mpsc::Sender<Bytes>) {
-    use std::io::Read;
-
-    let mut buf = [0u8; 4096];
+fn read_stdin(stdin_tx: &mpsc::Sender<Bytes>, size: usize) {
+    let mut buf = BytesMut::new();
     let mut stdin = std::io::stdin();
     loop {
-        let Ok(size) = stdin.read(&mut buf) else {
-            debug!("stdin thread, read done");
-            break;
+        // an empty chunk is the end of input
+        let data = match read_chunk_blocking(&mut stdin, &mut buf, size) {
+            Ok(data) => data.unwrap_or_default(),
+            Err(e) => {
+                debug!("stdin thread, read done: {e}");
+                break;
+            }
         };
-        let data = &buf[0..size];
-        if let Err(e) = stdin_tx.blocking_send(Bytes::copy_from_slice(data)) {
+        let end = data.is_empty();
+        if let Err(e) = stdin_tx.blocking_send(data) {
             error!("error writing stdin to channel {e}");
+            break;
+        }
+        if end {
             break;
         }
     }

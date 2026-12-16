@@ -4,17 +4,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-/// Wire protocol version, reported in [`Status`]. The host (virtkit) checks
-/// the value the in-guest virtkit-agent reports against its own during the boot
-/// readiness handshake and refuses to run on a mismatch — turning a stale guest
-/// bundle (a virtkit-agent built before a breaking change) into a clear "rebuild the
-/// bundle" error at boot instead of an opaque mid-command "connection lost".
+/// Wire protocol version, reported in [`Status`]. A job VM's boot readiness check
+/// requires the host-supplied agent (the `[build].agent` override, the embedded one or
+/// the installed one) to report exactly this version, so a stale agent fails at boot
+/// instead of with an opaque mid-command "connection lost".
 ///
 /// Bump this on ANY change to how a [`Message`] serializes (adding, removing or
 /// reordering a struct field, adding an enum variant, ...): rmp_serde encodes
-/// structs as fixed-length arrays, so such changes are not wire compatible
+/// structs as fixed-length arrays, so such changes can break compatibility
 /// across versions. A virtkit-agent predating this field decodes its `protocol` as 0.
-pub const PROTOCOL_VERSION: u32 = 4;
+///
+/// A version bump can advertise a wire-compatible option. Clients check the agent's
+/// status before requesting it, as with [`RAW_DATA_PROTOCOL`]. The job boot check
+/// still requires an exact match, capability bumps included.
+pub const PROTOCOL_VERSION: u32 = 5;
+
+/// First protocol version that supports `raw` requests. These sessions send
+/// [`Message::Data`] in raw frames (see [`crate::framing`]).
+pub const RAW_DATA_PROTOCOL: u32 = 5;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub enum RunMode {
@@ -35,6 +42,9 @@ pub enum Message {
     /// fails to spawn.
     CmdConnect {
         target: String,
+        /// Request raw frames (protocol 5+). Omit when false for older agents.
+        #[serde(default, skip_serializing_if = "is_false")]
+        raw: bool,
     },
     StartOK,
     StartErr {
@@ -43,7 +53,8 @@ pub enum Message {
     RespStatus {
         status: Status,
     },
-    /// Bytes of a stream, as a msgpack array of integers.
+    /// Stream bytes travel in raw frames when requested (see [`crate::framing`]).
+    /// Otherwise they use protocol 4's MessagePack integer arrays.
     Data {
         fd: Fd,
         #[serde(with = "legacy_bytes")]
@@ -59,6 +70,17 @@ pub enum Message {
         rows: u16,
         cols: u16,
     },
+}
+
+impl Message {
+    /// Whether this is a request whose session carries raw data frames.
+    pub fn asks_raw(&self) -> bool {
+        match self {
+            Message::CmdExec(cmd) => cmd.raw,
+            Message::CmdConnect { raw, .. } => *raw,
+            _ => false,
+        }
+    }
 }
 
 /// Encode [`Message::Data`] as a MessagePack integer array for protocol 4.
@@ -93,6 +115,13 @@ pub struct CmdExec {
     /// and HOME/USER/LOGNAME.
     #[serde(default)]
     pub user: Option<String>,
+    /// Request raw stdio frames (protocol 5+). Omit when false for older agents.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub raw: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -192,6 +221,58 @@ mod tests {
         }
     }
 
+    /// Check protocol 4 request bytes and round-trip both kinds of raw request.
+    #[test]
+    fn requests_encode_as_protocol_4_unless_raw() {
+        let connect = Message::CmdConnect {
+            target: "t".into(),
+            raw: false,
+        };
+        assert_eq!(
+            rmp_serde::to_vec(&connect).unwrap(),
+            b"\x81\xaaCmdConnect\x91\xa1t"
+        );
+        // The 8-field array protocol 4 sent.
+        let legacy = (
+            "sh",
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+            false,
+            RunMode::Interactive,
+            None::<String>,
+            None::<()>,
+            None::<String>,
+        );
+        let mut wire = rmp_serde::to_vec(&Message::CmdExec(exec("sh", false))).unwrap();
+        assert_eq!(wire[..9], *b"\x81\xa7CmdExec");
+        assert_eq!(wire.split_off(9), rmp_serde::to_vec(&legacy).unwrap());
+
+        for raw in [
+            Message::CmdExec(exec("sh", true)),
+            Message::CmdConnect {
+                target: "t".into(),
+                raw: true,
+            },
+        ] {
+            let back: Message = rmp_serde::from_slice(&rmp_serde::to_vec(&raw).unwrap()).unwrap();
+            assert!(back.asks_raw(), "{back:?}");
+        }
+    }
+
+    fn exec(name: &str, raw: bool) -> CmdExec {
+        CmdExec {
+            name: name.into(),
+            args: vec![],
+            env: vec![],
+            clear_env: false,
+            mode: RunMode::Interactive,
+            dir: None,
+            tty: None,
+            user: None,
+            raw,
+        }
+    }
+
     /// A request is shown at most [`SHOWN_MAX`] bytes long, cut on a character boundary.
     #[test]
     fn a_long_request_is_shown_cut() {
@@ -204,6 +285,7 @@ mod tests {
             dir: None,
             tty: None,
             user: None,
+            raw: false,
         };
         let shown = cmd.to_string();
         assert!(shown.len() <= SHOWN_MAX + '…'.len_utf8(), "{}", shown.len());
@@ -221,6 +303,7 @@ mod tests {
             dir: None,
             tty: None,
             user: None,
+            raw: false,
         };
         let shown = cmd.to_string();
         assert!(shown.contains(r#"env:["TOKEN", "BARE"]"#), "{shown}");
@@ -338,6 +421,11 @@ impl Status {
     /// Wire protocol version reported by this virtkit-agent (0 = predates versioning).
     pub fn protocol(&self) -> u32 {
         self.protocol
+    }
+
+    /// Whether the agent supports raw frames ([`RAW_DATA_PROTOCOL`]).
+    pub fn serves_raw(&self) -> bool {
+        self.protocol >= RAW_DATA_PROTOCOL
     }
 
     pub fn handoff(&self) -> Option<&HandoffState> {

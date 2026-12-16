@@ -4552,6 +4552,7 @@ name = "vk-vmm"
 version = "0.133.3"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "flate2",
  "futures",

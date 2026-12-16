@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 # `ShareCache` is a `--workdir-cache` value.
 clap.workspace = true
 flate2.workspace = true

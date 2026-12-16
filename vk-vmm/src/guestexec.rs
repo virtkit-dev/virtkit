@@ -133,6 +133,7 @@ pub async fn exec_script_env(
     output: &OutputSink,
     cancel: Option<&CancellationToken>,
 ) -> Result<CmdResult> {
+    let raw = vk_core::status::raw_data(addr).await;
     let (mut stream, mut sink) = vk_core::net::connect(addr)
         .await
         .context("connecting to the VM's vk-agent")?;
@@ -149,6 +150,7 @@ pub async fn exec_script_env(
         dir: None,
         tty: None,
         user,
+        raw,
     }))
     .await?;
 
@@ -165,12 +167,15 @@ pub async fn exec_script_env(
     // the guest never sees stdin EOF, the remote process keeps running, and the fd plus
     // the whole script buffer leak. Hence abort on drop.
     let feed_stdin = AbortOnDrop(tokio::spawn(async move {
-        for chunk in script.chunks(STDIN_CHUNK) {
-            sink.send(Message::Data {
-                fd: Fd::Stdin,
-                msg: chunk.to_vec().into(),
-            })
-            .await?;
+        let chunk_size = if raw {
+            vk_core::exec::CLIENT_CHUNK
+        } else {
+            STDIN_CHUNK
+        };
+        let script = bytes::Bytes::from(script);
+        for start in (0..script.len()).step_by(chunk_size) {
+            let msg = script.slice(start..script.len().min(start + chunk_size));
+            sink.send(Message::Data { fd: Fd::Stdin, msg }).await?;
         }
         sink.send(Message::Close {
             fd: Fd::Stdin,

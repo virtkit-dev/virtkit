@@ -1,3 +1,4 @@
+use super::Chunks;
 use crate::addr::SocketAddr;
 use crate::framing::{DeSink, SerStream};
 use crate::messages::{self, CmdExec, CmdResult, Message, RunMode, Status};
@@ -5,7 +6,7 @@ use crate::net::{Listeners, listen, raw_connect_any};
 use crate::pty;
 use crate::status::get_status;
 use anyhow::anyhow;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use log::{debug, error, info, warn};
 use std::num::NonZeroUsize;
@@ -18,7 +19,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::select;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -604,7 +605,7 @@ async fn do_handle_conn(
             send_last(stream, sink, Message::RespStatus { status }).await?;
             Ok(true)
         }
-        Message::CmdConnect { target } => {
+        Message::CmdConnect { target, raw } => {
             // A wrapped channel is a restricted one (the host-exec allowlist a guest's
             // requests are forced through): it has no notion of wrapping an arbitrary
             // dial the way it wraps a command, so a raw connect on it would bypass the
@@ -628,7 +629,7 @@ async fn do_handle_conn(
                 }
             };
             let idle = HALF_CLOSED_IDLE;
-            srv_run_connect(req_id, stream, sink, &addrs, permits, idle)
+            srv_run_connect(req_id, stream, sink, &addrs, permits, raw, idle)
                 .await
                 .and(Ok(false))
         }
@@ -1113,13 +1114,21 @@ async fn srv_run_cmd_tty(
     let master_fd = master.as_raw_fd();
     let (master_read, mut master_write) = tokio::io::split(master);
 
-    let (tx, rx) = mpsc::channel(super::DATA_CHANNEL_CAPACITY);
+    let chunks = Chunks::of(cmd.raw, super::SERVER_CHUNK);
+    let (tx, rx) = mpsc::channel(chunks.capacity);
 
     let writer = tokio::spawn(writer_task(rx, sink, req_id));
 
     let tx_out = tx.clone();
     let mut copy_out = tokio::spawn(async move {
-        reader_task(req_id, crate::messages::Fd::Stdout, master_read, tx_out).await;
+        reader_task(
+            req_id,
+            crate::messages::Fd::Stdout,
+            master_read,
+            tx_out,
+            chunks,
+        )
+        .await;
     });
 
     // The reader reports a client that went away; the hang-up is this task's, which
@@ -1258,7 +1267,8 @@ async fn srv_run_cmd(
     }
     sink.send(Message::StartOK).await?;
 
-    let (tx, rx) = mpsc::channel(super::DATA_CHANNEL_CAPACITY);
+    let chunks = Chunks::of(cmd.raw, super::SERVER_CHUNK);
+    let (tx, rx) = mpsc::channel(chunks.capacity);
 
     // async task to send messages using the unix socket
     // other tasks can use tx clones to send messages
@@ -1268,18 +1278,18 @@ async fn srv_run_cmd(
     let tx_out = tx.clone();
     let stdout = child.stdout.take().unwrap();
     let mut copy_out = tokio::spawn(async move {
-        reader_task(req_id, crate::messages::Fd::Stdout, stdout, tx_out).await;
+        reader_task(req_id, crate::messages::Fd::Stdout, stdout, tx_out, chunks).await;
     });
 
     // async task to read from stderr
     let tx_err = tx.clone();
     let stderr = child.stderr.take().unwrap();
     let mut copy_err = tokio::spawn(async move {
-        reader_task(req_id, crate::messages::Fd::Stderr, stderr, tx_err).await;
+        reader_task(req_id, crate::messages::Fd::Stderr, stderr, tx_err, chunks).await;
     });
 
     // stdin writing thread
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Bytes>(super::DATA_CHANNEL_CAPACITY);
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Bytes>(chunks.capacity);
 
     let mut stdin_tx = Some(stdin_tx);
 
@@ -1453,6 +1463,7 @@ async fn srv_run_connect(
     mut sink: impl Sink<Message, Error = std::io::Error> + Unpin + Send + 'static,
     targets: &[SocketAddr],
     permits: Permits,
+    raw: bool,
     half_closed_idle: Duration,
 ) -> Result<(), anyhow::Error> {
     let conn = match raw_connect_any(targets).await {
@@ -1467,7 +1478,7 @@ async fn srv_run_connect(
         }
     };
     sink.send(Message::StartOK).await?;
-    relay_connect(req_id, stream, sink, conn, permits, half_closed_idle).await
+    relay_connect(req_id, stream, sink, conn, permits, raw, half_closed_idle).await
 }
 
 /// The relay of [`srv_run_connect`] over the established target connection `conn`.
@@ -1477,29 +1488,31 @@ async fn relay_connect(
     mut sink: impl Sink<Message, Error = std::io::Error> + Unpin,
     conn: impl AsyncRead + tokio::io::AsyncWrite,
     permits: Permits,
+    raw: bool,
     half_closed_idle: Duration,
 ) -> Result<(), anyhow::Error> {
     let (mut read_half, mut write_half) = tokio::io::split(conn);
+    let size = Chunks::of(raw, super::SERVER_CHUNK).size;
     // Share the last activity time through a mutex so the session future stays Send.
     let client_active = Mutex::new(time::Instant::now());
     let touch = || *client_active.lock().unwrap_or_else(|e| e.into_inner()) = time::Instant::now();
 
     // Return true only after target EOF and a successful close notification.
     let download = async {
-        let mut buf = [0u8; 4096];
+        let mut buf = BytesMut::new();
         let error = loop {
-            match read_half.read(&mut buf).await {
-                Ok(0) => break None,
-                Ok(n) => {
+            match super::read_chunk(&mut read_half, &mut buf, size).await {
+                Ok(Some(msg)) => {
                     let msg = Message::Data {
                         fd: messages::Fd::Stdout,
-                        msg: Bytes::copy_from_slice(buf.get(..n).unwrap_or_default()),
+                        msg,
                     };
                     if let Err(e) = sink.send(msg).await {
                         log_client_gone(req_id, &e);
                         return false;
                     }
                 }
+                Ok(None) => break None,
                 Err(e) => break Some(e.to_string()),
             }
         };
@@ -1592,40 +1605,31 @@ async fn reader_task<T: AsyncRead + Unpin>(
     fd_kind: crate::messages::Fd,
     mut src: T,
     tx: mpsc::Sender<Message>,
+    chunks: Chunks,
 ) {
     let mut read_count = 0;
-    let mut buf = [0u8; 4096];
+    let mut buf = BytesMut::new();
     loop {
-        match src.read(&mut buf).await {
-            Ok(size) => {
-                // info!("stdout read {}", size);
-                if size == 0 {
-                    let _ = tx
-                        .send(Message::Close {
-                            fd: fd_kind,
-                            error: None,
-                        })
-                        .await;
-                    break;
-                }
-                let data = &buf[0..size];
-                match tx
-                    .send(Message::Data {
-                        fd: fd_kind,
-                        msg: Bytes::copy_from_slice(data),
-                    })
-                    .await
-                {
-                    Ok(()) => {
-                        read_count += size;
-                        continue;
-                    }
+        match super::read_chunk(&mut src, &mut buf, chunks.size).await {
+            Ok(Some(msg)) => {
+                let size = msg.len();
+                match tx.send(Message::Data { fd: fd_kind, msg }).await {
+                    Ok(()) => read_count += size,
                     Err(e) => {
                         // normal when the client went away (the writer dropped rx)
                         debug!("command [{req_id}] send error {e}");
                         break;
                     }
-                };
+                }
+            }
+            Ok(None) => {
+                let _ = tx
+                    .send(Message::Close {
+                        fd: fd_kind,
+                        error: None,
+                    })
+                    .await;
+                break;
             }
             Err(e) => {
                 error!("command [{req_id}] {fd_kind} read error {e}");
@@ -1760,10 +1764,10 @@ mod tests {
             match target {
                 Target::Addr(addr) => {
                     let addrs = [crate::addr::SocketAddr::Tcp(addr)];
-                    super::srv_run_connect(0, stream, sink, &addrs, permits, idle).await
+                    super::srv_run_connect(0, stream, sink, &addrs, permits, false, idle).await
                 }
                 Target::Conn(conn) => {
-                    super::relay_connect(0, stream, sink, conn, permits, idle).await
+                    super::relay_connect(0, stream, sink, conn, permits, false, idle).await
                 }
             }
         });
@@ -2209,6 +2213,7 @@ mod tests {
             dir: Some("./sub".into()),
             tty: None,
             user: Some("root".into()),
+            raw: false,
         }
     }
 

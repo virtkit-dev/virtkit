@@ -137,6 +137,7 @@ async fn unix_exec_roundtrip() {
         tty: None,
         dir: None,
         user: AMBIENT_USER,
+        raw: false,
     }))
     .await
     .unwrap();
@@ -165,6 +166,73 @@ async fn unix_exec_roundtrip() {
     assert_eq!(stdout, b"hi\n");
 }
 
+/// Round-trip 4 MiB through stdin and stdout in both modes. Only raw stdout
+/// should include chunks larger than 4 KiB.
+#[tokio::test]
+async fn exec_relays_bulk_stdio_in_either_framing() {
+    let addr = start_server("exec-bulk").await;
+    let sent: Vec<u8> = (0..4u32 << 20).map(|i| (i * 7 + i / 4093) as u8).collect();
+    for raw in [false, true] {
+        let (mut stream, mut sink) = connect(&addr).await.unwrap();
+        sink.send(Message::CmdExec(CmdExec {
+            name: "cat".into(),
+            args: vec![],
+            env: vec![],
+            clear_env: false,
+            mode: RunMode::Interactive,
+            tty: None,
+            dir: None,
+            user: AMBIENT_USER,
+            raw,
+        }))
+        .await
+        .unwrap();
+        let upload = sent.clone();
+        let feed = tokio::spawn(async move {
+            for chunk in upload.chunks(64 * 1024) {
+                let msg = Message::Data {
+                    fd: Fd::Stdin,
+                    msg: Bytes::copy_from_slice(chunk),
+                };
+                sink.send(msg).await.unwrap();
+            }
+            let close = Message::Close {
+                fd: Fd::Stdin,
+                error: None,
+            };
+            sink.send(close).await.unwrap();
+            sink
+        });
+        let (mut back, mut largest) = (Vec::new(), 0);
+        let code = timeout(Duration::from_secs(60), async {
+            loop {
+                match stream.next().await.unwrap().unwrap() {
+                    Message::Data {
+                        fd: Fd::Stdout,
+                        msg,
+                    } => {
+                        largest = largest.max(msg.len());
+                        back.extend(msg);
+                    }
+                    Message::ExecDone(result) => return result.code,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(feed.await.unwrap());
+        assert_eq!(code, Some(0));
+        assert!(
+            back == sent,
+            "raw={raw}: {} of {} bytes",
+            back.len(),
+            sent.len()
+        );
+        assert_eq!(largest > 4096, raw, "largest chunk {largest}");
+    }
+}
+
 /// A process outliving the command inherits its stdout and stderr pipes, so the
 /// readers never see end-of-file. The session must still end on the command's own exit.
 #[tokio::test]
@@ -188,6 +256,7 @@ async fn exec_ends_when_a_leftover_process_holds_the_pipes() {
         tty: None,
         dir: None,
         user: AMBIENT_USER,
+        raw: false,
     }))
     .await
     .unwrap();
@@ -226,6 +295,7 @@ async fn connect_roundtrip_echoes_bytes() {
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(Message::CmdConnect {
         target: format!("tcp://{echo_addr}"),
+        raw: false,
     })
     .await
     .unwrap();
@@ -272,6 +342,7 @@ async fn connect_with_unparseable_target_gets_start_err() {
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(Message::CmdConnect {
         target: "vsock://not-a-port".into(),
+        raw: false,
     })
     .await
     .unwrap();
@@ -288,6 +359,7 @@ async fn connect_to_missing_target_gets_start_err() {
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(Message::CmdConnect {
         target: "/nonexistent/vk-connect-test.sock".into(),
+        raw: false,
     })
     .await
     .unwrap();
@@ -314,6 +386,7 @@ async fn connect_refused_on_wrapped_channel() {
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(Message::CmdConnect {
         target: "tcp://127.0.0.1:1".into(),
+        raw: false,
     })
     .await
     .unwrap();
@@ -353,6 +426,7 @@ async fn a_wrapped_exec_ignores_the_client_user_and_dir() {
         tty: None,
         dir: Some("/nonexistent/vk-test".into()),
         user: Some("root".into()),
+        raw: false,
     }))
     .await
     .unwrap();
@@ -415,6 +489,7 @@ async fn a_routed_channel_sends_only_vk_to_the_vk_route() {
             tty: None,
             dir: None,
             user: AMBIENT_USER,
+            raw: false,
         })
     };
     for (name, expected) in [("vk", "VKROUTE vk exec\n"), ("git", "MAIN git exec\n")] {
@@ -540,6 +615,7 @@ async fn a_routed_channel_counts_vk_within_the_channel_cap() {
             tty: None,
             dir: None,
             user: AMBIENT_USER,
+            raw: false,
         })
     };
 
@@ -608,7 +684,7 @@ async fn client_run_connect_relays_between_local_and_target() {
 
     let (stream, sink) = connect(&addr).await.unwrap();
     let relay = tokio::spawn(async move {
-        client_run_connect(stream, sink, format!("tcp://{echo_addr}"), local)
+        client_run_connect(stream, sink, format!("tcp://{echo_addr}"), local, false)
             .await
             .unwrap();
     });
@@ -628,49 +704,96 @@ async fn client_run_connect_relays_between_local_and_target() {
         .unwrap();
 }
 
+/// A connect session carries megabytes both ways intact in either framing, and a client's
+/// half-close reaches the target while the reply still flows back.
+#[tokio::test]
+async fn client_run_connect_relays_bulk_through_a_half_close() {
+    let addr = start_server("connect-bulk").await;
+    let echo_addr = echo_server().await;
+    let sent: Vec<u8> = (0..4u32 << 20).map(|i| (i * 7 + i / 4093) as u8).collect();
+
+    for raw in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let caller = TcpStream::connect(listener_addr).await.unwrap();
+        let local = accept.await.unwrap();
+
+        let (stream, sink) = connect(&addr).await.unwrap();
+        let target = format!("tcp://{echo_addr}");
+        let relay = tokio::spawn(client_run_connect(stream, sink, target, local, raw));
+
+        let (mut read, mut write) = caller.into_split();
+        let upload = sent.clone();
+        let writer = tokio::spawn(async move {
+            write.write_all(&upload).await.unwrap();
+            write.shutdown().await.unwrap();
+        });
+        let mut back = Vec::new();
+        timeout(Duration::from_secs(60), read.read_to_end(&mut back))
+            .await
+            .unwrap()
+            .unwrap();
+        writer.await.unwrap();
+        assert!(
+            back == sent,
+            "raw={raw}: {} of {} bytes",
+            back.len(),
+            sent.len()
+        );
+        timeout(Duration::from_secs(10), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
 /// The target still receives the full upload after it half-closes.
 #[tokio::test]
 async fn client_run_connect_uploads_past_the_target_end() {
     let addr = start_server("connect-target-end").await;
-    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target_addr = target.local_addr().unwrap();
-    let served = tokio::spawn(async move {
-        let (mut conn, _) = target.accept().await.unwrap();
-        conn.write_all(b"hello").await.unwrap();
-        conn.shutdown().await.unwrap();
-        let mut got = Vec::new();
-        conn.read_to_end(&mut got).await.unwrap();
-        got.len()
-    });
+    for raw in [false, true] {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (mut conn, _) = target.accept().await.unwrap();
+            conn.write_all(b"hello").await.unwrap();
+            conn.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).await.unwrap();
+            got.len()
+        });
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let listener_addr = listener.local_addr().unwrap();
-    let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
-    let caller = TcpStream::connect(listener_addr).await.unwrap();
-    let local = accept.await.unwrap();
-    let (stream, sink) = connect(&addr).await.unwrap();
-    let target = format!("tcp://{target_addr}");
-    let relay = tokio::spawn(client_run_connect(stream, sink, target, local));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let caller = TcpStream::connect(listener_addr).await.unwrap();
+        let local = accept.await.unwrap();
+        let (stream, sink) = connect(&addr).await.unwrap();
+        let target = format!("tcp://{target_addr}");
+        let relay = tokio::spawn(client_run_connect(stream, sink, target, local, raw));
 
-    let (mut read, mut write) = caller.into_split();
-    let mut greeting = Vec::new();
-    timeout(Duration::from_secs(10), read.read_to_end(&mut greeting))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(greeting, b"hello");
-    write.write_all(&vec![7; 1 << 20]).await.unwrap();
-    write.shutdown().await.unwrap();
-    let got = timeout(Duration::from_secs(10), served)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(got, 1 << 20);
-    timeout(Duration::from_secs(10), relay)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        let (mut read, mut write) = caller.into_split();
+        let mut greeting = Vec::new();
+        timeout(Duration::from_secs(10), read.read_to_end(&mut greeting))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(greeting, b"hello");
+        write.write_all(&vec![7; 1 << 20]).await.unwrap();
+        write.shutdown().await.unwrap();
+        let got = timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, 1 << 20, "raw={raw}");
+        timeout(Duration::from_secs(10), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }
 
 /// The fake agent sends `StartOK` and no further replies.
@@ -693,6 +816,7 @@ async fn fake_connect(
         sink,
         "tcp://target".into(),
         local,
+        false,
     ));
     let connect = timeout(Duration::from_secs(10), requests.next()).await;
     assert!(matches!(connect.unwrap(), Some(Message::CmdConnect { .. })));
@@ -833,6 +957,7 @@ async fn exec_drops_to_user() {
         tty: None,
         dir: None,
         user: Some("nobody".into()),
+        raw: false,
     }))
     .await
     .unwrap();
@@ -878,6 +1003,7 @@ async fn large_output_roundtrip() {
         tty: None,
         dir: None,
         user: AMBIENT_USER,
+        raw: false,
     }))
     .await
     .unwrap();
@@ -948,6 +1074,7 @@ async fn disconnect_kills_remote_process() {
         tty: None,
         dir: None,
         user: AMBIENT_USER,
+        raw: false,
     }))
     .await
     .unwrap();
@@ -1014,6 +1141,7 @@ async fn disconnect_hangs_up_a_tty_exec() {
         }),
         dir: None,
         user: AMBIENT_USER,
+        raw: false,
     }))
     .await
     .unwrap();
@@ -1102,6 +1230,7 @@ async fn run_tty_as(
         }),
         dir: None,
         user,
+        raw: false,
     }))
     .await
     .unwrap();
@@ -1143,6 +1272,129 @@ async fn tty_exec() {
     // the pty translates \n to \r\n (ONLCR)
     assert!(stdout.contains("33 117\r\n"), "stdout: {stdout}");
     assert!(stdout.contains("TERM=xterm\r\n"), "stdout: {stdout}");
+}
+
+/// A raw tty session carries keystrokes in and terminal output back, bulk output included.
+#[tokio::test]
+async fn tty_exec_in_raw_frames() {
+    let addr = start_server("tty-raw").await;
+    let (mut stream, mut sink) = connect(&addr).await.unwrap();
+    sink.send(Message::CmdExec(CmdExec {
+        name: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "read line; echo \"got $line\"; head -c 200000 /dev/zero | tr '\\0' a; echo".into(),
+        ],
+        env: vec![],
+        clear_env: false,
+        mode: RunMode::Interactive,
+        tty: Some(Tty {
+            term: Some("xterm".into()),
+            rows: 24,
+            cols: 80,
+            modes: vec![],
+        }),
+        dir: None,
+        user: AMBIENT_USER,
+        raw: true,
+    }))
+    .await
+    .unwrap();
+    sink.send(Message::Data {
+        fd: Fd::Stdin,
+        msg: Bytes::from_static(b"ping\n"),
+    })
+    .await
+    .unwrap();
+
+    let (stdout, code) = timeout(Duration::from_secs(10), async {
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            Message::StartOK
+        ));
+        let mut stdout = Vec::new();
+        loop {
+            match stream.next().await.unwrap().unwrap() {
+                Message::Data {
+                    fd: Fd::Stdout,
+                    msg,
+                } => stdout.extend(msg),
+                Message::ExecDone(result) => return (stdout, result.code),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, Some(0));
+    let text = String::from_utf8_lossy(&stdout);
+    assert!(text.contains("got ping\r\n"), "stdout: {text}");
+    assert_eq!(stdout.iter().filter(|&&b| b == b'a').count(), 200_000);
+}
+
+/// The probe detects raw support on a current agent and returns false if no agent replies.
+#[tokio::test]
+async fn raw_data_probe_reads_the_agent_protocol() {
+    let addr = start_server("raw-probe").await;
+    assert!(vk_core::status::raw_data(&addr).await);
+    let gone = SocketAddr::Unix(tmp_socket_path("raw-probe-nobody"));
+    assert!(!vk_core::status::raw_data(&gone).await);
+}
+
+/// A raw session still accepts data from a peer that uses protocol 4 MessagePack framing
+/// for every message.
+#[tokio::test]
+async fn a_raw_session_still_reads_msgpack_data_frames() {
+    use tokio_util::codec::{Framed, LengthDelimitedCodec};
+    let path = tmp_socket_path("raw-skew");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let agent = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        let mut framed = Framed::new(conn, LengthDelimitedCodec::new());
+        let request = framed.next().await.unwrap().unwrap();
+        let request: Message = rmp_serde::from_slice(&request).unwrap();
+        assert!(request.asks_raw(), "{request:?}");
+        for msg in [
+            Message::StartOK,
+            Message::Data {
+                fd: Fd::Stdout,
+                msg: Bytes::from_static(b"old"),
+            },
+            Message::Close {
+                fd: Fd::Stdout,
+                error: None,
+            },
+        ] {
+            let wire = rmp_serde::to_vec(&msg).unwrap();
+            framed.send(Bytes::from(wire)).await.unwrap();
+        }
+        framed
+    });
+
+    let (mut stream, mut sink) = connect(&SocketAddr::Unix(path)).await.unwrap();
+    sink.send(Message::CmdConnect {
+        target: "tcp://127.0.0.1:1".into(),
+        raw: true,
+    })
+    .await
+    .unwrap();
+    let got = timeout(Duration::from_secs(10), async {
+        let mut got = Vec::new();
+        loop {
+            match stream.next().await.unwrap().unwrap() {
+                Message::Data {
+                    fd: Fd::Stdout,
+                    msg,
+                } => got.extend(msg),
+                Message::Close { .. } => return got,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(got, b"old");
+    drop(agent.await.unwrap());
 }
 
 /// The terminal of a tty exec belongs to the user it runs as, who can reopen it by name
@@ -1238,6 +1490,7 @@ async fn first_reply_args(
         tty: None,
         dir: None,
         user: AMBIENT_USER,
+        raw: false,
     }))
     .await
     .unwrap();
@@ -1474,6 +1727,7 @@ async fn commands_run_back_to_back_without_forwarding_stdin() {
                     tty: None,
                     dir: None,
                     user: AMBIENT_USER,
+                    raw: false,
                 },
                 Stdin::Closed,
             ),
@@ -1505,6 +1759,7 @@ async fn start_exec(addr: &SocketAddr, script: &str, tty: Option<Tty>) -> (SerSt
         tty,
         dir: None,
         user: AMBIENT_USER,
+        raw: false,
     }))
     .await
     .unwrap();
@@ -1581,6 +1836,7 @@ async fn background_start_ok_holds_the_connection_until_the_client_closes_it() {
         tty: None,
         dir: None,
         user: AMBIENT_USER,
+        raw: false,
     }))
     .await
     .unwrap();
@@ -1597,6 +1853,7 @@ async fn start_err_holds_the_connection_until_the_client_closes_it() {
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(Message::CmdConnect {
         target: "vsock://not-a-port".into(),
+        raw: false,
     })
     .await
     .unwrap();
