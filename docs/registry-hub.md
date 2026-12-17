@@ -717,6 +717,11 @@ though within them it can claim protection.
   and creates an audit entry. Changes to `hub.toml` leave the generation alone.
   On `set` and `remove`, `--expect <generation>` requires an exact match.
 
+  In the hub UI, viewers and operators can open **Fleet → Storage → Directory
+  subjects** to inspect each subject's TOML and **Test a job**. Operators can
+  add, edit and remove stored subjects. The hub checks the generation on every
+  save and removal.
+
   Each placement pass takes a snapshot for issuing tokens. It applies subjects
   in file order from `hub.toml`, then stored subjects in name order. Changes apply
   on the next pass. Issued tokens keep their directories until they expire.

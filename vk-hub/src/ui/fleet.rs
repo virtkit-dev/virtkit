@@ -486,6 +486,9 @@ pub(super) async fn get(
         }
         return super::registries::list(auth, ui).await.map(Some);
     }
+    if path == super::subjects::PATH {
+        return super::subjects::get(query, auth, ui).await.map(Some);
+    }
     if let Some(id) = super::registries::detail_target(path) {
         return super::registries::detail(id, query, auth, ui)
             .await

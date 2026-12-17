@@ -128,6 +128,7 @@ pub(super) async fn list(auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
     let now = crate::now_secs();
     let mut main = Html::new();
     main.raw("<h1>Storage</h1>");
+    super::subjects::link(&mut main);
     if !views.is_empty() {
         main.raw("<p class=\"sub\">The <a href=\"")
             .text(super::utilization::Board::Storage.href(super::usage::Range::Hour))
@@ -322,6 +323,7 @@ pub(super) async fn detail(
             commands_table(&mut main, &view, &commands, now);
         }
         Tab::Access => {
+            super::subjects::link(&mut main);
             let operator = (auth.session.role >= Role::Operator).then_some(auth);
             access(
                 &mut main,

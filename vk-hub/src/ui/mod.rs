@@ -18,11 +18,11 @@
 //! field or header. A fleet hub's are the admin socket's steering operations, of nodes and of
 //! rollouts ([`fleet`]), its releases and rollouts added and started ([`operations`]), its
 //! API keys created, revoked and removed ([`clients`]), its capacity policy edited
-//! ([`lanes`]), its egress rows acknowledged and reopened and their projects muted
-//! ([`egress`]), and its OIDC grants given, changed and revoked ([`users`]); local mode's are
-//! `vk` commands ([`actions`]). A release's upload is the one post whose body is not a small
-//! form: [`operations`] reads it as it arrives, under limits of its own; a capacity policy
-//! edit may be larger than other forms too.
+//! ([`lanes`]), its directory subjects managed ([`subjects`]), its egress rows acknowledged
+//! and reopened and their projects muted ([`egress`]), and its OIDC grants given, changed
+//! and revoked ([`users`]). Local actions run `vk` commands ([`actions`]). [`operations`]
+//! streams release uploads under separate limits. Capacity policy and directory subject
+//! forms can exceed the default [`MAX_FORM`].
 //!
 //! **A page** (`GET`) goes only to a request the UI's own pages made (`same-origin`) or no
 //! page made (`none`: the address bar, a bookmark, a link opened from a terminal);
@@ -93,6 +93,7 @@ mod relays;
 mod settings;
 mod sse;
 mod storage;
+mod subjects;
 mod target;
 mod tools;
 mod updates;
@@ -477,6 +478,8 @@ async fn route(req: Request<Incoming>, ui: &Ui) -> Result<Response<Body>> {
                     egress::action(req, ui).await
                 } else if path == egress::RULES_ACTION_PATH {
                     egress::rules_action(req, ui).await
+                } else if path == subjects::PATH {
+                    subjects::action(req, ui, site).await
                 } else if path == fleet::TOKEN_PATH {
                     fleet::create_token(req, ui).await
                 } else if path == operations::ROLLOUT_PATH {

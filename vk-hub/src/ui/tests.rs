@@ -11123,6 +11123,7 @@ async fn a_registry_page_shows_its_job_access_and_settings_in_tabs() {
     let access = page(format!("/registry/{id}?tab=access")).await;
     for want in [
         "aria-current=\"page\">Job access</a>",
+        "<a href=\"/registries/subjects\">Directory subjects</a>",
         "<h2>Storage areas</h2>",
         // Keep horizontal scrolling inside the storage-area card.
         "<div class=\"scroll\"><table class=\"grid\"><thead><tr><th>AREA</th>",
@@ -11944,6 +11945,283 @@ fn form_value(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+/// UI writes require an operator and the generation shown on the form.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_adds_changes_and_removes_directory_subjects() {
+    let (addr, hub, origin) = start_fleet().await;
+    let path = "/registries/subjects";
+    let (viewer, viewer_csrf) = sign_in(addr, &hub, Role::Viewer).await;
+    let (operator, csrf) = sign_in(addr, &hub, Role::Operator).await;
+    let body = get(addr, "/registries", Some(&viewer)).await.body;
+    assert!(body.contains("href=\"/registries/subjects\""), "{body}");
+    let body = get(addr, path, Some(&viewer)).await.body;
+    assert!(body.contains("No directory subjects."), "{body}");
+    assert!(!body.contains("Add a subject"), "{body}");
+    let body = get(addr, path, Some(&operator)).await.body;
+    assert!(body.contains("?new=1\">Add a subject"), "{body}");
+    let add = get(addr, &format!("{path}?new=1"), Some(&operator))
+        .await
+        .body;
+    assert_eq!(hidden(&add, "generation"), "0");
+    assert_eq!(hidden(&add, "_csrf"), csrf);
+
+    let toml = "gitlab = \"0123456789abcdef0123456789abcdef\"\nproject = 42\n\
+                grant = [{ dir = \"reports:qa/<build>/\" }]\n";
+    let put = |token: &str, op: &str, generation: &str, text: &str| {
+        format!(
+            "_csrf={token}&op={op}&name=build&generation={generation}&toml={}",
+            form_value(text)
+        )
+    };
+    let form = put(&viewer_csrf, "add", "0", toml);
+    let reply = post_action(addr, &origin, &viewer, path, &form, false).await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+    let reply = post_action(addr, &origin, &operator, path, &form, false).await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+
+    // Subject forms allow 128 KiB, up from the usual 16 KiB. If the parsed subject
+    // exceeds a storage limit, the editor keeps the submitted text.
+    let padded = format!("# {}\n{toml}nope = 1\n", "x".repeat(20 * 1024));
+    let form = put(&csrf, "add", "0", &padded);
+    let reply = post_action(addr, &origin, &operator, path, &form, false).await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert!(reply.body.contains("unknown field"), "{}", reply.body);
+    let huge = put(&csrf, "add", "0", &"x".repeat(130 * 1024));
+    let reply = post_action(addr, &origin, &operator, path, &huge, false).await;
+    assert_eq!(reply.status, 413, "{}", reply.body);
+    let wide = format!(
+        "{toml}products = {:?}\n",
+        (0..65).map(|n| format!("p{n}")).collect::<Vec<_>>()
+    );
+    let reply = post_action(
+        addr,
+        &origin,
+        &operator,
+        path,
+        &put(&csrf, "add", "0", &wide),
+        false,
+    )
+    .await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert!(
+        reply.body.contains("products: at most 64"),
+        "{}",
+        reply.body
+    );
+
+    // A missing generation must not allow an unconditional write.
+    let form = format!("_csrf={csrf}&op=add&name=build&toml={}", form_value(toml));
+    let reply = post_action(addr, &origin, &operator, path, &form, false).await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+
+    // Refused TOML stays in the textarea, escaped, including a leading newline.
+    let bad = put(&csrf, "add", "0", "\n</textarea><script>&");
+    let reply = post_action(addr, &origin, &operator, path, &bad, false).await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert!(
+        reply
+            .body
+            .contains("\n\n&lt;/textarea&gt;&lt;script&gt;&amp;</textarea>"),
+        "{}",
+        reply.body
+    );
+    assert!(!reply.body.contains("<script>"), "{}", reply.body);
+    assert_eq!(hidden(&reply.body, "name"), "build");
+
+    let form = put(&csrf, "add", "0", toml);
+    let reply = post_action(addr, &origin, &operator, path, &form, false).await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    assert_eq!(reply.header("location"), Some(path));
+    let (generation, rows) = hub.db.stored_dir_subjects().unwrap();
+    assert_eq!((generation, rows[0].version), (1, 1));
+    let actor = &rows[0].updated_by;
+    assert!(actor.starts_with("ui session "), "{actor}");
+    audited(&hub, &format!("{actor} added subject build")).await;
+    let body = get(addr, path, Some(&viewer)).await.body;
+    for want in [
+        "Generation 1",
+        "Version 1",
+        actor.as_str(),
+        "<time datetime=",
+        "project 42: reports:qa/&lt;build&gt;/",
+    ] {
+        assert!(body.contains(want), "{want}: {body}");
+    }
+    let edit = format!("{path}?subject=build");
+    let body = get(addr, &edit, Some(&viewer)).await.body;
+    assert!(body.contains("<pre>[[subject]]"), "{body}");
+    assert!(
+        !body.contains("<textarea") && !body.contains("Remove this subject"),
+        "{body}"
+    );
+    let body = get(addr, &edit, Some(&operator)).await.body;
+    assert!(body.contains("Remove this subject"), "{body}");
+    let mut escaped = html::Html::new();
+    escaped.text(crate::dir_subjects::to_toml(&rows[0].subject).unwrap());
+    assert!(
+        body.contains(&format!("\n{}</textarea>", escaped.as_str())),
+        "{body}"
+    );
+    let generation = hidden(&body, "generation");
+    assert_eq!(generation, "1");
+
+    // Adding a duplicate cannot replace it, even at the current generation.
+    let updated = toml.replace("<build>", "release");
+    let form = put(&csrf, "add", &generation, &updated);
+    let reply = post_action(addr, &origin, &operator, path, &form, false).await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(reply.body.contains("already exists"), "{}", reply.body);
+
+    // An intervening edit invalidates the removal confirmation.
+    let remove = format!("_csrf={csrf}&op=remove&name=build&generation={generation}");
+    let question = post_action(addr, &origin, &operator, path, &remove, false).await;
+    assert!(question.body.contains("Yes, remove"), "{}", question.body);
+    let answer = posted_form(&question.body, "remove", 0);
+    let form = put(&csrf, "change", &generation, &updated);
+    let reply = post_action(addr, &origin, &operator, path, &form, false).await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    let stale = put(&csrf, "change", &generation, toml);
+    for (form, edit) in [(&stale, true), (&answer, false)] {
+        let reply = post_action(addr, &origin, &operator, path, form, false).await;
+        assert_eq!(reply.status, 409, "{}", reply.body);
+        assert!(reply.body.contains("subjects changed"), "{}", reply.body);
+        if edit {
+            assert!(
+                reply.body.contains("reports:qa/&lt;build&gt;/"),
+                "{}",
+                reply.body
+            );
+            assert_eq!(hidden(&reply.body, "generation"), "1");
+        }
+    }
+    let (generation, rows) = hub.db.stored_dir_subjects().unwrap();
+    assert_eq!((generation, rows[0].version), (2, 2));
+    assert_eq!(
+        rows[0].subject,
+        crate::dir_subjects::parse(&updated).unwrap()
+    );
+    let remove = format!("_csrf={csrf}&op=remove&name=build&generation={generation}");
+    let question = post_action(addr, &origin, &operator, path, &remove, false).await;
+    let answer = posted_form(&question.body, "remove", 0);
+    let reply = post_action(addr, &origin, &operator, path, &answer, false).await;
+    assert_eq!(reply.status, 303, "{}", reply.body);
+    assert_eq!(hub.db.stored_dir_subjects().unwrap(), (3, vec![]));
+    audited(&hub, &format!("{actor} removed subject build")).await;
+}
+
+/// Both roles can read configured subjects and test jobs against both sets of subjects.
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_subjects_explain_grants_overlaps_and_handoffs() {
+    use crate::dir_subjects::parse;
+    let db = Db::open_memory().unwrap();
+    let gl = db
+        .add_gitlab("gl", "https://gitlab.example.com", "u", 1)
+        .unwrap()
+        .id;
+    let release = parse(&format!(
+        "gitlab = \"{gl}\"\nproject = 42\nref_type = \"branch\"\nprotected = true\n\
+         refs = [\"main\"]\ngrant = [{{ dir = \"reports:qa/{{branch}}/\" }}]\n\
+         handoff = {{ from = \"integration/{{target}}/*\", issuer = \"<push>\", \
+         publishers = [\"build iso\"] }}\n"
+    ))
+    .unwrap();
+    let other = parse(&format!(
+        "gitlab = \"{gl}\"\nproject = \"wab/**\"\nref_type = \"branch\"\n\
+         grant = [{{ dir = \"reports:qa/{{branch}}/\" }}, \
+         {{ dir = \"reports:daily/\", trust = [\"promoted\"] }}]\n"
+    ))
+    .unwrap();
+    let db = db.with_dir_subjects(vec![release]);
+    db.put_dir_subject("daily", &other, None, "<actor>", 2)
+        .unwrap();
+    let (addr, hub, _) = start_fleet_db(db, "http", None).await;
+    let path = "/registries/subjects";
+    let test = format!("{path}?tab=test&gitlab=gl");
+    let branch = format!(
+        "{test}&project=wab%2Fapi&project_id=42&ref=main&ref_type=branch&protected=1&job=build+iso"
+    );
+    for role in [Role::Viewer, Role::Operator] {
+        let (cookie, _) = sign_in(addr, &hub, role).await;
+        let body = get(addr, path, Some(&cookie)).await.body;
+        assert!(body.contains("aria-current=\"page\">Storage</a>"), "{body}");
+        assert!(body.contains("Managed in hub.toml"), "{body}");
+        assert!(body.contains("by &lt;actor&gt;"), "{body}");
+        assert!(
+            body.find("hub.toml #1").unwrap() < body.find(">daily</a>").unwrap(),
+            "{body}"
+        );
+        let config = format!("{path}?subject=hub.toml%20%231");
+        assert!(body.contains(&config), "{body}");
+        let body = get(addr, &config, Some(&cookie)).await.body;
+        assert!(
+            body.contains("<pre>[[subject]]") && body.contains("&lt;push&gt;"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("<textarea") && !body.contains("Remove this subject"),
+            "{body}"
+        );
+
+        let body = get(addr, &branch, Some(&cookie)).await.body;
+        for want in [
+            "aria-current=\"page\">Test a job</a>",
+            "<option value=\"gl\" selected>gl</option>",
+            "Generation 1",
+            "hub.toml #1</a></h3>",
+            "daily</a></h3>",
+            "<h2>Overlaps</h2>",
+            "reports:qa/main/</code> · hub.toml #1, daily",
+            "Redeems tickets from <code>integration/main/*</code> issued by &lt;push&gt;",
+        ] {
+            assert!(body.contains(want), "{want}: {body}");
+        }
+        let token = body.split_once("<h2>Resolved grants</h2>").unwrap().1;
+        assert_eq!(token.matches("reports:qa/main/").count(), 1);
+        assert!(
+            token.contains("reports:daily/ trusting promoted"),
+            "{token}"
+        );
+        assert!(token.contains("Redeems tickets"), "{token}");
+    }
+    let (viewer, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let issue =
+        format!("{test}&project_id=42&ref=integration%2Fmain%2Fx&ref_type=branch&job=%3Cpush%3E");
+    let body = get(addr, &issue, Some(&viewer)).await.body;
+    assert!(
+        body.contains("Issues tickets for <code>main</code>"),
+        "{body}"
+    );
+    assert!(!body.contains("<push>"), "{body}");
+    for kind in ["tag", ""] {
+        let query =
+            format!("{test}&project=wab%2Fapi&ref=main&ref_type={kind}&job=%22%3E%3Cscript%3E");
+        let body = get(addr, &query, Some(&viewer)).await.body;
+        assert!(body.contains("No subject matches"), "{body}");
+        assert!(
+            body.contains("&quot;&gt;&lt;script&gt;") && !body.contains("<script>"),
+            "{body}"
+        );
+    }
+
+    // One more full subject takes the merged grants over the token limit.
+    let dirs = (0..vk_hub_proto::token::MAX_DIR_GRANTS)
+        .map(|n| format!("{{ dir = \"reports:d{n}/\" }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let all = parse(&format!(
+        "gitlab = \"{gl}\"\nproject = 42\ngrant = [{dirs}]"
+    ))
+    .unwrap();
+    hub.db
+        .put_dir_subject("all", &all, None, "uid 0", 3)
+        .unwrap();
+    let body = get(addr, &branch, Some(&viewer)).await.body;
+    assert!(
+        body.contains("Placement would fail.") && body.contains("more than the"),
+        "{body}"
+    );
 }
 
 /// Operators manage non-CI areas from Job access. Adds and edits use CLI validation

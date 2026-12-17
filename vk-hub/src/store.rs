@@ -75,7 +75,9 @@ pub use approvals::{
 };
 pub use audit::{AUDIT_SCAN, AuditCategory, AuditFilter, AuditFound, who as audit_who};
 pub use clients::{CLIENT_ACTIVE_SECS, ClientRow, MAX_INSTANCES_PER_KEY};
-pub use dir_subjects::{MAX_SUBJECT_BYTES, SubjectRow, check_stored_subject};
+pub use dir_subjects::{
+    MAX_SUBJECT_BYTES, SubjectRow, SubjectsChanged, check_stored_subject, valid_subject_name,
+};
 pub use egress::{AllowRequest, AllowSaved, BlockedRow, MAX_MUTE_REASON, Mute, RowRange, Stored};
 pub use egress_rules::{
     DEFAULT_RULE, EgressRuleRow, RuleChange, RuleMode, RulesChanged, phase_text as rule_phase_text,

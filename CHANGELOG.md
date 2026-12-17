@@ -9,8 +9,10 @@ All notable changes to virtkit will be documented in this file.
 - **Manage directory subjects without restarting the hub.** `vk-hub subjects`
   saves named `[[subject]]` tables in the hub database. The hub audits changes
   and applies stored subjects after those in `hub.toml`. Use `explain` to
-  preview a job's directory grants. See
-  [docs/registry-hub.md](docs/registry-hub.md#tokens).
+  preview a job's directory grants.
+  In **Storage → Directory subjects**, you can also view subjects and test a job.
+  Operators can add, edit and remove stored subjects there.
+  See [docs/registry-hub.md](docs/registry-hub.md#tokens).
 
 ## [0.136.2] - 2026-12-16
 
