@@ -37,6 +37,13 @@ const MAX_REDIRECTS: usize = 10;
 /// The bound on one job request's long poll (`docs/gitlab-dispatch.md`, kept
 /// inside a reservation's lease); Workhorse answers a held request before it.
 const JOB_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The largest `GET /api/v4/job` body read: GitLab's job entity is a few KiB.
+const CURRENT_JOB_MAX_BODY: usize = 1024 * 1024;
+/// The job waits for this lookup. [`PIPELINE_SOURCE_ATTEMPT_TIMEOUT`] limits each HTTP
+/// request, including each redirect hop. [`PIPELINE_SOURCE_TIMEOUT`] covers all attempts.
+const PIPELINE_SOURCE_ATTEMPTS: u32 = 3;
+const PIPELINE_SOURCE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+const PIPELINE_SOURCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How a request answered with a retriable status (408, 429, 500, 502–504, ≥512) is retried.
 /// The defaults are gitlab-runner's.
@@ -148,6 +155,8 @@ struct Req {
     retry_rate_limited: bool,
     /// A bound on each attempt, below the client's.
     timeout: Option<Duration>,
+    /// Override the client's total attempt limit for this request.
+    max_attempts: Option<u32>,
 }
 
 impl Req {
@@ -159,6 +168,7 @@ impl Req {
             body: Body::Empty,
             retry_rate_limited: true,
             timeout: None,
+            max_attempts: None,
         }
     }
 
@@ -570,6 +580,7 @@ impl GitLabClient {
             Err(e) => return (Err(HttpError::Url(e.to_string())), correlation_id),
         };
         let mut backoff = Backoff::new(self.retry.backoff_min, self.retry.backoff_max, 2.0, true);
+        let max_attempts = req.max_attempts.unwrap_or(self.retry.max_attempts);
         let mut attempts = 0u32;
         loop {
             let resp = match self
@@ -584,7 +595,7 @@ impl GitLabClient {
             let status = resp.status();
             let rate_limited_final =
                 status == StatusCode::TOO_MANY_REQUESTS && !req.retry_rate_limited;
-            if !should_retry(status) || attempts >= self.retry.max_attempts || rate_limited_final {
+            if !should_retry(status) || attempts >= max_attempts || rate_limited_final {
                 return (Ok(resp), correlation_id);
             }
             // A server-requested wait is honored up to the backoff ceiling.
@@ -596,7 +607,7 @@ impl GitLabClient {
                 method = req.method.as_str(),
                 status = status.as_u16(),
                 attempt = attempts,
-                max_attempts = self.retry.max_attempts,
+                max_attempts = max_attempts,
                 correlation_id = correlation_id.as_str(),
                 retry_after = header_str(&resp, RETRY_AFTER_HEADER),
                 ratelimit_reset_time = header_str(&resp, RATE_LIMIT_RESET_HEADER),
@@ -809,6 +820,86 @@ impl GitLabClient {
         }
     }
 
+    /// Fetch the job associated with the token via `GET /api/v4/job`. Make one attempt
+    /// with [`PIPELINE_SOURCE_ATTEMPT_TIMEOUT`] per HTTP request.
+    pub async fn current_job(&self, job: &JobCredentials) -> Result<CurrentJob, CurrentJobError> {
+        let mut req = Req::new(Method::GET, "job")
+            .header(JOB_TOKEN_HEADER, job.token.expose())
+            .header("Accept", "application/json");
+        req.max_attempts = Some(1);
+        req.timeout = Some(PIPELINE_SOURCE_ATTEMPT_TIMEOUT);
+        let (resp, cid) = self.send(req).await;
+        let resp = resp.map_err(|e| CurrentJobError::Transport(e.to_string()))?;
+        let cid = correlation_from(&resp, cid);
+        let status = resp.status();
+        if status != StatusCode::OK {
+            let text = status_message(resp, &Method::GET).await;
+            return Err(CurrentJobError::Status(
+                status.as_u16(),
+                format!("{text} (correlation_id {cid})"),
+            ));
+        }
+        let body = read_bounded(resp, CURRENT_JOB_MAX_BODY).await?;
+        // Report only the position because serde errors can quote the response body.
+        serde_json::from_slice::<CurrentJob>(&body).map_err(|e| {
+            CurrentJobError::Body(format!(
+                "decoding json at line {}, column {}",
+                e.line(),
+                e.column()
+            ))
+        })
+    }
+
+    /// Read the source from `GET /api/v4/job`. Pipeline variables can override
+    /// `CI_PIPELINE_SOURCE`. Warn and return `None` on failure, timeout, an invalid source
+    /// or a mismatched job or pipeline ID. A zero `pipeline_id` skips the pipeline check.
+    ///
+    /// Within [`PIPELINE_SOURCE_TIMEOUT`], retry transport errors and HTTP 408, 500,
+    /// 502–504 and statuses of 512 or higher. Stop on 429.
+    pub async fn pipeline_source(&self, job: &JobCredentials, pipeline_id: i64) -> Option<String> {
+        let found = tokio::time::timeout(PIPELINE_SOURCE_TIMEOUT, async {
+            let mut backoff = Backoff::new(
+                Duration::from_millis(200),
+                Duration::from_secs(1),
+                2.0,
+                true,
+            );
+            let mut attempt = 1;
+            loop {
+                let res = self.current_job(job).await;
+                let retriable = match &res {
+                    Err(CurrentJobError::Transport(_)) => true,
+                    // GitLab's rate-limit delay can exceed the lookup budget.
+                    Err(CurrentJobError::Status(429, _)) => false,
+                    Err(CurrentJobError::Status(code, _)) => {
+                        StatusCode::from_u16(*code).is_ok_and(should_retry)
+                    }
+                    _ => false,
+                };
+                if !retriable || attempt >= PIPELINE_SOURCE_ATTEMPTS {
+                    return res;
+                }
+                let wait = backoff.next_delay();
+                log::info!(job = job.id, attempt = attempt, error = res.err().map(|e| e.to_string()).unwrap_or_default().as_str(), duration_s = wait.as_secs_f64(); "Reading the pipeline source... retrying");
+                tokio::time::sleep(wait).await;
+                attempt += 1;
+            }
+        })
+        .await;
+        let current = match found {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                log::warn!(job = job.id, error = e.to_string().as_str(); "Reading the pipeline source... failed");
+                return None;
+            }
+            Err(_) => {
+                log::warn!(job = job.id, timeout_s = PIPELINE_SOURCE_TIMEOUT.as_secs(); "Reading the pipeline source... timed out");
+                return None;
+            }
+        };
+        checked_pipeline_source(job.id, pipeline_id, current)
+    }
+
     /// GitLab assigned a job whose payload does not decode. Upstream drops it, leaving it
     /// running until it times out; when its ID and token can still be read, fail it now.
     async fn fail_undecodable_job(&self, body: &[u8], at: &str) {
@@ -994,6 +1085,49 @@ impl GitLabClient {
         }
         result
     }
+}
+
+/// Check the source format and job ID. Check the pipeline ID too unless it is zero.
+fn checked_pipeline_source(job_id: i64, pipeline_id: i64, current: CurrentJob) -> Option<String> {
+    if current.id != job_id || (pipeline_id != 0 && current.pipeline.id != pipeline_id) {
+        log::warn!(
+            job = job_id,
+            pipeline_id = pipeline_id,
+            api_job = current.id,
+            api_pipeline_id = current.pipeline.id;
+            "Reading the pipeline source... GitLab answered for another job"
+        );
+        return None;
+    }
+    if !vk_hub_proto::job::valid_pipeline_source(&current.pipeline.source) {
+        log::warn!(
+            job = job_id,
+            source_len = current.pipeline.source.len();
+            "Reading the pipeline source... not a pipeline source"
+        );
+        return None;
+    }
+    Some(current.pipeline.source)
+}
+
+/// Reject bodies over `max` bytes even without a Content-Length header.
+async fn read_bounded(mut resp: Response, max: usize) -> Result<Vec<u8>, CurrentJobError> {
+    let too_large = || CurrentJobError::Body(format!("body over {max} bytes"));
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CurrentJobError::Transport(error_chain(&e.without_url())))?
+    {
+        if body.len().saturating_add(chunk.len()) > max {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// `e` and its sources, `: `-separated.

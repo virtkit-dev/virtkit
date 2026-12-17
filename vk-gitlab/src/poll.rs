@@ -2080,7 +2080,7 @@ async fn run_job<D: Dispatcher>(
     for w in &translated.warnings {
         log::warn!(job = job.id, warning = w.as_str(); "Translating the job");
     }
-    let rec = JobRecord {
+    let mut rec = JobRecord {
         gitlab_job: job.id,
         job_token: job.token.expose().to_owned(),
         request_id: new_request_id(),
@@ -2107,6 +2107,18 @@ async fn run_job<D: Dispatcher>(
     // Unrecorded, it holds an update back until it ends, even if a later record succeeds.
     if record(runner, "taken", move |s| s.put(put)).await {
         unrecorded.recorded();
+    }
+    // Save first so a restart during lookup can resume a recorded job without a source.
+    // Ask GitLab because a pipeline can override CI_PIPELINE_SOURCE.
+    if let Some(source) = runner
+        .client
+        .pipeline_source(&creds, job.job_info.pipeline_id)
+        .await
+        && let Some(JobSpec::GitlabCi(ci)) = &mut rec.spec
+    {
+        ci.job.pipeline_source = Some(source);
+        let put = rec.clone();
+        record(runner, "sourced", move |s| s.put(put)).await;
     }
     if let Some(id) = &admission
         && runner

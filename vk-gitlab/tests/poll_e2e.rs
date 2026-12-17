@@ -31,6 +31,7 @@ macro_rules! both {
 
 both!(
     job_runs_and_reports,
+    the_pipeline_source_comes_from_gitlab_not_the_variables,
     no_capacity_no_requests,
     empty_answers_give_the_reservation_back,
     reservation_lost_during_the_request,
@@ -94,6 +95,7 @@ async fn job_runs_and_reports(via: Via) {
         "the ID /runners/verify returned"
     );
     assert_eq!(spec.sources.repo_url, "https://gitlab.example.com/g/p.git");
+    assert_eq!(spec.job.pipeline_source, None, "GitLab did not tell it");
     // Not committed until a node accepts it.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!h.committed(5), "committed before a node accepted the job");
@@ -117,6 +119,23 @@ async fn job_runs_and_reports(via: Via) {
     assert_eq!(fin["output"]["checksum"], b.checksum());
     assert_eq!(fin["output"]["bytesize"], log.len());
     within("the settle", h.hub.wait_for_call(FakeCall::Settle(hub_id))).await;
+    h.stop().await;
+}
+
+async fn the_pipeline_source_comes_from_gitlab_not_the_variables(via: Via) {
+    let h = Harness::start(1, via).await;
+    h.hub.set_slots("r1", 1);
+    let mut job = job_json(5);
+    job["job_info"]["pipeline_id"] = 9.into();
+    job["variables"] = serde_json::json!([{"key": "CI_PIPELINE_SOURCE", "value": "schedule"}]);
+    h.gl.current_jobs.lock().unwrap().insert(
+        "jt-5".into(),
+        r#"{"id": 5, "ref": "main", "pipeline": {"id": 9, "source": "push"}}"#.into(),
+    );
+    h.gl.push_job(job);
+    let (_, sub) = within("a submitted job", h.hub.wait_for_job(1)).await;
+    let JobSpec::GitlabCi(spec) = &sub.spec;
+    assert_eq!(spec.job.pipeline_source.as_deref(), Some("push"));
     h.stop().await;
 }
 

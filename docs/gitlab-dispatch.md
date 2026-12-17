@@ -733,6 +733,7 @@ Every field of the response, from gitlab-runner 19.5's `common/spec/spec.go`:
 | `token` | `token` | |
 | `allow_git_fetch` | `sources.allow_fetch` | |
 | `job_info.name`, `.stage`, `.pipeline_id`, `.project_id`, `.project_name`, `.project_full_path`, `.namespace_id`, `.root_namespace_id`, `.user_id` | `job.*` | `project_full_path` as `project_path` |
+| `pipeline.source` from `GET /api/v4/job` with the job token | `job.pipeline_source` | Absent from the job payload. After translation, the relay checks `id` and any nonzero `job_info.pipeline_id`. It omits the source if lookup fails or exceeds 5 s. A pipeline variable can override `CI_PIPELINE_SOURCE`, so the relay ignores it here. |
 | `job_info.organization_id`, `.instance_id`, `.instance_uuid`, `.scoped_user_id` | — | ignored: already among the job's variables where the job needs them |
 | `job_info.time_in_queue_seconds`, `.project_jobs_running_on_instance_runners_count`, `.queue_size`, `.queue_depth` | — | daemon only: queue metrics |
 | `git_info.repo_url` | `sources.repo_url` | credentials stripped; the node adds the job token through a credential helper |

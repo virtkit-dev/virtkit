@@ -920,6 +920,121 @@ async fn retry_waits() {
     );
 }
 
+// --- job ------------------------------------------------------------------------------------
+
+// Relay-specific lookup. Pipeline variables can override the source in the payload.
+fn current_job_server(replies: Vec<Reply>) -> impl Fn(&Recorded) -> Reply + Send + Sync + 'static {
+    let replies = std::sync::Mutex::new(std::collections::VecDeque::from(replies));
+    move |r: &Recorded| {
+        assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", "/api/v4/job"));
+        assert_eq!(r.header("job-token"), "job-token-10");
+        assert!(r.header("runner-token").is_empty());
+        replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Reply::status(599))
+    }
+}
+
+fn current_job_body(id: i64, pipeline_id: i64, source: &str) -> Reply {
+    Reply::status(200).json(&format!(
+        r#"{{"id": {id}, "ref": "main", "status": "running", "user": {{"id": 1}},
+        "pipeline": {{"id": {pipeline_id}, "ref": "main", "sha": "ab", "source": "{source}"}}}}"#
+    ))
+}
+
+async fn pipeline_source_with(replies: Vec<Reply>, pipeline_id: i64) -> (Option<String>, usize) {
+    let s = FakeGitLab::start(current_job_server(replies)).await;
+    let source = client(&s.url, "runner", 5)
+        .pipeline_source(&job(10, "job-token-10"), pipeline_id)
+        .await;
+    (source, s.requests().len())
+}
+
+#[tokio::test]
+async fn current_job() {
+    let s = FakeGitLab::start(current_job_server(vec![current_job_body(10, 7, "push")])).await;
+    let got = client(&s.url, "runner", 5)
+        .current_job(&job(10, "job-token-10"))
+        .await
+        .unwrap();
+    assert_eq!(got.id, 10);
+    assert_eq!(got.git_ref, "main");
+    assert_eq!(got.pipeline.id, 7);
+    assert_eq!(got.pipeline.source, "push");
+}
+
+#[tokio::test]
+async fn pipeline_source_is_read_from_gitlab() {
+    let (source, n) = pipeline_source_with(vec![current_job_body(10, 7, "schedule")], 7).await;
+    assert_eq!((source.as_deref(), n), (Some("schedule"), 1));
+    // A payload without a pipeline ID checks the job ID only.
+    let (source, _) = pipeline_source_with(vec![current_job_body(10, 7, "web")], 0).await;
+    assert_eq!(source.as_deref(), Some("web"));
+}
+
+#[tokio::test]
+async fn pipeline_source_of_another_job_is_none() {
+    let (source, _) = pipeline_source_with(vec![current_job_body(11, 7, "push")], 7).await;
+    assert_eq!(source, None, "another job");
+    let (source, _) = pipeline_source_with(vec![current_job_body(10, 8, "push")], 7).await;
+    assert_eq!(source, None, "another pipeline");
+}
+
+#[tokio::test]
+async fn pipeline_source_refused_is_none_without_retry() {
+    for status in [401, 403, 404] {
+        let (source, n) = pipeline_source_with(vec![Reply::status(status)], 7).await;
+        assert_eq!((source, n), (None, 1), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn pipeline_source_not_a_source_is_none() {
+    for bad in ["", "Push", "push event", "a\\nb", &"x".repeat(65)] {
+        let (source, _) = pipeline_source_with(vec![current_job_body(10, 7, bad)], 7).await;
+        assert_eq!(source, None, "{bad:?}");
+    }
+    let (source, _) = pipeline_source_with(vec![Reply::status(200).json("not json")], 7).await;
+    assert_eq!(source, None, "undecodable");
+    let big = Reply::status(200).json(&format!(r#"{{"id": 10, "x": "{}"}}"#, "y".repeat(2 << 20)));
+    let (source, _) = pipeline_source_with(vec![big], 7).await;
+    assert_eq!(source, None, "over the size bound");
+}
+
+#[tokio::test]
+async fn pipeline_source_retries_transient_failures() {
+    let replies = vec![
+        Reply::status(502),
+        Reply::status(503),
+        current_job_body(10, 7, "trigger"),
+    ];
+    let (source, n) = pipeline_source_with(replies, 7).await;
+    assert_eq!((source.as_deref(), n), (Some("trigger"), 3));
+    // A rate limit is not retried within the budget.
+    let replies = vec![Reply::status(429), current_job_body(10, 7, "push")];
+    let (source, n) = pipeline_source_with(replies, 7).await;
+    assert_eq!((source, n), (None, 1));
+    // Three attempts, whatever the client's retry policy.
+    let replies = vec![Reply::status(503); 5];
+    let (source, n) = pipeline_source_with(replies, 7).await;
+    assert_eq!((source, n), (None, 3));
+}
+
+#[tokio::test]
+async fn pipeline_source_is_bounded_in_time() {
+    let slow = vec![current_job_body(10, 7, "push").after(Duration::from_secs(30)); 3];
+    let started = Instant::now();
+    let (source, _) = pipeline_source_with(slow, 7).await;
+    assert_eq!(source, None);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 // --- redirects ---------------------------------------------------------------------------
 
 #[tokio::test]

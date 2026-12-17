@@ -311,3 +311,42 @@ pub struct JobRequestResult {
     /// failures mark the runner unhealthy and slow its polling down.
     pub healthy: bool,
 }
+
+/// GitLab's record of the job identified by the token (`GET /api/v4/job`).
+/// These fields are independent of job variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct CurrentJob {
+    pub id: i64,
+    #[serde(rename = "ref", default)]
+    pub git_ref: String,
+    #[serde(default)]
+    pub pipeline: CurrentPipeline,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct CurrentPipeline {
+    #[serde(default)]
+    pub id: i64,
+    /// What started the pipeline: `push`, `schedule`, `web`, `api`, `trigger`...
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Why `GET /api/v4/job` returned no [`CurrentJob`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CurrentJobError {
+    /// Retry a failed request or an interrupted response body.
+    Transport(String),
+    /// HTTP status and error message.
+    Status(u16, String),
+    /// Oversized or undecodable response body.
+    Body(String),
+}
+
+impl std::fmt::Display for CurrentJobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) | Self::Status(_, e) | Self::Body(e) => f.write_str(e),
+        }
+    }
+}

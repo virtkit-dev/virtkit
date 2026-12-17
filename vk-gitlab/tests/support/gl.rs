@@ -42,6 +42,8 @@ pub struct Gl {
     pub status: Mutex<HashMap<i64, String>>,
     pub logs: Mutex<HashMap<i64, Vec<u8>>>,
     pub request_delay: Mutex<Option<Duration>>,
+    /// Response bodies for `GET /api/v4/job`, keyed by job token. Unknown tokens get 401.
+    pub current_jobs: Mutex<HashMap<String, String>>,
 }
 
 impl Gl {
@@ -77,6 +79,12 @@ impl Gl {
                 return match *gl.request_delay.lock().unwrap() {
                     Some(d) => reply.after(d),
                     None => reply,
+                };
+            }
+            if r.path == "/api/v4/job" {
+                return match gl.current_jobs.lock().unwrap().get(r.header("job-token")) {
+                    Some(body) => Reply::status(200).json(body),
+                    None => Reply::status(401),
                 };
             }
             let Some(rest) = r.path.strip_prefix("/api/v4/jobs/") else {

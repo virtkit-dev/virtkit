@@ -310,6 +310,8 @@ pub fn translate(job: &Job, ctx: &SpecContext) -> Translated {
             root_namespace_id: u64_of(info.root_namespace_id),
             user_id: u64_of(info.user_id),
             runner_id: ctx.runner_id,
+            // The caller asks GitLab because a pipeline can override CI_PIPELINE_SOURCE.
+            pipeline_source: None,
         },
         token: job.token.expose().to_owned(),
         timeout_secs: timeout,

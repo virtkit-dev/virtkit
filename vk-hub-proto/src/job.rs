@@ -139,6 +139,23 @@ pub struct CiJobInfo {
     pub user_id: u64,
     /// The GitLab runner the daemon took the job as (`CI_RUNNER_ID`).
     pub runner_id: u64,
+    /// Pipeline source (`push`, `schedule`, `web`, ...) from GitLab's API using the job token.
+    /// A pipeline variable can override `CI_PIPELINE_SOURCE`. This field is `None` if the
+    /// relay skips the lookup or gets no valid source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_source: Option<String>,
+}
+
+/// Maximum source length in bytes. GitLab source names are short.
+pub const MAX_PIPELINE_SOURCE_LEN: usize = 64;
+
+/// Accept 1 to [`MAX_PIPELINE_SOURCE_LEN`] bytes of lowercase ASCII letters, digits or `_`.
+pub fn valid_pipeline_source(source: &str) -> bool {
+    !source.is_empty()
+        && source.len() <= MAX_PIPELINE_SOURCE_LEN
+        && source
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// What `get_sources` checks out. From GitLab's `git_info` and `allow_git_fetch`.
@@ -689,6 +706,7 @@ pub(crate) mod tests {
                 root_namespace_id: 1,
                 user_id: 9,
                 runner_id: 5,
+                pipeline_source: Some("push".into()),
             },
             token: "glcbt-64_secret".into(),
             timeout_secs: 3600,
