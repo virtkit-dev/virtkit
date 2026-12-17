@@ -13,7 +13,7 @@
 //! refs hand those branches what they built, through which job, and which of the branches'
 //! jobs publish it ([`handoff`]).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use vk_hub_proto::job::{CiJob, RefType};
 use vk_hub_proto::token::{
     DirGrant, Handoff, HandoffFrom, MAX_DIR_GRANTS, MAX_DIR_LEN, MAX_HANDOFF_REFS, RESERVED_ROOTS,
@@ -25,36 +25,40 @@ use crate::subject::{check_glob, glob_match};
 /// The most `[[subject]]` tables the config may hold.
 pub const MAX_SUBJECTS: usize = 256;
 
-/// A `[[subject]]` table, as written.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// Limit each stored subject's `refs`, `jobs` and `products` lists to bound per-job work
+/// during placement. This limit does not apply to `hub.toml`.
+pub const MAX_SELECTORS: usize = 64;
+
+/// A `[[subject]]` table, as written in hub.toml or stored by `vk-hub subjects set`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirSubject {
     /// Enrollment ID from `vk-hub gitlabs list`. Reusing an instance name gives a new ID.
     pub gitlab: String,
     pub project: ProjectSel,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_type: Option<RefType>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected: Option<bool>,
     /// Ref globs, one of which the job's ref must match; empty for any.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<String>,
     /// Job name globs, one of which the job's name must match; empty for any.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
     /// What `{product}` takes, each in turn.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub products: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant: Vec<DirRule>,
     /// The handoffs the subject's branches take.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<HandoffRule>,
 }
 
 /// A [`DirSubject`]'s handoff rule: the subject's branches, protected, take what a pipeline
 /// of another ref built, once that ref's commit is pushed to them.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffRule {
     /// Source ref glob, e.g. `integration/{target}/*`. No `*` may precede `{target}`.
@@ -131,7 +135,7 @@ impl HandoffRule {
 }
 
 /// The project a [`DirSubject`] selects: a path glob, or an ID.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ProjectSel {
     Id(u64),
@@ -139,13 +143,13 @@ pub enum ProjectSel {
 }
 
 /// One of a [`DirSubject`]'s grants, its `dir` a template.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirRule {
     pub dir: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Via>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trust: Vec<Trust>,
 }
 
@@ -328,6 +332,72 @@ impl DirSubject {
         Ok(())
     }
 
+    /// Enforce [`MAX_SELECTORS`] on each selector list and run [`Self::check`].
+    pub fn check_stored(&self) -> Result<(), String> {
+        for (what, n) in [
+            ("refs", self.refs.len()),
+            ("jobs", self.jobs.len()),
+            ("products", self.products.len()),
+        ] {
+            if n > MAX_SELECTORS {
+                return Err(format!("{what}: at most {MAX_SELECTORS}"));
+            }
+        }
+        self.check()
+    }
+
+    /// Summarize job selectors and grants on one line for the audit log and
+    /// `vk-hub subjects list`.
+    pub fn summary(&self) -> String {
+        let mut who = vec![
+            format!("gitlab {}", self.gitlab),
+            match &self.project {
+                ProjectSel::Id(id) => format!("project {id}"),
+                ProjectSel::Path(glob) => format!("projects {glob}"),
+            },
+        ];
+        if let Some(t) = self.ref_type {
+            who.push(match t {
+                RefType::Branch => "branches".to_string(),
+                RefType::Tag => "tags".to_string(),
+            });
+        }
+        match self.protected {
+            Some(true) => who.push("protected".to_string()),
+            Some(false) => who.push("unprotected".to_string()),
+            None => {}
+        }
+        if !self.refs.is_empty() {
+            who.push(format!("refs {}", self.refs.join(" ")));
+        }
+        if !self.jobs.is_empty() {
+            who.push(format!("jobs {}", self.jobs.join(" | ")));
+        }
+        let mut what: Vec<String> = (self.grant.iter())
+            .map(|r| {
+                dir_text(&DirGrant {
+                    dir: r.dir.clone(),
+                    owned: None,
+                    via: r.via,
+                    trust: r.trust.clone(),
+                })
+            })
+            .collect();
+        if let Some(h) = &self.handoff {
+            what.push(format!(
+                "handoff from {} by {} to {}",
+                h.from,
+                h.issuer,
+                h.publishers.join(" | ")
+            ));
+        }
+        let mut text = format!("{}: {}", who.join(", "), what.join(", "));
+        if !self.products.is_empty() {
+            text.push_str(&format!(" (products {})", self.products.join(" ")));
+        }
+        text
+    }
+
     /// Whether the subject is of `job`'s instance and project.
     fn of_project(&self, job: &DirJob) -> bool {
         self.gitlab == job.gitlab
@@ -351,7 +421,8 @@ impl DirSubject {
     }
 }
 
-/// Return distinct grants in configuration order, skipping invalid expansions.
+/// Return distinct grants in subject order, skipping invalid expansions. Stop one past
+/// [`MAX_DIR_GRANTS`] so callers can detect overflow.
 pub fn resolve(subjects: &[DirSubject], job: &DirJob) -> Vec<DirGrant> {
     let mut out: Vec<DirGrant> = Vec::new();
     let branch = (job.ref_type == Some(RefType::Branch) && !job.git_ref.is_empty())
@@ -378,6 +449,9 @@ pub fn resolve(subjects: &[DirSubject], job: &DirJob) -> Vec<DirGrant> {
                 };
                 if grant.publishable() && !out.contains(&grant) {
                     out.push(grant);
+                    if out.len() > MAX_DIR_GRANTS {
+                        return out;
+                    }
                 }
             }
         }

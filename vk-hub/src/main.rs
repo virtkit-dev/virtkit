@@ -32,6 +32,7 @@ mod client;
 mod clients;
 mod config;
 mod deploy;
+mod dir_subjects;
 mod dirs;
 mod egress;
 mod fetch;
@@ -301,6 +302,19 @@ enum Cmd {
         config: ConfigArg,
         #[command(subcommand)]
         cmd: Option<EgressCmd>,
+    },
+    /// List, set and remove the subjects stored on the hub: which placed jobs may publish
+    /// to which directories of the artifact registry's publication roots
+    ///
+    /// A subject is a [[subject]] table as hub.toml holds them, kept by name. Placement
+    /// resolves grants from hub.toml's first, in order, then the stored ones by name. A change
+    /// applies from the next placement pass; a token already issued keeps its directories
+    /// until it expires.
+    Subjects {
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(subcommand)]
+        cmd: Option<SubjectsCmd>,
     },
     /// List the keys registry tokens are signed with, or make a new one the signer
     TokenKeys {
@@ -1119,6 +1133,61 @@ enum EgressCmd {
         /// The ref is protected
         #[arg(long)]
         protected: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SubjectsCmd {
+    /// List hub.toml's subjects, then the stored ones (the default)
+    List,
+    /// Print one subject as a [[subject]] table: a stored name, or hub.toml's #<n>
+    Show { name: String },
+    /// Store a subject read from a file, adding it or replacing the one of that name
+    Set {
+        name: String,
+        /// The [[subject]] table, or its keys alone; - for stdin
+        #[arg(long, value_name = "PATH")]
+        file: std::path::PathBuf,
+        /// Refuse the change if the subjects moved past this generation
+        #[arg(long, value_name = "N")]
+        expect: Option<u64>,
+    },
+    /// Check a subject file without the hub
+    Check {
+        /// The [[subject]] table, or its keys alone; - for stdin
+        #[arg(long, value_name = "PATH")]
+        file: std::path::PathBuf,
+    },
+    /// Remove a stored subject
+    Remove {
+        name: String,
+        /// Refuse the change if the subjects moved past this generation
+        #[arg(long, value_name = "N")]
+        expect: Option<u64>,
+    },
+    /// Show which subjects select a job, what each grants it, and what its token would carry
+    Explain {
+        /// The GitLab instance the job's relay is bound to, by the hub's name for it
+        #[arg(long)]
+        gitlab: String,
+        /// The project's path
+        #[arg(long, value_name = "PATH", default_value = "")]
+        project: String,
+        /// The project's ID
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        project_id: u64,
+        /// The job's ref
+        #[arg(long = "ref", value_name = "REF")]
+        git_ref: String,
+        /// The ref's kind, as the relay confirms it
+        #[arg(long, value_name = "branch|tag")]
+        ref_type: Option<String>,
+        /// The ref is protected
+        #[arg(long)]
+        protected: bool,
+        /// The job's name
+        #[arg(long = "job", value_name = "NAME")]
+        job_name: String,
     },
 }
 
@@ -2006,6 +2075,14 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Egress { config, cmd } => {
             let client = admin_client(&HubConfig::load(config.config.as_deref())?)?;
             tokio::task::spawn_blocking(move || egress_blocking(&client, cmd)).await?
+        }
+        Cmd::Subjects { config, cmd } => {
+            let cmd = cmd.unwrap_or(SubjectsCmd::List);
+            if let SubjectsCmd::Check { file } = &cmd {
+                return check_subject_file(file);
+            }
+            let client = admin_client(&HubConfig::load(config.config.as_deref())?)?;
+            tokio::task::spawn_blocking(move || subjects_blocking(&client, cmd)).await?
         }
         Cmd::TokenKeys { config, cmd } => {
             let client = admin_client(&HubConfig::load(config.config.as_deref())?)?;
@@ -3655,6 +3732,204 @@ fn egress_blocking(client: &admin::Client, cmd: Option<EgressCmd>) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// Read subject TOML from a file or from stdin for `-`.
+fn read_subject_file(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    // Allow more space for the input TOML than for the stored JSON.
+    const MAX_FILE: u64 = 4 * store::MAX_SUBJECT_BYTES as u64;
+    let input: Box<dyn Read> = if path.as_os_str() == "-" {
+        Box::new(std::io::stdin().lock())
+    } else {
+        let file =
+            std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        Box::new(file)
+    };
+    let mut text = String::new();
+    input
+        .take(MAX_FILE + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if text.len() as u64 > MAX_FILE {
+        bail!("{}: longer than {MAX_FILE} bytes", path.display());
+    }
+    Ok(text)
+}
+
+/// Print a one-line summary or return the validation error.
+fn check_subject_file(path: &std::path::Path) -> Result<()> {
+    let subject = dir_subjects::parse(&read_subject_file(path)?)?;
+    println!("{}", subject.summary());
+    Ok(())
+}
+
+/// Run `vk-hub subjects` synchronously. Only `check` skips the admin socket.
+fn subjects_blocking(client: &admin::Client, cmd: SubjectsCmd) -> Result<()> {
+    match cmd {
+        SubjectsCmd::Check { file } => check_subject_file(&file)?,
+        SubjectsCmd::List => {
+            let listed = client.dir_subjects()?;
+            let mut rows: Vec<[String; 4]> = (listed.config.iter().enumerate())
+                .map(|(i, s)| {
+                    let label = dir_subjects::config_label(i);
+                    [label, "-".to_string(), "-".to_string(), s.summary()]
+                })
+                .collect();
+            rows.extend(listed.stored.iter().map(|r| {
+                [
+                    r.name.clone(),
+                    r.version.to_string(),
+                    format!("{} by {}", utc(r.updated_at), r.updated_by),
+                    r.subject.summary(),
+                ]
+            }));
+            eprintln!("vk-hub: subjects generation {}", listed.generation);
+            if rows.is_empty() {
+                eprintln!("vk-hub: no subjects");
+                return Ok(());
+            }
+            print!(
+                "{}",
+                table(&["SUBJECT", "VERSION", "UPDATED", "SELECTS: GRANTS"], &rows)
+            );
+        }
+        SubjectsCmd::Show { name } => {
+            let listed = client.dir_subjects()?;
+            let config = (name.strip_prefix('#'))
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| listed.config.get(n.checked_sub(1)?));
+            let subject = match config {
+                Some(s) => s,
+                None => match listed.stored.iter().find(|r| r.name == name) {
+                    Some(r) => {
+                        eprintln!(
+                            "vk-hub: subject {} version {}, updated {} by {}",
+                            r.name,
+                            r.version,
+                            utc(r.updated_at),
+                            r.updated_by
+                        );
+                        &r.subject
+                    }
+                    None => bail!("there is no subject {name}"),
+                },
+            };
+            print!("{}", dir_subjects::to_toml(subject)?);
+        }
+        SubjectsCmd::Set { name, file, expect } => {
+            let subject = dir_subjects::parse(&read_subject_file(&file)?)?;
+            let (row, changed) = client.put_dir_subject(&name, subject, expect)?;
+            if changed {
+                eprintln!(
+                    "vk-hub: subject {} version {}, generation {}: applies from the next \
+                     placement pass",
+                    row.name, row.version, row.generation
+                );
+            } else {
+                eprintln!("vk-hub: subject {} is already so", row.name);
+            }
+            println!("{}", row.subject.summary());
+        }
+        SubjectsCmd::Remove { name, expect } => {
+            if !client.remove_dir_subject(&name, expect)? {
+                bail!("there is no stored subject {name}");
+            }
+            eprintln!("vk-hub: removed subject {name}");
+        }
+        SubjectsCmd::Explain {
+            gitlab,
+            project,
+            project_id,
+            git_ref,
+            ref_type,
+            protected,
+            job_name,
+        } => {
+            let ref_type = match ref_type.as_deref() {
+                None => None,
+                Some("branch") => Some(vk_hub_proto::job::RefType::Branch),
+                Some("tag") => Some(vk_hub_proto::job::RefType::Tag),
+                Some(other) => bail!("--ref-type {other:?}: expected branch or tag"),
+            };
+            let out = client.explain_dir_subjects(dir_subjects::Probe {
+                gitlab,
+                project_id,
+                project_path: project,
+                ref_type,
+                git_ref,
+                protected,
+                job_name,
+            })?;
+            print!("{}", explained_text(&out));
+            if let Some(why) = &out.error {
+                bail!("such a job would fail to place: {why}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `vk-hub subjects explain`'s report.
+fn explained_text(out: &dir_subjects::Explained) -> String {
+    let grant = |d: &vk_hub_proto::token::DirGrant| match d.owned_entry() {
+        Some(entry) => format!("{}, owning {entry}", dirs::dir_text(d)),
+        None => dirs::dir_text(d),
+    };
+    let mut text = format!("subjects generation {}\n", out.generation);
+    if out.matched.is_empty() {
+        text.push_str("no subject selects it: it publishes nothing\n");
+    }
+    for m in &out.matched {
+        text.push_str(&format!("subject {}\n", m.label));
+        for d in &m.grants {
+            text.push_str(&format!("  grants  {}\n", grant(d)));
+        }
+        if let Some(h) = &m.handoff {
+            text.push_str(&handoff_text(h));
+        }
+        if let Some(note) = &m.note {
+            text.push_str(&format!("  note    {note}\n"));
+        }
+    }
+    if out.truncated {
+        text.push_str("(some matching subjects or grants are not shown)\n");
+    }
+    for (dir, sources) in &out.overlaps {
+        text.push_str(&format!(
+            "overlap {dir}: granted by {}\n",
+            sources.join(", ")
+        ));
+    }
+    if !out.matched.is_empty() {
+        text.push_str("token\n");
+        for d in &out.dirs {
+            text.push_str(&format!("  dir     {}\n", grant(d)));
+        }
+        if let Some(h) = &out.handoff {
+            text.push_str(&handoff_text(h));
+        }
+        text.push_str(
+            "placement also holds the job's identity and the token's size to what a token \
+             carries\n",
+        );
+    }
+    text
+}
+
+/// A job's part in handoffs, as `vk-hub subjects explain` prints it.
+fn handoff_text(h: &vk_hub_proto::token::Handoff) -> String {
+    let mut text = String::new();
+    for target in &h.issue {
+        text.push_str(&format!("  issues  tickets for {target}\n"));
+    }
+    for from in &h.redeem {
+        text.push_str(&format!(
+            "  redeems tickets from {} issued by {}\n",
+            from.from, from.issuer
+        ));
+    }
+    text
 }
 
 /// `vk-hub token-keys` and its subcommands, which block on the admin socket.

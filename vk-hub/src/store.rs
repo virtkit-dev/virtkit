@@ -47,6 +47,7 @@ mod approvals;
 mod audit;
 mod clients;
 mod deploy;
+mod dir_subjects;
 mod egress;
 mod egress_rules;
 mod fleet_update;
@@ -74,13 +75,16 @@ pub use approvals::{
 };
 pub use audit::{AUDIT_SCAN, AuditCategory, AuditFilter, AuditFound, who as audit_who};
 pub use clients::{CLIENT_ACTIVE_SECS, ClientRow, MAX_INSTANCES_PER_KEY};
+pub use dir_subjects::{MAX_SUBJECT_BYTES, SubjectRow, check_stored_subject};
 pub use egress::{AllowRequest, AllowSaved, BlockedRow, MAX_MUTE_REASON, Mute, RowRange, Stored};
 pub use egress_rules::{
     DEFAULT_RULE, EgressRuleRow, RuleChange, RuleMode, RulesChanged, phase_text as rule_phase_text,
     resolve_egress,
 };
 pub use fleet_update::{actor as fleet_update_actor, drives, relay_unhealthy};
-pub use gitlabs::{GitlabRefused, GitlabRow, normalize_gitlab_url, valid_gitlab_name};
+pub use gitlabs::{
+    GitlabRefused, GitlabRow, normalize_gitlab_url, valid_gitlab_name, valid_project_path,
+};
 pub use jobs::{
     DEFAULT_JOB_HISTORY, EgressRulesApplied, JobFilter, JobOutcome, JobPage, JobRow,
     MAX_JOB_HISTORY, NoAccess, PREPARE_STAGE, RegistryAccess, RequestRow, SchedulingIdentity,
@@ -1248,6 +1252,10 @@ impl Db {
             .context("opening the egress rules table")?;
         txn.open_table(egress_rules::EGRESS_RULES_META)
             .context("opening the egress rules' generation")?;
+        txn.open_table(dir_subjects::DIR_SUBJECTS)
+            .context("opening the subjects table")?;
+        txn.open_table(dir_subjects::DIR_SUBJECTS_META)
+            .context("opening the subjects' generation")?;
         jobs::order_jobs(&txn).context("ordering the job history")?;
         jobs::index_job_cache(&txn).context("indexing the job output cache")?;
         jobs::count_jobs(&txn).context("counting the job history by key")?;

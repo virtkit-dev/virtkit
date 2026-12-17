@@ -79,6 +79,9 @@ pub struct MintSnapshot {
     /// The registry the hub chose to keep pipeline artifacts in
     /// ([`Db::settle_artifact_registry`]).
     pub artifact_registry: Option<String>,
+    /// The subjects stored on the hub, by name ([`super::dir_subjects`]), and their generation.
+    pub subjects: Vec<super::SubjectRow>,
+    pub subjects_generation: u64,
 }
 
 impl Db {
@@ -120,6 +123,7 @@ impl Db {
                 bound.insert(id.value().to_string(), gitlab);
             }
         }
+        let (subjects_generation, subject_rows) = super::dir_subjects::read_in(&txn)?;
         let instance_ids = (servers.instances.iter())
             .map(|(name, row)| (name.clone(), row.id.clone()))
             .collect();
@@ -130,6 +134,8 @@ impl Db {
             instance_ids,
             untokened,
             artifact_registry: Self::chosen_artifact_registry(&txn)?,
+            subjects: subject_rows,
+            subjects_generation,
         })
     }
 

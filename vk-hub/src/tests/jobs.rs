@@ -6753,12 +6753,12 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
 /// requests; one that cannot send them elsewhere gets no space, and no granted job. With
 /// `named`, the config names the artifact registry and a second one serving artifacts changes
 /// nothing; unnamed, it is the only one serving them, and there is none once two do.
-async fn jobs_meet_in_the_artifact_registry(named: bool) {
+async fn jobs_meet_in_the_artifact_registry(named: bool, stored: bool) {
     const IMAGES_URL: &str = "https://images.example.com";
-    let dir = scratch(if named {
-        "artifact-registry-named"
-    } else {
-        "artifact-registry"
+    let dir = scratch(match (named, stored) {
+        (_, true) => "artifact-registry-stored",
+        (true, false) => "artifact-registry-named",
+        (false, false) => "artifact-registry",
     });
     let db = Db::open_memory().unwrap();
     let gl = db.add_gitlab("gl", GITLAB_URL, "u", now_secs()).unwrap().id;
@@ -6774,9 +6774,15 @@ async fn jobs_meet_in_the_artifact_registry(named: bool) {
     subject.check().unwrap();
     let artifacts = super::tokens::enroll_at(&db, super::tokens::REGISTRY_URL, "cc");
     let images = super::tokens::enroll_at(&db, IMAGES_URL, "dd");
-    let db = db
-        .with_dir_subjects(vec![subject])
-        .with_artifact_registry(named.then(|| artifacts.clone()));
+    let db = match stored {
+        true => {
+            db.put_dir_subject("ci", &subject, None, "uid 1", now_secs())
+                .unwrap();
+            db
+        }
+        false => db.with_dir_subjects(vec![subject]),
+    };
+    let db = db.with_artifact_registry(named.then(|| artifacts.clone()));
     let (addr, hub) = serve_hub(Arc::new(db), &dir, Duration::from_secs(60)).await;
     let key = jobs_key(&hub);
     approve(&hub, "42:group/project");
@@ -6980,6 +6986,17 @@ async fn jobs_meet_in_the_artifact_registry(named: bool) {
         assert_eq!((&access.registry_id, &access.artifacts), (&images, &None));
         assert_eq!(verify(&access.token, &images).dirs, want);
     }
+    // Only the stored case has a nonzero generation in the token audit log.
+    let jobs = crate::store::AuditFilter {
+        category: crate::store::AuditCategory::Jobs,
+        ..Default::default()
+    };
+    let found = hub.db.audit_search(&jobs, None, 500).unwrap();
+    let under = (found.rows.iter())
+        .filter(|(_, r)| r.event.starts_with("issued registry token "))
+        .filter(|(_, r)| r.event.contains(" under subjects generation 1 with "))
+        .count();
+    assert_eq!(under > 0, stored, "{:?}", found.rows);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -7315,18 +7332,37 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn jobs_meet_in_the_only_registry_serving_artifacts() {
-    jobs_meet_in_the_artifact_registry(false).await;
+    jobs_meet_in_the_artifact_registry(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn jobs_meet_in_the_artifact_registry_the_config_names() {
-    jobs_meet_in_the_artifact_registry(true).await;
+    jobs_meet_in_the_artifact_registry(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_meet_in_the_artifact_registry_through_a_stored_subject() {
+    jobs_meet_in_the_artifact_registry(true, true).await;
 }
 
 /// A job whose directory grants cannot be issued fails before it is sent anywhere, saying why.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_whose_directory_grants_cannot_be_issued_fails() {
-    let dir = scratch("dirs-fail");
+    job_whose_directory_grants_cannot_be_issued_fails(false).await;
+}
+
+/// Stored subjects enforce the same job identity requirements as `hub.toml` subjects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_subject_grants_as_hub_toml_does() {
+    job_whose_directory_grants_cannot_be_issued_fails(true).await;
+}
+
+async fn job_whose_directory_grants_cannot_be_issued_fails(stored: bool) {
+    let dir = scratch(if stored {
+        "dirs-fail-stored"
+    } else {
+        "dirs-fail"
+    });
     let db = Db::open_memory().unwrap();
     let gl = db.add_gitlab("gl", GITLAB_URL, "u", now_secs()).unwrap().id;
     let subject: crate::dirs::DirSubject = toml::from_str(&format!(
@@ -7337,7 +7373,14 @@ async fn a_job_whose_directory_grants_cannot_be_issued_fails() {
         "#
     ))
     .unwrap();
-    let db = Arc::new(db.with_dir_subjects(vec![subject]));
+    let db = match stored {
+        true => {
+            db.put_dir_subject("ci", &subject, None, "uid 1", now_secs())
+                .unwrap();
+            Arc::new(db)
+        }
+        false => Arc::new(db.with_dir_subjects(vec![subject])),
+    };
     let (addr, hub) = serve_hub(db, &dir, Duration::from_secs(60)).await;
     let key = jobs_key(&hub);
     approve(&hub, "42:group/project");

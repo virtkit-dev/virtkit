@@ -312,8 +312,11 @@ pub struct MintCtx {
     /// Each GitLab instance's enrollment ID, by name.
     instance_ids: BTreeMap<String, String>,
     untokened: BTreeMap<String, String>,
-    /// `[[subject]]`: the directory grants of placed jobs.
+    /// Placement order in this snapshot starts with `hub.toml` tables in file order,
+    /// followed by stored subjects in name order.
     subjects: Arc<Vec<crate::dirs::DirSubject>>,
+    /// The stored subjects' generation in that snapshot.
+    subjects_generation: u64,
     /// `[artifacts] registry`: the ID of the hub's artifact registry, when the config names
     /// one.
     artifact_registry: Option<String>,
@@ -378,6 +381,14 @@ impl<'a> DirNeeds<'a> {
     }
 }
 
+/// Keep configured subjects first for [`crate::dirs::resolve`].
+fn merged_subjects(
+    config: &[crate::dirs::DirSubject],
+    stored: impl IntoIterator<Item = crate::dirs::DirSubject>,
+) -> Vec<crate::dirs::DirSubject> {
+    config.iter().cloned().chain(stored).collect()
+}
+
 impl MintCtx {
     /// Read from `db` in one snapshot, and load the signing keys from `keys`: a key that does
     /// not load is logged and signs nothing.
@@ -401,7 +412,11 @@ impl MintCtx {
             bound: snap.bound,
             instance_ids: snap.instance_ids,
             untokened: snap.untokened,
-            subjects: db.dir_subjects(),
+            subjects: Arc::new(merged_subjects(
+                &db.dir_subjects(),
+                snap.subjects.into_iter().map(|r| r.subject),
+            )),
+            subjects_generation: snap.subjects_generation,
             artifact_registry: db.artifact_registry().map(str::to_string),
             chosen_artifact_registry: snap.artifact_registry,
         })
@@ -486,9 +501,7 @@ impl MintCtx {
         }
         if dirs.len() > MAX_DIR_GRANTS {
             return Err(format!(
-                "the hub's [[subject]] tables grant it {} directories, more than the {} a \
-                 token carries",
-                dirs.len(),
+                "the hub's subjects grant it more than the {} directories a token carries",
                 MAX_DIR_GRANTS
             ));
         }
@@ -981,8 +994,13 @@ fn mint_for_job(
             n => format!(" with {n} directory grants"),
         },
     };
+    // Put the nonzero generation before the grant list so audit truncation preserves it.
+    let subjects = match granted && ctx.subjects_generation > 0 {
+        true => format!(" under subjects generation {}", ctx.subjects_generation),
+        false => String::new(),
+    };
     let mut event = format!(
-        "issued registry token {} for job {job} on node {node}{dirs}: {}",
+        "issued registry token {} for job {job} on node {node}{subjects}{dirs}: {}",
         claims.jti,
         grants_text(&claims.grants)
     );

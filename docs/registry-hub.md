@@ -703,6 +703,32 @@ though within them it can claim protection.
   These names remain valid below a root (`reports:qa/{product}/`).
   Rename any such root in `[[subject]]` and `[[publish.root]]`, and
   move what it holds on the registry, before upgrading.
+- **Stored subjects.** Use `vk-hub subjects` to manage named subjects in the hub
+  database without restarting the hub (`vk-hub/src/dir_subjects.rs`).
+  `set <name> --file <path|->` accepts one `[[subject]]` table or just its keys.
+  `check --file <path|->` validates the same input offline. Use `-` for stdin.
+  `show <name>` prints a `[[subject]]` table and `remove <name>` deletes a stored
+  subject. `list` shows subjects in placement order.
+
+  The hub checks stored subjects as it checks `hub.toml` subjects. Each stored
+  subject can have up to 64 entries in each of `refs`, `jobs` and `products` and
+  occupy up to 16 KiB as JSON. The hub stores up to 256 subjects in addition to
+  those in `hub.toml`. Each change to stored subjects advances their generation
+  and creates an audit entry. Changes to `hub.toml` leave the generation alone.
+  On `set` and `remove`, `--expect <generation>` requires an exact match.
+
+  Each placement pass takes a snapshot for issuing tokens. It applies subjects
+  in file order from `hub.toml`, then stored subjects in name order. Changes apply
+  on the next pass. Issued tokens keep their directories until they expire.
+  For jobs with directory grants or handoff permissions, the token audit entry
+  includes the stored subjects' generation when it is nonzero.
+
+  `explain --gitlab <name> [--project <path>] [--project-id <n>] --ref <ref>
+  [--ref-type branch|tag] [--protected] --job <name>` shows matching subjects,
+  their grants, owned entries, overlapping directories and the combined grants
+  and handoffs. Supply a project path, an ID or both. `explain` checks the size
+  of a sample token with no other grants. Placement checks the actual job
+  identity and token size. The registry still defines its own publication roots.
 - **Handoff rules.** A `[[subject]]` can let a protected branch's pipeline publish
   artifacts built on another ref after the push to that branch
   ([handoffs](../vk-registry/DESIGN.md#handoffs)).

@@ -1,7 +1,7 @@
 //! `vk-hub token`, `vk-hub nodes`, `vk-hub release`, `vk-hub tools`, `vk-hub media`,
 //! `vk-hub rollout`, `vk-hub workloads`, `vk-hub audit`, `vk-hub ui`, `vk-hub accounts`,
-//! `vk-hub keys`, `vk-hub jobs`, `vk-hub egress` and `vk-hub local login`, `sessions` and
-//! `logout` reach the running hub through a unix socket in its data directory.
+//! `vk-hub keys`, `vk-hub jobs`, `vk-hub egress`, `vk-hub subjects` (except `check`) and
+//! `vk-hub local login`, `sessions` and `logout` use a Unix socket in the hub's data directory.
 //!
 //! Enrollment tokens admit machines to the fleet and must be issued outside the node-facing
 //! network; sign-in links must be issued outside the web UI. The CLI cannot open the database:
@@ -247,6 +247,24 @@ enum Call {
     /// The layer a job of these claims would get.
     ResolveEgress {
         claims: crate::egress::rules::Claims,
+    },
+    /// List configured and stored subjects.
+    ListDirSubjects,
+    /// Add or replace a stored subject by name.
+    PutDirSubject {
+        name: String,
+        subject: crate::dirs::DirSubject,
+        #[serde(default)]
+        expect: Option<u64>,
+    },
+    RemoveDirSubject {
+        name: String,
+        #[serde(default)]
+        expect: Option<u64>,
+    },
+    /// Explain a job's grants under the current subjects.
+    ExplainDirSubjects {
+        probe: crate::dir_subjects::Probe,
     },
     GetCapacityPolicy,
     /// What converting the stored policy to lanes left to review.
@@ -998,6 +1016,34 @@ pub(crate) fn dispatch(body: &[u8], hub: &Hub, uid: u32) -> Result<serde_json::V
         Call::ResolveEgress { claims } => {
             serde_json::to_value(crate::egress::rules::resolve(hub, &claims)?)?
         }
+        Call::ListDirSubjects => serde_json::to_value(crate::dir_subjects::list(&hub.db)?)?,
+        Call::PutDirSubject {
+            name,
+            subject,
+            expect,
+        } => {
+            let (row, changed) = crate::dir_subjects::put(hub, &actor, &name, &subject, expect)?;
+            if changed {
+                eprintln!(
+                    "vk-hub: admin: {actor} set subject {} (version {}, generation {})",
+                    row.name, row.version, row.generation
+                );
+            }
+            serde_json::to_value((row, changed))?
+        }
+        Call::RemoveDirSubject { name, expect } => {
+            let removed = crate::dir_subjects::remove(hub, &actor, &name, expect)?;
+            if removed {
+                eprintln!(
+                    "vk-hub: admin: {actor} removed subject {}",
+                    vk_hub_proto::display_safe(&name)
+                );
+            }
+            serde_json::to_value(removed)?
+        }
+        Call::ExplainDirSubjects { probe } => {
+            serde_json::to_value(crate::dir_subjects::explain(&hub.db, &probe)?)?
+        }
         Call::ListGitlabs => serde_json::to_value(hub.db.gitlabs()?)?,
         Call::PendingGitlabs => serde_json::to_value(hub.db.pending_gitlabs()?)?,
         Call::AddGitlab { name, url } => {
@@ -1469,6 +1515,39 @@ impl Client {
             id: id.to_string(),
             name: name.to_string(),
         })
+    }
+
+    pub fn dir_subjects(&self) -> Result<crate::dir_subjects::Subjects> {
+        self.call(Call::ListDirSubjects)
+    }
+
+    /// The subject as stored, and whether it changed.
+    pub fn put_dir_subject(
+        &self,
+        name: &str,
+        subject: crate::dirs::DirSubject,
+        expect: Option<u64>,
+    ) -> Result<(crate::store::SubjectRow, bool)> {
+        self.call(Call::PutDirSubject {
+            name: name.to_string(),
+            subject,
+            expect,
+        })
+    }
+
+    /// Return whether the named subject existed.
+    pub fn remove_dir_subject(&self, name: &str, expect: Option<u64>) -> Result<bool> {
+        self.call(Call::RemoveDirSubject {
+            name: name.to_string(),
+            expect,
+        })
+    }
+
+    pub fn explain_dir_subjects(
+        &self,
+        probe: crate::dir_subjects::Probe,
+    ) -> Result<crate::dir_subjects::Explained> {
+        self.call(Call::ExplainDirSubjects { probe })
     }
 
     pub fn egress_rules(&self) -> Result<crate::egress::rules::Rules> {
@@ -2952,6 +3031,53 @@ mod tests {
             serde_json::from_value(call(serde_json::json!({"op": "list-egress-rules"})).unwrap())
                 .unwrap();
         assert_eq!((listed.generation, listed.rules.len()), (3, 1));
+    }
+
+    #[test]
+    fn subjects_are_stored_and_explained_over_the_socket() {
+        let db = Db::open_memory().unwrap();
+        let gl = db
+            .add_gitlab("gl", "https://gitlab.example.com", "u", 1)
+            .unwrap()
+            .id;
+        let hub = Hub::new(Arc::new(db), None);
+        let call = |c: serde_json::Value| {
+            let body = serde_json::to_vec(&serde_json::json!({"v": 1, "call": c})).unwrap();
+            dispatch(&body, &hub, 1000)
+        };
+        let subject = serde_json::json!({"gitlab": gl, "project": "wab/**",
+            "ref_type": "branch", "grant": [{"dir": "bastion:ci-iso/others/"}]});
+        call(serde_json::json!({"op": "put-dir-subject", "name": "wab", "subject": subject}))
+            .unwrap();
+        // The socket enforces the generation check and the same validation as `hub.toml`.
+        let stale = call(serde_json::json!({"op": "put-dir-subject", "name": "wab",
+            "subject": subject, "expect": 0}));
+        assert!(format!("{:#}", stale.unwrap_err()).contains("changed since"));
+        let bad = serde_json::json!({"gitlab": gl, "project": 1, "refs": ["main"],
+            "grant": [{"dir": "bastion:x/"}]});
+        let bad = call(serde_json::json!({"op": "put-dir-subject", "name": "x", "subject": bad}));
+        assert!(format!("{:#}", bad.unwrap_err()).contains("protected = true"));
+        let explained: crate::dir_subjects::Explained = serde_json::from_value(
+            call(serde_json::json!({"op": "explain-dir-subjects", "probe": {
+                "gitlab": "gl", "project_path": "wab/wab", "ref_type": "branch",
+                "git_ref": "feature/x", "job_name": "build"}}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explained.generation, 1);
+        assert_eq!(explained.dirs[0].dir, "bastion:ci-iso/others/");
+        let unknown = call(serde_json::json!({"op": "explain-dir-subjects",
+            "probe": {"gitlab": "nope"}}));
+        assert!(unknown.is_err());
+        let removed = call(
+            serde_json::json!({"op": "remove-dir-subject", "name": "wab",
+            "expect": 1}),
+        );
+        assert_eq!(removed.unwrap(), true);
+        let listed: crate::dir_subjects::Subjects =
+            serde_json::from_value(call(serde_json::json!({"op": "list-dir-subjects"})).unwrap())
+                .unwrap();
+        assert_eq!((listed.generation, listed.stored.len()), (2, 0));
     }
 
     #[test]
