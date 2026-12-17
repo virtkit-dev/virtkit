@@ -55,6 +55,9 @@ pub struct Probe {
     pub protected: bool,
     #[serde(default)]
     pub job_name: String,
+    /// The pipeline's source (`push`, `schedule`, ...), or `None` if unknown.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 /// The longest ref or job name a token carries.
@@ -79,6 +82,13 @@ impl Probe {
                     "a job's {what} is 1 to {MAX_NAME} bytes of printable characters"
                 ));
             }
+        }
+        if let Some(s) = &self.source
+            && !vk_hub_proto::job::valid_pipeline_source(s)
+        {
+            return Err(format!(
+                "source {s:?}: a GitLab pipeline source such as push, schedule, web or api"
+            ));
         }
         Ok(())
     }
@@ -119,6 +129,9 @@ fn too_large(job: &DirJob, dirs: &[DirGrant], handoff: Option<&Handoff>) -> bool
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Matched {
     pub label: String,
+    /// One-based index of the first matching route, or `None` if no route applies.
+    #[serde(default)]
+    pub route: Option<usize>,
     /// What the subject alone grants the job.
     pub grants: Vec<DirGrant>,
     /// What the subject alone lets it do in handoffs.
@@ -230,6 +243,7 @@ pub fn explain(db: &Db, probe: &Probe) -> Result<Explained> {
         git_ref: probe.git_ref.clone(),
         protected: probe.protected,
         job_name: probe.job_name.clone(),
+        pipeline_source: probe.source.clone(),
     };
     let subjects = Subjects {
         generation: snap.subjects_generation,
@@ -273,15 +287,23 @@ pub fn explain_in(generation: u64, labeled: &[(String, &DirSubject)], job: &DirJ
                 sources.push(label.clone());
             }
         }
+        let applied = subject.applied(job);
         let note = match handoff_error {
             Some(e) => Some(e),
-            None if grants.is_empty() && handoff.is_none() && !subject.grant.is_empty() => {
+            None if subject.matches(job) && !subject.route.is_empty() && applied.is_none() => {
+                Some("it selects the job, but none of its routes does".to_string())
+            }
+            None if grants.is_empty()
+                && handoff.is_none()
+                && applied.is_some_and(|a| !a.grant.is_empty()) =>
+            {
                 Some("it selects the job, but no grant expands to a directory for it".to_string())
             }
             None => None,
         };
         matched.push(Matched {
             label: label.clone(),
+            route: applied.and_then(|a| a.route).map(|i| i + 1),
             grants,
             handoff,
             note,
@@ -337,6 +359,7 @@ mod tests {
             git_ref: git_ref.into(),
             protected,
             job_name: "build iso".into(),
+            pipeline_source: Some("push".into()),
         }
     }
 
@@ -369,6 +392,42 @@ mod tests {
         // As in `hub.toml`, a subject-level handoff requires protected target branches.
         let unprotected = keys.replace("protected = true", "protected = false");
         assert!(parse(&unprotected).is_err());
+    }
+
+    #[test]
+    fn a_routed_subject_round_trips_and_its_routes_count_toward_the_limits() {
+        let keys = format!(
+            "gitlab = \"{GL}\"\nproject = 14\nref_type = \"branch\"\n\
+             products = [\"bastion\"]\n\
+             [[route]]\nrefs = [\"integration/**\"]\n\
+             [[route]]\nsource = [\"schedule\"]\n\
+             grant = [{{ dir = \"{{product}}:ci-iso/scheduled/\" }}]\n\
+             [[route]]\nrefs = [\"master\"]\n\
+             grant = [{{ dir = \"{{product}}:ci-iso/{{branch}}/\" }}]\n\
+             handoff = {{ from = \"integration/{{target}}/*\", issuer = \"push\", \
+             publishers = [\"build\"] }}\n\
+             [[route]]\ngrant = [{{ dir = \"{{product}}:ci-iso/others/\" }}]\n"
+        );
+        let subject = parse(&keys).unwrap();
+        assert_eq!(subject.route.len(), 4);
+        assert!(subject.route[0].grant.is_empty());
+        let table = to_toml(&subject).unwrap();
+        assert_eq!(parse(&table).unwrap(), subject, "{table}");
+        // MAX_SELECTORS applies to each stored route's selector lists too.
+        let refs: Vec<String> = (0..=crate::dirs::MAX_SELECTORS)
+            .map(|i| format!("\"r{i}\""))
+            .collect();
+        let many = keys.replacen(
+            "refs = [\"master\"]",
+            &format!("refs = [{}]", refs.join(", ")),
+            1,
+        );
+        assert!(
+            parse(&many)
+                .unwrap_err()
+                .to_string()
+                .contains("refs: at most")
+        );
     }
 
     #[test]

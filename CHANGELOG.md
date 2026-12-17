@@ -4,6 +4,19 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Route publications by ref, job name and pipeline source.** In a `[[subject]]`,
+  the first matching `[[subject.route]]` sets the grants and handoff rule. For
+  example, skip integration branches, publish schedules under `scheduled/`, give
+  named branches their own directories and use `others/` for the rest.
+  A handoff route can omit `protected = true`. Redemption still requires a
+  protected branch. Subjects and routes use the source from GitLab's API because
+  a pipeline variable can override `CI_PIPELINE_SOURCE`. Test a source with
+  `vk-hub subjects explain --source`. Jobs can read their grants in
+  `VK_PUBLISH_DIRS` and the source in `VK_PIPELINE_SOURCE`.
+  See [docs/registry-hub.md](docs/registry-hub.md#tokens).
+
 ### Changed
 
 - **Filter directory subjects by ref or job name on unprotected refs.**

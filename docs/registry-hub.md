@@ -688,10 +688,17 @@ though within them it can claim protection.
   `ci` and `dirs` require a registry advertising `job_claims`.
 - **Directory grants.** The hub config's `[[subject]]` tables grant directories of
   publication roots (`vk-hub/src/dirs.rs`). A subject matches an enrollment ID and a project
-  ID or path glob, and optionally `ref_type`, `protected`, `refs` and `jobs` (job names may
-  hold spaces). Ref and job name globs match independently of `protected`. GitLab controls
-  who can push to a branch. Set `protected` to filter by the protection status the relay
-  reports. `{product}` expands once
+  ID or path glob. Optional filters are `ref_type`, `protected`, `refs`, `jobs` (job names
+  may contain spaces) and `source` (pipeline sources such as `push`, `schedule`, `web` and
+  `api`). Ref and job name globs match independently of `protected`. GitLab controls who
+  can push to a branch. Set `protected` to filter by the status the relay reports.
+
+  The relay uses the job token to read the source from GitLab's API because a pipeline
+  variable can override `CI_PIPELINE_SOURCE`. If the subject or any route filters by source,
+  the subject skips jobs with an unknown source, for example when the relay is too old or
+  GitLab is unreachable.
+
+  `{product}` expands once
   per configured product. `{branch}` preserves the branch name and `{ref_}` replaces `/` with
   `_`. Both require a relay-confirmed branch, at most one per template, and the grant records
   the entry it resolved to (`owned`). A grant with `via = "delegation"` covers reads and
@@ -705,6 +712,56 @@ though within them it can claim protection.
   These names remain valid below a root (`reports:qa/{product}/`).
   Rename any such root in `[[subject]]` and `[[publish.root]]`, and
   move what it holds on the registry, before upgrading.
+- **Routes.** A subject can replace `grant` and `handoff` with up to 32 ordered
+  `[[subject.route]]` tables. Each route can narrow the subject's filters with `ref_type`,
+  `protected`, `refs`, `jobs` and `source`. Omitted filters leave the subject's conditions
+  in force. A route cannot contradict the subject's `ref_type` or `protected`. A route
+  without filters must come last.
+
+  For jobs that match the subject, the first matching route supplies the grants and
+  optional handoff rule. An empty `grant` list stops the search too. If no route matches,
+  the subject grants no directories. Grants from other subjects still apply.
+
+  ```toml
+  [[subject]]
+  gitlab = "<enrollment ID>"
+  project = 14
+  ref_type = "branch"
+  products = ["bastion", "accessmanager"]
+
+  [[subject.route]]                # these publish nothing, not even under others/
+  refs = ["mr/**", "integration/**"]
+
+  [[subject.route]]
+  source = ["schedule"]
+  grant = [{ dir = "{product}:ci-iso/scheduled/" }, { dir = "{product}:ci-doc/scheduled/{ref_}/" }]
+
+  [[subject.route]]
+  refs = ["master", "wab-*"]
+  grant = [{ dir = "{product}:ci-iso/{branch}/" }, { dir = "{product}:ci-doc/{branch}/" }]
+  handoff = { from = "integration/{target}/*", issuer = "integration-push-commits", publishers = ["build-*"] }
+
+  [[subject.route]]                # every other branch
+  grant = [{ dir = "{product}:ci-iso/others/" }, { dir = "{product}:ci-doc/others/{ref_}/" }]
+  ```
+
+  A handoff route needs `ref_type = "branch"` and `refs`, either on the route or inherited
+  from the subject. It can omit `protected`. Issuing ignores the issuer's route. In the
+  example, a project job matching `issuer` on a branch matching `from` can issue tickets
+  for its targets even though the integration route grants no directories.
+
+  Only a matching publisher on a protected target branch gets `redeem` from the selected
+  route's handoff rule. A schedule on `master` takes the scheduled route and gets no
+  redemption rights from this subject.
+
+  The node sets two variables that override job variables of the same name.
+
+  - `VK_PUBLISH_DIRS` lists the job's publication grants as a JSON array in token format.
+    Each grant has `dir` and may include `owned`, `via` and `trust`. The array is `[]` without
+    a pipeline space or grants.
+  - `VK_PIPELINE_SOURCE` gives every job the source the relay obtained from GitLab, or an
+    empty string if unknown.
+
 - **Stored subjects.** Use `vk-hub subjects` to manage named subjects in the hub
   database without restarting the hub (`vk-hub/src/dir_subjects.rs`).
   `set <name> --file <path|->` accepts one `[[subject]]` table or just its keys.
@@ -713,7 +770,8 @@ though within them it can claim protection.
   subject. `list` shows subjects in placement order.
 
   The hub checks stored subjects as it checks `hub.toml` subjects. Each stored
-  subject can have up to 64 entries in each of `refs`, `jobs` and `products` and
+  subject and each of its routes can have up to 64 entries apiece in `refs`, `jobs`
+  and `source`. The subject can list up to 64 `products` and
   occupy up to 16 KiB as JSON. The hub stores up to 256 subjects in addition to
   those in `hub.toml`. Each change to stored subjects advances their generation
   and creates an audit entry. Changes to `hub.toml` leave the generation alone.
@@ -731,8 +789,8 @@ though within them it can claim protection.
   includes the stored subjects' generation when it is nonzero.
 
   `explain --gitlab <name> [--project <path>] [--project-id <n>] --ref <ref>
-  [--ref-type branch|tag] [--protected] --job <name>` shows matching subjects,
-  their grants, owned entries, overlapping directories and the combined grants
+  [--ref-type branch|tag] [--protected] --job <name> [--source <source>]` shows matching
+  subjects, each selected route, grants, owned entries, overlaps and the combined grants
   and handoffs. Supply a project path, an ID or both. `explain` checks the size
   of a sample token with no other grants. Placement checks the actual job
   identity and token size. The registry still defines its own publication roots.
@@ -751,7 +809,8 @@ though within them it can claim protection.
   grant = [{ dir = "product:ci-iso/{branch}/", trust = ["promoted"] }]
   ```
 
-  A handoff rule requires `ref_type = "branch"`, `protected = true` and `refs`.
+  A subject-level handoff rule requires `ref_type = "branch"`, `protected = true` and
+  `refs`. A route can omit `protected` (see *Routes*).
   Directory grants are optional. `from` matches source refs. It may contain `{target}`
   once, with no `*` before it. The target must match `refs`. For example,
   `integration/release-2/fix` hands off to `release-2`. Without `{target}`, each

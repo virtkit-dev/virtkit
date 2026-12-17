@@ -10,7 +10,7 @@
 use anyhow::Result;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
-use vk_hub_proto::job::RefType;
+use vk_hub_proto::job::{RefType, valid_pipeline_source};
 use vk_hub_proto::token::{DirGrant, Handoff};
 
 use super::fleet::FleetSite;
@@ -20,7 +20,7 @@ use super::{
     Auth, Body, Ui, actions, blocking, field, fleet, html_response, message, pages, registries,
 };
 use crate::dir_subjects::{self as ops, Explained, Probe, Subjects};
-use crate::dirs::{DirSubject, dir_text};
+use crate::dirs::{DirSubject, ProjectSel, dir_text};
 use crate::store::{GitlabRow, Role, SubjectRow, SubjectsChanged};
 
 pub(super) const PATH: &str = "/registries/subjects";
@@ -83,6 +83,9 @@ pub(super) async fn get(query: Option<&str>, auth: &Auth, ui: &Ui) -> Result<Res
         let toml = ops::to_toml(subject)?;
         h.raw("<h2>").text(name).raw("</h2>");
         metadata(&mut h, row);
+        if !subject.route.is_empty() {
+            routes(&mut h, subject);
+        }
         if operator && row.is_some() {
             let d = Draft {
                 name,
@@ -142,7 +145,17 @@ fn list(h: &mut Html, subjects: &Subjects, gitlabs: &[(String, GitlabRow)], oper
             Some((name, _)) => h.text(name),
             None => h.text(&subject.gitlab).raw(" (not enrolled)"),
         };
-        h.raw("</td><td>").text(subject.summary()).raw("</td><td>");
+        h.raw("</td><td>");
+        if subject.route.is_empty() {
+            h.text(subject.summary());
+        } else {
+            h.text(routed_jobs(subject)).raw(" · ");
+            match subject.route.len() {
+                1 => h.raw("1 route"),
+                n => h.text(n).raw(" routes"),
+            };
+        }
+        h.raw("</td><td>");
         metadata(h, stored);
         h.raw("</td></tr>");
     };
@@ -151,6 +164,99 @@ fn list(h: &mut Html, subjects: &Subjects, gitlabs: &[(String, GitlabRow)], oper
     }
     for r in &subjects.stored {
         row(&r.name, &r.subject, Some(r));
+    }
+    h.raw("</tbody></table></div>");
+}
+
+fn conditions(
+    ref_type: Option<RefType>,
+    protected: Option<bool>,
+    refs: &[String],
+    jobs: &[String],
+    source: &[String],
+) -> Vec<String> {
+    let mut when = Vec::new();
+    if let Some(kind) = ref_type {
+        when.push(match kind {
+            RefType::Branch => "branches".to_string(),
+            RefType::Tag => "tags".to_string(),
+        });
+    }
+    if let Some(p) = protected {
+        when.push(if p { "protected" } else { "unprotected" }.to_string());
+    }
+    if !refs.is_empty() {
+        when.push(format!("refs {}", refs.join(" ")));
+    }
+    if !jobs.is_empty() {
+        when.push(format!("jobs {}", jobs.join(" | ")));
+    }
+    if !source.is_empty() {
+        when.push(format!("source {}", source.join(" ")));
+    }
+    when
+}
+
+fn routed_jobs(s: &DirSubject) -> String {
+    let mut jobs = vec![match &s.project {
+        ProjectSel::Id(id) => format!("project {id}"),
+        ProjectSel::Path(glob) => format!("projects {glob}"),
+    }];
+    jobs.extend(conditions(
+        s.ref_type,
+        s.protected,
+        &s.refs,
+        &s.jobs,
+        &s.source,
+    ));
+    if !s.products.is_empty() {
+        jobs.push(format!("products {}", s.products.join(" ")));
+    }
+    jobs.join(", ")
+}
+
+fn routes(h: &mut Html, subject: &DirSubject) {
+    h.raw("<h3>Routes</h3><p>")
+        .text(routed_jobs(subject))
+        .raw(
+            "</p><p class=\"sub\">The first matching route decides, even if it grants nothing.</p>",
+        )
+        .raw("<div class=\"scroll\"><table class=\"grid\"><thead><tr>");
+    pages::header_cells(h, &["ROUTE", "CONDITIONS", "GRANTS AND HANDOFF"]);
+    h.raw("</tr></thead><tbody>");
+    for (i, r) in subject.route.iter().enumerate() {
+        let when = conditions(r.ref_type, r.protected, &r.refs, &r.jobs, &r.source);
+        h.raw("<tr><td>").text(i + 1).raw("</td><td>");
+        if when.is_empty() {
+            h.raw("otherwise");
+        } else {
+            h.text(when.join(", "));
+        }
+        h.raw("</td><td>");
+        if !r.grant.is_empty() {
+            let dirs: Vec<_> = r
+                .grant
+                .iter()
+                .map(|rule| DirGrant {
+                    dir: rule.dir.clone(),
+                    owned: None,
+                    via: rule.via,
+                    trust: rule.trust.clone(),
+                })
+                .collect();
+            grants(h, &dirs, None);
+        }
+        if let Some(rule) = &r.handoff {
+            h.raw("Handoff from <code>")
+                .text(&rule.from)
+                .raw("</code> by ")
+                .text(&rule.issuer)
+                .raw(" to ")
+                .text(rule.publishers.join(" | "));
+        } else if r.grant.is_empty() {
+            h.raw("nothing");
+        }
+        h.raw("</td></tr>");
     }
     h.raw("</tbody></table></div>");
 }
@@ -199,6 +305,17 @@ fn form_start(h: &mut Html, d: &Draft, op: &'static str, auth: &Auth) {
     }
 }
 
+const EXAMPLE: &str = r#"[[subject]]
+gitlab = "0123456789abcdef0123456789abcdef"
+project = 42
+
+[[subject.route]]
+source = ["schedule"]
+grant = [{ dir = "reports:nightly/" }]
+
+[[subject.route]]
+grant = []"#;
+
 fn editor(h: &mut Html, d: &Draft, gitlabs: &[(String, GitlabRow)], auth: &Auth) {
     h.raw("<p class=\"sub\">Generation ")
         .text(d.generation)
@@ -217,8 +334,9 @@ fn editor(h: &mut Html, d: &Draft, gitlabs: &[(String, GitlabRow)], auth: &Auth)
     }
     form_start(h, d, if d.new { "add" } else { "change" }, auth);
     h.raw("<label>Subject TOML <textarea name=\"toml\" rows=\"14\" spellcheck=\"false\" ")
-        .raw("required placeholder=\"gitlab = &quot;enrollment ID&quot;\nproject = 42\n")
-        .raw("grant = [{ dir = &quot;reports:qa/&quot; }]\">\n")
+        .raw("required placeholder=\"")
+        .text(EXAMPLE)
+        .raw("\">\n")
         .text(d.toml)
         .raw("</textarea></label><button class=\"primary\">")
         .raw(if d.new { "Add" } else { "Save" })
@@ -372,6 +490,17 @@ async fn save(d: &Draft<'_>, auth: &Auth, ui: &Ui) -> Result<Response<Body>> {
     })
 }
 
+const SOURCES: &[&str] = &[
+    "push",
+    "schedule",
+    "web",
+    "api",
+    "trigger",
+    "pipeline",
+    "parent_pipeline",
+    "merge_request_event",
+];
+
 /// Parse the relay's job fields, using zero for an unknown project ID.
 fn probe(q: &[(String, String)]) -> Result<Probe, String> {
     let get = |key| field(q, key).unwrap_or("");
@@ -403,6 +532,9 @@ fn probe(q: &[(String, String)]) -> Result<Probe, String> {
         git_ref: get("ref").to_string(),
         protected: get("protected") == "1",
         job_name: get("job").to_string(),
+        source: Some(get("source").trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     };
     probe.check().map_err(|why| format!("Refused: {why}."))?;
     Ok(probe)
@@ -417,20 +549,21 @@ async fn test_job(q: &[(String, String)], auth: &Auth, ui: &Ui) -> Result<Respon
         return Ok(layout(StatusCode::OK, auth, &h));
     }
     h.raw("<p class=\"sub\">Supply both project path and ID to test subjects that select by ")
-        .raw("either. Leave the ref type unknown if the relay does not report it.</p>")
+        .raw("either. Leave the ref type or pipeline source unknown if the relay does not ")
+        .raw("report it. Subjects that filter by source skip jobs with an unknown source.</p>")
         .raw("<form class=\"wide\" method=\"get\" action=\"")
         .raw(PATH)
         .raw("\"><input type=\"hidden\" name=\"tab\" value=\"test\">")
         .raw("<label>GitLab <select name=\"gitlab\" required>");
-    let option = |h: &mut Html, name: &str, value: &str, label: &str| {
+    let option = |h: &mut Html, selected: Option<&str>, value: &str, label: &str| {
         h.raw("<option value=\"").text(value).raw("\"");
-        if field(q, name) == Some(value) {
+        if selected == Some(value) {
             h.raw(" selected");
         }
         h.raw(">").text(label).raw("</option>");
     };
     for name in &auth.gitlabs {
-        option(&mut h, "gitlab", name, name);
+        option(&mut h, field(q, "gitlab"), name, name);
     }
     h.raw("</select></label>");
     let input = |h: &mut Html, label: &str, name: &str, hint: &str| {
@@ -449,7 +582,7 @@ async fn test_job(q: &[(String, String)], auth: &Auth, ui: &Ui) -> Result<Respon
     input(&mut h, "Ref", "ref", "main");
     h.raw("<label>Ref type <select name=\"ref_type\">");
     for (value, label) in [("", "Unknown"), ("branch", "Branch"), ("tag", "Tag")] {
-        option(&mut h, "ref_type", value, label);
+        option(&mut h, field(q, "ref_type"), value, label);
     }
     h.raw("</select></label><label><input type=\"checkbox\" name=\"protected\" value=\"1\"");
     if field(q, "protected") == Some("1") {
@@ -457,7 +590,19 @@ async fn test_job(q: &[(String, String)], auth: &Auth, ui: &Ui) -> Result<Respon
     }
     h.raw("> Protected</label>");
     input(&mut h, "Job name", "job", "build iso");
-    h.raw("<button class=\"primary\">Test</button></form>");
+    h.raw("<label>Pipeline source <select name=\"source\">");
+    let source = field(q, "source").map(str::trim);
+    option(&mut h, source, "", "Unknown");
+    for value in SOURCES {
+        option(&mut h, source, value, value);
+    }
+    if let Some(value) = source
+        && !SOURCES.contains(&value)
+        && valid_pipeline_source(value)
+    {
+        option(&mut h, source, value, value);
+    }
+    h.raw("</select></label><button class=\"primary\">Test</button></form>");
     if let Some(gitlab) = field(q, "gitlab") {
         let result = if auth.gitlabs.iter().any(|g| g == gitlab) {
             probe(q)
@@ -497,7 +642,11 @@ fn explanation(h: &mut Html, out: &Explained) {
             .text(subject_href(&m.label))
             .raw("\">")
             .text(&m.label)
-            .raw("</a></h3>");
+            .raw("</a>");
+        if let Some(n) = m.route {
+            h.raw(" · route ").text(n);
+        }
+        h.raw("</h3>");
         grants(h, &m.grants, m.handoff.as_ref());
         if let Some(note) = &m.note {
             h.raw("<p class=\"sub\">").text(note).raw("</p>");

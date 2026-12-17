@@ -11966,6 +11966,10 @@ async fn an_operator_adds_changes_and_removes_directory_subjects() {
         .body;
     assert_eq!(hidden(&add, "generation"), "0");
     assert_eq!(hidden(&add, "_csrf"), csrf);
+    let (_, textarea) = add.split_once("<textarea name=\"toml\"").unwrap();
+    let (_, placeholder) = textarea.split_once("placeholder=\"").unwrap();
+    let (example, _) = placeholder.split_once('"').unwrap();
+    crate::dir_subjects::parse(&unescape(example)).unwrap();
 
     let toml = "gitlab = \"0123456789abcdef0123456789abcdef\"\nproject = 42\n\
                 grant = [{ dir = \"reports:qa/<build>/\" }]\n";
@@ -12222,6 +12226,93 @@ async fn directory_subjects_explain_grants_overlaps_and_handoffs() {
         body.contains("Placement would fail.") && body.contains("more than the"),
         "{body}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_subjects_show_routes_and_test_pipeline_sources() {
+    let db = Db::open_memory().unwrap();
+    let gl = db
+        .add_gitlab("gl", "https://gitlab.example.com", "u", 1)
+        .unwrap()
+        .id;
+    let subject = crate::dir_subjects::parse(&format!(
+        r#"
+        [[subject]]
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "branch"
+
+        [[subject.route]]
+        jobs = ["<skip>"]
+        grant = []
+
+        [[subject.route]]
+        source = ["schedule"]
+        grant = [{{ dir = "reports:nightly/", trust = ["promoted"] }}]
+
+        [[subject.route]]
+        refs = ["main"]
+        protected = true
+        handoff = {{ from = "integration/{{target}}/*", issuer = "<push>", publishers = ["build"] }}
+
+        [[subject.route]]
+        grant = [{{ dir = "reports:other/" }}]
+        "#
+    ))
+    .unwrap();
+    db.put_dir_subject("reports", &subject, None, "uid 0", 2)
+        .unwrap();
+    let (addr, hub, _) = start_fleet_db(db, "http", None).await;
+    let (viewer, _) = sign_in(addr, &hub, Role::Viewer).await;
+    let path = "/registries/subjects";
+    let body = get(addr, path, Some(&viewer)).await.body;
+    assert!(body.contains("project 42, branches · 4 routes"), "{body}");
+    let body = get(addr, &format!("{path}?subject=reports"), Some(&viewer))
+        .await
+        .body;
+    for want in [
+        "<td>1</td><td>jobs &lt;skip&gt;</td><td>nothing</td>",
+        "<td>2</td><td>source schedule</td>",
+        "<code>reports:nightly/ trusting promoted</code>",
+        "<td>3</td><td>protected, refs main</td>",
+        "Handoff from <code>integration/{target}/*</code> by &lt;push&gt; to build",
+        "<td>4</td><td>otherwise</td>",
+        "<code>reports:other/</code>",
+    ] {
+        assert!(body.contains(want), "{want}: {body}");
+    }
+
+    let test = format!(
+        "{path}?tab=test&gitlab=gl&project_id=42&ref=main&ref_type=branch&job=build&source="
+    );
+    let body = get(addr, &format!("{test}schedule"), Some(&viewer))
+        .await
+        .body;
+    for want in [
+        "Pipeline source <select name=\"source\">",
+        "<option value=\"schedule\" selected>schedule</option>",
+        "reports</a> · route 2</h3>",
+        "<code>reports:nightly/ trusting promoted</code>",
+    ] {
+        assert!(body.contains(want), "{want}: {body}");
+    }
+    assert!(!body.contains("reports:other/"), "{body}");
+
+    let body = get(addr, &format!("{test}external"), Some(&viewer))
+        .await
+        .body;
+    assert!(
+        body.contains("<option value=\"external\" selected>external</option>"),
+        "{body}"
+    );
+    assert!(body.contains("reports</a> · route 4</h3>"), "{body}");
+    assert!(body.contains("<code>reports:other/</code>"), "{body}");
+
+    // Unknown source skips the whole subject, including its unconditional last route.
+    let body = get(addr, &test, Some(&viewer)).await.body;
+    assert!(body.contains("No subject matches this job."), "{body}");
+    assert!(body.contains("No directory grants."), "{body}");
+    assert!(!body.contains("reports:"), "{body}");
 }
 
 /// Operators manage non-CI areas from Job access. Adds and edits use CLI validation

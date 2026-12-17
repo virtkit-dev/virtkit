@@ -1188,6 +1188,9 @@ enum SubjectsCmd {
         /// The job's name
         #[arg(long = "job", value_name = "NAME")]
         job_name: String,
+        /// The pipeline's source, as GitLab names it: push, schedule, web, api, ...
+        #[arg(long, value_name = "SOURCE")]
+        source: Option<String>,
     },
 }
 
@@ -3845,6 +3848,7 @@ fn subjects_blocking(client: &admin::Client, cmd: SubjectsCmd) -> Result<()> {
             ref_type,
             protected,
             job_name,
+            source,
         } => {
             let ref_type = match ref_type.as_deref() {
                 None => None,
@@ -3860,6 +3864,7 @@ fn subjects_blocking(client: &admin::Client, cmd: SubjectsCmd) -> Result<()> {
                 git_ref,
                 protected,
                 job_name,
+                source,
             })?;
             print!("{}", explained_text(&out));
             if let Some(why) = &out.error {
@@ -3881,7 +3886,10 @@ fn explained_text(out: &dir_subjects::Explained) -> String {
         text.push_str("no subject selects it: it publishes nothing\n");
     }
     for m in &out.matched {
-        text.push_str(&format!("subject {}\n", m.label));
+        match m.route {
+            Some(n) => text.push_str(&format!("subject {}, route {n}\n", m.label)),
+            None => text.push_str(&format!("subject {}\n", m.label)),
+        }
         for d in &m.grants {
             text.push_str(&format!("  grants  {}\n", grant(d)));
         }

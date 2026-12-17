@@ -89,6 +89,19 @@ impl Vars {
             });
         }
         vars.extend(job.variables.iter().cloned());
+        // Set these last among job variables so pipeline values cannot override them.
+        // An unknown source is empty. Only a pipeline space replaces `[]` in `registry_vars`.
+        let source = (job.job.pipeline_source.as_deref())
+            .filter(|s| vk_hub_proto::job::valid_pipeline_source(s))
+            .unwrap_or_default();
+        vars.push(Variable {
+            raw: true,
+            ..runner_var("VK_PIPELINE_SOURCE", source)
+        });
+        vars.push(Variable {
+            raw: true,
+            ..runner_var("VK_PUBLISH_DIRS", "[]")
+        });
         vars.push(runner_var("CI_DISPOSABLE_ENVIRONMENT", "true"));
         vars.push(runner_var(
             TEMP_PROJECT_DIR,
@@ -453,8 +466,21 @@ fn registry_vars(registry: &JobRegistry) -> Vec<Variable> {
             raw: true,
             ..runner_var("VK_ARTIFACTS", space)
         });
+        vars.push(Variable {
+            raw: true,
+            ..runner_var("VK_PUBLISH_DIRS", publish_dirs(registry))
+        });
     }
     vars
+}
+
+/// Encode publication grants for `VK_PUBLISH_DIRS` in the token's JSON format (`dir`
+/// and optional `owned`, `via`, `trust`). Filter out names the registry cannot store so
+/// scripts need no name checks. Return `[]` for no grants or a serialization error.
+fn publish_dirs(registry: &JobRegistry) -> String {
+    let dirs: Vec<&vk_hub_proto::token::DirGrant> =
+        (registry.dirs.iter()).filter(|d| d.publishable()).collect();
+    serde_json::to_string(&dirs).unwrap_or_else(|_| "[]".to_string())
 }
 
 #[cfg(test)]
@@ -596,6 +622,55 @@ mod tests {
         let vars = Vars::of_placed(&cfg(JOB), &CiJob::default(), Some(&r), &place());
         assert_eq!(vars.find("VK_ARTIFACTS"), None);
         assert!(!tells_artifact_space(&cfg(JOB), Some(&r)));
+    }
+
+    /// Jobs with a pipeline space see their publication grants. All jobs see the API
+    /// source when known. Both values take precedence over pipeline variables.
+    #[test]
+    fn a_job_is_told_where_it_publishes_and_its_pipeline_s_source() {
+        let mut r = job_registry();
+        r.space = Some("space/0123abcd/42/1234".into());
+        let vars = Vars::of_placed(&cfg(JOB), &CiJob::default(), Some(&r), &place());
+        assert_eq!(vars.get("VK_PUBLISH_DIRS"), "[]");
+        assert_eq!(vars.find("VK_PIPELINE_SOURCE").as_deref(), Some(""));
+        r.dirs = vec![
+            vk_hub_proto::token::DirGrant {
+                dir: "bastion:ci-iso/master/".into(),
+                owned: Some(2),
+                via: None,
+                trust: Vec::new(),
+            },
+            vk_hub_proto::token::DirGrant {
+                dir: "Bad:x".into(),
+                owned: None,
+                via: None,
+                trust: Vec::new(),
+            },
+        ];
+        let mut job = CiJob::default();
+        job.job.pipeline_source = Some("schedule".into());
+        job.variables.push(Variable {
+            key: "VK_PIPELINE_SOURCE".into(),
+            value: "push".into(),
+            ..Variable::default()
+        });
+        let vars = Vars::of_placed(&cfg(JOB), &job, Some(&r), &place());
+        let dirs: serde_json::Value = serde_json::from_str(&vars.get("VK_PUBLISH_DIRS")).unwrap();
+        assert_eq!(
+            dirs,
+            serde_json::json!([{"dir": "bastion:ci-iso/master/", "owned": 2}])
+        );
+        assert_eq!(vars.get("VK_PIPELINE_SOURCE"), "schedule");
+        // A job's own variables never stand in for them.
+        job.job.pipeline_source = Some("Not a source".into());
+        job.variables.push(Variable {
+            key: "VK_PUBLISH_DIRS".into(),
+            value: "[{\"dir\":\"x:y/\"}]".into(),
+            ..Variable::default()
+        });
+        let vars = Vars::of_placed(&cfg(JOB), &job, None, &place());
+        assert_eq!(vars.get("VK_PIPELINE_SOURCE"), "");
+        assert_eq!(vars.get("VK_PUBLISH_DIRS"), "[]");
     }
 
     /// Only a node lending the job's token tells its steps of it, and announces taking

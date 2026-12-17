@@ -15,7 +15,7 @@
 //! jobs publish it ([`handoff`]).
 
 use serde::{Deserialize, Serialize};
-use vk_hub_proto::job::{CiJob, RefType};
+use vk_hub_proto::job::{CiJob, RefType, valid_pipeline_source};
 use vk_hub_proto::token::{
     DirGrant, Handoff, HandoffFrom, MAX_DIR_GRANTS, MAX_DIR_LEN, MAX_HANDOFF_REFS, RESERVED_ROOTS,
     Trust, Via, valid_root_name,
@@ -47,6 +47,9 @@ pub struct DirSubject {
     /// Job name globs, one of which the job's name must match; empty for any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+    /// Match any listed pipeline source (`push`, `schedule`, ...). Empty disables this filter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source: Vec<String>,
     /// What `{product}` takes, each in turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub products: Vec<String>,
@@ -55,6 +58,130 @@ pub struct DirSubject {
     /// The handoffs the subject's branches take.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<HandoffRule>,
+    /// Ordered alternatives to `grant` and `handoff`. If no route matches, this subject
+    /// grants no directories or redemption rights.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route: Vec<DirRoute>,
+}
+
+/// A route narrows the filters on its [`DirSubject`]. The first match wins even if
+/// its grant list is empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_type: Option<RefType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant: Vec<DirRule>,
+    /// The handoffs the route's protected branches take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffRule>,
+}
+
+/// The most routes a [`DirSubject`] holds.
+pub const MAX_ROUTES: usize = 32;
+
+/// The selectors a subject or a route applies to a job.
+struct Selectors<'a> {
+    ref_type: Option<RefType>,
+    protected: Option<bool>,
+    refs: &'a [String],
+    jobs: &'a [String],
+    source: &'a [String],
+}
+
+impl Selectors<'_> {
+    fn check(&self) -> Result<(), String> {
+        for glob in self.refs {
+            check_glob(glob)?;
+        }
+        for glob in self.jobs {
+            check_job_glob(glob)?;
+        }
+        if let Some(s) = self.source.iter().find(|s| !valid_pipeline_source(s)) {
+            return Err(format!(
+                "source {s:?}: a GitLab pipeline source such as push, schedule, web or api"
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, job: &DirJob) -> bool {
+        let any = |globs: &[String], text: &str| {
+            globs.is_empty() || globs.iter().any(|g| glob_match(g, text))
+        };
+        self.ref_type.is_none_or(|t| job.ref_type == Some(t))
+            && self.protected.is_none_or(|p| p == job.protected)
+            && any(self.refs, &job.git_ref)
+            && any(self.jobs, &job.job_name)
+            && (self.source.is_empty()
+                || job
+                    .pipeline_source
+                    .as_ref()
+                    .is_some_and(|s| self.source.contains(s)))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ref_type.is_none()
+            && self.protected.is_none()
+            && self.refs.is_empty()
+            && self.jobs.is_empty()
+            && self.source.is_empty()
+    }
+
+    fn describe(&self, who: &mut Vec<String>) {
+        if let Some(t) = self.ref_type {
+            who.push(match t {
+                RefType::Branch => "branches".to_string(),
+                RefType::Tag => "tags".to_string(),
+            });
+        }
+        match self.protected {
+            Some(true) => who.push("protected".to_string()),
+            Some(false) => who.push("unprotected".to_string()),
+            None => {}
+        }
+        if !self.refs.is_empty() {
+            who.push(format!("refs {}", self.refs.join(" ")));
+        }
+        if !self.jobs.is_empty() {
+            who.push(format!("jobs {}", self.jobs.join(" | ")));
+        }
+        if !self.source.is_empty() {
+            who.push(format!("source {}", self.source.join(" ")));
+        }
+    }
+}
+
+impl DirRoute {
+    fn selectors(&self) -> Selectors<'_> {
+        Selectors {
+            ref_type: self.ref_type,
+            protected: self.protected,
+            refs: &self.refs,
+            jobs: &self.jobs,
+            source: &self.source,
+        }
+    }
+}
+
+/// Grants and handoff rule from a subject or its first matching route.
+#[derive(Clone, Copy, Debug)]
+pub struct Applied<'a> {
+    /// The route's index, when the subject has routes.
+    pub route: Option<usize>,
+    pub grant: &'a [DirRule],
+    pub handoff: Option<&'a HandoffRule>,
+    /// The ref globs a handoff rule's targets come from.
+    refs: &'a [String],
 }
 
 /// A [`DirSubject`]'s handoff rule: the subject's branches, protected, take what a pipeline
@@ -166,6 +293,8 @@ pub struct DirJob {
     pub git_ref: String,
     pub protected: bool,
     pub job_name: String,
+    /// Pipeline source reported by the relay from GitLab's API, or `None` if unknown.
+    pub pipeline_source: Option<String>,
 }
 
 impl DirJob {
@@ -179,6 +308,7 @@ impl DirJob {
             git_ref: ci.sources.git_ref.clone(),
             protected: ci.sources.protected == Some(true),
             job_name: ci.job.name.clone(),
+            pipeline_source: (ci.job.pipeline_source.clone()).filter(|s| valid_pipeline_source(s)),
         }
     }
 }
@@ -222,20 +352,21 @@ impl DirSubject {
             ProjectSel::Id(_) => {}
             ProjectSel::Path(glob) => check_glob(glob)?,
         }
-        for glob in &self.refs {
-            check_glob(glob)?;
-        }
-        for glob in &self.jobs {
-            check_job_glob(glob)?;
-        }
+        self.selectors().check()?;
         if let Some(p) = self.products.iter().find(|p| !valid_root_name(p)) {
             return Err(format!(
                 "product {p:?}: a root's name, lowercase letters and digits joined by '.', \
                  '_' or '-', not tags, manifests or blobs"
             ));
         }
+        if !self.route.is_empty() {
+            return self.check_routes();
+        }
         if self.grant.is_empty() && self.handoff.is_none() {
-            return Err("a subject grants at least one dir, or states a handoff rule".to_string());
+            return Err(
+                "a subject grants at least one dir, states a handoff rule or has routes"
+                    .to_string(),
+            );
         }
         if let Some(rule) = &self.handoff {
             if self.ref_type != Some(RefType::Branch)
@@ -254,12 +385,90 @@ impl DirSubject {
             return Err(format!("a subject grants at most {MAX_DIR_GRANTS} dirs"));
         }
         for rule in &self.grant {
-            self.check_rule(rule)?;
+            self.check_rule(rule, self.ref_type)?;
         }
         Ok(())
     }
 
-    fn check_rule(&self, rule: &DirRule) -> Result<(), String> {
+    fn check_routes(&self) -> Result<(), String> {
+        if !self.grant.is_empty() || self.handoff.is_some() {
+            return Err(
+                "a subject with routes grants and hands off only through them: move its \
+                 grant and handoff into a route"
+                    .to_string(),
+            );
+        }
+        if self.route.len() > MAX_ROUTES {
+            return Err(format!("a subject has at most {MAX_ROUTES} routes"));
+        }
+        let last = self.route.len() - 1;
+        for (i, route) in self.route.iter().enumerate() {
+            let n = i + 1;
+            let selectors = route.selectors();
+            selectors.check().map_err(|e| format!("route {n}: {e}"))?;
+            if i < last && selectors.is_empty() {
+                return Err(format!(
+                    "route {n} selects every job the subject does, so the routes after it \
+                     never apply"
+                ));
+            }
+            fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+                a.is_some() && b.is_some() && a != b
+            }
+            for (what, contradicts) in [
+                ("ref_type", differ(self.ref_type, route.ref_type)),
+                ("protected", differ(self.protected, route.protected)),
+            ] {
+                if contradicts {
+                    return Err(format!(
+                        "route {n}: its {what} contradicts the subject's, so it never applies"
+                    ));
+                }
+            }
+            if route.grant.len() > MAX_DIR_GRANTS {
+                return Err(format!(
+                    "route {n}: a route grants at most {MAX_DIR_GRANTS} dirs"
+                ));
+            }
+            let ref_type = route.ref_type.or(self.ref_type);
+            for rule in &route.grant {
+                self.check_rule(rule, ref_type)
+                    .map_err(|e| format!("route {n}: {e}"))?;
+            }
+            if let Some(rule) = &route.handoff {
+                let refs = if route.refs.is_empty() {
+                    &self.refs
+                } else {
+                    &route.refs
+                };
+                if ref_type != Some(RefType::Branch) || refs.is_empty() {
+                    return Err(format!(
+                        "route {n}: a handoff rule is for the branches the route names: \
+                         ref_type = \"branch\" and refs"
+                    ));
+                }
+                rule.check().map_err(|e| format!("route {n}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn selectors(&self) -> Selectors<'_> {
+        Selectors {
+            ref_type: self.ref_type,
+            protected: self.protected,
+            refs: &self.refs,
+            jobs: &self.jobs,
+            source: &self.source,
+        }
+    }
+
+    /// Whether the subject or any of its routes selects by pipeline source.
+    fn selects_source(&self) -> bool {
+        !self.source.is_empty() || self.route.iter().any(|r| !r.source.is_empty())
+    }
+
+    fn check_rule(&self, rule: &DirRule, ref_type: Option<RefType>) -> Result<(), String> {
         let dir = &rule.dir;
         let (root, names, _) = split_template(dir);
         for name in std::iter::once(root).chain(names.iter().copied()) {
@@ -288,11 +497,10 @@ impl DirSubject {
                 "dir {dir:?}: {{product}} needs the subject's products"
             ));
         }
-        if (dir.contains("{branch}") || dir.contains("{ref_}"))
-            && self.ref_type != Some(RefType::Branch)
+        if (dir.contains("{branch}") || dir.contains("{ref_}")) && ref_type != Some(RefType::Branch)
         {
             return Err(format!(
-                "dir {dir:?}: {{branch}} and {{ref_}} need the subject's ref_type = \"branch\""
+                "dir {dir:?}: {{branch}} and {{ref_}} need ref_type = \"branch\""
             ));
         }
         let mut trust = rule.trust.clone();
@@ -328,11 +536,20 @@ impl DirSubject {
 
     /// Enforce [`MAX_SELECTORS`] on each selector list and run [`Self::check`].
     pub fn check_stored(&self) -> Result<(), String> {
-        for (what, n) in [
+        let mut lists = vec![
             ("refs", self.refs.len()),
             ("jobs", self.jobs.len()),
+            ("source", self.source.len()),
             ("products", self.products.len()),
-        ] {
+        ];
+        for r in &self.route {
+            lists.extend([
+                ("refs", r.refs.len()),
+                ("jobs", r.jobs.len()),
+                ("source", r.source.len()),
+            ]);
+        }
+        for (what, n) in lists {
             if n > MAX_SELECTORS {
                 return Err(format!("{what}: at most {MAX_SELECTORS}"));
             }
@@ -350,42 +567,57 @@ impl DirSubject {
                 ProjectSel::Path(glob) => format!("projects {glob}"),
             },
         ];
-        if let Some(t) = self.ref_type {
-            who.push(match t {
-                RefType::Branch => "branches".to_string(),
-                RefType::Tag => "tags".to_string(),
-            });
-        }
-        match self.protected {
-            Some(true) => who.push("protected".to_string()),
-            Some(false) => who.push("unprotected".to_string()),
-            None => {}
-        }
-        if !self.refs.is_empty() {
-            who.push(format!("refs {}", self.refs.join(" ")));
-        }
-        if !self.jobs.is_empty() {
-            who.push(format!("jobs {}", self.jobs.join(" | ")));
-        }
-        let mut what: Vec<String> = (self.grant.iter())
-            .map(|r| {
-                dir_text(&DirGrant {
-                    dir: r.dir.clone(),
-                    owned: None,
-                    via: r.via,
-                    trust: r.trust.clone(),
+        self.selectors().describe(&mut who);
+        let what = |grant: &[DirRule], handoff: Option<&HandoffRule>| {
+            let mut what: Vec<String> = (grant.iter())
+                .map(|r| {
+                    dir_text(&DirGrant {
+                        dir: r.dir.clone(),
+                        owned: None,
+                        via: r.via,
+                        trust: r.trust.clone(),
+                    })
                 })
-            })
-            .collect();
-        if let Some(h) = &self.handoff {
-            what.push(format!(
-                "handoff from {} by {} to {}",
-                h.from,
-                h.issuer,
-                h.publishers.join(" | ")
-            ));
-        }
-        let mut text = format!("{}: {}", who.join(", "), what.join(", "));
+                .collect();
+            if let Some(h) = handoff {
+                what.push(format!(
+                    "handoff from {} by {} to {}",
+                    h.from,
+                    h.issuer,
+                    h.publishers.join(" | ")
+                ));
+            }
+            if what.is_empty() {
+                "nothing".to_string()
+            } else {
+                what.join(", ")
+            }
+        };
+        let mut text = if self.route.is_empty() {
+            format!(
+                "{}: {}",
+                who.join(", "),
+                what(&self.grant, self.handoff.as_ref())
+            )
+        } else {
+            let routes: Vec<String> = (self.route.iter().enumerate())
+                .map(|(i, r)| {
+                    let mut when = Vec::new();
+                    r.selectors().describe(&mut when);
+                    let when = if when.is_empty() {
+                        "otherwise".to_string()
+                    } else {
+                        when.join(", ")
+                    };
+                    format!(
+                        "route {} ({when}): {}",
+                        i + 1,
+                        what(&r.grant, r.handoff.as_ref())
+                    )
+                })
+                .collect();
+            format!("{}; {}", who.join(", "), routes.join("; "))
+        };
         if !self.products.is_empty() {
             text.push_str(&format!(" (products {})", self.products.join(" ")));
         }
@@ -401,17 +633,59 @@ impl DirSubject {
             }
     }
 
-    /// Whether the subject selects `job`.
+    /// If this subject or any route filters by source, skip jobs with an unknown source.
+    /// Otherwise a schedule could fall through to a route meant for pushes.
     pub fn matches(&self, job: &DirJob) -> bool {
-        let project = self.of_project(job);
-        let any = |globs: &[String], text: &str| {
-            globs.is_empty() || globs.iter().any(|g| glob_match(g, text))
-        };
-        project
-            && self.ref_type.is_none_or(|t| job.ref_type == Some(t))
-            && self.protected.is_none_or(|p| p == job.protected)
-            && any(&self.refs, &job.git_ref)
-            && any(&self.jobs, &job.job_name)
+        self.of_project(job)
+            && self.selectors().matches(job)
+            && (job.pipeline_source.is_some() || !self.selects_source())
+    }
+
+    /// Use the subject's grants and handoff rule or those of the first matching route.
+    /// Return `None` if the subject doesn't match or none of its routes match.
+    pub fn applied(&self, job: &DirJob) -> Option<Applied<'_>> {
+        if !self.matches(job) {
+            return None;
+        }
+        if self.route.is_empty() {
+            return Some(Applied {
+                route: None,
+                grant: &self.grant,
+                handoff: self.handoff.as_ref(),
+                refs: &self.refs,
+            });
+        }
+        let i = self.route.iter().position(|r| r.selectors().matches(job))?;
+        let r = &self.route[i];
+        Some(Applied {
+            route: Some(i),
+            grant: &r.grant,
+            handoff: r.handoff.as_ref(),
+            refs: if r.refs.is_empty() {
+                &self.refs
+            } else {
+                &r.refs
+            },
+        })
+    }
+
+    /// Each handoff rule with the ref globs its targets come from.
+    fn handoff_rules(&self) -> Vec<(&HandoffRule, &[String])> {
+        let mut rules: Vec<(&HandoffRule, &[String])> = Vec::new();
+        if let Some(rule) = &self.handoff {
+            rules.push((rule, &self.refs));
+        }
+        for r in &self.route {
+            if let Some(rule) = &r.handoff {
+                let refs = if r.refs.is_empty() {
+                    &self.refs
+                } else {
+                    &r.refs
+                };
+                rules.push((rule, refs));
+            }
+        }
+        rules
     }
 }
 
@@ -421,8 +695,11 @@ pub fn resolve(subjects: &[DirSubject], job: &DirJob) -> Vec<DirGrant> {
     let mut out: Vec<DirGrant> = Vec::new();
     let branch = (job.ref_type == Some(RefType::Branch) && !job.git_ref.is_empty())
         .then_some(job.git_ref.as_str());
-    for subject in subjects.iter().filter(|s| s.matches(job)) {
-        for rule in &subject.grant {
+    for subject in subjects {
+        let Some(applied) = subject.applied(job) else {
+            continue;
+        };
+        for rule in applied.grant {
             let mut trust = rule.trust.clone();
             trust.sort();
             trust.dedup();
@@ -466,18 +743,29 @@ pub fn handoff(subjects: &[DirSubject], job: &DirJob) -> Result<Option<Handoff>,
     }
     let mut out = Handoff::default();
     for subject in subjects {
-        let Some(rule) = &subject.handoff else {
-            continue;
-        };
-        if subject.of_project(job) && glob_match(&rule.issuer, &job.job_name) {
-            for target in rule.targets(&subject.refs, &job.git_ref) {
-                if !out.issue.contains(&target) {
-                    out.issue.push(target);
+        // Check all rules regardless of the issuer's route. A ticket is valid only for
+        // the target branch's pipeline at the pushed commit.
+        if subject.of_project(job) {
+            for (rule, refs) in subject.handoff_rules() {
+                if !glob_match(&rule.issuer, &job.job_name) {
+                    continue;
+                }
+                for target in rule.targets(refs, &job.git_ref) {
+                    if !out.issue.contains(&target) {
+                        out.issue.push(target);
+                    }
                 }
             }
         }
-        if subject.matches(job)
-            && rule.hands_to(&subject.refs, &job.git_ref)
+        // Redemption requires the selected rule and a protected target branch.
+        let Some(applied) = subject.applied(job) else {
+            continue;
+        };
+        let Some(rule) = applied.handoff else {
+            continue;
+        };
+        if job.protected
+            && rule.hands_to(applied.refs, &job.git_ref)
             && rule.publishers.iter().any(|g| glob_match(g, &job.job_name))
         {
             let from = HandoffFrom {
@@ -603,6 +891,7 @@ mod tests {
             git_ref: git_ref.into(),
             protected,
             job_name: name.into(),
+            pipeline_source: Some("push".into()),
         }
     }
 
@@ -654,6 +943,175 @@ mod tests {
         assert_eq!(delivery.dir, "alpha:delivery/main/");
         assert_eq!(delivery.trust, [Trust::Protected, Trust::Promoted]);
         assert_eq!(granted[4].via, Some(Via::Delegation));
+    }
+
+    /// WALLIX's layout: integration branches hand off, schedules go to `scheduled/`, named
+    /// branches to their own directory, the rest to `others/`.
+    fn routed() -> Vec<DirSubject> {
+        subjects(&format!(
+            r#"
+            [[subject]]
+            gitlab = "{GL}"
+            project = 42
+            ref_type = "branch"
+            products = ["alpha", "beta"]
+
+            [[subject.route]]
+            refs = ["mr/**", "integration/**"]
+
+            [[subject.route]]
+            source = ["schedule"]
+            grant = [{{ dir = "{{product}}:ci-iso/scheduled/" }},
+                     {{ dir = "{{product}}:ci-doc/scheduled/{{ref_}}/" }}]
+
+            [[subject.route]]
+            refs = ["master", "wab-*"]
+            grant = [{{ dir = "{{product}}:ci-iso/{{branch}}/" }}]
+            handoff = {{ from = "integration/{{target}}/*", issuer = "push-commits", publishers = ["build-*"] }}
+
+            [[subject.route]]
+            grant = [{{ dir = "{{product}}:ci-iso/others/" }},
+                     {{ dir = "{{product}}:ci-doc/others/{{ref_}}/" }}]
+            "#
+        ))
+    }
+
+    fn sourced(git_ref: &str, protected: bool, name: &str, source: Option<&str>) -> DirJob {
+        DirJob {
+            pipeline_source: source.map(str::to_string),
+            ..job(git_ref, protected, name)
+        }
+    }
+
+    #[test]
+    fn the_first_route_that_selects_a_job_decides_what_it_gets() {
+        let s = routed();
+        let push = |git_ref: &str, protected: bool| {
+            dirs(&s, &sourced(git_ref, protected, "build-iso", Some("push")))
+        };
+        assert_eq!(
+            push("master", true),
+            ["alpha:ci-iso/master/", "beta:ci-iso/master/"]
+        );
+        // A named branch need not be protected to publish in its own directory.
+        assert_eq!(
+            push("wab-1", false),
+            ["alpha:ci-iso/wab-1/", "beta:ci-iso/wab-1/"]
+        );
+        // Other branches fall through to the last route, and only there.
+        assert_eq!(
+            push("feature/x", false),
+            [
+                "alpha:ci-iso/others/",
+                "beta:ci-iso/others/",
+                "alpha:ci-doc/others/feature_x/",
+                "beta:ci-doc/others/feature_x/",
+            ]
+        );
+        // Integration and merge request branches publish nothing, not even under others/.
+        assert!(push("integration/master/topic", false).is_empty());
+        assert!(push("mr/topic", false).is_empty());
+        // A schedule on master takes the scheduled route, not master's.
+        let scheduled = dirs(&s, &sourced("master", true, "build-iso", Some("schedule")));
+        assert_eq!(
+            scheduled,
+            [
+                "alpha:ci-iso/scheduled/",
+                "beta:ci-iso/scheduled/",
+                "alpha:ci-doc/scheduled/master/",
+                "beta:ci-doc/scheduled/master/",
+            ]
+        );
+        // An unknown source skips the whole subject, including the fallback route.
+        assert!(dirs(&s, &sourced("master", true, "build-iso", None)).is_empty());
+        assert!(
+            s[0].applied(&sourced("master", true, "build-iso", None))
+                .is_none()
+        );
+        assert_eq!(
+            s[0].applied(&sourced("feature", false, "x", Some("push")))
+                .and_then(|a| a.route),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_route_s_handoff_is_issued_from_any_route_and_redeemed_on_its_own() {
+        let s = routed();
+        let handoff_of = |git_ref: &str, protected: bool, name: &str, source: &str| {
+            handoff(&s, &sourced(git_ref, protected, name, Some(source))).unwrap()
+        };
+        // The issuer's own route grants nothing, yet it issues for its target.
+        let issued = handoff_of("integration/master/topic", false, "push-commits", "push");
+        assert_eq!(issued.unwrap().issue, ["master"]);
+        assert!(handoff_of("integration/master/topic", false, "build-iso", "push").is_none());
+        // The target's protected pushed pipeline redeems.
+        let redeem = handoff_of("master", true, "build-iso", "push")
+            .unwrap()
+            .redeem;
+        assert_eq!(redeem.len(), 1);
+        assert_eq!(redeem[0].from, "integration/master/*");
+        assert_eq!(redeem[0].issuer, "push-commits");
+        // Not on an unprotected branch, not by another job, not from a schedule's route.
+        assert!(handoff_of("wab-1", false, "build-iso", "push").is_none());
+        assert!(handoff_of("master", true, "test", "push").is_none());
+        assert!(handoff_of("master", true, "build-iso", "schedule").is_none());
+    }
+
+    #[test]
+    fn routes_are_checked() {
+        let check = |routes: &str| {
+            #[derive(Deserialize)]
+            struct File {
+                subject: Vec<DirSubject>,
+            }
+            let text = format!(
+                "[[subject]]\ngitlab = \"{GL}\"\nproject = 42\nref_type = \"branch\"\n{routes}"
+            );
+            let file: File = toml::from_str(&text).map_err(|e| e.to_string())?;
+            file.subject[0].check()
+        };
+        check("[[subject.route]]\nrefs = [\"a\"]\n[[subject.route]]\ngrant = []\n").unwrap();
+        for (bad, why) in [
+            (
+                "grant = [{ dir = \"alpha:x/\" }]\n[[subject.route]]\nrefs = [\"a\"]\n",
+                "move its grant",
+            ),
+            (
+                "[[subject.route]]\ngrant = []\n[[subject.route]]\nrefs = [\"a\"]\n",
+                "never apply",
+            ),
+            (
+                "[[subject.route]]\nsource = [\"Push\"]\n",
+                "pipeline source",
+            ),
+            (
+                "[[subject.route]]\nref_type = \"tag\"\ngrant = [{ dir = \"alpha:{branch}/\" }]\n",
+                "contradicts",
+            ),
+            (
+                "[[subject.route]]\nhandoff = { from = \"i/{target}/*\", issuer = \"p\", \
+                 publishers = [\"b\"] }\n",
+                "handoff rule",
+            ),
+            ("[[subject.route]]\nnope = 1\n", "unknown field"),
+        ] {
+            let err = check(bad).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        let many = "[[subject.route]]\nrefs = [\"a\"]\n".repeat(MAX_ROUTES + 1);
+        assert!(check(&many).unwrap_err().contains("at most"));
+    }
+
+    #[test]
+    fn a_routed_subject_reads_on_one_line() {
+        let summary = routed()[0].summary();
+        assert!(
+            summary.contains("route 1 (refs mr/** integration/**): nothing"),
+            "{summary}"
+        );
+        assert!(summary.contains("route 2 (source schedule): "), "{summary}");
+        assert!(summary.contains("route 4 (otherwise): "), "{summary}");
     }
 
     #[test]

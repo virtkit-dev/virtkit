@@ -336,6 +336,10 @@ Jobs in the same pipeline can share files through a registry that serves pipelin
 [artifact registry](registry-hub.md#tokens), one for the whole fleet, whichever registry
 each job's node uses for images.
 `VK_ARTIFACTS` names the pipeline's space and `VK_REGISTRY` gives the guest proxy's address;
+`VK_PUBLISH_DIRS` lists the job's publication grants as JSON (`[]` without a pipeline space
+or grants). `VK_PIPELINE_SOURCE` gives the source from GitLab's API or an empty string if
+unknown. Both override pipeline variables of the same name (see [routes](registry-hub.md#tokens)).
+
 `vk-agent artifact` works where `VK_ARTIFACTS` is set and fails elsewhere with
 `no artifact space on this node`. The node puts the embedded agent last on `PATH`: an image
 shipping a `vk-agent` of its own shadows it, and a job there runs `/run/vk/bin/vk-agent`.
