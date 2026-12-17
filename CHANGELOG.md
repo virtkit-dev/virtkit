@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.138.0] - 2026-12-17
+
 ### Added
 
 - **Route publications by ref, job name and pipeline source.** In a `[[subject]]`,
@@ -7064,7 +7066,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.137.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.138.0...HEAD
+[0.138.0]: https://github.com/virtkit-dev/virtkit/compare/v0.137.0...v0.138.0
 [0.137.0]: https://github.com/virtkit-dev/virtkit/compare/v0.136.2...v0.137.0
 [0.136.2]: https://github.com/virtkit-dev/virtkit/compare/v0.136.1...v0.136.2
 [0.136.1]: https://github.com/virtkit-dev/virtkit/compare/v0.136.0...v0.136.1

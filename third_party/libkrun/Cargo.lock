@@ -1986,7 +1986,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vk-tpm"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "aes",
  "cfb-mode",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "vk-uefi-vars"
-version = "0.137.0"
+version = "0.138.0"
 dependencies = [
  "crypto-bigint",
  "rsa",
