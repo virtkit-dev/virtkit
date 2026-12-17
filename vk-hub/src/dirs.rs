@@ -2,7 +2,8 @@
 //! config's `[[subject]]` tables.
 //!
 //! A subject matches an enrollment ID and a project ID or path glob. Ref and job name globs
-//! require `protected = true`. `{product}` expands once per configured product. `{branch}`
+//! match independently of `protected`, which filters by the status the relay reports. GitLab
+//! controls who can push to a branch. `{product}` expands once per configured product. `{branch}`
 //! preserves the branch name and `{ref_}` replaces `/` with `_`. Both require a relay-confirmed
 //! branch, and a template holds at most one of them: the entry it resolves to is the one the
 //! job's ref owns ([`DirGrant::owned`]). A placeholder stands for a whole root or entry name,
@@ -226,13 +227,6 @@ impl DirSubject {
         }
         for glob in &self.jobs {
             check_job_glob(glob)?;
-        }
-        if (!self.refs.is_empty() || !self.jobs.is_empty()) && self.protected != Some(true) {
-            return Err(
-                "a subject selecting refs or jobs by name must also say protected = true: \
-                 anyone who can push can name a branch or a job anything"
-                    .to_string(),
-            );
         }
         if let Some(p) = self.products.iter().find(|p| !valid_root_name(p)) {
             return Err(format!(
@@ -663,7 +657,42 @@ mod tests {
     }
 
     #[test]
-    fn named_refs_and_jobs_select_only_protected_jobs() {
+    fn named_refs_and_jobs_select_by_name_alone_unless_protected_is_set() {
+        let s = subjects(&format!(
+            r#"
+            [[subject]]
+            gitlab = "{GL}"
+            project = 42
+            ref_type = "branch"
+            refs = ["master", "wab-*"]
+            jobs = ["build iso"]
+            grant = [{{ dir = "alpha:ci-iso/{{branch}}/" }}]
+            "#
+        ));
+        assert_eq!(
+            dirs(&s, &job("wab-1", false, "build iso")),
+            ["alpha:ci-iso/wab-1/"]
+        );
+        assert_eq!(
+            dirs(&s, &job("master", true, "build iso")),
+            ["alpha:ci-iso/master/"]
+        );
+        for other in [
+            job("feature", false, "build iso"),
+            job("wab-1", false, "test"),
+        ] {
+            assert!(dirs(&s, &other).is_empty(), "{other:?}");
+        }
+        // A tag of the same name is not a branch.
+        let tag = DirJob {
+            ref_type: Some(RefType::Tag),
+            ..job("master", true, "build iso")
+        };
+        assert!(dirs(&s, &tag).is_empty());
+    }
+
+    #[test]
+    fn protected_restricts_a_subject_to_protected_refs() {
         let s = config();
         let protected = dirs(&s, &job("release-2", true, "deliver"));
         assert!(protected.contains(&"alpha:delivery/release-2/".to_string()));
@@ -915,12 +944,29 @@ mod tests {
                 .and_then(|f| f.subject[0].check())
         };
         assert!(check(base("", r#"{ dir = "alpha:x/" }"#)).is_ok());
-        for (extra, grant) in [
-            ("refs = [\"main\"]", r#"{ dir = "alpha:x/" }"#),
-            (
+        // Refs and jobs select by name, protected or not.
+        assert!(
+            check(base(
+                "refs = [\"main\"]",
+                r#"{ dir = "alpha:ci-iso/main/" }"#
+            ))
+            .is_ok()
+        );
+        assert!(
+            check(base(
+                "ref_type = \"branch\"\nrefs = [\"wab-*\"]",
+                r#"{ dir = "alpha:{branch}/" }"#
+            ))
+            .is_ok()
+        );
+        assert!(
+            check(base(
                 "jobs = [\"j\"]\nprotected = false",
-                r#"{ dir = "alpha:x/" }"#,
-            ),
+                r#"{ dir = "alpha:x/" }"#
+            ))
+            .is_ok()
+        );
+        for (extra, grant) in [
             ("", r#"{ dir = "{product}:x/" }"#),
             ("", r#"{ dir = "alpha:{branch}/" }"#),
             ("ref_type = \"tag\"", r#"{ dir = "alpha:{ref_}/" }"#),

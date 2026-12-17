@@ -74,8 +74,8 @@
 //!
 //! # Placed jobs get no publication grants by default (`crate::dirs`). Grant directories
 //! # in job tokens by enrollment ID (`vk-hub gitlabs list`) and project path glob or ID.
-//! # Optional filters are ref_type, protected, refs and jobs. Globs in refs or jobs
-//! # require protected = true.
+//! # Filter by ref_type, protected, or name globs in refs and jobs. GitLab controls
+//! # who can push to a branch.
 //! [[subject]]
 //! gitlab = "<enrollment ID>"
 //! project = "group/project"

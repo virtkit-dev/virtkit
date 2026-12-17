@@ -366,7 +366,7 @@ mod tests {
         let subject = parse(&ids).unwrap();
         assert_eq!(subject.project, crate::dirs::ProjectSel::Id(4242));
         assert_eq!(parse(&to_toml(&subject).unwrap()).unwrap(), subject);
-        // The same protection requirement applies in `hub.toml`.
+        // As in `hub.toml`, a subject-level handoff requires protected target branches.
         let unprotected = keys.replace("protected = true", "protected = false");
         assert!(parse(&unprotected).is_err());
     }

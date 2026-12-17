@@ -3053,10 +3053,10 @@ mod tests {
         let stale = call(serde_json::json!({"op": "put-dir-subject", "name": "wab",
             "subject": subject, "expect": 0}));
         assert!(format!("{:#}", stale.unwrap_err()).contains("changed since"));
-        let bad = serde_json::json!({"gitlab": gl, "project": 1, "refs": ["main"],
-            "grant": [{"dir": "bastion:x/"}]});
+        let bad = serde_json::json!({"gitlab": gl, "project": 1,
+            "grant": [{"dir": "bastion:../x"}]});
         let bad = call(serde_json::json!({"op": "put-dir-subject", "name": "x", "subject": bad}));
-        assert!(format!("{:#}", bad.unwrap_err()).contains("protected = true"));
+        assert!(format!("{:#}", bad.unwrap_err()).contains("bastion:../x"));
         let explained: crate::dir_subjects::Explained = serde_json::from_value(
             call(serde_json::json!({"op": "explain-dir-subjects", "probe": {
                 "gitlab": "gl", "project_path": "wab/wab", "ref_type": "branch",

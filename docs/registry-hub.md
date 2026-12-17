@@ -689,7 +689,9 @@ though within them it can claim protection.
 - **Directory grants.** The hub config's `[[subject]]` tables grant directories of
   publication roots (`vk-hub/src/dirs.rs`). A subject matches an enrollment ID and a project
   ID or path glob, and optionally `ref_type`, `protected`, `refs` and `jobs` (job names may
-  hold spaces). Ref and job name globs require `protected = true`. `{product}` expands once
+  hold spaces). Ref and job name globs match independently of `protected`. GitLab controls
+  who can push to a branch. Set `protected` to filter by the protection status the relay
+  reports. `{product}` expands once
   per configured product. `{branch}` preserves the branch name and `{ref_}` replaces `/` with
   `_`. Both require a relay-confirmed branch, at most one per template, and the grant records
   the entry it resolved to (`owned`). A grant with `via = "delegation"` covers reads and

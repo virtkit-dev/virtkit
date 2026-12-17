@@ -4,6 +4,15 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Filter directory subjects by ref or job name on unprotected refs.**
+  With `ref_type = "branch"`, an exact name matches one branch and
+  `ci-iso/{branch}/` preserves its name in the path. GitLab controls who can
+  push to the branch. Set `protected = true` to require a protected ref.
+  Handoffs still require named, protected target branches.
+  See [docs/registry-hub.md](docs/registry-hub.md#tokens).
+
 ## [0.137.0] - 2026-12-17
 
 ### Added
