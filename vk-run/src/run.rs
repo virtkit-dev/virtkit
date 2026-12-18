@@ -3789,6 +3789,7 @@ async fn build_and_boot(
         bios_cdroms: Vec::new(),
         bios_cdroms_kept: false,
         bios_nt5: false,
+        display: None,
     };
     // Control server on the primary's per-port control socket — only the
     // primary's guest can reach it, so the control plane is scoped to this run —
@@ -5024,6 +5025,9 @@ pub fn check_services(
     for (unit, _) in units.iter().zip(&on).filter(|(_, on)| **on) {
         crate::bundle::service::check(unit, state)?;
     }
+    crate::bundle::service::check_listens(
+        units.iter().zip(&on).filter(|(_, on)| **on).map(|(u, _)| u),
+    )?;
     crate::compose::check_named_volumes(units, &on)
 }
 
@@ -5990,6 +5994,7 @@ pub fn is_host_state_entry(name: &OsStr) -> bool {
         GUEST_AGENT_SOCKET,
         CONSOLE_SOCKET,
         CONTROL_SOCKET,
+        vk_vmm::display::VNC_SOCKET,
     ];
     const PREFIXES: &[&str] = &[
         "svc-",
@@ -7562,6 +7567,7 @@ pub async fn boot_session(
         bios_cdroms: Vec::new(),
         bios_cdroms_kept: false,
         bios_nt5: false,
+        display: None,
     };
     let vmm = crate::vmm::selected();
     let addr = crate::vmm::exec_addr(&vsock, VSOCK_PORT);
@@ -11002,6 +11008,7 @@ mod tests {
             bios_cdroms: Vec::new(),
             bios_cdroms_kept: false,
             bios_nt5: false,
+            display: None,
         }
     }
 

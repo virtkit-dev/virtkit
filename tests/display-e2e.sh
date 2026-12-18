@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Boot a Debian generic cloud image with a UEFI display. At each start, vk sets the firmware's
+# resolution from vm.json. Through vnc.sock, capture the boot screen (firmware or GRUB) and
+# check the size of the Linux console at two resolutions, one per boot. Cloud-init logs root in
+# on tty1. Type a command over VNC and check its output on the serial console (console.log).
+#
+# Run:  VK=./dist/vk DISPLAY_IMAGE=debian-13-generic-amd64.qcow2 tests/display-e2e.sh
+#       (OUT=dir keeps the screenshots; KEEP_WORK=1 keeps the work directory)
+# Needs: KVM, python3, mkfs.vfat and mcopy. Set DISPLAY_IMAGE to the path of a Debian generic
+#        amd64 qcow2 image from cloud.debian.org. The genericcloud image lacks the display driver.
+set -euo pipefail
+
+VK="$(realpath "${VK:-./dist/vk}")"
+[ -x "$VK" ] || { echo "no usable vk (build one: ./build.sh --fast)"; exit 2; }
+[ -r /dev/kvm ] || { echo "SKIP: no /dev/kvm"; exit 0; }
+IMAGE="$(realpath "${DISPLAY_IMAGE:?must be the path of a Debian generic amd64 qcow2 image}")"
+here="$(cd "$(dirname "$0")" && pwd)"
+client="$here/display/vncclient.py"
+vm=""
+work="$(mktemp -d "${TMPDIR:-/tmp}/vk-display-e2e.XXXXXX")"
+cleanup() {
+  if [ -n "$vm" ] && kill -0 "$vm" 2>/dev/null; then
+    kill -TERM "$vm"
+    wait "$vm" || true
+  fi
+  if [ -n "${KEEP_WORK:-}" ]; then echo "work directory kept: $work"; else rm -rf "$work"; fi
+}
+trap cleanup EXIT
+keep_shots="${OUT:-${KEEP_WORK:-}}"
+OUT="${OUT:-$work/shots}"
+mkdir -p "$OUT"
+fail() {
+  echo "FAIL: $*" >&2
+  [ -f "$work/run/console.log" ] && tail -30 "$work/run/console.log" >&2
+  exit 1
+}
+
+bundle="$work/bundle"
+mkdir -p "$bundle"
+cp --reflink=auto "$IMAGE" "$bundle/disk.qcow2"
+# Configure automatic root login on tty1 with a NoCloud seed.
+cat > "$work/user-data" <<'YAML'
+#cloud-config
+bootcmd:
+  - mkdir -p /etc/systemd/system/getty@tty1.service.d
+  - printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear %%I $TERM\n' > /etc/systemd/system/getty@tty1.service.d/autologin.conf
+  - systemctl daemon-reload
+YAML
+printf 'instance-id: display-e2e\nlocal-hostname: display-e2e\n' > "$work/meta-data"
+truncate -s 4M "$bundle/seed.img"
+mkfs.vfat -n CIDATA "$bundle/seed.img" >/dev/null
+mcopy -i "$bundle/seed.img" "$work/user-data" "$work/meta-data" ::
+
+boot() { # RESOLUTION
+  printf '{"firmware": "uefi", "cpus": 2, "mem": "2G", "disks": ["disk.qcow2", "seed.img"], "display": {"resolution": "%s"}}\n' "$1" \
+    > "$bundle/vm.json"
+  # Skip console output from earlier boots.
+  from=$(($(stat -c %s "$work/run/console.log" 2>/dev/null || echo 0) + 1))
+  # Without a network, the guest waits two minutes for one at each boot.
+  "$VK" run "$bundle" --net --state-dir "$work/run" > "$work/run.log" 2>&1 &
+  vm=$!
+  for _ in $(seq 1 60); do
+    [ -S "$work/run/vnc.sock" ] && return
+    kill -0 "$vm" 2>/dev/null || { cat "$work/run.log"; fail "the VM exited"; }
+    sleep 1
+  done
+  fail "no vnc.sock"
+}
+
+stop() {
+  local code=0
+  kill -TERM "$vm"
+  wait "$vm" || code=$?
+  vm=""
+  # Accept status 143 because this test sent SIGTERM to vk.
+  [ "$code" = 0 ] || [ "$code" = 143 ] || { cat "$work/run.log" >&2; fail "vk run exited with $code"; }
+}
+
+# Avoid grep -q here. If grep exits at the first match, tail can receive SIGPIPE
+# and pipefail can mark the pipeline as failed.
+wait_for() { # PATTERN SECONDS
+  for _ in $(seq 1 "$2"); do
+    tail -c +"$from" "$work/run/console.log" 2>/dev/null | grep "$1" > /dev/null && return
+    kill -0 "$vm" 2>/dev/null || fail "the VM exited waiting for $1"
+    sleep 1
+  done
+  fail "no '$1' on the console in $2 s"
+}
+
+# Repeat COMMAND on tty1 until PATTERN appears on the serial console. The serial login prompt
+# can appear before the shell on tty1 is ready.
+type_until() { # COMMAND PATTERN
+  for _ in $(seq 1 20); do
+    python3 "$client" "$work/run/vnc.sock" type "$1"
+    for _ in 1 2 3; do
+      sleep 1
+      tail -c +"$from" "$work/run/console.log" | grep "$2" > /dev/null && return
+    done
+  done
+  fail "typing gave no '$2' on the console"
+}
+
+shot() { # WIDTHxHEIGHT NAME
+  python3 "$client" "$work/run/vnc.sock" shot "$1" "$OUT/$2.png" || fail "screenshot $2"
+}
+
+echo "== 1280x800: firmware, then Linux =="
+mkdir -p "$work/run"
+boot 1280x800
+shot 1280x800 boot
+wait_for "login:" 600
+type_until "echo vnc-\$((6 * 7))-typed > /dev/ttyS0" vnc-42-typed
+shot 1280x800 linux-1280x800
+echo "ok: the console is 1280x800, and typing reaches the guest"
+stop
+
+echo "== 1920x1080, set at the next start =="
+boot 1920x1080
+wait_for "login:" 600
+type_until "echo vnc-\$((7 * 7))-typed > /dev/ttyS0" vnc-49-typed
+shot 1920x1080 linux-1920x1080
+stop
+[ -z "$keep_shots" ] || echo "screenshots: $OUT"
+echo "PASS: display-e2e"

@@ -77,6 +77,21 @@ its rationale and test. For Windows they add:
   VMM, which steps over `int1`: the guest ran it again forever, and Windows' PatchGuard runs
   one now and then;
 - pause and resume, and snapshot and restore of memory, CPU and device state.
+- with `"display"` enabled, QEMU's bochs-display (PCI 1234:1111, no legacy VGA). The EDID
+  advertises the configured resolution. KVM maps the framebuffer BAR to a memory slot with
+  dirty logging so the guest can draw without VMM exits. The USB keyboard and tablet share
+  the xHCI controller with passthrough devices. Before the OS starts, QemuVideoDxe drives
+  the display and XhciDxe, UsbBusDxe and UsbKbDxe handle the USB keyboard.
+
+The VMM runs `vk-vnc` and captures the screen only while clients are connected, at about
+30 frames per second. It reads lines that overlap dirty pages, or the whole screen when
+the mode changes or the dirty log is unavailable.
+
+The server supports RFB 3.8 with Raw, ZRLE and Tight (zlib and JPEG), DesktopSize,
+ExtendedDesktopSize, Fence and ContinuousUpdates. QEMU extended key events send scancodes
+so the guest's keyboard layout applies. Clients can follow guest mode changes. Resizing
+the Windows desktop to match a client window would require virtio-gpu and the viogpudo
+driver. vk sets the firmware resolution at boot.
 
 ## Driver (`vk-driver`)
 

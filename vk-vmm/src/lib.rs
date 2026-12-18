@@ -8,6 +8,7 @@
 //! host USB devices a guest takes over (`usb`).
 
 pub mod bootdisk;
+pub mod display;
 pub mod fdpressure;
 pub mod fullvm;
 pub mod guestexec;

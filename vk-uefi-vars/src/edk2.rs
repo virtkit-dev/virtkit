@@ -26,6 +26,8 @@ pub enum StoreError {
     NotAStore(&'static str),
     /// The variables no longer fit the image.
     Full,
+    /// The variable is authenticated: only a signed write may change or delete it.
+    Authenticated,
 }
 
 impl std::fmt::Display for StoreError {
@@ -33,6 +35,9 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::NotAStore(why) => write!(f, "not an edk2 variable store: {why}"),
             StoreError::Full => write!(f, "the variables no longer fit the store"),
+            StoreError::Authenticated => {
+                write!(f, "the variable is authenticated and needs a signed write")
+            }
         }
     }
 }
@@ -183,6 +188,58 @@ impl Image {
             at = align_up(record_end, 4).ok_or(StoreError::Full)?;
         }
         Ok(())
+    }
+}
+
+impl Image {
+    /// Before boot, set a non-volatile variable under `guid` with boot and runtime access.
+    /// Pass `None` to delete it. Return false if nothing changed. Fail with
+    /// [`StoreError::Authenticated`] for a Secure Boot variable or an existing authenticated
+    /// variable.
+    pub fn set_plain_variable(
+        &mut self,
+        guid: &guid::Guid,
+        name: &str,
+        data: Option<&[u8]>,
+    ) -> Result<bool, StoreError> {
+        let attributes = crate::store::NON_VOLATILE
+            | crate::store::BOOTSERVICE_ACCESS
+            | crate::store::RUNTIME_ACCESS;
+        let name: Vec<u16> = name.encode_utf16().collect();
+        let mut store = self.variables()?;
+        let index = store.position(guid, &name);
+        let existing = index.and_then(|i| store.get(i));
+        let signed = crate::store::TIME_BASED_AUTHENTICATED_WRITE_ACCESS;
+        if crate::auth::kind(guid, &name).is_some()
+            || existing.is_some_and(|v| v.attributes & signed != 0)
+        {
+            return Err(StoreError::Authenticated);
+        }
+        match data {
+            None => {
+                let Some(index) = index else {
+                    return Ok(false);
+                };
+                store.remove(index);
+            }
+            Some(data) => {
+                if existing.is_some_and(|v| v.attributes == attributes && v.data == data) {
+                    return Ok(false);
+                }
+                store.put(
+                    index,
+                    Variable {
+                        guid: *guid,
+                        name,
+                        attributes,
+                        data: data.to_vec(),
+                        timestamp: EfiTime::default(),
+                    },
+                );
+            }
+        }
+        self.write(&store)?;
+        Ok(true)
     }
 }
 

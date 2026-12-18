@@ -191,7 +191,8 @@ suite_of() { # <script name>
 # Match the run loop's skip rules for auto-discovered scripts.
 skipped() { # <script name>
   { [[ $1 == windows-* ]] && [ -z "${ISO_DIR:-}" ]; } ||
-    { [[ $1 == gitlab-* ]] && [ "${E2E_GITLAB:-}" != 1 ]; }
+    { [[ $1 == gitlab-* ]] && [ "${E2E_GITLAB:-}" != 1 ]; } ||
+    { [[ $1 == display-* ]] && [ -z "${DISPLAY_IMAGE:-}" ]; }
 }
 named=$#
 if [ "$named" -gt 0 ]; then
@@ -257,6 +258,15 @@ for script in "${scripts[@]}"; do
   if [ "$#" -eq 0 ] && [[ $name == gitlab-* ]] && [ "${E2E_GITLAB:-}" != 1 ]; then
     names+=("$name")
     results+=("not run (needs E2E_GITLAB=1)")
+    not_run=$((not_run + 1))
+    continue
+  fi
+  # Skip auto-discovered display tests when DISPLAY_IMAGE is unset or empty.
+  # Naming a display test bypasses this check. The test still needs DISPLAY_IMAGE
+  # to point to a Debian generic amd64 qcow2 image. The suite does not download the image.
+  if [ "$#" -eq 0 ] && [[ $name == display-* ]] && [ -z "${DISPLAY_IMAGE:-}" ]; then
+    names+=("$name")
+    results+=("not run (set DISPLAY_IMAGE to a Debian generic amd64 qcow2 image)")
     not_run=$((not_run + 1))
     continue
   fi

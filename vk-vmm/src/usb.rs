@@ -166,6 +166,43 @@ pub fn resolve(selector: &str) -> Result<String> {
     Ok(name)
 }
 
+/// Number of ports in each of the guest's two xHCI port groups, USB 1.1/2.0 and USB 3.
+const PORTS: usize = 4;
+
+/// Check that the host devices listed by sysfs name in `names` fit the guest's USB ports.
+/// The display's keyboard and tablet use two USB 1.1/2.0 ports when `display` is true.
+pub fn check_ports(names: &[String], display: bool) -> Result<()> {
+    check_ports_in(Path::new(SYSFS), names, display)
+}
+
+fn check_ports_in(sysfs: &Path, names: &[String], display: bool) -> Result<()> {
+    // Mbit/s. A device without a readable speed fails later, when the VMM opens it.
+    let speed = |name: &&String| {
+        attribute(&sysfs.join(name), "speed").and_then(|text| text.parse::<f64>().ok())
+    };
+    let usb3 = names
+        .iter()
+        .filter(|name| speed(name).is_some_and(|mbits| mbits >= 5000.0))
+        .count();
+    let usb2 = names.len() - usb3;
+    if usb3 > PORTS {
+        bail!("{usb3} USB 3 devices are passed to the guest, which has {PORTS} USB 3 ports");
+    }
+    let free = if display { PORTS - 2 } else { PORTS };
+    if usb2 > free {
+        let taken = if display {
+            ". The display's keyboard and tablet use the other two"
+        } else {
+            ""
+        };
+        bail!(
+            "{usb2} USB 1.1/2.0 devices are passed to the guest, which has {free} USB 1.1/2.0 \
+             ports for host devices{taken}"
+        );
+    }
+    Ok(())
+}
+
 /// The usbfs node (`/dev/bus/usb/BBB/DDD`) of the device with sysfs name `name`, where it
 /// is now: the address changes when the device is plugged in again.
 pub fn node(name: &str) -> Result<PathBuf> {
@@ -228,6 +265,33 @@ mod tests {
             ],
         );
         dir
+    }
+
+    #[test]
+    fn host_devices_must_fit_the_guests_ports() {
+        let dir = vk_testtmp::Scratch::dir("usb-ports");
+        let plug = |bus: u32, speed: &str, count: usize| -> Vec<String> {
+            (1..=count)
+                .map(|port| {
+                    let name = format!("{bus}-{port}");
+                    std::fs::create_dir_all(dir.join(&name)).unwrap();
+                    std::fs::write(dir.join(&name).join("speed"), format!("{speed}\n")).unwrap();
+                    name
+                })
+                .collect()
+        };
+        let (usb2, usb3) = (plug(1, "480", 5), plug(2, "10000", 5));
+        let check = |usb2: &[String], usb3: &[String], display| {
+            check_ports_in(&dir, &[usb2, usb3].concat(), display).map_err(|e| e.to_string())
+        };
+        check(&usb2[..4], &usb3[..4], false).unwrap();
+        check(&usb2[..2], &usb3[..4], true).unwrap();
+        let err = check(&usb2, &[], false).unwrap_err();
+        assert!(err.contains("has 4 USB 1.1/2.0 ports"), "{err}");
+        let err = check(&usb2[..3], &[], true).unwrap_err();
+        assert!(err.contains("keyboard and tablet"), "{err}");
+        let err = check(&[], &usb3, true).unwrap_err();
+        assert!(err.contains("5 USB 3 devices"), "{err}");
     }
 
     #[test]

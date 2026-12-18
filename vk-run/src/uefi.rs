@@ -16,8 +16,9 @@
 //! stop presses the ACPI power button.
 
 use std::fs::File;
+use std::io::Read;
 use std::net::Ipv4Addr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -148,6 +149,11 @@ pub struct Manifest {
     /// the bundle is its one copy, which a run holds locked and a guest's discards shrink.
     #[serde(default)]
     pub persistent: bool,
+    /// Enable VNC on the run directory's `vnc.sock` with a USB keyboard and tablet (UEFI only).
+    /// Use `true` for [`DEFAULT_RESOLUTION`] or specify `{"resolution": "1920x1080"}`.
+    /// Windows keeps the resolution [`set_display_resolution`] sets for each boot.
+    #[serde(default, deserialize_with = "display")]
+    pub display: Option<Display>,
     /// Set for a snapshot (`vk snapshot`): the bundle also holds the VM's state and memory,
     /// which a run starts from instead of booting.
     #[serde(default)]
@@ -164,6 +170,120 @@ pub enum Agent {
     /// vk's own agent, which the image starts from the disk vk attaches ([`crate::diskagent`]).
     #[serde(rename = "vk-agent")]
     VkAgent,
+}
+
+pub use vk_vmm::display::{DEFAULT_RESOLUTION, Display};
+
+/// `vm.json`'s `"display"`: a boolean, or an object with an optional `"resolution"`.
+fn display<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Display>, D::Error> {
+    use serde::de::Error;
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Bool(on) => Ok(on.then_some(DEFAULT_RESOLUTION)),
+        serde_json::Value::Object(settings) => {
+            if let Some(key) = settings.keys().find(|k| *k != "resolution") {
+                return Err(D::Error::custom(format!(
+                    "display: unknown field `{key}`, expected `resolution`"
+                )));
+            }
+            match settings.get("resolution") {
+                None => Ok(Some(DEFAULT_RESOLUTION)),
+                Some(serde_json::Value::String(resolution)) => resolution
+                    .parse()
+                    .map(Some)
+                    .map_err(|e| D::Error::custom(format!("display: {e:#}"))),
+                Some(_) => Err(D::Error::custom(
+                    "display: set `resolution` to a string such as \"1920x1080\"",
+                )),
+            }
+        }
+        _ => Err(D::Error::custom(
+            "display: expected true, false or {\"resolution\": \"WIDTHxHEIGHT\"}",
+        )),
+    }
+}
+
+/// OVMF's PlatformDxe reads `PlatformConfig` at boot to set the graphics console
+/// resolution. Windows keeps that resolution.
+const PLATFORM_CONFIG: &str = "PlatformConfig";
+const OVMF_PLATFORM_CONFIG: vk_uefi_vars::Guid = vk_uefi_vars::Guid::new(
+    0x7235_c51c,
+    0x0c80,
+    0x4cab,
+    [0x87, 0xac, 0x3b, 0x08, 0x4a, 0x63, 0x04, 0xb1],
+);
+
+/// Encode the width followed by the height as two little-endian 32-bit integers.
+fn platform_config(display: Display) -> [u8; 8] {
+    let mut data = [0u8; 8];
+    data[..4].copy_from_slice(&display.width.to_le_bytes());
+    data[4..].copy_from_slice(&display.height.to_le_bytes());
+    data
+}
+
+/// Update `PlatformConfig` in the variable store `vars` only when the stored resolution or
+/// attributes differ. The firmware reads this variable at boot.
+pub fn set_display_resolution(vars: &Path, display: Display) -> Result<()> {
+    let (dir, name) = parent_and_name(vars)?;
+    let dir = vk_fs::Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    let mut bytes = Vec::new();
+    dir.at(name)
+        .open()
+        .and_then(|file| file.take(UEFI_VARS_LEN + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("reading {}", vars.display()))?;
+    if bytes.len() as u64 != UEFI_VARS_LEN {
+        bail!(
+            "{} is not a UEFI variable store of {UEFI_VARS_LEN} bytes",
+            vars.display()
+        );
+    }
+    let mut image = vk_uefi_vars::edk2::Image::parse(bytes)
+        .with_context(|| format!("reading {}", vars.display()))?;
+    let changed = image
+        .set_plain_variable(
+            &OVMF_PLATFORM_CONFIG,
+            PLATFORM_CONFIG,
+            Some(&platform_config(display)),
+        )
+        .with_context(|| format!("setting the display resolution in {}", vars.display()))?;
+    if changed {
+        vk_fs::write_atomic_durable_in(dir.as_fd(), name, image.bytes(), 0o600)
+            .with_context(|| format!("writing {}", vars.display()))?;
+    }
+    Ok(())
+}
+
+fn parent_and_name(path: &Path) -> Result<(&Path, &std::ffi::OsStr)> {
+    path.parent()
+        .zip(path.file_name())
+        .with_context(|| format!("{} does not name a file", path.display()))
+}
+
+/// Configure the display requested in `manifest` and set the firmware's resolution. VNC is
+/// served on a socket in `work` and also on `listener`, if there is one. Set `spec.pass_fds`
+/// before calling this function. Keep `listener` open until the VMM has started.
+pub fn apply_display(
+    spec: &mut VmSpec,
+    work: &Path,
+    manifest: &Manifest,
+    listener: Option<&std::net::TcpListener>,
+) -> Result<()> {
+    let socket = work.join(vk_vmm::display::VNC_SOCKET);
+    let Some(display) = manifest.display else {
+        // A leftover socket would make a headless VM appear to have a display.
+        return vk_vmm::display::remove_stale_socket(&socket);
+    };
+    if let Some(vars) = &spec.uefi_vars {
+        set_display_resolution(vars, display)?;
+    }
+    let listen_fd = listener.map(AsRawFd::as_raw_fd);
+    spec.pass_fds.extend(listen_fd);
+    spec.display = Some(vk_vmm::display::DisplaySpec {
+        width: display.width,
+        height: display.height,
+        socket,
+        listen_fd,
+    });
+    Ok(())
 }
 
 /// What a snapshot bundle's run must match: the VM it was taken of.
@@ -300,10 +420,20 @@ impl Bundle {
             bail!("{}: `nt5` needs `\"firmware\": \"bios\"`", path.display());
         }
         if manifest.firmware == Firmware::Bios
-            && (manifest.secure_boot || manifest.tpm || manifest.uefi_vars.is_some())
+            && (manifest.secure_boot
+                || manifest.tpm
+                || manifest.uefi_vars.is_some()
+                || manifest.display.is_some())
         {
             bail!(
-                "{}: a BIOS machine has no UEFI variables, Secure Boot or TPM",
+                "{} selects BIOS firmware: remove `uefi_vars`, `secure_boot`, `tpm` and `display`, \
+                 or select UEFI firmware",
+                path.display()
+            );
+        }
+        if manifest.display.is_some() && manifest.snapshot.is_some() {
+            bail!(
+                "{}: a memory snapshot cannot restore a display: remove `display`",
                 path.display()
             );
         }
@@ -345,6 +475,26 @@ impl Bundle {
                 Ok(path)
             })
             .collect()
+    }
+
+    /// Override the display in `vm.json` with `x-virtkit.display`. `None` disables it.
+    pub fn set_display(&mut self, display: Option<Display>) -> Result<()> {
+        if display.is_some() {
+            if self.manifest.firmware == Firmware::Bios {
+                bail!(
+                    "{} uses BIOS firmware: remove `x-virtkit.display` or use a UEFI bundle",
+                    self.dir.display()
+                );
+            }
+            if self.manifest.snapshot.is_some() {
+                bail!(
+                    "{} contains a memory snapshot: remove `x-virtkit.display` or set it to false",
+                    self.dir.display()
+                );
+            }
+        }
+        self.manifest.display = display;
+        Ok(())
     }
 
     /// The name the VM goes by: the bundle directory's.
@@ -1121,6 +1271,7 @@ pub fn guest_spec(
         bios_cdroms: Vec::new(),
         bios_cdroms_kept: false,
         bios_nt5: false,
+        display: None,
     })
 }
 
@@ -1132,7 +1283,9 @@ pub fn usb_devices(manifest: &Manifest, more: &[String]) -> Result<Vec<String>> 
     if manifest.snapshot.is_some() && !selectors.is_empty() {
         bail!("a snapshot is restored without USB devices: drop --usb");
     }
-    crate::run::usb_devices(&selectors)
+    let names = crate::run::usb_devices(&selectors)?;
+    vk_vmm::usb::check_ports(&names, manifest.display.is_some())?;
+    Ok(names)
 }
 
 /// Keep the policy with the VM so a snapshot can resume its running trimmer.
@@ -1720,11 +1873,28 @@ pub async fn run(
     let console = work.join(crate::run::CONSOLE_LOG);
     let vsock = work.join("vsock.sock");
 
+    let restore_from = restore.then_some(bundle.dir.as_path());
+    let mut spec = guest_spec(
+        firmware.as_ref(),
+        work,
+        &name,
+        disks,
+        cpus,
+        &mem,
+        restore_from,
+    )?;
+    spec.net = tap_net(args.tap.as_ref());
+    spec.numa = args.numa.clone();
+    machine_spec(&mut spec, work, &bundle.manifest, trim.as_deref());
+    spec.usb = usb;
+    spec.chunk_dirs = entries.chunk_dirs.clone();
+    spec.pass_fds = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
+    apply_display(&mut spec, work, &bundle.manifest, None)?;
+
     // The run answers the terminal's Ctrl-C with the power button ([`hold`]), so its VMM and
     // switch must not take the same SIGINT and die first.
     crate::spawn::isolate_helpers();
     let mut switch = None;
-    let mut nics = Vec::new();
     if args.net {
         // Beside a tap, the switch is no route: Windows DHCPs its port.
         let unrouted: Vec<Ipv4Addr> = guest_ip
@@ -1754,26 +1924,8 @@ pub async fn run(
         )
         .await?;
         switch = Some(child);
-        nics = attach.nics;
+        spec.nics = attach.nics;
     }
-
-    let restore_from = restore.then_some(bundle.dir.as_path());
-    let mut spec = guest_spec(
-        firmware.as_ref(),
-        work,
-        &name,
-        disks,
-        cpus,
-        &mem,
-        restore_from,
-    )?;
-    spec.nics = nics;
-    spec.net = tap_net(args.tap.as_ref());
-    spec.numa = args.numa.clone();
-    machine_spec(&mut spec, work, &bundle.manifest, trim.as_deref());
-    spec.usb = usb;
-    spec.chunk_dirs = entries.chunk_dirs.clone();
-    spec.pass_fds = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
     if vk_agent {
         spec.vsock_ports.push(crate::diskagent::vsock_port(work));
     }
@@ -3002,21 +3154,133 @@ mod tests {
             ),
             (
                 r#"{"firmware": "bios", "disks": ["d"], "tpm": true}"#,
-                "a BIOS machine has no",
+                "selects BIOS firmware",
             ),
             (
                 r#"{"firmware": "bios", "disks": ["d"], "uefi_vars": "v"}"#,
-                "a BIOS machine has no",
+                "selects BIOS firmware",
             ),
             (
                 r#"{"firmware": "uefi", "disks": ["d"], "nt5": true}"#,
                 "`nt5` needs",
+            ),
+            (
+                r#"{"firmware": "bios", "disks": ["d"], "display": true}"#,
+                "selects BIOS firmware",
+            ),
+            // Reject the snapshot before restore removes the previous run's disk overlays,
+            // UEFI variable store and TPM state.
+            (
+                r#"{"firmware": "uefi", "disks": ["d"], "display": true,
+                    "snapshot": {"addr": null}}"#,
+                "cannot restore a display",
             ),
         ] {
             std::fs::write(tmp.path().join(MANIFEST), body).unwrap();
             let err = Bundle::detect(tmp.path().to_str().unwrap()).unwrap_err();
             assert!(format!("{err:#}").contains(why), "{body}: {err:#}");
         }
+    }
+
+    #[test]
+    fn a_service_display_replaces_the_bundles() {
+        let tmp = Scratch::new("set-display");
+        std::fs::write(
+            tmp.path().join(MANIFEST),
+            r#"{"firmware": "uefi", "disks": ["d"], "display": {"resolution": "1920x1080"}}"#,
+        )
+        .unwrap();
+        let mut bundle = Bundle::open(tmp.path()).unwrap();
+        bundle.set_display(Some(DEFAULT_RESOLUTION)).unwrap();
+        assert_eq!(bundle.manifest.display, Some(DEFAULT_RESOLUTION));
+        bundle.set_display(None).unwrap();
+        assert_eq!(bundle.manifest.display, None);
+    }
+
+    #[test]
+    fn a_display_is_a_boolean_or_a_resolution_that_fits() {
+        let display = |json: &str| {
+            manifest(&format!(
+                r#"{{"firmware": "uefi", "disks": ["d"], "display": {json}}}"#
+            ))
+            .map(|m| m.display)
+        };
+        assert_eq!(display("false").unwrap(), None);
+        assert_eq!(display("true").unwrap(), Some(DEFAULT_RESOLUTION));
+        assert_eq!(display("{}").unwrap(), Some(DEFAULT_RESOLUTION));
+        assert_eq!(
+            display(r#"{"resolution": "2560x1440"}"#).unwrap(),
+            Some(Display {
+                width: 2560,
+                height: 1440,
+                listen: None,
+            })
+        );
+        assert!(
+            manifest(r#"{"firmware": "uefi", "disks": ["d"]}"#)
+                .unwrap()
+                .display
+                .is_none()
+        );
+        for (json, why) in [
+            (r#"{"resolution": "1920"}"#, "WIDTHxHEIGHT"),
+            (r#"{"resolution": "axb"}"#, "integer pixel dimensions"),
+            (r#"{"resolution": "320x200"}"#, "a width from 640"),
+            (r#"{"resolution": "4096x2160"}"#, "to 4095"),
+            (r#"{"resolution": 1080}"#, "to a string"),
+            (r#"{"size": "1920x1080"}"#, "unknown field `size`"),
+            ("\"1920x1080\"", "expected true, false"),
+        ] {
+            let err = display(json).unwrap_err().to_string();
+            assert!(err.contains(why), "{json}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_display_resolution_is_ovmf_platform_config_in_the_store() {
+        let tmp = Scratch::new("platform-config");
+        let vars = tmp.path().join(UEFI_VARS);
+        write_vars(&vars, &empty_vars()).unwrap();
+        let display = Display {
+            width: 1920,
+            height: 1080,
+            listen: None,
+        };
+        set_display_resolution(&vars, display).unwrap();
+        // PlatformDxe stores 1920 then 1080 in little-endian order with NV + BS + RT.
+        // Setting the same value again must leave the store unchanged.
+        let holds = |vars: &Path, data: &[u8]| {
+            let mut image = vk_uefi_vars::edk2::Image::parse(std::fs::read(vars).unwrap()).unwrap();
+            !image
+                .set_plain_variable(&OVMF_PLATFORM_CONFIG, PLATFORM_CONFIG, Some(data))
+                .unwrap()
+        };
+        assert!(holds(&vars, &[0x80, 0x07, 0, 0, 0x38, 0x04, 0, 0]));
+        // Unchanged: the file is neither replaced nor written again.
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&vars)
+            .and_then(|file| file.set_modified(old))
+            .unwrap();
+        set_display_resolution(&vars, display).unwrap();
+        assert_eq!(std::fs::metadata(&vars).unwrap().modified().unwrap(), old);
+        set_display_resolution(
+            &vars,
+            Display {
+                width: 1280,
+                height: 800,
+                listen: None,
+            },
+        )
+        .unwrap();
+        assert!(holds(&vars, &platform_config(DEFAULT_RESOLUTION)));
+        // Reject the symlink and leave the variable store unchanged.
+        let link = tmp.path().join("link.fd");
+        std::os::unix::fs::symlink(&vars, &link).unwrap();
+        set_display_resolution(&link, display).unwrap_err();
+        assert!(link.is_symlink());
+        assert!(holds(&vars, &platform_config(DEFAULT_RESOLUTION)));
     }
 
     #[test]

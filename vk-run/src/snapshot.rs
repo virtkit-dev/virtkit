@@ -62,6 +62,8 @@ pub fn snapshot_vm(
         }
         bail!("the VM's disks are not in {}", work.display());
     }
+    // Check before calling `save`. On failure, `save` tries to resume even a VM the user paused.
+    crate::vmmctl::can_snapshot(control)?;
     let vars = Some(work.join(crate::uefi::UEFI_VARS)).filter(|p| p.is_file());
     let _lock = lock(work)?;
     create_private_dir(out)?;
@@ -318,6 +320,11 @@ pub fn snapshot_run(run_dir: &Path, out: &Path) -> Result<String> {
             }
         );
     }
+    // Check every service before pausing or ending any of them. If a snapshot fails,
+    // vk tries to resume each unsaved service, even if the user had paused it.
+    for (name, control) in &services {
+        crate::vmmctl::can_snapshot(control).with_context(|| format!("service {name}"))?;
+    }
     create_private_dir(out)?;
     let mut ended = Vec::new();
     let Err(e) = snapshot_services(&services, out, &mut ended) else {
@@ -402,6 +409,8 @@ mod tests {
         fail: bool,
         /// the VM booted through the paravirtual BIOS
         bios: bool,
+        /// the VM has a display, so its memory cannot be saved
+        display: bool,
     }
 
     impl crate::vmmctl::Control for Fake {
@@ -412,6 +421,13 @@ mod tests {
 
         fn resume(&self) -> Result<()> {
             self.asked.lock().unwrap().push("resume");
+            Ok(())
+        }
+
+        fn can_snapshot(&self) -> Result<()> {
+            if self.display {
+                bail!("it has a display");
+            }
             Ok(())
         }
 
@@ -459,6 +475,15 @@ mod tests {
         }
 
         fn booted(name: &str, fail: bool, bios: bool) -> Run {
+            Run::with(name, |asked| Fake {
+                asked,
+                fail,
+                bios,
+                display: false,
+            })
+        }
+
+        fn with(name: &str, fake: impl FnOnce(Arc<Mutex<Vec<&'static str>>>) -> Fake) -> Run {
             let dir = std::env::temp_dir().join(format!("vk-snap-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let work = dir.join("run");
@@ -472,12 +497,7 @@ mod tests {
             std::fs::write(work.join(crate::uefi::BALLOON_SIZING), "").unwrap();
             let control = work.join(crate::vmm::CONTROL_SOCKET);
             let asked = Arc::new(Mutex::new(Vec::new()));
-            let fake = Fake {
-                asked: asked.clone(),
-                fail,
-                bios,
-            };
-            crate::vmmctl::serve(&control, fake).unwrap();
+            crate::vmmctl::serve(&control, fake(asked.clone())).unwrap();
             Run {
                 dir,
                 control,
@@ -701,6 +721,44 @@ mod tests {
             assert_eq!(out.join("win/disk1.qcow2").exists(), !fail);
             assert_eq!(out.exists(), !fail);
         }
+    }
+
+    /// One service that cannot be saved must not end the others. Services that the user paused
+    /// stay paused.
+    #[test]
+    fn a_service_with_a_display_is_refused_before_any_service_is_paused() {
+        let headless = Run::new("headless", false);
+        let shown = Run::with("shown", |asked| Fake {
+            asked,
+            fail: false,
+            bios: false,
+            display: true,
+        });
+        for (name, run) in [("a", &headless), ("b", &shown)] {
+            let service = headless.dir.join(format!("svc-{name}"));
+            std::fs::rename(run.dir.join("run"), &service).unwrap();
+            std::fs::write(service.join(crate::uefi::GUEST_AGENT_SOCKET), "").unwrap();
+        }
+        let out = headless.dir.join("out");
+        let err = format!("{:#}", snapshot_run(&headless.dir, &out).unwrap_err());
+        assert_eq!(err, "service b: it has a display");
+        assert!(!out.exists());
+        assert!(headless.asked().is_empty());
+        assert!(shown.asked().is_empty());
+    }
+
+    #[test]
+    fn a_vm_with_a_display_is_refused_without_being_resumed() {
+        let run = Run::with("shown-alone", |asked| Fake {
+            asked,
+            fail: false,
+            bios: false,
+            display: true,
+        });
+        let out = run.dir.join("out");
+        let err = format!("{:#}", run.snapshot(&out).unwrap_err());
+        assert_eq!(err, "it has a display");
+        assert!(run.asked().is_empty() && !out.exists() && run.has_disks());
     }
 
     #[test]

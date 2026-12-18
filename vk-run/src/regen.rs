@@ -63,7 +63,12 @@ const TOP_FILES: &[&str] = &[
 const MACHINE_FILES: &[&str] = &[UEFI_VARS, GENERATION_ID, SYSTEM_UUID];
 
 /// The sockets vk listens on at the top of a run's state dir; `vsock.sock*` too.
-const TOP_SOCKETS: &[&str] = &[GUEST_AGENT_SOCKET, CONSOLE_SOCKET, CONTROL_SOCKET];
+const TOP_SOCKETS: &[&str] = &[
+    GUEST_AGENT_SOCKET,
+    CONSOLE_SOCKET,
+    CONTROL_SOCKET,
+    vk_vmm::display::VNC_SOCKET,
+];
 
 /// Any of these persistent entries keeps the entire directory.
 const KEPT: &[&str] = &[

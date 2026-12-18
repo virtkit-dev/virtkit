@@ -48,6 +48,7 @@ vk-peer = { path = "../vk-peer" }
 vk-registry = { path = "../vk-registry" }
 vk-switch = { path = "../vk-switch" }
 vk-testchild = { path = "../vk-testchild", optional = true }
+vk-uefi-vars = { path = "../vk-uefi-vars" }
 vk-vmm = { path = "../vk-vmm" }
 
 [dev-dependencies]
@@ -69,5 +70,3 @@ vk-host = { path = "../vk-host", features = ["test-util"] }
 vk-image = { path = "../vk-image", features = ["test-util"] }
 vk-testchild = { path = "../vk-testchild" }
 vk-testtmp = { path = "../vk-testtmp" }
-# Reads back the variable store vk makes for a UEFI guest.
-vk-uefi-vars = { path = "../vk-uefi-vars" }

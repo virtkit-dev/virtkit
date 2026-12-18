@@ -5340,6 +5340,10 @@ PUBLISHED     -
             bail!("vcpu 1 exited")
         }
 
+        fn can_snapshot(&self) -> Result<()> {
+            unreachable!()
+        }
+
         fn snapshot(&self, _: &Path) -> Result<()> {
             unreachable!()
         }

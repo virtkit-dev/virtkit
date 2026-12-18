@@ -159,6 +159,54 @@ fn non_volatile_variables_persist_in_the_store_image() {
 }
 
 #[test]
+fn a_plain_variable_set_in_the_image_reads_back_through_the_service() {
+    let mut image = edk2::Image::parse(image()).unwrap();
+    let mut set = |data: Option<&[u8]>| {
+        image
+            .set_plain_variable(&VENDOR, "PlatformConfig", data)
+            .unwrap()
+    };
+    assert!(set(Some(&[1, 2])));
+    assert!(!set(Some(&[1, 2])));
+    assert!(set(Some(&[3, 4])));
+    assert!(set(None));
+    assert!(!set(None));
+    assert!(set(Some(&[5, 6])));
+    let svc = Service::new(image.bytes().to_vec()).unwrap();
+    assert_eq!(
+        get(&svc, &VENDOR, "PlatformConfig"),
+        Some((NV_BS_RT, vec![5, 6]))
+    );
+}
+
+#[test]
+fn a_plain_write_never_changes_an_authenticated_variable() {
+    let mut image = edk2::Image::parse(image()).unwrap();
+    let mut store = image.variables().unwrap();
+    store.put(
+        None,
+        store::Variable {
+            guid: VENDOR,
+            name: "Signed".encode_utf16().collect(),
+            attributes: NV_BS_RT | store::TIME_BASED_AUTHENTICATED_WRITE_ACCESS,
+            data: vec![1],
+            timestamp: EfiTime::default(),
+        },
+    );
+    image.write(&store).unwrap();
+    let before = image.bytes().to_vec();
+    for (guid, name) in [(&VENDOR, "Signed"), (&guid::GLOBAL_VARIABLE, "PK")] {
+        for data in [Some(&[2][..]), None] {
+            assert!(matches!(
+                image.set_plain_variable(guid, name, data),
+                Err(edk2::StoreError::Authenticated)
+            ));
+        }
+    }
+    assert!(image.bytes() == before);
+}
+
+#[test]
 fn the_mm_encoding_sets_and_gets() {
     let mut svc = Service::new(image()).unwrap();
     let n = codec::ucs2_bytes(&name("Mm"));

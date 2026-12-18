@@ -4636,6 +4636,7 @@ dependencies = [
  "vk-switch",
  "vk-testchild",
  "vk-testtmp",
+ "vk-vnc",
  "zstd",
 ]
 

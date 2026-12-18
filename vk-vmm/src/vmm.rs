@@ -982,9 +982,14 @@ pub struct VmSpec {
     #[serde(default)]
     pub tpm_state: Option<PathBuf>,
     /// Host USB devices the guest takes over (`vk run --usb`), by sysfs name
-    /// ([`crate::usb`]), on an xHCI controller attached only when there are any.
+    /// ([`crate::usb`]). One xHCI controller serves these devices and the keyboard and tablet
+    /// of [`Self::display`]. A VM without USB devices or a display has no controller.
     #[serde(default)]
     pub usb: Vec<String>,
+    /// QEMU's bochs-display with a USB keyboard and tablet for VNC clients
+    /// ([`crate::display`]). Only UEFI guests have firmware that drives the display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<crate::display::DisplaySpec>,
     /// A Unix socket whose bytes become the first serial port's input (`vk console`): the
     /// boot child relays it to COM1 as it does the guest agent ([`crate::relay::serve_socket`]).
     #[serde(default)]

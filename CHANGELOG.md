@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **UEFI bundles can have a display, shown over VNC.** Set `"display": true` in `vm.json` or
+  `x-virtkit.display: true` in compose, then connect a VNC client to `vnc.sock` in the run
+  directory. To choose a resolution and also accept TCP connections on `127.0.0.1:5901`, set
+  `x-virtkit.display` to `{ resolution: 1920x1080, listen: 5901 }`.
+
 ### Changed
 
 - **`x-virtkit.persistent` replaces `x-virtkit.machine`** in compose files. Set it to `true`

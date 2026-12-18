@@ -243,7 +243,8 @@ own driver; the host needs none, and its driver lets go of the device for the ru
 an ID as `lsusb` prints it (`10c4:ea60`), a port path (`1-2`, the device's name under
 `/sys/bus/usb/devices`, which stays the same when the device is plugged in again) or a bus
 and address (`1/4`). Repeat the flag for more devices, up to four USB 1.1/2.0 ones and four
-USB 3 ones.
+USB 3 ones. With a [display](#windows-guests), the keyboard and tablet leave two USB 1.1/2.0 ports
+and four USB 3 ports for host devices.
 
 ```sh
 vk run --usb 10c4:ea60 local/zigbee2mqtt
@@ -1316,7 +1317,8 @@ vk reuses the overlays in `svc-<name>/` or the persistent bundle's own disks, al
 VM's UEFI variables, TPM state and identity. vk skips provisioning and treats the service as
 up as soon as its VMM starts.
 
-A machine accepts `cpus`, `mem`, `reclaim`, `usb`, `depends_on`, `profiles` and these settings.
+A machine accepts `cpus`, `mem`, `reclaim`, `usb`, [`display`](#windows-guests), `depends_on`,
+`profiles` and these settings.
 
 - `tap` makes the switch port a second NIC with a lease but no route. In Windows, vk sets
   a static `ip:` and adds the other services' names to the hosts file. If qemu-ga cannot
@@ -1414,6 +1416,42 @@ When a bundle becomes persistent, vk merges any saved `--state-dir` overlay into
 at the next start, then removes the overlay. It writes a new qcow2 or, for a raw disk,
 uses a reflink where available and a copy otherwise. It syncs the merged disk before
 renaming it into place. Without `persistent`, vk uses overlays over the existing disks.
+
+**Display.** UEFI bundles start without a display by default. To enable one in compose,
+set `x-virtkit.display` on the service.
+
+```yaml
+services:
+  desktop:
+    image: ./windows                 # a bundle directory
+    x-virtkit:
+      persistent: true
+      display:                       # or just: display: true
+        resolution: 1920x1080
+        listen: 5901                 # VNC on 127.0.0.1:5901
+```
+
+vk serves VNC on `vnc.sock` in the service's run directory. The VM gets a USB keyboard, a
+tablet and a bochs-display framebuffer. The UEFI firmware, the Windows Basic Display Adapter
+and the Linux bochs-drm driver support this framebuffer.
+
+The default resolution is 1280x800. You can choose a size from 640x480 to 4095x4095.
+At each start, vk sets the firmware's `PlatformConfig` variable to the requested resolution.
+Windows keeps the resolution the firmware sets.
+
+With `listen`, vk also serves VNC over TCP while the VM runs. A port alone binds to
+127.0.0.1. To bind to another address, use `listen: 10.0.0.5:5901`. Without `listen`, vk
+opens no VNC port. **VNC has no password or encryption. Anyone who can reach the port
+can control the VM.**
+
+For `vk run ./bundle`, set `"display": true` or `"display": {"resolution": "1920x1080"}` in
+`vm.json`, the VM description beside the bundle's disks. Compose services inherit this setting.
+Use `x-virtkit.display` to override it or `x-virtkit.display: false` to disable the display.
+
+Only UEFI bundles support displays. To save a VM's memory with `vk snapshot`, start the VM
+without a display. For a standalone VM without a TPM or persistent disks, you can also use
+`vk snapshot --offline`, which saves the disks and the UEFI variables but not the memory. A guest
+reboot disconnects VNC clients. Reconnect after the reboot.
 
 **Firmware, Secure Boot and TPM.** Released `vk` embeds edk2's CloudHv firmware; a source
 build embeds `dist/CLOUDHV.fd` from `./build-firmware.sh` (`VIRTKIT_UEFI_FIRMWARE` selects

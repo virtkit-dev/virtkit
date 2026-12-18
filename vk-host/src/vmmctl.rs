@@ -4,6 +4,7 @@
 //! One request per line, one answer per line: `ok`, or `error: <why>`. Requests:
 //! - `pause`: freeze every vCPU; the guest's devices stay as they are.
 //! - `resume`: run the vCPUs a `pause` froze.
+//! - `can-snapshot`: say whether `snapshot` can save this VM, without pausing it.
 //! - `snapshot <dir>`: pause the VM and write its snapshot (CPU and device state, RAM) into
 //!   `<dir>`; the VM stays paused.
 //! - `quit`: end the VM as a guest power-off does; it may end before it answers.
@@ -28,6 +29,8 @@ const SLOW_TIMEOUT: Duration = Duration::from_secs(600);
 pub trait Control: Send + 'static {
     fn pause(&self) -> Result<()>;
     fn resume(&self) -> Result<()>;
+    /// Fail if [`Control::snapshot`] cannot save this VM.
+    fn can_snapshot(&self) -> Result<()>;
     fn snapshot(&self, dir: &Path) -> Result<()>;
     fn quit(&self) -> Result<()>;
 }
@@ -59,6 +62,7 @@ fn answer(conn: std::os::unix::net::UnixStream, ctl: &impl Control) -> std::io::
             None if line == "pause" => ctl.pause(),
             None if line == "resume" => ctl.resume(),
             None if line == "quit" => ctl.quit(),
+            None if line == "can-snapshot" => ctl.can_snapshot(),
             Some(("snapshot", dir)) => ctl.snapshot(&PathBuf::from(dir)),
             _ => Err(anyhow::anyhow!("unknown request {line:?}")),
         };
@@ -68,6 +72,16 @@ fn answer(conn: std::os::unix::net::UnixStream, ctl: &impl Control) -> std::io::
         }
     }
     Ok(())
+}
+
+/// Check whether [`snapshot`] can save the VM at `path`. The check leaves the VM
+/// running or paused as before. Older VMMs reject `can-snapshot` as an unknown
+/// request. In that case, let [`snapshot`] decide whether it can save the VM.
+pub fn can_snapshot(path: &Path) -> Result<()> {
+    match request(path, "can-snapshot") {
+        Err(e) if e.to_string().starts_with("unknown request") => Ok(()),
+        answer => answer,
+    }
 }
 
 /// Snapshot the VM behind the control socket at `path` into `dir` ([`request`]).
@@ -150,6 +164,10 @@ mod tests {
             bail!("not paused")
         }
 
+        fn can_snapshot(&self) -> Result<()> {
+            bail!("it has a display")
+        }
+
         fn snapshot(&self, dir: &Path) -> Result<()> {
             assert_eq!(dir, Path::new("/tmp/a dir"));
             self.0.lock().unwrap().push("snapshot");
@@ -174,6 +192,8 @@ mod tests {
         request(&sock, "pause").unwrap();
         snapshot(&sock, Path::new("/tmp/a dir")).unwrap();
         quit(&sock).unwrap();
+        let err = can_snapshot(&sock).unwrap_err();
+        assert_eq!(format!("{err:#}"), "it has a display");
         // One client at a time: this one is answered after `quit` was acted on.
         let err = request(&sock, "resume").unwrap_err();
         assert_eq!(format!("{err:#}"), "not paused");
