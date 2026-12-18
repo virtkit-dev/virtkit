@@ -26,8 +26,9 @@ const ACTIVATE_WARN_BEFORE: u64 = 3 * DAY;
 /// Windows' licensing state, the minutes left of its grace or evaluation period and its
 /// channel (`Description`, e.g. `Windows(R) Operating System, TIMEBASED_EVAL channel`), from
 /// the Windows product (its application ID) that has a key. Without progress records:
-/// powershell.exe writes them to stderr as CLIXML, after the answer.
-const QUERY_PS1: &str = r#"$ProgressPreference = 'SilentlyContinue'; Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" | % { "$($_.LicenseStatus) $($_.GracePeriodRemaining) $($_.Description)" }"#;
+/// powershell.exe writes them to stderr as CLIXML after the answer.
+/// PowerShell 2.0 (Server 2008 R2) lacks CIM cmdlets.
+const QUERY_PS1: &str = r#"$ProgressPreference = 'SilentlyContinue'; Get-WmiObject SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" | % { "$($_.LicenseStatus) $($_.GracePeriodRemaining) $($_.Description)" }"#;
 
 /// How long [`query`] waits for Windows' answer.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3 * 60);
@@ -297,10 +298,11 @@ impl Write for Bounded {
 
 /// Parse the last `<LicenseStatus> <GracePeriodRemaining> <Description>` line from
 /// [`QUERY_PS1`]'s output, which includes stderr and CLIXML. Return the status, minutes left,
-/// and whether the channel is an evaluation's.
+/// and whether this is an evaluation channel. PowerShell 2.0 prefixes redirected UTF-8
+/// output with a byte order mark.
 fn parse(out: &str) -> Option<(u32, u64, bool)> {
     out.lines().rev().find_map(|line| {
-        let mut words = line.trim().splitn(3, ' ');
+        let mut words = line.trim_start_matches('\u{feff}').trim().splitn(3, ' ');
         let status = words.next()?.parse().ok()?;
         let grace_minutes = words.next()?.parse().ok()?;
         let timebased = words.next().is_some_and(|d| d.contains("TIMEBASED_EVAL"));
@@ -327,6 +329,13 @@ mod tests {
             Some((2, 14400, false))
         );
         assert_eq!(parse("1 0\r\n"), Some((1, 0, false)));
+        // PowerShell 2.0's byte order mark.
+        assert_eq!(
+            parse(
+                "\u{feff}2 14400 Windows Operating System - Windows Server(R), TIMEBASED_EVAL channel\r\n"
+            ),
+            Some((2, 14400, true))
+        );
         // powershell.exe's progress records, on stderr after the answer.
         assert_eq!(
             parse(&format!(
