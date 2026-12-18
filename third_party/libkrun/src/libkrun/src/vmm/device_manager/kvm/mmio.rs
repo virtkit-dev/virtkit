@@ -118,12 +118,15 @@ impl MMIODeviceManager {
         Ok(())
     }
 
-    /// Advance the IRQ cursor, skipping the pin reserved for the ACPI SCI on x86_64 (local
-    /// patch, see VENDOR.md).
+    /// Advance the IRQ cursor, skipping the pins reserved for the RTC and the ACPI SCI on
+    /// x86_64 (local patch, see VENDOR.md).
     fn advance_irq(&mut self) {
-        self.irq += 1;
         #[cfg(target_arch = "x86_64")]
-        if self.irq == arch::x86_64::layout::SCI_GSI {
+        {
+            self.irq = arch::x86_64::layout::next_virtio_gsi(self.irq);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
             self.irq += 1;
         }
     }
@@ -465,9 +468,13 @@ mod tests {
 
         let mut cmdline = kernel_cmdline::Cmdline::new(4096);
 
-        // GSI 9 is the ACPI SCI on x86_64, skipped by the allocator.
+        // The RTC's and the ACPI SCI's GSIs on x86_64, skipped by the allocator.
+        #[cfg(target_arch = "x86_64")]
+        let skipped = [arch::x86_64::layout::RTC_GSI, arch::x86_64::layout::SCI_GSI];
+        #[cfg(not(target_arch = "x86_64"))]
+        let skipped: [u32; 0] = [];
         let usable = (arch::IRQ_BASE..=arch::IRQ_MAX)
-            .filter(|&irq| !cfg!(target_arch = "x86_64") || irq != 9)
+            .filter(|irq| !skipped.contains(irq))
             .count();
         for _i in 0..usable {
             device_manager

@@ -579,8 +579,8 @@ declares the span only for a guest whose RAM stays below it. Covered by the `shm
 `the_shm_window_is_declared_only_when_the_guest_has_one`.
 
 `src/libkrun/src/vmm/device_manager/kvm/pci.rs` + `src/devices/src/virtio/pci.rs` — devices
-past the INTx GSIs (5–23 less the SCI's 9) get interrupt pin 0, line 0xff and no `_PRT` entry
-and interrupt over MSI-X alone, so bus 0's 31 slots are the limit.
+beyond the INTx range (GSIs 5–23 except 8 for the RTC and 9 for the SCI) use MSI-X alone.
+They get interrupt pin 0, line 0xff and no `_PRT` entry. Bus 0 limits the count to 31 devices.
 
 Covered by the `virtio::pci::tests` (`msix_*`, `with_msix_enabled_*`, `without_msix_*`,
 `queue_notify_ioevents_*`, `a_shared_memory_region_*`, `a_device_without_intx_*`,
@@ -844,6 +844,20 @@ flags; restore parks the ticker until `vmm/mod.rs` has restored the irqchip. Wit
 Windows 10's HAL needs it as its clock timer; without ticks its installer bug-checked with
 `HAL_INITIALIZATION_FAILED` (0x5C, 0x110) before any output. The alarm and update-ended
 interrupts remain unimplemented. Covered by the periodic-interrupt tests in that file.
+
+`src/arch/src/x86_64/layout.rs` + `src/libkrun/src/vmm/{builder.rs,device_manager/kvm/{mmio.rs,
+pci.rs}}` — both virtio IRQ allocators use `next_virtio_gsi` to skip `RTC_GSI` (8) and
+`SCI_GSI` (9). The fourth INTx function gets GSI 10. Covered by
+`the_virtio_gsis_skip_the_rtc_and_the_sci`.
+
+On Windows Server 2008 R2, the virtio drivers stayed on INTx. When the fourth function's
+driver started, Windows reprogrammed pin 8 for level-triggered, active-low INTx. Without
+an HPET, the HAL relied on the RTC tick. Losing it left every vCPU halted with no pending
+interrupts. Guests using MSI-X left INTx unwired, hiding the conflict.
+
+Earlier snapshots retain a `_PRT` that routes the fourth function to GSI 8 and functions
+5–17 one GSI below their new assignments. The eighteenth function had GSI 23 and now has
+no INTx route. Affected INTx guests had already hung, so the snapshot version is unchanged.
 
 `src/devices/src/virtio/pci.rs` — enabling a queue copies its size from `queue_size`, which
 resets to the maximum. edk2 leaves that register unchanged; the queue itself started at size 0,

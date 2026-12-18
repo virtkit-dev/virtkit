@@ -23,7 +23,7 @@ pub const INITRD_SEV_START: u64 = 0xa00000;
 pub const HIMEM_START: u64 = 0x0010_0000; //1 MB.
 
 // The I/O APIC has 24 pins (0-23). ISA IRQs 0-4 are reserved for
-// legacy devices, leaving GSIs 5-23 for virtio-mmio devices.
+// legacy devices, leaving GSIs 5-23, less the RTC's and the SCI's, for virtio devices.
 /// First usable IRQ ID for virtio device interrupts on x86_64.
 pub const IRQ_BASE: u32 = 5;
 /// Last usable IRQ ID for virtio device interrupts on x86_64.
@@ -65,6 +65,20 @@ pub const ACPI_RESET_VALUE: u8 = 1;
 /// IOAPIC GSI carrying the ACPI SCI (power-button events). Fixed; skipped by the virtio IRQ
 /// allocators.
 pub const SCI_GSI: u32 = 9;
+/// IOAPIC GSI carrying the RTC's periodic interrupt (ISA IRQ 8, edge-triggered). Fixed;
+/// skipped by the virtio IRQ allocators (local patch, see VENDOR.md).
+pub const RTC_GSI: u32 = 8;
+
+/// The GSI a virtio IRQ allocator hands out after `gsi`. A PCI function's INTx is
+/// level-triggered and active-low: a guest that wires one on the RTC's or the SCI's pin
+/// reprograms the pin and loses that interrupt (local patch, see VENDOR.md).
+pub fn next_virtio_gsi(gsi: u32) -> u32 {
+    let mut next = gsi + 1;
+    while next == RTC_GSI || next == SCI_GSI {
+        next += 1;
+    }
+    next
+}
 
 /// Address of the hvm_start_info struct used in PVH boot.
 /// Mutually exclusive with SNP_CPUID_START (TEE only).
@@ -158,3 +172,21 @@ pub const PCI_ECAM_SIZE: u64 = 1 << 20;
 pub const PCI_BAR_START: u64 = PCI_ECAM_START + PCI_ECAM_SIZE;
 /// Exclusive end of the PCI memory BAR allocation window, below the IOAPIC.
 pub const PCI_BAR_END: u64 = 0xfec0_0000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_virtio_gsis_skip_the_rtc_and_the_sci() {
+        let mut gsis = vec![IRQ_BASE];
+        while let Some(&last) = gsis.last()
+            && last < IRQ_MAX
+        {
+            gsis.push(next_virtio_gsi(last));
+        }
+        assert_eq!(gsis[..5], [5, 6, 7, 10, 11]);
+        assert!(!gsis.contains(&RTC_GSI) && !gsis.contains(&SCI_GSI));
+        assert_eq!(gsis.len(), 17);
+    }
+}

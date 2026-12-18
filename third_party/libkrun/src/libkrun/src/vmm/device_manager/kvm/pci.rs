@@ -266,11 +266,8 @@ impl PciHostManager {
             gsi,
         };
         self.functions.push(info);
-        self.irq += 1;
-        // GSI 9 carries the ACPI SCI (local patch, see VENDOR.md).
-        if self.irq == arch::x86_64::layout::SCI_GSI {
-            self.irq += 1;
-        }
+        // GSIs 8 and 9 carry the RTC and the ACPI SCI (local patch, see VENDOR.md).
+        self.irq = arch::x86_64::layout::next_virtio_gsi(self.irq);
         Ok(Some(info))
     }
 
@@ -342,10 +339,7 @@ impl PciHostManager {
                 function: address.function,
                 gsi,
             });
-            self.irq += 1;
-            if self.irq == arch::x86_64::layout::SCI_GSI {
-                self.irq += 1;
-            }
+            self.irq = arch::x86_64::layout::next_virtio_gsi(self.irq);
         }
         Ok(())
     }

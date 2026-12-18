@@ -17,6 +17,8 @@ All notable changes to virtkit will be documented in this file.
 - **Trimming a guest's qcow2 disk gives the space back to the host.** The clusters a guest
   discards (`fstrim`, a filesystem mounted with `discard`) leave the image file instead of
   staying allocated in it.
+- **Starting a fourth virtio device no longer freezes guests that use line interrupts.**
+  The device shared the real-time clock's interrupt, stopping the guest's clock.
 
 ## [0.138.0] - 2026-12-17
 
