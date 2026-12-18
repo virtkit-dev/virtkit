@@ -77,10 +77,10 @@ its rationale and test. For Windows they add:
 
 | Module | Role |
 | --- | --- |
-| `winiso` | The unattended install: the FAT32 install disk (made in a Linux helper VM), Setup, the first boots' servicing, the settle step. |
+| `winiso` | Builds the FAT32 install disk or BIOS answer CD in a Linux helper VM, runs unattended Setup and waits for first-boot servicing during the settle step. |
 | `winbuild` | Windows Dockerfile stages: the `RUN`/`COPY` layers through qemu-ga, sysprep, the bundle. |
 | `wincache` | Layers shared through the build cache registry, and the host's Windows cache sweep. |
-| `uefi` | Booting a UEFI guest: its spec, the firmware, its run directory, waiting for Windows to finish starting, stopping it. |
+| `uefi` | Prepares the VM spec, firmware and run directory, boots Windows through UEFI or the paravirtual BIOS, waits for startup and stops the guest. |
 | `qga` | The qemu-ga client: one connection at a time, resynchronized after a guest reboot. |
 | `relay` | The boot child's sockets: qemu-ga shared among its clients, COM1's input. |
 | `winexec` | Commands through qemu-ga: a script staged in the guest, its output streamed back, its exit code; file copies. |
@@ -129,9 +129,33 @@ On both releases, vk passes `/c` and the script path to `cmd.exe` as one argumen
 The settle step, `RUN`, `COPY`, `ENV` and tap address setup work unchanged on
 PowerShell 3 (2012) and 4 (2012 R2).
 
-vk recognizes Windows Server 2008 R2 (`2k8R2`) but cannot install it yet. The settle
-step, `vk exec` and tap address setup rely on PowerShell 3 and modules introduced in
-Windows 8 and Server 2012 that 2008 R2 lacks.
+### Windows Server 2008 R2
+
+Windows Server 2008 R2 is the only edition `FROM winiso:` installs on an MBR disk.
+vk has no UEFI support for this edition. Its paravirtual BIOS serves the boot code and
+switches off when Windows takes over the disk or CD drive.
+
+Setup boots from the unmodified ISO on the first IDE CD drive. A Linux helper VM builds
+the second CD with the answer file, WinPE's virtio drivers and the qemu-ga installer for
+first logon. vk removes both drives on reset so Setup reboots from disk.
+
+```dockerfile
+FROM winiso:ws2008r2.iso@sha256:<digest> --edition="Windows Server 2008 R2 SERVERSTANDARD" \
+    --drivers=virtio-win-0.1.208.iso@sha256:<digest> \
+    --serial-rng-drivers=virtio-win-0.1.141.iso@sha256:<digest>
+```
+
+The `2k8R2` serial and random number generator drivers fail to start (Code 10) in
+virtio-win 0.1.173 and later, so qemu-ga never answers. Use `--serial-rng-drivers`
+(0.1.141) for those two and `--drivers` (0.1.208) for the rest. vk requires both ISOs
+for this edition and rejects `--serial-rng-drivers` for all others.
+
+Setup installs all five drivers from WinPE. First logon installs only qemu-ga because
+virtio-win's installer refuses Windows before 8. The settle step, `RUN` and `vk exec`
+support PowerShell 2.0. The settle script uses WMI for CIM queries and `schtasks.exe`
+for scheduled tasks. Without the NetConnection cmdlets, it leaves vk's network Public.
+PowerShell 2.0 needs a console and qemu-ga provides none, so vk starts PowerShell in
+its own console on Windows before 8.
 
 ## Languages
 

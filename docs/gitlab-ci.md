@@ -2007,10 +2007,10 @@ ad-tests:
   `[executor] windows_cache_idle_secs` (7 days by default, at least 1 second, also a
   [hub setting](fleet-design.md#hub-settings); reclaiming an install means installing Windows
   again).
-- The Dockerfile's `winiso:` paths (the medium, its `--drivers`) must stay inside the build
-  context: an absolute path, a `..` or a symlink out is refused. A stage builds on a
-  `winiso:` medium or an earlier stage, never on a bundle: a bundle names its layer by key
-  alone, which would hand the job any layer of the host's cache or the registry.
+- The `winiso:` medium, `--drivers` and `--serial-rng-drivers` must stay inside the build
+  context. vk rejects absolute paths, `..` and symlinks leading outside. Stages can build
+  only on a `winiso:` medium or an earlier stage. A bundle names its layer by key alone,
+  which would give the job access to any layer in the host's cache or the registry.
 - One Dockerfile per service, no build args and no additional contexts, one NIC; a bundle
   `image:` path is refused, and the job VM cannot be Windows.
 

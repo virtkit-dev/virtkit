@@ -14,6 +14,10 @@ All notable changes to virtkit will be documented in this file.
 - **A bundle can boot through a paravirtual BIOS.** `"firmware": "bios"` in its `vm.json`
   boots the first disk's MBR, for `vk run`, compose services and `vk snapshot`. Such a
   bundle has no UEFI variable store, Secure Boot or TPM, and `vm.json` refuses them.
+- **`FROM winiso:` installs Windows Server 2008 R2.** Pass `--edition`, virtio-win 0.1.208
+  as `--drivers` and 0.1.141 as `--serial-rng-drivers`. The paravirtual BIOS switches off
+  when Windows takes over the disk or CD drive. `RUN`, `vk run` and `vk exec` support
+  PowerShell 2.0.
 
 ### Fixed
 

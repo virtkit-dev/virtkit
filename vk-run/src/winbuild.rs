@@ -112,7 +112,7 @@ pub fn check_confined(text: &str, context: &Path) -> Result<()> {
             let drivers = from
                 .extra_flags
                 .iter()
-                .filter(|(k, _)| k == "drivers")
+                .filter(|(k, _)| k == "drivers" || k == "serial-rng-drivers")
                 .map(|(_, v)| v.as_str());
             for spec in std::iter::once(iso).chain(drivers) {
                 paths.push(spec.rsplit_once("@sha256:").map_or(spec, |(path, _)| path));
@@ -211,6 +211,10 @@ struct Layer {
     /// stage built on this one.
     #[serde(default)]
     tpm: bool,
+    /// `FROM winiso:` selects vk's paravirtual BIOS for BIOS-only editions.
+    /// Derived stages inherit this setting.
+    #[serde(default)]
+    bios: bool,
     /// Variables set by `ENV` since the last step, still to be made machine-wide.
     #[serde(skip)]
     unsaved_env: Vec<(String, String)>,
@@ -738,6 +742,7 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
             provision: None,
             secure_boot: false,
             tpm: false,
+            bios: source.bios(),
             unsaved_env: Vec::new(),
             unmade_workdir: false,
             generalized: false,
@@ -766,7 +771,7 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
     if layer.pending.is_none() {
         b.refs.reference_chain(cache, &layer.disk)?;
     }
-    machine_directives(stage, &mut layer);
+    machine_directives(stage, &mut layer)?;
     let steps = Steps {
         cpus,
         mem: &mem,
@@ -1070,13 +1075,25 @@ pub fn provisioning(dir: &Path) -> Result<Provisioning> {
 
 /// Apply `stage`'s machine directives (`firmware`, `tpm`) to `layer`.
 /// Stages built on this layer inherit them.
-fn machine_directives(stage: &Stage, layer: &mut Layer) {
-    if let Some(firmware) = stage.directive("firmware") {
+fn machine_directives(stage: &Stage, layer: &mut Layer) -> Result<()> {
+    let firmware = stage.directive("firmware");
+    let tpm = stage.directive("tpm");
+    if layer.bios {
+        // A BIOS machine has neither UEFI variables nor a TPM.
+        if let Some(firmware) = firmware {
+            bail!("# vk: firmware={firmware}: the layer boots through a BIOS");
+        }
+        if tpm == Some("on") {
+            bail!("# vk: tpm=on: a layer that boots through a BIOS has no TPM");
+        }
+    }
+    if let Some(firmware) = firmware {
         layer.secure_boot = firmware == "uefi-secboot";
     }
-    if let Some(tpm) = stage.directive("tpm") {
+    if let Some(tpm) = tpm {
         layer.tpm = tpm == "on";
     }
+    Ok(())
 }
 
 /// Read [`LAYER_RECORD`] from bundle `dir` only if it has a `version`, so a stray
@@ -1766,7 +1783,7 @@ fn make_step(
         steps.cpus,
         steps.mem,
         nics,
-        None,
+        layer.bios.then(Vec::new),
     )?;
     let mut ga = setup_complete(&mut vm)?;
     if layer.generalized {
@@ -1852,7 +1869,7 @@ fn write_bundle(
     std::fs::write(
         out.join(crate::uefi::MANIFEST),
         serde_json::to_string_pretty(&serde_json::json!({
-            "firmware": "uefi",
+            "firmware": if layer.bios { "bios" } else { "uefi" },
             "cpus": cpus,
             "mem": mem,
             "disks": ["disk.qcow2"],
@@ -1959,6 +1976,7 @@ mod tests {
             provision: None,
             secure_boot: false,
             tpm: false,
+            bios: false,
             unsaved_env: Vec::new(),
             unmade_workdir: false,
             generalized: false,
@@ -2108,9 +2126,18 @@ mod tests {
         ] {
             let stage = parsed(&format!("{directives}{WINISO}"));
             check_stage(&stage[0], Path::new("/ctx"), false).unwrap();
-            machine_directives(&stage[0], &mut built);
+            machine_directives(&stage[0], &mut built).unwrap();
             assert_eq!(built.tpm, tpm, "{directives}");
         }
+        built.bios = true;
+        for directives in ["# vk: tpm=on\n", "# vk: firmware=uefi-secboot\n"] {
+            let stage = parsed(&format!("{directives}{WINISO}"));
+            assert!(
+                machine_directives(&stage[0], &mut built).is_err(),
+                "{directives}"
+            );
+        }
+        machine_directives(&parsed(&format!("# vk: tpm=off\n{WINISO}"))[0], &mut built).unwrap();
         assert_eq!(disk_size("60G").unwrap(), 60 << 30);
         let err = refusal("FROM base --drivers=x\n");
         assert!(
@@ -2318,7 +2345,7 @@ mod tests {
     }
 
     /// A `FROM` reaching outside the context — absolute, through `..`, or through a symlink
-    /// out — is refused, for a bundle and for a `winiso:` medium or its drivers alike, and so
+    /// out — is refused, for a bundle and for a `winiso:` medium or any drivers ISO alike, and so
     /// is a bundle inside it; image references and other paths inside pass.
     #[test]
     fn a_from_outside_the_context_is_refused() {
@@ -2341,6 +2368,9 @@ mod tests {
             "FROM link\n".to_string(),
             format!("FROM winiso:/etc/passwd{pin} --drivers=v.iso{pin}\n"),
             format!("FROM winiso:ws.iso{pin} --drivers=../v.iso{pin}\n"),
+            format!(
+                "FROM winiso:ws.iso{pin} --drivers=v.iso{pin} --serial-rng-drivers=../o.iso{pin}\n"
+            ),
             format!("FROM debian:13\nFROM winiso:a/../../x.iso{pin} --drivers=v.iso{pin}\n"),
         ] {
             assert!(check_confined(&refused, &context).is_err(), "{refused}");

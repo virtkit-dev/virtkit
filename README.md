@@ -1054,7 +1054,9 @@ vk build -f Dockerfile --out ./web-out    # a bundle: vm.json, disks, admin-pass
   qemu-ga). `--edition` selects the image and drivers. Without it, Setup uses the ISO's
   first image. For Windows Server 2012 and 2012 R2, specify `--edition` and use the
   recommended virtio-win 0.1.208
-  ([details](docs/windows.md#windows-before-server-2016)). For Windows 11, `--edition`
+  ([details](docs/windows.md#windows-before-server-2016)). Windows Server 2008 R2 boots
+  through a paravirtual BIOS and needs a second drivers ISO, `--serial-rng-drivers`
+  ([details](docs/windows.md#windows-server-2008-r2)). For Windows 11, `--edition`
   must name a Windows 11 edition: otherwise it installs as a server would and Setup stops at
   its TPM check. The install medium determines the [Windows language](docs/windows.md#languages).
   Retail and volume media work too. vk converts `install.esd` to `install.wim` when needed.
