@@ -3077,14 +3077,17 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Freeze a running VM's vCPUs
+    /// Freeze a running VM's vCPUs, and its compose services'
     ///
-    /// The guest stops where it is, its memory and devices kept, until `vk resume`. Selects
-    /// the VM whose project is the current directory by default; pass a name, a pid or a
-    /// project directory, or `--all`.
+    /// The guests stop where they are, their memory and devices kept, until `vk resume`.
+    /// Selects the VM whose project is the current directory by default; pass a name, a pid
+    /// or a project directory, or `--all`. A VM is paused with every compose service it runs;
+    /// `NAME/SERVICE` or `PID/SERVICE` pauses that service alone.
     #[command(display_order = 8)]
     Pause {
-        /// the VM to pause: a name, a pid or a directory (default: the current one's)
+        /// the VM to pause (default: the current directory's), or one of its services
+        ///
+        /// A name, a pid or a directory; a compose service as `NAME/SERVICE` or `PID/SERVICE`.
         #[arg(value_name = "REF")]
         target: Option<std::ffi::OsString>,
         /// with a directory (default: the current one), also every VM whose project is below it
@@ -3119,10 +3122,12 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
-    /// Run a VM `vk pause` froze again
+    /// Run a VM `vk pause` froze again, and its compose services
     #[command(display_order = 8)]
     Resume {
-        /// the VM to resume: a name, a pid or a directory (default: the current one's)
+        /// the VM to resume (default: the current directory's), or one of its services
+        ///
+        /// A name, a pid or a directory; a compose service as `NAME/SERVICE` or `PID/SERVICE`.
         #[arg(value_name = "REF")]
         target: Option<std::ffi::OsString>,
         /// with a directory (default: the current one), also every VM whose project is below it
@@ -4559,9 +4564,15 @@ async fn cli_main(cli: Cli) -> ExitCode {
         } else {
             vms::PauseRequest::Resume
         };
-        return act_on_vms(target.as_deref(), *recursive, |sel| {
-            vms::pause_cmd(sel, *all, req)
-        });
+        let (selector, service) = match vms::selector_and_service_of(target.as_deref(), *recursive)
+        {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                eprintln!("vk: {e:#}");
+                return exit_code(2);
+            }
+        };
+        return report_vms(vms::pause_cmd(selector, service.as_deref(), *all, req));
     }
     if let Cmd::Gc {
         idle_secs,

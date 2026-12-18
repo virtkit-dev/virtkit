@@ -2150,7 +2150,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         tpm_state: None,
         usb: Vec::new(),
         serial_input: None,
-        control: None,
+        control: crate::vmm::vm_control_socket(&ctx.job_dir),
         restore_from: None,
         boot_disk: None,
         bios: false,

@@ -3577,7 +3577,7 @@ async fn build_and_boot(
         usb,
         serial_input: None,
         // `vk pause` and `vk resume` use this socket in the registered run's 0700 directory.
-        control: Some(work.join(crate::uefi::CONTROL_SOCKET)),
+        control: crate::vmm::vm_control_socket(work),
         restore_from: None,
         boot_disk,
         bios: false,
@@ -3709,7 +3709,7 @@ async fn build_and_boot(
             stale_recipe,
             services: service_entries,
             guest_agent: None,
-            control: Some(work.join(crate::uefi::CONTROL_SOCKET)),
+            control: Some(crate::vmm::vm_control_socket(work)),
             created_by: Some(crate::version::own_version()),
         })
     });
@@ -5466,9 +5466,10 @@ fn status_poll_period(inactivity_timeout_secs: Option<u64>) -> Duration {
 /// take it for one (`ſvc-db`).
 pub fn is_host_state_entry(name: &OsStr) -> bool {
     use crate::uefi::{
-        CONSOLE_SOCKET, CONTROL_SOCKET, GENERATION_ID, GUEST_AGENT_SOCKET, SYSTEM_UUID, TAP_SPEC,
-        TPM_STATE, UEFI_VARS,
+        CONSOLE_SOCKET, GENERATION_ID, GUEST_AGENT_SOCKET, SYSTEM_UUID, TAP_SPEC, TPM_STATE,
+        UEFI_VARS,
     };
+    use crate::vmm::CONTROL_SOCKET;
     const NAMES: &[&str] = &[
         // the primary's image, with its config sidecar
         "root.qcow2",
@@ -6873,7 +6874,7 @@ pub async fn boot_session(
         tpm_state: None,
         usb: Vec::new(),
         serial_input: None,
-        control: None,
+        control: crate::vmm::vm_control_socket(&work),
         restore_from: None,
         boot_disk: None,
         bios: false,
@@ -10009,7 +10010,7 @@ mod tests {
             tpm_state: None,
             usb: Vec::new(),
             serial_input: None,
-            control: None,
+            control: crate::vmm::vm_control_socket(&dir),
             restore_from: None,
             boot_disk: None,
             bios: false,

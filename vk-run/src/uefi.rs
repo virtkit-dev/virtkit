@@ -40,9 +40,6 @@ pub const GUEST_AGENT_SOCKET: &str = "qga.sock";
 /// The run directory's socket for COM1's input (`vk console`).
 pub const CONSOLE_SOCKET: &str = "console.sock";
 
-/// The run directory's socket for VM control (pause, resume): [`crate::vmmctl`].
-pub const CONTROL_SOCKET: &str = "vmm.sock";
-
 /// The run directory's VM generation ID, beside the disk overlays it belongs to.
 pub const GENERATION_ID: &str = "vmgenid";
 /// The SMBIOS system UUID of a run directory's disks, kept as the generation ID is.
@@ -829,7 +826,7 @@ pub fn guest_spec(
         tpm_state: None,
         usb: Vec::new(),
         serial_input: Some(work.join(CONSOLE_SOCKET)),
-        control: Some(work.join(CONTROL_SOCKET)),
+        control: crate::vmm::vm_control_socket(work),
         restore_from: restore.map(Path::to_path_buf),
         boot_disk: None,
         bios: firmware.is_none(),
@@ -950,7 +947,7 @@ const _: () = {
 /// a cluster already in use and corrupts the guest's filesystem. Then reap it.
 pub async fn force_off(ch: &mut Child, work: &Path) {
     if ch.try_wait().ok().flatten().is_none() {
-        match crate::vmmctl::quit(&work.join(CONTROL_SOCKET)) {
+        match crate::vmmctl::quit(&crate::vmm::vm_control_socket(work)) {
             Ok(()) if exited_by(ch, Instant::now() + QUIT_GRACE).await => {}
             Ok(()) => eprintln!(
                 "virtkit: the VM did not end within {}s of asking it to; killed",
@@ -1318,7 +1315,7 @@ pub async fn run(
         stale_recipe: None,
         services: Vec::new(),
         guest_agent: Some(work.join(GUEST_AGENT_SOCKET)),
-        control: Some(work.join(CONTROL_SOCKET)),
+        control: Some(crate::vmm::vm_control_socket(work)),
         created_by: Some(crate::version::own_version()),
     });
 

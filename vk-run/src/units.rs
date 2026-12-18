@@ -935,7 +935,7 @@ pub fn boot_unit(
             tpm_state: None,
             usb,
             serial_input: None,
-            control: None,
+            control: crate::vmm::vm_control_socket(dir),
             restore_from: None,
             boot_disk: None,
             bios: false,

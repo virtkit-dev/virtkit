@@ -242,27 +242,16 @@ fn service_machine(snapshot: &Path, dir: &Path) -> Result<Machine> {
 }
 
 /// The Windows services of the compose run whose state directory is `run_dir`: each service's
-/// name and control socket, in name order.
+/// name and control socket, in name order. Only Windows services have a qemu-ga socket.
 fn run_services(run_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let mut services = Vec::new();
-    for entry in std::fs::read_dir(run_dir).with_context(|| format!("{}", run_dir.display()))? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(service) = name.strip_prefix("svc-") else {
-            continue;
-        };
-        let control = entry.path().join(crate::uefi::CONTROL_SOCKET);
-        if control.exists() {
-            services.push((service.to_string(), control));
-        }
-    }
-    services.sort();
-    Ok(services)
-}
-
-/// Whether a VM still listens on the control socket `control`.
-fn listening(control: &Path) -> bool {
-    vk_core::unixpath::connect(control).is_ok()
+    Ok(crate::vms::service_vms(run_dir)?
+        .into_iter()
+        .filter(|(_, control)| {
+            control
+                .with_file_name(crate::uefi::GUEST_AGENT_SOCKET)
+                .exists()
+        })
+        .collect())
 }
 
 /// Snapshot every running Windows service of the compose run in `run_dir` into
@@ -273,7 +262,7 @@ pub fn snapshot_run(run_dir: &Path, out: &Path) -> Result<String> {
     // A stopped service leaves its socket behind.
     let services: Vec<_> = run_services(run_dir)?
         .into_iter()
-        .filter(|(_, control)| listening(control))
+        .filter(|(_, control)| crate::vms::vm_answers(control))
         .collect();
     if services.is_empty() {
         bail!("{} runs no Windows service", run_dir.display());
@@ -325,7 +314,7 @@ fn snapshot_services(
             control,
             &out.join(name),
             |snapshot| service_machine(snapshot, dir),
-            || !listening(control),
+            || !crate::vms::vm_answers(control),
             "stopping the run ends it",
         )
         .with_context(|| format!("snapshotting {name}"))?;
@@ -421,7 +410,7 @@ mod tests {
             std::fs::write(work.join(crate::uefi::UEFI_VARS), "vars").unwrap();
             std::fs::write(work.join(crate::uefi::TPM_STATE), "tpm").unwrap();
             std::fs::write(work.join(crate::uefi::RECLAIM_POLICY), "25%").unwrap();
-            let control = work.join(crate::uefi::CONTROL_SOCKET);
+            let control = work.join(crate::vmm::CONTROL_SOCKET);
             let asked = Arc::new(Mutex::new(Vec::new()));
             let fake = Fake {
                 asked: asked.clone(),
@@ -620,14 +609,18 @@ mod tests {
     }
 
     #[test]
-    fn only_services_with_a_control_socket_are_a_runs_windows_services() {
+    fn only_services_with_a_qemu_ga_socket_are_a_runs_windows_services() {
         let dir = std::env::temp_dir().join(format!("vk-snapshot-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for svc in ["svc-dc", "svc-member1", "svc-web", "other"] {
+        for svc in ["svc-dc", "svc-member1", "svc-web", "svc-db", "other"] {
             std::fs::create_dir_all(dir.join(svc)).unwrap();
         }
-        for svc in ["svc-member1", "svc-dc"] {
-            std::fs::write(dir.join(svc).join(crate::uefi::CONTROL_SOCKET), "").unwrap();
+        // A Windows service needs both sockets. Only dc and member1 have both.
+        for svc in ["svc-member1", "svc-dc", "svc-db", "other"] {
+            std::fs::write(dir.join(svc).join(crate::vmm::CONTROL_SOCKET), "").unwrap();
+        }
+        for svc in ["svc-member1", "svc-dc", "svc-web"] {
+            std::fs::write(dir.join(svc).join(crate::uefi::GUEST_AGENT_SOCKET), "").unwrap();
         }
         let names: Vec<String> = run_services(&dir)
             .unwrap()
@@ -635,6 +628,9 @@ mod tests {
             .map(|s| s.0)
             .collect();
         assert_eq!(names, ["dc", "member1"]);
+        // A missing run directory must return an error instead of an empty list.
+        let err = run_services(&dir.join("gone")).unwrap_err();
+        assert!(format!("{err:#}").contains("reading"), "{err:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

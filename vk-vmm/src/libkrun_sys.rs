@@ -414,13 +414,11 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
         .build()
         .map_err(krun("building the VM"))?;
     let handle = vmm.handle().map_err(krun("VM handle"))?;
-    if let Some(socket) = &spec.control {
-        let controlled = Controlled {
-            handle: handle.clone(),
-            snapshots: spec.guest_agent.is_some(),
-        };
-        crate::vmmctl::serve(socket, controlled)?;
-    }
+    let controlled = Controlled {
+        handle: handle.clone(),
+        snapshots: spec.guest_agent.is_some(),
+    };
+    crate::vmmctl::serve(&spec.control, controlled)?;
     // `hyperv` stands for "a Windows guest" here; no other spec sets it.
     let grace = if spec.hyperv {
         UEFI_POWER_BUTTON_GRACE

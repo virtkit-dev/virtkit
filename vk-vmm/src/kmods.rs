@@ -316,6 +316,7 @@ mod tests {
             "net": "None",
             "balloon": true,
             "serial_log": "/run/console.log",
+            "control": "/run/vmm.sock",
         }))
         .unwrap();
         spec.disks = (0..disks)

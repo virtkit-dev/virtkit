@@ -1310,7 +1310,7 @@ rebuilt byte-for-byte — see [Build from source](#build-from-source).
 | `vk reboot` | Reboot a running VM in place through its guest, or power-cycle it with `--force`. |
 | `vk ping` (alias `vk status`) | Probe a guest agent. Add `--stale` to check the VM and its service images for changes. |
 | `vk logs` | Show a VM's console log, telling kernel, agent and guest output apart; `--level warn`, `--agent`, `--service NAME`, `-f`. |
-| `vk pause`, `vk resume` | Freeze or thaw a running VM's vCPUs. |
+| `vk pause`, `vk resume` | Freeze or thaw the vCPUs of a registered VM and its running compose services. Use `NAME/SERVICE` for one service. |
 | `vk cp`, `vk console`, `vk snapshot` | Copy files into or out of a [Windows guest](#windows-guests), attach to its serial console, or save it to restore later. |
 | `vk atop` | Follow or inspect guest resource recordings. |
 | `vk check` | Validate KVM, VMM, embedded assets, configured host features, and an optional minimum `vk` version. |

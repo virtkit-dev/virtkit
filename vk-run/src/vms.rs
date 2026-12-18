@@ -2716,10 +2716,27 @@ pub fn display_name(entry: &VmEntry) -> String {
 /// The selector a list/stop/reboot/pause/resume REF stands for; with `recursive` and no REF,
 /// every VM at or below the current directory.
 pub fn selector_of(target: Option<&OsStr>, recursive: bool) -> Result<Option<Selector>> {
+    match selector_and_service_of(target, recursive)? {
+        (sel, None) => Ok(sel),
+        (_, Some(service)) => bail!(
+            "{} names the compose service {service}: this command acts on whole VMs",
+            target.unwrap_or_default().to_string_lossy()
+        ),
+    }
+}
+
+/// Like [`selector_of`], but also return the optional service in `NAME/SERVICE` or
+/// `PID/SERVICE` for pause and resume.
+pub fn selector_and_service_of(
+    target: Option<&OsStr>,
+    recursive: bool,
+) -> Result<(Option<Selector>, Option<String>)> {
     match target {
-        Some(t) => Selector::parse_below(t, recursive).map(Some),
-        None if recursive => Ok(Some(Selector::Here { below: true })),
-        None => Ok(None),
+        Some(t) => {
+            let (sel, service) = Selector::from_ref(Ref::parse(t)?, recursive)?;
+            Ok((Some(sel), service))
+        }
+        None => Ok((recursive.then_some(Selector::Here { below: true }), None)),
     }
 }
 
@@ -2881,10 +2898,18 @@ impl PauseRequest {
     }
 }
 
-/// Pause or resume VMs through their control sockets. Select by `--all`, pid or project
-/// directory; default to the current directory. `--all` skips VMs without a control socket.
+/// Pause or resume each selected run's primary and running compose services, or `service`
+/// alone. Select by name, pid or project directory (defaulting to the current directory).
+/// `--all` skips runs without a recorded control socket.
+/// Report failures without rolling back other VMs. Services started after enumeration
+/// keep running.
 /// Return the summary and whether every VM acted on succeeded.
-pub fn pause_cmd(target: Option<Selector>, all: bool, req: PauseRequest) -> Result<(String, bool)> {
+pub fn pause_cmd(
+    target: Option<Selector>,
+    service: Option<&str>,
+    all: bool,
+    req: PauseRequest,
+) -> Result<(String, bool)> {
     let selected = match select_vms(target, all)? {
         Selection::Matched(v) => v,
         Selection::Empty(out, ok) => return Ok((out, ok)),
@@ -2892,8 +2917,8 @@ pub fn pause_cmd(target: Option<Selector>, all: bool, req: PauseRequest) -> Resu
     let mut out = String::new();
     let mut ok = true;
     for e in selected.iter().filter(|e| !all || e.control.is_some()) {
-        let (line, done) = pause_line(e, req);
-        out.push_str(&line);
+        let (lines, done) = pause_run(e, service, req);
+        out.push_str(&lines);
         ok &= done;
     }
     if out.is_empty() {
@@ -2902,22 +2927,114 @@ pub fn pause_cmd(target: Option<Selector>, all: bool, req: PauseRequest) -> Resu
     Ok((out, ok))
 }
 
-/// Send `req` to the VM in `entry`, as [`pause_cmd`] does for each VM.
-/// Return the report line and whether the request succeeded.
-fn pause_line(entry: &VmEntry, req: PauseRequest) -> (String, bool) {
-    let vm = format!("{} (pid {})", entry.label, entry.pid);
-    if !alive(entry) {
-        return (format!("{vm} is not running\n"), false);
-    }
-    let Some(socket) = &entry.control else {
+/// Return one run's report and whether every VM succeeded. Pause the primary first
+/// and resume in reverse order, services first.
+fn pause_run(e: &VmEntry, service: Option<&str>, req: PauseRequest) -> (String, bool) {
+    if !alive(e) {
         return (
-            format!("{vm} has no control socket (started by an older vk?)\n"),
+            format!("{} (pid {}) is not running\n", e.label, e.pid),
+            false,
+        );
+    }
+    let mut vms = match run_vms(e, service) {
+        Ok(vms) => vms,
+        Err(err) => return (format!("{} (pid {}): {err:#}\n", e.label, e.pid), false),
+    };
+    if matches!(req, PauseRequest::Resume) {
+        vms.reverse();
+    }
+    let mut out = String::new();
+    let mut ok = true;
+    for vm in vms {
+        let (line, done) = pause_line(&vm, req);
+        out.push_str(&line);
+        ok &= done;
+    }
+    (out, ok)
+}
+
+/// A primary or compose service and its control socket ([`crate::vmm::VmSpec::control`]).
+#[derive(Debug, PartialEq)]
+struct RunVm {
+    /// how a report names it: `<label> (pid <pid>)`, or `<label>/<service> (pid <pid>)`
+    name: String,
+    /// `None` if an older vk started the primary without a control socket
+    control: Option<PathBuf>,
+}
+
+/// Return the primary followed by running compose services ([`service_vms`]).
+/// An explicit `service` selects that service alone, even if stopped.
+fn run_vms(entry: &VmEntry, service: Option<&str>) -> Result<Vec<RunVm>> {
+    let service_vm = |name: &str, control| RunVm {
+        name: format!("{}/{name} (pid {})", entry.label, entry.pid),
+        control: Some(control),
+    };
+    if let Some(name) = service {
+        if !entry.services.iter().any(|s| s.name == name) {
+            bail!("no compose service is named {name}");
+        }
+        let control = crate::vmm::vm_control_socket(&entry.state_dir.join(format!("svc-{name}")));
+        return Ok(vec![service_vm(name, control)]);
+    }
+    let primary = RunVm {
+        name: format!("{} (pid {})", entry.label, entry.pid),
+        control: entry.control.clone(),
+    };
+    Ok(std::iter::once(primary)
+        .chain(
+            service_vms(&entry.state_dir)?
+                .into_iter()
+                .filter(|(_, control)| vm_answers(control))
+                .map(|(name, control)| service_vm(&name, control)),
+        )
+        .collect())
+}
+
+/// List compose services with a control socket under `run_dir`, in name order.
+/// Stopped services leave sockets behind. Use [`vm_answers`] to check for a listener.
+pub fn service_vms(run_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let read = || format!("reading {}", run_dir.display());
+    let mut services = Vec::new();
+    for entry in std::fs::read_dir(run_dir).with_context(read)? {
+        let entry = entry.with_context(read)?;
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix("svc-"))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let control = crate::vmm::vm_control_socket(&entry.path());
+        if control.exists() {
+            services.push((name, control));
+        }
+    }
+    services.sort();
+    Ok(services)
+}
+
+/// Whether the VM's control socket accepts connections.
+pub fn vm_answers(control: &Path) -> bool {
+    vk_core::unixpath::connect(control).is_ok()
+}
+
+/// Send `req` to one VM.
+/// Return the report line and whether the request succeeded.
+fn pause_line(vm: &RunVm, req: PauseRequest) -> (String, bool) {
+    let name = &vm.name;
+    let Some(socket) = &vm.control else {
+        return (
+            format!("{name} has no control socket (started by an older vk?)\n"),
             false,
         );
     };
+    if !vm_answers(socket) {
+        return (format!("{name} is not running\n"), false);
+    }
     match crate::vmmctl::request(socket, req.request()) {
-        Ok(()) => (format!("{} {vm}\n", req.done()), true),
-        Err(e) => (format!("{vm}: {e:#}\n"), false),
+        Ok(()) => (format!("{} {name}\n", req.done()), true),
+        Err(e) => (format!("{name}: {e:#}\n"), false),
     }
 }
 
@@ -3414,6 +3531,37 @@ mod tests {
                 below: true
             })
         );
+    }
+
+    /// An unlocked state directory marks the run as stopped before any socket is tried.
+    #[test]
+    fn a_run_that_ended_is_not_paused() {
+        let dir = tmpdir("pause-ended");
+        let mut e = entry(dir.clone(), None);
+        e.control = Some(dir.join("vmm.sock"));
+        let (line, ok) = pause_run(&e, None, PauseRequest::Pause);
+        assert_eq!(
+            line,
+            format!("devcontainer (pid {}) is not running\n", e.pid)
+        );
+        assert!(!ok);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Pause and resume accept a service after a pid or name and reject invalid references.
+    #[test]
+    fn pause_takes_a_service_after_its_vm() {
+        assert_eq!(selector_and_service_of(None, false).unwrap(), (None, None));
+        assert_eq!(
+            selector_and_service_of(None, true).unwrap(),
+            (Some(Selector::Here { below: true }), None)
+        );
+        assert_eq!(
+            selector_and_service_of(Some(OsStr::new("7/db")), false).unwrap(),
+            (Some(Selector::Pid(7)), Some("db".to_string()))
+        );
+        assert!(selector_and_service_of(Some(OsStr::new("7/../x")), false).is_err());
+        assert!(selector_and_service_of(Some(OsStr::new("")), false).is_err());
     }
 
     #[test]
@@ -4873,46 +5021,86 @@ PUBLISHED     -
         );
     }
 
-    /// Pause and resume require a running VM with a control socket; report the socket's error.
+    /// A whole run includes the primary and services with listening control sockets.
+    /// An explicit service is selected alone, even if stopped.
+    #[test]
+    fn a_runs_vms_are_its_primary_and_its_running_services() {
+        let dir = tmpdir("run-vms");
+        let mut e = entry(dir.clone(), None);
+        e.control = Some(dir.join("vmm.sock"));
+        e.services = ["db", "cache", "web", "never"]
+            .iter()
+            .map(|s| ServiceEntry {
+                name: s.to_string(),
+                exec_addr: String::new(),
+                stale_recipe: None,
+            })
+            .collect();
+        for (svc, up) in [("db", true), ("cache", false), ("web", true)] {
+            let svc_dir = dir.join(format!("svc-{svc}"));
+            std::fs::create_dir_all(&svc_dir).unwrap();
+            let sock = svc_dir.join("vmm.sock");
+            if up {
+                crate::vmmctl::serve(&sock, PauseOnly).unwrap();
+            } else {
+                // A stopped service leaves its socket behind.
+                std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            }
+        }
+        std::fs::create_dir_all(dir.join("svc-never")).unwrap();
+        let pid = e.pid;
+        let names: Vec<String> = run_vms(&e, None)
+            .unwrap()
+            .into_iter()
+            .map(|vm| vm.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                format!("devcontainer (pid {pid})"),
+                format!("devcontainer/db (pid {pid})"),
+                format!("devcontainer/web (pid {pid})"),
+            ]
+        );
+        assert_eq!(
+            run_vms(&e, Some("cache")).unwrap(),
+            [RunVm {
+                name: format!("devcontainer/cache (pid {pid})"),
+                control: Some(dir.join("svc-cache/vmm.sock")),
+            }]
+        );
+        // Distinguish an unknown service from a stopped one.
+        let err = run_vms(&e, Some("dbb")).unwrap_err().to_string();
+        assert_eq!(err, "no compose service is named dbb");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Pause and resume require a listening control socket and report the VM's errors.
     #[test]
     fn pause_line_reports_each_vm() {
         let dir = tmpdir("pause");
         let sock = dir.join("vmm.sock");
+        let mut vm = RunVm {
+            name: "devcontainer/db (pid 7)".into(),
+            control: Some(sock.clone()),
+        };
+        let (line, ok) = pause_line(&vm, PauseRequest::Pause);
+        assert_eq!(line, "devcontainer/db (pid 7) is not running\n");
+        assert!(!ok);
+
         crate::vmmctl::serve(&sock, PauseOnly).unwrap();
-        let mut e = entry(dir.clone(), None);
-        e.control = Some(sock);
-        let (line, ok) = pause_line(&e, PauseRequest::Pause);
-        assert_eq!(
-            line,
-            format!("devcontainer (pid {}) is not running\n", e.pid)
-        );
-        assert!(!ok);
-
-        // The run holds its state dir's lock.
-        let lock = std::fs::File::open(&dir).unwrap();
-        // SAFETY: the fd is owned by `lock`, which outlives the call.
-        assert_eq!(
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
-        let (line, ok) = pause_line(&e, PauseRequest::Pause);
-        assert_eq!(line, format!("paused devcontainer (pid {})\n", e.pid));
+        let (line, ok) = pause_line(&vm, PauseRequest::Pause);
+        assert_eq!(line, "paused devcontainer/db (pid 7)\n");
         assert!(ok);
-        let (line, ok) = pause_line(&e, PauseRequest::Resume);
-        assert_eq!(
-            line,
-            format!("devcontainer (pid {}): vcpu 1 exited\n", e.pid)
-        );
+        let (line, ok) = pause_line(&vm, PauseRequest::Resume);
+        assert_eq!(line, "devcontainer/db (pid 7): vcpu 1 exited\n");
         assert!(!ok);
 
-        e.control = None;
-        let (line, ok) = pause_line(&e, PauseRequest::Pause);
+        vm.control = None;
+        let (line, ok) = pause_line(&vm, PauseRequest::Pause);
         assert_eq!(
             line,
-            format!(
-                "devcontainer (pid {}) has no control socket (started by an older vk?)\n",
-                e.pid
-            )
+            "devcontainer/db (pid 7) has no control socket (started by an older vk?)\n"
         );
         assert!(!ok);
         std::fs::remove_dir_all(&dir).ok();

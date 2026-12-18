@@ -688,6 +688,14 @@ impl VsockPort {
 /// vk-core, where `vsock-auto://` resolution shares the single spelling of that suffix.
 pub use vk_core::net::hybrid_socket;
 
+/// The name of a run directory's VM control socket ([`VmSpec::control`]).
+pub const CONTROL_SOCKET: &str = "vmm.sock";
+
+/// Path to the VM's control socket in `run_dir`.
+pub fn vm_control_socket(run_dir: &Path) -> PathBuf {
+    run_dir.join(CONTROL_SOCKET)
+}
+
 /// Everything needed to boot one microVM, independent of the VMM.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct VmSpec {
@@ -795,9 +803,9 @@ pub struct VmSpec {
     /// boot child relays it to COM1 as it does the guest agent ([`crate::relay::serve_socket`]).
     #[serde(default)]
     pub serial_input: Option<PathBuf>,
-    /// A Unix socket the boot child answers VM control requests on ([`crate::vmmctl`]).
-    #[serde(default)]
-    pub control: Option<PathBuf>,
+    /// Every boot child serves VM control requests ([`crate::vmmctl`]) on this Unix socket.
+    /// [`vm_control_socket`] derives its path from the VM's run directory.
+    pub control: PathBuf,
     /// A snapshot directory ([`crate::vmmctl`]) the VM starts from instead of booting.
     #[serde(default)]
     pub restore_from: Option<PathBuf>,
@@ -974,6 +982,7 @@ mod tests {
             "net": "None",
             "balloon": false,
             "serial_log": "/run/console.log",
+            "control": "/run/vmm.sock",
             "bios": true,
         }))
         .unwrap();
