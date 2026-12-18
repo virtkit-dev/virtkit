@@ -24,6 +24,8 @@ use crate::vmm::Vmm;
 use crate::vmm::builder::attach_pci_device;
 use crate::vmm::builder::{attach_mmio_device, setup_terminal_raw_mode};
 use crate::vmm::device_manager::shm::ShmManager;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use devices::display::PhysicalSize as PhysicalSizeEdid;
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 use devices::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
 use devices::legacy::IrqChip;
@@ -236,6 +238,35 @@ impl<'a> AttachContext<'a> {
             .ok_or_else(|| VmmError::Internal("a USB controller needs the PCI bus".into()))?
             .register_xhci(vm, guest_memory, devices)
             .map_err(|e| VmmError::Internal(e.to_string()))
+    }
+
+    /// Attach a bochs-display device through [`PciDeviceManager`] (local patch, see VENDOR.md).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn register_display(
+        &mut self,
+        framebuffer_size: u64,
+        edid: &[u8],
+    ) -> Result<AttachedDisplay, VmmError> {
+        let vm = self.vmm.vm.fd_shared();
+        let pci = self.vmm.pci_device_manager.as_mut().ok_or_else(|| {
+            VmmError::Internal(
+                "Cannot attach the display without PCI. Add the display through \
+                     PciDeviceManager."
+                    .into(),
+            )
+        })?;
+        let slot = self
+            .vmm
+            .vm
+            .take_mem_slot()
+            .map_err(|e| VmmError::Internal(e.to_string()))?;
+        let (framebuffer, registers) = pci
+            .register_bochs_display(vm, slot, framebuffer_size, edid)
+            .map_err(|e| VmmError::Internal(e.to_string()))?;
+        Ok(AttachedDisplay {
+            framebuffer,
+            registers,
+        })
     }
 
     /// The VM's guest memory map.
@@ -1543,6 +1574,112 @@ impl UsbController {
 impl<'a> AttachDevice<'a> for UsbController {
     fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
         ctx.register_usb_controller(self.devices)
+    }
+}
+
+/// The video memory and registers of an attached display.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) struct AttachedDisplay {
+    framebuffer: Arc<crate::vmm::device_manager::kvm::framebuffer::Framebuffer>,
+    registers: Arc<Mutex<devices::bochs_display::Registers>>,
+}
+
+/// This PCI device emulates QEMU's bochs-display (local patch, see VENDOR.md). The guest draws
+/// directly into video memory. The EDID advertises the resolution passed to
+/// [`DisplayDevice::new`]. Use [`DisplayDevice::handle`] to obtain a handle for reading the
+/// screen.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub struct DisplayDevice {
+    framebuffer_size: u64,
+    edid: Box<[u8]>,
+    handle: DisplayHandle,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl DisplayDevice {
+    /// The minimum framebuffer size is QEMU's default for bochs-display.
+    pub const MIN_FRAMEBUFFER_SIZE: u64 = 16 << 20;
+    /// EDID encodes each dimension in 12 bits.
+    pub const MAX_DIMENSION: u32 = 0xfff;
+
+    /// Create a display with a preferred resolution of `width` x `height`. When the display is
+    /// attached, the VMM allocates enough video memory for 32 bits per pixel. The VMM rounds the
+    /// size up to a power of two, with a minimum of [`Self::MIN_FRAMEBUFFER_SIZE`].
+    pub fn new(width: u32, height: u32) -> Result<Self, VmmError> {
+        let framebuffer_size = Self::framebuffer_size(width, height).ok_or_else(|| {
+            VmmError::Internal(format!(
+                "Unsupported display resolution {width}x{height}. Use a width of 640-{0} pixels \
+                 and a height of 480-{0} pixels.",
+                Self::MAX_DIMENSION
+            ))
+        })?;
+        let params = devices::display::EdidParams {
+            physical_size: PhysicalSizeEdid::Dpi(96),
+            display_name: "virtkit".to_string(),
+            ..Default::default()
+        };
+        let edid = devices::display::EdidInfo::new(width, height, &params).bytes();
+        Ok(Self {
+            framebuffer_size,
+            edid,
+            handle: DisplayHandle::default(),
+        })
+    }
+
+    /// Return the required framebuffer size in bytes, or `None` for unsupported dimensions.
+    pub fn framebuffer_size(width: u32, height: u32) -> Option<u64> {
+        if width < 640
+            || height < 480
+            || width > Self::MAX_DIMENSION
+            || height > Self::MAX_DIMENSION
+        {
+            return None;
+        }
+        (u64::from(width) * u64::from(height) * 4)
+            .max(Self::MIN_FRAMEBUFFER_SIZE)
+            .checked_next_power_of_two()
+    }
+
+    /// Return a handle that any thread can use to read the display after attachment.
+    pub fn handle(&self) -> DisplayHandle {
+        self.handle.clone()
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl<'a> AttachDevice<'a> for DisplayDevice {
+    fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
+        let attached = ctx.register_display(self.framebuffer_size, &self.edid)?;
+        self.handle
+            .0
+            .set(attached)
+            .map_err(|_| VmmError::Internal("Cannot attach the same display twice.".into()))
+    }
+}
+
+/// The display mode selected by the guest.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use devices::bochs_display::Mode as DisplayMode;
+
+/// Reads a [`DisplayDevice`]'s screen.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[derive(Clone, Default)]
+pub struct DisplayHandle(Arc<std::sync::OnceLock<AttachedDisplay>>);
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl DisplayHandle {
+    /// Return the current display mode. Return `None` before attachment, while the display is
+    /// disabled or when the guest selects an invalid mode.
+    pub fn mode(&self) -> Option<DisplayMode> {
+        self.0.get()?.registers.lock().unwrap().mode()
+    }
+
+    /// Copy video memory starting at `offset` into `out`. Return the number of bytes copied, or
+    /// zero before attachment.
+    pub fn read(&self, offset: usize, out: &mut [u8]) -> usize {
+        self.0
+            .get()
+            .map_or(0, |display| display.framebuffer.read(offset, out))
     }
 }
 

@@ -22,6 +22,9 @@ pub mod pci;
 // An IDE CD-ROM for booting ISO images (local patch, see VENDOR.md).
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub mod atapi;
+// QEMU's bochs-display, a framebuffer on the PCI bus (local patch, see VENDOR.md).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub mod bochs_display;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub mod ide;
 // USB host device passthrough (local patch, see VENDOR.md).

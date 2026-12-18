@@ -57,6 +57,8 @@ pub use device_builders::{
 pub use device_builders::{ConsoleBuilder, ConsoleDevice};
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 pub use device_builders::{DisplayBackend, DisplayInfoBuilder};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use device_builders::{DisplayDevice, DisplayHandle, DisplayMode};
 #[cfg(feature = "gpu")]
 pub use device_builders::{GpuDevice, VirglRendererFlags};
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]

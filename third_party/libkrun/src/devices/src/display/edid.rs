@@ -156,11 +156,17 @@ fn populate_detailed_timing(edid_block: &mut [u8], info: &EdidInfo) {
     //    if flags & DBLSCAN: refresh /= 2
     //    if vscan > 1: refresh /= vscan
     //
-    let htotal = info.width + (info.horizontal_blanking as u32);
-    let vtotal = info.height + (info.vertical_blanking as u32);
-    let mut clock: u16 = ((info.refresh_rate * htotal * vtotal) / 10000) as u16;
-    // Round to nearest 10khz.
-    clock = ((clock + 5) / 10) * 10;
+    let htotal = u64::from(info.width) + u64::from(info.horizontal_blanking);
+    let vtotal = u64::from(info.height) + u64::from(info.vertical_blanking);
+    let clock = u64::from(info.refresh_rate)
+        .saturating_mul(htotal)
+        .saturating_mul(vtotal)
+        / 10000;
+    // Round the pixel clock to the nearest 100 kHz.
+    let clock = ((clock + 5) / 10) * 10;
+    // The field holds at most 655.35 MHz. A mode that needs a faster clock gets a lower refresh
+    // rate (local patch, see VENDOR.md).
+    let clock = u16::try_from(clock).unwrap_or(u16::MAX);
     edid_block[0..2].copy_from_slice(&clock.to_le_bytes());
 
     let width_lsb: u8 = (info.width & 0xFF) as u8;
@@ -384,6 +390,24 @@ mod tests {
         );
         assert_eq!((edid[18], edid[19]), (1, 4));
         assert_eq!(&edid[72..77], &[0x00, 0x00, 0x00, 0xFC, 0x00]);
+    }
+
+    #[test]
+    fn the_pixel_clock_stays_within_its_field() {
+        for (width, height, clock) in [
+            (1920, 1080, 16810),
+            (4080, 2304, u16::MAX),
+            (2728, 3272, u16::MAX),
+            (4095, 4095, u16::MAX),
+            (u32::MAX, u32::MAX, u16::MAX),
+        ] {
+            let edid = EdidInfo::new(width, height, &EdidParams::default()).bytes();
+            assert_eq!(
+                u16::from_le_bytes([edid[54], edid[55]]),
+                clock,
+                "{width}x{height}"
+            );
+        }
     }
 
     // Android's PhysicalDisplayId is derived from the EDID manufacturer ID

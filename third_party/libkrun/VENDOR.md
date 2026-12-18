@@ -1546,3 +1546,35 @@ boot firmware, paravirtual BIOS included, start with the fast-string bit of IA32
 as after a power-on. KVM clears it and only the direct kernel boot set it. Without it Linux 6.1
 hangs early: it drops ERMS, keeps FSRM, and its `memmove` then runs away on copies shorter than
 32 bytes. Covered by `firmware_vcpus_get_fast_strings_and_keep_the_other_misc_enable_bits`.
+
+### Display
+
+`src/devices/src/bochs_display.rs (new)` + `src/devices/src/{lib.rs,display/edid.rs}` +
+`src/libkrun/src/{api/{device_builders.rs,mod.rs},vmm/{linux/vstate.rs,
+device_manager/kvm/{framebuffer.rs (new),mod.rs,pci.rs}}}` — On Linux x86_64, `DisplayDevice`
+emulates QEMU's `bochs-display` PCI device (ID `1234:1111`, class `03/80/00`). The device has no
+legacy VGA ports, VGA BIOS or interrupt.
+
+BAR0 exposes video memory through a prefetchable 32-bit window. Its size is a power of two and at
+least 16 MiB. BAR2 occupies 4 KiB. It exposes the EDID at offset 0, the DISPI registers at `0x500`
+and QEMU's extended registers at `0x600`. DISPI reports ID `0xB0C5` and the video memory size in
+64 KiB units. The extended registers report their size and the framebuffer byte order. This layout
+follows QEMU's `hw/display/bochs-display.c`.
+
+The EDID advertises the configured resolution as the preferred mode for edk2's QemuVideoDxe and
+Linux's bochs-drm. The EDID pixel clock field holds at most 655.35 MHz. If a resolution needs a
+faster clock at 60 Hz, the EDID advertises a lower refresh rate.
+
+The VMM allocates anonymous host memory for the framebuffer. `Vm::take_mem_slot` reserves a KVM
+memory slot. The VMM maps the framebuffer at BAR0 so the guest can draw directly. The mapping
+requires PCI memory decoding and a nonzero BAR0 address. Probing BAR0 removes the mapping.
+When the guest moves BAR0, the VMM recreates the slot and preserves the pixels.
+If KVM fails to remove the slot, the VMM keeps the host memory allocated.
+
+BAR0 initially occupies an aligned range near the top of the PCI BAR window. BAR2 uses the
+display's device slot. `DisplayHandle` lets the host read the current display mode and copy pixels.
+VMs with a display cannot save or restore snapshots.
+
+Covered by the `bochs_display` and `framebuffer` tests,
+`the_pixel_clock_stays_within_its_field`, `framebuffer_bars_do_not_overlap`,
+`a_display_precludes_snapshots` and `test_vm_memory_init`.

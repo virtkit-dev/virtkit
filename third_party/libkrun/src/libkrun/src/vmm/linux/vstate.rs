@@ -926,6 +926,18 @@ impl Vm {
         self.fd.clone()
     }
 
+    /// Reserve the next KVM memory slot for a region that the VMM maps after guest RAM, such as
+    /// a framebuffer (local patch, see VENDOR.md).
+    #[cfg(target_arch = "x86_64")]
+    pub fn take_mem_slot(&mut self) -> Result<u32> {
+        let slot = self.next_mem_slot;
+        if i64::from(slot) >= i64::from(self.fd.check_extension_int(NrMemslots)) {
+            return Err(Error::NotEnoughMemorySlots);
+        }
+        self.next_mem_slot += 1;
+        Ok(slot)
+    }
+
     #[allow(unused)]
     #[cfg(target_arch = "x86_64")]
     /// Saves and returns the Kvm Vm state.
@@ -2572,6 +2584,19 @@ mod tests {
         // Create valid memory region and test that the initialization is successful.
         let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         assert!(vm.memory_init(&gm, kvm_context.max_memslots()).is_ok());
+
+        // A region mapped after guest RAM takes the next slot, up to KVM's limit.
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(vm.take_mem_slot().unwrap(), 1);
+            vm.next_mem_slot = kvm_context.max_memslots() as u32 - 1;
+            let last = vm.next_mem_slot;
+            assert_eq!(vm.take_mem_slot().unwrap(), last);
+            assert!(matches!(
+                vm.take_mem_slot(),
+                Err(Error::NotEnoughMemorySlots)
+            ));
+        }
 
         // Set the maximum number of memory slots to 1 in KvmContext to check the error
         // path of memory_init. Create 2 non-overlapping memory slots.
