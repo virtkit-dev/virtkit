@@ -10,6 +10,8 @@ All notable changes to virtkit will be documented in this file.
   `x-virtkit.display: true` in compose, then connect a VNC client to `vnc.sock` in the run
   directory. To choose a resolution and also accept TCP connections on `127.0.0.1:5901`, set
   `x-virtkit.display` to `{ resolution: 1920x1080, listen: 5901 }`.
+- **`vk vnc` connects a VNC client to a VM's display**, through a local TCP port
+  (`--listen 5901`) or through stdin and stdout.
 
 ### Changed
 

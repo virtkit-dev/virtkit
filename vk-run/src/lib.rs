@@ -52,6 +52,7 @@ pub mod version;
 pub mod vmlist;
 pub mod vms;
 pub mod vmstate;
+pub mod vnc;
 pub mod winiso;
 
 // Reachable as `crate::config` and so on, as in vk-driver.

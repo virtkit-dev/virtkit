@@ -290,6 +290,7 @@ const LIVE_VERBS: &[&str] = &[
     "cp",
     "ssh",
     "ssh-config",
+    "vnc",
 ];
 const LIVE_PRIMARY_VERBS: &[&str] = &["reboot", "pause", "resume", "snapshot"];
 
