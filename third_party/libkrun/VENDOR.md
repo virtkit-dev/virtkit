@@ -582,6 +582,12 @@ declares the span only for a guest whose RAM stays below it. Covered by the `shm
 beyond the INTx range (GSIs 5–23 except 8 for the RTC and 9 for the SCI) use MSI-X alone.
 They get interrupt pin 0, line 0xff and no `_PRT` entry. Bus 0 limits the count to 31 devices.
 
+`src/arch/src/x86_64/acpi.rs` — `_PRT` uses 0xFFFF for all functions of a slot
+(ACPI 6.5 § 6.2.13). Windows 7 requires this wildcard. With a specific function number,
+viostor found no INTx interrupt on first boot, before MSI-X setup, and Windows stopped
+with INACCESSIBLE_BOOT_DEVICE (0x7B). Each routed slot has one function on INTA.
+Linux compares only the slot. The DSDT test checks the wildcard.
+
 Covered by the `virtio::pci::tests` (`msix_*`, `with_msix_enabled_*`, `without_msix_*`,
 `queue_notify_ioevents_*`, `a_shared_memory_region_*`, `a_device_without_intx_*`,
 `bus_master_reenable_*`), the `virtio::msix` tests

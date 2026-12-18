@@ -259,7 +259,11 @@ fn build_dsdt(
         let mut prt = PackageBuilder::new();
         for function in &pci_host.functions {
             let mut route = PackageBuilder::new();
-            let address = (u32::from(function.device) << 16) | u32::from(function.function);
+            // ACPI 6.5 § 6.2.13: the address's low word is 0xFFFF (any function of the slot);
+            // each function is alone in its slot and raises INTA. Windows 7 matches no other
+            // address, and its storage on INTx (before MSI-X is set up) finds no interrupt
+            // (local patch).
+            let address = (u32::from(function.device) << 16) | 0xffff;
             let pin = 0u32;
             let gsi = function.gsi;
             route.add_element(&address);
@@ -864,6 +868,11 @@ mod tests {
 
         assert!(bytes.windows(4).any(|part| part == b"PCI0"));
         assert!(bytes.windows(4).any(|part| part == b"_PRT"));
+        // Package { 0x0001FFFF, 0 (INTA), Zero, 5 }: the slot's address with all functions.
+        assert!(bytes.windows(12).any(|part| part
+            == [
+                0x12, 0x0b, 0x04, 0x0c, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x05
+            ]));
         assert_eq!(
             bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
             0
