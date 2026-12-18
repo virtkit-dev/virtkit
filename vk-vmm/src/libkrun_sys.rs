@@ -415,7 +415,11 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
         .map_err(krun("building the VM"))?;
     let handle = vmm.handle().map_err(krun("VM handle"))?;
     if let Some(socket) = &spec.control {
-        crate::vmmctl::serve(socket, Controlled(handle.clone()))?;
+        let controlled = Controlled {
+            handle: handle.clone(),
+            snapshots: spec.guest_agent.is_some(),
+        };
+        crate::vmmctl::serve(socket, controlled)?;
     }
     // `hyperv` stands for "a Windows guest" here; no other spec sets it.
     let grace = if spec.hyperv {
@@ -546,23 +550,32 @@ fn block_sigterm() {
 }
 
 /// The VMM, as the control socket drives it.
-struct Controlled(VmmHandle);
+struct Controlled {
+    handle: VmmHandle,
+    /// Only bundle VMs support snapshots. A vk-agent guest's shared directories
+    /// and vsock connections cannot be restored.
+    snapshots: bool,
+}
 
 impl crate::vmmctl::Control for Controlled {
     fn pause(&self) -> Result<()> {
-        VmmHandle::pause(&self.0).map_err(|e| anyhow::anyhow!("pausing the VM: {e}"))
+        VmmHandle::pause(&self.handle).map_err(|e| anyhow::anyhow!("pausing the VM: {e}"))
     }
 
     fn resume(&self) -> Result<()> {
-        VmmHandle::resume(&self.0).map_err(|e| anyhow::anyhow!("resuming the VM: {e}"))
+        VmmHandle::resume(&self.handle).map_err(|e| anyhow::anyhow!("resuming the VM: {e}"))
     }
 
     fn snapshot(&self, dir: &std::path::Path) -> Result<()> {
-        VmmHandle::snapshot(&self.0, dir).map_err(|e| anyhow::anyhow!("snapshotting the VM: {e}"))
+        if !self.snapshots {
+            bail!("only a bundle VM can be snapshotted");
+        }
+        VmmHandle::snapshot(&self.handle, dir)
+            .map_err(|e| anyhow::anyhow!("snapshotting the VM: {e}"))
     }
 
     fn quit(&self) -> Result<()> {
-        VmmHandle::quit(&self.0).map_err(|e| anyhow::anyhow!("ending the VM: {e}"))
+        VmmHandle::quit(&self.handle).map_err(|e| anyhow::anyhow!("ending the VM: {e}"))
     }
 }
 

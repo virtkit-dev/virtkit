@@ -18,6 +18,8 @@ All notable changes to virtkit will be documented in this file.
   as `--drivers` and 0.1.141 as `--serial-rng-drivers`. The paravirtual BIOS switches off
   when Windows takes over the disk or CD drive. `RUN`, `vk run` and `vk exec` support
   PowerShell 2.0.
+- **`vk pause` and `vk resume` now work on Linux VMs registered by `vk run`**
+  as the primary VM. `vk snapshot` still requires a Windows bundle VM.
 
 ### Fixed
 

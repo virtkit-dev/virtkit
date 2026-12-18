@@ -3576,7 +3576,8 @@ async fn build_and_boot(
         tpm_state: None,
         usb,
         serial_input: None,
-        control: None,
+        // `vk pause` and `vk resume` use this socket in the registered run's 0700 directory.
+        control: Some(work.join(crate::uefi::CONTROL_SOCKET)),
         restore_from: None,
         boot_disk,
         bios: false,
@@ -3708,7 +3709,7 @@ async fn build_and_boot(
             stale_recipe,
             services: service_entries,
             guest_agent: None,
-            control: None,
+            control: Some(work.join(crate::uefi::CONTROL_SOCKET)),
             created_by: Some(crate::version::own_version()),
         })
     });

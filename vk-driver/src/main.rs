@@ -3077,7 +3077,7 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Freeze a running UEFI VM's vCPUs
+    /// Freeze a running VM's vCPUs
     ///
     /// The guest stops where it is, its memory and devices kept, until `vk resume`. Selects
     /// the VM whose project is the current directory by default; pass a name, a pid or a

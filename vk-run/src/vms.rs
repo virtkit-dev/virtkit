@@ -102,13 +102,21 @@ pub struct VmEntry {
     /// `vk cp` use instead of `exec_addr`; `None` for a guest running vk-agent.
     #[serde(default, with = "crate::names::opt_os_string")]
     pub guest_agent: Option<PathBuf>,
-    /// The VM's control socket ([`crate::vmmctl`]), which `vk pause` and `vk resume` use;
-    /// `None` for a VM without one.
+    /// Control socket for `vk pause`, `vk resume` and `vk snapshot` ([`crate::vmmctl`]).
     #[serde(default, with = "crate::names::opt_os_string")]
     pub control: Option<PathBuf>,
     /// `vk --version` of the process that started this VM. Absent from older entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+}
+
+impl VmEntry {
+    /// Only Windows bundle VMs (UEFI or BIOS) record a qemu-ga socket
+    /// ([`VmEntry::guest_agent`]). Snapshots cannot preserve a Linux guest's
+    /// shared directories or vk-agent's vsock connections.
+    pub fn is_bundle(&self) -> bool {
+        self.guest_agent.is_some()
+    }
 }
 
 /// A sibling compose service declared alongside the primary VM.
@@ -2889,7 +2897,7 @@ pub fn pause_cmd(target: Option<Selector>, all: bool, req: PauseRequest) -> Resu
         ok &= done;
     }
     if out.is_empty() {
-        out.push_str("no running vk VM can be paused (only UEFI guests can)\n");
+        out.push_str("no running vk VM can be paused (one started by an older vk cannot)\n");
     }
     Ok((out, ok))
 }
@@ -2903,7 +2911,7 @@ fn pause_line(entry: &VmEntry, req: PauseRequest) -> (String, bool) {
     }
     let Some(socket) = &entry.control else {
         return (
-            format!("{vm} has no control socket (only UEFI guests can be paused)\n"),
+            format!("{vm} has no control socket (started by an older vk?)\n"),
             false,
         );
     };
@@ -2911,6 +2919,20 @@ fn pause_line(entry: &VmEntry, req: PauseRequest) -> (String, bool) {
         Ok(()) => (format!("{} {vm}\n", req.done()), true),
         Err(e) => (format!("{vm}: {e:#}\n"), false),
     }
+}
+
+/// Return the control socket only for a bundle VM ([`VmEntry::is_bundle`]).
+fn snapshot_control(entry: &VmEntry) -> Result<&Path> {
+    entry
+        .control
+        .as_deref()
+        .filter(|_| entry.is_bundle())
+        .with_context(|| {
+            format!(
+                "{} (pid {}) cannot be snapshotted: only a bundle VM (UEFI or BIOS) can",
+                entry.label, entry.pid
+            )
+        })
 }
 
 /// Snapshot the bundle VM (UEFI or BIOS) selected by a pid or project directory (the current
@@ -2921,10 +2943,7 @@ pub fn snapshot_cmd(target: Option<Selector>, out: &Path) -> Result<String> {
         Selection::Matched(_) => bail!("more than one VM matches; name one by its pid"),
         Selection::Empty(out, _) => bail!("{}", out.trim()),
     };
-    let control = entry
-        .control
-        .as_ref()
-        .with_context(|| format!("{} (pid {}) cannot be snapshotted", entry.label, entry.pid))?;
+    let control = snapshot_control(&entry)?;
     let machine = |_: &Path| {
         Ok(crate::snapshot::Machine {
             cpus: entry.cpus,
@@ -4840,6 +4859,20 @@ PUBLISHED     -
         }
     }
 
+    /// A control socket alone does not qualify a Linux VM for snapshots.
+    #[test]
+    fn only_a_bundle_vm_is_snapshotted() {
+        let mut e = entry(PathBuf::from("/run/vk/x"), None);
+        e.control = Some(PathBuf::from("/run/vk/x/vmm.sock"));
+        let err = snapshot_control(&e).unwrap_err().to_string();
+        assert!(err.contains("only a bundle VM"), "{err}");
+        e.guest_agent = Some(PathBuf::from("/run/vk/x/qga.sock"));
+        assert_eq!(
+            snapshot_control(&e).unwrap(),
+            Path::new("/run/vk/x/vmm.sock")
+        );
+    }
+
     /// Pause and resume require a running VM with a control socket; report the socket's error.
     #[test]
     fn pause_line_reports_each_vm() {
@@ -4877,7 +4910,7 @@ PUBLISHED     -
         assert_eq!(
             line,
             format!(
-                "devcontainer (pid {}) has no control socket (only UEFI guests can be paused)\n",
+                "devcontainer (pid {}) has no control socket (started by an older vk?)\n",
                 e.pid
             )
         );
