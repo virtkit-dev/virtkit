@@ -1700,6 +1700,25 @@ impl DisplayHandle {
             .get()
             .map_or(0, |display| display.framebuffer.read(offset, out))
     }
+
+    /// Report which 4 KiB framebuffer pages the guest wrote since the previous call. Page `n`
+    /// corresponds to bit `n % 64` of `pages[n / 64]`. Reading the log resets it.
+    ///
+    /// If this method returns `true`, the bitmap is reliable and each clear bit means the
+    /// corresponding page did not change. If it returns `false`, ignore the bitmap and treat
+    /// every page as potentially changed.
+    ///
+    /// All clones of this handle share the same dirty log. Use a single reader to collect
+    /// updates.
+    pub fn written(&self, pages: &mut Vec<u64>) -> bool {
+        match self.0.get() {
+            Some(display) => display.framebuffer.written(pages),
+            None => {
+                pages.clear();
+                false
+            }
+        }
+    }
 }
 
 /// A virtio entropy source (RNG) device.

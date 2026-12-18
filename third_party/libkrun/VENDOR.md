@@ -1579,6 +1579,16 @@ Covered by the `bochs_display` and `framebuffer` tests,
 `the_pixel_clock_stays_within_its_field`, `framebuffer_bars_do_not_overlap`,
 `a_display_precludes_snapshots` and `test_vm_memory_init`.
 
+### Display: dirty tracking
+
+`src/libkrun/src/{api/device_builders.rs,vmm/device_manager/kvm/framebuffer.rs}` — KVM tracks
+guest writes to framebuffer memory with `KVM_MEM_LOG_DIRTY_PAGES`. `DisplayHandle::written` reads
+and resets the dirty log with `KVM_GET_DIRTY_LOG`. The bitmap identifies the 4 KiB pages the guest
+wrote. Moving or unmapping BAR0 discards the old slot's dirty log. `DisplayHandle::written` returns
+`false` on the first call, after a mapping change or if the log cannot be read. A VNC server
+must then read the entire frame. With a reliable bitmap and an unchanged display mode, the server
+can read just the lines that overlap dirty pages. Covered by the `framebuffer` tests.
+
 ### USB keyboard and tablet
 
 `src/devices/src/usb/{hid.rs (new),mod.rs}` + `src/libkrun/src/api/{device_builders.rs,mod.rs}`
