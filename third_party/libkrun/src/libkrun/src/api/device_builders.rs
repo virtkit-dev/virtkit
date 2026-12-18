@@ -1563,6 +1563,24 @@ impl UsbController {
         self.devices.push(Box::new(device));
         Ok(())
     }
+
+    /// Plug in an emulated USB keyboard and tablet (absolute pointer), the input of a
+    /// display, which the returned handles feed (local patch, see VENDOR.md).
+    pub fn add_input(&mut self) -> UsbInput {
+        let (keyboard_device, keyboard) = devices::usb::hid::HidDevice::keyboard();
+        let (tablet_device, tablet) = devices::usb::hid::HidDevice::tablet();
+        self.devices.push(Box::new(keyboard_device));
+        self.devices.push(Box::new(tablet_device));
+        UsbInput { keyboard, tablet }
+    }
+}
+
+/// The emulated keyboard and tablet [`UsbController::add_input`] plugs in.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[derive(Clone)]
+pub struct UsbInput {
+    pub keyboard: devices::usb::hid::Keyboard,
+    pub tablet: devices::usb::hid::Tablet,
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

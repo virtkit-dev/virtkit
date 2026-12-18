@@ -3,7 +3,8 @@
 
 //! USB host device passthrough (local patch, see VENDOR.md): an xHCI host controller
 //! ([`xhci`]) on the PCI bus ([`xhci_pci`]) whose root ports carry [`UsbDevice`]s, and the
-//! device that relays transfers to a host device through Linux usbfs ([`usbfs`]).
+//! device that relays transfers to a host device through Linux usbfs ([`usbfs`]), and the
+//! emulated keyboard and tablet of a display ([`hid`]).
 //!
 //! Control, bulk and interrupt transfers are relayed. Isochronous endpoints can be
 //! configured but every transfer on them fails; streams and hubs behind a root port are
@@ -11,6 +12,7 @@
 
 use std::sync::Arc;
 
+pub mod hid;
 #[cfg(target_os = "linux")]
 pub mod usbfs;
 pub mod xhci;

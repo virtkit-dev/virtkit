@@ -42,8 +42,6 @@ pub use device_builders::NetFlags;
 pub use device_builders::PciDeviceManager;
 #[cfg(not(feature = "tee"))]
 pub use device_builders::RngDevice;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub use device_builders::UsbController;
 #[cfg(all(feature = "vhost-user", target_os = "linux"))]
 pub use device_builders::VhostUserDevice;
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
@@ -61,8 +59,12 @@ pub use device_builders::{DisplayBackend, DisplayInfoBuilder};
 pub use device_builders::{DisplayDevice, DisplayHandle, DisplayMode};
 #[cfg(feature = "gpu")]
 pub use device_builders::{GpuDevice, VirglRendererFlags};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use device_builders::{UsbController, UsbInput};
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
 pub use device_builders::{fs_released_inodes, fs_wait_starved};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use devices::usb::hid::TABLET_MAX;
 #[cfg(feature = "blk")]
 pub use devices::virtio::block::{DiskFormat, SyncMode};
 pub use error::VmmError;

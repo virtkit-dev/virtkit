@@ -1563,3 +1563,15 @@ starts naturally aligned at the top of the BAR window, BAR2 in the function's de
 `DisplayHandle` reads the scanout the guest programmed and copies video memory out. VMs with
 a display cannot save or restore snapshots. Linux x86_64 only, like the PCI bus. Covered by
 the `bochs_display` tests.
+
+### USB keyboard and tablet
+
+`src/devices/src/usb/{hid.rs (new),mod.rs}` + `src/libkrun/src/api/{device_builders.rs,mod.rs}`
+— `UsbController::add_input` adds two full-speed USB HID devices to the xHCI controller,
+before any host device: a boot keyboard (8-byte reports, usages up to 0xFF, ErrorRollOver past
+six keys) and an absolute tablet (three buttons, X and Y in 0..`TABLET_MAX`, a wheel), the
+input of a display (`UsbInput`). Each device answers its control requests (descriptors,
+configuration, HID GET/SET_REPORT, IDLE and PROTOCOL) and completes interrupt IN transfers
+with queued reports from a worker thread of its own, as the `UsbDevice` contract requires.
+Reports wait for the device to be configured; consecutive pointer moves merge into one; at
+most 256 wait. Covered by the `usb::hid` tests.
