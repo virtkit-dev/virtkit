@@ -24,6 +24,8 @@ use crate::vmm::Vmm;
 use crate::vmm::builder::attach_pci_device;
 use crate::vmm::builder::{attach_mmio_device, setup_terminal_raw_mode};
 use crate::vmm::device_manager::shm::ShmManager;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use devices::display::PhysicalSize as PhysicalSizeEdid;
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 use devices::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
 use devices::legacy::IrqChip;
@@ -236,6 +238,30 @@ impl<'a> AttachContext<'a> {
             .ok_or_else(|| VmmError::Internal("a USB controller needs the PCI bus".into()))?
             .register_xhci(vm, guest_memory, devices)
             .map_err(|e| VmmError::Internal(e.to_string()))
+    }
+
+    /// Put a bochs-display on the PCI bus (local patch, see VENDOR.md). Only a
+    /// [`PciDeviceManager`]'s devices can.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn register_display(
+        &mut self,
+        framebuffer_size: u64,
+        edid: &[u8],
+    ) -> Result<AttachedDisplay, VmmError> {
+        let vm = self.vmm.vm.fd_shared();
+        let pci = self
+            .vmm
+            .pci_device_manager
+            .as_mut()
+            .ok_or_else(|| VmmError::Internal("a display needs the PCI bus".into()))?;
+        let slot = self.vmm.vm.take_mem_slot();
+        let (framebuffer, registers) = pci
+            .register_bochs_display(vm, slot, framebuffer_size, edid)
+            .map_err(|e| VmmError::Internal(e.to_string()))?;
+        Ok(AttachedDisplay {
+            framebuffer,
+            registers,
+        })
     }
 
     /// The VM's guest memory map.
@@ -1543,6 +1569,109 @@ impl UsbController {
 impl<'a> AttachDevice<'a> for UsbController {
     fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
         ctx.register_usb_controller(self.devices)
+    }
+}
+
+/// A display's state once attached: its video memory and registers.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) struct AttachedDisplay {
+    framebuffer: Arc<crate::vmm::device_manager::kvm::framebuffer::Framebuffer>,
+    registers: Arc<Mutex<devices::bochs_display::Registers>>,
+}
+
+/// A linear framebuffer the guest draws into: QEMU's bochs-display on the PCI bus, driven by
+/// edk2's QemuVideoDxe and Linux's bochs-drm (local patch, see VENDOR.md). Its EDID offers
+/// the preferred resolution it is made with. [`DisplayDevice::handle`] reads the screen.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub struct DisplayDevice {
+    framebuffer_size: u64,
+    edid: Box<[u8]>,
+    handle: DisplayHandle,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl DisplayDevice {
+    /// The smallest framebuffer a display has, QEMU's default for bochs-display.
+    pub const MIN_FRAMEBUFFER_SIZE: u64 = 16 << 20;
+    /// The largest width and height: the 12 bits an EDID timing has for each.
+    pub const MAX_DIMENSION: u32 = 0xfff;
+
+    /// A display preferring `width` x `height`, with video memory for at least that at 32
+    /// bits per pixel: [`Self::MIN_FRAMEBUFFER_SIZE`], or the power of two above.
+    pub fn new(width: u32, height: u32) -> Result<Self, VmmError> {
+        let framebuffer_size = Self::framebuffer_size(width, height).ok_or_else(|| {
+            VmmError::Internal(format!(
+                "display: {width}x{height} is not between 640x480 and {0}x{0}",
+                Self::MAX_DIMENSION
+            ))
+        })?;
+        let params = devices::display::EdidParams {
+            physical_size: PhysicalSizeEdid::Dpi(96),
+            display_name: "virtkit".to_string(),
+            ..Default::default()
+        };
+        let edid = devices::display::EdidInfo::new(width, height, &params).bytes();
+        Ok(Self {
+            framebuffer_size,
+            edid,
+            handle: DisplayHandle::default(),
+        })
+    }
+
+    /// The video memory a display of `width` x `height` gets, None for a size it cannot have.
+    pub fn framebuffer_size(width: u32, height: u32) -> Option<u64> {
+        if width < 640
+            || height < 480
+            || width > Self::MAX_DIMENSION
+            || height > Self::MAX_DIMENSION
+        {
+            return None;
+        }
+        (u64::from(width) * u64::from(height) * 4)
+            .max(Self::MIN_FRAMEBUFFER_SIZE)
+            .checked_next_power_of_two()
+    }
+
+    /// What reads the screen, from any thread, once the VM is built.
+    pub fn handle(&self) -> DisplayHandle {
+        self.handle.clone()
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl<'a> AttachDevice<'a> for DisplayDevice {
+    fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
+        let attached = ctx.register_display(self.framebuffer_size, &self.edid)?;
+        self.handle
+            .0
+            .set(attached)
+            .map_err(|_| VmmError::Internal("display attached twice".into()))
+    }
+}
+
+/// The scanout a guest programmed into its display.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use devices::bochs_display::Mode as DisplayMode;
+
+/// Reads a [`DisplayDevice`]'s screen.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[derive(Clone, Default)]
+pub struct DisplayHandle(Arc<std::sync::OnceLock<AttachedDisplay>>);
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl DisplayHandle {
+    /// The scanout the guest set; None before the VM is built, while the display is off or
+    /// when the mode does not fit the video memory.
+    pub fn mode(&self) -> Option<DisplayMode> {
+        self.0.get()?.registers.lock().unwrap().mode()
+    }
+
+    /// Copy video memory from `offset` into `out`: how many bytes there were (0 before the VM
+    /// is built).
+    pub fn read(&self, offset: usize, out: &mut [u8]) -> usize {
+        self.0
+            .get()
+            .map_or(0, |display| display.framebuffer.read(offset, out))
     }
 }
 

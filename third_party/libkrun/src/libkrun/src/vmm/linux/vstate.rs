@@ -926,6 +926,15 @@ impl Vm {
         self.fd.clone()
     }
 
+    /// A memory slot of its own for a region the VMM maps after the guest's memory, such as a
+    /// display's framebuffer (local patch, see VENDOR.md).
+    #[cfg(target_arch = "x86_64")]
+    pub fn take_mem_slot(&mut self) -> u32 {
+        let slot = self.next_mem_slot;
+        self.next_mem_slot += 1;
+        slot
+    }
+
     #[allow(unused)]
     #[cfg(target_arch = "x86_64")]
     /// Saves and returns the Kvm Vm state.

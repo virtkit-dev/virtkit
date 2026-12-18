@@ -7,6 +7,7 @@ use std::fmt::{Display, Formatter};
 use std::sync::{Arc, Mutex};
 
 use devices::Bus;
+use devices::bochs_display::{BochsDisplay, Registers};
 use devices::legacy::GsiRoutes;
 use devices::pci::{
     BarWindow, ConfigMechanism1, Ecam, PciAddress, PciFunction, PciIntxLine, PciRootError,
@@ -18,6 +19,8 @@ use devices::virtio::{
 };
 use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
 use vm_memory::GuestMemoryMmap;
+
+use super::framebuffer::{Framebuffer, Window};
 
 const PCI_BUS0: u8 = 0;
 /// The most GSI routes KVM accepts (`KVM_MAX_IRQ_ROUTES` on x86).
@@ -41,6 +44,8 @@ pub enum Error {
     RegisterIrqFd(kvm_ioctls::Error),
     /// A USB device found no free root port on the controller.
     UsbAttach(String),
+    /// The display's video memory could not be mapped.
+    Framebuffer(std::io::Error),
 }
 
 // Every function's BAR0 has the size of its slot in the BAR window.
@@ -57,6 +62,7 @@ impl Display for Error {
             Self::RegisterIoEvent(err) => write!(f, "failed to register queue ioeventfd: {err}"),
             Self::RegisterIrqFd(err) => write!(f, "failed to register MSI-X irqfd: {err}"),
             Self::UsbAttach(err) => write!(f, "failed to attach a USB device: {err}"),
+            Self::Framebuffer(err) => write!(f, "failed to map the display's video memory: {err}"),
         }
     }
 }
@@ -82,6 +88,8 @@ pub struct PciHostManager {
     has_usb: bool,
     #[cfg(feature = "snapshot")]
     has_ide: bool,
+    #[cfg(feature = "snapshot")]
+    has_display: bool,
     /// INTx lines skip the IDE channels' IRQs.
     legacy_ide: bool,
 }
@@ -125,6 +133,8 @@ impl PciHostManager {
             has_usb: false,
             #[cfg(feature = "snapshot")]
             has_ide: false,
+            #[cfg(feature = "snapshot")]
+            has_display: false,
             legacy_ide: false,
         }
     }
@@ -351,6 +361,53 @@ impl PciHostManager {
         Ok(())
     }
 
+    /// Put a bochs-display with `framebuffer_size` bytes of video memory and the monitor
+    /// `edid` on the bus (local patch, see VENDOR.md). Its registers (BAR2) take a device slot's
+    /// BAR window; its framebuffer (BAR0) starts at the top of the BAR window, mapped as
+    /// memory slot `slot`, and moves where the guest puts it. It has no interrupt.
+    pub fn register_bochs_display(
+        &mut self,
+        vm: Arc<VmFd>,
+        slot: u32,
+        framebuffer_size: u64,
+        edid: &[u8],
+    ) -> Result<(Arc<Framebuffer>, Arc<Mutex<Registers>>)> {
+        if self.next_device > 31 {
+            return Err(Error::BusFull);
+        }
+        let address = PciAddress::new(PCI_BUS0, self.next_device, 0);
+        let mmio_bar = arch::x86_64::layout::PCI_BAR_START
+            + u64::from(self.next_device - 1) * VIRTIO_PCI_BAR0_SIZE;
+        // Naturally aligned, above every device slot's window.
+        let framebuffer_bar =
+            (arch::x86_64::layout::PCI_BAR_END - framebuffer_size) & !(framebuffer_size - 1);
+        if framebuffer_bar < arch::x86_64::layout::PCI_BAR_START + 32 * VIRTIO_PCI_BAR0_SIZE {
+            return Err(Error::BusFull);
+        }
+        let framebuffer =
+            Framebuffer::new(vm, slot, framebuffer_size as usize).map_err(Error::Framebuffer)?;
+        let display = BochsDisplay::new(
+            framebuffer_size,
+            framebuffer_bar as u32,
+            mmio_bar as u32,
+            edid,
+            Box::new(Window(framebuffer.clone())),
+        );
+        let registers = display.registers();
+        let function: Arc<Mutex<dyn PciFunction>> = Arc::new(Mutex::new(display));
+        self.root
+            .lock()
+            .expect("Poisoned PCI root lock")
+            .insert(address, function)
+            .map_err(Error::PciRoot)?;
+        #[cfg(feature = "snapshot")]
+        {
+            self.has_display = true;
+        }
+        self.next_device += 1;
+        Ok((framebuffer, registers))
+    }
+
     /// Keep the IDE channels' IRQs from the INTx lines handed out from now on (local patch):
     /// a VM with the legacy IDE controller, before its devices are attached.
     pub fn reserve_legacy_ide(&mut self) {
@@ -387,6 +444,9 @@ impl PciHostManager {
         }
         if self.has_ide {
             return Err("a snapshot does not keep a CD drive".into());
+        }
+        if self.has_display {
+            return Err("a snapshot does not keep a display".into());
         }
         Ok(())
     }

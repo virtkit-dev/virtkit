@@ -1544,3 +1544,22 @@ boot firmware, paravirtual BIOS included, start with the fast-string bit of IA32
 as after a power-on. KVM clears it and only the direct kernel boot set it. Without it Linux 6.1
 hangs early: it drops ERMS, keeps FSRM, and its `memmove` then runs away on copies shorter than
 32 bytes. Covered by `firmware_vcpus_get_fast_strings_and_keep_the_other_misc_enable_bits`.
+
+### Display
+
+`src/devices/src/bochs_display.rs (new)` + `src/devices/src/lib.rs` +
+`src/libkrun/src/{api/{device_builders.rs,mod.rs},vmm/{linux/vstate.rs,
+device_manager/kvm/{framebuffer.rs (new),mod.rs,pci.rs}}}` — `DisplayDevice` (API) puts QEMU's
+`bochs-display` on the PCI bus: `1234:1111`, class 03/80/00, no legacy VGA ports, VGA BIOS or
+interrupt. BAR0 (prefetchable, 32-bit) is the video memory, at least 16 MiB and a power of
+two; BAR2 (4 KiB) holds the EDID blob at 0, the DISPI registers at 0x500 (ID `0xB0C5`, video
+memory in 64 KiB units) and QEMU's extended registers at 0x600 (size, framebuffer byte
+order), the layout of QEMU's `hw/display/bochs-display.c`. The EDID's detailed timing names
+the resolution the display is made with, which edk2's QemuVideoDxe and Linux's bochs-drm take
+as the preferred mode. The video memory is an anonymous host mapping in a memory slot of its
+own (`Vm::take_mem_slot`), mapped wherever BAR0 points while memory decoding is on and
+deleted and recreated when the guest moves it, so drawing never exits to the VMM. BAR0
+starts naturally aligned at the top of the BAR window, BAR2 in the function's device slot.
+`DisplayHandle` reads the scanout the guest programmed and copies video memory out. VMs with
+a display cannot save or restore snapshots. Linux x86_64 only, like the PCI bus. Covered by
+the `bochs_display` tests.
