@@ -35,7 +35,7 @@ time); libkrun loads it as a PVH ELF, like a Linux kernel. Two variable store te
 with it: an empty one, and one with Microsoft's Secure Boot keys enrolled
 (`firmware=uefi-secboot`).
 
-One local patch, `.devcontainer/nix/firmware/cloudhv-host-variables.patch`, changes the build's
+A local patch, `.devcontainer/nix/firmware/cloudhv-host-variables.patch`, changes the build's
 configuration only:
 
 - The UEFI variables are the host's. edk2's variable driver for a variable service outside the
@@ -47,6 +47,11 @@ configuration only:
   that client requires (it stops the boot otherwise). See [the design](uefi-vars-design.md).
 - edk2's TCG MOR driver is in, so the firmware has the `MemoryOverwriteRequestControl`
   variable BitLocker looks for with a TPM. MorLock is not supported.
+
+`.devcontainer/nix/firmware/cloudhv-display.patch` adds QemuVideoDxe for GOP on bochs-display
+and XhciDxe, UsbBusDxe and UsbKbDxe for the USB keyboard. It includes
+`OvmfDisplayPcds.dsc.inc` to make the video resolution PCDs dynamic. PlatformDxe can then
+set the console resolution from `PlatformConfig` at boot.
 
 ## VMM
 

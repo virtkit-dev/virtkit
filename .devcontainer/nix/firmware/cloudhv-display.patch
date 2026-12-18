@@ -1,0 +1,62 @@
+diff --git a/OvmfPkg/CloudHv/CloudHvX64.dsc b/OvmfPkg/CloudHv/CloudHvX64.dsc
+index 900b33a..bffb9a0 100644
+--- a/OvmfPkg/CloudHv/CloudHvX64.dsc
++++ b/OvmfPkg/CloudHv/CloudHvX64.dsc
+@@ -149,6 +149,8 @@
+   UefiDecompressLib|MdePkg/Library/BaseUefiDecompressLib/BaseUefiDecompressLib.inf
+   UefiHiiServicesLib|MdeModulePkg/Library/UefiHiiServicesLib/UefiHiiServicesLib.inf
+   HiiLib|MdeModulePkg/Library/UefiHiiLib/UefiHiiLib.inf
++  # vk (local patch): for the USB keyboard of a display.
++  UefiUsbLib|MdePkg/Library/UefiUsbLib/UefiUsbLib.inf
+   SortLib|MdeModulePkg/Library/UefiSortLib/UefiSortLib.inf
+   UefiBootManagerLib|MdeModulePkg/Library/UefiBootManagerLib/UefiBootManagerLib.inf
+   BootLogoLib|MdeModulePkg/Library/BootLogoLib/BootLogoLib.inf
+@@ -629,6 +631,13 @@
+ 
+   gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|0
+ 
++  #
++  # vk (local patch): the display's resolution, 1280x800 unless the PlatformConfig variable
++  # (OvmfPkg/PlatformDxe) or the display's EDID names another. Dynamic, so that what
++  # PlatformDxe and QemuVideoDxe set reaches GraphicsConsoleDxe.
++  #
++!include OvmfPkg/Include/Dsc/OvmfDisplayPcds.dsc.inc
++
+   gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosVersion|0x0208
+   gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosDocRev|0x0
+   gUefiOvmfPkgTokenSpaceGuid.PcdQemuSmbiosValidated|FALSE
+@@ -787,6 +796,15 @@
+   OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+   OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
+   OvmfPkg/VirtioRngDxe/VirtioRng.inf
++
++  #
++  # vk (local patch): a display (QEMU's bochs-display) and the USB keyboard beside it, on
++  # vk's xHCI controller.
++  #
++  OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
++  MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
++  MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
++  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+   MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+   MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
+   MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+diff --git a/OvmfPkg/CloudHv/CloudHvX64.fdf b/OvmfPkg/CloudHv/CloudHvX64.fdf
+index b0674d8..8be865a 100644
+--- a/OvmfPkg/CloudHv/CloudHvX64.fdf
++++ b/OvmfPkg/CloudHv/CloudHvX64.fdf
+@@ -231,6 +231,14 @@ INF  OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+ INF  OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
+ INF  OvmfPkg/VirtioRngDxe/VirtioRng.inf
+ 
++#
++# vk (local patch): a display and its USB keyboard.
++#
++INF  OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
++INF  MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
++INF  MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
++INF  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
++
+ !if $(SECURE_BOOT_ENABLE) == TRUE
+   INF  SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
+ !endif

@@ -205,15 +205,20 @@
         # only, swaps the platform's variable driver for edk2's client of a variable service on
         # the host (VirtMmCommunicationDxe, as for qemu's uefi-vars device), which vk's
         # vk-uefi-vars is, and adds the MemoryOverwriteRequestControl variable BitLocker looks
-        # for with a TPM. NOTICE names the edk2 and OpenSSL versions this builds: update it
-        # when a lock bump changes either.
+        # for with a TPM. firmware/cloudhv-display.patch adds QemuVideoDxe for QEMU's
+        # bochs-display, dynamic resolution PCDs for PlatformConfig, and the xHCI,
+        # USB bus and keyboard drivers.
+        # Update NOTICE whenever a lock bump changes the edk2 or OpenSSL version.
         packages.firmware =
           ((pkgs.OVMF-cloud-hypervisor.override {
             secureBoot = true;
             systemManagementModeRequired = false;
             tpmSupport = true;
           }).overrideAttrs (old: {
-            patches = (old.patches or [ ]) ++ [ ./firmware/cloudhv-host-variables.patch ];
+            patches = (old.patches or [ ]) ++ [
+              ./firmware/cloudhv-host-variables.patch
+              ./firmware/cloudhv-display.patch
+            ];
           })).fd;
 
         # Variable store templates for that flash, from the QEMU OVMF build of the same
