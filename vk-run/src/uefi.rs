@@ -1392,17 +1392,12 @@ fn guest_is_windows(socket: &Path, timeout: Duration, running: &mut dyn FnMut() 
             ga.call("guest-get-osinfo", None, slice(left))
         });
         match answer {
-            Ok(info) => return osinfo_is_windows(&info),
+            Ok(info) => return crate::qga::osinfo_is_windows(&info),
             Err(e) if e.downcast_ref::<crate::qga::AgentError>().is_some() => return false,
             Err(_) => std::thread::sleep(Duration::from_secs(2)),
         }
     }
     false
-}
-
-/// Windows reports `"id": "mswindows"` in its `guest-get-osinfo` reply.
-pub(crate) fn osinfo_is_windows(info: &serde_json::Value) -> bool {
-    info.get("id").and_then(|v| v.as_str()) == Some("mswindows")
 }
 
 /// Set the clock of the guest behind `ga` to the host's.
@@ -1462,15 +1457,6 @@ async fn hold(ch: &mut Child, console: &Path, args: &crate::run::RunArgs) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn osinfo_names_windows() {
-        let windows = serde_json::json!({"id": "mswindows", "name": "Microsoft Windows"});
-        let linux = serde_json::json!({"id": "haos", "name": "Home Assistant OS"});
-        assert!(osinfo_is_windows(&windows));
-        assert!(!osinfo_is_windows(&linux));
-        assert!(!osinfo_is_windows(&serde_json::json!({})));
-    }
 
     /// Probe a mock agent that drops the first `drops` OS queries to simulate startup,
     /// then replies with `osinfo` or rejects the command if `osinfo` is `None`.

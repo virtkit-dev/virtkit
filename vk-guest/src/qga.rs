@@ -26,6 +26,9 @@ pub struct Client {
     stale: bool,
     /// the socket it was connected through, for [`Client::reconnect`]
     socket: std::path::PathBuf,
+    /// [`Client::windows_version`] cache. Outer `None` until qemu-ga replies, inner `None`
+    /// if the Windows version is unknown.
+    windows_version: Option<Option<(u32, u32)>>,
 }
 
 /// Reports long Windows waits on stderr about once a minute, as what waits (its `label`, e.g.
@@ -143,6 +146,22 @@ struct FileRead {
     eof: bool,
 }
 
+/// Windows reports `"id": "mswindows"` in its `guest-get-osinfo` reply.
+pub fn osinfo_is_windows(info: &serde_json::Value) -> bool {
+    info.get("id").and_then(|v| v.as_str()) == Some("mswindows")
+}
+
+/// Parse `(major, minor)` from a Windows guest's `kernel-version`, e.g. `6.1` or `10.0`.
+fn windows_version_of(osinfo: &serde_json::Value) -> Option<(u32, u32)> {
+    if !osinfo_is_windows(osinfo) {
+        return None;
+    }
+    let mut parts = osinfo.get("kernel-version")?.as_str()?.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
 /// A qemu-ga error answer (`{"error": {"class": …, "desc": …}}`).
 #[derive(Debug)]
 pub struct AgentError {
@@ -174,6 +193,7 @@ impl Client {
                         buf: Vec::new(),
                         stale: false,
                         socket: socket.to_path_buf(),
+                        windows_version: None,
                     };
                     client.sync(deadline.saturating_duration_since(std::time::Instant::now()))?;
                     Ok(client)
@@ -220,6 +240,21 @@ impl Client {
                 Err(_) => progress.tick(),
             }
         }
+    }
+
+    /// Cache the Windows `kernel-version` from `guest-get-osinfo` as `(major, minor)` per
+    /// connection. Windows 7 and Server 2008 R2 report 6.1. Cache `None` for agent errors,
+    /// non-Windows guests and missing or malformed versions. Transport errors propagate.
+    pub fn windows_version(&mut self) -> Result<Option<(u32, u32)>> {
+        if self.windows_version.is_none() {
+            let reply = match self.call("guest-get-osinfo", None, DEFAULT_TIMEOUT) {
+                Ok(reply) => Some(reply),
+                Err(e) if e.is::<AgentError>() => None,
+                Err(e) => return Err(e.context("asking qemu-ga for the guest's OS")),
+            };
+            self.windows_version = Some(reply.as_ref().and_then(windows_version_of));
+        }
+        Ok(self.windows_version.flatten())
     }
 
     /// Connect again through the same socket, as [`Client::connect`] does.
@@ -546,6 +581,7 @@ pub mod testutil {
             buf: Vec::new(),
             stale: false,
             socket: std::path::PathBuf::new(),
+            windows_version: None,
         };
         client.sync(std::time::Duration::from_secs(5)).unwrap();
         client
@@ -854,5 +890,55 @@ mod tests {
         // A shutdown the agent refuses (blocked here) leaves no answer to misroute.
         ga.shutdown().unwrap();
         assert_eq!(ga.call("guest-ping", None, DEFAULT_TIMEOUT).unwrap(), pong);
+    }
+
+    #[test]
+    fn a_windows_kernel_version_reads_as_major_and_minor() {
+        let osinfo = |id: &str, version: &str| {
+            windows_version_of(&serde_json::json!({ "id": id, "kernel-version": version }))
+        };
+        assert_eq!(osinfo("mswindows", "6.1"), Some((6, 1)));
+        assert_eq!(osinfo("mswindows", "10.0"), Some((10, 0)));
+        assert_eq!(osinfo("mswindows", "10.0.20348"), Some((10, 0)));
+        assert_eq!(osinfo("mswindows", "10"), None);
+        assert_eq!(osinfo("mswindows", ""), None);
+        assert_eq!(osinfo("debian", "6.1.0-18-amd64"), None);
+        assert_eq!(windows_version_of(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn osinfo_names_windows() {
+        let windows = serde_json::json!({"id": "mswindows", "name": "Microsoft Windows"});
+        let linux = serde_json::json!({"id": "haos", "name": "Home Assistant OS"});
+        assert!(osinfo_is_windows(&windows));
+        assert!(!osinfo_is_windows(&linux));
+        assert!(!osinfo_is_windows(&serde_json::json!({})));
+    }
+
+    /// Reuse the first reply. An agent without `guest-get-osinfo` leaves the version unknown.
+    #[test]
+    fn the_windows_version_is_asked_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let asked = Arc::new(AtomicU32::new(0));
+        let seen = asked.clone();
+        let mut ga = testutil::client(move |request| match request["execute"].as_str() {
+            Some("guest-get-osinfo") => {
+                seen.fetch_add(1, Ordering::SeqCst);
+                b"{\"return\": {\"id\": \"mswindows\", \"kernel-version\": \"6.1\"}}\n".to_vec()
+            }
+            _ => testutil::synced(request),
+        });
+        assert_eq!(ga.windows_version().unwrap(), Some((6, 1)));
+        assert_eq!(ga.windows_version().unwrap(), Some((6, 1)));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        let mut ga = testutil::client(|request| match request["execute"].as_str() {
+            Some("guest-get-osinfo") => {
+                b"{\"error\": {\"class\": \"CommandNotFound\", \"desc\": \"no\"}}\n".to_vec()
+            }
+            _ => testutil::synced(request),
+        });
+        assert_eq!(ga.windows_version().unwrap(), None);
     }
 }

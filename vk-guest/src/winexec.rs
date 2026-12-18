@@ -98,13 +98,15 @@ pub fn batch_escape(line: &str) -> String {
     out
 }
 
-/// The PowerShell wrapper: runs the batch file `{bat}` with no input and its output (errors
-/// folded in by the batch file) on a pipe, and every [`POLL`] — or 48 KiB — moves what arrived
-/// into the next segment, `{seg}.<n>.seg`, written aside and renamed so it only ever appears
-/// whole. Once the command has exited and its output is all published, writes its exit code
-/// and the number of segments to `{seg}.exit`; if the wrapper fails first, it kills the
-/// command rather than leave it running unread.
+/// PowerShell 2.0 and later (.NET 3.5 on Server 2008 R2). Run `{bat}` with stdin closed.
+/// The batch file merges stderr into stdout. Publish pending pipe output every [`POLL`]
+/// or once it reaches 48 KiB. Rename each segment to `{seg}.<n>.seg` so readers see only
+/// complete files. After publishing all output and waiting for the command to exit, write
+/// its exit code and segment count to `{seg}.exit`. On failure, kill any running command
+/// so it cannot block on the unread pipe. Record the error in `{seg}.err` because qemu-ga
+/// loses the wrapper's stderr in a separate console.
 const WRAPPER: &str = r#"$ErrorActionPreference = 'Stop'
+trap { [System.IO.File]::WriteAllText("{seg}.err", ($_ | Out-String -Width 4096)); break }
 $ProgressPreference = 'SilentlyContinue'
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = "$env:SystemRoot\System32\cmd.exe"
@@ -131,9 +133,10 @@ try {
     $script:last = [DateTime]::UtcNow
   }
   while ($true) {
-    $t = $s.ReadAsync($b, 0, $b.Length)
-    while (-not $t.Wait({poll_ms})) { Publish }
-    $r = $t.Result
+    $t = $s.BeginRead($b, 0, $b.Length, $null, $null)
+    while (-not $t.AsyncWaitHandle.WaitOne({poll_ms})) { Publish }
+    $r = $s.EndRead($t)
+    $t.AsyncWaitHandle.Close()
     if ($r -eq 0) { break }
     $pending.Write($b, 0, $r)
     if ($pending.Length -ge 49152 -or ([DateTime]::UtcNow - $script:last).TotalMilliseconds -ge {poll_ms}) { Publish }
@@ -494,18 +497,38 @@ fn run(
     }
     // As -EncodedCommand: a script run with -File under qemu-ga never starts. Its own
     // output is only ever its errors.
-    let pid = ga.exec(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            &encoded_command(&wrapper(&bat, base)),
-        ]
-        .map(String::from),
-        true,
-    )?;
+    let wrapper = encoded_command(&wrapper(&bat, base));
+    let pid = if needs_console(ga.windows_version()?) {
+        ga.exec("cmd.exe", &console_launch(&wrapper), true)?
+    } else {
+        ga.exec("powershell.exe", &powershell_args(&wrapper), true)?
+    };
     follow(ga, pid, base, out).map(Some)
+}
+
+/// powershell.exe's arguments to run the `-EncodedCommand` `encoded`.
+fn powershell_args(encoded: &str) -> Vec<String> {
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+        .map(String::from)
+        .to_vec()
+}
+
+/// qemu-ga starts processes without a console. On Windows 7 and Server 2008 R2 (6.1),
+/// PowerShell 2.0 then fails at startup with a `Win32Exception` in
+/// `GetActiveScreenBufferHandle`. A separate console works on all versions, so use one
+/// for unknown versions too. The wrapper reports failures through a file.
+fn needs_console(version: Option<(u32, u32)>) -> bool {
+    version.is_none_or(|version| version < (6, 2))
+}
+
+/// Start PowerShell in a separate minimized console. [`follow`] polls cmd.exe, so `/wait`
+/// keeps it alive until PowerShell exits. Omit the title because qemu-ga escapes its quotes.
+fn console_launch(encoded: &str) -> Vec<String> {
+    ["/d", "/c", "start", "/wait", "/min", "powershell.exe"]
+        .map(String::from)
+        .into_iter()
+        .chain(powershell_args(encoded))
+        .collect()
 }
 
 /// How far [`follow`] has got, kept across reconnects.
@@ -570,6 +593,15 @@ fn follow_from(
         }
     }
     let Some(handle) = open_if_present(ga, &format!("{base}.exit"))? else {
+        if let Some(handle) = open_if_present(ga, &format!("{base}.err"))? {
+            let mut why = Vec::new();
+            drain(ga, handle, &mut why, &mut 0)?;
+            ga.file_close(handle)?;
+            bail!(
+                "vk's output wrapper failed in the guest: {}",
+                String::from_utf8_lossy(&why).trim()
+            );
+        }
         let stderr = progress
             .exited
             .as_ref()
@@ -578,7 +610,7 @@ fn follow_from(
         let stderr = String::from_utf8_lossy(stderr.as_deref().unwrap_or_default());
         let stderr = stderr.trim();
         bail!(
-            "vk's output wrapper failed in the guest before the command finished{}{stderr}",
+            "vk's output wrapper failed in the guest{}{stderr}",
             if stderr.is_empty() { "" } else { ": " }
         );
     };
@@ -764,8 +796,23 @@ mod tests {
         assert!(ps.contains(r"$psi.Arguments = '/d /v:off /c C:\run\x.cmd'"));
         assert!(ps.contains(r#"WriteAllText("C:\run\x.exit", "$($p.ExitCode) $($script:n)")"#));
         assert!(ps.contains(r#"$tmp = "C:\run\x.$($script:n).tmp""#));
-        assert!(ps.contains("$t.Wait(250)"));
+        assert!(ps.contains("$t.AsyncWaitHandle.WaitOne(250)"));
+        assert!(!ps.contains("ReadAsync"), "PowerShell 2.0 has no .NET 4.5");
+        assert!(ps.contains(r#"trap { [System.IO.File]::WriteAllText("C:\run\x.err""#));
         assert!(!ps.contains("{bat}") && !ps.contains("{seg}") && !ps.contains("{poll_ms}"));
+    }
+
+    #[test]
+    fn powershell_2_gets_a_console_of_its_own_within_cmd_s_line_limit() {
+        assert!(needs_console(Some((6, 1))) && needs_console(None));
+        assert!(!needs_console(Some((6, 2))) && !needs_console(Some((10, 0))));
+        // Twice the length of `run_line`'s nonce, for margin.
+        let base = format!(r"{RUN_DIR}\{}", "0123456789abcdef".repeat(2));
+        let encoded = encoded_command(&wrapper(&format!("{base}.cmd"), &base));
+        let args = console_launch(&encoded);
+        assert!(args.ends_with(&powershell_args(&encoded)));
+        // cmd.exe reads at most 8191 characters of a command line.
+        assert!(args.join(" ").len() + "cmd.exe ".len() < 8191);
     }
 
     /// A fake agent whose wrapper has exited, with stderr `stderr`, leaving the guest files
@@ -827,6 +874,14 @@ mod tests {
     fn a_failed_wrapper_reports_its_errors() {
         let (code, _) = follow_with(&[], "boom\r\n");
         assert!(code.unwrap_err().to_string().ends_with(": boom"));
+        // In a separate console, vk gets the wrapper's error from the file because
+        // qemu-ga cannot capture the wrapper's stderr.
+        let (code, _) = follow_with(&[("b.err", "Exception calling \"Start\"\r\n")], "");
+        assert!(
+            code.unwrap_err()
+                .to_string()
+                .ends_with(": Exception calling \"Start\"")
+        );
     }
 
     /// A fake agent behind a socket in `dir`, whose wrapper prints "hello world" five bytes

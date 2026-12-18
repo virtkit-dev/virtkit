@@ -388,7 +388,7 @@ fn watch(
         if !linux {
             match ga.call("guest-get-osinfo", None, Duration::from_secs(10)) {
                 // Windows keeps its own cache, and has no balloon driver to give it back by.
-                Ok(info) if crate::uefi::osinfo_is_windows(&info) => return,
+                Ok(info) if crate::qga::osinfo_is_windows(&info) => return,
                 Ok(_) => linux = true,
                 Err(e) if refused(&e) => linux = true,
                 Err(_) => {
