@@ -914,7 +914,7 @@ registration. Its image and service list come from that registration when availa
 
 Use the primary's NAME to select the VM. A dev environment without a stable name uses its
 state directory's name. An unnamed running `vk run` uses its pid. `vk list`, `start`, `stop`,
-`restart`, `delete`, `exec`, `cp`, `logs`, `ping`, `publish` and `console` also accept
+`restart`, `delete`, `exec`, `cp`, `logs`, `ping`, `publish`, `console` and `vnc` also accept
 `NAME/SERVICE`.
 
 `vk list app virtkit` lists either name. A name pattern containing `*`, `?` or `[` is a glob, as in
@@ -1342,7 +1342,8 @@ services:
 ```
 
 While the project runs, `vk start`, `stop` and `restart NAME/haos` control just that service.
-`vk console NAME/haos` attaches to its serial console. If the guest runs qemu-ga, `vk exec`
+`vk console NAME/haos` attaches to its serial console. For a VM with a [display](#windows-guests),
+`vk vnc NAME/haos --listen 5901` relays VNC to a local port. If the guest runs qemu-ga, `vk exec`
 runs commands as root.
 
 Use `--name`, `--detach` or `--state-dir` to keep the machine. Resume it with `vk start NAME`.
@@ -1375,6 +1376,7 @@ vk cp app.conf :/etc/app.conf --target ./lab --service web   # a Linux guest run
 vk exec ./lab --service dc -- nltest /dsgetdc:corp.lab   # a compose run's --state-dir
 vk cp --target ./lab --service dc :C:/Windows/debug/dcpromo.log .
 vk console ./run                                # the serial console (SAC), when qemu-ga is down
+vk vnc ./run --listen 5901                      # its screen, if it has a display
 vk pause ./run && vk resume ./run               # freeze and thaw a vk run of a bundle
 ```
 
@@ -1441,6 +1443,12 @@ can control the VM.**
 For `vk run ./bundle`, set `"display": true` or `"display": {"resolution": "1920x1080"}` in
 `vm.json`, the VM description beside the bundle's disks. Compose services inherit this setting.
 Use `x-virtkit.display` to override it or `x-virtkit.display: false` to disable the display.
+
+Even without a compose `listen` setting, `vk vnc REF --listen 5901` relays VNC to
+`127.0.0.1:5901` until you stop the command. Use `NAME/SERVICE` for a compose service.
+From another host, run `ssh -L 5901:localhost:5901 HOST vk vnc REF --listen 5901` and
+connect to `localhost:5901`. With `--listen ADDR:PORT`, anyone who can reach that address
+can use the console. Without `--listen`, `vk vnc` uses stdin and stdout.
 
 BIOS bundles and services built from a Dockerfile or run from a container image cannot have
 a display. Snapshots of VMs with a display require `--offline`. A guest reboot disconnects
@@ -1721,6 +1729,7 @@ rebuilt byte-for-byte — see [Build from source](#build-from-source).
 | `vk logs` | Show a VM's console log, telling kernel, agent and guest output apart; `--level warn`, `--agent`, `--service NAME`, `-f`. |
 | `vk pause`, `vk resume` | Freeze or thaw the vCPUs of a registered VM and its running compose services. Use `NAME/SERVICE` for one service. |
 | `vk cp`, `vk console`, `vk snapshot` | Copy files into or out of a guest, attach to a [Windows guest](#windows-guests)'s serial console, or save it to restore later. |
+| `vk vnc` | Relay the [display](#windows-guests) of a UEFI bundle to a local VNC port or to stdin/stdout. |
 | `vk atop` | Follow or inspect guest resource recordings. |
 | `vk check` | Validate KVM, VMM, embedded assets, configured host features, and an optional minimum `vk` version. |
 | `vk gc` | Reclaim unused image bases, CI checkouts, image-cache chunks, the local build cache and the shared caches past their retention and size cap, the images of long-unused dev environments and run state dirs, and scratch left by killed builds and runs, then summarize what went and what stayed; `--dry-run` only reports, and `--json` prints the summary as one object. `vk run` (not of a bundle), `vk build`, `vk export`, `vk registry pull` and a booting `vk dev` start a pass in the background once a day, and sooner when the disk runs low. |

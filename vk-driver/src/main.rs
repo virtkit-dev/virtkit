@@ -36,7 +36,7 @@ use vk_run::manager;
 use vk_run::{
     atop_attach, autogc, build, bundle, check, console, diskagent, dockerhash, ensure, guestcp,
     hostexec, mkoci, namematch, names, ova, publish, regen, run, rundirs, snapshot, sshclient,
-    uefi, units, vmlist, vms, vmstate,
+    uefi, units, vmlist, vms, vmstate, vnc,
 };
 // The compose model, reachable as `crate::compose`.
 use vk_compose::compose;
@@ -1627,6 +1627,23 @@ enum Cmd {
         /// which VM: a name, a pid, a directory (default: here) or NAME/SERVICE
         #[arg(value_name = "REF")]
         target: Option<String>,
+    },
+    /// Connect a VNC client to the display of a live UEFI machine
+    ///
+    /// For a machine with a display: `x-virtkit.display` on its compose service, or `"display"`
+    /// in its bundle's vm.json. Its VMM serves VNC on the run directory's
+    /// vnc.sock, which a client may also open directly; this relays it to a local TCP port
+    /// (`--listen 5901`, one client per connection) or to stdin/stdout. From another host:
+    /// `ssh -L 5901:localhost:5901 HOST vk vnc REF --listen 5901`, then connect to
+    /// localhost:5901. No password: whoever reaches the port has the console.
+    #[command(display_order = 3)]
+    Vnc {
+        /// which VM: a name, a pid, a directory (default: here) or NAME/SERVICE
+        #[arg(value_name = "REF")]
+        target: Option<String>,
+        /// Listen on this TCP port (ADDR: 127.0.0.1) instead of using stdin/stdout
+        #[arg(long, value_name = "[ADDR:]PORT")]
+        listen: Option<String>,
     },
     /// Copy a file into or out of a running guest
     ///
@@ -6613,6 +6630,23 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 Err(e) => fail(&anyhow::anyhow!("{e}"), 1),
             }
         }
+        Cmd::Vnc { target, listen } => {
+            let found = bundle_target(target.as_deref(), VNC_NEEDS_A_BUNDLE);
+            let socket = match found.and_then(|(dir, _)| vnc::socket(&dir)) {
+                Ok(s) => s,
+                Err(e) => return fail(&e, 2),
+            };
+            let served = tokio::task::spawn_blocking(move || match listen {
+                Some(listen) if listen.contains(':') => vnc::listen(&socket, &listen),
+                Some(port) => vnc::listen(&socket, &format!("127.0.0.1:{port}")),
+                None => vnc::stdio(&socket),
+            });
+            match served.await {
+                Ok(Ok(())) => ExitCode::SUCCESS,
+                Ok(Err(e)) => fail(&e, 1),
+                Err(e) => fail(&anyhow::anyhow!("{e}"), 1),
+            }
+        }
         Cmd::Cp {
             source,
             destination,
@@ -7813,18 +7847,31 @@ fn check_service_runs(target: &ExecTarget) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve REF (defaulting to the current directory) to the bundle guest's console directory.
-/// A standalone run also returns its registry entry. A service uses `svc-<service>/` under
-/// the run directory and has no entry of its own.
+/// Error for `vk console` on a VM that did not boot from a bundle.
+const CONSOLE_NEEDS_A_BUNDLE: &str =
+    "vk console attaches to a bundle guest's serial console; for this VM use `vk logs -f`";
+
+/// Error for `vk vnc` on a VM that did not boot from a bundle.
+const VNC_NEEDS_A_BUNDLE: &str = "vk vnc shows a bundle guest's display; this VM has none";
+
+/// Find the bundle guest's run directory for `vk console`.
 fn console_target(target: Option<&str>) -> anyhow::Result<(PathBuf, Option<vms::VmEntry>)> {
+    bundle_target(target, CONSOLE_NEEDS_A_BUNDLE)
+}
+
+/// Resolve REF (defaulting to the current directory) to a bundle guest's run directory.
+/// Return the registry entry for a standalone run. Services use `svc-<service>/` under
+/// the run directory and have no separate entry. Other VMs get the error `otherwise`.
+fn bundle_target(
+    target: Option<&str>,
+    otherwise: &'static str,
+) -> anyhow::Result<(PathBuf, Option<vms::VmEntry>)> {
     let target = exec_target(target, None)?;
     let Some(socket) = windows_exec_socket(&target)? else {
-        // Report a missing or unknown service before suggesting `vk logs -f`.
+        // Report a missing or unknown service before the generic bundle error.
         resolve_exec_addr(&target)?;
         check_service_runs(&target)?;
-        anyhow::bail!(
-            "vk console attaches to a bundle guest's serial console; for this VM use `vk logs -f`"
-        );
+        anyhow::bail!(otherwise);
     };
     let dir = socket
         .parent()
@@ -8970,6 +9017,16 @@ mod tests {
         assert!(Cli::try_parse_from(["vk", "console", "a", "b"]).is_err());
     }
 
+    #[test]
+    fn vnc_cli_takes_a_target_and_a_port() {
+        let cli = Cli::try_parse_from(["vk", "vnc", "win", "--listen", "5901"]).unwrap();
+        let Cmd::Vnc { target, listen } = cli.cmd else {
+            panic!("expected Cmd::Vnc")
+        };
+        assert_eq!(target.as_deref(), Some("win"));
+        assert_eq!(listen.as_deref(), Some("5901"));
+    }
+
     /// `vk publish` names the dialing sibling `--service`, and still answers to `--via`.
     #[test]
     fn publish_takes_via_under_either_spelling() {
@@ -10044,7 +10101,8 @@ mod tests {
                 "start",
                 "stop",
                 "toolchain",
-                "update"
+                "update",
+                "vnc"
             ]
         );
     }
@@ -10783,6 +10841,8 @@ mod tests {
         let _control = vk_core::unixpath::bind(&control).unwrap();
         let err = console_target(Some("lab/db")).unwrap_err().to_string();
         assert!(err.contains("vk logs -f"), "a Linux service: {err}");
+        let err = bundle_target(Some("lab/db"), VNC_NEEDS_A_BUNDLE).unwrap_err();
+        assert_eq!(err.to_string(), VNC_NEEDS_A_BUNDLE);
         let err = console_target(Some("lab/nope")).unwrap_err().to_string();
         assert!(err.contains("nope") && !err.contains("vk logs"), "{err}");
         entry.exec_addr = String::new();
