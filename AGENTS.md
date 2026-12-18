@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 32 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 33 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -168,6 +168,11 @@ The edition 2024 workspace in `Cargo.toml` has 32 members, including the benchma
   them, Secure Boot's authenticated writes (PKCS#7, signature lists), private authenticated
   variables, variable policies and locks; crypto from RustCrypto crates only. See
   `docs/uefi-vars-design.md`.
+- **`vk-vnc/`** — the VMM's RFB 3.8 (VNC) server. It reads the guest's framebuffer through the
+  `Screen` trait, sends the changed tiles as Raw, ZRLE or Tight, and passes keyboard and
+  pointer events to the `Input` trait. Clients connect without a password and are untrusted:
+  the server limits the number of connections, the duration of the handshake and the replies
+  queued for each client.
 - **`vk-testkit/`** — helpers the end-to-end tests (`tests/*.sh`) run on the host, so a test
   needs nothing of it but a shell and `vk`: `git-repo` writes a bare repository git's dumb
   HTTP transport can clone. In the guest, `artifact-seed` publishes a batch directly to

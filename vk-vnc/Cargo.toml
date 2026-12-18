@@ -1,0 +1,22 @@
+[package]
+name = "vk-vnc"
+description = "The RFB (VNC) server of a VM's display"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+# The server runs in the VMM process. The Screen and Input traits let it
+# exchange pixels and input events without depending on the VMM.
+[dependencies]
+flate2.workspace = true
+jpeg-encoder.workspace = true
+
+# Client input is untrusted. A panic here can bring down the VMM.
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"

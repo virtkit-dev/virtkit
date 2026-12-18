@@ -29,6 +29,7 @@ members = [
     "vk-tls",
     "vk-tpm",
     "vk-uefi-vars",
+    "vk-vnc",
     "bench",
     "vk-testkit",
     "vk-testtmp",
@@ -127,6 +128,8 @@ tar = "0.4"
 # `rustls-tls` would also pull in aws-lc-rs and its aws-lc-sys C library.
 oci-client = { git = "https://github.com/oras-project/rust-oci-client", rev = "0690d8d970e5ef5f36e79aecf11c786312cf7de0", default-features = false, features = ["rustls-tls-no-provider"] }
 flate2 = "1"
+# vk-vnc's Tight JPEG rectangles: pure Rust, no dependencies.
+jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
 # Decode signed Docker schema 1 manifests' JWS fields. oci-client already uses base64.
 base64 = "0.23"
 # docker-hash: content hashing of a (Dockerfile, stage) for image-tag resolution

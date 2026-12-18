@@ -116,3 +116,6 @@ BSD-2-Clause-Patent; see third_party/licenses/edk2.txt.
 That firmware includes OpenSSL's libcrypto (3.5.8, nixpkgs' openssl_3_5, which replaces
 EDK II's bundled copy; https://www.openssl.org/), for Secure Boot and the TPM's measurements.
 Apache License 2.0; see third_party/licenses/openssl.txt.
+
+vk-vnc encodes JPEG with the jpeg-encoder crate, licensed (MIT OR Apache-2.0) AND IJG:
+this software is based in part on the work of the Independent JPEG Group.
