@@ -972,10 +972,12 @@ than once the request is queued (macOS too). If a vCPU fails to answer, those th
 switched back, so the VM stays as it was; a vCPU that exits meanwhile leaves its code for the
 `exit_evt` handler. A paused vCPU now answers a second `Pause` instead of leaving it
 unanswered. The guest's clock is the TSC, which runs on, so a Windows guest's time is right on
-resume. The `KVM_KVMCLOCK_CTRL` TODO in `Vcpu::running` matters only to a Linux guest's
-kvmclock (its soft-lockup watchdog), and virtkit pauses only UEFI guests. Covered by
-`test_vcpu_pause_resume` in `vstate.rs` and `pause_and_resume_return_the_event_loops_answer`
-in `vmm_builder.rs`.
+resume. On x86_64, each pausing vCPU calls `KVM_KVMCLOCK_CTRL` (upstream's TODO) and
+ignores `EINVAL` if the guest hasn't enabled kvmclock. QEMU issues the same ioctl on
+resume. The notification keeps Linux from reporting false soft lockups and RCU stalls
+on resume. An idle vCPU reported an RCU stall after a one-minute pause. Covered by
+`test_vcpu_pause_resume` and `test_kvmclock_ctrl_needs_the_guests_kvmclock` in `vstate.rs`
+and `pause_and_resume_return_the_event_loops_answer` in `vmm_builder.rs`.
 
 `src/arch/src/x86_64/linux/{hyperv.rs,msr.rs}` + `src/libkrun/{Cargo.toml,src/vmm/mod.rs,
 src/vmm/linux/vstate.rs}` — the CPU half of a snapshot, behind a `snapshot` feature (serde,

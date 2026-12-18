@@ -2135,13 +2135,18 @@ impl Vcpu {
         match self.event_receiver.try_recv() {
             // Running ---- Pause ----> Paused
             Ok(VcpuEvent::Pause) => {
-                // Nothing special to do.
+                // Tell the guest's kvmclock it was stopped (local patch, see VENDOR.md), so its
+                // soft lockup and RCU stall detectors do not count the pause as a stall on
+                // resume. EINVAL: the guest does not use kvmclock.
+                #[cfg(target_arch = "x86_64")]
+                if let Err(e) = self.fd.kvmclock_ctrl()
+                    && e.errno() != libc::EINVAL
+                {
+                    warn!("vcpu {}: KVM_KVMCLOCK_CTRL: {e}", self.cpu_index());
+                }
                 self.response_sender
                     .send(VcpuResponse::Paused)
                     .expect("failed to send pause status");
-
-                // TODO: we should call `KVM_KVMCLOCK_CTRL` here to make sure
-                // TODO continued: the guest soft lockup watchdog does not panic on Resume.
 
                 // Move to 'paused' state.
                 state = StateMachine::next(Self::paused);
@@ -2974,6 +2979,25 @@ mod tests {
         ask(VcpuEvent::Pause, VcpuResponse::Paused);
         ask(VcpuEvent::Resume, VcpuResponse::Resumed);
         ask(VcpuEvent::Pause, VcpuResponse::Paused);
+    }
+
+    /// `KVM_KVMCLOCK_CTRL`, which a pausing vCPU calls, fails with EINVAL (ignored) until the
+    /// guest enables kvmclock, and succeeds once it has.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_kvmclock_ctrl_needs_the_guests_kvmclock() {
+        const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+        let (_vm, vcpu, _mem) = setup_vcpu(0x1000);
+        let err = vcpu.fd.kvmclock_ctrl().unwrap_err();
+        assert_eq!(err.errno(), libc::EINVAL);
+        // The guest's pvclock structure at 0x800, enabled (bit 0).
+        vcpu.write_msrs(&[kvm_msr_entry {
+            index: MSR_KVM_SYSTEM_TIME_NEW,
+            data: 0x800 | 1,
+            ..Default::default()
+        }])
+        .unwrap();
+        vcpu.fd.kvmclock_ctrl().unwrap();
     }
 
     #[test]
