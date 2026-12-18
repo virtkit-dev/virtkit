@@ -87,6 +87,19 @@ pub fn quit(path: &Path) -> Result<()> {
     writeln!(conn, "quit").context("asking the VM to end")
 }
 
+/// Short reply timeout for [`thaw`]. A stop can wait on several VMMs in turn.
+const THAW_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Make a best-effort attempt to undo `vk pause` through control socket `path` before
+/// poweroff or reboot. A paused guest cannot answer its agent or act on a power-button
+/// press. Running, exited and socketless VMs are unaffected.
+pub fn thaw(path: &Path) {
+    // Callers still try the agent if resume fails. On timeout, a persistent primary
+    // gets SIGTERM, which resumes the guest before pressing the power button.
+    // Service stops can end in a kill and reboots in a hard reset.
+    let _ = request_within(path, "resume", THAW_TIMEOUT);
+}
+
 /// Send `request` to the control socket at `path` and wait for its answer.
 pub fn request(path: &Path, request: &str) -> Result<()> {
     request_within(path, request, LINE_TIMEOUT)
@@ -125,6 +138,7 @@ mod tests {
         }
 
         fn resume(&self) -> Result<()> {
+            self.0.lock().unwrap().push("resume");
             bail!("not paused")
         }
 
@@ -155,11 +169,37 @@ mod tests {
         // One client at a time: this one is answered after `quit` was acted on.
         let err = request(&sock, "resume").unwrap_err();
         assert_eq!(format!("{err:#}"), "not paused");
-        assert_eq!(*asked.lock().unwrap(), ["pause", "snapshot", "quit"]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["pause", "snapshot", "quit", "resume"]
+        );
         for unknown in ["reboot", "snapshot", "pause now"] {
             let err = request(&sock, unknown).unwrap_err();
             assert!(format!("{err:#}").contains("unknown request"), "{err:#}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A thaw asks once for `resume`, ignores errors and times out on a silent VMM.
+    #[test]
+    fn a_thaw_asks_once_and_never_waits_long() {
+        let dir = std::env::temp_dir().join(format!("vk-vmmctl-thaw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("vmm.sock");
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        serve(&sock, Fake(asked.clone())).unwrap();
+        thaw(&sock);
+        assert_eq!(*asked.lock().unwrap(), ["resume"]);
+
+        thaw(&dir.join("none.sock"));
+
+        // Without an accept, the request stays queued and gets no reply.
+        let wedged = dir.join("wedged.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&wedged).unwrap();
+        let began = std::time::Instant::now();
+        thaw(&wedged);
+        assert!(began.elapsed() < THAW_TIMEOUT + Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -593,11 +593,14 @@ impl Manager {
         st.stops += 1;
         let mut killed = Vec::new();
         if let Some(mut child) = st.child.take() {
+            // SIGTERM resumes a Windows unit before the power-button press.
+            // The agent needs a running guest.
             if let crate::compose::Source::Bundle { .. } = &st.unit.source {
                 if !crate::winsvc::stop(name, &mut child, &st.dir) {
                     killed.push(name.to_string());
                 }
             } else {
+                crate::vmmctl::thaw(&crate::vmm::vm_control_socket(&st.dir));
                 killed = crate::shutdown::power_off_then_kill(&mut [(
                     name,
                     &unit_addr(&st.dir),
@@ -635,6 +638,7 @@ impl Manager {
         let Some(child) = st.child.as_ref() else {
             return Reply::err(format!("{name} not running"));
         };
+        crate::vmmctl::thaw(&crate::vmm::vm_control_socket(&st.dir));
         let asked = match st.unit.source {
             crate::compose::Source::Bundle { .. } => crate::winsvc::reboot(&st.dir),
             _ => crate::shutdown::request_reboot(&unit_addr(&st.dir)),
@@ -666,9 +670,11 @@ impl Manager {
             let Some(child) = st.child.as_mut() else {
                 continue;
             };
+            // As in `stop`, only the agent needs the guest thawed first.
             if let crate::compose::Source::Bundle { .. } = st.unit.source {
                 windows.push((name.as_str(), st.dir.as_path(), child));
             } else {
+                crate::vmmctl::thaw(&crate::vmm::vm_control_socket(&st.dir));
                 vmms.push((name.as_str(), addr, child));
             }
         }

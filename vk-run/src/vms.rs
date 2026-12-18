@@ -2837,6 +2837,10 @@ fn reboot_one(entry: &VmEntry, force: bool) -> Rebooted {
     if !alive(entry) {
         return Rebooted::NotRunning;
     }
+    // A paused guest cannot answer its agent. A hard reset needs no thaw.
+    if !force && let Some(control) = &entry.control {
+        crate::vmmctl::thaw(control);
+    }
     if !force
         && let Ok(addr) = vk_core::addr::SocketAddr::from_str(&entry.exec_addr)
         && crate::shutdown::request_reboot(&addr)

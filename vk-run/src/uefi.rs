@@ -900,6 +900,7 @@ pub fn tap_net(tap: Option<&TapNet>) -> Net {
 /// request qemu-ga shutdown after [`BUTTON_GRACE`]. Return the elapsed time since the button,
 /// or `None` after `grace` if still running; the caller then ends it ([`force_off`]).
 async fn power_off(ch: &mut Child, work: &Path, grace: Duration) -> Option<Duration> {
+    // On SIGTERM the VMM resumes the guest before pressing the power button.
     let pressed = Instant::now();
     let deadline = pressed + grace;
     let socket = work.join(GUEST_AGENT_SOCKET);

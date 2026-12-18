@@ -3463,6 +3463,8 @@ async fn build_and_boot(
     let console = work.join(CONSOLE_LOG);
     let vmm = crate::vmm::selected();
     let addr = crate::vmm::exec_addr(&vsock, VSOCK_PORT);
+    // `vk pause` and `vk resume` use this socket in the registered run's 0700 directory.
+    let control = crate::vmm::vm_control_socket(work);
     crate::quiet::note!("virtkit: booting {} (cpus={cpus}, mem={mem})", vmm.name());
     static NESTED: std::sync::Once = std::sync::Once::new();
     NESTED.call_once(|| {
@@ -3576,8 +3578,7 @@ async fn build_and_boot(
         tpm_state: None,
         usb,
         serial_input: None,
-        // `vk pause` and `vk resume` use this socket in the registered run's 0700 directory.
-        control: crate::vmm::vm_control_socket(work),
+        control: control.clone(),
         restore_from: None,
         boot_disk,
         bios: false,
@@ -3738,7 +3739,7 @@ async fn build_and_boot(
             Err(e) => {
                 teardown_run(
                     &mut ch,
-                    PowerOff::of(persistent, &addr),
+                    PowerOff::of(persistent, &addr, &control),
                     &manager,
                     &mut aux_children,
                     &mut switch,
@@ -3771,7 +3772,7 @@ async fn build_and_boot(
         Err(e) => {
             teardown_run(
                 &mut ch,
-                PowerOff::of(persistent, &addr),
+                PowerOff::of(persistent, &addr, &control),
                 &manager,
                 &mut aux_children,
                 &mut switch,
@@ -3812,7 +3813,7 @@ async fn build_and_boot(
             Err(e) => {
                 teardown_run(
                     &mut ch,
-                    PowerOff::of(persistent, &addr),
+                    PowerOff::of(persistent, &addr, &control),
                     &manager,
                     &mut aux_children,
                     &mut switch,
@@ -3837,7 +3838,7 @@ async fn build_and_boot(
     // The signals heard since the services' starts (see `signalled`) end the run through
     // teardown.
     let stopping = CancellationToken::new();
-    let power_off = std::cell::Cell::new(PowerOff::of(persistent, &addr));
+    let power_off = std::cell::Cell::new(PowerOff::of(persistent, &addr, &control));
     let stop = async {
         signalled.await;
         crate::quiet::note!("virtkit: stopping ...");
@@ -3845,6 +3846,8 @@ async fn build_and_boot(
         if !persistent {
             return;
         }
+        // A paused guest would not answer the poweroff.
+        crate::vmmctl::thaw(&control);
         // Power off while `run` still holds the command's session: the guest SIGKILLs a
         // command whose client goes away, where its shutdown sends SIGTERM first.
         if !crate::shutdown::ask_poweroff(&addr).await {
@@ -4005,8 +4008,9 @@ async fn start_eager(
 enum PowerOff<'a> {
     /// No power-off: a guest without a writable disk has nothing to lose to the kill.
     Skip,
-    /// Not asked yet: ask the agent at this address, else press the power button.
-    Ask(&'a SocketAddr),
+    /// No request yet. Thaw via the control socket, then ask the agent at this address.
+    /// Press the power button if the request fails.
+    Ask(&'a SocketAddr, &'a Path),
     /// Asked, and the request failed or was refused: press the power button without asking
     /// again.
     Refused,
@@ -4020,9 +4024,9 @@ enum PowerOff<'a> {
 
 impl<'a> PowerOff<'a> {
     /// Ask the primary at `addr` to power off only when it has a writable disk to keep whole.
-    fn of(persistent: bool, addr: &'a SocketAddr) -> Self {
+    fn of(persistent: bool, addr: &'a SocketAddr, control: &'a Path) -> Self {
         if persistent {
-            Self::Ask(addr)
+            Self::Ask(addr, control)
         } else {
             Self::Skip
         }
@@ -4061,10 +4065,14 @@ fn teardown_run(
         // Ask the guest's agent to power off; if it cannot be reached, press the ACPI power
         // button (SIGTERM to the VMM) so even a hung or agent-less guest still shuts down
         // cleanly instead of being cut. Either way, wait for the VMM below.
-        PowerOff::Ask(addr) => (
-            crate::shutdown::request_poweroff(addr) || crate::shutdown::press_power_button(ch),
-            None,
-        ),
+        PowerOff::Ask(addr, control) => {
+            // A paused guest would not answer the poweroff.
+            crate::vmmctl::thaw(control);
+            (
+                crate::shutdown::request_poweroff(addr) || crate::shutdown::press_power_button(ch),
+                None,
+            )
+        }
         PowerOff::Refused => (crate::shutdown::press_power_button(ch), None),
     };
     // Join the service shutdown started during the stop. If absent or panicked, stop
