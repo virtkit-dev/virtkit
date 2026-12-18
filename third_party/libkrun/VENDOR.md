@@ -1200,3 +1200,75 @@ Linux x86_64 only, like the PCI bus. Covered by the `usb::xhci`, `usb::xhci_pci`
 `src/arch/src/x86_64/mod.rs` — the initrd is loaded at a page-aligned address, below the top of
 low RAM. Linux frees its pages once it is unpacked, and `free_init_pages` prints a WARNING with
 a stack trace on every boot when the start is not on a page boundary.
+
+### Paravirtual BIOS
+
+`src/devices/src/legacy/x86_64/pvbios.rs (new)` + `src/devices/src/legacy/{mod.rs,x86_64/mod.rs}` +
+`src/devices/src/virtio/block/device.rs` + `src/libkrun/src/api/{payload.rs,vmm_builder.rs,
+device_builders.rs}` + `src/libkrun/src/vmm/{builder.rs,resources.rs,mod.rs,linux/vstate.rs}` — `Payload::pv_bios()`
+boots guests that require an MBR, including Windows versions without UEFI support and Windows
+installations configured for BIOS boot. No BIOS image is needed. Before the first vCPU runs,
+the VMM writes the IVT, the BDA and a few hundred bytes of real-mode code at 0x9F000. The e820
+map reserves the region from there to 1 MiB. The reset vector in the page just below 4 GiB jumps
+to this stub. It programs the 8259s (vectors 08h/70h, all lines masked) and jumps to 0x7C00,
+where the VMM loaded the first MBR with boot code. DL holds the boot drive. Disks are numbered
+from 80h in attach order.
+
+For interrupts 10h–1Ah the stub pushes a tagged vector number and the registers, then writes
+the frame's linear address to port 0xB00. The VMM ignores untagged frames, such as those from
+an OS's x86 emulator. It handles tagged calls and writes back the registers and flags.
+int 15h answers e820, E801h and 88h from the memory layout. int 10h sends teletype output to
+COM1. int 1Ah returns the host's UTC time. VBE calls fail, the PCI BIOS is absent and the
+keyboard reports no keys.
+
+ACPI is required. The OS finds the tables through the RSDP at 0xE0000 and discovers PCI
+devices through ACPI. The BIOS removes the FACS from the XSDT (only edk2 needs it there)
+and points the RSDP at an RSDT in the stub's page. It fills in the FADT's 32-bit FIRMWARE_CTRL
+and DSDT fields to prevent ACPI_BIOS_ERROR (0xA5, 0x11, 0x3) on Windows.
+
+The BIOS sets PCAT_COMPAT in the MADT and uses QEMU's level-triggered, active-high source
+overrides for the SCI and the non-legacy ISA-range GSIs that the DSDT's `_PRT` assigns to PCI
+functions. If the expanded MADT fits below the EBDA, it moves to the stub's page. Otherwise
+the VMM warns and omits the extra overrides. Windows 7's HAL needs PCAT_COMPAT to avoid
+MISMATCHED_HAL (0x79, 6) and a level-triggered SCI to avoid ACPI_BIOS_ERROR (0xA5, 0x10008).
+
+`src/libkrun/src/vmm/linux/vstate.rs` forwards boot code writes to the port only in real mode
+(CR0.PE clear). If `KVM_GET_SREGS` fails, it drops the write. This keeps a protected-mode OS
+and the Windows HAL's x86 emulator out of the VMM's frame parser. The check provides no
+security boundary because a guest kernel can return to real mode at
+will (an AP's startup trampoline, a mode switch); until the handover the handlers are guest
+input like any device's and are kept memory-safe and bounded (an EDD call moves at most 127
+blocks). The boundary is the handover: the BIOS turns off for good when a virtio-blk device it
+serves activates (the OS's own driver taking over, after the last boot-code call), so an OS that
+drops back to real mode later finds nothing there either. Its disks and view of guest memory
+are dropped at the next call after that, if one comes, on that vCPU's thread (a write-back disk
+flushes there). A VM booting a CD without a disk keeps the BIOS on, the real-mode gate then its
+only guard. vk starts a new VMM at each reset, so a reboot boots through the BIOS again.
+
+In-place reboot requires `spec.reboot`. vk stops rebooting after three consecutive boots that each
+end in a reset in under 10 seconds.
+
+For hard disks, int 13h shares each virtio-blk device's image, cache and dirty tracker through
+`Block::bios_disk`. Writes to read-only disks return "write protected". As with virtqueue
+requests, a panic marks the disk failed and subsequent I/O returns errors.
+
+Without VGA emulation, the 80x25 text screen at 0xB8000 is plain RAM. Direct writes bypass
+int 10h, hiding bootmgr's menus and errors such as a missing winload. Each BIOS call reads
+the screen from the BIOS's guest memory mapping and sends changed, nonblank rows to COM1
+as `vga: <text>` (ASCII only). Mirroring stops at handover.
+
+Snapshots (`vmm/{mod.rs,snapshot.rs}`) require the BIOS to be off. The `bios` flag records
+whether the VM booted through the BIOS and defaults to false for older UEFI snapshots.
+The BIOS adds a page below 4 GiB to the memory layout, so restore rejects a mismatch and
+leaves the BIOS off.
+
+`Payload::pv_bios_cdroms(&[path])` boots an ISO image as a CD instead, as a BIOS's El Torito
+support does: the boot record at sector 17 names the boot catalog, whose initial entry must be
+bootable and without emulation (Windows' `etfsboot.com`); its image is loaded at its segment
+(07C0h by default) and started with DL = E0h, SeaBIOS's first CD drive. int 13h serves E0h
+read-only with 2048-byte sectors through the EDD calls (41h, 42h, 48h) and El Torito's status
+(4Bh); the hard disks keep 80h onwards. The image is opened read-only, and the BIOS drops it with
+the disks.
+
+Covered by tests of the boot selection, CHS and extended disk calls, the
+e820 map, the ACPI tables, the handover, the text screen, and El Torito's boot and CD calls.

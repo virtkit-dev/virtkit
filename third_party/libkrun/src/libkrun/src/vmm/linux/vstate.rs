@@ -1887,6 +1887,13 @@ impl Vcpu {
         }
     }
 
+    /// Whether the vCPU runs real-mode code (CR0.PE clear), as BIOS callers do; an error reads
+    /// as not, so the BIOS port fails closed (local patch).
+    #[cfg(target_arch = "x86_64")]
+    fn in_real_mode(&self) -> bool {
+        self.fd.get_sregs().is_ok_and(|sregs| sregs.cr0 & 1 == 0)
+    }
+
     /// Runs the vCPU in KVM context and handles the kvm exit reason.
     ///
     /// Returns error or enum specifying whether emulation was handled or interrupted.
@@ -1941,7 +1948,22 @@ impl Vcpu {
                 }
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoOut(addr, data) => {
-                    self.io_bus.write(0, u64::from(addr), data);
+                    // The paravirtual BIOS serves real-mode boot code only (local patch): a
+                    // protected-mode OS, or its x86 emulator running the stub, never reaches it.
+                    let port = u64::from(addr);
+                    let bios = devices::legacy::PVBIOS_PORT
+                        ..devices::legacy::PVBIOS_PORT + devices::legacy::PVBIOS_PORT_LEN;
+                    if bios.contains(&port) {
+                        // Off the vCPU's run area first: reading its mode needs the fd again.
+                        let mut call = [0u8; 4];
+                        let len = data.len().min(call.len());
+                        call[..len].copy_from_slice(&data[..len]);
+                        if self.in_real_mode() {
+                            self.io_bus.write(0, port, &call[..len]);
+                        }
+                    } else {
+                        self.io_bus.write(0, port, data);
+                    }
                     Ok(VcpuEmulation::Handled)
                 }
                 #[cfg(feature = "tee")]

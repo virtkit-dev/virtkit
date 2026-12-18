@@ -118,6 +118,11 @@ pub struct VmResources {
     pub pmu_enabled: bool,
     /// Whether to present Hyper-V enlightenments (local patch, see VENDOR.md).
     pub hyperv_enabled: bool,
+    /// Boot from the disks through the paravirtual BIOS instead of a kernel or firmware
+    /// (local patch, see VENDOR.md).
+    pub pv_bios: bool,
+    /// The ISO image the paravirtual BIOS boots as a CD (El Torito), read-only. At most one.
+    pub pv_bios_cdroms: Vec<std::path::PathBuf>,
     /// The VM generation ID the DSDT declares, if any (local patch, see VENDOR.md).
     pub vm_generation_id: Option<[u8; 16]>,
     /// The system UUID the Windows platform's SMBIOS tables carry, if any (local patch).
@@ -284,6 +289,8 @@ mod tests {
             nested_enabled: false,
             pmu_enabled: false,
             hyperv_enabled: false,
+            pv_bios: false,
+            pv_bios_cdroms: Vec::new(),
             vm_generation_id: None,
             system_uuid: None,
             uefi_vars: None,

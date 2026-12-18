@@ -28,7 +28,7 @@ use imago::{
     DynStorage, FormatAccess, FormatDriverBuilder, Storage, StorageOpenOptions,
     file::File as ImagoFile, qcow2::Qcow2, raw::Raw, vmdk::Vmdk,
 };
-use log::{error, warn};
+use log::{error, info, warn};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use virtio_bindings::{
     virtio_blk::*, virtio_config::VIRTIO_F_VERSION_1, virtio_ring::VIRTIO_RING_F_EVENT_IDX,
@@ -735,6 +735,65 @@ impl DiskProperties {
     }
 }
 
+/// Local patch: the paravirtual BIOS's int 13h, through the same image as the virtqueue,
+/// failing as a virtio request does: a failed disk answers I/O errors, and a request that
+/// panics fails the disk ([`DiskProperties::fail`]).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+struct BiosBlock {
+    disk: DiskProperties,
+    read_only: bool,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl BiosBlock {
+    fn guarded(&self, request: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        if self.disk.has_failed() {
+            return Err(io::Error::other("the disk has failed"));
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(request)).unwrap_or_else(|payload| {
+            self.disk.fail(&*payload);
+            Err(io::Error::other("the request panicked"))
+        })
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl crate::legacy::BiosDisk for BiosBlock {
+    fn sectors(&self) -> u64 {
+        self.disk.nsectors
+    }
+
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        use crate::virtio::file_traits::FileReadWriteAtVolatile;
+        self.guarded(|| {
+            self.disk
+                .read_exact_at_volatile(vm_memory::VolatileSlice::from(buf), offset)
+        })
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        use crate::virtio::file_traits::FileReadWriteAtVolatile;
+        if self.read_only {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        self.guarded(|| {
+            let mut data = buf.to_vec();
+            let result = self
+                .disk
+                .write_all_at_volatile(vm_memory::VolatileSlice::from(&mut data[..]), offset);
+            match &result {
+                Ok(()) => self.disk.record_write(offset, buf.len() as u64),
+                Err(_) => self.disk.record_lost_write(),
+            }
+            result
+        })
+    }
+}
+
 impl Drop for DiskProperties {
     fn drop(&mut self) {
         if self.has_failed() {
@@ -845,6 +904,10 @@ pub struct Block {
     dirty: Option<Arc<Mutex<DirtyRanges>>>,
     /// Set once a request panicked on the disk: see [`image_failed`].
     failed: Arc<AtomicBool>,
+    /// The paravirtual BIOS's switch, when it serves this disk: activating the device (the
+    /// guest's own driver taking the disk) turns the BIOS off for good (local patch).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    bios_handover: Option<Arc<AtomicBool>>,
 
     // Virtio fields.
     pub(crate) avail_features: u64,
@@ -1026,6 +1089,8 @@ impl Block {
             worker_stopfd: EventFd::new(EFD_NONBLOCK)?,
             dirty,
             failed,
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            bios_handover: None,
         })
     }
 
@@ -1204,6 +1269,29 @@ impl Block {
         &self.id
     }
 
+    /// The disk as the paravirtual BIOS reads and writes it (local patch): the device's own
+    /// image, cache and dirty tracker, so the guest's BIOS and virtio writes land in one place.
+    /// `handover` is the BIOS's switch, which the device's activation sets.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub fn bios_disk(
+        &mut self,
+        handover: Arc<AtomicBool>,
+    ) -> io::Result<Box<dyn crate::legacy::BiosDisk>> {
+        self.bios_handover = Some(handover);
+        let disk = DiskProperties::new(
+            self.disk_image.clone(),
+            self.disk_image_id.clone(),
+            self.cache_type,
+            self.mmap.clone(),
+            self.dirty.clone(),
+            self.failed.clone(),
+        )?;
+        Ok(Box::new(BiosBlock {
+            disk,
+            read_only: self.is_read_only(),
+        }))
+    }
+
     /// Provides the PARTUUID of this block device.
     pub fn partuuid(&self) -> Option<&String> {
         self.partuuid.as_ref()
@@ -1354,6 +1442,17 @@ impl VirtioDevice for Block {
             disk,
             self.worker_stopfd.try_clone().unwrap(),
         );
+        // Off before the worker takes the guest's first request.
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if let Some(handover) = &self.bios_handover
+            && !handover.swap(true, Ordering::AcqRel)
+        {
+            info!(
+                "virtio_blk {}: the guest's driver took the disk, paravirtual BIOS off",
+                self.id
+            );
+        }
+
         self.worker_thread = Some(worker.run());
 
         self.device_state = DeviceState::Activated(mem, interrupt);
@@ -2419,6 +2518,40 @@ mod tests {
             assert_eq!(status(&s.mem, 0), IOERR);
             assert_eq!(control(b'D'), delta_of(&[]));
         });
+    }
+
+    /// The BIOS's view of a read-only disk reads it and refuses writes without touching the
+    /// image or marking a write lost; a failed disk answers errors.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn the_bios_view_of_a_read_only_disk_refuses_writes() {
+        let dir = TempDir(temp_dir("bios-ro"));
+        let path = dir.0.join("disk.raw");
+        std::fs::write(&path, [7u8; 4096]).unwrap();
+        let mut block = Block::new(
+            "bios-ro".into(),
+            None,
+            CacheType::Writeback,
+            path.to_str().unwrap().into(),
+            DiskFormat::Raw,
+            true,
+            false,
+            SyncMode::Full,
+            None,
+        )
+        .unwrap();
+        let disk = block.bios_disk(Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(disk.read_only());
+        assert_eq!(disk.sectors(), 8);
+        let mut buf = [0u8; 512];
+        disk.read_at(&mut buf, 512).unwrap();
+        assert_eq!(buf, [7u8; 512]);
+        let e = disk.write_at(&[1u8; 512], 0).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), [7u8; 4096]);
+
+        block.failed.store(true, Ordering::Relaxed);
+        assert!(disk.read_at(&mut buf, 0).is_err());
     }
 
     /// Once a writer has panicked holding the image lock, the dirty-control flush answers an

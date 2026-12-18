@@ -94,6 +94,10 @@ pub use self::x86_64::flash::{Flash, FlashMode, FlashState};
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "uefi-vars"))]
 pub use self::x86_64::fw_cfg::{FW_CFG_PORT, FW_CFG_PORT_LEN, FwCfg};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use self::x86_64::pvbios::{
+    BiosDisk, BootTarget, CDROM_DRIVE, IsoImage, PVBIOS_PORT, PVBIOS_PORT_LEN, PvBios,
+};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub use self::x86_64::pvpanic::PvPanic;
 #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "tpm"))]
 pub use self::x86_64::tpm::{TPM_CRB_SIZE, TpmCrb, TpmState};

@@ -95,6 +95,22 @@ pub struct AttachContext<'a> {
 }
 
 impl<'a> AttachContext<'a> {
+    /// Give the paravirtual BIOS a disk, when the VM boots through it (local patch).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "blk"))]
+    pub(crate) fn add_bios_disk(
+        &mut self,
+        disk: impl FnOnce(
+            Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::io::Result<Box<dyn devices::legacy::BiosDisk>>,
+    ) -> Result<(), VmmError> {
+        if let (Some(disks), Some(handover)) = (&mut self.vmm.bios_disks, &self.vmm.bios_handover) {
+            let disk = disk(handover.clone())
+                .map_err(|e| VmmError::Internal(format!("BIOS disk: {e}")))?;
+            disks.push(disk);
+        }
+        Ok(())
+    }
+
     pub(crate) fn new_mmio(
         vmm: &'a mut Vmm,
         event_manager: &'a mut EventManager,
@@ -1624,6 +1640,13 @@ impl<'a> AttachDevice<'a> for BlockDevice {
             self.dirty_control_socket,
         )
         .map_err(|e| VmmError::Internal(format!("block: {e}")))?;
+        // The paravirtual BIOS serves the disk too, on x86_64 Linux.
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let block = {
+            let mut block = block;
+            ctx.add_bios_disk(|handover| block.bios_disk(handover))?;
+            block
+        };
 
         let inner = Arc::new(Mutex::new(block));
         // Flush the write-back cache on a clean power-off: the VMM `_exit`s, so nothing else

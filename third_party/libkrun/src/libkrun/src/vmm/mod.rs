@@ -196,6 +196,14 @@ pub struct Vmm {
     /// snapshot's (local patch).
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "snapshot"))]
     pub(crate) vm_generation_id: Option<[u8; 16]>,
+    /// The disks the paravirtual BIOS boots from, in attach order, while devices attach; `None`
+    /// without it (local patch, see VENDOR.md).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) bios_disks: Option<Vec<Box<dyn devices::legacy::BiosDisk>>>,
+    /// The paravirtual BIOS's off switch, which its disks' devices set on activation.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg_attr(not(feature = "blk"), allow(dead_code))]
+    pub(crate) bios_handover: Option<Arc<AtomicBool>>,
     #[cfg(target_os = "macos")]
     pub(crate) paused_at: u64,
 }
@@ -462,6 +470,7 @@ impl Vmm {
         use std::os::unix::fs::DirBuilderExt;
 
         self.check_snapshot_devices()?;
+        let bios = bios_snapshotted(self.bios_handover.as_deref())?;
         self.pause()?;
         // The devices' threads finish what they are writing to guest memory (a disk batch, a
         // received frame) and write nothing more until the snapshot is taken.
@@ -491,8 +500,14 @@ impl Vmm {
             .unwrap_or_default();
         let memory =
             snapshot::ram_regions(&self.guest_memory, self.arch_memory_info.shm_start_addr);
-        let mut saved =
-            snapshot::new_snapshot(cpu, legacy, pci, memory, self.vm_generation_id.is_some());
+        let mut saved = snapshot::new_snapshot(
+            cpu,
+            legacy,
+            pci,
+            memory,
+            self.vm_generation_id.is_some(),
+            bios,
+        );
         snapshot::write(dir, &self.guest_memory, &mut saved)
             .map_err(|e| format!("writing the snapshot: {e}"))
     }
@@ -554,6 +569,7 @@ impl Vmm {
             }
             _ => {}
         }
+        bios_restored(saved.bios, self.bios_handover.as_deref())?;
         let memory =
             snapshot::ram_regions(&self.guest_memory, self.arch_memory_info.shm_start_addr);
         if memory != saved.memory {
@@ -1001,5 +1017,69 @@ mod tests {
         assert_eq!(res, Err("vcpu 1 SaveState: the vcpu is running".into()));
         // The exit is recorded for the exit handler even though an earlier failure is reported.
         assert_eq!(exit_code, Some(3));
+    }
+}
+
+/// Whether a snapshot of a VM with the paravirtual BIOS switch `handover` records `bios`
+/// (local patch, see VENDOR.md). The BIOS keeps no state a snapshot could take: it must be off
+/// for good.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "snapshot"))]
+fn bios_snapshotted(handover: Option<&AtomicBool>) -> std::result::Result<bool, String> {
+    match handover {
+        Some(off) if !off.load(Ordering::Acquire) => Err(
+            "the paravirtual BIOS still serves the boot: take the snapshot once the OS's disk \
+             driver has the disk"
+                .into(),
+        ),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// Check that a snapshot whose guest booted through the BIOS (`saved_bios`) is restored on a
+/// VM with the BIOS (`handover`) or one without it the other way round, and turn that BIOS off:
+/// the restored OS is past its boot code (local patch, see VENDOR.md).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "snapshot"))]
+fn bios_restored(
+    saved_bios: bool,
+    handover: Option<&AtomicBool>,
+) -> std::result::Result<(), String> {
+    match (saved_bios, handover) {
+        (true, None) => {
+            Err("the snapshot's guest booted through the BIOS: restore it on one".into())
+        }
+        (false, Some(_)) => Err("the snapshot's guest booted without the BIOS".into()),
+        (true, Some(off)) => {
+            off.store(true, Ordering::Release);
+            Ok(())
+        }
+        (false, None) => Ok(()),
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "snapshot"
+))]
+mod bios_snapshot_tests {
+    use super::{bios_restored, bios_snapshotted};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn a_bios_snapshot_needs_the_bios_off_and_restores_on_a_bios_vm() {
+        let on = AtomicBool::new(false);
+        assert!(bios_snapshotted(Some(&on)).is_err());
+        on.store(true, Ordering::Release);
+        assert_eq!(bios_snapshotted(Some(&on)), Ok(true));
+        assert_eq!(bios_snapshotted(None), Ok(false));
+
+        assert!(bios_restored(true, None).is_err());
+        assert!(bios_restored(false, Some(&AtomicBool::new(false))).is_err());
+        assert_eq!(bios_restored(false, None), Ok(()));
+        let restored = AtomicBool::new(false);
+        assert_eq!(bios_restored(true, Some(&restored)), Ok(()));
+        assert!(restored.load(Ordering::Acquire), "the BIOS is off");
     }
 }

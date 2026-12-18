@@ -639,7 +639,8 @@ pub fn choose_payload(vm_resources: &VmResources) -> Result<Payload, StartMicrov
         return Ok(Payload::ExternalKernel(_external_kernel.clone()));
         #[cfg(target_os = "windows")]
         unreachable!()
-    } else if vm_resources.firmware_config.is_some() {
+    } else if vm_resources.firmware_config.is_some() || vm_resources.pv_bios {
+        // The paravirtual BIOS loads nothing either: the vCPUs start at the reset vector.
         Ok(Payload::Firmware)
     } else {
         Err(StartMicrovmError::MissingKernelConfig)
@@ -1125,6 +1126,40 @@ pub fn build_microvm(
     .map_err(Error::CreateLegacyDevice)
     .map_err(StartMicrovmError::Internal)?;
 
+    // The paravirtual BIOS's port, on the I/O bus before the vCPUs copy it; its disks and low
+    // memory are set once the devices are attached (local patch, see VENDOR.md).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let pv_bios = if vm_resources.pv_bios {
+        let console = pio_device_manager
+            .stdio_serial
+            .first()
+            .map(|serial| serial.clone() as Arc<Mutex<dyn devices::BusDevice>>);
+        let bios = Arc::new(Mutex::new(devices::legacy::PvBios::new(console)));
+        pio_device_manager
+            .io_bus
+            .insert(
+                bios.clone(),
+                devices::legacy::PVBIOS_PORT,
+                devices::legacy::PVBIOS_PORT_LEN,
+            )
+            .map_err(|e| StartMicrovmError::AttachDevice(format!("paravirtual BIOS: {e}")))?;
+        Some(bios)
+    } else {
+        None
+    };
+
+    // The ISO the BIOS boots (local patch, see VENDOR.md).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let cdrom_files = vm_resources
+        .pv_bios_cdroms
+        .iter()
+        .map(|cdrom| {
+            File::open(cdrom).map_err(|e| {
+                StartMicrovmError::AttachDevice(format!("CD image {}: {e}", cdrom.display()))
+            })
+        })
+        .collect::<std::result::Result<Vec<File>, _>>()?;
+
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     let pci_device_manager = if pci_enabled {
         Some(device_manager::pci::PciHostManager::new())
@@ -1208,7 +1243,9 @@ pub fn build_microvm(
             .add_subscriber(pio_device_manager.acpi_pm.clone())
             .map_err(StartMicrovmError::RegisterEvent)?;
 
-        let kernel_boot = vm_resources.firmware_config.is_none() && !cfg!(feature = "tee");
+        let kernel_boot = vm_resources.firmware_config.is_none()
+            && !vm_resources.pv_bios
+            && !cfg!(feature = "tee");
 
         vcpus = create_vcpus_x86_64(
             &vm,
@@ -1406,6 +1443,10 @@ pub fn build_microvm(
         }),
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "snapshot"))]
         vm_generation_id: vm_resources.vm_generation_id,
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        bios_disks: vm_resources.pv_bios.then(Vec::new),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        bios_handover: pv_bios.as_ref().map(|bios| bios.lock().unwrap().handover()),
         #[cfg(target_os = "macos")]
         paused_at: 0,
     };
@@ -1494,6 +1535,35 @@ pub fn build_microvm(
         vm_resources.tpm_state.is_some(),
     )
     .map_err(StartMicrovmError::Internal)?;
+
+    // After the ACPI tables, which the boot code and the OS find below 1 MiB beside the BIOS.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if let Some(bios) = &pv_bios {
+        let disks = vmm.bios_disks.take().unwrap_or_default();
+        let cdrom = cdrom_files
+            .first()
+            .map(|file| devices::legacy::IsoImage::new(file.try_clone()?))
+            .transpose()
+            .map_err(|e| StartMicrovmError::AttachDevice(format!("paravirtual BIOS CD: {e}")))?
+            .map(|iso| Box::new(iso) as Box<dyn devices::legacy::BiosDisk>);
+        let target = bios
+            .lock()
+            .unwrap()
+            .install(
+                vmm.guest_memory.clone(),
+                disks,
+                cdrom,
+                vmm.arch_memory_info.ram_below_gap,
+                vmm.arch_memory_info.ram_last_addr,
+            )
+            .map_err(|e| StartMicrovmError::AttachDevice(format!("paravirtual BIOS: {e}")))?;
+        log::info!(
+            "paravirtual BIOS: booting drive {:#04x} at {:04x}:{:04x}",
+            target.drive,
+            target.cs,
+            target.ip
+        );
+    }
 
     #[cfg(feature = "tee")]
     {
@@ -2001,6 +2071,10 @@ pub fn create_guest_memory(
         let data = std::fs::read(firmware.path.clone()).map_err(StartMicrovmError::FirmwareRead)?;
         let len = data.len();
         (Some(data), Some(len))
+    } else if matches!(payload, Payload::Firmware) {
+        // The paravirtual BIOS (local patch): no image, only the page under 4 GiB that holds
+        // the reset vector, which it jumps from to its code below 1 MiB.
+        (None, Some(0x1000))
     } else {
         (None, None)
     };

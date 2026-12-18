@@ -57,6 +57,10 @@ pub struct VmSnapshot {
     pub memory_file: String,
     /// Whether the VM declared a VM generation ID, which a restore must then change.
     pub vm_generation_id: bool,
+    /// Whether the VM booted through the paravirtual BIOS, whose page below 4 GiB its memory
+    /// holds: a restore needs one too, already off (local patch, see VENDOR.md).
+    #[serde(default)]
+    pub bios: bool,
     pub cpu: CpuState,
     pub legacy: LegacyState,
     /// Each virtio-pci transport's state, in registration order.
@@ -383,11 +387,13 @@ pub fn new_snapshot(
     pci: Vec<PciTransportState>,
     memory: Vec<MemoryRegion>,
     vm_generation_id: bool,
+    bios: bool,
 ) -> VmSnapshot {
     VmSnapshot {
         origin: Origin::this(),
         memory_file: String::new(),
         vm_generation_id,
+        bios,
         cpu,
         legacy,
         pci,
@@ -659,7 +665,18 @@ mod tests {
             Vec::new(),
             ram_regions(memory, 0),
             false,
+            false,
         )
+    }
+
+    #[test]
+    fn a_snapshot_from_before_the_bios_reads_as_a_uefi_one() {
+        let memory = GuestMemoryMmap::from_ranges(&RANGES).unwrap();
+        let mut json = serde_json::to_value(test_snapshot(&memory)).unwrap();
+        assert_eq!(json["bios"], false);
+        json.as_object_mut().unwrap().remove("bios");
+        let read: VmSnapshot = serde_json::from_value(json).unwrap();
+        assert!(!read.bios);
     }
 
     #[test]

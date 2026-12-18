@@ -18,6 +18,10 @@ pub(crate) enum PayloadKind {
     Firmware {
         path: PathBuf,
     },
+    /// Local patch, see VENDOR.md.
+    PvBios {
+        cdroms: Vec<PathBuf>,
+    },
     #[cfg(feature = "tee")]
     Tee {
         bundle: crate::vmm::vmm_config::kernel_bundle::KernelBundle,
@@ -143,6 +147,26 @@ impl Payload {
             },
             cmdline: cmdline.to_string(),
         })
+    }
+
+    /// Boot the first bootable disk through the paravirtual BIOS (local patch, see VENDOR.md):
+    /// the first whose MBR has code. x86_64 Linux with ACPI only.
+    pub fn pv_bios() -> Self {
+        Payload {
+            kind: PayloadKind::PvBios { cdroms: Vec::new() },
+            cmdline: String::new(),
+        }
+    }
+
+    /// [`Payload::pv_bios`] booting the ISO image in `cdroms` (El Torito, no emulation),
+    /// read-only, served by int 13h as drive E0h until the BIOS turns off. At most one.
+    pub fn pv_bios_cdroms(cdroms: &[impl AsRef<std::path::Path>]) -> Self {
+        Payload {
+            kind: PayloadKind::PvBios {
+                cdroms: cdroms.iter().map(|c| c.as_ref().to_path_buf()).collect(),
+            },
+            cmdline: String::new(),
+        }
     }
 
     pub fn cmdline(&self) -> &str {

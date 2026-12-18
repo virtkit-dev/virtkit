@@ -532,6 +532,16 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
             vm_resources
                 .set_firmware_config(crate::vmm::vmm_config::firmware::FirmwareConfig { path });
         }
+        PayloadKind::PvBios { cdroms } => {
+            if !cfg!(all(target_arch = "x86_64", target_os = "linux"))
+                || !builder_cfg.acpi
+                || cdroms.len() > 1
+            {
+                return Err(VmmError::InvalidParam());
+            }
+            vm_resources.pv_bios = true;
+            vm_resources.pv_bios_cdroms = cdroms;
+        }
         #[cfg(feature = "tee")]
         PayloadKind::Tee {
             bundle,
