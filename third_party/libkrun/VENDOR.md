@@ -1564,6 +1564,14 @@ starts naturally aligned at the top of the BAR window, BAR2 in the function's de
 a display cannot save or restore snapshots. Linux x86_64 only, like the PCI bus. Covered by
 the `bochs_display` tests.
 
+### Display: dirty tracking
+
+`src/libkrun/src/{api/device_builders.rs,vmm/device_manager/kvm/framebuffer.rs}` — The video
+memory's slot has `KVM_MEM_LOG_DIRTY_PAGES`. `DisplayHandle::written` returns the 4 KiB pages
+the guest wrote since its last call (`KVM_GET_DIRTY_LOG`, which resets the log). The first
+call after the guest moves BAR0 returns false: the new slot's log misses the old one's writes,
+so every page counts as written. A VNC server then reads only the lines those pages hold.
+
 ### USB keyboard and tablet
 
 `src/devices/src/usb/{hid.rs (new),mod.rs}` + `src/libkrun/src/api/{device_builders.rs,mod.rs}`

@@ -1691,6 +1691,19 @@ impl DisplayHandle {
             .get()
             .map_or(0, |display| display.framebuffer.read(offset, out))
     }
+
+    /// The 4 KiB pages of video memory the guest wrote since the last call, bit `n % 64` of
+    /// `pages[n / 64]` for page `n`, from KVM's dirty log. False when that cannot tell (the
+    /// first call, after the guest moved the framebuffer): every page counts as written.
+    pub fn written(&self, pages: &mut Vec<u64>) -> bool {
+        match self.0.get() {
+            Some(display) => display.framebuffer.written(pages),
+            None => {
+                pages.clear();
+                false
+            }
+        }
+    }
 }
 
 /// A virtio entropy source (RNG) device.

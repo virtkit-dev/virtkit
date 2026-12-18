@@ -17,8 +17,9 @@ pub struct Framebuffer {
     slot: u32,
     host: *mut u8,
     size: usize,
-    /// The guest address the slot maps the memory at, if any.
-    placed: Mutex<Option<u64>>,
+    /// The guest address the slot maps the memory at, if any, and whether the slot's dirty
+    /// log has been read since it was made (a new slot's log misses the old one's writes).
+    placed: Mutex<(Option<u64>, bool)>,
 }
 
 // SAFETY: `host` is a private mapping this struct owns for its whole life; it is only read
@@ -49,14 +50,19 @@ impl Framebuffer {
             slot,
             host: host.cast(),
             size,
-            placed: Mutex::new(None),
+            placed: Mutex::new((None, false)),
         }))
     }
 
     fn set_region(&self, guest_phys_addr: u64, memory_size: u64) -> io::Result<()> {
         let region = kvm_userspace_memory_region {
             slot: self.slot,
-            flags: 0,
+            // KVM logs the pages the guest writes, for `written`.
+            flags: if memory_size == 0 {
+                0
+            } else {
+                kvm_bindings::KVM_MEM_LOG_DIRTY_PAGES
+            },
             guest_phys_addr,
             memory_size,
             userspace_addr: self.host as u64,
@@ -70,11 +76,11 @@ impl Framebuffer {
     /// Map the memory at guest address `at`, or take it out of the guest.
     pub fn place(&self, at: Option<u64>) {
         let mut placed = self.placed.lock().unwrap();
-        if *placed == at {
+        if placed.0 == at {
             return;
         }
         // KVM moves a slot only by deleting it and creating it anew.
-        if let Some(old) = placed.take()
+        if let Some(old) = placed.0.take()
             && let Err(e) = self.set_region(old, 0)
         {
             error!("framebuffer: unmapping it from 0x{old:x}: {e}");
@@ -82,8 +88,30 @@ impl Framebuffer {
         }
         if let Some(new) = at {
             match self.set_region(new, self.size as u64) {
-                Ok(()) => *placed = Some(new),
+                Ok(()) => *placed = (Some(new), false),
                 Err(e) => error!("framebuffer: mapping it at 0x{new:x}: {e}"),
+            }
+        }
+    }
+
+    /// The 4 KiB pages the guest wrote since the last call (bit `n % 64` of `pages[n / 64]`),
+    /// from KVM's dirty log, which this resets. False when it cannot tell, the first time
+    /// after the memory moved or if KVM fails: every page may have changed.
+    pub fn written(&self, pages: &mut Vec<u64>) -> bool {
+        let mut placed = self.placed.lock().unwrap();
+        pages.clear();
+        if placed.0.is_none() {
+            // Out of the guest's reach: nothing written since the last log was read.
+            return placed.1;
+        }
+        match self.vm.get_dirty_log(self.slot, self.size) {
+            Ok(log) => {
+                *pages = log;
+                std::mem::replace(&mut placed.1, true)
+            }
+            Err(e) => {
+                error!("framebuffer: reading the dirty log: {e}");
+                false
             }
         }
     }
