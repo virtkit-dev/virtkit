@@ -27,10 +27,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use krun::{
-    AttachDevice, BalloonDevice, BlockDevice, ConsoleDevice, DiskFormat, FsCachePolicy, FsDevice,
-    KRUN_EXIT_GUEST_RESET, KernelFormat, LogLevel, LogOptions, LogStyle, MmioDeviceManager,
-    NetDevice, NetFlags, Payload, PciDeviceManager, RngDevice, SyncMode, TsiFlags, UsbController,
-    VmmBuilder, VmmError, VmmHandle, VsockDevice, port_io,
+    AttachDevice, BalloonDevice, BlockDevice, ConsoleDevice, DiskFormat, DisplayDevice,
+    FsCachePolicy, FsDevice, KRUN_EXIT_GUEST_RESET, KernelFormat, LogLevel, LogOptions, LogStyle,
+    MmioDeviceManager, NetDevice, NetFlags, Payload, PciDeviceManager, RngDevice, SyncMode,
+    TsiFlags, UsbController, VmmBuilder, VmmError, VmmHandle, VsockDevice, port_io,
 };
 use vk_core::unixpath::SocketPath;
 use vk_ro_img::ChunkDirs;
@@ -335,17 +335,26 @@ fn boot(
         devices.add(balloon);
     }
 
-    // Host USB devices, on an xHCI controller: the last function, so that the others sit
-    // where they do without it.
-    if !spec.usb.is_empty() {
-        crate::kmods::check_usb_drivers(spec)?;
+    // Add xHCI and then the display last to preserve the other PCI addresses.
+    // The keyboard and tablet share the controller with host USB devices.
+    let mut display = None;
+    if !spec.usb.is_empty() || spec.display.is_some() {
+        if !spec.usb.is_empty() {
+            crate::kmods::check_usb_drivers(spec)?;
+        }
         let mut usb = UsbController::new();
+        let input = spec.display.as_ref().map(|_| usb.add_input());
         for name in &spec.usb {
             let node = crate::usb::node(name)?;
             usb.add_host_device(&node)
                 .with_context(|| format!("USB device {name} ({})", node.display()))?;
         }
         devices.add(usb);
+        if let (Some(spec), Some(input)) = (&spec.display, input) {
+            let device = DisplayDevice::new(spec.width, spec.height).map_err(krun("display"))?;
+            display = Some((device.handle(), input, spec.clone()));
+            devices.add(device);
+        }
     }
 
     // Our own kernel and cmdline; PID 1 is chosen by `init=`. An image kernel
@@ -449,6 +458,9 @@ fn boot(
         snapshots: spec.guest_agent.is_some() && spec.vsock_ports.is_empty(),
     };
     crate::vmmctl::serve(&spec.control, controlled)?;
+    if let Some((handle, input, display)) = display {
+        crate::display::serve(handle, input, &display, &spec.proc_name)?;
+    }
     // `hyperv` stands for "a Windows guest" here; no other spec sets it.
     let grace = if spec.hyperv {
         UEFI_POWER_BUTTON_GRACE

@@ -985,6 +985,10 @@ pub struct VmSpec {
     /// ([`crate::usb`]), on an xHCI controller attached only when there are any.
     #[serde(default)]
     pub usb: Vec<String>,
+    /// A display (QEMU's bochs-display) with a USB keyboard and tablet, shown to VNC clients
+    /// ([`crate::display`]). UEFI guests only: the firmware drives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<crate::display::DisplaySpec>,
     /// A Unix socket whose bytes become the first serial port's input (`vk console`): the
     /// boot child relays it to COM1 as it does the guest agent ([`crate::relay::serve_socket`]).
     #[serde(default)]

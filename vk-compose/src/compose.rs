@@ -132,6 +132,9 @@ pub struct Unit {
     /// `x-virtkit.smbios` applies to both the primary VM and sibling services.
     /// By default (`None`), vk requests no SMBIOS tables.
     pub smbios: Option<Smbios>,
+    /// Compose display override (`x-virtkit.display`). `None` inherits the bundle's
+    /// `vm.json` setting and `Some(None)` disables the display.
+    pub display: Option<Option<crate::display::Display>>,
     /// eth0 on a host tap (compose `x-virtkit.tap`), applied identically primary or sibling:
     /// the guest holds an address on the tap's LAN, its switch ports follow as eth1 upward
     /// and the run's service names are pinned in its `/etc/hosts` (not in a `FROM iso:`
@@ -1723,6 +1726,7 @@ fn map_service(
         nics,
         persist_root,
         smbios,
+        display,
         tap,
         handoff,
         login_env,
@@ -1742,6 +1746,7 @@ fn map_service(
             x.nics()?,
             x.persist_root()?,
             x.smbios()?,
+            x.display()?,
             x.tap()?,
             x.handoff()?,
             x.login_env()?,
@@ -1760,6 +1765,7 @@ fn map_service(
             Vec::new(),
             1,
             false,
+            None,
             None,
             None,
             vk_core::runcfg::Handoff::default(),
@@ -1805,6 +1811,12 @@ fn map_service(
         bail!(
             "service {name:?}: x-virtkit.persistent boots a bundle's machine: give `image:` a \
              bundle directory"
+        );
+    }
+    if display.is_some() && !matches!(source, Source::Bundle { .. }) {
+        bail!(
+            "service {name:?}: x-virtkit.display is the screen of a bundle's machine: give \
+             `image:` a bundle directory"
         );
     }
     let command = match &mut source {
@@ -1895,6 +1907,7 @@ fn map_service(
         nics,
         persist_root_backing,
         smbios,
+        display,
         tap,
         handoff,
         login_env,
@@ -2981,7 +2994,8 @@ struct ComposeService {
 /// virtualization, `usb` passes host USB devices through, `nics` sets the NIC count,
 /// `tap` attaches eth0 to a host tap, and `persistent` keeps a bundle service's VM.
 /// `persist_root` keeps the root across starts, and `smbios` gives the guest SMBIOS tables with
-/// a system UUID and serial number. With `init: image`, the guest runs `prepare`,
+/// a system UUID and serial number. `display` enables a bundle's screen.
+/// With `init: image`, the guest runs `prepare`,
 /// applies the `root` mount mode, then executes `init_argv` (default `/sbin/init`) as PID 1.
 /// `login_env` selects the variables login shells recover, by default all unless the image is
 /// PID 1.
@@ -3018,6 +3032,8 @@ struct XVirtkit {
     persist_root: Option<Scalar>,
     #[serde(default)]
     smbios: Option<XSmbios>,
+    #[serde(default)]
+    display: Option<XDisplay>,
     #[serde(default)]
     tap: Option<XTap>,
     /// the init `init: image` execs, with its arguments: a list, or a string split like
@@ -3104,6 +3120,42 @@ impl<'de> Deserialize<'de> for XSmbios {
             flag => Scalar::deserialize(flag)
                 .map(XSmbios::Flag)
                 .map_err(|e| custom(format!("x-virtkit.smbios: {e}"))),
+        }
+    }
+}
+
+/// `x-virtkit.display` accepts true, false or a `{resolution, listen}` map, matched by shape as in
+/// [`XSmbios`].
+enum XDisplay {
+    Flag(Scalar),
+    Settings(XDisplaySettings),
+}
+
+/// Missing or blank values after interpolation select the default resolution
+/// (as for `display: true`) or leave the TCP listener off.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XDisplaySettings {
+    #[serde(default)]
+    resolution: Option<Scalar>,
+    #[serde(default)]
+    listen: Option<Scalar>,
+}
+
+impl<'de> Deserialize<'de> for XDisplay {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let custom = <D::Error as serde::de::Error>::custom;
+        match serde_json::Value::deserialize(d)? {
+            map @ serde_json::Value::Object(_) => XDisplaySettings::deserialize(map)
+                .map(XDisplay::Settings)
+                .map_err(|e| custom(format!("x-virtkit.display: {e}"))),
+            list @ serde_json::Value::Array(_) => Err(custom(format!(
+                "x-virtkit.display: expected true, false or a {{resolution, listen}} map, got \
+                 {list}"
+            ))),
+            flag => Scalar::deserialize(flag)
+                .map(XDisplay::Flag)
+                .map_err(|e| custom(format!("x-virtkit.display: {e}"))),
         }
     }
 }
@@ -3412,6 +3464,42 @@ impl XVirtkit {
             serial,
             uuid_file: None,
         }))
+    }
+
+    /// Parse `display: true|false|{resolution: <W>x<H>, listen: [<addr>:]<port>}`.
+    /// As with `nested`, flags ignore ASCII case. An absent key inherits the bundle's
+    /// display. An explicit `false` disables it (`Some(None)`).
+    fn display(&self) -> Result<Option<Option<crate::display::Display>>> {
+        let settings = match &self.display {
+            None => return Ok(None),
+            Some(XDisplay::Flag(flag)) => {
+                let flag = flag.clone().into_string();
+                return match flag.to_ascii_lowercase().as_str() {
+                    "true" => Ok(Some(Some(crate::display::DEFAULT_RESOLUTION))),
+                    "false" => Ok(Some(None)),
+                    _ => bail!(
+                        "x-virtkit.display: expected true, false or a {{resolution, listen}} map, got \
+                         {flag:?}"
+                    ),
+                };
+            }
+            Some(XDisplay::Settings(settings)) => settings,
+        };
+        let given = |value: &Option<Scalar>| {
+            value
+                .clone()
+                .map(|v| v.into_string().trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let mut display = match given(&settings.resolution) {
+            None => crate::display::DEFAULT_RESOLUTION,
+            Some(text) => text.parse().context("x-virtkit.display.resolution")?,
+        };
+        display.listen = given(&settings.listen)
+            .map(|text| crate::display::parse_listen(&text))
+            .transpose()
+            .context("x-virtkit.display.listen")?;
+        Ok(Some(Some(display)))
     }
 
     /// `persistent: true` keeps the bundle's machine across starts. Defaults to false
@@ -3974,6 +4062,74 @@ mod tests {
             unit[0].source,
             Source::Bundle { machine: false, .. }
         ));
+    }
+
+    #[test]
+    fn a_bundle_service_takes_a_display() {
+        use crate::display::{DEFAULT_RESOLUTION, Display};
+        let base = BundleDir::new("display");
+        let display = |value: &str| {
+            let yaml = format!("services:\n  m:\n    image: ./win\n    x-virtkit: {{ {value} }}\n");
+            parse(&yaml, &base.0)
+                .map(|units| units[0].display)
+                .map_err(|e| format!("{e:#}"))
+        };
+        let full_hd = Display {
+            width: 1920,
+            height: 1080,
+            listen: None,
+        };
+        let at = |addr: &str| {
+            Some(Some(Display {
+                listen: Some(addr.parse().unwrap()),
+                ..DEFAULT_RESOLUTION
+            }))
+        };
+        for (value, want) in [
+            ("persistent: true", None),
+            ("display: true", Some(Some(DEFAULT_RESOLUTION))),
+            ("display: 'True'", Some(Some(DEFAULT_RESOLUTION))),
+            ("display: false", Some(None)),
+            ("display: {}", Some(Some(DEFAULT_RESOLUTION))),
+            (
+                "display: { resolution: '' }",
+                Some(Some(DEFAULT_RESOLUTION)),
+            ),
+            ("display: { resolution: 1920x1080 }", Some(Some(full_hd))),
+            ("display: { listen: 5901 }", at("127.0.0.1:5901")),
+            ("display: { listen: '0.0.0.0:5901' }", at("0.0.0.0:5901")),
+            ("display: { listen: '[::1]:5901' }", at("[::1]:5901")),
+            ("display: { listen: '' }", Some(Some(DEFAULT_RESOLUTION))),
+        ] {
+            assert_eq!(display(value).unwrap(), want, "{value}");
+        }
+        for (value, why) in [
+            (
+                "display: 1920x1080",
+                "expected true, false or a {resolution, listen} map",
+            ),
+            (
+                "display: [1920x1080]",
+                "expected true, false or a {resolution, listen} map",
+            ),
+            ("display: { size: 1920x1080 }", "unknown field `size`"),
+            ("display: { resolution: 1920 }", "WIDTHxHEIGHT"),
+            ("display: { resolution: 320x200 }", "at least 640x480"),
+            ("display: { listen: 0 }", "expected a port"),
+            ("display: { listen: 70000 }", "expected a port"),
+            ("display: { listen: 10.0.0.5 }", "expected a port"),
+        ] {
+            let err = display(value).unwrap_err();
+            assert!(err.contains("x-virtkit.display"), "{value}: {err}");
+            assert!(err.contains(why), "{value}: {err}");
+        }
+        // Only bundle services accept `display`, even when set to false.
+        for source in ["image: nginx", "build: ."] {
+            let yaml =
+                format!("services:\n  m:\n    {source}\n    x-virtkit: {{ display: false }}\n");
+            let err = format!("{:#}", parse(&yaml, &base.0).unwrap_err());
+            assert!(err.contains("x-virtkit.display"), "{source}: {err}");
+        }
     }
 
     #[test]

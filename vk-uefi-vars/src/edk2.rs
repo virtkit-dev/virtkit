@@ -186,6 +186,51 @@ impl Image {
     }
 }
 
+impl Image {
+    /// Before boot, set a non-volatile variable under `guid` with boot and runtime access.
+    /// Pass `None` to delete it. Return false if nothing changed. Use only for plain
+    /// variables because authenticated writes require a signature.
+    pub fn set_plain_variable(
+        &mut self,
+        guid: &guid::Guid,
+        name: &str,
+        data: Option<&[u8]>,
+    ) -> Result<bool, StoreError> {
+        let attributes = crate::store::NON_VOLATILE
+            | crate::store::BOOTSERVICE_ACCESS
+            | crate::store::RUNTIME_ACCESS;
+        let name: Vec<u16> = name.encode_utf16().collect();
+        let mut store = self.variables()?;
+        let index = store.position(guid, &name);
+        let existing = index.and_then(|i| store.get(i));
+        match data {
+            None => {
+                let Some(index) = index else {
+                    return Ok(false);
+                };
+                store.remove(index);
+            }
+            Some(data) => {
+                if existing.is_some_and(|v| v.attributes == attributes && v.data == data) {
+                    return Ok(false);
+                }
+                store.put(
+                    index,
+                    Variable {
+                        guid: *guid,
+                        name,
+                        attributes,
+                        data: data.to_vec(),
+                        timestamp: EfiTime::default(),
+                    },
+                );
+            }
+        }
+        self.write(&store)?;
+        Ok(true)
+    }
+}
+
 /// One variable as edk2's authenticated store holds it: header, name, data (unaligned end).
 fn record(var: &Variable) -> Result<Vec<u8>, StoreError> {
     let name = crate::codec::ucs2_bytes(&var.name);

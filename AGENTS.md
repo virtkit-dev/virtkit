@@ -335,7 +335,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   local build — it needs KVM, e2fsprogs and network — and naming scripts narrows the run,
   as does `E2E_SUITE=fleet|storage|dev|runtime`: release.yml runs each suite as its own job.
   Every other `tests/*.sh` is picked up by its glob, so adding one gates the next release
-  with no registration step — except `windows-*.sh` (run with `ISO_DIR`) and
+  with no registration step — except `windows-*.sh` (run with `ISO_DIR`), `display-e2e.sh`
+  (run with `DISPLAY_IMAGE`, a Debian cloud image) and
   `gitlab-e2e.sh`, which boots a GitLab CE of its own to test `vk-gitlab` (run with
   `E2E_GITLAB=1`; see [`docs/gitlab-e2e.md`](docs/gitlab-e2e.md)). Helpers live in
   subdirectories (`tests/fleet/`, `tests/gitlab/`), out of the glob's reach.

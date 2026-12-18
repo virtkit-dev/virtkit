@@ -32,6 +32,7 @@ vk-host = { path = "../vk-host" }
 vk-registry = { path = "../vk-registry" }
 vk-ro-img = { path = "../vk-ro-img" }
 vk-switch = { path = "../vk-switch" }
+vk-vnc = { path = "../vk-vnc" }
 
 # libkrun, the VMM, an rlib crate dep so it shares vk's std — no double-std / broken
 # unwinding that a static libkrun.a link hits. Vendored under third_party/libkrun

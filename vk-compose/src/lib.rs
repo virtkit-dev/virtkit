@@ -11,4 +11,4 @@ use vk_disk::{ext4, qcow2};
 use vk_guest::{qga, winexec};
 #[cfg(test)]
 use vk_host::scratch;
-use vk_vmm::{fullvm, guestexec, net, shutdown, vmm};
+use vk_vmm::{display, fullvm, guestexec, net, shutdown, vmm};

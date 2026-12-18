@@ -4,6 +4,14 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **UEFI bundles now support VNC** with a USB keyboard and tablet. Set
+  `x-virtkit.display: true` in compose or `"display": true` in `vm.json` and connect to
+  `vnc.sock` in the run directory. In compose, use `{ resolution: 1920x1080 }` instead of
+  `true` to change the resolution at the next start. Add `listen: 5901` to serve VNC on
+  `127.0.0.1:5901` too. Windows uses the Basic Display Adapter and Linux uses bochs-drm.
+
 ### Changed
 
 - **`x-virtkit.persistent` replaces `x-virtkit.machine`** in compose files. Set it to `true`

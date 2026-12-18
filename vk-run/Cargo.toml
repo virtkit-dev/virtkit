@@ -49,6 +49,7 @@ vk-registry = { path = "../vk-registry" }
 vk-switch = { path = "../vk-switch" }
 vk-testchild = { path = "../vk-testchild", optional = true }
 vk-vmm = { path = "../vk-vmm" }
+vk-uefi-vars = { path = "../vk-uefi-vars" }
 
 [dev-dependencies]
 # The default TLS provider for remote ADD tests.

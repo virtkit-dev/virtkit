@@ -191,7 +191,8 @@ suite_of() { # <script name>
 # Match the run loop's skip rules for auto-discovered scripts.
 skipped() { # <script name>
   { [[ $1 == windows-* ]] && [ -z "${ISO_DIR:-}" ]; } ||
-    { [[ $1 == gitlab-* ]] && [ "${E2E_GITLAB:-}" != 1 ]; }
+    { [[ $1 == gitlab-* ]] && [ "${E2E_GITLAB:-}" != 1 ]; } ||
+    { [[ $1 == display-* ]] && [ -z "${DISPLAY_IMAGE:-}" ]; }
 }
 named=$#
 if [ "$named" -gt 0 ]; then
@@ -257,6 +258,14 @@ for script in "${scripts[@]}"; do
   if [ "$#" -eq 0 ] && [[ $name == gitlab-* ]] && [ "${E2E_GITLAB:-}" != 1 ]; then
     names+=("$name")
     results+=("not run (needs E2E_GITLAB=1)")
+    not_run=$((not_run + 1))
+    continue
+  fi
+  # The display test boots a Debian cloud image, which nothing here downloads: run it when
+  # DISPLAY_IMAGE names one, list it as not run otherwise.
+  if [ "$#" -eq 0 ] && [[ $name == display-* ]] && [ -z "${DISPLAY_IMAGE:-}" ]; then
+    names+=("$name")
+    results+=("not run (needs DISPLAY_IMAGE, a Debian cloud image)")
     not_run=$((not_run + 1))
     continue
   fi

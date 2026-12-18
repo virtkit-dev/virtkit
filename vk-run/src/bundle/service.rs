@@ -64,6 +64,31 @@ pub const ADDRESS: &str = "address";
 const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEM: &str = "4G";
 
+/// Reject conflicting `x-virtkit.display.listen` addresses before the second VM fails to
+/// bind. A wildcard address reserves the port on every interface.
+pub fn check_listens<'a>(units: impl Iterator<Item = &'a crate::compose::Unit>) -> Result<()> {
+    let mut taken: Vec<(&str, std::net::SocketAddr)> = Vec::new();
+    for unit in units {
+        let Some(addr) = unit.display.flatten().and_then(|display| display.listen) else {
+            continue;
+        };
+        if let Some((other, _)) = taken.iter().find(|(_, theirs)| {
+            theirs.port() == addr.port()
+                && (theirs.ip() == addr.ip()
+                    || theirs.ip().is_unspecified()
+                    || addr.ip().is_unspecified())
+        }) {
+            bail!(
+                "services {other} and {}: x-virtkit.display.listen: both use port {}",
+                unit.name,
+                addr.port()
+            );
+        }
+        taken.push((&unit.name, addr));
+    }
+    Ok(())
+}
+
 /// Check the service mode against the bundle and any saved state in `state`.
 /// A machine requires a state directory so its disks and identity survive the run.
 pub fn check(unit: &crate::compose::Unit, state: Option<&Path>) -> Result<()> {
@@ -78,7 +103,10 @@ pub fn check(unit: &crate::compose::Unit, state: Option<&Path>) -> Result<()> {
     };
     let name = &unit.name;
     let context = || format!("service {name}");
-    let bundle = Bundle::open(dir).with_context(context)?;
+    let mut bundle = Bundle::open(dir).with_context(context)?;
+    if let Some(display) = unit.display {
+        bundle.set_display(display).with_context(context)?;
+    }
     let manifest = &bundle.manifest;
     if manifest.agent == Agent::VkAgent {
         if unit.tap.is_some() && !machine {
@@ -195,7 +223,14 @@ fn boot_as(
 ) -> Result<Booted> {
     use std::os::fd::AsRawFd;
     let label = format!("service {}", svc.name);
-    let bundle = Bundle::open(&svc.ext4)?;
+    let mut bundle = Bundle::open(&svc.ext4)?;
+    if let Some(display) = svc.display {
+        bundle.set_display(display).with_context(|| label.clone())?;
+        // Every start: its address may have been taken since the last.
+        if let Some(addr) = display.and_then(|display| display.listen) {
+            vk_vmm::display::check_listen(addr).with_context(|| label.clone())?;
+        }
+    }
     // Every start, restarts included: the tap may have gone or been taken since the last.
     if let Some(tap) = &svc.tap {
         crate::net::probe_tap(&tap.tap).with_context(|| format!("service {}", svc.name))?;
@@ -265,6 +300,7 @@ fn boot_as(
     )?;
     spec.chunk_dirs = entries.chunk_dirs.clone();
     crate::uefi::machine_spec(&mut spec, dir, &bundle.manifest, trim.as_deref());
+    crate::uefi::apply_display(&mut spec, dir, &bundle.manifest).with_context(|| label.clone())?;
     spec.usb = usb;
     spec.pass_fds = locks.iter().map(AsRawFd::as_raw_fd).collect();
     // A tap is the first NIC, the switch port the next, which the switch leases without a route.
@@ -587,6 +623,57 @@ mod tests {
             std::process::id(),
             crate::scratch::random_nonce().unwrap()
         ))
+    }
+
+    /// [`check`] of a service with these `x-virtkit` settings over a bundle with this `vm.json`.
+    fn checked(manifest: &str, x_virtkit: &str) -> Result<(), String> {
+        let base = project();
+        std::fs::create_dir_all(base.join("img")).unwrap();
+        std::fs::write(base.join("img").join(crate::uefi::MANIFEST), manifest).unwrap();
+        std::fs::write(base.join("img/d"), "").unwrap();
+        let yaml = format!("services:\n  s:\n    image: ./img\n    x-virtkit: {{ {x_virtkit} }}\n");
+        let units = crate::compose::parse(&yaml, &base, &|_| None, None).unwrap();
+        check(&units[0], Some(&base)).map_err(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn two_displays_cannot_listen_on_the_same_port() {
+        let base = project();
+        std::fs::create_dir_all(base.join("img")).unwrap();
+        std::fs::write(base.join("img").join(crate::uefi::MANIFEST), "{}").unwrap();
+        let both = |a: &str, b: &str| {
+            let service = |name: &str, listen: &str| {
+                format!(
+                    "  {name}:\n    image: ./img\n    x-virtkit:\n      \
+                     display: {{ listen: '{listen}' }}\n"
+                )
+            };
+            let yaml = format!("services:\n{}{}", service("a", a), service("b", b));
+            let units = crate::compose::parse(&yaml, &base, &|_| None, None).unwrap();
+            check_listens(units.iter()).map_err(|e| format!("{e:#}"))
+        };
+        both("5901", "5902").unwrap();
+        both("127.0.0.1:5901", "127.0.0.2:5901").unwrap();
+        both("", "").unwrap();
+        for (a, b) in [("5901", "5901"), ("0.0.0.0:5901", "5901")] {
+            let err = both(a, b).unwrap_err();
+            assert!(err.contains("both use port 5901"), "{a}, {b}: {err}");
+        }
+    }
+
+    /// A display the VM cannot have is refused before the run builds or boots anything.
+    #[test]
+    fn a_service_display_needs_a_uefi_bundle_that_boots() {
+        let uefi = r#"{"disks": ["d"], "firmware": "uefi", "display": true}"#;
+        checked(uefi, "display: { resolution: 1920x1080 }").unwrap();
+        checked(uefi, "display: false").unwrap();
+        let bios = r#"{"disks": ["d"], "firmware": "bios"}"#;
+        checked(bios, "display: false").unwrap();
+        let err = checked(bios, "display: true").unwrap_err();
+        assert!(err.contains("BIOS machine"), "{err}");
+        let snapshot = r#"{"disks": ["d"], "firmware": "uefi", "snapshot": {"addr": null}}"#;
+        let err = checked(snapshot, "display: true").unwrap_err();
+        assert!(err.contains("resumes without a display"), "{err}");
     }
 
     /// The provisioning of the service `dc` that `compose` declares over a bundle whose image's

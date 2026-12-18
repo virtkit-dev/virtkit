@@ -99,6 +99,8 @@ pub struct Provisioned {
     pub persist_root_backing: Option<PathBuf>,
     /// The service's `x-virtkit.smbios` settings apply just as they do for the primary VM.
     pub smbios: Option<crate::compose::Smbios>,
+    /// `x-virtkit.display` overrides the bundle's display. `None` inherits the bundle setting.
+    pub display: Option<Option<crate::uefi::Display>>,
     /// eth0 on a host tap (its compose `x-virtkit.tap`); the switch ports then follow as eth1
     /// upward. Uniform with the primary path.
     pub tap: Option<crate::net::TapNet>,
@@ -435,6 +437,7 @@ pub fn provisioned(
         extra_ips,
         persist_root_backing: unit.persist_root_backing.clone(),
         smbios: unit.smbios.clone(),
+        display: unit.display,
         tap: unit.tap.clone(),
         tap_hosts: Vec::new(),
     })
@@ -1006,6 +1009,7 @@ pub fn boot_unit(
             bios_cdroms: Vec::new(),
             bios_cdroms_kept: false,
             bios_nt5: false,
+            display: None,
         };
         let vmm = crate::vmm::selected();
         // The one VMM spawn shared with `vk run`/`vk build`/the job VM: tied (PDEATHSIG)
