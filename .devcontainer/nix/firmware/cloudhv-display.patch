@@ -1,0 +1,62 @@
+diff --git a/OvmfPkg/CloudHv/CloudHvX64.dsc b/OvmfPkg/CloudHv/CloudHvX64.dsc
+index 900b33a..bffb9a0 100644
+--- a/OvmfPkg/CloudHv/CloudHvX64.dsc
++++ b/OvmfPkg/CloudHv/CloudHvX64.dsc
+@@ -149,6 +149,8 @@
+   UefiDecompressLib|MdePkg/Library/BaseUefiDecompressLib/BaseUefiDecompressLib.inf
+   UefiHiiServicesLib|MdeModulePkg/Library/UefiHiiServicesLib/UefiHiiServicesLib.inf
+   HiiLib|MdeModulePkg/Library/UefiHiiLib/UefiHiiLib.inf
++  # vk (local patch): Include UefiUsbLib for USB keyboard support.
++  UefiUsbLib|MdePkg/Library/UefiUsbLib/UefiUsbLib.inf
+   SortLib|MdeModulePkg/Library/UefiSortLib/UefiSortLib.inf
+   UefiBootManagerLib|MdeModulePkg/Library/UefiBootManagerLib/UefiBootManagerLib.inf
+   BootLogoLib|MdeModulePkg/Library/BootLogoLib/BootLogoLib.inf
+@@ -629,6 +631,13 @@
+ 
+   gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|0
+ 
++  #
++  # vk (local patch): The default resolution is 1280x800. PlatformDxe can select a resolution
++  # from PlatformConfig, and QemuVideoDxe can select one from the display's EDID. Dynamic
++  # resolution settings let GraphicsConsoleDxe use the selected resolution.
++  #
++!include OvmfPkg/Include/Dsc/OvmfDisplayPcds.dsc.inc
++
+   gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosVersion|0x0208
+   gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosDocRev|0x0
+   gUefiOvmfPkgTokenSpaceGuid.PcdQemuSmbiosValidated|FALSE
+@@ -787,6 +796,15 @@
+   OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+   OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
+   OvmfPkg/VirtioRngDxe/VirtioRng.inf
++
++  #
++  # vk (local patch): Build the drivers for the bochs-display PCI device and the USB keyboard
++  # on vk's xHCI controller.
++  #
++  OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
++  MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
++  MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
++  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+   MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+   MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
+   MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+diff --git a/OvmfPkg/CloudHv/CloudHvX64.fdf b/OvmfPkg/CloudHv/CloudHvX64.fdf
+index b0674d8..8be865a 100644
+--- a/OvmfPkg/CloudHv/CloudHvX64.fdf
++++ b/OvmfPkg/CloudHv/CloudHvX64.fdf
+@@ -231,6 +231,14 @@ INF  OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+ INF  OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
+ INF  OvmfPkg/VirtioRngDxe/VirtioRng.inf
+ 
++#
++# vk (local patch): Include the display and USB keyboard drivers in the firmware image.
++#
++INF  OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
++INF  MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
++INF  MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
++INF  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
++
+ !if $(SECURE_BOOT_ENABLE) == TRUE
+   INF  SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
+ !endif
