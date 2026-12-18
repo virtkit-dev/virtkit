@@ -579,7 +579,8 @@ declares the span only for a guest whose RAM stays below it. Covered by the `shm
 `the_shm_window_is_declared_only_when_the_guest_has_one`.
 
 `src/libkrun/src/vmm/device_manager/kvm/pci.rs` + `src/devices/src/virtio/pci.rs` — devices
-beyond the INTx range (GSIs 5–23 except 8 for the RTC and 9 for the SCI) use MSI-X alone.
+beyond the INTx range (GSIs 5–23 except 8 for the RTC, 9 for the SCI, and 14 and 15 with the
+IDE controller) use MSI-X alone.
 They get interrupt pin 0, line 0xff and no `_PRT` entry. Bus 0 limits the count to 31 devices.
 
 `src/arch/src/x86_64/acpi.rs` — `_PRT` uses 0xFFFF for all functions of a slot
@@ -1239,11 +1240,11 @@ security boundary because a guest kernel can return to real mode at
 will (an AP's startup trampoline, a mode switch); until the handover the handlers are guest
 input like any device's and are kept memory-safe and bounded (an EDD call moves at most 127
 blocks). The boundary is the handover: the BIOS turns off for good when a virtio-blk device it
-serves activates (the OS's own driver taking over, after the last boot-code call), so an OS that
+serves activates or the guest takes over either IDE drive. This normally follows the last
+boot-code call, but an IDE probe during boot can trigger handover early. An OS that
 drops back to real mode later finds nothing there either. Its disks and view of guest memory
 are dropped at the next call after that, if one comes, on that vCPU's thread (a write-back disk
-flushes there). A VM booting a CD without a disk keeps the BIOS on, the real-mode gate then its
-only guard. vk starts a new VMM at each reset, so a reboot boots through the BIOS again.
+flushes there). When vk relaunches the VM after a reset, the new VMM boots through the BIOS again.
 
 In-place reboot requires `spec.reboot`. vk stops rebooting after three consecutive boots that each
 end in a reset in under 10 seconds.
@@ -1262,13 +1263,43 @@ whether the VM booted through the BIOS and defaults to false for older UEFI snap
 The BIOS adds a page below 4 GiB to the memory layout, so restore rejects a mismatch and
 leaves the BIOS off.
 
-`Payload::pv_bios_cdroms(&[path])` boots an ISO image as a CD instead, as a BIOS's El Torito
-support does: the boot record at sector 17 names the boot catalog, whose initial entry must be
-bootable and without emulation (Windows' `etfsboot.com`); its image is loaded at its segment
-(07C0h by default) and started with DL = E0h, SeaBIOS's first CD drive. int 13h serves E0h
-read-only with 2048-byte sectors through the EDD calls (41h, 42h, 48h) and El Torito's status
-(4Bh); the hard disks keep 80h onwards. The image is opened read-only, and the BIOS drops it with
-the disks.
+`Payload::pv_bios_cdroms(&[path, …])` boots the first of up to two ISOs via El Torito.
+The boot record at sector 17 points to the catalog. Its initial entry must specify a bootable
+image without emulation (Windows' `etfsboot.com`). The BIOS loads it at the specified segment
+(default 07C0h) and starts it with DL = E0h, SeaBIOS's first CD drive. int 13h serves E0h
+read-only in 2048-byte sectors via EDD (41h, 42h, 48h) and reports El Torito status (4Bh).
+Hard disks start at 80h. The builder opens each ISO once, read-only. Only the first IDE drive
+shares its image with the BIOS. The BIOS drops its handle with the disks.
+
+`src/devices/src/{atapi.rs,ide.rs} (new)` + `src/devices/src/lib.rs` +
+`src/devices/src/legacy/x86_64/pvbios.rs` + `src/libkrun/src/api/{payload.rs,vmm_builder.rs}` +
+`src/libkrun/src/vmm/{builder.rs,resources.rs,device_manager/kvm/{pci.rs,mmio.rs}}` +
+`src/arch/src/x86_64/{layout.rs,acpi.rs}` — With ISOs in `pv_bios_cdroms`, the builder adds a
+legacy IDE controller supported by Windows' built-in `atapi.sys` since XP. The boot CD is the
+primary ATAPI master (1F0h–1F7h, 3F6h, ISA IRQ 14). The optional second CD is the secondary
+master (170h–177h, 376h, IRQ 15). Each drive uses an irqfd. An empty channel's ports read 0.
+
+The configuration-only PCI function uses PIIX3 IDs (QEMU's `piix3-ide`) and class 01/01/00.
+It follows the virtio devices to preserve their slots. Both IDETIM decode bits (41h, 43h)
+start enabled as a BIOS would leave them. Windows' `intelide.sys` skips disabled channels.
+Windows also needs I/O windows for both channels in the host bridge's `_CRS` to assign them
+resources (`arch/src/x86_64/acpi.rs`, `PciHostInfo::legacy_ide`). Without IDE the tables
+stay unchanged.
+
+The drives use PIO only. IDENTIFY PACKET DEVICE advertises no bus-master DMA and a DMA
+PACKET aborts. ATA also accepts PIO PACKET, resets, diagnostics and a few no-ops. CHECK POWER
+MODE reports active. Other commands abort, with the ATAPI signature for IDENTIFY DEVICE.
+
+MMC (`atapi.rs`) supports TEST UNIT READY, REQUEST SENSE, INQUIRY, READ CAPACITY, READ(10)/(12),
+READ TOC (formats 0 and 1), GET CONFIGURATION, polled GET EVENT STATUS NOTIFICATION, READ DISC
+INFORMATION, MODE SENSE(10) pages 01h and 2Ah, and MECHANISM STATUS. SEEK(10), SYNCHRONIZE
+CACHE and tray and speed commands are no-ops. Other commands, including writes, fail with
+ILLEGAL REQUEST. The packet byte count limit sets the chunk size.
+
+Windows booted from CD may lack a virtio-blk driver, so IDENTIFY PACKET DEVICE, PIO PACKET
+or a software reset of a populated IDE channel disables the BIOS. With IDE present,
+`next_virtio_gsi` skips GSIs 14 and 15 for virtio and the VM cannot save or restore snapshots.
 
 Covered by tests of the boot selection, CHS and extended disk calls, the
-e820 map, the ACPI tables, the handover, the text screen, and El Torito's boot and CD calls.
+e820 map, the ACPI tables, the handover, the text screen, El Torito's boot and CD calls, and the
+IDE drive's signature, identify, packet phases, chunking, sense, slave, nIEN and resets.

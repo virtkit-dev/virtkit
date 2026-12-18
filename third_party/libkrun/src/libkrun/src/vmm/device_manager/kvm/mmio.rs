@@ -83,6 +83,8 @@ pub struct MMIODeviceManager {
     mmio_base: u64,
     irq: u32,
     last_irq: u32,
+    /// IRQs skip the IDE channels' (local patch).
+    legacy_ide: bool,
     id_to_dev_info: HashMap<(DeviceType, String), MMIODeviceInfo>,
 }
 
@@ -96,6 +98,7 @@ impl MMIODeviceManager {
             mmio_base: *mmio_base,
             irq: irq_interval.0,
             last_irq: irq_interval.1,
+            legacy_ide: false,
             bus: devices::Bus::new(),
             id_to_dev_info: HashMap::new(),
         }
@@ -118,12 +121,17 @@ impl MMIODeviceManager {
         Ok(())
     }
 
+    /// Keep the IDE channels' IRQs from the devices attached from now on (local patch).
+    pub fn reserve_legacy_ide(&mut self) {
+        self.legacy_ide = true;
+    }
+
     /// Advance the IRQ cursor, skipping the pins reserved for the RTC and the ACPI SCI on
     /// x86_64 (local patch, see VENDOR.md).
     fn advance_irq(&mut self) {
         #[cfg(target_arch = "x86_64")]
         {
-            self.irq = arch::x86_64::layout::next_virtio_gsi(self.irq);
+            self.irq = arch::x86_64::layout::next_virtio_gsi(self.irq, self.legacy_ide);
         }
         #[cfg(not(target_arch = "x86_64"))]
         {

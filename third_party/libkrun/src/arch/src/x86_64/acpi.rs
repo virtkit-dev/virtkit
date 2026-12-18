@@ -100,6 +100,10 @@ pub struct PciHostInfo {
     /// window: false for a guest whose RAM reaches into it, which then has no regions there
     /// (local patch, see VENDOR.md).
     pub shm_window: bool,
+    /// Whether a legacy-mode IDE controller sits behind the bridge: its two channels' fixed
+    /// ports are then I/O windows, else Windows gives the channels no resources
+    /// (local patch, see VENDOR.md).
+    pub legacy_ide: bool,
 }
 
 /// Builds a 36-byte ACPI 2.0+ RSDP pointing at the given XSDT address.
@@ -250,9 +254,18 @@ fn build_dsdt(
             (PCI_MMIO32_LOW_END - 1) as u32,
             None,
         );
+        let ide = [
+            AddressSpace::new_io(0x1f0u16, 0x1f7u16, None),
+            AddressSpace::new_io(0x3f6u16, 0x3f6u16, None),
+            AddressSpace::new_io(0x170u16, 0x177u16, None),
+            AddressSpace::new_io(0x376u16, 0x376u16, None),
+        ];
         let mut resources: Vec<&dyn Aml> = vec![&buses, &low, &memory];
         if pci_host.shm_window {
             resources.push(&shm);
+        }
+        if pci_host.legacy_ide {
+            resources.extend(ide.iter().map(|space| space as &dyn Aml));
         }
         let crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(resources));
 
@@ -863,6 +876,7 @@ mod tests {
                 gsi: 5,
             }],
             shm_window: true,
+            legacy_ide: false,
         };
         let bytes = build_dsdt(&[], Some(&pci_host), DsdtOptions::default());
 
@@ -887,6 +901,7 @@ mod tests {
             bar_size: 0x1eb0_0000,
             functions: Vec::new(),
             shm_window,
+            legacy_ide: false,
         };
         // A QWord address-space descriptor (0x8a) whose minimum is SHM_MEM_START.
         let declares = |bytes: &[u8]| {
@@ -901,6 +916,37 @@ mod tests {
     }
 
     #[test]
+    fn the_ide_ports_are_an_io_window_only_with_the_controller() {
+        let pci_host = |legacy_ide| PciHostInfo {
+            ecam_base: 0xe000_0000,
+            bar_start: 0xe010_0000,
+            bar_size: 0x1eb0_0000,
+            functions: Vec::new(),
+            shm_window: false,
+            legacy_ide,
+        };
+        // A Word address-space descriptor (0x88) of I/O type (1) from `min` to `max`.
+        let declares = |bytes: &[u8], min: u16, max: u16| {
+            bytes.windows(16).any(|w| {
+                w[0] == 0x88
+                    && w[3] == 1
+                    && w[8..10] == min.to_le_bytes()
+                    && w[10..12] == max.to_le_bytes()
+            })
+        };
+        let dsdt = |ide| build_dsdt(&[], Some(&pci_host(ide)), DsdtOptions::default());
+        for (min, max) in [
+            (0x1f0, 0x1f7),
+            (0x3f6, 0x3f6),
+            (0x170, 0x177),
+            (0x376, 0x376),
+        ] {
+            assert!(declares(&dsdt(true), min, max));
+            assert!(!declares(&dsdt(false), min, max));
+        }
+    }
+
+    #[test]
     fn the_host_bridge_declares_the_low_bar_window() {
         let pci_host = PciHostInfo {
             ecam_base: 0xe000_0000,
@@ -908,6 +954,7 @@ mod tests {
             bar_size: 0x1eb0_0000,
             functions: Vec::new(),
             shm_window: false,
+            legacy_ide: false,
         };
         let bytes = build_dsdt(&[], Some(&pci_host), DsdtOptions::default());
         // A DWord memory address-space descriptor (0x87, resource type 0): min at 10, max at 14.
@@ -932,6 +979,7 @@ mod tests {
             bar_size: 0x1eb0_0000,
             functions: Vec::new(),
             shm_window: true,
+            legacy_ide: false,
         };
         let bytes = build_mcfg(&pci_host);
 
@@ -1086,6 +1134,7 @@ mod tests {
             bar_size: 0x1eb0_0000,
             functions: Vec::new(),
             shm_window: true,
+            legacy_ide: false,
         };
 
         setup_acpi(&mem, 1, &[], Some(&pci_host), None, false, false).unwrap();

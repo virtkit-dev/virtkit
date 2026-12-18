@@ -535,7 +535,9 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
         PayloadKind::PvBios { cdroms } => {
             if !cfg!(all(target_arch = "x86_64", target_os = "linux"))
                 || !builder_cfg.acpi
-                || cdroms.len() > 1
+                || cdroms.len() > 2
+                // The IDE controller holding the CD drives is a PCI function.
+                || (!cdroms.is_empty() && !pci_enabled)
             {
                 return Err(VmmError::InvalidParam());
             }

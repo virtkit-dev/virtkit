@@ -1148,7 +1148,10 @@ pub fn build_microvm(
         None
     };
 
-    // The ISO the BIOS boots (local patch, see VENDOR.md).
+    // The ISOs as the CDs Windows' installer reads, the first the one the BIOS boots: IDE
+    // drives, each its channel's master (local patch, see VENDOR.md). A channel without one
+    // still answers on its ports, empty. Their IRQs are registered with the legacy devices'.
+    // Each ISO is opened once, for its drive and the BIOS alike.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     let cdrom_files = vm_resources
         .pv_bios_cdroms
@@ -1159,10 +1162,65 @@ pub fn build_microvm(
             })
         })
         .collect::<std::result::Result<Vec<File>, _>>()?;
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let ide_irqs = {
+        use devices::ide::*;
+        let mut irqs = Vec::new();
+        if !cdrom_files.is_empty() {
+            for (i, (command, control, gsi)) in [
+                (IDE_PRIMARY, IDE_PRIMARY_CONTROL, IDE_IRQ),
+                (IDE_SECONDARY, IDE_SECONDARY_CONTROL, IDE_SECONDARY_IRQ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ide = match cdrom_files.get(i) {
+                    Some(file) => {
+                        let failed = |e: std::io::Error| {
+                            StartMicrovmError::AttachDevice(format!("CD drive {i}: {e}"))
+                        };
+                        let cd = devices::atapi::Cdrom::new(file.try_clone().map_err(failed)?)
+                            .map_err(failed)?;
+                        let irq = EventFd::new(utils::eventfd::EFD_NONBLOCK)
+                            .map_err(Error::EventFd)
+                            .map_err(StartMicrovmError::Internal)?;
+                        let ide = Arc::new(Mutex::new(IdeCdrom::new(
+                            cd,
+                            irq.try_clone()
+                                .map_err(Error::EventFd)
+                                .map_err(StartMicrovmError::Internal)?,
+                            pv_bios.as_ref().map(|bios| bios.lock().unwrap().handover()),
+                        )));
+                        irqs.push((irq, gsi));
+                        Some(ide)
+                    }
+                    None => None,
+                };
+                for (ide, is_control, port, len) in [
+                    (ide.clone(), false, command, IDE_COMMAND_LEN),
+                    (ide, true, control, 1),
+                ] {
+                    pio_device_manager
+                        .io_bus
+                        .insert(
+                            Arc::new(Mutex::new(IdePorts::new(ide, is_control))),
+                            port,
+                            len,
+                        )
+                        .map_err(|e| StartMicrovmError::AttachDevice(format!("CD drive: {e}")))?;
+                }
+            }
+        }
+        irqs
+    };
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     let pci_device_manager = if pci_enabled {
-        Some(device_manager::pci::PciHostManager::new())
+        let mut pci = device_manager::pci::PciHostManager::new();
+        if !ide_irqs.is_empty() {
+            pci.reserve_legacy_ide();
+        }
+        Some(pci)
     } else {
         None
     };
@@ -1183,6 +1241,10 @@ pub fn build_microvm(
     #[allow(unused_mut)]
     let mut mmio_device_manager =
         MMIODeviceManager::new(&mut mmio_base, (arch::IRQ_BASE, arch::IRQ_MAX));
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if !ide_irqs.is_empty() {
+        mmio_device_manager.reserve_legacy_ide();
+    }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     if let Some(pci) = &pci_device_manager {
@@ -1238,6 +1300,11 @@ pub fn build_microvm(
             &mut mmio_device_manager,
             Some(intc.clone()),
         )?;
+        for (irq, gsi) in &ide_irqs {
+            vm.fd()
+                .register_irqfd(irq, *gsi)
+                .map_err(|e| StartMicrovmError::AttachDevice(format!("CD drive's IRQ: {e}")))?;
+        }
         // The ACPI PM device waits on the host power-button eventfd.
         event_manager
             .add_subscriber(pio_device_manager.acpi_pm.clone())
@@ -1469,6 +1536,16 @@ pub fn build_microvm(
             Some(_sender.clone()),
         )
         .map_err(|e| StartMicrovmError::AttachDevice(format!("{e:?}")))?;
+
+    // The CD drive's PCI function, after every virtio device so theirs keep their slots.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if !ide_irqs.is_empty() {
+        vmm.pci_device_manager
+            .as_mut()
+            .ok_or_else(|| StartMicrovmError::AttachDevice("a CD drive needs the PCI bus".into()))?
+            .register_legacy_ide()
+            .map_err(StartMicrovmError::RegisterPciDevice)?;
+    }
 
     if let Some(s) = &vm_resources.kernel_cmdline.epilog {
         vmm.kernel_cmdline.insert_str(s).unwrap();

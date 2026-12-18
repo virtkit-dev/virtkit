@@ -19,6 +19,11 @@ pub mod display;
 pub mod fdt;
 pub mod legacy;
 pub mod pci;
+// An IDE CD-ROM for booting ISO images (local patch, see VENDOR.md).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub mod atapi;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub mod ide;
 // USB host device passthrough (local patch, see VENDOR.md).
 #[cfg(unix)]
 pub mod usb;

@@ -121,7 +121,8 @@ pub struct VmResources {
     /// Boot from the disks through the paravirtual BIOS instead of a kernel or firmware
     /// (local patch, see VENDOR.md).
     pub pv_bios: bool,
-    /// The ISO image the paravirtual BIOS boots as a CD (El Torito), read-only. At most one.
+    /// ISO images as IDE CD drives, read-only: the primary channel's master, which the
+    /// paravirtual BIOS boots (El Torito), then the secondary's. At most two.
     pub pv_bios_cdroms: Vec<std::path::PathBuf>,
     /// The VM generation ID the DSDT declares, if any (local patch, see VENDOR.md).
     pub vm_generation_id: Option<[u8; 16]>,

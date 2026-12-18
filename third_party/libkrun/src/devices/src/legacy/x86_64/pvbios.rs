@@ -1181,8 +1181,9 @@ fn madt_pc_compat(
     const PCAT_COMPAT: u8 = 1;
     const SOURCE_OVERRIDE: u8 = 2;
     const LEVEL_ACTIVE_HIGH: u16 = 0b1101;
-    /// The ISA lines the VMM wires: timer, keyboard, cascade, COM2, COM1, RTC. Nothing is
-    /// behind 12, 14 and 15, so PCI can have them.
+    /// The ISA lines the VMM always wires: timer, keyboard, cascade, COM2, COM1, RTC. The IDE
+    /// channels' 14 and 15 exist only with the controller, which then keeps PCI off them; 12
+    /// has no mouse behind it, so PCI can have it.
     const ISA_LINES: [u8; 6] = [0, 1, 2, 3, 4, 8];
     let mut madt = read_table(mem, addr)?;
     if madt.len() < 44 {
@@ -1888,7 +1889,7 @@ mod tests {
         fadt[46] = 9;
         mem.write_slice(&fadt, GuestAddress(0xe0200)).unwrap();
         // A DSDT with the VMM's _PRT: 00:01.0 to GSI 5, 00:02.0 to GSI 4 (an ISA line, kept
-        // edge), 00:03.0 to GSI 12 and 00:04.0 to GSI 14 (nothing ISA behind them: PCI lines).
+        // edge), 00:03.0 to GSI 12 and 00:04.0 to GSI 14 (no mouse, no IDE: PCI lines).
         let mut dsdt = vec![0u8; 36];
         dsdt[..4].copy_from_slice(b"DSDT");
         dsdt.extend_from_slice(b"\x08_PRT\x12\x32\x04");

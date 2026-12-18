@@ -80,6 +80,10 @@ pub struct PciHostManager {
     transports: Vec<Arc<Mutex<VirtioPciTransport>>>,
     #[cfg(feature = "snapshot")]
     has_usb: bool,
+    #[cfg(feature = "snapshot")]
+    has_ide: bool,
+    /// INTx lines skip the IDE channels' IRQs.
+    legacy_ide: bool,
 }
 
 struct KvmPciIntxLine {
@@ -119,6 +123,9 @@ impl PciHostManager {
             transports: Vec::new(),
             #[cfg(feature = "snapshot")]
             has_usb: false,
+            #[cfg(feature = "snapshot")]
+            has_ide: false,
+            legacy_ide: false,
         }
     }
 
@@ -267,7 +274,7 @@ impl PciHostManager {
         };
         self.functions.push(info);
         // GSIs 8 and 9 carry the RTC and the ACPI SCI (local patch, see VENDOR.md).
-        self.irq = arch::x86_64::layout::next_virtio_gsi(self.irq);
+        self.irq = arch::x86_64::layout::next_virtio_gsi(self.irq, self.legacy_ide);
         Ok(Some(info))
     }
 
@@ -339,8 +346,36 @@ impl PciHostManager {
                 function: address.function,
                 gsi,
             });
-            self.irq = arch::x86_64::layout::next_virtio_gsi(self.irq);
+            self.irq = arch::x86_64::layout::next_virtio_gsi(self.irq, self.legacy_ide);
         }
+        Ok(())
+    }
+
+    /// Keep the IDE channels' IRQs from the INTx lines handed out from now on (local patch):
+    /// a VM with the legacy IDE controller, before its devices are attached.
+    pub fn reserve_legacy_ide(&mut self) {
+        self.legacy_ide = true;
+    }
+
+    /// Put the legacy IDE controller's PCI function on the bus (local patch): configuration
+    /// space alone, its channels being on fixed ports and ISA IRQs.
+    pub fn register_legacy_ide(&mut self) -> Result<()> {
+        if self.next_device > 31 {
+            return Err(Error::BusFull);
+        }
+        let address = PciAddress::new(PCI_BUS0, self.next_device, 0);
+        let function: Arc<Mutex<dyn PciFunction>> =
+            Arc::new(Mutex::new(devices::ide::PiixIde::default()));
+        self.root
+            .lock()
+            .expect("Poisoned PCI root lock")
+            .insert(address, function)
+            .map_err(Error::PciRoot)?;
+        #[cfg(feature = "snapshot")]
+        {
+            self.has_ide = true;
+        }
+        self.next_device += 1;
         Ok(())
     }
 
@@ -349,6 +384,9 @@ impl PciHostManager {
     pub fn check_snapshot_support(&self) -> std::result::Result<(), String> {
         if self.has_usb {
             return Err("a snapshot does not keep a USB controller".into());
+        }
+        if self.has_ide {
+            return Err("a snapshot does not keep a CD drive".into());
         }
         Ok(())
     }
@@ -368,6 +406,7 @@ impl PciHostManager {
             bar_size: arch::x86_64::layout::PCI_BAR_END - arch::x86_64::layout::PCI_BAR_START,
             functions: self.functions.clone(),
             shm_window,
+            legacy_ide: self.legacy_ide,
         }
     }
 }

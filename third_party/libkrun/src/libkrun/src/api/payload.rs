@@ -158,8 +158,9 @@ impl Payload {
         }
     }
 
-    /// [`Payload::pv_bios`] booting the ISO image in `cdroms` (El Torito, no emulation),
-    /// read-only, served by int 13h as drive E0h until the BIOS turns off. At most one.
+    /// [`Payload::pv_bios`] with the ISO images `cdroms` as IDE CD drives, read-only: the
+    /// primary channel's master, booted (El Torito, no emulation) and served by int 13h as
+    /// drive E0h until the BIOS turns off, then the secondary's. At most two.
     pub fn pv_bios_cdroms(cdroms: &[impl AsRef<std::path::Path>]) -> Self {
         Payload {
             kind: PayloadKind::PvBios {

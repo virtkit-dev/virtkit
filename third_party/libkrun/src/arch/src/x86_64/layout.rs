@@ -69,12 +69,16 @@ pub const SCI_GSI: u32 = 9;
 /// skipped by the virtio IRQ allocators (local patch, see VENDOR.md).
 pub const RTC_GSI: u32 = 8;
 
-/// The GSI a virtio IRQ allocator hands out after `gsi`. A PCI function's INTx is
-/// level-triggered and active-low: a guest that wires one on the RTC's or the SCI's pin
-/// reprograms the pin and loses that interrupt (local patch, see VENDOR.md).
-pub fn next_virtio_gsi(gsi: u32) -> u32 {
+/// The ISA IRQs of a legacy-mode IDE controller's two channels (local patch).
+pub const IDE_GSIS: [u32; 2] = [14, 15];
+
+/// The GSI a virtio IRQ allocator hands out after `gsi`, past the IDE channels' too when
+/// `legacy_ide`. A PCI function's INTx is level-triggered and active-low: a guest that wires
+/// one on the RTC's, the SCI's or an IDE channel's pin reprograms the pin and loses that
+/// interrupt, or sees a conflict (local patch, see VENDOR.md).
+pub fn next_virtio_gsi(gsi: u32, legacy_ide: bool) -> u32 {
     let mut next = gsi + 1;
-    while next == RTC_GSI || next == SCI_GSI {
+    while next == RTC_GSI || next == SCI_GSI || (legacy_ide && IDE_GSIS.contains(&next)) {
         next += 1;
     }
     next
@@ -183,10 +187,22 @@ mod tests {
         while let Some(&last) = gsis.last()
             && last < IRQ_MAX
         {
-            gsis.push(next_virtio_gsi(last));
+            gsis.push(next_virtio_gsi(last, false));
         }
         assert_eq!(gsis[..5], [5, 6, 7, 10, 11]);
         assert!(!gsis.contains(&RTC_GSI) && !gsis.contains(&SCI_GSI));
         assert_eq!(gsis.len(), 17);
+    }
+
+    #[test]
+    fn with_an_ide_controller_they_skip_its_channels_too() {
+        let mut gsis = vec![IRQ_BASE];
+        while let Some(&last) = gsis.last()
+            && last < IRQ_MAX
+        {
+            gsis.push(next_virtio_gsi(last, true));
+        }
+        assert_eq!(gsis[5..8], [12, 13, 16]);
+        assert_eq!(gsis.len(), 15);
     }
 }
