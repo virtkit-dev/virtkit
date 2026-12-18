@@ -1547,8 +1547,8 @@ impl<'a> AttachDevice<'a> for BalloonDevice {
     }
 }
 
-/// An xHCI USB host controller whose root ports carry host USB devices, driven through
-/// usbfs with no host driver (local patch, see VENDOR.md).
+/// An xHCI controller for host USB devices and emulated input devices. Host devices use Linux
+/// usbfs. See VENDOR.md for this local patch.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[derive(Default)]
 pub struct UsbController {
@@ -1568,6 +1568,25 @@ impl UsbController {
         self.devices.push(Box::new(device));
         Ok(())
     }
+
+    /// Attach an emulated USB boot keyboard and tablet. Use the returned handles to send
+    /// keystrokes and absolute pointer positions to the guest. See VENDOR.md for this local
+    /// patch.
+    pub fn add_input(&mut self) -> UsbInput {
+        let (keyboard_device, keyboard) = devices::usb::hid::HidDevice::keyboard();
+        let (tablet_device, tablet) = devices::usb::hid::HidDevice::tablet();
+        self.devices.push(Box::new(keyboard_device));
+        self.devices.push(Box::new(tablet_device));
+        UsbInput { keyboard, tablet }
+    }
+}
+
+/// Handles for the keyboard and tablet attached by [`UsbController::add_input`].
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[derive(Clone)]
+pub struct UsbInput {
+    pub keyboard: devices::usb::hid::Keyboard,
+    pub tablet: devices::usb::hid::Tablet,
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

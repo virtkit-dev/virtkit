@@ -1578,3 +1578,25 @@ VMs with a display cannot save or restore snapshots.
 Covered by the `bochs_display` and `framebuffer` tests,
 `the_pixel_clock_stays_within_its_field`, `framebuffer_bars_do_not_overlap`,
 `a_display_precludes_snapshots` and `test_vm_memory_init`.
+
+### USB keyboard and tablet
+
+`src/devices/src/usb/{hid.rs (new),mod.rs}` + `src/libkrun/src/api/{device_builders.rs,mod.rs}`
+— `UsbController::add_input` attaches a full-speed USB boot keyboard and tablet to the xHCI
+controller. The method returns a `UsbInput` with a handle for each device. The host uses these
+handles to send input to the guest. The keyboard reports modifiers separately from the six slots
+for other keys. Holding more than six non-modifier keys sets all six slots to `ErrorRollOver`.
+The tablet reports three buttons, absolute X and Y coordinates from zero through `TABLET_MAX`,
+and relative wheel movement.
+
+Each device handles control requests and completes interrupt IN transfers on a separate worker
+thread. The worker ends when the controller drops the device. The device discards reports until the
+guest configures it. When the guest changes the configuration from zero to one, the device reports
+any held keys or buttons and any pointer position other than `(0, 0)`. Selecting configuration 1
+again preserves unread reports.
+
+Each device queues up to 256 reports. For consecutive pointer moves without button changes or
+wheel movement, the tablet queues only the last position. When the queue is full, the newest
+report replaces the last queued report. A nonzero `SET_IDLE` duration makes the device repeat
+unchanged reports. A duration of zero disables repetition. Both devices stall unsupported
+requests. The `usb::hid` tests cover both devices.

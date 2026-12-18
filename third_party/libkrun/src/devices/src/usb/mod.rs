@@ -1,9 +1,9 @@
 // Copyright 2026 The virtkit Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! USB host device passthrough (local patch, see VENDOR.md): an xHCI host controller
-//! ([`xhci`]) on the PCI bus ([`xhci_pci`]) whose root ports carry [`UsbDevice`]s, and the
-//! device that relays transfers to a host device through Linux usbfs ([`usbfs`]).
+//! The xHCI controller ([`xhci`]) connects USB devices to the guest through PCI ([`xhci_pci`]).
+//! The [`usbfs`] module passes host USB devices through to the guest. The [`hid`] module emulates
+//! a keyboard and tablet for display input. See VENDOR.md for these local patches.
 //!
 //! Control, bulk and interrupt transfers are relayed. Isochronous endpoints can be
 //! configured but every transfer on them fails; streams and hubs behind a root port are
@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+pub mod hid;
 #[cfg(target_os = "linux")]
 pub mod usbfs;
 pub mod xhci;
@@ -105,7 +106,8 @@ pub trait UsbDevice: Send {
     /// Called once, before any other request.
     fn start(&mut self, sink: EventSink) -> std::io::Result<()>;
     /// Every transfer submitted gets one [`Completion`], unless the device detaches first.
-    /// Transfers of one endpoint complete in the order submitted.
+    /// Transfers on each endpoint complete in submission order. A cancelled transfer may
+    /// complete before earlier transfers on the same endpoint.
     fn submit(&mut self, transfer: Transfer);
     /// End a submitted transfer early. It still completes, as `Cancelled` unless it was
     /// already done.
