@@ -358,7 +358,7 @@ impl Manager {
         let (child, firmware) = crate::winsvc::boot(&st.svc, &st.dir, self.net_port, self.gateway)?;
         st.child = Some(child);
         st.exited = None;
-        st.firmware = Some(firmware);
+        st.firmware = firmware;
         st.healthy = false;
         st.boots += 1;
         Ok((provisioning, st.boots))

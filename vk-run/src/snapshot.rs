@@ -1,4 +1,4 @@
-//! `vk snapshot`: a running UEFI VM (or every Windows service of a compose run) saved as a
+//! `vk snapshot`: a running bundle VM, UEFI or BIOS (or every Windows service of a compose run) saved as a
 //! bundle a later `vk run` starts from instead of booting.
 //!
 //! A snapshot bundle is a [`crate::uefi`] bundle whose `vm.json` carries `"snapshot"`: beside its
@@ -112,15 +112,23 @@ fn save(
         // A tap guest restores only on the tap it was taken on, with its MAC and address.
         let work = control.parent().context("the VM's run directory")?;
         let tap = crate::uefi::recorded_tap(work)?;
-        // A restored VM must have the snapshot's TPM.
-        let tpm = !snapshot_state(&out)?["legacy"]["tpm"].is_null();
+        // Restore requires the same firmware and TPM configuration as the snapshot.
+        let state = snapshot_state(&out)?;
+        let tpm = !state["legacy"]["tpm"].is_null();
+        let bios = state["bios"] == true;
+        let firmware = if bios { "bios" } else { "uefi" };
+        // Exclude stray UEFI variables from BIOS snapshots.
+        let vars = vars.filter(|_| !bios);
+        if bios {
+            crate::uefi::remove_files(&out, [crate::uefi::UEFI_VARS])?;
+        }
         let balloon = has_device(&out, VIRTIO_ID_BALLOON)?;
         let reclaim = balloon
             .then(|| std::fs::read_to_string(work.join(crate::uefi::RECLAIM_POLICY)))
             .transpose()
             .context("reading the running guest's reclaim policy")?;
         let manifest = serde_json::json!({
-            "firmware": "uefi",
+            "firmware": firmware,
             "cpus": machine.cpus,
             "mem": machine.mem,
             "disks": names,
@@ -346,6 +354,8 @@ mod tests {
     struct Fake {
         asked: Arc<Mutex<Vec<&'static str>>>,
         fail: bool,
+        /// the VM booted through the paravirtual BIOS
+        bios: bool,
     }
 
     impl crate::vmmctl::Control for Fake {
@@ -367,11 +377,18 @@ mod tests {
             if self.fail {
                 bail!("no space left");
             }
-            // A VM with a TPM, whose state libkrun keeps in the snapshot.
-            std::fs::write(
-                dir.join("state.json"),
-                r#"{"legacy": {"tpm": {}}, "pci": [{"device_type": 5}]}"#,
-            )?;
+            // libkrun saves the UEFI guest's TPM state. The BIOS guest has no TPM.
+            let tpm = if self.bios {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!({})
+            };
+            let state = serde_json::json!({
+                "legacy": {"tpm": tpm},
+                "pci": [{"device_type": 5}],
+                "bios": self.bios,
+            });
+            std::fs::write(dir.join("state.json"), state.to_string())?;
             Ok(())
         }
 
@@ -390,6 +407,10 @@ mod tests {
 
     impl Run {
         fn new(name: &str, fail: bool) -> Run {
+            Run::booted(name, fail, false)
+        }
+
+        fn booted(name: &str, fail: bool, bios: bool) -> Run {
             let dir = std::env::temp_dir().join(format!("vk-snap-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let work = dir.join("run");
@@ -405,6 +426,7 @@ mod tests {
             let fake = Fake {
                 asked: asked.clone(),
                 fail,
+                bios,
             };
             crate::vmmctl::serve(&control, fake).unwrap();
             Run {
@@ -486,6 +508,24 @@ mod tests {
             let mode = std::fs::metadata(&out).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn a_snapshot_of_a_bios_guest_restores_through_the_bios() {
+        let uefi = Run::new("uefi-fw", false);
+        let out = uefi.dir.join("snap");
+        uefi.snapshot(&out).unwrap();
+        let bundle = crate::uefi::Bundle::open(&out).unwrap();
+        assert_eq!(bundle.manifest.firmware, crate::uefi::Firmware::Uefi);
+        assert!(bundle.manifest.uefi_vars.is_some());
+        // The BIOS guest's run directory contains a stray UEFI variable store.
+        let bios = Run::booted("bios-fw", false, true);
+        let out = bios.dir.join("snap");
+        bios.snapshot(&out).unwrap();
+        let bundle = crate::uefi::Bundle::open(&out).unwrap();
+        assert_eq!(bundle.manifest.firmware, crate::uefi::Firmware::Bios);
+        assert!(bundle.manifest.uefi_vars.is_none());
+        assert!(!out.join(crate::uefi::UEFI_VARS).exists());
     }
 
     #[test]

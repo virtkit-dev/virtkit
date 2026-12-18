@@ -17,8 +17,8 @@ lifetime (one pipeline, or every pipeline until gc).
 
 ## What exists
 
-- **UEFI bundles.** `vk run <bundle>` boots a whole disk through the embedded firmware and
-  the disk's own boot loader (`uefi.rs`). After the boot, everything assumes Windows:
+- **Bundles.** `vk run <bundle>` boots a whole disk through the embedded UEFI firmware, or
+  libkrun's paravirtual BIOS, and the disk's own boot loader (`uefi.rs`). After the boot, everything assumes Windows:
   readiness is a registry query, `exec` and provisioning go through qemu-ga as SYSTEM, a tap
   address is set with Windows commands. The VM spec has no vsock port.
 - **Installs from an ISO, as a Dockerfile.** `FROM winiso:` installs Windows from its ISO
@@ -32,8 +32,8 @@ lifetime (one pipeline, or every pipeline until gc).
   image's (`kernel: image`), vk-agent as preinit (`fullvm.rs`). The writable root is a qcow2
   overlay. A registry push reads a captured qcow2 overlay's changed regions directly and
   reuses its parent's chunks (`registry.rs`, the diff push of a build stage).
-- **Snapshots** (`snapshot.rs`) save a UEFI VM's memory, devices and disks. Linux OCI
-  services have none.
+- **Snapshots** (`snapshot.rs`) save the memory, devices and disks of a bundle VM, UEFI or
+  BIOS. Linux OCI services have none.
 - **Registry references.** `MICROVM_IMAGE=virtkit/<name>[:tag|@digest]` resolves in the
   host-configured `[registry] repo`; the name and reference are job-controlled
   (`image.rs`). `vk registry put --ttl|--keep` gives files a lifetime; tags expire under

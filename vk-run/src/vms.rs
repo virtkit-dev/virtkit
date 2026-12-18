@@ -2913,8 +2913,8 @@ fn pause_line(entry: &VmEntry, req: PauseRequest) -> (String, bool) {
     }
 }
 
-/// Snapshot the UEFI VM selected by a pid or project directory (the current directory by
-/// default) into the new bundle `out`, ending the VM ([`crate::snapshot`]).
+/// Snapshot the bundle VM (UEFI or BIOS) selected by a pid or project directory (the current
+/// directory by default) into the new bundle `out`, ending the VM ([`crate::snapshot`]).
 pub fn snapshot_cmd(target: Option<Selector>, out: &Path) -> Result<String> {
     let entry = match select_vms(target, false)? {
         Selection::Matched(mut v) if v.len() == 1 => v.remove(0),

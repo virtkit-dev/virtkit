@@ -76,6 +76,20 @@ const BOOT_SETTLE: Duration = Duration::from_secs(3);
 #[serde(rename_all = "lowercase")]
 pub enum Firmware {
     Uefi,
+    /// For Windows installed in BIOS mode. libkrun's paravirtual BIOS boots the first
+    /// disk with boot code in its MBR.
+    Bios,
+}
+
+impl Firmware {
+    /// Hold the UEFI image ([`firmware`]) while the VM runs. libkrun's built-in BIOS
+    /// needs no image (`None`).
+    pub fn image(&self) -> Result<Option<crate::embed::Resolved>> {
+        match self {
+            Firmware::Uefi => firmware().map(Some),
+            Firmware::Bios => Ok(None),
+        }
+    }
 }
 
 /// `vm.json`.
@@ -247,6 +261,14 @@ impl Bundle {
         if manifest.disks.is_empty() {
             bail!(
                 "{}: `disks` is empty; a UEFI guest boots from a disk",
+                path.display()
+            );
+        }
+        if manifest.firmware == Firmware::Bios
+            && (manifest.secure_boot || manifest.tpm || manifest.uefi_vars.is_some())
+        {
+            bail!(
+                "{}: a BIOS machine has no UEFI variables, Secure Boot or TPM",
                 path.display()
             );
         }
@@ -747,7 +769,7 @@ pub fn tpm_state(work: &Path, manifest: &Manifest) -> Option<PathBuf> {
 /// to restore a guest that had one without a new one. It keeps the snapshot's system UUID, and
 /// the caller gives `work` the snapshot's variable store ([`seed_uefi_vars`]).
 pub fn guest_spec(
-    firmware: &Path,
+    firmware: Option<&crate::embed::Resolved>,
     work: &Path,
     name: &str,
     disks: Vec<Disk>,
@@ -760,16 +782,18 @@ pub fn guest_spec(
         None => (generation_id(work)?, system_uuid(work)?),
     };
     // A restored guest has a variable store only if its snapshot's machine had one (which
-    // [`seed_uefi_vars`] copied in place of `work`'s), as libkrun requires.
-    let uefi_vars = match restore {
-        Some(_) => Some(work.join(UEFI_VARS)).filter(|p| p.exists()),
-        None => uefi_vars(work)?,
+    // [`seed_uefi_vars`] copied in place of `work`'s), as libkrun requires. A BIOS has none.
+    let uefi_vars = match (firmware, restore) {
+        (None, _) => None,
+        (Some(_), Some(_)) => Some(work.join(UEFI_VARS)).filter(|p| p.exists()),
+        (Some(_), None) => uefi_vars(work)?,
     };
     if let Some(vars) = &uefi_vars {
         check_vars_len(vars)?;
     }
     Ok(VmSpec {
-        kernel: firmware.to_path_buf(),
+        // The built-in BIOS needs no firmware path.
+        kernel: firmware.map(|f| f.path.clone()).unwrap_or_default(),
         cmdline: String::new(),
         disks,
         initramfs: None,
@@ -808,6 +832,8 @@ pub fn guest_spec(
         control: Some(work.join(CONTROL_SOCKET)),
         restore_from: restore.map(Path::to_path_buf),
         boot_disk: None,
+        bios: firmware.is_none(),
+        bios_cdroms: Vec::new(),
     })
 }
 
@@ -1041,13 +1067,15 @@ pub fn wait_started(
 pub struct Guest {
     ch: Child,
     work: PathBuf,
-    /// Holds an embedded firmware's memfd open for the VMM.
-    _firmware: crate::embed::Resolved,
+    /// Holds an embedded UEFI firmware's memfd open for the VMM.
+    _firmware: Option<crate::embed::Resolved>,
 }
 
 impl Guest {
     /// Boot `disks` as the guest `name`, with `work` as its run directory and `nics` on a
-    /// switch (none: no network). No TPM: a build's guests run without one.
+    /// switch (empty for no network). `bios_cdroms` selects UEFI for `None` and the
+    /// paravirtual BIOS for `Some`, even with no CDs. The BIOS boots the first CD, if any,
+    /// on first launch only (`VmSpec::bios_cdroms`). Build guests have no TPM.
     pub fn boot(
         work: &Path,
         name: &str,
@@ -1055,9 +1083,14 @@ impl Guest {
         cpus: u32,
         mem: &str,
         nics: Vec<crate::vmm::Nic>,
+        bios_cdroms: Option<Vec<PathBuf>>,
     ) -> Result<Guest> {
-        let firmware = firmware()?;
-        let mut spec = guest_spec(&firmware.path, work, name, disks, cpus, mem, None)?;
+        let firmware = match bios_cdroms {
+            Some(_) => None,
+            None => Some(firmware()?),
+        };
+        let mut spec = guest_spec(firmware.as_ref(), work, name, disks, cpus, mem, None)?;
+        spec.bios_cdroms = bios_cdroms.unwrap_or_default();
         spec.nics = nics;
         let vmm = crate::vmm::selected();
         let ch = crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal)?;
@@ -1135,9 +1168,7 @@ pub async fn run(
     refuse_unsupported(args)?;
     crate::run::check_taps(cfg, args.tap.as_ref(), args.net, &[], None)?;
     crate::winbuild::warn_evaluation(&bundle.dir, &bundle.dir.display().to_string());
-    let firmware = match bundle.manifest.firmware {
-        Firmware::Uefi => firmware()?,
-    };
+    let firmware = bundle.manifest.firmware.image()?;
     let restore = bundle.manifest.snapshot.is_some();
     let guest_ip = if args.net {
         Some(crate::net::switch_addrs(crate::run::RUN_SUBNET)?.2)
@@ -1206,7 +1237,15 @@ pub async fn run(
     }
 
     let restore_from = restore.then_some(bundle.dir.as_path());
-    let mut spec = guest_spec(&firmware.path, work, &name, disks, cpus, &mem, restore_from)?;
+    let mut spec = guest_spec(
+        firmware.as_ref(),
+        work,
+        &name,
+        disks,
+        cpus,
+        &mem,
+        restore_from,
+    )?;
     spec.nics = nics;
     spec.net = tap_net(args.tap.as_ref());
     spec.numa = args.numa.clone();
@@ -1227,7 +1266,12 @@ pub async fn run(
     // `vk reboot` hard-resets the guest: there is no agent to ask.
     crate::run::forward_hard_resets(&ch);
     crate::quiet::note!(
-        "virtkit: {name}: UEFI guest {} ({cpus} vCPU, {mem}{}{}); console {}",
+        "virtkit: {name}: {} guest {} ({cpus} vCPU, {mem}{}{}); console {}",
+        if bundle.manifest.firmware == Firmware::Bios {
+            "BIOS"
+        } else {
+            "UEFI"
+        },
         if restore {
             "restored from its snapshot"
         } else {
@@ -1921,7 +1965,7 @@ mod tests {
         let tmp = Scratch::new("refuse");
         for (body, why) in [
             (r#"{"firmware": "uefi", "disks": []}"#, "empty"),
-            (r#"{"firmware": "bios", "disks": ["d"]}"#, "unknown variant"),
+            (r#"{"firmware": "efi", "disks": ["d"]}"#, "unknown variant"),
             (
                 r#"{"firmware": "uefi", "disks": ["d"], "gpu": true}"#,
                 "unknown field",
@@ -1930,6 +1974,14 @@ mod tests {
                 r#"{"firmware": "uefi", "disks": ["d"], "persistent": true,
                     "snapshot": {"addr": null}}"#,
                 "not `persistent`",
+            ),
+            (
+                r#"{"firmware": "bios", "disks": ["d"], "tpm": true}"#,
+                "a BIOS machine has no",
+            ),
+            (
+                r#"{"firmware": "bios", "disks": ["d"], "uefi_vars": "v"}"#,
+                "a BIOS machine has no",
             ),
         ] {
             std::fs::write(tmp.path().join(MANIFEST), body).unwrap();

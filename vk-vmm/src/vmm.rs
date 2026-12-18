@@ -805,6 +805,26 @@ pub struct VmSpec {
     /// launch. On reset the keeper reads `/boot` again to pick up guest kernel upgrades.
     #[serde(default)]
     pub boot_disk: Option<crate::bootdisk::BootDisk>,
+    /// Boot Windows from an MBR disk with libkrun's paravirtual BIOS (`Payload::pv_bios`).
+    /// The BIOS ignores `kernel`.
+    #[serde(default)]
+    pub bios: bool,
+    /// With `bios`, attach up to two read-only IDE CDs (`Payload::pv_bios_cdroms`) on
+    /// first launch. The BIOS boots the first ISO (Windows Setup) via El Torito.
+    /// The second holds the answer file. A reset drops both CDs so Setup reboots
+    /// from the first bootable disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bios_cdroms: Vec<PathBuf>,
+}
+
+impl VmSpec {
+    /// Relaunch after reset with only the first-boot CDs removed ([`VmSpec::bios_cdroms`]).
+    pub fn after_reset(&self) -> VmSpec {
+        VmSpec {
+            bios_cdroms: Vec::new(),
+            ..self.clone()
+        }
+    }
 }
 
 fn default_rng() -> bool {
@@ -938,6 +958,34 @@ pub fn exec_addr(vsock_socket: &Path, port: u32) -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reset drops the CDs and keeps the rest, the BIOS included.
+    #[test]
+    fn a_reset_relaunches_without_the_cds() {
+        let mut spec: VmSpec = serde_json::from_value(serde_json::json!({
+            "kernel": "",
+            "cmdline": "",
+            "disks": [],
+            "initramfs": null,
+            "shares": [],
+            "vsock_ports": [],
+            "cpus": 2,
+            "mem": "4G",
+            "net": "None",
+            "balloon": false,
+            "serial_log": "/run/console.log",
+            "bios": true,
+        }))
+        .unwrap();
+        spec.bios_cdroms = vec![PathBuf::from("/win.iso"), PathBuf::from("/answer.iso")];
+        let after = spec.after_reset();
+        assert!(after.bios_cdroms.is_empty());
+        spec.bios_cdroms.clear();
+        assert_eq!(
+            serde_json::to_value(&after).unwrap(),
+            serde_json::to_value(&spec).unwrap()
+        );
+    }
 
     #[test]
     fn cloud_hypervisor_requests_name_only_their_source() {

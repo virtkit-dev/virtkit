@@ -851,7 +851,7 @@ enum Cmd {
     /// build_cache_max`, never one a running build reads. Removes the boot images of `vk dev`
     /// environments stopped past `[gc] dev_image_idle_days`, the root images `vk run
     /// --state-dir` built into dirs unused past `[gc] run_image_idle_days`, and the scratch dirs
-    /// of runs killed by a signal. `vk run` (not of a UEFI bundle), `vk build`, `vk export`,
+    /// of runs killed by a signal. `vk run` (not of a bundle), `vk build`, `vk export`,
     /// `vk registry pull` and a booting `vk dev` start a pass in the background once
     /// `[gc] interval_hours` have passed, and sooner under `[gc] min_free`. Then prints one
     /// summary: what each category freed, what was kept and why, and the free space before and
@@ -1542,7 +1542,7 @@ enum Cmd {
     /// no separate `vk-agent` binary. `vk` exits with the command's own status. The
     /// command goes after `--`; the optional token before it selects the VM.
     ///
-    /// A Windows (UEFI) guest runs it through its qemu-ga, as SYSTEM, its arguments passed
+    /// A Windows guest runs it through its qemu-ga, as SYSTEM, its arguments passed
     /// verbatim; a cmd built-in such as `call` expands `%` in them again.
     #[command(arg_required_else_help = true, display_order = 3)]
     Exec {
@@ -1584,7 +1584,7 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Attach to the serial console of a live Windows (UEFI) guest
+    /// Attach to the serial console of a live Windows guest
     ///
     /// Windows serves its Special Administration Console (SAC) there: `cmd` opens a command
     /// channel, `ch -si 1` switches to it, then log in. Keystrokes are paced (3 bytes every
@@ -1597,7 +1597,7 @@ enum Cmd {
         #[arg(value_name = "REF")]
         target: Option<String>,
     },
-    /// Copy a file into or out of a live Windows (UEFI) guest
+    /// Copy a file into or out of a live Windows guest
     ///
     /// Goes through the guest's qemu-ga, as SYSTEM. The guest side is the path after a
     /// leading `:` (`vk cp setup.ps1 :C:/vk/setup.ps1`, `vk cp :C:/Windows/Panther/setupact.log
@@ -1892,7 +1892,7 @@ enum Cmd {
         ///
         /// A docker ref, or an OCI reference with `--source oci`. Omit when booting a
         /// Dockerfile target with `--file`. A directory holding `vm.json` and the disks it
-        /// names is a bundle, booted as a UEFI guest (Windows) without vk-agent.
+        /// names is a bundle, booted through UEFI or the BIOS (Windows) without vk-agent.
         image: Option<String>,
         /// Boot a Dockerfile target instead of an image
         ///
@@ -2105,7 +2105,7 @@ enum Cmd {
         /// read-write access to the device's /dev/bus/usb node. vk's own kernel drives
         /// USB-serial (CP210x, FTDI, CH341, PL2303) and CDC-ACM devices; for another device
         /// boot a kernel with its driver (--kernel image, a kernel file, a --boot-disk or a
-        /// UEFI bundle). Applies to the primary VM; services use x-virtkit.usb.
+        /// bundle). Applies to the primary VM; services use x-virtkit.usb.
         #[arg(long = "usb", value_name = "DEVICE", help_heading = "Guest")]
         usb: Vec<String>,
         /// static (musl) vk-agent injected as PID 1
@@ -2777,7 +2777,7 @@ enum Cmd {
     ///
     /// Each primary has a row, followed by its services in name order. A service appears when
     /// its manager reports it active or its console log records a start. `vk list` includes dev
-    /// environments, named runs and running UEFI bundles. A dev environment's project is its
+    /// environments, named runs and running bundles. A dev environment's project is its
     /// workspace. A run uses `--workspace`, then `--workdir`, then its launch directory.
     ///
     /// Use NAME with commands such as `vk start`, `vk stop` and `vk delete`. A dev environment
@@ -3094,7 +3094,7 @@ enum Cmd {
         #[arg(long, conflicts_with = "target")]
         all: bool,
     },
-    /// Snapshot a running UEFI VM, or a compose run's Windows services, ending them
+    /// Snapshot a running bundle VM or a compose run's Windows services, ending them
     ///
     /// The bundle at `--out` holds the VM's memory, its CPU and device state and its disks as
     /// they were; `vk run <bundle>` starts from there instead of booting, as often as wanted,
@@ -6311,7 +6311,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 Ok(t) => t,
                 Err(e) => return fail(&e, 2),
             };
-            // A Windows (UEFI) guest has no vk-agent: its qemu-ga runs the command instead.
+            // A Windows guest has no vk-agent: its qemu-ga runs the command instead.
             let socket = match windows_exec_socket(&target) {
                 Ok(socket) => socket,
                 Err(e) => return fail(&e, 2),
@@ -6379,7 +6379,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 Ok(_) => {
                     return fail(
                         &anyhow::anyhow!(
-                            "vk console attaches to a Windows (UEFI) guest; for this VM use `vk logs -f`"
+                            "vk console attaches to a Windows guest; for this VM use `vk logs -f`"
                         ),
                         2,
                     );
@@ -6409,7 +6409,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
                         _ => "this VM runs vk-agent".into(),
                     };
                     return fail(
-                        &anyhow::anyhow!("vk cp copies to a Windows (UEFI) guest; {not}"),
+                        &anyhow::anyhow!("vk cp copies to a Windows guest; {not}"),
                         2,
                     );
                 }

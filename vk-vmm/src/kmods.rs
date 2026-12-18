@@ -159,6 +159,10 @@ pub fn attach(spec: &VmSpec) -> Option<(VmSpec, RawFd)> {
 
 /// [`attach`], with the host's module parameters under `sys_module`.
 fn attach_in(spec: &VmSpec, sys_module: &Path) -> Option<(VmSpec, RawFd)> {
+    // The paravirtual BIOS boots the guest's own system, with no kernel of vk's.
+    if spec.bios {
+        return None;
+    }
     let fd = match image(&spec.kernel) {
         Ok(fd) => fd?,
         Err(e) => {
@@ -383,6 +387,14 @@ mod tests {
         let (_dir, other) = kernel_with("other", b"standalone");
         guest.kernel = other;
         check_usb_drivers(&guest).unwrap();
+    }
+
+    /// A guest booted through the BIOS has no kernel of vk's, so no module disk.
+    #[test]
+    fn a_bios_guest_gets_no_module_disk() {
+        let mut guest = spec(Path::new(""), 1, 0, 0);
+        guest.bios = true;
+        assert!(attach(&guest).is_none());
     }
 
     #[test]

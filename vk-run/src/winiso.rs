@@ -1117,6 +1117,7 @@ fn install(
         cpus,
         mem,
         Vec::new(),
+        None,
     )?;
     let started = Instant::now();
     loop {
@@ -1212,6 +1213,7 @@ fn settle(dir: &Path, disk: &Path, cpus: u32, mem: &str) -> Result<String> {
         cpus,
         mem,
         Vec::new(),
+        None,
     )?;
     let mut attempts = 0;
     loop {

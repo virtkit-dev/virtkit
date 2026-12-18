@@ -1766,6 +1766,7 @@ fn make_step(
         steps.cpus,
         steps.mem,
         nics,
+        None,
     )?;
     let mut ga = setup_complete(&mut vm)?;
     if layer.generalized {

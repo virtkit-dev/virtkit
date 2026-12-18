@@ -239,7 +239,7 @@ vk's own kernel drives USB-serial and CDC-ACM devices: CP210x, FTDI, CH341 and P
 adapters (`/dev/ttyUSB0`) and modems or sticks that appear as `/dev/ttyACM0`. Their drivers
 are [modules](#kernel-modules) that a `--usb` guest gets loaded before anything runs in it. For another
 device, boot a kernel with its driver: the image's (`--kernel image`), a kernel file
-(`--kernel <path>`), a `--boot-disk` or a [UEFI bundle](#windows-guests), whose `vm.json`
+(`--kernel <path>`), a `--boot-disk` or a [bundle](#windows-guests), whose `vm.json`
 can also list its devices (`"usb": ["10c4:ea60"]`). A compose service names its devices in
 `x-virtkit.usb`, a list. CI jobs get none.
 
@@ -312,7 +312,7 @@ vk warns and boots without the disk. Module loading is then disabled, so the fea
 above are unavailable.
 
 For other modules, boot a guest kernel that supplies them with `--kernel image`,
-`--boot-disk` or a UEFI bundle.
+`--boot-disk` or a bundle.
 
 ### Build a Dockerfile
 
@@ -508,7 +508,7 @@ primary and services unless they set `x-virtkit.reclaim`. The GitLab executor us
 started by systemd in the guest. `vk build` stages skip trimming to preserve their peak-memory
 measurements.
 
-A [UEFI bundle](#windows-guests) boots a system of its own, and has a balloon only if its
+A [bundle](#windows-guests) boots a system of its own, and has a balloon only if its
 `vm.json` says `"balloon": true` (Windows has no driver for it unless the image installs
 virtio-win's). A Linux guest then returns the pages it frees, and if it runs qemu-ga with
 `guest-exec` and the `guest-file-*` commands allowed, `vk` also trims its file cache: it
@@ -733,7 +733,7 @@ for environments other than `dev`. `vk run --name` requests an exact name. Witho
 `vk rename REF NEW` changes a name.
 
 A foreground run without `--name` or `--state-dir` stays unnamed and is forgotten on exit.
-Of these runs, only UEFI bundle VMs appear in `vk list` while running.
+Of these runs, only bundle VMs appear in `vk list` while running.
 Services-only compose runs (`--compose` without an image, `-f` or `--primary`) have no
 primary VM to name. A named run without `--state-dir` gets a directory under
 `$XDG_STATE_HOME/virtkit/run`. Once its VM is ready, `vk` saves its arguments in the state
@@ -1026,8 +1026,8 @@ staged-tree layouts.
 
 ### Windows guests
 
-`vk` also boots UEFI guests such as Windows, natively in its own VMM; running one needs only
-KVM on the host. The first build also needs network access (a Linux helper VM prepares the
+`vk` also boots Windows guests, through UEFI or a paravirtual BIOS, natively in its own
+VMM; running one needs only KVM on the host. The first build also needs network access (a Linux helper VM prepares the
 install medium) and about 15 GB of cache. [`examples/windows`](examples/windows) builds whole labs this way (IIS, Active
 Directory, two forests with a trust, a Windows 11 workstation, an RDP session).
 
@@ -1311,7 +1311,7 @@ rebuilt byte-for-byte — see [Build from source](#build-from-source).
 | `vk cp`, `vk console`, `vk pause\|resume`, `vk snapshot` | Copy files into or out of a [Windows guest](#windows-guests), attach to its serial console, freeze it, or save it to restore later. |
 | `vk atop` | Follow or inspect guest resource recordings. |
 | `vk check` | Validate KVM, VMM, embedded assets, configured host features, and an optional minimum `vk` version. |
-| `vk gc` | Reclaim unused image bases, CI checkouts, image-cache chunks, the local build cache and the shared caches past their retention and size cap, the images of long-unused dev environments and run state dirs, and scratch left by killed builds and runs, then summarize what went and what stayed; `--dry-run` only reports, and `--json` prints the summary as one object. `vk run` (not of a UEFI bundle), `vk build`, `vk export`, `vk registry pull` and a booting `vk dev` start a pass in the background once a day, and sooner when the disk runs low. |
+| `vk gc` | Reclaim unused image bases, CI checkouts, image-cache chunks, the local build cache and the shared caches past their retention and size cap, the images of long-unused dev environments and run state dirs, and scratch left by killed builds and runs, then summarize what went and what stayed; `--dry-run` only reports, and `--json` prints the summary as one object. `vk run` (not of a bundle), `vk build`, `vk export`, `vk registry pull` and a booting `vk dev` start a pass in the background once a day, and sooner when the disk runs low. |
 | `vk update` | Check for or install a digest-verified GitHub release. |
 | `vk dev ...` | Boot, enter, refresh and stop a project's development environment from `.virtkit/config.toml`; its services, endpoints, storage, tasks and editor. `vk dev list` lists this workspace's environments. `vk dev list --all` lists host-wide state. `vk clean --stale` removes stopped environments whose workspace is gone or that hold no record of an environment boot. |
 | `vk toolchain lock\|install\|export\|status` | Pin a project's virtkit release and install its artifacts from the lock. |

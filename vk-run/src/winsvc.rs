@@ -60,13 +60,13 @@ const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEM: &str = "4G";
 
 /// Boot the bundle unit `svc` in its runtime dir `dir`, on the switch port `net_port`. Returns
-/// the VMM and the firmware it boots, which must stay held while it runs.
+/// the VMM and its optional UEFI image. Keep the image open until the VMM exits.
 pub fn boot(
     svc: &crate::units::Provisioned,
     dir: &Path,
     net_port: u32,
     gateway: Ipv4Addr,
-) -> Result<(Child, crate::embed::Resolved)> {
+) -> Result<(Child, Option<crate::embed::Resolved>)> {
     let bundle = Bundle::open(&svc.ext4)?;
     // Every start, restarts included: the tap may have gone or been taken since the last.
     if let Some(tap) = &svc.tap {
@@ -91,7 +91,7 @@ pub fn boot(
     let address = dir.join(ADDRESS);
     std::fs::write(&address, svc.addr.to_string())
         .with_context(|| format!("writing {}", address.display()))?;
-    let firmware = crate::uefi::firmware()?;
+    let firmware = bundle.manifest.firmware.image()?;
     // A snapshot (`vk run --compose --from-snapshot`) resumes instead of booting.
     let restore = bundle
         .manifest
@@ -100,8 +100,15 @@ pub fn boot(
         .map(|_| bundle.dir.as_path());
     let trim = crate::uefi::trim_spec(dir, &bundle.manifest, svc.reclaim, &mem)
         .with_context(|| format!("service {}", svc.name))?;
-    let mut spec =
-        crate::uefi::guest_spec(&firmware.path, dir, &svc.name, disks, cpus, &mem, restore)?;
+    let mut spec = crate::uefi::guest_spec(
+        firmware.as_ref(),
+        dir,
+        &svc.name,
+        disks,
+        cpus,
+        &mem,
+        restore,
+    )?;
     spec.tpm_state = crate::uefi::tpm_state(dir, &bundle.manifest);
     spec.balloon = bundle.manifest.balloon;
     spec.usb = crate::uefi::usb_devices(&bundle.manifest, &svc.usb)

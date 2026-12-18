@@ -346,13 +346,27 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
             .any(|t| t == "VIRTKIT_KERNEL=image");
     let cmdline = console_cmdline(&spec.cmdline, keep_serial);
     let initramfs = spec.initramfs.as_deref().map(path_str).transpose()?;
-    let payload = Payload::load_external(
-        path_str(&spec.kernel)?,
-        kernel_format(&spec.kernel)?,
-        initramfs,
-        &cmdline,
-    )
-    .map_err(krun("kernel"))?;
+    if !spec.bios && !spec.bios_cdroms.is_empty() {
+        bail!("CD drives need the paravirtual BIOS (`bios`)");
+    }
+    let payload = if spec.bios && !spec.bios_cdroms.is_empty() {
+        let cdroms = spec
+            .bios_cdroms
+            .iter()
+            .map(|cd| path_str(cd))
+            .collect::<Result<Vec<_>>>()?;
+        Payload::pv_bios_cdroms(&cdroms)
+    } else if spec.bios {
+        Payload::pv_bios()
+    } else {
+        Payload::load_external(
+            path_str(&spec.kernel)?,
+            kernel_format(&spec.kernel)?,
+            initramfs,
+            &cmdline,
+        )
+        .map_err(krun("kernel"))?
+    };
 
     // libkrun takes a u8 vCPU count; refuse rather than wrap (`--cpus host` on a 256-core
     // machine would truncate to 0).
@@ -403,7 +417,7 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
     if let Some(socket) = &spec.control {
         crate::vmmctl::serve(socket, Controlled(handle.clone()))?;
     }
-    // `hyperv` stands for "a UEFI (Windows) guest" here; no other spec sets it.
+    // `hyperv` stands for "a Windows guest" here; no other spec sets it.
     let grace = if spec.hyperv {
         UEFI_POWER_BUTTON_GRACE
     } else {
@@ -677,6 +691,8 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
     }
 
     install_keeper_signals();
+    let after_reset = spec.after_reset();
+    let mut spec = spec;
     let mut short_boots = 0u32;
     // A restored VM resumes from its snapshot once; a reset boots it afresh, from its disks,
     // which have moved on from the snapshot's memory since.
@@ -771,6 +787,7 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
             short_boots = 0;
         }
         restore = false;
+        spec = &after_reset;
         crate::quiet::enote!("virtkit: guest reset — rebooting");
     }
 }

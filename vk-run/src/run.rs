@@ -3579,6 +3579,8 @@ async fn build_and_boot(
         control: None,
         restore_from: None,
         boot_disk,
+        bios: false,
+        bios_cdroms: Vec::new(),
     };
     // Control server on the primary's per-port control socket — only the
     // primary's guest can reach it, so the control plane is scoped to this run —
@@ -6120,19 +6122,21 @@ pub fn spawn_vmm(
     cmd.stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // An embedded kernel and unlinked boot media (spec.pass_fds) are CLOEXEC fds
-    // addressed as /proc/self/fd/<n> (so idle helpers never inherit them). Hand them to
-    // the VMM alone by clearing CLOEXEC on those fds in the forked child, so they
+    // An embedded kernel, unlinked boot media (spec.pass_fds) and verified CD images are
+    // CLOEXEC fds addressed as /proc/self/fd/<n> (so idle helpers never inherit them). Hand
+    // them to the VMM alone by clearing CLOEXEC on those fds in the forked child, so they
     // survive exec — same numbers — and the VMM can open the paths.
     let mut fds = spec.pass_fds.clone();
-    if let Some(fd) = spec
-        .kernel
-        .to_str()
-        .and_then(|s| s.strip_prefix("/proc/self/fd/"))
-        .and_then(|n| n.parse::<std::os::unix::io::RawFd>().ok())
-    {
-        fds.push(fd);
-    }
+    fds.extend(
+        std::iter::once(&spec.kernel)
+            .chain(&spec.bios_cdroms)
+            .filter_map(|p| {
+                p.to_str()?
+                    .strip_prefix("/proc/self/fd/")?
+                    .parse::<std::os::unix::io::RawFd>()
+                    .ok()
+            }),
+    );
     if !fds.is_empty() {
         use std::os::unix::process::CommandExt;
         // SAFETY: pre_exec runs in the forked child before exec; fcntl(F_SETFD) is
@@ -6871,6 +6875,8 @@ pub async fn boot_session(
         control: None,
         restore_from: None,
         boot_disk: None,
+        bios: false,
+        bios_cdroms: Vec::new(),
     };
     let vmm = crate::vmm::selected();
     let addr = crate::vmm::exec_addr(&vsock, VSOCK_PORT);
@@ -10005,6 +10011,8 @@ mod tests {
             control: None,
             restore_from: None,
             boot_disk: None,
+            bios: false,
+            bios_cdroms: Vec::new(),
         };
         let mut child = spawn_vmm(&CatVmm, &spec, crate::prio::Prio::Normal).unwrap();
         assert!(child.wait().unwrap().success());

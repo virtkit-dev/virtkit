@@ -11,6 +11,9 @@ All notable changes to virtkit will be documented in this file.
   run, so they stay as compact as the guest keeps them and a guest's trims give the space back.
   A second run of the bundle is refused while one runs. Overlays a `--state-dir` run kept
   from before are merged into the disks at the next start.
+- **A bundle can boot through a paravirtual BIOS.** `"firmware": "bios"` in its `vm.json`
+  boots the first disk's MBR, for `vk run`, compose services and `vk snapshot`. Such a
+  bundle has no UEFI variable store, Secure Boot or TPM, and `vm.json` refuses them.
 
 ### Fixed
 
