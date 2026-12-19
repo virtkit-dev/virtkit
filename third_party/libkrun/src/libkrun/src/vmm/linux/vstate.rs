@@ -1894,6 +1894,44 @@ impl Vcpu {
         self.fd.get_sregs().is_ok_and(|sregs| sregs.cr0 & 1 == 0)
     }
 
+    /// Logs a KVM_EXIT_INTERNAL_ERROR: which vCPU, KVM's suberror and data words, and on
+    /// x86_64 where the vCPU was (local patch).
+    fn log_internal_error(&mut self) {
+        // SAFETY: only called on a KVM_EXIT_INTERNAL_ERROR exit, for which `internal` is the
+        // union member KVM filled; its integer fields accept any bit pattern.
+        let internal = unsafe { self.fd.get_kvm_run().__bindgen_anon_1.internal };
+        error!(
+            "Received KVM_EXIT_INTERNAL_ERROR signal: vcpu={}, {}{}",
+            self.id,
+            internal_error_detail(internal.suberror, internal.ndata, &internal.data),
+            self.internal_error_place()
+        );
+    }
+
+    /// Where the vCPU was at an internal error; each register set that cannot be read is
+    /// reported in place of its values (local patch).
+    #[cfg(target_arch = "x86_64")]
+    fn internal_error_place(&self) -> String {
+        let regs = match self.fd.get_regs() {
+            Ok(regs) => format!("rip={:#x}", regs.rip),
+            Err(e) => format!("regs unreadable: {e}"),
+        };
+        let sregs = match self.fd.get_sregs() {
+            Ok(sregs) => format!(
+                "cs={:#x} cs.base={:#x} cr0={:#x} cr3={:#x} efer={:#x}",
+                sregs.cs.selector, sregs.cs.base, sregs.cr0, sregs.cr3, sregs.efer
+            ),
+            Err(e) => format!("sregs unreadable: {e}"),
+        };
+        format!(", {regs}, {sregs}")
+    }
+
+    /// Nothing is reported off x86_64: no registers are read there (local patch).
+    #[cfg(not(target_arch = "x86_64"))]
+    fn internal_error_place(&self) -> String {
+        String::new()
+    }
+
     /// Runs the vCPU in KVM context and handles the kvm exit reason.
     ///
     /// Returns error or enum specifying whether emulation was handled or interrupted.
@@ -2048,7 +2086,7 @@ impl Vcpu {
                     Err(Error::VcpuUnhandledKvmExit)
                 }
                 VcpuExit::InternalError => {
-                    error!("Received KVM_EXIT_INTERNAL_ERROR signal");
+                    self.log_internal_error();
                     Err(Error::VcpuUnhandledKvmExit)
                 }
                 VcpuExit::SystemEvent(event, _reason) => match event {
@@ -2372,6 +2410,18 @@ impl VcpuHandle {
     }
 }
 
+/// A KVM_EXIT_INTERNAL_ERROR's suberror (`KVM_INTERNAL_ERROR_EMULATION`, 1, is an instruction
+/// KVM could not emulate) and the `ndata` data words KVM set, bounded by the words there are
+/// (local patch).
+fn internal_error_detail(suberror: u32, ndata: u32, data: &[u64]) -> String {
+    let words: Vec<String> = data
+        .iter()
+        .take(ndata as usize)
+        .map(|word| format!("{word:#x}"))
+        .collect();
+    format!("suberror={suberror}, data=[{}]", words.join(", "))
+}
+
 enum VcpuEmulation {
     Handled,
     Interrupted,
@@ -2395,6 +2445,21 @@ mod tests {
     use devices::legacy::KvmIoapic;
 
     use utils::signal::validate_signal_num;
+
+    /// An internal error's detail lists the data words KVM set, and no more than there are.
+    #[test]
+    fn internal_error_detail_bounds_the_data_words() {
+        let data = [0x10, 0xdead_beef, 0x3];
+        assert_eq!(internal_error_detail(3, 0, &data), "suberror=3, data=[]");
+        assert_eq!(
+            internal_error_detail(1, 2, &data),
+            "suberror=1, data=[0x10, 0xdeadbeef]"
+        );
+        assert_eq!(
+            internal_error_detail(1, u32::MAX, &data),
+            "suberror=1, data=[0x10, 0xdeadbeef, 0x3]"
+        );
+    }
 
     /// The int1 workaround's page walk, on hand-built tables: 4 and 5 levels, 4 KiB, 2 MiB and
     /// 1 GiB pages, a hole, and a guest outside long mode.

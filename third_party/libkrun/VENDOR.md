@@ -831,6 +831,15 @@ The queue rejects tables with an invalid length or first entry. A bad later entr
 nested table ends the walk. The queue logs the first refusal as a warning and subsequent
 refusals at debug level. The `test_indirect_*` tests cover both chain layouts.
 
+### KVM internal errors
+
+`src/libkrun/src/vmm/linux/vstate.rs` — on `KVM_EXIT_INTERNAL_ERROR`, libkrun logs the
+vCPU ID, suberror and data words. Suberror 1 means KVM could not emulate an instruction.
+On x86_64, libkrun also logs `rip`, the `cs` selector and base, `cr0`, `cr3` and `efer`,
+or the read error for each unavailable register set.
+`internal_error_detail_bounds_the_data_words` checks that the log respects both `ndata`
+and the data buffer length.
+
 ### UEFI firmware and Windows guests
 
 `src/devices/src/legacy/acpi_pm.rs` + `src/arch/src/x86_64/acpi.rs` — the ACPI PM timer: a
