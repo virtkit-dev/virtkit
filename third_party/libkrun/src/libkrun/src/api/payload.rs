@@ -21,6 +21,8 @@ pub(crate) enum PayloadKind {
     /// Local patch, see VENDOR.md.
     PvBios {
         cdroms: Vec<PathBuf>,
+        /// Whether the guest gets the VGA's I/O registers.
+        vga: bool,
     },
     #[cfg(feature = "tee")]
     Tee {
@@ -153,7 +155,10 @@ impl Payload {
     /// the first whose MBR has code. x86_64 Linux with ACPI only.
     pub fn pv_bios() -> Self {
         Payload {
-            kind: PayloadKind::PvBios { cdroms: Vec::new() },
+            kind: PayloadKind::PvBios {
+                cdroms: Vec::new(),
+                vga: false,
+            },
             cmdline: String::new(),
         }
     }
@@ -165,8 +170,22 @@ impl Payload {
         Payload {
             kind: PayloadKind::PvBios {
                 cdroms: cdroms.iter().map(|c| c.as_ref().to_path_buf()).collect(),
+                vga: false,
             },
             cmdline: String::new(),
+        }
+    }
+
+    /// A paravirtual BIOS payload whose guest also gets the VGA's I/O registers, without a
+    /// display, for the VM's lifetime (local patch): Windows before Vista needs them. Refused
+    /// for any other payload.
+    pub fn with_vga(mut self) -> Result<Self, VmmError> {
+        match self.kind {
+            PayloadKind::PvBios { ref mut vga, .. } => {
+                *vga = true;
+                Ok(self)
+            }
+            _ => Err(VmmError::InvalidParam()),
         }
     }
 
@@ -307,3 +326,21 @@ const KRUNFW_NAME: &str = "libkrunfw.dll";
 
 static KRUNFW: std::sync::LazyLock<Option<libloading::Library>> =
     std::sync::LazyLock::new(|| unsafe { libloading::Library::new(KRUNFW_NAME).ok() });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the paravirtual BIOS takes the VGA: anything else is refused, not ignored.
+    #[test]
+    fn only_a_bios_payload_takes_the_vga() {
+        let bios = Payload::pv_bios().with_vga().unwrap();
+        assert!(matches!(bios.kind, PayloadKind::PvBios { vga: true, .. }));
+        assert!(matches!(
+            Payload::pv_bios().kind,
+            PayloadKind::PvBios { vga: false, .. }
+        ));
+        let firmware = Payload::load_firmware("/firmware", "").unwrap();
+        assert!(firmware.with_vga().is_err());
+    }
+}

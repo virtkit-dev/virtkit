@@ -1143,6 +1143,7 @@ pub fn build_microvm(
                 devices::legacy::PVBIOS_PORT_LEN,
             )
             .map_err(|e| StartMicrovmError::AttachDevice(format!("paravirtual BIOS: {e}")))?;
+        attach_vga(&mut pio_device_manager.io_bus, vm_resources.pv_bios_vga)?;
         Some(bios)
     } else {
         None
@@ -1525,6 +1526,8 @@ pub fn build_microvm(
         bios_disks: vm_resources.pv_bios.then(Vec::new),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         bios_handover: pv_bios.as_ref().map(|bios| bios.lock().unwrap().handover()),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        vga: vm_resources.pv_bios && vm_resources.pv_bios_vga,
         #[cfg(target_os = "macos")]
         paused_at: 0,
     };
@@ -3021,11 +3024,44 @@ pub fn setup_terminal_raw_mode(
         };
     }
 }
+
+/// The VGA's registers, which Windows before Vista looks for, on `io_bus` when `wanted`: they
+/// stay for the VM's lifetime, as vga.sys reads them after the BIOS is gone (local patch).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn attach_vga(
+    io_bus: &mut devices::Bus,
+    wanted: bool,
+) -> std::result::Result<(), StartMicrovmError> {
+    if !wanted {
+        return Ok(());
+    }
+    io_bus
+        .insert(
+            Arc::new(Mutex::new(devices::legacy::VgaRegisters::new())),
+            devices::legacy::VGA_PORT,
+            devices::legacy::VGA_PORT_LEN,
+        )
+        .map_err(|e| StartMicrovmError::AttachDevice(format!("VGA registers: {e}")))
+}
+
 #[cfg(not(target_os = "windows"))]
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
+
+    /// Only a VM that asks for the VGA's registers decodes their ports.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn the_vga_registers_are_attached_only_when_wanted() {
+        let mut bus = devices::Bus::new();
+        attach_vga(&mut bus, false).unwrap();
+        assert!(bus.get_device(0x3c4).is_none());
+        attach_vga(&mut bus, true).unwrap();
+        assert!(bus.get_device(0x3c4).is_some());
+        assert!(bus.get_device(0x3df).is_some());
+        assert!(bus.get_device(0x3e0).is_none());
+    }
 
     #[allow(unused)]
     fn default_guest_memory(

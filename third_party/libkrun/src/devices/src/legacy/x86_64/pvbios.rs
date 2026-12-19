@@ -761,9 +761,9 @@ impl PvBios {
 /// Equipment word (int 11h): 80x25 colour video, one serial port, no floppy.
 const EQUIPMENT: u16 = 0x0220;
 
-/// VGA text mode's buffer: 80x25 cells of a character and its attribute. Nothing emulates
-/// VGA, so it is plain RAM; boot code that writes there instead of calling int 10h (bootmgr's
-/// menus and errors) is told on COM1 by [`PvBios::mirror_screen`].
+/// VGA text mode's buffer: 80x25 cells of a character and its attribute, in plain RAM (at most
+/// the VGA's I/O registers are emulated). Boot code that writes there instead of calling
+/// int 10h (bootmgr's menus and errors) is told on COM1 by [`PvBios::mirror_screen`].
 const VGA_TEXT: u64 = 0xb_8000;
 const VGA_COLS: usize = 80;
 const VGA_ROWS: usize = 25;

@@ -1264,10 +1264,10 @@ For hard disks, int 13h shares each virtio-blk device's image, cache and dirty t
 `Block::bios_disk`. Writes to read-only disks return "write protected". As with virtqueue
 requests, a panic marks the disk failed and subsequent I/O returns errors.
 
-Without VGA emulation, the 80x25 text screen at 0xB8000 is plain RAM. Direct writes bypass
-int 10h, hiding bootmgr's menus and errors such as a missing winload. Each BIOS call reads
-the screen from the BIOS's guest memory mapping and sends changed, nonblank rows to COM1
-as `vga: <text>` (ASCII only). Mirroring stops at handover.
+The 80x25 text screen at 0xB8000 uses plain RAM. Direct writes bypass int 10h, hiding
+bootmgr's menus and errors such as a missing winload. Each BIOS call reads the screen from
+the BIOS's guest memory mapping and sends changed, nonblank rows to COM1 as `vga: <text>`
+(ASCII only). Mirroring stops at handover.
 
 Snapshots (`vmm/{mod.rs,snapshot.rs}`) require the BIOS to be off. The `bios` flag records
 whether the VM booted through the BIOS and defaults to false for older UEFI snapshots.
@@ -1322,3 +1322,25 @@ Covered by tests of the boot selection, CHS and extended disk calls, the
 e820 map, the ACPI tables, the handover, the text screen, El Torito's boot and CD calls, and the
 IDE drive's signature, identify, packet phases, chunking, sense, slave, nIEN, resets and
 bus-master DMA.
+
+`src/devices/src/legacy/x86_64/vga.rs (new)` +
+`src/devices/src/legacy/{mod.rs,x86_64/mod.rs,x86_64/pvbios.rs}` +
+`src/libkrun/src/api/{payload.rs,vmm_builder.rs}` +
+`src/libkrun/src/vmm/{builder.rs,mod.rs,resources.rs}`
+— `Payload::with_vga()` enables VGA I/O ports 3B0h–3DFh without a display. Only paravirtual
+BIOS payloads accept it. VGA is off by default. Video memory stays in plain RAM.
+
+The ports stay active for the VM's lifetime because pre-Vista Windows initializes video
+through vga.sys after BIOS handover. The driver reads back the graphics controller and
+sequencer registers. If the probe fails, Server 2003 text-mode setup stops with a video
+error. VMs with VGA cannot save or restore snapshots because snapshots omit the registers.
+
+Every register retains guest writes. Bit 0 of miscellaneous output
+selects the active CRTC and input status 1 ports. Reading input status 1 toggles retrace
+and resets the attribute controller's flip-flop. The DAC stores six bits per color component
+and cycles through red, green and blue. Its state reads 3 after a read index and 0 after a
+write index. A word access spans two consecutive byte ports.
+
+Covered by `vga_sys_finds_a_vga`, the other `vga` tests,
+`the_vga_registers_are_attached_only_when_wanted`, `only_a_bios_payload_takes_the_vga` and
+`a_vm_with_the_vga_takes_no_snapshot`.

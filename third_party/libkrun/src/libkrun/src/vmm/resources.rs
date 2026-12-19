@@ -124,6 +124,8 @@ pub struct VmResources {
     /// ISO images as IDE CD drives, read-only: the primary channel's master, which the
     /// paravirtual BIOS boots (El Torito), then the secondary's. At most two.
     pub pv_bios_cdroms: Vec<std::path::PathBuf>,
+    /// Whether the paravirtual BIOS's guest also gets the VGA's I/O registers.
+    pub pv_bios_vga: bool,
     /// The VM generation ID the DSDT declares, if any (local patch, see VENDOR.md).
     pub vm_generation_id: Option<[u8; 16]>,
     /// The system UUID the Windows platform's SMBIOS tables carry, if any (local patch).
@@ -292,6 +294,7 @@ mod tests {
             hyperv_enabled: false,
             pv_bios: false,
             pv_bios_cdroms: Vec::new(),
+            pv_bios_vga: false,
             vm_generation_id: None,
             system_uuid: None,
             uefi_vars: None,

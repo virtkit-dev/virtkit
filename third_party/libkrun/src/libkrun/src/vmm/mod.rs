@@ -204,6 +204,10 @@ pub struct Vmm {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     #[cfg_attr(not(feature = "blk"), allow(dead_code))]
     pub(crate) bios_handover: Option<Arc<AtomicBool>>,
+    /// Whether the guest has the VGA's registers, which a snapshot does not keep.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg_attr(not(feature = "snapshot"), allow(dead_code))]
+    pub(crate) vga: bool,
     #[cfg(target_os = "macos")]
     pub(crate) paused_at: u64,
 }
@@ -512,10 +516,11 @@ impl Vmm {
             .map_err(|e| format!("writing the snapshot: {e}"))
     }
 
-    /// Refuse a VM with a device a snapshot would not keep (virtio-mmio) or whose threads it
-    /// cannot keep off guest memory ([`devices::virtio::QUIESCED_DEVICE_TYPES`]).
+    /// Refuse a VM with a device a snapshot would not keep (virtio-mmio, the VGA) or whose
+    /// threads it cannot keep off guest memory ([`devices::virtio::QUIESCED_DEVICE_TYPES`]).
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "snapshot"))]
     fn check_snapshot_devices(&self) -> std::result::Result<(), String> {
+        check_snapshot_vga(self.vga)?;
         if !self.mmio_device_manager.virtio_mmio_devices().is_empty() {
             return Err("a snapshot does not keep virtio-mmio devices".into());
         }
@@ -553,6 +558,7 @@ impl Vmm {
     pub fn restore(&mut self, dir: &std::path::Path) -> std::result::Result<(), String> {
         use vm_memory::{Bytes, GuestAddress};
 
+        check_snapshot_vga(self.vga)?;
         if let Some(pci) = &self.pci_device_manager {
             pci.check_snapshot_support()?;
         }
@@ -1057,6 +1063,16 @@ fn bios_restored(
     }
 }
 
+/// Refuse a snapshot of, or onto, a VM with the VGA's registers (local patch, see VENDOR.md):
+/// a snapshot does not keep them.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "snapshot"))]
+fn check_snapshot_vga(vga: bool) -> std::result::Result<(), String> {
+    match vga {
+        true => Err("a snapshot does not keep the VGA registers".into()),
+        false => Ok(()),
+    }
+}
+
 #[cfg(all(
     test,
     target_os = "linux",
@@ -1064,8 +1080,14 @@ fn bios_restored(
     feature = "snapshot"
 ))]
 mod bios_snapshot_tests {
-    use super::{bios_restored, bios_snapshotted};
+    use super::{bios_restored, bios_snapshotted, check_snapshot_vga};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn a_vm_with_the_vga_takes_no_snapshot() {
+        assert!(check_snapshot_vga(true).is_err());
+        assert_eq!(check_snapshot_vga(false), Ok(()));
+    }
 
     #[test]
     fn a_bios_snapshot_needs_the_bios_off_and_restores_on_a_bios_vm() {
