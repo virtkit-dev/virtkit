@@ -1285,8 +1285,10 @@ The configuration-only PCI function uses PIIX3 IDs (QEMU's `piix3-ide`) and clas
 It follows the virtio devices to preserve their slots. Both IDETIM decode bits (41h, 43h)
 start enabled as a BIOS would leave them. Windows' `intelide.sys` skips disabled channels.
 Windows also needs I/O windows for both channels in the host bridge's `_CRS` to assign them
-resources (`arch/src/x86_64/acpi.rs`, `PciHostInfo::legacy_ide`). Without IDE the tables
-stay unchanged.
+resources (`arch/src/x86_64/acpi.rs`, `PciHostInfo::legacy_ide`). Each control block gets
+a two-port window (3F6h–3F7h, 376h–377h). Linux's `acpi_pci_root_validate_resources`
+drops windows with identical start and end addresses. That leaves the control block BARs
+unclaimed and prevents `ata_piix` from binding. Without IDE the tables stay unchanged.
 
 PIIX bus-master DMA (programming interface 80h) speeds up Windows Setup's 4 KiB CD reads
 (see `ide.rs`). The host bridge's `_CRS` declares BAR4's fixed I/O window at C000h.

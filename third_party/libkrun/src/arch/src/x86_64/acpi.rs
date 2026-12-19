@@ -256,9 +256,13 @@ fn build_dsdt(
         );
         let ide = [
             AddressSpace::new_io(0x1f0u16, 0x1f7u16, None),
-            AddressSpace::new_io(0x3f6u16, 0x3f6u16, None),
+            // Two ports where the control block has one: Linux's
+            // acpi_pci_root_validate_resources() drops a window whose end equals its start
+            // ("not CPU addressable"), the control block BAR goes unclaimed, and ata_piix
+            // fails to bind (local patch).
+            AddressSpace::new_io(0x3f6u16, 0x3f7u16, None),
             AddressSpace::new_io(0x170u16, 0x177u16, None),
-            AddressSpace::new_io(0x376u16, 0x376u16, None),
+            AddressSpace::new_io(0x376u16, 0x377u16, None),
             // The bus master's registers (devices::ide::IDE_BUS_MASTER).
             AddressSpace::new_io(0xc000u16, 0xc00fu16, None),
         ];
@@ -939,9 +943,9 @@ mod tests {
         let dsdt = |ide| build_dsdt(&[], Some(&pci_host(ide)), DsdtOptions::default());
         for (min, max) in [
             (0x1f0, 0x1f7),
-            (0x3f6, 0x3f6),
+            (0x3f6, 0x3f7),
             (0x170, 0x177),
-            (0x376, 0x376),
+            (0x376, 0x377),
             // The bus master's BAR4.
             (0xc000, 0xc00f),
         ] {
