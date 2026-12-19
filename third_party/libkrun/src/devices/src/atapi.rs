@@ -43,6 +43,12 @@ impl Cdrom {
         })
     }
 
+    /// Record `key` as the sense of a command that failed outside [`Cdrom::packet`], such as a
+    /// bus-master transfer.
+    pub fn fail(&mut self, key: u8) {
+        self.sense = (key, 0, 0);
+    }
+
     fn dvd(&self) -> bool {
         self.sectors > CD_MAX_SECTORS
     }
@@ -251,8 +257,11 @@ pub fn identify_packet() -> Vec<u8> {
     text(23, 4, "1.0");
     text(27, 20, "VIRTKIT VIRTUAL CD-ROM");
     w[0] = 0x85c0;
-    w[49] = 0x0200;
+    // LBA and DMA; multiword DMA modes 0 to 2, mode 2 reported selected whatever SET
+    // FEATURES chose: the mode changes nothing here.
+    w[49] = 0x0300;
     w[53] = 0x0002;
+    w[63] = 0x0407;
     w[64] = 0x0003;
     w[65..69].fill(120);
     w[71] = 30;

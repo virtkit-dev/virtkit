@@ -1281,15 +1281,20 @@ legacy IDE controller supported by Windows' built-in `atapi.sys` since XP. The b
 primary ATAPI master (1F0h–1F7h, 3F6h, ISA IRQ 14). The optional second CD is the secondary
 master (170h–177h, 376h, IRQ 15). Each drive uses an irqfd. An empty channel's ports read 0.
 
-The configuration-only PCI function uses PIIX3 IDs (QEMU's `piix3-ide`) and class 01/01/00.
+The configuration-only PCI function uses PIIX3 IDs (QEMU's `piix3-ide`) and class 01/01/80.
 It follows the virtio devices to preserve their slots. Both IDETIM decode bits (41h, 43h)
 start enabled as a BIOS would leave them. Windows' `intelide.sys` skips disabled channels.
 Windows also needs I/O windows for both channels in the host bridge's `_CRS` to assign them
 resources (`arch/src/x86_64/acpi.rs`, `PciHostInfo::legacy_ide`). Without IDE the tables
 stay unchanged.
 
-The drives use PIO only. IDENTIFY PACKET DEVICE advertises no bus-master DMA and a DMA
-PACKET aborts. ATA also accepts PIO PACKET, resets, diagnostics and a few no-ops. CHECK POWER
+PIIX bus-master DMA (programming interface 80h) speeds up Windows Setup's 4 KiB CD reads
+(see `ide.rs`). The host bridge's `_CRS` declares BAR4's fixed I/O window at C000h.
+The PCI command register is read-only. IDENTIFY PACKET DEVICE advertises multiword DMA
+modes 0–2. DMA PACKET transfers use the bus master's PRD table. As on a PIIX, a table
+longer than the data leaves the bus master active. A short table stalls a PIIX. Here it
+fails the command immediately (ERR, ABRT, bus-master error, ABORTED COMMAND sense).
+ATA also accepts PIO PACKET, resets, diagnostics and a few no-ops. CHECK POWER
 MODE reports active. Other commands abort, with the ATAPI signature for IDENTIFY DEVICE.
 
 MMC (`atapi.rs`) supports TEST UNIT READY, REQUEST SENSE, INQUIRY, READ CAPACITY, READ(10)/(12),
@@ -1298,10 +1303,11 @@ INFORMATION, MODE SENSE(10) pages 01h and 2Ah, and MECHANISM STATUS. SEEK(10), S
 CACHE and tray and speed commands are no-ops. Other commands, including writes, fail with
 ILLEGAL REQUEST. The packet byte count limit sets the chunk size.
 
-Windows booted from CD may lack a virtio-blk driver, so IDENTIFY PACKET DEVICE, PIO PACKET
+Windows booted from CD may lack a virtio-blk driver, so IDENTIFY PACKET DEVICE, PACKET
 or a software reset of a populated IDE channel disables the BIOS. With IDE present,
 `next_virtio_gsi` skips GSIs 14 and 15 for virtio and the VM cannot save or restore snapshots.
 
 Covered by tests of the boot selection, CHS and extended disk calls, the
 e820 map, the ACPI tables, the handover, the text screen, El Torito's boot and CD calls, and the
-IDE drive's signature, identify, packet phases, chunking, sense, slave, nIEN and resets.
+IDE drive's signature, identify, packet phases, chunking, sense, slave, nIEN, resets and
+bus-master DMA.

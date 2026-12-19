@@ -6,15 +6,19 @@
 //! paravirtual BIOS started it from (El Torito). Every Windows from XP on drives it in-box
 //! (`atapi.sys`).
 //!
-//! It is only there when a VM boots an ISO and keeps to what reading a CD takes: PIO alone (no
-//! bus-master DMA), the ATAPI subset of ATA, and the two channels' fixed ports and IRQs 14 and
+//! It is only there when a VM boots an ISO and keeps to what reading a CD takes: the ATAPI
+//! subset of ATA by PIO or bus-master DMA, and the two channels' fixed ports and IRQs 14 and
 //! 15; a channel without a drive reads as empty. The guest's driver identifying or using a
 //! drive turns the paravirtual BIOS off.
+//!
+//! Bus-master DMA is what makes reading the CD fast: by PIO, Windows' drivers read a page per
+//! command, and each command costs a dozen exits to the VMM.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use utils::eventfd::EventFd;
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::BusDevice;
 use crate::atapi::{Cdrom, Outcome, identify_packet};
@@ -29,6 +33,26 @@ pub const IDE_SECONDARY: u64 = 0x170;
 pub const IDE_SECONDARY_CONTROL: u64 = 0x376;
 pub const IDE_SECONDARY_IRQ: u32 = arch::x86_64::layout::IDE_GSIS[1];
 pub const IDE_COMMAND_LEN: u64 = 8;
+/// The bus-master registers (the PCI function's BAR4, fixed here): the primary channel's,
+/// then the secondary's 8 bytes on.
+pub const IDE_BUS_MASTER: u64 = 0xc000;
+pub const IDE_BUS_MASTER_LEN: u64 = 16;
+
+// A channel's bus-master registers, and their bits.
+const BM_COMMAND: u64 = 0;
+const BM_STATUS: u64 = 2;
+const BM_PRDT: u64 = 4;
+const BM_START: u8 = 0x01;
+/// The direction: into memory (a read from the drive).
+const BM_TO_MEMORY: u8 = 0x08;
+const BM_ACTIVE: u8 = 0x01;
+const BM_ERROR: u8 = 0x02;
+const BM_INTERRUPT: u8 = 0x04;
+/// The master and slave drive DMA-capable bits, which the BIOS sets and the driver keeps.
+const BM_DRIVES_CAPABLE: u8 = 0x60;
+const BM_MASTER_CAPABLE: u8 = 0x20;
+/// The most physical region descriptors one transfer reads: a table is at most a 64 KiB page.
+const MAX_PRDS: u64 = 8192;
 
 // The command block's registers.
 const DATA: u64 = 0;
@@ -46,6 +70,8 @@ const DSC: u8 = 0x10;
 const DRQ: u8 = 0x08;
 const ERR: u8 = 0x01;
 const ABRT: u8 = 0x04;
+/// The sense key of a command the device gave up on.
+const ABORTED_COMMAND: u8 = 0x0b;
 const READY: u8 = DRDY | DSC;
 /// Device control: interrupts off, software reset.
 const NIEN: u8 = 0x02;
@@ -66,6 +92,8 @@ enum Phase {
     DataIn {
         packet: bool,
     },
+    /// A packet command's data, waiting for the bus master to move it.
+    Dma,
 }
 
 /// A channel and its master drive.
@@ -87,10 +115,23 @@ pub struct IdeCdrom {
     chunk_end: usize,
     /// The paravirtual BIOS's switch, which the guest's driver taking the drive turns off.
     bios_handover: Option<Arc<AtomicBool>>,
+    /// The memory the bus master moves data into: none, no DMA.
+    mem: Option<GuestMemoryMmap>,
+    /// Whether the packet command in progress moves its data by DMA.
+    dma: bool,
+    bm_command: u8,
+    bm_status: u8,
+    /// The physical region descriptor table's guest-physical address.
+    bm_prdt: u32,
 }
 
 impl IdeCdrom {
-    pub fn new(cd: Cdrom, irq: EventFd, bios_handover: Option<Arc<AtomicBool>>) -> Self {
+    pub fn new(
+        cd: Cdrom,
+        irq: EventFd,
+        bios_handover: Option<Arc<AtomicBool>>,
+        mem: Option<GuestMemoryMmap>,
+    ) -> Self {
         let mut ide = IdeCdrom {
             cd,
             irq,
@@ -106,6 +147,11 @@ impl IdeCdrom {
             pos: 0,
             chunk_end: 0,
             bios_handover,
+            mem,
+            dma: false,
+            bm_command: 0,
+            bm_status: BM_MASTER_CAPABLE,
+            bm_prdt: 0,
         };
         ide.reset();
         ide
@@ -115,6 +161,7 @@ impl IdeCdrom {
     /// device leaves it.
     fn reset(&mut self) {
         self.phase = Phase::Idle;
+        self.dma = false;
         self.buf.clear();
         self.signature();
         self.status = 0;
@@ -132,10 +179,13 @@ impl IdeCdrom {
         self.device & 0x10 != 0
     }
 
-    fn interrupt(&self) {
-        if self.control & NIEN == 0
-            && let Err(e) = self.irq.write(1)
-        {
+    fn interrupt(&mut self) {
+        // nIEN floats the drive's interrupt line: neither the bus master nor the CPU sees it.
+        if self.control & NIEN != 0 {
+            return;
+        }
+        self.bm_status |= BM_INTERRUPT;
+        if let Err(e) = self.irq.write(1) {
             warn!("ide: raising the CD drive's IRQ: {e}");
         }
     }
@@ -168,9 +218,10 @@ impl IdeCdrom {
                 self.taken();
                 self.give(identify_packet(), false);
             }
-            // PACKET, by PIO only.
-            0xa0 if self.features & 1 == 0 => {
+            // PACKET, its data by PIO or, with a bus master, DMA.
+            0xa0 if self.features & 1 == 0 || self.mem.is_some() => {
                 self.taken();
+                self.dma = self.features & 1 != 0;
                 self.phase = Phase::Packet;
                 self.buf.clear();
                 self.count = REASON_PACKET;
@@ -251,6 +302,12 @@ impl IdeCdrom {
             cdb
         };
         match self.cd.packet(&cdb, MAX_TRANSFER) {
+            Outcome::Data(data) if self.dma && !data.is_empty() => {
+                self.buf = data;
+                self.phase = Phase::Dma;
+                self.status = READY | DRQ;
+                self.move_dma();
+            }
             Outcome::Data(data) => self.give(data, true),
             Outcome::Check(key, _, _) => {
                 self.phase = Phase::Idle;
@@ -259,6 +316,122 @@ impl IdeCdrom {
                 self.status = DRDY | ERR;
                 self.interrupt();
             }
+        }
+    }
+
+    /// Move a packet command's data into the regions the descriptor table lists, once both are
+    /// ready: the data, and the bus master started and active. A table longer than the data
+    /// leaves the bus master active, which tells the driver so. Unlike a PIIX, which stalls, a
+    /// table shorter than the data fails the command at once. Regions and the table may cross
+    /// 64 KiB boundaries a PIIX would not; every access stays bounded by guest RAM and
+    /// `MAX_PRDS`.
+    fn move_dma(&mut self) {
+        if self.phase != Phase::Dma || self.bm_status & BM_ACTIVE == 0 {
+            return;
+        }
+        let Some(mem) = &self.mem else {
+            return;
+        };
+        let mut pos = 0;
+        // Whether the table's last region is the one filled up last.
+        let mut last = false;
+        let mut failed = self.bm_command & BM_TO_MEMORY == 0;
+        let mut entry = u64::from(self.bm_prdt & !3);
+        for _ in 0..MAX_PRDS {
+            if failed || pos == self.buf.len() {
+                break;
+            }
+            let mut prd = [0u8; 8];
+            if mem.read_slice(&mut prd, GuestAddress(entry)).is_err() {
+                failed = true;
+                break;
+            }
+            // Regions are word-aligned: bit 0 of the address is ignored.
+            let address = u32::from_le_bytes([prd[0], prd[1], prd[2], prd[3]]) & !1;
+            let len = match u16::from_le_bytes([prd[4], prd[5]]) & !1 {
+                0 => 0x1_0000,
+                n => usize::from(n),
+            };
+            let n = len.min(self.buf.len() - pos);
+            if mem
+                .write_slice(&self.buf[pos..pos + n], GuestAddress(u64::from(address)))
+                .is_err()
+            {
+                failed = true;
+            }
+            pos += n;
+            entry += 8;
+            if prd[7] & 0x80 != 0 {
+                last = n == len;
+                break;
+            }
+        }
+        let short_table = pos < self.buf.len();
+        if failed || short_table {
+            // The guest's doing: debug, not warn.
+            debug!(
+                "ide: DMA transfer failed: command {:#04x}, {pos} of {} bytes moved, table at {:#x}",
+                self.bm_command,
+                self.buf.len(),
+                self.bm_prdt
+            );
+        }
+        self.buf.clear();
+        // The table's end reached exactly is the only way the bus master goes inactive alone.
+        if failed || short_table || last {
+            self.bm_status &= !BM_ACTIVE;
+        }
+        if failed || short_table {
+            self.bm_status |= BM_ERROR;
+            self.cd.fail(ABORTED_COMMAND);
+            self.phase = Phase::Idle;
+            self.count = REASON_DONE;
+            self.error = (ABORTED_COMMAND << 4) | ABRT;
+            self.status = DRDY | ERR;
+            self.interrupt();
+        } else {
+            self.done();
+        }
+    }
+
+    fn write_bus_master(&mut self, offset: u64, data: &[u8]) {
+        for (i, value) in data.iter().copied().enumerate() {
+            match offset + i as u64 {
+                BM_COMMAND => {
+                    let starting = value & BM_START != 0 && self.bm_command & BM_START == 0;
+                    self.bm_command = value & (BM_START | BM_TO_MEMORY);
+                    if starting {
+                        self.bm_status |= BM_ACTIVE;
+                        self.move_dma();
+                    } else if value & BM_START == 0 {
+                        self.bm_status &= !BM_ACTIVE;
+                    }
+                }
+                // Error and interrupt clear by writing 1; the drives' DMA-capable bits keep
+                // what is written.
+                BM_STATUS => {
+                    self.bm_status = (self.bm_status
+                        & !(value & (BM_ERROR | BM_INTERRUPT))
+                        & !BM_DRIVES_CAPABLE)
+                        | (value & BM_DRIVES_CAPABLE);
+                }
+                at @ BM_PRDT..=7 => {
+                    let shift = 8 * (at - BM_PRDT);
+                    self.bm_prdt = (self.bm_prdt & !(0xff << shift)) | (u32::from(value) << shift);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn read_bus_master(&self, offset: u64, data: &mut [u8]) {
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = match offset + i as u64 {
+                BM_COMMAND => self.bm_command,
+                BM_STATUS => self.bm_status,
+                at @ BM_PRDT..=7 => (self.bm_prdt >> (8 * (at - BM_PRDT))) as u8,
+                _ => 0,
+            };
         }
     }
 
@@ -410,50 +583,103 @@ impl BusDevice for IdePorts {
     }
 }
 
+/// Both channels' bus-master registers on the I/O bus ([`IDE_BUS_MASTER`]); an empty
+/// channel's read 0.
+pub struct IdeBusMaster {
+    channels: [Option<Arc<Mutex<IdeCdrom>>>; 2],
+}
+
+impl IdeBusMaster {
+    pub fn new(channels: [Option<Arc<Mutex<IdeCdrom>>>; 2]) -> Self {
+        IdeBusMaster { channels }
+    }
+
+    fn channel(&self, offset: u64) -> Option<&Arc<Mutex<IdeCdrom>>> {
+        self.channels.get((offset / 8) as usize)?.as_ref()
+    }
+}
+
+impl BusDevice for IdeBusMaster {
+    fn read(&mut self, _vcpuid: u64, offset: u64, data: &mut [u8]) {
+        match self.channel(offset) {
+            Some(ide) => ide.lock().unwrap().read_bus_master(offset % 8, data),
+            None => data.fill(0),
+        }
+    }
+
+    fn write(&mut self, _vcpuid: u64, offset: u64, data: &[u8]) {
+        if let Some(ide) = self.channel(offset) {
+            ide.lock().unwrap().write_bus_master(offset % 8, data);
+        }
+    }
+}
+
 /// The controller's PCI function: Intel PIIX3's IDE (as QEMU's `piix3-ide`), both channels in
-/// legacy mode, without bus mastering. Configuration space alone: the channels decode their
-/// fixed ports.
+/// legacy mode, with bus mastering at the fixed [`IDE_BUS_MASTER`]. Configuration space alone:
+/// the channels decode their fixed ports.
 pub struct PiixIde {
     config: [u8; PCI_CONVENTIONAL_CONFIG_SPACE_SIZE],
+    /// BAR4 reads its size mask after the all-ones write that probes it, until written again.
+    bar4_probed: bool,
 }
+
+/// BAR4's offset in the configuration space.
+const BAR4: usize = 0x20;
 
 impl Default for PiixIde {
     fn default() -> Self {
         let mut config = [0u8; PCI_CONVENTIONAL_CONFIG_SPACE_SIZE];
         config[0x00..0x02].copy_from_slice(&0x8086u16.to_le_bytes());
         config[0x02..0x04].copy_from_slice(&0x7010u16.to_le_bytes());
-        // I/O space on.
-        config[0x04] = 0x01;
+        // I/O space and bus mastering on.
+        config[0x04] = 0x05;
         // Medium DEVSEL timing.
         config[0x07] = 0x02;
-        // Class: mass storage (01), IDE (01), both channels in compatibility mode, fixed.
+        // Class: mass storage (01), IDE (01), both channels in compatibility mode, fixed, with
+        // a bus master.
+        config[0x09] = 0x80;
         config[0x0a] = 0x01;
         config[0x0b] = 0x01;
+        config[BAR4..BAR4 + 4].copy_from_slice(&(IDE_BUS_MASTER as u32 | 1).to_le_bytes());
         // IDETIM: both channels decode, as a BIOS leaves them (drivers, Windows' `intelide.sys`
         // among them, skip a channel that does not); an empty one reads as no device.
         config[0x41] = 0x80;
         config[0x43] = 0x80;
-        PiixIde { config }
+        PiixIde {
+            config,
+            bar4_probed: false,
+        }
     }
 }
 
 impl crate::pci::PciFunction for PiixIde {
     fn read_config(&mut self, offset: u16, data: &mut [u8]) {
+        // BMIBA's bits 31:16 are reserved and read 0.
+        let size_mask = ((!(IDE_BUS_MASTER_LEN as u32 - 1) & 0xffff) | 1).to_le_bytes();
         for (i, byte) in data.iter_mut().enumerate() {
-            *byte = self
-                .config
-                .get(usize::from(offset) + i)
-                .copied()
-                .unwrap_or(PCI_UNIMPLEMENTED_READ_BYTE);
+            let at = usize::from(offset) + i;
+            *byte = if self.bar4_probed && (BAR4..BAR4 + 4).contains(&at) {
+                size_mask[at - BAR4]
+            } else {
+                self.config
+                    .get(at)
+                    .copied()
+                    .unwrap_or(PCI_UNIMPLEMENTED_READ_BYTE)
+            };
         }
     }
 
     fn write_config(&mut self, offset: u16, data: &[u8]) {
-        // The IDE timing registers (40h–47h) keep what the driver sets; nothing else changes.
+        // The IDE timing registers (40h–47h) keep what the driver sets; the command register
+        // stays read-only, I/O and bus master enabled, as the ports and the bus master are
+        // never turned off. BAR4 stays where it is: a write of all ones to its low byte probes
+        // its size, any other ends the probe (the dword sizing drivers do).
         for (i, value) in data.iter().copied().enumerate() {
             let at = usize::from(offset) + i;
-            if (0x40..0x48).contains(&at) {
-                self.config[at] = value;
+            match at {
+                0x40..0x48 => self.config[at] = value,
+                BAR4 => self.bar4_probed = value == 0xff,
+                _ => {}
             }
         }
     }
@@ -495,10 +721,12 @@ mod tests {
             image.write_all(&sector).unwrap();
         }
         let handover = Arc::new(AtomicBool::new(false));
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
         let ide = IdeCdrom::new(
             Cdrom::new(image).unwrap(),
             EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
             Some(handover.clone()),
+            Some(mem),
         );
         (ide, handover)
     }
@@ -687,14 +915,6 @@ mod tests {
     }
 
     #[test]
-    fn dma_is_refused() {
-        let (mut ide, _) = ide(4);
-        ide.write_command_block(FEATURES, &[1]);
-        ide.write_command_block(STATUS, &[0xa0]);
-        assert_eq!(reg(&mut ide, STATUS), DRDY | ERR);
-    }
-
-    #[test]
     fn the_toc_holds_one_data_track() {
         let (mut ide, _) = ide(8);
         let toc = packet(&mut ide, &[0x43, 0, 0, 0, 0, 0, 0, 0, 100], 0xfffe);
@@ -730,9 +950,222 @@ mod tests {
         let mut piix = PiixIde::default();
         let mut class = [0u8; 4];
         crate::pci::PciFunction::read_config(&mut piix, 0x08, &mut class);
-        assert_eq!(class, [0, 0, 0x01, 0x01]);
+        assert_eq!(class, [0, 0x80, 0x01, 0x01]);
+        let bar4 = |piix: &mut PiixIde| {
+            let mut b = [0u8; 4];
+            crate::pci::PciFunction::read_config(piix, BAR4 as u16, &mut b);
+            u32::from_le_bytes(b)
+        };
+        assert_eq!(bar4(&mut piix), IDE_BUS_MASTER as u32 | 1);
+        crate::pci::PciFunction::write_config(&mut piix, BAR4 as u16, &[0xff; 4]);
+        assert_eq!(bar4(&mut piix), 0x0000_fff1);
+        crate::pci::PciFunction::write_config(&mut piix, BAR4 as u16, &0x1234u32.to_le_bytes());
+        assert_eq!(bar4(&mut piix), IDE_BUS_MASTER as u32 | 1);
         let mut idetim = [0u8; 4];
         crate::pci::PciFunction::read_config(&mut piix, 0x40, &mut idetim);
         assert_eq!(idetim, [0, 0x80, 0, 0x80]);
+    }
+
+    /// Lay the descriptor table out at 0x1000: each `(address, length, last)`.
+    fn prdt(ide: &mut IdeCdrom, entries: &[(u32, u16, bool)]) {
+        let mem = ide.mem.clone().unwrap();
+        for (i, (address, len, last)) in entries.iter().enumerate() {
+            let mut prd = [0u8; 8];
+            prd[0..4].copy_from_slice(&address.to_le_bytes());
+            prd[4..6].copy_from_slice(&len.to_le_bytes());
+            prd[7] = if *last { 0x80 } else { 0 };
+            mem.write_slice(&prd, GuestAddress(0x1000 + 8 * i as u64))
+                .unwrap();
+        }
+        ide.write_bus_master(BM_PRDT, &0x1000u32.to_le_bytes());
+    }
+
+    /// READ(10) of `count` sectors from `lba` by DMA, the bus master started after the packet.
+    fn read_dma(ide: &mut IdeCdrom, lba: u8, count: u8) {
+        ide.write_command_block(FEATURES, &[1]);
+        ide.write_command_block(STATUS, &[0xa0]);
+        let mut packet = [0u8; 12];
+        packet[..9].copy_from_slice(&[0x28, 0, 0, 0, 0, lba, 0, 0, count]);
+        for word in packet.chunks(2) {
+            ide.write_command_block(DATA, word);
+        }
+        // A bus master started before the packet has moved the data already: the start
+        // below is no edge, and the status the transfer set stays.
+        if ide.bm_command & BM_START == 0 {
+            assert_eq!(ide.phase, Phase::Dma);
+            ide.write_bus_master(BM_STATUS, &[BM_ERROR | BM_INTERRUPT | BM_MASTER_CAPABLE]);
+        }
+        ide.write_bus_master(BM_COMMAND, &[BM_START | BM_TO_MEMORY]);
+    }
+
+    fn bm_status(ide: &IdeCdrom) -> u8 {
+        let mut b = [0u8];
+        ide.read_bus_master(BM_STATUS, &mut b);
+        b[0]
+    }
+
+    fn first_byte(ide: &IdeCdrom, at: u64) -> u8 {
+        ide.mem
+            .as_ref()
+            .unwrap()
+            .read_obj(GuestAddress(at))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_dma_read_fills_the_tables_regions_and_completes() {
+        let (mut ide, _) = ide(8);
+        prdt(&mut ide, &[(0x2000, 2048, false), (0x8000, 4096, true)]);
+        interrupts(&ide);
+        read_dma(&mut ide, 2, 3);
+        let at = |a| first_byte(&ide, a);
+        assert_eq!((at(0x2000), at(0x8000), at(0x8800)), (2, 3, 4));
+        // The table's end reached: the bus master stops, and says the drive interrupted.
+        assert_eq!(bm_status(&ide), BM_INTERRUPT | BM_MASTER_CAPABLE);
+        assert_eq!(interrupts(&ide), 1);
+        assert_eq!(
+            (reg(&mut ide, STATUS), reg(&mut ide, COUNT)),
+            (READY, REASON_DONE)
+        );
+        // A length of 0 is 64 KiB.
+        prdt(&mut ide, &[(0x2_0000, 0, true)]);
+        ide.write_bus_master(BM_COMMAND, &[0]);
+        read_dma(&mut ide, 0, 8);
+        assert_eq!(first_byte(&ide, 0x2_0000 + 7 * 2048), 7);
+        assert_eq!(bm_status(&ide) & (BM_ACTIVE | BM_ERROR), BM_ACTIVE);
+    }
+
+    #[test]
+    fn a_table_longer_than_the_data_leaves_the_bus_master_active() {
+        let (mut ide, _) = ide(8);
+        prdt(&mut ide, &[(0x2000, 0x8000, true)]);
+        read_dma(&mut ide, 1, 1);
+        assert_eq!(first_byte(&ide, 0x2000), 1);
+        assert_eq!(
+            bm_status(&ide) & (BM_ACTIVE | BM_INTERRUPT),
+            BM_ACTIVE | BM_INTERRUPT
+        );
+        assert_eq!(reg(&mut ide, STATUS), READY);
+    }
+
+    #[test]
+    fn a_table_shorter_than_the_data_fails_the_command() {
+        let (mut ide, _) = ide(8);
+        prdt(&mut ide, &[(0x2000, 2048, true)]);
+        read_dma(&mut ide, 1, 2);
+        assert_eq!(bm_status(&ide) & (BM_ACTIVE | BM_ERROR), BM_ERROR);
+        assert_eq!(reg(&mut ide, STATUS), DRDY | ERR);
+        assert_eq!(reg(&mut ide, FEATURES), (ABORTED_COMMAND << 4) | ABRT);
+        // Started before the packet, the bus master moves the data as soon as it is read.
+        prdt(&mut ide, &[(0x2000, 4096, true)]);
+        ide.write_bus_master(BM_COMMAND, &[0]);
+        ide.write_bus_master(BM_COMMAND, &[BM_START | BM_TO_MEMORY]);
+        read_dma(&mut ide, 5, 2);
+        assert_eq!((first_byte(&ide, 0x2000), first_byte(&ide, 0x2800)), (5, 6));
+        assert_eq!(reg(&mut ide, STATUS), READY);
+    }
+
+    #[test]
+    fn dma_needs_the_bus_masters_memory() {
+        let (ide_with, _) = ide(4);
+        let mut ide = IdeCdrom::new(ide_with.cd, ide_with.irq, None, None);
+        ide.write_command_block(FEATURES, &[1]);
+        ide.write_command_block(STATUS, &[0xa0]);
+        assert_eq!(reg(&mut ide, STATUS), DRDY | ERR);
+    }
+
+    /// Send a DMA READ(10) of `count` sectors from `lba`, leaving the bus master alone.
+    fn send_read(ide: &mut IdeCdrom, lba: u8, count: u8) {
+        ide.write_command_block(FEATURES, &[1]);
+        ide.write_command_block(STATUS, &[0xa0]);
+        let mut packet = [0u8; 12];
+        packet[..9].copy_from_slice(&[0x28, 0, 0, 0, 0, lba, 0, 0, count]);
+        for word in packet.chunks(2) {
+            ide.write_command_block(DATA, word);
+        }
+    }
+
+    /// Guest-chosen directions and addresses fail the command; none reaches past guest RAM.
+    #[test]
+    fn a_bad_transfer_fails_the_command() {
+        let fails = |ide: &mut IdeCdrom| {
+            assert_eq!(bm_status(ide) & (BM_ACTIVE | BM_ERROR), BM_ERROR);
+            assert_eq!(reg(ide, STATUS), DRDY | ERR);
+        };
+        // Memory to drive: a CD has nothing to write.
+        let (mut cd, _) = ide(4);
+        prdt(&mut cd, &[(0x2000, 2048, true)]);
+        send_read(&mut cd, 1, 1);
+        cd.write_bus_master(BM_COMMAND, &[BM_START]);
+        fails(&mut cd);
+        // A region outside guest RAM.
+        let (mut cd, _) = ide(4);
+        prdt(&mut cd, &[(0xfff0_0000, 2048, true)]);
+        read_dma(&mut cd, 1, 1);
+        fails(&mut cd);
+        // A table outside guest RAM.
+        let (mut cd, _) = ide(4);
+        cd.write_bus_master(BM_PRDT, &0xfff0_0000u32.to_le_bytes());
+        read_dma(&mut cd, 1, 1);
+        fails(&mut cd);
+    }
+
+    /// Error and interrupt clear by writing 1; the drives' DMA-capable bits keep what is
+    /// written; nIEN keeps the interrupt from the bus master too.
+    #[test]
+    fn bus_master_status_bits() {
+        let (mut ide, _) = ide(4);
+        prdt(&mut ide, &[(0x2000, 2048, true)]);
+        read_dma(&mut ide, 1, 1);
+        assert_eq!(bm_status(&ide) & BM_INTERRUPT, BM_INTERRUPT);
+        ide.bm_status |= BM_ERROR;
+        ide.write_bus_master(BM_STATUS, &[BM_INTERRUPT | BM_MASTER_CAPABLE]);
+        assert_eq!(bm_status(&ide), BM_ERROR | BM_MASTER_CAPABLE);
+        ide.write_bus_master(BM_STATUS, &[BM_ERROR]);
+        assert_eq!(bm_status(&ide), 0);
+        ide.write_bus_master(BM_COMMAND, &[0]);
+        ide.write_control(NIEN);
+        read_dma(&mut ide, 2, 1);
+        assert_eq!(first_byte(&ide, 0x2000), 2);
+        assert_eq!(bm_status(&ide) & BM_INTERRUPT, 0);
+    }
+
+    /// Only a start edge moves data: a bus master stopped before the data is ready, its start
+    /// bit left set or not, moves it once started again.
+    #[test]
+    fn a_stopped_bus_master_moves_the_data_when_restarted() {
+        for start_left_set in [false, true] {
+            let (mut ide, _) = ide(4);
+            prdt(&mut ide, &[(0x2000, 2048, true)]);
+            ide.write_bus_master(BM_COMMAND, &[BM_START | BM_TO_MEMORY]);
+            ide.write_bus_master(BM_COMMAND, &[0]);
+            if start_left_set {
+                // As after a guest reset that left the register alone.
+                ide.bm_command = BM_START | BM_TO_MEMORY;
+            }
+            send_read(&mut ide, 3, 1);
+            assert_eq!(ide.phase, Phase::Dma);
+            assert_eq!(first_byte(&ide, 0x2000), 0);
+            ide.write_bus_master(BM_COMMAND, &[0]);
+            ide.write_bus_master(BM_COMMAND, &[BM_START | BM_TO_MEMORY]);
+            assert_eq!(first_byte(&ide, 0x2000), 3);
+            assert_eq!(reg(&mut ide, STATUS), READY);
+        }
+    }
+
+    /// Offset 8 reaches the second channel; an empty one reads 0 and ignores writes.
+    #[test]
+    fn the_bus_master_block_dispatches_by_channel() {
+        let (ide, _) = ide(4);
+        let ide = Arc::new(Mutex::new(ide));
+        let mut bm = IdeBusMaster::new([None, Some(ide.clone())]);
+        bm.write(0, 8 + BM_PRDT, &0x1234u32.to_le_bytes());
+        assert_eq!(ide.lock().unwrap().bm_prdt, 0x1234);
+        bm.write(0, BM_PRDT, &0x5678u32.to_le_bytes());
+        let mut b = [0xffu8; 4];
+        bm.read(0, BM_PRDT, &mut b);
+        assert_eq!(b, [0; 4]);
+        bm.read(0, 8 + BM_PRDT, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0x1234);
     }
 }

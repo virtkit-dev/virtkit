@@ -16,6 +16,11 @@ All notable changes to virtkit will be documented in this file.
   runs at rest that the original command can recreate. It keeps UEFI bundles' machines.
   Use `--yes` to run it unattended from a timer.
 
+### Changed
+
+- **Windows Setup reads ISO images faster.** Windows Server 2008 R2 installs in about
+  17 minutes instead of 21.
+
 ## [0.139.0] - 2026-12-18
 
 ### Added

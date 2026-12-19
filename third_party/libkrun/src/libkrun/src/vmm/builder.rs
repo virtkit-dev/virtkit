@@ -1167,6 +1167,7 @@ pub fn build_microvm(
         use devices::ide::*;
         let mut irqs = Vec::new();
         if !cdrom_files.is_empty() {
+            let mut channels: [Option<Arc<Mutex<IdeCdrom>>>; 2] = [None, None];
             for (i, (command, control, gsi)) in [
                 (IDE_PRIMARY, IDE_PRIMARY_CONTROL, IDE_IRQ),
                 (IDE_SECONDARY, IDE_SECONDARY_CONTROL, IDE_SECONDARY_IRQ),
@@ -1190,12 +1191,14 @@ pub fn build_microvm(
                                 .map_err(Error::EventFd)
                                 .map_err(StartMicrovmError::Internal)?,
                             pv_bios.as_ref().map(|bios| bios.lock().unwrap().handover()),
+                            Some(guest_memory.clone()),
                         )));
                         irqs.push((irq, gsi));
                         Some(ide)
                     }
                     None => None,
                 };
+                channels[i] = ide.clone();
                 for (ide, is_control, port, len) in [
                     (ide.clone(), false, command, IDE_COMMAND_LEN),
                     (ide, true, control, 1),
@@ -1210,6 +1213,14 @@ pub fn build_microvm(
                         .map_err(|e| StartMicrovmError::AttachDevice(format!("CD drive: {e}")))?;
                 }
             }
+            pio_device_manager
+                .io_bus
+                .insert(
+                    Arc::new(Mutex::new(IdeBusMaster::new(channels))),
+                    IDE_BUS_MASTER,
+                    IDE_BUS_MASTER_LEN,
+                )
+                .map_err(|e| StartMicrovmError::AttachDevice(format!("CD bus master: {e}")))?;
         }
         irqs
     };

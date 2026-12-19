@@ -259,6 +259,8 @@ fn build_dsdt(
             AddressSpace::new_io(0x3f6u16, 0x3f6u16, None),
             AddressSpace::new_io(0x170u16, 0x177u16, None),
             AddressSpace::new_io(0x376u16, 0x376u16, None),
+            // The bus master's registers (devices::ide::IDE_BUS_MASTER).
+            AddressSpace::new_io(0xc000u16, 0xc00fu16, None),
         ];
         let mut resources: Vec<&dyn Aml> = vec![&buses, &low, &memory];
         if pci_host.shm_window {
@@ -940,6 +942,8 @@ mod tests {
             (0x3f6, 0x3f6),
             (0x170, 0x177),
             (0x376, 0x376),
+            // The bus master's BAR4.
+            (0xc000, 0xc00f),
         ] {
             assert!(declares(&dsdt(true), min, max));
             assert!(!declares(&dsdt(false), min, max));
