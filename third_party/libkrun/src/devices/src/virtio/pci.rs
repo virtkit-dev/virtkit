@@ -1178,8 +1178,8 @@ impl VirtioPciTransport {
                 // A pending bit from before the reset must not fire on the next unmask.
                 self.msix.lock().unwrap().clear_pending();
             } else if status == 0 {
-                // The device refused the reset (vsock and balloon cannot, nor net on a Windows
-                // host). A virtio-pci driver polls the status until it reads 0 (Linux does when it
+                // The device refused the reset (vsock cannot, nor net on a Windows host). A
+                // virtio-pci driver polls the status until it reads 0 (Linux does when it
                 // resets a device at reboot or power-off, in `vp_modern_set_status`), so it would
                 // wait forever: report the reset done, and drop the transport's own state as a
                 // reset does. The device stays failed underneath, its workers still running: a

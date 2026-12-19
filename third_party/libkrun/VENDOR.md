@@ -604,8 +604,8 @@ IOAPIC drops a pulse that arrives while the previous one awaits its EOI, and a b
 waits forever on I/O that already completed. Covered by
 `virtio_mmio_interrupts_are_edge_triggered`.
 
-`src/devices/src/virtio/{pci.rs,device.rs}` — a reset the device cannot perform (vsock and
-balloon implement none, nor net on a Windows host) reads back as done. Linux's virtio-pci driver
+`src/devices/src/virtio/{pci.rs,device.rs}` — a reset the device cannot perform (vsock
+implements none, nor net on a Windows host) reads back as done. Linux's virtio-pci driver
 polls the status until it reads 0 after writing 0 (`vp_modern_set_status`), which recent kernels
 do to every device at reboot and power-off, so the guest hung there and never reached its ACPI
 reset or S5. The transport drops its own state as for a reset, but the device stays failed
@@ -615,7 +615,31 @@ rather than activating it twice. vk relaunches the VM on a reset, so nothing reu
 FAILED the driver wrote itself is now cleared by a reset, as the spec has it, instead of making
 a resettable device look like one that cannot reset. Covered by
 `a_reset_the_device_cannot_do_still_reads_back_as_done` and
-`a_driver_written_failed_is_cleared_by_a_reset`.
+`a_driver_written_failed_is_cleared_by_a_reset`. The balloon now resets (see below).
+
+### virtio-balloon inflation
+
+`src/devices/src/virtio/balloon/{device.rs,event_handler.rs,mod.rs,pages.rs (new)}` +
+`src/libkrun/src/api/device_builders.rs` — the balloon discards the guest RAM behind the 4 KiB
+PFNs on the inflate queue. Inflation and free page reporting discard only whole host pages
+within `AttachContext::ram_ranges`. This excludes firmware (at its configured address on x86_64,
+below RAM on aarch64), shared-memory windows and, on Unix, the kernel bundle mapped without
+ownership. Free page reports outside guest memory no longer cause a panic.
+
+On Linux, `MADV_REMOVE` punches holes in shared file-backed RAM (vhost-user's memfd) and
+`MADV_DONTNEED` discards the rest. Failed discards are logged and excluded from the byte count.
+With transparent huge pages enabled, khugepaged can collapse a partly ballooned 2 MiB extent
+again, reducing the memory the host reclaims.
+
+Inflation skips PFN 0. Until 2026, virtio-win's driver for 64-bit Windows sent 64-bit PFNs
+(kvm-guest-drivers-windows#1663). Read as 32-bit entries, each PFN was followed by a zero.
+
+The device reads at most 1 MiB per inflate buffer. It warns only if another readable descriptor
+follows that limit. It drains pending inflation before acknowledging deflation and accepts the
+driver's writes to `actual`. A reset clears both counts. Snapshots store `num_pages` and
+`actual` unless both are zero. Older builds can restore only snapshots with no saved balloon
+state. Covered by the `balloon::{pages,device}` tests and
+`ram_is_the_owned_regions_below_shared_memory_but_the_firmware`.
 
 ### No split irqchip with virtio-pci
 

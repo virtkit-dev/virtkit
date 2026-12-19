@@ -173,6 +173,27 @@ impl<'a> AttachContext<'a> {
         (self.register_fn)(self.vmm, id.to_string(), self.intc.clone(), device)
     }
 
+    /// The guest's RAM, `(start, len)`: its memory regions but the firmware image (on x86_64
+    /// where it says, on aarch64 below RAM), the shared-memory windows above RAM, and on Unix
+    /// the kernel bundle libkrun maps without owning it (local patch).
+    pub(crate) fn ram_ranges(&self) -> Vec<(u64, u64)> {
+        use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
+        let info = &self.vmm.arch_memory_info;
+        let regions = self.vmm.guest_memory.iter().map(|region| {
+            #[cfg(unix)]
+            let owned = region.owned();
+            #[cfg(not(unix))]
+            let owned = true;
+            (region.start_addr().0, region.len(), owned)
+        });
+        let firmware = cfg!(target_arch = "x86_64").then_some(info.firmware_addr);
+        #[cfg(target_arch = "aarch64")]
+        let ram_start = info.ram_start_addr;
+        #[cfg(not(target_arch = "aarch64"))]
+        let ram_start = 0;
+        ram_ranges(regions, ram_start, info.shm_start_addr, firmware)
+    }
+
     /// Subscribe a device to the event loop for epoll-based I/O.
     pub fn subscribe_events(
         &mut self,
@@ -1388,6 +1409,26 @@ impl<'a> AttachDevice<'a> for ConsoleDevice<'a> {
     }
 }
 
+/// Of the guest's memory regions, `(start, len, owned)`, the RAM ones: not below `ram_start`,
+/// not at or above `shm_start` (0 when there are no shared-memory windows), not the firmware
+/// image at `firmware` (0 when there is none), and not a mapping libkrun does not own.
+fn ram_ranges(
+    regions: impl Iterator<Item = (u64, u64, bool)>,
+    ram_start: u64,
+    shm_start: u64,
+    firmware: Option<u64>,
+) -> Vec<(u64, u64)> {
+    regions
+        .filter(|&(start, _, owned)| {
+            owned
+                && start >= ram_start
+                && (shm_start == 0 || start < shm_start)
+                && firmware.is_none_or(|addr| addr == 0 || start != addr)
+        })
+        .map(|(start, len, _)| (start, len))
+        .collect()
+}
+
 /// A virtio balloon device for dynamic memory management.
 #[cfg(not(feature = "tee"))]
 pub struct BalloonDevice {
@@ -1411,6 +1452,7 @@ impl BalloonDevice {
 impl<'a> AttachDevice<'a> for BalloonDevice {
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
+        self.inner.lock().unwrap().set_ram(ctx.ram_ranges());
         ctx.subscribe_events(self.inner.clone())?;
         ctx.register("balloon", self.inner)
     }
@@ -2286,4 +2328,47 @@ fn resolve_parent_dirs<'a, 'b>(
         }
     }
     Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ram_ranges;
+
+    #[test]
+    fn ram_is_the_owned_regions_below_shared_memory_but_the_firmware() {
+        let regions = [
+            (0, 0x10_0000, true),
+            // The kernel bundle, mapped over memory libkrun does not own.
+            (0x10_0000, 0x80_0000, false),
+            (0x90_0000, 0xbf70_0000, true),
+            (0xffe0_0000, 0x20_0000, true),
+            (0x1_0000_0000, 0x4000_0000, true),
+            (0x2_0000_0000, 0x1000_0000, true),
+        ];
+        assert_eq!(
+            ram_ranges(regions.into_iter(), 0, 0x2_0000_0000, Some(0xffe0_0000)),
+            vec![
+                (0, 0x10_0000),
+                (0x90_0000, 0xbf70_0000),
+                (0x1_0000_0000, 0x4000_0000)
+            ]
+        );
+        // No shared-memory windows nor firmware: every owned region.
+        assert_eq!(
+            ram_ranges(regions.into_iter(), 0, 0, Some(0)).len(),
+            regions.len() - 1
+        );
+        assert_eq!(
+            ram_ranges(regions.into_iter(), 0, 0, None).len(),
+            regions.len() - 1
+        ); // aarch64: the firmware sits below RAM.
+        assert_eq!(
+            ram_ranges(regions.into_iter(), 0x90_0000, 0x2_0000_0000, Some(0)),
+            vec![
+                (0x90_0000, 0xbf70_0000),
+                (0xffe0_0000, 0x20_0000),
+                (0x1_0000_0000, 0x4000_0000)
+            ]
+        );
+    }
 }
