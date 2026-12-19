@@ -617,9 +617,10 @@ a resettable device look like one that cannot reset. Covered by
 `a_reset_the_device_cannot_do_still_reads_back_as_done` and
 `a_driver_written_failed_is_cleared_by_a_reset`. The balloon now resets (see below).
 
-### virtio-balloon inflation
+### virtio-balloon inflation and sizing
 
-`src/devices/src/virtio/balloon/{device.rs,event_handler.rs,mod.rs,pages.rs (new)}` +
+`src/devices/src/virtio/balloon/{device.rs,event_handler.rs,mod.rs,pages.rs (new),policy.rs
+(new),ticker.rs (new)}` + `src/libkrun/src/vmm/{mod.rs,builder.rs}` +
 `src/libkrun/src/api/device_builders.rs` — the balloon discards the guest RAM behind the 4 KiB
 PFNs on the inflate queue. Inflation and free page reporting discard only whole host pages
 within `AttachContext::ram_ranges`. This excludes firmware (at its configured address on x86_64,
@@ -634,12 +635,58 @@ again, reducing the memory the host reclaims.
 Inflation skips PFN 0. Until 2026, virtio-win's driver for 64-bit Windows sent 64-bit PFNs
 (kvm-guest-drivers-windows#1663). Read as 32-bit entries, each PFN was followed by a zero.
 
-The device reads at most 1 MiB per inflate buffer. It warns only if another readable descriptor
-follows that limit. It drains pending inflation before acknowledging deflation and accepts the
-driver's writes to `actual`. A reset clears both counts. Snapshots store `num_pages` and
-`actual` unless both are zero. Older builds can restore only snapshots with no saved balloon
-state. Covered by the `balloon::{pages,device}` tests and
-`ram_is_the_owned_regions_below_shared_memory_but_the_firmware`.
+The device reads at most 1 MiB per inflate or statistics buffer. It warns only if another
+readable descriptor follows that limit. It accepts the driver's writes to `actual`. A reset
+clears both counts. Snapshots store `num_pages` and `actual` unless both are zero. Older builds
+can restore only snapshots with no saved balloon state. Covered by the `balloon::{pages,device}`
+tests and `ram_is_the_owned_regions_below_shared_memory_but_the_firmware`.
+
+virtio-win waits at most 1 s for the device to return a buffer, then goes on. Its deflation
+overwrites the PFN table shared with the inflation still queued, and frees the pages before it
+notifies the device, so discarding a stale inflation would destroy memory Windows uses. The
+driver's worker thread writes `actual` after each inflation or deflation, an exit handled under
+the device lock. The device serves the inflate queue in that write as well as on its
+notification, and holds the lock from reading the PFNs until it has discarded the pages. The
+driver therefore cannot reach a deflation while one of its inflations is queued or half served,
+however late the event loop runs. (On removal the driver deflates in a loop with a single write
+at the end, but its last inflation was followed by one.)
+
+As a second check, an inflation followed by another buffer on either queue is returned without
+discarding, which only leaves memory unreclaimed. It covers a write of `actual` that could not
+serve the queue: bus mastering off, or a snapshot from a build that did not. Linux waits for
+each buffer and is unaffected.
+
+What remains exposed is a driver that frees ballooned pages before it queues the deflation,
+without having written `actual` since inflating them. Linux does not, nor does virtio-win since
+it gained virtio 1.0 support in 2016 (no older one drives this device). QEMU discards in queue
+order with neither check. Covered by `an_inflation_is_over_once_the_driver_writes_actual`,
+`a_write_of_actual_with_a_deflation_waiting_discards_nothing`,
+`a_deflation_waiting_keeps_the_inflation_before_it_from_discarding` and
+`only_the_last_of_several_inflations_waiting_is_discarded`.
+
+On Linux hosts, `BalloonDevice::size_from_guest_stats` enables sizing for drivers such as
+virtio-win that negotiate the statistics queue without free page reporting. A 1 s timerfd on the
+device's event loop returns the held buffer to request a fresh sample. The device ignores the
+first sample after activation because virtio-win sends an empty buffer and a snapshot may replay
+one already read. `policy.rs` uses subsequent samples with usable memory statistics to preserve
+a reserve for the guest. It raises the target gradually. One sample under the reserve sets it to
+zero, and it stays there for two minutes. Each change triggers a configuration interrupt. While
+`actual` differs from the target, the device repeats the interrupt on ticks 1, 2, 4, …, 64, then
+every 64 ticks. Ten ticks without a usable sample set the target to zero, or three when the last
+one was less than a quarter of the reserve above it. A tick with `Vmm::paused_flag` set clears
+the missed sample count. Covered by the `balloon::{policy,device}` tests.
+
+Ballooned pages count against Windows' commit limit, which the statistics do not include. A
+guest whose pagefile cannot grow refuses a large allocation while plenty of memory looks
+available, so the policy does not release the balloon.
+
+Without `size_from_guest_stats` the device never asks for statistics or raises the target. vk
+calls it only for an explicit reclaim policy, because of that limit and because returned memory
+refaults 4 KiB at a time, at about 20 MB/s where the host is itself a VM. A balloon a snapshot
+restores inflated into a device without sizing gets a target of zero and a configuration
+interrupt when the event loop first runs. That is after `VirtioPciTransport::restore_state`,
+which refuses a device not in the snapshot's state, and after the interrupt controllers are
+restored. Covered by `a_balloon_restored_inflated_but_not_sized_is_released`.
 
 ### No split irqchip with virtio-pci
 

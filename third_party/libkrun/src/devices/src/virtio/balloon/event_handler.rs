@@ -54,8 +54,7 @@ impl Balloon {
         let used = match index {
             IFQ_INDEX => self.process_ifq(),
             DFQ_INDEX => self.process_dfq(),
-            // Nothing asks for statistics: the guest's buffer stays where it is.
-            STQ_INDEX => false,
+            STQ_INDEX => self.process_stq(),
             FRQ_INDEX => self.process_frq(),
             PHQ_INDEX => {
                 error!("balloon: unsupported page-hinting queue event");
@@ -68,7 +67,7 @@ impl Balloon {
         }
     }
 
-    fn handle_activate_event(&self, event_manager: &mut EventManager) {
+    fn handle_activate_event(&mut self, event_manager: &mut EventManager) {
         debug!("balloon: activate event");
         if let Err(e) = self.activate_evt.read() {
             error!("Failed to consume balloon activate event: {e:?}");
@@ -96,7 +95,9 @@ impl Balloon {
             .unregister(self.activate_evt.as_raw_fd())
             .unwrap_or_else(|e| {
                 error!("Failed to unregister balloon activate evt: {e:?}");
-            })
+            });
+        // After a snapshot's restore, which runs before the event loop does.
+        self.release_unsized();
     }
 }
 
@@ -105,6 +106,8 @@ impl Subscriber for Balloon {
         let source = event.fd();
         if source == self.activate_evt.as_raw_fd() {
             self.handle_activate_event(event_manager);
+        } else if self.ticker.as_ref().is_some_and(|t| t.fd() == source) {
+            self.sample();
         } else if let Some(index) = self.queue_evts.iter().position(|e| e.as_raw_fd() == source) {
             self.handle_queue_event(index, event);
         } else {
@@ -113,9 +116,13 @@ impl Subscriber for Balloon {
     }
 
     fn interest_list(&self) -> Vec<EpollEvent> {
-        vec![EpollEvent::new(
+        let mut events = vec![EpollEvent::new(
             EventSet::IN,
             self.activate_evt.as_raw_fd() as u64,
-        )]
+        )];
+        if let Some(ticker) = &self.ticker {
+            events.push(EpollEvent::new(EventSet::IN, ticker.fd() as u64));
+        }
+        events
     }
 }

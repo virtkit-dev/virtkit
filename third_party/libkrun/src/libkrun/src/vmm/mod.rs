@@ -189,6 +189,10 @@ pub struct Vmm {
     pub(crate) vm_ctl_rx: PollableChannelReciever<VmCtl>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) paused: bool,
+    /// `paused`, shared with the devices that must not take a frozen guest's silence for a hung
+    /// one (local patch).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) paused_flag: Arc<AtomicBool>,
     /// The legacy devices a snapshot keeps (local patch).
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "snapshot"))]
     pub(crate) legacy_devices: Option<snapshot::LegacyDevices>,
@@ -273,7 +277,7 @@ impl Vmm {
             self.vcpus_handles
                 .push(vcpu.start_threaded().map_err(Error::VcpuHandle)?);
         }
-        self.paused = true;
+        self.set_paused(true);
         Ok(())
     }
 
@@ -321,6 +325,13 @@ impl Vmm {
         Ok(())
     }
 
+    /// Record whether the vCPUs are frozen, for the devices that watch it too.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.paused_flag.store(paused, Ordering::Relaxed);
+    }
+
     /// Sender for live [`VmCtl`] requests. The event loop runs [`Vmm::pause`] /
     /// [`Vmm::resume`] in response.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -350,7 +361,7 @@ impl Vmm {
             }
         }
         self.paused_at = unsafe { hvf::mach_absolute_time() };
-        self.paused = true;
+        self.set_paused(true);
         Ok(())
     }
 
@@ -375,7 +386,7 @@ impl Vmm {
                 Err(e) => return Err(format!("vcpu response: {e:?}")),
             }
         }
-        self.paused = false;
+        self.set_paused(false);
         Ok(())
     }
 
@@ -391,7 +402,7 @@ impl Vmm {
             (VcpuEvent::Pause, VcpuResponse::Paused),
             (VcpuEvent::Resume, VcpuResponse::Resumed),
         )?;
-        self.paused = true;
+        self.set_paused(true);
         Ok(())
     }
 
@@ -406,7 +417,7 @@ impl Vmm {
             (VcpuEvent::Resume, VcpuResponse::Resumed),
             (VcpuEvent::Pause, VcpuResponse::Paused),
         )?;
-        self.paused = false;
+        self.set_paused(false);
         Ok(())
     }
 

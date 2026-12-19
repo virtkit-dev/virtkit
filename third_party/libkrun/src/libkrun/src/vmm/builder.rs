@@ -1508,6 +1508,8 @@ pub fn build_microvm(
         vm_ctl_rx,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         paused: false,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        paused_flag: Arc::new(AtomicBool::new(false)),
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "snapshot"))]
         legacy_devices: Some(crate::vmm::snapshot::LegacyDevices {
             cmos: pio_device_manager.cmos.clone(),

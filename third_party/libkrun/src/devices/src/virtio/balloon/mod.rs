@@ -1,6 +1,8 @@
 mod device;
 mod event_handler;
 mod pages;
+mod policy;
+mod ticker;
 
 pub use self::defs::uapi::VIRTIO_ID_BALLOON as TYPE_BALLOON;
 pub use self::device::Balloon;
@@ -26,6 +28,8 @@ mod defs {
 pub enum BalloonError {
     /// Failed to create event fd.
     EventFd(std::io::Error),
+    /// Failed to create the timer that samples the guest's memory statistics.
+    Timer(std::io::Error),
 }
 
 type Result<T> = std::result::Result<T, BalloonError>;

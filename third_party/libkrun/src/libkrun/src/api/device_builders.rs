@@ -194,6 +194,12 @@ impl<'a> AttachContext<'a> {
         ram_ranges(regions, ram_start, info.shm_start_addr, firmware)
     }
 
+    /// Whether the vCPUs are frozen, kept up to date by the VMM (local patch).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn paused_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.vmm.paused_flag.clone()
+    }
+
     /// Subscribe a device to the event loop for epoll-based I/O.
     pub fn subscribe_events(
         &mut self,
@@ -1447,12 +1453,36 @@ impl BalloonDevice {
     }
 }
 
+#[cfg(not(feature = "tee"))]
+impl BalloonDevice {
+    /// Size the balloon from the guest's memory statistics when its driver does not report its
+    /// free pages, as virtio-win's does not: the guest gives back the memory it does not use,
+    /// down to a reserve (local patch).
+    ///
+    /// # Errors
+    ///
+    /// Linux only: fails on other hosts, or when the sampling timer cannot be created.
+    pub fn size_from_guest_stats(self) -> Result<Self, VmmError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .enable_sizing()
+            .map_err(|e| VmmError::Internal(format!("balloon: {e:?}")))?;
+        Ok(self)
+    }
+}
+
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "not(feature = \"tee\")"))]
 #[cfg_attr(not(feature = "ffi"), cfg(not(feature = "tee")))]
 impl<'a> AttachDevice<'a> for BalloonDevice {
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
-        self.inner.lock().unwrap().set_ram(ctx.ram_ranges());
+        {
+            let mut balloon = self.inner.lock().unwrap();
+            balloon.set_ram(ctx.ram_ranges());
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            balloon.watch_pause(ctx.paused_flag());
+        }
         ctx.subscribe_events(self.inner.clone())?;
         ctx.register("balloon", self.inner)
     }
