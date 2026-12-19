@@ -1394,7 +1394,10 @@ fn install(
         cpus,
         mem,
         Vec::new(),
-        bios_cdroms,
+        bios_cdroms.map(|cdroms| crate::uefi::BiosMedia {
+            cdroms,
+            kept: false,
+        }),
     )?;
     let started = Instant::now();
     let console_log = work.join(crate::run::CONSOLE_LOG);
@@ -1512,7 +1515,7 @@ fn settle(
         cpus,
         mem,
         Vec::new(),
-        bios.then(Vec::new),
+        bios.then(crate::uefi::BiosMedia::default),
     )?;
     let mut attempts = 0;
     loop {

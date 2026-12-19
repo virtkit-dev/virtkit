@@ -1783,7 +1783,7 @@ fn make_step(
         steps.cpus,
         steps.mem,
         nics,
-        layer.bios.then(Vec::new),
+        layer.bios.then(crate::uefi::BiosMedia::default),
     )?;
     let mut ga = setup_complete(&mut vm)?;
     if layer.generalized {

@@ -818,16 +818,26 @@ pub struct VmSpec {
     #[serde(default)]
     pub bios: bool,
     /// With `bios`, attach up to two read-only IDE CDs (`Payload::pv_bios_cdroms`) on
-    /// first launch. The BIOS boots the first ISO (Windows Setup) via El Torito.
+    /// first launch, or every launch with `bios_cdroms_kept`. The BIOS boots the first ISO
+    /// (Windows Setup) via El Torito.
     /// The second holds the answer file. A reset drops both CDs so Setup reboots
-    /// from the first bootable disk.
+    /// from the first bootable disk, unless `bios_cdroms_kept`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bios_cdroms: Vec<PathBuf>,
+    /// Keep `bios_cdroms` across resets. Pre-Vista Windows Setup copies files from the CD
+    /// after text-mode setup reboots. The BIOS boots the CD again but reports no key
+    /// press, so the CD's boot sector boots the first disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bios_cdroms_kept: bool,
 }
 
 impl VmSpec {
-    /// Relaunch after reset with only the first-boot CDs removed ([`VmSpec::bios_cdroms`]).
+    /// Clone the spec for relaunch, clearing only [`VmSpec::bios_cdroms`] unless
+    /// [`VmSpec::bios_cdroms_kept`] is set.
     pub fn after_reset(&self) -> VmSpec {
+        if self.bios_cdroms_kept {
+            return self.clone();
+        }
         VmSpec {
             bios_cdroms: Vec::new(),
             ..self.clone()
@@ -994,6 +1004,44 @@ mod tests {
             serde_json::to_value(&after).unwrap(),
             serde_json::to_value(&spec).unwrap()
         );
+        assert!(
+            !serde_json::to_value(&spec)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("bios_cdroms_kept"),
+            "omitted when false"
+        );
+    }
+
+    /// With CD retention enabled, a reset leaves the entire spec unchanged.
+    #[test]
+    fn a_reset_keeps_kept_cds() {
+        let mut spec: VmSpec = serde_json::from_value(serde_json::json!({
+            "kernel": "",
+            "cmdline": "",
+            "disks": [],
+            "initramfs": null,
+            "shares": [],
+            "vsock_ports": [],
+            "cpus": 2,
+            "mem": "4G",
+            "net": "None",
+            "balloon": false,
+            "serial_log": "/run/console.log",
+            "control": "/run/vmm.sock",
+            "bios": true,
+            "bios_cdroms": ["/win.iso"],
+            "bios_cdroms_kept": true,
+        }))
+        .unwrap();
+        assert!(spec.bios_cdroms_kept);
+        assert_eq!(
+            serde_json::to_value(spec.after_reset()).unwrap(),
+            serde_json::to_value(&spec).unwrap()
+        );
+        spec.bios_cdroms_kept = false;
+        assert!(spec.after_reset().bios_cdroms.is_empty());
     }
 
     #[test]

@@ -3583,6 +3583,7 @@ async fn build_and_boot(
         boot_disk,
         bios: false,
         bios_cdroms: Vec::new(),
+        bios_cdroms_kept: false,
     };
     // Control server on the primary's per-port control socket — only the
     // primary's guest can reach it, so the control plane is scoped to this run —
@@ -6894,6 +6895,7 @@ pub async fn boot_session(
         boot_disk: None,
         bios: false,
         bios_cdroms: Vec::new(),
+        bios_cdroms_kept: false,
     };
     let vmm = crate::vmm::selected();
     let addr = crate::vmm::exec_addr(&vsock, VSOCK_PORT);
@@ -10030,6 +10032,7 @@ mod tests {
             boot_disk: None,
             bios: false,
             bios_cdroms: Vec::new(),
+            bios_cdroms_kept: false,
         };
         let mut child = spawn_vmm(&CatVmm, &spec, crate::prio::Prio::Normal).unwrap();
         assert!(child.wait().unwrap().success());

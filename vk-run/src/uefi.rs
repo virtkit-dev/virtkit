@@ -831,6 +831,7 @@ pub fn guest_spec(
         boot_disk: None,
         bios: firmware.is_none(),
         bios_cdroms: Vec::new(),
+        bios_cdroms_kept: false,
     })
 }
 
@@ -1069,11 +1070,20 @@ pub struct Guest {
     _firmware: Option<crate::embed::Resolved>,
 }
 
+/// CDs attached alongside a BIOS guest's disks ([`Guest::boot`]).
+#[derive(Debug, Default)]
+pub struct BiosMedia {
+    pub cdroms: Vec<PathBuf>,
+    /// Keep the CDs across resets (`VmSpec::bios_cdroms_kept`). By default, a reset
+    /// drops them so Setup reboots from disk.
+    pub kept: bool,
+}
+
 impl Guest {
     /// Boot `disks` as the guest `name`, with `work` as its run directory and `nics` on a
-    /// switch (empty for no network). `bios_cdroms` selects UEFI for `None` and the
-    /// paravirtual BIOS for `Some`, even with no CDs. The BIOS boots the first CD, if any,
-    /// on first launch only (`VmSpec::bios_cdroms`). Build guests have no TPM.
+    /// switch (empty for no network). For `bios`, `None` selects UEFI and `Some` selects
+    /// the paravirtual BIOS even with no CDs. The BIOS boots the first attached CD.
+    /// Resets drop the CDs unless [`BiosMedia::kept`]. Build guests have no TPM.
     pub fn boot(
         work: &Path,
         name: &str,
@@ -1081,14 +1091,16 @@ impl Guest {
         cpus: u32,
         mem: &str,
         nics: Vec<crate::vmm::Nic>,
-        bios_cdroms: Option<Vec<PathBuf>>,
+        bios: Option<BiosMedia>,
     ) -> Result<Guest> {
-        let firmware = match bios_cdroms {
+        let firmware = match bios {
             Some(_) => None,
             None => Some(firmware()?),
         };
         let mut spec = guest_spec(firmware.as_ref(), work, name, disks, cpus, mem, None)?;
-        spec.bios_cdroms = bios_cdroms.unwrap_or_default();
+        let bios = bios.unwrap_or_default();
+        spec.bios_cdroms = bios.cdroms;
+        spec.bios_cdroms_kept = bios.kept;
         spec.nics = nics;
         let vmm = crate::vmm::selected();
         let ch = crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal)?;
