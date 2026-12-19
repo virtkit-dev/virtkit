@@ -30,6 +30,10 @@ pub(crate) const VIRTQ_AVAIL_ELEMENT_SIZE: u64 = 2;
 
 pub(super) const VIRTQ_DESC_F_NEXT: u16 = 0x1;
 pub(super) const VIRTQ_DESC_F_WRITE: u16 = 0x2;
+pub(super) const VIRTQ_DESC_F_INDIRECT: u16 = 0x4;
+
+/// Size of one descriptor table entry.
+const VIRTQ_DESC_SIZE: u32 = 16;
 
 /// Virtio Queue related errors.
 #[allow(clippy::enum_variant_names)]
@@ -202,11 +206,14 @@ pub struct DescriptorChain<'a> {
     desc_table: GuestAddress,
     queue_size: u16,
     ttl: u16, // used to prevent infinite chain cycles
+    /// Whether `desc_table` is an indirect table rather than the queue's own.
+    indirect: bool,
 
     /// Reference to guest memory
     pub mem: &'a GuestMemoryMmap,
 
-    /// Index into the descriptor table
+    /// Index into the descriptor table. The head of a chain keeps its index in the queue's
+    /// table, also when the chain walks an indirect one.
     pub index: u16,
 
     /// Guest physical address of device specific data
@@ -224,7 +231,72 @@ pub struct DescriptorChain<'a> {
 }
 
 impl<'a> DescriptorChain<'a> {
+    /// The chain whose head is entry `index` of `desc_table`. A descriptor that points to an
+    /// indirect table continues the chain in that table, and a head that does so yields the
+    /// table's first entry under the head's own index. The device never offers
+    /// VIRTIO_RING_F_INDIRECT_DESC, but Windows' viosock driver uses indirect tables regardless.
     pub fn checked_new(
+        mem: &GuestMemoryMmap,
+        desc_table: GuestAddress,
+        queue_size: u16,
+        index: u16,
+    ) -> Option<DescriptorChain<'_>> {
+        let head = Self::read_entry(mem, desc_table, queue_size, index)?;
+        if head.flags & VIRTQ_DESC_F_INDIRECT == 0 {
+            return Some(head);
+        }
+        let mut chain = head.indirect_table()?;
+        chain.index = index;
+        Some(chain)
+    }
+
+    /// The first entry of the indirect table this descriptor points to. The descriptor must be
+    /// the last of its chain and lie in the queue's own table, the table must hold whole
+    /// entries, `u16::MAX` of them at most, and its first entry must not point to yet another
+    /// table. A refusal is logged as a warning once, then at debug level: a table refused at a
+    /// chain's head keeps that chain at the front of the queue, where every later pop meets it.
+    fn indirect_table(&self) -> Option<DescriptorChain<'a>> {
+        let first = self
+            .indirect_table_entries()
+            .and_then(|entries| Self::read_entry(self.mem, self.addr, entries, 0))
+            .filter(|first| first.flags & VIRTQ_DESC_F_INDIRECT == 0)
+            .map(|mut first| {
+                first.indirect = true;
+                first
+            });
+        if first.is_none() {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            let level = if WARNED.swap(true, Ordering::Relaxed) {
+                log::Level::Debug
+            } else {
+                log::Level::Warn
+            };
+            log!(
+                level,
+                "refusing the indirect descriptor table at {:#x} ({} bytes, flags {:#x})",
+                self.addr.raw_value(),
+                self.len,
+                self.flags
+            );
+        }
+        first
+    }
+
+    /// How many entries the indirect table this descriptor points to holds, if it may point
+    /// to one.
+    fn indirect_table_entries(&self) -> Option<u16> {
+        if self.indirect
+            || self.flags & VIRTQ_DESC_F_NEXT != 0
+            || self.len == 0
+            || !self.len.is_multiple_of(VIRTQ_DESC_SIZE)
+        {
+            return None;
+        }
+        u16::try_from(self.len / VIRTQ_DESC_SIZE).ok()
+    }
+
+    /// Entry `index` of `desc_table`, without following an indirect table.
+    fn read_entry(
         mem: &GuestMemoryMmap,
         desc_table: GuestAddress,
         queue_size: u16,
@@ -251,6 +323,7 @@ impl<'a> DescriptorChain<'a> {
             desc_table,
             queue_size,
             ttl: queue_size,
+            indirect: false,
             index,
             addr: GuestAddress(desc.addr),
             len: desc.len,
@@ -291,16 +364,18 @@ impl<'a> DescriptorChain<'a> {
     /// Note that this is distinct from the next descriptor chain returned by `AvailIter`, which is
     /// the head of the next _available_ descriptor chain.
     pub fn next_descriptor(&self) -> Option<DescriptorChain<'a>> {
-        if self.has_next() {
-            DescriptorChain::checked_new(self.mem, self.desc_table, self.queue_size, self.next).map(
-                |mut c| {
-                    c.ttl = self.ttl - 1;
-                    c
-                },
-            )
-        } else {
-            None
+        if !self.has_next() {
+            return None;
         }
+        let mut next =
+            DescriptorChain::read_entry(self.mem, self.desc_table, self.queue_size, self.next)?;
+        next.indirect = self.indirect;
+        if next.flags & VIRTQ_DESC_F_INDIRECT != 0 {
+            // The table bounds the rest of the chain with its own length.
+            return next.indirect_table();
+        }
+        next.ttl = self.ttl - 1;
+        Some(next)
     }
 
     /// Produces an iterator over all the descriptors in this chain.
@@ -325,6 +400,7 @@ impl<'a> DescriptorChain<'a> {
             desc_table: self.desc_table,
             queue_size: self.queue_size,
             ttl: self.ttl,
+            indirect: self.indirect,
             index: self.index,
             addr: self.addr,
             len: self.len,
@@ -341,6 +417,7 @@ pub struct DetachedChain {
     desc_table: GuestAddress,
     queue_size: u16,
     ttl: u16,
+    indirect: bool,
     index: u16,
     addr: GuestAddress,
     len: u32,
@@ -355,6 +432,7 @@ impl DetachedChain {
             desc_table: self.desc_table,
             queue_size: self.queue_size,
             ttl: self.ttl,
+            indirect: self.indirect,
             mem,
             index: self.index,
             addr: self.addr,
@@ -1239,6 +1317,166 @@ pub(crate) mod tests {
 
             assert!(c.next_descriptor().unwrap().next_descriptor().is_none());
         }
+    }
+
+    /// Writes `descs` as the indirect table at `table`.
+    fn write_indirect_table(m: &GuestMemoryMmap, table: GuestAddress, descs: &[Descriptor]) {
+        for (i, d) in descs.iter().enumerate() {
+            m.write_obj(*d, table.unchecked_add(i as u64 * 16)).unwrap();
+        }
+    }
+
+    fn desc(addr: u64, len: u32, flags: u16, next: u16) -> Descriptor {
+        Descriptor {
+            addr,
+            len,
+            flags,
+            next,
+        }
+    }
+
+    #[test]
+    fn test_indirect_descriptor_chain() {
+        let m = &GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let vq = VirtQueue::new(GuestAddress(0), m, 16);
+        let table = GuestAddress(0x4000);
+        let two_buffers = [
+            desc(0x5000, 44, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, 1),
+            desc(0x6000, 0x1000, VIRTQ_DESC_F_WRITE, 0),
+        ];
+        write_indirect_table(m, table, &two_buffers);
+        vq.dtable[3].set(table.0, 32, VIRTQ_DESC_F_INDIRECT, 0);
+        let new = || DescriptorChain::checked_new(m, vq.dtable_start(), 16, 3);
+
+        let c = new().unwrap();
+        assert_eq!(c.index, 3);
+        assert_eq!((c.addr, c.len), (GuestAddress(0x5000), 44));
+        assert!(c.is_write_only());
+        let d = c.next_descriptor().unwrap();
+        assert_eq!((d.addr, d.len), (GuestAddress(0x6000), 0x1000));
+        assert!(d.next_descriptor().is_none());
+
+        // A chain keeps walking its table on another handle on the same memory.
+        let d = c.detach().attach(m).next_descriptor().unwrap();
+        assert_eq!((d.addr, d.len), (GuestAddress(0x6000), 0x1000));
+
+        // A table as long as the queue's own is walked to its end.
+        let long: Vec<_> = (0..16)
+            .map(|i| {
+                let flags = if i < 15 { VIRTQ_DESC_F_NEXT } else { 0 };
+                desc(0x5000 + i * 0x100, 0x100, flags, i as u16 + 1)
+            })
+            .collect();
+        write_indirect_table(m, table, &long);
+        vq.dtable[3].set(table.0, 16 * 16, VIRTQ_DESC_F_INDIRECT, 0);
+        assert_eq!(new().unwrap().into_iter().count(), 16);
+
+        // A cycle ends once the chain is as long as its table.
+        let cycle = [
+            desc(0x5000, 0x100, VIRTQ_DESC_F_NEXT, 1),
+            desc(0x5100, 0x100, VIRTQ_DESC_F_NEXT, 0),
+        ];
+        write_indirect_table(m, table, &cycle);
+        vq.dtable[3].set(table.0, 32, VIRTQ_DESC_F_INDIRECT, 0);
+        assert_eq!(new().unwrap().into_iter().count(), 2);
+        vq.dtable[4].set(0x7000, 16, VIRTQ_DESC_F_NEXT, 3);
+        let after_direct = DescriptorChain::checked_new(m, vq.dtable_start(), 16, 4).unwrap();
+        assert_eq!(after_direct.into_iter().count(), 3);
+
+        // An entry whose next lies outside the table ends the chain.
+        write_indirect_table(
+            m,
+            table,
+            &[two_buffers[0], desc(0x6000, 0x1000, VIRTQ_DESC_F_NEXT, 2)],
+        );
+        vq.dtable[3].set(table.0, 32, VIRTQ_DESC_F_INDIRECT, 0);
+        assert!(new().unwrap().next_descriptor().is_none());
+
+        // So does one that nests another table, and a table that starts with one is refused.
+        write_indirect_table(
+            m,
+            table,
+            &[two_buffers[0], desc(table.0, 32, VIRTQ_DESC_F_INDIRECT, 0)],
+        );
+        assert!(new().unwrap().next_descriptor().is_none());
+        write_indirect_table(m, table, &[desc(table.0, 32, VIRTQ_DESC_F_INDIRECT, 0)]);
+        assert!(new().is_none());
+
+        // A head that chains on past its table, a table without whole entries, an empty one,
+        // one outside guest memory and one of more than `u16::MAX` entries are refused.
+        write_indirect_table(m, table, &two_buffers);
+        assert!(new().is_some());
+        vq.dtable[3].set(table.0, 32, VIRTQ_DESC_F_INDIRECT | VIRTQ_DESC_F_NEXT, 4);
+        assert!(new().is_none());
+        vq.dtable[3].set(table.0, 30, VIRTQ_DESC_F_INDIRECT, 0);
+        assert!(new().is_none());
+        vq.dtable[3].set(table.0, 0, VIRTQ_DESC_F_INDIRECT, 0);
+        assert!(new().is_none());
+        vq.dtable[3].set(0x20000, 32, VIRTQ_DESC_F_INDIRECT, 0);
+        assert!(new().is_none());
+        vq.dtable[3].set(table.0, 0x10_0000, VIRTQ_DESC_F_INDIRECT, 0);
+        assert!(new().is_none());
+        // A table that leaves guest memory part-way ends the chain before it does: an entry
+        // that ends where guest memory does is not read either.
+        let leaving = [
+            desc(0x5000, 0x100, VIRTQ_DESC_F_NEXT, 1),
+            desc(0x5100, 0x100, VIRTQ_DESC_F_NEXT, 2),
+            desc(0x5200, 0x100, VIRTQ_DESC_F_NEXT, 3),
+        ];
+        write_indirect_table(m, GuestAddress(0xffd0), &leaving);
+        vq.dtable[3].set(0xffd0, 64, VIRTQ_DESC_F_INDIRECT, 0);
+        assert_eq!(new().unwrap().into_iter().count(), 2);
+    }
+
+    #[test]
+    fn test_indirect_table_after_direct_descriptors() {
+        let m = &GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let vq = VirtQueue::new(GuestAddress(0), m, 16);
+        let table = GuestAddress(0x4000);
+        write_indirect_table(
+            m,
+            table,
+            &[
+                desc(0x5000, 0x100, VIRTQ_DESC_F_NEXT, 1),
+                desc(0x6000, 0x1000, VIRTQ_DESC_F_WRITE, 0),
+            ],
+        );
+        vq.dtable[2].set(0x7000, 16, VIRTQ_DESC_F_NEXT, 5);
+        vq.dtable[5].set(table.0, 32, VIRTQ_DESC_F_INDIRECT, 0);
+
+        let c = DescriptorChain::checked_new(m, vq.dtable_start(), 16, 2).unwrap();
+        assert_eq!(c.index, 2);
+        let bufs: Vec<_> = c.into_iter().map(|d| (d.addr.0, d.len)).collect();
+        assert_eq!(bufs, [(0x7000, 16), (0x5000, 0x100), (0x6000, 0x1000)]);
+
+        // A refused table ends the chain at the descriptors before it: one without whole
+        // entries, and one whose descriptor chains on.
+        vq.dtable[5].set(table.0, 30, VIRTQ_DESC_F_INDIRECT, 0);
+        let c = DescriptorChain::checked_new(m, vq.dtable_start(), 16, 2).unwrap();
+        assert!(c.next_descriptor().is_none());
+        vq.dtable[5].set(table.0, 32, VIRTQ_DESC_F_INDIRECT | VIRTQ_DESC_F_NEXT, 6);
+        let c = DescriptorChain::checked_new(m, vq.dtable_start(), 16, 2).unwrap();
+        assert!(c.next_descriptor().is_none());
+    }
+
+    #[test]
+    fn test_indirect_chain_is_popped_and_used_under_its_head_index() {
+        let m = &GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let vq = VirtQueue::new(GuestAddress(0), m, 16);
+        let mut q = vq.create_queue();
+        let table = GuestAddress(0x4000);
+        write_indirect_table(m, table, &[desc(0x5000, 0x100, VIRTQ_DESC_F_WRITE, 0)]);
+        vq.dtable[3].set(table.0, 16, VIRTQ_DESC_F_INDIRECT, 0);
+        vq.avail.ring[0].set(3);
+        vq.avail.idx.set(1);
+
+        let c = q.pop(m).unwrap();
+        assert_eq!((c.index, c.addr, c.len), (3, GuestAddress(0x5000), 0x100));
+        assert!(c.next_descriptor().is_none());
+        q.add_used(m, c.index, 0x100).unwrap();
+        assert_eq!(vq.used.idx.get(), 1);
+        let used = vq.used.ring[0].get();
+        assert_eq!((used.id, used.len), (3, 0x100));
     }
 
     #[test]

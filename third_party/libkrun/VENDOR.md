@@ -820,6 +820,17 @@ generation and first deadline it last started counting for (`IrqState::armed`), 
 `a_rate_change_restarts_the_period` checks the restarted period against the clock rather than
 timing the next edge.
 
+### Indirect descriptors
+
+`src/devices/src/virtio/queue.rs` — follow `VIRTQ_DESC_F_INDIRECT` at the head of a chain
+or after direct descriptors. No device offers `VIRTIO_RING_F_INDIRECT_DESC`, but the Windows
+viosock driver posts indirect buffers anyway. Rejecting all its receive buffers kept vsock
+connections from reaching the guest.
+
+The queue rejects tables with an invalid length or first entry. A bad later entry or a
+nested table ends the walk. The queue logs the first refusal as a warning and subsequent
+refusals at debug level. The `test_indirect_*` tests cover both chain layouts.
+
 ### UEFI firmware and Windows guests
 
 `src/devices/src/legacy/acpi_pm.rs` + `src/arch/src/x86_64/acpi.rs` — the ACPI PM timer: a
