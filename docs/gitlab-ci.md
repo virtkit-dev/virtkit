@@ -1084,7 +1084,8 @@ touched for a minute or two — by age, through the kernel's multi-gen LRU, so w
 still re-reading stays and what it read once goes. A size (`"512M"`, `"2G"`) or a share of the
 guest's RAM (`"5%"`) keeps that much cache as a fixed floor instead, and `"off"` leaves the
 guest alone. Compose services follow the job VM's setting unless they declare their own
-`x-virtkit.reclaim`.
+`x-virtkit.reclaim`. A Windows service follows only `"off"`: to give unused memory back, it or
+its bundle's `vm.json` has to ask, as the README describes.
 
 It rides on the balloon, so `[executor.vm] balloon = false` stops the **job VM** trimming: without
 free-page reporting the trimmed pages never reach the host, and the job would lose its cache

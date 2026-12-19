@@ -318,9 +318,14 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
     if spec.rng {
         devices.add(RngDevice::new().map_err(krun("rng"))?);
     }
-    // virtio-balloon with free-page reporting; libkrun 2.0 attaches nothing implicitly.
+    // libkrun 2.0 requires explicit balloon attachment. The device supports free-page
+    // reporting and inflation. `balloon_sizing` uses guest memory statistics.
     if spec.balloon {
-        devices.add(BalloonDevice::new().map_err(krun("balloon"))?);
+        let mut balloon = BalloonDevice::new().map_err(krun("balloon"))?;
+        if spec.balloon_sizing {
+            balloon = balloon.size_from_guest_stats().map_err(krun("balloon"))?;
+        }
+        devices.add(balloon);
     }
 
     // Host USB devices, on an xHCI controller: the last function, so that the others sit

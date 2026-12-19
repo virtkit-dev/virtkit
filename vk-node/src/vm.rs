@@ -1785,9 +1785,9 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     // using back to the host whenever it is not under memory pressure, so a job's read-once
     // trees stop counting against host RAM once the job moves on. Without
     // `[executor.vm] balloon`, trimming would evict cache without returning RAM through
-    // free-page reporting. Linux services have their own balloons. When services have no
-    // reclaim policy of their own, `plan_services`
-    // hands them `[executor.vm] reclaim` regardless.
+    // free-page reporting. Linux services have their own balloons: `plan_services` hands them
+    // `[executor.vm] reclaim` even then, unless they set a policy of their own. Windows
+    // services take only `off` from it.
     let reclaim = vm_reclaim(cfg)?;
     if cfg.executor.vm.balloon {
         crate::run::push_knob(&mut cmdline, &crate::run::reclaim_cmdline(reclaim, &mem)?);
@@ -2038,6 +2038,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         net,
         nics,
         balloon: cfg.executor.vm.balloon,
+        balloon_sizing: false,
         serial_log: ctx.console_log(),
         // an image (stock) kernel keeps serial via the VIRTKIT_KERNEL=image cmdline token;
         // the executor has no BYO-kernel flag, so nothing forces it otherwise.
@@ -2603,7 +2604,8 @@ fn plan_services(
         // A compose service's declared sizing obeys the same host ceilings as the job's own.
         clamp_service_size(&ctx.cfg, &mut unit)?;
         // A service without an x-virtkit.reclaim of its own trims like the job guest does.
-        unit.reclaim = unit.reclaim.or(Some(reclaim));
+        let windows_build = windows_build(&unit)?;
+        unit.reclaim = service_reclaim(unit.reclaim, reclaim, windows_build.is_some());
         // Likewise for its shares' DAX window.
         unit.dax = unit.dax.or(dax);
         refuse_job_usb(&unit.name, &unit.usb)?;
@@ -2615,7 +2617,7 @@ fn plan_services(
             slot: slot as u32,
             extra_ips,
         };
-        if let Some(build) = windows_build(&unit)? {
+        if let Some(build) = windows_build {
             let (bundle, refs) = build_windows_unit(ctx, &unit, &build)?;
             // Held for the job's life: its machine's overlays stand on these layers.
             guards.extend(refs);
@@ -3581,6 +3583,18 @@ fn vm_reclaim(cfg: &crate::config::Config) -> Result<vk_core::reclaim::Policy> {
         .reclaim
         .parse()
         .map_err(|e| anyhow!("[executor.vm] reclaim: {e}"))
+}
+
+/// `x-virtkit.reclaim` overrides `[executor.vm] reclaim`. Windows services inherit
+/// only `off` because vk never trims their file cache. Only the service or its
+/// bundle's `vm.json` can opt in to balloon sizing.
+fn service_reclaim(
+    own: Option<vk_core::reclaim::Policy>,
+    runner: vk_core::reclaim::Policy,
+    windows: bool,
+) -> Option<vk_core::reclaim::Policy> {
+    let inherits = !windows || runner == vk_core::reclaim::Policy::Off;
+    own.or(inherits.then_some(runner))
 }
 
 /// Append `MICROVM_KERNEL_ARGS` to the compose primary's `x-virtkit.kernel_args`.
@@ -6052,6 +6066,21 @@ mod tests {
         assert_eq!(tools_warning(&placed, said), None);
         assert!(tools_cmdline(&placed).contains(" VIRTKIT_NO_RUNNER=1"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runners_reclaim_reaches_a_windows_service_only_to_turn_it_off() {
+        use vk_core::reclaim::Policy::{Auto, Off, Percent};
+        for runner in [Auto, Percent(5), Off] {
+            assert_eq!(service_reclaim(None, runner, false), Some(runner));
+            for windows in [false, true] {
+                assert_eq!(service_reclaim(Some(Auto), runner, windows), Some(Auto));
+                assert_eq!(service_reclaim(Some(Off), runner, windows), Some(Off));
+            }
+        }
+        assert_eq!(service_reclaim(None, Auto, true), None);
+        assert_eq!(service_reclaim(None, Percent(5), true), None);
+        assert_eq!(service_reclaim(None, Off, true), Some(Off));
     }
 
     /// Unset parses to no explicit policy, so the default applies where the share is built.

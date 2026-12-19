@@ -116,9 +116,10 @@ pub struct Manifest {
     #[serde(default)]
     pub usb: Vec<String>,
     /// The machine has a virtio-balloon with free-page reporting, through which a guest with
-    /// the driver (Linux; Windows only with virtio-win's) returns the memory it frees. A run
-    /// then also trims the idle file cache of a Linux guest that answers on qemu-ga
-    /// ([`crate::guesttrim`]).
+    /// the driver (Linux; Windows only with virtio-win's) returns the memory it frees.
+    /// virtio-win's reports memory statistics instead of free pages: its guest returns memory
+    /// only if a `reclaim` other than `off` is asked for ([`sizes_balloon`]). A run also trims
+    /// the idle file cache of a Linux guest that answers on qemu-ga ([`crate::guesttrim`]).
     #[serde(default)]
     pub balloon: bool,
     /// Windows NT 5 (Server 2003) requires `bios`, VGA registers and COM ports
@@ -126,7 +127,8 @@ pub struct Manifest {
     #[serde(default)]
     pub nt5: bool,
     /// How much file cache the trimmer leaves, as `vk run --reclaim` takes it (`auto`, `off`,
-    /// a size, a share of the RAM); none is `auto`. Only read with `balloon`.
+    /// a size, a share of the RAM); none is `auto`, but does not have the balloon sized as an
+    /// explicit `auto` does ([`sizes_balloon`]). Only read with `balloon`.
     #[serde(default)]
     pub reclaim: Option<String>,
     /// The machine writes the bundle's disks themselves, with no overlay ([`persistent_disks`]):
@@ -150,6 +152,10 @@ pub struct SnapshotInfo {
     /// none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap: Option<TapNet>,
+    /// Its balloon was sized from the guest's statistics ([`sizes_balloon`]). The manifest's
+    /// `reclaim` does not tell: a snapshot records the default there as `auto`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub balloon_sizing: bool,
 }
 
 /// The run directory's record of the guest's tap ([`record_tap`]), which a snapshot keeps.
@@ -753,9 +759,12 @@ fn random_uuid_v4() -> Result<[u8; 16]> {
 
 /// `vk run` and compose services apply the manifest's TPM, balloon and NT 5
 /// settings to the spec from [`guest_spec`]. A TPM, if present, keeps its state in `work`.
-pub fn machine_spec(spec: &mut VmSpec, work: &Path, manifest: &Manifest) {
+/// [`trim_spec`] supplies `trim` for a bundle with a balloon and reclaim enabled, and records in
+/// `work` whether its balloon is sized.
+pub fn machine_spec(spec: &mut VmSpec, work: &Path, manifest: &Manifest, trim: Option<&str>) {
     spec.tpm_state = tpm_state(work, manifest);
     spec.balloon = manifest.balloon;
+    spec.balloon_sizing = trim.is_some() && work.join(BALLOON_SIZING).exists();
     spec.bios_nt5 = manifest.nt5;
 }
 
@@ -810,6 +819,7 @@ pub fn guest_spec(
         // Windows has no balloon driver unless the image installs one: only a machine that
         // asks for one has it ([`balloon`]).
         balloon: false,
+        balloon_sizing: false,
         serial_log: work.join(crate::run::CONSOLE_LOG),
         // The firmware and Windows' EMS console write COM1.
         console_serial: true,
@@ -856,6 +866,8 @@ pub fn usb_devices(manifest: &Manifest, more: &[String]) -> Result<Vec<String>> 
 
 /// Keep the policy with the VM so a snapshot can resume its running trimmer.
 pub(crate) const RECLAIM_POLICY: &str = "reclaim-policy";
+/// Present beside it when the VM's balloon is sized ([`sizes_balloon`]), for its snapshot.
+pub(crate) const BALLOON_SIZING: &str = "balloon-sizing";
 
 fn trim_policy(
     manifest: &Manifest,
@@ -877,6 +889,23 @@ fn trim_policy(
     Ok(Some(policy))
 }
 
+/// Size the balloon from memory statistics for drivers like virtio-win's that report
+/// no free pages. Require explicit opt-in because large allocations can fail while
+/// the balloon is inflated if the pagefile cannot grow. A snapshot retains its opt-in
+/// and can also opt in on restore by explicitly requesting its saved non-off policy.
+fn sizes_balloon(
+    manifest: &Manifest,
+    asked: Option<vk_core::reclaim::Policy>,
+    effective: vk_core::reclaim::Policy,
+) -> bool {
+    let explicit = asked.is_some()
+        || match &manifest.snapshot {
+            Some(snapshot) => snapshot.balloon_sizing,
+            None => manifest.reclaim.is_some(),
+        };
+    explicit && effective != vk_core::reclaim::Policy::Off
+}
+
 pub(crate) fn trim_spec(
     work: &Path,
     manifest: &Manifest,
@@ -891,6 +920,11 @@ pub(crate) fn trim_spec(
         policy.to_string().as_bytes(),
         0o600,
     )?;
+    if sizes_balloon(manifest, asked, policy) {
+        vk_fs::write_atomic(&work.join(BALLOON_SIZING), b"", 0o600)?;
+    } else {
+        remove_files(work, [BALLOON_SIZING])?;
+    }
     Ok(crate::guesttrim::spec(policy, mem))
 }
 
@@ -1270,7 +1304,7 @@ pub async fn run(
     spec.nics = nics;
     spec.net = tap_net(args.tap.as_ref());
     spec.numa = args.numa.clone();
-    machine_spec(&mut spec, work, &bundle.manifest);
+    machine_spec(&mut spec, work, &bundle.manifest, trim.as_deref());
     spec.usb = usb;
     spec.pass_fds = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
     let vmm = crate::vmm::selected();
@@ -1623,6 +1657,7 @@ mod tests {
             Some(SnapshotInfo {
                 addr: Some(Ipv4Addr::new(192, 168, 127, 2)),
                 tap: None,
+                balloon_sizing: false,
             })
         );
         let m = manifest(r#"{"firmware": "uefi", "disks": ["d"], "snapshot": {"addr": null}}"#)
@@ -1631,7 +1666,8 @@ mod tests {
             m.snapshot,
             Some(SnapshotInfo {
                 addr: None,
-                tap: None
+                tap: None,
+                balloon_sizing: false,
             })
         );
         assert!(
@@ -1716,6 +1752,7 @@ mod tests {
         let none = SnapshotInfo {
             addr: None,
             tap: None,
+            balloon_sizing: false,
         };
         assert_eq!(serde_json::to_string(&none).unwrap(), r#"{"addr":null}"#);
         let m = manifest(r#"{"firmware": "uefi", "disks": ["d"], "snapshot": {"addr": null}}"#)
@@ -2000,8 +2037,45 @@ mod tests {
         let m = manifest(r#"{"firmware": "bios", "disks": ["d"], "nt5": true, "balloon": true}"#)
             .unwrap();
         let mut spec = guest_spec(None, tmp.path(), "vm", Vec::new(), 2, "4G", None).unwrap();
-        machine_spec(&mut spec, tmp.path(), &m);
+        machine_spec(&mut spec, tmp.path(), &m, None);
         assert!(spec.bios_nt5 && spec.balloon && spec.tpm_state.is_none());
+    }
+
+    /// The default trims a Linux guest, and leaves the balloon of one that reports no free
+    /// pages alone.
+    #[test]
+    fn a_balloon_is_sized_only_by_an_explicit_reclaim() {
+        use vk_core::reclaim::Policy;
+        let tmp = Scratch::new("sizing");
+        let sized = |more: &str, asked: Option<Policy>| {
+            let m = manifest(&format!(
+                r#"{{"firmware": "uefi", "disks": ["d"], "balloon": true{more}}}"#
+            ))
+            .unwrap();
+            let trim = trim_spec(tmp.path(), &m, asked, "4G").unwrap();
+            let mut spec = guest_spec(None, tmp.path(), "vm", Vec::new(), 2, "4G", None).unwrap();
+            machine_spec(&mut spec, tmp.path(), &m, trim.as_deref());
+            assert!(spec.balloon);
+            assert_eq!(
+                tmp.path().join(BALLOON_SIZING).exists(),
+                spec.balloon_sizing
+            );
+            spec.balloon_sizing
+        };
+        assert!(!sized("", None));
+        assert!(sized("", Some(Policy::Auto)));
+        assert!(!sized("", Some(Policy::Off)));
+        assert!(sized(r#", "reclaim": "auto""#, None));
+        assert!(sized(r#", "reclaim": "1G""#, None));
+        assert!(!sized(r#", "reclaim": "1G""#, Some(Policy::Off)));
+        assert!(!sized(r#", "reclaim": "off""#, None));
+        assert!(sized(r#", "reclaim": "off""#, Some(Policy::Floor(512))));
+        // A snapshot's `reclaim` may be the default's: only its own record tells.
+        let old = r#", "reclaim": "auto", "snapshot": {"addr": null}"#;
+        assert!(!sized(old, None));
+        assert!(sized(old, Some(Policy::Auto)));
+        let on = r#", "reclaim": "auto", "snapshot": {"addr": null, "balloon_sizing": true}"#;
+        assert!(sized(on, None));
     }
 
     #[test]

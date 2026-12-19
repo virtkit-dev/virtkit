@@ -6,6 +6,14 @@ All notable changes to virtkit will be documented in this file.
 
 ### Added
 
+- **Windows guests can return unused memory to the host.** With `"balloon": true` and
+  virtio-win's balloon driver, opt in with `"reclaim": "auto"` in `vm.json`,
+  `vk run --reclaim auto` or `x-virtkit.reclaim`. The guest keeps a reserve based on its RAM
+  and gets memory back when it runs low. It needs a pagefile that can grow, or large
+  allocations fail while the balloon is inflated, and gets memory back slowly if the host is
+  itself a VM. A `reclaim` other than `off` that you already set in one of these places opts in
+  too. By default such guests keep their RAM, as before, and `[executor.vm] reclaim` does not
+  opt CI services in.
 - **`vk build` can now warm the cache for a single target.** Omit `--out`, `--disk`
   and `--tag` to cache steps for a later `vk build` or `vk run -f`, as with multiple
   targets. With the cache set to `none`, all builds require an output, including

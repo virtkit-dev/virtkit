@@ -866,10 +866,16 @@ pub struct VmSpec {
     /// Switch-mode NICs as virtio-net devices (see [`switch_attach`]).
     #[serde(default)]
     pub nics: Vec<Nic>,
-    /// virtio-balloon with free-page reporting: the guest hands pages it frees back to
-    /// the host mid-run, so concurrent VMs can overcommit safely. Attached only when
-    /// set. Costs one virtio-pci slot.
+    /// Attach a virtio-balloon in one virtio-pci slot. Free-page reporting and inflation
+    /// (see [`VmSpec::balloon_sizing`]) return unused RAM to the host while the guest runs,
+    /// allowing concurrent VMs to overcommit memory.
     pub balloon: bool,
+    /// On Linux hosts, size `balloon` from guest memory statistics to reclaim unused RAM
+    /// while leaving a reserve. This applies to drivers like virtio-win's that report
+    /// statistics without free-page reporting. Drivers with free-page reporting bypass
+    /// sizing. vk's own Linux guests use reporting and leave this flag unset.
+    #[serde(default)]
+    pub balloon_sizing: bool,
     /// Serial console log file (`--serial file=…`).
     pub serial_log: PathBuf,
     /// Keep `console=ttyS0` instead of rewriting it to `console=hvc0` (libkrun): needed

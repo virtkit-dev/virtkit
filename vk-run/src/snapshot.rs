@@ -136,7 +136,11 @@ fn save(
             "tpm": tpm,
             "balloon": balloon,
             "reclaim": reclaim,
-            "snapshot": crate::uefi::SnapshotInfo { addr: machine.addr, tap },
+            "snapshot": crate::uefi::SnapshotInfo {
+                addr: machine.addr,
+                tap,
+                balloon_sizing: balloon && work.join(crate::uefi::BALLOON_SIZING).exists(),
+            },
         });
         std::fs::write(&manifest_tmp, serde_json::to_string_pretty(&manifest)?)
             .with_context(|| format!("writing {}", manifest_tmp.display()))?;
@@ -410,6 +414,7 @@ mod tests {
             std::fs::write(work.join(crate::uefi::UEFI_VARS), "vars").unwrap();
             std::fs::write(work.join(crate::uefi::TPM_STATE), "tpm").unwrap();
             std::fs::write(work.join(crate::uefi::RECLAIM_POLICY), "25%").unwrap();
+            std::fs::write(work.join(crate::uefi::BALLOON_SIZING), "").unwrap();
             let control = work.join(crate::vmm::CONTROL_SOCKET);
             let asked = Arc::new(Mutex::new(Vec::new()));
             let fake = Fake {
@@ -490,6 +495,7 @@ mod tests {
             Some(crate::uefi::SnapshotInfo {
                 addr: Some(Ipv4Addr::new(192, 168, 127, 2)),
                 tap: None,
+                balloon_sizing: true,
             })
         );
         {
@@ -497,6 +503,18 @@ mod tests {
             let mode = std::fs::metadata(&out).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    /// `reclaim` alone does not tell: the default is recorded there too.
+    #[test]
+    fn a_snapshot_of_a_vm_whose_balloon_was_not_sized_says_so() {
+        let run = Run::new("unsized", false);
+        std::fs::remove_file(run.dir.join("run").join(crate::uefi::BALLOON_SIZING)).unwrap();
+        let out = run.dir.join("snap");
+        run.snapshot(&out).unwrap();
+        let manifest = crate::uefi::Bundle::open(&out).unwrap().manifest;
+        assert!(manifest.reclaim.is_some());
+        assert!(!manifest.snapshot.unwrap().balloon_sizing);
     }
 
     #[test]

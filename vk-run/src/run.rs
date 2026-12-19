@@ -488,7 +488,8 @@ pub struct RunArgs {
     pub service_mem: Vec<(String, String)>,
     pub service_nics: Vec<(String, u32)>,
     /// How the guests trim idle file cache (`--reclaim`): the primary's policy, and the
-    /// default for every service without an `x-virtkit.reclaim` of its own. `None` = `auto`.
+    /// default for every service without an `x-virtkit.reclaim` of its own. `None` trims as
+    /// `auto` does, but sizes no bundle's balloon.
     pub reclaim: Option<vk_core::reclaim::Policy>,
     /// The DAX window virtio-fs shares get (`--dax`): the primary's policy, and the default
     /// for every service without an `x-virtkit.dax` of its own. `None` = the default window.
@@ -3679,6 +3680,7 @@ async fn build_and_boot(
         },
         nics,
         balloon: true,
+        balloon_sizing: false,
         serial_log: console.clone(),
         console_serial: args.console_serial,
         pmu: args.pmu,
@@ -7040,6 +7042,7 @@ pub async fn boot_session(
         // report those pages back rather than hold the guest's peak until poweroff.
         // The PCI slot this spends is already counted into MAX_SOURCE_DISKS.
         balloon: true,
+        balloon_sizing: false,
         serial_log: console.clone(),
         // build stages boot the pinned kernel (hvc0), never a BYO serial-only kernel.
         console_serial: false,
@@ -10218,6 +10221,7 @@ mod tests {
             net: crate::vmm::Net::None,
             nics: Vec::new(),
             balloon: false,
+            balloon_sizing: false,
             serial_log: dir.join(CONSOLE_LOG),
             console_serial: false,
             pmu: false,

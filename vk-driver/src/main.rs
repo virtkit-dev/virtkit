@@ -2483,6 +2483,10 @@ enum Cmd {
         /// much cache as a fixed floor instead; `off` keeps all of it. Only ever while the
         /// guest is not under memory pressure. Applies to the primary and, unless a service
         /// declares its own `x-virtkit.reclaim`, to every service.
+        ///
+        /// Given explicitly, any policy but `off` also has a Windows bundle with a balloon and
+        /// virtio-win's driver return unused RAM; by default it keeps it. The guest needs a
+        /// pagefile that can grow, and gets memory back slowly if this host is itself a VM.
         #[arg(long, value_name = "POLICY")]
         reclaim: Option<vk_core::reclaim::Policy>,
         /// DAX window for virtio-fs shares: a size, off, <size>:always or <size>:inode=<min>

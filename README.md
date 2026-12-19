@@ -518,9 +518,32 @@ virtio-win's). A Linux guest then returns the pages it frees, and if it runs qem
 `guest-exec` and the `guest-file-*` commands allowed, `vk` also trims its file cache: it
 uses the guest's shell and `stat` to find a tmpfs under `/run`, `/tmp` or `/dev/shm`.
 It installs vk-agent in a private directory there and starts the trimmer after each boot.
-Set `"reclaim"` in `vm.json` to one of the values above (`"off"` leaves the balloon alone).
-`vk run --reclaim` and `x-virtkit.reclaim` override that setting on a fresh boot.
-A snapshot resumes the saved policy and reuses the guest's copy of vk-agent until reboot.
+Set `"reclaim"` in `vm.json` to one of the values above; `vk run --reclaim` and
+`x-virtkit.reclaim` override it on a fresh boot. A CI job's Windows service also follows
+`[executor.vm] reclaim = "off"`, but no other value there.
+
+Windows guests keep their RAM by default because virtio-win's balloon driver reports
+memory statistics instead of free pages. Any explicit `reclaim` other than `off` in
+`vm.json`, `--reclaim` or `x-virtkit.reclaim` enables balloon sizing. `vk` samples the
+statistics once a second. Specifying a size or share does not change the calculation.
+
+The guest reserves one eighth of its RAM (512 MiB to 2 GiB, capped at half its RAM).
+After three consecutive reports above twice the reserve, the balloon grows in steps
+to leave about 1½ times the reserve available. It can take up to three quarters of RAM.
+`vk` requests full deflation when available memory falls below the reserve or reports
+stop for about ten seconds (three if the last report was near the reserve). It waits
+at least two minutes before growing the balloon again.
+
+Before enabling balloon sizing, check that the guest can tolerate both limits.
+
+- Ballooned memory counts against Windows' commit limit. Unless the pagefile can grow,
+  Windows can refuse large allocations without `vk` seeing the failure.
+- Memory returns page by page. If the host is itself a VM, this can take minutes for
+  a few gigabytes at speeds as low as 20 MB/s.
+
+A snapshot keeps its reclaim policy, whether the balloon is sized, and the balloon's size; its
+guest reuses its copy of vk-agent until it reboots. `--reclaim auto` also starts sizing on a
+snapshot that was taken without it, if `auto` is the policy it saved.
 A guest without qemu-ga or a usable tmpfs keeps its cache. vk reports this once.
 
 Directory virtio-fs shares — `--workdir`, `-v` directory binds and compose volumes — use

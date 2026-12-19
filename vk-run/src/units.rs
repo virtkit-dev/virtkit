@@ -68,7 +68,8 @@ pub struct Provisioned {
     pub cpus: Option<u32>,
     pub mem: Option<String>,
     /// How the guest trims idle file cache (its compose `x-virtkit.reclaim`, else the
-    /// consumer's default filled in before provisioning); `None` = `auto`.
+    /// consumer's default filled in before provisioning); `None` trims as `auto` does, but
+    /// does not size a bundle's balloon.
     pub reclaim: Option<vk_core::reclaim::Policy>,
     /// The DAX window this service's virtio-fs shares get (its compose `x-virtkit.dax`,
     /// else the consumer's default filled in before provisioning); `None` = the default
@@ -932,6 +933,7 @@ pub fn boot_unit(
             // that idles between jobs stops holding its peak RAM against the ones
             // sharing the box.
             balloon: true,
+            balloon_sizing: false,
             serial_log: console.clone(),
             // an image (stock) kernel keeps serial via the VIRTKIT_KERNEL=image token.
             console_serial: false,
