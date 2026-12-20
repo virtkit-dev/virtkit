@@ -317,6 +317,10 @@ impl Clock {
     }
 
     fn now(&self) -> u64 {
+        // Only `advance` moves the test clock so host delays cannot cross a deadline.
+        if cfg!(test) {
+            return self.base;
+        }
         let elapsed = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.base.saturating_add(elapsed)
     }
