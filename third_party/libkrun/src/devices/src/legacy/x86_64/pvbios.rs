@@ -851,10 +851,30 @@ fn clock(f: &mut Frame) {
             f.flag(CF, false);
         }
         0x01 | 0x03 | 0x05 => f.status(0),
-        // No PCI BIOS: the OS finds PCI through ACPI.
-        0xb1 => f.status(0x81),
+        0xb1 => pci_bios(f),
         _ => f.flag(CF, true),
     }
+}
+
+/// The PCI BIOS installation check returns "PCI " in EDX.
+const PCI_SIGNATURE: u32 = u32::from_le_bytes(*b"PCI ");
+
+/// NTDETECT needs the PCI BIOS installation check (int 1Ah B101h) to detect PCI.
+/// Without it, Windows Server 2003's HAL returns no PCI configuration through
+/// HalGetBusData, so scsiport finds no adapters. The OS uses ACPI and the
+/// configuration ports for the rest.
+fn pci_bios(f: &mut Frame) {
+    const FUNC_NOT_SUPPORTED: u8 = 0x81;
+    if f.al() != 0x01 {
+        f.status(FUNC_NOT_SUPPORTED);
+        return;
+    }
+    // Mechanism #1, version 2.10, last bus 0.
+    f.set_al(0x01);
+    f.set_bx(0x0210);
+    f.set_cx(f.cx() & 0xff00);
+    f.edx = PCI_SIGNATURE;
+    f.status(0);
 }
 
 /// The most blocks one EDD call moves, as EDD 1.1 and SeaBIOS allow: it bounds what a call
@@ -2158,6 +2178,43 @@ mod tests {
             [2, 10, 0, 14, 14, 0, 0, 0, 0x0d, 0],
             "PCI GSI 14 level"
         );
+    }
+
+    #[test]
+    fn the_pci_bios_answers_its_installation_check_alone() {
+        let mut bios = PvBios::new(None);
+        bios.install(
+            mem(),
+            vec![disk_with_code(2)],
+            None,
+            0xc000_0000,
+            0x1_4000_0000,
+        )
+        .unwrap();
+        let check = call(
+            &mut bios,
+            Frame {
+                tag: TAG | 0x1a,
+                eax: 0xb101,
+                ecx: 0xffff,
+                ..Default::default()
+            },
+        );
+        assert_eq!(check.flags & CF, 0);
+        assert_eq!(check.ax(), 0x0001);
+        assert_eq!(check.bx(), 0x0210);
+        assert_eq!(check.cx(), 0xff00);
+        assert_eq!(check.edx, PCI_SIGNATURE);
+        let find = call(
+            &mut bios,
+            Frame {
+                tag: TAG | 0x1a,
+                eax: 0xb102,
+                ..Default::default()
+            },
+        );
+        assert_eq!(find.flags & CF, CF);
+        assert_eq!(find.ah(), 0x81);
     }
 
     #[test]

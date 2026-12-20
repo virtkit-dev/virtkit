@@ -1227,8 +1227,11 @@ For interrupts 10h–1Ah the stub pushes a tagged vector number and the register
 the frame's linear address to port 0xB00. The VMM ignores untagged frames, such as those from
 an OS's x86 emulator. It handles tagged calls and writes back the registers and flags.
 int 15h answers e820, E801h and 88h from the memory layout. int 10h sends teletype output to
-COM1. int 1Ah returns the host's UTC time. VBE calls fail, the PCI BIOS is absent and the
-keyboard reports no keys.
+COM1. int 1Ah returns the host's UTC time. VBE calls fail and the keyboard reports no keys.
+The PCI BIOS installation check (int 1Ah B101h) reports configuration mechanism #1
+and bus 0 as the last bus. All other B1h functions return 81h.
+Without the check, NTDETECT reports no PCI. Windows Server 2003's HAL then returns
+no PCI configuration through HalGetBusData, so scsiport finds no adapters.
 
 ACPI is required. The OS finds the tables through the RSDP at 0xE0000 and discovers PCI
 devices through ACPI. The BIOS removes the FACS from the XSDT (only edk2 needs it there)
