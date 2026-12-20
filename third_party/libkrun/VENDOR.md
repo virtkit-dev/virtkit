@@ -575,7 +575,8 @@ region only.
 
 The fixed span is for virtio-pci only: on virtio-mmio, regions keep upstream's page-aligned
 placement above the guest's RAM, unbounded, and the GPU region (MMIO-only) with them. The DSDT
-declares the span only for a guest whose RAM stays below it. Covered by the `shm::tests` and
+declares the span only if guest RAM stays below it and the guest boots without the
+paravirtual BIOS. Covered by `shm::tests` and
 `the_shm_window_is_declared_only_when_the_guest_has_one`.
 
 `src/libkrun/src/vmm/device_manager/kvm/pci.rs` + `src/devices/src/virtio/pci.rs` — devices
@@ -1344,3 +1345,8 @@ write index. A word access spans two consecutive byte ports.
 Covered by `vga_sys_finds_a_vga`, the other `vga` tests,
 `the_vga_registers_are_attached_only_when_wanted`, `only_a_bios_payload_takes_the_vga` and
 `a_vm_with_the_vga_takes_no_snapshot`.
+
+`src/arch/src/x86_64/acpi.rs` + `src/libkrun/src/vmm/mod.rs` — Like QEMU, the host bridge uses
+a DWord descriptor for every guest's BAR window below 4 GiB. BIOS guests get no 64-bit
+shared-memory window. Windows Server 2003's acpi.sys rejects QWord descriptors with
+ACPI_BIOS_ERROR (0xA5, 0x14). Covered by `the_bar_window_below_4_gib_is_a_dword_one`.

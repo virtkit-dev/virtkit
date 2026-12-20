@@ -202,7 +202,6 @@ pub struct Vmm {
     pub(crate) bios_disks: Option<Vec<Box<dyn devices::legacy::BiosDisk>>>,
     /// The paravirtual BIOS's off switch, which its disks' devices set on activation.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    #[cfg_attr(not(feature = "blk"), allow(dead_code))]
     pub(crate) bios_handover: Option<Arc<AtomicBool>>,
     /// Whether the guest has the VGA's registers, which a snapshot does not keep.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -708,11 +707,15 @@ impl Vmm {
                 self.kernel_cmdline.len() + 1
             };
 
+            // A BIOS guest's bridge has no 64-bit shared-memory window, whose QWord descriptor
+            // Windows Server 2003 stops on (ACPI_BIOS_ERROR 0xA5, 0x14); vk gives BIOS guests
+            // no virtio-fs DAX windows to map there (local patch).
             #[cfg(target_os = "linux")]
             let pci_host_info = self.pci_device_manager.as_ref().map(|pci| {
-                pci.acpi_info(arch::x86_64::layout::shm_span_usable(
-                    self.arch_memory_info.ram_last_addr,
-                ))
+                pci.acpi_info(
+                    arch::x86_64::layout::shm_span_usable(self.arch_memory_info.ram_last_addr)
+                        && self.bios_handover.is_none(),
+                )
             });
             #[cfg(not(target_os = "linux"))]
             let pci_host_info = None;

@@ -97,8 +97,9 @@ pub struct PciHostInfo {
     pub bar_size: u64,
     pub functions: Vec<PciFunctionInfo>,
     /// Whether to declare the shared-memory span (`SHM_MEM_START`) as a 64-bit host-bridge
-    /// window: false for a guest whose RAM reaches into it, which then has no regions there
-    /// (local patch, see VENDOR.md).
+    /// window: false for a guest whose RAM reaches into it, which then has no regions there,
+    /// and for a BIOS guest, as Windows Server 2003 stops on its QWord descriptor (local patch,
+    /// see VENDOR.md).
     pub shm_window: bool,
     /// Whether a legacy-mode IDE controller sits behind the bridge: its two channels' fixed
     /// ports are then I/O windows, else Windows gives the channels no resources
@@ -132,13 +133,25 @@ fn pci_root_bridge(pci_host: &PciHostInfo, aml_body: &mut Vec<u8>) {
     let bbn = Name::new(Path::new("_BBN"), &0u32);
     let uid = Name::new(Path::new("_UID"), &0u32);
     let buses = AddressSpace::new_bus_number(0u16, 0u16);
-    let memory = AddressSpace::new_memory(
+    // DWord below 4 GiB, as QEMU: Windows Server 2003 stops on a QWord descriptor
+    // (ACPI_BIOS_ERROR 0xA5, 0x14) (local patch).
+    let bar_end = pci_host.bar_start + pci_host.bar_size - 1;
+    let dword = (u32::try_from(pci_host.bar_start).ok())
+        .zip(u32::try_from(bar_end).ok())
+        .map(|(min, max)| {
+            AddressSpace::new_memory(AddressSpaceCacheable::NotCacheable, true, min, max, None)
+        });
+    let qword = AddressSpace::new_memory(
         AddressSpaceCacheable::NotCacheable,
         true,
         pci_host.bar_start,
-        pci_host.bar_start + pci_host.bar_size - 1,
+        bar_end,
         None,
     );
+    let memory: &dyn Aml = match &dword {
+        Some(dword) => dword,
+        None => &qword,
+    };
     // The shared-memory span, where virtio-fs DAX windows live as 64-bit prefetchable BARs
     // (RAM-backed, so cacheable): Linux keeps a BAR only where a bridge window covers it.
     // Local patch, see VENDOR.md.
@@ -169,7 +182,7 @@ fn pci_root_bridge(pci_host: &PciHostInfo, aml_body: &mut Vec<u8>) {
         // The bus master's registers (devices::ide::IDE_BUS_MASTER).
         AddressSpace::new_io(0xc000u16, 0xc00fu16, None),
     ];
-    let mut resources: Vec<&dyn Aml> = vec![&buses, &low, &memory];
+    let mut resources: Vec<&dyn Aml> = vec![&buses, &low, memory];
     if pci_host.shm_window {
         resources.push(&shm);
     }
@@ -957,6 +970,28 @@ mod tests {
             assert!(declares(&dsdt(true), min, max));
             assert!(!declares(&dsdt(false), min, max));
         }
+    }
+
+    #[test]
+    fn the_bar_window_below_4_gib_is_a_dword_one() {
+        let pci_host = PciHostInfo {
+            ecam_base: 0xe000_0000,
+            bar_start: 0xe010_0000,
+            bar_size: 0x1eb0_0000,
+            functions: Vec::new(),
+            shm_window: false,
+            legacy_ide: false,
+        };
+        let bytes = build_dsdt(&[], Some(&pci_host), DsdtOptions::default());
+        // A DWord memory descriptor (0x87) from bar_start, and no QWord one (0x8a, 43 bytes).
+        let min = 0xe010_0000u32.to_le_bytes();
+        let max = 0xfebf_ffffu32.to_le_bytes();
+        assert!(
+            bytes
+                .windows(26)
+                .any(|w| w[0] == 0x87 && w[3] == 0 && w[10..14] == min && w[14..18] == max)
+        );
+        assert!(!bytes.windows(3).any(|w| w == [0x8a, 0x2b, 0x00]));
     }
 
     #[test]
