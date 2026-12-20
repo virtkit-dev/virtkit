@@ -598,6 +598,10 @@ pub struct RunArgs {
     /// directory is reused across runs and kept (an empty one under vk's managed
     /// run dir may be removed when its provisional name is reclaimed)
     pub state_dir: Option<PathBuf>,
+    /// keep compose `persist` backings and project volumes beside the compose file even with a
+    /// `state_dir`: set for a compose up whose state dir and name vk chose, so that running
+    /// the project again finds its data
+    pub project_data: bool,
     /// the state directory lock and the name and recipe to publish at readiness
     pub remembered: Option<std::sync::Arc<crate::names::Remembered>>,
     /// `vk dev start` holds this `state_dir` lock across identity removal and restoration on a miss
@@ -733,6 +737,7 @@ impl Default for RunArgs {
             ssh_client: false,
             ssh_alias: "vk-run".to_string(),
             state_dir: None,
+            project_data: false,
             remembered: None,
             state_lock: None,
             workspace: None,
@@ -824,7 +829,7 @@ pub async fn run(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
     // services only, held until ctrl-c.
     let services_only =
         args.image.is_empty() && args.dockerfiles.is_empty() && args.primary.is_none();
-    work.say_starting(!services_only);
+    work.say_starting();
     // The byte channel is a sum over everything appended to it, and a work dir can outlive the
     // run that made it: `--state-dir` is created-or-reused and never removed, and a run killed
     // by a signal leaves its `launch-<pid>` behind for a recycled pid to find. Cleared here so
@@ -1339,9 +1344,9 @@ impl WorkDir {
         })
     }
 
-    /// Record startup for pinned runs that register a primary. Services-only runs never register.
-    fn say_starting(&self, registers: bool) {
-        if self.pinned && registers {
+    /// Record startup for pinned runs, which register once up.
+    fn say_starting(&self) {
+        if self.pinned {
             crate::vmstate::starting(&self.path);
         }
     }
@@ -2254,6 +2259,21 @@ fn registry_label(
     "vm".to_string()
 }
 
+/// Prefix the compose file with its directory (`shop/compose.yaml`) to distinguish projects.
+fn compose_label(compose: &Path) -> String {
+    let file = compose
+        .file_name()
+        .map_or_else(|| "compose".into(), |n| n.to_string_lossy().into_owned());
+    let parent = match compose.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    match crate::vms::canonical(parent).file_name() {
+        Some(dir) => format!("{}/{file}", dir.to_string_lossy()),
+        None => file,
+    }
+}
+
 /// Use the file name in a Dockerfile label. For a generic `Dockerfile` or `Containerfile`, prefix
 /// its directory to distinguish `.devcontainer/Dockerfile` from the repository's without using
 /// a full path.
@@ -3075,46 +3095,12 @@ async fn build_and_boot(
     }
 
     // Snapshot the sibling services for the VM registry (see vms.rs) before the manager takes
-    // ownership of `planned`: while running, each serves its agent at `<svc-dir>/vsock.sock` so
-    // `vk exec --service` can reach it, and a `build:` service carries its recipe so `vk list
-    // --stale` folds its image into the freshness check. Same context/build-arg derivation as
-    // `compose_build_units`. The recipe's image is the address provisioning predicted, which is
+    // ownership of `planned`. The recipe's image is the address provisioning predicted, which is
     // all that is known at this point; every `build:` sibling materializes at its first start
     // and adopts whatever entry its build settles on, so the address is taken from the manager
     // below for the starts that have already run, and corrected by `vms::note_service_image`
     // for the ones that come later over the control plane.
-    let mut service_entries: Vec<crate::vms::ServiceEntry> = planned
-        .units
-        .iter()
-        .map(|(prov, dir, unit)| {
-            let stale_recipe = match &unit.source {
-                crate::compose::Source::Build {
-                    dockerfiles,
-                    context,
-                    build_contexts,
-                    target,
-                    args: unit_args,
-                } => {
-                    let mut build_args = args.build_args.clone();
-                    build_args.extend(unit_args.iter().cloned());
-                    Some(crate::vms::StaleRecipe {
-                        dockerfiles: dockerfiles.clone(),
-                        contexts: vec![context.clone(); dockerfiles.len()],
-                        build_contexts: build_contexts.clone(),
-                        build_args,
-                        target: target.clone(),
-                        root_ext4: prov.ext4.clone(),
-                    })
-                }
-                crate::compose::Source::Image(_) | crate::compose::Source::Bundle { .. } => None,
-            };
-            crate::vms::ServiceEntry {
-                name: prov.name.clone(),
-                exec_addr: format!("vsock-auto://{}/vsock.sock:{VSOCK_PORT}", dir.display()),
-                stale_recipe,
-            }
-        })
-        .collect();
+    let mut service_entries = service_entries(args, &planned);
 
     // --host-exec: the guest agent presents /run/vk/host.sock, relayed over vsock
     // to a host-side `vk-agent serve` (spawned after boot, below).
@@ -4837,15 +4823,15 @@ fn push_primary_hosts(
     hosts.extend(primary);
 }
 
-/// Builtins for loading a run's compose file. The persist anchor is set only when the run pins
-/// a durable state dir (`--state-dir`, which `vk dev` always passes): the auto-managed backings
-/// that must outlive the run then live under it, out of the workspace. Without one, `work` is an
-/// ephemeral per-pid scratch, so the anchor stays unset and the backings fall back beside the
-/// compose file under `.virtkit/`.
+/// Anchor persistent backings in the run's own state directory, normally outside
+/// the workspace. `vk dev` supplies `--state-dir`, and named runs get one too.
+/// A later run cannot find per-pid scratch or the state directory `vk` chose for
+/// a detached compose up ([`RunArgs::project_data`]). Leave the anchor unset in
+/// those cases to reuse `.virtkit/` beside the compose file.
 fn compose_builtins(args: &RunArgs, work: &Path) -> Result<crate::compose::Builtins> {
     let mut builtins = crate::compose::Builtins::resolve(args.workspace.as_deref(), Some(work))?;
     // A pinned `work` is `--state-dir` made absolute: the durable anchor.
-    if args.state_dir.is_some() {
+    if args.state_dir.is_some() && !args.project_data {
         builtins.persist_anchor = Some(work.to_path_buf());
     }
     Ok(builtins)
@@ -4951,6 +4937,7 @@ async fn compose_up(
     .await?;
 
     let (gw, prefix, _) = crate::net::switch_addrs(RUN_SUBNET)?;
+    let services = service_entries(args, &planned);
     let mgr = std::sync::Arc::new(crate::manager::Manager::new(
         kernel.to_path_buf(),
         NET_VSOCK_PORT,
@@ -4959,14 +4946,28 @@ async fn compose_up(
         manager_build_opts(args, kernel, agent),
         crate::manager::ManagerDirs {
             cache: state_dir.to_path_buf(),
-            // A services-only run files no registry entry, so there is none to correct.
-            run: None,
+            // A pinned run files an entry, as one with a primary does.
+            run: args.state_dir.as_ref().map(|_| registry_key(work)),
             dev_state: None,
         },
         cfg.image_cache_idle(),
         Duration::from_secs(args.boot_timeout_secs),
         planned.units,
     ));
+    // With no primary guest, `vk start|stop|restart NAME/SERVICE` needs only the host
+    // control socket. Drop the server before each `stop_all` to stop accepting requests
+    // during teardown.
+    let control = match crate::manager::host_control_server(&vsock, mgr.clone()) {
+        Ok(serve) => crate::task::AbortOnDrop(tokio::spawn(async move {
+            if let Err(e) = serve.await {
+                eprintln!("virtkit: control server exited: {e:#}");
+            }
+        })),
+        Err(e) => {
+            stop_switch(switch);
+            return Err(e);
+        }
+    };
     // Unlike `build_and_boot`, which leaves a foreground Ctrl-C to SIGINT's default (its guest
     // command and helpers take it too), this run hears it always: Ctrl-C is how a
     // services-only run is ended, so it goes through `stop_all` (see `isolate_helpers` above).
@@ -4990,6 +4991,7 @@ async fn compose_up(
     )
     .await
     {
+        drop(control);
         mgr.stop_all();
         stop_switch(switch);
         return Err(e);
@@ -4999,17 +5001,48 @@ async fn compose_up(
         planned.start.len(),
         mgr.declared(),
     );
+    // Register the pinned project for listing and lifecycle commands. Only its services
+    // have guests.
+    let _registration = args.state_dir.as_ref().map(|_| {
+        let mut services = services;
+        mgr.refresh_service_images(&mut services);
+        crate::vms::register(crate::vms::VmEntry {
+            state_dir: registry_key(work),
+            project_dir: project_dir(args),
+            pid: std::process::id(),
+            pid_start_ticks: crate::vms::own_start_ticks(),
+            label: compose_label(compose),
+            exec_addr: String::new(),
+            ssh_addr: None,
+            atop_log: None,
+            created_secs: crate::vms::unix_now(),
+            vmm: None,
+            vmm_pid: None,
+            cpus: None,
+            mem: None,
+            nested: None,
+            guest_ip: None,
+            stale_recipe: None,
+            services,
+            guest_agent: None,
+            control: None,
+            created_by: Some(crate::version::own_version()),
+        })
+    });
+    publish_remembered(args);
     // Every service booted; for a `--detach` run, daemonize now so the terminal is freed
     // while the services keep running (a no-op unless this is the forked child).
     if args.detach
         && let Err(e) = crate::detach::signal_ready(args.detach_log.as_deref())
     {
+        drop(control);
         mgr.stop_all();
         stop_switch(switch);
         return Err(e);
     }
     stop.await;
     crate::quiet::note!("virtkit: stopping ...");
+    drop(control);
     mgr.stop_all();
     stop_switch(switch);
     if let Some(summary) = crate::egress_report::contacts_summary(
@@ -5034,6 +5067,44 @@ async fn compose_up(
         );
     }
     Ok(())
+}
+
+/// Record `<svc-dir>/vsock.sock` for each service. Only guests with vk-agent use it for exec.
+/// `vk list --stale` checks `build:` images against recipes with the same contexts and build
+/// arguments as `compose_build_units`.
+fn service_entries(args: &RunArgs, planned: &PlannedServices) -> Vec<crate::vms::ServiceEntry> {
+    planned
+        .units
+        .iter()
+        .map(|(prov, dir, unit)| {
+            let stale_recipe = match &unit.source {
+                crate::compose::Source::Build {
+                    dockerfiles,
+                    context,
+                    build_contexts,
+                    target,
+                    args: unit_args,
+                } => {
+                    let mut build_args = args.build_args.clone();
+                    build_args.extend(unit_args.iter().cloned());
+                    Some(crate::vms::StaleRecipe {
+                        dockerfiles: dockerfiles.clone(),
+                        contexts: vec![context.clone(); dockerfiles.len()],
+                        build_contexts: build_contexts.clone(),
+                        build_args,
+                        target: target.clone(),
+                        root_ext4: prov.ext4.clone(),
+                    })
+                }
+                crate::compose::Source::Image(_) | crate::compose::Source::Bundle { .. } => None,
+            };
+            crate::vms::ServiceEntry {
+                name: prov.name.clone(),
+                exec_addr: format!("vsock-auto://{}/vsock.sock:{VSOCK_PORT}", dir.display()),
+                stale_recipe,
+            }
+        })
+        .collect()
 }
 
 /// The builder wiring the service manager needs to build a profiled-down `build:` service
@@ -10536,16 +10607,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A pinned primary records startup. Dropping its work directory clears the record even
-    /// if the primary never registered. Services-only runs leave no startup record.
+    /// The persistent data of a run with a state dir of its own is kept there; of one that
+    /// shares the project's, beside the compose file, as without a state dir.
     #[test]
-    fn only_a_run_that_registers_a_vm_is_starting() {
+    fn a_run_on_the_projects_data_anchors_nothing_in_its_state_dir() {
+        let work = Path::new("/state/run");
+        let anchor = |state_dir: Option<&Path>, project_data| {
+            let args = RunArgs {
+                state_dir: state_dir.map(Path::to_path_buf),
+                project_data,
+                ..RunArgs::default()
+            };
+            compose_builtins(&args, work).unwrap().persist_anchor
+        };
+        assert_eq!(anchor(None, false), None);
+        assert_eq!(anchor(Some(work), false).as_deref(), Some(work));
+        assert_eq!(anchor(Some(work), true), None);
+    }
+
+    /// A pinned run records startup. Dropping its work directory clears the record even if
+    /// the run never registered.
+    #[test]
+    fn a_pinned_run_is_starting_until_up_or_gone() {
         let t = crate::testutil::scratch("starting");
         let starting = |dir: &Path| crate::vmstate::read(dir).map(|r| r.state);
         let work = WorkDir::pinned(t.0.clone(), None).unwrap();
-        work.say_starting(false);
-        assert_eq!(starting(&t.0), None, "services only");
-        work.say_starting(true);
+        assert_eq!(starting(&t.0), None);
+        work.say_starting();
         assert_eq!(starting(&t.0), Some(crate::vmstate::State::Starting));
         drop(work);
         assert_eq!(starting(&t.0), None, "the run is over");

@@ -705,10 +705,12 @@ services:
 ```
 
 Persistent state — a `persist_root` root, an `overlay,persist` layer — survives an in-guest
-reboot, `vk-agent service down`/`up`, and stopping and later restarting the run. When the run
-pins a durable state directory — `vk dev`, or `vk run --state-dir` — it is kept there, out of the
-workspace and so out of the guest's view; otherwise it lives under `.virtkit/` beside the
-compose file (add that to `.gitignore`). Either way it is reset when what it
+reboot, `vk-agent service down`/`up`, and stopping and restarting the run. `vk dev`,
+`vk run` with `--name` or `--state-dir`, and detached runs with a primary VM keep it in
+the run's state directory. By default this is outside the workspace and the guest's view.
+Other runs, including [compose up](#running-the-fleet) with `--detach` alone, reuse
+`.virtkit/` beside the compose file. Add it to `.gitignore`. `vk delete` leaves this data
+in place. Either way it is reset when what it
 was built on changes: a new image rebuilds a persistent root from scratch, and a new image
 or a changed host tree discards a persistent overlay's writes. A `disk` volume persists
 unconditionally; delete its file to start over. All of this applies alike to a service
@@ -722,7 +724,17 @@ beside it, torn down when the run exits. `--primary NAME` boots a compose servic
 primary instead — `docker compose run` semantics: its image is the rootfs, its config the
 command's environment, with no trailing command its entrypoint and command run, and only
 its `depends_on` chain boots alongside. With neither, `--compose` alone is compose up: the
-services only, held until Ctrl-C.
+services only, held until Ctrl-C. Give the project a name with `--name`. With `--detach` or
+`--state-dir`, the name defaults to the compose file's directory (its parent if hidden).
+With neither `--name` nor `--state-dir`, a detached project shares its
+[persistent state](#volumes-and-persistent-state) with its foreground runs.
+`vk list` shows the project as `NAME` and its services as `NAME/SERVICE`. `vk stop NAME`
+stops all services. `vk start NAME` replays `run.json`. Use `vk start`, `stop` or `restart`
+with `NAME/SERVICE` for one service. Stopping it leaves the others running. Starting it
+while the project is down starts the project first.
+
+The project has no VM of its own. `vk exec` and `vk logs` on `NAME` ask for a service.
+`vk atop` cannot record compose services. `vk reboot NAME` suggests `vk restart NAME/SERVICE`.
 
 Inside the primary guest, `/run/vk/services/<name>/{state,ctl,log}` exposes service
 state, control, and logs through ordinary files. `vk-agent service up|down|reboot|status`
@@ -793,11 +805,11 @@ for environments other than `dev`. `vk run --name` requests an exact name. Witho
 
 A foreground run without `--name` or `--state-dir` stays unnamed and is forgotten on exit.
 Of these runs, only bundle VMs appear in `vk list` while running.
-Services-only compose runs (`--compose` without an image, `-f` or `--primary`) have no
-primary VM to name. A named run without `--state-dir` gets a directory under
-`$XDG_STATE_HOME/virtkit/run`. Once its VM is ready, `vk` saves its arguments in the state
-directory as `run.json`, readable only by its owner. `vk start NAME` replays the saved run
-in the background unless it used `-t` or `--shell`. `vk gc` removes a `-f` run's root
+The same naming rules apply to `--compose` without an image, `-f` or `--primary`. Its row
+represents the project, which has no VM of its own. Without `--state-dir`, a named run gets
+a directory under `$XDG_STATE_HOME/virtkit/run`. At startup, once the run is ready, `vk`
+saves its arguments there in an owner-only `run.json`. `vk start NAME` replays the run in
+the background unless it used `-t` or `--shell`. `vk gc` removes a `-f` run's root
 image after `[gc] run_image_idle_days` days of inactivity (14 by default). The next `-f`
 run in that directory rebuilds it.
 

@@ -57,7 +57,7 @@ pub struct ManagerDirs {
     pub cache: PathBuf,
     /// the run's own directory, the key its VM-registry entry is filed under — so a service
     /// this manager builds on demand can correct the image that entry names (`vms`). `None`
-    /// for a run that files no entry: an unpinned run, or a services-only compose run.
+    /// for a run that files no entry: an unpinned one.
     pub run: Option<PathBuf>,
     /// the `vk dev` primary's state directory for [`Request::Endpoints`]. Other runs
     /// leave this `None` and refuse the request.
@@ -858,6 +858,16 @@ pub async fn control_server(vsock: &Path, mgr: Arc<Manager>) -> Result<()> {
         serve_control(host, None, mgr),
     )?;
     Ok(())
+}
+
+/// A services-only run needs only the host control socket. Bind it before returning the
+/// server so a bind failure prevents registration of unreachable services.
+pub fn host_control_server(
+    vsock: &Path,
+    mgr: Arc<Manager>,
+) -> Result<impl std::future::Future<Output = Result<()>> + use<>> {
+    let host = bind_control(&host_control_socket(vsock))?;
+    Ok(serve_control(host, None, mgr))
 }
 
 fn bind_control(listen: &Path) -> Result<tokio::net::UnixListener> {

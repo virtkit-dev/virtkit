@@ -202,7 +202,8 @@ pub fn rows_with(
             project: e.project_dir.clone(),
             environment: l.environment.clone(),
             state_dir: e.state_dir.clone(),
-            exec_addr: Some(e.exec_addr.clone()),
+            // A services-only run, or a machine without vk-agent, has none.
+            exec_addr: Some(e.exec_addr.clone()).filter(|a| !a.is_empty()),
             ssh_addr: e.ssh_addr.clone(),
             ip: e.guest_ip.map(|ip| ip.to_string()),
             published: own.into_iter().map(published_text).collect(),
@@ -658,6 +659,24 @@ mod tests {
 
     fn names(rows: &[Row]) -> Vec<&str> {
         rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    /// Only the service rows have exec addresses in a services-only project.
+    #[test]
+    fn a_services_only_row_has_no_exec_address() {
+        let mut shop = entry("/s/shop", "/w/shop", 10, &["db"]);
+        shop.exec_addr = String::new();
+        let rows = rows(
+            &[live(&shop, "shop", Kind::Run, vec![unit("db", "running")])],
+            &[],
+            160,
+        );
+        let by = |n: &str| rows.iter().find(|r| r.name == n).unwrap();
+        assert_eq!(by("shop").exec_addr, None);
+        assert_eq!(
+            by("shop/db").exec_addr.as_deref(),
+            Some("vsock-auto:///s/shop/svc-db/vsock.sock:4444")
+        );
     }
 
     #[test]

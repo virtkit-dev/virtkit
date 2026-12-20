@@ -1909,7 +1909,7 @@ enum Cmd {
     ///
     /// `--name`, `--state-dir` or `--detach` gives the primary a name that `vk list` keeps
     /// after shutdown. `vk start NAME` replays its saved command in the background unless the
-    /// run used `-t` or `--shell`. Services-only compose runs have no primary to name.
+    /// run used `-t` or `--shell`. Compose up is named after its compose file's directory.
     #[command(display_order = 1)]
     Run {
         /// Image to boot, e.g. `alpine:3.20`
@@ -2419,8 +2419,9 @@ enum Cmd {
         /// `ro`, `rw`, `overlay` (writes in RAM), `overlay,persist[,size=]` (writes kept on
         /// disk) and `disk[,size=]` (a private filesystem); `ro`/`overlay` take `,immutable`
         /// for a host tree that will not change while the service runs (the guest caches it
-        /// for its life). Persistent state lives under `.virtkit/` beside the compose file
-        /// and is reset when the image (or, for an overlay, its shared host tree) changes.
+        /// for its life). Persistent state lives in the run's own state directory (`--name`,
+        /// `--state-dir`, or `--detach` with a primary) or under `.virtkit/` beside the compose
+        /// file, and is reset when the image (or, for an overlay, its shared host tree) changes.
         /// `examples/compose.yaml` in the source tree shows every compose feature a service
         /// can use.
         #[arg(long, value_name = "FILE", help_heading = "Compose services")]
@@ -2597,8 +2598,8 @@ enum Cmd {
         /// Use 1 to 40 characters from a-z, 0-9, `.`, `_` and `-`, starting with a letter or
         /// digit. An all-digit name is reserved for pids. Without `--state-dir`, the VM keeps its
         /// state under `$XDG_STATE_HOME/virtkit/run` after shutdown. A `--state-dir` or `--detach`
-        /// run without an explicit name gets one from what it boots;
-        /// compose up, which boots no primary VM, takes none. A named run keeps its whole
+        /// run without an explicit name gets one from what it boots, or compose up from its
+        /// compose file's directory. A named run keeps its whole
         /// command line, `--password` included, in `run.json` in its state dir, readable by
         /// its owner alone. The last `--name`, `--state-dir` and `--detach` given win, so a
         /// script can override its own.
@@ -2612,6 +2613,9 @@ enum Cmd {
         /// set by `main` for a remembered run: its name, recipe and state-dir lock
         #[arg(skip)]
         remembered: Option<std::sync::Arc<names::Remembered>>,
+        /// set by `main`: see [`run::RunArgs::project_data`]
+        #[arg(skip)]
+        project_data: bool,
         /// with --compose, the workspace root it reads as `${VK_WORKSPACE}` [default: the cwd]
         ///
         /// The project the run is about. Naming it here lets the committed file say
@@ -2761,8 +2765,9 @@ enum Cmd {
         /// the terminal is freed while the VM keeps running. Intended for a long-lived run
         /// (`--ssh`, or `-- sleep infinity`).
         ///
-        /// A detached run is named and remembered as with `--name`, except a compose up, which
-        /// boots no primary.
+        /// A detached run is named and remembered as with `--name`. A compose up given neither
+        /// `--name` nor `--state-dir` keeps its persistent data in `.virtkit/` beside the
+        /// compose file, where running it again finds it.
         #[arg(long = "detach", overrides_with = "detach", help_heading = "Detach")]
         detach: bool,
         /// With --detach, power the VM off after this many idle seconds
@@ -3565,9 +3570,9 @@ impl Prepared {
 /// Set when `vk start` replays a run: the run keeps the recipe it was started from.
 pub const FROM_RECIPE_ENV: &str = "VIRTKIT_FROM_RECIPE";
 
-/// Prepare a primary VM's state directory and provisional name for `--name`,
-/// `--state-dir` or `--detach`. Allocate a directory if needed and lock it before the
-/// claim until the run ends. [`names::Remembered::publish`] commits the name at readiness.
+/// Prepare a provisional name for `--name`, `--state-dir` or `--detach`, with or without a
+/// primary. Allocate the state directory if needed, lock it before claiming the name and hold
+/// the lock until exit. [`names::Remembered::publish`] commits the name at readiness.
 /// Runs replayed through [`FROM_RECIPE_ENV`] keep their original `run.json`. Other runs
 /// write their recipe. [`Prepared::settle`] handles an unsuccessful boot.
 fn prepare_run_name(cmd: &mut Cmd, from_recipe: bool) -> anyhow::Result<Prepared> {
@@ -3582,10 +3587,18 @@ fn prepare_run_name_in(
     from_recipe: bool,
     places: impl FnOnce() -> anyhow::Result<(names::Index, PathBuf)>,
 ) -> anyhow::Result<Prepared> {
+    let on_project_data = match &*cmd {
+        // The replay's own flags name the run and its state dir.
+        Cmd::Run {
+            state_dir: Some(d), ..
+        } if from_recipe => recipe_on_project_data(d)?,
+        cmd => on_project_data(cmd),
+    };
     let Cmd::Run {
         name,
         state_dir,
         remembered,
+        project_data,
         detach,
         image,
         file,
@@ -3599,18 +3612,8 @@ fn prepare_run_name_in(
     else {
         return Ok(Prepared::default());
     };
-    if boots_no_primary(image.as_deref(), file, primary.as_deref()) {
-        // Nothing to run at all: the run says so itself, and nothing is named for it.
-        if compose.is_none() {
-            return Ok(Prepared::default());
-        }
-        // Services-only compose runs have no primary VM to name.
-        if let Some(n) = name {
-            return Err(names::refuse(format!(
-                "--name {n}: compose up (no image, -f or --primary) boots no VM to name; \
-                 give it a primary, or leave the name out"
-            )));
-        }
+    // Leave the name free while the run reports that it has nothing to boot.
+    if boots_no_primary(image.as_deref(), file, primary.as_deref()) && compose.is_none() {
         return Ok(Prepared::default());
     }
     if name.is_none() && state_dir.is_none() && !*detach {
@@ -3630,6 +3633,7 @@ fn prepare_run_name_in(
         !file.is_empty(),
         primary.as_deref(),
         target.as_deref(),
+        compose.as_deref(),
         &recipe.project_dir,
     );
     let (idx, run_base) = places()?;
@@ -3662,6 +3666,7 @@ fn prepare_run_name_in(
     };
     *name = Some(given.clone());
     *state_dir = Some(dir.clone());
+    *project_data = on_project_data;
     // Preserve the original recipe. The replay command line includes flags added by `vk start`.
     let recipe = (!from_recipe).then_some(recipe);
     let r = std::sync::Arc::new(names::Remembered::new(dir, lock, idx, given, recipe));
@@ -3671,6 +3676,35 @@ fn prepare_run_name_in(
         name_made,
         dir_made,
     })
+}
+
+/// Whether `cmd` is a compose up given neither a name nor a state dir: it keeps the project's
+/// persistent data beside the compose file, for the project's next run to find. A run given
+/// either has its own.
+fn on_project_data(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Run {
+            name: None,
+            state_dir: None,
+            compose: Some(_),
+            image,
+            file,
+            primary,
+            ..
+        } if boots_no_primary(image.as_deref(), file, primary.as_deref())
+    )
+}
+
+/// [`on_project_data`] of the run recorded in the state dir `dir`.
+fn recipe_on_project_data(dir: &Path) -> anyhow::Result<bool> {
+    let Some(recipe) = names::Recipe::read(dir)? else {
+        return Ok(false);
+    };
+    // The error leaves out the command line: it holds `--password`, if one was given.
+    let cli = Cli::try_parse_from(std::iter::once("vk".into()).chain(recipe.args))
+        .map_err(|e| anyhow::anyhow!("reading {}: {:?}", names::RECIPE, e.kind()))?;
+    Ok(on_project_data(&cli.cmd))
 }
 
 /// Create missing directories with owner-only permissions and return the canonical
@@ -3728,14 +3762,22 @@ fn boots_no_primary(image: Option<&str>, file: &[PathBuf], primary: Option<&str>
 
 /// What an unnamed run is called after, by the source it boots (as [`run`] picks it): the
 /// compose primary; for a Dockerfile, its target, else its project directory's name, as a dev
-/// environment is named; else the image's own name (no registry, no tag); else `vm`.
+/// environment is named; else the image's own name (no registry, no tag); for compose services
+/// alone, the compose file's directory, or its parent for a hidden one
+/// (`.devcontainer/compose.yaml`); else `vm`.
 fn auto_name_base(
     image: Option<&str>,
     dockerfile: bool,
     primary: Option<&str>,
     target: Option<&str>,
+    compose: Option<&Path>,
     project: &Path,
 ) -> String {
+    let dir_name = |dir: &Path| {
+        dir.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+    };
     if let Some(p) = primary {
         return p.to_string();
     }
@@ -3743,14 +3785,26 @@ fn auto_name_base(
         if let Some(t) = target {
             return t.to_string();
         }
-        return project
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "vm".into());
+        return dir_name(project).unwrap_or_else(|| "vm".into());
     }
     let Some(image) = image else {
-        return "vm".into();
+        // Resolve `../compose.yaml` before taking the directory name. Skip one hidden
+        // directory so `.virtkit/compose.yaml` takes the project's name.
+        let dir = compose
+            .and_then(|c| {
+                std::fs::canonicalize(c)
+                    .or_else(|_| std::path::absolute(c))
+                    .ok()
+            })
+            .and_then(|c| c.parent().map(Path::to_path_buf))
+            .map(|d| match dir_name(&d) {
+                Some(n) if n.starts_with('.') => d.parent().map_or(d.clone(), Path::to_path_buf),
+                _ => d,
+            });
+        return dir
+            .as_deref()
+            .and_then(dir_name)
+            .unwrap_or_else(|| "vm".into());
     };
     let last = image
         .trim_end_matches('/')
@@ -4105,7 +4159,7 @@ fn paths_report(cfg: &Config, gitlab: bool) -> anyhow::Result<String> {
             )?;
             writeln!(
                 out,
-                "  run/          state dirs for runs with a primary VM and --name or --detach,"
+                "  run/          state dirs for runs with --name or --detach,"
             )?;
             writeln!(out, "                unless they pass --state-dir")?;
             writeln!(
@@ -4767,6 +4821,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         host_exec,
         host_exec_wrapper,
         host_exec_env,
+        project_data,
         no_service_exec,
         require_cached,
         detach,
@@ -5026,6 +5081,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             ssh_user: ssh_user.clone(),
             state_dir: state_dir.clone(),
             remembered: remembered.clone(),
+            project_data: *project_data,
             state_lock: None,
             workspace: workspace.clone(),
             volumes,
@@ -7117,22 +7173,41 @@ fn console_log_path(
         // The registry only lists live VMs, but the console of one that just died is exactly
         // what a reader reaches for, and its state dir keeps it: a name still leads there, as
         // does the state directory itself. A stopped service's console is in its `svc-*` dir.
-        // A services-only run registers no VM: its lock on the state dir says it still runs.
+        // An unnamed services-only run has no registry entry. Its state-dir lock shows it is live.
         let not_found = || anyhow::anyhow!("{}", sel.not_found().trim_end());
         let state = stopped_dir(&sel).ok_or_else(not_found)?;
-        let dir = match service {
+        let dir = match &service {
             Some(name) => state.join(format!("svc-{name}")),
             None => state.to_path_buf(),
         };
         let log = dir.join(run::CONSOLE_LOG);
         let writer = vms::dir_locked(state).then(|| Writer::Run(state.to_path_buf()));
-        return if log.is_file() {
-            Ok((log, writer))
-        } else {
-            Err(not_found())
+        if log.is_file() {
+            return Ok((log, writer));
+        }
+        // If only service consoles remain, list them.
+        let services = match service {
+            None => stopped_services(state),
+            Some(_) => Vec::new(),
         };
+        if services.is_empty() {
+            return Err(not_found());
+        }
+        let run = match &sel {
+            vms::Selector::Named { name, .. } => name.clone(),
+            _ => state.display().to_string(),
+        };
+        anyhow::bail!(
+            "that run boots compose services only; name one: {}",
+            services
+                .iter()
+                .map(|s| format!("{run}/{s}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     };
     let dir = match service {
+        None if entry.services_only() => return Err(entry.name_a_service()),
         None => entry.state_dir.clone(),
         // `vsock-auto://<svc-dir>/vsock.sock:4444`: the directory is the socket's parent.
         Some(name) => match resolve_service_addr(&entry, &name)? {
@@ -7149,12 +7224,30 @@ fn console_log_path(
     ))
 }
 
+/// The services under a stopped run's state dir that kept a console, in name order.
+fn stopped_services(state: &Path) -> Vec<String> {
+    let mut services: Vec<String> = std::fs::read_dir(state)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join(run::CONSOLE_LOG).is_file())
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix("svc-"))
+                .map(str::to_owned)
+        })
+        .collect();
+    services.sort();
+    services
+}
+
 /// What still writes a console a follow reads.
 #[derive(Debug)]
 enum Writer {
     /// a registered VM, the same `vk run` as when the console was found
     Vm(Box<vms::VmEntry>),
-    /// a run that registers no VM (a services-only compose run), by the state dir it locks
+    /// an unregistered run, such as an unnamed compose up, identified by its state-dir lock
     Run(PathBuf),
 }
 
@@ -7226,7 +7319,7 @@ const TAIL_WINDOW: u64 = 1 << 20;
 /// Print `path`'s console lines from `sources` (all when empty) at least `level` severe, the
 /// last `lines` of them (all when 0); with `follow`, keep printing what is appended until
 /// Ctrl-C or a closed pipe (`… | head`). Following also ends when the registry no longer
-/// lists the writer or a services-only run releases its state-dir lock. With no writer,
+/// lists the writer or an unnamed services-only run releases its state-dir lock. With no writer,
 /// print the console once.
 async fn show_console_log(
     path: &Path,
@@ -7508,8 +7601,8 @@ fn exec_target(target: Option<&str>, sibling: Option<&str>) -> anyhow::Result<Ex
         return Ok(ExecTarget::Addr(addr.parse::<SocketAddr>()?));
     }
     let (sel, service) = vms::resolve_target(target.map(std::ffi::OsStr::new), sibling)?;
-    // A directory's own service socket answers first: a services-only run registers no VM,
-    // and other VMs of the same project must not make the service it names ambiguous.
+    // A directory's own service socket answers first: an unnamed services-only run registers
+    // no VM, and other VMs of the same project must not make the service it names ambiguous.
     let dir = match &sel {
         None => Some(Path::new(".")),
         Some(vms::Selector::Dir { dir, .. }) => Some(dir.as_path()),
@@ -7545,6 +7638,7 @@ fn resolve_exec_addr(target: &ExecTarget) -> anyhow::Result<SocketAddr> {
         ExecTarget::Ref { sel, vm, service } => {
             let entry = running_vm(sel, vm)?;
             match service {
+                None if entry.services_only() => Err(entry.name_a_service()),
                 None => entry.exec_addr.parse::<SocketAddr>(),
                 Some(svc) => resolve_service_addr(entry, svc),
             }
@@ -9418,6 +9512,14 @@ mod tests {
             "{err}"
         );
         assert!(console_log_path(Some(&dir), Some("../saved")).is_err());
+        // With only service consoles left, the error lists the services.
+        std::fs::remove_file(&log).unwrap();
+        let err = console_log_path(Some(Path::new("saved")), None).unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with("compose services only; name one: saved/db"),
+            "{err}"
+        );
     }
 
     // `vk ssh`/`vk ssh-config` reach a stopped VM's state dir however the REF spells it.
@@ -9441,6 +9543,30 @@ mod tests {
         assert_eq!(of("saved").unwrap(), canon);
         assert!(of("saved/db").is_err());
         assert!(of("4294967295").is_err());
+    }
+
+    // A services-only run has no guest to exec into: the refusal names its services.
+    #[test]
+    fn exec_into_a_services_only_run_asks_for_a_service() {
+        let _homes = crate::testutil::Homes::new("exec-services-only");
+        let mut e = vms::testutil::entry(PathBuf::from("/s/shop"), None);
+        e.exec_addr = String::new();
+        e.services.push(vms::ServiceEntry {
+            name: "db".into(),
+            exec_addr: "vsock-auto:///s/shop/svc-db/vsock.sock:4444".into(),
+            stale_recipe: None,
+        });
+        let target = ExecTarget::Ref {
+            sel: vms::Selector::Pid(e.pid),
+            vm: Some(Box::new(e)),
+            service: None,
+        };
+        let err = resolve_exec_addr(&target).unwrap_err().to_string();
+        let pid = std::process::id();
+        assert!(
+            err.ends_with(&format!("compose services only; name one: {pid}/db")),
+            "{err}"
+        );
     }
 
     // A REF is resolved once, a name ahead of a directory spelled the same, and the service
@@ -9552,8 +9678,8 @@ mod tests {
     }
 
     // A directory's own live service socket is the one meant, before the registry is asked:
-    // a services-only run registers no VM, and other VMs of the project must not stand in
-    // its way.
+    // an unnamed services-only run registers no VM, and other VMs of the project must not
+    // stand in its way.
     #[test]
     fn a_directory_s_service_socket_answers_before_the_registry() {
         let _homes = crate::testutil::Homes::new("direct");
@@ -9570,8 +9696,8 @@ mod tests {
         std::fs::remove_dir_all(&run).unwrap();
     }
 
-    // A services-only run registers no VM, so its state dir's lock is what says a follow of
-    // one of its consoles still has a writer; released, the follow ends.
+    // An unnamed compose up has no registry entry. Follow its console until the run
+    // releases the state-dir lock.
     #[tokio::test]
     async fn a_services_only_console_is_followed_while_its_run_holds_the_lock() {
         let homes = crate::testutil::Homes::new("follow");
@@ -9698,20 +9824,42 @@ mod tests {
     #[test]
     fn an_unnamed_run_is_named_after_what_it_boots() {
         let p = Path::new("/home/me/shop");
-        let image = |i| auto_name_base(Some(i), false, None, None, p);
+        let image = |i| auto_name_base(Some(i), false, None, None, None, p);
         assert_eq!(image("alpine:3.20"), "alpine");
         assert_eq!(image("ghcr.io/org/tool@sha256:ab"), "tool");
         assert_eq!(image("./bundles/win11/"), "win11");
         assert_eq!(
-            auto_name_base(Some("x"), true, Some("devcontainer"), Some("t"), p),
+            auto_name_base(Some("x"), true, Some("devcontainer"), Some("t"), None, p),
             "devcontainer"
         );
-        assert_eq!(auto_name_base(None, true, None, Some("dev"), p), "dev");
+        assert_eq!(
+            auto_name_base(None, true, None, Some("dev"), None, p),
+            "dev"
+        );
         // A Dockerfile with no target: the project it is about.
-        assert_eq!(auto_name_base(None, true, None, None, p), "shop");
-        assert_eq!(auto_name_base(None, true, None, None, Path::new("/")), "vm");
+        assert_eq!(auto_name_base(None, true, None, None, None, p), "shop");
+        assert_eq!(
+            auto_name_base(None, true, None, None, None, Path::new("/")),
+            "vm"
+        );
         // A Dockerfile supplies the root, so an image beside it names nothing.
-        assert_eq!(auto_name_base(Some("alpine"), true, None, None, p), "shop");
+        assert_eq!(
+            auto_name_base(Some("alpine"), true, None, None, None, p),
+            "shop"
+        );
+        let compose = Path::new("/w/shop/compose.yaml");
+        assert_eq!(
+            auto_name_base(None, false, None, None, Some(compose), p),
+            "shop"
+        );
+        let hidden = Path::new("/w/shop/.vk/compose.yaml");
+        assert_eq!(
+            auto_name_base(None, false, None, None, Some(hidden), p),
+            "shop"
+        );
+        let at_root = |c| auto_name_base(None, false, None, None, Some(Path::new(c)), p);
+        assert_eq!(at_root("/compose.yaml"), "vm");
+        assert_eq!(at_root("/.vk/compose.yaml"), "vm");
     }
 
     /// A run with nothing to boot is refused by the run itself: nothing is named for it, so
@@ -9727,29 +9875,110 @@ mod tests {
         assert_eq!(state_dir, None);
     }
 
-    /// Services-only compose runs stay unnamed even with `--detach` and reject `--name`.
+    /// Compose up takes `--name` or derives a project name with `--detach` or `--state-dir`.
+    /// Otherwise it stays unnamed.
     #[test]
-    fn compose_up_is_never_named() {
-        let cmd = |args: &[&str]| {
-            let mut cli = Cli::try_parse_from(["vk", "run"].iter().chain(args)).unwrap();
-            prepare_run_name(&mut cli.cmd, false).map(|_| cli.cmd)
+    fn compose_up_is_named_like_a_run() {
+        let b = base("compose-up");
+        let project = b.0.join("shop");
+        std::fs::create_dir_all(project.join(".virtkit")).unwrap();
+        let compose = project.join(".virtkit").join("compose.yaml");
+        let compose = compose.to_str().unwrap();
+        let named = |args: &[&str]| {
+            let (made, cmd) = prepare(&b, args).unwrap();
+            let Cmd::Run {
+                name, state_dir, ..
+            } = cmd
+            else {
+                panic!("not a run");
+            };
+            made.settle();
+            (name, state_dir.is_some())
         };
-        let Cmd::Run {
-            name, state_dir, ..
-        } = cmd(&["--compose", "c.yml", "--detach"]).unwrap()
-        else {
-            panic!("not a run");
-        };
-        assert_eq!((name, state_dir), (None, None));
-        let Err(err) = cmd(&["--compose", "c.yml", "--name", "x"]) else {
-            panic!("named");
-        };
-        assert!(format!("{err}").contains("compose up"), "{err}");
-        assert!(err.downcast_ref::<names::Refused>().is_some());
+        assert_eq!(
+            named(&["--compose", compose, "--detach"]),
+            (Some("shop".into()), true)
+        );
+        assert_eq!(
+            named(&["--compose", compose, "--name", "x"]),
+            (Some("x".into()), true)
+        );
+        assert_eq!(named(&["--compose", compose]), (None, false));
+        // A path through `..` names the directory it leads to.
+        let depot = b.0.join("depot");
+        std::fs::create_dir_all(depot.join(".vk")).unwrap();
+        std::fs::write(depot.join("compose.yaml"), "services: {}\n").unwrap();
+        let up = depot.join(".vk").join("..").join("compose.yaml");
+        assert_eq!(
+            named(&["--compose", up.to_str().unwrap(), "--detach"]),
+            (Some("depot".into()), true)
+        );
         assert!(boots_no_primary(None, &[], None));
         assert!(!boots_no_primary(None, &[], Some("web")));
         assert!(!boots_no_primary(Some("alpine"), &[], None));
         assert!(!boots_no_primary(None, &["Dockerfile".into()], None));
+    }
+
+    /// Replay supplies both flags, but only an explicit `--name` or `--state-dir`
+    /// on the original compose up gives the run its own data.
+    #[test]
+    fn compose_up_without_a_name_keeps_the_projects_data() {
+        let b = base("project-data");
+        let own = b.0.join("mine");
+        let own = own.to_str().unwrap();
+        let up = ["--compose", "/w/shop/compose.yaml", "--detach"];
+        let of = |cmd: &Cmd| match cmd {
+            Cmd::Run {
+                name,
+                state_dir,
+                project_data,
+                ..
+            } => (
+                name.clone().unwrap(),
+                state_dir.clone().unwrap(),
+                *project_data,
+            ),
+            _ => panic!("not a run"),
+        };
+        for (more, project) in [
+            (&[][..], true),
+            (&["--name", "x"], false),
+            (&["--state-dir", own], false),
+            (&["--primary", "web"], false),
+        ] {
+            let args = [&up[..], more].concat();
+            let (made, cmd) = prepare(&b, &args).unwrap();
+            let (name, dir, got) = of(&cmd);
+            assert_eq!(got, project, "{more:?}");
+            // `run.json` holds this command line, as `Recipe::now` takes it from the process.
+            let recipe = names::Recipe {
+                args: std::iter::once(&"run")
+                    .chain(&args)
+                    .map(Into::into)
+                    .collect(),
+                cwd: "/w".into(),
+                project_dir: "/w".into(),
+            };
+            made.settle();
+            drop((made, cmd));
+            std::fs::create_dir_all(&dir).unwrap();
+            recipe.write(&dir).unwrap();
+            let replay = std::iter::once("vk".into()).chain(recipe.replay_args(&dir, &name));
+            let mut cli = Cli::try_parse_from(replay).unwrap();
+            let places = (names::Index::at(b.0.join("names")), b.0.join("run"));
+            let made = prepare_run_name_in(&mut cli.cmd, true, || Ok(places)).unwrap();
+            assert_eq!(of(&cli.cmd), (name, dir, project), "{more:?}, replayed");
+            made.settle();
+        }
+        // Foreground and unnamed, it has no state dir to keep anything in.
+        let (_, cmd) = prepare(&b, &up[..2]).unwrap();
+        assert!(matches!(
+            cmd,
+            Cmd::Run {
+                state_dir: None,
+                ..
+            }
+        ));
     }
 
     /// `--name`, `--state-dir` and `--detach` accept overrides. Other single-value

@@ -6,6 +6,12 @@ All notable changes to virtkit will be documented in this file.
 
 ### Added
 
+- **Name a compose project without a primary VM.** `vk run --compose FILE --name NAME`
+  (or `--detach`) starts just the services. List, stop or start the project as `NAME` or a
+  single service as `NAME/SERVICE`. With `--name` or `--state-dir`, the run has its own
+  persistent roots and overlays. With `--detach` alone, they stay in `.virtkit/` beside the
+  compose file, where the project's next run finds them. No project needs a placeholder
+  VM to be remembered.
 - **Windows guests can return unused memory to the host.** With `"balloon": true` and
   virtio-win's balloon driver, opt in with `"reclaim": "auto"` in `vm.json`,
   `vk run --reclaim auto` or `x-virtkit.reclaim`. The guest keeps a reserve based on its RAM

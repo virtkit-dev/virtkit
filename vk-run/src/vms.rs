@@ -117,6 +117,24 @@ impl VmEntry {
     pub fn is_bundle(&self) -> bool {
         self.guest_agent.is_some()
     }
+
+    /// A services-only run has siblings but no primary guest or exec address. A UEFI primary
+    /// also lacks an exec address but has no siblings.
+    pub fn services_only(&self) -> bool {
+        self.exec_addr.is_empty() && !self.services.is_empty()
+    }
+
+    /// List the available services when a command needs a guest.
+    pub fn name_a_service(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "that run boots compose services only; name one: {}",
+            self.services
+                .iter()
+                .map(|s| format!("{}/{}", display_name(self), s.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
 }
 
 /// A sibling compose service declared alongside the primary VM.
@@ -419,7 +437,7 @@ fn superseded(entry: &VmEntry) -> bool {
 }
 
 /// Whether a run holds `dir`'s state-dir lock — the one [`alive`] reads — including a run that
-/// registers no VM, such as a services-only compose run.
+/// registers no VM, such as an unnamed services-only compose run.
 pub fn dir_locked(dir: &Path) -> bool {
     let Ok(f) = std::fs::File::open(dir) else {
         return false;
@@ -588,10 +606,9 @@ pub fn register(entry: VmEntry) -> Registration {
 /// otherwise recompute freshness against an image the service never booted.
 ///
 /// Best-effort, exactly like [`register`]: whether the registry can be written never decides
-/// whether a service starts, and a no-op when there is no entry to update. Several runs have
-/// none — an unpinned run (no `--state-dir`), and a services-only compose run, neither of
-/// which are recorded — and an exited run has already removed its own. This carries the starts
-/// that arrive over the control plane; `manager::Manager::refresh_service_images` enforces the
+/// whether a service starts. Runs with services but no `--state-dir` have no entry to update.
+/// Runs remove their entries on exit. This covers starts over the control plane, while
+/// `manager::Manager::refresh_service_images` enforces the
 /// ordering and folds in the adoptions that precede the entry.
 pub fn note_service_image(run_dir: &Path, service: &str, root_ext4: &Path) {
     let done =
@@ -796,9 +813,15 @@ fn query_units(ctl: &Path, timeout: Duration) -> Result<Vec<UnitStatus>> {
 
 /// The manager's host-only control socket, or `None` for a run without services.
 /// Fall back to the guest-facing per-port control socket for runs started by an older `vk`.
+/// A services-only run, which has no exec channel of its own, serves the host's socket only.
 pub fn control_socket(entry: &VmEntry) -> Option<PathBuf> {
     if entry.services.is_empty() {
         return None;
+    }
+    if entry.services_only() {
+        return Some(crate::manager::host_control_socket(
+            &entry.state_dir.join("vsock.sock"),
+        ));
     }
     match vk_core::addr::SocketAddr::from_str(&entry.exec_addr) {
         Ok(vk_core::addr::SocketAddr::VsockAuto { path, .. }) => {
@@ -1795,7 +1818,10 @@ fn detail(
         ),
         ("WORKSPACE", path(e.project_dir.as_deref())),
         ("STATE_DIR", e.state_dir.display().to_string()),
-        ("EXEC_ADDRESS", e.exec_addr.clone()),
+        (
+            "EXEC_ADDRESS",
+            opt(Some(e.exec_addr.clone()).filter(|a| !a.is_empty())),
+        ),
         ("SSH", opt(e.ssh_addr.clone())),
         ("IP", opt(e.guest_ip.map(|ip| ip.to_string()))),
         ("VMM", vmm),
@@ -2828,6 +2854,8 @@ enum Rebooted {
     /// Power-cycled through the VMM keeper: `--force`, or the agent was unreachable.
     HardReset,
     NotRunning,
+    /// No primary to reboot. Restart individual services with `vk restart NAME/SERVICE`.
+    NoGuest,
 }
 
 /// Reboot the guest managed by `entry` in place. Unless `force`, ask its agent to reboot
@@ -2836,6 +2864,10 @@ enum Rebooted {
 fn reboot_one(entry: &VmEntry, force: bool) -> Rebooted {
     if !alive(entry) {
         return Rebooted::NotRunning;
+    }
+    // A services-only run has no SIGUSR1 handler. The default action would kill it.
+    if entry.services_only() {
+        return Rebooted::NoGuest;
     }
     // A paused guest cannot answer its agent. A hard reset needs no thaw.
     if !force && let Some(control) = &entry.control {
@@ -2856,7 +2888,8 @@ fn reboot_one(entry: &VmEntry, force: bool) -> Rebooted {
 }
 
 /// Reboot VMs selected by `--all`, a pid or project directory, or the current directory by
-/// default. Returns the summary and whether every selected VM was rebooted.
+/// default. Return the summary and whether every selected VM rebooted. `--all` skips
+/// services-only projects because they have no primary.
 pub fn reboot_cmd(target: Option<Selector>, all: bool, force: bool) -> Result<(String, bool)> {
     let selected = match select_vms(target, all)? {
         Selection::Matched(v) => v,
@@ -2873,6 +2906,15 @@ pub fn reboot_cmd(target: Option<Selector>, all: bool, force: bool) -> Result<(S
             Rebooted::NotRunning => {
                 out.push_str(&format!("{} (pid {}) is not running\n", e.label, e.pid));
                 ok = false;
+            }
+            Rebooted::NoGuest => {
+                out.push_str(&format!(
+                    "{} (pid {}) boots compose services only; restart them as {}/SERVICE\n",
+                    e.label,
+                    e.pid,
+                    display_name(e)
+                ));
+                ok &= all;
             }
         }
     }
@@ -2904,7 +2946,8 @@ impl PauseRequest {
 
 /// Pause or resume each selected run's primary and running compose services, or `service`
 /// alone. Select by name, pid or project directory (defaulting to the current directory).
-/// `--all` skips runs without a recorded control socket.
+/// `--all` skips runs without a recorded control socket, unless they boot compose services
+/// only.
 /// Report failures without rolling back other VMs. Services started after enumeration
 /// keep running.
 /// Return the summary and whether every VM acted on succeeded.
@@ -2920,7 +2963,10 @@ pub fn pause_cmd(
     };
     let mut out = String::new();
     let mut ok = true;
-    for e in selected.iter().filter(|e| !all || e.control.is_some()) {
+    for e in selected
+        .iter()
+        .filter(|e| !all || e.control.is_some() || e.services_only())
+    {
         let (lines, done) = pause_run(e, service, req);
         out.push_str(&lines);
         ok &= done;
@@ -2980,11 +3026,13 @@ fn run_vms(entry: &VmEntry, service: Option<&str>) -> Result<Vec<RunVm>> {
         let control = crate::vmm::vm_control_socket(&entry.state_dir.join(format!("svc-{name}")));
         return Ok(vec![service_vm(name, control)]);
     }
-    let primary = RunVm {
+    // A services-only compose run has no primary to act on.
+    let primary = (!entry.services_only()).then(|| RunVm {
         name: format!("{} (pid {})", entry.label, entry.pid),
         control: entry.control.clone(),
-    };
-    Ok(std::iter::once(primary)
+    });
+    Ok(primary
+        .into_iter()
         .chain(
             service_vms(&entry.state_dir)?
                 .into_iter()
@@ -4884,6 +4932,58 @@ PUBLISHED     -
         let err = control_by(&slow, &req, Deadline::in_secs(1), None, |_| {}).unwrap_err();
         assert!(began.elapsed() < bound, "{err:#}");
         serve.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A run without services has no manager. A services-only run has no exec channel,
+    /// so contact its manager through the host socket in its state directory.
+    #[test]
+    fn a_services_only_run_has_its_control_socket_in_its_state_dir() {
+        let mut e = entry(PathBuf::from("/s/shop"), None);
+        assert_eq!(control_socket(&e), None);
+        e.services.push(ServiceEntry {
+            name: "db".into(),
+            exec_addr: "vsock-auto:///s/shop/svc-db/vsock.sock:4444".into(),
+            stale_recipe: None,
+        });
+        e.exec_addr = String::new();
+        assert_eq!(
+            control_socket(&e),
+            Some(crate::manager::host_control_socket(Path::new(
+                "/s/shop/vsock.sock"
+            )))
+        );
+    }
+
+    /// Without a primary, reboot must never send the fatal SIGUSR1. Pause targets only
+    /// services, and commands that need a guest list the services to choose from.
+    #[test]
+    fn a_services_only_run_is_acted_on_through_its_services() {
+        let _homes = crate::testutil::Homes::new("services-only");
+        let dir = tmpdir("services-only");
+        let mut run = crate::testutil::StandIn::locking(&dir, false);
+        let mut e = run_entry(&dir, &run);
+        e.label = "shop/compose.yaml".into();
+        e.exec_addr = String::new();
+        e.services = ["db", "web"]
+            .iter()
+            .map(|s| ServiceEntry {
+                name: s.to_string(),
+                exec_addr: String::new(),
+                stale_recipe: None,
+            })
+            .collect();
+        assert!(e.services_only());
+        assert!(matches!(reboot_one(&e, false), Rebooted::NoGuest));
+        assert!(matches!(reboot_one(&e, true), Rebooted::NoGuest));
+        assert!(run.alive(), "the run was signalled");
+        assert_eq!(run_vms(&e, None).unwrap(), []);
+        // Unnamed, it goes by its pid.
+        let p = e.pid;
+        assert_eq!(
+            e.name_a_service().to_string(),
+            format!("that run boots compose services only; name one: {p}/db, {p}/web")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

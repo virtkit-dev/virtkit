@@ -113,6 +113,9 @@ pub async fn attach(entry: &vms::VmEntry, interval_secs: u64, summary: bool) -> 
     if interval_secs == 0 {
         bail!("--interval must be at least 1 second (got 0)");
     }
+    if entry.services_only() {
+        bail!("that run boots compose services only, which `vk atop` cannot record");
+    }
     let addr: SocketAddr = entry
         .exec_addr
         .parse()

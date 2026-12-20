@@ -1,4 +1,4 @@
-//! Pinned runs record startup in [`FILE`] until their primary registers. Whole-VM stops
+//! Pinned runs record startup in [`FILE`] until they register. Whole-VM stops
 //! record shutdown before signalling the run or killing its VMMs. A record identifies the run by
 //! pid and start time and includes the transition time and any stop deadline.
 //!
