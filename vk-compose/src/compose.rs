@@ -2,14 +2,16 @@
 //! declaration, kept isomorphic to compose so a compose file (or a GitLab CI
 //! `services:` block, which is a subset of it) migrates mechanically.
 //!
+//! Top level: `services:`, `volumes:` (named volumes, each a disk vk keeps) and `secrets:`.
 //! Supported per service: `image` xor `build.{context, dockerfile (string or list —
 //! a vk extension merging the files into one stage namespace), target, args,
 //! additional_contexts (directories only)}`,
 //! `environment` (with `env_file` read under it), `command`, `entrypoint`, `user`,
-//! `hostname`, `depends_on` (start-ordering only), `volumes` (bind mounts; `,optional`
-//! skips an absent source) and `profiles` (a profiled service stays down at start-up
-//! unless activated or depended on). **Any other key is a hard error** — silently
-//! ignoring a compose key would silently change behavior.
+//! `hostname`, `depends_on` (start order, health or successful completion), `healthcheck`,
+//! `secrets`, `x-virtkit`, `volumes` and `profiles`. Volumes are binds (`,optional` skips
+//! an absent source) or named volumes declared under top-level `volumes:`. A profiled
+//! service starts only when activated or required by another service.
+//! **Unknown keys are errors.** Ignoring one could silently change behavior.
 //!
 //! ```yaml
 //! services:
@@ -218,8 +220,8 @@ pub enum Source {
 }
 
 /// A bind mount
-/// (`host:guest[:(ro|rw|overlay[,persist]|socket)[,optional]|:disk[,size=SIZE]]`).
-/// Named volumes are not supported.
+/// (`host:guest[:(ro|rw|overlay[,persist]|socket)[,optional]|:disk[,size=SIZE]]`), or a named
+/// volume (`name:guest[:rw]`), which is a `disk` whose backing file vk keeps.
 #[derive(Debug, Clone)]
 pub struct Volume {
     pub host: PathBuf,
@@ -270,6 +272,46 @@ pub struct Volume {
     /// plain (tmpfs) overlay and on every non-overlay volume; filled in by [`map_service`],
     /// which alone knows the owning service's name. See [`ensure_persist_overlay_backing`].
     pub persist_backing: Option<PathBuf>,
+    /// Project or host volume backed by `host`. `None` for a bind. Without a data directory,
+    /// a host volume has an empty `host` and [`check_named_volumes`] rejects its use.
+    pub named: Option<NamedVolume>,
+}
+
+/// A named volume a service mounts, as the compose file's top-level `volumes:` declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedVolume {
+    /// Name used for the backing file.
+    pub name: String,
+    /// Shared across projects on this host (`name:` or `external: true`).
+    pub shared: bool,
+    /// `external: true` requires an existing volume. Boot fails if it is missing.
+    pub external: bool,
+}
+
+impl NamedVolume {
+    /// A project volume and a host volume can have the same name.
+    fn key(&self) -> (bool, &str) {
+        (self.shared, &self.name)
+    }
+
+    /// Require a nonempty backing path. For external volumes, the path must exist.
+    fn check_available(&self, host: &Path) -> Result<()> {
+        let name = &self.name;
+        if host.as_os_str().is_empty() {
+            bail!(
+                "volume {name:?}: a host-wide volume (`name:` or `external`) is kept in vk's data \
+                 directory, which this run has none of"
+            );
+        }
+        if self.external && !host.exists() {
+            bail!(
+                "external volume {name:?} does not exist ({}): the first run to mount it from a \
+                 compose file declaring it with `name: {name}` and no `external` creates it",
+                host.display()
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Volume {
@@ -415,6 +457,32 @@ pub fn dependency_closure(units: &[Unit], root: usize) -> Vec<bool> {
     on
 }
 
+/// Before building or booting the units selected by `on`, reject missing external volumes,
+/// host volumes without a data directory and disks shared by two selected services.
+/// Only one guest can mount a named volume at a time.
+pub fn check_named_volumes(units: &[Unit], on: &[bool]) -> Result<()> {
+    let mut mounted_by: BTreeMap<(bool, &str), &str> = BTreeMap::new();
+    for (unit, _) in units.iter().zip(on).filter(|(_, on)| **on) {
+        for vol in &unit.volumes {
+            let Some(named) = &vol.named else { continue };
+            named
+                .check_available(&vol.host)
+                .with_context(|| format!("service {}", unit.name))?;
+            if let Some(other) = mounted_by.insert(named.key(), &unit.name)
+                && other != unit.name
+            {
+                let name = &named.name;
+                bail!(
+                    "volume {name:?} is mounted by both services {other} and {}: a named volume \
+                     is one guest's at a time",
+                    unit.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reserved `${VK_*}` interpolation values for a local run.
 ///
 /// They expose the workspace, state directory, running `vk`, and effective uid/gid without
@@ -435,13 +503,16 @@ pub struct Builtins {
     pub uid: u32,
     /// `${VK_GID}` — the effective host gid, as `uid`
     pub gid: u32,
-    /// Where auto-managed persistent backings (`persist_root` roots, `overlay,persist` uppers)
-    /// are kept. `Some` is a *durable* state dir — the run pins one (`vk dev`, or an explicit
-    /// `--state-dir`), so the backings that must outlive the run live under it, out of the
-    /// workspace and so out of the guest's view. `None` (an ephemeral per-pid scratch, or no
-    /// state dir) keeps them beside the compose file under `.virtkit/`, the only place that
-    /// survives the run. Not a `${VK_*}` name; set apart from [`Self::resolve`].
+    /// Base for `persist_root` roots, `overlay,persist` uppers and project volumes.
+    /// A run's own durable state directory (`vk dev`, `--state-dir` or `--name`) keeps these
+    /// outside the workspace and the guest's view. Otherwise `None` puts them under `.virtkit/`
+    /// beside the compose file, where the project's next run finds them.
+    /// The caller sets this separately from [`Self::resolve`]. It has no `${VK_*}` name.
     pub persist_anchor: Option<PathBuf>,
+    /// Host volumes (`name:` or `external: true`) live under `$XDG_DATA_HOME/virtkit/volumes`
+    /// or `~/.local/share/virtkit/volumes`. `None` if neither base path is absolute.
+    /// This field has no `${VK_*}` name.
+    pub volumes: Option<PathBuf>,
 }
 
 /// Every name [`Builtins`] answers. References reserve the entire `VK_` prefix so typos do
@@ -475,6 +546,7 @@ impl Builtins {
             gid: unsafe { libc::getegid() },
             // The caller sets this only when the state dir is durable; see the field doc.
             persist_anchor: None,
+            volumes: host_volumes_dir(),
         })
     }
 
@@ -507,6 +579,24 @@ impl Builtins {
             ),
         }
     }
+}
+
+/// Where the host's named volumes are kept: `$XDG_DATA_HOME/virtkit/volumes`, else
+/// `~/.local/share/virtkit/volumes`, whatever the configured state directory.
+pub fn host_volumes_dir() -> Option<PathBuf> {
+    host_volumes(&|name| std::env::var_os(name))
+}
+
+/// Match `vk_registry::cachehome::data_base` by using only absolute paths from `var`.
+/// Prefer `$XDG_DATA_HOME/virtkit/volumes`, then `$HOME/.local/share/virtkit/volumes`.
+fn host_volumes(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let absolute = |v: std::ffi::OsString| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
+    let data = var("XDG_DATA_HOME").and_then(absolute).or_else(|| {
+        var("HOME")
+            .and_then(absolute)
+            .map(|home| home.join(".local").join("share"))
+    })?;
+    Some(data.join("virtkit").join("volumes"))
 }
 
 /// Validate a builtin path for interpolation. The short volume syntax reparses `:` as a
@@ -954,10 +1044,34 @@ pub fn parse(
         };
         secrets.insert(name, path);
     }
+    let own_volumes = anchor
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| virtkit_dir(base))
+        .join("volumes");
+    let host_volumes = builtins.and_then(|b| b.volumes.as_deref());
+    let mut volumes = BTreeMap::new();
+    for (name, volume) in file.volumes {
+        let declared = declare_volume(
+            &name,
+            volume.unwrap_or_default(),
+            &own_volumes,
+            host_volumes,
+        )
+        .with_context(|| format!("volume {name:?}"))?;
+        // Two keys can name one host volume, which has one capacity.
+        if let Some(size) = declared.size_mib
+            && let Some((other, _)) = volumes.iter().find(|(_, v): &(_, &DeclaredVolume)| {
+                v.named.key() == declared.named.key() && v.size_mib.is_some_and(|s| s != size)
+            })
+        {
+            bail!("volumes {other:?} and {name:?} give one volume two sizes");
+        }
+        volumes.insert(name, declared);
+    }
     let mut units = Vec::new();
     for (name, svc) in file.services {
         units.push(
-            map_service(&name, svc, base, anchor, &secrets)
+            map_service(&name, svc, base, anchor, &secrets, &volumes)
                 .with_context(|| format!("service {name:?}"))?,
         );
     }
@@ -1322,12 +1436,144 @@ pub fn check_service_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resolved `volumes:` entry. First use creates a non-external disk at `size_mib` or
+/// the default capacity.
+struct DeclaredVolume {
+    /// `None` for a host-wide volume in a run with no data directory: refused once a booting
+    /// service mounts it.
+    path: Option<PathBuf>,
+    named: NamedVolume,
+    size_mib: Option<u64>,
+}
+
+/// Resolve a project volume to `own/<key>.qcow2` or a host volume (`name:` or
+/// `external: true`) to `host/<name>.qcow2`.
+fn declare_volume(
+    key: &str,
+    volume: ComposeVolume,
+    own: &Path,
+    host: Option<&Path>,
+) -> Result<DeclaredVolume> {
+    if !is_volume_name(key) {
+        bail!("a volume name is [A-Za-z0-9][A-Za-z0-9_.-]*");
+    }
+    let external = match volume.external {
+        None | Some(External::Flag(Scalar::Null)) => false,
+        Some(External::Legacy(_)) => {
+            bail!(
+                "external: expected true or false (Docker's deprecated `external: {{ name: NAME }}` \
+                 is `name: NAME` with `external: true`)"
+            )
+        }
+        Some(External::Flag(s)) => match s.into_string().to_ascii_lowercase().as_str() {
+            "true" => true,
+            "false" => false,
+            s => bail!("external: expected true or false, got {s:?}"),
+        },
+    };
+    let size_mib = match volume.x_virtkit.and_then(|x| x.size) {
+        None => None,
+        Some(size) => {
+            let size = size.into_string();
+            Some(
+                crate::vmm::parse_mem_mib(&size)
+                    .filter(|mib| *mib > 0)
+                    .with_context(|| {
+                        format!("x-virtkit.size: expected e.g. 10G or 512M, got {size:?}")
+                    })?,
+            )
+        }
+    };
+    if external && size_mib.is_some() {
+        bail!("x-virtkit.size does not apply to an external volume: it already exists");
+    }
+    let name = volume
+        .name
+        .filter(|n| !matches!(n, Scalar::Null))
+        .map(Scalar::into_string);
+    let (name, path, shared) = match (external, name) {
+        (false, None) => (
+            key.to_string(),
+            Some(own.join(format!("{key}.qcow2"))),
+            false,
+        ),
+        (_, name) => {
+            let name = name.unwrap_or_else(|| key.to_string());
+            if !is_volume_name(&name) {
+                bail!("name {name:?}: a volume name is [A-Za-z0-9][A-Za-z0-9_.-]*");
+            }
+            let path = host.map(|host| host.join(format!("{name}.qcow2")));
+            (name, path, true)
+        }
+    };
+    if name.len() > MAX_VOLUME_NAME {
+        bail!("a volume name is at most {MAX_VOLUME_NAME} characters");
+    }
+    Ok(DeclaredVolume {
+        path,
+        named: NamedVolume {
+            name,
+            shared,
+            external,
+        },
+        size_mib,
+    })
+}
+
+/// Leave room for the `.qcow2` suffix and the temporary file's prefix and nonce.
+const MAX_VOLUME_NAME: usize = 200;
+
+/// A named volume's mount, `name:guest[:rw]`, if `spec` is one: `None` for a bind.
+fn named_mount(spec: &str, declared: &BTreeMap<String, DeclaredVolume>) -> Result<Option<Volume>> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let (name, guest) = match parts.as_slice() {
+        [name, ..] if !is_volume_name(name) => return Ok(None),
+        [name, guest] | [name, guest, "rw"] => (*name, *guest),
+        [_, _, mode] => bail!(
+            "volume {spec:?}: a named volume is a disk, mounted read-write: it takes no {mode:?}"
+        ),
+        _ => bail!("bad volume {spec:?} (want name:guest[:rw])"),
+    };
+    let volume = declared.get(name).with_context(|| {
+        format!("volume {spec:?}: {name:?} is not declared in the top-level `volumes:`")
+    })?;
+    if !guest.starts_with('/') {
+        bail!("volume {spec:?}: the guest path must be absolute");
+    }
+    if !cmdline_safe(guest) {
+        bail!("volume {spec:?}: a disk's guest path may not contain ',' or whitespace");
+    }
+    Ok(Some(Volume {
+        host: volume.path.clone().unwrap_or_default(),
+        guest: guest.to_string(),
+        read_only: false,
+        overlay: false,
+        persist: false,
+        is_file: false,
+        disk: true,
+        socket: false,
+        immutable: false,
+        disk_size_mib: volume.size_mib,
+        persist_backing: None,
+        named: Some(volume.named.clone()),
+    }))
+}
+
+/// A Docker volume name: a letter or digit, then letters, digits, `_`, `.` and `-`. No host
+/// path is one: it starts with `/`, `.` or `~`.
+fn is_volume_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 fn map_service(
     name: &str,
     svc: ComposeService,
     base: &Path,
     persist_anchor: Option<&Path>,
     declared_secrets: &BTreeMap<String, PathBuf>,
+    declared_volumes: &BTreeMap<String, DeclaredVolume>,
 ) -> Result<Unit> {
     check_service_name(name)?;
     // Resolve one anchor for roots and overlays: the durable state dir, or `.virtkit/`
@@ -1356,8 +1602,21 @@ fn map_service(
         .flat_map(|entry| entry.lines())
         .map(str::trim)
         .filter(|spec| !spec.is_empty())
-        .filter_map(|spec| parse_volume(spec, base).transpose())
+        .filter_map(|spec| match named_mount(spec, declared_volumes) {
+            Ok(Some(volume)) => Some(Ok(volume)),
+            Ok(None) => parse_volume(spec, base).transpose(),
+            Err(e) => Some(Err(e)),
+        })
         .collect::<Result<_>>()?;
+    // A disk can only be attached once.
+    let mut seen = HashSet::new();
+    for vol in &volumes {
+        if let Some(named) = &vol.named
+            && !seen.insert(named.key())
+        {
+            bail!("volume {:?} is mounted twice", named.name);
+        }
+    }
     // Resolve `overlay,persist` backings here: `parse_volume` (shared with `run -v`)
     // lacks the service name needed to key them under `anchor`.
     for vol in &mut volumes {
@@ -1511,6 +1770,7 @@ fn map_service(
             immutable: false,
             disk_size_mib: None,
             persist_backing: None,
+            named: None,
         }));
     }
     // A Windows guest runs a shell-form test from a batch file, which a newline would end.
@@ -1689,10 +1949,10 @@ fn file_bind_name_ok(host: &Path) -> bool {
 
 /// Parse a bind mount:
 /// `host:guest[:(ro|rw|overlay[,persist]|socket)[,optional]|:disk[,size=SIZE]]`.
-/// Named volumes are rejected because vk has no volume manager. `Ok(None)` means an
-/// `optional` bind's source is absent. `run -v/--volume` uses the same syntax, resolved
-/// from the caller's cwd rather than the compose file's directory. `size=` also sizes an
-/// `overlay,persist` upper's backing ext4.
+/// A named volume (`name:guest`) is refused here: only a compose file's top-level `volumes:`
+/// declares one. `Ok(None)` means an `optional` bind's source is absent. `run -v/--volume`
+/// uses the same syntax, resolved from the caller's cwd rather than the compose file's
+/// directory. `size=` also sizes an `overlay,persist` upper's backing ext4.
 pub fn parse_volume(spec: &str, base: &Path) -> Result<Option<Volume>> {
     let parts: Vec<&str> = spec.split(':').collect();
     let (host, guest, mode_field) = match parts.as_slice() {
@@ -1704,8 +1964,14 @@ pub fn parse_volume(spec: &str, base: &Path) -> Result<Option<Volume>> {
              |:disk[,size=SIZE]])"
         ),
     };
+    if is_volume_name(host) {
+        bail!(
+            "volume {spec:?}: a named volume is declared in a compose file's top-level \
+             `volumes:` (bind-mount a path here)"
+        );
+    }
     if !(host.starts_with('/') || host.starts_with('.') || host.starts_with('~')) {
-        bail!("volume {spec:?}: named volumes are not supported (bind-mount a path)");
+        bail!("volume {spec:?}: a bind's host path starts with / or .");
     }
     if host.starts_with('~') {
         bail!("volume {spec:?}: ~ expansion is not supported (use an absolute path)");
@@ -1877,6 +2143,7 @@ pub fn parse_volume(spec: &str, base: &Path) -> Result<Option<Volume>> {
         // Anchored on the compose file and keyed by service name, so it can only be settled
         // once the owning service is known — [`map_service`] fills it in.
         persist_backing: None,
+        named: None,
     }))
 }
 
@@ -1894,6 +2161,9 @@ const DEFAULT_DISK_VOLUME_MIB: u64 = 65536; // 64 GiB
 pub fn ensure_disk_backing(vol: &Volume) -> Result<()> {
     if !vol.disk || vol.host.exists() {
         return Ok(());
+    }
+    if let Some(named) = &vol.named {
+        named.check_available(&vol.host)?;
     }
     create_qcow2_ext4(&vol.host, vol.disk_size_mib)
         .with_context(|| format!("disk volume {}", vol.host.display()))
@@ -2440,6 +2710,40 @@ struct ComposeFile {
     services: BTreeMap<String, ComposeService>,
     #[serde(default)]
     secrets: BTreeMap<String, ComposeSecret>,
+    /// named volumes; `name:` alone (a null) declares one with no settings
+    #[serde(default)]
+    volumes: BTreeMap<String, Option<ComposeVolume>>,
+}
+
+/// A top-level named volume.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ComposeVolume {
+    #[serde(default)]
+    external: Option<External>,
+    /// scalar, so `name: 123` is a name rather than a type error
+    #[serde(default)]
+    name: Option<Scalar>,
+    #[serde(rename = "x-virtkit", default)]
+    x_virtkit: Option<XVolume>,
+}
+
+/// `external` takes a flag. Reject Docker's deprecated `{ name: NAME }` form with a
+/// pointer to `name:`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum External {
+    /// scalar, not bool, for the same reason as `x-virtkit.nested`
+    Flag(Scalar),
+    Legacy(serde::de::IgnoredAny),
+}
+
+/// A named volume's `x-virtkit`: the capacity a new one is made with.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XVolume {
+    #[serde(default)]
+    size: Option<Scalar>,
 }
 
 /// A top-level compose secret. Only the `file:` source is supported.
@@ -3799,6 +4103,7 @@ mod tests {
             socket: false,
             disk_size_mib: Some(32),
             persist_backing: Some(backing.clone()),
+            named: None,
         };
         // A marker appended to the qcow2 stands in for the guest's overlay writes; a reset
         // recreates the file, so the marker survives reuse and disappears on reset.
@@ -4136,14 +4441,239 @@ mod tests {
     }
 
     #[test]
-    fn volumes_are_bind_mounts_only() {
+    fn volumes_are_bind_mounts_or_declared_named_volumes() {
         let u = one("services:\n  s:\n    image: x\n    volumes:\n      - ./data:/data:ro\n");
         assert_eq!(u.volumes[0].host, PathBuf::from("/base/./data"));
         assert_eq!(u.volumes[0].guest, "/data");
-        assert!(u.volumes[0].read_only);
+        assert!(u.volumes[0].read_only && u.volumes[0].named.is_none());
         let named = "services:\n  s:\n    image: x\n    volumes:\n      - dbdata:/var/lib\n";
         let err = parse(named, Path::new("/b")).unwrap_err();
-        assert!(format!("{err:#}").contains("named volumes"), "{err:#}");
+        assert!(format!("{err:#}").contains("not declared"), "{err:#}");
+        let err = super::parse_volume("dbdata:/var/lib", Path::new("/b")).unwrap_err();
+        assert!(format!("{err:#}").contains("top-level"), "{err:#}");
+        // Neither a name nor a path: refused, never a bind relative to the file.
+        for spec in ["data/sub:/x", "_x:/y"] {
+            let err = super::parse_volume(spec, Path::new("/b")).unwrap_err();
+            assert!(format!("{err:#}").contains("starts with / or ."), "{err:#}");
+        }
+        let err = super::parse_volume("./d.qcow2:/d:disk,size=0", Path::new("/b")).unwrap_err();
+        assert!(format!("{err:#}").contains("bad disk size"), "{err:#}");
+    }
+
+    /// The host's volumes for a test: `<dir>/volumes`, beside the run's state dir.
+    fn volume_builtins(dir: &Path) -> Builtins {
+        let state = dir.join("state");
+        Builtins {
+            state_dir: Some(state.clone()),
+            persist_anchor: Some(state),
+            volumes: Some(dir.join("volumes")),
+            ..builtins("/ws", None)
+        }
+    }
+
+    #[test]
+    fn a_named_volume_is_a_disk_kept_with_the_project_or_on_the_host_under_its_name() {
+        let dir = Path::new("/run");
+        let yaml = "services:\n  db:\n    image: pg\n    volumes:\n      - data:/var/lib/pg\n\
+                    \x20     - shared:/srv:rw\n      - ext:/ext\n\
+                    volumes:\n  data:\n    x-virtkit: { size: 20G }\n  shared:\n    name: media\n\
+                    \x20 ext:\n    external: true\n  unused: {}\n";
+        let units = super::parse(
+            yaml,
+            Path::new("/p"),
+            &|_| None,
+            Some(&volume_builtins(dir)),
+        )
+        .unwrap();
+        let v = &units[0].volumes;
+        assert!(v.iter().all(|v| v.disk && !v.read_only && !v.is_file));
+        assert_eq!(v[0].host, dir.join("state/volumes/data.qcow2"));
+        assert_eq!(v[0].guest, "/var/lib/pg");
+        assert_eq!(v[0].disk_size_mib, Some(20 * 1024));
+        assert_eq!(
+            v[0].named,
+            Some(NamedVolume {
+                name: "data".into(),
+                shared: false,
+                external: false
+            })
+        );
+        assert_eq!(v[1].host, dir.join("volumes/media.qcow2"));
+        let media = v[1].named.as_ref().unwrap();
+        assert_eq!(
+            (media.name.as_str(), media.shared, media.external),
+            ("media", true, false)
+        );
+        assert_eq!(v[2].host, dir.join("volumes/ext.qcow2"));
+        let ext = v[2].named.as_ref().unwrap();
+        assert!(ext.shared && ext.external);
+        // Without a durable state dir, the project's own are kept beside the file.
+        let own = "services:\n  db:\n    image: pg\n    volumes: [data:/d]\nvolumes:\n  data:\n";
+        let units = parse(own, Path::new("/p")).unwrap();
+        assert_eq!(
+            units[0].volumes[0].host,
+            PathBuf::from("/p/.virtkit/volumes/data.qcow2")
+        );
+    }
+
+    #[test]
+    fn a_named_volume_is_mounted_read_write_and_declared_with_what_vk_reads() {
+        let dir = Path::new("/run");
+        let load = |yaml: &str| {
+            super::parse(
+                yaml,
+                Path::new("/p"),
+                &|_| None,
+                Some(&volume_builtins(dir)),
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
+            .unwrap_err()
+        };
+        let svc = |mount: &str, decl: &str| {
+            format!(
+                "services:\n  s:\n    image: x\n    volumes: [\"{mount}\"]\nvolumes:\n  v:{decl}\n"
+            )
+        };
+        for (yaml, says) in [
+            (svc("v:/d:ro", ""), "read-write"),
+            (svc("v:d", ""), "absolute"),
+            (svc("v:/a b", ""), "whitespace"),
+            (
+                svc("v:/d", &format!(" {{ name: {} }}", "x".repeat(201))),
+                "at most 200",
+            ),
+            (
+                svc(
+                    "v:/d",
+                    " { name: m, x-virtkit: { size: 1G } }\n  w: { name: m, x-virtkit: { size: 2G } }",
+                ),
+                "two sizes",
+            ),
+            (svc("v:/d", " { driver: local }"), "driver"),
+            (svc("v:/d", " { external: yes }"), "external"),
+            (svc("v:/d", " { external: { name: x } }"), "deprecated"),
+            (svc("v:/d", " { name: '../x' }"), "volume name"),
+            (
+                svc("v:/d", " { x-virtkit: { size: big } }"),
+                "x-virtkit.size",
+            ),
+            (
+                svc("v:/d", " { external: true, x-virtkit: { size: 1G } }"),
+                "does not apply to an external volume",
+            ),
+        ] {
+            let err = load(&yaml);
+            assert!(err.contains(says), "{yaml}: {err}");
+        }
+        // Without a data directory, as on the GitLab executor, a host volume can be
+        // parsed but cannot be mounted.
+        let units = parse(&svc("v:/d", " { name: media }"), Path::new("/p")).unwrap();
+        super::check_named_volumes(&units, &[false]).unwrap();
+        for err in [
+            super::check_named_volumes(&units, &[true]).unwrap_err(),
+            ensure_disk_backing(&units[0].volumes[0]).unwrap_err(),
+        ] {
+            assert!(format!("{err:#}").contains("data directory"), "{err:#}");
+        }
+        assert!(parse(&svc("v:/d", ""), Path::new("/p")).is_ok());
+        // A null `name:` or `external:` is as good as none: the file's own volume.
+        let units = parse(&svc("v:/d", " { name: ~, external: ~ }"), Path::new("/p")).unwrap();
+        assert!(!units[0].volumes[0].named.as_ref().unwrap().shared);
+    }
+
+    #[test]
+    fn a_named_volume_is_one_services_at_a_time() {
+        let twice = "services:\n  s:\n    image: x\n    volumes: [v:/a, v:/b]\nvolumes:\n  v:\n";
+        let err = parse(twice, Path::new("/p")).unwrap_err();
+        assert!(format!("{err:#}").contains("mounted twice"), "{err:#}");
+        let shared = "services:\n  a:\n    image: x\n    volumes: [v:/d]\n  b:\n    image: x\n\
+                      \x20   volumes: [v:/d]\n    profiles: [p]\nvolumes:\n  v:\n";
+        let units = parse(shared, Path::new("/p")).unwrap();
+        // A profile keeping one of the two down lets the other boot.
+        super::check_named_volumes(&units, &[true, false]).unwrap();
+        let err = super::check_named_volumes(&units, &[true, true]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mounted by both services a and b"),
+            "{err:#}"
+        );
+        // Both keys refer to the same host volume. The project's `m` is separate.
+        let load = |b: &str| {
+            super::parse(
+                &format!(
+                    "services:\n  a:\n    image: x\n    volumes: [v:/d]\n  b:\n    image: x\n\
+                     \x20   volumes: [{b}:/d]\nvolumes:\n  v: {{ name: m }}\n  w: {{ name: m }}\n  m:\n"
+                ),
+                Path::new("/p"),
+                &|_| None,
+                Some(&volume_builtins(Path::new("/run"))),
+            )
+            .unwrap()
+        };
+        assert!(super::check_named_volumes(&load("w"), &[true, true]).is_err());
+        super::check_named_volumes(&load("m"), &[true, true]).unwrap();
+    }
+
+    #[test]
+    fn a_named_volumes_settings_interpolate() {
+        let yaml = "services:\n  s:\n    image: x\n    volumes: [v:/d]\nvolumes:\n  v:\n\
+                    \x20   name: ${N}\n    external: ${E:-false}\n    x-virtkit: { size: \"${S}\" }\n";
+        let env = |name: &str| match name {
+            "N" => Some("media".to_string()),
+            "S" => Some("3G".to_string()),
+            _ => None,
+        };
+        let builtins = volume_builtins(Path::new("/run"));
+        let units = super::parse(yaml, Path::new("/p"), &env, Some(&builtins)).unwrap();
+        let v = &units[0].volumes[0];
+        assert_eq!(v.host, Path::new("/run/volumes/media.qcow2"));
+        assert_eq!(v.disk_size_mib, Some(3 * 1024));
+    }
+
+    #[test]
+    fn an_external_volume_is_never_made_and_another_on_first_use() {
+        let dir = vk_testtmp::Scratch::dir("compose-named");
+        let yaml = "services:\n  s:\n    image: x\n    volumes: [ext:/e, own:/o]\n\
+                    volumes:\n  ext:\n    external: true\n  own:\n    x-virtkit: { size: 64M }\n";
+        let units = super::parse(
+            yaml,
+            Path::new("/p"),
+            &|_| None,
+            Some(&volume_builtins(&dir)),
+        )
+        .unwrap();
+        let (ext, own) = (&units[0].volumes[0], &units[0].volumes[1]);
+        let err = ensure_disk_backing(ext).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("external volume \"ext\" does not exist"),
+            "{err:#}"
+        );
+        assert!(!ext.host.exists());
+        // Only services selected for boot need their external volumes.
+        assert!(super::check_named_volumes(&units, &[true]).is_err());
+        super::check_named_volumes(&units, &[false]).unwrap();
+        ensure_disk_backing(own).unwrap();
+        assert!(own.host.is_file());
+    }
+
+    #[test]
+    fn the_hosts_volumes_follow_vks_data_directory() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        assert_eq!(
+            host_volumes(&env(&[("XDG_DATA_HOME", "/xdg"), ("HOME", "/h")])),
+            Some(PathBuf::from("/xdg/virtkit/volumes"))
+        );
+        assert_eq!(
+            host_volumes(&env(&[("XDG_DATA_HOME", "rel"), ("HOME", "/h")])),
+            Some(PathBuf::from("/h/.local/share/virtkit/volumes"))
+        );
+        assert_eq!(host_volumes(&env(&[])), None);
     }
 
     #[test]
@@ -5361,6 +5891,7 @@ mod tests {
             uid: 1000,
             gid: 1001,
             persist_anchor: None,
+            volumes: None,
         }
     }
 
@@ -5499,6 +6030,14 @@ mod tests {
                 .contains(&("PGDATA".to_string(), "/var/lib/postgresql/data".to_string()))
         );
 
+        // The project's own named volume, kept beside the file with no durable state dir.
+        let cache = &by_name("cache").volumes[0];
+        assert!(cache.disk && cache.named.is_some());
+        assert_eq!(
+            cache.host,
+            Path::new("/proj/.virtkit/volumes/cachedata.qcow2")
+        );
+        assert_eq!(cache.disk_size_mib, Some(1024));
         // `${CACHE_MEM:-256mb}` took its default: nothing resolved it.
         assert!(
             by_name("cache")

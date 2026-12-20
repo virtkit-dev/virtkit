@@ -1025,19 +1025,22 @@ pub(crate) fn lock_disk_volumes<'a>(
     let mut ids: Vec<(u64, u64)> = Vec::new();
     for vol in vols.into_iter().filter(|v| v.disk) {
         crate::compose::ensure_disk_backing(vol)?;
-        let md = std::fs::metadata(&vol.host)
-            .with_context(|| format!("disk volume {}", vol.host.display()))?;
+        // Identify vk-managed disks by the volume names users supplied.
+        let what = match &vol.named {
+            Some(named) => format!("volume {:?} ({})", named.name, vol.host.display()),
+            None => format!("disk volume {}", vol.host.display()),
+        };
+        let md = std::fs::metadata(&vol.host).with_context(|| what.clone())?;
         if ids.contains(&(md.dev(), md.ino())) {
-            bail!("disk volume {}: declared twice", vol.host.display());
+            bail!("{what}: declared twice");
         }
         locks.push(crate::run::lock_exclusive(&vol.host, |file| {
             let holder = crate::run::flock_holder(file)
                 .map(|h| format!(" ({h})"))
                 .unwrap_or_default();
             anyhow::anyhow!(
-                "disk volume {} is in use by another guest{holder}: one guest mounts it at a \
-                 time, until that guest's VM exits (it may still be shutting down)",
-                vol.host.display()
+                "{what} is in use by another guest{holder}: one guest mounts it at a time, \
+                 until that guest's VM exits (it may still be shutting down)"
             )
         })?);
         ids.push((md.dev(), md.ino()));
@@ -1075,6 +1078,18 @@ mod tests {
         lock_disk_volumes([&vol]).unwrap();
         let err = lock_disk_volumes([&vol, &vol]).unwrap_err();
         assert!(format!("{err:#}").contains("declared twice"), "{err:#}");
+        // A named volume is reported by its name.
+        let named = crate::compose::Volume {
+            named: Some(crate::compose::NamedVolume {
+                name: "data".into(),
+                shared: false,
+                external: false,
+            }),
+            ..vol
+        };
+        let _held = lock_disk_volumes([&named]).unwrap();
+        let err = lock_disk_volumes([&named]).unwrap_err();
+        assert!(format!("{err:#}").contains("volume \"data\" ("), "{err:#}");
     }
 
     #[test]

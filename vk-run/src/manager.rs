@@ -245,6 +245,10 @@ impl Manager {
             }
             (st.unit.clone(), st.stops)
         };
+        // Check for missing external volumes and host data directories before waiting or building.
+        if let Err(e) = crate::compose::check_named_volumes(std::slice::from_ref(&unit), &[true]) {
+            return Reply::err(format!("starting {name}: {e:#}"));
+        }
         // Wait for dependency health or completion without the lock so `list`/`status`
         // can answer meanwhile.
         if let Err(e) = self.wait_dependencies(&unit, stops) {

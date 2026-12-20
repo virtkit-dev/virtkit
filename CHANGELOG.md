@@ -12,6 +12,13 @@ All notable changes to virtkit will be documented in this file.
   persistent roots and overlays. With `--detach` alone, they stay in `.virtkit/` beside the
   compose file, where the project's next run finds them. No project needs a placeholder
   VM to be remembered.
+- **Compose named volumes.** A compose file's top-level `volumes:` declares volumes its
+  services mount as `name:/path`, one service at a time. On first use, vk copies the image
+  directory into a new disk sized with `x-virtkit: { size: 20G }`. `name:` shares a host
+  volume across projects. `external: true` requires an existing host volume.
+  With `--name`, `--state-dir` or a detached primary VM, a run keeps its own project
+  volumes, and `vk delete` removes them when it removes the state directory. Otherwise
+  they stay in `.virtkit/` beside the compose file.
 - **Windows guests can return unused memory to the host.** With `"balloon": true` and
   virtio-win's balloon driver, opt in with `"reclaim": "auto"` in `vm.json`,
   `vk run --reclaim auto` or `x-virtkit.reclaim`. The guest keeps a reserve based on its RAM
@@ -56,6 +63,8 @@ All notable changes to virtkit will be documented in this file.
   reduces it or lowers a file-size floor. If a window would shrink below 64M, the share
   runs without DAX. Rereading a file larger than its window is slow: a 1G guest with one
   share now has a 4G window instead of 8G. `--dax 8G` restores the former size.
+- **`${state}/volumes` is reserved for compose named volumes.** Move `[dev.mounts]` sources
+  and custom disks out of it.
 
 ### Fixed
 

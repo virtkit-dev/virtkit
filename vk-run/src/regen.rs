@@ -65,7 +65,9 @@ const MACHINE_FILES: &[&str] = &[UEFI_VARS, GENERATION_ID, SYSTEM_UUID];
 const TOP_SOCKETS: &[&str] = &[GUEST_AGENT_SOCKET, CONSOLE_SOCKET, CONTROL_SOCKET];
 
 /// Any of these persistent entries keeps the entire directory.
-const KEPT: &[&str] = &["roots", "overlays", "publish", TPM_STATE, PERSISTENT];
+const KEPT: &[&str] = &[
+    "roots", "overlays", "volumes", "publish", TPM_STATE, PERSISTENT,
+];
 
 /// The files a compose service writes in its `svc-<name>/`, beside `<name>-overlay.qcow2`,
 /// its `socket-fwd-<port>.log` and its sockets.
@@ -632,6 +634,15 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains(TPM_STATE)
+        );
+        std::fs::remove_dir(dir.join(TPM_STATE)).unwrap();
+        // Compose named volumes kept under a `--state-dir`.
+        std::fs::create_dir(dir.join("volumes")).unwrap();
+        assert!(
+            classify(&dir, Machine::Discard)
+                .unwrap_err()
+                .to_string()
+                .contains("volumes")
         );
     }
 

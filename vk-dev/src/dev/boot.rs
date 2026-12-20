@@ -1442,8 +1442,6 @@ fn build_into_cache(
     service: Option<&str>,
 ) -> Result<()> {
     let args = build_args(plan, over, cfg, service)?;
-    let agent = crate::embed::resolve(crate::embed::Asset::Agent, args.agent.as_deref())?;
-    let kernel = crate::embed::resolve(crate::embed::Asset::Kernel, None)?;
     // No export path: a warm run leaves the stages in the cache, and the boot writes the
     // image it actually runs.
     let to_build = match &plan.source {
@@ -1455,6 +1453,9 @@ fn build_into_cache(
             let units = crate::compose::load(file, Some(&builtins))?;
             if let Some(name) = service {
                 check_service(&units, name)?;
+            } else {
+                // The boot refuses these too, but a refresh stops the environment before it.
+                crate::run::check_named_volumes(&units, args.primary.as_deref(), &args.profiles)?;
             }
             let selected = crate::run::compose_build_selection(
                 &units,
@@ -1485,6 +1486,8 @@ fn build_into_cache(
         // Nothing is built from an image; the boot pulls it.
         Source::Image { .. } => return Ok(()),
     };
+    let agent = crate::embed::resolve(crate::embed::Asset::Agent, args.agent.as_deref())?;
+    let kernel = crate::embed::resolve(crate::embed::Asset::Kernel, None)?;
     let opts = crate::run::service_build_options(&args, &kernel.path, &agent.path);
     crate::build::build_units(to_build, &opts)?;
     Ok(())
@@ -2442,6 +2445,26 @@ mod tests {
             reference: "debian:13".into(),
         };
         assert_eq!(compose_snapshot(&plan), None);
+    }
+
+    /// Refresh checks volumes before stopping the environment.
+    #[test]
+    fn a_volume_the_boot_would_refuse_fails_the_build() {
+        let t = scratch("build-volumes");
+        let plan = plan_in(&t.0);
+        let Source::Compose { file, .. } = &plan.source else {
+            unreachable!()
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            file,
+            "services:\n  devcontainer:\n    image: debian\n    volumes: [v:/d]\nvolumes:\n  v:\n\
+             \x20   external: true\n    name: vk-test-no-such-volume\n",
+        )
+        .unwrap();
+        let cfg = crate::config::Config::default();
+        let err = build_into_cache(&plan, &Overrides::default(), &cfg, None).unwrap_err();
+        assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
     }
 
     #[test]

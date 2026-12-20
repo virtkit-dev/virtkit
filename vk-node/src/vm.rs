@@ -3707,6 +3707,13 @@ fn refuse_job_host_files(unit: &crate::compose::Unit) -> Result<()> {
             unit.name
         );
     }
+    if unit.volumes.iter().any(|v| v.named.is_some()) {
+        bail!(
+            "compose service {:?}: named volumes are not supported on the GitLab executor — \
+             each is a disk kept on the host",
+            unit.name
+        );
+    }
     if !unit.volumes.is_empty() {
         bail!(
             "compose service {:?}: volumes: are not supported on the GitLab executor — a \
@@ -6999,6 +7006,8 @@ mod tests {
         };
         let secret = unit("    secrets: [pw]\nsecrets:\n  pw:\n    file: ./pw\n");
         let volume = unit("    volumes: [\"./pw:/etc/pw\"]\n");
+        let named = unit("    volumes: [v:/d]\nvolumes:\n  v:\n");
+        let host_wide = unit("    volumes: [v:/d]\nvolumes:\n  v:\n    name: media\n");
         let kernel = unit("    x-virtkit: { kernel: /boot/vmlinuz }\n");
         let image_kernel = unit("    x-virtkit: { kernel: image }\n");
         let image_kernel_file = unit("    x-virtkit: { kernel: { path: /boot/vmlinuz } }\n");
@@ -7025,6 +7034,10 @@ mod tests {
         assert!(err.contains("secrets: are not supported"), "{err}");
         let err = refuse_job_host_files(&volume).unwrap_err().to_string();
         assert!(err.contains("volumes: are not supported"), "{err}");
+        for unit in [&named, &host_wide] {
+            let err = refuse_job_host_files(unit).unwrap_err().to_string();
+            assert!(err.contains("named volumes are not supported"), "{err}");
+        }
         let err = refuse_job_host_files(&kernel).unwrap_err().to_string();
         assert!(
             err.contains("x-virtkit.kernel: /boot/vmlinuz is not supported"),

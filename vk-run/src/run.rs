@@ -1868,7 +1868,7 @@ pub fn flock_holder_pid(f: &std::fs::File) -> Option<i32> {
 /// Open the disk `path` and take an exclusive `flock` without waiting. Where the filesystem
 /// cannot lock it, warn and return the file unlocked. On contention, return
 /// the error from `busy`, which can pass the open file to [`flock_holder`].
-pub(crate) fn lock_exclusive(
+pub fn lock_exclusive(
     path: &Path,
     busy: impl FnOnce(&std::fs::File) -> anyhow::Error,
 ) -> Result<std::fs::File> {
@@ -2437,6 +2437,7 @@ async fn build_and_boot(
     if let Some(name) = &args.primary {
         primary_idx = Some(resolve_primary(&compose_units, name)?);
     }
+    check_named_volumes(&compose_units, args.primary.as_deref(), &args.profiles)?;
     // Settled before any build, which a mismatch would otherwise wait out.
     let primary_unit = primary_idx.map(|i| &compose_units[i]);
     let eff_init = primary_init(args, primary_unit);
@@ -4621,10 +4622,7 @@ fn plan_services(
     let order = crate::compose::boot_order(units)?;
     // A --primary primary starts only its dependencies (compose-run semantics);
     // otherwise the profile-enabled set boots.
-    let on = match primary_idx {
-        Some(idx) => crate::compose::dependency_closure(units, idx),
-        None => crate::compose::enabled(units, &args.profiles),
-    };
+    let on = enabled_siblings(units, primary_idx, &args.profiles);
     // Site each sibling (its runtime dir + address slot), excluding the primary (it boots as
     // the run VM, not a sibling). Kept in boot order so the eager `start` list and slot/IP
     // assignment stay stable.
@@ -4805,6 +4803,35 @@ fn use_snapshot(unit: &mut crate::compose::Unit, from: &Path) {
     }
 }
 
+/// Which `units` a run boots beside its primary: a `--primary` service's dependencies, else
+/// those the `profiles` enable.
+fn enabled_siblings(
+    units: &[crate::compose::Unit],
+    primary_idx: Option<usize>,
+    profiles: &[String],
+) -> Vec<bool> {
+    match primary_idx {
+        Some(idx) => crate::compose::dependency_closure(units, idx),
+        None => crate::compose::enabled(units, profiles),
+    }
+}
+
+/// Refuse, before any build, a named volume the run's services and `--primary` could not mount.
+pub fn check_named_volumes(
+    units: &[crate::compose::Unit],
+    primary: Option<&str>,
+    profiles: &[String],
+) -> Result<()> {
+    let primary_idx = primary
+        .map(|name| resolve_primary(units, name))
+        .transpose()?;
+    let mut on = enabled_siblings(units, primary_idx, profiles);
+    if let Some(idx) = primary_idx {
+        on[idx] = true;
+    }
+    crate::compose::check_named_volumes(units, &on)
+}
+
 /// Append resolver entries for the run VM, which boots outside the sibling loop.
 /// A `--primary` service uses its service name and hostname; other primaries use their
 /// boot hostname. Compose up has no primary IP and adds no entries.
@@ -4873,6 +4900,7 @@ async fn compose_up(
     if units.is_empty() {
         bail!("{} declares no services", compose.display());
     }
+    check_named_volumes(&units, None, &args.profiles)?;
     if units.iter().any(|u| u.tap.is_some()) {
         check_tap_bypass(args)?;
     }
@@ -5738,9 +5766,10 @@ pub fn is_host_state_entry(name: &OsStr) -> bool {
         "id_ed25519.pub",
         crate::sshclient::CONFIG,
         crate::sshclient::SHIM_DIR,
-        // compose `persist` backings, anchored here by a `--state-dir`
+        // compose `persist` backings and named volumes, anchored here by a `--state-dir`
         "roots",
         "overlays",
+        "volumes",
         // `vk publish --state-dir`
         "publish",
         // a UEFI bundle's machine
@@ -5816,22 +5845,31 @@ fn check_service_exec_state_dir<'a>(
     let checked = volumes
         .into_iter()
         .filter(|v| v.socket || !(v.read_only || v.overlay))
-        .map(|v| (v.host.as_path(), v.guest.as_str(), !(v.socket || v.disk)))
-        .chain(workdir.map(|d| (d, WORKDIR_MOUNT, true)))
-        .map(|(given, guest, dir_share)| {
+        .map(|v| {
+            // Only project volumes may use the reserved `volumes/` directory.
+            let own = v.named.as_ref().is_some_and(|n| !n.shared);
+            (
+                v.host.as_path(),
+                v.guest.as_str(),
+                !(v.socket || v.disk),
+                own,
+            )
+        })
+        .chain(workdir.map(|d| (d, WORKDIR_MOUNT, true, false)))
+        .map(|(given, guest, dir_share, own)| {
             let (host, way) = walk_to_be(given)?;
-            Ok((given, host, way, guest, dir_share))
+            Ok((given, host, way, guest, dir_share, own))
         })
         .collect::<Result<Vec<_>>>()?;
     let below_a_share = |way: &[PathBuf], scope: &dyn Fn(&Path) -> bool| {
         way.iter().find_map(|at| {
-            checked.iter().find(|(_, share, _, _, dir_share)| {
+            checked.iter().find(|(_, share, _, _, dir_share, _)| {
                 *dir_share && at != share && at.starts_with(share) && scope(share)
             })
         })
     };
     // The host reaches the services through the state dir by the path it was given.
-    if let Some((_, share, _, outer_guest, _)) = below_a_share(&dir_way, &|_| true) {
+    if let Some((_, share, _, outer_guest, ..)) = below_a_share(&dir_way, &|_| true) {
         bail!(
             "the state dir {} is reached through {}, which the guest writes through \
              {outer_guest}: it could repoint a name on the way at a directory of its own; {WAY_OUT}",
@@ -5839,11 +5877,11 @@ fn check_service_exec_state_dir<'a>(
             share.display()
         );
     }
-    for (given, host, way, guest, _) in &checked {
+    for (given, host, way, guest, _, own) in &checked {
         let in_state = host.starts_with(&dir);
         let mut way = way.clone();
         way.push(host.clone());
-        if let Some((_, share, _, outer_guest, _)) =
+        if let Some((_, share, _, outer_guest, ..)) =
             below_a_share(&way, &|share| in_state || share.starts_with(&dir))
         {
             bail!(
@@ -5864,7 +5902,8 @@ fn check_service_exec_state_dir<'a>(
             .components()
             .next()
             .map(|c| c.as_os_str())
-            .filter(|e| is_host_state_entry(e));
+            .filter(|e| is_host_state_entry(e))
+            .filter(|e| !(*own && *e == "volumes"));
         if let Some(entry) = entry {
             bail!(
                 "{} in the state dir {} is what vk keeps there for the host, and the guest \
@@ -9750,9 +9789,56 @@ mod tests {
         std::fs::create_dir_all(elsewhere.join("vscode-server")).unwrap();
         let named_like = elsewhere.join("vscode-server");
         assert!(check_service_exec_state_dir(&elsewhere, [], Some(named_like.as_path())).is_ok());
+        // Allow a project volume under `volumes/`. Reject a bind at the same path
+        // and a symlink to another reserved entry.
+        let mut volume = fresh("volumes/data.qcow2");
+        assert!(check_service_exec_state_dir(&elsewhere, [&volume], None).is_err());
+        volume.named = Some(crate::compose::NamedVolume {
+            name: "data".into(),
+            shared: false,
+            external: false,
+        });
+        check_service_exec_state_dir(&elsewhere, [&volume], None).unwrap();
+        std::fs::create_dir_all(elsewhere.join("volumes")).unwrap();
+        std::os::unix::fs::symlink("../root.qcow2", elsewhere.join("volumes/data.qcow2")).unwrap();
+        let err = check_service_exec_state_dir(&elsewhere, [&volume], None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("root.qcow2 in the state dir"),
+            "{err:#}"
+        );
         // A dangling symlink on the way is an error too, not a name to check.
         std::os::unix::fs::symlink("nowhere", elsewhere.join("gone")).unwrap();
         assert!(check_service_exec_state_dir(&elsewhere, [&fresh("gone/pg.qcow2")], None).is_err());
+    }
+
+    /// Check the primary and its dependencies together. Ignore services left down.
+    #[test]
+    fn a_named_volume_the_primary_shares_with_a_sibling_is_refused() {
+        let load = |depends: &str| {
+            let yaml = format!(
+                "services:\n  app:\n    image: x\n    volumes: [v:/d]\n{depends}\
+                 \x20 db:\n    image: x\n    volumes: [v:/d]\nvolumes:\n  v:\n"
+            );
+            crate::compose::parse(&yaml, Path::new("/p"), &|_| None, None).unwrap()
+        };
+        let alone = load("");
+        check_named_volumes(&alone, Some("app"), &[]).unwrap();
+        assert!(check_named_volumes(&alone, None, &[]).is_err());
+        let needed = load("    depends_on: [db]\n");
+        let err = check_named_volumes(&needed, Some("app"), &[]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("both services app and db"),
+            "{err:#}"
+        );
+    }
+
+    /// vk-compose cannot depend on vk-registry, but both must resolve the same data directory.
+    #[test]
+    fn the_hosts_named_volumes_are_kept_in_the_data_directory() {
+        assert_eq!(
+            crate::compose::host_volumes_dir(),
+            vk_registry::cachehome::data_base().map(|d| d.join("volumes"))
+        );
     }
 
     /// Nothing checked may reach the state dir through a name below another writable share
@@ -9870,6 +9956,7 @@ mod tests {
             "disk12.qcow2.tmp",
             "egress-audit.log",
             "ssh-config",
+            "volumes",
             ".0123456789abcdef",
             // staging siblings
             "root.qcow2.tmp",

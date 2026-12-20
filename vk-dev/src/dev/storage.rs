@@ -57,7 +57,8 @@ pub struct Item {
     /// the compose service the item belongs to; `None` is the environment's own
     pub owner: Option<String>,
     pub category: Category,
-    /// `disk`, `persist-root`, `overlay-upper`, `managed-dir` or `editor`
+    /// `disk`, `host-volume` (a named volume other projects share), `persist-root`,
+    /// `overlay-upper`, `managed-dir` or `editor`
     pub kind: &'static str,
     pub backing: PathBuf,
     /// where the guest sees it, when the declaration says
@@ -137,11 +138,12 @@ pub fn inventory(plan: &Plan, sizes: bool) -> Result<Vec<Item>> {
         for unit in crate::compose::load(file, Some(&builtins))? {
             for v in &unit.volumes {
                 if v.disk {
+                    let shared = v.named.as_ref().is_some_and(|n| n.shared);
                     items.push(item(
                         format!("{}:{}", unit.name, v.guest),
                         Some(unit.name.clone()),
                         Category::Durable,
-                        "disk",
+                        if shared { "host-volume" } else { "disk" },
                         v.host.clone(),
                         Some(v.guest.clone()),
                         sizes,
@@ -300,7 +302,8 @@ fn owner_of(item: &Item) -> String {
 /// The state directory's lock is taken before anything is asked and held until the backing
 /// is gone, so a `vk dev up` cannot start the owner back onto what is being removed. It is
 /// already held while the environment's own VM is up, which is the case this stops it for:
-/// the lock is taken after that stop, and what is running is asked again under it.
+/// after the stop, reset takes the lock and checks again for running owners.
+/// Reset also checks regular disk files for guest locks where the filesystem supports them.
 pub async fn reset(plan: &Plan, name: &str, yes: bool) -> Result<String> {
     let items = inventory(plan, false)?;
     let Some(item) = items.iter().find(|i| i.name == name) else {
@@ -327,6 +330,12 @@ pub async fn reset(plan: &Plan, name: &str, yes: bool) -> Result<String> {
              over without stopping the environment — not this"
         ),
         Category::Durable => {}
+    }
+    if item.kind == "host-volume" {
+        bail!(
+            "{name} is a host volume other projects may share, and may be in use by one: \
+             remove {backing} yourself once nothing mounts it"
+        );
     }
     if !item.exists {
         return Ok(format!(
@@ -396,10 +405,21 @@ pub async fn reset(plan: &Plan, name: &str, yes: bool) -> Result<String> {
             nested.display()
         );
     }
+    // Another service, perhaps in a different profile, may still hold the disk lock.
+    let regular = std::fs::symlink_metadata(&item.backing).is_ok_and(|m| m.is_file());
+    let _disk = match item.kind == "disk" && regular {
+        true => Some(crate::run::lock_exclusive(&item.backing, |file| {
+            let holder = crate::run::flock_holder(file)
+                .map(|h| format!(" ({h})"))
+                .unwrap_or_default();
+            anyhow::anyhow!("{name}: {backing} is in use by a guest{holder} — stop it first")
+        })?),
+        false => None,
+    };
     remove_backing(&item.backing)?;
     drop(lock);
     Ok(format!(
-        "{name}: removed {backing} — the next start recreates it empty"
+        "{name}: removed {backing} — the next start recreates it"
     ))
 }
 
@@ -743,6 +763,24 @@ mod tests {
             .unwrap_err();
         assert!(format!("{e:#}").contains("image generation"), "{e:#}");
 
+        // A host volume other projects share is not this environment's to remove.
+        let Source::Compose { file, .. } = &plan.source else {
+            unreachable!()
+        };
+        let original = std::fs::read_to_string(file).unwrap();
+        std::fs::write(
+            file,
+            "services:\n  db:\n    image: x\n    volumes: [media:/m]\n\
+             volumes:\n  media:\n    name: media\n",
+        )
+        .unwrap();
+        let items = inventory(&plan, false).unwrap();
+        let volume = items.iter().find(|i| i.name == "db:/m").unwrap();
+        assert_eq!(volume.kind, "host-volume");
+        let e = rt.block_on(reset(&plan, "db:/m", true)).unwrap_err();
+        assert!(format!("{e:#}").contains("host volume"), "{e:#}");
+        std::fs::write(file, original).unwrap();
+
         // Nothing to remove is success, and the backing of what does exist stays put.
         let report = rt.block_on(reset(&plan, "runner:/var/wab", true)).unwrap();
         assert!(report.contains("nothing to remove"), "{report}");
@@ -782,6 +820,29 @@ mod tests {
             crate::dev::list::try_lock_state_dir(&plan.state_dir).is_some(),
             "the lock was not handed back"
         );
+    }
+
+    /// Run alone because a sibling test's fork could hold the disk's lock until exec.
+    #[test]
+    fn a_disk_a_guest_holds_is_not_reset() {
+        if vk_testchild::rerun_alone("dev::storage::tests::a_disk_a_guest_holds_is_not_reset") {
+            return;
+        }
+        let (t, plan) = fixture("held");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let disk = t.0.join("repo/.virtkit/runner-var-wab.qcow2");
+        std::fs::write(&disk, b"data").unwrap();
+        let guest = crate::run::lock_exclusive(&disk, |_| unreachable!()).unwrap();
+        let e = rt
+            .block_on(reset(&plan, "runner:/var/wab", true))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("in use by a guest"), "{e:#}");
+        assert!(disk.is_file());
+        drop(guest);
+        rt.block_on(reset(&plan, "runner:/var/wab", true)).unwrap();
+        assert!(!disk.exists());
     }
 
     #[test]

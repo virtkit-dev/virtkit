@@ -661,8 +661,8 @@ source. Directories under `${state}` are managed storage, created at boot and
 kept across refreshes. Use individual data directories there, not the entire
 state directory. Mounts cannot name reserved entries, regardless of ASCII
 case, including dot names, `svc-*`, `vsock.sock*`, `root.qcow2`, `bin`,
-`atop`, `publish`, `dev.json`, `egress.json`, `not-ready`, logs and
-SSH client files. Non-ASCII names are also forbidden.
+`atop`, `publish`, `roots`, `overlays`, `volumes`, `dev.json`, `egress.json`,
+`not-ready`, logs and SSH client files. Non-ASCII names are also forbidden.
 
 ### Data lifetime
 
@@ -670,6 +670,8 @@ SSH client files. Non-ASCII names are also forbidden.
 | --- | --- |
 | Host checkout and ordinary bind mounts | Host files; guest writes persist independently of VM lifetime. |
 | Compose `disk` volume | Durable service data, retained across refreshes until explicitly reset. |
+| Compose named volume | Stored with the environment and retained across image changes until reset. |
+| Compose named volume with `name:` or `external: true` | Shared across projects on the host. vk never removes it. |
 | `${state}` managed directory | Retained across stop/start and refresh; removed with its environment state. |
 | Persistent VS Code server | Managed editor data retained across refreshes. |
 | Compose persistent root or persistent overlay | Bound to the image generation; recreated when its image changes. |
@@ -687,8 +689,9 @@ vk dev storage reset 'runner:/var/lib/runner'
 
 Use the exact item name printed by `list`. Reset destroys a durable item's data,
 with its owner stopped first; `--yes` authorizes stopping and removal without a
-prompt. The next start recreates the item empty. Reset refuses image-generation
-storage owned by refresh, and the editor's server storage, which
+prompt. The next start recreates the item and seeds a disk from the image's mount
+path. Reset refuses disks locked by a guest, host volumes shared across projects,
+image-generation storage owned by refresh, and the editor's server storage, which
 `vk dev code --reset-server` starts over instead.
 
 ### Environment state and cleanup
@@ -713,7 +716,7 @@ including `--workspace`, `--dev-config` and `--environment`. It requires the
 environment to be stopped, even for a dry run.
 The default, also spelled `--images`, removes local materialized boot images and
 disposable boot media for the primary and services. `--storage` instead removes
-persistent roots and overlays (including old services), declared disk backings
+persistent roots, overlays and project volumes (including old services), declared disk backings
 inside state, configured managed directories and managed editor data. Their contents
 are lost. `--images --storage` and `--all` select both categories.
 
@@ -727,7 +730,7 @@ NAME` takes one of any workspace, without a workspace config. Reset uses the sto
 recorded at the last boot, even if the workspace has moved or changed. `vk reset NAME`
 accepts the same options and requires a readable dev identity with no run recipe beside it.
 Resetting an environment booted by a `vk` from before this was recorded removes its
-images and its fixed roots, overlays and editor storage, but a disk backing left loose
+images, fixed roots, overlays, project volumes and editor storage, but a disk backing left loose
 in the state directory cannot be identified by name; reset it from its workspace, or
 boot it once to record it.
 

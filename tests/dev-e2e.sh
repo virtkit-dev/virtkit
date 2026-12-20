@@ -490,6 +490,10 @@ services:
     command: ["sleep", "infinity"]
     volumes:
       - \${VK_WORKSPACE}/.virtkit/runner-data.qcow2:/var/data:disk,size=64M
+      - named:/etc/apk
+volumes:
+  named:
+    x-virtkit: { size: 64M }
 EOF
 cat > "$WS2/.virtkit/config.toml" <<EOF
 schema = 1
@@ -526,6 +530,9 @@ if status_is "running \(pid [0-9]+\)"; then
     || { bad "storage list did not name runner:/var/data"; echo "$store"; }
   vkd service up runner > "$WORK/service-up.txt" 2>&1 \
     && ok "service up brought the runner up" || { bad "service up runner failed"; cat "$WORK/service-up.txt"; }
+  vkd exec --service runner --dir / -- test -s /etc/apk/repositories \
+    && ok "the runner's named volume holds the image's files" \
+    || bad "the runner's named volume was not filled from the image"
   eps=$(vkd endpoints --service runner)
   grep -qE "^runner\.web +runner +http://127\.0\.[0-9]+\.[0-9]+:$PORT2/ .*published\$" <<<"$eps" \
     && ok "endpoints --service shows the runner's endpoint published" \

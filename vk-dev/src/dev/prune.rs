@@ -80,7 +80,7 @@ const MEDIA: &[&str] = &[
     "initramfs.cpio",
     "vmlinuz",
 ];
-const STORAGE_DIRS: &[&str] = &["roots", "overlays", "editor"];
+const STORAGE_DIRS: &[&str] = &["roots", "overlays", "volumes", "editor"];
 
 /// Estimated disk usage by category for the `vk delete` preview.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -867,7 +867,7 @@ mod tests {
         let registry = crate::vms::ThreadRegistry::set(&dir.join("vms"));
         let mut plan = super::super::testutil::plan_in(&dir);
         std::fs::create_dir_all(&plan.workspace).unwrap();
-        std::fs::write(plan.workspace.join("compose.yaml"), "services:\n  devcontainer:\n    image: test\n    x-virtkit:\n      persist_root: true\n    volumes:\n      - ${VK_STATE_DIR}/data.qcow2:/data:disk\n      - ${VK_WORKSPACE}/external.qcow2:/external:disk\n").unwrap();
+        std::fs::write(plan.workspace.join("compose.yaml"), "services:\n  devcontainer:\n    image: test\n    x-virtkit:\n      persist_root: true\n    volumes:\n      - ${VK_STATE_DIR}/data.qcow2:/data:disk\n      - ${VK_WORKSPACE}/external.qcow2:/external:disk\n      - media:/media\nvolumes:\n  media:\n    name: media\n").unwrap();
         plan.managed_dirs = vec![
             plan.state_dir.join("cache"),
             plan.state_dir.join("cache/nested"),
@@ -884,6 +884,7 @@ mod tests {
             "roots/devcontainer.qcow2.baseid",
             "roots/old-service.qcow2",
             "overlays/old-service/upper.qcow2",
+            "volumes/pgdata.qcow2",
             "editor/vscode-server/data",
             "cache/nested/data",
             "cache/.vk-generation",
@@ -1003,11 +1004,18 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(selected.preview(&e).contains("keep [external storage]"));
+        let preview = selected.preview(&e);
+        assert!(preview.contains("external.qcow2"), "{preview}");
+        // A host volume is other projects' too.
+        let kept = preview
+            .lines()
+            .any(|l| l.contains("keep [external storage]") && l.ends_with("volumes/media.qcow2"));
+        assert!(kept, "{preview}");
         selected.remove(&e).unwrap();
         for name in [
             "roots",
             "overlays",
+            "volumes",
             "editor",
             "cache",
             "data.qcow2",
@@ -1043,7 +1051,12 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(selected.external, [f.plan.workspace.join("external.qcow2")]);
+        let local: Vec<_> = selected
+            .external
+            .iter()
+            .filter(|p| p.starts_with(&f.dir))
+            .collect();
+        assert_eq!(local, [&f.plan.workspace.join("external.qcow2")]);
         selected.remove(&e).unwrap();
         assert!(!f.plan.state_dir.join("data.qcow2").exists());
         assert!(!f.plan.state_dir.join("cache").exists());

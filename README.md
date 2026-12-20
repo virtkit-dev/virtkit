@@ -382,12 +382,12 @@ annotated file; it is parsed by the test suite, so it always matches what `vk` a
 
 #### The file
 
-A compose file is `services:` and nothing else (a deprecated `version:` is accepted and
-ignored). vk parses it strictly: an unknown key anywhere is an error, so a docker `volumes:`
-or `networks:` section is refused rather than skipped, and named volumes are not supported —
-bind a path. A service uses `image:` or `build:`, plus any of `environment`, `env_file`,
-`command`, `entrypoint`, `user`, `hostname`, `depends_on`, `healthcheck`, `volumes`,
-`profiles` and the `x-virtkit` marker. Every host path is relative to the compose file.
+A compose file is `services:`, `volumes:` ([named volumes](#named-volumes)) and `secrets:`
+(a deprecated `version:` is accepted and ignored). vk parses it strictly: an unknown key
+anywhere is an error, so a docker `networks:` section is refused rather than skipped. A
+service uses `image:` or `build:`, plus any of `environment`, `env_file`, `command`,
+`entrypoint`, `user`, `hostname`, `depends_on`, `healthcheck`, `volumes`, `profiles` and the
+`x-virtkit` marker. Every host path is relative to the compose file.
 
 #### Images and builds
 
@@ -643,8 +643,9 @@ The VMM claims the tap before starting the guest and holds it across guest reset
 #### Volumes and persistent state
 
 A service starts from a clean copy of its image every time: its root filesystem is a
-throwaway layer over the image, and `volumes:` bind host paths into the guest. A bind is
-`host:guest[:mode]`, with the host path relative to the compose file:
+throwaway layer over the image, and `volumes:` bind host paths into the guest or mount
+[named volumes](#named-volumes). A bind is `host:guest[:mode]`, with the host path relative
+to the compose file:
 
 | mode | the guest sees | writes go |
 |------|----------------|-----------|
@@ -716,6 +717,43 @@ or a changed host tree discards a persistent overlay's writes. A `disk` volume p
 unconditionally; delete its file to start over. All of this applies alike to a service
 booted with `--primary` and to its siblings; ad-hoc `-v` binds on `vk run` accept every
 mode but `overlay,persist`, which has no compose file to keep its state beside.
+
+<a id="named-volumes"></a>
+**Named volumes.** Declare a volume under top-level `volumes:` and mount it as
+`name:guest[:rw]`. Each volume is a `disk` with an ext4 filesystem in a sparse qcow2.
+Only one guest can mount it at a time, always read-write. At mount time, vk copies the
+image directory's contents into the volume only if it's empty, ignoring an empty `lost+found`.
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - media:/srv/media
+volumes:
+  pgdata:
+    x-virtkit: { size: 20G }   # a new volume's capacity (default 64G)
+  media:
+    external: true             # the host's volume "media", which must exist
+```
+
+A plain entry (`pgdata:` or `pgdata: {}`) belongs to the project. Each run with its own
+state directory keeps separate `volumes/<name>.qcow2` files there. Other runs share
+`.virtkit/volumes/` beside the compose file. `vk start` reuses these disks. `vk delete`
+removes them only when it removes their state directory. Named volumes survive image
+changes, unlike persistent roots and overlays.
+
+Use `name: NAME` to share a host volume across runs and projects. The first mount creates
+it. With `external: true`, the host volume must already exist under `name:` or, if omitted,
+the volume key. To create it, mount it with `name:` and no `external` first.
+
+vk keeps host volumes in `$XDG_DATA_HOME/virtkit/volumes/` (`~/.local/share/virtkit/volumes/`)
+regardless of `state_dir` and never removes them. A run cannot mount the same named
+volume in two services. Across projects, a guest's lock blocks a second boot until
+the first VM exits. On SMB or filesystems without locks, vk can only warn.
+The GitLab executor rejects named volumes and binds. vk rejects Docker's `driver`,
+`driver_opts` and `labels`.
 
 #### Running the fleet
 

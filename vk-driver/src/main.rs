@@ -4028,6 +4028,13 @@ fn paths_report(cfg: &Config, gitlab: bool) -> anyhow::Result<String> {
             images.display()
         )?;
     }
+    if let Some(volumes) = compose::host_volumes_dir() {
+        writeln!(
+            out,
+            "  volumes       {} — compose named volumes shared by name, never reclaimed",
+            volumes.display()
+        )?;
+    }
     writeln!(out)?;
     // The instruction cache and `vk registry status`/`gc` use this store, so it is
     // resolved the way they resolve it: `[build] cache_registry` moves it when it names a
