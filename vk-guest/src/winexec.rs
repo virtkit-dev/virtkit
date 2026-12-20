@@ -971,7 +971,7 @@ mod tests {
             };
             format!("{}\n", serde_json::json!({ "return": reply })).into_bytes()
         });
-        let mut ga = Client::connect(&sock, Duration::from_secs(5)).unwrap();
+        let mut ga = Client::connect(&sock, crate::qga::DEFAULT_TIMEOUT).unwrap();
         let code = follow(&mut ga, 1, "b", out);
         let closed = guest.lock().unwrap().closed.clone();
         (code, closed)

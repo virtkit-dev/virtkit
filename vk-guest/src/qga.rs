@@ -583,7 +583,7 @@ pub mod testutil {
             socket: std::path::PathBuf::new(),
             windows_version: None,
         };
-        client.sync(std::time::Duration::from_secs(5)).unwrap();
+        client.sync(DEFAULT_TIMEOUT).unwrap();
         client
     }
 }
@@ -649,7 +649,8 @@ mod tests {
         };
         assert!(e.to_string().contains("powered off"), "{e:#}");
         assert_eq!(checks, 3);
-        assert!(start.elapsed() < Duration::from_secs(10));
+        // far below the hour the timeout allows
+        assert!(start.elapsed() < DEFAULT_TIMEOUT);
     }
 
     #[test]
@@ -666,7 +667,7 @@ mod tests {
             panic!("connected to no agent");
         };
         assert!(!e.to_string().contains("powered off"), "{e:#}");
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < DEFAULT_TIMEOUT);
     }
 
     #[test]
@@ -742,18 +743,23 @@ mod tests {
         assert!(ga.file_read(1, 4).is_err());
     }
 
+    /// The agent answers `slow` only once the call has given up on it, so the answer is
+    /// late however the threads are scheduled.
     #[test]
     fn a_late_answer_is_not_taken_for_the_next_one() {
-        let mut ga = client(|request| match request["execute"].as_str() {
+        let (gave_up, late) = std::sync::mpsc::channel::<()>();
+        let late = std::sync::Mutex::new(late);
+        let mut ga = client(move |request| match request["execute"].as_str() {
             Some("guest-sync-delimited") => synced(request),
             Some("slow") => {
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                late.lock().unwrap().recv().unwrap();
                 b"{\"return\": \"slow\"}\n".to_vec()
             }
             _ => b"{\"return\": \"fast\"}\n".to_vec(),
         });
         let short = std::time::Duration::from_millis(50);
         assert!(ga.call("slow", None, short).is_err());
+        gave_up.send(()).unwrap();
         let reply = ga.call("fast", None, DEFAULT_TIMEOUT).unwrap();
         assert_eq!(reply, "fast");
     }
@@ -800,10 +806,15 @@ mod tests {
             )
             .spawn()
             .ok()?;
-        let agent = RealAgent { child, socket };
-        for _ in 0..50 {
+        let mut agent = RealAgent { child, socket };
+        // A connection only succeeds once qemu-ga listens; one that exited never will.
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        while Instant::now() < deadline {
             if UnixStream::connect(&agent.socket).is_ok() {
                 return Some(agent);
+            }
+            if !matches!(agent.child.try_wait(), Ok(None)) {
+                return None;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }

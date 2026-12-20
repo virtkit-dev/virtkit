@@ -308,6 +308,9 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// How long a test waits for a state before it fails.
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// A guest cannot make the proxy hold more than its bound of threads and agent
     /// connections: a connection past it is closed at once, the others stay served.
     #[test]
@@ -337,27 +340,28 @@ mod tests {
             let (listen, upstream) = (listen.clone(), upstream.clone());
             std::thread::spawn(move || run_proxy(&listen, &upstream, &[]));
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !listen.exists() {
-            assert!(Instant::now() < deadline, "the proxy never bound");
+        // The socket appears at bind(2), before listen(2). Retry until the first
+        // connection succeeds. Refused connections consume no slots.
+        let deadline = Instant::now() + DEADLINE;
+        let first = loop {
+            match UnixStream::connect(&listen) {
+                Ok(first) => break first,
+                Err(e) => assert!(Instant::now() < deadline, "the proxy never listened: {e}"),
+            }
             std::thread::sleep(Duration::from_millis(10));
-        }
-        let clients: Vec<UnixStream> = (0..MAX_CLIENTS)
-            .map(|_| UnixStream::connect(&listen).unwrap())
+        };
+        let clients: Vec<UnixStream> = std::iter::once(first)
+            .chain((1..MAX_CLIENTS).map(|_| UnixStream::connect(&listen).unwrap()))
             .collect();
         let mut extra = UnixStream::connect(&listen).unwrap();
-        extra
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        extra.set_read_timeout(Some(DEADLINE)).unwrap();
         assert_eq!(
             extra.read(&mut [0u8; 1]).unwrap(),
             0,
             "past the bound: closed"
         );
         let mut first = &clients[0];
-        first
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        first.set_read_timeout(Some(DEADLINE)).unwrap();
         first
             .write_all(&[0, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES])
             .unwrap();

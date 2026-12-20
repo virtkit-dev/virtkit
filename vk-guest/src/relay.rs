@@ -597,6 +597,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    /// How long a test waits for a state before it fails.
+    const DEADLINE: Duration = Duration::from_secs(30);
+
     #[test]
     fn clients_take_turns_on_the_port() {
         let dir = std::env::temp_dir().join(format!("vk-relay-{}", std::process::id()));
@@ -648,9 +651,7 @@ mod tests {
         assert_eq!(&got, b"second\n");
         port.write_all(b"reply\n").unwrap();
         // Possibly behind the end of the flood.
-        client
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
+        client.set_read_timeout(Some(DEADLINE)).unwrap();
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
         while !reply.ends_with(b"reply\n") {
@@ -696,7 +697,7 @@ mod tests {
         let (mut port, host) = small_port();
         serve_socket(&sock, host, "vk-relay-test").unwrap();
         // A bound on the relay's progress, not a wait for it.
-        let bound = Some(Duration::from_secs(10));
+        let bound = Some(DEADLINE);
         port.set_read_timeout(bound).unwrap();
 
         // Each write fits in the client socket but exceeds both the guest port's capacity
@@ -772,7 +773,7 @@ mod tests {
 
     /// The next line from `from`, newline included.
     fn line(mut from: &UnixStream) -> Vec<u8> {
-        from.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        from.set_read_timeout(Some(DEADLINE)).unwrap();
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         while !line.ends_with(b"\n") {
@@ -940,9 +941,7 @@ mod tests {
             .unwrap();
         let mut byte = [0u8; 1];
         // A bound on the relay's progress, not a wait for it.
-        stuck
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        stuck.set_read_timeout(Some(DEADLINE)).unwrap();
         stuck.read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"x");
         // Meanwhile the answer to `leaving` comes early and `leaving` leaves; `stuck` leaving
