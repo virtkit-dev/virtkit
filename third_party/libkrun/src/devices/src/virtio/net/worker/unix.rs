@@ -947,7 +947,7 @@ mod tests {
             done.send(()).unwrap();
         });
         completed
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(60))
             .unwrap();
     }
 

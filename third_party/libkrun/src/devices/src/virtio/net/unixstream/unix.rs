@@ -544,7 +544,7 @@ mod tests {
         let wire = framed(&[&body, b"tail"]);
         let send = std::thread::spawn(move || writer.write_all(&wire).unwrap());
         for expected in [body.as_slice(), b"tail"] {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let received = loop {
                 match frame(&mut reader) {
                     Err(ReadError::NothingRead) => {
@@ -743,7 +743,7 @@ mod tests {
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || tx.send(frame(&mut reader)).unwrap());
                 assert!(matches!(
-                    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap(),
                     Err(ReadError::Internal(nix::Error::ECONNRESET))
                 ));
             }

@@ -812,6 +812,14 @@ macOS build stopped compiling once they came in. Its bus-master gate is gated wi
 before setting long-mode sregs: KVM refuses `EFER.LME` (`EINVAL`) on a vCPU whose CPUID lacks
 long mode, as a fresh vCPU's does, so the test failed where the VMM itself works.
 
+`src/libkrun/src/vmm/linux/vstate.rs` — `test_vcpu_kick` gives the kick's signal handler up
+to 60 s to run instead of ten 100 ms polls, which a loaded host could outlast.
+
+`src/devices/src/legacy/x86_64/cmos.rs` — in test builds only, the periodic ticker records the
+generation and first deadline it last started counting for (`IrqState::armed`), so
+`a_rate_change_restarts_the_period` checks the restarted period against the clock rather than
+timing the next edge.
+
 ### UEFI firmware and Windows guests
 
 `src/devices/src/legacy/acpi_pm.rs` + `src/arch/src/x86_64/acpi.rs` — the ACPI PM timer: a

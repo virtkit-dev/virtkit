@@ -421,14 +421,26 @@ mod tests {
 
     #[test]
     fn the_pm_timer_counts_at_3_58_mhz() {
+        use std::time::{Duration, Instant};
+        let ticks_in = |d: Duration| (d.as_nanos() * PM_TIMER_HZ / 1_000_000_000) as u32;
         let mut pm = pm();
+        // Each read is bracketed by the clock the timer runs on, so however long the
+        // scheduler takes, the ticks between the reads lie between the inner and outer
+        // spans, give or take one for the rounding of each read.
+        let t0 = Instant::now();
         let before = read_timer(&mut pm);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let ticks = read_timer(&mut pm).wrapping_sub(before);
-        // 20 ms is about 71,600 ticks; allow for a slow scheduler, never for a stopped clock.
+        let t1 = Instant::now();
+        std::thread::sleep(Duration::from_millis(20));
+        let t2 = Instant::now();
+        let after = read_timer(&mut pm);
+        let t3 = Instant::now();
+        let ticks = after.wrapping_sub(before);
+        let (least, most) = (ticks_in(t2 - t1) - 1, ticks_in(t3 - t0) + 1);
         assert!(
-            (70_000..1_000_000).contains(&ticks),
-            "{ticks} ticks in 20 ms"
+            (least..=most).contains(&ticks),
+            "{ticks} ticks, want {least}..={most}"
         );
+        // Never a stopped clock: 20 ms is about 71,600 ticks.
+        assert!(least >= 70_000, "{least}");
     }
 }

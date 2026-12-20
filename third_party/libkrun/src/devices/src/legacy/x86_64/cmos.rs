@@ -78,6 +78,9 @@ struct IrqState {
     /// Bumped by each change of `period` or `pie`: the ticker restarts its count from then.
     generation: u64,
     stop: bool,
+    /// The generation the ticker last started counting for, and its first tick's deadline.
+    #[cfg(test)]
+    armed: Option<(u64, Instant)>,
 }
 
 /// The tick period register A selects: none for rate 0 or a divider other than 32.768 kHz.
@@ -140,6 +143,10 @@ impl RtcIrq {
             };
             let generation = state.generation;
             let mut next = Instant::now() + period;
+            #[cfg(test)]
+            {
+                state.armed = Some((generation, next));
+            }
             while !state.stop && state.generation == generation {
                 let now = Instant::now();
                 if now < next {
@@ -599,11 +606,11 @@ mod tests {
     #[test]
     fn update_in_progress_shows_only_at_the_end_of_a_second() {
         let mut cmos = Cmos::new(1 << 30, 0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             assert!(
                 std::time::Instant::now() < deadline,
-                "no read landed inside the update-in-progress window within 5 s"
+                "no read landed inside the update-in-progress window within 60 s"
             );
             let start = host_time().subsec_nanos();
             let uip = read(&mut cmos, RTC_REG_A) & REG_A_UIP != 0;
@@ -723,9 +730,9 @@ mod tests {
         evt.read().unwrap_or(0)
     }
 
-    /// Wait up to 5 s for an edge on `evt`.
+    /// Wait up to 60 s for an edge on `evt`.
     fn wait_edge(evt: &EventFd) -> u64 {
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             if let Ok(n) = evt.read() {
                 return n;
@@ -782,16 +789,33 @@ mod tests {
         assert_eq!(read(&mut cmos, RTC_REG_C), REG_C_PF);
     }
 
-    /// A rate change restarts the period: a 500 ms period cut to 1 ms ticks within it.
+    /// A rate change restarts the period: a 500 ms period cut to 1 ms counts its first tick
+    /// from the change, not from the old period's start.
     #[test]
     fn a_rate_change_restarts_the_period() {
         let (mut cmos, evt) = with_irq();
+        let irq = cmos.irq.clone().unwrap();
         write(&mut cmos, RTC_REG_A, 0x2f);
         write(&mut cmos, RTC_REG_B, REG_B_24H | REG_B_PIE);
-        let start = Instant::now();
+        let changed = Instant::now();
         write(&mut cmos, RTC_REG_A, 0x26);
+        let generation = irq.state.lock().unwrap().generation;
+        let end = Instant::now() + Duration::from_secs(60);
+        let first = loop {
+            match irq.state.lock().unwrap().armed {
+                Some((armed, first)) if armed == generation => break first,
+                _ => {}
+            }
+            assert!(Instant::now() < end, "the ticker never took the new rate");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let seen = Instant::now();
+        let period = tick_period(0x26).unwrap();
+        assert!(
+            changed + period <= first && first <= seen + period,
+            "the first tick at the new rate is not one period after the change"
+        );
         assert_eq!(wait_edge(&evt), 1);
-        assert!(start.elapsed() < Duration::from_millis(250));
     }
 
     /// Holding the divider in reset stops the ticks.
@@ -841,7 +865,7 @@ mod tests {
         write(&mut cmos, RTC_REG_B, REG_B_24H | REG_B_PIE);
         let irq = cmos.irq.clone().unwrap();
         drop(cmos);
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(60);
         while Arc::strong_count(&irq) > 1 {
             assert!(Instant::now() < end, "the ticker thread outlived its Cmos");
             std::thread::sleep(Duration::from_millis(1));

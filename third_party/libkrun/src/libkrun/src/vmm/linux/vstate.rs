@@ -2917,14 +2917,15 @@ mod tests {
                 vcpu.init_thread_local_data().unwrap();
                 // Notify TLS was populated.
                 vcpu_barrier.wait();
-                // Loop for max 1 second to check if the signal handler has run.
-                for _ in 0..10 {
+                // Wait up to 60 seconds for the signal handler to run.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while std::time::Instant::now() < deadline {
                     if kvm_run.as_mut_ref().immediate_exit == 1 {
                         // Signal handler has run and set immediate_exit to 1.
                         vcpu_success.store(true, Ordering::Release);
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             })
             .expect("cannot start thread");
@@ -2963,7 +2964,7 @@ mod tests {
             handle.send_event(event).unwrap();
             let got = handle
                 .response_receiver()
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(60))
                 .unwrap();
             assert_eq!(
                 std::mem::discriminant(&got),

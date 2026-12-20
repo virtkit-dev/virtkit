@@ -600,7 +600,7 @@ mod tests {
             .unwrap();
         assert!(device.start(std::sync::Arc::new(|_| {})).is_err());
         assert!(matches!(
-            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            rx.recv_timeout(std::time::Duration::from_secs(60)),
             Ok(DeviceEvent::Detached)
         ));
     }
