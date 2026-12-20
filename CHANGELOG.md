@@ -12,6 +12,8 @@ All notable changes to virtkit will be documented in this file.
   persistent roots and overlays. With `--detach` alone, they stay in `.virtkit/` beside the
   compose file, where the project's next run finds them. No project needs a placeholder
   VM to be remembered.
+- **`vk console NAME/SERVICE`** attaches to the serial console of a compose service that boots
+  a UEFI or BIOS bundle.
 - **Compose named volumes.** A compose file's top-level `volumes:` declares volumes its
   services mount as `name:/path`, one service at a time. On first use, vk copies the image
   directory into a new disk sized with `x-virtkit: { size: 20G }`. `name:` shares a host

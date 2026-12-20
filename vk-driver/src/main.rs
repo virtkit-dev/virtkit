@@ -1608,7 +1608,7 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Attach to the serial console of a live Windows guest
+    /// Attach to the serial console of a live bundle guest (UEFI or BIOS)
     ///
     /// Windows serves its Special Administration Console (SAC) there: `cmd` opens a command
     /// channel, `ch -si 1` switches to it, then log in. Keystrokes are paced (3 bytes every
@@ -1617,7 +1617,7 @@ enum Cmd {
     /// ends.
     #[command(display_order = 3)]
     Console {
-        /// which VM: a name, a pid or a directory (default: the current one's)
+        /// which VM: a name, a pid, a directory (default: here) or NAME/SERVICE
         #[arg(value_name = "REF")]
         target: Option<String>,
     },
@@ -6501,19 +6501,17 @@ async fn cli_main(cli: Cli) -> ExitCode {
             }
         }
         Cmd::Console { target } => {
-            let entry = match vms::resolve_one(target.as_deref().map(Path::new)) {
-                Ok(e) if e.guest_agent.is_some() => e,
-                Ok(_) => {
-                    return fail(
-                        &anyhow::anyhow!(
-                            "vk console attaches to a Windows guest; for this VM use `vk logs -f`"
-                        ),
-                        2,
-                    );
-                }
+            let (dir, vm) = match console_target(target.as_deref()) {
+                Ok(found) => found,
                 Err(e) => return fail(&e, 2),
             };
-            match tokio::task::spawn_blocking(move || console::run(&entry)).await {
+            let attach = move || {
+                console::run(&dir, &|| match &vm {
+                    Some(entry) => vms::alive(entry),
+                    None => dir.parent().is_some_and(vms::dir_locked),
+                })
+            };
+            match tokio::task::spawn_blocking(attach).await {
                 Ok(Ok(())) => ExitCode::SUCCESS,
                 Ok(Err(e)) => fail(&e, 1),
                 Err(e) => fail(&anyhow::anyhow!("{e}"), 1),
@@ -7639,7 +7637,7 @@ fn resolve_exec_addr(target: &ExecTarget) -> anyhow::Result<SocketAddr> {
     match target {
         ExecTarget::Addr(addr) => Ok(addr.clone()),
         ExecTarget::Qga(socket) => anyhow::bail!(
-            "that service is a Windows guest: it has no vk-agent, only qemu-ga at {}",
+            "that service is a bundle's guest: it has no vk-agent, only qemu-ga at {}",
             socket.display()
         ),
         ExecTarget::Ref { sel, vm, service } => {
@@ -7651,6 +7649,44 @@ fn resolve_exec_addr(target: &ExecTarget) -> anyhow::Result<SocketAddr> {
             }
         }
     }
+}
+
+/// Resolve REF (defaulting to the current directory) to the bundle guest's console directory.
+/// A standalone run also returns its registry entry. A service uses `svc-<service>/` under
+/// the run directory and has no entry of its own.
+fn console_target(target: Option<&str>) -> anyhow::Result<(PathBuf, Option<vms::VmEntry>)> {
+    let target = exec_target(target, None)?;
+    let Some(socket) = windows_exec_socket(&target)? else {
+        // Report a missing or unknown service before suggesting `vk logs -f`.
+        resolve_exec_addr(&target)?;
+        if let ExecTarget::Ref {
+            vm: Some(vm),
+            service: Some(service),
+            ..
+        } = &target
+        {
+            // Until its first start, a bundle service has no qemu-ga socket to distinguish
+            // it from a Linux service.
+            let dir = vm.state_dir.join(format!("svc-{service}"));
+            if !vms::vm_answers(&vmm::vm_control_socket(&dir)) {
+                anyhow::bail!("service {service} is not running");
+            }
+        }
+        anyhow::bail!(
+            "vk console attaches to a bundle guest's serial console; for this VM use `vk logs -f`"
+        );
+    };
+    let dir = socket
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("odd guest agent socket {}", socket.display()))?
+        .to_path_buf();
+    let vm = match target {
+        ExecTarget::Ref {
+            vm, service: None, ..
+        } => vm.map(|vm| *vm),
+        _ => None,
+    };
+    Ok((dir, vm))
 }
 
 /// The VM's qemu-ga socket, or a service's socket under `svc-<service>/` in its state dir.
@@ -10482,6 +10518,45 @@ mod tests {
             }
         }
         (run, live)
+    }
+
+    #[test]
+    fn a_console_is_a_bundle_guests_run_or_service_directory() {
+        let homes = crate::testutil::Homes::new("console");
+        let (run, _live) = run_with_sockets("console", &[("win", true), ("gone", false)]);
+        let run = std::fs::canonicalize(run).unwrap();
+        homes.name(&run, "lab");
+        let (dir, vm) = console_target(Some("lab/win")).unwrap();
+        assert!(dir == run.join("svc-win") && vm.is_none());
+        let err = console_target(Some("lab/gone")).unwrap_err().to_string();
+        assert!(err.contains("not running"), "{err}");
+        let _lock = run::lock_state_dir(&run).unwrap();
+        let mut entry = vms::testutil::entry(run.clone(), None);
+        entry.services.push(vms::ServiceEntry {
+            name: "db".into(),
+            exec_addr: format!("vsock-auto://{}/svc-db/vsock.sock:4444", run.display()),
+            stale_recipe: None,
+        });
+        let _registered = vms::register(entry.clone());
+        let err = console_target(Some("lab/db")).unwrap_err().to_string();
+        assert!(err.contains("db is not running"), "{err}");
+        std::fs::create_dir_all(run.join("svc-db")).unwrap();
+        let control = vmm::vm_control_socket(&run.join("svc-db"));
+        let _control = vk_core::unixpath::bind(&control).unwrap();
+        let err = console_target(Some("lab/db")).unwrap_err().to_string();
+        assert!(err.contains("vk logs -f"), "a Linux service: {err}");
+        let err = console_target(Some("lab/nope")).unwrap_err().to_string();
+        assert!(err.contains("nope") && !err.contains("vk logs"), "{err}");
+        entry.exec_addr = String::new();
+        let _registered = vms::register(entry.clone());
+        let err = console_target(Some("lab")).unwrap_err().to_string();
+        assert!(err.contains("name one: lab/db"), "{err}");
+        entry.services.clear();
+        entry.guest_agent = Some(run.join(uefi::GUEST_AGENT_SOCKET));
+        let _registered = vms::register(entry);
+        let (dir, vm) = console_target(Some("lab")).unwrap();
+        assert!(dir == run && vm.is_some());
+        std::fs::remove_dir_all(&run).unwrap();
     }
 
     #[test]

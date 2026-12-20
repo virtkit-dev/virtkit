@@ -1,4 +1,4 @@
-//! `vk console`: the serial console of a Windows (UEFI) guest, where Windows serves its
+//! `vk console`: the serial console of a bundle's guest (UEFI or BIOS), where Windows serves its
 //! Special Administration Console (SAC, through EMS) on COM1 — the way in when qemu-ga does not
 //! answer.
 //!
@@ -105,7 +105,7 @@ enum Hangup {
     Wait,
     /// the socket was rebound: a guest reboot
     Reconnect,
-    /// a newer console took the socket
+    /// unchanged socket after another console attached or a service VM stopped
     Replaced,
     /// the VM is gone
     Stopped,
@@ -162,12 +162,12 @@ fn send(com1: &mut UnixStream, mut burst: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Attach to the console of `vm`, a UEFI guest, until Ctrl-] (or the end of a piped input once
-/// it is all sent).
-pub fn run(vm: &crate::vms::VmEntry) -> Result<()> {
-    let state_dir = &vm.state_dir;
+/// Attach to the bundle guest's console in `state_dir` (the runtime directory for a service).
+/// Exit on Ctrl-] or after sending all piped input. `alive` checks whether the run is still up.
+pub fn run(state_dir: &Path, alive: &dyn Fn() -> bool) -> Result<()> {
     let log_path = state_dir.join(crate::run::CONSOLE_LOG);
     let socket = state_dir.join(crate::uefi::CONSOLE_SOCKET);
+    let control = crate::vmm::vm_control_socket(state_dir);
     let (mut com1, mut ours) = connect(&socket)?;
     let mut log = std::fs::File::open(&log_path)
         .with_context(|| format!("opening {}", log_path.display()))?;
@@ -219,12 +219,7 @@ pub fn run(vm: &crate::vms::VmEntry) -> Result<()> {
             return Ok(());
         }
         if let Some(since) = hung_up {
-            let why = match after_hangup(
-                ours,
-                socket_id(&socket),
-                crate::vms::alive(vm),
-                since.elapsed(),
-            ) {
+            let why = match after_hangup(ours, socket_id(&socket), alive(), since.elapsed()) {
                 Hangup::Reconnect => {
                     if let Ok(again) = connect(&socket) {
                         (com1, ours) = again;
@@ -234,8 +229,11 @@ pub fn run(vm: &crate::vms::VmEntry) -> Result<()> {
                     None
                 }
                 Hangup::Wait => None,
-                Hangup::Replaced => Some("another vk console attached"),
-                Hangup::Stopped => Some("the VM stopped"),
+                // A stopped service leaves its socket behind while its run goes on.
+                Hangup::Replaced if crate::vms::vm_answers(&control) => {
+                    Some("another vk console attached")
+                }
+                Hangup::Replaced | Hangup::Stopped => Some("the VM stopped"),
             };
             if let Some(why) = why {
                 out.write_all(b"\r\n")?;

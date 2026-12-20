@@ -878,7 +878,8 @@ registration. Its image and service list come from that registration when availa
 
 Use the primary's NAME to select the VM. A dev environment without a stable name uses its
 state directory's name. An unnamed running `vk run` uses its pid. `vk list`, `start`, `stop`,
-`restart`, `delete`, `exec`, `cp`, `logs`, `ping` and `publish` also accept `NAME/SERVICE`.
+`restart`, `delete`, `exec`, `cp`, `logs`, `ping`, `publish` and `console` also accept
+`NAME/SERVICE`.
 
 `vk list app virtkit` lists either name. A name pattern containing `*`, `?` or `[` is a glob, as in
 `vk list 'app*'`. You can also use `--name`, `--glob`, pids or directories. A primary's name
