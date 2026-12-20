@@ -105,6 +105,12 @@ pub struct PciHostInfo {
     /// ports are then I/O windows, else Windows gives the channels no resources
     /// (local patch, see VENDOR.md).
     pub legacy_ide: bool,
+    /// Whether the COM ports sit under the bridge, as behind a PC's ISA bridge, rather than
+    /// beside it, their ports then I/O windows of the bridge. Windows Server 2003 arbitrates a
+    /// device's IRQ through PCI's interrupt routing interface, which it only gets once the
+    /// bridge started: COM1 beside it, it calls through NULL (bugcheck 0x7E in acpi.sys)
+    /// (local patch, see VENDOR.md).
+    pub legacy_isa: bool,
 }
 
 /// Builds a 36-byte ACPI 2.0+ RSDP pointing at the given XSDT address.
@@ -125,8 +131,9 @@ struct DsdtOptions {
     tpm: bool,
 }
 
-/// The PCI root bridge, `PCI0`, appended to `aml_body`.
-fn pci_root_bridge(pci_host: &PciHostInfo, aml_body: &mut Vec<u8>) {
+/// The PCI root bridge, `PCI0`, with `children` (encoded devices) under it, appended to
+/// `aml_body`.
+fn pci_root_bridge(pci_host: &PciHostInfo, children: &[u8], aml_body: &mut Vec<u8>) {
     let hid = Name::new(Path::new("_HID"), &EISAName::new("PNP0A08"));
     let cid = Name::new(Path::new("_CID"), &EISAName::new("PNP0A03"));
     let seg = Name::new(Path::new("_SEG"), &0u32);
@@ -189,6 +196,15 @@ fn pci_root_bridge(pci_host: &PciHostInfo, aml_body: &mut Vec<u8>) {
     if pci_host.legacy_ide {
         resources.extend(ide.iter().map(|space| space as &dyn Aml));
     }
+    // The COM ports under the bridge decode through it: without a window over their ports,
+    // Windows gives them no resources (local patch).
+    let isa = [
+        AddressSpace::new_io(0x2f8u16, 0x2ffu16, None),
+        AddressSpace::new_io(0x3f8u16, 0x3ffu16, None),
+    ];
+    if pci_host.legacy_isa {
+        resources.extend(isa.iter().map(|space| space as &dyn Aml));
+    }
     let crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(resources));
 
     let mut prt = PackageBuilder::new();
@@ -208,11 +224,21 @@ fn pci_root_bridge(pci_host: &PciHostInfo, aml_body: &mut Vec<u8>) {
         prt.add_element(&route);
     }
     let prt_name = Name::new(Path::new("_PRT"), &prt);
+    let children = RawAml(children);
     Device::new(
         Path::new("PCI0"),
-        vec![&hid, &cid, &seg, &bbn, &uid, &crs, &prt_name],
+        vec![&hid, &cid, &seg, &bbn, &uid, &crs, &prt_name, &children],
     )
     .to_aml_bytes(aml_body);
+}
+
+/// AML already encoded, as a term of another object.
+struct RawAml<'a>(&'a [u8]);
+
+impl Aml for RawAml<'_> {
+    fn to_aml_bytes(&self, sink: &mut dyn AmlSink) {
+        sink.vec(self.0);
+    }
 }
 
 fn build_dsdt(
@@ -269,6 +295,7 @@ fn build_dsdt(
     // stay emulated but undeclared, as on QEMU: they would share COM1's and COM2's ISA IRQs,
     // which Windows refuses for all four (code 12, a resource conflict) (local patch).
     const COM_PORTS: [(u16, u32, &str); 2] = [(0x3F8, 4, "COM1"), (0x2F8, 3, "COM2")];
+    let mut com_ports = Vec::new();
     for (i, &(io_base, irq, name)) in COM_PORTS.iter().enumerate() {
         let hid = Name::new(Path::new("_HID"), &EISAName::new("PNP0501"));
         let uid = Name::new(Path::new("_UID"), &(i as u32));
@@ -278,8 +305,15 @@ fn build_dsdt(
             Path::new("_CRS"),
             &ResourceTemplate::new(vec![&io_res, &irq_res]),
         );
-        Device::new(Path::new(name), vec![&hid, &uid, &crs]).to_aml_bytes(&mut aml_body);
+        Device::new(Path::new(name), vec![&hid, &uid, &crs]).to_aml_bytes(&mut com_ports);
     }
+    // Under the bridge, or beside it.
+    let isa_children: &[u8] = if pci_host.is_some_and(|pci_host| pci_host.legacy_isa) {
+        &com_ports
+    } else {
+        aml_body.extend_from_slice(&com_ports);
+        &[]
+    };
 
     // The PS/2 keyboard, left out on the Windows platform (local patch, see `setup_acpi`). The
     // i8042 itself stays, and so does IAPC_BOOT_ARCH_8042 in the FADT: it still serves the reset
@@ -314,7 +348,7 @@ fn build_dsdt(
     }
 
     if let Some(pci_host) = pci_host {
-        pci_root_bridge(pci_host, &mut aml_body);
+        pci_root_bridge(pci_host, isa_children, &mut aml_body);
     }
 
     let scope_bytes = Scope::raw(Path::new("\\_SB_"), aml_body);
@@ -901,6 +935,7 @@ mod tests {
             }],
             shm_window: true,
             legacy_ide: false,
+            legacy_isa: false,
         };
         let bytes = build_dsdt(&[], Some(&pci_host), DsdtOptions::default());
 
@@ -926,6 +961,7 @@ mod tests {
             functions: Vec::new(),
             shm_window,
             legacy_ide: false,
+            legacy_isa: false,
         };
         // A QWord address-space descriptor (0x8a) whose minimum is SHM_MEM_START.
         let declares = |bytes: &[u8]| {
@@ -948,6 +984,7 @@ mod tests {
             functions: Vec::new(),
             shm_window: false,
             legacy_ide,
+            legacy_isa: false,
         };
         // A Word address-space descriptor (0x88) of I/O type (1) from `min` to `max`.
         let declares = |bytes: &[u8], min: u16, max: u16| {
@@ -981,6 +1018,7 @@ mod tests {
             functions: Vec::new(),
             shm_window: false,
             legacy_ide: false,
+            legacy_isa: false,
         };
         let bytes = build_dsdt(&[], Some(&pci_host), DsdtOptions::default());
         // A DWord memory descriptor (0x87) from bar_start, and no QWord one (0x8a, 43 bytes).
@@ -994,6 +1032,58 @@ mod tests {
         assert!(!bytes.windows(3).any(|w| w == [0x8a, 0x2b, 0x00]));
     }
 
+    /// The COM ports go under PCI0, and their ports into its windows, only with legacy_isa.
+    #[test]
+    fn the_com_ports_sit_under_the_bridge_only_with_legacy_isa() {
+        let pci_host = |legacy_isa| PciHostInfo {
+            ecam_base: 0xe000_0000,
+            bar_start: 0xe010_0000,
+            bar_size: 0x1eb0_0000,
+            functions: Vec::new(),
+            shm_window: false,
+            legacy_ide: false,
+            legacy_isa,
+        };
+        // PCI0's Device() body, from its PkgLength (ACPI 6.5 § 20.2.4): 5Bh 82h, then a lead
+        // byte whose bits 7:6 count the extra length bytes.
+        let pci0 = |bytes: &[u8]| -> std::ops::Range<usize> {
+            let name = bytes.windows(4).position(|w| w == b"PCI0").unwrap();
+            let start = (1..=4)
+                .map(|n| name - n)
+                .find(|&i| {
+                    bytes[i - 2..i] == [0x5b, 0x82] && usize::from(bytes[i] >> 6) + 1 == name - i
+                })
+                .unwrap();
+            let extra = usize::from(bytes[start] >> 6);
+            let mut len = usize::from(bytes[start] & if extra == 0 { 0x3f } else { 0x0f });
+            for i in 0..extra {
+                len |= usize::from(bytes[start + 1 + i]) << (4 + 8 * i);
+            }
+            start..start + len
+        };
+        let count = |s: &[u8]| {
+            s.windows(4)
+                .filter(|w| *w == b"COM1" || *w == b"COM2")
+                .count()
+        };
+        // A Word I/O descriptor (0x88, type 1) from `min` to `max`.
+        let window = |bytes: &[u8], min: u16, max: u16| {
+            bytes.windows(16).any(|w| {
+                w[0] == 0x88
+                    && w[3] == 1
+                    && w[8..10] == min.to_le_bytes()
+                    && w[10..12] == max.to_le_bytes()
+            })
+        };
+        for legacy_isa in [true, false] {
+            let bytes = build_dsdt(&[], Some(&pci_host(legacy_isa)), DsdtOptions::default());
+            let under = count(&bytes[pci0(&bytes)]);
+            assert_eq!((under, count(&bytes)), (if legacy_isa { 2 } else { 0 }, 2));
+            assert_eq!(window(&bytes, 0x3f8, 0x3ff), legacy_isa);
+            assert_eq!(window(&bytes, 0x2f8, 0x2ff), legacy_isa);
+        }
+    }
+
     #[test]
     fn the_host_bridge_declares_the_low_bar_window() {
         let pci_host = PciHostInfo {
@@ -1003,6 +1093,7 @@ mod tests {
             functions: Vec::new(),
             shm_window: false,
             legacy_ide: false,
+            legacy_isa: false,
         };
         let bytes = build_dsdt(&[], Some(&pci_host), DsdtOptions::default());
         // A DWord memory address-space descriptor (0x87, resource type 0): min at 10, max at 14.
@@ -1028,6 +1119,7 @@ mod tests {
             functions: Vec::new(),
             shm_window: true,
             legacy_ide: false,
+            legacy_isa: false,
         };
         let bytes = build_mcfg(&pci_host);
 
@@ -1183,6 +1275,7 @@ mod tests {
             functions: Vec::new(),
             shm_window: true,
             legacy_ide: false,
+            legacy_isa: false,
         };
 
         setup_acpi(&mem, 1, &[], Some(&pci_host), None, false, false).unwrap();

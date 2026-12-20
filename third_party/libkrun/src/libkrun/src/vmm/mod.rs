@@ -207,6 +207,9 @@ pub struct Vmm {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     #[cfg_attr(not(feature = "snapshot"), allow(dead_code))]
     pub(crate) vga: bool,
+    /// Whether the ACPI tables put the COM ports under the PCI host bridge.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) legacy_isa: bool,
     #[cfg(target_os = "macos")]
     pub(crate) paused_at: u64,
 }
@@ -715,6 +718,7 @@ impl Vmm {
                 pci.acpi_info(
                     arch::x86_64::layout::shm_span_usable(self.arch_memory_info.ram_last_addr)
                         && self.bios_handover.is_none(),
+                    self.legacy_isa,
                 )
             });
             #[cfg(not(target_os = "linux"))]

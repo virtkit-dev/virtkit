@@ -1528,6 +1528,8 @@ pub fn build_microvm(
         bios_handover: pv_bios.as_ref().map(|bios| bios.lock().unwrap().handover()),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         vga: vm_resources.pv_bios && vm_resources.pv_bios_vga,
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        legacy_isa: vm_resources.pv_bios && vm_resources.pv_bios_legacy_isa,
         #[cfg(target_os = "macos")]
         paused_at: 0,
     };

@@ -126,6 +126,8 @@ pub struct VmResources {
     pub pv_bios_cdroms: Vec<std::path::PathBuf>,
     /// Whether the paravirtual BIOS's guest also gets the VGA's I/O registers.
     pub pv_bios_vga: bool,
+    /// Whether the paravirtual BIOS's guest sees the COM ports under the PCI host bridge.
+    pub pv_bios_legacy_isa: bool,
     /// The VM generation ID the DSDT declares, if any (local patch, see VENDOR.md).
     pub vm_generation_id: Option<[u8; 16]>,
     /// The system UUID the Windows platform's SMBIOS tables carry, if any (local patch).
@@ -295,6 +297,7 @@ mod tests {
             pv_bios: false,
             pv_bios_cdroms: Vec::new(),
             pv_bios_vga: false,
+            pv_bios_legacy_isa: false,
             vm_generation_id: None,
             system_uuid: None,
             uefi_vars: None,

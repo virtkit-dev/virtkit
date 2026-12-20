@@ -1350,3 +1350,13 @@ Covered by `vga_sys_finds_a_vga`, the other `vga` tests,
 a DWord descriptor for every guest's BAR window below 4 GiB. BIOS guests get no 64-bit
 shared-memory window. Windows Server 2003's acpi.sys rejects QWord descriptors with
 ACPI_BIOS_ERROR (0xA5, 0x14). Covered by `the_bar_window_below_4_gib_is_a_dword_one`.
+
+`src/arch/src/x86_64/acpi.rs` + `src/libkrun/src/api/{payload.rs,vmm_builder.rs}` +
+`src/libkrun/src/vmm/{builder.rs,mod.rs,resources.rs,device_manager/kvm/pci.rs}` —
+`Payload::with_legacy_isa()` accepts only BIOS payloads. With PCI enabled, it puts COM1 and
+COM2 under `PCI0`, as behind a PC's ISA bridge, and adds I/O windows (2F8h–2FFh, 3F8h–3FFh)
+to `PCI0`'s `_CRS`. By default the ports sit beside `PCI0`. Windows Server 2003's IRQ
+arbiter routes every ACPI device's interrupt through the PCI routing interface it receives
+when `PCI0` starts. With COM1 beside `PCI0`, the arbiter calls through NULL (bugcheck 0x7E
+in acpi.sys). Covered by `the_com_ports_sit_under_the_bridge_only_with_legacy_isa` and
+`only_a_bios_payload_takes_the_legacy_isa_layout`.

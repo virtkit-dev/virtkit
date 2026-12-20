@@ -23,6 +23,8 @@ pub(crate) enum PayloadKind {
         cdroms: Vec<PathBuf>,
         /// Whether the guest gets the VGA's I/O registers.
         vga: bool,
+        /// Whether the COM ports sit under the PCI host bridge.
+        legacy_isa: bool,
     },
     #[cfg(feature = "tee")]
     Tee {
@@ -158,6 +160,7 @@ impl Payload {
             kind: PayloadKind::PvBios {
                 cdroms: Vec::new(),
                 vga: false,
+                legacy_isa: false,
             },
             cmdline: String::new(),
         }
@@ -171,6 +174,7 @@ impl Payload {
             kind: PayloadKind::PvBios {
                 cdroms: cdroms.iter().map(|c| c.as_ref().to_path_buf()).collect(),
                 vga: false,
+                legacy_isa: false,
             },
             cmdline: String::new(),
         }
@@ -183,6 +187,21 @@ impl Payload {
         match self.kind {
             PayloadKind::PvBios { ref mut vga, .. } => {
                 *vga = true;
+                Ok(self)
+            }
+            _ => Err(VmmError::InvalidParam()),
+        }
+    }
+
+    /// A paravirtual BIOS payload whose ACPI tables put the COM ports under the PCI host
+    /// bridge, as behind a PC's ISA bridge (local patch): Windows Server 2003 bugchecks with
+    /// them beside it. Refused for any other payload.
+    pub fn with_legacy_isa(mut self) -> Result<Self, VmmError> {
+        match self.kind {
+            PayloadKind::PvBios {
+                ref mut legacy_isa, ..
+            } => {
+                *legacy_isa = true;
                 Ok(self)
             }
             _ => Err(VmmError::InvalidParam()),
@@ -342,5 +361,21 @@ mod tests {
         ));
         let firmware = Payload::load_firmware("/firmware", "").unwrap();
         assert!(firmware.with_vga().is_err());
+    }
+
+    /// Likewise the COM ports under the host bridge.
+    #[test]
+    fn only_a_bios_payload_takes_the_legacy_isa_layout() {
+        let bios = Payload::pv_bios().with_legacy_isa().unwrap();
+        assert!(matches!(
+            bios.kind,
+            PayloadKind::PvBios {
+                legacy_isa: true,
+                vga: false,
+                ..
+            }
+        ));
+        let firmware = Payload::load_firmware("/firmware", "").unwrap();
+        assert!(firmware.with_legacy_isa().is_err());
     }
 }

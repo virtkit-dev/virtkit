@@ -398,8 +398,8 @@ impl PciHostManager {
     }
 
     /// The host bridge as the ACPI tables describe it; `shm_window` declares the
-    /// shared-memory span as one of its windows.
-    pub fn acpi_info(&self, shm_window: bool) -> arch::x86_64::PciHostInfo {
+    /// shared-memory span as one of its windows, `legacy_isa` the COM ports under it.
+    pub fn acpi_info(&self, shm_window: bool, legacy_isa: bool) -> arch::x86_64::PciHostInfo {
         arch::x86_64::PciHostInfo {
             ecam_base: arch::x86_64::layout::PCI_ECAM_START,
             bar_start: arch::x86_64::layout::PCI_BAR_START,
@@ -407,6 +407,7 @@ impl PciHostManager {
             functions: self.functions.clone(),
             shm_window,
             legacy_ide: self.legacy_ide,
+            legacy_isa,
         }
     }
 }

@@ -532,7 +532,11 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
             vm_resources
                 .set_firmware_config(crate::vmm::vmm_config::firmware::FirmwareConfig { path });
         }
-        PayloadKind::PvBios { cdroms, vga } => {
+        PayloadKind::PvBios {
+            cdroms,
+            vga,
+            legacy_isa,
+        } => {
             if !cfg!(all(target_arch = "x86_64", target_os = "linux"))
                 || !builder_cfg.acpi
                 || cdroms.len() > 2
@@ -544,6 +548,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
             vm_resources.pv_bios = true;
             vm_resources.pv_bios_cdroms = cdroms;
             vm_resources.pv_bios_vga = vga;
+            vm_resources.pv_bios_legacy_isa = legacy_isa;
         }
         #[cfg(feature = "tee")]
         PayloadKind::Tee {
