@@ -866,6 +866,15 @@ Unless the gc waits for good, a spell that cannot have the lock within its wait 
 and a half under `Wait::Try`) ends the pass partway: what it had not reached, stale sidecars
 and markers included, waits for the next complete pass.
 
+`gc` marks each reachable digest with a 64-bit hash. A fresh secret key per pass keeps
+pushers from choosing colliding digests. A collision can keep an unmarked blob for that
+pass. It can never cause `gc` to drop a marked blob.
+
+`gc` streams blob directories. Without a size cap, a pass over millions of chunks uses
+about 16 bytes per marked blob and up to a few hundred bytes per blob or membership
+marker it may drop. During planning, `max_bytes` or `free_bytes` also requires the size
+of every blob and the tag graph.
+
 `gc` applies two windows:
 
 - retention controls when idle tags stop being roots; and

@@ -25,6 +25,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
+use std::hash::BuildHasherDefault;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::os::fd::AsFd;
@@ -2020,25 +2021,36 @@ impl Store {
             return Ok(spells.short(report));
         }
 
-        // Sweep unmarked blobs idle past the grace window, in both storage forms, noting every
-        // hex that keeps at least one form: that — not what is still on disk — is what the
-        // membership sweeps below consult on a dry run, since `remove` then removes nothing.
-        let mut survivors: HashSet<String> = HashSet::new();
-        let mut swept: HashSet<String> = HashSet::new();
+        // Sweep both storage forms of unmarked, unleased blobs past the grace window.
+        // On a dry run `remove` leaves files in place, so track which blobs would lose
+        // their last form. Membership checks also consult the disk for blobs already missing.
+        let mut survivors: HashSet<Hex> = HashSet::new();
+        let mut swept: HashSet<Hex> = HashSet::new();
+        let mut leased_seen: HashSet<Hex> = HashSet::new();
         let candidates = std::mem::take(&mut plan.candidates);
         let swept_all = spells.run(
             Phase::Sweep,
             &mut plan,
             &idle,
             candidates,
-            |plan, leased, (blob, hex)| {
+            |plan, leased, (zstd, hex)| {
+                let name = hex.to_string();
+                let blob = match zstd {
+                    true => self.zstd_blob_path(&name),
+                    false => self.blob_path(&name),
+                };
                 if plan.marked.contains(&hex) || !idle(&blob, policy.grace) {
-                    survivors.insert(hex);
-                } else if leased.contains(&hex) {
+                    if dry_run {
+                        survivors.insert(hex);
+                    }
+                } else if leased.contains(&name) {
                     report.bytes_leased += disk_bytes(&blob);
                     // One blob, however many storage forms it has.
-                    if survivors.insert(hex) {
+                    if leased_seen.insert(hex.clone()) {
                         report.blobs_leased += 1;
+                    }
+                    if dry_run {
+                        survivors.insert(hex);
                     }
                 } else {
                     let bytes = disk_bytes(&blob);
@@ -2046,7 +2058,9 @@ impl Store {
                         Ok(()) => {
                             report.bytes_freed += bytes;
                             report.blobs_dropped += 1;
-                            swept.insert(hex);
+                            if dry_run {
+                                swept.insert(hex);
+                            }
                         }
                         // Gone since the listing: another pass took it.
                         Err(_) if !blob.exists() => {}
@@ -2062,7 +2076,8 @@ impl Store {
         // Whether `hex` has no stored form left, or on a dry run would have none.
         let gone = |hex: &str| {
             if dry_run {
-                (swept.contains(hex) && !survivors.contains(hex)) || self.find_blob(hex).is_none()
+                let key = Hex::of(hex);
+                (swept.contains(&key) && !survivors.contains(&key)) || self.find_blob(hex).is_none()
             } else {
                 self.find_blob(hex).is_none()
             }
@@ -2075,21 +2090,25 @@ impl Store {
         let mut last: Vec<Last> = plan
             .sidecars
             .iter()
-            .filter(|(_, (hex, rooted))| !rooted && !plan.marked.contains(hex) && gone(hex))
+            .filter(|(_, (hex, rooted))| {
+                !rooted && !plan.marked.contains(&Hex::of(hex)) && gone(hex)
+            })
             .map(|(path, _)| Last::Sidecar(path.clone()))
             .collect();
-        last.extend(
-            self.repo_dirs("blobs")
-                .0
-                .into_iter()
-                .flat_map(|dir| dir_files(&dir))
-                .filter_map(|marker| {
-                    let hex = marker.file_name()?.to_str()?.to_string();
-                    // Anything not named like a blob is not a marker; leave it alone.
-                    (is_blob_hex(&hex) && !plan.marked.contains(&hex) && gone(&hex))
-                        .then_some(Last::Marker(marker, hex))
-                }),
-        );
+        // Stream the listing. A directory can hold one marker per chunk for millions of chunks.
+        for dir in self.repo_dirs("blobs").0 {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let name = e.file_name();
+                let Some(hex) = name.to_str() else { continue };
+                // Anything not named like a blob is not a marker; leave it alone.
+                if is_blob_hex(hex) && !plan.marked.contains(&Hex::of(hex)) && gone(hex) {
+                    let marker = e.path();
+                    if marker.is_file() {
+                        last.push(Last::Marker(marker, hex.to_string()));
+                    }
+                }
+            }
+        }
         last.extend(
             dir_files(&self.root.join("uploads"))
                 .into_iter()
@@ -2108,14 +2127,18 @@ impl Store {
                     let Some((hex, rooted)) = plan.sidecars.get(&sidecar) else {
                         return Ok(());
                     };
-                    if *rooted || plan.marked.contains(hex) || !gone(hex) || !sidecar.exists() {
+                    if *rooted
+                        || plan.marked.contains(&Hex::of(hex))
+                        || !gone(hex)
+                        || !sidecar.exists()
+                    {
                         return Ok(());
                     }
                     remove(&sidecar)?;
                     report.manifests_dropped += 1;
                 }
                 Last::Marker(marker, hex) => {
-                    if plan.marked.contains(&hex) || !gone(&hex) {
+                    if plan.marked.contains(&Hex::of(&hex)) || !gone(&hex) {
                         return Ok(());
                     }
                     if !dry_run {
@@ -2369,16 +2392,16 @@ impl Store {
         // Read strictly, like the tag and manifest listings above: this listing is what the
         // sweeps delete against, so an unreadable blob directory would leave the membership
         // records without their survivors.
-        for sub in ["blobs/sha256", "blobs/zstd"] {
-            for blob in root_dir_files_opt(&self.root.join(sub))? {
-                let Some(hex) = blob.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !plan.marked.contains(hex) {
-                    let hex = hex.to_string();
-                    plan.candidates.push((blob, hex));
+        for (sub, zstd) in [("blobs/sha256", false), ("blobs/zstd", true)] {
+            each_root_dir_file(&self.root.join(sub), true, |e| {
+                if let Some(hex) = e.file_name().to_str() {
+                    let hex = Hex::of(hex);
+                    if !plan.marked.contains(&hex) {
+                        plan.candidates.push((zstd, hex));
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(plan)
     }
@@ -2401,20 +2424,26 @@ impl Store {
 
     /// Mark what `roots` reach, those not yet walked, into `plan`.
     fn mark(&self, roots: &HashSet<String>, plan: &mut GcPlan) -> Result<()> {
-        let fresh: HashSet<String> = roots.difference(&plan.walked).cloned().collect();
+        let fresh: HashSet<String> = roots
+            .iter()
+            .filter(|r| !plan.walked.contains(&Hex::of(r)))
+            .cloned()
+            .collect();
         if fresh.is_empty() {
             return Ok(());
         }
         let marked = &mut plan.marked;
         // Walked only once read: a root whose manifest is missing now — a dangling tag, a
         // sidecar whose blob is gone — is walked again once it is pushed.
-        let mut read: Vec<String> = Vec::new();
+        let mut read: HashSet<String> = HashSet::new();
         self.walk_manifests(&fresh, true, |hex, manifest| {
-            marked.insert(hex.to_string());
+            marked.insert(hex);
             if let Some((_, refs)) = manifest {
-                marked.extend(refs.blobs.iter().map(|(h, _)| h.clone()));
+                for (h, _) in &refs.blobs {
+                    marked.insert(h);
+                }
                 if fresh.contains(hex) {
-                    read.push(hex.to_string());
+                    read.insert(hex.to_string());
                 }
             }
         })
@@ -2426,7 +2455,7 @@ impl Store {
                 plan.unread.insert(hex);
             }
         }
-        plan.walked.extend(read);
+        plan.walked.extend(read.iter().map(|h| Hex::of(h)));
         Ok(())
     }
 
@@ -2469,7 +2498,7 @@ impl Store {
                     .ok()
                     .and_then(tag_hex)
                     .unwrap_or("");
-                if is_blob_hex(hex) && !plan.walked.contains(hex) {
+                if is_blob_hex(hex) && !plan.walked.contains(&Hex::of(hex)) {
                     roots.insert(hex.to_string());
                 }
             }
@@ -2545,22 +2574,25 @@ impl Store {
                 .is_none_or(|age| age <= policy.grace)
         };
         // hex → (bytes on disk, of them the bytes this pass may remove once nothing marks it)
-        let mut sizes: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut sizes: HashMap<Hex, (u64, u64)> = HashMap::new();
         for sub in ["blobs/sha256", "blobs/zstd"] {
-            for blob in root_dir_files_opt(&self.root.join(sub))? {
-                let Some(hex) = blob.file_name().and_then(|n| n.to_str()) else {
-                    continue;
+            each_root_dir_file(&self.root.join(sub), true, |entry| {
+                let name = entry.file_name();
+                let Some(hex) = name.to_str() else {
+                    return Ok(());
                 };
+                let blob = entry.path();
                 let len = std::fs::metadata(&blob)
                     .with_context(|| format!("stat-ing {}", blob.display()))?
                     .blocks()
                     .saturating_mul(512);
-                let e = sizes.entry(hex.to_string()).or_default();
+                let e = sizes.entry(Hex::of(hex)).or_default();
                 e.0 = e.0.saturating_add(len);
                 if !fresh(&blob) {
                     e.1 = e.1.saturating_add(len);
                 }
-            }
+                Ok(())
+            })?;
         }
         let total = sizes.values().fold(0u64, |t, s| t.saturating_add(s.0));
 
@@ -2587,43 +2619,43 @@ impl Store {
         // it lists (an index's children).
         let mut roots = fixed_roots.clone();
         roots.extend(kept.iter().filter(|t| t.cappable).map(|t| t.hex.clone()));
-        let mut graph: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+        let mut graph: HashMap<String, (Vec<Hex>, Vec<String>)> = HashMap::new();
         self.walk_manifests(&roots, true, |hex, manifest| {
             let edges = manifest.map_or_else(Default::default, |(_, r)| {
                 (
-                    r.blobs.iter().map(|(h, _)| h.clone()).collect(),
+                    r.blobs.iter().map(|(h, _)| Hex::of(h)).collect(),
                     r.manifests.clone(),
                 )
             });
             graph.insert(hex.to_string(), edges);
         })
         .context("walking the manifests the size cap weighs")?;
-        let closure_of = |root: &str, into: &mut dyn FnMut(&str)| {
+        let closure_of = |root: &str, into: &mut dyn FnMut(Hex)| {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut pending = vec![root];
             while let Some(hex) = pending.pop() {
                 if !seen.insert(hex) {
                     continue;
                 }
-                into(hex);
+                into(Hex::of(hex));
                 if let Some((blobs, children)) = graph.get(hex) {
                     for b in blobs {
-                        into(b);
+                        into(b.clone());
                     }
                     pending.extend(children.iter().map(String::as_str));
                 }
             }
         };
-        let mut fixed: HashSet<String> = leased.clone();
+        let mut fixed: HashSet<Hex> = leased.iter().map(|h| Hex::of(h)).collect();
         for root in &fixed_roots {
             closure_of(root, &mut |h| {
-                fixed.insert(h.to_string());
+                fixed.insert(h);
             });
         }
 
         // Each droppable tag's closure beyond `fixed`, its blobs numbered so thousands of tags
         // over thousands of chunks each stay small; and how many tags reference each blob.
-        let mut ids: HashMap<String, usize> = HashMap::new();
+        let mut ids: HashMap<Hex, usize> = HashMap::new();
         let mut removable: Vec<u64> = Vec::new();
         let mut refs: Vec<u32> = Vec::new();
         let mut order: Vec<usize> = (0..kept.len()).filter(|&i| kept[i].cappable).collect();
@@ -2633,11 +2665,12 @@ impl Store {
         for &i in &order {
             let mut closure = Vec::new();
             closure_of(&kept[i].hex, &mut |h| {
-                if fixed.contains(h) {
+                if fixed.contains(&h) {
                     return;
                 }
-                let id = *ids.entry(h.to_string()).or_insert_with(|| {
-                    removable.push(sizes.get(h).map_or(0, |s| s.1));
+                let size = sizes.get(&h).map_or(0, |s| s.1);
+                let id = *ids.entry(h).or_insert_with(|| {
+                    removable.push(size);
                     refs.push(0);
                     removable.len() - 1
                 });
@@ -2707,10 +2740,10 @@ impl Store {
         strict: bool,
         mut visit: impl FnMut(&str, Option<(&[u8], &ManifestReferences)>),
     ) -> Result<()> {
-        let mut walked: HashSet<String> = HashSet::new();
+        let mut walked: HashSet<Hex> = HashSet::new();
         let mut pending: Vec<String> = roots.iter().cloned().collect();
         while let Some(hex) = pending.pop() {
-            if !walked.insert(hex.clone()) {
+            if !walked.insert(Hex::of(&hex)) {
                 continue;
             }
             let root = roots.contains(&hex);
@@ -3434,12 +3467,12 @@ struct GcPlan {
     /// Every sidecar seen, its manifest, and whether something roots it.
     sidecars: HashMap<PathBuf, (String, bool)>,
     /// The manifests walked, and every blob they reach.
-    walked: HashSet<String>,
+    walked: HashSet<Hex>,
     /// Roots whose manifest was missing when walked, tried again by every spell.
     unread: HashSet<String>,
-    marked: HashSet<String>,
-    /// The blob files nothing marked when they were listed.
-    candidates: Vec<(PathBuf, String)>,
+    marked: Marks,
+    /// Blob files unmarked at listing time, each with its zstd flag and name.
+    candidates: Vec<(bool, Hex)>,
     /// Each `tags` and `manifests` dir read, by its mtime then and when it was read.
     dirs: HashMap<PathBuf, (SystemTime, SystemTime)>,
 }
@@ -3855,6 +3888,91 @@ fn is_blob_hex(s: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Store names that pass [`is_blob_hex`] as 32-byte digests. Keep other names verbatim.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Hex {
+    Digest([u8; 32]),
+    Other(Box<str>),
+}
+
+impl Hex {
+    fn of(s: &str) -> Hex {
+        if !is_blob_hex(s) {
+            return Hex::Other(s.into());
+        }
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => b - b'0',
+            _ => b - b'a' + 10,
+        };
+        let mut d = [0u8; 32];
+        for (o, [hi, lo]) in d.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
+            *o = nibble(*hi) << 4 | nibble(*lo);
+        }
+        Hex::Digest(d)
+    }
+}
+
+impl std::fmt::Display for Hex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Hex::Digest(d) => d.iter().try_for_each(|b| write!(f, "{b:02x}")),
+            Hex::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+/// The gc mark stores an 8-byte hash per digest and keeps other names whole.
+/// A fresh `key` per pass keeps pushers from choosing colliding digests.
+/// A collision can spare an unmarked blob for this pass but cannot cause gc
+/// to drop a marked blob.
+#[derive(Default)]
+struct Marks<S = std::hash::RandomState> {
+    digests: HashSet<u64, BuildHasherDefault<Keyed>>,
+    other: HashSet<Box<str>>,
+    key: S,
+}
+
+/// Pass through the keyed hashes already stored in [`Marks::digests`].
+#[derive(Default)]
+struct Keyed(u64);
+
+impl std::hash::Hasher for Keyed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // `Marks` uses only `write_u64`. Fold in any other input to avoid ignoring it.
+        for b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+}
+
+impl<S: std::hash::BuildHasher> Marks<S> {
+    fn insert(&mut self, hex: &str) {
+        match Hex::of(hex) {
+            Hex::Digest(d) => {
+                self.digests.insert(self.key.hash_one(d));
+            }
+            Hex::Other(s) => {
+                self.other.insert(s);
+            }
+        }
+    }
+
+    fn contains(&self, hex: &Hex) -> bool {
+        match hex {
+            Hex::Digest(d) => self.digests.contains(&self.key.hash_one(d)),
+            Hex::Other(s) => self.other.contains(s),
+        }
+    }
+}
+
 /// Every descriptor a manifest names, labeled for an error: its config and layers, an image
 /// index's child manifests, and its `subject`. A JSON `null` in place of one names nothing.
 fn referenced_descriptors(v: &serde_json::Value) -> Vec<(&'static str, &serde_json::Value)> {
@@ -3956,7 +4074,26 @@ fn manifest_references(manifest: &[u8]) -> Result<ManifestReferences> {
 /// version stays right for `uploads/`, where a missed entry only leaves something unswept.
 fn root_dir_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+    each_root_dir_file(dir, false, |e| {
+        out.push(e.path());
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Stream [`root_dir_files`] entries to `each`. A blob directory can hold millions.
+/// With `opt`, a missing `dir` counts as empty. A store opened with [`Store::open`]
+/// may lack `blobs/zstd`.
+fn each_root_dir_file(
+    dir: &Path,
+    opt: bool,
+    mut each: impl FnMut(&std::fs::DirEntry) -> Result<()>,
+) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if opt && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r.with_context(|| format!("reading {}", dir.display()))?,
+    };
+    for e in entries {
         let e = e.with_context(|| format!("reading an entry of {}", dir.display()))?;
         let ft = e
             .file_type()
@@ -3967,19 +4104,9 @@ fn root_dir_files(dir: &Path) -> Result<Vec<PathBuf>> {
                 e.path().display()
             );
         }
-        out.push(e.path());
+        each(&e)?;
     }
-    Ok(out)
-}
-
-/// [`root_dir_files`] where the directory may legitimately not exist yet — `blobs/zstd`
-/// is created on the first compressed blob, so its absence is an empty pool rather than a
-/// listing that failed.
-fn root_dir_files_opt(dir: &Path) -> Result<Vec<PathBuf>> {
-    match std::fs::metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        _ => root_dir_files(dir),
-    }
+    Ok(())
 }
 
 /// List every entry of `dir` with its `lstat` type. Return any read error, including a
@@ -10342,6 +10469,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The sweep counts and removes idle files left by interrupted writes in either blob
+    /// directory. Fresh files stay.
+    #[test]
+    fn gc_sweeps_idle_temporary_files_in_blob_directories() {
+        let dir = std::env::temp_dir().join(format!("vk-regserve-gctmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir.clone()).unwrap();
+        let tmp = |path: PathBuf, name: &str| {
+            let path = path.parent().unwrap().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"partial").unwrap();
+            path
+        };
+        let old = [
+            tmp(store.blob_path(&"0".repeat(64)), ".tmp.1.1"),
+            tmp(store.zstd_blob_path(&"0".repeat(64)), ".tmp.1.2"),
+        ];
+        backdate_all(&dir, SystemTime::now() - DAY * 2);
+        let fresh = tmp(store.blob_path(&"0".repeat(64)), ".tmp.1.3");
+
+        let report = store.gc(DAY * 30, DAY, false).unwrap();
+        assert_eq!(report.blobs_dropped, 2);
+        for p in &old {
+            assert!(!p.exists(), "{}", p.display());
+        }
+        assert!(fresh.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A leased blob counts once, even when one storage form is idle and the other is still
+    /// within the grace window.
+    #[test]
+    fn gc_counts_a_leased_blob_with_a_fresh_form_once() {
+        let dir = std::env::temp_dir().join(format!("vk-regserve-gcforms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir.clone()).unwrap();
+        let chunk = hex(&store.put_blob(&[9u8; 4096]).unwrap());
+        let held = store.lock_shared().unwrap();
+        let mut lease = store.lease(&held).unwrap();
+        lease.add(&held, [chunk.as_str()]).unwrap();
+        drop(held);
+        backdate_all(&dir, SystemTime::now() - DAY * 100);
+        // put_blob stored the zstd form, now idle; the raw form is fresh.
+        let zstd = store.zstd_blob_path(&chunk);
+        let raw = store.blob_path(&chunk);
+        std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        std::fs::write(&raw, [9u8; 4096]).unwrap();
+
+        let report = store.gc(DAY * 30, DAY, false).unwrap();
+        assert_eq!(report.blobs_leased, 1);
+        assert!(raw.exists() && zstd.exists());
+        drop(lease);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A blob a live lease names outlives its tag and the grace window; once the lease is
     /// released, or its holder is gone, the next pass sweeps it. A dry run removes no lease.
     #[test]
@@ -10824,6 +11006,59 @@ mod tests {
             assert_eq!(store.find_blob(&hex(c)).is_some(), kept, "{tag}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Digests round-trip through their bytes. Other names stay verbatim and distinct
+    /// from digests, including in the mark.
+    #[test]
+    fn a_gc_hex_is_a_digest_s_bytes_or_the_name() {
+        let hex = "0123456789abcdef".repeat(4);
+        let key = Hex::of(&hex);
+        assert!(matches!(key, Hex::Digest(d) if d[0] == 0x01 && d[31] == 0xef));
+        assert_eq!(key.to_string(), hex);
+        for other in [
+            hex.to_uppercase(),
+            hex[1..].to_string(),
+            format!("{hex}0"),
+            "x".into(),
+        ] {
+            let o = Hex::of(&other);
+            assert!(matches!(o, Hex::Other(_)), "{other}");
+            assert_eq!(o.to_string(), other);
+            assert_ne!(o, key);
+        }
+        let mut marks: Marks = Marks::default();
+        marks.insert(&hex);
+        marks.insert("sha512-or-other");
+        assert!(marks.contains(&key));
+        assert!(marks.contains(&Hex::of("sha512-or-other")));
+        assert!(!marks.contains(&Hex::of(&"0".repeat(64))));
+        assert!(!marks.contains(&Hex::of(&hex.to_uppercase())));
+    }
+
+    /// With a constant hash, marking one digest makes every digest read as marked.
+    /// A collision can spare an extra blob but cannot drop a marked one.
+    #[test]
+    fn a_mark_collision_keeps_never_drops() {
+        #[derive(Default)]
+        struct Constant;
+        impl std::hash::Hasher for Constant {
+            fn finish(&self) -> u64 {
+                7
+            }
+            fn write(&mut self, _: &[u8]) {}
+        }
+        let mut marks: Marks<BuildHasherDefault<Constant>> = Marks::default();
+        let marked: Vec<String> = (0..4u8).map(|i| format!("{i:02x}").repeat(32)).collect();
+        for hex in &marked {
+            marks.insert(hex);
+        }
+        for hex in &marked {
+            assert!(marks.contains(&Hex::of(hex)), "{hex}");
+        }
+        assert!(marks.contains(&Hex::of(&"ff".repeat(32))));
+        // Other names are held whole, so they never collide.
+        assert!(!marks.contains(&Hex::of(".tmp.1.1")));
     }
 
     /// A pass confined to one repository drops only its tags, keeps every other repository's

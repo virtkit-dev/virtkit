@@ -25,6 +25,8 @@ All notable changes to virtkit will be documented in this file.
 
 - **Windows Setup reads ISO images faster.** Windows Server 2008 R2 installs in about
   17 minutes instead of 21.
+- **Registry gc uses about a tenth as much memory on large stores without a size cap.**
+  With 4 million blobs, a quarter unreferenced, peak memory fell from 1.2 GiB to 107 MiB.
 
 ## [0.139.0] - 2026-12-18
 
