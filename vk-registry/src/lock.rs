@@ -282,6 +282,18 @@ pub struct LockManager {
     handed_over: AtomicBool,
     /// Set in host-shared mode ([`LockManager::host_shared`]).
     host: Option<Host>,
+    /// Lets tests pause [`LockManager::acquire_all`] after each blocked host round.
+    #[cfg(test)]
+    host_rounds: Option<tokio::sync::mpsc::UnboundedSender<HostRound>>,
+}
+
+/// Names given up on and names still blocking [`LockManager::acquire_all`].
+/// Send `true` on `next` to retry immediately or `false` to return `Refusal::Held`.
+#[cfg(test)]
+struct HostRound {
+    unshared: HashSet<String>,
+    blockers: Vec<String>,
+    next: tokio::sync::oneshot::Sender<bool>,
 }
 
 /// The lock table as one process hands it to the next ([`LockManager::hand_over`],
@@ -338,6 +350,8 @@ impl LockManager {
             failed: Mutex::new(FailTable::default()),
             handed_over: AtomicBool::new(false),
             host: None,
+            #[cfg(test)]
+            host_rounds: None,
         }
     }
 
@@ -829,7 +843,24 @@ impl LockManager {
                         // At once, while what was just learnt of the names holds.
                         continue;
                     }
+                    #[cfg(test)]
+                    let step = self.host_rounds.as_ref().map(|rounds| {
+                        let (next, step) = tokio::sync::oneshot::channel();
+                        let _ = rounds.send(HostRound {
+                            unshared: unshared.clone(),
+                            blockers: blockers.iter().map(|b| b.name.clone()).collect(),
+                            next,
+                        });
+                        step
+                    });
                     unshared.clear();
+                    #[cfg(test)]
+                    if let Some(step) = step {
+                        if step.await.unwrap_or(false) {
+                            continue;
+                        }
+                        return Err(Refusal::Held(blockers));
+                    }
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         return Err(Refusal::Held(blockers));
@@ -2146,28 +2177,62 @@ mod tests {
     }
 
     /// A name given up on is asked after again before it is leased unshared: a process
-    /// that answers may hold it by then.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// that answers may hold it by then. The test controls each round and requires real
+    /// host locks for A and B. It runs alone because a sibling test can exhaust threads
+    /// or descriptors, causing bind failures that allow unshared leases.
+    #[tokio::test]
     async fn a_name_given_up_on_is_asked_after_again() {
+        if vk_testchild::rerun_alone("lock::tests::a_name_given_up_on_is_asked_after_again") {
+            return;
+        }
         let root = host_root("stale");
-        let a = LockManager::host_shared(&root).unwrap();
-        let b = LockManager::host_shared(&root).unwrap();
-        let m = LockManager::host_shared(&root).unwrap();
-        let squatter = squat(&HostLocks::new(&root).unwrap().addr("k").unwrap());
-        let w = names(&["w"]);
-        let held = take(&a, &w, "job A", Duration::ZERO).await.ok().unwrap();
-        let waiter = tokio::spawn(async move {
-            // Room for a loaded machine to do all that follows before the wait runs out.
-            let taken = take(&m, &names(&["k", "w"]), "job M", Duration::from_secs(6)).await;
-            (m, taken)
-        });
-        // Long enough for `k` to be given up on, the batch still waiting for `w`.
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        drop(squatter);
-        assert!(take(&b, &names(&["k"]), "job B", SOON).await.is_ok());
-        assert!(a.release("w", &held));
-        let (m, taken) = waiter.await.unwrap();
-        assert_eq!(blockers(taken), [("k".to_string(), "job B".to_string())]);
+        let locks = HostLocks::new(&root).unwrap();
+        let (k, w) = (locks.addr("k").unwrap(), locks.addr("w").unwrap());
+        let squatter = squat(&k);
+        let a = hostlock::try_acquire(&w, "job A")
+            .unwrap()
+            .expect("A holds w");
+        let mut m = LockManager::host_shared(&root).unwrap();
+        let (rounds, mut round) = tokio::sync::mpsc::unbounded_channel();
+        m.host_rounds = Some(rounds);
+        // The deadline limits holder reads. The test controls when each round starts.
+        let batch = names(&["k", "w"]);
+        let waiter = take(&m, &batch, "job M", Duration::from_secs(60));
+        tokio::pin!(waiter);
+        let steps = async {
+            // After three failed connections to `k`, only `w` still blocks the waiter.
+            for _ in 0..2 {
+                let r = round.recv().await.unwrap();
+                assert!(r.unshared.is_empty());
+                assert_eq!(r.blockers, ["k", "w"]);
+                r.next.send(true).unwrap();
+            }
+            let r = round.recv().await.unwrap();
+            assert_eq!(r.unshared, HashSet::from(["k".to_string()]));
+            assert_eq!(r.blockers, ["w"]);
+            // While the waiter is parked: B takes `k`, then A lets `w` go.
+            drop(squatter);
+            let b = hostlock::try_acquire(&k, "job B")
+                .unwrap()
+                .expect("B holds k");
+            drop(a);
+            r.next.send(true).unwrap();
+            let r = round.recv().await.unwrap();
+            assert!(r.unshared.is_empty());
+            assert_eq!(r.blockers, ["k"]);
+            (b, r)
+        };
+        let (_b, last) = tokio::select! {
+            taken = &mut waiter => panic!("the waiter ended early, granted: {}", taken.is_ok()),
+            ready = steps => ready,
+        };
+        last.next.send(false).unwrap();
+        // Check only the lock name. The holder may miss the read deadline.
+        let refused = blockers(waiter.await);
+        assert_eq!(
+            refused.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["k"]
+        );
         assert_eq!(m.held_count(), 0);
     }
 
