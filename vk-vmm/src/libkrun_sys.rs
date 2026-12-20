@@ -349,6 +349,9 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
     if !spec.bios && !spec.bios_cdroms.is_empty() {
         bail!("CD drives need the paravirtual BIOS (`bios`)");
     }
+    if !spec.bios && spec.bios_nt5 {
+        bail!("Windows NT 5's platform needs the paravirtual BIOS (`bios`)");
+    }
     let payload = if spec.bios && !spec.bios_cdroms.is_empty() {
         let cdroms = spec
             .bios_cdroms
@@ -366,6 +369,14 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
             &cmdline,
         )
         .map_err(krun("kernel"))?
+    };
+    let payload = if spec.bios_nt5 {
+        payload
+            .with_vga()
+            .and_then(Payload::with_legacy_isa)
+            .map_err(krun("Windows NT 5's platform"))?
+    } else {
+        payload
     };
 
     // libkrun takes a u8 vCPU count; refuse rather than wrap (`--cpus host` on a 256-core

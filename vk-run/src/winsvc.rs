@@ -109,8 +109,7 @@ pub fn boot(
         &mem,
         restore,
     )?;
-    spec.tpm_state = crate::uefi::tpm_state(dir, &bundle.manifest);
-    spec.balloon = bundle.manifest.balloon;
+    crate::uefi::machine_spec(&mut spec, dir, &bundle.manifest);
     spec.usb = crate::uefi::usb_devices(&bundle.manifest, &svc.usb)
         .with_context(|| format!("service {}", svc.name))?;
     // A tap is the first NIC, the switch port the next, which the switch leases without a route.

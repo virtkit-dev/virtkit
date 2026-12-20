@@ -829,6 +829,12 @@ pub struct VmSpec {
     /// press, so the CD's boot sector boots the first disk.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bios_cdroms_kept: bool,
+    /// Windows NT 5 (Server 2003) requires `bios`. `vga.sys` probes the VGA I/O
+    /// registers (`Payload::with_vga`). `acpi.sys` bugchecks unless the COM ports
+    /// sit under the PCI host bridge (`Payload::with_legacy_isa`). libkrun refuses
+    /// snapshots because they omit the VGA registers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bios_nt5: bool,
 }
 
 impl VmSpec {
@@ -1012,6 +1018,35 @@ mod tests {
                 .contains_key("bios_cdroms_kept"),
             "omitted when false"
         );
+    }
+
+    /// The VMM spec keeps `bios_nt5` across resets and omits it when false.
+    #[test]
+    fn nt5_rides_in_the_spec() {
+        let spec: VmSpec = serde_json::from_value(serde_json::json!({
+            "kernel": "",
+            "cmdline": "",
+            "disks": [],
+            "initramfs": null,
+            "shares": [],
+            "vsock_ports": [],
+            "cpus": 2,
+            "mem": "4G",
+            "net": "None",
+            "balloon": false,
+            "serial_log": "/run/console.log",
+            "control": "/run/vmm.sock",
+            "bios": true,
+            "bios_nt5": true,
+        }))
+        .unwrap();
+        assert!(spec.bios_nt5 && spec.after_reset().bios_nt5);
+        let off = VmSpec {
+            bios_nt5: false,
+            ..spec
+        };
+        let json = serde_json::to_value(&off).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("bios_nt5"));
     }
 
     /// With CD retention enabled, a reset leaves the entire spec unchanged.

@@ -1396,7 +1396,7 @@ fn install(
         Vec::new(),
         bios_cdroms.map(|cdroms| crate::uefi::BiosMedia {
             cdroms,
-            kept: false,
+            ..Default::default()
         }),
     )?;
     let started = Instant::now();

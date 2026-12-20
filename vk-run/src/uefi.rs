@@ -121,6 +121,10 @@ pub struct Manifest {
     /// ([`crate::guesttrim`]).
     #[serde(default)]
     pub balloon: bool,
+    /// Windows NT 5 (Server 2003) requires `bios`, VGA registers and COM ports
+    /// under the PCI host bridge (`VmSpec::bios_nt5`).
+    #[serde(default)]
+    pub nt5: bool,
     /// How much file cache the trimmer leaves, as `vk run --reclaim` takes it (`auto`, `off`,
     /// a size, a share of the RAM); none is `auto`. Only read with `balloon`.
     #[serde(default)]
@@ -260,6 +264,9 @@ impl Bundle {
                 "{}: `disks` is empty; a UEFI guest boots from a disk",
                 path.display()
             );
+        }
+        if manifest.nt5 && manifest.firmware != Firmware::Bios {
+            bail!("{}: `nt5` needs `\"firmware\": \"bios\"`", path.display());
         }
         if manifest.firmware == Firmware::Bios
             && (manifest.secure_boot || manifest.tpm || manifest.uefi_vars.is_some())
@@ -752,6 +759,14 @@ fn random_uuid_v4() -> Result<[u8; 16]> {
     Ok(uuid)
 }
 
+/// `vk run` and compose services apply the manifest's TPM, balloon and NT 5
+/// settings to the spec from [`guest_spec`]. A TPM, if present, keeps its state in `work`.
+pub fn machine_spec(spec: &mut VmSpec, work: &Path, manifest: &Manifest) {
+    spec.tpm_state = tpm_state(work, manifest);
+    spec.balloon = manifest.balloon;
+    spec.bios_nt5 = manifest.nt5;
+}
+
 /// The TPM state file in `work` for `manifest`, if the machine has a TPM.
 /// Otherwise its [`guest_spec`] has none.
 pub fn tpm_state(work: &Path, manifest: &Manifest) -> Option<PathBuf> {
@@ -832,6 +847,7 @@ pub fn guest_spec(
         bios: firmware.is_none(),
         bios_cdroms: Vec::new(),
         bios_cdroms_kept: false,
+        bios_nt5: false,
     })
 }
 
@@ -1077,6 +1093,8 @@ pub struct BiosMedia {
     /// Keep the CDs across resets (`VmSpec::bios_cdroms_kept`). By default, a reset
     /// drops them so Setup reboots from disk.
     pub kept: bool,
+    /// The guest is Windows NT 5 (`VmSpec::bios_nt5`).
+    pub nt5: bool,
 }
 
 impl Guest {
@@ -1101,6 +1119,7 @@ impl Guest {
         let bios = bios.unwrap_or_default();
         spec.bios_cdroms = bios.cdroms;
         spec.bios_cdroms_kept = bios.kept;
+        spec.bios_nt5 = bios.nt5;
         spec.nics = nics;
         let vmm = crate::vmm::selected();
         let ch = crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal)?;
@@ -1259,9 +1278,8 @@ pub async fn run(
     spec.nics = nics;
     spec.net = tap_net(args.tap.as_ref());
     spec.numa = args.numa.clone();
-    spec.tpm_state = tpm_state(work, &bundle.manifest);
+    machine_spec(&mut spec, work, &bundle.manifest);
     spec.usb = usb;
-    spec.balloon = bundle.manifest.balloon;
     spec.pass_fds = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
     let vmm = crate::vmm::selected();
     let mut ch = match crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal) {
@@ -1970,6 +1988,17 @@ mod tests {
         );
     }
 
+    /// `vk run` and compose services use the Server 2003 platform from the bundle.
+    #[test]
+    fn a_bundle_spec_takes_the_machine_its_manifest_names() {
+        let tmp = Scratch::new("nt5");
+        let m = manifest(r#"{"firmware": "bios", "disks": ["d"], "nt5": true, "balloon": true}"#)
+            .unwrap();
+        let mut spec = guest_spec(None, tmp.path(), "vm", Vec::new(), 2, "4G", None).unwrap();
+        machine_spec(&mut spec, tmp.path(), &m);
+        assert!(spec.bios_nt5 && spec.balloon && spec.tpm_state.is_none());
+    }
+
     #[test]
     fn a_manifest_without_disks_or_with_another_firmware_is_refused() {
         let tmp = Scratch::new("refuse");
@@ -1992,6 +2021,10 @@ mod tests {
             (
                 r#"{"firmware": "bios", "disks": ["d"], "uefi_vars": "v"}"#,
                 "a BIOS machine has no",
+            ),
+            (
+                r#"{"firmware": "uefi", "disks": ["d"], "nt5": true}"#,
+                "`nt5` needs",
             ),
         ] {
             std::fs::write(tmp.path().join(MANIFEST), body).unwrap();

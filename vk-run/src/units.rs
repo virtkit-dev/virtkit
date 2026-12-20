@@ -941,6 +941,7 @@ pub fn boot_unit(
             bios: false,
             bios_cdroms: Vec::new(),
             bios_cdroms_kept: false,
+            bios_nt5: false,
         };
         let vmm = crate::vmm::selected();
         // The one VMM spawn shared with `vk run`/`vk build`/the job VM: tied (PDEATHSIG)
