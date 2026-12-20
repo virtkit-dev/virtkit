@@ -5896,7 +5896,7 @@ fn upsert_env(env: &mut Vec<(String, String)>, extra: &[(String, String)]) {
 
 /// Refuse a guest env entry the guest cannot set, naming it: an empty name, `=` in a name,
 /// or a NUL anywhere. Anything else — newlines, tabs, any UTF-8 — reaches the guest whole.
-fn check_guest_env(env: &[(String, String)]) -> Result<()> {
+pub(crate) fn check_guest_env(env: &[(String, String)]) -> Result<()> {
     for (k, v) in env {
         if k.is_empty() || k.contains(['=', '\0']) {
             bail!("env var name {k:?} cannot be set in the guest");

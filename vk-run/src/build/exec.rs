@@ -378,15 +378,17 @@ impl Executor for DryRun {
     }
 }
 
-/// Build the guest shell invocation with the stage's ENV, ARG and WORKDIR.
+/// Build the guest shell's argv and environment (`NAME=value`) for a RUN step
+/// with the stage's ENV, ARG and WORKDIR.
 fn run_invocation(shell: &str, heredoc: bool, state: &ShellState) -> (Vec<String>, Vec<String>) {
-    // assemble a /bin/sh script: env exports, cd into WORKDIR, then the command.
-    // A RUN command is executed raw (Docker leaves it to the shell), so the in-scope
-    // ENV and ARG are exported here for the shell to expand `$VAR` against.
-    let mut script = String::new();
-    for (k, v) in state.env.iter().chain(&state.build_args) {
-        script.push_str(&format!("export {k}={}; ", crate::shell::quote(v)));
-    }
+    // Use Docker's default shell by absolute path. The image's PATH may omit it.
+    const SH: &str = "/bin/sh";
+    // As in Docker, the shell expands `$VAR` in the raw RUN command. Pass ENV and
+    // ARG through the environment because the guest logs argv and only the names
+    // of environment entries.
+    let mut env: Vec<String> = (state.env.iter().chain(&state.build_args))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
     let wd = if state.workdir.is_empty() {
         "/"
     } else {
@@ -397,26 +399,26 @@ fn run_invocation(shell: &str, heredoc: bool, state: &ShellState) -> (Vec<String
     // errors so a non-root RUN can still enter an existing directory.
     let q = crate::shell::quote(wd);
     if heredoc {
-        // On a line of its own: a heredoc script may hold no command at all.
-        script.push_str(&format!(
-            "mkdir -p {q} 2>/dev/null; cd {q} || exit\n{shell}"
+        // Pass the script in a variable unused by ENV or ARG. Unset it before
+        // running any commands so children do not inherit it. Start the script
+        // on its own line because a heredoc can be empty.
+        let mut carrier = String::from("VK_RUN_SCRIPT");
+        while (state.env.iter().chain(&state.build_args)).any(|(k, _)| *k == carrier) {
+            carrier.push('_');
+        }
+        env.push(format!(
+            "{carrier}=unset {carrier}; mkdir -p {q} 2>/dev/null; cd {q} || exit\n{shell}"
         ));
-    } else {
-        script.push_str(&format!("mkdir -p {q} 2>/dev/null; cd {q} && {shell}"));
-    }
-    // The guest logs argv and environment names. Pass the script as an environment value
-    // and unset it before running the commands so children do not inherit its contents.
-    if heredoc {
         // `?`: a script that failed to arrive fails the step rather than running nothing.
-        let argv = ["sh", "-c", "eval \"${VK_RUN_SCRIPT?}\""]
-            .map(str::to_string)
-            .to_vec();
-        (
-            argv,
-            vec![format!("VK_RUN_SCRIPT=unset VK_RUN_SCRIPT; {script}")],
-        )
+        let argv = vec![
+            SH.to_string(),
+            "-c".to_string(),
+            format!("eval \"${{{carrier}?}}\""),
+        ];
+        (argv, env)
     } else {
-        (vec!["sh".to_string(), "-c".to_string(), script], Vec::new())
+        let script = format!("mkdir -p {q} 2>/dev/null; cd {q} && {shell}");
+        (vec![SH.to_string(), "-c".to_string(), script], env)
     }
 }
 
@@ -2686,6 +2688,10 @@ impl Executor for MicroVm {
             Cmdline::Shell(s) => s.clone(),
             Cmdline::Exec(v) => v.join(" "),
         };
+        crate::run::check_guest_env(&state.env)
+            .context("RUN: an ENV cannot be passed to the step")?;
+        crate::run::check_guest_env(&state.build_args)
+            .context("RUN: an ARG cannot be passed to the step")?;
         let (argv, env) = run_invocation(&shell, heredoc.is_some(), state);
         let user = match state.user.as_str() {
             "" | "root" => None,
@@ -3571,7 +3577,7 @@ mod tests {
                 ..ShellState::default()
             };
             let (argv, env) = run_invocation(shell, heredoc, &state);
-            let out = std::process::Command::new("/bin/sh")
+            let out = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -3608,6 +3614,60 @@ mod tests {
             assert!(
                 code != Some(0) && out.is_empty(),
                 "heredoc: {heredoc}: {out}"
+            );
+        }
+    }
+
+    /// RUN passes ENV and ARG values verbatim through the environment, keeping
+    /// their assignments out of the logged argv.
+    #[test]
+    fn a_run_invocation_passes_env_and_arg_in_its_environment() {
+        let value = "it's \"$HOME\" `x`\nline two";
+        let state = ShellState {
+            env: vec![
+                ("TOKEN".into(), "s3cr3t-env".into()),
+                ("SHADOWED".into(), "env".into()),
+                ("ODD".into(), value.into()),
+                // reserved and unexportable names must not fail the step
+                ("a.b".into(), "dotted".into()),
+                ("PPID".into(), "1".into()),
+                // the shell must start even when PATH omits /bin
+                ("PATH".into(), "/nonexistent".into()),
+                // the heredoc must leave the step's VK_RUN_SCRIPT intact
+                ("VK_RUN_SCRIPT".into(), "mine".into()),
+            ],
+            build_args: vec![
+                ("PASS".into(), "s3cr3t-arg".into()),
+                ("SHADOWED".into(), "arg".into()),
+            ],
+            ..ShellState::default()
+        };
+        let script = "printf '%s|' \"$TOKEN\" \"$PASS\" \"$SHADOWED\" \"$ODD\" \"$PATH\" \\\n\
+                      \"$VK_RUN_SCRIPT\" \"${VK_RUN_SCRIPT_-unset}\"\n";
+        for heredoc in [false, true] {
+            let (argv, env) = run_invocation(script, heredoc, &state);
+            assert_eq!(argv[0], "/bin/sh");
+            assert!(argv.iter().all(|a| !a.contains("s3cr3t")), "{argv:?}");
+            assert_eq!(env[0], "TOKEN=s3cr3t-env");
+            assert_eq!(env[7], "PASS=s3cr3t-arg");
+            // match the guest's order so the last value wins
+            let mut cmd = std::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]).env_clear();
+            for e in &env {
+                let (k, v) = e.split_once('=').unwrap();
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(
+                (
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).as_ref()
+                ),
+                (
+                    Some(0),
+                    format!("s3cr3t-env|s3cr3t-arg|arg|{value}|/nonexistent|mine|unset|").as_str()
+                ),
+                "heredoc: {heredoc}"
             );
         }
     }

@@ -33,6 +33,10 @@ All notable changes to virtkit will be documented in this file.
   command, the boot-info probe still needs a shell.
 - **`vk run` no longer retries indefinitely** when a command repeatedly loses its guest
   shortly after startup.
+- **The guest logs `RUN` environment entries by name only.** `vk build` no longer
+  puts `ENV` and `ARG` exports in the logged command. As in Docker, `RUN` starts
+  `/bin/sh` regardless of `PATH` and accepts names the shell reserves or cannot
+  export. Invalid environment names and values fail the build before the step runs.
 
 ## [0.140.1] - 2026-12-21
 
