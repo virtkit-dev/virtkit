@@ -93,10 +93,19 @@ pub fn clean(cfg: &Config, dry_run: bool, o: lifecycle::Opts) -> ExitCode {
     }
 }
 
+/// The table's status of a run whose state dir `kept` keeps: the entry is enough.
+fn kept_status(kept: &crate::regen::Kept) -> String {
+    match &kept.entry {
+        Some(entry) => format!("kept: holds {}", entry.display()),
+        None => format!("kept: {}", kept.why),
+    }
+}
+
 /// The host's VMs as `vk list` finds them, measured, as the table's items: those whose state
-/// `vk delete` removes whole. A VM in a directory `vk` did not make would only lose its name.
-/// Each keeps its state dir's identity, so a VM made at the same path before the answer
-/// comes is not taken for it.
+/// `vk delete` removes whole, plus runs in caller-chosen dirs. At rest, the latter get
+/// a number only if [`crate::regen`] accepts the dir. Otherwise the table shows the first
+/// offending entry or the reason. Save each dir's identity to reject a replacement at the
+/// same path while waiting for confirmation.
 fn items() -> Result<Vec<Item>> {
     let rows = vms::list_rows(vms::ListOpts {
         sizes: true,
@@ -105,8 +114,12 @@ fn items() -> Result<Vec<Item>> {
     let now = std::time::SystemTime::now();
     let items =
         rows.into_iter()
-            .filter(|r| r.parent.is_none() && lifecycle::deletes_dir(&r.state_dir, r.kind))
+            .filter(|r| r.parent.is_none())
             .filter_map(|r| {
+                let own = lifecycle::deletes_dir(&r.state_dir, r.kind);
+                if !own && r.kind != Kind::Run {
+                    return None;
+                }
                 let dir = vms::canonical(&r.state_dir);
                 // Gone since it was listed: nothing of it to remove.
                 let m = std::fs::symlink_metadata(&dir).ok()?;
@@ -114,6 +127,17 @@ fn items() -> Result<Vec<Item>> {
                 let in_use = (r.status == vmlist::STOPPED || r.status == vmlist::NEVER_BOOTED)
                     && in_use_below(&dir);
                 let stopped = r.status == vmlist::STOPPED && !in_use;
+                let at_rest_now = !in_use && (stopped || r.status == vmlist::NEVER_BOOTED);
+                // Classified only at rest: a running VM is still writing there.
+                let (regenerable, machine, kept) = match (own, at_rest_now) {
+                    (true, _) | (false, false) => (false, false, None),
+                    (false, true) => {
+                        match crate::regen::classify(&dir, crate::regen::Machine::Discard) {
+                            Ok(m) => (true, m.machine, None),
+                            Err(why) => (false, false, Some(why)),
+                        }
+                    }
+                };
                 let images = (r.kind == Kind::Dev && stopped)
                     .then(|| crate::dev::prune::breakdown(&r.state_dir).images)
                     .filter(|bytes| *bytes > 0);
@@ -127,10 +151,11 @@ fn items() -> Result<Vec<Item>> {
                 });
                 Some(Item {
                     name: r.name,
-                    at_rest: !in_use && (stopped || r.status == vmlist::NEVER_BOOTED),
-                    status: match in_use {
-                        true => IN_USE_BELOW.into(),
-                        false => r.status,
+                    at_rest: at_rest_now && kept.is_none(),
+                    status: match (in_use, &kept) {
+                        (true, _) => IN_USE_BELOW.into(),
+                        (false, Some(why)) => kept_status(why),
+                        (false, None) => r.status,
                     },
                     dir,
                     id: (m.dev(), m.ino()),
@@ -139,6 +164,8 @@ fn items() -> Result<Vec<Item>> {
                     idle_secs,
                     workspace: r.project,
                     workspace_gone,
+                    regenerable,
+                    machine,
                 })
             })
             .collect();
@@ -369,7 +396,12 @@ fn carry_out(
                 id: Some(i.id),
             })
             .collect();
-        // One at a time: a VM refused, say for a run below it, leaves the others to go.
+        // Delete separately so a refusal, e.g. for a nested run, leaves the others eligible.
+        // Caller-chosen dirs must pass the regenerability check.
+        let o = lifecycle::Opts {
+            regenerable: lifecycle::Regen::Foreign,
+            ..o
+        };
         ok &= lifecycle::delete_each(&refs, &dirs, o);
     }
     for item in picked(&plan.reset) {
@@ -454,6 +486,17 @@ fn free_space(dirs: &[PathBuf]) -> Vec<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_dir_shows_the_entry_that_keeps_it() {
+        let kept = crate::regen::Kept {
+            entry: Some(PathBuf::from("a, b.lock")),
+            why: "which vk did not write".into(),
+        };
+        assert_eq!(kept_status(&kept), "kept: holds a, b.lock");
+        let kept = crate::regen::Kept::from("no run.json".to_string());
+        assert_eq!(kept_status(&kept), "kept: no run.json");
+    }
 
     fn typed(text: &str) -> Line {
         let mut line = Line::new("select> ");

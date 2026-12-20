@@ -1018,6 +1018,7 @@ async fn dev_action(
                     config: globals.host_config,
                     timeout,
                     build: false,
+                    regenerable: crate::lifecycle::Regen::No,
                 },
             ),
             Err(code) => code,

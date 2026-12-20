@@ -902,6 +902,18 @@ the end of the line mark pending rows for deletion. For example, `1,3 c 2 r` del
 1 and 3, collects caches and resets VM 2's boot images. Press Enter to review the names
 and total space to reclaim before confirming.
 
+The table also lists `vk run --state-dir` runs that `vk delete` only forgets. To get a
+number, the run must be at rest and its directory must contain a recipe and only
+recognized run files. vk checks names and types, including logs, sockets, qcow2 overlays
+and registry records, even under `svc-<name>/`, `bin/` and `atop/`. You must own every
+entry, and regular files must have a single link. Compose `persist` backings, TPM state,
+`vk publish` output or an unexpected file such as a script's lock file keep the entire
+directory. The `kept:` status identifies the entry or gives the reason.
+
+Deletion removes the name and directory, including all disk changes. For a UEFI bundle,
+the review warns that the machine's disks and identity will be lost. This includes its
+`disk<N>.qcow2` overlays and UEFI variables. Rerun the original command to start fresh.
+
 Use Left, Right, Home and End to move, Delete to remove a character and Ctrl-U to clear
 the line. You can edit a rejected selection in place. With `TERM=dumb`, the terminal
 reads the line directly and you must retype a rejected selection.
@@ -1306,7 +1318,7 @@ rebuilt byte-for-byte — see [Build from source](#build-from-source).
 | `vk start`, `vk stop`, `vk restart`, `vk delete` | Select a VM by name, pid or directory. Only `stop` accepts an unnamed primary or `--all`. Select a service by `NAME/SERVICE`, or by `PID/SERVICE` for start, stop and restart. Deleting a service requires a stopped parent VM. `start`, `stop`, `restart` and `delete` accept multiple references. Use `stop --force` to escalate after 5 seconds or `stop --kill` to cut power immediately. |
 | `vk rename` | Give a VM another name. |
 | `vk reset` | Remove a stopped dev environment's boot images or persistent data. |
-| `vk clean` | Pick, from one table of the host's VMs by size and its reclaimable caches, what to delete, reset or collect. `--stale` removes the stopped dev environments whose workspace is gone or that hold no record of an environment boot, such as a throwaway task's leftovers. |
+| `vk clean` | Pick, from one table of the host's VMs by size and its reclaimable caches, what to delete, reset or collect. `--stale` removes the stopped dev environments whose workspace is gone or that hold no record of an environment boot, such as a throwaway task's leftovers. The table also offers the runs in a `--state-dir` holding only what vk wrote. |
 | `vk reboot` | Reboot a running VM in place through its guest, or power-cycle it with `--force`. |
 | `vk ping` (alias `vk status`) | Probe a guest agent. Add `--stale` to check the VM and its service images for changes. |
 | `vk logs` | Show a VM's console log, telling kernel, agent and guest output apart; `--level warn`, `--agent`, `--service NAME`, `-f`. |

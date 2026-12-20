@@ -35,8 +35,8 @@ use vk_node::{atop, cicheck, executor, guestbuild, jobctx, node, schedule, vm, w
 use vk_run::manager;
 use vk_run::{
     atop_attach, autogc, build, check, console, dockerhash, ensure, hostexec, mkoci, namematch,
-    names, ova, publish, run, rundirs, snapshot, sshclient, uefi, units, vmlist, vms, vmstate,
-    winbuild, winiso,
+    names, ova, publish, regen, run, rundirs, snapshot, sshclient, uefi, units, vmlist, vms,
+    vmstate, winbuild, winiso,
 };
 // The compose model, reachable as `crate::compose`.
 use vk_compose::compose;
@@ -921,6 +921,14 @@ enum Cmd {
     /// task's leftovers, previews what they hold and asks. With neither `--yes` nor a terminal
     /// it removes nothing and exits 1, or 0 when nothing is selected; `--dry-run` previews and
     /// exits 0.
+    ///
+    /// The table also lists the runs whose state dir their caller chose (`vk run --state-dir`).
+    /// One that holds only what vk wrote there, by name and type, with a recipe and none of the
+    /// state a run keeps on purpose (compose `persist` backings, a TPM, `vk publish` output),
+    /// is numbered: deleting it removes those files, its disks' changes with them, its name
+    /// and the dir; the command that started it makes it afresh. A UEFI bundle's run keeps its
+    /// machine there, its disks and identity, which go too. One that holds anything else reads
+    /// `kept:` with the first such entry, and stays.
     #[command(display_order = 4)]
     Clean {
         /// Remove the stale dev environments: workspace gone, or no environment boot recorded
@@ -4428,6 +4436,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         config: cli.config.as_deref(),
         timeout,
         build: false,
+        regenerable: lifecycle::Regen::No,
     };
     match &cli.cmd {
         Cmd::Start { targets, build } => {

@@ -30,6 +30,7 @@ pub mod namematch;
 pub mod names;
 pub mod ova;
 pub mod publish;
+pub mod regen;
 pub mod run;
 pub mod rundirs;
 pub mod services;

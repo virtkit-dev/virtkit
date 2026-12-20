@@ -30,6 +30,26 @@ pub struct Opts<'a> {
     pub timeout: u64,
     /// a start builds what is not built yet, as `vk dev up` does, instead of failing
     pub build: bool,
+    /// which runs `vk clean` checks for regenerable state ([`crate::regen`])
+    pub regenerable: Regen,
+}
+
+/// Only `vk clean` can request a [`crate::regen`] check before deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Regen {
+    /// keep run dirs outside the run base's direct children, removing only the name,
+    /// recipe and last registration
+    No,
+    /// the `vk clean` table removes direct children of the run base as usual. Other run
+    /// dirs must be regenerable, and deletion includes any UEFI bundle machine.
+    Foreign,
+}
+
+impl Regen {
+    /// Whether classification allows deletion of a UEFI bundle's machine.
+    fn machine(self) -> crate::regen::Machine {
+        crate::regen::Machine::Discard
+    }
 }
 
 /// A VM a lifecycle verb acts on.
@@ -277,6 +297,8 @@ pub enum Removal {
     Forget,
     /// a service's `svc-<name>/`
     Service,
+    /// a run directory that passed the [`crate::regen`] checks
+    Regenerable,
 }
 
 /// A start or a stop.
@@ -817,6 +839,7 @@ fn stop_service(s: &ServiceStop, config: Option<&Path>, deadline: vms::Deadline)
         config,
         timeout: 0,
         build: false,
+        regenerable: Regen::No,
     };
     let mut args = dev_args(&s.t.dir, o)?;
     // Each of its socket operations bounded by what is left, rounded up to whole seconds: it
@@ -1042,6 +1065,12 @@ impl Removal {
                     size_of(&svc)
                 )
             }
+            Removal::Regenerable => format!(
+                "delete {name}{}: the files vk wrote in its state dir {dir}{}, its disks' \
+                 changes included; the command that started it makes it afresh",
+                with_services(&t.dir),
+                size_of(&t.dir)
+            ),
         }
     }
 }
@@ -1116,6 +1145,9 @@ struct Planned {
     top: PathBuf,
     /// That lock, once [`hold`] takes it; shared by the targets with the same `top`.
     hold: Rc<std::cell::OnceCell<LockFile>>,
+    /// Recheck [`Removal::Regenerable`] under the same policy before removal.
+    /// The nonvolatile paths and their device and inode numbers must still match.
+    manifest: Option<(crate::regen::Manifest, crate::regen::Machine)>,
 }
 
 impl Planned {
@@ -1136,8 +1168,9 @@ impl Planned {
     }
 }
 
-/// Resolve the REF `r` for `vk delete` and plan it.
-fn plan_one(r: &OsStr, force: bool) -> Result<Planned> {
+/// Resolve REF `r` and plan its deletion. Refuse a run selected by `regen` if its
+/// directory fails classification.
+fn plan_one(r: &OsStr, force: bool, regen: Regen) -> Result<Planned> {
     let t = resolve(r, Among::One)?;
     let dir = match std::fs::File::open(&t.dir) {
         Ok(f) => Some(Rc::new(LockFile::new(f))),
@@ -1146,7 +1179,27 @@ fn plan_one(r: &OsStr, force: bool) -> Result<Planned> {
     };
     let up = running_on(&t.dir).is_some();
     not_starting(&t, up, "delete")?;
-    let (stop, removal) = plan_delete(&t, up, force, made(&t))?;
+    let (stop, mut removal) = plan_delete(&t, up, force, made(&t))?;
+    let mut manifest = None;
+    let checked = match regen {
+        Regen::No => false,
+        Regen::Foreign => removal == Removal::Forget,
+    };
+    if checked {
+        if t.kind != Kind::Run {
+            bail!(
+                "{} is a dev environment: only a run's state dir is regenerable",
+                t.name
+            );
+        }
+        match crate::regen::classify(&t.dir, regen.machine()) {
+            Ok(m) => {
+                manifest = Some((m, regen.machine()));
+                removal = Removal::Regenerable;
+            }
+            Err(why) => bail!("{}: {} is not regenerable: {why}", t.name, t.dir.display()),
+        }
+    }
     let mut svc = None;
     if removal == Removal::Service {
         declared(&t)?;
@@ -1162,6 +1215,7 @@ fn plan_one(r: &OsStr, force: bool) -> Result<Planned> {
         dir,
         svc,
         hold: Rc::default(),
+        manifest,
     })
 }
 
@@ -1343,6 +1397,32 @@ fn remove(p: &Planned, lock: Option<&LockFile>) -> Result<String> {
                 t.dir.display()
             ))
         }
+        Removal::Regenerable => {
+            crate::publish::stop_all_quietly(&t.dir, Duration::from_secs(5));
+            let _names = idx.lock()?;
+            // Classified again under the locks: no run writes there now.
+            let (planned, machine) = p.manifest.as_ref().context("no manifest was planned")?;
+            let now = crate::regen::classify(&t.dir, *machine).map_err(|why| {
+                anyhow::anyhow!("{} is no longer regenerable: {why}", t.dir.display())
+            })?;
+            if now.identity() != planned.identity() {
+                bail!(
+                    "{} changed while {} was being deleted — run the command again",
+                    t.dir.display(),
+                    t.name
+                );
+            }
+            // As for vk's own dirs, skip mounts and other users' entries. Remove the hold
+            // lock last, only if it still matches the held file.
+            let hold = p.hold.get().context("the removal holds no hold lock")?;
+            remove_tree(&t.dir, lock, hold)?;
+            idx.release_locked(&t.dir)?;
+            Ok(format!(
+                "removed {} ({} freed)\n",
+                t.name,
+                fmt_compact(now.bytes)
+            ))
+        }
         Removal::Service => {
             let Some(svc) = &p.svc else {
                 return Ok(format!("{} holds no state\n", t.shown()));
@@ -1431,7 +1511,7 @@ pub fn delete_within(
     }
     for (i, r) in refs.iter().enumerate() {
         let picked = within.map(|dirs| &dirs[i]);
-        let p = plan_one(r, force).and_then(|p| match picked {
+        let p = plan_one(r, force, o.regenerable).and_then(|p| match picked {
             Some(w) if vms::canonical(&w.dir) != vms::canonical(&p.t.dir) => bail!(
                 "{} now names {}, not {} as when it was picked — run the command again",
                 Path::new(r).display(),
@@ -1523,7 +1603,7 @@ pub fn delete_within(
     // service's dir, which this walk would then find in use.
     for p in &planned {
         let removed = match p.removal {
-            Removal::DevDir | Removal::RunDir => p.t.dir.clone(),
+            Removal::DevDir | Removal::RunDir | Removal::Regenerable => p.t.dir.clone(),
             Removal::Service => p.t.dir.join(service_dir(&p.t)),
             Removal::Forget => continue,
         };
@@ -2121,6 +2201,7 @@ mod tests {
         config: None,
         timeout: 5,
         build: false,
+        regenerable: Regen::No,
     };
 
     /// A stopped run named `name`, in a state dir `vk` made for it under the run base, whose
@@ -2185,13 +2266,13 @@ mod tests {
             std::fs::write(d.join("data"), b"keep").unwrap();
         }
         for r in ["app/notes", "plain/notes"] {
-            let err = plan_one(&os(r), false).err().unwrap();
+            let err = plan_one(&os(r), false, Regen::No).err().unwrap();
             assert!(
                 format!("{err:#}").contains("declared no service notes"),
                 "{err:#}"
             );
         }
-        let p = plan_one(&os("app/db"), false).unwrap();
+        let p = plan_one(&os("app/db"), false, Regen::No).unwrap();
         let run = crate::dev::list::try_lock_state_dir(&dir).unwrap();
         let err = hold(&p).unwrap_err();
         assert!(format!("{err:#}").contains("in use"), "{err:#}");
@@ -2206,7 +2287,7 @@ mod tests {
         assert!(!dir.join("svc-db").exists() && dir.join("svc-notes/data").exists());
         // A link where the service's directory would be is left, and what it leads to.
         std::os::unix::fs::symlink(plain.join("svc-notes"), dir.join("svc-link")).unwrap();
-        let err = plan_one(&os("app/link"), false).err().unwrap();
+        let err = plan_one(&os("app/link"), false, Regen::No).err().unwrap();
         assert!(format!("{err:#}").contains("left alone"), "{err:#}");
         assert!(plain.join("svc-notes/data").exists());
     }
@@ -2242,7 +2323,7 @@ mod tests {
         std::fs::write(dir.join("dev.json"), b"{}").unwrap();
         std::fs::write(dir.join(crate::names::RECIPE), b"{}").unwrap();
         homes.name(&dir, "app");
-        let p = plan_one(&os("app"), false).unwrap();
+        let p = plan_one(&os("app"), false, Regen::No).unwrap();
         assert_eq!(p.removal, Removal::Forget);
         drop(p);
         assert!(deleted(&[os("app")]));
@@ -2250,7 +2331,7 @@ mod tests {
         assert!(!dir.join(crate::names::RECIPE).exists());
         // `dev.json` still does not read as an identity.
         assert_eq!(
-            plan_one(&os("scratch"), false).unwrap().removal,
+            plan_one(&os("scratch"), false, Regen::No).unwrap().removal,
             Removal::DevDir
         );
         assert!(deleted(&[os("scratch")]));
@@ -2474,6 +2555,88 @@ mod tests {
         assert!(top.join("a").exists() && top.join("b").exists());
     }
 
+    /// A caller-chosen dir of a stopped run holding only what vk wrote there.
+    fn regenerable_run(homes: &crate::testutil::Homes, name: &str) -> PathBuf {
+        let dir = homes.dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = vms::canonical(&dir);
+        crate::names::Recipe {
+            args: vec!["run".into(), "--state-dir".into(), dir.clone().into()],
+            cwd: homes.dir().to_path_buf(),
+            project_dir: homes.dir().to_path_buf(),
+        }
+        .write(&dir)
+        .unwrap();
+        std::fs::write(
+            dir.join(vms::LAST),
+            serde_json::to_vec(&entry(&dir, 1, &[])).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(crate::run::CONSOLE_LOG), b"booted").unwrap();
+        std::fs::write(dir.join("root.qcow2"), b"QFI\xfb\0\0\0\x03").unwrap();
+        homes.name(&dir, name);
+        dir
+    }
+
+    /// Only `vk clean` removes a regenerable caller-chosen dir. An extra file keeps the
+    /// dir and its name. Plain `vk delete` forgets the run and leaves the dir.
+    #[test]
+    fn a_regenerable_dir_goes_whole_only_under_cleans_policy() {
+        let homes = crate::testutil::Homes::new("rm-regen");
+        let regen = Opts {
+            regenerable: Regen::Foreign,
+            ..O
+        };
+        let idx = crate::names::Index::open().unwrap();
+
+        let forgot = regenerable_run(&homes, "forgot");
+        assert!(delete_each(&[os("forgot")], &by_path(&[&forgot]), O));
+        assert!(forgot.join("root.qcow2").exists());
+        assert_eq!(idx.name_of(&forgot), None);
+
+        let gone = regenerable_run(&homes, "gone");
+        let p = plan_one(&os("gone"), false, Regen::Foreign).unwrap();
+        assert_eq!(p.removal, Removal::Regenerable);
+        drop(p);
+        assert!(delete_each(&[os("gone")], &by_path(&[&gone]), regen));
+        assert!(!gone.exists());
+        assert_eq!(idx.name_of(&gone), None);
+
+        let mixed = regenerable_run(&homes, "mixed");
+        std::fs::write(mixed.join("builder.lock"), b"").unwrap();
+        let err = format!(
+            "{:#}",
+            plan_one(&os("mixed"), false, Regen::Foreign).err().unwrap()
+        );
+        assert!(err.contains("builder.lock"), "{err}");
+        assert!(!delete_each(&[os("mixed")], &by_path(&[&mixed]), regen));
+        assert!(mixed.join("root.qcow2").exists() && mixed.join("builder.lock").exists());
+        assert_eq!(idx.name_of(&mixed).as_deref(), Some("mixed"));
+    }
+
+    /// Replacing the log after planning preserves the directory and its name.
+    #[test]
+    fn a_regenerable_dir_changed_meanwhile_is_kept() {
+        let homes = crate::testutil::Homes::new("rm-regen-race");
+        let dir = regenerable_run(&homes, "raced");
+        let p = plan_one(&os("raced"), false, Regen::Foreign).unwrap();
+        assert_eq!(p.removal, Removal::Regenerable);
+        // Written beside it, then renamed over it: a new inode, where deleting first lets
+        // some filesystems reuse the old one.
+        let again = dir.join("console.log.new");
+        std::fs::write(&again, b"again").unwrap();
+        std::fs::rename(&again, dir.join(crate::run::CONSOLE_LOG)).unwrap();
+        let lock = hold(&p).unwrap();
+        let err = format!("{:#}", remove(&p, lock).unwrap_err());
+        assert!(
+            err.contains("changed while raced was being deleted"),
+            "{err}"
+        );
+        assert!(dir.join("root.qcow2").exists());
+        let idx = crate::names::Index::open().unwrap();
+        assert_eq!(idx.name_of(&dir).as_deref(), Some("raced"));
+    }
+
     /// A state dir in vk's run base goes whole, marked as made by vk or not; any other only
     /// loses its name, recipe and last registration. A failure to remove either keeps the name.
     #[test]
@@ -2533,7 +2696,10 @@ mod tests {
             );
         };
         refused(start_one(&os("app/db"), O).unwrap_err(), "start app/db");
-        refused(plan_one(&os("app"), false).err().unwrap(), "delete app");
+        refused(
+            plan_one(&os("app"), false, Regen::No).err().unwrap(),
+            "delete app",
+        );
         let t = resolve(&os("app"), Among::ProjectVm).unwrap();
         refused(restart_one(&t, O).unwrap_err(), "restart app");
         let sel = vms::Selector::from_ref(vms::Ref::parse(&os("app")).unwrap(), false)
@@ -2634,7 +2800,7 @@ mod tests {
         homes.name(&dir, "app");
         std::fs::write(dir.join(crate::names::RECIPE), b"{}").unwrap();
         std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
-        let p = plan_one(&os("app"), false).unwrap();
+        let p = plan_one(&os("app"), false, Regen::No).unwrap();
         assert_eq!((p.t.kind, p.removal), (Kind::Run, Removal::Forget));
         assert!(deleted(&[os("app")]));
         assert!(dir.join("notes.txt").exists() && !dir.join(crate::names::RECIPE).exists());
@@ -2674,7 +2840,7 @@ mod tests {
         std::fs::create_dir_all(&mine).unwrap();
         homes.name(&mine, "mine");
         std::fs::write(mine.join(crate::names::RECIPE), b"{}").unwrap();
-        let p = plan_one(&os("mine"), false).unwrap();
+        let p = plan_one(&os("mine"), false, Regen::No).unwrap();
         assert_eq!(p.removal, Removal::Forget);
         let lock = hold(&p).unwrap();
         let moved = homes.dir().join("moved");
@@ -2718,14 +2884,14 @@ mod tests {
         assert!(a.exists() && b.exists());
         drop(busy);
         // Replaced since the plan: refused.
-        let p = plan_one(&os("a"), false).unwrap();
+        let p = plan_one(&os("a"), false, Regen::No).unwrap();
         std::fs::remove_dir_all(&a).unwrap();
         std::fs::create_dir(&a).unwrap();
         let err = hold(&p).unwrap_err();
         assert!(format!("{err:#}").contains("another directory"), "{err:#}");
         // Gone, and its name taken for another dir since: that name stays.
         std::fs::remove_dir_all(&a).unwrap();
-        let p = plan_one(&os("a"), false).unwrap();
+        let p = plan_one(&os("a"), false, Regen::No).unwrap();
         assert!(p.dir.is_none());
         let idx = crate::names::Index::open().unwrap();
         idx.release(&a).unwrap();

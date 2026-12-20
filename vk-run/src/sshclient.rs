@@ -21,12 +21,16 @@ use anyhow::{Context, Result, bail};
 pub const KEY: &str = "id_ed25519";
 /// The generated client config — what `ssh -F` (and `vk ssh`) reads.
 pub const CONFIG: &str = "ssh-config";
+/// The public half of [`KEY`].
+pub const PUBKEY: &str = "id_ed25519.pub";
+/// Header at the start of `ssh-config` and after each shim's `#!` line.
+pub const HEADER: &str = "# Written by `vk run --ssh-client`";
 /// Directory holding the client shims, meant to be prepended to PATH.
 pub const SHIM_DIR: &str = "bin";
 /// The OpenSSH connection tools shimmed into [`SHIM_DIR`]. `sftp` takes the same `-F` as
 /// `ssh` and `scp`, so it is shimmed too; each shim points the system tool at this run's
 /// config, so provisioning requires all three on PATH.
-const SHIMMED: &[&str] = &["ssh", "scp", "sftp"];
+pub const SHIMMED: &[&str] = &["ssh", "scp", "sftp"];
 
 /// The managed client artifacts of one run, addressed by its state dir.
 pub struct Managed {
@@ -46,7 +50,7 @@ impl Managed {
     }
 
     pub fn pubkey(&self) -> PathBuf {
-        self.dir.join(format!("{KEY}.pub"))
+        self.dir.join(PUBKEY)
     }
 
     pub fn config(&self) -> PathBuf {
@@ -166,7 +170,7 @@ impl Managed {
     /// there is nothing to remember about it.
     fn config_text(&self, alias: &str, user: &str, vk: &Path, ssh_target: &str) -> String {
         format!(
-            "# Written by `vk run --ssh-client`; rewritten on every boot of this run.\n\
+            "{HEADER}; rewritten on every boot of this run.\n\
              Host {alias}\n    \
                  User {user}\n    \
                  IdentityFile \"{key}\"\n    \
@@ -193,7 +197,7 @@ impl Managed {
         quotable(&real, &format!("the system {tool} path"))?;
         Ok(format!(
             "#!/bin/sh\n\
-             # Written by `vk run --ssh-client`: the system {tool}, pointed at this run's VM.\n\
+             {HEADER}: the system {tool}, pointed at this run's VM.\n\
              # Put this directory first on PATH for a program that spawns bare `{tool}`.\n\
              # A caller passing its own -F wins: the last one on the line takes effect.\n\
              exec '{real}' -F '{config}' \"$@\"\n",

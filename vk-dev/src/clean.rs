@@ -35,6 +35,11 @@ pub struct Item {
     pub workspace: Option<PathBuf>,
     /// the workspace is gone, and the directory that held it is still there
     pub workspace_gone: bool,
+    /// in a state dir its caller chose that holds only what vk wrote there: deleting it
+    /// discards its disks' changes, and the command that started it makes it afresh
+    pub regenerable: bool,
+    /// regenerable with a UEFI bundle's machine, its disks and identity, which go with it
+    pub machine: bool,
 }
 
 /// What a `vk gc --all-unused` pass would reclaim now: its categories, largest first.
@@ -278,9 +283,15 @@ pub fn summary(plan: &Plan, items: &[Item], caches: &Caches) -> String {
         for &i in set {
             let _ = writeln!(
                 out,
-                "  {:<width$}  {}",
+                "  {:<width$}  {}{}",
                 items[i].name,
-                crate::devlist::fmt_size(bytes(&items[i]))
+                crate::devlist::fmt_size(bytes(&items[i])),
+                match (items[i].regenerable, items[i].machine) {
+                    (true, false) => "  (its disks' changes go; its command makes it afresh)",
+                    (true, true) =>
+                        "  (its machine's disks and identity go; its command makes a new one)",
+                    (false, _) => "",
+                }
             );
         }
     };
@@ -327,6 +338,8 @@ mod tests {
             idle_secs: Some(11 * 86_400),
             workspace: Some(PathBuf::from("/home/me/src").join(name)),
             workspace_gone: false,
+            regenerable: false,
+            machine: false,
         }
     }
 

@@ -4,6 +4,15 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`vk clean` can remove runs in your own `--state-dir`.** For runs that `vk delete`
+  only forgets, the table numbers those at rest with only a recipe and other recognized
+  run files. Deletion discards disk changes and a UEFI bundle's machine and identity.
+  Running the original command or script creates the VM
+  afresh. A directory holding anything else is listed as `kept:` with the file that keeps
+  it. `vk delete` still only forgets these runs.
+
 ## [0.139.0] - 2026-12-18
 
 ### Added

@@ -5480,11 +5480,11 @@ pub fn is_host_state_entry(name: &OsStr) -> bool {
     use crate::vmm::CONTROL_SOCKET;
     const NAMES: &[&str] = &[
         // the primary's image, with its config sidecar
-        "root.qcow2",
-        "root.qcow2.json",
+        ROOT_IMAGE,
+        ROOT_IMAGE_CONFIG,
         CONSOLE_LOG,
-        "console.vmm.log",
-        "switch.log",
+        VMM_LOG,
+        SWITCH_LOG,
         NET_BYTES,
         AUDIT_LOG,
         "atop",
@@ -6286,6 +6286,13 @@ pub use crate::vmm::parse_mem_mib;
 /// Guest serial console filename within its state directory, shared by the VMM writers
 /// and `vk logs`.
 pub const CONSOLE_LOG: &str = "console.log";
+/// The VMM's own log beside it.
+pub const VMM_LOG: &str = "console.vmm.log";
+/// The run LAN switch's log.
+pub const SWITCH_LOG: &str = "switch.log";
+/// The primary's root image in its state directory, with its config sidecar.
+pub const ROOT_IMAGE: &str = "root.qcow2";
+pub const ROOT_IMAGE_CONFIG: &str = "root.qcow2.json";
 
 pub fn tail(path: &Path, lines: usize) -> String {
     tail_of(&read_lossy(path), lines)
@@ -6561,7 +6568,7 @@ pub async fn spawn_vm_switch(
         // A placed job's build stage records within a bound: its guest chooses how much.
         record_limit: record.map(|_| crate::egress_report::RECORD_LIMIT),
         registry_proxy,
-        log: work.join("switch.log"),
+        log: work.join(SWITCH_LOG),
         // Dev `vk run` has no gitlab job trace to surface denials into; the switch's own
         // log (eprintln) is enough interactively. A placed job's build records them for its
         // report.

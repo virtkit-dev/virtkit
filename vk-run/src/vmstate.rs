@@ -18,7 +18,7 @@ pub const FILE: &str = ".virtkit-state.json";
 
 /// Held while [`FILE`] is checked and changed. Never removed: a lock file that is unlinked
 /// while held stops serializing.
-const LOCK: &str = ".virtkit-state.lock";
+pub const LOCK: &str = ".virtkit-state.lock";
 
 /// Maximum age of a record whose run cannot be verified. A verified build may take longer.
 pub const STARTING_UNSEEN_SECS: u64 = 3600;
