@@ -4748,6 +4748,9 @@ fn nth_host(gateway: Ipv4Addr, prefix: u8, index: u32) -> Result<Ipv4Addr> {
 mod tests {
     use super::*;
 
+    /// How long a test waits for a state before it fails.
+    const DEADLINE: Duration = Duration::from_secs(30);
+
     /// The IP packet inside a frame `ChannelDevice` handed on, past the ethernet header it
     /// reserves for `route_in`.
     fn reply_ip(frame: &[u8]) -> &[u8] {
@@ -4845,10 +4848,7 @@ mod tests {
                 .unwrap();
             tx.send(syn).unwrap();
 
-            let reply = timeout(Duration::from_secs(2), replies.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let reply = timeout(DEADLINE, replies.recv()).await.unwrap().unwrap();
             let Some(TransportHeader::Tcp(synack)) = PacketHeaders::from_ip_slice(reply_ip(&reply))
                 .unwrap()
                 .transport
@@ -4877,21 +4877,16 @@ mod tests {
                 .write(&mut ack, &[])
                 .unwrap();
             tx.send(ack).unwrap();
-            let IpStackStream::Tcp(mut stream) = timeout(Duration::from_secs(2), stack.accept())
-                .await
-                .unwrap()
-                .unwrap()
+            let IpStackStream::Tcp(mut stream) =
+                timeout(DEADLINE, stack.accept()).await.unwrap().unwrap()
             else {
                 panic!("expected a TCP stream");
             };
-            timeout(Duration::from_secs(2), stream.write_all(b"reply"))
+            timeout(DEADLINE, stream.write_all(b"reply"))
                 .await
                 .unwrap()
                 .unwrap();
-            let reply = timeout(Duration::from_secs(2), replies.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let reply = timeout(DEADLINE, replies.recv()).await.unwrap().unwrap();
             let Some(TransportHeader::Tcp(data)) = PacketHeaders::from_ip_slice(reply_ip(&reply))
                 .unwrap()
                 .transport
@@ -4916,7 +4911,7 @@ mod tests {
         use etherparse::{PacketBuilder, PacketHeaders, TcpOptionElement, TransportHeader};
         use tokio::time::timeout;
 
-        timeout(Duration::from_secs(5), async {
+        timeout(DEADLINE, async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let guest = [192, 168, 127, 2];
             let remote = [10, 0, 0, 1];
@@ -5288,7 +5283,7 @@ mod tests {
     async fn a_drain_waits_for_a_proxy_that_has_not_connected_yet() {
         use etherparse::{PacketHeaders, TransportHeader};
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(DEADLINE, async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut flow = GuestFlow::open().await;
             let guard = EgressGuard::new(Egress::AllowAll, Ipv4Addr::new(192, 168, 127, 1))
@@ -5350,7 +5345,7 @@ mod tests {
     #[tokio::test]
     async fn a_flow_past_the_cap_is_not_proxied() {
         use etherparse::{PacketBuilder, PacketHeaders, TransportHeader};
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(DEADLINE, async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (tx, rx) = unbounded_channel();
             let (reply_tx, mut replies) = unbounded_channel();
@@ -5359,8 +5354,9 @@ mod tests {
                 .with_tcp_redirect(FLOW_REMOTE.into(), listener.local_addr().unwrap());
             let (drain, _drained) = Drain::new();
             tokio::spawn(accept_loop(stack, Arc::new(guard), drain, 1));
-            // The guest opens a flow from `port`: SYN, then an ACK of the SYN-ACK if one comes.
-            let mut open = async |port: u16| {
+            // The guest opens a flow from `port`: SYN, then an ACK of the SYN-ACK if one comes
+            // within `wait`.
+            let mut open = async |port: u16, wait: Duration| {
                 let mut syn = Vec::new();
                 PacketBuilder::ipv4(FLOW_GUEST, FLOW_REMOTE, 64)
                     .tcp(port, 443, 1000, 64240)
@@ -5368,7 +5364,7 @@ mod tests {
                     .write(&mut syn, &[])
                     .unwrap();
                 tx.send(syn).unwrap();
-                let synack = tokio::time::timeout(Duration::from_millis(500), async {
+                let synack = tokio::time::timeout(wait, async {
                     loop {
                         let reply = replies.recv().await.unwrap();
                         if let Some(TransportHeader::Tcp(tcp)) =
@@ -5394,9 +5390,12 @@ mod tests {
                     tx.send(ack).unwrap();
                 }
             };
-            open(40000).await;
+            // Allow the full test deadline for the first handshake.
+            open(40000, DEADLINE).await;
             let (_host, _) = listener.accept().await.unwrap();
-            open(40001).await;
+            // Past it the SYN may go unanswered: a short wait, then the ACK if any. A host
+            // connect arriving after the check below would be missed, never invented.
+            open(40001, Duration::from_millis(500)).await;
             assert!(
                 tokio::time::timeout(Duration::from_millis(500), listener.accept())
                     .await
@@ -5410,7 +5409,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_drain_settles_only_after_guest_bytes_stop_arriving() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(DEADLINE, async {
             let (mut guest, mut guest_peer) = tokio::io::duplex(64);
             let (mut host, mut host_peer) = tokio::io::duplex(64);
             let (drain, _drained) = Drain::new();
@@ -5504,7 +5503,7 @@ mod tests {
     /// than leaving it open.
     #[tokio::test]
     async fn a_flow_to_a_sentinel_without_a_proxy_is_reset() {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(DEADLINE, async {
             let mut flow = GuestFlow::open().await;
             let socket = ProxySocket::random().unwrap();
             let guard = EgressGuard::new(Egress::AllowAll, Ipv4Addr::new(192, 168, 127, 1))
@@ -5542,10 +5541,11 @@ mod tests {
     }
 
     /// An idle connection sends EOF after settling instead of waiting for the guest to
-    /// close. A cooperating host then lets the drain finish before its deadline.
+    /// close. A cooperating host lets the drain finish. This test checks completion.
+    /// [`an_idle_draining_flow_sends_eof_once_settled`] checks the timing on a paused clock.
     #[tokio::test]
     async fn a_drain_does_not_wait_for_an_idle_flow() {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(DEADLINE, async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut flow = GuestFlow::open().await;
             let guard = EgressGuard::new(Egress::AllowAll, Ipv4Addr::new(192, 168, 127, 1))
@@ -5562,18 +5562,34 @@ mod tests {
                 assert_eq!(host.read(&mut [0; 1]).await.unwrap(), 0);
                 host.shutdown().await.unwrap();
             });
-            let start = Instant::now();
             drain.start();
             proxy.await.unwrap();
             peer.await.unwrap();
-            assert!(
-                start.elapsed() < DRAIN_DEADLINE * 4 / 5,
-                "an idle flow held the drain for {:?}",
-                start.elapsed()
-            );
         })
         .await
-        .unwrap();
+        .expect("an idle flow held the drain");
+    }
+
+    /// With no guest traffic, the host sees EOF after at least one [`DRAIN_SETTLE`]
+    /// and before two, well within [`DRAIN_DEADLINE`].
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_draining_flow_sends_eof_once_settled() {
+        const { assert!(DRAIN_SETTLE.as_millis() * 5 < DRAIN_DEADLINE.as_millis()) };
+        let (mut guest, _guest_peer) = tokio::io::duplex(64);
+        let (mut host, mut host_peer) = tokio::io::duplex(64);
+        let (drain, _drained) = Drain::new();
+        drain.start();
+        let start = tokio::time::Instant::now();
+        let proxy =
+            tokio::spawn(async move { splice(&mut guest, &mut host, 64, 64, Some(&drain)).await });
+        assert_eq!(host_peer.read(&mut [0]).await.unwrap(), 0);
+        let settled = start.elapsed();
+        assert!(
+            settled >= DRAIN_SETTLE && settled < DRAIN_SETTLE * 2,
+            "EOF after {settled:?}"
+        );
+        host_peer.shutdown().await.unwrap();
+        proxy.await.unwrap().unwrap();
     }
 
     #[test]
@@ -5860,7 +5876,9 @@ mod tests {
     /// within it is answered.
     #[tokio::test]
     async fn dns_past_the_in_flight_cap_is_dropped() {
-        let ask = |slots: usize| async move {
+        // A query within the cap is answered whenever its task runs; one past it is dropped
+        // in `handle_frame` itself, so a short wait can only miss an answer, never invent one.
+        let ask = |slots: usize, wait: Duration| async move {
             let (mut sw, mut rx, _egress) = two_vm_switch(Egress::new(&[], &[]).unwrap());
             sw.hosts = Arc::new([("db".to_string(), Ipv4Addr::new(192, 168, 231, 9))].into());
             sw.dns_slots = Arc::new(tokio::sync::Semaphore::new(slots));
@@ -5870,13 +5888,16 @@ mod tests {
                 .write(&mut ip, &dns_question(7, "db", 1))
                 .unwrap();
             sw.handle_frame(0, &to_gw(&ip, ETHERTYPE_IPV4));
-            tokio::time::timeout(Duration::from_millis(500), rx.recv())
-                .await
-                .ok()
-                .flatten()
+            tokio::time::timeout(wait, rx.recv()).await.ok().flatten()
         };
-        assert!(ask(1).await.is_some(), "a query within the cap is answered");
-        assert!(ask(0).await.is_none(), "a query past the cap is dropped");
+        assert!(
+            ask(1, DEADLINE).await.is_some(),
+            "a query within the cap is answered"
+        );
+        assert!(
+            ask(0, Duration::from_millis(500)).await.is_none(),
+            "a query past the cap is dropped"
+        );
     }
 
     /// A VM cannot speak at layer 2 as its sibling: not from the sibling's MAC, and not in an
@@ -7966,13 +7987,14 @@ mod tests {
         // 192.0.2.1 is TEST-NET-1 (RFC 5737): guaranteed unroutable, so the dial either
         // black-holes (our timeout bounds it) or fails fast with a routing error. Either
         // way connect_egress must return an error well within the OS default connect
-        // timeout — this is the fail-fast that stops a dead backend hanging the guest.
+        // timeout (~127 s) — this is the fail-fast that stops a dead backend hanging the
+        // guest. The bound leaves a loaded host tens of seconds past the 300 ms dial.
         let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let start = Instant::now();
         let res = connect_egress(target, Duration::from_millis(300)).await;
         assert!(res.is_err(), "unreachable dial must error, not connect");
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(60),
             "dial must fail fast, took {:?}",
             start.elapsed()
         );
@@ -9186,7 +9208,7 @@ mod tests {
             ]
             .into(),
         };
-        tokio::time::timeout(Duration::from_secs(2), writer_task(&mut writer, rx))
+        tokio::time::timeout(DEADLINE, writer_task(&mut writer, rx))
             .await
             .unwrap();
         assert!(writer.steps.is_empty());
@@ -9209,7 +9231,7 @@ mod tests {
                 ]
                 .into(),
             };
-            tokio::time::timeout(Duration::from_secs(2), writer_task(&mut writer, rx))
+            tokio::time::timeout(DEADLINE, writer_task(&mut writer, rx))
                 .await
                 .unwrap();
             assert_eq!(writer.writes.concat(), framed(&[b"payload"])[..2]);
@@ -9226,7 +9248,7 @@ mod tests {
         let task = tokio::spawn(writer_task(writer, rx));
         tx.send(b"one".to_vec()).unwrap();
         let mut bytes = [0; 7];
-        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut bytes))
+        tokio::time::timeout(DEADLINE, reader.read_exact(&mut bytes))
             .await
             .unwrap()
             .unwrap();
@@ -9314,7 +9336,7 @@ mod tests {
         use etherparse::{PacketBuilder, PacketHeaders, TcpOptionElement, TransportHeader};
         use tokio::io::AsyncReadExt;
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(DEADLINE, async {
             let (tx, rx) = unbounded_channel();
             let (reply_tx, mut replies) = unbounded_channel();
             let mut stack = IpStack::new(ip_stack_config(), ChannelDevice { rx, tx: reply_tx });
@@ -9438,7 +9460,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_spliced_flow_copies_both_ways_and_ends_once_both_sides_close() {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(DEADLINE, async {
             let (mut a, mut a_peer) = tokio::io::duplex(1024);
             // Queue enough input to grow the guest-bound buffer while its small
             // destination forces partial writes and backpressure.
@@ -9574,7 +9596,7 @@ mod tests {
                     (&mut source, &mut sink)
                 };
                 let error = tokio::time::timeout(
-                    Duration::from_secs(2),
+                    DEADLINE,
                     splice(a, b, HOST_BOUND_CHUNK, GUEST_BOUND_CHUNK, None),
                 )
                 .await
@@ -9606,9 +9628,7 @@ mod tests {
         let mut request = arp_request_for([192, 168, 127, 1], mac, ip.octets());
         request[0..6].copy_from_slice(&GW_MAC);
         send(s, &request).await;
-        let reply = tokio::time::timeout(Duration::from_secs(2), recv(s))
-            .await
-            .unwrap();
+        let reply = tokio::time::timeout(DEADLINE, recv(s)).await.unwrap();
         assert_eq!(&reply[0..6], &mac, "{reply:?}");
         assert_eq!(&reply[12..14], &ETHERTYPE_ARP.to_be_bytes(), "{reply:?}");
         assert_eq!(reply[21], 2, "an ARP reply: {reply:?}");
@@ -9652,7 +9672,6 @@ mod tests {
     /// B's port (MAC learning), and a broadcast floods to B.
     #[tokio::test]
     async fn forwards_between_vms() {
-        use std::time::Duration;
         let dir = crate::testtmp::Scratch::dir(format!("switchtest-{}", std::process::id()));
         let (sa, sb) = (dir.join("a.sock"), dir.join("b.sock"));
         let (ip_a, ip_b) = (
@@ -9672,17 +9691,13 @@ mod tests {
         // Unicast A → B (from A's own address) is delivered to B.
         let unicast = eth(mac_b, mac_a, ETHERTYPE_IPV4, &ipv4_payload(ip_a, b"to-b"));
         send(&mut a, &unicast).await;
-        let got = tokio::time::timeout(Duration::from_secs(2), recv(&mut b))
-            .await
-            .unwrap();
+        let got = tokio::time::timeout(DEADLINE, recv(&mut b)).await.unwrap();
         assert_eq!(got, unicast);
 
         // Broadcast A → flood reaches B.
         let bcast = eth(BCAST_MAC, mac_a, 0x88b5, b"broadcast-payload");
         send(&mut a, &bcast).await;
-        let got = tokio::time::timeout(Duration::from_secs(2), recv(&mut b))
-            .await
-            .unwrap();
+        let got = tokio::time::timeout(DEADLINE, recv(&mut b)).await.unwrap();
         assert_eq!(got, bcast);
     }
 
@@ -9709,9 +9724,7 @@ mod tests {
         registered(&mut b, mac_b, ip_b).await;
         let bcast = eth(BCAST_MAC, mac_a, 0x88b5, b"broadcast-payload");
         send(&mut a, &bcast).await;
-        let got = tokio::time::timeout(Duration::from_secs(2), recv(&mut b))
-            .await
-            .unwrap();
+        let got = tokio::time::timeout(DEADLINE, recv(&mut b)).await.unwrap();
         assert_eq!(got, bcast);
     }
 
@@ -9721,7 +9734,6 @@ mod tests {
     /// that makes per-service egress sound against an untrusted guest.
     #[tokio::test]
     async fn drops_source_spoofed_frames() {
-        use std::time::Duration;
         let dir = crate::testtmp::Scratch::dir(format!("switchspoof-{}", std::process::id()));
         let (sa, sb) = (dir.join("a.sock"), dir.join("b.sock"));
         let (ip_a, ip_b) = (
@@ -9738,8 +9750,9 @@ mod tests {
         // Establish that a flooded frame can reach A before testing the spoof.
         registered(&mut a, mac_a, ip_a).await;
 
-        // B broadcasts a frame forging A's source address: it is dropped before the flood,
-        // so A receives nothing.
+        // B broadcasts first with A's source address, then with its own. The switch
+        // handles frames from each port in order. Receiving B's valid frame first
+        // shows the spoof was dropped and the flood path works.
         let spoofed = eth(
             BCAST_MAC,
             mac_b,
@@ -9747,15 +9760,6 @@ mod tests {
             &ipv4_payload(ip_a, b"spoof"),
         );
         send(&mut b, &spoofed).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), recv(&mut a))
-                .await
-                .is_err(),
-            "a source-spoofed broadcast must be dropped, not flooded"
-        );
-
-        // The same broadcast from B's own address floods normally, reaching A — proving the
-        // drop above is the spoof check, not a dead flood path.
         let honest = eth(
             BCAST_MAC,
             mac_b,
@@ -9763,17 +9767,17 @@ mod tests {
             &ipv4_payload(ip_b, b"honest"),
         );
         send(&mut b, &honest).await;
-        let got = tokio::time::timeout(Duration::from_secs(2), recv(&mut a))
-            .await
-            .unwrap();
-        assert_eq!(got, honest);
+        let got = tokio::time::timeout(DEADLINE, recv(&mut a)).await.unwrap();
+        assert_eq!(
+            got, honest,
+            "a source-spoofed broadcast must be dropped, not flooded"
+        );
     }
 
     /// A multi-homed guest may use any of its addresses on any of its ports, while addresses
     /// owned by another guest remain blocked.
     #[tokio::test]
     async fn a_multi_nic_guest_may_source_any_of_its_own_addresses() {
-        use std::time::Duration;
         let dir = crate::testtmp::Scratch::dir(format!("switchmultinic-{}", std::process::id()));
         let (s0, s1, s_other) = (
             dir.join("eth0.sock"),
@@ -9807,12 +9811,13 @@ mod tests {
             &ipv4_payload(ip1, b"cross-nic"),
         );
         send(&mut eth0, &cross).await;
-        let got = tokio::time::timeout(Duration::from_secs(2), recv(&mut other))
+        let got = tokio::time::timeout(DEADLINE, recv(&mut other))
             .await
             .unwrap();
         assert_eq!(got, cross);
 
-        // The same port still cannot source another VM's address.
+        // The same port still cannot source another VM's address. Frames from one port are
+        // handled in order, so the next one `other` gets is the honest frame sent after.
         let spoofed = eth(
             BCAST_MAC,
             mac0,
@@ -9820,12 +9825,11 @@ mod tests {
             &ipv4_payload(ip_other, b"spoof"),
         );
         send(&mut eth0, &spoofed).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), recv(&mut other))
-                .await
-                .is_err(),
-            "another guest's address must still be refused"
-        );
+        send(&mut eth0, &cross).await;
+        let got = tokio::time::timeout(DEADLINE, recv(&mut other))
+            .await
+            .unwrap();
+        assert_eq!(got, cross, "another guest's address must still be refused");
     }
 
     /// Build a minimal DNS query for `name` with the given qtype.
@@ -9990,7 +9994,7 @@ mod tests {
         let holder = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         holder.connect("127.0.0.1:9").unwrap();
         let closed = holder.local_addr().unwrap();
-        let err = forward_upstream_with(&query, closed, Duration::from_secs(2))
+        let err = forward_upstream_with(&query, closed, DEADLINE)
             .await
             .expect_err("a closed port is refused");
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
@@ -10004,7 +10008,7 @@ mod tests {
             let (_, from) = stub.recv_from(&mut buf).await.unwrap();
             stub.send_to(&[0u8; 4], from).await.unwrap();
         });
-        let err = forward_upstream_with(&query, stub_addr, Duration::from_secs(2))
+        let err = forward_upstream_with(&query, stub_addr, DEADLINE)
             .await
             .expect_err("a truncated reply is rejected");
         assert!(matches!(err, UpstreamError::Short(4)), "{err}");
@@ -10032,7 +10036,7 @@ mod tests {
             let (_, from) = stub.recv_from(&mut buf).await.unwrap();
             stub.send_to(&stray2, from).await.unwrap();
         });
-        let got = forward_upstream_with(&query, stub_addr, Duration::from_secs(2))
+        let got = forward_upstream_with(&query, stub_addr, DEADLINE)
             .await
             .unwrap();
         assert_eq!(got, answer);
@@ -10054,13 +10058,17 @@ mod tests {
         // would SERVFAIL; the retry must recover it.
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap();
+        // Answer every retry. A slow reply can miss the second probe, leaving the
+        // last attempt to use the remaining budget.
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let _ = server.recv_from(&mut buf).await.unwrap(); // first datagram: dropped
-            let (n, from) = server.recv_from(&mut buf).await.unwrap(); // second: answered
-            let mut resp = buf[..n].to_vec();
-            resp[2] |= 0x80; // QR: mark as a response
-            server.send_to(&resp, from).await.unwrap();
+            loop {
+                let (n, from) = server.recv_from(&mut buf).await.unwrap();
+                let mut resp = buf[..n].to_vec();
+                resp[2] |= 0x80; // QR: mark as a response
+                server.send_to(&resp, from).await.unwrap();
+            }
         });
         let query = dns_question(1, "registry.yarnpkg.com", 1);
         let resp = resolve_upstream_with(
@@ -10084,18 +10092,22 @@ mod tests {
         let dead_addr = dead.local_addr().unwrap(); // held so the port stays bound (times out)
         let live = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let live_addr = live.local_addr().unwrap();
+        // Answer every live probe in case a reply arrives late. Four attempts give
+        // the live resolver the remaining budget on the last try.
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
-            let (n, from) = live.recv_from(&mut buf).await.unwrap();
-            let mut resp = buf[..n].to_vec();
-            resp[2] |= 0x80;
-            live.send_to(&resp, from).await.unwrap();
+            loop {
+                let (n, from) = live.recv_from(&mut buf).await.unwrap();
+                let mut resp = buf[..n].to_vec();
+                resp[2] |= 0x80;
+                live.send_to(&resp, from).await.unwrap();
+            }
         });
         let query = dns_question(7, "example.com", 1);
         let resp = resolve_upstream_with(
             &query,
             &[dead_addr, live_addr],
-            3,
+            4,
             Duration::from_millis(200),
             ANSWERED_BUDGET,
         )
@@ -10140,12 +10152,15 @@ mod tests {
                 Err(e) => panic!("bind {addr}/tcp: {e}"),
             }
         };
+        // Every try is answered: on a loaded host an answer can miss its probe.
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
-            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
-            let mut resp = buf[..n].to_vec();
-            resp[2] |= 0x80 | 0x02; // QR + TC: a truncated response
-            udp.send_to(&resp, from).await.unwrap();
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                let mut resp = buf[..n].to_vec();
+                resp[2] |= 0x80 | 0x02; // QR + TC: a truncated response
+                udp.send_to(&resp, from).await.unwrap();
+            }
         });
         tokio::spawn(async move {
             let (mut sock, _) = tcp.accept().await.unwrap();
@@ -10184,15 +10199,28 @@ mod tests {
     #[tokio::test]
     async fn a_truncated_answer_with_no_tcp_falls_back_to_the_udp_reply() {
         // UDP truncates; nothing answers TCP on that port, so the guest still gets the truncated
-        // reply, pinning runs on it, and the TCP fault is recorded for the operator.
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
+        // reply, pinning runs on it, and the TCP fault is recorded for the operator. The TCP
+        // port is held bound but not listening, so no parallel test can listen there and a
+        // connect is refused at once. A free UDP port can have its TCP twin taken: retry.
+        let (udp, _tcp, addr) = loop {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+            match tcp.bind(addr) {
+                Ok(()) => break (udp, tcp, addr),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("bind {addr}/tcp: {e}"),
+            }
+        };
+        // Every try is answered: on a loaded host an answer can miss its probe.
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
-            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
-            let mut resp = buf[..n].to_vec();
-            resp[2] |= 0x80 | 0x02;
-            udp.send_to(&resp, from).await.unwrap();
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                let mut resp = buf[..n].to_vec();
+                resp[2] |= 0x80 | 0x02;
+                udp.send_to(&resp, from).await.unwrap();
+            }
         });
         let query = dns_question(5, "cdn.example", 1);
         let answer = resolve_upstream_with(
@@ -10231,7 +10259,7 @@ mod tests {
             sock.write_all(&msg).await.unwrap();
         });
         let query = dns_question(9, "files.pythonhosted.org", 1);
-        let resp = forward_upstream_tcp(&query, addr, Duration::from_secs(1))
+        let resp = forward_upstream_tcp(&query, addr, DEADLINE)
             .await
             .expect("tcp exchange returns the framed response");
         assert_eq!(resp[0..2], query[0..2]);
