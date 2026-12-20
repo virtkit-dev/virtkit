@@ -320,7 +320,9 @@ For other modules, boot a guest kernel that supplies them with `--kernel image`,
 
 `vk build` evaluates Dockerfiles directly; it does not call Docker. Each `RUN` executes
 in a microVM, instruction snapshots are cached, and independent stages may build in
-parallel. `vk run -f Dockerfile` is the convenient build-and-run form.
+parallel. `vk run -f Dockerfile` builds and runs the image. To warm the instruction
+cache, run `vk build` without `--out`, `--disk` or `--tag`. A later `vk build` or
+`vk run -f` can reuse the cached steps for the same Dockerfile.
 
 A stage can declare resources without making the Dockerfile incompatible with Docker:
 

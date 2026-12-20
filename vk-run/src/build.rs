@@ -574,11 +574,10 @@ pub const SCRATCH_PREFIX: &str = ".build-";
 /// hosts sharing an output directory over a network filesystem collide the same way, which no
 /// namespace-derived identifier would fix either.
 ///
-/// Placed next to `out` so stage ext4s land on the real filesystem the caller chose, not
-/// a small/RAM-backed tmpfs — but always made absolute: stage qcow2 overlays record their
-/// backing image by path, and qcow2 resolves a *relative* backing against the overlay's
-/// own directory, so a cwd-relative scratch (from a relative `--out`) would apply the
-/// prefix twice and fail to open the backing.
+/// Place scratch beside `out` (see [`scratch_anchor`]) to keep stage ext4s on the
+/// chosen filesystem. Keep the path absolute even for a relative `--out`. If a qcow2
+/// overlay stored a cwd-relative backing path verbatim, resolving it from the overlay's
+/// directory could double the scratch prefix and prevent the backing image from opening.
 fn build_scratch(out: &Path, seq: u64) -> Result<PathBuf> {
     let rel = out.parent().unwrap_or_else(|| Path::new(".")).join(format!(
         "{SCRATCH_PREFIX}{}-{seq}-{}",
@@ -588,6 +587,21 @@ fn build_scratch(out: &Path, seq: u64) -> Result<PathBuf> {
     // Must be absolute (see above); the relative fallback would reintroduce the exact
     // backing-path bug, so surface the error instead of silently using it.
     std::path::absolute(&rel).context("resolving the build scratch dir to an absolute path")
+}
+
+/// [`build_scratch`] places scratch beside the output or, for a cache-only build,
+/// beside a placeholder under [`crate::run::default_scratch_base`].
+/// Large stage qcow2 and ext4 files can exhaust `std::env::temp_dir()` on a small
+/// RAM-backed tmpfs (e.g. a 16 GiB `/tmp`, possibly quota-limited). The host copy
+/// can fail with EDQUOT or ENOSPC. Once a qcow2 image can no longer grow, the guest
+/// can see EIO on a dpkg fsync.
+fn scratch_anchor(out: Option<&Path>) -> Result<PathBuf> {
+    match out {
+        Some(out) => Ok(out.to_path_buf()),
+        None => Ok(crate::run::default_scratch_base()
+            .context("placing the scratch of a build with no output (or pass --out)")?
+            .join("vk-build")),
+    }
 }
 
 /// How long [`claim_scratch`] keeps retrying a scratch dir it cannot take. Contention is a
@@ -1021,19 +1035,22 @@ fn build_backend(inputs: Vec<PlanInput>, opts: &Options, microvm: bool) -> Resul
     // backend (tests only) handles just FROM scratch + COPY and errors on RUN / FROM
     // <image>; the microVM backend handles the full shape.
     // `--out` exports the target stage's rootfs ext4; `--disk` writes the artifact into a
-    // caller-owned disk during the build. At least one is required (or --print-plan). With
-    // only `--disk`, the disk is the sole output and no rootfs ext4 is exported.
+    // caller-owned disk during the build. `--disk` alone skips the rootfs export.
+    // A build without either output needs an instruction cache to warm.
     let out = opts.out.as_deref();
-    let anchor = out
-        .or(opts.out_disk.as_deref())
-        .context("build needs --out <file> or --disk <file> (or --print-plan)")?;
+    if out.is_none() && opts.out_disk.is_none() && opts.cache.registry()?.is_none() {
+        bail!(
+            "nothing to keep: pass --out, --disk or --tag, or set the build cache to something other than none"
+        );
+    }
+    let anchor = scratch_anchor(out.or(opts.out_disk.as_deref()))?;
     // Scratch placement + naming: see [`build_scratch`]. Keyed by an in-process counter (so
     // two builds in one process — `run --compose` materializing several services, or parallel
     // tests — never share, the first one's cleanup would otherwise delete the second's) plus a
     // nonce, which is what keeps builds that cannot see each other's pids apart.
     static BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = BUILD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let scratch = build_scratch(anchor, seq)?;
+    let scratch = build_scratch(&anchor, seq)?;
     // Self-heal: a build normally removes its scratch on exit (even on error), but a hard
     // kill (SIGKILL/OOM, Ctrl-C under a handler of its own, a panic) orphans it. Before
     // starting, drop any sibling scratch nobody is holding, so crashed runs don't accumulate.
@@ -1173,12 +1190,12 @@ fn build_backend(inputs: Vec<PlanInput>, opts: &Options, microvm: bool) -> Resul
         .map(|i| i.origin.display().to_string())
         .collect::<Vec<_>>()
         .join(" + ");
-    match out {
-        Some(out) => crate::quiet::note!("virtkit: built {srcs} -> {}", out.display()),
-        None => crate::quiet::note!(
-            "virtkit: built {srcs} -> disk {}",
-            opts.out_disk.as_deref().unwrap().display()
-        ),
+    match (out, &opts.out_disk) {
+        (Some(out), _) => crate::quiet::note!("virtkit: built {srcs} -> {}", out.display()),
+        (None, Some(disk)) => {
+            crate::quiet::note!("virtkit: built {srcs} -> disk {}", disk.display())
+        }
+        (None, None) => crate::quiet::note!("virtkit: built {srcs} into the cache"),
     }
     Ok(built)
 }
@@ -1243,21 +1260,14 @@ pub fn build_units(units: Vec<BuildUnit>, opts: &Options) -> Result<HashMap<Stri
     let (kernel, agent) = resolve_kernel_agent(opts)?;
 
     // One scratch dir for the whole build, placed next to some target's output (any target
-    // that exports), else the disk-backed scratch base for a cache-only build. NOT
-    // std::env::temp_dir(): that is often a small RAM-backed tmpfs (e.g. a 16 GiB /tmp,
-    // possibly quota-capped), and the stage qcow2/ext4 files a heavy build writes here would
-    // exhaust it — surfacing as EDQUOT/ENOSPC on the host copy and, once a stage's qcow2 can
-    // no longer grow, EIO inside the guest (a failed dpkg fsync). The run path already anchors
-    // its cache-only scratch on default_scratch_base() for exactly this reason. Swept of
-    // orphaned siblings first.
-    let anchor = match units
-        .iter()
-        .flat_map(|u| &u.targets)
-        .find_map(|t| t.out.clone())
-    {
-        Some(out) => out,
-        None => crate::run::default_scratch_base()?.join("vk-build"),
-    };
+    // that exports), else under the scratch base (see [`scratch_anchor`]). Sweep orphaned
+    // siblings before claiming it.
+    let anchor = scratch_anchor(
+        units
+            .iter()
+            .flat_map(|u| &u.targets)
+            .find_map(|t| t.out.as_deref()),
+    )?;
     static BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = BUILD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let scratch = build_scratch(&anchor, seq)?;
@@ -4761,6 +4771,55 @@ mod tests {
                 "root.ext4".to_string(),
                 config_sidecar(Path::new("root.ext4")).display().to_string()
             ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A build without an output requires caching and cleans up its default scratch
+    /// on both success and failure, including a failed COPY.
+    #[test]
+    fn a_build_without_an_output_cleans_its_default_scratch() {
+        let homes = crate::testutil::Homes::new("cache-only");
+        let dir = tmpdir("cache-only");
+        std::fs::write(dir.join("ok"), b"x").unwrap();
+        std::fs::write(dir.join("Dockerfile"), "FROM scratch\nCOPY ok /ok\n").unwrap();
+        std::fs::write(dir.join("Broken"), "FROM scratch\nCOPY missing /m\n").unwrap();
+        let base = homes.dir().join("XDG_CACHE_HOME/virtkit");
+        let scratch_left = || -> Vec<String> {
+            std::fs::read_dir(&base)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(SCRATCH_PREFIX))
+                .collect()
+        };
+        let mut opts = host_opts(dir.join("Dockerfile"), dir.join("root.ext4"));
+        opts.out = None;
+        let Err(err) = build_host(&opts) else {
+            panic!("a build with no output and no cache started");
+        };
+        assert!(
+            format!("{err:#}").contains("nothing to keep"),
+            "with the cache off: {err:#}"
+        );
+        opts.cache = crate::build::CacheDest::Configured(crate::build::CacheOpts {
+            registry: Some(homes.dir().join("store").display().to_string()),
+            insecure: false,
+            auth: Default::default(),
+        });
+        build_host(&opts).unwrap();
+        assert!(base.is_dir(), "the scratch went under {}", base.display());
+        assert_eq!(scratch_left(), Vec::<String>::new());
+        opts.dockerfiles = vec![dir.join("Broken")];
+        assert!(
+            build_host(&opts).is_err(),
+            "the COPY of a missing file fails the build"
+        );
+        assert_eq!(scratch_left(), Vec::<String>::new());
+        assert_eq!(
+            leftovers_in(&dir, &["ok", "Dockerfile", "Broken"]),
+            Vec::<String>::new()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

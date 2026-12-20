@@ -1187,8 +1187,7 @@ fn dead_launch_dirs_in(base: &Path, grace: Duration, dry_run: bool) -> DeadLaunc
 /// real disk sits idle. Launch scratch is regenerable and removed on drop. `--state-dir`
 /// overrides the base. The short `launch-<pid>` leaf leaves more of the 108-byte AF_UNIX
 /// `sun_path` field for the base and socket name.
-/// Shared with the build path (`build_units`), which anchors a cache-only build's scratch
-/// here for the same reason.
+/// Builds without an output also use this base to avoid filling tmpfs.
 pub fn default_scratch_base() -> Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(xdg).join("virtkit"));

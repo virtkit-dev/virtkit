@@ -1193,6 +1193,9 @@ enum Cmd {
         )]
         build_context: Vec<String>,
         /// ext4 output path
+        ///
+        /// Without --out, --disk or --tag, the build only warms the instruction cache (a
+        /// Windows build still needs --out).
         #[arg(long, value_name = "PATH", help_heading = "Output")]
         out: Option<PathBuf>,
         /// build the target and publish it to the `[registry]` repo as `<name>:<tag>`
@@ -5595,6 +5598,22 @@ async fn cli_main(cli: Cli) -> ExitCode {
                     targets,
                 }]
             };
+            // Keep this check outside `build_units` so `vk dev` can check a build
+            // without exporting or caching it.
+            if out.is_none() {
+                match opts.cache.registry() {
+                    Ok(None) => {
+                        return fail(
+                            &anyhow::anyhow!(
+                                "nothing to keep: pass --out, or set the build cache to something other than none"
+                            ),
+                            1,
+                        );
+                    }
+                    Ok(Some(_)) => {}
+                    Err(e) => return fail(&e, 1),
+                }
+            }
             return match build::build_units(units, &opts) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(e) if build::not_cached(&e) => fail(&e, 3),

@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`vk build` can now warm the cache for a single target.** Omit `--out`, `--disk`
+  and `--tag` to cache steps for a later `vk build` or `vk run -f`, as with multiple
+  targets. With the cache set to `none`, all builds require an output, including
+  multi-target and `--compose` builds.
+
 ### Changed
 
 - **`vk run` no longer wraps an image's command in a shell.** For shell builtins, use
