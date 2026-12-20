@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn a_window_reads_only_its_own_bytes() {
-        let path = std::env::temp_dir().join(format!("vk-diskimg-{}", std::process::id()));
+        let path = crate::testtmp::root().join(format!("vk-diskimg-{}", std::process::id()));
         vk_fs::write_new(&path, &(0..100u8).collect::<Vec<_>>(), 0o600).unwrap();
         let open = || DiskImage::open(&path).unwrap();
         let img = open().slice(10, 20).unwrap();

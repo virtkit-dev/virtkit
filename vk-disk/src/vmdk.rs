@@ -292,7 +292,7 @@ mod tests {
     struct TmpDir(std::path::PathBuf);
     impl TmpDir {
         fn new(tag: &str) -> TmpDir {
-            let dir = std::env::temp_dir().join(format!("vk-vmdk-{tag}-{}", std::process::id()));
+            let dir = crate::testtmp::root().join(format!("vk-vmdk-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             TmpDir(dir)

@@ -2138,7 +2138,7 @@ mod tests {
     #[test]
     fn a_root_owned_tree_has_no_host_owner() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("ext4-root-owned-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("ext4-root-owned-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/f"), b"x").unwrap();
@@ -2165,7 +2165,7 @@ mod tests {
     #[test]
     fn fsck_passes_clean_and_flags_corrupt() {
         use std::io::{Seek, SeekFrom, Write};
-        let dir = std::env::temp_dir().join(format!("vk-fsck-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-fsck-{}", std::process::id()));
         let src = dir.join("src");
         // A tree with several dirs + files, so the fs has real inode table + directory
         // blocks to corrupt (an empty fs is too forgiving for e2fsck to flag).
@@ -2301,7 +2301,7 @@ mod tests {
     #[test]
     #[ignore]
     fn multigroup_e2fsck() {
-        let base = std::env::temp_dir().join(format!("ext4mg-{}", std::process::id()));
+        let base = crate::testtmp::root().join(format!("ext4mg-{}", std::process::id()));
         let dir = base.join("root");
         std::fs::create_dir_all(dir.join("a/b")).unwrap();
         std::fs::write(dir.join("hello.txt"), b"hello-ext4-multigroup\n").unwrap();
@@ -2342,7 +2342,7 @@ mod tests {
     // need the magic, s_uuid, and a zero block count (so set_uuid walks no backups).
     #[test]
     fn fs_uuid_round_trips_set_uuid_and_reports_nothing_otherwise() {
-        let base = std::env::temp_dir().join(format!("ext4-fsuuid-{}", std::process::id()));
+        let base = crate::testtmp::root().join(format!("ext4-fsuuid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let img = base.join("bare.img");
@@ -2373,7 +2373,7 @@ mod tests {
     // the fs to span >1 group, so a backup superblock (group 1) exists to check.
     #[test]
     fn set_uuid_stamps_primary_and_backups_and_refuses_journaled() {
-        let base = std::env::temp_dir().join(format!("ext4-setuuid-{}", std::process::id()));
+        let base = crate::testtmp::root().join(format!("ext4-setuuid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let tar_path = base.join("rootfs.tar");
@@ -2451,7 +2451,7 @@ mod tests {
     #[test]
     #[ignore]
     fn journal_e2fsck() {
-        let base = std::env::temp_dir().join(format!("ext4j-{}", std::process::id()));
+        let base = crate::testtmp::root().join(format!("ext4j-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let tar_path = base.join("rootfs.tar");
         let img = base.join("fs.img");
@@ -2541,7 +2541,7 @@ mod tests {
     fn journal_superblock_fields() {
         // Fast unit test: build a tiny journaled image and verify the key on-disk
         // fields without needing e2fsck.
-        let base = std::env::temp_dir().join(format!("ext4jf-{}", std::process::id()));
+        let base = crate::testtmp::root().join(format!("ext4jf-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let tar_path = base.join("rootfs.tar");
         let img = base.join("fs.img");
@@ -2595,7 +2595,7 @@ mod tests {
     fn add_journal_sets_superblock_fields() {
         // Build a tiny journal-less image, add a journal natively, and verify the
         // on-disk superblock now advertises it (without needing e2fsck).
-        let base = std::env::temp_dir().join(format!("ext4aj-{}", std::process::id()));
+        let base = crate::testtmp::root().join(format!("ext4aj-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let tar_path = base.join("rootfs.tar");
         let img = base.join("fs.img");
@@ -2657,7 +2657,7 @@ mod tests {
     /// is the whole point of not relying on a sparse raw.
     #[test]
     fn build_empty_journaled_adds_a_journal() {
-        let base = std::env::temp_dir().join(format!("ext4-emptyj-{}", std::process::id()));
+        let base = crate::testtmp::root().join(format!("ext4-emptyj-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let journaled_qcow2 = base.join("journaled.qcow2");
@@ -2710,7 +2710,7 @@ mod tests {
     /// closing, `fs_uuid` reads the stamp; when installed, `qemu-img` and `e2fsck` verify it.
     #[test]
     fn fixups_through_a_qcow2_writer_match_the_raw_path() {
-        let base = std::env::temp_dir().join(format!("ext4qcow-{}", std::process::id()));
+        let base = crate::testtmp::root().join(format!("ext4qcow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let raw = base.join("fs.raw");
@@ -2782,7 +2782,7 @@ mod tests {
     #[test]
     #[ignore]
     fn add_journal_e2fsck() {
-        let base = std::env::temp_dir().join(format!("ext4aje-{}", std::process::id()));
+        let base = crate::testtmp::root().join(format!("ext4aje-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let tar_path = base.join("rootfs.tar");
         let img = base.join("fs.img");

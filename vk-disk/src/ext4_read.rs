@@ -845,7 +845,8 @@ mod tests {
         fn new() -> Scratch {
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!("vk-ext4-read-{}-{seq}", std::process::id()));
+            let p =
+                crate::testtmp::root().join(format!("vk-ext4-read-{}-{seq}", std::process::id()));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).unwrap();
             Scratch { path: p }

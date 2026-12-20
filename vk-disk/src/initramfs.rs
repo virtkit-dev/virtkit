@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn ram_images_keep_archive_owners_and_inject_as_root() {
-        let tmp = std::env::temp_dir().join(format!("vk-initramfs-owner-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-initramfs-owner-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let mut tar = tar::Builder::new(Vec::new());
         for (name, kind) in [
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn agent_initramfs_carries_the_boot_config() {
-        let tmp = std::env::temp_dir().join(format!("vk-initramfs-cfg-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-initramfs-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let agent = tmp.join("agent");
@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn fullvm_initramfs_carries_modules_and_load_list() {
-        let tmp = std::env::temp_dir().join(format!("vk-fullvm-init-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-fullvm-init-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let agent = tmp.join("agent");
@@ -285,7 +285,7 @@ mod tests {
         // The pinned-kernel path (--kernel default / a path): no extraction, no
         // modules — the initramfs still carries the agent as /init and an (empty)
         // load list.
-        let tmp = std::env::temp_dir().join(format!("vk-fullvm-pinned-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-fullvm-pinned-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let agent = tmp.join("agent");

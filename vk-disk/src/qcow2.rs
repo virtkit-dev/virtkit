@@ -1928,7 +1928,7 @@ mod tests {
     #[test]
     fn flatten_matches_expected_over_lazy_backing() {
         let dir =
-            std::env::temp_dir().join(format!("vk-qcow2-lazy-flatten-{}", std::process::id()));
+            crate::testtmp::root().join(format!("vk-qcow2-lazy-flatten-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cache_dir = dir.join("chunks");
         std::fs::create_dir_all(&cache_dir).unwrap();
@@ -2010,7 +2010,7 @@ mod tests {
             eprintln!("skipping: qemu-img/qemu-io not available");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-test-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let base = dir.join("base.raw");
         let overlay = dir.join("ovl.qcow2");
@@ -2119,7 +2119,7 @@ mod tests {
     // backing holes.
     #[test]
     fn own_extents_separates_zero_clusters_from_data() {
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-own-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-own-{}", std::process::id()));
         let Some(overlay) = trimmed_overlay(&dir) else {
             return;
         };
@@ -2155,7 +2155,7 @@ mod tests {
     // backing bytes beneath them, using qemu's conversion as the reference.
     #[test]
     fn flatten_masks_a_backing_under_a_zero_cluster() {
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-mask-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-mask-{}", std::process::id()));
         let Some(overlay) = trimmed_overlay(&dir) else {
             return;
         };
@@ -2189,7 +2189,7 @@ mod tests {
             eprintln!("skipping: qemu-img/qemu-io not available");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-commit-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-commit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let base = dir.join("base.raw");
@@ -2257,7 +2257,7 @@ mod tests {
             eprintln!("skipping: qemu-img/qemu-io not available");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-short-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-short-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let overlay = dir.join("ovl.qcow2");
         // A 256 KiB qcow2 with no backing; write one full 64 KiB data cluster at offset 0.
@@ -2310,7 +2310,7 @@ mod tests {
             eprintln!("skipping: qemu-img/qemu-io not available");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-flat-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-flat-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let base = dir.join("base.raw");
         let mid = dir.join("mid.qcow2");
@@ -2375,7 +2375,7 @@ mod tests {
             eprintln!("skipping: qemu-img/qemu-io not available");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-test3-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-test3-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let base = dir.join("base.raw");
         let mid = dir.join("mid.qcow2");
@@ -2451,7 +2451,7 @@ mod tests {
             eprintln!("skipping: qemu-img/qemu-io not available");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-test2-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-test2-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let base = dir.join("base.raw");
         let mid = dir.join("mid.qcow2");
@@ -2531,7 +2531,7 @@ mod tests {
             eprintln!("skipping: qemu-img/qemu-io not available");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-mk-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-mk-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let check = |img: &Path| {
             assert!(
@@ -2682,7 +2682,7 @@ mod tests {
     /// as a stage boots it) and the plain-raw passthrough.
     #[test]
     fn materialize_to_raw_reproduces_a_lazy_view() {
-        let dir = std::env::temp_dir().join(format!("vk-materialize-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-materialize-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -2750,7 +2750,7 @@ mod tests {
     /// Verify native reads and, when installed, `qemu-img` checks and conversion.
     #[test]
     fn qcow2_writer_images_read_back_and_satisfy_qemu() {
-        let dir = std::env::temp_dir().join(format!("vk-qcow2-writer-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-qcow2-writer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let vsize = 3u64 << 20;
@@ -2856,7 +2856,7 @@ mod tests {
     /// (reads as zero) and a trailing gap to EOF, one zstd- and one raw-encoded.
     #[test]
     fn vk_ro_img_reassembles_chunks_with_gaps() {
-        let dir = std::env::temp_dir().join(format!("vk-ro-img-gaps-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-ro-img-gaps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -2928,7 +2928,7 @@ mod tests {
     /// Reject zstd chunks that decode shorter or longer than their manifest length.
     #[test]
     fn vk_ro_img_refuses_a_chunk_of_the_wrong_length() {
-        let dir = std::env::temp_dir().join(format!("vk-ro-img-length-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-ro-img-length-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let chunk = vec![3u8; 100];
@@ -2973,7 +2973,7 @@ mod tests {
     #[test]
     fn materialize_parallel_punches_interior_zero_blocks() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("vk-ro-img-holes-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-ro-img-holes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -3345,7 +3345,7 @@ mod tests {
     /// back a `Backing::Lazy`, not misread it as raw or fail as a bad qcow2 image.
     #[test]
     fn open_backing_detects_vk_ro_img_manifest() {
-        let dir = std::env::temp_dir().join(format!("vk-ro-img-sniff-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-ro-img-sniff-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = dir.join("test.vk_ro_img");
@@ -3369,7 +3369,7 @@ mod tests {
     /// `chain_data_extents`.
     #[test]
     fn qcow2_overlay_over_vk_ro_img_backing_reads_through() {
-        let dir = std::env::temp_dir().join(format!("vk-ro-img-overlay-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-ro-img-overlay-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -3417,7 +3417,7 @@ mod tests {
     /// test; this covers the Qcow2 branch.)
     #[test]
     fn materialize_standalone_open_qcow2_is_independent_of_its_source() {
-        let dir = std::env::temp_dir().join(format!("vk-mso-qcow2-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-mso-qcow2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // A raw ext4 backing under a qcow2 overlay — the same shape a throwaway CoW root has.
@@ -3460,7 +3460,7 @@ mod tests {
     /// leaving no scratch `*.wrap.qcow2` behind (the wrap cleanup runs on the success path).
     #[test]
     fn materialize_standalone_open_manifest_flattens_and_leaves_no_wrap() {
-        let dir = std::env::temp_dir().join(format!("vk-mso-lazy-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-mso-lazy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -3505,7 +3505,7 @@ mod tests {
     /// extents instead of processing tens of gigabytes of holes to publish a few megabytes.
     #[test]
     fn qcow2_chain_data_extents_maps_a_lazy_backings_chunks() {
-        let dir = std::env::temp_dir().join(format!("vk-ro-img-extents-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-ro-img-extents-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -3569,7 +3569,7 @@ mod tests {
     /// zero.
     #[test]
     fn qcow2_chain_data_extents_of_a_chunkless_lazy_backing_is_empty() {
-        let dir = std::env::temp_dir().join(format!("vk-ro-img-empty-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-ro-img-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -3603,7 +3603,7 @@ mod tests {
     /// sorted, non-overlapping, non-empty and in-image invariants.
     #[test]
     fn vk_ro_img_open_rejects_a_manifest_that_breaks_the_extent_invariants() {
-        let dir = std::env::temp_dir().join(format!("vk-ro-img-invalid-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-ro-img-invalid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -3665,7 +3665,7 @@ mod tests {
     /// would resolve against the overlay's own directory instead.
     #[test]
     fn create_overlay_stores_a_relative_backing_as_absolute() {
-        let dir = std::env::temp_dir().join(format!("vk-relbacking-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-relbacking-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("ovl")).unwrap();
         let backing = dir.join("base.raw");
@@ -3691,7 +3691,7 @@ mod tests {
     /// magic by then, so it must refuse instead of writing that header.
     #[test]
     fn create_overlay_refuses_a_manifest_backing_without_the_vk_ro_img_extension() {
-        let dir = std::env::temp_dir().join(format!("vk-ro-img-badext-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-ro-img-badext-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

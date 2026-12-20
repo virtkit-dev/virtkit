@@ -270,7 +270,7 @@ mod tests {
     fn read_bytes(d: &[u8]) -> Result<Vec<Partition>> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("vk-gpt-{}-{seq}", std::process::id()));
+        let p = crate::testtmp::root().join(format!("vk-gpt-{}-{seq}", std::process::id()));
         vk_fs::write_new(&p, d, 0o600).unwrap();
         let img = DiskImage::open(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
