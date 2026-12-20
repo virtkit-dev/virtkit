@@ -288,7 +288,7 @@ mod tests {
     /// the digest is what a `winiso:` stage fetches by.
     #[test]
     fn a_file_round_trips_through_a_local_store() {
-        let dir = std::env::temp_dir().join(format!("vk-files-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-files-{}", std::process::id()));
         let rg = local_registry(&dir);
         let src = dir.join("medium.iso");
         std::fs::write(&src, b"an install medium").unwrap();
@@ -321,7 +321,7 @@ mod tests {
     /// another `--dir` and without a flag.
     #[test]
     fn a_put_sets_the_retention_of_its_digest_anew() {
-        let dir = std::env::temp_dir().join(format!("vk-files-ret-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-files-ret-{}", std::process::id()));
         let rg = local_registry(&dir);
         let src = dir.join("medium.iso");
         std::fs::write(&src, b"an install medium").unwrap();
@@ -371,7 +371,7 @@ mod tests {
     /// `--dir` can pose as the digest area.
     #[test]
     fn a_bad_name_fails_the_put_up_front() {
-        let dir = std::env::temp_dir().join(format!("vk-files-bad-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-files-bad-{}", std::process::id()));
         let rg = local_registry(&dir);
         let src = dir.join("medium.iso");
         std::fs::write(&src, b"an install medium").unwrap();
@@ -401,7 +401,7 @@ mod tests {
     /// A file tagged under a digest that is not its own is refused, not fetched.
     #[test]
     fn a_digest_tag_must_name_its_own_file() {
-        let dir = std::env::temp_dir().join(format!("vk-files-forged-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-files-forged-{}", std::process::id()));
         let rg = local_registry(&dir);
         let src = dir.join("planted.iso");
         std::fs::write(&src, b"not the medium").unwrap();
@@ -427,7 +427,7 @@ mod tests {
     /// with — never a path — and never replaces a file already there.
     #[test]
     fn a_file_fetched_into_a_directory_is_named_safely() {
-        let dir = std::env::temp_dir().join(format!("vk-files-into-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-files-into-{}", std::process::id()));
         let rg = local_registry(&dir);
         let into = dir.join("into");
         std::fs::create_dir(&into).unwrap();

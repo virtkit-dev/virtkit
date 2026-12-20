@@ -636,7 +636,7 @@ mod tests {
     }
 
     fn tmpdir(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("vk-pipeline-{tag}-{}", std::process::id()));
+        let p = crate::testtmp::root().join(format!("vk-pipeline-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p

@@ -890,7 +890,7 @@ mod tests {
     /// A scratch dir for one test's credential files, named per test and process so
     /// concurrent runs never collide (the crate's idiom — see `config.rs`'s tests).
     fn creds_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("vk-oci-creds-{tag}-{}", std::process::id()));
+        let d = crate::testtmp::root().join(format!("vk-oci-creds-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("creating the scratch dir");
         d

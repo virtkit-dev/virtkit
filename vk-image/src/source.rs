@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn docker_run_config_reads_json() {
-        let dir = std::env::temp_dir().join(format!("vk-docker-config-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-docker-config-{}", std::process::id()));
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let docker = dir.join("docker");
         vk_fs::write_executable(

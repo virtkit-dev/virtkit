@@ -1688,15 +1688,16 @@ mod tests {
     }
 
     /// A socket nothing listens on refuses the dial at once, whatever time it was given.
-    #[tokio::test]
+    /// The paused clock only moves when the dial sleeps, so any wait shows as elapsed time.
+    #[tokio::test(start_paused = true)]
     async fn a_socket_without_a_proxy_refuses_the_dial() {
         let socket = ProxySocket::random().unwrap();
-        let asked = std::time::Instant::now();
+        let asked = tokio::time::Instant::now();
         let err = connect(&socket, euid(), Duration::from_secs(30))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
-        assert!(asked.elapsed() < Duration::from_secs(5));
+        assert_eq!(asked.elapsed(), Duration::ZERO);
     }
 
     /// A listener on a fresh proxy socket with no backlog, and the connections that fill it.
@@ -1737,17 +1738,22 @@ mod tests {
             hostlock::dial(&socket.addr().unwrap()).unwrap(),
             hostlock::Dial::Busy
         ));
+        let dial = connect(&socket, euid(), Duration::from_secs(30));
+        tokio::pin!(dial);
+        // Poll the dial once: it finds the backlog full and waits, before anything drains it.
+        tokio::select! {
+            biased;
+            _ = &mut dial => panic!("the dial got through a full backlog"),
+            () = std::future::ready(()) => {}
+        }
         let accepting = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
             let taken: Vec<_> = (0..queued.len())
                 .map(|_| listener.accept().unwrap().0)
                 .collect();
             // The dial waited for is the next one in.
             (listener.accept().unwrap().0, taken, queued)
         });
-        connect(&socket, euid(), Duration::from_secs(30))
-            .await
-            .unwrap();
+        dial.await.unwrap();
         accepting.join().unwrap();
     }
 
@@ -1974,7 +1980,7 @@ mod tests {
     async fn a_runner_job_gets_the_guests_token_as_it_stands() {
         let _ = vk_tls::install_default();
         let (up_addr, seen) = fake_upstream();
-        let dir = std::env::temp_dir().join(format!("vk-regproxy-guests-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-regproxy-guests-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let origin = format!("http://{up_addr}");

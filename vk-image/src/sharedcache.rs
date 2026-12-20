@@ -540,10 +540,11 @@ mod tests {
         let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
             let _guard = vk_testchild::env_guard();
             let dir = crate::testtmp::Scratch::dir("sharedcache-http-proxy");
-            // A proxy nothing listens on: a request sent to it fails.
-            let nowhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let proxy = format!("http://{}", nowhere.local_addr().unwrap());
-            drop(nowhere);
+            // A proxy nothing listens on: a request sent to it fails. Its port is the local
+            // end of a live connection, which no listener can bind while the test runs.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let held = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let proxy = format!("http://{}", held.local_addr().unwrap());
             let mut cmd = vk_testchild::child_test(NAME);
             for var in ["NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
                 cmd.env_remove(var);
@@ -552,6 +553,7 @@ mod tests {
                 cmd.env(var, &proxy);
             }
             let output = cmd.env(CHILD, &*dir).output().unwrap();
+            drop((held, listener));
             vk_testchild::ran_alone(NAME, &output);
             return;
         };

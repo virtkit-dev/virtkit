@@ -545,7 +545,7 @@ mod tests {
     /// anywhere else gets none of it.
     #[test]
     fn the_relay_is_asked_with_the_nodes_access_to_its_own_registry() {
-        let dir = std::env::temp_dir().join(format!("vk-relay-node-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-relay-node-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let access = crate::registry_access::testutil::held(&dir, "vkt_node", u64::MAX);
@@ -687,7 +687,7 @@ mod tests {
     /// by joining it.
     #[test]
     fn a_ref_pinned_to_a_non_digest_is_refused() {
-        let state_dir = std::env::temp_dir().join(format!("vk-dockerimg-{}", std::process::id()));
+        let state_dir = crate::testtmp::root().join(format!("vk-dockerimg-{}", std::process::id()));
         let err = resolve_pinned(
             &Config::default(),
             &state_dir,

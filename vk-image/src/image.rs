@@ -1459,8 +1459,8 @@ mod tests {
         // socket until it execs, and nothing unbinds a socket before then.
         const CHILD: &str = "VK_TEST_PULL_LOCK_DIR";
         let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
-            let dir =
-                std::env::temp_dir().join(format!("virtkit-test-pull-lock-{}", std::process::id()));
+            let dir = crate::testtmp::root()
+                .join(format!("virtkit-test-pull-lock-{}", std::process::id()));
             vk_testchild::in_child("image::tests::pull_lock_excludes_and_releases", CHILD, &dir);
             return;
         };
@@ -1476,7 +1476,7 @@ mod tests {
     /// that cannot connect fail the pull, which says it waits no more.
     #[test]
     fn a_waiter_gives_up_on_a_holder_that_never_accepts() {
-        let dir = std::env::temp_dir().join(format!("virtkit-test-full-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("virtkit-test-full-{}", std::process::id()));
         use std::os::fd::FromRawFd;
         let addr = pull_lock_addr(&dir).unwrap();
         // A listener with no backlog, which a connection or two fills — not one with the
@@ -1501,7 +1501,7 @@ mod tests {
             assert!(held.len() < 8, "a backlog of 0 never filled");
         }
         let said =
-            std::env::temp_dir().join(format!("virtkit-test-full-said-{}", std::process::id()));
+            crate::testtmp::root().join(format!("virtkit-test-full-said-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&said);
         std::fs::create_dir_all(&said).unwrap();
         let sink = crate::activity::Sink::new(Some(said.join(ACTIVITY)));
@@ -1528,7 +1528,7 @@ mod tests {
     #[test]
     fn a_pull_lock_is_asked_after_without_taking_it() {
         let dir =
-            std::env::temp_dir().join(format!("virtkit-test-pull-held-{}", std::process::id()));
+            crate::testtmp::root().join(format!("virtkit-test-pull-held-{}", std::process::id()));
         assert!(!pull_lock_held(&dir));
         let _held = try_acquire_pull_lock(&dir).expect("asking took nothing");
         assert!(pull_lock_held(&dir));
@@ -1545,7 +1545,7 @@ mod tests {
         const JOB: &str = "https://ci.example/job/7";
         let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
             let _guard = vk_testchild::env_guard();
-            let dir = std::env::temp_dir()
+            let dir = crate::testtmp::root()
                 .join(format!("virtkit-test-waited-out-{}", std::process::id()));
             let output = vk_testchild::child_test(NAME)
                 .env(CHILD, &dir)
@@ -1607,8 +1607,8 @@ mod tests {
         // unanswered when the waiter tries to claim it.
         const CHILD: &str = "VK_TEST_PULL_WAIT_SAID";
         let Some(root) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
-            let root =
-                std::env::temp_dir().join(format!("virtkit-test-wait-said-{}", std::process::id()));
+            let root = crate::testtmp::root()
+                .join(format!("virtkit-test-wait-said-{}", std::process::id()));
             vk_testchild::in_child(
                 "image::tests::a_wait_is_said_until_the_lock_is_taken",
                 CHILD,
@@ -1732,7 +1732,7 @@ mod tests {
         const CHILD: &str = "VK_TEST_PULL_HOLDER_DIR";
         let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
             let dir =
-                std::env::temp_dir().join(format!("virtkit-test-holder-{}", std::process::id()));
+                crate::testtmp::root().join(format!("virtkit-test-holder-{}", std::process::id()));
             vk_testchild::in_child(
                 "image::tests::pull_lock_answers_holder_identity_then_releases",
                 CHILD,
@@ -1798,7 +1798,7 @@ mod tests {
             return;
         }
         let root =
-            std::env::temp_dir().join(format!("virtkit-test-sweep-tmp-{}", std::process::id()));
+            crate::testtmp::root().join(format!("virtkit-test-sweep-tmp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let dead = root.join("dead.tmp");
@@ -1856,7 +1856,7 @@ mod tests {
     fn a_dry_run_spares_a_dir_whose_pull_lock_is_bound_without_listening() {
         use std::os::fd::{FromRawFd, OwnedFd};
         let root =
-            std::env::temp_dir().join(format!("virtkit-test-sweep-bound-{}", std::process::id()));
+            crate::testtmp::root().join(format!("virtkit-test-sweep-bound-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["bound.tmp", "free.tmp", "dgram.tmp"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
@@ -1899,7 +1899,7 @@ mod tests {
     #[test]
     fn sweep_orphaned_build_tmp_follows_no_symlink() {
         let base =
-            std::env::temp_dir().join(format!("virtkit-test-sweep-links-{}", std::process::id()));
+            crate::testtmp::root().join(format!("virtkit-test-sweep-links-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("root");
         let outside = base.join("outside");
@@ -1934,8 +1934,8 @@ mod tests {
     // more (there is nothing to find there, and it would just be wasted work).
     #[test]
     fn sweep_orphaned_build_tmp_walks_nested_name_dirs_like_the_docker_tier() {
-        let root =
-            std::env::temp_dir().join(format!("virtkit-test-sweep-nested-{}", std::process::id()));
+        let root = crate::testtmp::root()
+            .join(format!("virtkit-test-sweep-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let orphan = root.join("myimg").join("abc123.tmp");
         let promoted = root.join("otherimg").join("def456");
@@ -1957,7 +1957,7 @@ mod tests {
     #[test]
     fn tmp_guard_removes_on_drop_unless_kept() {
         let dir =
-            std::env::temp_dir().join(format!("virtkit-test-tmpguard-{}", std::process::id()));
+            crate::testtmp::root().join(format!("virtkit-test-tmpguard-{}", std::process::id()));
         let removed = dir.join("removed");
         std::fs::create_dir_all(removed.join("stale")).unwrap();
         let guard = TmpGuard::create(&removed).unwrap();
@@ -1987,7 +1987,7 @@ mod tests {
     // only dropping it releases the dir.
     #[test]
     fn tmp_guard_claim_outlives_keep_and_the_rename() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testtmp::root().join(format!(
             "virtkit-test-tmpguard-claim-{}",
             std::process::id()
         ));
@@ -2008,7 +2008,7 @@ mod tests {
     // lock alone; a claim another holds is the one refusal, and that dir is left to its holder.
     #[test]
     fn tmp_guard_builds_unclaimed_where_flock_fails() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testtmp::root().join(format!(
             "virtkit-test-tmpguard-noflock-{}",
             std::process::id()
         ));
@@ -2069,7 +2069,7 @@ mod tests {
     #[test]
     fn gc_idle_reference_counts_and_respects_the_timeout() {
         use std::time::Duration;
-        let tmp = std::env::temp_dir().join(format!("vk-gcidle-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-gcidle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let root = tmp.join("registry");
         // A materialized base under the managed cache: <root>/<name>/<digest>/runner.ext4.
@@ -2135,7 +2135,7 @@ mod tests {
     #[test]
     fn evict_idle_images_counts_what_went_and_follows_no_symlink() {
         use std::time::{Duration, SystemTime};
-        let tmp = std::env::temp_dir().join(format!("vk-evict-idle-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-evict-idle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let state = tmp.join("state");
         let base = |dir: PathBuf, idle_for: Duration| -> PathBuf {
@@ -2186,7 +2186,7 @@ mod tests {
     #[test]
     fn evict_for_room_takes_the_least_recently_used_until_the_target_is_met() {
         use std::time::{Duration, SystemTime};
-        let tmp = std::env::temp_dir().join(format!("vk-evict-room-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-evict-room-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let state = tmp.join("state");
         let jobs = state.join("jobs");
@@ -2307,7 +2307,7 @@ mod tests {
     fn evict_for_room_goes_ahead_past_a_lock_it_may_not_open() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, SystemTime};
-        let tmp = std::env::temp_dir().join(format!("vk-evict-denied-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-evict-denied-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let base = tmp.join("build").join("old");
         std::fs::create_dir_all(&base).unwrap();
@@ -2337,7 +2337,7 @@ mod tests {
     // A base counts for what removing it would free: a file with another link keeps its space.
     #[test]
     fn removable_bytes_leaves_out_what_another_link_keeps() {
-        let tmp = std::env::temp_dir().join(format!("vk-removable-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-removable-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let base = tmp.join("base");
         std::fs::create_dir_all(base.join("sub")).unwrap();
@@ -2355,7 +2355,7 @@ mod tests {
     // that would leave the store, or a line that is not an absolute path, reads as nothing.
     #[test]
     fn a_jobs_bases_are_remembered_for_its_next_admission() {
-        let dir = std::env::temp_dir().join(format!("vk-job-images-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-job-images-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let key = Path::new("42-proj/build");
         assert!(remembered_bases(&dir, key).is_empty());
@@ -2381,7 +2381,7 @@ mod tests {
     #[test]
     fn remove_base_takes_the_image_before_the_rest() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = std::env::temp_dir().join(format!("vk-remove-base-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-remove-base-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let base = tmp.join("img").join("d1");
         std::fs::create_dir_all(base.join("a-locked")).unwrap();
@@ -2404,7 +2404,7 @@ mod tests {
     // files and directories, and neither a file nor a symlinked directory is taken for one.
     #[test]
     fn base_dirs_finds_bases_beside_store_files() {
-        let tmp = std::env::temp_dir().join(format!("vk-base-dirs-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-base-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let root = tmp.join("registry");
         let base = root.join("img").join("d1");
@@ -2431,7 +2431,7 @@ mod tests {
     #[test]
     fn dry_runs_count_what_a_real_pass_removes() {
         use std::time::Duration;
-        let tmp = std::env::temp_dir().join(format!("vk-gc-dry-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-gc-dry-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let state = tmp.join("state");
         let root = state.join("build");
@@ -2502,7 +2502,7 @@ mod tests {
         // still be reclaimable at a zero idle window (treated as elapsed 0), and still kept
         // within a non-zero window — never wrongly pinned forever by the skew.
         use std::time::{Duration, SystemTime};
-        let tmp = std::env::temp_dir().join(format!("vk-gcidle-future-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-gcidle-future-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let root = tmp.join("registry");
         let base = |name: &str| -> PathBuf {
@@ -2536,7 +2536,7 @@ mod tests {
     #[test]
     fn a_dry_run_counts_the_chunks_of_the_bases_it_would_evict() {
         use std::time::Duration;
-        let tmp = std::env::temp_dir().join(format!("vk-dry-chunks-{}", std::process::id()));
+        let tmp = crate::testtmp::root().join(format!("vk-dry-chunks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let root = tmp.join("registry");
         let base = |name: &str, chunks: &str| {
@@ -2574,7 +2574,7 @@ mod tests {
 
     #[test]
     fn sweep_chunks_drops_only_unreferenced_blobs() {
-        let root = std::env::temp_dir().join(format!("vk-sweep-{}", std::process::id()));
+        let root = crate::testtmp::root().join(format!("vk-sweep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // A cached bundle referencing chunk "aaa" (and nothing else).
         let bundle = root.join("img").join("deadbeef");
@@ -2647,7 +2647,7 @@ mod tests {
     #[test]
     fn sweep_chunks_covers_every_chunk_location() {
         use std::os::unix::fs::MetadataExt;
-        let root = std::env::temp_dir().join(format!("vk-sweep-dirs-{}", std::process::id()));
+        let root = crate::testtmp::root().join(format!("vk-sweep-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let bundle = root.join("img").join("deadbeef");
         std::fs::create_dir_all(&bundle).unwrap();
@@ -2715,7 +2715,7 @@ mod tests {
         // A pull stages a bundle in `<digest>.tmp/` and writes its `chunks.list` before
         // fetching any chunk, so a concurrent sweep must count that staging bundle as live
         // and not reclaim the chunks it is still reassembling.
-        let root = std::env::temp_dir().join(format!("vk-sweep-inflight-{}", std::process::id()));
+        let root = crate::testtmp::root().join(format!("vk-sweep-inflight-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let staging = root.join("img").join("deadbeef.tmp");
         std::fs::create_dir_all(&staging).unwrap();

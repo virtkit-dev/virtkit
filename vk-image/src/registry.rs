@@ -5070,7 +5070,7 @@ mod local {
         /// absent ones false — the mapping the resume probe relies on.
         #[test]
         fn exists_many_answers_each_tag_in_order() {
-            let dir = std::env::temp_dir().join(format!("vk-exists-many-{}", std::process::id()));
+            let dir = crate::testtmp::root().join(format!("vk-exists-many-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let root = dir.join("store");
@@ -5107,7 +5107,7 @@ mod local {
         /// Guards the whole chunker: a dropped, duplicated or misplaced chunk cannot survive
         /// a byte-for-byte comparison the way it survives a plausible-looking digest.
         fn roundtrip(len: usize, window: usize) {
-            let dir = std::env::temp_dir()
+            let dir = crate::testtmp::root()
                 .join(format!("vk-chunk-{}-{len}-{window}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -5162,7 +5162,7 @@ mod local {
             let mib = 1 << 20;
             // spans several windows, so carried trailing chunks are exercised too.
             let data = filler(40 * mib, 0xc75);
-            let dir = std::env::temp_dir().join(format!("vk-cuts-{}", std::process::id()));
+            let dir = crate::testtmp::root().join(format!("vk-cuts-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let store = Store::new(dir.join("store")).unwrap();
@@ -5202,7 +5202,8 @@ mod local {
         /// `local_blob_codec`) — decompresses back to the matching slice of the source data.
         #[test]
         fn lazy_manifest_describes_exactly_what_an_eager_pull_would_reassemble() {
-            let dir = std::env::temp_dir().join(format!("vk-lazy-manifest-{}", std::process::id()));
+            let dir =
+                crate::testtmp::root().join(format!("vk-lazy-manifest-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let root = dir.join("store");
@@ -5431,7 +5432,7 @@ mod tests {
     /// its expiry, an error rather than the node's token.
     #[test]
     fn a_request_takes_the_credential_its_purpose_allows() {
-        let dir = std::env::temp_dir().join(format!("vk-cred-node-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-cred-node-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let held = |token: &str, expires_at| {
@@ -5617,13 +5618,17 @@ mod tests {
         let _ = vk_tls::install_default();
     }
 
-    /// A request to a port nothing listens on: refused, so lost in transit. The port is the
-    /// local end of a live connection, which no listener can bind while it lasts.
-    async fn refused() -> reqwest::Error {
+    /// The returned pair keeps the connection's local address unavailable to listeners.
+    ///
+    /// Linux routes 127.0.0.0/8 to lo. Give each test a distinct address because the
+    /// process tracks down registries by authority. Reusing one could suppress retries
+    /// after the first failure. Clients dial from 127.0.0.1, so even a matching source
+    /// port cannot connect a client to itself.
+    async fn unlistened() -> (
+        std::net::SocketAddr,
+        (tokio::net::TcpStream, std::net::TcpListener),
+    ) {
         use std::sync::atomic::{AtomicU32, Ordering};
-        // Each held end uses its own address in 127.0.0.0/8 (Linux routes all of it to lo).
-        // The down state is process-wide and keyed by authority: reusing an ephemeral port
-        // another test marked down would stop retries at the first attempt.
         static NEXT: AtomicU32 = AtomicU32::new(0x1_0000);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let ip = std::net::Ipv4Addr::from(0x7f00_0000 | (n & 0x00ff_ffff));
@@ -5636,10 +5641,16 @@ mod tests {
             .unwrap();
         let addr = held.local_addr().unwrap();
         assert_eq!(addr.ip(), ip, "the held end has its own address");
+        (addr, (held, listener))
+    }
+
+    /// A request to a port nothing listens on: refused, so lost in transit.
+    async fn refused() -> reqwest::Error {
+        let (addr, held) = unlistened().await;
         let err = reqwest::get(format!("http://{addr}/v2/"))
             .await
             .unwrap_err();
-        drop((held, listener));
+        drop(held);
         err
     }
 
@@ -5836,9 +5847,9 @@ mod tests {
         budget: Duration::from_millis(500),
     };
 
-    /// [`TEST_BACKOFF`] for a case that runs out of budget and checks it retried meanwhile:
-    /// long enough that a loaded host makes more than one attempt, delays capped so it makes
-    /// dozens rather than hundreds.
+    /// Use a paused clock so only backoff delays spend the retry budget. The higher
+    /// cap keeps these tests to dozens of attempts even with [`TEST_BACKOFF`]'s
+    /// short initial delays.
     const SPENT_BACKOFF: Backoff = Backoff {
         transport_budget: Duration::from_secs(3),
         budget: Duration::from_secs(3),
@@ -5855,68 +5866,66 @@ mod tests {
     };
 
     /// Retry transport failures for their budget; registry errors are final.
-    #[test]
-    fn transfer_retry_repeats_transport_failures_only() {
+    #[tokio::test(start_paused = true)]
+    async fn transfer_retry_repeats_transport_failures_only() {
         use std::sync::atomic::{AtomicU32, Ordering};
         install_crypto();
         let lost = || async { OciDistributionError::RequestError(refused().await) };
-        block_on(async {
-            // Two transport failures, then the answer.
-            let calls = AtomicU32::new(0);
-            let got = retry_transfer("probe", &ROOMY_BACKOFF, || {
-                let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
-                async move {
-                    if n < 3 {
-                        return Err(lost().await);
-                    }
-                    Ok(n)
+        // Two transport failures, then the answer.
+        let calls = AtomicU32::new(0);
+        let got = retry_transfer("probe", &ROOMY_BACKOFF, || {
+            let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            async move {
+                if n < 3 {
+                    return Err(lost().await);
                 }
-            })
-            .await
-            .unwrap();
-            assert_eq!(got, 3);
+                Ok(n)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, 3);
 
-            // Return the last error once the budget is spent.
-            calls.store(0, Ordering::Relaxed);
-            let start = std::time::Instant::now();
-            let err = retry_transfer("probe", &SPENT_BACKOFF, || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                async { Err::<(), _>(lost().await) }
-            })
-            .await
-            .unwrap_err();
-            assert_eq!(err.retry(), Retry::Transport);
-            assert!(calls.load(Ordering::Relaxed) > 1);
-            assert!(
-                start.elapsed() > SPENT_BACKOFF.transport_budget - SPENT_BACKOFF.cap,
-                "{:?}",
-                start.elapsed()
-            );
+        // Return the last error once the budget is spent.
+        calls.store(0, Ordering::Relaxed);
+        let start = tokio::time::Instant::now();
+        let err = retry_transfer("probe", &SPENT_BACKOFF, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async { Err::<(), _>(lost().await) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.retry(), Retry::Transport);
+        assert!(calls.load(Ordering::Relaxed) > 1);
+        assert!(
+            start.elapsed() > SPENT_BACKOFF.transport_budget - SPENT_BACKOFF.cap,
+            "{:?}",
+            start.elapsed()
+        );
 
-            // A registry answer is final on the first attempt.
-            calls.store(0, Ordering::Relaxed);
-            let err = retry_transfer("probe", &TEST_BACKOFF, || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                async {
-                    Err::<(), _>(OciDistributionError::UnauthorizedError {
-                        url: "https://registry/v2/".into(),
-                    })
-                }
-            })
-            .await
-            .unwrap_err();
-            assert!(matches!(
-                err,
-                OciDistributionError::UnauthorizedError { .. }
-            ));
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
-        });
+        // A registry answer is final on the first attempt.
+        calls.store(0, Ordering::Relaxed);
+        let err = retry_transfer("probe", &TEST_BACKOFF, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async {
+                Err::<(), _>(OciDistributionError::UnauthorizedError {
+                    url: "https://registry/v2/".into(),
+                })
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            OciDistributionError::UnauthorizedError { .. }
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     /// Retry refusals until success or budget exhaustion, then return the last response
     /// unchanged rather than converting it to an error.
-    #[test]
-    fn a_request_turned_away_is_retried_then_returned_as_answered() {
+    #[tokio::test(start_paused = true)]
+    async fn a_request_turned_away_is_retried_then_returned_as_answered() {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicU32, Ordering};
         install_crypto();
@@ -5943,80 +5952,71 @@ mod tests {
             });
             (format!("http://{addr}/v2/"), served)
         };
-        block_on(async {
-            let client = reqwest::Client::new();
-            let (url, served) = serve(3);
-            let resp = request_retry("probe", &ROOMY_BACKOFF, || client.get(&url).send())
-                .await
-                .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
-            assert_eq!(served.load(Ordering::Relaxed), 3);
+        let client = reqwest::Client::new();
+        let (url, served) = serve(3);
+        let resp = request_retry("probe", &ROOMY_BACKOFF, || client.get(&url).send())
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(served.load(Ordering::Relaxed), 3);
 
-            let (url, served) = serve(u32::MAX);
-            let resp = request_retry("probe", &SPENT_BACKOFF, || client.get(&url).send())
-                .await
-                .unwrap();
-            assert_eq!(resp.status().as_u16(), 503);
-            assert_eq!(resp.text().await.unwrap(), "busy");
-            assert!(served.load(Ordering::Relaxed) > 1);
-        });
+        let (url, served) = serve(u32::MAX);
+        let resp = request_retry("probe", &SPENT_BACKOFF, || client.get(&url).send())
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 503);
+        assert_eq!(resp.text().await.unwrap(), "busy");
+        assert!(served.load(Ordering::Relaxed) > 1);
     }
 
     /// After a registry stays unreachable for a whole budget, further requests temporarily
     /// stop at their first failure. Requests to other registries still retry.
-    #[test]
-    fn a_registry_not_reached_is_not_waited_for_again() {
+    #[tokio::test(start_paused = true)]
+    async fn a_registry_not_reached_is_not_waited_for_again() {
         use std::sync::atomic::{AtomicU32, Ordering};
         install_crypto();
-        // A port held by a live connection, which no listener can bind while it lasts.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let held = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let url = format!("http://{}/v2/", held.local_addr().unwrap());
-        block_on(async {
-            let calls = AtomicU32::new(0);
-            let fail = || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                let url = &url;
-                async move { Err::<(), _>(reqwest::get(url).await.unwrap_err()) }
-            };
-            let err = retry_transfer("probe", &SPENT_BACKOFF, fail)
-                .await
-                .unwrap_err();
-            assert!(!err.connected(), "{err:#}");
-            assert!(calls.load(Ordering::Relaxed) > 1);
-            assert!(down_since(&err.authority().unwrap()).is_some(), "{err:#}");
-
-            calls.store(0, Ordering::Relaxed);
-            retry_transfer("probe", &TEST_BACKOFF, fail)
-                .await
-                .unwrap_err();
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
-
-            // Wrapped as the callers wrap it, it names the same registry.
-            let err = OciDistributionError::RequestError(reqwest::get(&url).await.unwrap_err());
-            assert_eq!(
-                err.authority(),
-                Some(format!("http://{}", held.local_addr().unwrap()))
-            );
-            let err = anyhow::Error::new(err).context("pulling");
-            assert!(err.authority().is_some_and(|a| down_since(&a).is_some()));
-
-            // Another registry is retried still.
-            calls.store(0, Ordering::Relaxed);
-            retry_transfer("probe", &SPENT_BACKOFF, || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                async { Err::<(), _>(refused().await) }
-            })
+        let (addr, held) = unlistened().await;
+        let url = format!("http://{addr}/v2/");
+        let calls = AtomicU32::new(0);
+        let fail = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let url = &url;
+            async move { Err::<(), _>(reqwest::get(url).await.unwrap_err()) }
+        };
+        let err = retry_transfer("probe", &SPENT_BACKOFF, fail)
             .await
             .unwrap_err();
-            assert!(calls.load(Ordering::Relaxed) > 1);
+        assert!(!err.connected(), "{err:#}");
+        assert!(calls.load(Ordering::Relaxed) > 1);
+        assert!(down_since(&err.authority().unwrap()).is_some(), "{err:#}");
 
-            // A connection made to it again forgets it was down.
-            let authority = err.authority().unwrap();
-            mark_up(&authority);
-            assert!(down_since(&authority).is_none());
-        });
-        drop((held, listener));
+        calls.store(0, Ordering::Relaxed);
+        retry_transfer("probe", &TEST_BACKOFF, fail)
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Wrapped as the callers wrap it, it names the same registry.
+        let err = OciDistributionError::RequestError(reqwest::get(&url).await.unwrap_err());
+        assert_eq!(err.authority(), Some(format!("http://{addr}")));
+        let err = anyhow::Error::new(err).context("pulling");
+        assert!(err.authority().is_some_and(|a| down_since(&a).is_some()));
+
+        // Another registry is retried still.
+        calls.store(0, Ordering::Relaxed);
+        retry_transfer("probe", &SPENT_BACKOFF, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async { Err::<(), _>(refused().await) }
+        })
+        .await
+        .unwrap_err();
+        assert!(calls.load(Ordering::Relaxed) > 1);
+
+        // A connection made to it again forgets it was down.
+        let authority = err.authority().unwrap();
+        mark_up(&authority);
+        assert!(down_since(&authority).is_none());
+        drop(held);
     }
 
     /// A registry lost to transport failures — restarting, refusing connections then cutting
@@ -6484,7 +6484,7 @@ mod tests {
         );
         assert_eq!(server.seen().len(), 1);
 
-        let dir = std::env::temp_dir().join(format!("vk-capped-pull-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-capped-pull-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (server, oci, image) = serve();
@@ -7169,7 +7169,7 @@ mod tests {
     }
 
     fn retry_tmpdir(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!(
+        let p = crate::testtmp::root().join(format!(
             "vk-push-{tag}-{}-{:?}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -7467,7 +7467,7 @@ mod tests {
 
     #[test]
     fn chunkmap_round_trip_and_sharding() {
-        let dir = std::env::temp_dir().join(format!("virtkit-chunkmap-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("virtkit-chunkmap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let hex = format!("ab{}", "c".repeat(62)); // 64 hex chars
         assert_eq!(chunkmap_get(&dir, &hex), None); // miss before any write
@@ -7525,7 +7525,7 @@ mod tests {
     /// Env/User.
     #[test]
     fn bundle_config_rejects_corrupt_sidecar() {
-        let dir = std::env::temp_dir().join(format!("vk-bundle-sidecar-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-bundle-sidecar-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("boot.kind"), "generic-disk").unwrap();
@@ -7605,7 +7605,7 @@ mod tests {
         // socket until it execs, and nothing unbinds a socket before then.
         const CHILD: &str = "VK_TEST_LOCAL_BUILD_LOCK";
         let Some(root) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
-            let root = std::env::temp_dir().join(format!(
+            let root = crate::testtmp::root().join(format!(
                 "virtkit-test-local-build-lock-{}",
                 std::process::id()
             ));
@@ -7619,7 +7619,7 @@ mod tests {
         let rg = local_registry(&root);
         let me = vk_host::jobid::job_identity();
         let poll = Duration::from_millis(10);
-        let soon = Duration::from_secs(10);
+        let soon = Duration::from_secs(60);
         let mut waits: Vec<String> = Vec::new();
 
         let held = build_lock(&rg, "cache:k", &mut |h| waits.push(h.into())).expect("a free key");
@@ -7629,32 +7629,32 @@ mod tests {
         let brief = Duration::from_millis(100);
         assert!(build_lock_waiting(&rg, "cache:k", brief, &mut |h| waits.push(h.into())).is_none());
         assert_eq!(waits, [me.as_str()]);
-        // It takes the lock once the first is done.
+        // Keep the first lock until the second build reports contention.
+        let (waiting, waited) = std::sync::mpsc::channel();
         let waiter = {
             let root = root.clone();
             std::thread::spawn(move || {
-                local_build_lock(&root, "cache:k", soon, poll, &mut |_| {}).is_some()
+                local_build_lock(&root, "cache:k", soon, poll, &mut |_| {
+                    let _ = waiting.send(());
+                })
+                .is_some()
             })
         };
-        std::thread::sleep(Duration::from_millis(50));
+        waited
+            .recv_timeout(soon)
+            .expect("the second build never said it waits");
         drop(held);
         assert!(waiter.join().unwrap());
 
-        // A holder that says nothing is waited for, its time to answer cut at the wait's
-        // end rather than a second past it.
+        // A silent holder still blocks the waiter and appears as “another process”.
+        // vk-registry tests the answer deadline, including `hostlock::answer_by`'s grace period.
         let mute = vk_registry::lock::HostLocks::new(&root)
             .and_then(|locks| locks.addr("cache:mute"))
             .unwrap();
         let _mute = std::os::unix::net::UnixListener::bind_addr(&mute).unwrap();
         waits.clear();
-        let started = std::time::Instant::now();
         assert!(
             build_lock_waiting(&rg, "cache:mute", brief, &mut |h| waits.push(h.into())).is_none()
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(900),
-            "{:?}",
-            started.elapsed()
         );
         assert_eq!(waits, ["another process"]);
 
@@ -8745,7 +8745,7 @@ mod tests {
 
     #[test]
     fn cred_resolves_precedence_and_reads_files() {
-        let dir = std::env::temp_dir().join(format!("vk-cred-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-cred-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // trailing newline/whitespace is trimmed from both files.
@@ -8817,7 +8817,7 @@ mod tests {
 
     #[test]
     fn cred_errors_on_missing_and_empty_token_file() {
-        let dir = std::env::temp_dir().join(format!("vk-cred-err-{}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("vk-cred-err-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -9854,7 +9854,7 @@ mod tests {
         data.extend(pseudo_random(16 << 20, 0xbeef));
         let total = data.len() as u64;
 
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::testtmp::root().join(format!(
             "virtkit-registry-roundtrip-{}.ext4",
             std::process::id()
         ));
@@ -9945,7 +9945,7 @@ mod tests {
             "need several chunks to exercise the workers"
         );
 
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::testtmp::root().join(format!(
             "virtkit-reassemble-parallel-{}.ext4",
             std::process::id()
         ));
