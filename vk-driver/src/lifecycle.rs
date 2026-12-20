@@ -43,12 +43,18 @@ pub enum Regen {
     /// the `vk clean` table removes direct children of the run base as usual. Other run
     /// dirs must be regenerable, and deletion includes any UEFI bundle machine.
     Foreign,
+    /// `vk clean --regenerable` checks every run's state dir, including those vk
+    /// created, and keeps any that hold a bundle's machine
+    All,
 }
 
 impl Regen {
     /// Whether classification allows deletion of a UEFI bundle's machine.
     fn machine(self) -> crate::regen::Machine {
-        crate::regen::Machine::Discard
+        match self {
+            Regen::All => crate::regen::Machine::Keep,
+            Regen::No | Regen::Foreign => crate::regen::Machine::Discard,
+        }
     }
 }
 
@@ -1184,6 +1190,7 @@ fn plan_one(r: &OsStr, force: bool, regen: Regen) -> Result<Planned> {
     let checked = match regen {
         Regen::No => false,
         Regen::Foreign => removal == Removal::Forget,
+        Regen::All => matches!(removal, Removal::Forget | Removal::RunDir | Removal::DevDir),
     };
     if checked {
         if t.kind != Kind::Run {
@@ -2635,6 +2642,36 @@ mod tests {
         assert!(dir.join("root.qcow2").exists());
         let idx = crate::names::Index::open().unwrap();
         assert_eq!(idx.name_of(&dir).as_deref(), Some("raced"));
+    }
+
+    /// An extra file in a directory vk created blocks `vk clean --regenerable`.
+    /// The table and `vk delete` remove the whole directory.
+    #[test]
+    fn regenerable_mode_checks_dirs_vk_made_too() {
+        let homes = crate::testutil::Homes::new("rm-regen-all");
+        let made = stopped_run(&homes, "made", &[]);
+        crate::names::Recipe {
+            args: vec!["run".into()],
+            cwd: homes.dir().to_path_buf(),
+            project_dir: homes.dir().to_path_buf(),
+        }
+        .write(&made)
+        .unwrap();
+        std::fs::write(made.join("notes.txt"), b"keep").unwrap();
+        let err = format!(
+            "{:#}",
+            plan_one(&os("made"), false, Regen::All).err().unwrap()
+        );
+        assert!(err.contains("notes.txt"), "{err}");
+        let all = Opts {
+            regenerable: Regen::All,
+            ..O
+        };
+        assert!(!delete_each(&[os("made")], &by_path(&[&made]), all));
+        assert!(made.join("notes.txt").exists());
+        std::fs::remove_file(made.join("notes.txt")).unwrap();
+        assert!(delete_each(&[os("made")], &by_path(&[&made]), all));
+        assert!(!made.exists());
     }
 
     /// A state dir in vk's run base goes whole, marked as made by vk or not; any other only

@@ -12,6 +12,9 @@ All notable changes to virtkit will be documented in this file.
   Running the original command or script creates the VM
   afresh. A directory holding anything else is listed as `kept:` with the file that keeps
   it. `vk delete` still only forgets these runs.
+- **`vk clean --regenerable [--older-than 7d] [--yes]`** skips the table and removes
+  runs at rest that the original command can recreate. It keeps UEFI bundles' machines.
+  Use `--yes` to run it unattended from a timer.
 
 ## [0.139.0] - 2026-12-18
 

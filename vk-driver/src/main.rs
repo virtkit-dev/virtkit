@@ -929,13 +929,25 @@ enum Cmd {
     /// and the dir; the command that started it makes it afresh. A UEFI bundle's run keeps its
     /// machine there, its disks and identity, which go too. One that holds anything else reads
     /// `kept:` with the first such entry, and stays.
+    ///
+    /// `--regenerable` skips the table: it selects every run at rest that the command that
+    /// started it makes afresh, in a state dir vk made or one as above, but never a dev
+    /// environment or a bundle's machine. With `--older-than`, only those idle that long, so
+    /// never a run that never booted. It previews and asks as `--stale` does; a timer runs
+    /// `vk clean --regenerable --older-than 7d --yes`.
     #[command(display_order = 4)]
     Clean {
         /// Remove the stale dev environments: workspace gone, or no environment boot recorded
-        #[arg(long)]
+        #[arg(long, group = "unattended")]
         stale: bool,
-        /// With --stale, remove without asking
-        #[arg(short = 'y', long, requires = "stale")]
+        /// Remove the runs at rest vk can make again, without the table
+        #[arg(long, group = "unattended")]
+        regenerable: bool,
+        /// With --regenerable, only the runs idle at least this long: 90s, 10m, 12h or 7d
+        #[arg(long, requires = "regenerable", value_parser = cleancli::parse_age)]
+        older_than: Option<u64>,
+        /// With --stale or --regenerable, remove without asking
+        #[arg(short = 'y', long, requires = "unattended")]
         yes: bool,
         /// Review the selection without removing anything
         #[arg(short = 'n', long)]
@@ -4643,12 +4655,17 @@ async fn cli_main(cli: Cli) -> ExitCode {
     }
     if let Cmd::Clean {
         stale,
+        regenerable,
+        older_than,
         yes,
         dry_run,
     } = &cli.cmd
     {
         if *stale {
             return devcli::dev_gc(*yes, *dry_run, devcli::Gc::AllStale);
+        }
+        if *regenerable {
+            return cleancli::regenerable(*older_than, *yes, *dry_run, opts(210));
         }
         return cleancli::clean(&cfg, *dry_run, opts(210));
     }
@@ -9596,25 +9613,40 @@ mod tests {
         );
     }
 
-    /// `--yes` answers only the `--stale` preview: the table always asks.
+    /// Only `--stale` and `--regenerable` accept `--yes`. The table requires confirmation.
     #[test]
-    fn clean_takes_yes_only_with_stale() {
+    fn clean_takes_yes_only_with_stale_or_regenerable() {
         let clean = |args: &[&str]| {
             Cli::try_parse_from([&["vk", "clean"], args].concat()).map(|cli| match cli.cmd {
                 Cmd::Clean {
                     stale,
+                    regenerable,
+                    older_than,
                     yes,
                     dry_run,
-                } => (stale, yes, dry_run),
+                } => (stale, regenerable, older_than, yes, dry_run),
                 _ => panic!("not clean"),
             })
         };
-        assert_eq!(clean(&[]).unwrap(), (false, false, false));
-        assert_eq!(clean(&["-n"]).unwrap(), (false, false, true));
-        assert_eq!(clean(&["--stale"]).unwrap(), (true, false, false));
-        assert_eq!(clean(&["--stale", "-y", "-n"]).unwrap(), (true, true, true));
+        assert_eq!(clean(&[]).unwrap(), (false, false, None, false, false));
+        assert_eq!(clean(&["-n"]).unwrap(), (false, false, None, false, true));
+        assert_eq!(
+            clean(&["--stale"]).unwrap(),
+            (true, false, None, false, false)
+        );
+        assert_eq!(
+            clean(&["--stale", "-y", "-n"]).unwrap(),
+            (true, false, None, true, true)
+        );
+        assert_eq!(
+            clean(&["--regenerable", "--older-than", "7d", "-y"]).unwrap(),
+            (false, true, Some(7 * 86_400), true, false)
+        );
         assert!(clean(&["--yes"]).is_err());
         assert!(clean(&["-y", "-n"]).is_err());
+        assert!(clean(&["--stale", "--regenerable"]).is_err());
+        assert!(clean(&["--older-than", "1h"]).is_err());
+        assert!(clean(&["--regenerable", "--older-than", "1w"]).is_err());
     }
 
     #[test]

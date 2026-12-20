@@ -93,6 +93,125 @@ pub fn clean(cfg: &Config, dry_run: bool, o: lifecycle::Opts) -> ExitCode {
     }
 }
 
+/// Parse `--older-than` in seconds. Accept days (`7d`) and the units supported by
+/// [`crate::config::parse_duration`] (`90s`, `10m`, `12h`).
+pub fn parse_age(text: &str) -> std::result::Result<u64, String> {
+    let bad = || "expected a duration such as 90s, 10m, 12h or 7d".to_string();
+    match text.strip_suffix('d') {
+        Some(days) => (days.parse::<u64>().map_err(|_| bad())).map(|d| d.saturating_mul(86_400)),
+        None => (crate::config::parse_duration(text).map_err(|_| bad())).map(|d| d.as_secs()),
+    }
+}
+
+/// Preview the runs from [`select_regenerable`]. Removal requires `--yes` or
+/// confirmation at a terminal.
+pub fn regenerable(
+    older_than: Option<u64>,
+    yes: bool,
+    dry_run: bool,
+    o: lifecycle::Opts,
+) -> ExitCode {
+    let items = match items() {
+        Ok(items) => items,
+        Err(e) => return crate::fail(&e, 2),
+    };
+    // Even a directory vk created can hold compose `persist` data.
+    // Only the interactive table may discard a bundle's machine.
+    let picked = select_regenerable(&items, older_than, |i| {
+        crate::regen::classify(&i.dir, crate::regen::Machine::Keep).is_ok()
+    });
+    if picked.is_empty() {
+        println!("nothing to clean");
+        return ExitCode::SUCCESS;
+    }
+    let width = picked
+        .iter()
+        .map(|i| i.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let total = (picked.iter()).fold(0u64, |t, i| t.saturating_add(i.disk_bytes.unwrap_or(0)));
+    let total = vk_accounting::usage::fmt_compact(total);
+    let mut preview = match picked.len() {
+        1 => format!("delete 1 run that its command makes afresh ({total}):\n"),
+        n => format!("delete {n} runs that their commands make afresh ({total}):\n"),
+    };
+    for i in &picked {
+        preview.push_str(&format!(
+            "  {:<width$}  {:>6}  {}\n",
+            i.name,
+            vk_run::devlist::fmt_size(i.disk_bytes),
+            i.dir.display()
+        ));
+    }
+    eprint!("{preview}");
+    if dry_run {
+        eprintln!("vk: dry run: nothing was removed");
+        return ExitCode::SUCCESS;
+    }
+    if !yes {
+        if !crate::dev::on_terminal() {
+            eprintln!("vk: use --yes to remove them without asking. Nothing was removed.");
+            return crate::exit_code(1);
+        }
+        match crate::dev::ask_on_terminal("go ahead?") {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("vk: nothing was removed");
+                return crate::exit_code(1);
+            }
+            Err(e) => return crate::fail(&e, 1),
+        }
+    }
+    // Activity during the prompt can put a run below the idle threshold.
+    let now = std::time::SystemTime::now();
+    let (picked, used): (Vec<&Item>, Vec<&Item>) = (picked.into_iter())
+        .partition(|i| older_than.is_none_or(|age| idle_at_least(&i.dir, age, now, i.idle_secs)));
+    for i in &used {
+        eprintln!("vk: {} was used meanwhile: kept", i.name);
+    }
+    let refs: Vec<OsString> = picked.iter().map(|i| OsString::from(&i.name)).collect();
+    let dirs: Vec<lifecycle::Picked> = (picked.iter())
+        .map(|i| lifecycle::Picked {
+            dir: i.dir.clone(),
+            id: Some(i.id),
+        })
+        .collect();
+    let o = lifecycle::Opts {
+        regenerable: lifecycle::Regen::All,
+        ..o
+    };
+    match lifecycle::delete_each(&refs, &dirs, o) {
+        true => ExitCode::SUCCESS,
+        false => crate::exit_code(1),
+    }
+}
+
+/// Select regenerable runs at rest. With `older_than`, require at least that many
+/// seconds of recorded idle time.
+fn select_regenerable(
+    items: &[Item],
+    older_than: Option<u64>,
+    regenerable: impl Fn(&Item) -> bool,
+) -> Vec<&Item> {
+    (items.iter())
+        .filter(|i| i.run && i.at_rest)
+        .filter(|i| older_than.is_none_or(|age| i.idle_secs.is_some_and(|idle| idle >= age)))
+        .filter(|i| regenerable(i))
+        .collect()
+}
+
+/// Recheck the `age` threshold in seconds against the latest activity stamp.
+/// Stamp updates are best-effort. Without a readable stamp, use the listed idle
+/// time, which can come from the last boot on older versions of vk.
+fn idle_at_least(dir: &Path, age: u64, now: std::time::SystemTime, listed: Option<u64>) -> bool {
+    match crate::run::last_active(dir) {
+        Some(t) => now
+            .duration_since(t)
+            .is_ok_and(|idle| idle.as_secs() >= age),
+        None => listed.is_some_and(|idle| idle >= age),
+    }
+}
+
 /// The table's status of a run whose state dir `kept` keeps: the entry is enough.
 fn kept_status(kept: &crate::regen::Kept) -> String {
     match &kept.entry {
@@ -164,6 +283,7 @@ fn items() -> Result<Vec<Item>> {
                     idle_secs,
                     workspace: r.project,
                     workspace_gone,
+                    run: r.kind == Kind::Run,
                     regenerable,
                     machine,
                 })
@@ -486,6 +606,81 @@ fn free_space(dirs: &[PathBuf]) -> Vec<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ages_take_days_and_shorter_units() {
+        assert_eq!(parse_age("7d"), Ok(7 * 86_400));
+        assert_eq!(parse_age("0d"), Ok(0));
+        assert_eq!(parse_age("12h"), Ok(12 * 3_600));
+        assert_eq!(parse_age("90s"), Ok(90));
+        assert_eq!(parse_age(&format!("{}d", u64::MAX)), Ok(u64::MAX));
+        for bad in ["d", "7days", "-1d", "", "1.5d"] {
+            assert!(parse_age(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn run(name: &str, status: &str, idle: Option<u64>) -> Item {
+        Item {
+            name: name.into(),
+            dir: PathBuf::from("/state").join(name),
+            id: (0, 0),
+            status: status.into(),
+            at_rest: status != "running",
+            disk_bytes: Some(1),
+            images: None,
+            idle_secs: idle,
+            workspace: None,
+            workspace_gone: false,
+            run: true,
+            regenerable: false,
+            machine: false,
+        }
+    }
+
+    /// A never-booted run with no idle time qualifies only without `--older-than`.
+    #[test]
+    fn regenerable_selects_idle_runs_at_rest() {
+        let dev = Item {
+            run: false,
+            ..run("dev", "stopped", Some(9 * 86_400))
+        };
+        let items = vec![
+            run("old", "stopped", Some(9 * 86_400)),
+            run("recent", "stopped", Some(3_600)),
+            run("never", "never booted", None),
+            run("up", "running", Some(9 * 86_400)),
+            run("mixed", "stopped", Some(9 * 86_400)),
+            dev,
+        ];
+        let names = |older: Option<u64>| -> Vec<String> {
+            select_regenerable(&items, older, |i| i.name != "mixed")
+                .into_iter()
+                .map(|i| i.name.clone())
+                .collect()
+        };
+        assert_eq!(names(None), ["old", "recent", "never"]);
+        assert_eq!(names(Some(7 * 86_400)), ["old"]);
+    }
+
+    /// A recent activity stamp overrides the idle time shown in the listing.
+    #[test]
+    fn idleness_reads_the_activity_stamp_again() {
+        let tmp = crate::testutil::scratch("idle");
+        let dir = &tmp.0;
+        let stamp = dir.join(crate::run::ACTIVE_STAMP);
+        let now = std::time::SystemTime::now();
+        let (week, ten_days) = (7 * 86_400, 10 * 86_400);
+        let f = std::fs::File::create(&stamp).unwrap();
+        f.set_modified(now - std::time::Duration::from_secs(ten_days))
+            .unwrap();
+        assert!(idle_at_least(dir, week, now, Some(ten_days)));
+        f.set_modified(now).unwrap();
+        assert!(!idle_at_least(dir, week, now, Some(ten_days)));
+        std::fs::remove_file(&stamp).unwrap();
+        // Older versions of vk recorded only the last boot.
+        assert!(idle_at_least(dir, week, now, Some(ten_days)));
+        assert!(!idle_at_least(dir, week, now, None), "never booted");
+    }
 
     #[test]
     fn a_kept_dir_shows_the_entry_that_keeps_it() {

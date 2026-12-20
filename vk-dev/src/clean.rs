@@ -35,6 +35,8 @@ pub struct Item {
     pub workspace: Option<PathBuf>,
     /// the workspace is gone, and the directory that held it is still there
     pub workspace_gone: bool,
+    /// only runs qualify for `vk clean --regenerable`
+    pub run: bool,
     /// in a state dir its caller chose that holds only what vk wrote there: deleting it
     /// discards its disks' changes, and the command that started it makes it afresh
     pub regenerable: bool,
@@ -338,6 +340,7 @@ mod tests {
             idle_secs: Some(11 * 86_400),
             workspace: Some(PathBuf::from("/home/me/src").join(name)),
             workspace_gone: false,
+            run: false,
             regenerable: false,
             machine: false,
         }
