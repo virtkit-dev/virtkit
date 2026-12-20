@@ -2,13 +2,13 @@
 // loader and the boot code of NT 6 (bootmgr, winload) call through software interrupts, served
 // by the VMM.
 //
-// The guest side is a few hundred bytes of real-mode code below the EBDA: every serviced vector
+// The stub is a few hundred bytes of real-mode code at C0000h. Each vector the VMM serves
 // pushes its number and saves the registers on the caller's stack, then writes that frame's
 // linear address to `PVBIOS_PORT`; the VMM reads the frame, does the service (disk reads and
 // writes through the virtio-blk disks' own images, the e820 map, the time) and writes the
-// registers and flags back before the stub returns with `iret`. There is no POST and no option
-// ROM: the VMM sets the IVT, the BDA and the boot code up before the first vCPU runs, and the
-// reset vector jumps straight to the boot sector or CD boot image it loaded.
+// registers and flags back before the stub returns with `iret`. There is no POST. Before the
+// first vCPU runs, the VMM installs the IVT, BDA and option ROM and loads the boot sector or
+// CD boot image. The reset vector jumps to the stub, which starts the loaded code.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,21 +24,30 @@ use crate::bus::BusDevice;
 pub const PVBIOS_PORT: u64 = 0x0b00;
 pub const PVBIOS_PORT_LEN: u64 = 4;
 
-/// The stub's segment: 0x9f000, the start of the window below 1 MiB that the e820 map reserves.
-const ROM_SEG: u16 = 0x9f00;
+/// Segment C000h places the stub at C0000h, the PC video BIOS address. NT 5's
+/// `Ke386CallBios` runs int 10h in virtual-8086 mode with the IVT, BDA, system BIOS and
+/// detected option ROMs mapped. A stub in conventional memory would be unreachable.
+const ROM_SEG: u16 = 0xc000;
+/// Option ROM size in 512-byte blocks. The last byte makes the 8-bit checksum zero.
+const ROM_BLOCKS: u8 = 2;
+/// Entry offset past the option ROM header (55h AAh and the size byte).
+const START_OFF: u16 = 3;
 const ROM_BASE: u64 = (ROM_SEG as u64) << 4;
+/// The e820 map reserves memory from here to 1 MiB. The BIOS tables and EBDA share
+/// the first page.
+const RESERVED_START: u64 = 0x9_f000;
 /// The extended BIOS data area: the last KiB below 640 KiB.
 const EBDA_SEG: u16 = 0x9fc0;
-/// Conventional memory the guest may use: up to the stub.
-const BASE_MEM_KB: u16 = (ROM_BASE / 1024) as u16;
+/// Conventional memory the guest may use: up to the reserved window.
+const BASE_MEM_KB: u16 = (RESERVED_START / 1024) as u16;
 const RESERVED_END: u64 = 0x10_0000;
 /// Where the generated ACPI tables start: the RSDP, in the window a BIOS scans for it.
 const RSDP_ADDR: u64 = 0xe_0000;
-/// The RSDT the BIOS adds (see [`bios_acpi_tables`]), in the stub's page past the code.
-const RSDT_ADDR: u64 = ROM_BASE + 0x800;
+/// The RSDT added by [`bios_acpi_tables`] sits below the EBDA in the same page.
+const RSDT_ADDR: u64 = RESERVED_START + 0x800;
 /// Where the BIOS rewrites the MADT, grown by its source overrides (see [`madt_pc_compat`]),
 /// up to the EBDA.
-const MADT_ADDR: u64 = ROM_BASE + 0x900;
+const MADT_ADDR: u64 = RESERVED_START + 0x900;
 const MADT_MAX: usize = ((EBDA_SEG as u64) << 4) as usize - MADT_ADDR as usize;
 
 const IRET_OFF: u16 = 0x80;
@@ -50,6 +59,9 @@ const TAG: u32 = 0x424b_5600;
 const COMMON_OFF: u16 = 0x180;
 /// A `cli; hlt` loop: where int 18h and 19h return to, as a BIOS with nothing to boot stops.
 const HALT_OFF: u16 = 0x1c0;
+/// Int 08h (IRQ 0 at 18.2 Hz) increments the BDA tick count, then calls int 1Ch.
+/// NT 5's loader waits for these ticks with interrupts enabled to calibrate its delays.
+const TIMER_OFF: u16 = 0x1d0;
 
 /// Where a boot sector is loaded and run.
 const BOOT_SECTOR: u64 = 0x7c00;
@@ -316,8 +328,8 @@ impl PvBios {
             .filter(|&n| n <= 0x7f)
             .ok_or_else(|| io::Error::other("the BIOS serves at most 127 disks"))?;
         let mut e820 = vec![
-            (0, ROM_BASE, E820_RAM),
-            (ROM_BASE, RESERVED_END - ROM_BASE, E820_RESERVED),
+            (0, RESERVED_START, E820_RAM),
+            (RESERVED_START, RESERVED_END - RESERVED_START, E820_RESERVED),
             (RESERVED_END, above_1m, E820_RAM),
         ];
         const FOUR_GIB: u64 = 1 << 32;
@@ -799,6 +811,18 @@ fn civil(days: i64) -> (i64, u64, u64) {
     (year, month, day)
 }
 
+/// The timer's ticks in a day, where the BDA's count wraps.
+const TICKS_PER_DAY: u32 = 0x18_00b0;
+
+/// The timer's ticks since midnight (UTC): 1193182 / 65536 a second.
+fn ticks_of_day() -> u32 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let ms = (now.as_secs() % 86_400) * 1000 + u64::from(now.subsec_millis());
+    (ms * 1_193_182 / 65_536 / 1000) as u32
+}
+
 /// int 1Ah: the time of day (in UTC, as the CMOS clock keeps it) and the date.
 fn clock(f: &mut Frame) {
     let now = SystemTime::now()
@@ -808,9 +832,7 @@ fn clock(f: &mut Frame) {
     let of_day = secs % 86_400;
     match f.ah() {
         0x00 => {
-            // 1193182 / 65536 ticks a second.
-            let ms = (of_day * 1000) + u64::from(now.subsec_millis());
-            let ticks = (ms * 1_193_182 / 65_536 / 1000) as u32;
+            let ticks = ticks_of_day();
             f.set_cx((ticks >> 16) as u16);
             f.set_dx(ticks as u16);
             f.set_al(0);
@@ -938,7 +960,7 @@ fn el_torito(mem: &GuestMemoryMmap, cd: &dyn BiosDisk) -> io::Result<ElTorito> {
     let rba = u32::from_le_bytes(initial[8..12].try_into().unwrap());
     let len = u64::from(count) * SECTOR;
     let load = u64::from(load_seg) << 4;
-    if count == 0 || load < 0x500 || load + len > ROM_BASE {
+    if count == 0 || load < 0x500 || load + len > RESERVED_START {
         return Err(not("its boot image does not fit in base memory"));
     }
     let mut image = vec![0u8; len as usize];
@@ -1243,9 +1265,10 @@ fn checksum(bytes: &[u8]) -> u8 {
 /// The real-mode stub: the code the reset vector jumps to, the bare `iret`, the entries of the
 /// serviced vectors and the handler they share (see the module comment).
 fn rom(target: BootTarget) -> Vec<u8> {
-    let mut rom = Vec::new();
+    let mut rom = vec![0x55, 0xaa, ROM_BLOCKS];
     // Start: interrupts off, a stack below the boot sector, the 8259s at vectors 08h and 70h
-    // with every line masked (the OS takes over interrupts), then the boot code with its drive.
+    // with only IRQ 0 unmasked until the OS takes over. Start the PIT at 18.2 Hz and enter
+    // the boot code with interrupts enabled and the drive in DL, as on a PC BIOS.
     rom.extend_from_slice(&[
         0xfa, // cli
         0xfc, // cld
@@ -1260,7 +1283,11 @@ fn rom(target: BootTarget) -> Vec<u8> {
         0xb0, 0x04, 0xe6, 0x21, // ICW3 master
         0xb0, 0x02, 0xe6, 0xa1, // ICW3 slave
         0xb0, 0x01, 0xe6, 0x21, 0xe6, 0xa1, // ICW4
-        0xb0, 0xff, 0xe6, 0x21, 0xe6, 0xa1, // mask all
+        0xb0, 0xfe, 0xe6, 0x21, // mask all but IRQ 0
+        0xb0, 0xff, 0xe6, 0xa1, // mask the slave
+        0xb0, 0x36, 0xe6, 0x43, // PIT channel 0: mode 3, binary, low then high byte
+        0x30, 0xc0, 0xe6, 0x40, 0xe6, 0x40, // divisor 65536: 18.2 Hz
+        0xfb, // sti
         0x66, 0xba, // mov edx, imm32
     ]);
     rom.extend_from_slice(&u32::from(target.drive).to_le_bytes());
@@ -1308,6 +1335,38 @@ fn rom(target: BootTarget) -> Vec<u8> {
         0xf4, // hlt
         0xeb, 0xfd, // jmp short to the hlt
     ]);
+    assert!(rom.len() <= usize::from(TIMER_OFF));
+    rom.resize(usize::from(TIMER_OFF), 0xcc);
+    let [day_lo, day_lo_hi, day_hi, _] = TICKS_PER_DAY.to_le_bytes();
+    rom.extend_from_slice(&[
+        0x50, // push ax
+        0x1e, // push ds
+        0x31, 0xc0, // xor ax,ax
+        0x8e, 0xd8, // mov ds,ax
+        0x83, 0x06, 0x6c, 0x04, 0x01, // add word [46ch],1
+        0x83, 0x16, 0x6e, 0x04, 0x00, // adc word [46eh],0
+        0x83, 0x3e, 0x6e, 0x04, day_hi, // cmp word [46eh],18h
+        0x72, 0x14, // jb .tick
+        // imm16: an imm8 would be sign-extended to FFB0h.
+        0x81, 0x3e, 0x6c, 0x04, day_lo, day_lo_hi, // cmp word [46ch],00b0h
+        0x72, 0x0c, // jb .tick
+        // Midnight: TICKS_PER_DAY.
+        0x31, 0xc0, // xor ax,ax
+        0xa3, 0x6c, 0x04, // mov [46ch],ax
+        0xa3, 0x6e, 0x04, // mov [46eh],ax
+        0xfe, 0x06, 0x70, 0x04, // inc byte [470h]
+        // .tick:
+        0xcd, 0x1c, // int 1ch
+        0xb0, 0x20, 0xe6, 0x20, // EOI
+        0x1f, // pop ds
+        0x58, // pop ax
+        0xcf, // iret
+    ]);
+    let size = usize::from(ROM_BLOCKS) * 512;
+    assert!(rom.len() < size);
+    rom.resize(size - 1, 0xcc);
+    let sum = rom.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    rom.push(sum.wrapping_neg());
     rom
 }
 
@@ -1318,8 +1377,9 @@ fn write_low_memory(
 ) -> Result<(), vm_memory::GuestMemoryError> {
     let code = rom(target);
     mem.write_slice(&code, GuestAddress(ROM_BASE))?;
-    // The reset vector (F000:FFF0 reads 0xfffffff0): jmp far 9F00:0000.
-    let mut reset = vec![0xea, 0x00, 0x00];
+    // The reset vector (F000:FFF0 reads 0xfffffff0): jmp far C000:0003.
+    let mut reset = vec![0xea];
+    reset.extend_from_slice(&START_OFF.to_le_bytes());
     reset.extend_from_slice(&ROM_SEG.to_le_bytes());
     mem.write_slice(&reset, GuestAddress(0xffff_fff0))?;
 
@@ -1327,6 +1387,7 @@ fn write_low_memory(
     for v in 0..=255u8 {
         let off = match SERVICED.iter().position(|&s| s == v) {
             Some(i) => ENTRY_OFF + i as u16 * ENTRY_LEN,
+            None if v == 0x08 => TIMER_OFF,
             None => IRET_OFF,
         };
         ivt.extend_from_slice(&off.to_le_bytes());
@@ -1345,6 +1406,8 @@ fn write_low_memory(
     w(0x4c, 4096); // page size
     w(0x60, 0x0607); // cursor shape
     w(0x63, 0x3d4); // CRTC
+    // Int 08h increments this count from the ticks since midnight UTC.
+    bda[0x6c..0x70].copy_from_slice(&ticks_of_day().to_le_bytes());
     bda[0x49] = 3; // video mode
     bda[0x75] = disks;
     bda[0x84] = 24; // rows - 1
@@ -1826,6 +1889,103 @@ mod tests {
         });
         let halt = usize::from(HALT_OFF);
         assert_eq!(rom[halt..halt + 4], [0xfa, 0xf4, 0xeb, 0xfd]);
+    }
+
+    /// NT 5's loader waits for the BDA tick count to advance with interrupts enabled.
+    #[test]
+    fn the_timer_ticks_through_the_bda() {
+        let (bios, target) = bios(vec![disk_with_code(4)]);
+        let mem = bios.mem.unwrap();
+        let vector: u32 = mem.read_obj(GuestAddress(4 * 0x08)).unwrap();
+        assert_eq!(vector, u32::from(ROM_SEG) << 16 | u32::from(TIMER_OFF));
+        let ticks: u32 = mem.read_obj(GuestAddress(0x46c)).unwrap();
+        // Midnight may have passed since the VMM initialized the count.
+        let since = (ticks_of_day() + TICKS_PER_DAY - ticks) % TICKS_PER_DAY;
+        assert!(since < 100, "{ticks}");
+        let rom = rom(target);
+        let has = |code: &[u8]| rom.windows(code.len()).any(|w| w == code);
+        assert!(has(&[0xb0, 0xfe, 0xe6, 0x21]), "IRQ 0 unmasked");
+        assert!(has(&[0xb0, 0x36, 0xe6, 0x43]), "PIT channel 0 programmed");
+        let timer = &rom[usize::from(TIMER_OFF)..];
+        assert_eq!(tick(timer, 5, 0), (6, 0, true));
+        assert_eq!(tick(timer, 0xffff, 0), (0x1_0000, 0, true));
+        assert_eq!(tick(timer, 0x18_0000, 0), (0x18_0001, 0, true));
+        assert_eq!(
+            tick(timer, TICKS_PER_DAY - 2, 0),
+            (TICKS_PER_DAY - 1, 0, true)
+        );
+        assert_eq!(tick(timer, TICKS_PER_DAY - 1, 0), (0, 1, true));
+        // The loader identifies option ROMs by signature, size and checksum.
+        assert_eq!(rom[..3], [0x55, 0xaa, ROM_BLOCKS]);
+        assert_eq!(rom.len(), usize::from(ROM_BLOCKS) * 512);
+        assert_eq!(rom.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+    }
+
+    /// Emulate only the instructions int 08h uses. Return the updated BDA tick count,
+    /// midnight flag and whether the handler sent an EOI to the PIC.
+    fn tick(code: &[u8], ticks: u32, midnight: u8) -> (u32, u8, bool) {
+        let mut mem = [0u8; 0x480];
+        mem[0x46c..0x470].copy_from_slice(&ticks.to_le_bytes());
+        mem[0x470] = midnight;
+        let word = |mem: &[u8], at: usize| u16::from_le_bytes([mem[at], mem[at + 1]]);
+        let (mut ip, mut ax, mut carry, mut eoi) = (0usize, 0u16, false, false);
+        loop {
+            let at = |ip: usize| usize::from(word(code, ip + 2));
+            match code[ip] {
+                0x50 | 0x1e | 0x1f | 0x58 => ip += 1,
+                0x31 => (ax, ip) = (0, ip + 2),
+                0x8e => ip += 2,
+                op @ (0x81 | 0x83) => {
+                    let (imm, len) = match op {
+                        0x81 => (word(code, ip + 4), 6),
+                        // Sign-extended, as the CPU does.
+                        _ => (code[ip + 4] as i8 as u16, 5),
+                    };
+                    let m = at(ip);
+                    let old = word(&mem, m);
+                    match code[ip + 1] {
+                        0x06 => {
+                            let (v, c) = old.overflowing_add(imm);
+                            mem[m..m + 2].copy_from_slice(&v.to_le_bytes());
+                            carry = c;
+                        }
+                        0x16 => {
+                            let (v, c1) = old.overflowing_add(imm);
+                            let (v, c2) = v.overflowing_add(u16::from(carry));
+                            mem[m..m + 2].copy_from_slice(&v.to_le_bytes());
+                            carry = c1 || c2;
+                        }
+                        0x3e => carry = old < imm,
+                        modrm => panic!("modrm {modrm:#x}"),
+                    }
+                    ip += len;
+                }
+                0x72 => {
+                    let rel = code[ip + 1] as i8 as isize;
+                    ip = (ip as isize + 2 + if carry { rel } else { 0 }) as usize;
+                }
+                0xa3 => {
+                    let m = usize::from(word(code, ip + 1));
+                    mem[m..m + 2].copy_from_slice(&ax.to_le_bytes());
+                    ip += 3;
+                }
+                0xfe => {
+                    let m = at(ip);
+                    mem[m] = mem[m].wrapping_add(1);
+                    ip += 4;
+                }
+                0xcd => ip += 2,
+                0xb0 => (ax, ip) = ((ax & 0xff00) | u16::from(code[ip + 1]), ip + 2),
+                0xe6 => {
+                    eoi |= code[ip + 1] == 0x20 && ax as u8 == 0x20;
+                    ip += 2;
+                }
+                0xcf => break,
+                op => panic!("opcode {op:#x} at {ip}"),
+            }
+        }
+        let ticks = u32::from_le_bytes(mem[0x46c..0x470].try_into().unwrap());
+        (ticks, mem[0x470], eoi)
     }
 
     #[test]

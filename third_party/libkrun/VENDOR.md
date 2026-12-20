@@ -1211,11 +1211,17 @@ a stack trace on every boot when the start is not on a page boundary.
 device_builders.rs}` + `src/libkrun/src/vmm/{builder.rs,resources.rs,mod.rs,linux/vstate.rs}` — `Payload::pv_bios()`
 boots guests that require an MBR, including Windows versions without UEFI support and Windows
 installations configured for BIOS boot. No BIOS image is needed. Before the first vCPU runs,
-the VMM writes the IVT, the BDA and a few hundred bytes of real-mode code at 0x9F000. The e820
-map reserves the region from there to 1 MiB. The reset vector in the page just below 4 GiB jumps
-to this stub. It programs the 8259s (vectors 08h/70h, all lines masked) and jumps to 0x7C00,
-where the VMM loaded the first MBR with boot code. DL holds the boot drive. Disks are numbered
-from 80h in attach order.
+the VMM writes the IVT, the BDA and a few hundred bytes of real-mode code. The stub occupies
+a 1 KiB option ROM (55h AAh, size, zero checksum) at 0xC0000, the PC video BIOS address.
+NT 5 calls int 10h in virtual-8086 mode with the IVT, BDA, system BIOS and detected
+option ROMs mapped. The stub would be unreachable in conventional memory.
+
+The e820 map reserves 0x9F000 to 1 MiB. The reset vector just below 4 GiB jumps past the ROM
+header. The stub programs the 8259s (vectors 08h/70h, only IRQ 0 unmasked), starts the PIT
+at 18.2 Hz and enables interrupts. For disk boot it jumps to 0x7C00, where the VMM loaded
+the first MBR with boot code. DL holds the boot drive. Disks are numbered from 80h in attach
+order. At boot the VMM sets the BDA tick count to the ticks since midnight UTC. Each
+int 08h increments the count and calls int 1Ch. SETUPLDR waits for ticks with interrupts on.
 
 For interrupts 10h–1Ah the stub pushes a tagged vector number and the registers, then writes
 the frame's linear address to port 0xB00. The VMM ignores untagged frames, such as those from
@@ -1226,12 +1232,12 @@ keyboard reports no keys.
 
 ACPI is required. The OS finds the tables through the RSDP at 0xE0000 and discovers PCI
 devices through ACPI. The BIOS removes the FACS from the XSDT (only edk2 needs it there)
-and points the RSDP at an RSDT in the stub's page. It fills in the FADT's 32-bit FIRMWARE_CTRL
+and points the RSDP at the RSDT in the 0x9F000 page. It sets the FADT's 32-bit FIRMWARE_CTRL
 and DSDT fields to prevent ACPI_BIOS_ERROR (0xA5, 0x11, 0x3) on Windows.
 
 The BIOS sets PCAT_COMPAT in the MADT and uses QEMU's level-triggered, active-high source
 overrides for the SCI and the non-legacy ISA-range GSIs that the DSDT's `_PRT` assigns to PCI
-functions. If the expanded MADT fits below the EBDA, it moves to the stub's page. Otherwise
+functions. If the expanded MADT fits below the EBDA, it moves to the RSDT's page. Otherwise
 the VMM warns and omits the extra overrides. Windows 7's HAL needs PCAT_COMPAT to avoid
 MISMATCHED_HAL (0x79, 6) and a level-triggered SCI to avoid ACPI_BIOS_ERROR (0xA5, 0x10008).
 
