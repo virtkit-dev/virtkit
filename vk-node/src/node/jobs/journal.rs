@@ -302,7 +302,7 @@ mod tests {
         std::fs::write(dir.join(PID), child.id().to_string()).unwrap();
         let other_spelling = base.join("jobs/../jobs/./j");
         // Its command line can read empty right after the spawn.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while live_driver(&other_spelling).is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

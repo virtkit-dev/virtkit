@@ -1135,7 +1135,7 @@ mod tests {
 
         // `spawn` returns once exec is committed, but /proc/<pid>/cmdline reads empty until the
         // new image's argv is set up.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while crate::vm::live_supervisor_pid_in(&jobs.join("running")).is_none() {
             assert!(
                 std::time::Instant::now() < deadline,

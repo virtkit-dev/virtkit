@@ -376,6 +376,9 @@ pub fn finish(spec: &Spec) {
 mod tests {
     use super::*;
 
+    /// How long a test waits for a state before it fails.
+    const DEADLINE: Duration = Duration::from_secs(30);
+
     struct Harness {
         allow: watch::Sender<bool>,
         halt: watch::Sender<bool>,
@@ -406,7 +409,7 @@ mod tests {
     }
 
     async fn until(rx: &mut watch::Receiver<RunnerState>, want: RunnerState) {
-        tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|&v| v == want))
+        tokio::time::timeout(DEADLINE, rx.wait_for(|&v| v == want))
             .await
             .unwrap_or_else(|_| panic!("the runner never reached {want:?}"))
             .unwrap();
@@ -424,13 +427,14 @@ mod tests {
     }
 
     async fn started(spec: &Spec, n: usize) {
-        for _ in 0..200 {
-            if starts(spec).len() >= n {
-                return;
-            }
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        while starts(spec).len() < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the runner was not started {n} time(s)"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("the runner was not started {n} time(s)");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -463,7 +467,7 @@ mod tests {
 
         // The node stops: the runner is quit and the supervisor returns once it has gone.
         h.halt.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), h.task)
+        tokio::time::timeout(DEADLINE, h.task)
             .await
             .unwrap()
             .unwrap();
@@ -493,7 +497,7 @@ mod tests {
         started(&spec, 2).await;
         until(&mut h.state, RunnerState::Running).await;
         h.halt.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), h.task)
+        tokio::time::timeout(DEADLINE, h.task)
             .await
             .unwrap()
             .unwrap();
@@ -527,10 +531,12 @@ mod tests {
         started(&spec, 1).await;
         until(&mut first.state, RunnerState::Running).await;
         // Recorded once it has started; the record is what the next node finds.
-        for _ in 0..200 {
-            if recorded(&spec).is_some() {
-                break;
-            }
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        while recorded(&spec).is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the runner was never recorded"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // The node dies: its supervisor is gone, its runner is not.
@@ -571,7 +577,7 @@ mod tests {
         h.halt.send(true).unwrap();
         until(&mut h.state, RunnerState::Quitting).await;
         h.abort.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), h.task)
+        tokio::time::timeout(DEADLINE, h.task)
             .await
             .unwrap()
             .unwrap();

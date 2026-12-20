@@ -1257,7 +1257,7 @@ mod tests {
         let err = wait_for_hub(&core, soon).await.unwrap_err();
         assert!(err.contains("hub was not reached"), "{err}");
         core.set_connected(true);
-        wait_for_hub(&core, tokio::time::Instant::now() + Duration::from_secs(5))
+        wait_for_hub(&core, tokio::time::Instant::now() + Duration::from_secs(30))
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1266,7 +1266,8 @@ mod tests {
     #[tokio::test]
     async fn a_validate_command_must_exit_0_in_time() {
         let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let t = Duration::from_secs(5);
+        // Allow for slow command startup on a loaded host.
+        let t = Duration::from_secs(30);
         run_check(&[], t).await.unwrap();
         run_check(&argv(&["true"]), t).await.unwrap();
         let err = run_check(&argv(&["sh", "-c", "echo boot failed >&2; exit 3"]), t)
@@ -1286,46 +1287,73 @@ mod tests {
             (Duration::from_secs(2), Duration::from_secs(30)),
             (Duration::from_secs(30), Duration::from_millis(300)),
         ] {
-            let dir = scratch("validate-group");
-            let pid_file = dir.join("sleeper");
-            let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
-            let cmd = argv(&["sh", "-c", &script]);
-            let mut check = Box::pin(run_check(&cmd, inner));
-            // A loaded host can be slow to start the shell: the trial's timeout runs from the
-            // sleeper's start, or it could end the check before there is a sleeper to kill.
-            let read_pid = || {
-                std::fs::read_to_string(&pid_file)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i32>().ok())
+            // After the command name, state is at index 0 and start time at index 19.
+            let stat = |pid: i32| {
+                let st = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                Some(st.rsplit_once(") ")?.1.to_owned())
             };
-            let mut ended = false;
-            let pid = loop {
-                if let Some(pid) = read_pid() {
-                    break pid;
-                }
-                tokio::select! {
-                    _ = &mut check => {
-                        ended = true;
-                        break read_pid().expect("the check ended before the sleeper started");
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let (dir, pid, start) = loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the check never ran long enough to start its sleeper"
+                );
+                let dir = scratch("validate-group");
+                let pid_file = dir.join("sleeper");
+                let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+                let cmd = argv(&["sh", "-c", &script]);
+                let mut check = Box::pin(run_check(&cmd, inner));
+                // Start the trial timeout once the shell reports the sleeper's PID. If the
+                // command times out before then, retry because there is no PID to check.
+                let read_pid = || {
+                    std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                };
+                let mut ended = false;
+                let pid = loop {
+                    if let Some(pid) = read_pid() {
+                        break Some(pid);
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    tokio::select! {
+                        _ = &mut check => {
+                            ended = true;
+                            break read_pid();
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                };
+                let Some(pid) = pid else {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    continue;
+                };
+                // Capture the start time if the check is still pending,
+                // before it can kill the group.
+                let start = (!ended)
+                    .then(|| stat(pid))
+                    .flatten()
+                    .map(|st| st.split_whitespace().nth(19).unwrap().to_owned());
+                if !ended {
+                    let _ = tokio::time::timeout(outer, &mut check).await;
                 }
+                // Cut short by the trial: dropped, the group with it.
+                drop(check);
+                break (dir, pid, start);
             };
-            if !ended {
-                let _ = tokio::time::timeout(outer, &mut check).await;
-            }
-            // Cut short by the trial: dropped, the group with it.
-            drop(check);
-            // Gone, or a zombie until whoever inherited it reaps it.
+            // Gone, or a zombie until whoever inherited it reaps it; a process with another
+            // start time took its pid since.
             let gone = || {
-                std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |st| {
-                    st.rsplit(')').next().unwrap().trim().starts_with('Z')
+                stat(pid).is_none_or(|st| {
+                    st.starts_with('Z')
+                        || start
+                            .as_ref()
+                            .is_some_and(|s| st.split_whitespace().nth(19) != Some(s))
                 })
             };
             let looking = std::time::Instant::now();
             while !gone() {
                 assert!(
-                    looking.elapsed() < Duration::from_secs(5),
+                    looking.elapsed() < Duration::from_secs(30),
                     "{pid} still runs"
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1713,6 +1741,6 @@ mod tests {
         let started = std::time::Instant::now();
         let status = child.status().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGALRM));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 }

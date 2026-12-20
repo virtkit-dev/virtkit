@@ -1918,10 +1918,11 @@ pub mod tests {
     fn a_node_side_cleanup_is_stopped_at_its_bound() {
         let mut child =
             crate::testchild::Kept::spawn(std::process::Command::new("sleep").arg("30"));
-        let started = Instant::now();
         wait_bounded(&mut child, Duration::from_millis(200));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(child.try_wait().unwrap().is_some(), "reaped");
+        let status = child.try_wait().unwrap().expect("reaped");
+        // Stopped at the bound, not left to finish its 30s.
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
     }
 
     /// A job journaled with its meta, as the session leaves one, and the dir it is in.

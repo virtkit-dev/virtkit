@@ -1047,7 +1047,7 @@ mod tests {
         for state in [RunnerState::Quitting, RunnerState::Stopped] {
             changes.borrow_and_update();
             runner_tx.send(state).unwrap();
-            tokio::time::timeout(Duration::from_secs(10), changes.changed())
+            tokio::time::timeout(Duration::from_secs(30), changes.changed())
                 .await
                 .expect("the runner's transition was not reported")
                 .unwrap();
@@ -1091,8 +1091,16 @@ mod tests {
             core.clone()
                 .control(cfg.clone(), Duration::from_secs(3600), stop),
         );
-        // The first tick: at most one step above where it was.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The first tick: at most one step above where it was. Its pass writes the file,
+        // then reports the concurrency.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while core.report().concurrency.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first tick never ran"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let after_tick = read();
         assert!(after_tick <= 2, "{after_tick}");
         // A burst of changes: no further climb.

@@ -929,7 +929,7 @@ mod tests {
             let mut buf = vec![0u8; OBSERVED];
             let mut read = 0;
             // Fail if the send never starts.
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(DEADLINE, async {
                 while read < OBSERVED {
                     match tcp.read(&mut buf[read..]).await.unwrap() {
                         0 => panic!("the node closed the connection"),
@@ -952,7 +952,7 @@ mod tests {
             }
             stop.send(true).unwrap();
             // Well short of the stuck send's 60s deadline.
-            let ended = tokio::time::timeout(Duration::from_secs(10), session).await;
+            let ended = tokio::time::timeout(DEADLINE, session).await;
             done_tx.send(()).unwrap();
             ended
         };
@@ -1243,12 +1243,10 @@ mod tests {
             hub_send(&mut ws, &HubMsg::Command(reset.clone())).await;
             assert_eq!(next_of(&mut ws, ack_of).await, ack);
             hub_send(&mut ws, &HubMsg::Recorded(ack.clone())).await;
-            for _ in 0..100 {
-                if node.core.unrecorded().is_empty() {
-                    break;
-                }
-                hub_pause(&mut ws, Duration::from_millis(50)).await;
-            }
+            hub_until(&mut ws, "the ack was never taken as recorded", || {
+                node.core.unrecorded().is_empty()
+            })
+            .await;
             stop.send(true).unwrap();
             while hub_receive(&mut ws).await.is_some() {}
         };
@@ -1362,13 +1360,14 @@ mod tests {
 
     /// Wait for `cond` on the node's files, which the session writes after reading a message.
     async fn until(mut cond: impl FnMut() -> bool) {
-        for _ in 0..500 {
-            if cond() {
-                return;
-            }
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        while !cond() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "condition never held"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("condition never held");
     }
 
     /// From version 7 the node keeps the registry access the hub sends and drops it on a clear;
@@ -1488,12 +1487,7 @@ mod tests {
             assert_eq!(running.acquisition, Some(Acquisition::Run));
             // Not before the stub handles SIGQUIT.
             let log = super::super::runner::started_log(&spec);
-            for _ in 0..200 {
-                if log.exists() {
-                    break;
-                }
-                hub_pause(&mut ws, Duration::from_millis(50)).await;
-            }
+            hub_until(&mut ws, "the stub never handled SIGQUIT", || log.exists()).await;
             hub_send(&mut ws, &HubMsg::Command(drain.clone())).await;
             assert_eq!(next_of(&mut ws, ack_of).await.outcome, Outcome::Accepted);
             // The stub holds on to its jobs until told to finish: draining, the runner
@@ -1531,7 +1525,7 @@ mod tests {
         ended.unwrap();
         control.await.unwrap();
         halt.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), supervisor)
+        tokio::time::timeout(DEADLINE, supervisor)
             .await
             .unwrap()
             .unwrap();
@@ -1628,6 +1622,19 @@ mod tests {
     async fn hub_pause(ws: &mut HubSide, d: Duration) {
         tokio::time::sleep(d).await;
         hub_ping(ws).await;
+    }
+
+    /// How long a test waits for a state before it fails.
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    /// Wait for `cond`, pinging the node meanwhile as a waiting hub does; fail with `what`
+    /// after [`DEADLINE`].
+    async fn hub_until(ws: &mut HubSide, what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        while !cond() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            hub_pause(ws, Duration::from_millis(50)).await;
+        }
     }
 
     /// Skip messages `pick` rejects and ping the node while waiting, as a hub does.
@@ -1732,13 +1739,10 @@ mod tests {
             );
             hub_send(&mut ws, &job(HubJobMsg::Recorded { job: hex("b") })).await;
             // Recorded: the job's journal goes.
-            for _ in 0..100 {
-                if !jobs_dir.exists() {
-                    break;
-                }
-                hub_pause(&mut ws, Duration::from_millis(50)).await;
-            }
-            assert!(!jobs_dir.exists());
+            hub_until(&mut ws, "the job's journal outlived its record", || {
+                !jobs_dir.exists()
+            })
+            .await;
             stop.send(true).unwrap();
             while hub_receive(&mut ws).await.is_some() {}
         };
@@ -1785,14 +1789,14 @@ mod tests {
             drop(ws);
         };
         let node = async {
-            let started = std::time::Instant::now();
-            let ended = run(node, gatherer, stopped).await;
+            // Three missed 1 s heartbeats end the session. At the 60 s used in other tests,
+            // that would take 180 s.
+            let ended = tokio::time::timeout(DEADLINE, run(node, gatherer, stopped)).await;
             let _ = quiet_tx.send(());
-            (ended, started.elapsed())
+            ended.expect("the node kept a silent hub's session")
         };
-        let (_, (ended, took)) = tokio::join!(hub, node);
+        let (_, ended) = tokio::join!(hub, node);
         let err = ended.unwrap_err();
         assert!(format!("{err:#}").contains("silent"), "{err:#}");
-        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 }

@@ -6214,7 +6214,7 @@ mod tests {
         );
         let pid = stand_in.id() as i32;
         // /proc/<pid>/cmdline reads empty until the new image's argv is set up.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !pid_running(pid, &other) {
             assert!(
                 Instant::now() < deadline,

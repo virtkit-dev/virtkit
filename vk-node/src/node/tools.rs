@@ -1812,14 +1812,14 @@ mod tests {
             stat.rsplit_once(") ")
                 .and_then(|(_, rest)| rest.chars().next())
         };
-        let mut waited = 0;
-        while matches!(state(), Some('R' | 'S' | 'D')) && waited < 500 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while matches!(state(), Some('R' | 'S' | 'D')) && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            waited += 1;
         }
+        let killed = !matches!(state(), Some('R' | 'S' | 'D'));
         // SAFETY: the test's own background `sleep`, should it have been left.
         unsafe { libc::kill(pid, libc::SIGKILL) };
-        assert!(waited < 500, "the probe's leftover still runs");
+        assert!(killed, "the probe's leftover still runs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2004,8 +2004,10 @@ mod tests {
     }
 
     /// A build whose end cannot be saved is run again after a wait, not at once, and ended
-    /// once the state saves.
-    #[tokio::test]
+    /// once the state saves. Paused time: the build's own work runs synchronously or as
+    /// blocking tasks, which hold the clock, so the 300ms check falls well within the 1s
+    /// retry wait whatever the host's load.
+    #[tokio::test(start_paused = true)]
     async fn a_build_whose_end_cannot_be_saved_is_retried_after_a_wait() {
         let h = Harness::new("retry");
         let a = "aa".repeat(32);

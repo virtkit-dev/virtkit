@@ -616,23 +616,19 @@ mod tests {
         let releases = root.join("releases");
         std::fs::create_dir_all(&releases).unwrap();
         let release = releases.join("0123abcd");
-        std::fs::copy(std::env::current_exe().unwrap(), &release).unwrap();
-        // A child another test forks while the copy is open for writing holds it so for a
-        // moment, and executing it fails with ETXTBSY meanwhile.
-        let mut tries = 0;
-        let mut child = loop {
-            match std::process::Command::new(&release)
-                .args(["--ignored", "--exact", "node::reset::tests::stand_in"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-            {
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                spawned => break spawned.unwrap(),
-            }
-        };
+        // Use `cp` so another test's fork cannot inherit a writable descriptor for the
+        // copy. Until that child execs, running the copy would fail with ETXTBSY.
+        let copied = std::process::Command::new("cp")
+            .arg(std::env::current_exe().unwrap())
+            .arg(&release)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "cp: {copied}");
+        let mut child = std::process::Command::new(&release)
+            .args(["--ignored", "--exact", "node::reset::tests::stand_in"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let pid = i32::try_from(child.id()).unwrap();
         std::fs::remove_file(&release).unwrap();
         let ours = Binaries::of_files(None, &releases).unwrap();

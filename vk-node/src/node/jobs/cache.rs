@@ -1239,11 +1239,17 @@ mod tests {
         let f = Fixture::new("cache-timeout", "https://gitlab.example");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // Accepts and never answers.
-        let silent = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                held.push(stream);
+        // Accepts and never answers, counting the requests: one per connection, as a
+        // request that timed out leaves its connection unusable for another.
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let silent = tokio::spawn({
+            let accepted = accepted.clone();
+            async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
             }
         });
         let mut store = test_store(&format!("http://{addr}"));
@@ -1252,14 +1258,23 @@ mod tests {
             .timeout(store.timeout)
             .build()
             .unwrap();
-        let started = std::time::Instant::now();
         let err = fetch(&f.ctx(), &store, "t").await.unwrap_err();
-        silent.abort();
         assert!(
             format!("{err:#}").contains("CACHE_REQUEST_TIMEOUT"),
             "{err:#}"
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // The one request made has reached the listener; a retry would have come after it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while accepted.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no request reached the cache"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        silent.abort();
+        let _ = silent.await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(store.gave_up.load(std::sync::atomic::Ordering::Relaxed));
     }
 

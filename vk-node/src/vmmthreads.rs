@@ -263,20 +263,22 @@ mod tests {
             .unwrap();
         let tid = rx.recv().unwrap();
         let wanted = format!("syscall=read(0x{fd:x}");
-        let line = (0..200)
-            .find_map(|_| {
-                let snapshot = String::from_utf8(snapshot(std::process::id())).unwrap();
-                let line = snapshot
-                    .lines()
-                    .find(|l| l.starts_with(&format!("{tid} ")))
-                    .map(str::to_owned);
-                if line.as_deref().is_some_and(|l| l.contains(&wanted)) {
-                    return line;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                None
-            })
-            .expect("the reader never showed blocked in read");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let line = loop {
+            let snapshot = String::from_utf8(snapshot(std::process::id())).unwrap();
+            let line = snapshot
+                .lines()
+                .find(|l| l.starts_with(&format!("{tid} ")))
+                .map(str::to_owned);
+            if let Some(line) = line.filter(|l| l.contains(&wanted)) {
+                break line;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader never showed blocked in read"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         drop(writer);
         blocked.join().unwrap();
         assert!(
@@ -469,7 +471,7 @@ mod tests {
         )
         .unwrap();
         // /proc/<pid>/cmdline reads empty until the new image's argv is set up.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while crate::vm::live_supervisor_pid(&ctx).is_none() {
             assert!(
                 std::time::Instant::now() < deadline,

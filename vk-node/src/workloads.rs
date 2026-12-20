@@ -899,10 +899,8 @@ mod tests {
         std::fs::write(live.join("supervisor.pid"), child.id().to_string()).unwrap();
         // Until the child has exec'd, its argv is still this process's.
         let mut found = jobs(&tmp.0).unwrap();
-        for _ in 0..100 {
-            if !found.is_empty() {
-                break;
-            }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while found.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
             found = jobs(&tmp.0).unwrap();
         }

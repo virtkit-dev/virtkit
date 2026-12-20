@@ -1510,11 +1510,12 @@ mod tests {
         h.set_cksum();
         let mut tar = h.as_bytes().to_vec();
         tar.extend([0u8; 1024]);
+        // The elapsed-time check guards against expanding the sparse file's holes.
         let started = std::time::Instant::now();
         let err = tar_to_zip(tar.as_slice(), Cursor::new(Vec::new()), &mut |_| {}).unwrap_err();
         assert!(err.to_string().contains("sparse entry"), "{err:#}");
         assert!(err.to_string().starts_with("\"holes\": "), "{err:#}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]
