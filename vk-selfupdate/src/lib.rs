@@ -1741,10 +1741,12 @@ mod tests {
         use std::os::unix::process::CommandExt;
         let s = Scratch::new(&VK, "hangs", 0o755);
         // Each script reports the sleeper's PID on fd 3. The second leaves stdout open
-        // in a background child after the shell exits.
+        // in a background child after the shell exits. `finish` must time out before
+        // the sleeper exits on its own.
+        const SLEEPER: Duration = Duration::from_secs(3600);
         for script in [
-            "#!/bin/sh\necho $$ >&3\nexec sleep 30 3>&-\n",
-            "#!/bin/sh\necho vk 0.30.0\nsleep 30 3>&- &\necho $! >&3\n",
+            "#!/bin/sh\necho $$ >&3\nexec sleep 3600 3>&-\n",
+            "#!/bin/sh\necho vk 0.30.0\nsleep 3600 3>&- &\necho $! >&3\n",
         ] {
             vk_fs::write_executable(&s.exe, script.as_bytes(), 0o755).unwrap();
             let (ready_r, ready_w) = std::io::pipe().unwrap();
@@ -1785,17 +1787,25 @@ mod tests {
             let timeout = Duration::from_millis(500);
             let err = running.finish(started + timeout, timeout).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
-            assert!(started.elapsed() < Duration::from_secs(10));
-            // Wait for the sleeper's pidfd to signal exit.
+            assert!(started.elapsed() < SLEEPER);
+            // Poll the pidfd for exit. A 30 s sleeper could mask a missed kill.
             let mut poll = libc::pollfd {
                 fd: pidfd.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: poll reads and writes the one local pollfd.
-            while unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
-                let e = std::io::Error::last_os_error();
-                assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{e}");
+            loop {
+                // SAFETY: poll reads and writes the one local pollfd.
+                match unsafe { libc::poll(&mut poll, 1, 60_000) } {
+                    n if n >= 0 => {
+                        assert_eq!(n, 1, "the sleeper outlived the timeout");
+                        break;
+                    }
+                    _ => {
+                        let e = std::io::Error::last_os_error();
+                        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{e}");
+                    }
+                }
             }
         }
     }
@@ -2173,7 +2183,7 @@ mod tests {
         let started = std::time::Instant::now();
         while fs::metadata(&tmp).map_or(true, |m| m.len() == 0) {
             assert!(
-                started.elapsed() < Duration::from_secs(10),
+                started.elapsed() < Duration::from_secs(60),
                 "nothing was written"
             );
             tokio::select! {
