@@ -9,6 +9,27 @@
 - Favor the standard library over external dependencies. Each new dep adds supply-chain surface, version churn, and reader burden. Pull one in only when stdlib genuinely lacks the capability, the algorithm is correctness-critical and risky to reimplement, or the dep is already transitive. "Slightly more ergonomic" is not a reason. Prefer writing the glue. Language-specific rules in per-area files.
 - Reproducibility is a hard constraint here: the binaries are baked into microVM images. Do not introduce build-time non-determinism (timestamps, host paths, network-dependent inputs) — see the build scripts and CI for the pinning that must be preserved.
 
+## Deterministic Tests
+
+A test must pass or fail the same way on every run, on a loaded CI runner as on an idle
+laptop, alone or beside the whole suite. A flaky test is a bug: fix it, never retry it.
+
+- Wait for a channel message, a notification, a file or socket to appear, or a counter
+  to reach the expected value. Never infer progress from `sleep` or a short timeout.
+  Use a generous deadline (tens of seconds) only to fail a stalled test.
+- Never assert on a duration being short or on two concurrent steps finishing in a given
+  order unless the test itself sequences them.
+- Never rely on `mtime` granularity or on whether the kernel or filesystem reuses inode
+  numbers, PIDs, ports or file descriptors. For a fresh inode, create a file beside the
+  original and rename it over the original. To age a file, set its `mtime`.
+- Keep tests isolated: their own temporary directory, socket names, ports and environment,
+  so parallel tests and parallel test binaries cannot meet.
+- A child forked by another test keeps a copy of every descriptor until it execs. A test
+  that needs a close to take effect at once (a lock released, a peer seeing EOF) runs in
+  a process of its own (`vk_testchild::rerun_alone`).
+- To test a race, expose a synchronisation point in the code under test with a hook,
+  a barrier or an injected clock.
+
 ## Formatting Requirements
 
 Generated code **must** pass CI's formatting and lint checks. `.github/workflows/quality.yml`

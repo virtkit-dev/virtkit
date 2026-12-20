@@ -357,6 +357,9 @@ commit independently buildable, and every changed line auditable at a glance. Re
 against the conventions in
 [`.agents/coding-guidelines.md`](.agents/coding-guidelines.md) and the message rules in
 [`.agents/commit-message-guidelines.md`](.agents/commit-message-guidelines.md).
+A test that relies on timing, ordering or reuse it does not control
+([Deterministic Tests](.agents/coding-guidelines.md#deterministic-tests)) is a defect to fix
+before merge, however rarely it fails.
 
 ## Coding Conventions
 
