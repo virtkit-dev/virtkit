@@ -862,7 +862,7 @@ mod tests {
 
     fn fixture(name: &str) -> Fixture {
         let guard = super::super::testutil::env_guard();
-        let dir = std::env::temp_dir().join(format!("vk-prune-{}-{name}", std::process::id()));
+        let dir = crate::testtmp::root().join(format!("prune-{name}"));
         std::fs::create_dir(&dir).unwrap();
         let registry = crate::vms::ThreadRegistry::set(&dir.join("vms"));
         let mut plan = super::super::testutil::plan_in(&dir);

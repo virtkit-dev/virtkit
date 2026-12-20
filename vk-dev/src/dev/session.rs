@@ -1652,8 +1652,10 @@ mod tests {
             vk_core::fleetctl::Reply::list(vec![db("running")]),
             vk_core::fleetctl::Reply::list(vec![db("stopped")]),
         ];
-        let wait = await_db_under_replies("crashed", replies, Duration::from_secs(60));
-        let err = tokio::time::timeout(Duration::from_secs(10), wait)
+        // The service timeout is an hour. A return within a minute confirms
+        // the stop ended the wait.
+        let wait = await_db_under_replies("crashed", replies, Duration::from_secs(3600));
+        let err = tokio::time::timeout(Duration::from_secs(60), wait)
             .await
             .expect("a stopped service ends the wait");
         assert!(
@@ -1667,8 +1669,8 @@ mod tests {
         let agent = vk_core::addr::SocketAddr::Unix(
             std::env::temp_dir().join(format!("vk-session-absent-{}.sock", std::process::id())),
         );
-        let wait = await_service(None, "db", &agent, Duration::from_secs(60));
-        let res = tokio::time::timeout(Duration::from_secs(10), wait)
+        let wait = await_service(None, "db", &agent, Duration::from_secs(3600));
+        let res = tokio::time::timeout(Duration::from_secs(60), wait)
             .await
             .expect("no wait without a manager");
         let err = format!("{:#}", res.unwrap_err());

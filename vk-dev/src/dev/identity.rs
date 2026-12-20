@@ -1121,6 +1121,37 @@ mod tests {
         assert_eq!(left.reason(), "the process readying it is gone");
     }
 
+    /// Wait until `/proc/locks` lists a process blocked on `held`'s `flock`: its lines for
+    /// waiters read `N: -> FLOCK …`, keyed `<major>:<minor>:<inode>` (major/minor in hex).
+    fn wait_for_flock_waiter(held: &std::fs::File) {
+        use std::os::unix::fs::MetadataExt;
+        let md = held.metadata().unwrap();
+        let key = format!(
+            "{:02x}:{:02x}:{}",
+            libc::major(md.dev()),
+            libc::minor(md.dev()),
+            md.ino()
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let locks = std::fs::read_to_string("/proc/locks").unwrap();
+            let waiting = locks.lines().any(|line| {
+                let mut fields = line.split_whitespace().skip(1);
+                fields.next() == Some("->")
+                    && fields.next() == Some("FLOCK")
+                    && fields.any(|f| f == key)
+            });
+            if waiting {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nothing waited on {key} within a minute:\n{locks}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn a_claim_waits_for_whoever_is_rewriting_the_marker() {
         let _env = env_guard();
@@ -1145,7 +1176,7 @@ mod tests {
         let held = lock_not_ready(&plan).unwrap();
         std::thread::scope(|s| {
             let claim = s.spawn(|| claim_not_ready(&plan, pid, |_| true));
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            wait_for_flock_waiter(&held);
             assert!(!claim.is_finished(), "the claim waits for the lock");
             left.readier = Readier::of(pid);
             write_not_ready(&plan, &left).unwrap();

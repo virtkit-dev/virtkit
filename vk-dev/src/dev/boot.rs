@@ -2719,8 +2719,9 @@ mod tests {
         // An identity that does not parse is reported at once rather than waited on, and a
         // refresh, which needs none of it, restarts the environment.
         for refresh in [false, true] {
+            // A minute leaves room for scheduling delays but falls well short of READY_WAIT.
             let (result, note) = tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(60),
                 outcome(b"{", Freshness::Reuse, refresh, false),
             )
             .await
@@ -3297,7 +3298,7 @@ mod tests {
             ..Default::default()
         };
         tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             boot(&plan, &cfg, &over, false, true, false, joiner.id()),
         )
         .await
@@ -3564,8 +3565,10 @@ mod tests {
             state_dir: &Path,
             then: impl FnOnce() -> T + Send + 'static,
         ) -> std::thread::JoinHandle<T> {
-            let mut victim =
-                crate::testchild::Kept::spawn(std::process::Command::new("sleep").arg("30"));
+            // Keep the relay alive until the test stops it and triggers `then`.
+            let mut victim = crate::testchild::Kept::spawn(
+                std::process::Command::new("sleep").arg("2147483647"),
+            );
             let lock = crate::publish::fake_publisher(
                 state_dir,
                 "web",
@@ -3633,13 +3636,11 @@ mod tests {
         let targeted = VmTie::of(&running_vm(&plan).unwrap());
         assert_eq!(try_swap(false, targeted).await, (Ok(Swap::Boot), None));
         // Its lock goes before its exit is reported, so the status may lag the stop.
-        let mut status = None;
-        for _ in 0..100 {
-            status = child.try_wait();
-            if status.is_some() {
-                break;
-            }
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut status = child.try_wait();
+        while status.is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
+            status = child.try_wait();
         }
         assert_eq!(
             status.and_then(|s| s.signal()),
@@ -3745,22 +3746,16 @@ mod tests {
         assert!(stand_in.alive());
 
         // Not ready yet, waited on: attached to once readied from this config. Renamed into
-        // place, as the identity is written whole.
-        let writer = std::thread::spawn({
+        // place, as the identity is written whole. `join!` polls the swap first, and it runs
+        // to its only await, the poll in `wait_for_boot`, before the identity is written.
+        let (swapped, ()) = tokio::join!(try_swap(true, targeted), async {
             let path = identity_path(&plan);
+            let part = path.with_extension("part");
             let body = serde_json::to_vec(&recorded(&digest, manifest.clone())).unwrap();
-            move || {
-                std::thread::sleep(Duration::from_millis(300));
-                let part = path.with_extension("part");
-                std::fs::write(&part, body).unwrap();
-                std::fs::rename(part, path).unwrap();
-            }
+            std::fs::write(&part, body).unwrap();
+            std::fs::rename(part, path).unwrap();
         });
-        assert_eq!(
-            try_swap(true, targeted).await,
-            (Ok(Swap::Joined), Some("reused".into()))
-        );
-        writer.join().unwrap();
+        assert_eq!(swapped, (Ok(Swap::Joined), Some("reused".into())));
         assert!(stand_in.alive());
 
         // Recorded, but unreadable: reported rather than waited on.

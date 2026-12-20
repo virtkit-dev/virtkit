@@ -341,7 +341,8 @@ mod tests {
         let err = run_hook(
             &plan,
             "hooks.init",
-            &detailed("sleep 5", None, Some(1), true),
+            // Make the hook outlast its timeout even under load.
+            &detailed("exec sleep 2147483647", None, Some(1), true),
             Where::Host,
             &[],
         )
