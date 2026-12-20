@@ -112,26 +112,49 @@ fn check_new_machine(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Without a service override, use the memory in `vm.json` or [`DEFAULT_MEM`].
+fn manifest_mem(manifest: &crate::uefi::Manifest) -> String {
+    manifest
+        .mem
+        .clone()
+        .unwrap_or_else(|| DEFAULT_MEM.to_string())
+}
+
+/// Return [`manifest_mem`] for the bundle in `dir`, or `None` if it cannot be read.
+/// Starting the service reports the error.
+pub(crate) fn bundle_mem(dir: &Path) -> Option<String> {
+    Bundle::open(dir).ok().map(|b| manifest_mem(&b.manifest))
+}
+
+/// A bundle unit's VMM and boot settings.
+pub struct Booted {
+    pub child: Child,
+    /// Keep the UEFI image open until the VMM exits.
+    pub firmware: Option<crate::embed::Resolved>,
+    /// Hold disk locks until the VMM exits. A new machine has none.
+    pub locks: Vec<std::fs::File>,
+    /// Memory assigned at boot.
+    pub mem: String,
+}
+
 /// Boot the bundle unit `svc` in its runtime dir `dir`, on the switch port `net_port`, as a new
-/// machine. Returns the VMM and its optional UEFI image. Keep the image open until the VMM
-/// exits.
+/// machine.
 pub fn boot(
     svc: &crate::units::Provisioned,
     dir: &Path,
     net_port: u32,
     gateway: Ipv4Addr,
-) -> Result<(Child, Option<crate::embed::Resolved>)> {
-    boot_as(svc, dir, net_port, gateway, false).map(|(child, firmware, _)| (child, firmware))
+) -> Result<Booted> {
+    boot_as(svc, dir, net_port, gateway, false)
 }
 
 /// [`boot`] for a machine service: the machine `dir` kept, or a persistent bundle's own disks.
-/// The locks on its disks come back with the VMM, to keep until it exits.
 pub fn boot_machine(
     svc: &crate::units::Provisioned,
     dir: &Path,
     net_port: u32,
     gateway: Ipv4Addr,
-) -> Result<(Child, Option<crate::embed::Resolved>, Vec<std::fs::File>)> {
+) -> Result<Booted> {
     boot_as(svc, dir, net_port, gateway, true)
 }
 
@@ -141,7 +164,7 @@ fn boot_as(
     net_port: u32,
     gateway: Ipv4Addr,
     machine: bool,
-) -> Result<(Child, Option<crate::embed::Resolved>, Vec<std::fs::File>)> {
+) -> Result<Booted> {
     use std::os::fd::AsRawFd;
     let label = format!("service {}", svc.name);
     let bundle = Bundle::open(&svc.ext4)?;
@@ -153,8 +176,7 @@ fn boot_as(
     let mem = svc
         .mem
         .clone()
-        .or_else(|| bundle.manifest.mem.clone())
-        .unwrap_or_else(|| DEFAULT_MEM.to_string());
+        .unwrap_or_else(|| manifest_mem(&bundle.manifest));
     crate::uefi::check_restore(
         &bundle.manifest,
         svc.cpus,
@@ -224,7 +246,12 @@ fn boot_as(
             child.id(),
         );
     }
-    Ok((child, firmware, locks))
+    Ok(Booted {
+        child,
+        firmware,
+        locks,
+        mem,
+    })
 }
 
 /// Return the machine's disks and locks. On first start, write the marker before

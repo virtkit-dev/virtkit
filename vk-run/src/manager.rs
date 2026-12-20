@@ -39,6 +39,8 @@ struct UnitState {
     firmware: Option<crate::embed::Resolved>,
     /// The locks on a machine unit's disks, held while its VMM runs.
     locks: Vec<std::fs::File>,
+    /// Memory assigned at the last bundle boot. `vm.json` may change while the VMM runs.
+    booted_mem: Option<String>,
     /// Bundle boot count: provisioning runs without the units lock and must not drive
     /// a guest replaced by a later start.
     boots: u64,
@@ -47,6 +49,29 @@ struct UnitState {
     /// How many times it was asked to stop: a start waiting on its dependencies gives up once
     /// this changes.
     stops: u64,
+}
+
+impl UnitState {
+    fn booted_bundle(&mut self, booted: crate::winsvc::Booted) {
+        self.child = Some(booted.child);
+        self.exited = None;
+        self.firmware = booted.firmware;
+        self.locks = booted.locks;
+        self.booted_mem = Some(booted.mem);
+        self.healthy = false;
+        self.boots += 1;
+    }
+
+    /// Memory for the current or next boot. `None` only if the bundle is needed and unreadable.
+    fn mem(&self) -> Option<String> {
+        if self.child.is_some() && self.booted_mem.is_some() {
+            return self.booted_mem.clone();
+        }
+        self.svc.mem.clone().or_else(|| match &self.unit.source {
+            crate::compose::Source::Bundle { .. } => crate::winsvc::bundle_mem(&self.svc.ext4),
+            _ => Some(crate::units::DEFAULT_MEM.into()),
+        })
+    }
 }
 
 type UnitsGuard<'a> = std::sync::MutexGuard<'a, HashMap<String, UnitState>>;
@@ -128,6 +153,7 @@ impl Manager {
                                 kernel_guard: None,
                                 firmware: None,
                                 locks: Vec::new(),
+                                booted_mem: None,
                                 boots: 0,
                                 healthy: false,
                                 stops: 0,
@@ -369,14 +395,8 @@ impl Manager {
 
     /// Boot the machine unit `st`, up once its VMM runs: nothing is provisioned in it.
     fn boot_machine(&self, st: &mut UnitState) -> Result<()> {
-        let (child, firmware, locks) =
-            crate::winsvc::boot_machine(&st.svc, &st.dir, self.net_port, self.gateway)?;
-        st.child = Some(child);
-        st.exited = None;
-        st.firmware = firmware;
-        st.locks = locks;
-        st.healthy = false;
-        st.boots += 1;
+        let booted = crate::winsvc::boot_machine(&st.svc, &st.dir, self.net_port, self.gateway)?;
+        st.booted_bundle(booted);
         Ok(())
     }
 
@@ -384,12 +404,8 @@ impl Manager {
     fn boot_windows(&self, st: &mut UnitState) -> Result<(crate::winsvc::Provisioning, u64)> {
         let provisioning =
             crate::winsvc::Provisioning::of(&st.svc, &st.unit, &st.dir, self.gateway)?;
-        let (child, firmware) = crate::winsvc::boot(&st.svc, &st.dir, self.net_port, self.gateway)?;
-        st.child = Some(child);
-        st.exited = None;
-        st.firmware = firmware;
-        st.healthy = false;
-        st.boots += 1;
+        let booted = crate::winsvc::boot(&st.svc, &st.dir, self.net_port, self.gateway)?;
+        st.booted_bundle(booted);
         Ok((provisioning, st.boots))
     }
 
@@ -838,12 +854,7 @@ fn unit_status(name: &str, st: &mut UnitState) -> UnitStatus {
         state: state.into(),
         ip: st.svc.ip.clone(),
         pid: st.child.as_ref().map(Child::id),
-        mem: Some(
-            st.svc
-                .mem
-                .clone()
-                .unwrap_or_else(|| crate::units::DEFAULT_MEM.into()),
-        ),
+        mem: st.mem(),
         image: Some(match &st.unit.source {
             crate::compose::Source::Image(reference) => reference.clone(),
             _ => name.into(),
@@ -1407,6 +1418,69 @@ mod tests {
             "a build: unit goes by its service name"
         );
         mgr.stop_all();
+    }
+
+    #[test]
+    fn a_bundle_unit_reports_the_memory_it_boots_with() {
+        let t = crate::testutil::scratch("bundle-mem");
+        let mgr = manager_over_two_units();
+        {
+            let mut units = mgr.units_guard();
+            let st = units.get_mut("cache").unwrap();
+            st.unit.source = crate::compose::Source::Bundle {
+                dir: t.0.clone(),
+                command: None,
+                snapshot: false,
+                machine: false,
+            };
+            st.svc.ext4 = t.0.clone();
+        }
+        let mem = || {
+            let list = mgr.list();
+            let unit = list.units.iter().find(|u| u.name == "cache").unwrap();
+            unit.mem.clone()
+        };
+        let manifest = t.0.join(crate::uefi::MANIFEST);
+        assert_eq!(
+            mem(),
+            None,
+            "a bundle that cannot be read has no known size"
+        );
+        std::fs::write(&manifest, r#"{"firmware":"uefi","disks":["d"]}"#).unwrap();
+        assert_eq!(mem().as_deref(), Some("4G"));
+        std::fs::write(&manifest, r#"{"firmware":"uefi","disks":["d"],"mem":"6G"}"#).unwrap();
+        assert_eq!(mem().as_deref(), Some("6G"));
+
+        let line = crate::testchild::Lifeline::new();
+        let child = line
+            .join(std::process::Command::new("sleep").arg("600"))
+            .spawn()
+            .unwrap();
+        mgr.units_guard()
+            .get_mut("cache")
+            .unwrap()
+            .booted_bundle(crate::winsvc::Booted {
+                child,
+                firmware: None,
+                locks: Vec::new(),
+                mem: "5G".into(),
+            });
+        assert_eq!(
+            mem().as_deref(),
+            Some("5G"),
+            "a running guest keeps the size it booted with"
+        );
+
+        {
+            let mut units = mgr.units_guard();
+            let st = units.get_mut("cache").unwrap();
+            let mut child = st.child.take().unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(mem().as_deref(), Some("6G"), "its next boot's once stopped");
+        mgr.units_guard().get_mut("cache").unwrap().svc.mem = Some("8G".into());
+        assert_eq!(mem().as_deref(), Some("8G"));
     }
 
     /// Point `cache` at a VMM stand-in that exits with `code` right away, as a guest that

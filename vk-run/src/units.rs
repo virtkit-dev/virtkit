@@ -63,8 +63,9 @@ pub struct Provisioned {
     pub egress_allow_ip_req: Option<String>,
     pub egress_allow_name_req: Option<String>,
     /// Guest vCPUs / RAM (its compose `x-virtkit.cpus`/`.mem`, possibly overridden by
-    /// the owner); `None` = [`DEFAULT_CPUS`]/[`DEFAULT_MEM`]. Clamped to the host
-    /// `[executor.vm] max_*` ceilings by the executor before it reaches here.
+    /// the owner). The executor caps these values at the host's `[executor.vm] max_*`
+    /// ceilings before provisioning. `None` uses [`DEFAULT_CPUS`]/[`DEFAULT_MEM`] for
+    /// containers. Bundles use `vm.json`, then the `winsvc` defaults.
     pub cpus: Option<u32>,
     pub mem: Option<String>,
     /// How the guest trims idle file cache (its compose `x-virtkit.reclaim`, else the

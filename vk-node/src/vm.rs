@@ -1872,9 +1872,11 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             for svc in &services {
                 let dir = ctx.job_dir.join(format!("svc-{}", svc.name));
                 if let Some(provisioning) = windows.remove(&svc.name) {
-                    let (child, firmware) =
-                        crate::winsvc::boot(svc, &dir, cfg.net.net_port, gateway)
-                            .with_context(|| format!("booting service {}", svc.name))?;
+                    // A new machine holds no disk locks.
+                    let crate::winsvc::Booted {
+                        child, firmware, ..
+                    } = crate::winsvc::boot(svc, &dir, cfg.net.net_port, gateway)
+                        .with_context(|| format!("booting service {}", svc.name))?;
                     firmwares.push(firmware);
                     println!("virtkit: service {} booting Windows ({})", svc.name, svc.ip);
                     let pid = child.id();
