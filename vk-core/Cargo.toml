@@ -34,3 +34,8 @@ tokio = { workspace = true, features = [
 tokio-util.workspace = true
 tokio-vsock.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# Paused time, for the tests that check timeouts.
+tokio = { workspace = true, features = ["test-util"] }
+vk-testtmp = { path = "../vk-testtmp" }

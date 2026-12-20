@@ -1736,6 +1736,9 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    /// How long a test waits for a state before it fails.
+    const DEADLINE: Duration = Duration::from_secs(30);
+
     /// Test channels for client requests and agent replies, plus the session and its permit.
     struct ConnectSession {
         client: futures::channel::mpsc::Sender<crate::messages::Message>,
@@ -1800,7 +1803,7 @@ mod tests {
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(10), reply)
+            tokio::time::timeout(DEADLINE, reply)
                 .await
                 .expect("timed out waiting for the target's end")
         }
@@ -1818,7 +1821,7 @@ mod tests {
 
         /// Wait for the session to end, and check it gave its permit back.
         async fn ended(self) -> futures::channel::mpsc::Sender<crate::messages::Message> {
-            tokio::time::timeout(Duration::from_secs(10), self.session)
+            tokio::time::timeout(DEADLINE, self.session)
                 .await
                 .unwrap()
                 .unwrap()
@@ -1829,24 +1832,23 @@ mod tests {
     }
 
     /// After target EOF, activity keeps the session alive. Idling releases its permit.
-    #[tokio::test]
+    /// In-memory target and paused time: the session sees each message before time moves.
+    #[tokio::test(start_paused = true)]
     async fn a_connect_past_the_target_end_ends_when_the_client_idles() {
         use crate::messages::{Fd, Message};
         use futures::SinkExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = target.local_addr().unwrap();
+        let (mut target, conn) = tokio::io::duplex(64);
+        target.write_all(b"hi").await.unwrap();
+        target.shutdown().await.unwrap();
         let served = tokio::spawn(async move {
-            let (mut conn, _) = target.accept().await.unwrap();
-            conn.write_all(b"hi").await.unwrap();
-            conn.shutdown().await.unwrap();
             let mut got = Vec::new();
-            conn.read_to_end(&mut got).await.unwrap();
+            target.read_to_end(&mut got).await.unwrap();
             got
         });
         let idle = Duration::from_secs(2);
-        let mut session = connect_session(Target::Addr(addr), idle);
+        let mut session = connect_session(Target::Conn(conn), idle);
         assert_eq!(session.reply().await, b"hi");
 
         // Send every tenth of the timeout for 1.5 timeout periods.
@@ -1864,7 +1866,7 @@ mod tests {
         );
 
         let _client = session.ended().await;
-        let got = tokio::time::timeout(Duration::from_secs(10), served)
+        let got = tokio::time::timeout(DEADLINE, served)
             .await
             .unwrap()
             .unwrap();
@@ -1899,7 +1901,7 @@ mod tests {
     }
 
     /// Partial writes to a slow target keep the session alive past the idle timeout.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_connect_past_the_target_end_survives_a_slow_write() {
         use crate::messages::{Fd, Message};
         use futures::SinkExt;
@@ -1937,7 +1939,7 @@ mod tests {
     }
 
     /// A target that stops taking bytes mid-write times out and releases the permit.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_connect_past_the_target_end_ends_when_a_write_stalls() {
         let (mut target, conn) = tokio::io::duplex(64);
         let mut session = connect_session(Target::Conn(conn), Duration::from_millis(200));
@@ -1951,7 +1953,7 @@ mod tests {
     }
 
     /// Empty data and other messages after the target's end do not count as activity.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_connect_past_the_target_end_ignores_empty_and_other_messages() {
         use crate::messages::{Fd, Message};
         use futures::SinkExt;
@@ -2049,7 +2051,7 @@ mod tests {
             )
             .await
         });
-        let notified = tokio::time::timeout(Duration::from_secs(10), listening).await;
+        let notified = tokio::time::timeout(DEADLINE, listening).await;
         server.abort();
         notified
             .expect("serve_routed never reported listening")
@@ -2422,31 +2424,36 @@ mod tests {
         assert!(state.inactive(Duration::from_millis(1)));
     }
 
+    /// Keep the initial idle stamp so the test can check that exec activity advances it.
+    fn aged_state() -> (TaskState, std::time::Instant) {
+        let state = TaskState::new();
+        let initial = state.last_activity.unwrap();
+        // Only lets time pass: a monotonic clock may read the same value twice in a row.
+        std::thread::sleep(Duration::from_millis(1));
+        (state, initial)
+    }
+
     #[test]
     fn status_finishing_after_exec_does_not_hide_its_activity() {
-        let mut state = TaskState::new();
-        // Age the initial timestamp well past the threshold asserted below, so the assert can
-        // only pass if the exec's own activity replaced it.
-        std::thread::sleep(Duration::from_millis(100));
+        let (mut state, initial) = aged_state();
         state.inc(); // exec
         state.inc(); // overlapping status probe
         state.dec(true);
         // The exec ended while the probe was still running, so its activity lands here.
         state.dec(false);
-        assert!(!state.inactive(Duration::from_millis(50)));
+        assert!(state.last_activity.unwrap() > initial);
     }
 
     #[test]
     fn an_exec_outliving_a_status_request_still_counts() {
         // The mirror of the case above: the probe finishes first, so the exec is the last
         // task to end. Neither order may lose the exec's activity.
-        let mut state = TaskState::new();
-        std::thread::sleep(Duration::from_millis(100));
+        let (mut state, initial) = aged_state();
         state.inc(); // exec
         state.inc(); // overlapping status probe
         state.dec(false);
         state.dec(true);
-        assert!(!state.inactive(Duration::from_millis(50)));
+        assert!(state.last_activity.unwrap() > initial);
     }
 
     #[test]

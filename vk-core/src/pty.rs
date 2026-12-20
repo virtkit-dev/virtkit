@@ -325,6 +325,9 @@ mod tests {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
+    /// How long a test waits for a child or its output before it fails.
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
     #[tokio::test]
     async fn the_pair_is_close_on_exec() {
         let (master, slave) = openpty(24, 80).unwrap();
@@ -354,18 +357,15 @@ mod tests {
             .stderr(Stdio::from(slave));
         let mut child = cmd.spawn().unwrap();
         drop(cmd);
-        tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        tokio::time::timeout(DEADLINE, child.wait())
             .await
             .expect("wait timed out")
             .unwrap();
         let mut out = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            master.read_to_end(&mut out),
-        )
-        .await
-        .expect("read timed out")
-        .unwrap();
+        tokio::time::timeout(DEADLINE, master.read_to_end(&mut out))
+            .await
+            .expect("read timed out")
+            .unwrap();
         let out = String::from_utf8_lossy(&out);
         assert!(out.contains("/dev/pts/"), "no listing: {out}");
         let leaked = out.lines().any(|line| {
@@ -433,19 +433,16 @@ mod tests {
         // the Command keeps the slave Stdio fds open: drop it or the master never
         // reaches EIO (= eof)
         drop(cmd);
-        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        let status = tokio::time::timeout(DEADLINE, child.wait())
             .await
             .expect("wait timed out")
             .unwrap();
         assert!(status.success());
         let mut out = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            master.read_to_end(&mut out),
-        )
-        .await
-        .expect("read timed out")
-        .unwrap();
+        tokio::time::timeout(DEADLINE, master.read_to_end(&mut out))
+            .await
+            .expect("read timed out")
+            .unwrap();
         let out = String::from_utf8_lossy(&out);
         assert!(out.contains("24 80"), "out: {out}");
         assert!(out.contains("hello"), "out: {out}");

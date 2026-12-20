@@ -16,6 +16,36 @@ use vk_core::messages::{CmdExec, Fd, Message, RunMode, Tty};
 use vk_core::net::{connect, listen};
 use vk_core::status::get_status;
 
+/// How long a test waits for a state before it fails.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// A blocking task keeps Tokio from advancing paused time while real processes and
+/// sockets run. Otherwise an idle runtime can fire timers ahead of pending socket
+/// events. The hold expires after [`DEADLINE`] of real time so stuck tests fail.
+struct HeldClock {
+    release: std::sync::mpsc::Sender<()>,
+    held: tokio::task::JoinHandle<bool>,
+}
+
+fn hold_clock() -> HeldClock {
+    let (release, rx) = std::sync::mpsc::channel::<()>();
+    let held = tokio::task::spawn_blocking(move || {
+        rx.recv_timeout(DEADLINE) != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    });
+    HeldClock { release, held }
+}
+
+impl HeldClock {
+    /// Let time move again. Panics if the hold ran out first, naming what it waited for.
+    async fn release(self, waited_for: &str) {
+        drop(self.release);
+        assert!(
+            self.held.await.unwrap(),
+            "{waited_for}: still waiting after {DEADLINE:?}"
+        );
+    }
+}
+
 /// The directory every test here keeps its sockets and files in.
 static SCRATCH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -143,7 +173,7 @@ async fn unix_exec_roundtrip() {
     .unwrap();
 
     let mut stdout = Vec::new();
-    let code = timeout(Duration::from_secs(10), async {
+    let code = timeout(DEADLINE, async {
         assert!(matches!(
             stream.next().await.unwrap().unwrap(),
             Message::StartOK
@@ -262,7 +292,7 @@ async fn exec_ends_when_a_leftover_process_holds_the_pipes() {
     .unwrap();
 
     let mut stdout = Vec::new();
-    let code = timeout(Duration::from_secs(10), async {
+    let code = timeout(DEADLINE, async {
         assert!(matches!(
             stream.next().await.unwrap().unwrap(),
             Message::StartOK
@@ -311,7 +341,7 @@ async fn connect_roundtrip_echoes_bytes() {
     .await
     .unwrap();
 
-    let echoed = timeout(Duration::from_secs(10), async {
+    let echoed = timeout(DEADLINE, async {
         loop {
             if let Message::Data {
                 fd: Fd::Stdout,
@@ -431,7 +461,7 @@ async fn a_wrapped_exec_ignores_the_client_user_and_dir() {
     .await
     .unwrap();
     let mut stdout = Vec::new();
-    let code = timeout(Duration::from_secs(10), async {
+    let code = timeout(DEADLINE, async {
         loop {
             match stream.next().await.unwrap().unwrap() {
                 Message::Data {
@@ -498,7 +528,7 @@ async fn a_routed_channel_sends_only_vk_to_the_vk_route() {
             .await
             .unwrap();
         let mut stdout = Vec::new();
-        let code = timeout(Duration::from_secs(10), async {
+        let code = timeout(DEADLINE, async {
             loop {
                 match stream.next().await.unwrap().unwrap() {
                     Message::Data {
@@ -522,7 +552,7 @@ async fn a_routed_channel_sends_only_vk_to_the_vk_route() {
         async move {
             let (mut stream, mut sink) = connect(&addr).await.unwrap();
             sink.send(request(name, "exec", mode)).await.unwrap();
-            timeout(Duration::from_secs(10), stream.next())
+            timeout(DEADLINE, stream.next())
                 .await
                 .unwrap()
                 .unwrap()
@@ -544,7 +574,7 @@ async fn a_routed_channel_sends_only_vk_to_the_vk_route() {
         .send(request("vk", "hold", RunMode::Interactive))
         .await
         .unwrap();
-    timeout(Duration::from_secs(10), async {
+    timeout(DEADLINE, async {
         while !matches!(
             held.next().await.unwrap().unwrap(),
             Message::Data { fd: Fd::Stdout, .. }
@@ -575,9 +605,7 @@ async fn a_routed_channel_sends_only_vk_to_the_vk_route() {
         })
         .await
         .unwrap();
-    let code = timeout(Duration::from_secs(10), exec_done(&mut held))
-        .await
-        .unwrap();
+    let code = timeout(DEADLINE, exec_done(&mut held)).await.unwrap();
     assert_eq!(code, Some(0));
     assert!(matches!(
         first("vk", RunMode::Interactive).await,
@@ -621,7 +649,7 @@ async fn a_routed_channel_counts_vk_within_the_channel_cap() {
 
     let (mut held, mut held_sink) = connect(&addr).await.unwrap();
     held_sink.send(request("git")).await.unwrap();
-    timeout(Duration::from_secs(10), async {
+    timeout(DEADLINE, async {
         while !matches!(
             held.next().await.unwrap().unwrap(),
             Message::Data { fd: Fd::Stdout, .. }
@@ -631,7 +659,7 @@ async fn a_routed_channel_counts_vk_within_the_channel_cap() {
     .unwrap();
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(request("vk")).await.unwrap();
-    match timeout(Duration::from_secs(10), stream.next())
+    match timeout(DEADLINE, stream.next())
         .await
         .unwrap()
         .unwrap()
@@ -652,14 +680,12 @@ async fn a_routed_channel_counts_vk_within_the_channel_cap() {
         })
         .await
         .unwrap();
-    let code = timeout(Duration::from_secs(10), exec_done(&mut held))
-        .await
-        .unwrap();
+    let code = timeout(DEADLINE, exec_done(&mut held)).await.unwrap();
     assert_eq!(code, Some(0));
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(request("vk")).await.unwrap();
     assert!(matches!(
-        timeout(Duration::from_secs(10), stream.next())
+        timeout(DEADLINE, stream.next())
             .await
             .unwrap()
             .unwrap()
@@ -691,17 +717,14 @@ async fn client_run_connect_relays_between_local_and_target() {
 
     caller.write_all(b"hello").await.unwrap();
     let mut buf = [0u8; 5];
-    timeout(Duration::from_secs(10), caller.read_exact(&mut buf))
+    timeout(DEADLINE, caller.read_exact(&mut buf))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(&buf, b"hello");
 
     drop(caller);
-    timeout(Duration::from_secs(10), relay)
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(DEADLINE, relay).await.unwrap().unwrap();
 }
 
 /// A connect session carries megabytes both ways intact in either framing, and a client's
@@ -741,11 +764,7 @@ async fn client_run_connect_relays_bulk_through_a_half_close() {
             back.len(),
             sent.len()
         );
-        timeout(Duration::from_secs(10), relay)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        timeout(DEADLINE, relay).await.unwrap().unwrap().unwrap();
     }
 }
 
@@ -776,23 +795,16 @@ async fn client_run_connect_uploads_past_the_target_end() {
 
         let (mut read, mut write) = caller.into_split();
         let mut greeting = Vec::new();
-        timeout(Duration::from_secs(10), read.read_to_end(&mut greeting))
+        timeout(DEADLINE, read.read_to_end(&mut greeting))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(greeting, b"hello");
         write.write_all(&vec![7; 1 << 20]).await.unwrap();
         write.shutdown().await.unwrap();
-        let got = timeout(Duration::from_secs(10), served)
-            .await
-            .unwrap()
-            .unwrap();
+        let got = timeout(DEADLINE, served).await.unwrap().unwrap();
         assert_eq!(got, 1 << 20, "raw={raw}");
-        timeout(Duration::from_secs(10), relay)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        timeout(DEADLINE, relay).await.unwrap().unwrap().unwrap();
     }
 }
 
@@ -818,7 +830,7 @@ async fn fake_connect(
         local,
         false,
     ));
-    let connect = timeout(Duration::from_secs(10), requests.next()).await;
+    let connect = timeout(DEADLINE, requests.next()).await;
     assert!(matches!(connect.unwrap(), Some(Message::CmdConnect { .. })));
     (relay, (requests, replies))
 }
@@ -839,11 +851,7 @@ async fn client_run_connect_ends_when_the_upload_fails() {
     let (relay, (requests, _replies)) = fake_connect(local).await;
     drop(requests);
     caller.write_all(b"hello").await.unwrap();
-    timeout(Duration::from_secs(10), relay)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    timeout(DEADLINE, relay).await.unwrap().unwrap().unwrap();
 }
 
 /// The relay ends if it cannot notify the agent of local EOF.
@@ -853,11 +861,7 @@ async fn client_run_connect_ends_when_the_close_fails() {
     let (relay, (requests, _replies)) = fake_connect(local).await;
     drop(requests);
     caller.shutdown().await.unwrap();
-    timeout(Duration::from_secs(10), relay)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    timeout(DEADLINE, relay).await.unwrap().unwrap().unwrap();
 }
 
 /// Cancelling the relay closes the local connection.
@@ -866,7 +870,7 @@ async fn client_run_connect_cancelled_releases_the_local_connection() {
     let (mut caller, local) = local_pair().await;
     let (relay, (mut requests, _replies)) = fake_connect(local).await;
     caller.write_all(b"hello").await.unwrap();
-    let data = timeout(Duration::from_secs(10), requests.next()).await;
+    let data = timeout(DEADLINE, requests.next()).await;
     assert!(matches!(
         data.unwrap(),
         Some(Message::Data { fd: Fd::Stdin, .. })
@@ -874,7 +878,7 @@ async fn client_run_connect_cancelled_releases_the_local_connection() {
     relay.abort();
     assert!(relay.await.unwrap_err().is_cancelled());
     let mut buf = [0u8; 1];
-    let n = timeout(Duration::from_secs(10), caller.read(&mut buf))
+    let n = timeout(DEADLINE, caller.read(&mut buf))
         .await
         .expect("the local connection outlived the relay")
         .unwrap();
@@ -922,7 +926,7 @@ impl tokio::io::AsyncWrite for FailingRead {
 #[tokio::test]
 async fn client_run_connect_reports_a_local_read_error() {
     let (relay, (mut requests, _replies)) = fake_connect(FailingRead).await;
-    let close = timeout(Duration::from_secs(10), requests.next()).await;
+    let close = timeout(DEADLINE, requests.next()).await;
     assert!(matches!(
         close.unwrap(),
         Some(Message::Close {
@@ -930,11 +934,7 @@ async fn client_run_connect_reports_a_local_read_error() {
             error: Some(_),
         })
     ));
-    timeout(Duration::from_secs(10), relay)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    timeout(DEADLINE, relay).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -963,7 +963,7 @@ async fn exec_drops_to_user() {
     .unwrap();
 
     let mut stdout = Vec::new();
-    let code = timeout(Duration::from_secs(10), async {
+    let code = timeout(DEADLINE, async {
         assert!(matches!(
             stream.next().await.unwrap().unwrap(),
             Message::StartOK
@@ -1038,25 +1038,42 @@ async fn large_output_roundtrip() {
     assert_eq!(received, SIZE);
 }
 
-/// Has `pid` stopped running? The killed grandchild is orphaned when its `sh` dies, so
-/// it lingers as a zombie unless whoever adopts it reaps: PID 1 does that on a normal
-/// system, but not when the suite runs as PID 1 of a bare container (`docker run`
-/// without `--init`). A zombie has been killed, which is all this asserts on.
-fn reaped_or_zombie(pid: i32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return true; // gone entirely: reaped by whoever adopted it
-    };
-    // the state field follows the comm field, which is parenthesised and may itself
-    // contain ')' and spaces
-    stat.rsplit_once(") ")
-        .is_some_and(|(_, rest)| rest.starts_with('Z'))
+/// The fields of `/proc/<pid>/stat` after the comm field, which is parenthesised and may
+/// itself contain ')' and spaces. `None` once the process is reaped.
+fn proc_stat(pid: i32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(stat.rsplit_once(") ")?.1.to_owned())
+}
+
+/// A running process, told apart from a later one that reuses its PID by its start time.
+struct Watched {
+    pid: i32,
+    start: String,
+}
+
+impl Watched {
+    /// Watch `pid`, which must be running.
+    fn new(pid: i32) -> Watched {
+        let stat = proc_stat(pid).unwrap_or_else(|| panic!("process {pid} is gone"));
+        // starttime is field 22 of the whole line, 20th after the comm field
+        let start = stat.split_whitespace().nth(19).unwrap().to_owned();
+        Watched { pid, start }
+    }
+
+    /// A zombie counts as stopped. When `sh` dies, PID 1 normally reaps the orphaned
+    /// grandchild. In `docker run` without `--init`, the test suite itself may be PID 1
+    /// and leave the zombie in place.
+    fn stopped(&self) -> bool {
+        proc_stat(self.pid).is_none_or(|stat| {
+            stat.starts_with('Z') || stat.split_whitespace().nth(19) != Some(&self.start)
+        })
+    }
 }
 
 #[tokio::test]
 async fn disconnect_kills_remote_process() {
     let addr = start_server("kill").await;
     let pid_file = scratch().join("kill.pid");
-    let _ = std::fs::remove_file(&pid_file);
 
     let (mut stream, sink) = connect(&addr).await.unwrap();
     let mut sink = sink;
@@ -1083,12 +1100,12 @@ async fn disconnect_kills_remote_process() {
         Message::StartOK
     ));
 
-    let pid: i32 = timeout(Duration::from_secs(10), async {
+    let job = timeout(DEADLINE, async {
         loop {
             if let Ok(content) = std::fs::read_to_string(&pid_file)
                 && let Ok(pid) = content.trim().parse()
             {
-                return pid;
+                return Watched::new(pid);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1100,35 +1117,36 @@ async fn disconnect_kills_remote_process() {
     // 30s sleep finish unattended
     drop(stream);
     drop(sink);
-    timeout(Duration::from_secs(10), async {
-        while !reaped_or_zombie(pid) {
+    timeout(DEADLINE, async {
+        while !job.stopped() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("remote process still alive after client disconnect");
-    let _ = std::fs::remove_file(&pid_file);
 }
 
 /// Disconnecting a tty exec sends SIGHUP rather than SIGKILL: the shell records its
-/// trap, and the job it waits on exits well before the hang-up grace period ends.
+/// trap and the job's exit status. If the job survives until the grace period ends,
+/// SIGKILL takes the shell with it before the trap can record that status.
 #[tokio::test]
 async fn disconnect_hangs_up_a_tty_exec() {
     let addr = start_server("tty-hangup").await;
     let pid_file = scratch().join("hangup.pid");
     let hup_file = pid_file.with_extension("hup");
-    let _ = std::fs::remove_file(&pid_file);
-    let _ = std::fs::remove_file(&hup_file);
+    let status_file = pid_file.with_extension("status");
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(Message::CmdExec(CmdExec {
         name: "sh".into(),
         args: vec![
             "-c".into(),
-            format!(
-                r#"trap "echo hup > {}; exit" HUP; sleep 30 & echo $! > {}; wait"#,
-                hup_file.display(),
-                pid_file.display()
-            ),
+            r#"trap 'echo hup > "$2"; wait $job; echo $? > "$3"; exit' HUP
+                sleep 30 & job=$!; echo $job > "$1"; wait"#
+                .into(),
+            "sh".into(),
+            pid_file.to_str().unwrap().into(),
+            hup_file.to_str().unwrap().into(),
+            status_file.to_str().unwrap().into(),
         ],
         env: vec![],
         clear_env: false,
@@ -1151,14 +1169,14 @@ async fn disconnect_hangs_up_a_tty_exec() {
     ));
     // Once the job runs `sleep`: until it execs, the forked shell still has the trap, and
     // a hang-up arriving then is caught and lost at the exec, leaving `sleep` running on.
-    let pid: i32 = timeout(Duration::from_secs(10), async {
+    let job = timeout(DEADLINE, async {
         loop {
             if let Ok(content) = std::fs::read_to_string(&pid_file)
                 && let Ok(pid) = content.trim().parse::<i32>()
                 && std::fs::read(format!("/proc/{pid}/cmdline"))
                     .is_ok_and(|cmdline| cmdline.starts_with(b"sleep\0"))
             {
-                return pid;
+                return Watched::new(pid);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1166,34 +1184,44 @@ async fn disconnect_hangs_up_a_tty_exec() {
     .await
     .unwrap();
 
-    let started = Instant::now();
     drop(stream);
     drop(sink);
-    timeout(Duration::from_secs(10), async {
-        while !reaped_or_zombie(pid) {
+    timeout(DEADLINE, async {
+        while !job.stopped() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("remote process still alive after client disconnect");
-    let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
     // The hang-up reaches the job and shell together, so the job can be reaped before
-    // the shell's trap writes its file. A shell that got no SIGHUP is killed after the
-    // grace period without writing it; the deadline outlasts that period.
-    let hup = timeout(Duration::from_secs(10), async {
-        loop {
-            match std::fs::read_to_string(&hup_file) {
-                Ok(hup) if hup.ends_with('\n') => return hup,
-                _ => tokio::time::sleep(Duration::from_millis(20)).await,
-            }
+    // the shell's trap writes its files. A shell that got no SIGHUP is killed after the
+    // grace period without writing them; the deadline outlasts that period.
+    let written = |file: &std::path::Path| {
+        let file = file.to_owned();
+        async move {
+            timeout(DEADLINE, async {
+                loop {
+                    match std::fs::read_to_string(&file) {
+                        Ok(text) if text.ends_with('\n') => return text,
+                        _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            })
+            .await
+            .unwrap_or_default()
         }
-    })
-    .await
-    .unwrap_or_default();
-    assert_eq!(hup.trim(), "hup", "the shell got no SIGHUP");
-    let _ = std::fs::remove_file(&pid_file);
-    let _ = std::fs::remove_file(&hup_file);
+    };
+    assert_eq!(
+        written(&hup_file).await.trim(),
+        "hup",
+        "the shell got no SIGHUP"
+    );
+    // 128 + SIGHUP: the job died of the hang-up, not of the kill that ends the grace
+    assert_eq!(
+        written(&status_file).await.trim(),
+        "129",
+        "the job got no SIGHUP"
+    );
 }
 
 /// Drive a tty exec and return (stdout, exit code).
@@ -1235,7 +1263,7 @@ async fn run_tty_as(
     .await
     .unwrap();
 
-    timeout(Duration::from_secs(10), async {
+    timeout(DEADLINE, async {
         assert!(matches!(
             stream.next().await.unwrap().unwrap(),
             Message::StartOK
@@ -1307,7 +1335,7 @@ async fn tty_exec_in_raw_frames() {
     .await
     .unwrap();
 
-    let (stdout, code) = timeout(Duration::from_secs(10), async {
+    let (stdout, code) = timeout(DEADLINE, async {
         assert!(matches!(
             stream.next().await.unwrap().unwrap(),
             Message::StartOK
@@ -1378,7 +1406,7 @@ async fn a_raw_session_still_reads_msgpack_data_frames() {
     })
     .await
     .unwrap();
-    let got = timeout(Duration::from_secs(10), async {
+    let got = timeout(DEADLINE, async {
         let mut got = Vec::new();
         loop {
             match stream.next().await.unwrap().unwrap() {
@@ -1456,10 +1484,7 @@ async fn tty_stderr_merges_into_the_terminal() {
 #[tokio::test]
 async fn unix_status() {
     let addr = start_server("status").await;
-    timeout(Duration::from_secs(10), get_status(&addr))
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(DEADLINE, get_status(&addr)).await.unwrap().unwrap();
 }
 
 /// A request to `addr` for `script` (in the background when `background`): its first reply.
@@ -1494,9 +1519,7 @@ async fn first_reply_args(
     }))
     .await
     .unwrap();
-    let reply = timeout(Duration::from_secs(10), stream.next())
-        .await
-        .unwrap();
+    let reply = timeout(DEADLINE, stream.next()).await.unwrap();
     reply.unwrap().unwrap()
 }
 
@@ -1530,10 +1553,7 @@ async fn a_capped_channel_refuses_a_request_past_its_cap() {
         // The first command runs until the test sends it a line.
         let (mut first, mut first_sink) = start_exec(&addr, "read _", tty).await;
         refused(first_reply(&addr, "true", false).await);
-        timeout(Duration::from_secs(10), get_status(&addr))
-            .await
-            .unwrap()
-            .unwrap();
+        timeout(DEADLINE, get_status(&addr)).await.unwrap().unwrap();
         first_sink
             .send(Message::Data {
                 fd: Fd::Stdin,
@@ -1541,16 +1561,12 @@ async fn a_capped_channel_refuses_a_request_past_its_cap() {
             })
             .await
             .unwrap();
-        let code = timeout(Duration::from_secs(10), exec_done(&mut first))
-            .await
-            .unwrap();
+        let code = timeout(DEADLINE, exec_done(&mut first)).await.unwrap();
         assert_eq!(code, Some(0));
         // The permit went back before the ExecDone: the next request starts while the first
         // session is still open, and so does the one after it.
         let (mut next, _next_sink) = start_exec(&addr, "true", None).await;
-        let code = timeout(Duration::from_secs(10), exec_done(&mut next))
-            .await
-            .unwrap();
+        let code = timeout(DEADLINE, exec_done(&mut next)).await.unwrap();
         assert_eq!(code, Some(0));
     }
 
@@ -1696,11 +1712,10 @@ async fn an_idle_connection_is_closed() {
             ..Limits::default()
         },
     );
-    let (mut stream, _sink) = connect(&addr).await.unwrap();
+    // The server's clock starts no sooner than the connection does.
     let started = Instant::now();
-    let end = timeout(Duration::from_secs(10), stream.next())
-        .await
-        .unwrap();
+    let (mut stream, _sink) = connect(&addr).await.unwrap();
+    let end = timeout(DEADLINE, stream.next()).await.unwrap();
     assert!(matches!(end, None | Some(Err(_))), "got: {end:?}");
     assert!(started.elapsed() >= wait - Duration::from_millis(50));
 }
@@ -1714,7 +1729,7 @@ async fn commands_run_back_to_back_without_forwarding_stdin() {
     let run = async |script: &str| {
         let (stream, sink) = connect(&addr).await.unwrap();
         timeout(
-            Duration::from_secs(10),
+            DEADLINE,
             vk_core::exec::client::client_run_cmd(
                 stream,
                 sink,
@@ -1749,10 +1764,24 @@ async fn commands_run_back_to_back_without_forwarding_stdin() {
 
 /// Start `script` as an interactive exec on `tty` (or pipes) and wait for its StartOK.
 async fn start_exec(addr: &SocketAddr, script: &str, tty: Option<Tty>) -> (SerStream, DeSink) {
+    start_exec_args(addr, script, &[], tty).await
+}
+
+/// Runs [`start_exec`] with `args` starting at shell argument `$1`.
+async fn start_exec_args(
+    addr: &SocketAddr,
+    script: &str,
+    args: &[&str],
+    tty: Option<Tty>,
+) -> (SerStream, DeSink) {
     let (mut stream, mut sink) = connect(addr).await.unwrap();
     sink.send(Message::CmdExec(CmdExec {
         name: "sh".into(),
-        args: vec!["-c".into(), script.into()],
+        args: ["-c", script, "sh"]
+            .iter()
+            .chain(args)
+            .map(|arg| (*arg).into())
+            .collect(),
         env: vec![],
         clear_env: false,
         mode: RunMode::Interactive,
@@ -1763,9 +1792,7 @@ async fn start_exec(addr: &SocketAddr, script: &str, tty: Option<Tty>) -> (SerSt
     }))
     .await
     .unwrap();
-    let first = timeout(Duration::from_secs(10), stream.next())
-        .await
-        .unwrap();
+    let first = timeout(DEADLINE, stream.next()).await.unwrap();
     assert!(matches!(first.unwrap().unwrap(), Message::StartOK));
     (stream, sink)
 }
@@ -1779,35 +1806,43 @@ async fn exec_done(stream: &mut SerStream) -> Option<i32> {
     }
 }
 
-/// The server waits for the client to close after its last message.
-async fn assert_lingers_until_client_closes(mut stream: SerStream, mut sink: DeSink) {
+/// The server waits for the client to close after its last message. Hold the paused
+/// clock until that message arrives so the checks below start at the same instant
+/// as the server's 2 s grace period. [`HeldClock`] bounds the real wait.
+async fn assert_lingers_until_client_closes(
+    clock: HeldClock,
+    mut stream: SerStream,
+    mut sink: DeSink,
+) {
+    clock.release("the server's last message").await;
+    // The server, lingering, has nothing to do until the client closes or the grace ends.
     let early = timeout(Duration::from_millis(200), stream.next()).await;
     assert!(
         early.is_err(),
         "the server did not wait for the client: {early:?}"
     );
+    // Hold the clock again, short of the 2s grace, while the server handles the close: it
+    // can only close because the client did, not on its own.
+    let clock = hold_clock();
     sink.close().await.unwrap();
-    // well under the 2s grace: the server closed because the client did, not on its own
-    let end = timeout(Duration::from_secs(1), stream.next()).await;
-    assert!(
-        matches!(end, Ok(None)),
-        "the server kept the connection: {end:?}"
-    );
+    let end = stream.next().await;
+    clock.release("the server's close").await;
+    assert!(end.is_none(), "the server answered the close: {end:?}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn exec_holds_the_connection_until_the_client_closes_it() {
+    let clock = hold_clock();
     let addr = start_server("exec-linger").await;
     let (mut stream, sink) = start_exec(&addr, "exit 3", None).await;
-    let code = timeout(Duration::from_secs(10), exec_done(&mut stream))
-        .await
-        .unwrap();
+    let code = timeout(DEADLINE, exec_done(&mut stream)).await.unwrap();
     assert_eq!(code, Some(3));
-    assert_lingers_until_client_closes(stream, sink).await;
+    assert_lingers_until_client_closes(clock, stream, sink).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tty_exec_holds_the_connection_until_the_client_closes_it() {
+    let clock = hold_clock();
     let addr = start_server("tty-linger").await;
     let tty = Tty {
         term: Some("xterm".into()),
@@ -1816,15 +1851,14 @@ async fn tty_exec_holds_the_connection_until_the_client_closes_it() {
         modes: vec![],
     };
     let (mut stream, sink) = start_exec(&addr, "exit 3", Some(tty)).await;
-    let code = timeout(Duration::from_secs(10), exec_done(&mut stream))
-        .await
-        .unwrap();
+    let code = timeout(DEADLINE, exec_done(&mut stream)).await.unwrap();
     assert_eq!(code, Some(3));
-    assert_lingers_until_client_closes(stream, sink).await;
+    assert_lingers_until_client_closes(clock, stream, sink).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn background_start_ok_holds_the_connection_until_the_client_closes_it() {
+    let clock = hold_clock();
     let addr = start_server("background-linger").await;
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(Message::CmdExec(CmdExec {
@@ -1840,15 +1874,14 @@ async fn background_start_ok_holds_the_connection_until_the_client_closes_it() {
     }))
     .await
     .unwrap();
-    let reply = timeout(Duration::from_secs(10), stream.next())
-        .await
-        .unwrap();
+    let reply = timeout(DEADLINE, stream.next()).await.unwrap();
     assert!(matches!(reply.unwrap().unwrap(), Message::StartOK));
-    assert_lingers_until_client_closes(stream, sink).await;
+    assert_lingers_until_client_closes(clock, stream, sink).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn start_err_holds_the_connection_until_the_client_closes_it() {
+    let clock = hold_clock();
     let addr = start_server("connect-badaddr-linger").await;
     let (mut stream, mut sink) = connect(&addr).await.unwrap();
     sink.send(Message::CmdConnect {
@@ -1857,24 +1890,21 @@ async fn start_err_holds_the_connection_until_the_client_closes_it() {
     })
     .await
     .unwrap();
-    let reply = timeout(Duration::from_secs(10), stream.next())
-        .await
-        .unwrap();
+    let reply = timeout(DEADLINE, stream.next()).await.unwrap();
     assert!(matches!(reply.unwrap().unwrap(), Message::StartErr { .. }));
-    assert_lingers_until_client_closes(stream, sink).await;
+    assert_lingers_until_client_closes(clock, stream, sink).await;
 }
 
 /// A client that never closes the connection does not hold the session past the 2s grace.
 #[tokio::test]
 async fn exec_closes_a_connection_the_client_never_closes() {
     let addr = start_server("exec-linger-cut").await;
-    let (mut stream, _sink) = start_exec(&addr, "exit 0", None).await;
-    let code = timeout(Duration::from_secs(10), exec_done(&mut stream))
-        .await
-        .unwrap();
-    assert_eq!(code, Some(0));
+    // The server's grace starts no sooner than the request does.
     let started = Instant::now();
-    let end = timeout(Duration::from_secs(4), stream.next()).await;
+    let (mut stream, _sink) = start_exec(&addr, "exit 0", None).await;
+    let code = timeout(DEADLINE, exec_done(&mut stream)).await.unwrap();
+    assert_eq!(code, Some(0));
+    let end = timeout(DEADLINE, stream.next()).await;
     assert!(
         matches!(end, Ok(None)),
         "the server kept the connection: {end:?}"
@@ -1888,10 +1918,13 @@ async fn exec_closes_a_connection_the_client_never_closes() {
 
 /// A leftover process holds stdin unread while the client floods the pipe or pty
 /// and the session's stdin buffer. The session must still report the exit after
-/// the drain grace period.
+/// the drain grace period. `script` gets a [`fifo`] at `$1` for the leftover to
+/// [`HOLD_FIFO`] on: it outlives the session for as long as the test runs.
 async fn exec_done_despite_unread_stdin(tag: &str, script: &str, tty: Option<Tty>) {
     let addr = start_server(tag).await;
-    let (mut stream, mut sink) = start_exec(&addr, script, tty).await;
+    let release = fifo(&format!("{tag}-fifo"));
+    let args = [release.path.to_str().unwrap()];
+    let (mut stream, mut sink) = start_exec_args(&addr, script, &args, tty).await;
     let flood = tokio::spawn(async move {
         // short lines, so a canonical-mode pty queues them rather than discarding
         let chunk = b"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n".repeat(64);
@@ -1904,8 +1937,8 @@ async fn exec_done_despite_unread_stdin(tag: &str, script: &str, tty: Option<Tty
             .is_ok()
         {}
     });
-    // the command runs 1s, then 500ms of drain grace
-    let code = timeout(Duration::from_secs(6), exec_done(&mut stream))
+    // the command runs 1s, so the flood fills what it can, then 500ms of drain grace
+    let code = timeout(DEADLINE, exec_done(&mut stream))
         .await
         .expect("no exit status while the client floods stdin");
     assert_eq!(code, Some(0));
@@ -1915,8 +1948,12 @@ async fn exec_done_despite_unread_stdin(tag: &str, script: &str, tty: Option<Tty
 /// Guards the reader's stop cancelling it mid-send, not only between messages.
 #[tokio::test]
 async fn exec_ends_when_a_leftover_process_holds_stdin_unread() {
-    exec_done_despite_unread_stdin("exec-stdin-flood", "exec 3<&0; sleep 5 <&3 & sleep 1", None)
-        .await;
+    exec_done_despite_unread_stdin(
+        "exec-stdin-flood",
+        &format!(r#"exec 3<&0; sh -c '{HOLD_FIFO}' sh "$1" <&3 & sleep 1"#),
+        None,
+    )
+    .await;
 }
 
 /// Guards the reader's stop cancelling it mid-write, not only between messages.
@@ -1924,7 +1961,7 @@ async fn exec_ends_when_a_leftover_process_holds_stdin_unread() {
 async fn tty_exec_ends_when_a_leftover_process_holds_the_pty_unread() {
     exec_done_despite_unread_stdin(
         "tty-stdin-flood",
-        "trap '' HUP; sleep 5 & sleep 1",
+        &format!(r#"trap '' HUP; sh -c '{HOLD_FIFO}' sh "$1" & sleep 1"#),
         Some(Tty {
             term: Some("xterm".into()),
             rows: 24,

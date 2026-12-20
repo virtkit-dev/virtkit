@@ -516,10 +516,10 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-        // Rounds each side must complete *while the other is still going*, and a ceiling on
-        // the bind loop so a writer that died takes the test down instead of hanging it.
+        // Both sides must complete ROUNDS while the other is active. Bound the bind loop
+        // by time so a dead writer fails the test and a starved writer can catch up.
         const ROUNDS: u64 = 200;
-        const GIVE_UP: u64 = ROUNDS * 100;
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
 
         let dir = scratch("bind-umask");
         // What this process creates when nothing is interfering — a file and a directory,
@@ -580,7 +580,10 @@ mod tests {
         barrier.wait();
         let mut binds = 0u64;
         while binds < ROUNDS || writes.load(Ordering::Relaxed) < ROUNDS {
-            assert!(binds < GIVE_UP, "the writer thread stopped making progress");
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the writer thread stopped making progress"
+            );
             let path = dir.join(format!("s{binds}.sock"));
             // Dropped at once: the listener is not what is under test, and holding every one
             // of them open would push a modest RLIMIT_NOFILE.

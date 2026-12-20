@@ -4024,6 +4024,7 @@ dependencies = [
  "tokio-util",
  "tokio-vsock",
  "vk-fs",
+ "vk-testtmp",
 ]
 
 [[package]]

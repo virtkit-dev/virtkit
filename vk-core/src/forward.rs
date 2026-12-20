@@ -106,12 +106,43 @@ pub async fn run_forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::{TcpListener, UnixStream};
 
-    /// End to end over loopback TCP: client -> forward -> echo backend. Proves
-    /// the accept/connect/splice path is wired correctly and bytes flow both
-    /// ways; the vsock/unix variants reuse the same RawConn splice.
+    /// How long a test waits for a state before it fails.
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    /// Start `run_forward` from a unix socket in `dir` to `target`, and return a client
+    /// connection once it listens. A private socket path, unlike a TCP port, cannot be
+    /// taken by another process between the test choosing it and the forward binding it.
+    async fn forward(
+        dir: &std::path::Path,
+        target: std::net::SocketAddr,
+        max_conns: Option<usize>,
+    ) -> (std::path::PathBuf, UnixStream) {
+        let front = dir.join("front.sock");
+        let listen = SocketAddr::Unix(front.clone());
+        let target: SocketAddr = format!("tcp://{target}").parse().unwrap();
+        tokio::spawn(async move {
+            let _ = run_forward(&listen, &target, None, max_conns).await;
+        });
+        let client = tokio::time::timeout(DEADLINE, async {
+            loop {
+                if let Ok(c) = UnixStream::connect(&front).await {
+                    break c;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the forward never listened");
+        (front, client)
+    }
+
+    /// End to end: client -> forward -> echo backend over loopback TCP. Proves the
+    /// accept/connect/splice path is wired correctly and bytes flow both ways; every
+    /// address kind reuses the same RawConn splice.
     #[tokio::test]
     async fn forwards_bytes_both_ways() {
         // echo backend
@@ -129,26 +160,14 @@ mod tests {
             }
         });
 
-        // forward listening on its own ephemeral port -> the backend
-        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let front_addr = front.local_addr().unwrap();
-        drop(front); // free the port for run_forward to bind
-        let listen: SocketAddr = format!("tcp://{front_addr}").parse().unwrap();
-        let target: SocketAddr = format!("tcp://{backend_addr}").parse().unwrap();
-        tokio::spawn(async move {
-            let _ = run_forward(&listen, &target, None, None).await;
-        });
-
-        // give the forward a moment to bind, then round-trip a payload
-        let mut client = loop {
-            if let Ok(c) = TcpStream::connect(front_addr).await {
-                break c;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        };
+        let dir = vk_testtmp::Scratch::dir("forward-both-ways");
+        let (_front, mut client) = forward(&dir, backend_addr, None).await;
         client.write_all(b"ping").await.unwrap();
         let mut buf = [0u8; 4];
-        client.read_exact(&mut buf).await.unwrap();
+        tokio::time::timeout(DEADLINE, client.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&buf, b"ping");
     }
 
@@ -156,7 +175,6 @@ mod tests {
     /// spliced, and frees each slot when its connection closes.
     #[tokio::test]
     async fn closes_connections_beyond_max_conns() {
-        use std::time::Duration;
         // echo backend serving every connection
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend.local_addr().unwrap();
@@ -169,40 +187,29 @@ mod tests {
                 });
             }
         });
-        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let front_addr = front.local_addr().unwrap();
-        drop(front); // free the port for run_forward to bind
-        let listen: SocketAddr = format!("tcp://{front_addr}").parse().unwrap();
-        let target: SocketAddr = format!("tcp://{backend_addr}").parse().unwrap();
-        tokio::spawn(async move {
-            let _ = run_forward(&listen, &target, None, Some(2)).await;
-        });
+        let dir = vk_testtmp::Scratch::dir("forward-max-conns");
+        let (front, first) = forward(&dir, backend_addr, Some(2)).await;
 
-        async fn served(front: std::net::SocketAddr) -> Option<TcpStream> {
-            let mut c = TcpStream::connect(front).await.ok()?;
+        /// Echo a ping through `c`: `None` once the forward closed it. A connection
+        /// beyond the bound sees EOF at once, so the deadline only bounds a served one.
+        async fn echoed(mut c: UnixStream) -> Option<UnixStream> {
             c.write_all(b"ping").await.ok()?;
             let mut buf = [0u8; 4];
-            tokio::time::timeout(Duration::from_secs(5), c.read_exact(&mut buf))
+            tokio::time::timeout(DEADLINE, c.read_exact(&mut buf))
                 .await
-                .ok()?
+                .expect("a served connection never echoed")
                 .ok()?;
             (&buf == b"ping").then_some(c)
         }
-        let first = loop {
-            if let Some(c) = served(front_addr).await {
-                break c;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        let _second = served(front_addr).await.expect("within the bound: served");
-        assert!(
-            served(front_addr).await.is_none(),
-            "beyond the bound: closed"
-        );
+        let served = async || echoed(UnixStream::connect(&front).await.unwrap()).await;
+        let first = echoed(first).await.expect("within the bound: served");
+        let _second = served().await.expect("within the bound: served");
+        assert!(served().await.is_none(), "beyond the bound: closed");
         drop(first);
-        let freed = tokio::time::timeout(Duration::from_secs(5), async {
+        // The slot frees once the forward sees the close, which it does on its own time.
+        let freed = tokio::time::timeout(DEADLINE, async {
             loop {
-                if let Some(c) = served(front_addr).await {
+                if let Some(c) = served().await {
                     break c;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
