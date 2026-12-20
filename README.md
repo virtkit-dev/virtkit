@@ -385,9 +385,11 @@ annotated file; it is parsed by the test suite, so it always matches what `vk` a
 A compose file is `services:`, `volumes:` ([named volumes](#named-volumes)) and `secrets:`
 (a deprecated `version:` is accepted and ignored). vk parses it strictly: an unknown key
 anywhere is an error, so a docker `networks:` section is refused rather than skipped. A
-service uses `image:` or `build:`, plus any of `environment`, `env_file`, `command`,
-`entrypoint`, `user`, `hostname`, `depends_on`, `healthcheck`, `volumes`, `profiles` and the
-`x-virtkit` marker. Every host path is relative to the compose file.
+service uses `image:` or `build:`. An `image:` starting with `.` or `/` names a
+[bundle](#windows-guests) directory containing `vm.json`. Relative host paths resolve from
+the compose file's directory. Services can also specify `environment`, `env_file`, `command`,
+`entrypoint`, `user`, `hostname`, `depends_on`, `healthcheck`, `volumes`, `profiles`,
+`secrets` and `x-virtkit`.
 
 #### Images and builds
 
@@ -1271,6 +1273,54 @@ at the address its name resolves to:
 - `healthcheck:` runs through qemu-ga, so `depends_on` conditions work across Windows and
   Linux services, and services start side by side as their dependencies allow.
 
+**Machines in compose.** With `x-virtkit: { machine: true }`, a bundle service keeps the same
+machine across starts, like `vk run ./bundle --state-dir DIR`. It reuses the overlays in
+`svc-<name>/` or a persistent bundle's own disks, along with the machine's UEFI variables,
+TPM state and identity. It skips provisioning and is up when its VMM starts.
+
+A machine accepts `cpus`, `mem`, `reclaim`, `usb`, `depends_on`, `profiles` and these settings.
+
+- `tap` makes the switch port a second NIC with a lease but no route. In Windows, vk sets
+  a static `ip:` and adds the other services' names to the hosts file. If qemu-ga cannot
+  identify the OS, vk still tries Windows setup for a static `ip:` but skips it for DHCP.
+  On other systems, set the address in the guest.
+- `hostname` names the machine on the run's LAN without changing the guest's hostname.
+- `healthcheck` runs through qemu-ga. Outside Windows, use the exec form (`["CMD", …]`).
+
+Machines such as a Windows desktop or the Home Assistant OS appliance below accept no
+`command`, `environment`, `env_file`, `secrets` or `volumes`.
+
+```yaml
+services:
+  haos:
+    image: ./haos                    # vm.json + disks, "persistent": true
+    x-virtkit:
+      machine: true
+      mem: 4G
+      usb: ["10c4:ea60"]             # a Zigbee stick
+      tap: { name: vknas0, mac: "02:76:6b:00:00:01" }
+```
+
+While the project runs, `vk start`, `stop` and `restart NAME/haos` control just that service.
+`vk console NAME/haos` attaches to its serial console. `vk exec` supports Windows only and
+refuses commands if qemu-ga identifies another OS.
+
+Use `--name`, `--detach` or `--state-dir` to keep the machine. Resume it with `vk start NAME`.
+A new `vk run --detach` starts another machine unless you reuse the same `--state-dir`.
+
+With the project stopped, `vk delete NAME/haos` removes the service directory. `vk delete NAME`
+removes the managed run directory but keeps a custom state directory outside vk's run base.
+A persistent bundle keeps its own disks.
+
+vk checks the saved machine's bundle before reusing its state. A persistent bundle can be
+renamed. Leave any other where it is: the machine's disks are overlays over its path.
+To switch bundles or change `machine` and start fresh, stop the run and remove `svc-<name>/`.
+If you copied a persistent bundle or want to keep a previous service's disks, follow the error's
+instructions for recording the bundle path instead.
+
+`vk snapshot --run-dir` leaves machines running. `--from-snapshot` boots them from their
+own disks. A snapshot bundle cannot be a machine.
+
 **Reach a running guest.** Everything goes through qemu-ga, as SYSTEM:
 
 ```sh
@@ -1285,20 +1335,22 @@ vk pause ./run && vk resume ./run               # freeze and thaw a vk run of a 
 **Snapshots.** `vk snapshot <pid|dir> --out <dir>` saves a running bundle's memory, device
 state and disks, then ends it. `vk run <dir>` resumes it as often as wanted.
 `vk snapshot --run-dir <state-dir> --out <dir>` does the same for every Windows service of
-a compose run, and `vk run --compose … --from-snapshot <dir>` brings them back without
-provisioning (the AD lab in 8 s). Each service must keep the address, tap, vCPUs and memory
-it was snapshotted with. A restored guest's clock is set through qemu-ga; until then Kerberos
-may fail. A snapshot depends on the bundle it was taken from and must be written on the
-run's filesystem.
+a compose run except machines. `vk run --compose … --from-snapshot <dir>` resumes the saved
+services without provisioning (the AD lab in 8 s). Each needs its original address, tap,
+vCPUs and memory. Kerberos may fail until qemu-ga sets the restored guest's clock.
+A snapshot depends on its source bundle and must be written on the run's filesystem.
 
 **Persistent bundles.** With `"persistent": true` in its `vm.json`, a bundle is its machine: a
 run writes the bundle's disks themselves instead of overlays, so they hold what the guest
 wrote and a guest's trims (`fstrim`) give the space back to the host. A run holds each disk
 locked, so no second run of the bundle starts meanwhile. Such a VM cannot be snapshotted
-(`vk snapshot` refuses it), nor be a compose service, whose every start is a new machine. An
-overlay a `--state-dir` run kept from before is merged into its disk at the next start and
-removed (a reflink of the disk where the filesystem has them, synced, then renamed into place).
-Without the option, a run starts overlays over the disks as they are.
+(`vk snapshot` refuses it). A persistent bundle requires `x-virtkit.machine` in compose.
+Without `x-virtkit.machine`, a bundle service starts fresh or resumes a snapshot.
+
+When a bundle becomes persistent, vk merges any saved `--state-dir` overlay into its disk
+at the next start, then removes the overlay. It writes a new qcow2 or, for a raw disk,
+uses a reflink where available and a copy otherwise. It syncs the merged disk before
+renaming it into place. Without `persistent`, vk uses overlays over the existing disks.
 
 **Firmware, Secure Boot and TPM.** Released `vk` embeds edk2's CloudHv firmware; a source
 build embeds `dist/CLOUDHV.fd` from `./build-firmware.sh` (`VIRTKIT_UEFI_FIRMWARE` selects

@@ -18,6 +18,10 @@
 //!
 //! A service started from its snapshot (`vk run --compose --from-snapshot`) resumes instead of
 //! booting, provisioned already: it is up once its qemu-ga answers, and its clock is then set.
+//!
+//! A machine service (`x-virtkit.machine`) keeps its overlays, UEFI variables and identity
+//! across starts like `vk run` with `--state-dir`. Persistent bundles use their own disks.
+//! The service skips provisioning and is up when its VMM starts.
 
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -59,20 +63,92 @@ pub const ADDRESS: &str = "address";
 const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEM: &str = "4G";
 
-/// Boot the bundle unit `svc` in its runtime dir `dir`, on the switch port `net_port`. Returns
-/// the VMM and its optional UEFI image. Keep the image open until the VMM exits.
+/// Check the service mode against the bundle and any saved state in `state`.
+/// A machine requires a state directory so its disks and identity survive the run.
+pub fn check(unit: &crate::compose::Unit, state: Option<&Path>) -> Result<()> {
+    let crate::compose::Source::Bundle { dir, machine, .. } = &unit.source else {
+        return Ok(());
+    };
+    let name = &unit.name;
+    let context = || format!("service {name}");
+    let bundle = Bundle::open(dir).with_context(context)?;
+    let manifest = &bundle.manifest;
+    if manifest.persistent && !machine {
+        bail!(
+            "service {name}: {}: a persistent bundle's disks are its one machine's: give the \
+             service `x-virtkit.machine: true`",
+            dir.display()
+        );
+    }
+    if manifest.snapshot.is_some() && *machine {
+        bail!(
+            "service {name}: {} is a snapshot, which resumes with its disks as it was taken: it \
+             cannot be a machine (`x-virtkit.machine`), which keeps them",
+            dir.display()
+        );
+    }
+    let kept = state.map(|state| state.join(format!("svc-{name}")));
+    match kept {
+        Some(kept) if *machine => crate::uefi::check_machine(&kept, &bundle).with_context(context),
+        Some(kept) => check_new_machine(&kept).with_context(context),
+        None if *machine => bail!(
+            "service {name} is a machine, whose state this run would not keep: give the run a \
+             `--name` or a `--state-dir`"
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Refuse to start a new machine over the one the runtime dir `dir` keeps
+/// (`x-virtkit.machine`): it is its only copy.
+fn check_new_machine(dir: &Path) -> Result<()> {
+    if dir.join(crate::uefi::MACHINE).exists() && crate::uefi::has_machine_state(dir) {
+        bail!(
+            "{} keeps the machine the service was (`x-virtkit.machine`), which a new one would \
+             replace: set it back, or with the run stopped, remove the directory",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Boot the bundle unit `svc` in its runtime dir `dir`, on the switch port `net_port`, as a new
+/// machine. Returns the VMM and its optional UEFI image. Keep the image open until the VMM
+/// exits.
 pub fn boot(
     svc: &crate::units::Provisioned,
     dir: &Path,
     net_port: u32,
     gateway: Ipv4Addr,
 ) -> Result<(Child, Option<crate::embed::Resolved>)> {
+    boot_as(svc, dir, net_port, gateway, false).map(|(child, firmware, _)| (child, firmware))
+}
+
+/// [`boot`] for a machine service: the machine `dir` kept, or a persistent bundle's own disks.
+/// The locks on its disks come back with the VMM, to keep until it exits.
+pub fn boot_machine(
+    svc: &crate::units::Provisioned,
+    dir: &Path,
+    net_port: u32,
+    gateway: Ipv4Addr,
+) -> Result<(Child, Option<crate::embed::Resolved>, Vec<std::fs::File>)> {
+    boot_as(svc, dir, net_port, gateway, true)
+}
+
+fn boot_as(
+    svc: &crate::units::Provisioned,
+    dir: &Path,
+    net_port: u32,
+    gateway: Ipv4Addr,
+    machine: bool,
+) -> Result<(Child, Option<crate::embed::Resolved>, Vec<std::fs::File>)> {
+    use std::os::fd::AsRawFd;
+    let label = format!("service {}", svc.name);
     let bundle = Bundle::open(&svc.ext4)?;
     // Every start, restarts included: the tap may have gone or been taken since the last.
     if let Some(tap) = &svc.tap {
         crate::net::probe_tap(&tap.tap).with_context(|| format!("service {}", svc.name))?;
     }
-    let disks = new_machine(dir, &bundle)?;
     let cpus = svc.cpus.or(bundle.manifest.cpus).unwrap_or(DEFAULT_CPUS);
     let mem = svc
         .mem
@@ -99,7 +175,16 @@ pub fn boot(
         .as_ref()
         .map(|_| bundle.dir.as_path());
     let trim = crate::uefi::trim_spec(dir, &bundle.manifest, svc.reclaim, &mem)
-        .with_context(|| format!("service {}", svc.name))?;
+        .with_context(|| label.clone())?;
+    let usb =
+        crate::uefi::usb_devices(&bundle.manifest, &svc.usb).with_context(|| label.clone())?;
+    // Last, as it may merge a kept overlay into its disk for good.
+    let (disks, locks) = if machine {
+        crate::winbuild::warn_evaluation(&svc.ext4, &label);
+        kept_machine(dir, &bundle).with_context(|| label.clone())?
+    } else {
+        (new_machine(dir, &bundle)?, Vec::new())
+    };
     let mut spec = crate::uefi::guest_spec(
         firmware.as_ref(),
         dir,
@@ -110,8 +195,8 @@ pub fn boot(
         restore,
     )?;
     crate::uefi::machine_spec(&mut spec, dir, &bundle.manifest, trim.as_deref());
-    spec.usb = crate::uefi::usb_devices(&bundle.manifest, &svc.usb)
-        .with_context(|| format!("service {}", svc.name))?;
+    spec.usb = usb;
+    spec.pass_fds = locks.iter().map(AsRawFd::as_raw_fd).collect();
     // A tap is the first NIC, the switch port the next, which the switch leases without a route.
     spec.net = crate::uefi::tap_net(svc.tap.as_ref());
     spec.nics = crate::vmm::switch_attach(
@@ -128,14 +213,51 @@ pub fn boot(
         let socket = dir.join(crate::uefi::GUEST_AGENT_SOCKET);
         crate::guesttrim::trim_when_up(svc.name.clone(), socket, trim, None, child.id());
     }
-    Ok((child, firmware))
+    // A new machine's tap is configured by its provisioning, a machine's as `vk run` does it.
+    if let (true, Some(tap)) = (machine, &svc.tap) {
+        let hosts = svc.tap_hosts.clone();
+        crate::uefi::set_tap_address_when_up(
+            label,
+            dir.to_path_buf(),
+            tap.clone(),
+            hosts,
+            child.id(),
+        );
+    }
+    Ok((child, firmware, locks))
+}
+
+/// Return the machine's disks and locks. On first start, write the marker before
+/// creating disks so [`crate::uefi::check_machine`] accepts them after a failed boot.
+/// On later starts, update the marker only after validating the bundle path
+/// against the disks.
+fn kept_machine(
+    dir: &Path,
+    bundle: &Bundle,
+) -> Result<(Vec<crate::vmm::Disk>, Vec<std::fs::File>)> {
+    crate::uefi::check_machine(dir, bundle)?;
+    if !crate::uefi::has_machine_state(dir) {
+        crate::uefi::keep_machine(dir, bundle)?;
+    }
+    let files = crate::uefi::machine_files(dir, bundle, false)?;
+    crate::uefi::keep_machine(dir, bundle)?;
+    Ok(files)
 }
 
 /// Start a new machine every start: remove the previous overlays, generation ID, UUID, UEFI
 /// variables and TPM state from `dir`, then recreate the overlays and variable store from
-/// `bundle`.
+/// `bundle`, unless `dir` keeps a machine ([`check_new_machine`]).
 fn new_machine(dir: &Path, bundle: &Bundle) -> Result<Vec<crate::vmm::Disk>> {
-    crate::uefi::remove_files(dir, [crate::uefi::GENERATION_ID, crate::uefi::SYSTEM_UUID])?;
+    check_new_machine(dir)?;
+    crate::uefi::remove_files(
+        dir,
+        [
+            crate::uefi::GENERATION_ID,
+            crate::uefi::SYSTEM_UUID,
+            // A failed start's, which would claim the disks made here.
+            crate::uefi::MACHINE,
+        ],
+    )?;
     // A persistent bundle is refused: its disks are one machine's.
     crate::uefi::machine_files(dir, bundle, true).map(|(disks, _)| disks)
 }
@@ -357,11 +479,17 @@ pub fn stop(name: &str, child: &mut Child, dir: &Path) -> bool {
     off
 }
 
-/// Restart the Windows guest behind the qemu-ga socket in `dir` in place; `false` when its
-/// agent does not answer.
-pub fn reboot(dir: &Path) -> bool {
+/// Request an in-place reboot through qemu-ga in `dir`. Return `false` on connection
+/// failure or a failed reboot request. A `machine` may run any OS and treats silence
+/// after the request as success ([`crate::qga::Client::reboot`]).
+pub fn reboot(dir: &Path, machine: bool) -> bool {
     crate::qga::Client::connect(&dir.join(GUEST_AGENT_SOCKET), Duration::from_secs(5))
-        .and_then(|mut ga| ga.exec("shutdown.exe", &["/r", "/t", "0"].map(String::from), false))
+        .and_then(|mut ga| match machine {
+            true => ga.reboot(),
+            false => ga
+                .exec("shutdown.exe", &["/r", "/t", "0"].map(String::from), false)
+                .map(drop),
+        })
         .is_ok()
 }
 
@@ -601,6 +729,172 @@ mod tests {
             assert!(result.is_err(), "{failing}");
             assert!(opened.is_empty(), "{failing}");
         }
+    }
+
+    #[test]
+    fn a_machine_is_rebooted_by_its_agent_whatever_its_os() {
+        use crate::qga::testutil::{TempDir, agent_socket, synced};
+        let dir = TempDir::new(&format!(
+            "winsvc-reboot-{}",
+            crate::scratch::random_nonce().unwrap()
+        ));
+        let (seen, asked) = std::sync::mpsc::channel();
+        agent_socket(
+            &dir.0.join(GUEST_AGENT_SOCKET),
+            move |request| match request["execute"].as_str() {
+                Some("guest-sync-delimited") => synced(request),
+                _ => {
+                    let _ = seen.send(request.clone());
+                    Vec::new()
+                }
+            },
+        );
+        assert!(reboot(&dir.0, true));
+        let asked = asked.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(asked["execute"], "guest-shutdown");
+        assert_eq!(asked["arguments"]["mode"], "reboot");
+        // An agent that refuses leaves it to a hard reset.
+        std::fs::remove_file(dir.0.join(GUEST_AGENT_SOCKET)).unwrap();
+        agent_socket(
+            &dir.0.join(GUEST_AGENT_SOCKET),
+            |request| match request["execute"].as_str() {
+                Some("guest-sync-delimited") => synced(request),
+                _ => b"{\"error\": {\"class\": \"CommandNotFound\", \"desc\": \"no\"}}\n".to_vec(),
+            },
+        );
+        assert!(!reboot(&dir.0, true));
+    }
+
+    /// A scratch dir of `test`'s own, with a bundle whose `vm.json` is `manifest` in `img` and
+    /// an empty runtime dir `run`.
+    fn bundle(test: &str, manifest: &str) -> crate::testtmp::Scratch {
+        let base = crate::testtmp::Scratch::path(format!(
+            "vk-winsvc-{test}-{}",
+            crate::scratch::random_nonce().unwrap()
+        ));
+        std::fs::create_dir_all(base.join("img")).unwrap();
+        std::fs::create_dir_all(base.join("run")).unwrap();
+        std::fs::write(base.join("img").join(crate::uefi::MANIFEST), manifest).unwrap();
+        std::fs::write(base.join("img/d"), vec![0u8; 1 << 20]).unwrap();
+        base
+    }
+
+    /// A first start that fails once it has made disks leaves them to the machine's next start.
+    #[test]
+    fn a_machine_whose_first_start_failed_starts_again() {
+        // A child another test forks meanwhile would hold a lock on.
+        if crate::testutil::rerun_alone(
+            "winsvc::tests::a_machine_whose_first_start_failed_starts_again",
+        ) {
+            return;
+        }
+        let base = bundle(
+            "machine-retry",
+            r#"{"firmware": "uefi", "disks": ["d"], "uefi_vars": "vars.fd"}"#,
+        );
+        let (dir, img) = (base.join("run"), Bundle::open(&base.join("img")).unwrap());
+        assert!(kept_machine(&dir, &img).is_err(), "no variables to copy");
+        assert!(dir.join("disk0.qcow2").exists());
+        let vars = vec![0u8; crate::uefi::UEFI_VARS_LEN as usize];
+        std::fs::write(base.join("img/vars.fd"), vars).unwrap();
+        kept_machine(&dir, &img).unwrap();
+
+        // Failed before it made any, it claims nothing of the new machine started next.
+        let other = base.join("other");
+        std::fs::create_dir(&other).unwrap();
+        crate::uefi::keep_machine(&other, &img).unwrap();
+        new_machine(&other, &img).unwrap();
+        assert!(!other.join(crate::uefi::MACHINE).exists());
+        assert!(kept_machine(&other, &img).is_err(), "not a machine's disks");
+    }
+
+    /// Only a persistent bundle's machine follows it to another path: another's disks are
+    /// overlays over the path they were made on.
+    #[test]
+    fn a_machine_follows_a_persistent_bundle_only() {
+        // A child another test forks meanwhile would hold a lock on.
+        if crate::testutil::rerun_alone("winsvc::tests::a_machine_follows_a_persistent_bundle_only")
+        {
+            return;
+        }
+        for persistent in [false, true] {
+            let base = bundle(
+                "machine-moved",
+                &format!(r#"{{"firmware": "uefi", "disks": ["d"], "persistent": {persistent}}}"#),
+            );
+            let dir = base.join("run");
+            let start =
+                |img: &str| kept_machine(&dir, &Bundle::open(&base.join(img)).unwrap()).map(drop);
+            let copy = |from: &str, to: &str| {
+                std::fs::create_dir(base.join(to)).unwrap();
+                for file in [crate::uefi::MANIFEST, "d"] {
+                    std::fs::copy(base.join(from).join(file), base.join(to).join(file)).unwrap();
+                }
+            };
+            start("img").unwrap();
+            std::fs::rename(base.join("img"), base.join("moved")).unwrap();
+            let moved = start("moved").map_err(|e| format!("{e:#}"));
+            assert_eq!(moved.is_ok(), persistent, "{moved:?}");
+            if let Err(e) = moved {
+                assert!(e.contains("if its bundle has moved, put it back"), "{e}");
+                // Put back as a copy, another inode: the refused start recorded nothing.
+                copy("moved", "img");
+                start("img").unwrap();
+            }
+            // A copy is another bundle until its path is recorded.
+            copy("moved", "copy");
+            let e = format!("{:#}", start("copy").unwrap_err());
+            assert_eq!(e.contains("write its new path"), persistent, "{e}");
+            assert_eq!(e.contains("put it back"), !persistent, "{e}");
+            let copy = Bundle::open(&base.join("copy")).unwrap().dir;
+            std::fs::write(
+                dir.join(crate::uefi::MACHINE),
+                copy.to_str().unwrap().to_owned() + "\n",
+            )
+            .unwrap();
+            assert_eq!(start("copy").is_ok(), persistent);
+        }
+    }
+
+    #[test]
+    fn a_bundle_that_cannot_be_the_service_asked_for_is_refused_with_the_way_out() {
+        let checked = |manifest: &str, machine: bool, kept: bool| {
+            let base = bundle("check", manifest);
+            let yaml = format!(
+                "services:\n  m:\n    image: ./img\n    x-virtkit: {{ machine: {machine} }}\n"
+            );
+            let units = crate::compose::parse(&yaml, &base, &|_| None, None).unwrap();
+            let state = base.join("run");
+            check(&units[0], kept.then_some(state.as_path())).map_err(|e| format!("{e:#}"))
+        };
+        let plain = r#"{"firmware": "uefi", "disks": ["d"]}"#;
+        let persistent = r#"{"firmware": "uefi", "disks": ["d"], "persistent": true}"#;
+        let snapshot = r#"{"firmware": "uefi", "disks": ["d"], "snapshot": {"addr": null}}"#;
+        checked(plain, false, false).unwrap();
+        checked(plain, true, true).unwrap();
+        checked(persistent, true, true).unwrap();
+        checked(snapshot, false, false).unwrap();
+        let err = checked(persistent, false, true).unwrap_err();
+        assert!(err.contains("x-virtkit.machine: true"), "{err}");
+        let err = checked(snapshot, true, true).unwrap_err();
+        assert!(err.contains("is a snapshot"), "{err}");
+        let err = checked(persistent, true, false).unwrap_err();
+        assert!(err.contains("--state-dir"), "{err}");
+    }
+
+    #[test]
+    fn a_kept_machine_is_not_replaced_by_a_new_one() {
+        let base = bundle("kept", r#"{"firmware": "uefi", "disks": ["d"]}"#);
+        let (img, dir) = (Bundle::open(&base.join("img")).unwrap(), base.join("run"));
+        crate::uefi::machine_files(&dir, &img, false).unwrap();
+        crate::uefi::keep_machine(&dir, &img).unwrap();
+        std::fs::write(dir.join(crate::uefi::SYSTEM_UUID), "kept").unwrap();
+        let Err(err) = new_machine(&dir, &img) else {
+            panic!("a new machine replaced the one kept");
+        };
+        assert!(format!("{err:#}").contains("x-virtkit.machine"), "{err:#}");
+        assert!(dir.join("disk0.qcow2").exists());
+        assert!(dir.join(crate::uefi::SYSTEM_UUID).exists());
     }
 
     #[test]

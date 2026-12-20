@@ -34,10 +34,12 @@ struct UnitState {
     /// The same reference on the image its kernel comes from (`kernel: {from}`), held while
     /// the unit runs: a restart reads the kernel and its modules from it again.
     kernel_guard: Option<crate::cachelock::Guard>,
-    /// The UEFI firmware a Windows unit's VMM boots, held while it runs (an embedded copy is
+    /// The UEFI firmware a bundle unit's VMM boots, held while it runs (an embedded copy is
     /// a memfd).
     firmware: Option<crate::embed::Resolved>,
-    /// Windows boot count: provisioning runs without the units lock and must not drive
+    /// The locks on a machine unit's disks, held while its VMM runs.
+    locks: Vec<std::fs::File>,
+    /// Bundle boot count: provisioning runs without the units lock and must not drive
     /// a guest replaced by a later start.
     boots: u64,
     /// Its healthcheck has passed since it started: a later dependent does not probe again.
@@ -57,7 +59,7 @@ pub struct ManagerDirs {
     pub cache: PathBuf,
     /// the run's own directory, the key its VM-registry entry is filed under — so a service
     /// this manager builds on demand can correct the image that entry names (`vms`). `None`
-    /// for a run that files no entry: an unpinned one.
+    /// for a run that files no entry: an unpinned one, whose state does not outlive it.
     pub run: Option<PathBuf>,
     /// the `vk dev` primary's state directory for [`Request::Endpoints`]. Other runs
     /// leave this `None` and refuse the request.
@@ -125,6 +127,7 @@ impl Manager {
                                 guard: None,
                                 kernel_guard: None,
                                 firmware: None,
+                                locks: Vec::new(),
                                 boots: 0,
                                 healthy: false,
                                 stops: 0,
@@ -249,6 +252,9 @@ impl Manager {
         if let Err(e) = crate::compose::check_named_volumes(std::slice::from_ref(&unit), &[true]) {
             return Reply::err(format!("starting {name}: {e:#}"));
         }
+        if let Err(e) = crate::winsvc::check(&unit, self.dirs.run.as_deref()) {
+            return Reply::err(format!("starting {name}: {e:#}"));
+        }
         // Wait for dependency health or completion without the lock so `list`/`status`
         // can answer meanwhile.
         if let Err(e) = self.wait_dependencies(&unit, stops) {
@@ -292,6 +298,12 @@ impl Manager {
             // A concurrent start won: dropping `built_image` here releases the reference this
             // one took, which is right — the winner holds its own on the same entry.
             return Reply::ok(format!("{name} already running ({})", st.svc.ip));
+        }
+        if st.unit.source.is_machine() {
+            return match self.boot_machine(st) {
+                Ok(()) => Reply::ok(format!("started {name} ({})", st.svc.ip)),
+                Err(e) => Reply::err(format!("starting {name}: {e:#}")),
+            };
         }
         if let crate::compose::Source::Bundle { .. } = &st.unit.source {
             // Booted under the lock, provisioned without it: minutes, during which
@@ -353,6 +365,19 @@ impl Manager {
             }
             Err(e) => Reply::err(format!("starting {name}: {e:#}")),
         }
+    }
+
+    /// Boot the machine unit `st`, up once its VMM runs: nothing is provisioned in it.
+    fn boot_machine(&self, st: &mut UnitState) -> Result<()> {
+        let (child, firmware, locks) =
+            crate::winsvc::boot_machine(&st.svc, &st.dir, self.net_port, self.gateway)?;
+        st.child = Some(child);
+        st.exited = None;
+        st.firmware = firmware;
+        st.locks = locks;
+        st.healthy = false;
+        st.boots += 1;
+        Ok(())
     }
 
     /// Boot the Windows unit `st` and return its provisioning, with the boot it is for.
@@ -418,8 +443,9 @@ impl Manager {
     /// Images with `EXPOSE`d ports delay the channel until those ports accept connections,
     /// which the CI executor also relies on when waiting for services.
     async fn wait_ready(&self, name: &str, dir: &Path) -> Result<()> {
-        // A Windows unit's start already waited for its provisioning; it runs no vk-agent.
-        if self.is_windows(name) {
+        // A Windows unit's start already waited for its provisioning, and a machine is up once
+        // its VMM runs; neither has vk-agent.
+        if self.is_bundle(name) {
             return Ok(());
         }
         let console = dir.join(crate::run::CONSOLE_LOG);
@@ -554,8 +580,8 @@ impl Manager {
         }
     }
 
-    /// Whether `name` is a Windows unit (a bundle `image:`).
-    fn is_windows(&self, name: &str) -> bool {
+    /// Whether `name` refers to a bundle service, including a machine.
+    fn is_bundle(&self, name: &str) -> bool {
         self.units_guard()
             .get(name)
             .is_some_and(|st| matches!(st.unit.source, crate::compose::Source::Bundle { .. }))
@@ -597,7 +623,7 @@ impl Manager {
         st.stops += 1;
         let mut killed = Vec::new();
         if let Some(mut child) = st.child.take() {
-            // SIGTERM resumes a Windows unit before the power-button press.
+            // SIGTERM resumes a bundle unit before the power-button press.
             // The agent needs a running guest.
             if let crate::compose::Source::Bundle { .. } = &st.unit.source {
                 if !crate::winsvc::stop(name, &mut child, &st.dir) {
@@ -621,6 +647,7 @@ impl Manager {
         st.guard = None;
         st.kernel_guard = None;
         st.firmware = None;
+        st.locks.clear();
         Reply::ok(match (was_running, killed.is_empty()) {
             (false, _) => format!("{name} not running"),
             (true, true) => format!("stopped {name}"),
@@ -628,9 +655,10 @@ impl Manager {
         })
     }
 
-    /// Reboot a unit's guest in place: ask its agent to reboot (over vsock), else hard-reset
-    /// through the VMM keeper (SIGUSR1). The VM process — and so the unit's pid — stays put;
-    /// the guest comes back on the same disks. Unlike `Restart`, no image rebuild.
+    /// Reboot a unit's guest in place: ask its agent to reboot (vk-agent over vsock, or a
+    /// bundle's qemu-ga), else hard-reset through the VMM keeper (SIGUSR1). The VM process — and
+    /// so the unit's pid — stays put; the guest comes back on the same disks. Unlike `Restart`,
+    /// no image rebuild.
     fn reboot(&self, name: &str) -> Reply {
         let mut u = self.units_guard();
         let Some(st) = u.get_mut(name) else {
@@ -644,7 +672,9 @@ impl Manager {
         };
         crate::vmmctl::thaw(&crate::vmm::vm_control_socket(&st.dir));
         let asked = match st.unit.source {
-            crate::compose::Source::Bundle { .. } => crate::winsvc::reboot(&st.dir),
+            crate::compose::Source::Bundle { machine, .. } => {
+                crate::winsvc::reboot(&st.dir, machine)
+            }
             _ => crate::shutdown::request_reboot(&unit_addr(&st.dir)),
         };
         if asked {
@@ -667,7 +697,7 @@ impl Manager {
         // so both iterators have the same order and `zip` aligns.
         let addrs: Vec<_> = units.values().map(|st| unit_addr(&st.dir)).collect();
         let mut vmms: Vec<(&str, &SocketAddr, &mut Child)> = Vec::new();
-        // Windows units answer the power button, not the agent's poweroff: each is stopped on
+        // Bundle units try the power button before qemu-ga. Stop each on
         // a thread of its own, alongside the others.
         let mut windows: Vec<(&str, &Path, &mut Child)> = Vec::new();
         for ((name, st), addr) in units.iter_mut().zip(&addrs) {
@@ -705,6 +735,7 @@ impl Manager {
             st.guard = None;
             st.kernel_guard = None;
             st.firmware = None;
+            st.locks.clear();
         }
     }
 
@@ -830,6 +861,9 @@ fn state_of(st: &mut UnitState) -> &'static str {
         Some(Ok(Some(status))) => {
             st.child = None;
             st.exited = Some(status);
+            st.firmware = None;
+            // Release the disks for a restart or another run of the persistent bundle.
+            st.locks.clear();
             "stopped"
         }
         None => "stopped",
@@ -1228,6 +1262,30 @@ mod tests {
             boot_timeout,
             provisioned,
         )
+    }
+
+    /// A machine that powered itself off can start again, here or as a `vk run`.
+    #[test]
+    fn a_machine_that_ended_lets_go_of_its_disks() {
+        // A child another test forks meanwhile would hold the lock on.
+        if crate::testutil::rerun_alone("manager::tests::a_machine_that_ended_lets_go_of_its_disks")
+        {
+            return;
+        }
+        let t = crate::testutil::scratch("machine-locks");
+        let disk = t.0.join("d");
+        std::fs::write(&disk, b"").unwrap();
+        let lock = || crate::run::lock_exclusive(&disk, |_| anyhow::anyhow!("in use"));
+        let mgr = manager_over_two_units();
+        let mut units = mgr.units_guard();
+        let st = units.get_mut("cache").unwrap();
+        st.locks = vec![lock().unwrap()];
+        let mut vmm = std::process::Command::new("true").spawn().unwrap();
+        vmm.wait().unwrap();
+        st.child = Some(vmm);
+        assert!(lock().is_err());
+        assert_eq!(state_of(st), "stopped");
+        lock().unwrap();
     }
 
     /// The panic hook is process-wide, so the test that swaps it takes its turn rather than

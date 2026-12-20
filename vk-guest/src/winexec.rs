@@ -421,6 +421,9 @@ pub fn exec(
         .collect::<Vec<_>>()
         .join(" ");
     let mut ga = Client::connect(socket, CONNECT_TIMEOUT)?;
+    if ga.runs_another_os()? {
+        bail!("the guest does not run Windows: vk runs commands through qemu-ga in Windows only");
+    }
     run_line(
         &mut ga,
         &line,

@@ -142,6 +142,15 @@ pub fn breakdown(dir: &Path) -> Breakdown {
             let mut overlay = service.clone();
             overlay.extend_from_slice(b"-overlay.qcow2");
             media.push(OsStr::from_bytes(&overlay).to_os_string());
+            let kept = crate::uefi::machine_state(&dir.join(scope));
+            for name in &kept {
+                b.storage = b
+                    .storage
+                    .saturating_add(allocated_bytes_at(&dir.join(scope).join(name)));
+            }
+            if !kept.is_empty() {
+                b.storage_names.push(scope.display().to_string());
+            }
         }
         for name in &media {
             let path = scope.join(name);
@@ -444,6 +453,11 @@ fn select(env: &Env, opts: &Options, live: &[crate::vms::VmEntry]) -> Result<Sel
         let mut overlay = service.to_vec();
         overlay.extend_from_slice(b"-overlay.qcow2");
         media.push(PathBuf::from(&name).join(OsStr::from_bytes(&overlay)));
+        if opts.storage() {
+            for file in crate::uefi::machine_state(&fd_path(&dir)) {
+                candidates.insert(PathBuf::from(&name).join(file), "storage");
+            }
+        }
         locks.push(dir);
     }
     if opts.images() {
@@ -829,6 +843,32 @@ mod tests {
 
     /// What a prune says when it finds a state directory's lock held.
     const IN_USE: &str = "environment is in use";
+
+    /// A compose machine's disks and identity are storage: a reset of the images keeps them.
+    #[test]
+    fn a_compose_machine_is_persistent_storage() {
+        let f = fixture("machine");
+        let svc = f.plan.state_dir.join("svc-desktop");
+        std::fs::create_dir_all(&svc).unwrap();
+        let kept = ["disk0.qcow2", crate::uefi::UEFI_VARS, crate::uefi::MACHINE];
+        for name in kept {
+            std::fs::write(svc.join(name), [1; 4096]).unwrap();
+        }
+        let before = breakdown(&f.plan.state_dir);
+        assert!(before.storage_names.contains(&"svc-desktop".to_string()));
+        let reset = |storage: bool| {
+            let opts = Options {
+                storage,
+                images: !storage,
+                ..Options::default()
+            };
+            run_env(&env(&f.plan), &opts, || Ok(true)).unwrap()
+        };
+        reset(false);
+        assert!(kept.iter().all(|name| svc.join(name).exists()));
+        reset(true);
+        assert!(!kept.iter().any(|name| svc.join(name).exists()));
+    }
 
     #[test]
     fn flags_repeat_what_was_given() {

@@ -216,7 +216,18 @@ pub enum Source {
         /// `dir` is the service's snapshot (`vk run --compose --from-snapshot`), which resumes
         /// provisioned already
         snapshot: bool,
+        /// `x-virtkit.machine` reuses the disks, UEFI variables and identity without
+        /// provisioning. Other bundle services provision a fresh machine on each boot
+        /// or resume an already provisioned snapshot.
+        machine: bool,
     },
+}
+
+impl Source {
+    /// Whether it is a bundle's machine (`x-virtkit.machine`), kept from one start to the next.
+    pub fn is_machine(&self) -> bool {
+        matches!(self, Source::Bundle { machine: true, .. })
+    }
 }
 
 /// A bind mount
@@ -1587,6 +1598,7 @@ fn map_service(
                 dir,
                 command: None,
                 snapshot: false,
+                machine: false,
             },
             None => Source::Image(image),
         },
@@ -1664,6 +1676,7 @@ fn map_service(
         tap,
         handoff,
         root,
+        machine,
     ) = match svc.x_virtkit {
         Some(x) => (
             x.init()?,
@@ -1680,6 +1693,7 @@ fn map_service(
             x.tap()?,
             x.handoff()?,
             x.root()?,
+            x.machine()?,
         ),
         None => (
             crate::fullvm::InitSource::Default,
@@ -1696,6 +1710,7 @@ fn map_service(
             None,
             vk_core::runcfg::Handoff::default(),
             crate::fullvm::RootMode::Rw,
+            false,
         ),
     };
     // Only the image's own init is handed these: an entrypoint is PID 1's argv itself, and
@@ -1723,8 +1738,32 @@ fn map_service(
         environment.push((k, v));
     }
     let secrets = service_secrets(svc.secrets, declared_secrets)?;
+    if machine && !matches!(source, Source::Bundle { .. }) {
+        bail!(
+            "service {name:?}: x-virtkit.machine boots a bundle's machine: give `image:` a \
+             bundle directory"
+        );
+    }
     let command = match &mut source {
-        Source::Bundle { command, .. } => {
+        Source::Bundle {
+            command,
+            machine: is_machine,
+            ..
+        } => {
+            *is_machine = machine;
+            // A machine skips the provisioning that would consume these settings.
+            let provisioned = [
+                (svc.command.is_some(), "command"),
+                (!environment.is_empty(), "environment"),
+                (!env_files.is_empty(), "env_file"),
+                (!secrets.is_empty(), "secrets"),
+            ];
+            if machine && let Some((_, key)) = provisioned.iter().find(|(set, _)| *set) {
+                bail!(
+                    "service {name:?} is a machine, which runs no provisioning to take its \
+                     `{key}`"
+                );
+            }
             let unsupported = [
                 (!volumes.is_empty(), "volumes"),
                 (svc.entrypoint.is_some(), "entrypoint"),
@@ -1735,14 +1774,15 @@ fn map_service(
                     "x-virtkit.kernel",
                 ),
                 (!kernel_args.is_empty(), "x-virtkit.kernel_args"),
-                (reclaim.is_some(), "x-virtkit.reclaim"),
+                // Machines use the same memory reclaim policy as standalone bundles.
+                (reclaim.is_some() && !machine, "x-virtkit.reclaim"),
                 (dax.is_some(), "x-virtkit.dax"),
                 (nested, "x-virtkit.nested"),
                 (nics != 1, "x-virtkit.nics"),
                 (persist_root, "x-virtkit.persist_root"),
             ];
             if let Some((_, key)) = unsupported.iter().find(|(set, _)| *set) {
-                bail!("service {name:?} boots a Windows bundle, which takes no `{key}`");
+                bail!("service {name:?} boots a bundle, which takes no `{key}`");
             }
             *command = svc.command.map(|cmd| match cmd {
                 Cmd::Str(line) => line,
@@ -2876,8 +2916,8 @@ struct ComposeService {
 /// The kernel string or `{from, path}` map selects a [`crate::fullvm::KernelSource`], and
 /// `kernel_args` adds guest kernel arguments. `cpus` and `mem` size the guest. `reclaim` trims
 /// idle page cache, `dax` sizes the shares' DAX window, `nested` enables nested
-/// virtualization, `usb` passes host USB devices through, `nics` sets the NIC count, and
-/// `tap` attaches eth0 to a host tap.
+/// virtualization, `usb` passes host USB devices through, `nics` sets the NIC count,
+/// `tap` attaches eth0 to a host tap, and `machine` makes a bundle service the bundle's machine.
 /// `persist_root` keeps the root across starts. With `init: image`, the guest runs `prepare`,
 /// applies the `root` mount mode, then executes `init_argv` (default `/sbin/init`) as PID 1.
 /// Missing settings default to `Default`/unset/off/rw, and to one NIC.
@@ -2923,6 +2963,9 @@ struct XVirtkit {
     prepare: Option<Cmd>,
     #[serde(default)]
     root: Option<String>,
+    /// scalar, not bool, for the same reason as `nested`
+    #[serde(default)]
+    machine: Option<Scalar>,
 }
 
 /// `x-virtkit.tap`: the same spec as `vk run --tap`/`--tap-mac`/`--tap-ip`/`--tap-gw`/
@@ -3172,6 +3215,19 @@ impl XVirtkit {
                 "true" => Ok(true),
                 "false" => Ok(false),
                 _ => bail!("x-virtkit.persist_root: expected true or false, got {s:?}"),
+            },
+        }
+    }
+
+    /// `machine: true` keeps the bundle's machine across starts. Defaults to false
+    /// and uses the same case folding as `nested`.
+    fn machine(&self) -> Result<bool> {
+        match self.machine.clone().map(Scalar::into_string) {
+            None => Ok(false),
+            Some(s) => match s.to_ascii_lowercase().as_str() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => bail!("x-virtkit.machine: expected true or false, got {s:?}"),
             },
         }
     }
@@ -3668,6 +3724,95 @@ mod tests {
             assert!(err.contains("may not contain"), "{spec}: {err}");
         }
         parse_volume("./ok:/etc/x", &base.0).unwrap();
+    }
+
+    #[test]
+    fn a_machine_service_is_parsed_with_its_devices_and_tap() {
+        let base = BundleDir::new("machine");
+        let unit = parse(
+            "services:\n  haos:\n    image: ./win\n    depends_on: [db]\n    healthcheck:\n\
+             \x20     test: [CMD, 'true']\n    x-virtkit:\n      machine: true\n      mem: 4G\n\
+             \x20     cpus: 2\n      reclaim: auto\n      usb: ['10c4:ea60']\n\
+             \x20     tap: { name: vknas0, mac: '02:76:6b:00:00:01' }\n\
+             \x20 db:\n    image: ./win\n",
+            &base.0,
+        )
+        .unwrap()
+        .into_iter()
+        .find(|u| u.name == "haos")
+        .unwrap();
+        assert!(matches!(
+            unit.source,
+            Source::Bundle {
+                machine: true,
+                command: None,
+                ..
+            }
+        ));
+        assert_eq!((unit.cpus, unit.mem.as_deref()), (Some(2), Some("4G")));
+        assert_eq!(unit.usb, ["10c4:ea60"]);
+        assert_eq!(unit.tap.unwrap().tap, "vknas0");
+        assert!(unit.reclaim.is_some() && unit.healthcheck.is_some());
+        // A bundle service is a new machine at each start unless it says otherwise.
+        let unit = parse("services:\n  dc:\n    image: ./win\n", &base.0).unwrap();
+        assert!(matches!(
+            unit[0].source,
+            Source::Bundle { machine: false, .. }
+        ));
+    }
+
+    #[test]
+    fn a_machine_takes_nothing_to_provision_and_only_a_bundle_is_a_machine() {
+        let base = BundleDir::new("machine-refused");
+        std::fs::write(base.0.join("pw"), "x").unwrap();
+        for (key, yaml) in [
+            ("command", "    command: setup.cmd\n"),
+            ("environment", "    environment: { A: b }\n"),
+            ("env_file", "    env_file: ./pw\n"),
+            ("secrets", "    secrets: [pw]\n"),
+            ("volumes", "    volumes: [\"./x:/x\"]\n"),
+            ("entrypoint", "    entrypoint: [x]\n"),
+            ("user", "    user: x\n"),
+        ] {
+            let err = parse(
+                &format!(
+                    "services:\n  m:\n    image: ./win\n    x-virtkit: {{ machine: true }}\n\
+                     {yaml}secrets:\n  pw:\n    file: ./pw\n"
+                ),
+                &base.0,
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(key), "{key}: {err:#}");
+        }
+        for (key, marker) in [
+            ("x-virtkit.nics", "machine: true, nics: 2"),
+            ("x-virtkit.nested", "machine: true, nested: true"),
+            (
+                "x-virtkit.persist_root",
+                "machine: true, persist_root: true",
+            ),
+            // Only a machine takes it.
+            ("x-virtkit.reclaim", "machine: false, reclaim: auto"),
+        ] {
+            let err = parse(
+                &format!("services:\n  m:\n    image: ./win\n    x-virtkit: {{ {marker} }}\n"),
+                &base.0,
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(key), "{key}: {err:#}");
+        }
+        let err = parse(
+            "services:\n  m:\n    image: alpine\n    x-virtkit: { machine: true }\n",
+            &base.0,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("bundle directory"), "{err:#}");
+        let err = parse(
+            "services:\n  m:\n    image: ./win\n    x-virtkit: { machine: yes }\n",
+            &base.0,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("x-virtkit.machine"), "{err:#}");
     }
 
     #[test]

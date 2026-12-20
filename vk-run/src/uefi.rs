@@ -48,12 +48,17 @@ pub const SYSTEM_UUID: &str = "system-uuid";
 pub const UEFI_VARS: &str = "uefi-vars.fd";
 /// The firmware's variable store flash length. Every store vk boots, including templates and
 /// bundle stores, must match this length for the firmware's flash layout.
-const UEFI_VARS_LEN: u64 = 0x84000;
+pub(crate) const UEFI_VARS_LEN: u64 = 0x84000;
 /// The machine's permanent TPM state, kept in its run directory beside its disks.
 pub const TPM_STATE: &str = "tpm-state";
 /// Present in a run directory whose guest writes its persistent bundle's disks
 /// ([`persistent_disks`]) rather than overlays there.
 pub const PERSISTENT: &str = "persistent";
+/// Records which bundle owns the disks and identity of a compose machine
+/// (`x-virtkit.machine`) in its runtime dir. See [`keep_machine`].
+pub const MACHINE: &str = "machine";
+/// The first of a run directory's overlays ([`overlays`]).
+const DISK0: &str = "disk0.qcow2";
 
 /// How long a guest has to answer the ACPI power button before vk asks its qemu-ga to shut it
 /// down instead. Windows starts shutting down within a second or two of the button, unless it
@@ -373,8 +378,12 @@ pub fn overlays(disks: &[PathBuf], work: &Path) -> Result<Vec<Disk>> {
 
 /// Refuse the overlay `overlay` unless it is over `base`.
 fn check_overlay(overlay: &Path, base: &Path) -> Result<()> {
-    let kept = crate::qcow2::Qcow2::open(overlay)
-        .with_context(|| format!("opening {}", overlay.display()))?;
+    let kept = crate::qcow2::Qcow2::open(overlay).with_context(|| {
+        format!(
+            "opening {} (if its bundle has moved, put it back)",
+            overlay.display()
+        )
+    })?;
     if kept.backing_path() != Some(base) {
         bail!(
             "{} is an overlay over {}, not {}: this run directory holds another bundle's disks",
@@ -539,10 +548,10 @@ fn refuse_unsupported(args: &RunArgs) -> Result<()> {
 }
 
 /// Prepare `bundle`'s disk overlays ([`overlays`]), or its own disks if it is persistent
-/// ([`persistent_disks`], whose locks come back with them), and variable store
-/// ([`seed_uefi_vars`]) in `work`. `fresh` first removes the previous overlays, store and TPM
-/// state to start from the bundle (a TPM then starts new, or on a snapshot's state); a
-/// persistent bundle, whose disks are its machine's, refuses it.
+/// ([`persistent_disks`]), and variable store ([`seed_uefi_vars`]) in `work`. Return locks
+/// on the writable disks. A VMM reusing disks must hold them through shutdown even if the
+/// run dies. `fresh` discards old overlays, variables and TPM state before booting from
+/// the bundle with a new TPM or the snapshot's TPM state. Persistent bundles reject `fresh`.
 pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<(Vec<Disk>, Vec<File>)> {
     let bundle_disks = bundle.disks()?;
     if bundle.manifest.persistent {
@@ -564,8 +573,129 @@ pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<(Vec<D
         )?;
     }
     let disks = overlays(&bundle_disks, work)?;
+    let locks = disks
+        .iter()
+        .map(|disk| {
+            crate::run::lock_exclusive(&disk.path, |_| {
+                anyhow::anyhow!(
+                    "{} is in use: the last VM on it may still be shutting down",
+                    disk.path.display()
+                )
+            })
+        })
+        .collect::<Result<_>>()?;
     seed_uefi_vars(work, bundle)?;
-    Ok((disks, Vec::new()))
+    Ok((disks, locks))
+}
+
+/// A [`MACHINE`] marker alone can survive a failed start. Look for disks or
+/// UEFI variables before treating the machine as saved.
+pub fn has_machine_state(work: &Path) -> bool {
+    [DISK0, PERSISTENT, UEFI_VARS]
+        .iter()
+        .any(|name| work.join(name).exists())
+}
+
+/// Refuse to reuse another bundle's variables, TPM and identity in `work` ([`MACHINE`])
+/// or to adopt a fresh service's disks without a marker.
+pub fn check_machine(work: &Path, bundle: &Bundle) -> Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+    if !has_machine_state(work) {
+        return Ok(());
+    }
+    let marker = work.join(MACHINE);
+    let mut kept = match std::fs::read(&marker) {
+        Ok(kept) => kept,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !work.join(DISK0).exists() {
+                return Ok(());
+            }
+            bail!(
+                "{} holds the disks of the last start as a service that kept none: with the run \
+                 stopped, remove it to start from {}, or go on from them by writing that path in \
+                 {}",
+                work.display(),
+                bundle.dir.display(),
+                marker.display()
+            );
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", marker.display())),
+    };
+    let id = kept
+        .iter()
+        .position(|&b| b == 0)
+        .map(|end| kept.split_off(end));
+    // Written by hand, it may end with a newline.
+    if id.is_none() && kept.ends_with(b"\n") {
+        kept.pop();
+    }
+    let kept = PathBuf::from(std::ffi::OsString::from_vec(kept));
+    if kept == bundle.dir || id.is_some_and(|id| Some(id) == dir_id(&bundle.dir)) {
+        return Ok(());
+    }
+    // Only a persistent bundle's machine can follow it: another's overlays name its path.
+    let moved = if bundle.manifest.persistent {
+        format!(
+            "if that bundle was copied there, write its new path in {}",
+            marker.display()
+        )
+    } else {
+        "if that bundle has moved, put it back".into()
+    };
+    bail!(
+        "{} keeps the machine of {}, not of {}: with the run stopped, remove it to start with the \
+         new one, or {moved}",
+        work.display(),
+        kept.display(),
+        bundle.dir.display()
+    )
+}
+
+/// After [`check_machine`], record `bundle`'s path in `work` and, when available,
+/// its device and inode so a persistent bundle can be renamed.
+pub fn keep_machine(work: &Path, bundle: &Bundle) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut kept = bundle.dir.as_os_str().as_bytes().to_vec();
+    kept.extend(dir_id(&bundle.dir).unwrap_or_default());
+    write_atomic(&work.join(MACHINE), &kept)
+}
+
+/// The device and inode of `dir`, which a rename keeps, after the NUL that ends its path in
+/// [`MACHINE`].
+fn dir_id(dir: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(dir).ok()?;
+    Some(format!("\0{} {}", meta.dev(), meta.ino()).into_bytes())
+}
+
+/// What the runtime dir `dir` keeps of a compose machine ([`MACHINE`]), by file name: its
+/// disks, variables, TPM state and identity. Empty when it keeps none.
+pub fn machine_state(dir: &Path) -> Vec<String> {
+    if !dir.join(MACHINE).exists() {
+        return Vec::new();
+    }
+    let kept = [
+        UEFI_VARS,
+        TPM_STATE,
+        GENERATION_ID,
+        SYSTEM_UUID,
+        PERSISTENT,
+        MACHINE,
+    ];
+    let is_disk = |name: &str| {
+        (name.strip_prefix("disk"))
+            .and_then(|n| n.strip_suffix(".qcow2"))
+            .is_some_and(|n| n.parse::<usize>().is_ok())
+    };
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_disk(name) || kept.contains(&name.as_str()))
+        .collect();
+    found.sort();
+    found
 }
 
 /// Remove the files `names` from `dir`, ignoring missing files.
@@ -1340,7 +1470,13 @@ pub async fn run(
     if restore {
         set_clock_when_up(work.join(GUEST_AGENT_SOCKET));
     } else if let Some(tap) = args.tap.clone() {
-        set_tap_address_when_up(work.to_path_buf(), tap, ch.id());
+        set_tap_address_when_up(
+            "the guest".into(),
+            work.to_path_buf(),
+            tap,
+            Vec::new(),
+            ch.id(),
+        );
     }
     if let Some(trim) = trim {
         crate::guesttrim::trim_when_up(
@@ -1438,46 +1574,72 @@ fn set_clock_when_up(socket: PathBuf) {
         });
 }
 
-/// Configure the tap address of the guest booting in run directory `work` under VMM `vmm`
-/// on a separate thread ([`set_tap_address`]). A restored guest needs no configuration:
-/// its snapshot was taken on the same tap, already configured.
-fn set_tap_address_when_up(work: PathBuf, tap: TapNet, vmm: u32) {
+/// Configure the tap address of the guest `label` booting in run directory `work` under VMM
+/// `vmm`, and pin `hosts` (name, ip) in it, on a separate thread ([`set_tap_address`]). A
+/// restored guest needs no configuration: its snapshot was taken on the same tap, already
+/// configured.
+pub(crate) fn set_tap_address_when_up(
+    label: String,
+    work: PathBuf,
+    tap: TapNet,
+    hosts: Vec<(String, String)>,
+    vmm: u32,
+) {
     let _ = std::thread::Builder::new()
         .name("vk-tap-address".into())
-        .spawn(
-            move || match set_tap_address(&work, &tap, &mut || crate::spawn::pid_alive(vmm)) {
-                Ok(true) => crate::quiet::note!("virtkit: the guest's tap address is set"),
+        .spawn(move || {
+            match set_tap_address(&label, &work, &tap, &hosts, &mut || {
+                crate::spawn::pid_alive(vmm)
+            }) {
+                Ok(true) => crate::quiet::note!("virtkit: {label}: its tap address is set"),
                 Ok(false) => {}
-                Err(e) => eprintln!("virtkit: warning: the guest's tap address is not set: {e:#}"),
-            },
-        );
+                Err(e) => {
+                    eprintln!("virtkit: warning: {label}: its tap address is not set: {e:#}")
+                }
+            }
+        });
 }
 
-/// Configure the tap address of the guest in run directory `work` once Windows has started
-/// ([`wait_started`]); until then a static address is not on the tap. `running` says whether
-/// the guest is still up. On a DHCP tap, only Windows needs a reset to clear a previous
-/// static address. Return `Ok(false)` if the agent doesn't identify the guest as Windows.
-fn set_tap_address(work: &Path, tap: &TapNet, running: &mut dyn FnMut() -> bool) -> Result<bool> {
+/// Configure the tap and `hosts` in `work` once Windows starts ([`wait_started`]).
+/// Until then the static address is unavailable. `running` tracks whether `label` is up.
+/// On DHCP, only Windows needs a previous static address cleared. Return `Ok(false)`
+/// unless the agent identifies Windows. For a static address, reject a negative OS probe
+/// but still try Windows setup if the OS is unknown.
+fn set_tap_address(
+    label: &str,
+    work: &Path,
+    tap: &TapNet,
+    hosts: &[(String, String)],
+    running: &mut dyn FnMut() -> bool,
+) -> Result<bool> {
     let socket = work.join(GUEST_AGENT_SOCKET);
     // Allow the full Windows startup timeout. The agent can answer before setup finishes.
-    if tap.addr.is_none() && !guest_is_windows(&socket, crate::winsvc::START_TIMEOUT, running) {
-        return Ok(false);
+    match guest_is_windows(&socket, crate::winsvc::START_TIMEOUT, running) {
+        Some(false) if tap.addr.is_some() => {
+            bail!("it does not run Windows: set the address in the guest")
+        }
+        None | Some(false) if tap.addr.is_none() => return Ok(false),
+        _ => {}
     }
     let mut ga = wait_started(
         &socket,
         &work.join(crate::run::CONSOLE_LOG),
         crate::winsvc::START_TIMEOUT,
-        "the guest",
+        label,
         running,
     )?;
-    crate::wintap::configure(&mut ga, tap, &[])?;
+    crate::wintap::configure(&mut ga, tap, hosts)?;
     Ok(true)
 }
 
 /// Quietly ask the agent at `socket` whether the guest runs Windows. Retry connection
 /// failures while the guest is running and time remains. This assumes Windows agents
-/// support `guest-get-osinfo`. An agent error ends the probe and returns false.
-fn guest_is_windows(socket: &Path, timeout: Duration, running: &mut dyn FnMut() -> bool) -> bool {
+/// support `guest-get-osinfo`. Return `None` on agent error, guest exit or timeout.
+fn guest_is_windows(
+    socket: &Path,
+    timeout: Duration,
+    running: &mut dyn FnMut() -> bool,
+) -> Option<bool> {
     let deadline = Instant::now() + timeout;
     while running() {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1490,12 +1652,12 @@ fn guest_is_windows(socket: &Path, timeout: Duration, running: &mut dyn FnMut() 
             ga.call("guest-get-osinfo", None, slice(left))
         });
         match answer {
-            Ok(info) => return crate::qga::osinfo_is_windows(&info),
-            Err(e) if e.downcast_ref::<crate::qga::AgentError>().is_some() => return false,
+            Ok(info) => return Some(crate::qga::osinfo_is_windows(&info)),
+            Err(e) if e.downcast_ref::<crate::qga::AgentError>().is_some() => return None,
             Err(_) => std::thread::sleep(Duration::from_secs(2)),
         }
     }
-    false
+    None
 }
 
 /// Set the clock of the guest behind `ga` to the host's.
@@ -1563,7 +1725,7 @@ mod tests {
         name: &str,
         drops: usize,
         osinfo: Option<serde_json::Value>,
-    ) -> (bool, usize) {
+    ) -> (Option<bool>, usize) {
         use crate::qga::testutil::{HANG_UP, agent_socket, synced};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1591,32 +1753,29 @@ mod tests {
         let windows = serde_json::json!({"id": "mswindows"});
         assert_eq!(
             agent_says_windows("osinfo-windows", 0, Some(windows.clone())),
-            (true, 1)
+            (Some(true), 1)
         );
         // Retry a lost connection, once.
         assert_eq!(
             agent_says_windows("osinfo-retried", 1, Some(windows)),
-            (true, 2)
+            (Some(true), 2)
         );
         let linux = serde_json::json!({"id": "haos"});
         assert_eq!(
             agent_says_windows("osinfo-linux", 0, Some(linux)),
-            (false, 1)
+            (Some(false), 1)
         );
         // Stop at once if the agent rejects the query: it is asked only once.
-        assert_eq!(agent_says_windows("osinfo-refused", 0, None), (false, 1));
-        // Without an agent, return false as soon as the guest exits, without trying it.
+        assert_eq!(agent_says_windows("osinfo-refused", 0, None), (None, 1));
+        // Without an agent, give up as soon as the guest exits, without trying it.
         let work = Scratch::new("osinfo-none");
         let socket = work.path().join(GUEST_AGENT_SOCKET);
         let mut checks = 0;
-        assert!(!guest_is_windows(
-            &socket,
-            Duration::from_secs(30),
-            &mut || {
-                checks += 1;
-                false
-            }
-        ));
+        let gone = guest_is_windows(&socket, Duration::from_secs(30), &mut || {
+            checks += 1;
+            false
+        });
+        assert_eq!(gone, None);
         assert_eq!(checks, 1);
     }
 
@@ -1769,11 +1928,21 @@ mod tests {
         let router = Ipv4Addr::new(192, 168, 77, 1);
         let ip = Some("192.168.77.10/24");
         let fixed = TapNet::new("vktap0", mac, ip, Some(router), &[router]).unwrap();
-        let err = set_tap_address(work.path(), &fixed, &mut || false).unwrap_err();
+        let err =
+            set_tap_address("the guest", work.path(), &fixed, &[], &mut || false).unwrap_err();
         assert!(err.to_string().contains("powered off"), "{err:#}");
+        // Another guest is not sent Windows' commands.
+        crate::qga::testutil::agent_socket(&work.path().join(GUEST_AGENT_SOCKET), |request| {
+            match request["execute"].as_str() {
+                Some("guest-get-osinfo") => b"{\"return\": {\"id\": \"haos\"}}\n".to_vec(),
+                _ => crate::qga::testutil::synced(request),
+            }
+        });
+        let err = set_tap_address("the guest", work.path(), &fixed, &[], &mut || true).unwrap_err();
+        assert!(err.to_string().contains("does not run Windows"), "{err:#}");
         // On DHCP, skip configuration unless the agent reports Windows.
         let dhcp = TapNet::new("vktap0", mac, None, None, &[]).unwrap();
-        assert!(!set_tap_address(work.path(), &dhcp, &mut || false).unwrap());
+        assert!(!set_tap_address("the guest", work.path(), &dhcp, &[], &mut || false).unwrap());
     }
 
     #[test]
@@ -2225,7 +2394,59 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_machine_is_its_bundles_alone_which_may_move() {
+        let tmp = Scratch::new("machine-kept");
+        let bundle = |name: &str| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join(MANIFEST),
+                r#"{"firmware": "uefi", "disks": ["d"]}"#,
+            )
+            .unwrap();
+            Bundle::open(&dir).unwrap()
+        };
+        let (a, b) = (bundle("a"), bundle("b"));
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        // Nothing is kept yet, whatever a failed start recorded.
+        keep_machine(&work, &b).unwrap();
+        check_machine(&work, &a).unwrap();
+        std::fs::remove_file(work.join(MACHINE)).unwrap();
+        // Without a marker, the previous service's disks do not belong to a machine.
+        std::fs::write(work.join(DISK0), "").unwrap();
+        std::fs::write(work.join("disk2.qcow2"), "").unwrap();
+        std::fs::write(work.join(SYSTEM_UUID), "").unwrap();
+        assert!(machine_state(&work).is_empty());
+        let err = check_machine(&work, &a).unwrap_err();
+        assert!(format!("{err:#}").contains("kept none"), "{err:#}");
+        std::fs::write(work.join(MACHINE), format!("{}\n", a.dir.display())).unwrap();
+        check_machine(&work, &a).unwrap();
+        keep_machine(&work, &a).unwrap();
+        check_machine(&work, &a).unwrap();
+        assert_eq!(
+            machine_state(&work),
+            [DISK0, "disk2.qcow2", MACHINE, SYSTEM_UUID]
+        );
+        let err = check_machine(&work, &b).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("keeps the machine of"),
+            "{err:#}"
+        );
+        // Moved, it is the same bundle; another is still refused, its path gone or not.
+        std::fs::rename(&a.dir, tmp.path().join("moved")).unwrap();
+        check_machine(&work, &Bundle::open(&tmp.path().join("moved")).unwrap()).unwrap();
+        assert!(check_machine(&work, &b).is_err());
+    }
+
+    #[test]
     fn a_persistent_bundle_runs_on_its_own_disks_locked_and_never_fresh() {
+        // A child another test forks meanwhile would hold a lock on.
+        if crate::testutil::rerun_alone(
+            "uefi::tests::a_persistent_bundle_runs_on_its_own_disks_locked_and_never_fresh",
+        ) {
+            return;
+        }
         let tmp = Scratch::new("persistent");
         let bundle = vars_bundle(
             &tmp,
@@ -2268,8 +2489,14 @@ mod tests {
         let bundle = Bundle::open(&bundle.dir).unwrap();
         let (disks, locks) = machine_files(&work, &bundle, false).unwrap();
         assert_eq!(disks[0].path, work.join("disk0.qcow2"));
-        assert!(locks.is_empty());
         assert!(!work.join(PERSISTENT).exists());
+        // Nor do two VMs write one overlay.
+        let Err(err) = machine_files(&work, &bundle, false) else {
+            panic!("an overlay in use was taken");
+        };
+        assert!(format!("{err:#}").contains("shutting down"), "{err:#}");
+        drop(locks);
+        machine_files(&work, &bundle, false).unwrap();
     }
 
     /// The bytes `f` reads as through its qcow2 chain, or as a raw file.

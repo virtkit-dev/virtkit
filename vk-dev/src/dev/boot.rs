@@ -1455,7 +1455,12 @@ fn build_into_cache(
                 check_service(&units, name)?;
             } else {
                 // The boot refuses these too, but a refresh stops the environment before it.
-                crate::run::check_named_volumes(&units, args.primary.as_deref(), &args.profiles)?;
+                crate::run::check_services(
+                    &units,
+                    args.primary.as_deref(),
+                    &args.profiles,
+                    Some(&plan.state_dir),
+                )?;
             }
             let selected = crate::run::compose_build_selection(
                 &units,

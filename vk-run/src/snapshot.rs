@@ -245,9 +245,12 @@ fn service_machine(snapshot: &Path, dir: &Path) -> Result<Machine> {
     })
 }
 
-/// The Windows services of the compose run whose state directory is `run_dir`: each service's
-/// name and control socket, in name order. Only Windows services have a qemu-ga socket.
-fn run_services(run_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// Compose services, each its name and control socket.
+type Services = Vec<(String, PathBuf)>;
+
+/// Split `run_dir`'s bundle services into Windows services and machines
+/// (`x-virtkit.machine`), each in name order. Only bundle services have a qemu-ga socket.
+fn run_services(run_dir: &Path) -> Result<(Services, Services)> {
     Ok(crate::vms::service_vms(run_dir)?
         .into_iter()
         .filter(|(_, control)| {
@@ -255,21 +258,29 @@ fn run_services(run_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
                 .with_file_name(crate::uefi::GUEST_AGENT_SOCKET)
                 .exists()
         })
-        .collect())
+        .partition(|(_, control)| !control.with_file_name(crate::uefi::MACHINE).exists()))
 }
 
 /// Snapshot every running Windows service of the compose run in `run_dir` into
 /// `out/<service>`, ending them. Every one is paused before any is saved, so the lab's machines
-/// stop at one moment. The run's Linux services are not saved: a run from the snapshot boots
-/// them. A failure resumes the services not saved yet and says which ones ended.
+/// stop at one moment. A restore boots Linux services and machines separately. Machines
+/// keep their own disks. On failure, try to resume unsaved services and report which
+/// services ended.
 pub fn snapshot_run(run_dir: &Path, out: &Path) -> Result<String> {
     // A stopped service leaves its socket behind.
-    let services: Vec<_> = run_services(run_dir)?
-        .into_iter()
-        .filter(|(_, control)| crate::vms::vm_answers(control))
-        .collect();
+    let (mut services, mut machines) = run_services(run_dir)?;
+    services.retain(|(_, control)| crate::vms::vm_answers(control));
+    machines.retain(|(_, control)| crate::vms::vm_answers(control));
     if services.is_empty() {
-        bail!("{} runs no Windows service", run_dir.display());
+        bail!(
+            "{} runs no Windows service to snapshot{}",
+            run_dir.display(),
+            if machines.is_empty() {
+                ""
+            } else {
+                ": a machine (`x-virtkit.machine`) keeps its own disks"
+            }
+        );
     }
     create_private_dir(out)?;
     let mut ended = Vec::new();
@@ -277,6 +288,9 @@ pub fn snapshot_run(run_dir: &Path, out: &Path) -> Result<String> {
         return Ok(ended
             .iter()
             .map(|name| format!("snapshotted {name} into {}\n", out.join(name).display()))
+            .chain(machines.iter().map(|(name, _)| {
+                format!("{name} is a machine: left running, not in the snapshot\n")
+            }))
             .collect());
     };
     let paused: Vec<&str> = services[ended.len()..]
@@ -630,22 +644,30 @@ mod tests {
     fn only_services_with_a_qemu_ga_socket_are_a_runs_windows_services() {
         let dir = std::env::temp_dir().join(format!("vk-snapshot-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for svc in ["svc-dc", "svc-member1", "svc-web", "svc-db", "other"] {
+        for svc in [
+            "svc-dc",
+            "svc-member1",
+            "svc-nas",
+            "svc-web",
+            "svc-db",
+            "other",
+        ] {
             std::fs::create_dir_all(dir.join(svc)).unwrap();
         }
-        // A Windows service needs both sockets. Only dc and member1 have both.
-        for svc in ["svc-member1", "svc-dc", "svc-db", "other"] {
+        // A Windows service needs both sockets. Only dc, member1 and nas have both.
+        for svc in ["svc-member1", "svc-dc", "svc-nas", "svc-db", "other"] {
             std::fs::write(dir.join(svc).join(crate::vmm::CONTROL_SOCKET), "").unwrap();
         }
-        for svc in ["svc-member1", "svc-dc", "svc-web"] {
+        for svc in ["svc-member1", "svc-dc", "svc-nas", "svc-web"] {
             std::fs::write(dir.join(svc).join(crate::uefi::GUEST_AGENT_SOCKET), "").unwrap();
         }
-        let names: Vec<String> = run_services(&dir)
-            .unwrap()
-            .into_iter()
-            .map(|s| s.0)
-            .collect();
-        assert_eq!(names, ["dc", "member1"]);
+        // A machine has both too, and is told apart.
+        std::fs::write(dir.join("svc-nas").join(crate::uefi::MACHINE), "").unwrap();
+        let names =
+            |services: Services| -> Vec<String> { services.into_iter().map(|s| s.0).collect() };
+        let (windows, machines) = run_services(&dir).unwrap();
+        assert_eq!(names(machines), ["nas"]);
+        assert_eq!(names(windows), ["dc", "member1"]);
         // A missing run directory must return an error instead of an empty list.
         let err = run_services(&dir.join("gone")).unwrap_err();
         assert!(format!("{err:#}").contains("reading"), "{err:#}");

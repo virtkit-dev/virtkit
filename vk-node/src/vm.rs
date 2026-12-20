@@ -7594,6 +7594,7 @@ mod tests {
                 dir: PathBuf::from("/b/win"),
                 command: None,
                 snapshot: false,
+                machine: false,
             }),
             ServiceMedia::Bundle
         );

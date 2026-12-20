@@ -126,6 +126,9 @@ pub fn is_synced(line: &[u8], id: u64) -> bool {
 /// How long a request may wait for its answer unless the caller says otherwise.
 pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long an agent has to refuse a restart.
+const REFUSAL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `guest-exec-status`.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct ExecStatus {
@@ -239,6 +242,16 @@ impl Client {
                 Err(e) if left <= slice => return Err(e),
                 Err(_) => progress.tick(),
             }
+        }
+    }
+
+    /// True only if the agent names a non-Windows OS. Missing IDs and agent errors
+    /// return `false`. Transport errors propagate.
+    pub fn runs_another_os(&mut self) -> Result<bool> {
+        match self.call("guest-get-osinfo", None, DEFAULT_TIMEOUT) {
+            Ok(info) => Ok(info["id"].is_string() && !osinfo_is_windows(&info)),
+            Err(e) if e.is::<AgentError>() => Ok(false),
+            Err(e) => Err(e.context("asking qemu-ga for the guest's OS")),
         }
     }
 
@@ -358,6 +371,16 @@ impl Client {
             "guest-shutdown",
             Some(serde_json::json!({ "mode": "powerdown" })),
         )
+    }
+
+    /// Request `guest-shutdown` in `reboot` mode. As with [`Client::shutdown`], silence
+    /// counts as success. Only an agent error within [`REFUSAL`] counts as refusal.
+    pub fn reboot(&mut self) -> Result<()> {
+        let mode = serde_json::json!({ "mode": "reboot" });
+        match self.call("guest-shutdown", Some(mode), REFUSAL) {
+            Err(e) if e.is::<AgentError>() => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Start `path` with `args` in the guest, as the agent's account (SYSTEM on Windows), and
@@ -924,6 +947,26 @@ mod tests {
         assert!(osinfo_is_windows(&windows));
         assert!(!osinfo_is_windows(&linux));
         assert!(!osinfo_is_windows(&serde_json::json!({})));
+    }
+
+    /// Only an agent that names another OS is refused Windows' commands.
+    #[test]
+    fn another_os_is_one_the_agent_names() {
+        for (reply, other) in [
+            (r#"{"return": {"id": "haos"}}"#, true),
+            (r#"{"return": {"id": "mswindows"}}"#, false),
+            (r#"{"return": {}}"#, false),
+            (
+                r#"{"error": {"class": "CommandNotFound", "desc": "no"}}"#,
+                false,
+            ),
+        ] {
+            let mut ga = testutil::client(move |request| match request["execute"].as_str() {
+                Some("guest-get-osinfo") => format!("{reply}\n").into_bytes(),
+                _ => testutil::synced(request),
+            });
+            assert_eq!(ga.runs_another_os().unwrap(), other, "{reply}");
+        }
     }
 
     /// Reuse the first reply. An agent without `guest-get-osinfo` leaves the version unknown.

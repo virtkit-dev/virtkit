@@ -12,6 +12,12 @@ All notable changes to virtkit will be documented in this file.
   persistent roots and overlays. With `--detach` alone, they stay in `.virtkit/` beside the
   compose file, where the project's next run finds them. No project needs a placeholder
   VM to be remembered.
+- **Compose services can keep a machine across restarts.** Set `x-virtkit: { machine: true }`
+  on a service whose `image:` is a UEFI or BIOS bundle. A Home Assistant OS appliance or
+  Windows desktop keeps its disks and identity, can use USB devices and a tap network, and
+  can start, stop and restart independently.
+- **`vk exec` reports when qemu-ga identifies a non-Windows bundle guest** and skips the
+  Windows commands.
 - **`vk console NAME/SERVICE`** attaches to the serial console of a compose service that boots
   a UEFI or BIOS bundle.
 - **Compose named volumes.** A compose file's top-level `volumes:` declares volumes its

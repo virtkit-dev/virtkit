@@ -2450,8 +2450,9 @@ enum Cmd {
         /// start each Windows service from its snapshot in this directory
         ///
         /// A directory `vk snapshot --run-dir` wrote: a Windows service with a bundle there
-        /// resumes from it instead of booting and provisioning; the others boot as usual. Each
-        /// must get the address, vCPUs and memory it was snapshotted with.
+        /// resumes from it instead of booting and provisioning, and must get the address, vCPUs
+        /// and memory it was snapshotted with; the others, and any machine
+        /// (`x-virtkit.machine`), boot as usual.
         #[arg(
             long,
             value_name = "DIR",
@@ -3140,7 +3141,8 @@ enum Cmd {
     /// each time on fresh overlays. Selects the VM whose project is the current directory by
     /// default; pass a name, a pid or a project directory. With `--run-dir`, every Windows
     /// service of the compose run with that state directory is paused, then saved into
-    /// `--out/<service>`, for `vk run --compose … --from-snapshot`.
+    /// `--out/<service>`, for `vk run --compose … --from-snapshot`. A machine
+    /// (`x-virtkit.machine`) is left running: it keeps its own disks.
     ///
     /// A snapshot's disks are overlays of the bundle the VM ran (and of any snapshot that one
     /// came from), named by path: moving or deleting that bundle breaks the snapshot. A

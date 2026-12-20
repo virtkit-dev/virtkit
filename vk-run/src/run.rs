@@ -340,8 +340,8 @@ fn check_boot_cmdline(extra: &str) -> Result<()> {
     Ok(())
 }
 
-/// A stop signal (its number) that ended the run during the services' starts. The run then
-/// exits with 128 + its number ([`stop_code`]), so a `--detach` parent reports the failure.
+/// Signal that interrupted service startup or a foreground Ctrl-C handled by the run.
+/// Exit with 128 + the signal number ([`stop_code`]) so a `--detach` parent reports failure.
 #[derive(Debug, PartialEq)]
 pub struct Stopped(pub i32);
 
@@ -2437,7 +2437,12 @@ async fn build_and_boot(
     if let Some(name) = &args.primary {
         primary_idx = Some(resolve_primary(&compose_units, name)?);
     }
-    check_named_volumes(&compose_units, args.primary.as_deref(), &args.profiles)?;
+    check_services(
+        &compose_units,
+        args.primary.as_deref(),
+        &args.profiles,
+        args.state_dir.as_deref(),
+    )?;
     // Settled before any build, which a mismatch would otherwise wait out.
     let primary_unit = primary_idx.map(|i| &compose_units[i]);
     let eff_init = primary_init(args, primary_unit);
@@ -3141,6 +3146,12 @@ async fn build_and_boot(
     // NICs; the agent takes the static address from the cmdline fragment.
     // With services it also pre-listens on their sockets and answers their aliases.
     let mut net_attach: Option<crate::vmm::SwitchAttach> = None;
+    // Keep Ctrl-C away from the VMMs and switch so `signals` can shut them down in
+    // order and the VMMs can finish writing the machines' disks.
+    let machines = (planned.units.iter()).any(|(_, _, unit)| unit.source.is_machine());
+    if machines {
+        crate::spawn::isolate_helpers();
+    }
     let mut switch = if args.net {
         // Opt-in credential proxy: run a host-local proxy that injects the runner's
         // registry credentials, and redirect the guest's `registry.vk` (a sentinel
@@ -3269,7 +3280,7 @@ async fn build_and_boot(
     let signals = |watch_output: bool| async move {
         tokio::select! {
             _ = crate::shutdown::terminate_signal() => Stopped(libc::SIGTERM),
-            _ = crate::detach::interrupt() => Stopped(libc::SIGINT),
+            _ = crate::detach::interrupt(machines) => Stopped(libc::SIGINT),
             _ = crate::shutdown::output_closed_if(watch_output) => Stopped(libc::SIGPIPE),
         }
     };
@@ -3952,8 +3963,10 @@ async fn build_and_boot(
     // teardown.
     let stopping = CancellationToken::new();
     let power_off = std::cell::Cell::new(PowerOff::of(persistent, &addr, &control));
+    let interrupted = std::cell::Cell::new(false);
     let stop = async {
-        signalled.await;
+        let Stopped(signal) = signalled.await;
+        interrupted.set(signal == libc::SIGINT && !crate::detach::is_child());
         crate::quiet::note!("virtkit: stopping ...");
         stopping.cancel();
         if !persistent {
@@ -4053,6 +4066,10 @@ async fn build_and_boot(
                 .with_network(crate::egress_report::read_net_bytes(&work.join(NET_BYTES)))
                 .summary("run")
         );
+    }
+    // Preserve the exit status scripts expect from an unhandled Ctrl-C.
+    if interrupted.get() {
+        return Err(Stopped(libc::SIGINT).into());
     }
     result
 }
@@ -4475,7 +4492,7 @@ fn resolve_primary(units: &[crate::compose::Unit], name: &str) -> Result<usize> 
         )
     })?;
     if let crate::compose::Source::Bundle { .. } = units[idx].source {
-        bail!("--primary {name:?}: a Windows service boots as a sibling only");
+        bail!("--primary {name:?}: a bundle's service boots as a sibling only");
     }
     Ok(idx)
 }
@@ -4512,7 +4529,7 @@ fn apply_service_overrides(
     for (name, n) in nics {
         let i = find(units, "--service-nics", name)?;
         if *n != 1 && matches!(units[i].source, crate::compose::Source::Bundle { .. }) {
-            bail!("--service-nics {name}={n}: a Windows service has one NIC");
+            bail!("--service-nics {name}={n}: a bundle's service has one NIC");
         }
         units[i].nics = *n;
     }
@@ -4793,9 +4810,14 @@ fn plan_taps(
 }
 
 /// Start the Windows unit `unit` from its snapshot in the fleet snapshot `from`
-/// (`--from-snapshot`), if it has one there.
+/// (`--from-snapshot`), if it has one there. A machine boots as it was left.
 fn use_snapshot(unit: &mut crate::compose::Unit, from: &Path) {
-    if let crate::compose::Source::Bundle { dir, snapshot, .. } = &mut unit.source
+    if let crate::compose::Source::Bundle {
+        dir,
+        snapshot,
+        machine: false,
+        ..
+    } = &mut unit.source
         && let Some(bundle) = crate::snapshot::service_snapshot(from, &unit.name)
     {
         *dir = bundle;
@@ -4816,11 +4838,14 @@ fn enabled_siblings(
     }
 }
 
-/// Refuse, before any build, a named volume the run's services and `--primary` could not mount.
-pub fn check_named_volumes(
+/// Refuse, before any build, a named volume the run's services and `--primary` could not mount,
+/// or a bundle service that could not start ([`crate::winsvc::check`]). `state`: the run's
+/// state dir, if it outlives the run.
+pub fn check_services(
     units: &[crate::compose::Unit],
     primary: Option<&str>,
     profiles: &[String],
+    state: Option<&Path>,
 ) -> Result<()> {
     let primary_idx = primary
         .map(|name| resolve_primary(units, name))
@@ -4828,6 +4853,9 @@ pub fn check_named_volumes(
     let mut on = enabled_siblings(units, primary_idx, profiles);
     if let Some(idx) = primary_idx {
         on[idx] = true;
+    }
+    for (unit, _) in units.iter().zip(&on).filter(|(_, on)| **on) {
+        crate::winsvc::check(unit, state)?;
     }
     crate::compose::check_named_volumes(units, &on)
 }
@@ -4900,7 +4928,7 @@ async fn compose_up(
     if units.is_empty() {
         bail!("{} declares no services", compose.display());
     }
-    check_named_volumes(&units, None, &args.profiles)?;
+    check_services(&units, None, &args.profiles, args.state_dir.as_deref())?;
     if units.iter().any(|u| u.tap.is_some()) {
         check_tap_bypass(args)?;
     }
@@ -9196,12 +9224,13 @@ mod tests {
         );
         let err = apply_service_overrides(&mut units, &[], &[], &[("nope".into(), 2)]).unwrap_err();
         assert!(format!("{err:#}").contains("--service-nics"), "{err:#}");
-        // A Windows service has its one NIC only.
+        // A bundle service has one switch NIC. A tap adds a separate NIC.
         let db = units.iter().position(|u| u.name == "db").unwrap();
         units[db].source = crate::compose::Source::Bundle {
             dir: PathBuf::from("/b/win"),
             command: None,
             snapshot: false,
+            machine: false,
         };
         apply_service_overrides(&mut units, &[], &[], &[("db".into(), 1)]).unwrap();
         let err = apply_service_overrides(&mut units, &[], &[], &[("db".into(), 2)]).unwrap_err();
@@ -9214,8 +9243,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&from);
         std::fs::create_dir_all(from.join("dc")).unwrap();
         std::fs::write(from.join("dc").join(crate::uefi::MANIFEST), "{}").unwrap();
+        std::fs::create_dir_all(from.join("desktop")).unwrap();
+        std::fs::write(from.join("desktop").join(crate::uefi::MANIFEST), "{}").unwrap();
         let mut units = crate::compose::parse(
-            "services:\n  dc:\n    image: w\n  member:\n    image: w\n  web:\n    image: x\n",
+            "services:\n  dc:\n    image: w\n  desktop:\n    image: w\n  member:\n    image: w\n\
+             \x20 web:\n    image: x\n",
             Path::new("/b"),
             &|_| None,
             None,
@@ -9226,6 +9258,7 @@ mod tests {
                 dir: PathBuf::from("/b/win"),
                 command: None,
                 snapshot: false,
+                machine: unit.name == "desktop",
             };
         }
         for unit in &mut units {
@@ -9237,12 +9270,14 @@ mod tests {
         };
         assert_eq!(*dir, std::fs::canonicalize(from.join("dc")).unwrap());
         assert!(*snapshot);
-        // No snapshot of its own: it boots its image.
-        let crate::compose::Source::Bundle { dir, snapshot, .. } = source("member") else {
-            panic!("{:?}", source("member"));
-        };
-        assert_eq!(*dir, PathBuf::from("/b/win"));
-        assert!(!*snapshot);
+        // No snapshot of its own, or a machine: it boots its image.
+        for name in ["member", "desktop"] {
+            let crate::compose::Source::Bundle { dir, snapshot, .. } = source(name) else {
+                panic!("{:?}", source(name));
+            };
+            assert_eq!(*dir, PathBuf::from("/b/win"));
+            assert!(!*snapshot);
+        }
         assert!(matches!(source("web"), crate::compose::Source::Image(_)));
         let _ = std::fs::remove_dir_all(&from);
     }
@@ -9261,6 +9296,7 @@ mod tests {
             dir: PathBuf::from("/b/win"),
             command: None,
             snapshot: false,
+            machine: false,
         };
         assert!(resolve_primary(&units, "web").is_ok());
         let err = resolve_primary(&units, "win").unwrap_err();
@@ -9822,10 +9858,10 @@ mod tests {
             crate::compose::parse(&yaml, Path::new("/p"), &|_| None, None).unwrap()
         };
         let alone = load("");
-        check_named_volumes(&alone, Some("app"), &[]).unwrap();
-        assert!(check_named_volumes(&alone, None, &[]).is_err());
+        check_services(&alone, Some("app"), &[], None).unwrap();
+        assert!(check_services(&alone, None, &[], None).is_err());
         let needed = load("    depends_on: [db]\n");
-        let err = check_named_volumes(&needed, Some("app"), &[]).unwrap_err();
+        let err = check_services(&needed, Some("app"), &[], None).unwrap_err();
         assert!(
             format!("{err:#}").contains("both services app and db"),
             "{err:#}"
