@@ -244,6 +244,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("unreachable"), "{err:#}");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // The 300 ms probe should time out before the full connection timeout.
+        assert!(started.elapsed() < CONNECT_TIMEOUT);
     }
 }
