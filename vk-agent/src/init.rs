@@ -245,8 +245,9 @@ pub fn run_init(socket: &SocketAddr, inactivity_timeout: Option<u64>) -> Result<
     publish_env(boot_config.as_ref(), legacy_env, &cmdline); // the merged env, for login shells
     // Filesystems to freeze clean at poweroff: disk volumes and any persistent overlay uppers
     // (both host-backed ext4); see [`DISK_MOUNTS`].
+    let image_dirs = disk_image_dirs(&cmdline);
     let mut disk_freeze = mount_virtiofs(&cmdline)?;
-    disk_freeze.extend(mount_disks(&cmdline)?);
+    disk_freeze.extend(mount_disks(&cmdline, image_dirs)?);
     let _ = DISK_MOUNTS.set(disk_freeze);
     apply_symlinks(&cmdline);
     link_ci_tools(&cmdline); // host CI tools (git/git-lfs/…) onto PATH, if the image lacks them
@@ -667,8 +668,9 @@ fn run_full_vm(
     // is published there, too.
     claim_run_tmpfs(cmdline, cfg.is_some());
     publish_env(cfg, legacy_env, cmdline);
+    let image_dirs = disk_image_dirs(cmdline);
     let mut disk_freeze = mount_virtiofs(cmdline)?;
-    disk_freeze.extend(mount_disks(cmdline)?);
+    disk_freeze.extend(mount_disks(cmdline, image_dirs)?);
     let _ = DISK_MOUNTS.set(disk_freeze);
     apply_symlinks(cmdline);
     configure_network_fullvm(cmdline);
@@ -2506,6 +2508,26 @@ fn overlay_disk_devices(cmdline: &HashMap<String, String>) -> Result<HashMap<Str
     Ok(map)
 }
 
+/// Open `VIRTKIT_DISKS` directories before mounting shares and disks so a share over
+/// a parent cannot supply the seed. Skip missing paths, non-directories and entries
+/// without a colon. [`mount_disks`] rejects nonempty entries without a colon.
+fn disk_image_dirs(cmdline: &HashMap<String, String>) -> HashMap<String, std::fs::File> {
+    let Some(spec) = cmdline.get("VIRTKIT_DISKS") else {
+        return HashMap::new();
+    };
+    let mut dirs = HashMap::new();
+    for (_, path) in spec.split(',').filter_map(|e| e.split_once(':')) {
+        match crate::diskmount::open_dir(Path::new(path)) {
+            Ok(dir) => {
+                dirs.insert(path.to_string(), dir);
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
+            Err(e) => warn!("vk-agent init: opening the image's {path} to seed its disk: {e}"),
+        }
+    }
+    dirs
+}
+
 /// Mount each `VIRTKIT_DISKS=/dev/vdX:path[,/dev/vdX:path]` entry — a compose/`-v` `disk`
 /// volume's already-formatted ext4 raw disk — read-write at path, creating it. Unlike a
 /// virtiofs share, this is a real block device: no host-side ownership mapping, so the guest
@@ -2514,9 +2536,15 @@ fn overlay_disk_devices(cmdline: &HashMap<String, String>) -> Result<HashMap<Str
 /// fails the boot: the volume is why the service exists, so silently starting without it is
 /// worse than not starting.
 ///
+/// Seed each empty disk from its directory in `image_dirs` (see [`disk_image_dirs`])
+/// as Docker seeds a new volume. A copy error aborts boot.
+///
 /// Returns the mounted paths so the caller can hand them, together with any persistent overlay
 /// uppers, to [`DISK_MOUNTS`] for the poweroff freeze.
-fn mount_disks(cmdline: &HashMap<String, String>) -> Result<Vec<CString>> {
+fn mount_disks(
+    cmdline: &HashMap<String, String>,
+    mut image_dirs: HashMap<String, std::fs::File>,
+) -> Result<Vec<CString>> {
     let Some(spec) = cmdline.get("VIRTKIT_DISKS") else {
         return Ok(Vec::new());
     };
@@ -2531,6 +2559,13 @@ fn mount_disks(cmdline: &HashMap<String, String>) -> Result<Vec<CString>> {
         mount(device, path, "ext4", libc::MS_NOSUID | libc::MS_NODEV)
             .with_context(|| format!("mounting disk {device} at {}", target.display()))?;
         chown_created_mount_parents(target, &created_parents);
+        if let Some(dir) = image_dirs.remove(path) {
+            let seeded = crate::diskmount::seed_volume(&dir, target, target)
+                .with_context(|| format!("seeding disk {path} from the image"))?;
+            if seeded {
+                info!("vk-agent init: seeded disk {path} from the image");
+            }
+        }
         mounted.push(cstr(path));
     }
     Ok(mounted)
@@ -5040,7 +5075,11 @@ mod tests {
 
     #[test]
     fn mount_disks_is_a_noop_without_the_cmdline_key() {
-        assert!(mount_disks(&HashMap::new()).unwrap().is_empty());
+        assert!(
+            mount_disks(&HashMap::new(), HashMap::new())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -5082,9 +5121,25 @@ mod tests {
     }
 
     #[test]
+    fn disk_image_dirs_opens_only_the_directories_the_image_has() {
+        let root = vk_testtmp::Scratch::dir("init-disk-image-dirs");
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+        let path = |n: &str| root.join(n).to_str().unwrap().to_string();
+        let spec = format!(
+            "/dev/vdb:{},/dev/vdc:{},/dev/vdd:{},malformed",
+            path("dir"),
+            path("file"),
+            path("missing")
+        );
+        let dirs = disk_image_dirs(&HashMap::from([("VIRTKIT_DISKS".to_string(), spec)]));
+        assert_eq!(dirs.keys().collect::<Vec<_>>(), [&path("dir")]);
+    }
+
+    #[test]
     fn mount_disks_rejects_a_malformed_entry() {
         let m = HashMap::from([("VIRTKIT_DISKS".to_string(), "no-colon-here".to_string())]);
-        let err = mount_disks(&m).unwrap_err().to_string();
+        let err = mount_disks(&m, HashMap::new()).unwrap_err().to_string();
         assert!(err.contains("no-colon-here"), "{err}");
     }
 

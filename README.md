@@ -623,7 +623,8 @@ example, `/var/run/docker.sock:/var/run/docker.sock` lets the guest drive the ho
 Only bytes cross over vsock, so the guest never learns the host path, but it receives
 everything the socket grants: a Docker socket is host-root-equivalent, so grant it
 deliberately. Shares take `,optional` to skip a bind whose source is absent; `size=` (`10G`,
-`512M`) sets a new disk's capacity and is ignored once it exists.
+`512M`) sets a new disk's capacity and is ignored once it exists. Like a new Docker volume,
+an empty disk inherits the files, owner and mode of the image directory it covers.
 
 Set `persist_root` when the whole root must persist — an appliance whose state is not
 confined to a few directories:

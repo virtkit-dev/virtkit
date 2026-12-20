@@ -6,6 +6,7 @@
 
 use std::ffi::CString;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -749,6 +750,142 @@ fn copy_tree(
     Ok(())
 }
 
+/// Seed `volume` only if it is empty, ignoring an empty `lost+found` directory.
+/// As Docker does for a new named volume, copy the contents of the image directory
+/// `image_dir` that the mount hides, then apply its owner and mode. Errors use `shown`
+/// as the image path. Return true if the volume was seeded.
+/// On failure, clear the partial copy. A marker at the volume root lets the next boot
+/// clear and retry a copy interrupted by a crash or poweroff.
+pub(crate) fn seed_volume(image_dir: &fs::File, shown: &Path, volume: &Path) -> Result<bool> {
+    let marker = volume.join(SEEDING);
+    if fs::symlink_metadata(&marker).is_ok() {
+        clear_volume(volume)
+            .with_context(|| format!("clearing the cut-short seed of {}", volume.display()))?;
+    }
+    let empty_dir = |p: &Path| fs::read_dir(p).is_ok_and(|mut d| d.next().is_none());
+    for entry in fs::read_dir(volume).with_context(|| format!("reading {}", volume.display()))? {
+        let entry = entry?;
+        if entry.file_name() != LOST_FOUND || !empty_dir(&entry.path()) {
+            return Ok(false);
+        }
+    }
+    let src = PathBuf::from(format!("/proc/self/fd/{}", image_dir.as_raw_fd()));
+    let seeded = (|| {
+        let meta = image_dir.metadata().context("stat the image directory")?;
+        // Use the volume descriptor so chown leaves the image's mountpoint symlink alone.
+        let root = open_dir(volume)?;
+        fs::write(&marker, "").with_context(|| format!("creating {}", marker.display()))?;
+        root.sync_all()
+            .with_context(|| format!("syncing {}", volume.display()))?;
+        seed_tree(&src, volume, meta.dev(), true)?;
+        std::os::unix::fs::fchown(&root, Some(meta.uid()), Some(meta.gid()))
+            .with_context(|| format!("chown {}", volume.display()))?;
+        root.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o7777))
+            .with_context(|| format!("chmod {}", volume.display()))?;
+        // Sync the copy before removing the marker. Otherwise a crash can leave
+        // truncated files that later boots mistake for a complete copy.
+        // SAFETY: a valid descriptor on the volume's filesystem.
+        if unsafe { libc::syncfs(root.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("syncing {}", volume.display()));
+        }
+        fs::remove_file(&marker).with_context(|| format!("removing {}", marker.display()))?;
+        root.sync_all()
+            .with_context(|| format!("syncing {}", volume.display()))
+    })();
+    if let Err(e) = seeded {
+        // Report the image path in place of the descriptor's /proc path.
+        let e = anyhow::anyhow!(
+            "{}",
+            format!("{e:#}").replace(&*src.to_string_lossy(), &shown.to_string_lossy())
+        );
+        // The marker may already be gone. Try to restore it so the next boot can
+        // retry if cleanup fails or a crash interrupts it.
+        let _ = fs::write(&marker, "");
+        return Err(match clear_volume(volume) {
+            Ok(()) => e,
+            Err(c) => e.context(format!("clearing the partial copy failed too: {c}")),
+        });
+    }
+    Ok(true)
+}
+
+/// Seeding preserves the `lost+found` directory ext4 creates at the volume root.
+const LOST_FOUND: &str = "lost+found";
+
+/// Present at a volume's root while it is being seeded.
+const SEEDING: &str = ".vk-agent-seeding";
+
+/// Open the directory at `path`, failing rather than opening a FIFO or device found there.
+pub(crate) fn open_dir(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
+}
+
+/// Copy directories, files and symlinks from `src` to `dst`, preserving owners and
+/// non-symlink modes. Skip devices, sockets and FIFOs. At `top`, skip `lost+found`
+/// and the seeding marker. Leave directories outside the image's filesystem (`dev`)
+/// empty because the mount hides the image's contents.
+fn seed_tree(src: &Path, dst: &Path, dev: u64, top: bool) -> Result<()> {
+    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        if top && (entry.file_name() == LOST_FOUND || entry.file_name() == SEEDING) {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let m = fs::symlink_metadata(&from).with_context(|| format!("stat {}", from.display()))?;
+        let kind = m.file_type();
+        if kind.is_dir() {
+            fs::create_dir(&to).with_context(|| format!("creating {}", to.display()))?;
+            if m.dev() == dev {
+                seed_tree(&from, &to, dev, false)?;
+            } else {
+                log::debug!("vk-agent: seeding skips the mount at {}", from.display());
+            }
+            apply_meta(&to, &m, None, None)?;
+        } else if kind.is_file() || kind.is_symlink() {
+            copy_entry(&from, &to, &m, None, None)?;
+        } else {
+            log::debug!("vk-agent: seeding skips special file {}", from.display());
+        }
+    }
+    Ok(())
+}
+
+/// Clear `volume` without following symlinks. Keep `lost+found` and remove the
+/// marker last so the next boot can restart interrupted cleanup.
+fn clear_volume(volume: &Path) -> std::io::Result<()> {
+    let mut marker = None;
+    for entry in fs::read_dir(volume)? {
+        let entry = entry?;
+        if entry.file_name() == SEEDING {
+            marker = Some(entry.path());
+        } else if entry.file_name() != LOST_FOUND {
+            remove_tree(&entry.path())?;
+        }
+    }
+    marker.map_or(Ok(()), |m| remove_tree(&m))
+}
+
+/// Remove `path` and, for a directory, everything below it. A directory copied from the image
+/// can be read-only (e.g. mode 0555); it is made writable first, so removal does not depend on
+/// the caller bypassing permissions. Symlinks are removed, never followed.
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return fs::remove_file(path);
+    }
+    // Best effort: if this fails, removing the entries below reports why.
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    for entry in fs::read_dir(path)? {
+        remove_tree(&entry?.path())?;
+    }
+    fs::remove_dir(path)
+}
+
 /// Copy one file or symlink `src` -> `dst`, then apply ownership/mode.
 fn copy_entry(
     src: &Path,
@@ -992,10 +1129,198 @@ fn usage(msg: &str) -> i32 {
 mod tests {
     use super::{
         copy_spec, is_live_image_content, mounts_at, noted_ephemeral_in, pending_exit_code,
-        recorded_paths, tmpfs_mount_data, unescape_octal,
+        recorded_paths, seed_volume, tmpfs_mount_data, unescape_octal,
     };
     use std::path::Path;
     use vk_core::dockerignore::Ignore;
+
+    /// Init reads the covered directory through its descriptor. Only an empty volume
+    /// inherits the directory's contents, owner and mode.
+    #[test]
+    fn seed_volume_copies_the_image_dir_into_an_empty_volume_only() {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = vk_testtmp::Scratch::dir("seed-volume");
+        let (image, volume) = (root.join("image"), root.join("volume"));
+        fs::create_dir_all(image.join("sub")).unwrap();
+        fs::write(image.join("sub/koan.db"), "db").unwrap();
+        std::os::unix::fs::symlink("sub/koan.db", image.join("link")).unwrap();
+        mkfifo(&image.join("fifo"));
+        // The image's lost+found must leave the volume's directory and mode intact.
+        fs::write(image.join("lost+found"), "").unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(image.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(volume.join("lost+found")).unwrap();
+        fs::set_permissions(volume.join("lost+found"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let dir = super::open_dir(&image).unwrap();
+        // Rename the directory to hide its original path as a mount would.
+        let image = root.join("moved");
+        fs::rename(root.join("image"), &image).unwrap();
+        assert!(seed_volume(&dir, Path::new("/image"), &volume).unwrap());
+        assert!(!volume.join(".vk-agent-seeding").exists());
+        let meta = fs::metadata(&volume).unwrap();
+        let image_meta = fs::metadata(&image).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o750);
+        let ids = |m: &fs::Metadata| (m.uid(), m.gid());
+        assert_eq!(ids(&meta), ids(&image_meta));
+        let sub = fs::metadata(volume.join("sub")).unwrap();
+        assert_eq!(sub.mode() & 0o7777, 0o700);
+        assert_eq!(fs::read(volume.join("sub/koan.db")).unwrap(), b"db");
+        let db = fs::metadata(volume.join("sub/koan.db")).unwrap();
+        assert_eq!(
+            ids(&db),
+            ids(&fs::metadata(image.join("sub/koan.db")).unwrap())
+        );
+        assert_eq!(
+            fs::read_link(volume.join("link")).unwrap(),
+            Path::new("sub/koan.db")
+        );
+        assert!(!volume.join("fifo").exists(), "special files are skipped");
+        let lf = fs::metadata(volume.join("lost+found")).unwrap();
+        assert!(lf.is_dir() && lf.mode() & 0o7777 == 0o700);
+
+        // A second boot skips the populated volume.
+        fs::write(image.join("new"), "").unwrap();
+        assert!(!seed_volume(&dir, Path::new("/image"), &volume).unwrap());
+        assert!(!volume.join("new").exists());
+    }
+
+    fn mkfifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    }
+
+    /// An empty volume may lack `lost+found`. A file or nonempty directory there
+    /// prevents seeding.
+    #[test]
+    fn seed_volume_tells_an_empty_volume_by_its_lost_found() {
+        use std::fs;
+        let root = vk_testtmp::Scratch::dir("seed-volume-empty");
+        let image = root.join("image");
+        fs::create_dir(&image).unwrap();
+        fs::write(image.join("a"), "a").unwrap();
+        let dir = super::open_dir(&image).unwrap();
+        let volume = |name: &str| {
+            let v = root.join(name);
+            fs::create_dir(&v).unwrap();
+            v
+        };
+
+        let bare = volume("bare");
+        assert!(seed_volume(&dir, Path::new("/image"), &bare).unwrap());
+        assert!(bare.join("a").exists());
+
+        let used = volume("used");
+        fs::create_dir(used.join("lost+found")).unwrap();
+        fs::write(used.join("lost+found/#12"), "").unwrap();
+        assert!(!seed_volume(&dir, Path::new("/image"), &used).unwrap());
+
+        let odd = volume("odd");
+        fs::write(odd.join("lost+found"), "").unwrap();
+        assert!(!seed_volume(&dir, Path::new("/image"), &odd).unwrap());
+        assert!(!used.join("a").exists() && !odd.join("a").exists());
+    }
+
+    /// The volume root inherits the owner and mode even when the mount path is a symlink.
+    #[test]
+    fn seed_volume_through_a_symlinked_path_sets_the_volume_root() {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = vk_testtmp::Scratch::dir("seed-volume-symlink");
+        let (image, real) = (root.join("image"), root.join("real"));
+        fs::create_dir(&image).unwrap();
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o751)).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let dir = super::open_dir(&image).unwrap();
+        assert!(seed_volume(&dir, Path::new("/image"), &link).unwrap());
+        assert_eq!(fs::metadata(&real).unwrap().mode() & 0o7777, 0o751);
+    }
+
+    /// A failed copy clears the volume and reports the image path. A marker left by
+    /// a crash triggers cleanup and a fresh copy.
+    #[test]
+    fn seed_volume_clears_a_failed_or_cut_short_copy() {
+        use std::fs;
+        use std::os::fd::AsRawFd;
+        let root = vk_testtmp::Scratch::dir("seed-volume-fail");
+        let volume = root.join("volume");
+        fs::create_dir_all(volume.join("lost+found")).unwrap();
+        // The copy fails partway, for root too: the file's path is the longest one Linux
+        // accepts (4095 bytes) from the image's descriptor, and the volume's path is longer.
+        let deep = root.join("deep");
+        fs::create_dir(&deep).unwrap();
+        let deep = super::open_dir(&deep).unwrap();
+        let mut long = format!("/proc/self/fd/{}", deep.as_raw_fd());
+        assert!(volume.as_os_str().len() > long.len());
+        for _ in 0..16 {
+            long += &format!("/{}", "d".repeat(250));
+            fs::create_dir(&long).unwrap();
+        }
+        long += &format!("/{}", "f".repeat(4094 - long.len()));
+        fs::write(&long, "").unwrap();
+        let err = seed_volume(&deep, Path::new("/image"), &volume).unwrap_err();
+        assert!(format!("{err:#}").contains("/image/"), "{err:#}");
+        assert!(!format!("{err:#}").contains("/proc/self/fd/"), "{err:#}");
+        let left = |v: &Path| -> Vec<_> {
+            fs::read_dir(v)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect()
+        };
+        assert_eq!(left(&volume), ["lost+found"]);
+
+        let image = root.join("image");
+        fs::create_dir(&image).unwrap();
+        fs::write(image.join("a"), "a").unwrap();
+        fs::write(volume.join(".vk-agent-seeding"), "").unwrap();
+        fs::write(volume.join("partial"), "").unwrap();
+        let dir = super::open_dir(&image).unwrap();
+        assert!(seed_volume(&dir, Path::new("/image"), &volume).unwrap());
+        let mut got = left(&volume);
+        got.sort();
+        assert_eq!(got, ["a", "lost+found"]);
+    }
+
+    #[test]
+    fn clear_volume_keeps_only_lost_found() {
+        use std::fs;
+        let volume = vk_testtmp::Scratch::dir("seed-volume-clear");
+        fs::create_dir_all(volume.join("lost+found")).unwrap();
+        fs::create_dir_all(volume.join("d/e")).unwrap();
+        fs::write(volume.join("f"), "").unwrap();
+        fs::write(volume.join(".vk-agent-seeding"), "").unwrap();
+        std::os::unix::fs::symlink("/nonexistent", volume.join("l")).unwrap();
+        // A read-only directory with an entry, as a partial copy can leave.
+        fs::create_dir(volume.join("ro")).unwrap();
+        fs::write(volume.join("ro/x"), "").unwrap();
+        fs::set_permissions(
+            volume.join("ro"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o555),
+        )
+        .unwrap();
+        super::clear_volume(&volume).unwrap();
+        let left: Vec<_> = fs::read_dir(&volume)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["lost+found"]);
+    }
+
+    /// Opening a FIFO where an image directory should be fails at once instead of blocking.
+    #[test]
+    fn open_dir_refuses_a_fifo() {
+        let root = vk_testtmp::Scratch::dir("seed-volume-fifo");
+        let fifo = root.join("fifo");
+        mkfifo(&fifo);
+        let err = super::open_dir(&fifo).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+    }
 
     #[test]
     fn mounts_at_counts_the_mounts_stacked_at_a_target() {
