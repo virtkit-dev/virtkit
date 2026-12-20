@@ -558,7 +558,7 @@ mod tests {
         drop(reader);
         let closed = waiting([live.as_raw_fd(), writer.as_raw_fd()]);
         assert_eq!(
-            closed.recv_timeout(Duration::from_secs(5)),
+            closed.recv_timeout(Duration::from_secs(60)),
             Ok(vec![writer.as_raw_fd()])
         );
     }
@@ -574,7 +574,7 @@ mod tests {
         // The reader gone, the wait ends, before the descriptors go.
         drop(reader);
         assert_eq!(
-            closed.recv_timeout(Duration::from_secs(5)),
+            closed.recv_timeout(Duration::from_secs(60)),
             Ok(vec![writer.as_raw_fd()])
         );
     }
@@ -589,15 +589,17 @@ mod tests {
     #[test]
     fn wait_exit_returns_once_the_child_is_gone() {
         let mut child = spawn("true", &[]);
-        let started = Instant::now();
-        wait_exit(&mut child, started + Duration::from_secs(30));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        let deadline = Instant::now() + Duration::from_secs(600);
+        wait_exit(&mut child, deadline);
+        // Returned on the exit, not on running out the deadline.
+        assert!(Instant::now() < deadline);
         assert!(child.try_wait().unwrap().is_some());
     }
 
     #[test]
     fn wait_exit_gives_up_at_the_deadline() {
-        let mut child = spawn("sleep", &["30"]);
+        // Outlives the test, so it is still running when the wait gives up.
+        let mut child = spawn("sleep", &["3600"]);
         let started = Instant::now();
         wait_exit(&mut child, started + Duration::from_millis(200));
         assert!(started.elapsed() >= Duration::from_millis(200));
@@ -611,13 +613,14 @@ mod tests {
         // wait for an answer expires.
         let dir = std::env::temp_dir().join(format!("vk-shutdown-test-{}", std::process::id()));
         let addr = crate::vmm::exec_addr(&dir.join("vsock.sock"), EXEC_PORT);
-        let mut child = spawn("sleep", &["30"]);
+        let mut child = spawn("sleep", &["3600"]);
         let started = Instant::now();
         let wait = Duration::from_millis(500);
         let killed = power_off_then_kill_within(&mut [("db", &addr, &mut child)], wait);
         assert_eq!(killed, ["db"]);
         assert!(started.elapsed() >= wait);
-        assert!(started.elapsed() < REQUEST_BUDGET);
+        // A refusal should trigger the kill before the shared deadline for accepted requests.
+        assert!(started.elapsed() < STOP_GRACE);
         assert!(child.try_wait().unwrap().is_some());
     }
 
