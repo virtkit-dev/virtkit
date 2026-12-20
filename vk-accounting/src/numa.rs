@@ -1176,20 +1176,19 @@ mod tests {
             cpus,
             nodes_total: 1,
         };
+        // Keep the child alive through the affinity check. Drop handles early exits.
         let mut cmd = Command::new("sleep");
-        cmd.arg("30");
+        cmd.arg("3600");
         placement.apply(&mut cmd);
         let mut child = vk_testchild::Kept::spawn(&mut cmd);
         let pid = child.id();
 
         // The hook runs after the fork, so the mask may not be set the instant spawn returns.
-        let mut landed = None;
-        for _ in 0..100 {
-            landed = super::landed(pid, &placement);
-            if landed == Some(true) {
-                break;
-            }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut landed = super::landed(pid, &placement);
+        while landed != Some(true) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
+            landed = super::landed(pid, &placement);
         }
         let numa_maps = std::fs::read_to_string(format!("/proc/{pid}/numa_maps"));
         let _ = child.kill();

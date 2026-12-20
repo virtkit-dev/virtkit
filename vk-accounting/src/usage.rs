@@ -1230,9 +1230,9 @@ mod tests {
     fn both_child_lookups_find_a_spawned_child() {
         let me = std::process::id() as i32;
         // `sleep` under a shell that waits on it: the shell is the child, the sleep the
-        // grandchild, and both outlive the assertions.
+        // grandchild, and both outlive the assertions, killed with the group on drop.
         let child = Reap(vk_testchild::Kept::spawn(
-            std::process::Command::new("sh").args(["-c", "sleep 30 & wait"]),
+            std::process::Command::new("sh").args(["-c", "sleep 3600 & wait"]),
         ));
         let pid = child.pid();
 
