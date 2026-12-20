@@ -602,7 +602,7 @@ impl LockManager {
         holder: &str,
         not_after: Option<Instant>,
         principal: Option<&str>,
-        unshared: &HashSet<String>,
+        unshared: &HashMap<String, hostlock::GivenUp>,
     ) -> Result<String, Blocked> {
         let mut map = self.held.lock().unwrap();
         if self.is_handed_over() {
@@ -646,16 +646,25 @@ impl LockManager {
         let mut shared: Vec<Option<hostlock::Held>> = Vec::with_capacity(names.len());
         if let Some(host) = &self.host {
             let mut elsewhere = Vec::new();
+            // SAFETY: geteuid(2) has no preconditions and cannot fail.
+            let me = unsafe { libc::geteuid() };
             for n in names {
                 let bound = host
                     .locks
                     .addr(n)
-                    .and_then(|addr| hostlock::try_acquire(&addr, holder));
+                    .and_then(|addr| Ok((hostlock::try_acquire(&addr, holder)?, addr)));
                 match bound {
                     // Also a name of `unshared`: what kept it bound has gone.
-                    Ok(Some(lock)) => shared.push(Some(lock)),
-                    Ok(None) if unshared.contains(n) => shared.push(None),
-                    Ok(None) => elsewhere.push(n.clone()),
+                    Ok((Some(lock), _)) => shared.push(Some(lock)),
+                    // Looked at again: a process that answers may have taken it since.
+                    Ok((None, addr))
+                        if unshared
+                            .get(n)
+                            .is_some_and(|&why| hostlock::still_given_up(&addr, me, why)) =>
+                    {
+                        shared.push(None)
+                    }
+                    Ok((None, _)) => elsewhere.push(n.clone()),
                     // Not to be bound at all, out of descriptors or threads say: the lease
                     // goes unshared rather than refused.
                     Err(_) => shared.push(None),
@@ -704,15 +713,14 @@ impl LockManager {
         }
     }
 
-    /// Ask the holders of `names`, which are bound on the host, who they are: `Ok(None)`
-    /// for one that could not be connected to, an error for a query that failed on this
-    /// side. Off the runtime: each holder has a second to answer, and all of them until
+    /// Query each bound name off the runtime and return its socket state or a local
+    /// error. Each holder has up to a second to answer, subject to the batch
     /// `deadline` ([`hostlock::answer_by`]), past which they go unnamed.
     async fn ask_holders(
         &self,
         names: Vec<String>,
         deadline: Instant,
-    ) -> Vec<(String, std::io::Result<Option<hostlock::Holder>>)> {
+    ) -> Vec<(String, std::io::Result<hostlock::Seen>)> {
         let Some(host) = &self.host else {
             return Vec::new();
         };
@@ -725,7 +733,7 @@ impl LockManager {
                 .map(|n| {
                     let holder = locks
                         .addr(&n)
-                        .and_then(|addr| hostlock::query_holder_by(&addr, by));
+                        .and_then(|addr| hostlock::query_seen_by(&addr, by));
                     (n, holder)
                 })
                 .collect()
@@ -775,9 +783,9 @@ impl LockManager {
         let deadline = not_after.map_or(deadline, |end| deadline.min(end));
         // Names the last queries found not worth waiting for. Good for the next try only:
         // after a sleep another process may hold them.
-        let mut unshared = HashSet::new();
+        let mut unshared = HashMap::new();
         // Queries in a row that could not connect to each name still bound on the host.
-        let mut silent: HashMap<String, u32> = HashMap::new();
+        let mut silent: HashMap<String, Silence> = HashMap::new();
         loop {
             match self.try_take_all(names, ttl, holder, not_after, principal, &unshared) {
                 Ok(owner) => return Ok(owner),
@@ -817,25 +825,34 @@ impl LockManager {
                 // asked again, the release grants or holds it.
                 Err(Blocked::Refused(refusal)) => return Err(refusal),
                 Err(Blocked::Elsewhere(elsewhere)) => {
-                    silent.retain(|n, _| elsewhere.contains(n) || unshared.contains(n));
+                    silent.retain(|n, _| elsewhere.contains(n) || unshared.contains_key(n));
                     unshared.clear();
                     // SAFETY: geteuid(2) has no preconditions and cannot fail.
                     let me = unsafe { libc::geteuid() };
                     let mut blockers = Vec::new();
                     for (name, asked) in self.ask_holders(elsewhere, deadline).await {
-                        match weigh(&asked, me, silent.entry(name.clone()).or_default()) {
+                        let silence = silent.entry(name.clone()).or_default();
+                        match weigh(&asked, me, silence) {
                             // A name that could not be connected to yet may only just have
                             // been let go.
                             hostlock::Verdict::Wait => blockers.push(Blocker {
-                                holder: asked
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|h| h.who)
-                                    .unwrap_or_else(|| ANOTHER_PROCESS.to_string()),
+                                holder: match asked {
+                                    Ok(hostlock::Seen::Holder(h)) => h.who,
+                                    _ => None,
+                                }
+                                .unwrap_or_else(|| ANOTHER_PROCESS.to_string()),
                                 name,
                             }),
-                            hostlock::Verdict::Foreign(_) | hostlock::Verdict::Unanswering => {
-                                unshared.insert(name);
+                            hostlock::Verdict::Foreign(_) => {
+                                unshared.insert(name, hostlock::GivenUp::Foreign);
+                            }
+                            hostlock::Verdict::Unanswering => {
+                                let why = if silence.busy {
+                                    hostlock::GivenUp::Busy
+                                } else {
+                                    hostlock::GivenUp::Absent
+                                };
+                                unshared.insert(name, why);
                             }
                         }
                     }
@@ -847,7 +864,7 @@ impl LockManager {
                     let step = self.host_rounds.as_ref().map(|rounds| {
                         let (next, step) = tokio::sync::oneshot::channel();
                         let _ = rounds.send(HostRound {
-                            unshared: unshared.clone(),
+                            unshared: unshared.keys().cloned().collect(),
                             blockers: blockers.iter().map(|b| b.name.clone()).collect(),
                             next,
                         });
@@ -1008,7 +1025,9 @@ impl LockManager {
                 .await
                 .into_iter()
                 .filter_map(|(n, asked)| {
-                    let asked = asked.ok()??;
+                    let Ok(hostlock::Seen::Holder(asked)) = asked else {
+                        return None;
+                    };
                     (hostlock::judge(Some(&asked), me, 0) == hostlock::Verdict::Wait)
                         .then(|| (n, asked.who.unwrap_or_else(|| ANOTHER_PROCESS.to_string())))
                 })
@@ -1025,19 +1044,38 @@ impl LockManager {
     }
 }
 
-/// What an acquisition makes of the answer of a name bound on the host, counting in
-/// `silent` the queries in a row that could not connect to it. A query that failed on this
-/// side says nothing of the holder: the name is waited for and the count kept.
+/// The queries in a row that could not connect to a name bound on the host, and whether
+/// the last found a listener with its backlog full rather than none.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Silence {
+    count: u32,
+    busy: bool,
+}
+
+/// Restart the count in `silent` when a refused connection turns into a full backlog
+/// or vice versa. The name may have changed hands. On a local error, keep waiting
+/// without changing the count.
 fn weigh(
-    asked: &std::io::Result<Option<hostlock::Holder>>,
+    asked: &std::io::Result<hostlock::Seen>,
     me: u32,
-    silent: &mut u32,
+    silent: &mut Silence,
 ) -> hostlock::Verdict {
-    let Ok(asked) = asked else {
-        return hostlock::Verdict::Wait;
+    let busy = match asked {
+        Err(_) => return hostlock::Verdict::Wait,
+        Ok(hostlock::Seen::Holder(h)) => {
+            *silent = Silence::default();
+            return hostlock::judge(Some(h), me, 0);
+        }
+        Ok(hostlock::Seen::Absent) => false,
+        Ok(hostlock::Seen::Busy) => true,
     };
-    *silent = if asked.is_some() { 0 } else { *silent + 1 };
-    hostlock::judge(asked.as_ref(), me, *silent)
+    let count = if silent.count > 0 && silent.busy != busy {
+        1
+    } else {
+        silent.count + 1
+    };
+    *silent = Silence { count, busy };
+    hostlock::judge(None, me, count)
 }
 
 /// Dispatch a `/lock/<action>` request. Every action is **POST**; names are repeated
@@ -1982,7 +2020,7 @@ mod tests {
                 "h",
                 None,
                 None,
-                &HashSet::new()
+                &HashMap::new()
             )
             .is_ok()
         );
@@ -2236,23 +2274,93 @@ mod tests {
         assert_eq!(m.held_count(), 0);
     }
 
+    /// A new holder found on the final check blocks the batch. Run alone so dropping
+    /// the squatter frees its name. A sibling test's fork could keep the socket open
+    /// until exec.
+    #[test]
+    fn a_name_taken_after_it_was_given_up_on_is_not_leased_unshared() {
+        if vk_testchild::rerun_alone(
+            "lock::tests::a_name_taken_after_it_was_given_up_on_is_not_leased_unshared",
+        ) {
+            return;
+        }
+        let root = host_root("retaken");
+        let locks = HostLocks::new(&root).unwrap();
+        let k = locks.addr("k").unwrap();
+        let m = LockManager::host_shared(&root).unwrap();
+        let batch = names(&["k"]);
+        let given_up = HashMap::from([("k".to_string(), hostlock::GivenUp::Absent)]);
+        let try_take = |unshared: &HashMap<String, hostlock::GivenUp>| {
+            m.try_take_all(
+                &batch,
+                Duration::from_secs(5),
+                "job M",
+                None,
+                None,
+                unshared,
+            )
+        };
+        let squatter = squat(&k);
+        let busy = HashMap::from([("k".to_string(), hostlock::GivenUp::Busy)]);
+        assert!(matches!(try_take(&busy), Err(Blocked::Elsewhere(_))));
+        let owner = try_take(&given_up)
+            .ok()
+            .expect("the squatter is still there");
+        assert!(m.release("k", &owner));
+        drop(squatter);
+        let _b = hostlock::try_acquire(&k, "job B")
+            .unwrap()
+            .expect("B holds k");
+        match try_take(&given_up) {
+            Err(Blocked::Elsewhere(names)) => assert_eq!(names, ["k"]),
+            Ok(_) => panic!("granted unshared while B holds k"),
+            Err(_) => panic!("refused"),
+        }
+        assert_eq!(m.held_count(), 0);
+    }
+
     /// A query that fails on this side is no sign of a holder that cannot be connected to.
     #[test]
     fn a_failed_query_is_not_held_against_the_holder() {
         use hostlock::Verdict;
         let failed = Err(std::io::Error::other("out of descriptors"));
-        let mut silent = 2;
+        let mut silent = Silence {
+            count: 2,
+            busy: false,
+        };
         for _ in 0..5 {
             assert_eq!(weigh(&failed, 1000, &mut silent), Verdict::Wait);
         }
-        assert_eq!(silent, 2);
-        assert_eq!(weigh(&Ok(None), 1000, &mut silent), Verdict::Unanswering);
-        let ours = Ok(Some(hostlock::Holder {
+        assert_eq!(silent.count, 2);
+        let absent = Ok(hostlock::Seen::Absent);
+        assert_eq!(weigh(&absent, 1000, &mut silent), Verdict::Unanswering);
+        let ours = Ok(hostlock::Seen::Holder(hostlock::Holder {
             uid: Some(1000),
             who: None,
         }));
         assert_eq!(weigh(&ours, 1000, &mut silent), Verdict::Wait);
-        assert_eq!(silent, 0);
+        assert_eq!(silent, Silence::default());
+    }
+
+    /// Switching between refusal and a full backlog restarts the count. Three
+    /// consecutive results of either kind suffice to give up.
+    #[test]
+    fn a_name_turning_busy_is_counted_again() {
+        use hostlock::{Seen, Verdict};
+        let mut silent = Silence::default();
+        for _ in 0..2 {
+            assert_eq!(weigh(&Ok(Seen::Absent), 1000, &mut silent), Verdict::Wait);
+        }
+        for _ in 0..2 {
+            assert_eq!(weigh(&Ok(Seen::Busy), 1000, &mut silent), Verdict::Wait);
+        }
+        assert_eq!(
+            weigh(&Ok(Seen::Busy), 1000, &mut silent),
+            Verdict::Unanswering
+        );
+        assert!(silent.busy);
+        assert_eq!(weigh(&Ok(Seen::Absent), 1000, &mut silent), Verdict::Wait);
+        assert_eq!(silent.count, 1);
     }
 
     /// Holders that connect and say nothing are waited for, but not past the deadline of

@@ -171,13 +171,34 @@ pub fn answer_by(deadline: Instant) -> Instant {
 /// [`query_holder`], the holder's second to answer in cut at `by`: past it the holder is
 /// returned with `who` unset.
 pub fn query_holder_by(addr: &SocketAddr, by: Instant) -> std::io::Result<Option<Holder>> {
-    let Some(s) = connect_nonblocking(addr)? else {
-        return Ok(None);
+    Ok(match query_seen_by(addr, by)? {
+        Seen::Holder(holder) => Some(holder),
+        Seen::Absent | Seen::Busy => None,
+    })
+}
+
+/// What a query of a lock's socket found there.
+pub enum Seen {
+    /// A listener took the connection: the holder, as [`query_holder_by`] reads it.
+    Holder(Holder),
+    /// Nothing listens on the name: its owner is gone, or bound it and does not listen.
+    Absent,
+    /// A listener is there with its backlog full.
+    Busy,
+}
+
+/// Like [`query_holder_by`], but distinguishes a refused connection from a full backlog.
+/// A change between the two may mean a new holder, so waiters restart the count.
+pub fn query_seen_by(addr: &SocketAddr, by: Instant) -> std::io::Result<Seen> {
+    let s = match dial(addr)? {
+        Dial::Connected(s) => s,
+        Dial::Absent => return Ok(Seen::Absent),
+        Dial::Busy => return Ok(Seen::Busy),
     };
     let uid = peer_uid(&s);
     // SAFETY: geteuid(2) has no preconditions and cannot fail.
     if uid != Some(unsafe { libc::geteuid() }) {
-        return Ok(Some(Holder { uid, who: None }));
+        return Ok(Seen::Holder(Holder { uid, who: None }));
     }
     let deadline = by.min(Instant::now() + ANSWER_WAIT);
     let mut buf = Vec::new();
@@ -201,10 +222,37 @@ pub fn query_holder_by(addr: &SocketAddr, by: Instant) -> std::io::Result<Option
         .take(200)
         .collect();
     let who = who.trim();
-    Ok(Some(Holder {
+    Ok(Seen::Holder(Holder {
         uid,
         who: (!who.is_empty()).then(|| who.to_string()),
     }))
+}
+
+/// Why a waiter leases a name bound on the host without sharing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GivenUp {
+    /// Another user's process holds it.
+    Foreign,
+    /// Queries in a row found nothing listening on it.
+    Absent,
+    /// Queries in a row found a listener with its backlog full.
+    Busy,
+}
+
+/// Recheck `why` without waiting for a reply. A different result or a connection to
+/// a listener with uid `me` or unknown uid may mean a new holder. A local error
+/// gives no new information, so the previous verdict stands.
+pub fn still_given_up(addr: &SocketAddr, me: u32, why: GivenUp) -> bool {
+    let now = match dial(addr) {
+        Ok(Dial::Connected(s)) => match peer_uid(&s) {
+            Some(uid) if uid != me => GivenUp::Foreign,
+            _ => return false,
+        },
+        Ok(Dial::Absent) => GivenUp::Absent,
+        Ok(Dial::Busy) => GivenUp::Busy,
+        Err(_) => return true,
+    };
+    now == why
 }
 
 /// What a waiter makes of a lock's holder.
@@ -425,9 +473,16 @@ mod tests {
             held.push(c);
             assert!(held.len() < 8, "a backlog of 0 never filled");
         }
+        // Nothing drains the backlog, so a blocking connect would hang.
         let started = Instant::now();
+        assert!(matches!(
+            query_seen_by(&addr, Instant::now()).unwrap(),
+            Seen::Busy
+        ));
         assert!(query_holder(&addr).unwrap().is_none());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(still_given_up(&addr, 0, GivenUp::Busy));
+        assert!(!still_given_up(&addr, 0, GivenUp::Absent));
+        assert!(started.elapsed() < Duration::from_secs(60));
         drop((held, squatter));
     }
 

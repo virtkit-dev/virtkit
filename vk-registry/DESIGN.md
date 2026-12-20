@@ -558,6 +558,9 @@ over the same store.
 - The socket namespace has no permissions. A name bound by another user's process, or that
   three queries in a row cannot connect to, is not waited for: the lease is granted and
   excludes that manager's own clients only, as when the name cannot be bound at all. A
+  switch between a refused connection and a full backlog restarts the count because
+  the name may have changed hands. Before granting the lease, the manager checks
+  again and waits if a holder under its own uid accepts the connection. A
   holder that connects and names no one is waited for. Sharing is an optimisation, never a
   reason to hang or fail.
 - The store root is created when missing, so that every process resolves it to one name.
