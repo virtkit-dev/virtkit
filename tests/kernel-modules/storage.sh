@@ -76,7 +76,7 @@ echo 'type=83' | sfdisk -q /dev/nbd0 || fail "the NBD disk does not take a parti
 tries=0
 until [ -b /dev/nbd0p1 ]; do
   tries=$((tries + 1))
-  [ "$tries" -le 50 ] || fail "no partition on the NBD disk"
+  [ "$tries" -le 600 ] || fail "no partition on the NBD disk"
   sleep 0.1
 done
 mkfs.ext4 -q /dev/nbd0p1 && mount /dev/nbd0p1 /mnt/t || fail "the NBD partition does not mount"

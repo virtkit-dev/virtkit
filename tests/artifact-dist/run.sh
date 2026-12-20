@@ -267,7 +267,8 @@ APT_CONFIG=$(apt_state nested "$(line "$HTTP/product/repo" bookworm-alt/others/t
   apt-get update || fail "updating from a nested suite"
 
 python3 "$E2E/swap-proxy.py" 3128 "$W/proxy.log" "$W/armed" "$E2E/run.sh publish-next" &
-for _ in $(seq 40); do (exec 3<>/dev/tcp/127.0.0.1/3128) 2>/dev/null && break; sleep 0.25; done
+for _ in $(seq 240); do (exec 3<>/dev/tcp/127.0.0.1/3128) 2>/dev/null && break; sleep 0.25; done
+(exec 3<>/dev/tcp/127.0.0.1/3128) 2>/dev/null || fail "the swap proxy did not start"
 PROXY=http://127.0.0.1:3128
 arm() { # <version the hook publishes>
   echo "$1" >"$W/next"

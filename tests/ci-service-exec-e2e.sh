@@ -60,13 +60,17 @@ git -C "$src" -c user.name=e2e -c user.email=e2e@example.invalid add -A
 git -C "$src" -c user.name=e2e -c user.email=e2e@example.invalid commit -qm e2e
 git clone -q --bare "$src" "$root/www/repo.git"
 git -C "$root/www/repo.git" update-server-info
-port=$((20000 + RANDOM % 20000))
-python3 -m http.server -d "$root/www" -b 127.0.0.1 "$port" >"$root/http.log" 2>&1 &
+# Port 0: the server picks a free port and names it once it listens.
+python3 -u -m http.server -d "$root/www" -b 127.0.0.1 0 >"$root/http.log" 2>&1 &
 http_pid=$!
-for _ in $(seq 50); do
-  git ls-remote "http://127.0.0.1:$port/repo.git" >/dev/null 2>&1 && break
+port=
+for _ in $(seq 300); do
+  port=$(sed -n 's/^Serving HTTP on .* port \([0-9][0-9]*\) .*/\1/p' "$root/http.log")
+  [ -z "$port" ] || break
+  kill -0 "$http_pid" 2>/dev/null || break
   sleep 0.2
 done
+[ -n "$port" ] || { cat "$root/http.log"; echo "FAIL: the HTTP server did not start"; exit 1; }
 
 config() {
   cat >"$root/config.toml" <<EOF
@@ -166,13 +170,22 @@ grep -q "runs only" err
 $raw --dir /nonexistent/vk-e2e --user root -- vk exec --service db -- true
 # The host runs four requests at once and refuses a fifth.
 # Each of four retries until it holds a slot; the fifth is polled until it is refused.
+# A holder keeps its slot until /tmp/release appears: its command reads a stdin that ends
+# then. Writing to it also ends the writer once a refused request has closed the pipe.
+rm -f /tmp/release
+trap "touch /tmp/release" EXIT
 for _ in 1 2 3 4; do
-  (until vk-agent exec --service db -- sleep 5 2>/dev/null; do sleep 0.1; done) &
+  (until (while [ ! -e /tmp/release ]; do printf .; sleep 0.1; done) |
+      vk-agent exec --service db -- cat >/dev/null 2>&1; do
+    [ ! -e /tmp/release ] || break
+    sleep 0.1
+  done) &
 done
 i=0
 while vk-agent exec --service db -- true 2>err; do
-  i=$((i + 1)); [ "$i" -lt 100 ]; sleep 0.1
+  i=$((i + 1)); [ "$i" -lt 600 ]; sleep 0.1
 done
+touch /tmp/release
 cat err
 grep -q "at most 4" err
 wait' ||
@@ -264,13 +277,20 @@ chmod 0700 "$root/policy"
     # `vk` runs in the foreground only, four at once: a background one and a fifth are refused.
     if $raw -b -- vk exec --service db -- true 2>err; then exit 1; fi
     grep -q "background commands are refused" err
+    rm -f /tmp/release
+    trap "touch /tmp/release" EXIT
     for _ in 1 2 3 4; do
-      (until vk-agent exec --service db -- sleep 5 2>/dev/null; do sleep 0.1; done) &
+      (until (while [ ! -e /tmp/release ]; do printf .; sleep 0.1; done) |
+          vk-agent exec --service db -- cat >/dev/null 2>&1; do
+        [ ! -e /tmp/release ] || break
+        sleep 0.1
+      done) &
     done
     i=0
     while vk-agent exec --service db -- true 2>err; do
-      i=$((i + 1)); [ "$i" -lt 100 ]; sleep 0.1
+      i=$((i + 1)); [ "$i" -lt 600 ]; sleep 0.1
     done
+    touch /tmp/release
     grep -q "at most 4" err
     wait' \
   >"$root/stage.log" 2>&1 || fail "service exec and host commands did not both work"

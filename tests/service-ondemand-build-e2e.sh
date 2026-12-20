@@ -66,7 +66,7 @@ echo two > /ctx/payload
 echo "== first bring-up: builds on demand, then boots =="
 vk service up svc
 i=0
-while [ ! -s /out/booted ] && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
+while [ ! -s /out/booted ] && [ "$i" -lt 3000 ]; do i=$((i + 1)); sleep 0.1; done
 echo "== the booted image carries: $(cat /out/booted 2>/dev/null || echo '<nothing>') =="
 EOF
 )

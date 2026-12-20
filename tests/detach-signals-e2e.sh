@@ -224,12 +224,14 @@ if st["state"] != "T":
 #     check below is that they all disappear, not that the guest shut down cleanly. Teardown
 #     still takes a moment, so give it time.
 os.write(fd, b"fg\n")
-for _ in range(20):
+for _ in range(120):
     time.sleep(0.5)
     if (st := stat_of(child)) is None or st["state"] != "T":
         break
-if stat_of(child) is None:
+if (st := stat_of(child)) is None:
     fail("build child vanished while being resumed")
+if st["state"] == "T":
+    fail("fg did not resume the build")
 os.write(fd, b"\x03")
 for _ in range(120):
     time.sleep(0.5)

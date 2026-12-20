@@ -45,7 +45,7 @@ kill -0 "$pid" || fail "stopping the service took the run down"
 
 echo "== stop the run =="
 "$VK" stop --timeout 30 "$NAME" || fail "vk stop $NAME failed"
-for _ in $(seq 50); do
+for _ in $(seq 300); do
   kill -0 "$pid" 2>/dev/null || break
   sleep 0.2
 done

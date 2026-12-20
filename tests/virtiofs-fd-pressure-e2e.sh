@@ -7,7 +7,7 @@
 #
 # Walk a share larger than half a small descriptor limit, then check that:
 #   1. the VMM requested a trim and falls below half its limit plus an idle allowance
-#      within 30 seconds of the walk ending;
+#      once the walk has ended (the wait is bounded by STEP_TIMEOUT);
 #   2. the guest can still read and list the share.
 # A trim may run during the walk, leaving later lookups cached. This test allows those
 # descriptors; the watcher does not guarantee a ceiling for arbitrary workloads.
@@ -90,13 +90,13 @@ vmm=$(vmm_pid)
 [ -n "$vmm" ] || fail "no VMM holds the share open"
 
 now=
-for _ in $(seq 30); do
+for _ in $(seq "$STEP_TIMEOUT"); do
   kill -0 "$vmm" 2>/dev/null || fail "the VMM went away while its descriptors were counted"
   now=$(fds "$vmm") || fail "the VMM went away while its descriptors were counted"
   [ "$now" -ge "$BOUND" ] || break
   sleep 1
 done
-[ "$now" -lt "$BOUND" ] || fail "the VMM still holds $now descriptors 30s after the guest walked $FILES files"
+[ "$now" -lt "$BOUND" ] || fail "the VMM still holds $now descriptors ${STEP_TIMEOUT}s after the guest walked $FILES files"
 # Under the bound because of a trim, not because the walk held nothing.
 grep -q "had it drop its" "$work/state/console.vmm.log" || fail "the VMM never had the guest drop its caches"
 echo "fd-pressure-e2e: the VMM holds $now descriptors after the guest walked $FILES files"

@@ -10,7 +10,7 @@
 # 3. `vk stop` lets a daemon left in the primary by `vk exec` handle SIGTERM rather than
 #    meet the power cut, and the command the run booted with handle it too.
 # 4. The stop powers `db` off alongside the primary: `db` stops while the primary's command
-#    is still in its TERM trap, and the command returns in under 45 seconds.
+#    is still in its TERM trap waiting for the stop record. `vk stop` returns in under 45 s.
 #
 # Run:  VK=./dist/vk tests/stop-workloads-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent, KVM, and a registry to pull alpine.
@@ -66,9 +66,12 @@ daemon() {
   printf '%s' "trap 'echo term $op $1; exit 0' TERM; echo up > $1.up; while :; do sleep 1; done"
 }
 
-# The startup command outlasts `db`'s stop by a few seconds once it gets SIGTERM. Its `sleep`
+# On SIGTERM, poll for `db`'s stop record for 300 rounds of 0.1 s. If shutdown waits
+# for the primary to exit before stopping `db`, `primary` appears first. The loop
 # ignores TERM: the guest's stop also signals processes that start during it.
-CMD="trap 'echo term > /out/cmd; (trap \"\" TERM; exec sleep 7); echo primary >> /out/stop-order
+CMD="trap 'echo term > /out/cmd; (trap \"\" TERM; i=0
+  until grep -qx db /out/stop-order 2>/dev/null || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i + 1)); done)
+echo primary >> /out/stop-order
 exit 0' TERM
 while :; do sleep 1; done"
 
@@ -90,7 +93,7 @@ wait_for 60 boots_are 1 || fail "the service did not boot (boots: $(boots))"
 echo "== leave a daemon in db, then reboot it =="
 "$VK" exec --service db "$WORK" -- \
   sh -c "setsid sh -c \"$(daemon /out/db-order --append)\" </dev/null >/dev/null 2>&1 &"
-wait_for 10 file_is "$OUT/db-order.up" up || fail "the daemon in db did not start"
+wait_for 60 file_is "$OUT/db-order.up" up || fail "the daemon in db did not start"
 "$VK" exec "$WORK" -- vk service reboot db
 wait_for 60 boots_are 2 || fail "the service did not boot again after its reboot (boots: $(boots))"
 status=$("$VK" exec "$WORK" -- vk service status db)
@@ -103,7 +106,7 @@ order=$(head -n 2 "$OUT/db-order" | tr '\n' ' ')
 echo "== leave a daemon in the primary, then stop the run =="
 "$VK" exec "$WORK" -- \
   sh -c "setsid sh -c \"$(daemon /out/daemon)\" </dev/null >/dev/null 2>&1 &"
-wait_for 10 file_is "$OUT/daemon.up" up || fail "the daemon in the primary did not start"
+wait_for 60 file_is "$OUT/daemon.up" up || fail "the daemon in the primary did not start"
 rm -f "$OUT/stop-order"
 started=$(date +%s)
 "$VK" stop --timeout 45 "$WORK" || fail "vk stop did not report the run stopped"

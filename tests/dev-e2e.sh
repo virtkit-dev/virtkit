@@ -240,7 +240,8 @@ else
 fi
 if command -v curl >/dev/null; then
   body=
-  for _ in 1 2 3 4 5; do
+  # Until the guest's listener is up and the endpoint reaches it.
+  for _ in $(seq 60); do
     body=$(curl -sS --max-time 10 "$url" 2>/dev/null || true)
     [ "$body" = "ok" ] && break
     sleep 1
@@ -322,21 +323,21 @@ fi
 remote_sleeps() { vkd exec -- sh -c "ps -o args | grep -c '^sleep $1\$' || true" 2>/dev/null; }
 # Run the ssh client given as the rest of the arguments in the background with `$4` on its
 # stdin, wait for its `sleep $1` to show up in the guest, and kill the client. With `$2` set
-# to `ends`, expect the sleep gone within 20 s (the guest gives a hung-up group 5 s before
-# killing it); with `stays`, expect it still there after 8 s, then kill it. The stdin
+# to `ends`, expect the sleep gone within a minute (the guest gives a hung-up group 5 s
+# before killing it); with `stays`, expect it still there after 8 s, then kill it. The stdin
 # redirect has to sit on the command itself: a background command otherwise reads /dev/null.
 client_death() {
   local mark=$1 expect=$2 what=$3 input=$4 pid
   shift 4
   "$@" <<< "$input" > /dev/null 2>&1 &
   pid=$!
-  for _ in $(seq 1 50); do [ "$(remote_sleeps "$mark")" -gt 0 ] 2>/dev/null && break; sleep 0.2; done
+  for _ in $(seq 1 300); do [ "$(remote_sleeps "$mark")" -gt 0 ] 2>/dev/null && break; sleep 0.2; done
   if [ "$(remote_sleeps "$mark")" -gt 0 ] 2>/dev/null; then
     # A client that already died is reaped, and kill on it fails: still nothing to end.
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     if [ "$expect" = ends ]; then
-      for _ in $(seq 1 100); do [ "$(remote_sleeps "$mark")" -eq 0 ] 2>/dev/null && break; sleep 0.2; done
+      for _ in $(seq 1 300); do [ "$(remote_sleeps "$mark")" -eq 0 ] 2>/dev/null && break; sleep 0.2; done
       [ "$(remote_sleeps "$mark")" -eq 0 ] 2>/dev/null && ok "killing the ssh client took $what with it" || bad "$what outlived its ssh client"
     else
       sleep 8

@@ -28,7 +28,7 @@ else
 fi
 
 # The controller, then the device on one of its root ports.
-for _ in $(seq 100); do
+for _ in $(seq 600); do
   for dev in /sys/bus/usb/devices/*-*; do
     [ -r "$dev/idVendor" ] || continue
     if [ "$(cat "$dev/idVendor"):$(cat "$dev/idProduct")" = "$id" ]; then
@@ -57,7 +57,7 @@ if [ "$mode" = unplug ]; then
 fi
 [ "$mode" = echo ] || exit 0
 
-for _ in $(seq 100); do
+for _ in $(seq 600); do
   [ -c /dev/ttyACM0 ] && break
   sleep 0.1
 done

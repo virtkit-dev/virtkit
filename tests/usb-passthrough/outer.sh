@@ -10,7 +10,7 @@ id=0525:a4a7
 modprobe kvm_intel 2>/dev/null || modprobe kvm_amd
 modprobe dummy_hcd
 modprobe g_serial
-for _ in $(seq 50); do
+for _ in $(seq 600); do
   [ -c /dev/ttyGS0 ] && [ -n "$(lsusb -d "$id")" ] && break
   sleep 0.1
 done

@@ -395,17 +395,26 @@ fleet_kvm_node() {
   kvm_node_run
 }
 
+# fake_gitlab_settled <port>: the fake GitLab accepts connections on the port, or has exited.
+fake_gitlab_settled() {
+  ! kill -0 "$FAKE_GITLAB_PID" 2>/dev/null || (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
 # fleet_fake_gitlab <vk-testkit>: run the fake GitLab on a free loopback port on the test host.
 # GITLAB_URL holds its address.
 fleet_fake_gitlab() {
   local port
   for port in $(shuf -i 20000-60000 -n 20); do
+    # Skip occupied ports so another listener cannot pass the readiness probe.
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && continue
     "$1" fake-gitlab "$port" >"$FLEET/fake-gitlab.log" 2>&1 &
     FAKE_GITLAB_PID=$!
     GITLAB_URL=http://127.0.0.1:$port
-    # A bind failure makes the child exit.
-    sleep 0.5
+    # Up once it accepts a connection; a bind failure makes the child exit.
+    wait_for 30 fake_gitlab_settled "$port" ||
+      { cat "$FLEET/fake-gitlab.log"; fail "the fake GitLab neither served port $port nor exited"; }
     kill -0 "$FAKE_GITLAB_PID" 2>/dev/null && return
+    wait "$FAKE_GITLAB_PID" 2>/dev/null || true
   done
   cat "$FLEET/fake-gitlab.log"
   fail "could not serve the fake GitLab on a loopback port"

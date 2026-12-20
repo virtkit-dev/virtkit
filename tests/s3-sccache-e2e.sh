@@ -54,10 +54,13 @@ cap = "1G"
 EOF
 "$VK_REGISTRY" serve --config "$WORK/registry.toml" >"$WORK/registry.log" 2>&1 &
 reg_pid=$!
-for _ in $(seq 40); do
-  curl -fsS -o /dev/null -H "Authorization: Bearer $BEARER" "http://127.0.0.1:$REG_PORT/v2/" && break
+for _ in $(seq 240); do
+  curl -fsS -o /dev/null -H "Authorization: Bearer $BEARER" "http://127.0.0.1:$REG_PORT/v2/" 2>/dev/null && break
+  kill -0 "$reg_pid" 2>/dev/null || break
   sleep 0.25
 done
+curl -fsS -o /dev/null -H "Authorization: Bearer $BEARER" "http://127.0.0.1:$REG_PORT/v2/" ||
+  { cat "$WORK/registry.log"; fail "the registry did not start"; }
 curl -sS "http://127.0.0.1:$REG_PORT/s3/cache/probe" | grep -q '<Code>AccessDenied</Code>' ||
   fail "the registry does not serve the S3 view by default"
 
