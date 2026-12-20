@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures::{SinkExt, StreamExt};
 use tokio_util::sync::CancellationToken;
 use vk_core::addr::SocketAddr;
+use vk_core::exec::client::RunCmdError;
 use vk_core::messages::{CmdExec, CmdResult, Fd, Message, RunMode};
 
 use crate::task::AbortOnDrop;
@@ -123,11 +124,76 @@ pub async fn exec_script(
     exec_script_env(addr, command, Vec::new(), script, user, output, cancel).await
 }
 
+/// Run `command` with empty stdin and relay its output. Add `env` (`NAME=value` entries)
+/// to its environment and use `dir` or the agent's default when `None`.
+pub async fn exec_command(
+    addr: &SocketAddr,
+    command: &[String],
+    env: Vec<String>,
+    dir: Option<String>,
+    output: &OutputSink,
+) -> Result<CmdResult> {
+    exec_in(addr, command, env, dir, Vec::new(), None, output, None).await
+}
+
+/// The agent refused or failed to start the command, e.g. for an unknown user,
+/// a missing program or a missing working directory.
+#[derive(Debug)]
+pub struct StartFailure {
+    /// the program asked for
+    name: String,
+    /// the agent's reason
+    msg: String,
+}
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "starting {} in the VM: {}", self.name, self.msg)
+    }
+}
+
+impl std::error::Error for StartFailure {}
+
+impl StartFailure {
+    /// Convert the exec client's start error to a `StartFailure` for `name`.
+    pub fn from_client(e: anyhow::Error, name: &str) -> anyhow::Error {
+        match e.downcast_ref::<RunCmdError>() {
+            Some(RunCmdError::StartFailed(msg)) => Self {
+                name: name.to_string(),
+                msg: msg.clone(),
+            }
+            .into(),
+            _ => e,
+        }
+    }
+}
+
+/// Whether the agent replied that it could not start the command.
+pub fn is_start_failure(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<StartFailure>().is_some()
+}
+
 /// [`exec_script`], with `env` (`NAME=value` entries) added to the command's environment.
 pub async fn exec_script_env(
     addr: &SocketAddr,
     command: &[String],
     env: Vec<String>,
+    script: Vec<u8>,
+    user: Option<String>,
+    output: &OutputSink,
+    cancel: Option<&CancellationToken>,
+) -> Result<CmdResult> {
+    exec_in(addr, command, env, None, script, user, output, cancel).await
+}
+
+/// Shared by [`exec_script_env`] and [`exec_command`]. Run `command` as `user` in `dir`
+/// with `env` added. Feed `script` to stdin and relay output until exit or cancellation.
+#[allow(clippy::too_many_arguments)]
+async fn exec_in(
+    addr: &SocketAddr,
+    command: &[String],
+    env: Vec<String>,
+    dir: Option<String>,
     script: Vec<u8>,
     user: Option<String>,
     output: &OutputSink,
@@ -147,7 +213,7 @@ pub async fn exec_script_env(
         env,
         clear_env: false,
         mode: RunMode::Interactive,
-        dir: None,
+        dir,
         tty: None,
         user,
         raw,
@@ -156,7 +222,13 @@ pub async fn exec_script_env(
 
     match next(&mut stream).await? {
         Message::StartOK => {}
-        Message::StartErr { msg } => bail!("starting {name} in the VM: {msg}"),
+        Message::StartErr { msg } => {
+            return Err(StartFailure {
+                name: name.clone(),
+                msg,
+            }
+            .into());
+        }
         other => bail!("unexpected reply to exec: {other:?}"),
     }
 
@@ -230,7 +302,40 @@ pub async fn next(
 
 #[cfg(test)]
 mod tests {
-    use super::{Fd, MAX_CAPTURE, OutputSink, parse_mark, stdout_capture};
+    use super::{
+        Fd, MAX_CAPTURE, OutputSink, RunCmdError, StartFailure, is_start_failure, parse_mark,
+        stdout_capture,
+    };
+
+    #[test]
+    fn a_start_failure_is_told_from_a_lost_connection() {
+        let refused = anyhow::Error::new(StartFailure {
+            name: "no-such-program".into(),
+            msg: "No such file or directory".into(),
+        });
+        assert_eq!(
+            refused.to_string(),
+            "starting no-such-program in the VM: No such file or directory"
+        );
+        assert!(is_start_failure(&refused));
+        assert!(is_start_failure(
+            &refused.context("interactive guest shell")
+        ));
+        assert!(!is_start_failure(&anyhow::anyhow!(
+            "connection to the VM lost"
+        )));
+    }
+
+    /// Only the exec client's start error becomes a `StartFailure`.
+    #[test]
+    fn a_client_start_error_names_the_program() {
+        let e = StartFailure::from_client(RunCmdError::StartFailed("no tty".into()).into(), "sh");
+        assert_eq!(e.to_string(), "starting sh in the VM: no tty");
+        assert!(is_start_failure(&e));
+        let e = StartFailure::from_client(RunCmdError::StreamUnexpectedInterrupt.into(), "sh");
+        assert!(!is_start_failure(&e));
+        assert!(e.downcast_ref::<RunCmdError>().is_some());
+    }
 
     /// A guest answering a mark with far more than a mark is kept to the bound.
     #[test]

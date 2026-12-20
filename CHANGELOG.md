@@ -3,6 +3,13 @@
 All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
+
+### Changed
+
+- **`vk run` no longer wraps an image's command in a shell.** For shell builtins, use
+  `-- sh -c 'exit 3'` instead of `-- exit 3`. Without an entrypoint, `-- 'exit 3'` also
+  works. Entrypoint scripts need a `#!` line. If the program or working directory is
+  missing, `vk run` reports the guest's startup error and names any missing directory.
 - **A relative `WORKDIR` is resolved from the previous one**, or from the base image's, as
   `docker build` does: `WORKDIR /a` then `WORKDIR b` is now `/a/b`, where `vk build` used
   `/b`. Write an absolute path if a Dockerfile relied on that.
@@ -19,6 +26,11 @@ All notable changes to virtkit will be documented in this file.
   over** once the step ends. Only a mount target the build itself created is removed.
   Layers that an older `vk` cached for a shell-form `RUN --mount` still lack the directory.
   To rebuild them, change the `RUN` or an earlier instruction of its stage.
+- **`vk run` supports images without a shell**, including `FROM scratch` and distroless
+  images. Like `docker run`, it runs the entrypoint with CMD or trailing arguments
+  directly in the image's environment. Without an entrypoint, a multi-argument trailing
+  command runs directly and a single argument runs as a shell one-liner. With no
+  command, the boot-info probe still needs a shell.
 
 ## [0.140.1] - 2026-12-21
 

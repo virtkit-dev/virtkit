@@ -196,6 +196,96 @@ async fn unix_exec_roundtrip() {
     assert_eq!(stdout, b"hi\n");
 }
 
+/// Run `name` with `env` in `dir`. Return stdout and the exit code or the agent's
+/// startup error.
+async fn exec_in(
+    addr: &SocketAddr,
+    name: &str,
+    env: Vec<String>,
+    dir: &std::path::Path,
+) -> Result<(String, Option<i32>), String> {
+    let (mut stream, mut sink) = connect(addr).await.unwrap();
+    sink.send(Message::CmdExec(CmdExec {
+        name: name.into(),
+        args: vec![],
+        env,
+        clear_env: false,
+        mode: RunMode::Interactive,
+        tty: None,
+        dir: Some(dir.to_str().unwrap().into()),
+        user: AMBIENT_USER,
+        raw: false,
+    }))
+    .await
+    .unwrap();
+    let mut stdout = Vec::new();
+    timeout(DEADLINE, async {
+        loop {
+            match stream.next().await.unwrap().unwrap() {
+                Message::StartErr { msg } => return Err(msg),
+                Message::Data {
+                    fd: Fd::Stdout,
+                    msg,
+                } => stdout.extend(msg),
+                Message::ExecDone(result) => {
+                    return Ok((String::from_utf8(stdout).unwrap(), result.code));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// Direct exec reproduces `cd DIR && export PATH=… && prog`. The request's PATH
+/// resolves bare names. Its working directory resolves relative paths and sets
+/// the starting directory for both programs.
+#[tokio::test]
+async fn exec_resolves_the_program_on_the_request_path_and_in_its_dir() {
+    let addr = start_server("exec-path-dir").await;
+    let bin = scratch().join("exec-path-dir-bin");
+    let cwd = scratch().join("exec-path-dir-cwd");
+    for (dir, prog) in [(&bin, "vk-test-on-path"), (&cwd, "vk-test-in-dir")] {
+        std::fs::create_dir(dir).unwrap();
+        let path = dir.join(prog);
+        // Write in a child so a concurrent fork can't inherit the write descriptor
+        // and make exec fail with ETXTBSY.
+        let script = format!("#!/bin/sh\necho \"{prog} $(pwd -P)\"\n");
+        vk_fs::write_executable(&path, script.as_bytes(), 0o755).unwrap();
+    }
+    let cwd = std::fs::canonicalize(&cwd).unwrap();
+    let path = format!("PATH={}:/usr/bin:/bin", bin.display());
+
+    let out = exec_in(&addr, "vk-test-on-path", vec![path], &cwd).await;
+    assert_eq!(
+        out,
+        Ok((format!("vk-test-on-path {}\n", cwd.display()), Some(0)))
+    );
+    let out = exec_in(&addr, "./vk-test-in-dir", vec![], &cwd).await;
+    assert_eq!(
+        out,
+        Ok((format!("vk-test-in-dir {}\n", cwd.display()), Some(0)))
+    );
+    // The agent's own PATH doesn't include the test program.
+    let err = exec_in(&addr, "vk-test-on-path", vec![], &cwd)
+        .await
+        .unwrap_err();
+    assert!(!err.contains("working directory"), "got: {err}");
+}
+
+/// The startup error identifies a missing working directory.
+#[tokio::test]
+async fn exec_in_a_missing_dir_names_the_dir() {
+    let addr = start_server("exec-missing-dir").await;
+    let dir = scratch().join("exec-missing-dir");
+    let err = exec_in(&addr, "sh", vec![], &dir).await.unwrap_err();
+    assert!(
+        err.starts_with(&format!("working directory {}: ", dir.display())),
+        "got: {err}"
+    );
+}
+
 /// Round-trip 4 MiB through stdin and stdout in both modes. Only raw stdout
 /// should include chunks larger than 4 KiB.
 #[tokio::test]

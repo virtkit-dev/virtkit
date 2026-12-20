@@ -1,0 +1,9 @@
+FROM docker.io/library/busybox:1.37-musl AS tools
+
+# No /bin/sh, and no program outside the image's own PATH.
+FROM scratch
+COPY --from=tools /bin/busybox /tools/busybox
+ENV PATH=/tools MARK=noshell
+WORKDIR /tools
+ENTRYPOINT ["busybox"]
+CMD ["pwd"]

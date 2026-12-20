@@ -1,0 +1,11 @@
+FROM docker.io/library/busybox:1.37-musl AS tools
+
+# With no ENTRYPOINT and several trailing arguments, the first names the program.
+FROM scratch AS noprogram
+COPY --from=tools /bin/busybox /tools/busybox
+ENV PATH=/tools
+
+# WORKDIR names a directory the image does not have.
+FROM tools AS noworkdir
+WORKDIR /gone
+RUN rmdir /gone

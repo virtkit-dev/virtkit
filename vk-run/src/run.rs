@@ -2589,8 +2589,7 @@ async fn build_and_boot(
         );
     }
     // --env/--env-file extras, upserted so they win over the image env — both in
-    // `drive`'s exports and in the guest's own env (the media below carry the
-    // merged list in the boot config).
+    // the command `drive` sends and in the guest's boot config on the media below.
     upsert_env(&mut image_env, &args.env);
     check_guest_env(&image_env)?;
 
@@ -3035,7 +3034,7 @@ async fn build_and_boot(
     }
     if service_exec {
         cmdline.push_str(&format!(" {}=1", vk_core::service_exec::CMDLINE_KEY));
-        // The command re-exports the image's PATH: keep the agent on it, last, where the
+        // The command carries the image's PATH: keep the agent on it, last, where the
         // agent puts it for everything else.
         if let Some((_, path)) = image_env.iter_mut().find(|(k, _)| k == "PATH")
             && !path.split(':').any(|d| d == GUEST_AGENT_DIR)
@@ -5367,30 +5366,9 @@ fn spawn_ssh_agent_proxy(
     crate::spawn::spawn_tied(cmd).context("spawning the ssh-agent proxy")
 }
 
-/// The guest script for the trailing command. Empty: a boot-info probe. One
-/// argument: a shell one-liner, taken verbatim (`-- 'echo a | nc b 1234'`).
-/// Several: an argv — each word quoted so its boundaries survive the guest's
-/// script shell, like `docker run`: `-- sh -c 'complex | script'` reaches the
-/// guest exactly as typed.
-fn user_script(command: &[String]) -> String {
-    match command {
-        [] => BOOT_INFO_PROBE.to_string(),
-        [script] => script.clone(),
-        argv => quote_argv(argv),
-    }
-}
-
 /// Show what booted and who ran the probe when no command is available.
 const BOOT_INFO_PROBE: &str =
     "echo PID1=$(cat /proc/1/comm); id; uname -a; cat /etc/os-release | head -1";
-
-/// Quote each argument to preserve its boundaries in the shell.
-fn quote_argv<'a>(argv: impl IntoIterator<Item = &'a String>) -> String {
-    argv.into_iter()
-        .map(|a| crate::shell::quote(a))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
 
 /// Return the entrypoint to prepend to a trailing command and the fallback argv
 /// to use without one. The fallback is the `--primary` service's entrypoint and
@@ -5417,42 +5395,59 @@ fn exec_channel_argv<'a>(
     (image_entrypoint, fallback)
 }
 
-/// Build the guest's shell script. Without a trailing command, quote each argument
-/// from `--primary` or `--image-command`, or run the boot-info probe if neither
-/// supplies a command. A lone exec-form CMD with no entrypoint names the program.
-///
-/// Prepend the image's entrypoint to a trailing command and quote each argument.
-/// Without an entrypoint, the CLI treats a single argument as a shell one-liner.
-///
-/// Use the `--workdir` share (WORKDIR_MOUNT) so output reaches the host, or the
-/// image's WORKDIR otherwise. The default `/` needs no `cd`.
-fn guest_command_body(
+/// Like `docker run`, `vk run` executes argv directly so images need no shell.
+#[derive(Debug, PartialEq, Eq)]
+enum GuestCommand {
+    /// An argv executed as is. Never empty.
+    Exec(Vec<String>),
+    /// A script for the guest's `sh -c`.
+    Shell(String),
+}
+
+impl GuestCommand {
+    /// The argv the agent executes.
+    fn into_argv(self) -> Vec<String> {
+        match self {
+            Self::Exec(argv) => argv,
+            Self::Shell(script) => vec!["sh".into(), "-c".into(), script],
+        }
+    }
+}
+
+/// Append trailing arguments to the image's entrypoint, even a single argument.
+/// Without an entrypoint, one argument is a shell one-liner (`-- 'echo a | nc b 1234'`).
+/// Several pass through unchanged (`-- sh -c 'complex | script'`).
+/// With no trailing arguments, use the `--primary` or `--image-command` fallback,
+/// or the boot-info probe if neither supplies a command.
+fn guest_command(
     command: &[String],
     image_entrypoint: &[String],
-    image_workdir: &str,
-    workdir_share: bool,
     fallback_argv: &[String],
-) -> String {
-    let script = if !command.is_empty() && image_entrypoint.is_empty() {
-        user_script(command)
-    } else if !command.is_empty() {
-        quote_argv(image_entrypoint.iter().chain(command))
-    } else if fallback_argv.is_empty() {
-        BOOT_INFO_PROBE.to_string()
-    } else {
-        quote_argv(fallback_argv)
-    };
-    let cwd = if workdir_share {
-        Some(WORKDIR_MOUNT)
+) -> GuestCommand {
+    // Both empty-command cases precede the last arm, so its argv is nonempty.
+    match (command, image_entrypoint) {
+        ([script], []) => GuestCommand::Shell(script.clone()),
+        ([], _) if fallback_argv.is_empty() => GuestCommand::Shell(BOOT_INFO_PROBE.into()),
+        ([], _) => GuestCommand::Exec(fallback_argv.to_vec()),
+        (_, entrypoint) => GuestCommand::Exec(entrypoint.iter().chain(command).cloned().collect()),
+    }
+}
+
+/// Prefer the `--workdir` share (WORKDIR_MOUNT) so output reaches the host.
+/// Otherwise use the image's WORKDIR, leaving `/` to the agent's default.
+fn guest_workdir(image_workdir: &str, workdir_share: bool) -> Option<String> {
+    if workdir_share {
+        Some(WORKDIR_MOUNT.into())
     } else if !image_workdir.is_empty() && image_workdir != "/" {
-        Some(image_workdir)
+        Some(image_workdir.into())
     } else {
         None
-    };
-    match cwd {
-        Some(dir) => format!("cd {} && {script}", crate::shell::quote(dir)),
-        None => script,
     }
+}
+
+/// The image's environment as the exec channel carries it (`NAME=value`).
+fn guest_command_env(image_env: &[(String, String)]) -> Vec<String> {
+    image_env.iter().map(|(k, v)| format!("{k}={v}")).collect()
 }
 
 /// How often an inactivity-managed detached run re-checks that its guest is still there:
@@ -5829,7 +5824,7 @@ fn scratch_boot_config(
 
 /// Set `extra` (`--env`/`--env-file`, and what a run adds such as its shared caches' variables)
 /// over `env`, the image's: each keeps the first inherited copy's place and every later copy
-/// goes, since an image may list a name twice and the guest's shell exports them in order.
+/// goes. The guest applies duplicate names in order, so the last value wins.
 fn upsert_env(env: &mut Vec<(String, String)>, extra: &[(String, String)]) {
     for (k, v) in extra {
         let mut seen = false;
@@ -5879,11 +5874,17 @@ async fn drive(
     timings: &Timings,
     stopping: &CancellationToken,
 ) -> Result<()> {
+    // Reuse the command, environment and working directory across reboots. As with
+    // `docker run`, the base image's PATH makes its toolchains available.
+    let env = guest_command_env(image_env);
+    let argv = guest_command(&args.command, image_entrypoint, fallback_argv).into_argv();
+    let workdir = guest_workdir(image_workdir, args.workdir.is_some());
     // A reboot-capable guest can reset mid-run: the keeper stays alive and brings it back on
     // the same disks. Each pass waits for the agent, re-applies the ssh config, and re-runs
     // the workload; a keeper-alive transport error is a reboot. Ends when the command
-    // finishes without a reboot, the VMM exits, or a stop begins before the command runs.
-    // Once `stopping` is cancelled the guest is going down, and a lost session is no reboot.
+    // finishes without a reboot, the agent does not start it, the VMM exits, or a stop
+    // begins before the command runs. Once `stopping` is cancelled the guest is going down,
+    // and a lost session is no reboot.
     let mut first_pass = true;
     loop {
         let t_boot = Instant::now();
@@ -5947,6 +5948,8 @@ async fn drive(
         if args.shell {
             match run_shell(addr).await {
                 Ok(()) => return Ok(()),
+                // Rebooting cannot supply a missing shell.
+                Err(e) if crate::guestexec::is_start_failure(&e) => return Err(e),
                 Err(_) if !stopping.is_cancelled() && ch.try_wait()?.is_none() => {
                     crate::quiet::enote!("virtkit: guest rebooted — reconnecting");
                     first_pass = false;
@@ -5955,54 +5958,28 @@ async fn drive(
                 Err(e) => return Err(e),
             }
         }
-        let body = guest_command_body(
-            &args.command,
-            image_entrypoint,
-            image_workdir,
-            args.workdir.is_some(),
-            fallback_argv,
-        );
-        // Apply the built image's environment first (PATH etc.), so the command runs like
-        // `docker run` — the base image's PATH puts toolchains in scope. The command's own
-        // exports (if any) come after and win.
-        let mut script = String::new();
-        for (k, v) in image_env {
-            // Only emit valid shell identifiers: a crafted image `Config.Env` key with shell
-            // metacharacters would otherwise inject into this `sh -c` body (the value is
-            // already quoted by shell::quote; the name is not).
-            if k.is_empty()
-                || !k.bytes().enumerate().all(|(i, b)| {
-                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
-                })
-            {
-                eprintln!("virtkit: skipping image env var with non-identifier name {k:?}");
-                continue;
-            }
-            script.push_str(&format!("export {k}={}; ", crate::shell::quote(v)));
-        }
-        script.push_str(&body);
         let t_exec = Instant::now();
         // `-t`: run the command interactively under a remote pty wired to the local terminal
         // (`docker run -t`); otherwise relay its stdout/stderr straight through.
         let outcome = if args.tty {
-            run_tty(addr, "sh", vec!["-c".into(), script]).await
+            run_tty(addr, &argv, env.clone(), workdir.clone()).await
         } else {
-            let command = vec!["sh".into(), "-c".into(), script];
-            crate::guestexec::exec_script(
+            crate::guestexec::exec_command(
                 addr,
-                &command,
-                Vec::new(),
-                None,
+                &argv,
+                env.clone(),
+                workdir.clone(),
                 &crate::guestexec::OutputSink::Inherit,
-                None,
             )
             .await
         };
         let result = match outcome {
             Ok(result) => result,
+            // Report the agent's error even if a stop has begun. It already names the
+            // command, and rebooting cannot supply a missing program or working directory.
+            Err(e) if crate::guestexec::is_start_failure(&e) => return Err(e),
             // A dropped exec channel with a live keeper is a reboot: wait and re-run. A transient
-            // vsock error is indistinguishable and re-runs a non-idempotent command; the boot loop
-            // bounds it by `boot_timeout_secs`.
+            // vsock error is indistinguishable and re-runs a non-idempotent command.
             Err(_) if !stopping.is_cancelled() && ch.try_wait()?.is_none() => {
                 crate::quiet::enote!("virtkit: guest rebooted — re-running the command");
                 first_pass = false;
@@ -6079,36 +6056,42 @@ async fn write_guest_ssh_config(addr: &SocketAddr, config: &str, user: Option<&s
     }
 }
 
-/// Run `name args…` interactively in the guest over a remote PTY wired to the local
-/// terminal (raw mode), sized to it. Returns when the process exits, with its result.
+/// Run `argv` in `dir` with `env` added and return its exit status.
+/// Match the remote PTY to the local terminal's size and put the local terminal in raw mode.
 async fn run_tty(
     addr: &SocketAddr,
-    name: &str,
-    args: Vec<String>,
+    argv: &[String],
+    env: Vec<String>,
+    dir: Option<String>,
 ) -> Result<vk_core::messages::CmdResult> {
     use vk_core::messages::{CmdExec, RunMode, Tty};
+    let (name, args) = argv
+        .split_first()
+        .ok_or_else(|| anyhow!("run command is empty"))?;
     let raw = vk_core::status::raw_data(addr).await;
     let (stream, sink) = vk_core::net::connect(addr)
         .await
         .context("connecting to the VM's vk-agent")?;
     let exec = CmdExec {
-        name: name.into(),
-        args,
-        env: vec![],
+        name: name.clone(),
+        args: args.to_vec(),
+        env,
         clear_env: false,
         mode: RunMode::Interactive,
-        dir: None,
+        dir,
         tty: Some(Tty::local()),
         user: None,
         raw,
     };
-    vk_core::exec::client::client_run_tty(stream, sink, exec).await
+    vk_core::exec::client::client_run_tty(stream, sink, exec)
+        .await
+        .map_err(|e| crate::guestexec::StartFailure::from_client(e, name))
 }
 
 /// Attach an interactive shell to the guest. Returns when the shell exits, whatever its
 /// status — a shell that quits non-zero is not a launch failure.
 async fn run_shell(addr: &SocketAddr) -> Result<()> {
-    run_tty(addr, "sh", vec!["-i".into()])
+    run_tty(addr, &["sh".into(), "-i".into()], Vec::new(), None)
         .await
         .context("interactive guest shell")?;
     Ok(())
@@ -9759,89 +9742,77 @@ mod tests {
     }
 
     #[test]
-    fn user_script_preserves_argv_boundaries() {
-        // several words: an argv — quoting keeps `sh -c '…'` intact end to end.
-        let argv = ["sh", "-c", "echo PING | nc redis 6390"].map(String::from);
-        assert_eq!(user_script(&argv), "'sh' '-c' 'echo PING | nc redis 6390'");
-        // one word with spaces: a shell one-liner, verbatim.
-        assert_eq!(user_script(&["cd /x && make".to_string()]), "cd /x && make");
-        // plain argv stays a plain command line.
-        assert_eq!(
-            user_script(&["cargo", "build", "--release"].map(String::from)),
-            "'cargo' 'build' '--release'"
-        );
-        // empty: the boot-info probe.
-        assert!(user_script(&[]).starts_with("echo PID1="));
-        // embedded single quotes survive the quoting.
-        assert_eq!(
-            user_script(&["echo", "it's"].map(String::from)),
-            "'echo' 'it'\\''s'"
-        );
-    }
-
-    /// A lone exec-form CMD with no entrypoint names the program. As in `docker run`,
-    /// spaces and shell operators in that name are literal.
-    #[test]
-    fn guest_command_body_quotes_a_fallback_argv_word_by_word() {
+    fn guest_command_execs_an_argv_and_runs_a_lone_word_in_a_shell() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let exec = |v: &[&str]| GuestCommand::Exec(s(v));
+        // multiple arguments pass through unchanged, including `sh -c '…'`.
         assert_eq!(
-            guest_command_body(&[], &[], "/", false, &s(&["cd /x && run"])),
-            "'cd /x && run'"
+            guest_command(&s(&["sh", "-c", "echo PING | nc redis 6390"]), &[], &[]),
+            exec(&["sh", "-c", "echo PING | nc redis 6390"])
+        );
+        // without an entrypoint, one argument goes to the shell verbatim.
+        assert_eq!(
+            guest_command(&s(&["cd /x && make"]), &[], &[]),
+            GuestCommand::Shell("cd /x && make".into())
+        );
+        // `docker run` prepends the entrypoint even for a single argument.
+        assert_eq!(
+            guest_command(&s(&["--version"]), &s(&["/app/bin"]), &[]),
+            exec(&["/app/bin", "--version"])
         );
         assert_eq!(
-            guest_command_body(&[], &[], "/root", false, &s(&["stash"])),
-            "cd '/root' && 'stash'"
-        );
-        assert_eq!(
-            guest_command_body(&[], &[], "/", false, &s(&["sh", "-c", "a | b"])),
-            "'sh' '-c' 'a | b'"
-        );
-        assert_eq!(
-            guest_command_body(&[], &[], "/", false, &[]),
-            BOOT_INFO_PROBE
-        );
-    }
-
-    #[test]
-    fn guest_command_body_applies_entrypoint_and_workdir() {
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        // A trailing command with an image entrypoint: the entrypoint is prepended,
-        // docker-run style, and the whole argv is quoted (no shell-one-liner shorthand).
-        assert_eq!(
-            guest_command_body(&s(&["--version"]), &s(&["/app/bin"]), "/app", false, &[]),
-            "cd '/app' && '/app/bin' '--version'"
-        );
-        // No entrypoint: a single word stays a shell one-liner, run in the image workdir.
-        assert_eq!(
-            guest_command_body(&s(&["make test"]), &[], "/src", false, &[]),
-            "cd '/src' && make test"
-        );
-        // The --workdir share overrides the image workdir (its outputs land on the host).
-        assert_eq!(
-            guest_command_body(&s(&["ls"]), &s(&["/entry"]), "/app", true, &[]),
-            "cd '/work' && '/entry' 'ls'"
-        );
-        // A `/` (or empty) image workdir emits no cd — `/` is the default.
-        assert_eq!(guest_command_body(&s(&["ls"]), &[], "/", false, &[]), "ls");
-        assert_eq!(guest_command_body(&s(&["ls"]), &[], "", false, &[]), "ls");
-        // No trailing command: the fallback (a --primary entrypoint+cmd) runs, in workdir.
-        assert_eq!(
-            guest_command_body(
-                &[],
-                &s(&["/entry"]),
-                "/app",
-                false,
-                &s(&["/entry", "serve"])
+            guest_command(
+                &s(&["ls", "-l"]),
+                &s(&["/entry", "-x"]),
+                &s(&["/entry", "-x", "cmd"])
             ),
-            "cd '/app' && '/entry' 'serve'"
+            exec(&["/entry", "-x", "ls", "-l"])
         );
-        // No command and no fallback: the boot-info probe. This is the `--init entrypoint`
-        // shape — the driver passes no entrypoint and no fallback there, since that argv is
-        // PID 1 already, so a trailing command runs unwrapped and none repeats it.
-        assert!(guest_command_body(&[], &[], "", false, &[]).starts_with("echo PID1="));
+        // a one-liner wins over the fallback.
         assert_eq!(
-            guest_command_body(&s(&["sh", "-c", "id"]), &[], "/app", false, &[]),
-            "cd '/app' && 'sh' '-c' 'id'"
+            guest_command(&s(&["make test"]), &[], &s(&["serve"])),
+            GuestCommand::Shell("make test".into())
+        );
+        // with no trailing command, use the fallback argv. As in `docker run`, a lone
+        // program name can contain literal spaces and shell operators.
+        assert_eq!(
+            guest_command(&[], &s(&["/entry"]), &s(&["/entry", "serve"])),
+            exec(&["/entry", "serve"])
+        );
+        assert_eq!(
+            guest_command(&[], &[], &s(&["cd /x && run"])),
+            exec(&["cd /x && run"])
+        );
+        // With `--init entrypoint`, PID 1 runs the image command. Omitting both
+        // entrypoint and fallback lets trailing commands run on their own and
+        // leaves the shell probe as the default.
+        assert_eq!(
+            guest_command(&[], &[], &[]),
+            GuestCommand::Shell(BOOT_INFO_PROBE.into())
+        );
+        assert_eq!(
+            GuestCommand::Shell("ls".into()).into_argv(),
+            s(&["sh", "-c", "ls"])
+        );
+    }
+
+    #[test]
+    fn guest_workdir_prefers_the_share_and_skips_the_root() {
+        assert_eq!(guest_workdir("/app", false).as_deref(), Some("/app"));
+        assert_eq!(guest_workdir("/app", true).as_deref(), Some(WORKDIR_MOUNT));
+        assert_eq!(guest_workdir("/", false), None);
+        assert_eq!(guest_workdir("", false), None);
+        assert_eq!(guest_workdir("", true).as_deref(), Some(WORKDIR_MOUNT));
+    }
+
+    /// The exec request bypasses shell parsing, so it can carry any name the guest can set.
+    #[test]
+    fn guest_command_env_carries_every_entry_in_order() {
+        let env = [("PATH", "/bin"), ("A_1", "x y"), ("my.var", "a=b")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(
+            guest_command_env(&env),
+            ["PATH=/bin", "A_1=x y", "my.var=a=b"]
         );
     }
 

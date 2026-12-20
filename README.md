@@ -137,7 +137,9 @@ to run the image's ENTRYPOINT and CMD as `docker run` does. For example, to star
 Grafana in the background, run
 `vk run --detach --name grafana --net --image-command grafana/grafana`.
 As with a trailing command, `vk-agent` stays PID 1. By default, the run ends when
-the command exits.
+the command exits. `vk run` executes the image's command directly, so `FROM scratch`
+and distroless images can run without a shell. The boot-info probe still needs `sh`.
+Without an ENTRYPOINT, `vk run` treats a single trailing argument as a `sh` one-liner.
 
 The image's `ENV`, with `--env` and `--env-file` over it, reaches commands the agent
 starts. Its `USER` sets their default identity. Login shells recover the environment

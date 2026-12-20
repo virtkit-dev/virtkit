@@ -657,6 +657,14 @@ fn build_command(cmd: &CmdExec, user: Option<SessionUser>) -> Command {
     command
 }
 
+/// Name a missing working directory to distinguish it from a missing program.
+fn spawn_error(command: &Command, e: &std::io::Error) -> String {
+    match command.as_std().get_current_dir() {
+        Some(dir) if !dir.is_dir() => format!("working directory {}: {e}", dir.display()),
+        _ => e.to_string(),
+    }
+}
+
 /// The command's user spec and its lookup result.
 struct SessionUser {
     spec: String,
@@ -1101,8 +1109,9 @@ async fn srv_run_cmd_tty(
         Ok(c) => c,
         Err(e) => {
             drop(permits);
-            send_last(stream, sink, Message::StartErr { msg: e.to_string() }).await?;
-            return Err(anyhow!("command [{req_id}] error starting process: {e}"));
+            let msg = spawn_error(&command, &e);
+            send_last(stream, sink, Message::StartErr { msg: msg.clone() }).await?;
+            return Err(anyhow!("command [{req_id}] error starting process: {msg}"));
         }
     };
     // the Command holds the slave Stdio fds: drop it so the master reads EIO (eof)
@@ -1247,8 +1256,9 @@ async fn srv_run_cmd(
         Ok(c) => c,
         Err(e) => {
             drop(permits);
-            send_last(stream, sink, Message::StartErr { msg: e.to_string() }).await?;
-            return Err(anyhow!("command [{req_id}] error starting process: {e}",));
+            let msg = spawn_error(&command, &e);
+            send_last(stream, sink, Message::StartErr { msg: msg.clone() }).await?;
+            return Err(anyhow!("command [{req_id}] error starting process: {msg}",));
         }
     };
 
