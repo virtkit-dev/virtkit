@@ -3253,21 +3253,32 @@ mod tests {
         );
 
         // And end to end, in that same directory rather than wherever `TMPDIR` points: a
-        // socket bound directly in `/tmp` strands nothing. Compared as a before-and-after
-        // set, since a staging name is picked and not derived from anything to match on.
-        let dotted = || -> std::collections::BTreeSet<std::ffi::OsString> {
-            std::fs::read_dir("/tmp")
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name())
-                .filter(|n| n.as_encoded_bytes().starts_with(b"."))
-                .collect()
-        };
+        // socket bound directly in `/tmp` leaves no staging files. Check only the names
+        // this bind picks because other processes can create dotfiles in `/tmp`.
         let path = Path::new("/tmp").join(format!("vk-fs-sticky-{}.sock", std::process::id()));
-        let before = dotted();
-        drop(bind_private(&path).unwrap());
-        let left: Vec<_> = dotted().difference(&before).cloned().collect();
-        assert!(left.is_empty(), "staging left behind in /tmp: {left:?}");
+        let mut picked = Vec::new();
+        let mut names = staging_names();
+        drop(
+            bind_private_from(
+                &path,
+                || {
+                    let name = names()?;
+                    picked.push(name.clone());
+                    Ok(name)
+                },
+                PathLen::MustFit,
+            )
+            .unwrap(),
+        );
+        assert!(!picked.is_empty());
+        for name in &picked {
+            let err = std::fs::symlink_metadata(Path::new("/tmp").join(name)).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::NotFound,
+                "staging {name} left in /tmp"
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 
