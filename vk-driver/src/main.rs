@@ -7182,6 +7182,12 @@ const FOLLOW_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 /// lock — a run starting up under the same directory races that.
 const REGISTRY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    /// Count registry checks that found a live writer so tests can wait for one.
+    static WRITER_SEEN_ALIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The longest run of bytes a follow will hold waiting for a newline. A guest that never
 /// writes one must not grow this process without bound; past it the partial line is printed
 /// as it stands.
@@ -7268,6 +7274,8 @@ async fn show_console_log(
                 eprintln!("virtkit: the VM ended");
                 return Ok(());
             }
+            #[cfg(test)]
+            WRITER_SEEN_ALIVE.with(|n| n.set(n.get() + 1));
         }
         // On the descriptor already held, not the path: a console swapped for another file
         // would otherwise be followed at an offset that means nothing in it.
@@ -9555,10 +9563,21 @@ mod tests {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(f, "after").unwrap();
-        let held = tokio::time::timeout(REGISTRY_POLL + FOLLOW_POLL * 2, &mut follow).await;
-        assert!(held.is_err(), "the run still holds its lock");
+        // Only this follow updates the thread-local count on the current-thread runtime.
+        // It must keep running after it sees the lock held.
+        let seen = WRITER_SEEN_ALIVE.with(std::cell::Cell::get);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        tokio::select! {
+            ended = &mut follow => panic!("the follow ended under the run's lock: {ended:?}"),
+            () = async {
+                while WRITER_SEEN_ALIVE.with(std::cell::Cell::get) == seen {
+                    assert!(std::time::Instant::now() < deadline, "no registry check");
+                    tokio::time::sleep(FOLLOW_POLL).await;
+                }
+            } => {}
+        }
         drop(lock);
-        tokio::time::timeout(REGISTRY_POLL * 3, follow)
+        tokio::time::timeout(std::time::Duration::from_secs(60), follow)
             .await
             .expect("the follow ends once the run lets go")
             .unwrap();

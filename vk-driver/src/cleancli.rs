@@ -830,7 +830,7 @@ mod tests {
     }
 
     /// How long [`typing`] waits for the prompt to read.
-    const TYPIST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    const TYPIST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     fn confirmed(early: &[u8], keys: &'static [u8]) -> Outcome<bool> {
         typing(early, keys, |fd| confirm(&mut typed(""), fd).unwrap())

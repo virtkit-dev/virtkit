@@ -1972,13 +1972,23 @@ mod tests {
     #[test]
     fn a_child_past_the_deadline_is_not_waited_for() {
         let _env = crate::testutil::env_guard();
-        // Left to end by itself, shortly after.
-        let mut cmd = std::process::Command::new("sleep");
-        cmd.arg("3");
-        let began = std::time::Instant::now();
+        // Keep the child blocked on stdin until `succeeds_by` returns. The watchdog
+        // closes the pipe after a minute so a broken deadline fails the test.
+        let (read, write) = std::io::pipe().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let _ = released.recv_timeout(Duration::from_secs(60)); // released or timed out
+            drop(write);
+        });
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "read -r _"]).stdin(read);
         let err = succeeds_by(cmd, "stopping app/db", vms::Deadline::in_secs(1)).unwrap_err();
-        assert!(began.elapsed() < Duration::from_secs(5));
-        assert!(format!("{err:#}").contains("stopping app/db"), "{err:#}");
+        drop(release);
+        watchdog.join().unwrap();
+        assert!(
+            format!("{err:#}").contains("stopping app/db: not done when the time ran out"),
+            "{err:#}"
+        );
     }
 
     /// A child that fails is reported by what it was for and how it ended, never by its
