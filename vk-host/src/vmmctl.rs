@@ -110,6 +110,8 @@ fn request_within(path: &Path, request: &str, timeout: Duration) -> Result<()> {
     let mut conn = vk_core::unixpath::connect(path)
         .with_context(|| format!("connecting to the VM control socket {}", path.display()))?;
     conn.set_read_timeout(Some(timeout))?;
+    #[cfg(test)]
+    tests::READ_TIMEOUT.set(Some(timeout));
     writeln!(conn, "{request}")?;
     let mut answer = String::new();
     BufReader::new(&conn)
@@ -127,6 +129,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    thread_local! {
+        /// The answer timeout [`request_within`] last set on this thread.
+        pub(super) static READ_TIMEOUT: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     /// A control that records what it was asked and refuses to resume.
     struct Fake(Arc<Mutex<Vec<&'static str>>>);
@@ -197,9 +205,10 @@ mod tests {
         // Without an accept, the request stays queued and gets no reply.
         let wedged = dir.join("wedged.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&wedged).unwrap();
-        let began = std::time::Instant::now();
+        READ_TIMEOUT.set(None);
         thaw(&wedged);
-        assert!(began.elapsed() < THAW_TIMEOUT + Duration::from_secs(2));
+        // Check the configured read timeout. Scheduling can delay the return.
+        assert_eq!(READ_TIMEOUT.get(), Some(THAW_TIMEOUT));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

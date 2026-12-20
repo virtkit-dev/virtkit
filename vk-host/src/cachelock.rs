@@ -306,8 +306,15 @@ mod tests {
         // already at the far end of its idle window by the time the job ends.
         let (dir, lock, used) = sidecars("release");
         let guard = acquire_shared(&lock, &used).unwrap();
-        let at_acquire = std::fs::metadata(&used).unwrap().modified().unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        // Backdate the stamp by an hour. A coarse filesystem clock can give acquisition
+        // and release the same timestamp even after a short sleep.
+        let at_acquire = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&used)
+            .unwrap()
+            .set_modified(at_acquire)
+            .unwrap();
         drop(guard);
         assert!(std::fs::metadata(&used).unwrap().modified().unwrap() > at_acquire);
         let _ = std::fs::remove_dir_all(&dir);

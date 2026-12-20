@@ -29,11 +29,23 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGQUIT];
 
 /// How long a cancelled build has to unwind and end the process itself.
-#[cfg(not(test))]
 const UNWIND_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-/// Short in the tests, whose stand-in for a stuck build waits it out.
+
+/// [`UNWIND_GRACE`].
+#[cfg(not(test))]
+fn unwind_grace() -> std::time::Duration {
+    UNWIND_GRACE
+}
+
+/// The stand-in shortens [`UNWIND_GRACE`] for a stuck build and extends it
+/// to let a cancelled build finish cleanup.
 #[cfg(test)]
-const UNWIND_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+fn unwind_grace() -> std::time::Duration {
+    match tests::GRACE_MS.load(Ordering::Acquire) {
+        0 => UNWIND_GRACE,
+        ms => std::time::Duration::from_millis(ms),
+    }
+}
 
 /// The signal a cancelled build is to end the process with; 0 until one cancels it.
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
@@ -312,6 +324,8 @@ fn remover(read: OwnedFd) {
             return;
         }
         if byte & DIRECT == 0 {
+            #[cfg(test)]
+            tests::PASSED_ON.fetch_add(1, Ordering::Release);
             continue; // passed on by a handler installed over this one: that one's to act on
         }
         let signal = libc::c_int::from(byte & !DIRECT);
@@ -326,7 +340,7 @@ fn remover(read: OwnedFd) {
             }
             // Release the lock so the build can drop registrations and call `end_if_interrupted`.
             drop(state);
-            std::thread::sleep(UNWIND_GRACE);
+            std::thread::sleep(unwind_grace());
             state = lock();
         }
         // Held to the end, so no registration comes or goes meanwhile. The signal ends the
@@ -445,9 +459,20 @@ mod tests {
         unsafe { libc::_exit(HANDLED) };
     }
 
-    /// The action [`chained`] replaced, and whether it ran.
+    /// The action [`chained`] replaced.
     static REPLACED: AtomicUsize = AtomicUsize::new(0);
-    static CHAINED: AtomicBool = AtomicBool::new(false);
+
+    /// How many wakeups the remover passed over as another handler's to act on.
+    pub(super) static PASSED_ON: AtomicU64 = AtomicU64::new(0);
+
+    /// The stand-in's unwind grace in milliseconds, 0 for [`UNWIND_GRACE`].
+    pub(super) static GRACE_MS: AtomicU64 = AtomicU64::new(0);
+
+    /// The grace a stuck build waits out.
+    const STUCK_GRACE: Duration = Duration::from_secs(1);
+
+    /// The grace a build that unwinds gets: far past what reaching its cleanup takes.
+    const UNWINDING_GRACE: Duration = Duration::from_secs(120);
 
     /// A handler as tokio's: it calls the one it replaced, and leaves the rest to the process.
     extern "C" fn chained(signal: libc::c_int) {
@@ -457,7 +482,6 @@ mod tests {
             let replaced: extern "C" fn(libc::c_int) = unsafe { std::mem::transmute(replaced) };
             replaced(signal);
         }
-        CHAINED.store(true, Ordering::Release);
     }
 
     /// A process that registers a dir, says it is ready, and waits to be signalled.
@@ -513,13 +537,16 @@ mod tests {
                 state.dirs.clear();
                 uninstall(&mut state);
                 drop(state);
-                std::thread::sleep(Duration::from_secs(5));
+                // Bounds the wait for the remover to end the process: it cannot be watched
+                // from inside.
+                std::thread::sleep(Duration::from_secs(60));
                 // SAFETY: plain `_exit`: the signal was lost.
                 unsafe { libc::_exit(1) };
             }
             "cancel" => {
                 // The marker records that the build ran its own cleanup before exiting.
                 std::mem::forget(registration);
+                GRACE_MS.store(millis(UNWINDING_GRACE), Ordering::Release);
                 let token = tokio_util::sync::CancellationToken::new();
                 std::mem::forget(cancel_on_signal(&token));
                 let cleaned = dir.with_extension("cleaned");
@@ -536,6 +563,7 @@ mod tests {
             "stuck" => {
                 // Simulate a build that ignores cancellation.
                 std::mem::forget(registration);
+                GRACE_MS.store(millis(STUCK_GRACE), Ordering::Release);
                 let token = tokio_util::sync::CancellationToken::new();
                 std::mem::forget(cancel_on_signal(&token));
                 std::mem::forget(token);
@@ -550,14 +578,17 @@ mod tests {
         std::fs::write(dir.with_extension("ready"), b"").unwrap();
         let until = Instant::now() + Duration::from_secs(60);
         while Instant::now() < until {
-            if CHAINED.load(Ordering::Acquire) {
-                // Long enough for the remover to act, were it to.
-                std::thread::sleep(Duration::from_millis(500));
+            // Exit only once the remover has skipped the chained handler's wakeup.
+            if PASSED_ON.load(Ordering::Acquire) > 0 {
                 // SAFETY: plain `_exit`.
                 unsafe { libc::_exit(HANDLED) };
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn millis(d: Duration) -> u64 {
+        u64::try_from(d.as_millis()).unwrap()
     }
 
     /// Configure the stand-in with `dir`, `mode`, and `signal`.
@@ -650,7 +681,7 @@ mod tests {
         let started = Instant::now();
         let status = signalled(&dir, "stuck", libc::SIGTERM);
         assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
-        assert!(started.elapsed() >= UNWIND_GRACE, "it waited out the grace");
+        assert!(started.elapsed() >= STUCK_GRACE, "it waited out the grace");
         assert!(!dir.exists(), "a dir still registered goes past the grace");
         let _ = std::fs::remove_dir_all(&root);
     }

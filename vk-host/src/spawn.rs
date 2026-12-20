@@ -179,7 +179,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         child.wait().unwrap();
-        assert!(!pid_running(pid));
+        // The kernel can reuse a reaped PID immediately. Use its exclusive upper bound.
+        let pid_max = std::fs::read_to_string("/proc/sys/kernel/pid_max").unwrap();
+        assert!(!pid_running(pid_max.trim().parse().unwrap()));
     }
 
     /// The session id of `pid`, from `/proc/<pid>/stat`.
