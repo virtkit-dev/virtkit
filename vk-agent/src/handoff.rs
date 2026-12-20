@@ -299,7 +299,9 @@ mod tests {
     #[test]
     fn the_state_moves_while_pid_1_holds_the_link() {
         let wait_for = |state: &Mutex<HandoffState>, want: &HandoffState| {
-            for _ in 0..200 {
+            // A busy host can delay the reader past a fixed number of polls.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
                 if *state.lock().unwrap() == *want {
                     return;
                 }

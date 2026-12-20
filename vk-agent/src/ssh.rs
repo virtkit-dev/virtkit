@@ -1142,16 +1142,18 @@ mod tests {
     /// Dropping it stops the server.
     struct TestSession {
         server: tokio::task::JoinHandle<anyhow::Result<()>>,
-        path: std::path::PathBuf,
+        _dir: vk_testtmp::Scratch,
         session: russh::client::Handle<AcceptAnyHostKey>,
     }
 
     impl Drop for TestSession {
         fn drop(&mut self) {
             self.server.abort();
-            let _ = std::fs::remove_file(&self.path);
         }
     }
+
+    /// How long a test waits for a state before it fails.
+    const DEADLINE: Duration = Duration::from_secs(30);
 
     async fn test_session() -> TestSession {
         use std::sync::Arc;
@@ -1165,24 +1167,26 @@ mod tests {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let authorized = vec![key.public_key().to_openssh().unwrap()];
 
-        // Tests run in parallel in one process: the pid alone would share the socket.
+        // Tests run in parallel in one process: each gets a directory of its own.
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "vk-agent-ssh-exec-{}-{}.sock",
-            unsafe { libc::getpid() },
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir =
+            vk_testtmp::Scratch::dir(format!("ssh-exec-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+        let path = dir.join("ssh.sock");
         let addr = SocketAddr::Unix(path.clone());
         let keys = super::parse_authorized_keys(&authorized);
         let server = tokio::spawn(async move { run_ssh_server(&addr, &keys, None).await });
 
         // The listener is bound inside the task; wait for the socket to answer.
-        let stream = loop {
-            match tokio::net::UnixStream::connect(&path).await {
-                Ok(s) => break s,
-                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        let stream = tokio::time::timeout(DEADLINE, async {
+            loop {
+                match tokio::net::UnixStream::connect(&path).await {
+                    Ok(s) => break s,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
             }
-        };
+        })
+        .await
+        .expect("the ssh server listens");
 
         // Use the test's uid: `with_user_drop` skips same-uid drops, and numeric users
         // resolve with or without a passwd entry.
@@ -1203,7 +1207,7 @@ mod tests {
         );
         TestSession {
             server,
-            path,
+            _dir: dir,
             session,
         }
     }
@@ -1267,7 +1271,7 @@ mod tests {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), collect)
+        tokio::time::timeout(DEADLINE, collect)
             .await
             .expect("the exec channel closes");
         out
@@ -1357,11 +1361,12 @@ mod tests {
     }
 
     /// A window change reaches a command run on a pty, as it does a shell. The loop runs
-    /// under `sh` whatever the test user's shell, and gives up after five seconds.
+    /// under `sh` regardless of the user's shell. Its 400 sleeps total 20 seconds,
+    /// leaving 10 seconds for other work within the channel deadline.
     #[tokio::test]
     async fn exec_on_a_pty_follows_window_changes() {
         let out = exec_over_ssh(
-            r#"sh -c 'i=0; while [ "$(stty size)" = "24 80" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; stty size'"#,
+            r#"sh -c 'i=0; while [ "$(stty size)" = "24 80" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; stty size'"#,
             true,
             Some((100, 30)),
         )
@@ -1392,7 +1397,7 @@ mod tests {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), collect)
+        tokio::time::timeout(DEADLINE, collect)
             .await
             .expect("the exec channel closes");
         assert_eq!(String::from_utf8_lossy(&data), "30 100\r\n");
@@ -1404,7 +1409,8 @@ mod tests {
     async fn a_pty_request_after_exec_is_refused() {
         let test = test_session().await;
         let mut channel = test.session.channel_open_session().await.unwrap();
-        channel.exec(true, "sleep 5").await.unwrap();
+        // Runs until the channel goes: the pty request must find it still running.
+        channel.exec(true, "exec cat >/dev/null").await.unwrap();
         channel
             .request_pty(true, "xterm", 80, 24, 0, 0, &[])
             .await
@@ -1421,7 +1427,7 @@ mod tests {
             }
             replies
         };
-        let replies = tokio::time::timeout(Duration::from_secs(10), replies)
+        let replies = tokio::time::timeout(DEADLINE, replies)
             .await
             .expect("both requests get a reply");
         assert_eq!(replies, [true, false]);
@@ -1526,7 +1532,9 @@ echo end
 
     /// A command without a tty is not hung up on when its connection goes, as under sshd:
     /// its pipes close, and what it left running in its group carries on. The command
-    /// starts a job that marks a file once the client is gone, then waits on stdin.
+    /// starts a background job and reads stdin until the client disconnects. The job
+    /// marks a file after the command exits. It checks the start time in field 22 of
+    /// `/proc/<pid>/stat` to detect PID reuse.
     #[tokio::test]
     async fn a_command_without_a_tty_outlives_its_connection() {
         let mark =
@@ -1539,8 +1547,11 @@ echo end
             .exec(
                 true,
                 format!(
-                    "exec sh -c '(sleep 0.5; touch {mark_path}) >/dev/null 2>&1 & \
-                     echo ready; exec cat >/dev/null'"
+                    r#"exec sh -c 'p=$$; stat() {{ read -r _ _ s _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ t _ </proc/$p/stat; }}
+                     stat; born=$t
+                     (while stat 2>/dev/null && [ "$s" != Z ] && [ "$t" = "$born" ]; do sleep 0.05; done
+                      touch {mark_path}) >/dev/null 2>&1 &
+                     echo ready; exec cat >/dev/null'"#
                 ),
             )
             .await
@@ -1555,7 +1566,7 @@ echo end
             }
             panic!("the channel closed before the command was ready");
         };
-        tokio::time::timeout(Duration::from_secs(30), ready)
+        tokio::time::timeout(DEADLINE, ready)
             .await
             .expect("the command starts");
         test.session
@@ -1567,7 +1578,7 @@ echo end
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let survived = tokio::time::timeout(Duration::from_secs(10), survived).await;
+        let survived = tokio::time::timeout(DEADLINE, survived).await;
         let _ = std::fs::remove_file(&mark);
         survived.expect("the job left in the command's group runs on");
     }
