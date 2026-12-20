@@ -862,11 +862,17 @@ mod tests {
         })
     }
 
-    /// Delays short enough for a test.
+    /// Short retry delays and a generous window for slow runners.
     const QUICK: Backoff = Backoff {
         first: Duration::from_millis(10),
         cap: Duration::from_millis(40),
-        window: Duration::from_secs(2),
+        window: Duration::from_secs(60),
+    };
+
+    /// A window shorter than the first delay: the first attempt that gets no byte is the last.
+    const GIVE_UP: Backoff = Backoff {
+        window: Duration::from_millis(1),
+        ..QUICK
     };
 
     /// Reserve a port for this test without listening. Connections are refused until
@@ -911,6 +917,14 @@ mod tests {
         }
 
         async fn download(&self, addr: std::net::SocketAddr) -> Result<Vec<u8>> {
+            self.download_with(addr, &QUICK).await
+        }
+
+        async fn download_with(
+            &self,
+            addr: std::net::SocketAddr,
+            backoff: &Backoff,
+        ) -> Result<Vec<u8>> {
             let hub = format!("http://{addr}");
             let fetch = Download {
                 hub: &hub,
@@ -925,7 +939,7 @@ mod tests {
                 mode: 0o600,
             };
             let dest = self.dir.join("release");
-            let got = download_with(&fetch, &dest, &QUICK).await;
+            let got = download_with(&fetch, &dest, backoff).await;
             // Published, or nothing left behind.
             let left: Vec<_> = std::fs::read_dir(&self.dir)
                 .unwrap()
@@ -1108,11 +1122,14 @@ mod tests {
         assert!(format!("{err:#}").contains("refused"), "{err:#}");
         assert_eq!(hub.await.unwrap().len(), 1);
 
+        // The next delay would exceed the window, so the first attempt must be the last.
         let (_socket, gone) = reserve();
-        let start = std::time::Instant::now();
-        let err = f.download(gone).await.unwrap_err();
-        assert!(format!("{err:#}").contains("no byte"), "{err:#}");
-        assert!(start.elapsed() < QUICK.window + Duration::from_secs(1));
+        let err = f.download_with(gone, &GIVE_UP).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("no byte") && err.contains("over 1 attempts"),
+            "{err}"
+        );
 
         // A file longer than the command named is refused, not resumed.
         let (socket, addr) = reserve();

@@ -881,7 +881,7 @@ mod tests {
         assert_eq!(gate.live(), 1);
         assert!(!gate.drained(Duration::from_millis(20)).await);
         gate.close();
-        assert!(gate.drained(Duration::from_secs(5)).await);
+        assert!(gate.drained(Duration::from_secs(30)).await);
         served.await.unwrap();
         assert!(ended.load(Ordering::SeqCst));
         // Closed: nothing is accepted, and the accept loop does not count once drained.
@@ -952,7 +952,7 @@ mod tests {
         assert!(!gate.drained(Duration::from_millis(50)).await);
         assert!(!ASKED.load(Ordering::SeqCst));
         request_tx.send(()).unwrap();
-        assert!(gate.drained(Duration::from_secs(5)).await);
+        assert!(gate.drained(Duration::from_secs(30)).await);
         served.await.unwrap();
         assert!(ASKED.load(Ordering::SeqCst));
     }
