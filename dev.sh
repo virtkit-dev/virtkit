@@ -28,7 +28,9 @@
 # long it survives with no cargo command or open shell (default: 1800, 0 = until
 # ./dev.sh stop). VK_DEV_CMD_TIMEOUT caps each cargo command (default: 3600 s, 0 = no cap).
 # Starting a VM also deletes the stopped VMs, disks included, of this
-# repository's checkouts that no longer exist.
+# repository's checkouts that no longer exist. vk manages the state of
+# dev-vm-<checkout>-<hash>, so `vk delete` and `vk clean` can remove the entire VM.
+# Requires vk 0.133.2 or newer.
 #
 # The VM boots with nested virtualization when the host allows it and the vk on PATH can ask
 # for it, so `./dev.sh shell` can run vk inside vk — build and boot microVMs, not just
@@ -83,63 +85,209 @@ command -v flock >/dev/null 2>&1 || {
   exit 1
 }
 VK=$(command -v vk)
-# Outside the repo on purpose. Inside target/ a `cargo clean` — host-side or from the
-# guest, where target/ is shared read-write — would delete a live VM's sockets and lock
-# from under it, and the VM's own control sockets would be re-exported into the guest
-# over virtiofs. Keyed by checkout path so two checkouts get two VMs.
-STATE_DIR="${XDG_STATE_HOME:-${HOME:?set HOME or XDG_STATE_HOME so the VM has a state directory}/.local/state}/virtkit/dev-vm-$(printf %s "$ROOT" | sha256sum | cut -c1-16)"
+# `vk stop NAME` requires vk 0.133.2 or newer for detached runs.
+"$VK" check --min-version 0.133.2 >/dev/null || {
+  echo "dev.sh: $("$VK" --version 2>/dev/null || echo 'the vk on PATH') is too old;" \
+    "0.133.2 or newer is required" >&2
+  echo "        build a current one with ./build.sh (Docker works) and install dist/vk" >&2
+  exit 1
+}
+STATE_BASE="${XDG_STATE_HOME:-${HOME:?set HOME or XDG_STATE_HOME so the VM has a state directory}/.local/state}/virtkit"
+# Each checkout path gets its own VM. vk keeps the state under its run base, where
+# `vk delete` and `vk clean` can remove it. In target/, a host or guest `cargo clean`
+# would delete the live VM's sockets.
+KEY=$(printf %s "$ROOT" | sha256sum | cut -c1-16)
+slug=$(printf %s "${ROOT##*/}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '-' | cut -c1-16)
+VM_NAME="dev-vm-$slug-$KEY"
+# Keep dev.lock, use.lock, checkout, vm.stamp and vm.dir outside the VM's state.
+# vm.dir records the state directory of the VM dev.sh started.
+REC_DIR="$STATE_BASE/dev-sh/$KEY"
+# Older versions of dev.sh pass this directory to --state-dir. Startup attempts to remove it.
+LEGACY_DIR="$STATE_BASE/dev-vm-$KEY"
+# Unexpected entries keep the legacy directory intact.
+LEGACY_FILES=(checkout dev.lock use.lock vm.stamp image.stamp console.log console.vmm.log
+  net.bytes switch.log root.qcow2 root.qcow2.json run.json vmm.sock .virtkit-active
+  .virtkit-hold.lock .virtkit-last.json .virtkit-state.lock)
 
-# A state dir's name is only a hash of its checkout's path, so it records the checkout and
-# its repository; the sweep below needs both. Empty outside git: no sweep.
+# The path hash alone cannot identify a missing checkout. The sweep needs its path,
+# Git common directory, VM name and canonical path (vk's project). Skip it outside Git.
 CHECKOUT_FILE=checkout
 GIT_COMMON=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
 
-# Delete the state dirs of this repository's checkouts that are gone. dev.lock keeps out
-# dev.sh, and the flock on the dir itself, which a `vk run` holds for its whole life, keeps
-# out a VM that is running, building its image or wedged. The checkout is checked again
-# under both locks, and the record goes only once the rest is gone, so a failed delete is
-# retried next time. A checkout on an unmounted volume counts as gone. Another repository's
-# dirs, dirs from before the record and those of a deleted repository are left alone.
+# Look up run $1 for checkout $2. $3 preserves the canonical project path after the
+# checkout disappears. Leave vm_dir and vm_status empty if the run is absent.
+# Reject other projects and malformed four-field rows, e.g. a tab in a path.
+find_vm() {
+  local rows name project dir status extra real
+  vm_dir="" vm_status=""
+  real=${3:-}
+  [ -n "$real" ] || real=$(cd "$2" 2>/dev/null && pwd -P) || real=$2
+  rows=$("$VK" list --name "$1" --kind run --field name --field project --field state_dir \
+    --field status) || return 1
+  while IFS=$'\t' read -r name project dir status extra; do
+    # --name also matches state directory aliases. Require the VM's exact name.
+    [ "$name" = "$1" ] || continue
+    if [ -n "$extra" ] || [ "${dir#/}" = "$dir" ] || [ -z "$status" ]; then
+      echo "dev.sh: cannot read vk list's record of the VM $1" >&2
+      return 1
+    fi
+    if [ "$project" != "$2" ] && [ "$project" != "$real" ]; then
+      echo "dev.sh: the VM $1 belongs to $project, not $2; delete it with vk delete $1" >&2
+      return 1
+    fi
+    vm_dir=$dir vm_status=$status
+  done <<<"$rows"
+}
+
+vm_at_rest() {
+  [ "$vm_status" = stopped ] || [ "$vm_status" = "never booted" ]
+}
+
+# Delete VM $2 at rest only if its state directory matches $1/vm.dir.
+# Another VM can reuse the same name and project.
+delete_vm() {
+  if [ "$(cat "$1/vm.dir" 2>/dev/null)" != "$vm_dir" ]; then
+    echo "dev.sh: dev.sh did not start the VM $2 in $vm_dir;" \
+      "remove it with vk delete $2 and retry" >&2
+    return 1
+  fi
+  "$VK" delete --yes "$vm_dir" >/dev/null || return 1
+  rm -f -- "${1:?}/vm.dir"
+}
+
+# Remove checkout $3's legacy state directory $1. In stop mode ($2), stop its VM first.
+# A sweep requires the checkout to still be missing. Check for unexpected entries
+# before forgetting the VM and removing known files by name.
+# Return 0 on removal, 2 if busy or the checkout reappeared, 3 if the VM failed to
+# stop and 1 on other failures.
+remove_legacy_dir() {
+  # Hold dev.lock (fd 8) against other starts and use.lock (fd 6), if present,
+  # exclusively against active commands. Lock the directory on fd 7 to exclude
+  # `vk run`, which holds that lock even while building its image or wedged.
+  local dir=$1 how=$2 checkout=$3 recorded=""
+  case "${dir#"$STATE_BASE"/}" in
+    dev-vm-[0-9a-f]*) ;;
+    *) return 1 ;;
+  esac
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  (
+    shopt -s nullglob dotglob
+    # Open dev.lock read-only so this cleanup cannot recreate it after losing a race
+    # with another removal. Older dev.sh creates it first. Leave an incomplete
+    # removal to the owner.
+    if [ ! -e "$dir/dev.lock" ]; then
+      echo "dev.sh: $dir is left from an unfinished removal; remove it by hand" >&2
+      exit 1
+    fi
+    { exec 8<"$dir/dev.lock" 7<"$dir"; } 2>/dev/null || exit 2
+    flock -n 8 || exit 2
+    if [ -e "$dir/use.lock" ]; then
+      exec 6<"$dir/use.lock"
+      flock -x -n 6 || exit 2
+    fi
+    { IFS= read -r recorded <"$dir/$CHECKOUT_FILE"; } 2>/dev/null || :
+    if [ -n "$recorded" ] && [ "$recorded" != "$checkout" ]; then
+      exit 1
+    fi
+    [ "$how" = stop ] || [ ! -e "$checkout" ] || exit 2
+    # Stopping leaves the state intact. The directory lock confirms the run has exited.
+    if [ "$how" = stop ]; then
+      "$VK" stop "$dir" >/dev/null 2>&1 || true
+      flock -w 60 7 || exit 3
+    else
+      flock -n 7 || exit 2
+    fi
+    local e
+    for e in "$dir"/*; do
+      case "${e##*/}" in
+        vsock.sock_*) [ -S "$e" ] && continue ;;
+        *) [[ " ${LEGACY_FILES[*]} " == *" ${e##*/} "* ]] && [ ! -d "$e" ] && continue ;;
+      esac
+      echo "dev.sh: $dir holds $e, which dev.sh did not make; left in place" >&2
+      exit 1
+    done
+    # Release the directory lock for `vk delete`, which takes it itself, then reacquire it.
+    exec 7<&-
+    local registered
+    registered=$("$VK" list --field state_dir) || exit 1
+    if grep -qxF -e "$dir" -e "$(cd "$dir" && pwd -P)" <<<"$registered"; then
+      "$VK" delete --yes "$dir" >/dev/null || exit 1
+    fi
+    exec 7<"$dir"
+    flock -n 7 || exit 2
+    # Keep the record and dev.lock until the other removals succeed so a sweep can retry.
+    # Remove only known names. Unexpected files added since the check prevent rmdir.
+    for e in "${LEGACY_FILES[@]}"; do
+      case "$e" in "$CHECKOUT_FILE" | dev.lock) continue ;; esac
+      rm -f -- "${dir:?}/$e" || exit 1
+    done
+    for e in "$dir"/vsock.sock_*; do
+      [ -S "$e" ] || continue
+      rm -f -- "$e" || exit 1
+    done
+    rm -f -- "${dir:?}/$CHECKOUT_FILE" "${dir:?}/dev.lock" || exit 1
+    rmdir -- "$dir" || exit 1
+  )
+}
+
+# Remove record directory $1 and VM $3 for missing checkout $2 (canonical path $4).
+# Leave live VMs for a later sweep after they stop, normally on idle timeout.
+# Return 0 on removal, 2 if busy or no longer eligible and 1 on failure.
+remove_record() {
+  local dir=$1 checkout=$2 name=$3 real=$4
+  (
+    { exec 8<"$dir/dev.lock"; } 2>/dev/null || exit 2
+    flock -n 8 || exit 2
+    [ -f "$dir/$CHECKOUT_FILE" ] && [ ! -e "$checkout" ] || exit 2
+    find_vm "$name" "$checkout" "$real" || exit 1
+    if [ -n "$vm_status" ]; then
+      vm_at_rest || exit 2
+      delete_vm "$dir" "$name" || exit 1
+    fi
+    rm -f -- "${dir:?}/use.lock" "${dir:?}/vm.stamp" "${dir:?}/vm.dir" \
+      "${dir:?}/$CHECKOUT_FILE" "${dir:?}/dev.lock" || exit 1
+    rmdir -- "$dir" || exit 1
+  )
+}
+
+# Sweep missing checkouts of this repository, including those on unmounted volumes.
+# Recheck each path under lock. Skip VMs without records and VMs from other or
+# deleted repositories.
 sweep_gone_checkouts() {
-  local dir checkout common
+  local dir checkout common name real rc
   [ -n "$GIT_COMMON" ] || return 0
-  for dir in "${STATE_DIR%/*}"/dev-vm-*; do
-    if [ "$dir" = "$STATE_DIR" ] || [ ! -f "$dir/$CHECKOUT_FILE" ]; then
+  for dir in "$STATE_BASE"/dev-sh/* "$STATE_BASE"/dev-vm-*; do
+    if [ "$dir" = "$REC_DIR" ] || [ "$dir" = "$LEGACY_DIR" ] || [ ! -f "$dir/$CHECKOUT_FILE" ]; then
       continue
     fi
-    { IFS= read -r checkout && IFS= read -r common; } <"$dir/$CHECKOUT_FILE" || continue
+    name="" real=""
+    { IFS= read -r checkout && IFS= read -r common &&
+      { IFS= read -r name && IFS= read -r real || :; }; } <"$dir/$CHECKOUT_FILE" || continue
     if [ "$common" != "$GIT_COMMON" ] || [ -z "$checkout" ] || [ -e "$checkout" ]; then
       continue
     fi
-    (
-      # Read-only, so a sweep that lost the race cannot recreate dev.lock in a dir being
-      # deleted. Every recorded dir has one: lock_state_dir runs before the record is written.
-      { exec 8<"$dir/dev.lock" 7<"$dir"; } 2>/dev/null || exit 0
-      flock -n 8 || exit 0
-      flock -n 7 || exit 0
-      [ -f "$dir/$CHECKOUT_FILE" ] || exit 0
-      [ ! -e "$checkout" ] || exit 0
-      find "$dir" -mindepth 1 -maxdepth 1 ! -name "$CHECKOUT_FILE" ! -name dev.lock \
-        -exec rm -rf -- {} + || exit 1
-      rm -f -- "$dir/$CHECKOUT_FILE" "$dir/dev.lock" || exit 1
-      rmdir -- "$dir" || exit 1
-      echo "dev.sh: deleted the development VM of $checkout, which is gone" >&2
-    ) || echo "dev.sh: warning: could not delete $dir" >&2
+    rc=0
+    case "$dir" in
+      */dev-vm-*) remove_legacy_dir "$dir" sweep "$checkout" || rc=$? ;;
+      *) if [ -n "$name" ]; then remove_record "$dir" "$checkout" "$name" "$real" || rc=$?; else rc=2; fi ;;
+    esac
+    case "$rc" in
+      0) echo "dev.sh: deleted the development VM of $checkout, which is gone" >&2 ;;
+      1) echo "dev.sh: warning: could not delete the development VM of $checkout" >&2 ;;
+    esac
   done
 }
 
 # Take the lock on fd 9 and hold it for the caller. It closes the window between probing
-# the VM and starting one, which vk's own state-dir lock turns into a hard failure rather
-# than a wait. The timeout keeps a wedged first boot from hanging every other terminal.
-# A lock won on a dev.lock that a sweep has since deleted guards nothing, so retry on the new
-# one.
-lock_state_dir() {
+# the VM and starting one. A competing claim on a taken name fails. The timeout bounds
+# the wait if the first boot hangs. Retry if a sweep unlinked the locked dev.lock.
+lock_records() {
   while :; do
-    mkdir -p "$STATE_DIR"
+    mkdir -p "$REC_DIR"
     # A sweep can remove the directory between mkdir and open.
-    exec 9>"$STATE_DIR/dev.lock" || {
-      if [ -d "$STATE_DIR" ]; then
-        echo "dev.sh: cannot open $STATE_DIR/dev.lock" >&2
+    exec 9>"$REC_DIR/dev.lock" || {
+      if [ -d "$REC_DIR" ]; then
+        echo "dev.sh: cannot open $REC_DIR/dev.lock" >&2
         exit 1
       fi
       continue
@@ -148,7 +296,7 @@ lock_state_dir() {
       echo "dev.sh: timed out waiting for another dev.sh to release the VM lock" >&2
       exit 1
     }
-    [ /dev/fd/9 -ef "$STATE_DIR/dev.lock" ] && return
+    [ /dev/fd/9 -ef "$REC_DIR/dev.lock" ] && return
   done
 }
 
@@ -171,15 +319,23 @@ case "$MODE" in
   stop)
     shift
     [ "$#" -eq 0 ] || usage
-    [ -d "$STATE_DIR" ] || {
-      echo "dev.sh: development VM is not running" >&2
+    if [ ! -d "$REC_DIR" ]; then
+      [ -d "$LEGACY_DIR" ] && "$VK" stop "$LEGACY_DIR" ||
+        echo "dev.sh: development VM is not running" >&2
       exit 0
-    }
-    lock_state_dir
+    fi
+    lock_records
+    find_vm "$VM_NAME" "$ROOT" || exit 1
     # Gate on the registry rather than on an agent probe: a VM still building its image,
-    # or one whose agent has wedged, is running and must stay stoppable. `vk stop DIR`
-    # exits non-zero when nothing matches, which is "already stopped" here.
-    "$VK" stop "$STATE_DIR" || true
+    # or one with a wedged agent, must stay stoppable. Stop a legacy VM by directory.
+    # Startup handles cleanup.
+    if [ -n "$vm_status" ] && ! vm_at_rest; then
+      "$VK" stop "$VM_NAME" || true
+    elif [ -d "$LEGACY_DIR" ]; then
+      "$VK" stop "$LEGACY_DIR" || true
+    else
+      echo "dev.sh: development VM is not running" >&2
+    fi
     exit 0
     ;;
   *) usage ;;
@@ -399,29 +555,45 @@ image_inputs=$(sha256sum \
   .devcontainer/nix/flake.lock \
   rust-toolchain.toml | sha256sum | cut -d ' ' -f 1)
 shape="${nested_args[*]} ${shared_cache_args[*]} $store"
-stamp_file="$STATE_DIR/vm.stamp"
-lock_state_dir
-exec 8>"$STATE_DIR/use.lock"
-# Retire the pre-rename stamp: a state dir is reused and never removed, so image.stamp
-# would otherwise sit beside vm.stamp forever. Delete this line once no dev VM predating
-# the rename can still be around.
-rm -f "$STATE_DIR/image.stamp"
-checkout_record=$(printf '%s\n%s' "$ROOT" "$GIT_COMMON")
-[ "$(cat "$STATE_DIR/$CHECKOUT_FILE" 2>/dev/null)" = "$checkout_record" ] ||
-  printf '%s\n' "$checkout_record" >"$STATE_DIR/$CHECKOUT_FILE"
+stamp_file="$REC_DIR/vm.stamp"
+lock_records
+exec 8>"$REC_DIR/use.lock"
+checkout_record=$(printf '%s\n%s\n%s\n%s' "$ROOT" "$GIT_COMMON" "$VM_NAME" "$(cd "$ROOT" && pwd -P)")
+[ "$(cat "$REC_DIR/$CHECKOUT_FILE" 2>/dev/null)" = "$checkout_record" ] ||
+  printf '%s\n' "$checkout_record" >"$REC_DIR/$CHECKOUT_FILE"
+if [ -d "$LEGACY_DIR" ]; then
+  rc=0
+  remove_legacy_dir "$LEGACY_DIR" stop "$ROOT" || rc=$?
+  case "$rc" in
+    0) echo "dev.sh: replaced the development VM in $LEGACY_DIR with the VM $VM_NAME" >&2 ;;
+    1) echo "dev.sh: warning: could not delete $LEGACY_DIR" >&2 ;;
+    3)
+      echo "dev.sh: the previous development VM in $LEGACY_DIR did not stop;" >&2
+      echo "        stop it with vk stop -f $LEGACY_DIR and retry" >&2
+      exit 1
+      ;;
+    *)
+      # Booting the new VM beside it would leave two VMs on one checkout.
+      echo "dev.sh: a command still uses the previous development VM in $LEGACY_DIR;" >&2
+      echo "        retry once it finishes" >&2
+      exit 1
+      ;;
+  esac
+fi
+find_vm "$VM_NAME" "$ROOT" || exit 1
 agent_up=""
-"$VK" status "$STATE_DIR" >/dev/null 2>&1 && agent_up=1
+[ "$vm_status" = running ] && "$VK" status "$vm_dir" >/dev/null 2>&1 && agent_up=1
 if [ -n "$agent_up" ]; then
   booted_image="" booted_shape=""
   { IFS= read -r booted_image && IFS= read -r booted_shape; } <"$stamp_file" 2>/dev/null || true
   if [ "$booted_image" != "$image_inputs" ]; then
     echo "dev.sh: development VM inputs changed; restarting it" >&2
-    "$VK" stop "$STATE_DIR" || true
+    "$VK" stop "$VM_NAME" || true
     agent_up=""
   elif [ "$booted_shape" != "$shape" ]; then
     if flock -x -n 8; then
       echo "dev.sh: development VM nesting or sccache changed; restarting it" >&2
-      "$VK" stop "$STATE_DIR" || true
+      "$VK" stop "$VM_NAME" || true
       agent_up=""
     else
       echo "dev.sh: development VM nesting or sccache changed, but the VM is in use;" >&2
@@ -433,22 +605,28 @@ fi
 
 if [ -z "$agent_up" ]; then
   sweep_gone_checkouts
-  echo "dev.sh: starting the development VM" >&2
-  # The timeout owns the VM's lifetime, so the startup command only has to succeed quietly —
-  # `true` says that outright instead of falling through to vk run's boot-info probe.
-  lifetime_args=(--inactivity-timeout "$idle_secs" -- true)
-  # Keep the source tree self-hosting across an upgrade: the vk already on PATH may predate
-  # --inactivity-timeout, and it must still be able to compile the vk that introduces it.
-  # Without the probe that vk fails on the unknown argument and the caller is sent chasing
-  # the stuck-lock advice below. Delete this branch once the released vk carries the flag.
-  if [[ $run_help != *"--inactivity-timeout"* ]]; then
-    echo "dev.sh: the vk on PATH predates --inactivity-timeout, so this VM ignores" >&2
-    echo "        VK_DEV_IDLE_SECS and lives until ./dev.sh stop; install a current vk" >&2
-    echo "        (./build.sh --fast, then install dist/vk) to get the idle timeout" >&2
-    lifetime_args=(-- sleep infinity)
+  stuck() {
+    echo "dev.sh: the development VM did not start; if a previous one is stuck — or one" >&2
+    echo "        just expired and has not let go yet — clear it with ./dev.sh stop and retry" >&2
+    exit 1
+  }
+  # Boot afresh with the current Dockerfile and flags. The image is cached and /work
+  # preserves the checkout and build artifacts.
+  find_vm "$VM_NAME" "$ROOT" || exit 1
+  # One just past its idle timeout may still be stopping.
+  for _ in $(seq 30); do
+    case "$vm_status" in starting | stopping) ;; *) break ;; esac
+    sleep 1
+    find_vm "$VM_NAME" "$ROOT" || exit 1
+  done
+  if [ -n "$vm_status" ]; then
+    vm_at_rest || stuck
+    delete_vm "$REC_DIR" "$VM_NAME" || exit 1
   fi
+  echo "dev.sh: starting the development VM" >&2
   # --workdir associates this VM with the checkout, so list, stop and reboot from the tree
-  # include it like any other VM in the project.
+  # include it. The idle timeout controls the VM's lifetime. `true` succeeds quietly
+  # and skips vk run's default boot-info probe.
   #
   # fd 9 is closed for the child: --detach daemonizes with fork+setsid and inherits open
   # descriptors, so the VM would hold this lock for its whole lifetime — an flock lives on
@@ -458,14 +636,14 @@ if [ -z "$agent_up" ]; then
     --file "$ROOT/.devcontainer/Dockerfile" \
     --context "$ROOT/.devcontainer" \
     --workdir "$ROOT" \
-    --state-dir "$STATE_DIR" \
+    --name "$VM_NAME" \
     --net --cpus "${VK_DEV_CPUS:-host}" --mem "${VK_DEV_MEM:-8G}" --detach \
-    "${nested_args[@]}" "${shared_cache_args[@]}" "${lifetime_args[@]}" 8>&- 9>&- || {
-    echo "dev.sh: the development VM did not start; if a previous one is stuck holding" >&2
-    echo "        $STATE_DIR — or one just expired and has not let go yet — clear it" >&2
-    echo "        with ./dev.sh stop and retry" >&2
-    exit 1
-  }
+    "${nested_args[@]}" "${shared_cache_args[@]}" \
+    --inactivity-timeout "$idle_secs" -- true 8>&- 9>&- || stuck
+  # Record ownership before writing the stamp. Without vm.dir, dev.sh refuses deletion.
+  find_vm "$VM_NAME" "$ROOT" || find_vm "$VM_NAME" "$ROOT" || exit 1
+  [ -n "$vm_dir" ] || stuck
+  printf '%s\n' "$vm_dir" >"$REC_DIR/vm.dir"
   printf '%s\n%s\n' "$image_inputs" "$shape" >"$stamp_file"
 fi
 flock -s 8
@@ -510,13 +688,13 @@ for entry in "${DEV_ENV[@]}"; do exec_args+=(--env "$entry"); done
 # inside that window (git rebase --exec picks the next commit in under a second) is read
 # from the guest's stale page cache. Drop dentries, inodes and pages so every run starts
 # from the host's tree. Root is needed, hence a separate exec without --user.
-"$VK" exec "$STATE_DIR" -- sh -c 'echo 3 >/proc/sys/vm/drop_caches'
+"$VK" exec "$vm_dir" -- sh -c 'echo 3 >/proc/sys/vm/drop_caches'
 echo "dev.sh: $what in the development VM" >&2
 if [ "$MODE" = shell ] || [ "$cmd_secs" -eq 0 ]; then
-  exec "$VK" exec "$STATE_DIR" "${exec_args[@]}" -- "${guest_cmd[@]}"
+  exec "$VK" exec "$vm_dir" "${exec_args[@]}" -- "${guest_cmd[@]}"
 fi
 rc=0 start=$SECONDS
-"$VK" exec "$STATE_DIR" "${exec_args[@]}" -- "${guest_cmd[@]}" || rc=$?
+"$VK" exec "$vm_dir" "${exec_args[@]}" -- "${guest_cmd[@]}" || rc=$?
 if [ "$rc" -ne 0 ] && [ $((SECONDS - start)) -ge "$cmd_secs" ]; then
   echo "dev.sh: cargo $MODE hit the ${cmd_secs}s limit and was killed (VK_DEV_CMD_TIMEOUT)" >&2
 fi

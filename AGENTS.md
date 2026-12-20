@@ -268,8 +268,10 @@ targets other than musl. Release builds use `target/release-build` to isolate th
 from dev.sh's cache. The
 VM powers itself off after half an hour with no cargo command or open shell, so a
 forgotten one stops holding memory; `./dev.sh stop` ends it immediately. Starting a VM
-also deletes the stopped VMs of this repository's checkouts that no longer exist. A
-`vk` and a `flock` on `PATH` are required and there is deliberately no Docker fallback.
+also deletes stopped VMs for missing checkouts of this repository. `vk list` shows the VM
+as `dev-vm-<checkout>-<hash>`. Its state lives in vk's run directory, so `vk delete` and
+`vk clean` can remove the entire VM. `dev.sh` requires `vk` 0.133.2 or newer and `flock`
+on `PATH`. There is no Docker fallback.
 `VK_DEV_CPUS` and `VK_DEV_MEM` size the VM, `VK_DEV_IDLE_SECS` sets that idle window
 (`0` keeps the VM until it is stopped), and `VK_DEV_CMD_TIMEOUT` caps each cargo command
 (default one hour, `0` for no limit). When the `vk` on `PATH` can lend shared caches
