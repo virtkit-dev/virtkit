@@ -44,6 +44,12 @@ impl Budget {
     pub fn spent(&self) -> bool {
         Instant::now() >= self.deadline
     }
+
+    /// A one-year budget for tests that exercise limits other than elapsed time.
+    #[cfg(test)]
+    pub(crate) fn unspent() -> Budget {
+        Budget::new(std::time::Duration::from_secs(365 * 86_400))
+    }
 }
 
 /// What enumerating a directory may take.
@@ -798,7 +804,7 @@ mod tests {
             Walk::Found(Resolved::Dir(t), names) => (t, names),
             other => panic!("{other:?}"),
         };
-        let budget = Budget::new(std::time::Duration::from_secs(60));
+        let budget = Budget::unspent();
         rows(
             a,
             base,
@@ -1113,7 +1119,7 @@ mod tests {
         assert!(p("p").unwrap().get("ticket").is_none());
         assert_eq!(p("l").unwrap(), json!({ "source": "legacy" }));
         // past the set budget, rows go without and the listing says so
-        let budget = Budget::new(std::time::Duration::from_secs(60));
+        let budget = Budget::unspent();
         let few = Caps { sets: 2, ..caps() };
         let (few_rows, partial) = super::rows(&a, &base, &[], &[], &base, &few, &budget, true)
             .unwrap()
@@ -1128,7 +1134,7 @@ mod tests {
     #[test]
     fn a_listing_past_its_budget_is_refused() {
         let (a, base) = fixture("listing-budget");
-        let budget = Budget::new(std::time::Duration::from_secs(60));
+        let budget = Budget::unspent();
         let n = objects::parse_tree(&a.object(&base).unwrap()).unwrap();
         let count = match n {
             ParsedTree::Whole(e, _) => e.len(),

@@ -4547,7 +4547,11 @@ const CONN_LIMITS: ConnLimits = ConnLimits {
 };
 
 /// For a turned-away client to send its request headers before it is closed unanswered.
+#[cfg(not(test))]
 const REFUSAL_HEADERS: Duration = Duration::from_secs(5);
+/// Keep the refusal permit while the test withholds the request headers.
+#[cfg(test)]
+const REFUSAL_HEADERS: Duration = Duration::from_secs(3600);
 /// The `Retry-After` a turned-away request is answered with, in seconds.
 const REFUSAL_RETRY_AFTER: &str = "2";
 /// How long, and how much, a refused request's body is read after the answer before the
@@ -4695,6 +4699,9 @@ pub(crate) enum Surface {
 pub(crate) struct Served {
     surface: Surface,
     tls: Option<tokio_rustls::TlsAcceptor>,
+    /// Connections turned away at the per-address cap, for tests to wait on.
+    #[cfg(test)]
+    refused: std::sync::atomic::AtomicUsize,
 }
 
 impl Served {
@@ -4715,6 +4722,8 @@ pub async fn serve_dist_on(
     let served = Arc::new(Served {
         surface: Surface::Dist,
         tls,
+        #[cfg(test)]
+        refused: Default::default(),
     });
     serve_refusing(listener, state, limits, refusals, served).await
 }
@@ -4762,6 +4771,8 @@ fn registry_served(state: &ServerState) -> Arc<Served> {
     Arc::new(Served {
         surface: Surface::Registry,
         tls: state.tls.clone(),
+        #[cfg(test)]
+        refused: Default::default(),
     })
 }
 
@@ -4839,6 +4850,10 @@ async fn serve_refusing(
         let _ = stream.set_nodelay(true);
         let Some(peer_slot) = PeerSlot::acquire(&peers, peer.ip(), limits.per_peer) else {
             drop(slot);
+            #[cfg(test)]
+            served
+                .refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let key = peer_key(peer.ip());
             if let Some(unlogged) = refused.refused(key, Instant::now()) {
                 let since = match unlogged {
@@ -8119,17 +8134,23 @@ mod tests {
 
     /// Start a server with `limits` on an ephemeral port over a fresh store named `tag`.
     async fn serve_test_limited(tag: &str, limits: ConnLimits) -> (SocketAddr, PathBuf) {
-        let (addr, dir, _) = serve_test_with(tag, limits, auth::Auth::None, None).await;
+        let (addr, dir, ..) = serve_test_with(tag, limits, auth::Auth::None, None).await;
         (addr, dir)
     }
 
-    /// [`serve_test_limited`] with `auth` and `tls`, and the permits of its refusals.
+    /// [`serve_test_limited`] with `auth` and `tls`. Also returns the refusal permits
+    /// and the `Served` instance that counts refusals.
     async fn serve_test_with(
         tag: &str,
         limits: ConnLimits,
         auth: auth::Auth,
         tls: Option<tokio_rustls::TlsAcceptor>,
-    ) -> (SocketAddr, PathBuf, Arc<tokio::sync::Semaphore>) {
+    ) -> (
+        SocketAddr,
+        PathBuf,
+        Arc<tokio::sync::Semaphore>,
+        Arc<Served>,
+    ) {
         let dir = std::env::temp_dir().join(format!("vk-regserve-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state = Arc::new(ServerState {
@@ -8151,14 +8172,37 @@ mod tests {
             state,
             limits,
             refusals.clone(),
-            served,
+            served.clone(),
         ));
-        (addr, dir, refusals)
+        (addr, dir, refusals, served)
+    }
+
+    /// Cap tests leave a connection idle to occupy a slot. Give it an hour to time out.
+    fn holding_limits(per_peer: usize, refusals: usize) -> ConnLimits {
+        ConnLimits {
+            handshake: Duration::from_secs(3600),
+            headers: Duration::from_secs(3600),
+            connections: 4,
+            per_peer,
+            refusals,
+        }
+    }
+
+    /// Wait for `served` to have turned `n` connections away.
+    async fn refused_reach(served: &Served, n: usize) {
+        let refused = || served.refused.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while refused() < n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} connections refused, not {n}", refused()));
     }
 
     /// Wait for `permits` to have `n` available, as the server takes and returns them.
     async fn permits_reach(permits: &tokio::sync::Semaphore, n: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while permits.available_permits() != n {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -8168,10 +8212,17 @@ mod tests {
     }
 
     /// A client that stops mid-header is dropped once the header timeout passes, and the
-    /// connection cap holds a second client back until a slot frees.
+    /// connection cap holds a second client back until a slot frees. Run alone because
+    /// a sibling test's fork can keep the socket open until exec, delaying EOF after
+    /// the server frees the slot.
     #[tokio::test]
     async fn a_stalled_client_is_dropped_and_connections_are_capped() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if vk_testchild::rerun_alone(
+            "tests::a_stalled_client_is_dropped_and_connections_are_capped",
+        ) {
+            return;
+        }
 
         let limits = ConnLimits {
             handshake: Duration::from_secs(1),
@@ -8191,23 +8242,22 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0u8; 64];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), second.read(&mut buf))
-                .await
-                .is_err(),
-            "a client past the cap was served"
-        );
-        // The header timeout closes the stalled client without a response.
-        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        // The server closes the stalled connection without replying before freeing its slot.
+        // Check for EOF first if both reads are ready.
+        let closed = tokio::time::timeout(Duration::from_secs(60), async {
             let mut rest = Vec::new();
-            stalled.read_to_end(&mut rest).await.map(|_| rest)
+            tokio::select! {
+                biased;
+                read = stalled.read_to_end(&mut rest) => read.map(|_| rest),
+                _ = second.read(&mut buf) => panic!("a client past the cap was served"),
+            }
         })
         .await
         .expect("the stalled client was never dropped")
         .unwrap();
         assert!(closed.is_empty(), "{closed:?}");
         // Closing the stalled client frees the slot for the waiting client.
-        let n = tokio::time::timeout(Duration::from_secs(5), second.read(&mut buf))
+        let n = tokio::time::timeout(Duration::from_secs(60), second.read(&mut buf))
             .await
             .expect("the waiting client was never served")
             .unwrap();
@@ -8235,7 +8285,7 @@ mod tests {
             .await
             .unwrap();
         // The response arrives, then the connection stays open until the timeout ends it.
-        let all = tokio::time::timeout(Duration::from_secs(3), async {
+        let all = tokio::time::timeout(Duration::from_secs(60), async {
             let mut all = Vec::new();
             client.read_to_end(&mut all).await.map(|_| all)
         })
@@ -8252,14 +8302,8 @@ mod tests {
     async fn a_capability_url_refused_at_the_cap_stays_private() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let limits = ConnLimits {
-            handshake: Duration::from_secs(5),
-            headers: Duration::from_secs(5),
-            connections: 4,
-            per_peer: 1,
-            refusals: 4,
-        };
-        let (addr, dir, _) = serve_test_with("capcap", limits, auth::Auth::None, None).await;
+        let limits = holding_limits(1, 4);
+        let (addr, dir, ..) = serve_test_with("capcap", limits, auth::Auth::None, None).await;
         let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
         held.write_all(b"GET /v2/ HTTP/1.1\r\n").await.unwrap();
         let refused = |path: &'static str| async move {
@@ -8268,7 +8312,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut all = Vec::new();
-            tokio::time::timeout(Duration::from_secs(5), over.read_to_end(&mut all))
+            tokio::time::timeout(Duration::from_secs(60), over.read_to_end(&mut all))
                 .await
                 .expect("a refusal was kept open")
                 .unwrap();
@@ -8295,14 +8339,8 @@ mod tests {
     async fn connections_are_capped_per_client_address() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let limits = ConnLimits {
-            handshake: Duration::from_secs(5),
-            headers: Duration::from_secs(5),
-            connections: 4,
-            per_peer: 1,
-            refusals: 1,
-        };
-        let (addr, dir, refusals) =
+        let limits = holding_limits(1, 1);
+        let (addr, dir, refusals, _) =
             serve_test_with("perpeer", limits, auth::Auth::None, None).await;
 
         let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -8318,7 +8356,7 @@ mod tests {
         over.write_all(&[head.as_bytes(), &body].concat())
             .await
             .unwrap();
-        let answer = tokio::time::timeout(Duration::from_secs(2), async {
+        let answer = tokio::time::timeout(Duration::from_secs(60), async {
             let mut all = Vec::new();
             over.read_to_end(&mut all).await.map(|_| all)
         })
@@ -8338,7 +8376,7 @@ mod tests {
         permits_reach(&refusals, 0).await;
         let mut unanswered = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut buf = [0u8; 64];
-        let n = tokio::time::timeout(Duration::from_secs(2), unanswered.read(&mut buf))
+        let n = tokio::time::timeout(Duration::from_secs(60), unanswered.read(&mut buf))
             .await
             .expect("a refusal past the permits was kept open")
             .unwrap();
@@ -8351,7 +8389,7 @@ mod tests {
             .write_all(b"GET /v2/ HTTP/1.1\r\nHost: x\r\n\r\n")
             .await
             .unwrap();
-        let n = tokio::time::timeout(Duration::from_secs(2), other.read(&mut buf))
+        let n = tokio::time::timeout(Duration::from_secs(60), other.read(&mut buf))
             .await
             .expect("another address was not served")
             .unwrap();
@@ -8380,18 +8418,12 @@ mod tests {
             .with_single_cert(certs, key)
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
-        let limits = ConnLimits {
-            handshake: Duration::from_secs(5),
-            headers: Duration::from_secs(5),
-            connections: 4,
-            per_peer: 1,
-            refusals: 1,
-        };
+        let limits = holding_limits(1, 1);
         let basic = auth::Auth::Basic {
             user: "u".into(),
             pass: "p".into(),
         };
-        let (addr, dir, _) = serve_test_with("refuse-tls", limits, basic, Some(acceptor)).await;
+        let (addr, dir, ..) = serve_test_with("refuse-tls", limits, basic, Some(acceptor)).await;
 
         let _held = tokio::net::TcpStream::connect(addr).await.unwrap();
         let client = reqwest::Client::builder()
@@ -8418,18 +8450,12 @@ mod tests {
     /// refused, it gets them through once the address is below its cap again.
     #[tokio::test]
     async fn an_authenticated_client_gets_through_after_a_refusal() {
-        let limits = ConnLimits {
-            handshake: Duration::from_secs(5),
-            headers: Duration::from_secs(5),
-            connections: 4,
-            per_peer: 1,
-            refusals: 1,
-        };
+        let limits = holding_limits(1, 1);
         let basic = auth::Auth::Basic {
             user: "u".into(),
             pass: "p".into(),
         };
-        let (addr, dir, refusals) = serve_test_with("refuse-basic", limits, basic, None).await;
+        let (addr, dir, refusals, _) = serve_test_with("refuse-basic", limits, basic, None).await;
         let held = tokio::net::TcpStream::connect(addr).await.unwrap();
         let client = reqwest::Client::new();
         let probe = || {
@@ -8444,7 +8470,7 @@ mod tests {
         drop((resp, held));
         permits_reach(&refusals, 1).await;
         // The held connection's slot is given back once the server sees it closed.
-        let resp = tokio::time::timeout(Duration::from_secs(5), async {
+        let resp = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let resp = probe().await.unwrap();
                 if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
@@ -8465,14 +8491,9 @@ mod tests {
     async fn a_lock_request_waits_out_a_refusal() {
         // The lock client is a TLS client: run alone, no other test installed the provider.
         let _ = vk_tls::install_default();
-        let limits = ConnLimits {
-            handshake: Duration::from_secs(5),
-            headers: Duration::from_secs(5),
-            connections: 4,
-            per_peer: 1,
-            refusals: 1,
-        };
-        let (addr, dir, _) = serve_test_with("lock-refused", limits, auth::Auth::None, None).await;
+        let limits = holding_limits(1, 1);
+        let (addr, dir, _, served) =
+            serve_test_with("lock-refused", limits, auth::Auth::None, None).await;
         let held = tokio::net::TcpStream::connect(addr).await.unwrap();
         let client = LockClient::new(
             format!("http://{addr}"),
@@ -8482,8 +8503,8 @@ mod tests {
         let start = Instant::now();
         let acquire = client.acquire("k", Duration::from_secs(30), Duration::ZERO, "me");
         let free = async {
-            // Well before the `Retry-After` is up, free the address's slot.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Free the slot on refusal so the client can retry after `Retry-After`.
+            refused_reach(&served, 1).await;
             drop(held);
         };
         let (got, ()) = tokio::join!(acquire, free);

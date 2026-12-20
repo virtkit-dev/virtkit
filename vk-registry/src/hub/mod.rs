@@ -1670,14 +1670,15 @@ mod tests {
             let link = link.clone();
             let id = id.to_string();
             async move {
-                for _ in 0..200 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                loop {
                     let outcome = link.persisted().outcome(&id).unwrap().clone();
                     if outcome != Outcome::Accepted {
                         return outcome;
                     }
+                    assert!(std::time::Instant::now() < deadline, "{id} did not end");
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                panic!("{id} did not end");
             }
         };
         let flat = |prefix: &str| Operation::DeleteFlat {

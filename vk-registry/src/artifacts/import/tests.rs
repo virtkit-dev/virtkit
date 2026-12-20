@@ -941,7 +941,7 @@ fn an_import_commit_carries_no_stamp() {
         &after,
         &want,
         vk_peer::now_secs(),
-        &Budget::new(Duration::from_secs(60)),
+        &Budget::unspent(),
         |r| super::super::objects::parse_history(&fx.a.object(r)?),
     )
     .unwrap();

@@ -1335,22 +1335,17 @@ async fn a_stalled_reader_is_dropped() {
     conn.write_all(get("/product/big/f", "localhost").as_bytes())
         .await
         .unwrap();
-    // Read nothing until the server has given up on the connection.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // The answer has begun, so its body holds a slot. Read nothing more until the server
+    // has given up on the connection, which gives the slot back.
+    let head = read_status(&mut conn).await;
+    let all = vk_registry::artifacts::dist::BODY_SLOTS;
+    until("the body slot was kept", || {
+        s.a.hold_body_slots(all, None).is_some()
+    })
+    .await;
     let (read, got) = read_until_closed(&mut conn, 1 << 20, Duration::ZERO).await;
     assert!(read.is_ok(), "the connection was not closed");
-    assert!(got < total, "the whole body arrived: {got}");
-    // its body slot comes back
-    let all = vk_registry::artifacts::dist::BODY_SLOTS;
-    let mut back = false;
-    for _ in 0..50 {
-        if s.a.hold_body_slots(all, None).is_some() {
-            back = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(back, "the body slot was kept");
+    assert!(head + got < total, "the whole body arrived: {}", head + got);
 }
 
 /// A reader that keeps reading, but too little per stall limit, is disconnected too.
@@ -1374,46 +1369,62 @@ async fn a_trickling_reader_is_dropped() {
         .await
         .unwrap();
     // 64 KiB every 100 ms: progress all along, at a sixth of the pace asked.
+    let head = read_status(&mut conn).await;
     let (read, got) = read_until_closed(&mut conn, 64 << 10, Duration::from_millis(100)).await;
     assert!(read.is_ok(), "the connection was not closed");
-    assert!(got < total, "the whole body arrived: {got}");
+    assert!(head + got < total, "the whole body arrived: {}", head + got);
+}
+
+/// Read the start of `conn`'s answer, checked to be a 200: its length.
+async fn read_status(conn: &mut tokio::net::TcpStream) -> usize {
+    let mut start = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(60), conn.read_exact(&mut start))
+        .await
+        .expect("no answer")
+        .unwrap();
+    assert_eq!(
+        &start,
+        b"HTTP/1.1 200",
+        "{}",
+        String::from_utf8_lossy(&start)
+    );
+    start.len()
+}
+
+/// Poll `ready` until it holds, failing with `what` past a minute.
+async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Read `conn` until it closes, `size` bytes at a time with `pause` after each read, for 60
-/// seconds at most: whether it closed, and the bytes read, checked to begin a 200 answer.
+/// seconds at most: whether it closed, and the bytes read.
 async fn read_until_closed(
     conn: &mut tokio::net::TcpStream,
     size: usize,
     pause: Duration,
 ) -> (Result<(), tokio::time::error::Elapsed>, usize) {
     let mut got = 0usize;
-    let mut start = Vec::new();
     let mut buf = vec![0u8; size];
     let read = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match conn.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if start.len() < 12 {
-                        start.extend_from_slice(&buf[..n.min(12)]);
-                    }
-                    got += n;
-                }
+                Ok(n) => got += n,
             }
             tokio::time::sleep(pause).await;
         }
     })
     .await;
-    assert!(
-        start.starts_with(b"HTTP/1.1 200"),
-        "{}",
-        String::from_utf8_lossy(&start)
-    );
     (read, got)
 }
 
 /// Every body slot taken, the next download is turned away at once, while a HEAD and a
-/// revalidation, which send no body, still answer.
+/// revalidation, which send no body, still answer. The 503 body distinguishes an
+/// immediate body-slot refusal from a read-slot timeout after `READ_WAIT`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bodies_take_a_slot_or_are_turned_away() {
     let s = seeded("bodies", |_| {});
@@ -1422,11 +1433,11 @@ async fn bodies_take_a_slot_or_are_turned_away() {
             .unwrap();
     let http = s.client();
     let url = s.https("/product/iso/a.iso");
-    let started = std::time::Instant::now();
     let resp = http.get(&url).send().await.unwrap();
     assert_eq!(resp.status(), 503);
     assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    let said = resp.text().await.unwrap();
+    assert!(said.contains(NO_BODY_SLOT), "{said}");
     assert_eq!(http.head(&url).send().await.unwrap().status(), 200);
     let etag = format!("\"{}\"", sha256(A_BYTES));
     let resp = http
@@ -1438,11 +1449,13 @@ async fn bodies_take_a_slot_or_are_turned_away() {
     assert_eq!(resp.status(), 304);
     // Downloads turned away hold no read slot: with more of them at once than there are
     // read slots, a HEAD and a revalidation sent meanwhile still answer at once.
-    let started = std::time::Instant::now();
     let turned: Vec<_> = (0..vk_registry::artifacts::dist::READ_SLOTS + 8)
         .map(|_| {
             let (http, url) = (http.clone(), url.clone());
-            tokio::spawn(async move { http.get(&url).send().await.unwrap().status() })
+            tokio::spawn(async move {
+                let resp = http.get(&url).send().await.unwrap();
+                (resp.status(), resp.text().await.unwrap())
+            })
         })
         .collect();
     let head = http.head(&url).send();
@@ -1451,12 +1464,16 @@ async fn bodies_take_a_slot_or_are_turned_away() {
     assert_eq!(head.unwrap().status(), 200);
     assert_eq!(revalidated.unwrap().status(), 304);
     for t in turned {
-        assert_eq!(t.await.unwrap(), 503);
+        let (status, said) = t.await.unwrap();
+        assert_eq!(status, 503);
+        assert!(said.contains(NO_BODY_SLOT), "{said}");
     }
-    assert!(started.elapsed() < Duration::from_secs(4));
     drop(held);
     assert_eq!(http.get(&url).send().await.unwrap().status(), 200);
 }
+
+/// What a download turned away for want of a body slot is told.
+const NO_BODY_SLOT: &str = "too many downloads at once";
 
 /// One client address holds at most its share of the body slots: past it, its next download
 /// is turned away while another address's is served.
@@ -2612,27 +2629,17 @@ async fn a_stalled_capability_reader_on_the_registry_is_dropped() {
     conn.write_all(get(&format!("/c/{handle}/f"), "localhost").as_bytes())
         .await
         .unwrap();
-    let started = std::time::Instant::now();
-    while s.a.registry_body_slots_free() == free {
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "no body slot taken"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Only the watch held with the body slots can cut off a stalled reader on this
+    // listener. Stop reading after the status until the slots return. The disconnect
+    // proves the slots were held even if a poll would miss that one-second window.
+    let head = read_status(&mut conn).await;
+    until("the body slots were kept", || {
+        s.a.registry_body_slots_free() == free
+    })
+    .await;
     let (read, got) = read_until_closed(&mut conn, 1 << 20, Duration::ZERO).await;
     assert!(read.is_ok(), "the connection was not closed");
-    assert!(got < total, "the whole body arrived: {got}");
-    let mut back = false;
-    for _ in 0..50 {
-        if s.a.registry_body_slots_free() == free {
-            back = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(back, "the body slots were kept");
+    assert!(head + got < total, "the whole body arrived: {}", head + got);
     // a connection that sent its answer is not held to the pace: idle past the stall
     // limit, it still serves its next request
     let mut conn = tokio::net::TcpStream::connect(registry).await.unwrap();

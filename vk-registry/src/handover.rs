@@ -75,10 +75,7 @@ const MAX_CARRIED: u64 = 256 << 20;
 
 /// How long the artifact writes under way have to end before a hand-over gives up. Each is
 /// at most a chunk or a directory change, or a file's completion, which stops between chunks.
-#[cfg(not(test))]
 const ARTIFACT_WRITES_DRAIN: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const ARTIFACT_WRITES_DRAIN: Duration = Duration::from_secs(2);
 
 /// How long the requests open have to end before the registry executes its release.
 pub const GRACE: Duration = Duration::from_secs(5);
@@ -420,17 +417,22 @@ pub struct Handed {
 /// under way, the accounts db. The hub link is the caller's. On failure everything is taken
 /// back. Blocking: the accounts db's last write is synced.
 pub fn hand_over(state: &ServerState) -> Result<Handed> {
+    hand_over_within(state, ARTIFACT_WRITES_DRAIN)
+}
+
+/// [`hand_over`], giving the artifact writes under way `drain` to end.
+fn hand_over_within(state: &ServerState, drain: Duration) -> Result<Handed> {
     state.handover.gate.close();
     // Drain artifact writes before the release accepts retries. Otherwise both processes
     // could reserve against the same free space.
     if let Some(a) = state.store.artifacts()
-        && !a.stop_writes(ARTIFACT_WRITES_DRAIN)
+        && !a.stop_writes(drain)
     {
         a.resume_writes();
         state.handover.gate.open();
         bail!(
             "artifact writes under way did not end within {}s",
-            ARTIFACT_WRITES_DRAIN.as_secs()
+            drain.as_secs()
         );
     }
     // Timestamp the lock table and logins after the wait so it counts only once
@@ -1025,7 +1027,7 @@ mod tests {
         };
         // One that outlasts the wait: the hand-over fails, and writes go on.
         let txn = artifacts.begin(&space).unwrap();
-        let Err(e) = hand_over(&state) else {
+        let Err(e) = hand_over_within(&state, Duration::from_millis(50)) else {
             panic!("not refused")
         };
         assert!(format!("{e:#}").contains("artifact writes"), "{e:#}");
@@ -1053,7 +1055,8 @@ mod tests {
                 drop(txn);
                 ended
             });
-            let handed = hand_over(&state);
+            // Allow an hour for the write to finish under load.
+            let handed = hand_over_within(&state, Duration::from_secs(3600));
             returned.store(true, std::sync::atomic::Ordering::SeqCst);
             (handed.unwrap(), ending.join().unwrap())
         });

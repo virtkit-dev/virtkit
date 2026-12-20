@@ -135,9 +135,9 @@ fn incompressible(n: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Poll `cond` until it holds, failing after ten seconds.
+/// Poll `cond` until it holds, failing after a minute.
 async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !cond() {
         assert!(std::time::Instant::now() < deadline, "timed out: {what}");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1186,10 +1186,18 @@ async fn a_flat_store_over_its_cap_evicts_the_oldest() {
     let url = spawn(flat_state(&dir, 1 << 20));
     let c = client();
     let keys: Vec<String> = (0..4).map(|i| format!("sccache/k/{i}")).collect();
-    for k in &keys {
+    // Eviction goes by mtime, in whole seconds: give each write its own second, in order,
+    // all in the past. A write's own mtime is already the newest, so restamping it cannot
+    // make it the next to go while a pass runs.
+    let base = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for (i, k) in keys.iter().enumerate() {
         assert_eq!(put(&c, &url, k, None, vec![1u8; 400 << 10]).await, 200);
-        // Space the writes so their mtimes fall in different seconds.
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        std::fs::File::options()
+            .write(true)
+            .open(flat_object(&root, "sccache", k))
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(i as u64))
+            .unwrap();
     }
     wait_until("the store fits its cap", || {
         keys.iter()

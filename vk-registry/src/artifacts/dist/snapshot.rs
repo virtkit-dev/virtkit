@@ -493,7 +493,7 @@ mod tests {
     }
 
     fn ample() -> Budget {
-        Budget::new(Duration::from_secs(60))
+        Budget::unspent()
     }
 
     #[test]
