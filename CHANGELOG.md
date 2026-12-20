@@ -64,6 +64,8 @@ All notable changes to virtkit will be documented in this file.
   permissions allow. A copy error, such as a full disk, aborts boot. If the disk is
   empty or the copy is marked incomplete, the next boot
   retries failed or interrupted copies.
+- **`vk publish ensure --service` names the service if its agent fails to respond.**
+  Previously, the error said no VM answered for the run.
 
 ## [0.140.1] - 2026-12-21
 

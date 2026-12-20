@@ -755,12 +755,18 @@ pub async fn ensure(
     forget_record(state_dir, name);
     let _ = std::fs::remove_file(bytes_path(state_dir, name));
 
-    // Fail in the foreground if there is no VM to receive relayed connections.
+    // Fail in the foreground if the agent's status check fails.
     if let Err(e) = vk_core::status::get_status(agent_addr).await {
-        bail!(
-            "no VM is answering for {} — publish needs a running VM ({e})",
-            state_dir.display()
-        );
+        match service {
+            Some(s) => bail!(
+                "service {s:?} of {} is not answering — publish needs it running ({e})",
+                state_dir.display()
+            ),
+            None => bail!(
+                "no VM is answering for {} — publish needs a running VM ({e})",
+                state_dir.display()
+            ),
+        }
     }
 
     // `raw_listen` unlinks Unix paths before binding, so check records and the live socket
@@ -1965,6 +1971,25 @@ mod tests {
             "{msg}"
         );
         assert!(!path.exists(), "nothing may be bound for a refused path");
+    }
+
+    #[tokio::test]
+    async fn ensure_names_the_service_whose_agent_does_not_answer() {
+        let t = state("dead-agent");
+        let agent = SocketAddr::Unix(t.0.join("no-agent.sock"));
+        let listen = SocketAddr::Unix(t.0.join("pub.sock"));
+        let err = ensure(&t.0, "db", &agent, &listen, "tcp://db:5432", Some("db"))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("service \"db\""), "{msg}");
+        assert!(!msg.contains("no VM"), "{msg}");
+
+        let err = ensure(&t.0, "web", &agent, &listen, "tcp://web:80", None)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("no VM is answering"), "{msg}");
     }
 
     #[tokio::test]
