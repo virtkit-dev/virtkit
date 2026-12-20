@@ -15,6 +15,11 @@ All notable changes to virtkit will be documented in this file.
 - **`vk clean --regenerable [--older-than 7d] [--yes]`** skips the table and removes
   runs at rest that the original command can recreate. It keeps UEFI bundles' machines.
   Use `--yes` to run it unattended from a timer.
+- **`FROM winiso:` adds partial support for `--edition="Windows Server 2003"`.** Use
+  `--product-key` and virtio-win 0.1.141 for `--drivers`. Only text-mode setup is known to
+  complete. Server 2003 lacks the PowerShell required for build steps, `vk exec` and
+  `vk run` with a tap or as a compose service. These VMs cannot take snapshots
+  ([details](docs/windows.md#windows-server-2003-partial)).
 
 ### Changed
 

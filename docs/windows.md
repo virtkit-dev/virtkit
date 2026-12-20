@@ -131,9 +131,10 @@ PowerShell 3 (2012) and 4 (2012 R2).
 
 ### Windows Server 2008 R2
 
-Windows Server 2008 R2 is the only edition `FROM winiso:` installs on an MBR disk.
-vk has no UEFI support for this edition. Its paravirtual BIOS serves the boot code and
-switches off when Windows takes over the disk or CD drive.
+`FROM winiso:` uses MBR disks only for Windows Server 2008 R2 and
+[2003](#windows-server-2003-partial). vk supports neither edition under UEFI. Its
+paravirtual BIOS serves the boot code and switches off when Windows takes over the disk
+or CD drive.
 
 Setup boots from the unmodified ISO on the first IDE CD drive. A Linux helper VM builds
 the second CD with the answer file, WinPE's virtio drivers and the qemu-ga installer for
@@ -156,6 +157,32 @@ support PowerShell 2.0. The settle script uses WMI for CIM queries and `schtasks
 for scheduled tasks. Without the NetConnection cmdlets, it leaves vk's network Public.
 PowerShell 2.0 needs a console and qemu-ga provides none, so vk starts PowerShell in
 its own console on Windows before 8.
+
+### Windows Server 2003 (partial)
+
+For Windows Server 2003 (x86), use virtio-win 0.1.141, the last release with a compatible
+qemu-ga. vk requires `--product-key` because even the evaluation ISO asks for a key.
+
+A Linux helper VM remasters one CD with the `winnt.sif` answer file and virtio-win's
+`xp` viostor for text-mode setup. The `2k3` driver needs a newer storport. The `xp`
+driver uses scsiport, which requires a matching PCI ID, so the helper changes the
+driver's transitional ID from 1AF4:1001 to 1AF4:1042. The CD stays attached across resets.
+After text-mode setup reboots, the CD's boot sector boots the disk and GUI setup copies
+files from the CD.
+
+```dockerfile
+FROM winiso:ws2003.iso@sha256:<digest> --edition="Windows Server 2003" \
+    --drivers=virtio-win-0.1.141.iso@sha256:<digest> --product-key=<key>
+```
+
+The bundle's `vm.json` selects the NT 5 platform with `"nt5": true`. The VM exposes the
+VGA I/O registers that `vga.sys` probes and puts the COM ports under the PCI host bridge
+to avoid an `acpi.sys` bugcheck. These VMs cannot take snapshots.
+
+Support is limited to a bare `FROM winiso:` and its bundle. Server 2003 lacks PowerShell,
+so the settle step uses VBScript. Build steps (`RUN`, `COPY`, `ENV`, `WORKDIR`), `vk exec`
+and `vk run` with a tap or as a compose service require PowerShell and are unsupported.
+Only text-mode setup has completed. GUI setup and the settle step are untested.
 
 ## Languages
 

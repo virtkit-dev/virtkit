@@ -215,6 +215,11 @@ struct Layer {
     /// Derived stages inherit this setting.
     #[serde(default)]
     bios: bool,
+    /// With `bios`, select NT 5's platform (`VmSpec::bios_nt5`) for Windows Server 2003.
+    /// Derived stages inherit this flag. Older vk versions ignore it, so builds on
+    /// these layers bugcheck at boot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    nt5: bool,
     /// Variables set by `ENV` since the last step, still to be made machine-wide.
     #[serde(skip)]
     unsaved_env: Vec<(String, String)>,
@@ -743,6 +748,7 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
             secure_boot: false,
             tpm: false,
             bios: source.bios(),
+            nt5: source.nt5(),
             unsaved_env: Vec::new(),
             unmade_workdir: false,
             generalized: false,
@@ -1735,6 +1741,12 @@ fn make_step(
     network: bool,
     act: impl FnOnce(&mut Client, &Layer, &mut crate::uefi::Guest) -> Result<()>,
 ) -> Result<Option<crate::wineval::Evaluation>> {
+    if layer.nt5 {
+        bail!(
+            "a Windows Server 2003 layer takes no build step (RUN, COPY, ENV, WORKDIR): vk \
+             waits for Windows through PowerShell, which Server 2003 lacks"
+        );
+    }
     // Declared before the guest, so it outlives it.
     let mut switch = SwitchGuard(None);
     let mut nics = Vec::new();
@@ -1783,7 +1795,10 @@ fn make_step(
         steps.cpus,
         steps.mem,
         nics,
-        layer.bios.then(crate::uefi::BiosMedia::default),
+        layer.bios.then(|| crate::uefi::BiosMedia {
+            nt5: layer.nt5,
+            ..Default::default()
+        }),
     )?;
     let mut ga = setup_complete(&mut vm)?;
     if layer.generalized {
@@ -1849,6 +1864,23 @@ fn prepare_script(vars: &[(String, String)], workdir: Option<&str>) -> Option<St
     Some(script)
 }
 
+/// Build `vm.json` for `layer`. Omit `"nt5"` when false so older vk releases that
+/// reject unknown fields can still read other bundles.
+fn bundle_manifest(layer: &Layer, cpus: u32, mem: &str) -> serde_json::Value {
+    let mut manifest = serde_json::json!({
+        "firmware": if layer.bios { "bios" } else { "uefi" },
+        "cpus": cpus,
+        "mem": mem,
+        "disks": ["disk.qcow2"],
+        "secure_boot": layer.secure_boot,
+        "tpm": layer.tpm,
+    });
+    if layer.nt5 {
+        manifest["nt5"] = true.into();
+    }
+    manifest
+}
+
 /// Write the bundle `vk run` boots into `out`: `vm.json` (`cpus` and `mem`), an overlay over
 /// the built layer, the Administrator password and, last, its record ([`LAYER_RECORD`]), with
 /// the layer's `evaluation`.
@@ -1868,14 +1900,7 @@ fn write_bundle(
     crate::qcow2::create_overlay(&disk, &layer.disk)?;
     std::fs::write(
         out.join(crate::uefi::MANIFEST),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "firmware": if layer.bios { "bios" } else { "uefi" },
-            "cpus": cpus,
-            "mem": mem,
-            "disks": ["disk.qcow2"],
-            "secure_boot": layer.secure_boot,
-            "tpm": layer.tpm,
-        }))?,
+        serde_json::to_string_pretty(&bundle_manifest(layer, cpus, mem))?,
     )?;
     let password = out.join("admin-password");
     let _ = std::fs::remove_file(&password);
@@ -1977,6 +2002,7 @@ mod tests {
             secure_boot: false,
             tpm: false,
             bios: false,
+            nt5: false,
             unsaved_env: Vec::new(),
             unmade_workdir: false,
             generalized: false,
@@ -2231,6 +2257,67 @@ mod tests {
         // A record this vk does not read is an error, not an image without provisioning.
         std::fs::write(dir.join(LAYER_RECORD), "{}").unwrap();
         assert!(provisioning(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Server 2003 layer refuses a step before it boots anything.
+    #[test]
+    fn a_server_2003_layer_takes_no_step() {
+        let refs = Refs::default();
+        let steps = Steps {
+            cpus: 2,
+            mem: "4G",
+            cache: Path::new("/nonexistent"),
+            registry: None,
+            pull: true,
+            net: &crate::build::BuildNet::All,
+            refs: &refs,
+            evaluation: true,
+        };
+        let nt5 = Layer {
+            bios: true,
+            nt5: true,
+            ..layer()
+        };
+        let dir = Path::new("/nonexistent");
+        let err = make_step(&nt5, dir, dir, &steps, false, |_, _, _| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("takes no build step"), "{err}");
+    }
+
+    /// Only Server 2003 writes `nt5` to both `vm.json` and the layer record.
+    /// Derived stages inherit it through the record.
+    #[test]
+    fn nt5_rides_in_the_bundle_and_the_layer_record() {
+        let plain = bundle_manifest(&layer(), 2, "4G");
+        assert!(!plain.as_object().unwrap().contains_key("nt5"));
+        let nt5 = Layer {
+            key: "c".repeat(64),
+            bios: true,
+            nt5: true,
+            ..layer()
+        };
+        let manifest = bundle_manifest(&nt5, 2, "4G");
+        assert_eq!(
+            (manifest["firmware"].as_str(), manifest["nt5"].as_bool()),
+            (Some("bios"), Some(true))
+        );
+        let dir = scratch("nt5");
+        for (layer, want) in [
+            (nt5, true),
+            (
+                Layer {
+                    key: "c".repeat(64),
+                    ..layer()
+                },
+                false,
+            ),
+        ] {
+            let mut record = serde_json::to_value(&layer).unwrap();
+            assert_eq!(record.as_object().unwrap().contains_key("nt5"), want);
+            record["version"] = LAYER_RECORD_VERSION.into();
+            std::fs::write(dir.join(LAYER_RECORD), record.to_string()).unwrap();
+            assert_eq!(read_layer(&dir).unwrap().nt5, want);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

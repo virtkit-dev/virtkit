@@ -669,6 +669,15 @@ fn drain(ga: &mut Client, handle: i64, out: &mut impl Write, copied: &mut u64) -
     }
 }
 
+/// Read the guest file at `path` as bytes.
+pub fn get(ga: &mut Client, path: &str) -> Result<Vec<u8>> {
+    let handle = ga.file_open(path, "rb")?;
+    let mut bytes = Vec::new();
+    let read = drain(ga, handle, &mut bytes, &mut 0);
+    ga.file_close(handle)?;
+    read.map(|()| bytes)
+}
+
 /// Copy the host file `local` to the guest file `remote` (a full path: not a directory) in the
 /// guest behind `socket`.
 pub fn copy_in(socket: &Path, local: &Path, remote: &str) -> Result<u64> {

@@ -1,14 +1,17 @@
 //! `FROM winiso:<iso>@sha256:<hex> --drivers=<iso>@sha256:<hex> [--edition=<name>]
 //! [--product-key=<key>] [--serial-rng-drivers=<iso>@sha256:<hex>]`: a
 //! Windows base layer installed from Microsoft's ISO under vk, with no other VMM. Server 2008 R2
-//! boots through vk's paravirtual BIOS and takes its vioserial and viorng from
-//! `--serial-rng-drivers` (virtio-win 0.1.141), the rest from `--drivers` (0.1.208).
+//! and 2003 boot through vk's paravirtual BIOS. Server 2008 R2 takes its vioserial and viorng
+//! from `--serial-rng-drivers` (virtio-win 0.1.141), the rest from `--drivers` (0.1.208).
+//! Server 2003 needs `--product-key`; its support is partial.
 //!
 //! For UEFI, `winiso/media.sh` uses 7z, wimlib and mtools in a Linux helper VM to put the ISO's
 //! files on a GPT disk's FAT32 partition. WinPE loads viostor from `boot.wim`, sees the virtio
 //! disks and runs Setup with `winiso/autounattend.xml`. For BIOS, Setup boots the ISO as an IDE
 //! CD and reads the answer file, drivers and qemu-ga installer from the root of a second CD
-//! (`winiso/answer-cd.sh`). Both CDs disappear on reset.
+//! (`winiso/answer-cd.sh`). Both CDs disappear on reset. Server 2003 boots one CD remastered
+//! with `winiso/winnt.sif` and its drivers (`winiso/nt5-cd.sh`), kept across resets because
+//! GUI setup copies files from it after text-mode setup reboots.
 //! First logon installs virtio-win and qemu-ga, then powers off.
 //! On Windows Server 2008 R2, 2012 and 2012 R2, first logon installs only
 //! qemu-ga because WinPE supplies all five drivers. A settle boot waits out Windows servicing
@@ -74,6 +77,15 @@ done
 "#;
 /// virtio-win's directory for Windows Server 2008 R2 ([`Source::legacy`]).
 const LEGACY_DIR: &str = "2k8R2";
+/// virtio-win's directory for Windows Server 2003 (NT 5.2, x86 only).
+/// Text-mode setup boots from a remastered CD ([`NT5_CD_SH`]).
+const NT5_DIR: &str = "2k3";
+/// Builds Windows Server 2003's install CD.
+const NT5_CD_SH: &str = include_str!("winiso/nt5-cd.sh");
+/// Windows Server 2003's answer file.
+const WINNT_SIF: &str = include_str!("winiso/winnt.sif");
+/// Windows Server 2003 lacks PowerShell, so cscript runs the settle step.
+const SETTLE_NT5_VBS: &str = include_str!("winiso/settle-nt5.vbs");
 const WINPESHL: &str = include_str!("winiso/winpeshl.ini");
 /// [`Source::media_sh`] replaces the `@OLDER_WINDOWS@` line.
 const MEDIA_SH: &str = include_str!("winiso/media.sh");
@@ -370,7 +382,7 @@ pub fn flag<'a>(flags: &'a [(String, String)], name: &str) -> Option<&'a str> {
 
 /// The Windows editions vk knows, as an `--edition` name contains them, and virtio-win's
 /// directory for each. The first match wins: "server 2012 r2" comes before "server 2012".
-const EDITIONS: [(&str, &str); 9] = [
+const EDITIONS: [(&str, &str); 10] = [
     ("server 2025", "2k25"),
     ("server 2022", "2k22"),
     ("server 2019", "2k19"),
@@ -378,13 +390,14 @@ const EDITIONS: [(&str, &str); 9] = [
     ("server 2012 r2", "2k12R2"),
     ("server 2012", "2k12"),
     ("server 2008 r2", "2k8R2"),
+    ("server 2003", NT5_DIR),
     ("windows 11", "w11"),
     ("windows 10", "w10"),
 ];
 
 /// Only these editions, keyed by driver directory, use vk's paravirtual BIOS.
 /// Their UEFI support requires a CSM, which vk lacks.
-const BIOS_ONLY: [&str; 1] = [LEGACY_DIR];
+const BIOS_ONLY: [&str; 2] = [LEGACY_DIR, NT5_DIR];
 
 /// Publish the finished entry `tmp` as `dir`. When a concurrent build published the same key
 /// first, theirs stays and `tmp` goes: the key names the content, so either will do.
@@ -467,8 +480,8 @@ impl Source {
         {
             bail!(
                 "FROM {image}: --edition={edition:?} names no Windows vk knows (expected a \
-                 name such as \"Windows Server 2025 Standard\": Server 2008 R2 to 2025, \
-                 Windows 10 or 11)"
+                 name such as \"Windows Server 2025 Standard\": Server 2003, Server 2008 R2 \
+                 to 2025, Windows 10 or 11)"
             );
         }
         let product_key = flag(flags, "product-key");
@@ -477,7 +490,14 @@ impl Source {
         {
             bail!("FROM {image}: --product-key: expected five groups of five letters and digits");
         }
-        let legacy = edition.and_then(edition_dir) == Some(LEGACY_DIR);
+        let release = edition.and_then(edition_dir);
+        if release == Some(NT5_DIR) && product_key.is_none() {
+            bail!(
+                "FROM {image}: Windows Server 2003 needs --product-key: without one, Setup \
+                 stops on its product key page"
+            );
+        }
+        let legacy = release == Some(LEGACY_DIR);
         let serial_rng_drivers = match (flag(flags, "serial-rng-drivers"), legacy) {
             (Some(pinned), true) => Some(Pinned::parse(pinned, context)?),
             (None, false) => None,
@@ -576,12 +596,22 @@ impl Source {
         self.driver_dir() == LEGACY_DIR
     }
 
+    /// Whether this is Windows Server 2003 (NT 5.2): one remastered CD kept across resets,
+    /// NT 5's platform, a VBScript settle step.
+    pub fn nt5(&self) -> bool {
+        self.driver_dir() == NT5_DIR
+    }
+
     /// For Server 2012 and 2012 R2, the media script adds [`WINPE_EXTRA_DRIVERS`] to WinPE
     /// and runs [`SIGNATURE_CHECK`]. For newer Windows, remove only the placeholder line
     /// to preserve the media keys (`newer_windows_keep_their_install_keys`).
     ///
-    /// BIOS installs reuse the driver section in [`ANSWER_CD_SH`].
+    /// Server 2008 R2 reuses the disk script's driver section in [`ANSWER_CD_SH`].
+    /// Server 2003 uses [`NT5_CD_SH`].
     fn media_sh(&self) -> String {
+        if self.nt5() {
+            return NT5_CD_SH.to_string();
+        }
         let script = self.disk_media_sh();
         if !self.bios() {
             return script;
@@ -673,6 +703,15 @@ done
 
     /// The answer file for this install.
     fn answer_file(&self) -> String {
+        if self.nt5() {
+            let product_key = self
+                .product_key
+                .as_deref()
+                .map_or(String::new(), |key| format!("ProductKey=\"{key}\"\n"));
+            return WINNT_SIF
+                .replace("@INSTALL_PASSWORD@", INSTALL_PASSWORD)
+                .replace("@PRODUCT_KEY@\n", &product_key);
+        }
         let (key, value) = match &self.edition {
             Some(name) => ("/IMAGE/NAME", xml_escape(name)),
             None => ("/IMAGE/INDEX", "1".to_string()),
@@ -1173,7 +1212,7 @@ fn make_base(
     let tmp = scratch_beside(&dir)?;
     let disk = tmp.join("disk.qcow2");
     crate::qcow2::create_overlay(&disk, &installed_disk)?;
-    let password = match settle(&tmp, &disk, cpus, mem, source.bios(), source.legacy()) {
+    let password = match settle(&tmp, &disk, cpus, mem, source) {
         Ok(password) => password,
         Err(e) => {
             // Whatever failed, the next build installs again: a broken install is not reused,
@@ -1219,6 +1258,9 @@ enum Medium {
     Disk(PathBuf),
     /// BIOS boots the open, verified ISO with the answer CD ([`ANSWER_CD_SH`]) in drive two.
     Cds { iso: std::fs::File, answer: PathBuf },
+    /// Windows Server 2003's remastered CD ([`NT5_CD_SH`]), alone and kept across resets, on
+    /// NT 5's platform (`VmSpec::bios_nt5`).
+    Nt5Cd(std::fs::File),
 }
 
 /// The install medium of `source`, cached in `from.dir` or built in a helper VM. Building the
@@ -1246,9 +1288,16 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
             refs.reference(&cache.join("iso").join(&pinned.sha256))?;
         }
     }
-    // Even a cached BIOS answer CD needs the original ISO to boot.
+    // Server 2008 R2 needs the original ISO even with a cached answer CD.
+    // Server 2003 boots from the remastered CD alone.
     let built = |iso: &Pinned| -> Result<Medium> {
-        Ok(if source.bios() {
+        Ok(if source.nt5() {
+            let path = dir.join("install.iso");
+            Medium::Nt5Cd(
+                std::fs::File::open(&path)
+                    .with_context(|| format!("opening {}", path.display()))?,
+            )
+        } else if source.bios() {
             let iso = iso.local_or_fetched(cache, registry, from.approved)?;
             Medium::Cds {
                 iso: iso.open_verified(cache)?,
@@ -1283,11 +1332,13 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
     let media_sh = source.media_sh();
     let winpeshl = source.winpeshl();
     let out = scratch_beside(&dir)?;
-    // The answer file and boot.wim contain any supplied product key: restrict access to the
-    // owner, as for `base.json`.
+    // Restrict access to the owner, as for `base.json`. The answer file can contain
+    // a product key, including in boot.wim or as WINNT.SIF on Server 2003's install.iso.
     std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .with_context(|| format!("restricting {}", out.display()))?;
-    let img = out.join(if source.bios() {
+    let img = out.join(if source.nt5() {
+        "install.iso"
+    } else if source.bios() {
         "answer.iso"
     } else {
         "media.img"
@@ -1297,7 +1348,14 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
     for (name, body) in [
         ("Dockerfile", source.dockerfile().as_str()),
         ("media.sh", media_sh.as_str()),
-        ("autounattend.xml", answer.as_str()),
+        (
+            if source.nt5() {
+                "winnt.sif"
+            } else {
+                "autounattend.xml"
+            },
+            answer.as_str(),
+        ),
         ("setup.cmd", setup_cmd.as_str()),
         ("winpeshl.ini", winpeshl.as_str()),
     ] {
@@ -1368,7 +1426,7 @@ fn install(
     let _ = std::fs::remove_file(disk);
     crate::qcow2::Qcow2Writer::create(disk, disk_size, 0o644)?.finish()?;
     let mut disks = vec![Disk::overlay(disk.to_path_buf())];
-    let bios_cdroms = match media {
+    let bios_media = match media {
         Medium::Disk(media) => {
             // Setup writes to its medium; the cached one stays as built.
             let media_overlay = work.join("media.qcow2");
@@ -1377,12 +1435,22 @@ fn install(
             None
         }
         // The VMM gets the open ISO (`VmSpec::bios_cdroms`), not its path.
-        Medium::Cds { iso, answer } => Some(vec![
-            PathBuf::from(format!("/proc/self/fd/{}", iso.as_raw_fd())),
-            answer.clone(),
-        ]),
+        Medium::Cds { iso, answer } => Some(crate::uefi::BiosMedia {
+            cdroms: vec![
+                PathBuf::from(format!("/proc/self/fd/{}", iso.as_raw_fd())),
+                answer.clone(),
+            ],
+            ..Default::default()
+        }),
+        // Without a bootable disk, the CD restarts text-mode setup on every reset.
+        // The stall check and INSTALL_TIMEOUT bound the loop.
+        Medium::Nt5Cd(cd) => Some(crate::uefi::BiosMedia {
+            cdroms: vec![PathBuf::from(format!("/proc/self/fd/{}", cd.as_raw_fd()))],
+            kept: true,
+            nt5: true,
+        }),
     };
-    let bios = bios_cdroms.is_some();
+    let bios = bios_media.is_some();
     eprintln!(
         "virtkit: winiso: installing Windows (console {})",
         work.join(crate::run::CONSOLE_LOG).display()
@@ -1394,10 +1462,7 @@ fn install(
         cpus,
         mem,
         Vec::new(),
-        bios_cdroms.map(|cdroms| crate::uefi::BiosMedia {
-            cdroms,
-            ..Default::default()
-        }),
+        bios_media,
     )?;
     let started = Instant::now();
     let console_log = work.join(crate::run::CONSOLE_LOG);
@@ -1435,7 +1500,8 @@ fn install(
             humantime(started.elapsed())
         );
     }
-    if says(&console(), SETUP_FAILED) {
+    let nt5 = matches!(media, Medium::Nt5Cd(_));
+    if says(&console(), SETUP_FAILED) && !nt5 {
         bail!(
             "WinPE found no Windows install medium, which it reads through virtio-win's \
              storage driver: check that --edition names the ISO's Windows (without one, vk \
@@ -1447,6 +1513,14 @@ fn install(
     // WinPE can power off before its failure report reaches the console.
     // Checking disk usage also catches Setup exiting early.
     if !setup_started(disk_written(disk)?) {
+        if nt5 {
+            bail!(
+                "Server 2003's Setup powered off with under {} MiB written to the disk: check \
+                 --product-key and that --drivers is virtio-win 0.1.141; see {}",
+                SETUP_STARTED_BYTES >> 20,
+                console_log.display()
+            );
+        }
         let medium = if bios {
             "the CD's Setup could not go on"
         } else {
@@ -1493,21 +1567,17 @@ fn says(console: &[u8], marker: &str) -> bool {
 
 /// Boot the installed `disk` until Windows has done its first-boot servicing, give the
 /// Administrator a random password, turn autologon off and power off. Returns the password.
-fn settle(
-    dir: &Path,
-    disk: &Path,
-    cpus: u32,
-    mem: &str,
-    bios: bool,
-    legacy: bool,
-) -> Result<String> {
+fn settle(dir: &Path, disk: &Path, cpus: u32, mem: &str, source: &Source) -> Result<String> {
+    let bios = source.bios();
     let work = dir.join("settle");
     std::fs::create_dir_all(&work)?;
     let password = random_password()?;
-    // The password is in the script, which only SYSTEM and administrators can read, and on
-    // `net user`'s command line while it runs, which any process in the guest can see: during
-    // the settle boot, only Windows' own and the autologon session's.
-    let script = settle_script(legacy).replace("@PASSWORD@", &password);
+    // Only SYSTEM and administrators can read the password in the PowerShell script.
+    // Server 2003 keeps it out of guest files. Any guest process can see the password
+    // on the command line of `net user` (cscript on Server 2003) while it runs.
+    // During settle, only Windows and the autologon session run processes.
+    let script =
+        (!source.nt5()).then(|| settle_script(source.legacy()).replace("@PASSWORD@", &password));
     let mut guest = crate::uefi::Guest::boot(
         &work,
         "winiso-settle",
@@ -1515,7 +1585,10 @@ fn settle(
         cpus,
         mem,
         Vec::new(),
-        bios.then(crate::uefi::BiosMedia::default),
+        bios.then(|| crate::uefi::BiosMedia {
+            nt5: source.nt5(),
+            ..Default::default()
+        }),
     )?;
     let mut attempts = 0;
     loop {
@@ -1529,7 +1602,10 @@ fn settle(
         let socket = guest.agent_socket();
         let ga = Client::connect_while(&socket, AGENT_TIMEOUT, "winiso", &mut || guest.running());
         let ran = ga.and_then(|mut ga| {
-            let code = crate::winexec::powershell(&mut ga, &script, "winiso: settle")?;
+            let code = match &script {
+                Some(script) => crate::winexec::powershell(&mut ga, script, "winiso: settle")?,
+                None => settle_nt5(&mut ga, &password)?,
+            };
             Ok((ga, code))
         });
         match ran {
@@ -1604,6 +1680,28 @@ $action = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile 
 Register-ScheduledTask -TaskName 'vk private network' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -User SYSTEM -RunLevel Highest -Force | Out-Null
 exit 0
 "#;
+
+/// Server 2003 lacks PowerShell, so qemu-ga runs [`SETTLE_NT5_VBS`] directly with cscript.
+/// Pass `password` as an argument to keep it out of guest files. On a nonzero exit,
+/// print the failure log if available.
+fn settle_nt5(ga: &mut Client, password: &str) -> Result<i32> {
+    const SCRIPT: &str = r"C:\vk\settle.vbs";
+    const LOG: &str = r"C:\vk\settle.log";
+    crate::winexec::put(ga, SCRIPT, SETTLE_NT5_VBS.as_bytes())?;
+    let code = crate::winexec::run_program(ga, "cscript.exe", &["//nologo", SCRIPT, password]);
+    if matches!(code, Ok(c) if c != 0) {
+        match crate::winexec::get(ga, LOG) {
+            Ok(why) => eprintln!(
+                "virtkit: winiso: settle: {}",
+                String::from_utf8_lossy(&why).trim_end()
+            ),
+            Err(e) => eprintln!("virtkit: winiso: settle: reading {LOG}: {e:#}"),
+        }
+    }
+    // Best effort: neither file holds a secret.
+    let _ = crate::winexec::cmd(ga, &["del", "/f", "/q", SCRIPT, LOG]);
+    code
+}
 
 /// On Server 2008 R2, adapt [`SETTLE_PS1`] to PowerShell 2.0 with WMI for CIM queries and
 /// schtasks.exe for scheduled tasks. The qemu-ga watch runs from a file to fit the task's
@@ -2034,7 +2132,7 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.to_string().contains("--edition given twice"), "{err}");
-        let err = of(&[drivers.clone(), edition("Windows Server 2003")]).unwrap_err();
+        let err = of(&[drivers.clone(), edition("Windows Server 2000")]).unwrap_err();
         assert!(
             err.to_string().contains("names no Windows vk knows"),
             "{err}"
@@ -2045,6 +2143,37 @@ mod tests {
         assert_eq!(w11.driver_dir(), "w11");
         let default = of(&[drivers]).unwrap().unwrap();
         assert_eq!(default.driver_dir(), "2k25");
+    }
+
+    #[test]
+    fn server_2003_needs_a_product_key() {
+        let image = format!("winiso:ws.iso@sha256:{DIGEST}");
+        let drivers = ("drivers".to_string(), format!("v.iso@sha256:{DIGEST}"));
+        let w2k3 = ("edition".to_string(), "Windows Server 2003".to_string());
+        let key = (
+            "product-key".to_string(),
+            "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE".to_string(),
+        );
+        let of = |flags: &[(String, String)]| Source::of_stage(&image, flags, Path::new("/"));
+        let err = of(&[drivers.clone(), w2k3.clone()]).unwrap_err();
+        assert!(err.to_string().contains("needs --product-key"), "{err}");
+        let rng = (
+            "serial-rng-drivers".to_string(),
+            format!("r.iso@sha256:{DIGEST}"),
+        );
+        let err = of(&[drivers.clone(), w2k3.clone(), key.clone(), rng]).unwrap_err();
+        assert!(err.to_string().contains("2008 R2 alone"), "{err}");
+        let src = of(&[drivers, w2k3, key]).unwrap().unwrap();
+        assert!(src.nt5() && src.bios() && !src.legacy());
+        assert_eq!(src.media_sh(), NT5_CD_SH);
+        assert!(src.dockerfile().contains("xorriso"));
+        let answer = src.answer_file();
+        assert!(
+            answer.contains("ProductKey=\"AAAAA-BBBBB-CCCCC-DDDDD-EEEEE\"\n"),
+            "{answer}"
+        );
+        assert!(answer.contains(&format!("AdminPassword=\"{INSTALL_PASSWORD}\"")));
+        assert!(!answer.contains('@'), "{answer}");
     }
 
     #[test]
@@ -2348,7 +2477,7 @@ mod tests {
             edition_dir("Windows Server 2008 R2 SERVERENTERPRISE"),
             Some("2k8R2")
         );
-        assert_eq!(edition_dir("Windows Server 2003 Enterprise"), None);
+        assert_eq!(edition_dir("Windows Server 2003 Enterprise"), Some("2k3"));
         let stage = |edition: &str| {
             let mut flags = vec![
                 ("edition".to_string(), edition.to_string()),
@@ -2385,7 +2514,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("unknown flag --firmware"), "{err}");
-        let err = stage("Windows Server 2003 Enterprise").unwrap_err();
+        let err = stage("Windows Server 2000 Advanced Server").unwrap_err();
         assert!(err.to_string().contains("Server 2008 R2 to 2025"), "{err}");
     }
 
