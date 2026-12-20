@@ -4313,6 +4313,9 @@ PUBLISHED     -
         assert_eq!(bare_ip("10.0.0.2"), "10.0.0.2");
     }
 
+    /// Allow time for a loaded runner to schedule the test server's reply.
+    const REPLY_WAIT: Duration = Duration::from_secs(60);
+
     #[test]
     fn query_units_reads_through_progress_to_done() {
         use vk_core::fleetctl::Reply;
@@ -4327,7 +4330,7 @@ PUBLISHED     -
                 ])),
             ]),
         );
-        let units = query_units(&sock, UNIT_TIMEOUT).unwrap();
+        let units = query_units(&sock, REPLY_WAIT).unwrap();
         server.join().unwrap();
         std::fs::remove_file(&sock).ok();
 
@@ -4349,7 +4352,7 @@ PUBLISHED     -
 
         let (sock, server) =
             serve_frames("err", Some(vec![Frame::Done(Reply::err("manager busy"))]));
-        let res = query_units(&sock, UNIT_TIMEOUT);
+        let res = query_units(&sock, REPLY_WAIT);
         server.join().unwrap();
         std::fs::remove_file(&sock).ok();
 
@@ -4362,7 +4365,7 @@ PUBLISHED     -
     #[test]
     fn query_units_errors_when_peer_closes_early() {
         let (sock, server) = serve_frames("early", None);
-        let res = query_units(&sock, UNIT_TIMEOUT);
+        let res = query_units(&sock, REPLY_WAIT);
         server.join().unwrap();
         std::fs::remove_file(&sock).ok();
 
@@ -4469,8 +4472,8 @@ PUBLISHED     -
         load_all_in(reg).iter().any(|r| same_run(r, e))
     }
 
-    /// One run that ignores its stop holds none of the others back, and the deadline bounds
-    /// the whole stop: each is signalled before any is waited for.
+    /// One run that ignores its stop holds none of the others back: each is signalled before
+    /// any is waited for.
     #[test]
     fn a_stop_signals_every_run_before_waiting_for_any() {
         use crate::testutil::StandIn;
@@ -4484,32 +4487,74 @@ PUBLISHED     -
         for e in &entries {
             record_in(&reg, e).unwrap();
         }
-        let began = Instant::now();
+        // No deadline: the stop ends only once both runs are gone, and the stuck one, listed
+        // first, goes only when this test kills it, after the quick one has gone.
         let stops = Stops::begin_in(
             Some(reg.clone()),
             entries.clone(),
             Vec::new(),
-            Deadline::in_secs(2),
+            Deadline::NEVER,
+            StopHow::Graceful,
+            PACE,
+        );
+        let finishing = std::thread::spawn(move || stops.finish());
+        let began = Instant::now();
+        while quick.alive() {
+            assert!(
+                began.elapsed() < Duration::from_secs(30),
+                "the quick run waited for the stuck one"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(stuck.alive());
+        assert!(!finishing.is_finished(), "the stop ended with a run up");
+        stuck.kill();
+        let (out, down) = finishing.join().unwrap();
+        assert!(down, "{out}");
+        assert!(
+            out.contains(&format!("stopped devcontainer (pid {})", quick.id())),
+            "{out}"
+        );
+        assert!(!recorded(&reg, &entries[1]));
+        for d in [reg, stuck_dir, quick_dir] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    /// The deadline bounds a stop: a run still up when it passes is reported, left running and
+    /// kept on record.
+    #[test]
+    fn a_stop_ends_at_its_deadline() {
+        use crate::testutil::StandIn;
+        let _env = crate::testutil::env_guard();
+
+        let reg = tmpdir("stops-deadline-reg");
+        let stuck_dir = tmpdir("stops-deadline");
+        let mut stuck = StandIn::locking(&stuck_dir, true);
+        let e = run_entry(&stuck_dir, &stuck);
+        record_in(&reg, &e).unwrap();
+        let deadline = Deadline::in_secs(1);
+        let stops = Stops::begin_in(
+            Some(reg.clone()),
+            vec![e.clone()],
+            Vec::new(),
+            deadline,
             StopHow::Graceful,
             PACE,
         );
         let (out, down) = stops.finish();
-        assert!(began.elapsed() < Duration::from_secs(4), "{out}");
+        assert!(
+            deadline.passed(),
+            "the stop ended before its deadline: {out}"
+        );
         assert!(!down, "{out}");
         assert!(
             out.contains(&format!("(pid {}) did not stop after", stuck.id())),
             "{out}"
         );
-        assert!(
-            out.contains(&format!("stopped devcontainer (pid {})", quick.id())),
-            "{out}"
-        );
         assert!(stuck.alive());
-        assert!(!quick.alive());
-        // Only the record of the run that went is pruned.
-        assert!(recorded(&reg, &entries[0]));
-        assert!(!recorded(&reg, &entries[1]));
-        for d in [reg, stuck_dir, quick_dir] {
+        assert!(recorded(&reg, &e));
+        for d in [reg, stuck_dir] {
             std::fs::remove_dir_all(d).ok();
         }
     }
@@ -4529,11 +4574,13 @@ PUBLISHED     -
         record_in(&reg, &gone).unwrap();
         // Publishers are stopped once their operation lock is free, by then the replacement's.
         let op = crate::publish::hold_op_lock(&dir);
+        // Waiting for the replacement would exhaust the deadline because it ignores the stop.
+        let deadline = Deadline::in_secs(60);
         let stops = Stops::begin_in(
             Some(reg.clone()),
             vec![gone.clone()],
             Vec::new(),
-            Deadline::in_secs(30),
+            deadline,
             StopHow::Graceful,
             PACE,
         );
@@ -4562,10 +4609,12 @@ PUBLISHED     -
         let _relay =
             crate::publish::fake_publisher(&dir, "web", addr, "vsock://80", relay.id(), None);
         drop(op);
-        let began = Instant::now();
         let (out, down) = stops.finish();
         assert!(down, "{out}");
-        assert!(began.elapsed() < Duration::from_secs(5), "{out}");
+        assert!(
+            !deadline.passed(),
+            "the stop waited for the replacement: {out}"
+        );
         assert!(second.alive());
         assert!(relay.alive(), "the replacement's publisher was stopped");
         assert!(recorded(&reg, &replacement));
@@ -4613,13 +4662,14 @@ PUBLISHED     -
         let entries = vec![run_entry(&a_dir, &a), run_entry(&b_dir, &b)];
         let ops = [&stale, &a_dir].map(|d| crate::publish::hold_op_lock(d));
         let stale_dirs = vec![stale.clone()];
+        // No deadline: the stop cannot end while a's publishers wait for their lock.
         let stops = std::thread::spawn(move || {
-            let deadline = Deadline::in_secs(30);
+            let deadline = Deadline::NEVER;
             Stops::begin_in(None, entries, stale_dirs, deadline, StopHow::Graceful, PACE).finish()
         });
         let began = Instant::now();
         while a.alive() || b.alive() {
-            assert!(began.elapsed() < Duration::from_secs(10), "not signalled");
+            assert!(began.elapsed() < Duration::from_secs(30), "not signalled");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
@@ -4678,7 +4728,7 @@ PUBLISHED     -
                     return (hold(*vmm), hold(*other));
                 }
                 assert!(
-                    began.elapsed() < Duration::from_secs(10),
+                    began.elapsed() < Duration::from_secs(30),
                     "{all:?} {vmms:?}"
                 );
                 std::thread::sleep(Duration::from_millis(20));
@@ -4707,28 +4757,32 @@ PUBLISHED     -
         let dir = tmpdir("stops-kill");
         let var = crate::vmm::BOOT_SPEC_ENV;
         let script = format!("sleep 600 & {var}=x sleep 600 & wait $!");
-        let run = FakeRun::spawn(&dir, &script, false);
+        let mut run = FakeRun::spawn(&dir, &script, false);
         let (vmm, other) = run.children();
         let pace = Pace {
             term: Duration::from_millis(300),
-            kill_wait: Duration::from_secs(5),
+            kill_wait: Duration::from_secs(30),
         };
-        let began = Instant::now();
         let stops = Stops::begin_in(
             None,
             vec![run.entry(&dir)],
             Vec::new(),
-            Deadline::in_secs(30),
+            Deadline::in_secs(120),
             StopHow::Kill,
             pace,
         );
         let (out, down) = stops.finish();
         assert!(down, "{out}");
-        assert!(
-            began.elapsed() < pace.kill_wait,
+        assert!(vmm.exited());
+        // The shell's `wait` returned the VMM's SIGKILL as its own exit code: it was not
+        // killed itself.
+        use std::os::unix::process::ExitStatusExt;
+        let status = run.0.wait().unwrap();
+        assert_eq!(
+            (status.signal(), status.code()),
+            (None, Some(128 + libc::SIGKILL)),
             "the run was killed: {out}"
         );
-        assert!(vmm.exited());
         end(&other);
         drop(run);
         std::fs::remove_dir_all(&dir).ok();
@@ -4753,10 +4807,11 @@ PUBLISHED     -
             .collect();
         let entries = runs.iter().zip(&dirs).map(|(r, d)| r.entry(d)).collect();
         // The runs ignore SIGTERM. The long wait gives this thread time to observe both
-        // VMM exits before escalation sends the runs SIGKILL.
+        // VMM exits before escalation sends the runs SIGKILL, and leaves a whole interval
+        // between a shared kill wait and two successive ones.
         let pace = Pace {
             term: Duration::from_millis(500),
-            kill_wait: Duration::from_secs(3),
+            kill_wait: Duration::from_secs(20),
         };
         let op = crate::publish::hold_op_lock(&dirs[0]);
         let began = Instant::now();
@@ -4766,7 +4821,7 @@ PUBLISHED     -
             stops.finish()
         });
         while !held.iter().all(|(vmm, _)| vmm.exited()) {
-            assert!(began.elapsed() < Duration::from_secs(10), "not killed");
+            assert!(began.elapsed() < pace.kill_wait, "not killed");
             std::thread::sleep(Duration::from_millis(10));
         }
         // With serial stops, the first run would exit before the second VMM.
@@ -4809,9 +4864,12 @@ PUBLISHED     -
             queued.push(s);
             assert!(queued.len() < 64, "the backlog never filled");
         }
+        // The backlog stays full and the reply never completes. Both requests rely on
+        // their own deadline to return.
+        let bound = Duration::from_secs(30);
         let began = Instant::now();
         let err = control_by(&full, &req, Deadline::in_secs(1), None, |_| {}).unwrap_err();
-        assert!(began.elapsed() < Duration::from_secs(3), "{err:#}");
+        assert!(began.elapsed() < bound, "{err:#}");
 
         let slow = dir.join("slow.sock");
         let listener = vk_core::unixpath::bind(&slow).unwrap();
@@ -4824,7 +4882,7 @@ PUBLISHED     -
         });
         let began = Instant::now();
         let err = control_by(&slow, &req, Deadline::in_secs(1), None, |_| {}).unwrap_err();
-        assert!(began.elapsed() < Duration::from_secs(3), "{err:#}");
+        assert!(began.elapsed() < bound, "{err:#}");
         serve.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }

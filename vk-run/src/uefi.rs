@@ -1531,16 +1531,23 @@ mod tests {
     use super::*;
 
     /// Probe a mock agent that drops the first `drops` OS queries to simulate startup,
-    /// then replies with `osinfo` or rejects the command if `osinfo` is `None`.
-    fn agent_says_windows(name: &str, drops: usize, osinfo: Option<serde_json::Value>) -> bool {
+    /// then replies with `osinfo` or rejects the command if `osinfo` is `None`. Return the
+    /// verdict and how many OS queries the agent saw.
+    fn agent_says_windows(
+        name: &str,
+        drops: usize,
+        osinfo: Option<serde_json::Value>,
+    ) -> (bool, usize) {
         use crate::qga::testutil::{HANG_UP, agent_socket, synced};
+        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let work = Scratch::new(name);
         let socket = work.path().join(GUEST_AGENT_SOCKET);
-        let asked = AtomicUsize::new(0);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = asked.clone();
         agent_socket(&socket, move |request| match request["execute"].as_str() {
             Some("guest-sync-delimited") => synced(request),
-            _ if asked.fetch_add(1, Ordering::SeqCst) < drops => HANG_UP.to_vec(),
+            _ if seen.fetch_add(1, Ordering::SeqCst) < drops => HANG_UP.to_vec(),
             _ => match &osinfo {
                 Some(info) => format!("{}\n", serde_json::json!({ "return": info })),
                 None => {
@@ -1549,36 +1556,42 @@ mod tests {
             }
             .into_bytes(),
         });
-        let started = Instant::now();
         let windows = guest_is_windows(&socket, Duration::from_secs(30), &mut || true);
-        assert!(started.elapsed() < Duration::from_secs(5), "{name}");
-        windows
+        (windows, asked.load(Ordering::SeqCst))
     }
 
     #[test]
     fn the_guest_agent_says_whether_it_is_windows() {
         let windows = serde_json::json!({"id": "mswindows"});
-        assert!(agent_says_windows(
-            "osinfo-windows",
-            0,
-            Some(windows.clone())
-        ));
-        // Retry a lost connection.
-        assert!(agent_says_windows("osinfo-retried", 1, Some(windows)));
+        assert_eq!(
+            agent_says_windows("osinfo-windows", 0, Some(windows.clone())),
+            (true, 1)
+        );
+        // Retry a lost connection, once.
+        assert_eq!(
+            agent_says_windows("osinfo-retried", 1, Some(windows)),
+            (true, 2)
+        );
         let linux = serde_json::json!({"id": "haos"});
-        assert!(!agent_says_windows("osinfo-linux", 0, Some(linux)));
-        // Stop immediately if the agent rejects the query.
-        assert!(!agent_says_windows("osinfo-refused", 0, None));
-        // Without an agent, return false as soon as the guest exits.
+        assert_eq!(
+            agent_says_windows("osinfo-linux", 0, Some(linux)),
+            (false, 1)
+        );
+        // Stop at once if the agent rejects the query: it is asked only once.
+        assert_eq!(agent_says_windows("osinfo-refused", 0, None), (false, 1));
+        // Without an agent, return false as soon as the guest exits, without trying it.
         let work = Scratch::new("osinfo-none");
-        let started = Instant::now();
         let socket = work.path().join(GUEST_AGENT_SOCKET);
+        let mut checks = 0;
         assert!(!guest_is_windows(
             &socket,
             Duration::from_secs(30),
-            &mut || false
+            &mut || {
+                checks += 1;
+                false
+            }
         ));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(checks, 1);
     }
 
     /// A fresh scratch directory for one test, removed when dropped.

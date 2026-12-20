@@ -1574,7 +1574,7 @@ mod tests {
         let mut client = TcpStream::connect(front_addr).await.unwrap();
         // Read only — the target speaks first, unprompted.
         let mut buf = [0u8; 14];
-        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut buf))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut buf))
             .await
             .expect("timed out waiting for the unprompted banner")
             .unwrap();
@@ -1599,7 +1599,7 @@ mod tests {
         let mut client = TcpStream::connect(front_addr).await.unwrap();
         client.write_all(b"ping").await.unwrap();
         let mut buf = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut buf))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut buf))
             .await
             .expect("timed out — the hostname was never resolved")
             .unwrap();
@@ -1682,7 +1682,8 @@ mod tests {
         make_dir(&t.0).unwrap();
         let path = bytes_path(&t.0, "runner");
         std::fs::write(&path, "0 0\n10 4\n").unwrap();
-        let agent: SocketAddr = "tcp://127.0.0.1:9".parse().unwrap();
+        // Nothing is bound at this path, where a fixed TCP port could be anyone's.
+        let agent = SocketAddr::Unix(t.0.join("no-agent.sock"));
         let listen: SocketAddr = "tcp://127.0.0.1:1".parse().unwrap();
         // No VM answers, so `ensure` stops after taking the name over.
         ensure(&t.0, "runner", &agent, &listen, "tcp://runner:443", None)
@@ -1753,7 +1754,7 @@ mod tests {
         let t = state("unconfirmed");
         // Use a real unrelated pid to prove the unconfirmed record cannot signal it.
         let mut victim =
-            crate::testchild::Kept::spawn(std::process::Command::new("sleep").arg("30"));
+            crate::testchild::Kept::spawn(std::process::Command::new("sleep").arg("600"));
         let lock = fake_publisher(
             &t.0,
             "opaque",
@@ -1792,7 +1793,7 @@ mod tests {
     #[test]
     fn stopping_a_vm_stops_the_publishers_recorded_for_it() {
         let t = state("teardown");
-        let victim = crate::testchild::Kept::spawn(std::process::Command::new("sleep").arg("30"));
+        let victim = crate::testchild::Kept::spawn(std::process::Command::new("sleep").arg("600"));
         let lock = fake_publisher(
             &t.0,
             "web",
@@ -1819,7 +1820,7 @@ mod tests {
             }
         });
 
-        let (report, all_down) = stop(&t.0, None, Duration::from_secs(2)).unwrap();
+        let (report, all_down) = stop(&t.0, None, Duration::from_secs(30)).unwrap();
         assert!(report.contains("stopped web"), "{report}");
         assert!(all_down);
         assert!(

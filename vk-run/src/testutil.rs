@@ -98,6 +98,11 @@ impl StandIn {
     pub fn alive(&mut self) -> bool {
         self.try_wait().is_none()
     }
+
+    /// SIGKILL it, as a test ends one that ignores its stop.
+    pub fn kill(&mut self) {
+        self.0.kill().unwrap();
+    }
 }
 
 /// Have a child lock the open directory `dir`, wait for it to exit and return its pid.

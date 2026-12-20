@@ -3852,7 +3852,7 @@ mod tests {
         let pushed = digest.clone();
         ex.inflight = Some(PushInflight {
             handle: std::thread::spawn(move || {
-                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                 Ok(((Vec::new(), 0), pushed))
             }),
             snap: dir.join("pending"),

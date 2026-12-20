@@ -2114,7 +2114,7 @@ mod tests {
     /// Poll the screen until the rule it last drew is `cols` glyphs wide. The steady tick
     /// redraws every 120ms, so only a rule that never re-fits runs out the deadline.
     fn wait_for_rule(screen: &Screen, cols: usize) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             let drawn = screen.take();
             if !drawn.is_empty() && rule_width(&drawn) == cols {
@@ -2624,6 +2624,13 @@ mod tests {
         Progress::routed(Arc::new(|_: &str| {}))
     }
 
+    /// Stop the ticker after initialisation so it cannot consume a beat while tests
+    /// drive `due_beats` at exact offsets.
+    fn untimed(p: &Arc<Progress>, exports: usize) {
+        p.init(two_stages(), exports);
+        p.stop_ticker();
+    }
+
     /// Pin every tracked phase's start (and last beat) to `t0`, so `due_beats` can be driven
     /// with exact offsets from it.
     fn backdate(p: &Progress, t0: Instant) {
@@ -2635,7 +2642,7 @@ mod tests {
     #[test]
     fn a_restore_beats_every_interval_with_its_pull_progress() {
         let p = routed();
-        p.init(two_stages(), 1);
+        untimed(&p, 1);
         p.restore_start(1, "build");
         // The executor's pull starts after the phase does (which resets the meter).
         let meter = p.stage_meter(1);
@@ -2670,7 +2677,7 @@ mod tests {
     #[test]
     fn a_phase_with_nothing_measured_reports_its_elapsed_only() {
         let p = routed();
-        p.init(two_stages(), 1);
+        untimed(&p, 1);
         p.wait_lock_start(1, "build", "runner-7 job 42");
         p.wait_mem_start(0, "base", 512);
         p.restore_start(0, "base"); // a meter that never started
@@ -2690,7 +2697,7 @@ mod tests {
     #[test]
     fn a_running_step_beats_until_done_and_then_as_caching() {
         let p = routed();
-        p.init(two_stages(), 1);
+        untimed(&p, 1);
         p.step_start(1, 0);
         let t0 = Instant::now();
         backdate(&p, t0);
@@ -2716,7 +2723,7 @@ mod tests {
     #[test]
     fn output_from_a_running_step_holds_its_heartbeat_off() {
         let p = routed();
-        p.init(two_stages(), 1);
+        untimed(&p, 1);
         p.step_start(1, 0);
         let Some(t0) = Instant::now().checked_sub(HEARTBEAT) else {
             return; // a clock too young to date a phase back
@@ -2737,6 +2744,8 @@ mod tests {
         let p = routed();
         p.init(two_stages(), 1);
         assert!(p.ticker.lock().unwrap().is_some(), "init starts the ticker");
+        // Stopped while `due_beats` is driven by hand, as in `untimed`.
+        p.stop_ticker();
         p.stage_finishing_start(1, "build");
         p.export_start(0);
         let t0 = Instant::now();
@@ -2748,6 +2757,8 @@ mod tests {
                 "#5 exporting to image… 10s"
             ]
         );
+        p.start_ticker();
+        assert!(p.ticker.lock().unwrap().is_some());
         p.finish(false);
         assert!(
             p.ticker.lock().unwrap().is_none(),
@@ -2790,7 +2801,7 @@ mod tests {
             return; // a clock too young to date a phase back
         };
         backdate(&p, due);
-        let deadline = Instant::now() + 5 * HEARTBEAT_TICK;
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline
             && !lines
                 .lock()

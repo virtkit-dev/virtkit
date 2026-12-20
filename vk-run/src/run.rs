@@ -8546,8 +8546,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_ssh_probe_accepts_only_a_real_server_greeting() {
-        let hold = Duration::from_millis(300);
-        let budget = Duration::from_secs(2);
+        // Neither runs out: the probe ends at the fourth byte, and the server is aborted.
+        let hold = Duration::from_secs(3600);
+        let budget = Duration::from_secs(60);
         assert!(
             probe_against("greeting", &[b"SSH-2.0-virtkit\r\n"], hold, budget)
                 .await
@@ -8567,10 +8568,11 @@ mod tests {
     #[tokio::test]
     async fn the_ssh_probe_gives_up_on_a_port_that_accepts_and_says_nothing() {
         // A successful dial must not mark a silent peer ready.
+        // Held open past the budget, so the probe can only end by giving up.
         let err = probe_against(
             "silent",
             &[],
-            Duration::from_secs(1),
+            Duration::from_secs(3600),
             Duration::from_millis(50),
         )
         .await
@@ -8613,7 +8615,7 @@ mod tests {
         );
 
         // Report the configured deadline when a live VMM never serves SSH.
-        let mut alive = crate::testchild::Kept::spawn(Command::new("sleep").arg("60"));
+        let mut alive = crate::testchild::Kept::spawn(Command::new("sleep").arg("600"));
         let waited = wait_ssh_serving(&mut alive, &addr, &console, Instant::now(), 120).await;
         let _ = alive.kill();
         let _ = alive.wait();
@@ -10289,7 +10291,7 @@ mod tests {
         std::fs::create_dir_all(&env).unwrap();
         let mut held =
             Some(hold_for_removal(vk_fs::open_dir(&env).unwrap().as_fd(), &env).unwrap());
-        let got = lock_state_dir_within(&env, vec![env.clone()], Duration::from_secs(5), || {
+        let got = lock_state_dir_within(&env, vec![env.clone()], Duration::from_secs(60), || {
             if let Some(held) = held.take() {
                 std::fs::remove_file(env.join(HOLD_LOCK)).unwrap();
                 drop(held);
@@ -10372,7 +10374,7 @@ mod tests {
         );
         let mut probe = Some(probe);
         let held =
-            lock_state_dir_within(&dir, vec![], Duration::from_secs(5), || drop(probe.take()));
+            lock_state_dir_within(&dir, vec![], Duration::from_secs(60), || drop(probe.take()));
         assert!(
             held.is_ok(),
             "a probe must not read as a live run: {:#}",

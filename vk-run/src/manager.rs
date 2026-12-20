@@ -1143,13 +1143,15 @@ mod tests {
         assert!(mgr.stop("cache").ok);
         mgr.stop_all();
         assert_eq!(stops(&mgr), before + 2);
+        // A pause waited out would take all of its minute.
         let started = std::time::Instant::now();
-        let err = pause(std::time::Duration::from_secs(60), &|| true).unwrap_err();
+        let long = std::time::Duration::from_secs(60);
+        let err = pause(long, &|| true).unwrap_err();
         assert!(
             format!("{err:#}").contains("stopped while waiting"),
             "{err:#}"
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < long, "the pause was waited out");
     }
 
     /// A manager over one `build:` unit and one `image:` unit, provisioned as `plan_services`
@@ -1308,8 +1310,9 @@ mod tests {
     #[test]
     fn a_unit_reports_its_vmm_memory_and_image_for_vk_list() {
         let mgr = manager_over_two_units();
-        let child = std::process::Command::new("sleep")
-            .arg("30")
+        let line = crate::testchild::Lifeline::new();
+        let child = line
+            .join(std::process::Command::new("sleep").arg("600"))
             .spawn()
             .unwrap();
         let pid = child.id();
@@ -1351,14 +1354,14 @@ mod tests {
     async fn a_unit_whose_guest_powered_off_cleanly_is_ready() {
         // A one-shot service (`command: cp …`) powers its guest off as soon as it finishes,
         // possibly before a probe reaches its agent: the start succeeded.
-        let mgr = manager_over_two_units_within(std::time::Duration::from_secs(10));
+        let mgr = manager_over_two_units();
         let dir = exiting_unit(&mgr, 0);
         mgr.wait_ready("cache", &dir).await.unwrap();
     }
 
     #[tokio::test]
     async fn a_unit_whose_vmm_failed_before_its_agent_answered_is_an_error() {
-        let mgr = manager_over_two_units_within(std::time::Duration::from_secs(10));
+        let mgr = manager_over_two_units();
         let dir = exiting_unit(&mgr, 1);
         let err = mgr.wait_ready("cache", &dir).await.unwrap_err().to_string();
         assert!(
@@ -1383,7 +1386,7 @@ mod tests {
         // The manager owns the child handles, so the test guards their group separately.
         let line = crate::testchild::Lifeline::new();
         let sleeper = || {
-            line.join(std::process::Command::new("sleep").arg("30"))
+            line.join(std::process::Command::new("sleep").arg("600"))
                 .spawn()
                 .unwrap()
         };
@@ -1408,7 +1411,7 @@ mod tests {
             let mut u = mgr.units_guard();
             let st = u.get_mut("cache").unwrap();
             st.child = Some(
-                line.join(std::process::Command::new("sleep").arg("30"))
+                line.join(std::process::Command::new("sleep").arg("600"))
                     .spawn()
                     .unwrap(),
             );
@@ -1430,7 +1433,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_unit_whose_agent_answers_is_ready() {
-        let mgr = manager_over_two_units_within(std::time::Duration::from_secs(10));
+        let mgr = manager_over_two_units();
         // A live child stands in for the VMM; an exec server bound late stands in for the
         // agent, at the per-port socket the unit's `vsock-auto` address resolves to first.
         let dir = std::env::temp_dir().join(format!("vk-mgr-ready-{}", std::process::id()));
@@ -1442,7 +1445,7 @@ mod tests {
         let agent = SocketAddr::Unix(vk_core::net::hybrid_socket(&path, port));
         let line = crate::testchild::Lifeline::new();
         mgr.units_guard().get_mut("cache").unwrap().child = Some(
-            line.join(std::process::Command::new("sleep").arg("30"))
+            line.join(std::process::Command::new("sleep").arg("600"))
                 .spawn()
                 .unwrap(),
         );

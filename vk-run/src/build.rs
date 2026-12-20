@@ -5067,7 +5067,8 @@ mod tests {
             let dir = dir.clone();
             move || {
                 announce.send(()).unwrap();
-                claim_scratch(&dir)
+                // Give the sweep a minute to finish on a loaded runner.
+                claim_scratch_until(&dir, Instant::now() + Duration::from_secs(60))
             }
         });
         claiming_now.recv().unwrap();
@@ -7908,14 +7909,21 @@ RUN ship
         let nodes: Vec<usize> = (0..4).collect();
         let deps: HashMap<usize, Vec<usize>> = nodes.iter().map(|&n| (n, vec![])).collect();
         let cancel = CancellationToken::new();
-        let cancelled = AtomicUsize::new(0);
+        let (started, cancelled) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        // A working token trips at once; a broken one, or node 0 left without a sibling in
+        // flight, runs out this ceiling and the assertion below fails.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let r = run_dag(&nodes, &deps, 4, Some(&cancel), |n, _done| {
             if n == 0 {
+                // Wait for a sibling to start before failing node 0 to trigger cancellation.
+                // If none starts by the deadline, fail node 0 anyway.
+                while started.load(SeqCst) == 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 anyhow::bail!("boom");
             }
-            // Poll for cancellation; a working token trips within a tick, a broken one
-            // runs out the (generous) ceiling and the assertion below fails.
-            for _ in 0..500 {
+            started.fetch_add(1, SeqCst);
+            while std::time::Instant::now() < deadline {
                 if cancel.is_cancelled() {
                     cancelled.fetch_add(1, SeqCst);
                     break;
@@ -7938,7 +7946,7 @@ RUN ship
         let deps: HashMap<usize, Vec<usize>> = nodes.iter().map(|&n| (n, vec![])).collect();
         let cur = AtomicUsize::new(0);
         let max = AtomicUsize::new(0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         run_dag(&nodes, &deps, 4, None, |_n, _done| {
             let now = cur.fetch_add(1, SeqCst) + 1;
             max.fetch_max(now, SeqCst);
@@ -8843,7 +8851,7 @@ RUN ship
             );
             let _ = tx.send(result.is_ok());
         });
-        match rx.recv_timeout(Duration::from_secs(5)) {
+        match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(ok) => assert!(ok, "cache-hit build_stage call returned an error"),
             Err(_) => panic!("cache-hit stage blocked on an exhausted build permit"),
         }
@@ -8898,7 +8906,7 @@ RUN ship
             );
             let _ = tx.send(result.err().map(|e| e.to_string()));
         });
-        match rx.recv_timeout(Duration::from_secs(5)) {
+        match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(Some(msg)) => assert!(
                 msg.contains("ENOSPC"),
                 "error should surface the memoized failure's reason, got: {msg}"

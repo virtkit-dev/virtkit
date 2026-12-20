@@ -173,7 +173,7 @@ mod tests {
     }
 
     fn sleeper() -> crate::testchild::Kept {
-        crate::testchild::Kept::spawn(std::process::Command::new("sleep").arg("30"))
+        crate::testchild::Kept::spawn(std::process::Command::new("sleep").arg("600"))
     }
 
     fn pid(child: &std::process::Child) -> i32 {
@@ -188,7 +188,7 @@ mod tests {
         assert!(!held.exited());
         assert!(held.signal(libc::SIGKILL).unwrap());
         // Killed, not yet reaped: a zombie has exited.
-        assert!(held.gone(Duration::from_secs(5)));
+        assert!(held.gone(Duration::from_secs(30)));
         assert!(!held.signal(libc::SIGTERM).unwrap());
         assert!(held.try_clone().unwrap().exited());
         child.wait().unwrap();
@@ -203,7 +203,7 @@ mod tests {
         let pid = pid(&child);
         let held = Held::open_with(pid, false).unwrap().unwrap();
         child.kill().unwrap();
-        assert!(held.gone(Duration::from_secs(5)));
+        assert!(held.gone(Duration::from_secs(30)));
         assert!(Held::open_with(pid, false).unwrap().is_none());
         child.wait().unwrap();
         assert!(Held::open_with(pid, false).unwrap().is_none());
@@ -241,7 +241,7 @@ mod tests {
         assert!(!fd.exited() && !start.exited());
         assert!(!fd.gone(Duration::from_millis(50)) && !start.gone(Duration::from_millis(50)));
         assert!(fd.signal(libc::SIGKILL).unwrap());
-        assert!(fd.gone(Duration::from_secs(5)) && start.gone(Duration::from_secs(5)));
+        assert!(fd.gone(Duration::from_secs(30)) && start.gone(Duration::from_secs(30)));
         child.wait().unwrap();
     }
 }

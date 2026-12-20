@@ -457,6 +457,15 @@ mod tests {
         assert_eq!(peek(dir), None);
     }
 
+    /// Run `f` on a separate thread while the test holds the record lock. If `f`
+    /// waits for the lock, the receive timeout fails the test.
+    fn without_waiting<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("waited on the held record")
+    }
+
     /// A stop does not wait on a record another writer holds, neither to record itself nor
     /// to clear its record once its run is down: it has a deadline to keep.
     #[test]
@@ -466,9 +475,10 @@ mod tests {
         let held = vk_fs::LockFile::new(std::fs::File::create(dir.join(LOCK)).unwrap());
         // SAFETY: a lock on a file this test opened, released when `held` drops.
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
-        let began = std::time::Instant::now();
-        stopping(dir, std::process::id(), crate::vms::own_start_ticks(), None);
-        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        let d = dir.clone();
+        without_waiting(move || {
+            stopping(&d, std::process::id(), crate::vms::own_start_ticks(), None)
+        });
         assert_eq!(peek(dir), None);
         drop(held);
         let (me, ticks) = (std::process::id(), crate::vms::own_start_ticks());
@@ -477,9 +487,8 @@ mod tests {
         let held = vk_fs::LockFile::new(std::fs::File::create(dir.join(LOCK)).unwrap());
         // SAFETY: as above.
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
-        let began = std::time::Instant::now();
-        clear_of(dir, me, ticks);
-        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        let d = dir.clone();
+        without_waiting(move || clear_of(&d, me, ticks));
         assert!(read(dir).is_some());
         drop(held);
         clear_of(dir, me, ticks);
@@ -495,9 +504,8 @@ mod tests {
         let held = vk_fs::LockFile::new(std::fs::File::create(dir.join(LOCK)).unwrap());
         // SAFETY: as above.
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
-        let began = std::time::Instant::now();
-        assert!(clear_if_stale(dir).is_err());
-        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        let d = dir.clone();
+        assert!(without_waiting(move || clear_if_stale(&d).is_err()));
         assert_eq!(peek(dir).map(|(r, _)| r), Some(stale));
         drop(held);
         assert!(clear_if_stale(dir).unwrap());
