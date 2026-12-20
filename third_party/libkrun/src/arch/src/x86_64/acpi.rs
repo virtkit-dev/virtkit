@@ -124,6 +124,84 @@ struct DsdtOptions {
     tpm: bool,
 }
 
+/// The PCI root bridge, `PCI0`, appended to `aml_body`.
+fn pci_root_bridge(pci_host: &PciHostInfo, aml_body: &mut Vec<u8>) {
+    let hid = Name::new(Path::new("_HID"), &EISAName::new("PNP0A08"));
+    let cid = Name::new(Path::new("_CID"), &EISAName::new("PNP0A03"));
+    let seg = Name::new(Path::new("_SEG"), &0u32);
+    let bbn = Name::new(Path::new("_BBN"), &0u32);
+    let uid = Name::new(Path::new("_UID"), &0u32);
+    let buses = AddressSpace::new_bus_number(0u16, 0u16);
+    let memory = AddressSpace::new_memory(
+        AddressSpaceCacheable::NotCacheable,
+        true,
+        pci_host.bar_start,
+        pci_host.bar_start + pci_host.bar_size - 1,
+        None,
+    );
+    // The shared-memory span, where virtio-fs DAX windows live as 64-bit prefetchable BARs
+    // (RAM-backed, so cacheable): Linux keeps a BAR only where a bridge window covers it.
+    // Local patch, see VENDOR.md.
+    let shm = AddressSpace::new_memory(
+        AddressSpaceCacheable::Cacheable,
+        true,
+        SHM_MEM_START,
+        SHM_MEM_START + SHM_MEM_SIZE - 1,
+        None,
+    );
+    // The low part of the 32-bit hole, where UEFI firmware reassigns BARs (local patch).
+    let low = AddressSpace::new_memory(
+        AddressSpaceCacheable::NotCacheable,
+        true,
+        PCI_MMIO32_LOW_START as u32,
+        (PCI_MMIO32_LOW_END - 1) as u32,
+        None,
+    );
+    let ide = [
+        AddressSpace::new_io(0x1f0u16, 0x1f7u16, None),
+        // Two ports where the control block has one: Linux's
+        // acpi_pci_root_validate_resources() drops a window whose end equals its start
+        // ("not CPU addressable"), the control block BAR goes unclaimed, and ata_piix
+        // fails to bind (local patch).
+        AddressSpace::new_io(0x3f6u16, 0x3f7u16, None),
+        AddressSpace::new_io(0x170u16, 0x177u16, None),
+        AddressSpace::new_io(0x376u16, 0x377u16, None),
+        // The bus master's registers (devices::ide::IDE_BUS_MASTER).
+        AddressSpace::new_io(0xc000u16, 0xc00fu16, None),
+    ];
+    let mut resources: Vec<&dyn Aml> = vec![&buses, &low, &memory];
+    if pci_host.shm_window {
+        resources.push(&shm);
+    }
+    if pci_host.legacy_ide {
+        resources.extend(ide.iter().map(|space| space as &dyn Aml));
+    }
+    let crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(resources));
+
+    let mut prt = PackageBuilder::new();
+    for function in &pci_host.functions {
+        let mut route = PackageBuilder::new();
+        // ACPI 6.5 § 6.2.13: the address's low word is 0xFFFF (any function of the slot);
+        // each function is alone in its slot and raises INTA. Windows 7 matches no other
+        // address, and its storage on INTx (before MSI-X is set up) finds no interrupt
+        // (local patch).
+        let address = (u32::from(function.device) << 16) | 0xffff;
+        let pin = 0u32;
+        let gsi = function.gsi;
+        route.add_element(&address);
+        route.add_element(&pin);
+        route.add_element(&ZERO);
+        route.add_element(&gsi);
+        prt.add_element(&route);
+    }
+    let prt_name = Name::new(Path::new("_PRT"), &prt);
+    Device::new(
+        Path::new("PCI0"),
+        vec![&hid, &cid, &seg, &bbn, &uid, &crs, &prt_name],
+    )
+    .to_aml_bytes(aml_body);
+}
+
 fn build_dsdt(
     virtio_mmio_devices: &[(u64, u32)],
     pci_host: Option<&PciHostInfo>,
@@ -223,80 +301,7 @@ fn build_dsdt(
     }
 
     if let Some(pci_host) = pci_host {
-        let hid = Name::new(Path::new("_HID"), &EISAName::new("PNP0A08"));
-        let cid = Name::new(Path::new("_CID"), &EISAName::new("PNP0A03"));
-        let seg = Name::new(Path::new("_SEG"), &0u32);
-        let bbn = Name::new(Path::new("_BBN"), &0u32);
-        let uid = Name::new(Path::new("_UID"), &0u32);
-        let buses = AddressSpace::new_bus_number(0u16, 0u16);
-        let memory = AddressSpace::new_memory(
-            AddressSpaceCacheable::NotCacheable,
-            true,
-            pci_host.bar_start,
-            pci_host.bar_start + pci_host.bar_size - 1,
-            None,
-        );
-        // The shared-memory span, where virtio-fs DAX windows live as 64-bit prefetchable BARs
-        // (RAM-backed, so cacheable): Linux keeps a BAR only where a bridge window covers it.
-        // Local patch, see VENDOR.md.
-        let shm = AddressSpace::new_memory(
-            AddressSpaceCacheable::Cacheable,
-            true,
-            SHM_MEM_START,
-            SHM_MEM_START + SHM_MEM_SIZE - 1,
-            None,
-        );
-        // The low part of the 32-bit hole, where UEFI firmware reassigns BARs (local patch).
-        let low = AddressSpace::new_memory(
-            AddressSpaceCacheable::NotCacheable,
-            true,
-            PCI_MMIO32_LOW_START as u32,
-            (PCI_MMIO32_LOW_END - 1) as u32,
-            None,
-        );
-        let ide = [
-            AddressSpace::new_io(0x1f0u16, 0x1f7u16, None),
-            // Two ports where the control block has one: Linux's
-            // acpi_pci_root_validate_resources() drops a window whose end equals its start
-            // ("not CPU addressable"), the control block BAR goes unclaimed, and ata_piix
-            // fails to bind (local patch).
-            AddressSpace::new_io(0x3f6u16, 0x3f7u16, None),
-            AddressSpace::new_io(0x170u16, 0x177u16, None),
-            AddressSpace::new_io(0x376u16, 0x377u16, None),
-            // The bus master's registers (devices::ide::IDE_BUS_MASTER).
-            AddressSpace::new_io(0xc000u16, 0xc00fu16, None),
-        ];
-        let mut resources: Vec<&dyn Aml> = vec![&buses, &low, &memory];
-        if pci_host.shm_window {
-            resources.push(&shm);
-        }
-        if pci_host.legacy_ide {
-            resources.extend(ide.iter().map(|space| space as &dyn Aml));
-        }
-        let crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(resources));
-
-        let mut prt = PackageBuilder::new();
-        for function in &pci_host.functions {
-            let mut route = PackageBuilder::new();
-            // ACPI 6.5 § 6.2.13: the address's low word is 0xFFFF (any function of the slot);
-            // each function is alone in its slot and raises INTA. Windows 7 matches no other
-            // address, and its storage on INTx (before MSI-X is set up) finds no interrupt
-            // (local patch).
-            let address = (u32::from(function.device) << 16) | 0xffff;
-            let pin = 0u32;
-            let gsi = function.gsi;
-            route.add_element(&address);
-            route.add_element(&pin);
-            route.add_element(&ZERO);
-            route.add_element(&gsi);
-            prt.add_element(&route);
-        }
-        let prt_name = Name::new(Path::new("_PRT"), &prt);
-        Device::new(
-            Path::new("PCI0"),
-            vec![&hid, &cid, &seg, &bbn, &uid, &crs, &prt_name],
-        )
-        .to_aml_bytes(&mut aml_body);
+        pci_root_bridge(pci_host, &mut aml_body);
     }
 
     let scope_bytes = Scope::raw(Path::new("\\_SB_"), aml_body);
