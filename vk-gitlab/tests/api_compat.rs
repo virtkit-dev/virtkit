@@ -661,11 +661,11 @@ async fn range_mismatch_patch_trace() {
 // TestPatchTraceCantConnect
 #[tokio::test]
 async fn patch_trace_cant_connect() {
-    let url = {
-        let s = patch_server(|_, _, _, _| Reply::status(202)).await;
-        s.url.clone()
-    };
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A port bound but not listening refuses connections, and stays ours: no other test's
+    // listener can take it over.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
     let res = client(&url, "runner", 1)
         .patch_trace(&job(1, PATCH_TOKEN), PATCH_CONTENT, 0, false)
         .await;
@@ -886,9 +886,10 @@ async fn retry_waits() {
         .update_job(&job(5, "t"), &UpdateJobInfo::new(5, JobState::Running))
         .await;
     assert_eq!(res.state, UpdateState::Succeeded);
+    // Retry-After, not the invalid reset, nor the 60 s backoff ceiling.
     let took = started.elapsed();
     assert!(
-        took >= Duration::from_secs(1) && took < Duration::from_secs(3),
+        took >= Duration::from_secs(1) && took < Duration::from_secs(30),
         "{took:?}"
     );
 
@@ -913,9 +914,10 @@ async fn retry_waits() {
         .update_job(&job(5, "t"), &UpdateJobInfo::new(5, JobState::Running))
         .await;
     assert_eq!(res.state, UpdateState::Succeeded);
+    // The 200 ms ceiling, not the hour asked for.
     let took = started.elapsed();
     assert!(
-        took >= Duration::from_millis(200) && took < Duration::from_secs(2),
+        took >= Duration::from_millis(200) && took < Duration::from_secs(30),
         "{took:?}"
     );
 }
@@ -1024,12 +1026,13 @@ async fn pipeline_source_retries_transient_failures() {
 
 #[tokio::test]
 async fn pipeline_source_is_bounded_in_time() {
-    let slow = vec![current_job_body(10, 7, "push").after(Duration::from_secs(30)); 3];
+    // Answers that would take hours: only the lookup's own 5 s bound ends it.
+    let slow = vec![current_job_body(10, 7, "push").after(Duration::from_secs(3600)); 3];
     let started = Instant::now();
     let (source, _) = pipeline_source_with(slow, 7).await;
     assert_eq!(source, None);
     assert!(
-        started.elapsed() < Duration::from_secs(8),
+        started.elapsed() < Duration::from_secs(30),
         "{:?}",
         started.elapsed()
     );

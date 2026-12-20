@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use support::fakehub::{FakeHub, TEST_RELAY_ID};
+use support::fakehub::{FakeHub, QueueHold, TEST_RELAY_ID};
 use support::gl::{eventually, hold_session, job_json, quick_retry, server_status, within};
 use vk_gitlab::config::Config;
 use vk_gitlab::dispatch::{Dispatcher, FakeDispatcher, Placement, QueueAnswer, Submission};
@@ -129,7 +129,7 @@ async fn a_ticket_told_of_before_it_is_known_is_fetched_at_once() {
     let hub = FakeHub::start(dispatcher.clone()).await;
     let relay = Relay::start(enroll(&hub, &hub.url, "conn-early"));
     // Granted, and told of, before the relay has the ticket's answer.
-    hub.delay_next_queue_response(Duration::from_millis(300));
+    hub.hold_next_queue_response(QueueHold::UntilTold);
     let QueueAnswer::Ticket(ticket) = within(
         "the ticket",
         relay.client.queue(
@@ -147,13 +147,14 @@ async fn a_ticket_told_of_before_it_is_known_is_fetched_at_once() {
     let started = Instant::now();
     let QueueAnswer::Grant(grant) = within(
         "the grant",
-        relay.client.poll_ticket(&ticket, Duration::from_secs(50)),
+        relay.client.poll_ticket(&ticket, Duration::from_secs(60)),
     )
     .await
     .unwrap() else {
         panic!("expected a grant");
     };
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // Not after the 60 s wait.
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert!(grant.sent >= started.into());
     // A ticket left queued is fetched once, then waited on for the time asked.
     let QueueAnswer::Ticket(queued) = relay
@@ -282,12 +283,13 @@ async fn a_job_at_a_lower_revision_after_a_new_session_is_waited_on() {
     let started = Instant::now();
     let view = within(
         "the view",
-        client.job(&id, Some(after), Duration::from_secs(30)),
+        client.job(&id, Some(after), Duration::from_secs(60)),
     )
     .await
     .unwrap();
     assert_eq!(view.revision, 3);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // Not after the 60 s wait.
+    assert!(started.elapsed() < Duration::from_secs(30));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

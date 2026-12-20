@@ -18,7 +18,7 @@ use vk_gitlab::update::Updater;
 use vk_hub_proto::gitlab::{ServerState, ServerStatus};
 
 use super::fakehub::{FakeHub, TEST_RELAY_ID};
-use super::{FakeGitLab, Recorded, Reply, TEST_SYSTEM_ID};
+use super::{FakeGitLab, Recorded, Reply, TEST_SYSTEM_ID, Until};
 
 /// The runner ID the fake GitLab's `/runners/verify` answers.
 pub const RUNNER_ID: i64 = 77;
@@ -26,6 +26,9 @@ pub const RUNNER_ID: i64 = 77;
 pub const TEST_HUB: &str = "https://hub.example.com";
 /// The token of the default runner, `r1`.
 pub const TOKEN: &str = "glrt-test-token";
+
+/// What a job request waits for, given its number.
+pub type RequestHold = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 /// GitLab: jobs to hand out per runner token, the `Job-Status` of each job, and each job's
 /// log as the patches assembled it — a patch must start where the log ends (or at 0, a
@@ -41,7 +44,12 @@ pub struct Gl {
     pub verify_refused: Mutex<bool>,
     pub status: Mutex<HashMap<i64, String>>,
     pub logs: Mutex<HashMap<i64, Vec<u8>>>,
+    /// How long each job request waits before it is answered.
     pub request_delay: Mutex<Option<Duration>>,
+    /// What the `n`th job request (from 1) waits for before it is answered, past any delay.
+    pub request_hold: Mutex<Option<RequestHold>>,
+    /// Job requests received.
+    pub job_requests: std::sync::atomic::AtomicUsize,
     /// Response bodies for `GET /api/v4/job`, keyed by job token. Unknown tokens get 401.
     pub current_jobs: Mutex<HashMap<String, String>>,
 }
@@ -62,6 +70,9 @@ impl Gl {
                 return Reply::status(200).json(&format!(r#"{{"id": {RUNNER_ID}}}"#));
             }
             if r.path == "/api/v4/jobs/request" {
+                let n = 1 + gl
+                    .job_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let token = r.json()["token"].as_str().unwrap_or_default().to_owned();
                 if gl.forbidden.lock().unwrap().contains(&token) {
                     return Reply::status(403);
@@ -76,8 +87,12 @@ impl Gl {
                     Some(job) => Reply::status(201).json(&job),
                     None => Reply::status(204),
                 };
-                return match *gl.request_delay.lock().unwrap() {
+                let reply = match *gl.request_delay.lock().unwrap() {
                     Some(d) => reply.after(d),
+                    None => reply,
+                };
+                return match gl.request_hold.lock().unwrap().clone() {
+                    Some(hold) => reply.until(Until(Arc::new(move || hold(n)))),
                     None => reply,
                 };
             }

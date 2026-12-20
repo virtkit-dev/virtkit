@@ -61,13 +61,22 @@ pub struct HubRequest {
     pub body: Bytes,
 }
 
+/// How the answer to the next queue request is held back.
+#[derive(Clone, Copy, Debug)]
+pub enum QueueHold {
+    /// Never sent, as an answer lost on the way.
+    Forever,
+    /// Until the session has told the relay of the queued ticket.
+    UntilTold,
+}
+
 pub struct FakeHub {
     pub url: String,
     pub requests: Arc<Mutex<Vec<HubRequest>>>,
     /// The enrolled relay's public key.
     relay_key: Arc<Mutex<Option<Vec<u8>>>>,
     faults: Arc<Mutex<VecDeque<Fault>>>,
-    queue_response_delay: Arc<Mutex<Option<Duration>>>,
+    queue_response_hold: Arc<Mutex<Option<QueueHold>>>,
     tickets: Arc<Mutex<Tickets>>,
     /// Connections accepted, and those closed since.
     connections: Arc<AtomicUsize>,
@@ -116,6 +125,8 @@ struct Tickets {
     claimed: HashSet<String>,
     /// The outcome reported of each admission.
     outcomes: HashMap<String, AdmissionOutcome>,
+    /// The tickets a session has told the relay of.
+    told: HashSet<String>,
 }
 
 impl Tickets {
@@ -219,7 +230,7 @@ async fn request(
     recs: Arc<Mutex<Vec<HubRequest>>>,
     flts: Arc<Mutex<VecDeque<Fault>>>,
     tickets: Arc<Mutex<Tickets>>,
-    delay: Arc<Mutex<Option<Duration>>>,
+    hold: Arc<Mutex<Option<QueueHold>>>,
 ) -> Result<Resp, std::io::Error> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
@@ -275,14 +286,28 @@ async fn request(
         }
         return Ok(r);
     }
-    let delay = if parts.method == "POST" && path == "/v1/reservations" {
-        delay.lock().unwrap().take()
+    let hold = if parts.method == "POST" && path == "/v1/reservations" {
+        hold.lock().unwrap().take()
     } else {
         None
     };
-    let response = serve(hub, parts.method, path, q, body, tickets).await;
-    if let Some(delay) = delay {
-        tokio::time::sleep(delay).await;
+    let request_id = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["request_id"].as_str().map(str::to_owned));
+    let response = serve(hub, parts.method, path, q, body, Arc::clone(&tickets)).await;
+    match hold {
+        None => {}
+        Some(QueueHold::Forever) => std::future::pending::<()>().await,
+        Some(QueueHold::UntilTold) => loop {
+            {
+                let t = tickets.lock().unwrap();
+                let ticket = request_id.as_ref().and_then(|r| t.by_request.get(r));
+                if ticket.is_some_and(|id| t.told.contains(id)) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        },
     }
     Ok(response)
 }
@@ -475,6 +500,9 @@ async fn session(
                 for notice in notices {
                     if !send(&mut ws, &notice).await {
                         return;
+                    }
+                    if let HubRelayMsg::Ticket { ticket } = notice {
+                        tickets.lock().unwrap().told.insert(ticket);
                     }
                 }
             }
@@ -777,13 +805,13 @@ impl FakeHub {
         let relay_key = Arc::new(Mutex::new(None));
         let faults: Arc<Mutex<VecDeque<Fault>>> = Arc::new(Mutex::new(VecDeque::new()));
         let tickets = Arc::new(Mutex::new(Tickets::default()));
-        let queue_response_delay = Arc::new(Mutex::new(None));
+        let queue_response_hold = Arc::new(Mutex::new(None));
         let state = (
             Arc::clone(&requests),
             Arc::clone(&relay_key),
             Arc::clone(&faults),
             Arc::clone(&tickets),
-            Arc::clone(&queue_response_delay),
+            Arc::clone(&queue_response_hold),
         );
         let accepted = Arc::clone(&connections);
         let closing = Arc::clone(&closed);
@@ -883,9 +911,9 @@ impl FakeHub {
                     let key = state.1.clone();
                     let (session_hub, tickets) = (hub.clone(), Arc::clone(&state.3));
                     let other = move |req: Request<Incoming>| {
-                        let (hub, (recs, _, flts, tickets, delay)) = (hub.clone(), state.clone());
+                        let (hub, (recs, _, flts, tickets, hold)) = (hub.clone(), state.clone());
                         let up = Arc::clone(&serving);
-                        async move { request(req, up, hub, recs, flts, tickets, delay).await }
+                        async move { request(req, up, hub, recs, flts, tickets, hold).await }
                     };
                     let closed = Arc::clone(&ended);
                     let (conn, ws) =
@@ -916,7 +944,7 @@ impl FakeHub {
             requests,
             relay_key,
             faults,
-            queue_response_delay,
+            queue_response_hold,
             tickets,
             task,
         }
@@ -998,8 +1026,9 @@ impl FakeHub {
         self.tickets.lock().unwrap().claimed.insert(id.to_owned());
     }
 
-    pub fn delay_next_queue_response(&self, delay: Duration) {
-        *self.queue_response_delay.lock().unwrap() = Some(delay);
+    /// Holds back the answer to the next queue request as `hold` says.
+    pub fn hold_next_queue_response(&self, hold: QueueHold) {
+        *self.queue_response_hold.lock().unwrap() = Some(hold);
     }
 
     /// Answers the next `n` requests under `path_prefix` with `status` and `code`; status 0

@@ -138,6 +138,8 @@ pub struct Status {
     told_verified: watch::Sender<Vec<String>>,
     /// The state directory selects the disk reported in host usage.
     state_dir: Option<PathBuf>,
+    /// How long a change waits for more: [`COALESCE`], unless a test set it.
+    coalesce: Mutex<Duration>,
 }
 
 impl std::fmt::Debug for Status {
@@ -177,7 +179,19 @@ impl Status {
             changed: Notify::new(),
             told_verified: watch::channel(Vec::new()).0,
             state_dir: cfg.state_dir.clone(),
+            coalesce: Mutex::new(COALESCE),
         })
+    }
+
+    /// Tests extend the coalescing window to distinguish immediate sends from batched ones
+    /// without timing either.
+    #[doc(hidden)]
+    pub fn set_coalesce(&self, window: Duration) {
+        *self.coalesce.lock().unwrap_or_else(|p| p.into_inner()) = window;
+    }
+
+    fn coalesce(&self) -> Duration {
+        *self.coalesce.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Have the session send what changed: the report, an update's progress, acks.
@@ -545,7 +559,7 @@ async fn run(
                 let at = if verified.iter().any(|n| !status.told_verified(n)) {
                     now
                 } else {
-                    now + COALESCE
+                    now + status.coalesce()
                 };
                 flush = Some(flush.map_or(at, |f| f.min(at)));
             }

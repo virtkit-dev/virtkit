@@ -11,7 +11,7 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use vk_hub_proto::gitlab::{Command, HubRelayMsg, LANES, Operation, PROTOCOL, RelayMsg};
 use vk_hub_proto::{CommandAck, HubMsg, NodeMsg, Outcome, UpdatePhase};
@@ -31,24 +31,29 @@ enum Seen {
 }
 
 /// The hub's side: a session per connection, which sends the update once, after the first
-/// report of any session; and the release, to whoever asks.
+/// report of any session; and the release, to whoever asks once `open` is set.
 async fn hub(
     listener: TcpListener,
     release: Arc<Vec<u8>>,
     command: Command,
     seen: mpsc::UnboundedSender<Seen>,
+    open: watch::Receiver<bool>,
 ) {
     let sent = Arc::new(Mutex::new(false));
     loop {
         let (stream, _) = listener.accept().await.unwrap();
-        let (release, command, seen, sent) = (
+        let (release, command, seen, sent, mut open) = (
             Arc::clone(&release),
             command.clone(),
             seen.clone(),
             Arc::clone(&sent),
+            open.clone(),
         );
         tokio::spawn(async move {
             if !support::relayconn::is_h2(&stream).await {
+                if open.wait_for(|o| *o).await.is_err() {
+                    return;
+                }
                 serve_release(stream, &release).await;
                 return;
             }
@@ -179,6 +184,8 @@ struct Running {
     sha: String,
     seen: mpsc::UnboundedReceiver<Seen>,
     served: tokio::task::JoinHandle<()>,
+    /// Set to serve the release.
+    open: watch::Sender<bool>,
     relay: std::process::Child,
     log: std::path::PathBuf,
     _gitlab: support::FakeGitLab,
@@ -236,7 +243,8 @@ impl Running {
             },
         };
         let (tx, seen) = mpsc::unbounded_channel();
-        let served = tokio::spawn(hub(listener, Arc::new(release), command, tx));
+        let (open, opened) = watch::channel(false);
+        let served = tokio::spawn(hub(listener, Arc::new(release), command, tx, opened));
         let log = dir.join("relay.log");
         let relay = std::process::Command::new(&installed)
             .args(["run", "--config"])
@@ -252,6 +260,7 @@ impl Running {
             sha,
             seen,
             served,
+            open,
             relay,
             log,
             _gitlab: gitlab,
@@ -279,6 +288,7 @@ impl Running {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_executes_its_release_and_installs_it_once_back_in_session() {
     let mut r = Running::start("update-e2e").await;
+    r.open.send_replace(true);
     let first = within("the first session", r.session()).await;
     let accepted = within("the update accepted", ack(&mut r.seen)).await;
     assert_eq!(
@@ -356,6 +366,8 @@ async fn a_relay_stopping_during_an_update_leaves_no_trial() {
         unsafe { libc::kill(r.relay.id() as libc::pid_t, libc::SIGTERM) },
         0
     );
+    // Send SIGTERM before the relay can execute the release.
+    r.open.send_replace(true);
     let exited = within("the relay to exit", async {
         loop {
             if let Some(status) = r.relay.try_wait().unwrap() {

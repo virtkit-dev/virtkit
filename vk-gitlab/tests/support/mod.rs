@@ -56,6 +56,16 @@ impl Recorded {
     }
 }
 
+/// A condition a reply waits for before it is sent.
+#[derive(Clone)]
+pub struct Until(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Until {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Until(..)")
+    }
+}
+
 /// The fake's answer to a request.
 #[derive(Debug, Clone)]
 pub struct Reply {
@@ -63,6 +73,7 @@ pub struct Reply {
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
     pub delay: Option<Duration>,
+    pub until: Option<Until>,
 }
 
 impl Reply {
@@ -72,6 +83,7 @@ impl Reply {
             headers: Vec::new(),
             body: Bytes::new(),
             delay: None,
+            until: None,
         }
     }
 
@@ -93,6 +105,12 @@ impl Reply {
     /// Answers after `d`, as a long poll does.
     pub fn after(mut self, d: Duration) -> Self {
         self.delay = Some(d);
+        self
+    }
+
+    /// Answers once `cond` holds, past any delay: the test decides when.
+    pub fn until(mut self, cond: Until) -> Self {
+        self.until = Some(cond);
         self
     }
 }
@@ -217,6 +235,11 @@ impl FakeGitLab {
                             let reply = handler(&rec);
                             if let Some(d) = reply.delay {
                                 tokio::time::sleep(d).await;
+                            }
+                            if let Some(Until(cond)) = &reply.until {
+                                while !cond() {
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                }
                             }
                             let mut resp = Response::builder().status(reply.status);
                             for (k, v) in &reply.headers {

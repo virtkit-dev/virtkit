@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
-use support::fakehub::TEST_RELAY_ID;
+use support::fakehub::{QueueHold, TEST_RELAY_ID};
 use support::gl::{Harness, TOKEN, Via, eventually, job_json, runner_toml, within};
 use vk_gitlab::dispatch::{CancelMode, Dispatcher, FakeCall, Placement, QueueAnswer, Submission};
 use vk_gitlab::hub::HubRetry;
@@ -204,7 +204,7 @@ async fn queued_runner_holds_no_slot_and_grant_is_claimed_and_reported() {
 async fn shutdown_recovers_and_cancels_a_ticket_when_queue_answer_is_lost() {
     let mut h = Harness::unstarted(1, Via::Http).await;
     let fake_hub = h.http_hub.as_ref().unwrap();
-    fake_hub.delay_next_queue_response(Duration::from_secs(5));
+    fake_hub.hold_next_queue_response(QueueHold::Forever);
     h.daemon = h.spawn_daemon();
     let request_id = || {
         let requests = fake_hub.requests.lock().unwrap();
@@ -265,9 +265,10 @@ async fn hub_503s_are_retried_after_retry_after() {
     let h = Harness::start(2, Via::Http).await;
     let fake_hub = h.http_hub.as_ref().unwrap();
     fake_hub.fail_next(2, "/v1/reservations", 503, ErrorCode::Unavailable, Some(1));
+    // Before the capacity: no reservation is asked for without it.
+    let started = std::time::Instant::now();
     h.hub.set_slots("r1", 1);
     h.gl.push_job(job_json(30));
-    let started = std::time::Instant::now();
     let (hub_id, _) = h.accepted_job(1).await;
     assert!(
         started.elapsed() >= Duration::from_secs(2),

@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use support::gl::{
@@ -153,10 +154,21 @@ async fn no_capacity_no_requests(via: Via) {
     assert!(hub.reservations().is_empty(), "released on shutdown");
 }
 
+/// Renewals the hub was asked for.
+fn renews(hub: &vk_gitlab::dispatch::FakeDispatcher) -> usize {
+    hub.calls()
+        .iter()
+        .filter(|c| matches!(c, FakeCall::Renew(_)))
+        .count()
+}
+
 async fn empty_answers_give_the_reservation_back(via: Via) {
-    let h = Harness::start(2, via).await;
-    // Past a third of the lease: 300 ms in process, the hub's 1 s minimum over HTTP.
-    *h.gl.request_delay.lock().unwrap() = Some(Duration::from_millis(400));
+    let mut h = Harness::unstarted(2, via).await;
+    // Hold reply n until the hub has seen at least n renewals in total.
+    let hub = h.hub.clone();
+    *h.gl.request_hold.lock().unwrap() = Some(Arc::new(move |n| renews(&hub) >= n));
+    let started = Instant::now();
+    h.daemon = h.spawn_daemon();
     h.hub.set_slots("r1", 1);
     eventually("three job requests", || h.job_requests() >= 3).await;
     // Each request had its own reservation, renewed while the request was out, and released
@@ -170,22 +182,54 @@ async fn empty_answers_give_the_reservation_back(via: Via) {
     let renews = h.count_calls(|c| matches!(c, FakeCall::Renew(_)));
     assert!(reserves >= 3, "{calls:?}");
     assert!(renews >= 3, "renewed every third of the lease: {calls:?}");
-    // Idle requests are paced by check_interval (1 s).
-    let reqs = h.job_requests();
-    assert!(reqs <= 4, "{reqs} requests");
+    // Idle requests are paced by check_interval (1 s): the nth starts n - 1 s in at the
+    // earliest.
+    for (n, r) in h
+        .fake
+        .requests_to("/api/v4/jobs/request")
+        .iter()
+        .enumerate()
+    {
+        let at = r.at.duration_since(started);
+        assert!(
+            at >= Duration::from_secs(n as u64),
+            "request {} at {at:?}",
+            n + 1
+        );
+    }
     let hub = h.stop().await;
     assert!(hub.reservations().is_empty(), "released on shutdown");
 }
 
 async fn reservation_lost_during_the_request(via: Via) {
-    let h = Harness::start(2, via).await;
-    *h.gl.request_delay.lock().unwrap() = Some(Duration::from_millis(600));
+    let mut h = Harness::unstarted(2, via).await;
+    // Allow time under load to drop the reservation before its lease expires.
+    let lease = Duration::from_secs(3);
+    h.options.hub.lease = lease;
+    h.daemon = h.spawn_daemon();
+    // Wait a full lease after refusing renewals so the reservation expires even if the
+    // runner never sees a refusal.
+    let lost_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let lost = Arc::clone(&lost_at);
+    *h.gl.request_hold.lock().unwrap() = Some(Arc::new(move |_| {
+        lost.lock().unwrap().is_some_and(|at| at.elapsed() >= lease)
+    }));
     h.gl.push_job(job_json(6));
     h.hub.set_slots("r1", 1);
-    eventually("a reservation", || !h.hub.reservations().is_empty()).await;
-    let r = h.hub.reservations()[0].clone();
+    let mut r = None;
+    eventually("a reservation", || {
+        r = h.hub.reservations().into_iter().next();
+        r.is_some()
+    })
+    .await;
+    let r = r.unwrap();
+    // No renewal succeeds from here, as none does once the reservation is dropped.
+    let gone = DispatchError::new(ErrorKind::ReservationGone, "reservation gone");
+    h.hub.refuse_renew(Some(gone));
+    *lost_at.lock().unwrap() = Some(Instant::now());
     h.hub.drop_reservation(&r);
     let (hub_id, sub) = within("a submitted job", h.hub.wait_for_job(1)).await;
+    h.hub.refuse_renew(None);
     assert_eq!(
         sub.reservation, None,
         "a lost reservation is not submitted on"
@@ -531,10 +575,15 @@ async fn limit_bounds_a_runners_jobs(via: Via) {
 }
 
 async fn failing_renewals_do_not_stretch_the_lease(via: Via) {
-    let h = Harness::start(2, via).await;
-    // The request outlasts the lease (300 ms in process, the hub's 1 s minimum over HTTP);
-    // every renewal fails.
-    *h.gl.request_delay.lock().unwrap() = Some(Duration::from_millis(1500));
+    let mut h = Harness::unstarted(2, via).await;
+    // Renewals fail and retry every retry_pause until expiry. Hold the reply for a full
+    // lease from request arrival (after the grant) and at least two renewal attempts.
+    let lease = Duration::from_secs(3);
+    h.options.hub.lease = lease;
+    h.daemon = h.spawn_daemon();
+    *h.gl.request_delay.lock().unwrap() = Some(lease);
+    let hub = h.hub.clone();
+    *h.gl.request_hold.lock().unwrap() = Some(Arc::new(move |_| renews(&hub) >= 2));
     h.hub
         .refuse_renew(Some(DispatchError::new(ErrorKind::Unavailable, "hub down")));
     h.gl.push_job(job_json(23));
@@ -609,9 +658,14 @@ async fn an_unhealthy_runner_backs_off(via: Via) {
     h.gl.forbidden.lock().unwrap().insert(TOKEN.to_owned());
     h.hub.set_slots("r1", 1);
     eventually("two refused requests", || h.job_requests() >= 2).await;
-    // Disabled for at least the initial 30 s backoff.
+    let second = h.fake.requests_to("/api/v4/jobs/request")[1].at;
+    // The 30 s backoff starts on the second refusal. Measuring from request arrival
+    // is conservative.
     tokio::time::sleep(Duration::from_millis(3000)).await;
-    assert_eq!(h.job_requests(), 2);
+    let requests = h.job_requests();
+    if second.elapsed() < Duration::from_secs(30) {
+        assert_eq!(requests, 2);
+    }
     let hub = h.stop().await;
     assert!(hub.reservations().is_empty());
 }
@@ -719,11 +773,18 @@ async fn a_running_jobs_view_poll_outlives_the_tick(via: Via) {
     h.hub.set_slots("r1", 1);
     h.gl.push_job(job_json(40));
     let (hub_id, _) = h.accepted_job(1).await;
+    let started = Instant::now();
     let reads = h.hub.view_reads(&hub_id);
     // Three ticks of the follow loop, within one long poll.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let more = h.hub.view_reads(&hub_id) - reads;
-    assert!(more <= 1, "{more} reads of the job's view in 3 s");
+    // The read in flight may end and the next start; each later one waits out its 5 s.
+    let elapsed = started.elapsed();
+    let bound = 1 + elapsed.as_secs() / 5;
+    assert!(
+        more as u64 <= bound,
+        "{more} reads of the job's view in {elapsed:?}"
+    );
     h.hub.finish(&hub_id, None, None);
     assert_eq!(h.final_update(40).await["state"], "success");
     h.stop().await;
@@ -760,8 +821,11 @@ async fn gitlab_is_asked_only_while_the_hub_approves_its_server(via: Via) {
     .await;
     for state in [ServerState::Rejected, ServerState::Rebound] {
         status.set_server(Some(server_status(state)));
-        // A request in flight finishes; none follows it.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // A request in flight finishes, then the loop waits for an approval; none follows.
+        eventually("the runner reported its server pending", || {
+            status.runner_status("r1").unwrap().state == RunnerState::ServerPending
+        })
+        .await;
         let requests = h.job_requests();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(h.job_requests(), requests, "{state:?}: no more requests");

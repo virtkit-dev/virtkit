@@ -430,18 +430,17 @@ async fn a_burst_of_changes_goes_out_coalesced_while_the_hub_pings() {
 async fn a_runner_newly_verified_is_told_the_hub_at_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (state, status, relay) = relay_for(&listener, "session-verified");
+    // A coalesced change would wait past `next`'s deadline.
+    status.set_coalesce(Duration::from_secs(3600));
     let held = hold(&state, relay, &status, HubConfig::default());
     let mut ws = welcome(&listener).await;
     assert!(!status.told_verified("ci"), "listed unverified");
-    let started = std::time::Instant::now();
     status.runner("ci", |r| r.runner.verified = true);
     // Its job requests wait for the hub to know: not a coalescing window more.
     let RelayMsg::Inventory(inventory) = next_msg(&mut ws).await else {
         panic!("not the inventory");
     };
     assert!(inventory.runners[0].verified);
-    let took = started.elapsed();
-    assert!(took < Duration::from_millis(200), "sent after {took:?}");
     eventually("told verified", || status.told_verified("ci")).await;
     held.abort();
     std::fs::remove_dir_all(&state).unwrap();
@@ -572,8 +571,20 @@ async fn the_hub_s_commands_are_answered_and_repeated_until_recorded() {
         )
         .await;
     }
+    // The relay processes frames in order, so this status confirms it handled both
+    // preceding Recorded frames.
+    let taken = ServerStatus {
+        state: ServerState::Approved,
+        url: "https://gitlab.example.com".to_owned(),
+        name: Some("recorded".to_owned()),
+    };
+    assert_ne!(status.server().as_ref(), Some(&taken));
+    send(&mut ws, &HubRelayMsg::Server(taken.clone())).await;
+    eventually("the server status taken", || {
+        status.server().as_ref() == Some(&taken)
+    })
+    .await;
     // Recorded: a change sends the report, and no ack after it.
-    tokio::time::sleep(Duration::from_millis(500)).await;
     status.runner("ci", |r| r.state = RunnerState::Polling);
     loop {
         match next_msg(&mut ws).await {
