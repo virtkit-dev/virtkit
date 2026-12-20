@@ -637,8 +637,10 @@ disk instead. A read-only share (`ro`, `overlay`) takes `immutable` when the hos
 change the tree while the service runs: the guest then keeps what it read for its whole
 life, so a pass over the tree (`git status`, a build's dependency check) asks the host once
 rather than on every pass, and the share carries no extended attributes. `disk` is for data that needs real filesystem semantics (ownership, sockets,
-device nodes) a shared directory cannot offer — a database's data directory, say. `socket`
-forwards a host service's unix socket and is implied when the host path is one — for
+device nodes) a shared directory cannot offer, such as a database's data directory.
+A VM or service cannot start while another VM holds the `disk` volume. The lock lasts
+until that VM exits. On SMB or filesystems without locks, `vk` warns and allows startup.
+`socket` forwards a host service's unix socket and is implied when the host path is one — for
 example, `/var/run/docker.sock:/var/run/docker.sock` lets the guest drive the host's Docker.
 Only bytes cross over vsock, so the guest never learns the host path, but it receives
 everything the socket grants: a Docker socket is host-root-equivalent, so grant it

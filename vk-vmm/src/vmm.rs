@@ -891,10 +891,10 @@ pub struct VmSpec {
     /// ([`host_nesting_enabled`]).
     #[serde(default)]
     pub nested: bool,
-    /// Fds backing unlinked boot media (`scratch::ScratchFile`), whose
-    /// `/proc/self/fd/<n>` paths appear in `kernel`/`initramfs`/`disks` — or in a
-    /// qcow2 backing reference. `run::spawn_vmm` clears CLOEXEC on each for the VMM
-    /// spawn, so the child inherits them (same numbers) and the paths resolve there.
+    /// `run::spawn_vmm` clears CLOEXEC so the VMM inherits these fds at the same numbers.
+    /// This keeps `/proc/self/fd/<n>` paths to unlinked boot media (`scratch::ScratchFile`)
+    /// valid in `kernel`, `initramfs`, `disks` and qcow2 backing references. It also keeps
+    /// `flock` locks on `disk` volumes and persistent bundle disks until the VMM exits.
     #[serde(default)]
     pub pass_fds: Vec<i32>,
     /// Process name for the VMM subprocess: sets `comm` (top/htop, 15-char capped) and

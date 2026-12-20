@@ -406,20 +406,12 @@ pub fn persistent_disks(disks: &[PathBuf], work: &Path) -> Result<(Vec<Disk>, Ve
 
 /// Open `disk` holding an exclusive `flock` on it, refused while another run holds one.
 fn lock_disk(disk: &Path) -> Result<File> {
-    use std::os::fd::AsRawFd;
-    let file = File::open(disk).with_context(|| format!("opening {}", disk.display()))?;
-    // SAFETY: flock takes the descriptor `file` keeps open and an integer.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            bail!(
-                "{} is in use by another run: a persistent bundle runs once at a time",
-                disk.display()
-            );
-        }
-        return Err(e).with_context(|| format!("locking {}", disk.display()));
-    }
-    Ok(file)
+    crate::run::lock_exclusive(disk, |_| {
+        anyhow::anyhow!(
+            "{} is in use by another run: a persistent bundle runs once at a time",
+            disk.display()
+        )
+    })
 }
 
 /// Merge `overlay`, kept in `work`, into `base`, the disk it is over, and remove it. The merged

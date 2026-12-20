@@ -1859,6 +1859,108 @@ pub fn flock_holder_pid(f: &std::fs::File) -> Option<i32> {
     taker_pid(&proc_locks_key(f)?)
 }
 
+/// Open the disk `path` and take an exclusive `flock` without waiting. Where the filesystem
+/// cannot lock it, warn and return the file unlocked. On contention, return
+/// the error from `busy`, which can pass the open file to [`flock_holder`].
+pub(crate) fn lock_exclusive(
+    path: &Path,
+    busy: impl FnOnce(&std::fs::File) -> anyhow::Error,
+) -> Result<std::fs::File> {
+    let opening = || format!("opening {}", path.display());
+    // NFS grants an exclusive flock only on a file open for writing.
+    let (file, writable) = match std::fs::File::options().read(true).write(true).open(path) {
+        Ok(file) => (file, true),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EACCES | libc::EPERM | libc::EROFS)
+            ) =>
+        {
+            (std::fs::File::open(path).with_context(opening)?, false)
+        }
+        Err(e) => return Err(e).with_context(opening),
+    };
+    if on_smb(&file).with_context(|| format!("reading the filesystem of {}", path.display()))? {
+        unlocked(path, &"on SMB, a lock would keep the guest itself off it");
+        return Ok(file);
+    }
+    take_flock(file, writable, path, busy)
+}
+
+/// Take `file`'s `flock` on behalf of `disk`, for [`lock_exclusive`]. `writable`: `file` is open
+/// for writing.
+fn take_flock(
+    file: std::fs::File,
+    writable: bool,
+    disk: &Path,
+    busy: impl FnOnce(&std::fs::File) -> anyhow::Error,
+) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: flock takes the descriptor `file` keeps open and an integer.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        match unlocked_by(e.raw_os_error(), writable) {
+            Unlocked::Busy => return Err(busy(&file)),
+            Unlocked::CannotLock => unlocked(disk, &e),
+            Unlocked::Failed => {
+                return Err(e).with_context(|| format!("locking {}", disk.display()));
+            }
+        }
+    }
+    Ok(file)
+}
+
+/// Warn that nothing keeps a second guest off the disk `path`.
+fn unlocked(path: &Path, why: &dyn std::fmt::Display) {
+    eprintln!(
+        "virtkit: warning: cannot lock {} ({why}), nor tell whether another guest is using it",
+        path.display()
+    );
+}
+
+/// Reasons an exclusive `flock` can fail.
+#[derive(Debug, PartialEq)]
+enum Unlocked {
+    /// Another process holds the lock.
+    Busy,
+    /// Locking is unavailable (e.g. NFS without a lock service) or NFS requires
+    /// write access for an exclusive lock.
+    CannotLock,
+    Failed,
+}
+
+fn unlocked_by(errno: Option<i32>, writable: bool) -> Unlocked {
+    match errno {
+        // SMB reports a lock held by another as EACCES.
+        Some(libc::EWOULDBLOCK | libc::EACCES) => Unlocked::Busy,
+        Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS) => Unlocked::CannotLock,
+        Some(libc::EBADF) if !writable => Unlocked::CannotLock,
+        _ => Unlocked::Failed,
+    }
+}
+
+/// Since Linux 5.5, SMB enforces `flock` on the server (flock(2)). A lock would
+/// block I/O through other descriptors, including the VMM's.
+fn on_smb(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `statfs` is a plain C struct for which all-zero is a valid value.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` keeps the descriptor open and `fs` is exclusively borrowed.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)] // f_type's width differs between libcs
+    Ok(is_smb(fs.f_type as u64))
+}
+
+/// Match the low 32 bits of the SMB filesystem magic, which can be sign-extended
+/// in a wider `f_type`.
+fn is_smb(f_type: u64) -> bool {
+    const CIFS_SUPER_MAGIC: u32 = 0xFF53_4D42;
+    const SMB2_SUPER_MAGIC: u32 = 0xFE53_4D42;
+    matches!(f_type as u32, CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC)
+}
+
 /// [`flock_holder_pid`] for the `/proc/locks` key `want`.
 fn taker_pid(want: &str) -> Option<i32> {
     // A lock released between reads can shift a live holder out of the listing.
@@ -3043,6 +3145,10 @@ async fn build_and_boot(
         }
     }
 
+    // Lock the primary's `disk` volumes before starting the switch or services so a busy
+    // volume leaves no processes to stop. The VMM inherits the run's locks until it exits.
+    let disk_locks = crate::units::lock_disk_volumes(primary_volumes.iter().chain(&args.volumes))?;
+
     // Networking: a userspace `vk switch` gives the guest egress — attached as virtio-net
     // NICs; the agent takes the static address from the cmdline fragment.
     // With services it also pre-listens on their sockets and answers their aliases.
@@ -3282,7 +3388,6 @@ async fn build_and_boot(
             );
         }
         if vol.disk {
-            crate::compose::ensure_disk_backing(vol)?;
             let device = crate::build::vd_name(disks.len());
             if !disk_devices.is_empty() {
                 disk_devices.push(',');
@@ -3562,7 +3667,10 @@ async fn build_and_boot(
         console_serial: args.console_serial,
         pmu: args.pmu,
         nested,
-        pass_fds,
+        pass_fds: pass_fds
+            .into_iter()
+            .chain(disk_locks.iter().map(std::os::fd::AsRawFd::as_raw_fd))
+            .collect(),
         proc_name: crate::vmm::resolve_proc_name(&unit_name),
         // A `vk run` session reboots in place on a guest reset (see keep()).
         reboot: true,
@@ -6177,9 +6285,9 @@ pub fn spawn_vmm(
         .stdout(log.try_clone()?)
         .stderr(log);
     // An embedded kernel, unlinked boot media (spec.pass_fds) and verified CD images are
-    // CLOEXEC fds addressed as /proc/self/fd/<n> (so idle helpers never inherit them). Hand
-    // them to the VMM alone by clearing CLOEXEC on those fds in the forked child, so they
-    // survive exec — same numbers — and the VMM can open the paths.
+    // CLOEXEC fds addressed as /proc/self/fd/<n>. spec.pass_fds also carries disk locks.
+    // Clear CLOEXEC only in the VMM child so exec preserves the fd numbers and locks
+    // without passing them to idle helpers.
     let mut fds = spec.pass_fds.clone();
     fds.extend(
         std::iter::once(&spec.kernel)
@@ -10554,6 +10662,39 @@ mod tests {
         drop(filler);
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A non-root caller can lock a mode 0400 disk even though it cannot open it for writing.
+    #[test]
+    fn a_disk_is_locked_whatever_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::testutil::rerun_alone("run::tests::a_disk_is_locked_whatever_its_mode") {
+            return;
+        }
+        let t = crate::testutil::scratch("lock-exclusive");
+        let disk = t.0.join("d.qcow2");
+        std::fs::write(&disk, "").unwrap();
+        for mode in [0o600, 0o400] {
+            std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(mode)).unwrap();
+            let held = lock_exclusive(&disk, |_| anyhow!("busy")).unwrap();
+            let err = lock_exclusive(&disk, |_| anyhow!("busy")).unwrap_err();
+            assert_eq!(err.to_string(), "busy", "{mode:o}");
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn a_filesystem_without_locks_is_told_from_a_lock_held() {
+        for errno in [libc::EWOULDBLOCK, libc::EACCES] {
+            assert_eq!(unlocked_by(Some(errno), true), Unlocked::Busy, "{errno}");
+        }
+        for errno in [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert_eq!(unlocked_by(Some(errno), true), Unlocked::CannotLock);
+        }
+        assert_eq!(unlocked_by(Some(libc::EBADF), false), Unlocked::CannotLock);
+        assert_eq!(unlocked_by(Some(libc::EBADF), true), Unlocked::Failed);
+        assert!(is_smb(0xFE53_4D42) && is_smb(0xFFFF_FFFF_FF53_4D42));
+        assert!(!is_smb(0x6969), "NFS");
     }
 
     #[test]

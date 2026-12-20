@@ -694,6 +694,8 @@ pub fn boot_unit(
     // below), which never touch virtiofs at all.
     let mut aux: Vec<Child> = Vec::new();
     let mut shares: Vec<crate::vmm::FsShare> = Vec::new();
+    // Lock before spawning helpers so a busy volume leaves none to stop.
+    let disk_locks = lock_disk_volumes(&svc.volumes)?;
     // The DAX window each of this service's shares gets (its own `x-virtkit.dax`, else the
     // run-wide default already folded in before provisioning).
     let dax = crate::run::dax_share(svc.dax, None);
@@ -745,7 +747,6 @@ pub fn boot_unit(
             continue;
         }
         if vol.disk {
-            crate::compose::ensure_disk_backing(vol)?;
             let device = crate::build::vd_name(disks.len());
             if !disk_devices.is_empty() {
                 disk_devices.push(',');
@@ -922,7 +923,10 @@ pub fn boot_unit(
             // This service's own `x-virtkit.nested` — a sibling that is itself a
             // hypervisor gets VMX/SVM; every other one keeps it masked.
             nested: svc.nested,
-            pass_fds: Vec::new(),
+            pass_fds: disk_locks
+                .iter()
+                .map(std::os::fd::AsRawFd::as_raw_fd)
+                .collect(),
             proc_name: crate::vmm::resolve_proc_name(&svc.name),
             // A compose service reboots in place on a guest reset (see keep()).
             reboot: true,
@@ -990,9 +994,70 @@ fn create_overlay(ext4: &Path, overlay: &Path) -> Result<()> {
     crate::qcow2::create_overlay(overlay, &base)
 }
 
+/// Create missing `disk` backing files and lock each volume for one guest. Concurrent
+/// writes from two guests can corrupt the ext4 filesystem. Keep the files open through
+/// spawn and pass their fds in `VmSpec::pass_fds` so the VMM holds the locks across
+/// in-place reboots until it exits.
+pub(crate) fn lock_disk_volumes<'a>(
+    vols: impl IntoIterator<Item = &'a crate::compose::Volume>,
+) -> Result<Vec<std::fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut locks: Vec<std::fs::File> = Vec::new();
+    // Detect duplicates by (dev, ino) before the guest hits its own lock.
+    let mut ids: Vec<(u64, u64)> = Vec::new();
+    for vol in vols.into_iter().filter(|v| v.disk) {
+        crate::compose::ensure_disk_backing(vol)?;
+        let md = std::fs::metadata(&vol.host)
+            .with_context(|| format!("disk volume {}", vol.host.display()))?;
+        if ids.contains(&(md.dev(), md.ino())) {
+            bail!("disk volume {}: declared twice", vol.host.display());
+        }
+        locks.push(crate::run::lock_exclusive(&vol.host, |file| {
+            let holder = crate::run::flock_holder(file)
+                .map(|h| format!(" ({h})"))
+                .unwrap_or_default();
+            anyhow::anyhow!(
+                "disk volume {} is in use by another guest{holder}: one guest mounts it at a \
+                 time, until that guest's VM exits (it may still be shutting down)",
+                vol.host.display()
+            )
+        })?);
+        ids.push((md.dev(), md.ino()));
+    }
+    Ok(locks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Distinguish a duplicate declaration from another guest's lock. Run alone because
+    /// a sibling test's fork could hold the lock until exec.
+    #[test]
+    fn a_disk_volume_is_locked_for_one_guest_at_a_time() {
+        if crate::testutil::rerun_alone(
+            "units::tests::a_disk_volume_is_locked_for_one_guest_at_a_time",
+        ) {
+            return;
+        }
+        let dir = vk_testtmp::Scratch::dir("disk-lock");
+        let host = dir.join("data.qcow2");
+        std::fs::write(&host, "").unwrap();
+        let spec = format!("{}:/data:disk", host.display());
+        let vol = crate::compose::parse_volume(&spec, Path::new("/b"))
+            .unwrap()
+            .unwrap();
+        let held = lock_disk_volumes([&vol]).unwrap();
+        let err = lock_disk_volumes([&vol]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("in use by another guest"),
+            "{err:#}"
+        );
+        drop(held);
+        lock_disk_volumes([&vol]).unwrap();
+        let err = lock_disk_volumes([&vol, &vol]).unwrap_err();
+        assert!(format!("{err:#}").contains("declared twice"), "{err:#}");
+    }
 
     #[test]
     fn a_services_kernel_args_end_its_command_line_on_either_boot() {
