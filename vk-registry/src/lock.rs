@@ -285,6 +285,9 @@ pub struct LockManager {
     /// Lets tests pause [`LockManager::acquire_all`] after each blocked host round.
     #[cfg(test)]
     host_rounds: Option<tokio::sync::mpsc::UnboundedSender<HostRound>>,
+    /// The shared answer deadline for each call to [`LockManager::ask_holders`].
+    #[cfg(test)]
+    asked_by: Arc<Mutex<Vec<Instant>>>,
 }
 
 /// Names given up on and names still blocking [`LockManager::acquire_all`].
@@ -352,6 +355,8 @@ impl LockManager {
             host: None,
             #[cfg(test)]
             host_rounds: None,
+            #[cfg(test)]
+            asked_by: Arc::default(),
         }
     }
 
@@ -726,8 +731,12 @@ impl LockManager {
         };
         let locks = host.locks.clone();
         let asked = names.clone();
+        #[cfg(test)]
+        let asked_by = self.asked_by.clone();
         let ask = move || {
             let by = hostlock::answer_by(deadline);
+            #[cfg(test)]
+            asked_by.lock().unwrap().push(by);
             asked
                 .into_iter()
                 .map(|n| {
@@ -1828,15 +1837,17 @@ mod tests {
         ));
         assert!(take("again".into(), Some("job:1")).await.is_ok());
         // A batch past the bound is refused at once, a held name in it or not.
+        // The test timeout catches a wait that lasts until the acquisition deadline.
         let mut big: Vec<String> = (0..MAX_TOKEN_LOCKS).map(|i| format!("b{i}")).collect();
         big.push("other".into());
-        let started = Instant::now();
-        assert!(matches!(
-            m.acquire_all(&big, ttl, "h", far, None, Some("job:3"))
-                .await,
-            Err(Refusal::TooMany)
-        ));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        let hour = now_plus(Duration::from_secs(3600));
+        let refused = tokio::time::timeout(
+            Duration::from_secs(60),
+            m.acquire_all(&big, ttl, "h", hour, None, Some("job:3")),
+        )
+        .await
+        .expect("refused at once, not after a wait");
+        assert!(matches!(refused, Err(Refusal::TooMany)));
     }
 
     /// Past [`MAX_FAIL_RECORDS`] live records, the oldest gives way to the newest.
@@ -2377,23 +2388,21 @@ mod tests {
             .iter()
             .map(|n| UnixListener::bind_addr(&locks.addr(n).unwrap()).unwrap())
             .collect();
-        let started = Instant::now();
+        // All four holders share one grace period. [`hostlock::query_holder_by`] skips
+        // the read once that deadline passes.
         let refused = blockers(take(&m, &all, "job A", Duration::ZERO).await);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            started.elapsed()
-        );
+        let after = Instant::now();
         assert_eq!(refused.len(), 4);
         assert!(refused.iter().all(|(_, holder)| holder == ANOTHER_PROCESS));
+        let asked_by = std::mem::take(&mut *m.asked_by.lock().unwrap());
+        assert_eq!(asked_by.len(), 1, "one round of queries");
+        assert!(asked_by[0] <= after + hostlock::ANSWER_GRACE);
         // Nor a status request, past its one second.
-        let started = Instant::now();
         assert_eq!(m.holders_on_host(&all).await.len(), 4);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
+        let after = Instant::now();
+        let asked_by = std::mem::take(&mut *m.asked_by.lock().unwrap());
+        assert_eq!(asked_by.len(), 1);
+        assert!(asked_by[0] <= after + STATUS_WAIT);
     }
 
     /// A name given twice is taken once, and shared.

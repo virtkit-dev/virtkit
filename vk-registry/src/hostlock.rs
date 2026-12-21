@@ -159,7 +159,7 @@ const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 /// What a holder is given to say who it is even by a caller out of time, so one that does
 /// not wait at all still names what holds the lock.
-const ANSWER_GRACE: Duration = Duration::from_millis(250);
+pub(crate) const ANSWER_GRACE: Duration = Duration::from_millis(250);
 
 /// When the holders asked from now on must have answered, for a caller that has until
 /// `deadline`: no earlier than [`ANSWER_GRACE`] from now. One such time bounds every
@@ -585,6 +585,27 @@ mod tests {
             releasing += started.elapsed();
         }
         assert!(releasing < Duration::from_secs(25), "{releasing:?}");
+    }
+
+    /// A query started at or past `by` skips the read even if the holder answers immediately.
+    #[test]
+    fn a_query_past_its_time_to_answer_reads_nothing() {
+        let addr = test_addr("late");
+        let _held = try_acquire(&addr, "job 1").unwrap().expect("a fresh name");
+        let holder = query_holder_by(&addr, Instant::now())
+            .unwrap()
+            .expect("the holder listens");
+        assert_eq!(holder.who, None);
+    }
+
+    /// The answer deadline is the later of the batch deadline and the end of the grace period.
+    #[test]
+    fn a_batch_answers_by_its_deadline_or_the_grace() {
+        let far = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(answer_by(far), far);
+        let before = Instant::now();
+        let by = answer_by(before);
+        assert!(before + ANSWER_GRACE <= by && by <= Instant::now() + ANSWER_GRACE);
     }
 
     // Asking leaves the lock as it found it, and a held lock says who holds it.
