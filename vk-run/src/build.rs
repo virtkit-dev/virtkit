@@ -575,17 +575,14 @@ pub const SCRATCH_PREFIX: &str = ".build-";
 /// namespace-derived identifier would fix either.
 ///
 /// Place scratch beside `out` (see [`scratch_anchor`]) to keep stage ext4s on the
-/// chosen filesystem. Keep the path absolute even for a relative `--out`. If a qcow2
-/// overlay stored a cwd-relative backing path verbatim, resolving it from the overlay's
-/// directory could double the scratch prefix and prevent the backing image from opening.
+/// chosen filesystem. Even with a relative `--out`, an absolute scratch path keeps
+/// derived paths independent of the working directory.
 fn build_scratch(out: &Path, seq: u64) -> Result<PathBuf> {
     let rel = out.parent().unwrap_or_else(|| Path::new(".")).join(format!(
         "{SCRATCH_PREFIX}{}-{seq}-{}",
         std::process::id(),
         crate::scratch::random_nonce().context("naming the build scratch dir")?
     ));
-    // Must be absolute (see above); the relative fallback would reintroduce the exact
-    // backing-path bug, so surface the error instead of silently using it.
     std::path::absolute(&rel).context("resolving the build scratch dir to an absolute path")
 }
 
@@ -4845,8 +4842,6 @@ mod tests {
         assert_eq!(pid, Some(std::process::id()), "unparseable name {name}");
     }
 
-    /// Scratch is absolute even for a relative `--out`, so a stage qcow2's recorded backing
-    /// path resolves against the overlay's own dir without doubling the scratch prefix.
     #[test]
     fn build_scratch_is_absolute_for_relative_out() {
         let s = build_scratch(Path::new("./test.ext4"), 0).unwrap();

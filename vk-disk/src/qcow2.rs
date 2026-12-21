@@ -1181,10 +1181,6 @@ pub fn materialize_standalone_open(view: &Path, out: &Path, mode: u32) -> Result
 /// reader an export uses, a qcow2 is flattened directly, and a raw image is copied. For a caller
 /// that needs a real filesystem where the build only has a view of one — `--debug`'s `e2fsck`
 /// check, which is otherwise blind to everything the lazy restore path produces.
-///
-/// For a manifest, `out` must be a sibling of `view` unless `view` is absolute: the overlay is
-/// written beside `out` and records its backing by the path given, which qcow2 resolves relative
-/// to the overlay's own directory.
 pub fn materialize_to_raw(view: &Path, out: &Path) -> Result<()> {
     let mut f = File::open(view).with_context(|| format!("opening {}", view.display()))?;
     match sniff_kind(&f) {
