@@ -5245,7 +5245,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let root = TempTree(root);
         let root = &root.0;
-        let target = root.join("home/vince/bastion/wab/.git");
+        let target = root.join("home/user/project/repo/.git");
 
         let created = create_mountpoint(&target).unwrap();
 
@@ -5253,9 +5253,9 @@ mod tests {
             created,
             vec![
                 root.join("home"),
-                root.join("home/vince"),
-                root.join("home/vince/bastion"),
-                root.join("home/vince/bastion/wab"),
+                root.join("home/user"),
+                root.join("home/user/project"),
+                root.join("home/user/project/repo"),
             ]
         );
         assert!(target.is_dir());
@@ -5266,12 +5266,9 @@ mod tests {
         assert!(created_again.is_empty());
 
         // Partial prefix already present: only the missing tail is reported.
-        let other = root.join("home/vince/bastion/other/.git");
+        let other = root.join("home/user/project/other/.git");
         let created_partial = create_mountpoint(&other).unwrap();
-        assert_eq!(
-            created_partial,
-            vec![root.join("home/vince/bastion/other"),]
-        );
+        assert_eq!(created_partial, vec![root.join("home/user/project/other"),]);
     }
 
     #[test]
