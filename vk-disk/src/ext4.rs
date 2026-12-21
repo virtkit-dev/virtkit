@@ -272,10 +272,7 @@ fn build_from_tar_injecting_into<W: BlockIo>(
 /// (holes), so a large capacity is nearly free to create and store. No journal: the fs is
 /// throwaway.
 pub fn build_empty(out: &Path, extra_free_blocks: u64) -> Result<()> {
-    build_empty_into(out, extra_free_blocks, false, |size| {
-        raw_image_file(out, size)
-    })
-    .map(drop)
+    build_empty_into(extra_free_blocks, false, |size| raw_image_file(out, size)).map(drop)
 }
 
 /// Build an empty ext4 with a 4 MiB JBD2 journal straight into a new qcow2 at `out` (created
@@ -286,25 +283,22 @@ pub fn build_empty(out: &Path, extra_free_blocks: u64) -> Result<()> {
 /// free capacity costs nothing without any reliance on sparse files — no raw scratch is
 /// formatted and imported first.
 pub fn build_empty_journaled_qcow2(out: &Path, extra_free_blocks: u64, mode: u32) -> Result<()> {
-    build_empty_into(out, extra_free_blocks, true, |size| {
+    build_empty_into(extra_free_blocks, true, |size| {
         Qcow2Writer::create(out, size, mode)
     })?
     .finish()
 }
 
 /// The empty-filesystem builder behind [`build_empty`] and [`build_empty_journaled_qcow2`],
-/// into the container `make` opens. The scratch empty tar is written beside `out`.
+/// into the container `make` opens.
 fn build_empty_into<W: BlockIo>(
-    out: &Path,
     extra_free_blocks: u64,
     with_journal: bool,
     make: impl FnOnce(u64) -> Result<W>,
 ) -> Result<W> {
-    // A valid empty tar is two 512-byte end-of-archive zero records.
-    let tar = out.with_extension("empty.tar");
-    std::fs::write(&tar, [0u8; 1024]).with_context(|| format!("writing {}", tar.display()))?;
-    let r = build_from_tar_injecting_into(
-        &tar,
+    build_from_tar_injecting_into(
+        // An empty archive avoids scratch file collisions between concurrent builds.
+        Path::new("/dev/null"),
         &[],
         extra_free_blocks,
         &FsId {
@@ -312,9 +306,7 @@ fn build_empty_into<W: BlockIo>(
             ..Default::default()
         },
         make,
-    );
-    let _ = std::fs::remove_file(&tar);
-    r
+    )
 }
 
 /// Result of a best-effort ext4 consistency check ([`fsck`]).
@@ -2647,6 +2639,26 @@ mod tests {
             after.windows(4).any(|w| w == jbd2_magic),
             "JBD2 magic not found after add_journal"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Images that differ only by extension build concurrently without leaving a scratch file.
+    #[test]
+    fn images_named_alike_are_built_at_once() {
+        let base = crate::testtmp::root().join(format!("ext4-alike-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let out = base.join(format!("media.tmp-{n}"));
+                s.spawn(move || {
+                    for _ in 0..8 {
+                        let _ = std::fs::remove_file(&out);
+                        build_empty_journaled_qcow2(&out, 256, 0o600).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 8);
         let _ = std::fs::remove_dir_all(&base);
     }
 

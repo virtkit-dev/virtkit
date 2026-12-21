@@ -91,6 +91,9 @@ All notable changes to virtkit will be documented in this file.
   permissions allow. A copy error, such as a full disk, aborts boot. If the disk is
   empty or the copy is marked incomplete, the next boot
   retries failed or interrupted copies.
+- **Concurrent runs can safely create the same `disk` volume.** A power loss
+  during creation no longer leaves an unmountable disk. `vk` rejects `size=0`
+  and guest paths containing commas or whitespace for `disk` volumes.
 - **`vk publish ensure --service` names the service if its agent fails to respond.**
   Previously, the error said no VM answered for the run.
 - **Non-root image users can write to directory binds and `--workdir`.** With rootless

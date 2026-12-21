@@ -3981,6 +3981,7 @@ dependencies = [
  "vk-disk",
  "vk-guest",
  "vk-host",
+ "vk-testtmp",
  "vk-vmm",
 ]
 

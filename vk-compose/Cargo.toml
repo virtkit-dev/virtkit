@@ -26,3 +26,4 @@ vk-vmm = { path = "../vk-vmm" }
 vk-disk = { path = "../vk-disk", features = ["test-util"] }
 # qga's fake guest agent (`qga::testutil`).
 vk-guest = { path = "../vk-guest", features = ["test-util"] }
+vk-testtmp = { path = "../vk-testtmp" }

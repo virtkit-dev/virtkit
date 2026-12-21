@@ -1742,9 +1742,13 @@ pub fn parse_volume(spec: &str, base: &Path) -> Result<Option<Volume>> {
                 bail!("volume {spec:?}: size= given more than once");
             }
             saw_size = true;
-            disk_size_mib = Some(crate::vmm::parse_mem_mib(size).with_context(|| {
-                format!("volume {spec:?}: bad disk size {size:?} (want e.g. 10G, 512M)")
-            })?);
+            disk_size_mib = Some(
+                crate::vmm::parse_mem_mib(size)
+                    .filter(|mib| *mib > 0)
+                    .with_context(|| {
+                        format!("volume {spec:?}: bad disk size {size:?} (want e.g. 10G, 512M)")
+                    })?,
+            );
             continue;
         }
         match opt {
@@ -1853,6 +1857,9 @@ pub fn parse_volume(spec: &str, base: &Path) -> Result<Option<Volume>> {
              contain ',' or whitespace"
         );
     }
+    if disk && !cmdline_safe(guest) {
+        bail!("volume {spec:?}: a disk's guest path may not contain ',' or whitespace");
+    }
     if disk && meta.as_ref().is_ok_and(|m| m.is_dir()) {
         bail!("volume {spec:?}: disk mode needs a file source (or none yet), not a directory");
     }
@@ -1893,13 +1900,13 @@ pub fn ensure_disk_backing(vol: &Volume) -> Result<()> {
 }
 
 /// Create and format a fresh qcow2-backed ext4 at `target`, sized `size_mib` (else
-/// [`DEFAULT_DISK_VOLUME_MIB`]). Shared by `disk` volumes and `overlay,persist` uppers; the
-/// caller guarantees `target` does not exist yet.
+/// [`DEFAULT_DISK_VOLUME_MIB`]). Shared by `disk` volumes and `overlay,persist` uppers.
+/// Callers skip an existing `target`.
 ///
 /// Built into a same-directory temp file first, then published with a hard link — which fails
 /// with `AlreadyExists` rather than silently overwriting a file a racing boot already
-/// published — instead of writing `target` directly, so a crash mid-format can never leave a
-/// half-written file behind for a later boot to wrongly trust as-is. The temp file can't
+/// published. Sync the temp file before linking it so a crash during formatting or a power
+/// loss afterward cannot leave a partial `target` that later boots trust. The temp file can't
 /// follow a symlink planted at its path (`create_new`), and the published file is `0600`
 /// before any filesystem bytes land, since it may end up holding whatever a service writes into
 /// it (e.g. a database's data directory).
@@ -1911,6 +1918,8 @@ fn create_qcow2_ext4(target: &Path, size_mib: Option<u64>) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("backing file {}: no parent directory", target.display()))?;
+    // The directories to create, innermost first.
+    let missing: Vec<&Path> = parent.ancestors().take_while(|d| !d.exists()).collect();
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
 
     let mib = size_mib.unwrap_or(DEFAULT_DISK_VOLUME_MIB);
@@ -1923,14 +1932,20 @@ fn create_qcow2_ext4(target: &Path, size_mib: Option<u64>) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .with_context(|| format!("backing file {}: bad file name", target.display()))?;
-    let tmp = parent.join(format!(".{file_name}.vk-disk-tmp-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    let tmp_prefix = format!(".{file_name}.vk-disk-tmp-");
+    remove_stale_temps(parent, &tmp_prefix);
+    let tmp = parent.join(format!("{tmp_prefix}{}", vk_host::scratch::random_nonce()?));
     // `Qcow2Writer::create` makes `tmp` itself (`create_new`, refusing a planted path), born
     // 0600 — the file may end up holding whatever a service stores in it.
     let publish = crate::ext4::build_empty_journaled_qcow2(&tmp, free_blocks, 0o600)
         .with_context(|| format!("formatting backing file {}", target.display()))
+        .and_then(|()| sync_path(&tmp))
         .and_then(|()| match std::fs::hard_link(&tmp, target) {
-            Ok(()) => Ok(()),
+            // Sync the new link and each newly created directory entry.
+            Ok(()) => std::iter::once(parent)
+                .chain(missing.iter().filter_map(|d| d.parent()))
+                .filter(|d| !d.as_os_str().is_empty())
+                .try_for_each(sync_path),
             // A racing boot published it first; its file is as good as ours would have been.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(e) => {
@@ -1939,6 +1954,29 @@ fn create_qcow2_ext4(target: &Path, size_mib: Option<u64>) -> Result<()> {
         });
     let _ = std::fs::remove_file(&tmp);
     publish
+}
+
+/// Flush a file or directory to the disk.
+fn sync_path(path: &Path) -> Result<()> {
+    std::fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("syncing {}", path.display()))
+}
+
+/// Best-effort cleanup of interrupted builds. Remove files in `parent` with `prefix`
+/// and an mtime over 24 hours old. Another boot may still be formatting newer files.
+fn remove_stale_temps(parent: &Path, prefix: &str) {
+    const STALE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(prefix);
+        let stale = || {
+            let modified = entry.metadata().and_then(|m| m.modified());
+            modified.is_ok_and(|m| m.elapsed().is_ok_and(|age| age > STALE))
+        };
+        if ours && stale() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Fallback anchor when the run has no durable state dir: `<compose dir>/.virtkit`.
@@ -4412,6 +4450,58 @@ mod tests {
             parse_volume(&format!("{}:/var/wab:disk", tmp.display()), Path::new("/b")).unwrap_err();
         assert!(format!("{err:#}").contains("not a directory"), "{err:#}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Concurrent creators all succeed and leave one backing file. Cleanup removes only stale
+    /// temporary files.
+    #[test]
+    fn a_disk_backing_is_made_once_by_racing_boots() {
+        let dir = vk_testtmp::Scratch::dir("compose-disk-race");
+        let target = dir.join("new/volumes/media.qcow2");
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    start.wait();
+                    create_qcow2_ext4(&target, Some(32)).unwrap();
+                });
+            }
+        });
+        let made: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(made, [target.as_path()]);
+        let before = std::fs::read(&target).unwrap();
+        // A later request for a larger disk preserves the original.
+        create_qcow2_ext4(&target, Some(64)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+
+        let target = dir.join("media.qcow2");
+        let stale = dir.join(".media.qcow2.vk-disk-tmp-1");
+        let young = dir.join(".media.qcow2.vk-disk-tmp-2");
+        for tmp in [&stale, &young] {
+            std::fs::write(tmp, "").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .and_then(|f| f.set_modified(old))
+            .unwrap();
+        create_qcow2_ext4(&target, Some(32)).unwrap();
+        assert!(!stale.exists() && young.exists());
+    }
+
+    #[test]
+    fn a_disk_no_guest_could_mount_is_refused() {
+        for spec in [
+            "./d.qcow2:/d:disk,size=0",
+            "./d.qcow2:/a,b:disk",
+            "./d.qcow2:/a b:disk",
+        ] {
+            assert!(parse_volume(spec, Path::new("/b")).is_err(), "{spec}");
+        }
     }
 
     #[test]
