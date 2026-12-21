@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `RUN --mount` no longer removes an empty directory of the image it was mounted
+  over** once the step ends. Only a mount target the build itself created is removed.
+  Layers that an older `vk` cached for a shell-form `RUN --mount` still lack the directory.
+  To rebuild them, change the `RUN` or an earlier instruction of its stage.
+
 ## [0.140.1] - 2026-12-21
 
 ### Fixed

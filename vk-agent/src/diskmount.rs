@@ -531,7 +531,9 @@ fn unescape_octal(s: &str) -> std::ffi::OsString {
 
 /// Unmount `target`, then remove the (now-empty) mountpoint best-effort — so a COPY/
 /// mount scratch dir or a bind target Docker would not persist does not litter the
-/// image. Even a pre-existing empty directory can be removed. Non-empty directories remain.
+/// image. Only a mountpoint the agent created is removed: a directory the image already
+/// had, such as an empty one a `RUN --mount` targets, stays. Non-empty directories
+/// remain.
 pub fn umount(target: &Path) -> Result<()> {
     let tgt = CString::new(target.as_os_str().as_bytes()).context("mountpoint has a NUL")?;
     // SAFETY: valid C string.
@@ -546,8 +548,27 @@ pub fn umount(target: &Path) -> Result<()> {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("unmounting {}", target.display()));
     }
-    let _ = fs::remove_dir(target);
+    // If the registry is unreadable, leave the mountpoint for `cleanup`.
+    // A stray empty directory is safer than deleting one from the image.
+    let noted = fs::read_to_string(CREATED_REGISTRY).unwrap_or_default();
+    if noted_created_in(&noted, target) && fs::remove_dir(target).is_ok() {
+        // Forget the path best-effort. A later step may reuse it for image content.
+        let _ = fs::write(CREATED_REGISTRY, without_created(&noted, target));
+    }
     Ok(())
+}
+
+/// Contents of [`CREATED_REGISTRY`] with all entries for `path` removed.
+fn without_created(text: &str, path: &Path) -> String {
+    text.lines()
+        .filter(|l| Path::new(l) != path)
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// Whether [`CREATED_REGISTRY`] lists `path` as agent-created during this boot.
+fn noted_created_in(text: &str, path: &Path) -> bool {
+    text.lines().any(|l| Path::new(l) == path)
 }
 
 /// Create `dir` and any missing parent levels the way BuildKit materializes a COPY
@@ -1470,6 +1491,21 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Unmounting removes only a mountpoint this boot recorded creating.
+    #[test]
+    fn only_a_recorded_mountpoint_is_the_agents_to_remove() {
+        let noted = "/mnt/src-a\n/src/cache\n";
+        assert!(super::noted_created_in(noted, Path::new("/src/cache")));
+        assert!(!super::noted_created_in(noted, Path::new("/src")));
+        assert!(!super::noted_created_in("", Path::new("/src")));
+        // A later step may create an image directory at the same path.
+        assert_eq!(
+            super::without_created(noted, Path::new("/src/cache")),
+            "/mnt/src-a\n"
+        );
+        assert_eq!(super::without_created(noted, Path::new("/src")), noted);
     }
 
     #[test]
