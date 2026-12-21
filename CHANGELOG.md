@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`vk-hub update` now waits up to 10 minutes for the hub to stage a release**, as
+  `vk-hub release add` does. On slow disks the command could time out after 30 seconds
+  with "reading the admin reply: Resource temporarily unavailable" while the update
+  continued.
+
 ## [0.140.0] - 2026-12-20
 
 ### Added

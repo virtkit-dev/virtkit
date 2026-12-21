@@ -55,11 +55,12 @@ const MAX_REPLY: u64 = 16 * 1024 * 1024;
 const MAX_REPLY_VALUE: usize = (MAX_REPLY - 64 * 1024) as usize;
 
 /// How long either side waits on the other. Every operation is a small redb transaction, but
-/// adding a release, which copies and hashes a binary first: see [`ADD_TIMEOUT`].
+/// some also transfer or check files. The CLI allows longer for those replies, including
+/// [`ADD_TIMEOUT`] for adding releases or tools and starting a hub update.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the CLI waits for a release or tools to be added: a gigabyte copied and hashed on
-/// a slow disk. An add retried after this ran out finds the release added and answers with it.
+/// Allow time to copy and hash a gigabyte on a slow disk. If a release was added after
+/// the CLI timed out, retrying the add returns that release.
 const ADD_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long the CLI waits for a medium to be uploaded: past the hub's own limit on one, the
@@ -2174,7 +2175,8 @@ impl Client {
 
     fn call<T: DeserializeOwned>(&self, call: Call) -> Result<T> {
         let timeout = match call {
-            Call::AddRelease { .. } | Call::AddTools { .. } => ADD_TIMEOUT,
+            // An update copies, hashes and checks the release before it answers.
+            Call::AddRelease { .. } | Call::AddTools { .. } | Call::UpdateHub { .. } => ADD_TIMEOUT,
             Call::AddMedium { .. } => MEDIA_WAIT,
             Call::RenameMedium { .. } => RENAME_WAIT,
             Call::FetchRelease { .. } | Call::FetchProgramRelease { .. } => FETCH_WAIT,
