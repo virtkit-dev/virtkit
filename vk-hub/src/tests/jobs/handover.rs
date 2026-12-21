@@ -67,7 +67,7 @@ async fn a_settled_hub_holds_off_job_messages_until_it_hands_over() {
     assert!(turn.is_err(), "a job message was handled while settled");
     // A job submitted meanwhile is answered at once, to retry, rather than held.
     let refused = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         api(
             addr,
             "POST",
@@ -81,7 +81,7 @@ async fn a_settled_hub_holds_off_job_messages_until_it_hands_over() {
     assert_eq!(refused.status, 503, "{refused:?}");
     drop(quiet);
     hub.handover.resume();
-    let _turn = tokio::time::timeout(Duration::from_secs(5), hub.handover.turn())
+    let _turn = tokio::time::timeout(Duration::from_secs(30), hub.handover.turn())
         .await
         .unwrap();
     assert!(!hub.handover.intake_paused() && !hub.handover.placing_paused());

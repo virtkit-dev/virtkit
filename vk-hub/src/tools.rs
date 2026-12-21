@@ -668,8 +668,22 @@ mod tests {
         context(&a, 0o022);
         // Created in another order, with another umask, at another time.
         std::fs::create_dir_all(b.join("sub")).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1100));
         context(&b, 0o077);
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+        for entry in [
+            "",
+            "sub",
+            "sub/deeper",
+            "sub/deeper/a",
+            "Dockerfile",
+            "apk-pins.txt",
+            "update.sh",
+        ] {
+            std::fs::File::open(b.join(entry))
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
         let (pa, pb) = (pack(&a).unwrap(), pack(&b).unwrap());
         assert_eq!(pa.sha256, pb.sha256);
         assert_eq!(pa.tar, pb.tar);

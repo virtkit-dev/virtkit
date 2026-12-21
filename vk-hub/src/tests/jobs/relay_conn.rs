@@ -420,7 +420,7 @@ async fn a_relay_s_connection_and_tickets_end_with_its_session() {
         }
     ));
     let mut ended = h2.ended.clone();
-    tokio::time::timeout(Duration::from_secs(10), ended.wait_for(|ended| *ended))
+    tokio::time::timeout(Duration::from_secs(30), ended.wait_for(|ended| *ended))
         .await
         .expect("the ended session's connection stayed open")
         .unwrap();
@@ -439,11 +439,11 @@ async fn a_hand_over_closes_relay_sessions() {
     let (status, _) = h2.capacity(json!({}), &[]).await;
     assert_eq!(status, 200);
     hub.handover.gate.close();
-    let closed = tokio::time::timeout(Duration::from_secs(5), session.recv())
+    let closed = tokio::time::timeout(Duration::from_secs(30), session.recv())
         .await
         .expect("the session was not closed");
     assert!(matches!(closed, Some(Message::Close(_))), "{closed:?}");
-    assert!(hub.handover.gate.drained(Duration::from_secs(5)).await);
+    assert!(hub.handover.gate.drained(Duration::from_secs(30)).await);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -467,7 +467,7 @@ async fn a_relay_s_close_is_answered_before_its_stream_ends() {
     };
     ws.close(Some(frame.clone())).await.unwrap();
     // Frames already in flight may precede the close reply.
-    let replied = tokio::time::timeout(Duration::from_secs(10), async {
+    let replied = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match ws.next().await {
                 Some(Ok(Message::Close(f))) => return f,
@@ -479,7 +479,7 @@ async fn a_relay_s_close_is_answered_before_its_stream_ends() {
     .await
     .expect("the hub did not answer the close");
     assert_eq!(replied, Some(frame));
-    let end = tokio::time::timeout(Duration::from_secs(10), ws.next())
+    let end = tokio::time::timeout(Duration::from_secs(30), ws.next())
         .await
         .expect("the stream did not end");
     assert!(end.is_none(), "{end:?}");
@@ -488,7 +488,7 @@ async fn a_relay_s_close_is_answered_before_its_stream_ends() {
 
 /// The next notice on `session`.
 async fn notice(session: &mut mpsc::UnboundedReceiver<Message>) -> HubRelayMsg {
-    let msg = tokio::time::timeout(Duration::from_secs(5), session.recv())
+    let msg = tokio::time::timeout(Duration::from_secs(30), session.recv())
         .await
         .expect("no notice came");
     let Some(Message::Text(text)) = msg else {
@@ -653,7 +653,7 @@ async fn a_peer_finds_a_hub_without_relay_connections_outdated() {
             if let Ok(stream) = acceptor.accept(tcp).await {
                 tokio::spawn(async move {
                     let _held = stream;
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    std::future::pending::<()>().await;
                 });
             }
         }

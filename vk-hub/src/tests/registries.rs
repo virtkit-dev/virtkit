@@ -136,7 +136,7 @@ async fn session_at(
 /// The code of the refusal that ends the session, past what came before it.
 async fn refusal(ws: &mut Client) -> RefusalCode {
     loop {
-        match tokio::time::timeout(Duration::from_secs(10), ws.next())
+        match tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .unwrap()
         {
@@ -173,7 +173,7 @@ async fn tell(ws: &mut Client, msg: &RegistryMsg) {
 
 async fn hear(ws: &mut Client) -> HubRegistryMsg {
     loop {
-        match tokio::time::timeout(Duration::from_secs(10), ws.next())
+        match tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .unwrap()
             .unwrap()
@@ -478,7 +478,7 @@ async fn pages_follow_registry_reports_not_heartbeats() {
         ..Inventory::default()
     };
     tell(&mut ws, &RegistryMsg::Inventory(inventory)).await;
-    tokio::time::timeout(Duration::from_secs(10), touched.changed())
+    tokio::time::timeout(Duration::from_secs(30), touched.changed())
         .await
         .expect("an inventory touches the pages")
         .unwrap();
@@ -847,15 +847,13 @@ async fn a_delete_goes_only_to_a_registry_that_takes_it() {
     assert_eq!(hear(&mut ws).await, HubRegistryMsg::Command(command));
 }
 
-/// Wait up to ten seconds for `done`.
+/// Wait up to thirty seconds for `done`.
 async fn wait_until(mut done: impl FnMut() -> bool) {
-    for _ in 0..200 {
-        if done() {
-            return;
-        }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("timed out");
 }
 
 fn db_registry(hub: &Hub) -> String {

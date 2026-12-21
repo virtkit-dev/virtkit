@@ -487,7 +487,7 @@ mod tests {
         let mut principal = hub.db.api_key(&key, crate::now_secs()).unwrap().unwrap();
         principal.instance = Some("s_1".into());
         seen(&hub, &principal, crate::now_secs());
-        tokio::time::timeout(Duration::from_secs(10), changes.changed())
+        tokio::time::timeout(Duration::from_secs(30), changes.changed())
             .await
             .unwrap()
             .unwrap();
@@ -508,7 +508,7 @@ mod tests {
             .record_client(&removed, "gone", "x", None, now, Durability::Immediate)
             .unwrap();
         let driver = tokio::spawn(drive(hub.clone()));
-        tokio::time::timeout(Duration::from_secs(10), changes.changed())
+        tokio::time::timeout(Duration::from_secs(30), changes.changed())
             .await
             .unwrap()
             .unwrap();

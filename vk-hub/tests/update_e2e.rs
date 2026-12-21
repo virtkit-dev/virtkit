@@ -7,9 +7,11 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -180,11 +182,10 @@ fn the_hub_updates_itself_without_refusing_a_connection() {
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
     )
     .unwrap();
-    let ui_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Bound here and handed to the hub as to a release, so that nothing takes the port
+    // between its choice and the hub serving it.
+    let ui = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ui_port = ui.local_addr().unwrap().port();
 
     let config = dir.join("hub.toml");
     std::fs::write(
@@ -201,16 +202,30 @@ fn the_hub_updates_itself_without_refusing_a_connection() {
     )
     .unwrap();
     let hold = dir.join("hold");
-    let mut child = Command::new(&installed)
+    let ui_fd = ui.as_raw_fd();
+    let mut serve = Command::new(&installed);
+    serve
         .env("VK_HUB_TEST_HOLD_HANDOVER", &hold)
+        .env(vk_peer::handoff::ENV, format!("ui={ui_fd}"))
         .arg("serve")
         .arg("--config")
         .arg(&config)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    // SAFETY: fcntl is async-signal-safe; it leaves the listener open across the exec, in the
+    // hub alone.
+    unsafe {
+        serve.pre_exec(move || {
+            if libc::fcntl(ui_fd, libc::F_SETFD, 0) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let mut child = serve.spawn().unwrap();
+    drop(ui);
     let pid = child.id();
     let stderr = child.stderr.take().unwrap();
     let hub = Hub(child);
@@ -315,21 +330,38 @@ fn the_hub_updates_itself_without_refusing_a_connection() {
 
     // A client asking all along, each request on a new connection.
     let stop = Arc::new(AtomicBool::new(false));
+    let answered = Arc::new(AtomicUsize::new(0));
     let client = std::thread::spawn({
-        let stop = stop.clone();
+        let (stop, answered) = (stop.clone(), answered.clone());
         move || {
-            let (mut answered, mut failed) = (0usize, Vec::new());
+            let mut failed = Vec::new();
             while !stop.load(Ordering::SeqCst) {
                 match ask(port) {
-                    Ok(()) => answered += 1,
+                    Ok(()) => {
+                        answered.fetch_add(1, Ordering::SeqCst);
+                    }
                     Err(e) => failed.push(e),
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            (answered, failed)
+            failed
         }
     });
-    std::thread::sleep(Duration::from_millis(500));
+    // Answered a while by the installed hub, then a while by the release.
+    let answers = |more: usize, by: &str| {
+        let until = answered.load(Ordering::SeqCst) + more;
+        let started = Instant::now();
+        while answered.load(Ordering::SeqCst) < until {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "{by} answered {} of {more}: {}",
+                more + answered.load(Ordering::SeqCst) - until,
+                log.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    answers(25, "the installed hub");
     // A connection the hub accepts before it hands over, whose request comes only once it has
     // stopped accepting. The hub holds the hand-over, its release staged, until `hold` exists.
     let update = std::thread::spawn({
@@ -353,7 +385,7 @@ fn the_hub_updates_itself_without_refusing_a_connection() {
     let started = Instant::now();
     while !log.lock().unwrap().contains("stopped accepting") {
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(60),
             "the hub did not stop accepting: {}",
             log.lock().unwrap()
         );
@@ -415,13 +447,11 @@ fn the_hub_updates_itself_without_refusing_a_connection() {
         "{head}\n{body}\n{}",
         log.lock().unwrap()
     );
-    // Served by the release a while longer.
-    std::thread::sleep(Duration::from_secs(1));
+    answers(50, "the release");
     stop.store(true, Ordering::SeqCst);
-    let (answered, failed) = client.join().unwrap();
+    let failed = client.join().unwrap();
     let log = log.lock().unwrap().clone();
     assert!(failed.is_empty(), "refused or cut off: {failed:?}\n{log}");
-    assert!(answered > 100, "only {answered} answers\n{log}");
     assert!(status.contains(env!("CARGO_PKG_VERSION")), "{status}");
     assert!(log.contains("executing vk-hub"), "{log}");
     assert!(

@@ -270,6 +270,14 @@ impl ViewCache {
         }
     }
 
+    /// How many loads hold VM `id`'s read: those waiting on it while it is under way.
+    #[cfg(test)]
+    pub(super) fn loads_on(&self, id: &str) -> usize {
+        self.lock()
+            .get(id)
+            .map_or(0, |slot| Arc::strong_count(slot) - 1)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Slot>>> {
         // Entries replaced whole: nothing half-written for a panic to leave behind.
         self.kept

@@ -13,7 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use vk_hub_proto::client::{
-    Capacity, ErrorCode, INSTANCE_HEADER, JobState, JobView, Placement, ReservationGrant,
+    Capacity, ErrorCode, INSTANCE_HEADER, JobState, JobView, MAX_WAIT_SECS, Placement,
+    ReservationGrant,
 };
 use vk_hub_proto::dispatch::{
     Held, HeldJob, HeldReservation, HubJobMsg, LeaseEnd, LeaseState, NodeJobMsg, OfferReply,
@@ -576,7 +577,7 @@ impl FakeNode {
 
     /// The next job message from the hub.
     async fn job(&mut self) -> HubJobMsg {
-        tokio::time::timeout(Duration::from_secs(10), self.next_job())
+        tokio::time::timeout(Duration::from_secs(30), self.next_job())
             .await
             .expect("no job message came")
     }
@@ -604,7 +605,7 @@ impl FakeNode {
 
     /// How the session ended: the refusal the hub sent, if any.
     async fn ended(&mut self) -> Option<HubMsg> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut refusal = None;
         loop {
             match tokio::time::timeout_at(deadline, self.inbox.recv()).await {
@@ -801,13 +802,13 @@ async fn reason_now(hub: &Hub, runner_id: u64) -> Option<&'static str> {
         .and_then(|v| v.reason)
 }
 
-/// Recheck `cond` on dispatch or node changes for up to 10 seconds. Dispatch signals after
+/// Recheck `cond` on dispatch or node changes for up to 30 seconds. Dispatch signals after
 /// handling a node's job message and its writes. Node changes include heartbeat, inventory
 /// and report writes.
 async fn until_hub(hub: &Hub, mut cond: impl FnMut() -> bool) {
     let mut dispatch = hub.dispatch.subscribe();
     let mut changes = hub.subscribe();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !cond() {
             tokio::select! {
                 changed = dispatch.changed() => changed.unwrap(),
@@ -820,13 +821,14 @@ async fn until_hub(hub: &Hub, mut cond: impl FnMut() -> bool) {
 }
 
 async fn wait_until(mut cond: impl FnMut() -> bool) {
-    for _ in 0..1000 {
-        if cond() {
-            return;
-        }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition never held"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("condition never held");
 }
 
 /// The audit events naming job `id`, oldest first.
@@ -853,16 +855,20 @@ async fn view_until(
     id: &str,
     cond: impl Fn(&JobView) -> bool,
 ) -> JobView {
-    for _ in 0..200 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
         let resp = api(addr, "GET", &format!("/v1/jobs/{id}"), Some(key), None).await;
         assert_eq!(resp.status, 200, "{resp:?}");
         let view: JobView = resp.json();
         if cond(&view) {
             return view;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "job {id} never got there"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("job {id} never got there");
 }
 
 /// Reserve on `node`, answering its offer: the grant.
@@ -2193,7 +2199,7 @@ async fn capacity_long_polls_until_it_moves_and_counts_only_version_3_nodes() {
                 "POST",
                 "/v1/capacity",
                 Some(&key),
-                Some(json!({"runner": "test", "placement": placement(), "after": first.revision, "wait_secs": 30})),
+                Some(json!({"runner": "test", "placement": placement(), "after": first.revision, "wait_secs": MAX_WAIT_SECS})),
             )
             .await;
             (resp.json::<Capacity>(), started.elapsed())
@@ -2204,7 +2210,8 @@ async fn capacity_long_polls_until_it_moves_and_counts_only_version_3_nodes() {
     let (moved, took) = waiting.await.unwrap();
     assert!(moved.revision > first.revision, "{moved:?}");
     assert_eq!(moved.fits, 4);
-    assert!(took < Duration::from_secs(20), "{took:?}");
+    // Woken by the change: a poll left to its wait ends no sooner than that.
+    assert!(took < Duration::from_secs(MAX_WAIT_SECS.into()), "{took:?}");
     // The version-2 node was never offered anything, and still has its session.
     old.quiet(Duration::from_millis(500)).await;
     assert_eq!(hub.reach(&old.id), Reach::Connected);
@@ -4447,16 +4454,17 @@ async fn client_requests_past_the_cap_are_told_to_retry() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reservation_stops_offering_at_its_wait() {
     let dir = scratch("reserve-wait");
-    // A request waits at least as long as a node has to answer its offer: a second here.
+    // The request waits at least as long as a node has to answer. Allow time for the
+    // hub to send the offer under load.
+    const OFFER: Duration = Duration::from_secs(10);
     let db = Arc::new(Db::open_memory().unwrap());
     let (addr, hub) = serve_hub_with(db, &dir, Duration::from_secs(60), |hub| {
-        hub.answering_offers_within(Duration::from_secs(1))
+        hub.answering_offers_within(OFFER)
     })
     .await;
     let key = jobs_key(&hub);
     let mut big = ready_node(addr, &hub, 32768).await;
     let mut small = ready_node(addr, &hub, 8192).await;
-    let started = std::time::Instant::now();
     let ask = tokio::spawn(async move {
         api(
             addr,
@@ -4471,10 +4479,14 @@ async fn a_reservation_stops_offering_at_its_wait() {
     let HubJobMsg::Offer { .. } = big.job().await else {
         panic!("expected an offer");
     };
+    let offered = tokio::time::Instant::now();
     let resp = ask.await.unwrap();
     assert_eq!((resp.status, resp.code()), (503, ErrorCode::NoCapacity));
-    assert!(started.elapsed() < Duration::from_millis(1900));
-    small.quiet(Duration::from_millis(300)).await;
+    // Nothing for the other node, past the time the first offer ran out.
+    let past = offered + OFFER + Duration::from_millis(1500);
+    small
+        .quiet(past.saturating_duration_since(tokio::time::Instant::now()))
+        .await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

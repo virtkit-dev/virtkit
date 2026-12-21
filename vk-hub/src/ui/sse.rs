@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap(), opening);
         *lock(&shown) = "A".to_string();
         changes.send_modify(|n| *n += 1);
-        let next = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        let next = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
         assert_eq!(next.unwrap().unwrap(), event("t", "A"));
     }
 

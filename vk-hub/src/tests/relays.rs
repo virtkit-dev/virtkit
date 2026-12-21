@@ -211,7 +211,7 @@ async fn tell(ws: &mut impl RelayWs, msg: &RelayMsg) {
 
 async fn hear(ws: &mut impl RelayWs) -> HubRelayMsg {
     loop {
-        match tokio::time::timeout(Duration::from_secs(10), ws.next())
+        match tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .unwrap()
             .unwrap()
@@ -469,17 +469,15 @@ async fn a_relay_past_the_hub_s_runner_or_request_limits_is_refused() {
     let mut inventory = inventory("https://gitlab.example.com");
     at_limits(&mut inventory);
     tell(&mut ws, &RelayMsg::Inventory(inventory)).await;
-    for _ in 0..1000 {
-        let row = hub.db.relay(&id).unwrap().unwrap();
-        if row
+    eventually(|| {
+        hub.db
+            .relay(&id)
+            .unwrap()
+            .unwrap()
             .inventory
             .is_some_and(|i| i.runners.len() == gl::MAX_RUNNERS)
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the inventory at the limits was not taken");
+    })
+    .await;
 }
 
 /// A relay's update: refused before it is sent when the relay's inventory says it would refuse

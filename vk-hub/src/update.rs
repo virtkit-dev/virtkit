@@ -1693,7 +1693,12 @@ mod tests {
         let e = lock_instance(&dir).unwrap_err();
         assert!(format!("{e:#}").contains("already serving"), "{e:#}");
         drop(held);
-        lock_instance(&dir).unwrap();
+        // A child another test forks shares the lock until it execs: wait for it to let go.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while let Err(e) = lock_instance(&dir) {
+            assert!(std::time::Instant::now() < deadline, "{e:#}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

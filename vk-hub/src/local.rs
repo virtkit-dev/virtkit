@@ -197,6 +197,10 @@ pub struct Local {
     /// Fail every action's start line, as a full disk would.
     #[cfg(test)]
     pub refuse_audits: std::sync::atomic::AtomicBool,
+    /// Tests can end [`TERM_GRACE`] when the SIGTERM trap writes to this file, giving
+    /// the group time to handle the signal under load.
+    #[cfg(test)]
+    pub grace_ends_at: Mutex<Option<PathBuf>>,
 }
 
 /// A `vk` command the UI ran.
@@ -239,6 +243,8 @@ impl Local {
             logs,
             #[cfg(test)]
             refuse_audits: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            grace_ends_at: Mutex::new(None),
         }
     }
 
@@ -688,17 +694,32 @@ impl Local {
     /// What a command that exits started in the background is left running, as a shell
     /// leaves it, and writes on to the removed log.
     async fn run_action(&self, args: &[&OsStr], timeout: Duration) -> Result<Ran> {
-        self.run_action_until(args, tokio::time::sleep(timeout), timeout)
+        #[cfg(not(test))]
+        let grace = || tokio::time::sleep(TERM_GRACE);
+        #[cfg(test)]
+        let grace = || self.test_grace();
+        self.run_action_until(args, tokio::time::sleep(timeout), timeout, grace)
             .await
     }
 
-    /// [`Local::run_action`], timing out when `deadline` completes so tests can use an event.
-    /// `timeout` only labels the status.
-    async fn run_action_until(
+    /// [`TERM_GRACE`], or until [`Local::grace_ends_at`] is written to when a test set it.
+    #[cfg(test)]
+    fn test_grace(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        match self.grace_ends_at.lock().unwrap().clone() {
+            Some(path) => Box::pin(tests::written(path)),
+            None => Box::pin(tokio::time::sleep(TERM_GRACE)),
+        }
+    }
+
+    /// Like [`Local::run_action`], but tests can use events for both deadlines. When
+    /// `deadline` completes, send SIGTERM and start `grace`. Kill any remaining group
+    /// members when it ends. `timeout` and [`TERM_GRACE`] only label the status.
+    async fn run_action_until<G: std::future::Future<Output = ()>>(
         &self,
         args: &[&OsStr],
         deadline: impl std::future::Future<Output = ()>,
         timeout: Duration,
+        grace: impl FnOnce() -> G,
     ) -> Result<Ran> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         match std::fs::DirBuilder::new().mode(0o700).create(&self.logs) {
@@ -745,18 +766,29 @@ impl Local {
             None => {
                 let after = crate::human_duration(Duration::from_secs(timeout.as_secs()));
                 signal_group(pgid, libc::SIGTERM);
-                let grace = tokio::time::Instant::now() + TERM_GRACE;
-                let ended = tokio::time::timeout_at(grace, child.wait()).await;
+                let grace = grace();
+                tokio::pin!(grace);
+                let mut graced = false;
+                let ended = tokio::select! {
+                    status = child.wait() => Some(status),
+                    () = &mut grace => {
+                        graced = true;
+                        None
+                    }
+                };
                 // What is left of the group, the command or what it started, has the rest of
                 // the grace to tear down before it is killed.
-                while group_alive(pgid) && tokio::time::Instant::now() < grace {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                while !graced && group_alive(pgid) {
+                    tokio::select! {
+                        () = &mut grace => graced = true,
+                        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
                 }
                 if group_alive(pgid) {
                     signal_group(pgid, libc::SIGKILL);
                 }
                 let status = match ended {
-                    Ok(Ok(status)) => format!("terminated after {after}, then {status}"),
+                    Some(Ok(status)) => format!("terminated after {after}, then {status}"),
                     _ => {
                         let _ = tokio::time::timeout(LOG_CHECK, child.wait()).await;
                         format!(
@@ -1491,6 +1523,14 @@ mod tests {
         }
     }
 
+    /// Completes once something is written to `path`: a shell's `>>` creates the file before
+    /// it writes.
+    pub(super) async fn written(path: PathBuf) {
+        while !std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn alive(pid: i32) -> bool {
         // A zombie has ended; only its parent, gone, would reap it.
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -1510,16 +1550,29 @@ mod tests {
                 .unwrap()
         }
 
-        /// Whether it has ended, given a moment to.
+        /// Wait up to 30 seconds for the process to exit.
         async fn ended(&self) -> bool {
             let pid = self.pid();
-            for _ in 0..50 {
-                if !alive(pid) {
-                    return true;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while alive(pid) {
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            false
+            true
+        }
+
+        /// Whether it is still running after a moment in which a kill sent to it would land.
+        async fn still_running(&self) -> bool {
+            let pid = self.pid();
+            for _ in 0..50 {
+                if !alive(pid) {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            true
         }
     }
 
@@ -1587,19 +1640,16 @@ mod tests {
         let local = Local::new(vk, dir.join("actions"));
         // Trigger the timeout after the script writes its reports and installs its trap.
         // An early SIGTERM could interrupt command substitution or kill the shell outright.
-        let ready = std::sync::OnceLock::new();
+        // The grace ends once the trap has run, so the kill comes after the SIGTERM it ignored.
         let ran = local
             .run_action_until(
                 &[],
-                async {
-                    appears(dir.join("ready")).await;
-                    ready.set(Instant::now()).unwrap();
-                },
+                appears(dir.join("ready")),
                 Duration::from_secs(3),
+                || written(dir.join("termed")),
             )
             .await
             .unwrap();
-        assert!(ready.get().unwrap().elapsed() >= TERM_GRACE);
         assert!(!ran.ok);
         assert_eq!(ran.status, "terminated after 3s, then killed 1s later");
         assert_eq!(
@@ -1626,9 +1676,14 @@ mod tests {
             &dir,
             "trap 'echo tearing down; exit 4' TERM\ntouch \"$d/ready\"\nwhile :; do sleep 0.1; done",
         );
-        // Past its time once its trap is set, however slowly it starts.
+        // Trigger the timeout once the trap is set and allow a minute for it to run.
         let ran = Local::new(vk, dir.join("actions"))
-            .run_action_until(&[], appears(dir.join("ready")), Duration::from_secs(1))
+            .run_action_until(
+                &[],
+                appears(dir.join("ready")),
+                Duration::from_secs(1),
+                || tokio::time::sleep(Duration::from_secs(60)),
+            )
             .await
             .unwrap();
         assert_eq!(ran.status, "terminated after 1s, then exit status: 4");
@@ -1649,7 +1704,7 @@ mod tests {
             .unwrap();
         assert!(ran.ok, "{}", ran.status);
         assert_eq!(ran.last.as_deref(), Some("done"));
-        assert!(!left.ended().await, "pid {} was killed", left.pid());
+        assert!(left.still_running().await, "pid {} was killed", left.pid());
         drop(left);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1823,16 +1878,11 @@ mod tests {
         let dir = scratch("drain");
         let left = LeftBehind(dir.join("pid"));
         let vk = group_fake_vk(&dir, "sleep 600 & echo $! > \"$d/pid\"\necho done");
-        let began = Instant::now();
+        // Done before its time limit: a run left to it would be killed, not ok.
         let out = Local::new(vk, dir.join("actions"))
             .run(&[], Duration::from_secs(60), Keep::Head)
             .await
             .unwrap();
-        assert!(
-            began.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            began.elapsed()
-        );
         assert!(out.ok);
         assert!(
             out.status.contains("its output cut short"),

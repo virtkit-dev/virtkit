@@ -36,6 +36,16 @@ async fn start_with_vk(
     vk: std::path::PathBuf,
     fresh: Duration,
 ) -> (SocketAddr, Arc<Hub>, String, Arc<Local>) {
+    let (addr, hub, origin, local, _) = start_with_vk_ui(origin, vk, fresh).await;
+    (addr, hub, origin, local)
+}
+
+/// [`start_with_vk`], and the UI it serves.
+async fn start_with_vk_ui(
+    origin: Option<&str>,
+    vk: std::path::PathBuf,
+    fresh: Duration,
+) -> (SocketAddr, Arc<Hub>, String, Arc<Local>, Arc<Ui>) {
     let listener = crate::server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
     let origin = origin.map_or_else(|| format!("http://{addr}"), str::to_string);
@@ -49,8 +59,9 @@ async fn start_with_vk(
     if let Site::Local(site) = &mut ui.site {
         site.views = local::ViewCache::new(fresh);
     }
-    tokio::spawn(serve(listener, None, Arc::new(ui)));
-    (addr, hub, origin, local)
+    let ui = Arc::new(ui);
+    tokio::spawn(serve(listener, None, ui.clone()));
+    (addr, hub, origin, local, ui)
 }
 
 struct Reply {
@@ -799,7 +810,7 @@ async fn a_form_too_large_or_too_slow_is_refused() {
     stream.write_all(head.as_bytes()).await.unwrap();
     let mut resp = Vec::new();
     // What it left unread may reset the connection after its answer.
-    let _ = tokio::time::timeout(FORM_TIMEOUT * 5, stream.read_to_end(&mut resp))
+    let _ = tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut resp))
         .await
         .unwrap();
     assert!(
@@ -815,7 +826,7 @@ async fn a_form_too_large_or_too_slow_is_refused() {
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     let mut resp = Vec::new();
-    tokio::time::timeout(FORM_TIMEOUT * 5, stream.read_to_end(&mut resp))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut resp))
         .await
         .unwrap()
         .unwrap();
@@ -868,7 +879,7 @@ impl Events {
 
     /// Read more; `false` at the end of the connection.
     async fn fill(&mut self) -> bool {
-        tokio::time::timeout(Duration::from_secs(10), self.read_more())
+        tokio::time::timeout(Duration::from_secs(30), self.read_more())
             .await
             .expect("the stream went quiet")
     }
@@ -1121,15 +1132,19 @@ async fn a_session_s_streams_close_as_it_expires() {
         .db
         .create_login(Role::Viewer, Duration::from_secs(60), "uid 0", now)
         .unwrap();
-    // Opened as if hours ago, so it has seconds left.
-    let opened = now + 3 - store::UI_SESSION_TTL.as_secs();
+    // Backdate the session, leaving 20 seconds to open the stream before expiry.
+    const LEFT: u64 = 20;
+    let opened = now + LEFT - store::UI_SESSION_TTL.as_secs();
     let (secret, session) = hub.db.redeem_login(&token, opened).unwrap().unwrap();
-    assert_eq!(session.expires_at, now + 3);
+    assert_eq!(session.expires_at, now + LEFT);
     let cookie = format!("{COOKIE}={secret}");
     let mut events = live(addr, "/events/vms", &cookie).await;
-    tokio::time::timeout(Duration::from_secs(10), assert_signed_out(&mut events))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(LEFT + 30),
+        assert_signed_out(&mut events),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1161,16 +1176,18 @@ async fn live_pages_are_capped_per_session_and_in_all() {
     assert_eq!(get(addr, "/", Some(&third)).await.status, 200);
     // A stream gone gives its place back.
     drop(open.pop());
-    let mut again = None;
-    for _ in 0..100 {
-        let stream = Events::open(addr, "/events/vms", &third).await;
-        if stream.head.starts_with("HTTP/1.1 200") {
-            again = Some(stream);
-            break;
-        }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !Events::open(addr, "/events/vms", &third)
+        .await
+        .head
+        .starts_with("HTTP/1.1 200")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the place was not given back"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(again.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1456,7 +1473,10 @@ while [ ! -e "$dir/go" ]; do sleep 0.05; done
 echo "read by $$""#,
     );
     // Nothing read is shown again: a load that did not join the read would run its own.
-    let (addr, hub, _, local) = start_with_vk(None, vk.clone(), Duration::ZERO).await;
+    let (addr, hub, _, local, ui) = start_with_vk_ui(None, vk.clone(), Duration::ZERO).await;
+    let Site::Local(site) = &ui.site else {
+        panic!("not a local UI");
+    };
     let scratch = vk.parent().unwrap().to_path_buf();
     let state = scratch.join("state");
     std::fs::create_dir_all(&state).unwrap();
@@ -1477,15 +1497,24 @@ echo "read by $$""#,
             .count()
     };
     let first = load();
-    for _ in 0..200 {
-        if logs_run() > 0 {
-            break;
-        }
+    let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+    while logs_run() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first load read nothing"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(logs_run(), 1);
     let (second, third) = (load(), load());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Let the read go only once both later loads wait on it.
+    while site.views.loads_on(&id) < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the later loads did not join"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(!first.is_finished() && !second.is_finished() && !third.is_finished());
     std::fs::write(scratch.join("go"), b"").unwrap();
     let pages = [
@@ -1946,6 +1975,8 @@ while :; do sleep 0.1; done"#,
     );
     let ran = vk.parent().unwrap().join("ran");
     let (_, hub, _, local) = start_with_vk(None, vk.clone(), local::VIEWS_FRESH).await;
+    // Killed once its trap has run, however late a loaded host runs it.
+    *local.grace_ends_at.lock().unwrap() = Some(ran.clone());
     let command = local
         .start(
             &hub,
@@ -9564,7 +9595,7 @@ async fn uploads_until(
     uploads: &mut tokio::sync::watch::Receiver<operations::Uploads>,
     done: impl FnMut(&operations::Uploads) -> bool,
 ) {
-    tokio::time::timeout(Duration::from_secs(10), uploads.wait_for(done))
+    tokio::time::timeout(Duration::from_secs(30), uploads.wait_for(done))
         .await
         .expect("uploads did not get there")
         .unwrap();
@@ -9639,7 +9670,7 @@ async fn an_upload_cut_short_leaves_nothing_behind() {
     ];
     let (_, _, mut stream) = upload_until(addr, &origin, &operator, &form, FILE_START).await;
     let mut resp = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut resp))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut resp))
         .await
         .unwrap()
         .unwrap();
@@ -9689,8 +9720,12 @@ async fn one_upload_at_a_time() {
         ("file", &bin),
     ];
 
-    // Still in its CSRF token, so far from its file.
-    let fields = trickle_upload(addr, &origin, &operator, &form, &csrf.as_bytes()[..8]).await;
+    // Still in its CSRF token, held there: it never reaches its file.
+    let (_, _, held) = upload_until(addr, &origin, &operator, &form, &csrf.as_bytes()[..8]).await;
+    let fields = tokio::spawn(async move {
+        let _held = held;
+        std::future::pending::<()>().await;
+    });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let reply = post_upload(addr, &origin, &operator, &form, &[]).await;
     assert_eq!(reply.status, 303, "{}", reply.body);
@@ -9966,7 +10001,7 @@ async fn a_connection_accepted_before_the_hand_over_is_answered() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (addr, hub, _origin, dir) = start_fleet_releases(None).await;
     // Once the accept loop counts itself, waiting to accept; then the connection, accepted.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while hub.handover.gate.live() < 1 {
         assert!(tokio::time::Instant::now() < deadline, "not accepting");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -9984,13 +10019,13 @@ async fn a_connection_accepted_before_the_hand_over_is_answered() {
         .await
         .unwrap();
     let mut answer = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut answer))
         .await
         .unwrap()
         .unwrap();
     let answer = String::from_utf8_lossy(&answer);
     assert!(answer.starts_with("HTTP/1.1 "), "{answer:?}");
-    assert!(hub.handover.gate.drained(Duration::from_secs(5)).await);
+    assert!(hub.handover.gate.drained(Duration::from_secs(30)).await);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -10339,7 +10374,7 @@ async fn a_live_page_s_stream_ends_as_the_hub_hands_over() {
     while let Some(event) = events.next().await {
         assert!(!event.starts_with("event: close"), "{event}");
     }
-    assert!(hub.handover.gate.drained(Duration::from_secs(5)).await);
+    assert!(hub.handover.gate.drained(Duration::from_secs(30)).await);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -18918,7 +18953,7 @@ async fn install_media_are_listed_described_and_kept_by_operators() {
                 &headers,
                 &body[..file_at],
             );
-            tokio::time::timeout(Duration::from_secs(10), reply)
+            tokio::time::timeout(Duration::from_secs(30), reply)
                 .await
                 .expect("waited for the file")
         }

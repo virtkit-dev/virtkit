@@ -5855,7 +5855,7 @@ mod tests {
 
     /// Until a request waits for an admission's pending write.
     async fn wait_for_admission_waiter(hub: &Hub) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while hub
                 .dispatch
                 .admission_waits
@@ -5905,7 +5905,7 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !hub.dispatch.lock().pending_admissions.contains("ticket") {
                 tokio::task::yield_now().await;
             }
@@ -5960,7 +5960,7 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !hub.dispatch.lock().pending_admissions.contains("ticket") {
                 tokio::task::yield_now().await;
             }
@@ -6165,7 +6165,7 @@ mod tests {
         let (worker_hub, worker_principal) = (hub.clone(), principal.clone());
         let claim =
             tokio::spawn(async move { claim(&worker_hub, &worker_principal, "reservation").await });
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !hub.dispatch.lock().pending_admissions.contains("ticket") {
                 tokio::task::yield_now().await;
             }

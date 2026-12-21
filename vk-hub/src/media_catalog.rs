@@ -1317,7 +1317,7 @@ mod tests {
             stop,
         ));
         // Downloading starts at zero. Wait for a progress callback to confirm bytes arrived.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let status = hub.media_catalog.status().unwrap();
             if matches!(status.items[0].phase, Phase::Downloading { got } if got > 0) {
@@ -1328,7 +1328,7 @@ mod tests {
         }
         assert!(hub.media_uploads.clone().try_acquire_owned().is_err());
         cancel(&hub, "uid 8").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .expect("the run ends at once")
             .unwrap();

@@ -1777,7 +1777,7 @@ mod tests {
                 tx.send(Ok(Bytes::copy_from_slice(c))).await.unwrap();
             }
         });
-        let mut form = file_form(rx, length, Duration::from_secs(5)).await;
+        let mut form = file_form(rx, length, Duration::from_secs(60)).await;
         let head = Head::read(&mut form).await.unwrap();
         let got = forward(&mut form, 100_000, head, collect).await.unwrap();
         assert_eq!(got, vec![7u8; 100_000]);
@@ -1831,7 +1831,7 @@ mod tests {
         let mut form = file_form(rx, length, Duration::from_secs(60)).await;
         let head = Head::read(&mut form).await.unwrap();
         let failed = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             forward(&mut form, 100_000, head, |_body| async {
                 Err::<(), _>(anyhow::Error::from(crate::media::refusal(
                     "r1",

@@ -406,8 +406,8 @@ mod tests {
     where
         S: Stream<Item = Result<Bytes, E>> + Unpin,
     {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        Multipart::new(s, "XyZ", max, deadline, Duration::from_secs(5))
+        let deadline = Instant::now() + Duration::from_secs(60);
+        Multipart::new(s, "XyZ", max, deadline, Duration::from_secs(60))
     }
 
     const FORM: &[u8] = b"--XyZ\r\n\
@@ -570,7 +570,7 @@ mod tests {
             stalled,
             "XyZ",
             1 << 20,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(60),
             Duration::from_millis(50),
         );
         assert_eq!(m.next_part().await.unwrap_err(), Refusal::Slow);

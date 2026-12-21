@@ -1404,6 +1404,7 @@ pub(crate) mod tests {
         format!("http://{addr}")
     }
 
+    /// Allow for slow uploads under load. Stall tests set shorter limits on their own target.
     pub(crate) fn fake_target(url: String) -> Target {
         Target {
             registry: "r".into(),
@@ -1412,12 +1413,21 @@ pub(crate) mod tests {
             ca_pem: None,
             token: "vkt_x".into(),
             limits: Limits {
-                connect: Duration::from_secs(5),
-                stall: Duration::from_secs(1),
-                answer: Duration::from_secs(1),
-                total: Duration::from_secs(60),
+                connect: Duration::from_secs(60),
+                stall: Duration::from_secs(60),
+                answer: Duration::from_secs(60),
+                total: Duration::from_secs(120),
             },
         }
+    }
+
+    /// [`fake_target`], given up on after a second without a byte taken, or without an
+    /// answer once all were sent.
+    fn impatient_target(url: String) -> Target {
+        let mut target = fake_target(url);
+        target.limits.stall = Duration::from_secs(1);
+        target.limits.answer = Duration::from_secs(1);
+        target
     }
 
     fn chunks(parts: Vec<Result<Bytes>>) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
@@ -1536,24 +1546,24 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_stalled_upload_is_abandoned() {
         // The source stops giving bytes.
-        let honest = fake_target(fake_registry(Answer::Honest).await);
+        let honest = impatient_target(fake_registry(Answer::Honest).await);
         let first = futures::stream::iter([Ok(Bytes::from_static(b"abc"))]);
         let err = send_err(&honest, 10, first.chain(futures::stream::pending())).await;
         assert!(err.contains("no byte went"), "{err}");
         // The registry stops taking them.
-        let hold = fake_target(fake_registry(Answer::Hold).await);
+        let hold = impatient_target(fake_registry(Answer::Hold).await);
         let (size, body) = mib(64);
         let err = send_err(&hold, size, body).await;
         assert!(err.contains("no byte went"), "{err}");
         // The registry takes them all and never answers.
-        let mute = fake_target(fake_registry(Answer::Mute).await);
+        let mute = impatient_target(fake_registry(Answer::Mute).await);
         let err = send_err(&mute, 3, chunks(vec![Ok(Bytes::from_static(b"abc"))])).await;
         assert!(err.contains("did not answer"), "{err}");
         // Bytes trickling in forever still end.
+        // The total timeout fires first, whatever load does to the bytes: the stall limit is
+        // [`fake_target`]'s minute.
         let mut slow = fake_target(fake_registry(Answer::Honest).await);
         slow.limits.total = Duration::from_secs(2);
-        // The total timeout must fire first even if load delays the first byte.
-        slow.limits.stall = Duration::from_secs(10);
         let trickle = futures::stream::unfold((), |()| async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             Some((Ok(Bytes::from_static(b"x")), ()))

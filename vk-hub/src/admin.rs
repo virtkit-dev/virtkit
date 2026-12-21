@@ -2546,11 +2546,9 @@ mod tests {
         drop(live);
         // The listener is gone and the socket file stays: a stale one, replaced — once a child
         // another test forked meanwhile has exec'd, closing the copy of the socket it got.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut again = bind(&path);
-        for _ in 0..250 {
-            if again.is_ok() {
-                break;
-            }
+        while again.is_err() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
             again = bind(&path);
         }

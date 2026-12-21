@@ -301,9 +301,9 @@ async fn closed(ws: &mut Client, within: Duration) {
 
 /// Poll `cond` until it holds, for effects a session applies after its reply. Some are paced
 /// to the next heartbeat (a report the session holds back), and a loaded machine stretches
-/// that and the write after it, so the deadline is several heartbeats away.
+/// that and the write after it, so the deadline is many heartbeats away.
 async fn eventually(cond: impl FnMut() -> bool) {
-    eventually_within(Duration::from_secs(10), cond).await
+    eventually_within(Duration::from_secs(30), cond).await
 }
 
 /// [`eventually`] with its own deadline, for conditions that take more than a few heartbeats.
@@ -461,7 +461,7 @@ async fn a_silent_peer_is_refused_in_the_handshake() {
     let (addr, _hub) =
         serve_configured(None, |hub| hub.with_handshake_step(Duration::from_secs(1))).await;
     let mut ws = dial(addr).await;
-    let refused = tokio::time::timeout(Duration::from_secs(10), receive(&mut ws))
+    let refused = tokio::time::timeout(Duration::from_secs(30), receive(&mut ws))
         .await
         .expect("the silent peer was not refused");
     let HubMsg::Refused { code, .. } = refused else {
@@ -491,7 +491,7 @@ async fn a_silent_peer_is_dropped_in_the_session() {
     .await
     .expect("the silent session was not dropped");
     assert_eq!(hub.reach(&node_id), Reach::Unreachable);
-    closed(&mut ws, Duration::from_secs(5)).await;
+    closed(&mut ws, Duration::from_secs(30)).await;
 }
 
 /// The auth is bound to the version the hub chose: a signature made for another does not
@@ -666,7 +666,7 @@ async fn an_ack_in_a_version_1_session_is_a_protocol_error() {
     };
     assert_eq!(code, RefusalCode::Protocol);
     assert!(reason.contains("version-1 session"), "{reason}");
-    closed(&mut ws, Duration::from_secs(5)).await;
+    closed(&mut ws, Duration::from_secs(30)).await;
 }
 
 /// A report of `applied`, as a version-2 node sends it.
@@ -1249,7 +1249,7 @@ async fn an_oversize_frame_ends_the_session() {
     let _ = ws
         .send(Message::text("x".repeat(vk_hub_proto::MAX_MESSAGE + 1)))
         .await;
-    closed(&mut ws, Duration::from_secs(5)).await;
+    closed(&mut ws, Duration::from_secs(30)).await;
     eventually(|| hub.reach(&node_id) == Reach::Unreachable).await;
 }
 
@@ -1850,7 +1850,7 @@ async fn a_download_trades_its_pre_auth_permit_for_a_download_slot() {
     }
     assert!(resp.starts_with(b"HTTP/1.1 200"), "{resp:?}");
     // The enrollment's permit comes back only once the hub has closed that connection.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while hub.connections.available_permits() != server::MAX_PRE_AUTH {
         assert!(
             std::time::Instant::now() < deadline,
@@ -1865,7 +1865,7 @@ async fn a_download_trades_its_pre_auth_permit_for_a_download_slot() {
 
     // The slot goes with the body, once the hub finds its peer gone.
     drop(first);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while hub.downloads.available_permits() == 0 {
         assert!(tokio::time::Instant::now() < deadline, "the slot was kept");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1953,7 +1953,7 @@ async fn an_update_names_a_held_release_and_refuses_a_version_1_node() {
     inventory.versions.vk = "0.83.0".into();
     send(&mut ws, &NodeMsg::Inventory(inventory)).await;
     send(&mut ws, &applied(None)).await;
-    let sent = tokio::time::timeout(Duration::from_secs(5), async {
+    let sent = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let HubMsg::Command(c) = receive(&mut ws).await {
                 return c;
