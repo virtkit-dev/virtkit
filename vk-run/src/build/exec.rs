@@ -177,6 +177,10 @@ pub trait Executor {
     /// `workdir` is the active `WORKDIR`, against which a relative destination resolves
     /// (Docker semantics).
     fn copy(&mut self, fs: &Rootfs, op: &Copy, from: Option<&Rootfs>, workdir: &str) -> Result<()>;
+    /// Create the absolute `WORKDIR` path in `fs` and any missing parents, as BuildKit
+    /// does. New directories belong to the active `USER` (`user[:group]`, `None` for
+    /// root). Existing directories stay unchanged.
+    fn workdir(&mut self, fs: &Rootfs, dir: &str, owner: Option<&str>) -> Result<()>;
 
     /// Declare a stage's inputs before its instructions run: the stages it will
     /// `COPY --from` / `RUN --mount=from` (their committed rootfs), and its build
@@ -353,6 +357,11 @@ impl Executor for DryRun {
         ));
         Ok(())
     }
+    fn workdir(&mut self, _fs: &Rootfs, dir: &str, owner: Option<&str>) -> Result<()> {
+        self.transcript
+            .push(format!("workdir {dir} [owner={}]", owner.unwrap_or("root")));
+        Ok(())
+    }
     fn stage_sources(&mut self, sources: &[Rootfs], context: &Path) -> Result<()> {
         // The declaration itself, not just its effect: a real backend can only attach a source
         // it was told about before the boot, so a test has to be able to see what was declared.
@@ -383,8 +392,9 @@ fn run_invocation(shell: &str, heredoc: bool, state: &ShellState) -> (Vec<String
     } else {
         &state.workdir
     };
-    // WORKDIR creates the directory (as Docker does), so `cd` into a not-yet-existing
-    // workdir succeeds; best-effort so a non-root RUN over an existing dir still runs.
+    // WORKDIR creates its directory, but an inherited one may be missing or a RUN
+    // may have removed it. As in Docker, try to create it before `cd`. Ignore mkdir
+    // errors so a non-root RUN can still enter an existing directory.
     let q = crate::shell::quote(wd);
     if heredoc {
         // On a line of its own: a heredoc script may hold no command at all.
@@ -691,6 +701,9 @@ impl Executor for Planner {
         _from: Option<&Rootfs>,
         _workdir: &str,
     ) -> Result<()> {
+        bail!("Planner backend does not run instructions")
+    }
+    fn workdir(&mut self, _fs: &Rootfs, _dir: &str, _owner: Option<&str>) -> Result<()> {
         bail!("Planner backend does not run instructions")
     }
     fn export_ext4(&mut self, _fs: &Rootfs, _out: &Path, _format: ImageFormat) -> Result<Exported> {
@@ -2429,10 +2442,7 @@ fn scratch_mount_target(specs: &[&Mount]) -> Result<Option<String>> {
 }
 
 /// Resolve a `COPY` destination against the active `WORKDIR`: an absolute dest is used
-/// verbatim, a relative one joins onto `workdir` (Docker semantics). `workdir` is expected
-/// absolute — a relative `WORKDIR` is stored verbatim (not stacked onto the previous one, a
-/// pre-existing limitation) and so yields a relative dest, which stays consistent with how
-/// `RUN` uses `WORKDIR` as its cwd from `/`.
+/// verbatim, a relative one joins onto `workdir` (Docker semantics), which is absolute.
 pub fn resolve_copy_dest(dest: &str, workdir: &str) -> String {
     if dest.starts_with('/') {
         return dest.to_string();
@@ -2615,7 +2625,7 @@ impl Executor for MicroVm {
             .copied()
             .find(|m| m.from.as_deref() == Some("scratch"));
         let needs_scratch = scratch_target.is_some();
-        // Boot the stage's guest once (on the first RUN/COPY) and reuse it while its
+        // Boot the stage's guest once (on the first step that needs it) and reuse it while its
         // attached source batch satisfies the next instruction.
         self.ensure_session_with(fs, &needed, needs_scratch)?;
 
@@ -2839,6 +2849,21 @@ impl Executor for MicroVm {
             return Err(step_failure(kills_before, oom_after, failure, teardown));
         }
         teardown
+    }
+    fn workdir(&mut self, fs: &Rootfs, dir: &str, owner: Option<&str>) -> Result<()> {
+        self.ensure_session_with(fs, &[], false)?;
+        let session = self.session.as_ref().expect("session booted");
+        // Use the agent because a `FROM scratch` stage has no `mkdir`.
+        let mut argv = vec![GUEST_AGENT.to_string(), "mkdir".to_string()];
+        if let Some(owner) = owner {
+            argv.push("--chown".into());
+            argv.push(owner.to_string());
+        }
+        argv.push(dir.to_string());
+        if block_on(session.exec(&argv, None, &self.output_sink))? != 0 {
+            bail!("WORKDIR {dir}: creating the directory failed");
+        }
+        Ok(())
     }
     fn export_ext4(&mut self, fs: &Rootfs, out: &Path, format: ImageFormat) -> Result<Exported> {
         let image = self.stage_image(fs)?;
@@ -3427,6 +3452,11 @@ impl Executor for Host {
             }
         }
         Ok(())
+    }
+    fn workdir(&mut self, fs: &Rootfs, dir: &str, _owner: Option<&str>) -> Result<()> {
+        // Owned by the invoking user, like everything this backend writes.
+        let path = self.stage_dir(fs)?.join(dir.trim_start_matches('/'));
+        std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))
     }
     fn export_ext4(&mut self, fs: &Rootfs, out: &Path, format: ImageFormat) -> Result<Exported> {
         let dir = self.stage_dir(fs)?;
@@ -4156,9 +4186,6 @@ mod tests {
         assert_eq!(resolve_copy_dest("s.sh", "/"), "/s.sh");
         assert_eq!(resolve_copy_dest(".", "/"), "/");
         assert_eq!(resolve_copy_dest("s.sh", "/w/"), "/w/s.sh");
-        // A relative WORKDIR is stored verbatim (not stacked), so it yields a relative dest —
-        // consistent with RUN using WORKDIR as its cwd from /.
-        assert_eq!(resolve_copy_dest("s.sh", "w"), "w/s.sh");
     }
 
     #[test]

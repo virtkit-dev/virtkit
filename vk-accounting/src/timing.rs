@@ -30,7 +30,7 @@ pub enum Phase {
     BasePull,
     /// Restoring a cached instruction/stage snapshot from the registry.
     CachePull,
-    /// Executing `RUN`/`COPY` instructions in the guest.
+    /// Executing `RUN`/`COPY`/`WORKDIR` instructions in the guest.
     Instructions,
     /// Snapshotting + pushing an instruction/stage result to the cache registry.
     CachePush,

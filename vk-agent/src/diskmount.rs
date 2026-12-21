@@ -532,7 +532,7 @@ fn unescape_octal(s: &str) -> std::ffi::OsString {
 /// Unmount `target`, then remove the (now-empty) mountpoint best-effort — so a COPY/
 /// mount scratch dir or a bind target Docker would not persist does not litter the
 /// image. Only a mountpoint the agent created is removed: a directory the image already
-/// had, such as an empty one a `RUN --mount` targets, stays. Non-empty directories
+/// had, such as an empty `WORKDIR` a `RUN --mount` targets, stays. Non-empty directories
 /// remain.
 pub fn umount(target: &Path) -> Result<()> {
     let tgt = CString::new(target.as_os_str().as_bytes()).context("mountpoint has a NUL")?;
@@ -599,6 +599,37 @@ fn ensure_copy_dir(dir: &Path, chown: Option<(u32, u32)>, chmod: Option<u32>) ->
             .with_context(|| format!("chmod {}", p.display()))?;
     }
     Ok(())
+}
+
+/// Create `dir` and missing parents as BuildKit does for `WORKDIR`. New directories
+/// have mode 0755 and belong to `chown` or root. Existing directories stay unchanged.
+/// Fail if `dir` exists and is not a directory.
+pub fn make_dir(dir: &Path, chown: Option<(u32, u32)>) -> Result<()> {
+    ensure_copy_dir(dir, chown, None)?;
+    if !dir.is_dir() {
+        bail!("{} exists and is not a directory", dir.display());
+    }
+    Ok(())
+}
+
+/// Keep `dir` and its parents in the image even if the agent created them as
+/// mountpoints. Updating the mountpoint record is best-effort.
+fn adopt_created(dir: &Path) {
+    if let Ok(noted) = fs::read_to_string(CREATED_REGISTRY) {
+        let kept = forget_created(&noted, dir);
+        if kept != noted {
+            let _ = fs::write(CREATED_REGISTRY, kept);
+        }
+    }
+}
+
+/// Remove `dir` and its ancestors from the contents of [`CREATED_REGISTRY`].
+/// Keep API mountpoints recorded because each boot mounts its own over them.
+fn forget_created(text: &str, dir: &Path) -> String {
+    text.lines()
+        .filter(|l| EPHEMERAL_ALLOWED.contains(l) || !dir.starts_with(l))
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
 
 /// Recursively copy `srcs`, relative to `root`, to `dst` (Docker COPY semantics): a directory
@@ -821,8 +852,8 @@ fn primary_gid(user: &str) -> Option<u32> {
     }
 }
 
-/// CLI entry for `vk-agent mount|umount|copy|cleanup|cleanup-pending …`. Returns the process
-/// exit code.
+/// CLI entry for `vk-agent mount|umount|copy|mkdir|cleanup|cleanup-pending …`. Returns the
+/// process exit code.
 pub fn main(args: &[String]) -> i32 {
     let result = match args.first().map(String::as_str) {
         Some("mount") => match &args[1..] {
@@ -860,6 +891,14 @@ pub fn main(args: &[String]) -> i32 {
             _ => return usage("umount <mountpoint>"),
         },
         Some("copy") => copy_cmd(&args[1..]),
+        Some("mkdir") => match mkdir_args(&args[1..]) {
+            Some((owner, dir)) => owner
+                .map(parse_chown)
+                .transpose()
+                .and_then(|ids| make_dir(Path::new(dir), ids))
+                .map(|()| adopt_created(Path::new(dir))),
+            None => return usage("mkdir [--chown u:g] <dir>"),
+        },
         Some("cleanup") => cleanup(),
         // Queried by the build host before it shuts a stage guest down: exit 0 when `cleanup`
         // still has paths to drop from this image, so the host knows the snapshot it pushed
@@ -933,6 +972,15 @@ fn copy_cmd(mut args: &[String]) -> Result<()> {
     }
     let (srcs, dst) = args.split_at(args.len() - 1);
     copy_spec(&root, srcs, &dst[0], chown, chmod, ignore.as_ref())
+}
+
+/// The `--chown` value, if any, and the directory of `mkdir [--chown u:g] <dir>`.
+fn mkdir_args(args: &[String]) -> Option<(Option<&str>, &str)> {
+    match args {
+        [dir] => Some((None, dir)),
+        [flag, owner, dir] if flag == "--chown" => Some((Some(owner), dir)),
+        _ => None,
+    }
 }
 
 fn usage(msg: &str) -> i32 {
@@ -1493,6 +1541,35 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn mkdir_takes_a_directory_and_an_optional_owner() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::mkdir_args(&args(&["/d"])), Some((None, "/d")));
+        assert_eq!(
+            super::mkdir_args(&args(&["--chown", "app:staff", "/d"])),
+            Some((Some("app:staff"), "/d"))
+        );
+        assert_eq!(super::mkdir_args(&args(&[])), None);
+        assert_eq!(super::mkdir_args(&args(&["--chown", "app"])), None);
+        assert_eq!(super::mkdir_args(&args(&["--mode", "755", "/d"])), None);
+        // A numeric owner needs no user database; a bare uid is also the gid.
+        assert_eq!(super::parse_chown("1000").unwrap(), (1000, 1000));
+        assert_eq!(super::parse_chown("1000:7").unwrap(), (1000, 7));
+    }
+
+    /// Adopting a directory also adopts its parents. Other children and API
+    /// mountpoints stay recorded.
+    #[test]
+    fn a_directory_made_image_content_is_no_longer_the_agents_to_remove() {
+        let noted = "/tmp\n/build\n/build/src\n/build/src/m\n/builder\n";
+        assert_eq!(
+            super::forget_created(noted, Path::new("/build/src")),
+            "/tmp\n/build/src/m\n/builder\n"
+        );
+        assert_eq!(super::forget_created(noted, Path::new("/tmp/x")), noted);
+        assert_eq!(super::forget_created(noted, Path::new("/other")), noted);
+    }
+
     /// Unmounting removes only a mountpoint this boot recorded creating.
     #[test]
     fn only_a_recorded_mountpoint_is_the_agents_to_remove() {
@@ -1506,6 +1583,39 @@ mod tests {
             "/mnt/src-a\n"
         );
         assert_eq!(super::without_created(noted, Path::new("/src")), noted);
+    }
+
+    #[test]
+    fn make_dir_creates_missing_levels_and_keeps_existing_ones() {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("dm-mkdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let kept = base.join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: geteuid/getegid are always safe.
+        let ids = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+
+        let deep = kept.join("a/b");
+        super::make_dir(&deep, Some(ids)).unwrap();
+        for lvl in [kept.join("a"), deep.clone()] {
+            let m = fs::symlink_metadata(&lvl).unwrap();
+            assert_eq!((m.uid(), m.gid(), m.mode() & 0o7777), (ids.0, ids.1, 0o755));
+        }
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&kept), 0o700, "an existing parent keeps its mode");
+        // An existing directory, reached directly or through a symlink, is accepted as is.
+        super::make_dir(&kept, None).unwrap();
+        assert_eq!(mode(&kept), 0o700);
+        std::os::unix::fs::symlink(&kept, base.join("link")).unwrap();
+        super::make_dir(&base.join("link"), None).unwrap();
+        // A file in the way is an error, at the last level or above it.
+        fs::write(base.join("file"), "f").unwrap();
+        assert!(super::make_dir(&base.join("file"), None).is_err());
+        assert!(super::make_dir(&base.join("file/sub"), None).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

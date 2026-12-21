@@ -1,0 +1,22 @@
+# A scratch stage has no shell to create /data or its relative WORKDIR, deep.
+FROM scratch AS bare
+ENV SUB=deep
+WORKDIR /data
+WORKDIR $SUB
+
+# WORKDIR creates empty directories for the active USER. They survive a later mount
+# over the directory (/srv/mounted) or an earlier mount below it (/srv/late).
+# A directory RUN creates at a former mountpoint (/srv/kept) also survives.
+FROM docker.io/library/alpine:3.21
+COPY --from=bare /data /from-bare
+RUN --mount=type=tmpfs,target=/srv/kept true
+RUN mkdir /srv/kept
+RUN --mount=type=tmpfs,target=/srv/kept true
+WORKDIR /srv/mounted
+RUN --mount=type=tmpfs,target=/srv/mounted touch /srv/mounted/gone
+RUN --mount=type=tmpfs,target=/srv/late/m true
+WORKDIR /srv/late
+WORKDIR /srv/app
+USER nobody
+WORKDIR ./tmp/../data
+CMD ["sh", "-c", "pwd; stat -c '%U %a' /srv/app .; ls -A /from-bare /srv/kept /srv/late /srv/mounted"]

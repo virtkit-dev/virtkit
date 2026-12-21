@@ -103,7 +103,7 @@ pub struct Layers {
 ///
 /// Resuming from the newest cached snapshot and the fully-cached-stage fast path both
 /// work at stage granularity in every mode, so a build whose target is unchanged costs
-/// the same regardless. The mode only changes *which* intermediate `RUN`/`COPY` snapshots
+/// the same regardless. The mode only changes *which* intermediate `RUN`/`COPY`/`WORKDIR` snapshots
 /// are pushed on a cold or partial build — trading the per-instruction commit overhead (a
 /// guest freeze + diff + push per step) against how much of a stage a later edit re-runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -122,7 +122,7 @@ pub enum BuildCache {
     /// snapshots and no partial-prefix restore. Fastest cold build; any mid-stage change
     /// re-runs the whole stage.
     Layers,
-    /// Cache every `RUN`/`COPY` snapshot, so a rebuild resumes right at the changed
+    /// Cache every `RUN`/`COPY`/`WORKDIR` snapshot, so a rebuild resumes right at the changed
     /// instruction and re-runs only the tail — at the cost of a commit per instruction.
     Instructions,
 }
@@ -184,7 +184,7 @@ pub struct Build {
     /// Takes precedence over Basic; read at runtime (trimmed), provision 0600.
     pub cache_token_file: Option<PathBuf>,
     /// how aggressively the instruction cache is populated: `auto` (default), `layers`
-    /// (one snapshot per stage), or `instructions` (one per RUN/COPY).
+    /// (one snapshot per stage), or `instructions` (one per RUN/COPY/WORKDIR).
     pub build_cache: BuildCache,
     /// Skip adding an ext4 journal to the exported image (the build's own intermediate
     /// snapshots always stay journal-less regardless of this). A journal is added by

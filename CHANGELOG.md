@@ -3,9 +3,18 @@
 All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
+- **A relative `WORKDIR` is resolved from the previous one**, or from the base image's, as
+  `docker build` does: `WORKDIR /a` then `WORKDIR b` is now `/a/b`, where `vk build` used
+  `/b`. Write an absolute path if a Dockerfile relied on that.
 
 ### Fixed
 
+- **`vk build` creates `WORKDIR` directories and missing parents**, as `docker build`
+  does. The active `USER` owns new directories. `vk run` can start the image's command
+  there even if no later instruction uses the directory. A directory under `/tmp`, `/run`
+  or `/dev` is not kept in the image: the build and the run each mount their own there.
+  The image records the path with `.` and `..` resolved. Stages with a `WORKDIR` get a new
+  hash and rebuild once.
 - **A `RUN --mount` no longer removes an empty directory of the image it was mounted
   over** once the step ends. Only a mount target the build itself created is removed.
   Layers that an older `vk` cached for a shell-form `RUN --mount` still lack the directory.

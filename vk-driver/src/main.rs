@@ -1244,7 +1244,8 @@ enum Cmd {
         /// how aggressively to populate the instruction cache
         ///
         /// `auto` (default) checkpoints only past a work threshold, `layers` takes one snapshot
-        /// per stage with no partial-prefix reuse, `instructions` one snapshot per RUN/COPY.
+        /// per stage with no partial-prefix reuse, `instructions` one snapshot per
+        /// RUN/COPY/WORKDIR.
         #[arg(
             long = "build-cache",
             value_name = "auto|layers|instructions",

@@ -17,7 +17,7 @@
 //! [`exec::MicroVm`] (`FROM <image>` + `RUN` in a microVM guest, exported as a clean ext4).
 //!
 //! Instruction-level cache: each instruction advances a chained content key; for a
-//! filesystem-changing instruction (RUN/COPY) the resulting ext4 snapshot is pushed
+//! filesystem-changing instruction (RUN/COPY/WORKDIR) the resulting ext4 snapshot is pushed
 //! to / pulled from virtkit's own `[registry]` keyed by that key (the CDC chunk dedup
 //! makes successive snapshots share almost all blobs). On a rebuild the newest cached
 //! snapshot is restored and only the tail after it re-runs; a stage whose last key is
@@ -1659,10 +1659,10 @@ pub fn build_units(units: Vec<BuildUnit>, opts: &Options) -> Result<HashMap<Stri
 
 /// One resolved instruction ready to apply: the interpolated instruction, its chain key
 /// (the content hash up to and including it), and the shell state (ENV/USER/WORKDIR) in
-/// effect when it runs. Only filesystem-changing instructions (RUN/COPY) become steps —
-/// ENV/WORKDIR/USER fold into the following steps' state, ARG into the interpolation
-/// scope. Produced by [`resolve_stages`] so the build driver and `docker-hash` share one
-/// key + interpolation computation and cannot drift.
+/// effect when it runs. RUN, COPY and WORKDIR become steps. WORKDIR also updates
+/// the state for later steps, as do ENV and USER. ARG updates the interpolation
+/// scope. [`resolve_stages`] computes keys and interpolates instructions for both
+/// the build driver and `docker-hash` so they cannot drift.
 struct Step {
     instr: Instruction,
     key: String,
@@ -1747,9 +1747,7 @@ fn resolve_stages(
         if state.user.is_empty() {
             state.user = "root".into();
         }
-        if state.workdir.is_empty() {
-            state.workdir = "/".into();
-        }
+        state.workdir = resolve_workdir("/", &state.workdir);
         // Interpolation scope: the inherited ENV (base image / parent stage) plus the
         // stage's own ARG/ENV as they are declared. ARG is per-stage (not inherited).
         let mut vars: Vars = state.env.iter().cloned().collect();
@@ -1790,6 +1788,11 @@ fn resolve_stages(
                 Instruction::Entrypoint(_) | Instruction::Cmd(_) => raw.clone(),
                 _ => interp::expand_instruction(raw, &vars),
             };
+            // Resolved before keying: the directory a relative WORKDIR names depends on the
+            // previous one, or on the base image's.
+            if let Instruction::Workdir(w) = &mut instr {
+                *w = resolve_workdir(&state.workdir, w);
+            }
             // Key downloads and archive matches by the bytes staged for this step (see `add`).
             let add_key = match &mut instr {
                 Instruction::Copy(c) if c.add.is_some() => {
@@ -1912,6 +1915,15 @@ fn resolve_stages(
             } else {
                 // ENV/WORKDIR/USER: fold into the running state (+ scope) for later steps.
                 apply_meta(&mut state, &instr);
+                if matches!(instr, Instruction::Workdir(_)) {
+                    // WORKDIR creates its directory for the active USER. Count every
+                    // WORKDIR as a step, even `/`, to keep the key and exec passes aligned.
+                    steps.push(Step {
+                        instr: instr.clone(),
+                        key: key.clone(),
+                        state: state.clone(),
+                    });
+                }
                 if let Instruction::Env(kvs) = &instr {
                     for (k, v) in kvs {
                         vars.insert(k.clone(), v.clone()); // ENV joins the scope (overrides ARG)
@@ -2215,7 +2227,7 @@ fn compute_needed(
 }
 
 /// The needed stages (in build order) as the progress reporter's display list: a `FROM`
-/// line plus one line per `RUN`/`COPY` per stage.
+/// line plus one line per `RUN`/`COPY`/`WORKDIR` per stage.
 fn stage_inits(
     plan: &Plan,
     order: &[usize],
@@ -3907,7 +3919,7 @@ const CACHE_KEY_VERSION: u32 = vk_registry::BUILD_CACHE_GENERATION;
 ///   tag it is stored under can never disagree.
 #[derive(Clone, Copy)]
 enum Ns {
-    /// An instruction snapshot: a stage's ext4 after one `RUN`/`COPY`, and the chain roots
+    /// An instruction snapshot: a stage's ext4 after one step, and the chain roots
     /// and stage keys those derive from.
     Snap,
     /// A base image's materialized ext4, keyed by the `FROM` reference it came from.
@@ -4030,7 +4042,8 @@ fn canonical(instr: &Instruction) -> String {
         ),
         I::Arg { name, default } => format!("ARG{US}{name}={}", o(default)),
         I::Env(kvs) => format!("ENV{US}{}", kv(kvs, US)),
-        I::Workdir(w) => format!("WORKDIR{US}{w}"),
+        // `mkdir` keeps older cached stages that may lack the directory from matching.
+        I::Workdir(w) => format!("WORKDIR{US}mkdir{US}{w}"),
         I::User(u) => format!("USER{US}{u}"),
         I::Label(kvs) => format!("LABEL{US}{}", kv(kvs, US)),
         I::Entrypoint(c) => format!("ENTRYPOINT{US}{}", cmd(c)),
@@ -4275,6 +4288,7 @@ fn instr_label(instr: &Instruction) -> String {
                 c.dest
             )
         }
+        Instruction::Workdir(w) => format!("WORKDIR {w}"),
         other => format!("{other:?}"),
     }
 }
@@ -4313,8 +4327,8 @@ fn default_shell(shell: &[String]) -> bool {
     shell.is_empty() || shell == ["/bin/sh", "-c"]
 }
 
-/// Apply a non-filesystem instruction (ENV/WORKDIR/USER/ENTRYPOINT/CMD/EXPOSE) — updates the
-/// shell state only, so it needs no materialized rootfs.
+/// Update the shell state (ENV/WORKDIR/USER/ENTRYPOINT/CMD/EXPOSE) without a
+/// materialized rootfs. [`apply_fs`] creates the WORKDIR directory separately.
 fn apply_meta(state: &mut ShellState, instr: &Instruction) {
     match instr {
         Instruction::Env(kvs) => {
@@ -4322,7 +4336,7 @@ fn apply_meta(state: &mut ShellState, instr: &Instruction) {
                 upsert(&mut state.env, k, v);
             }
         }
-        Instruction::Workdir(w) => state.workdir = w.clone(),
+        Instruction::Workdir(w) => state.workdir = w.clone(), // resolved by `resolve_stages`
         Instruction::User(u) => state.user = u.clone(),
         Instruction::Entrypoint(c) => {
             state.entrypoint = cmdline_argv(c);
@@ -4394,7 +4408,33 @@ fn cmdline_argv(c: &parser::Cmdline) -> Vec<String> {
     }
 }
 
-/// Apply a filesystem-changing instruction (RUN/COPY) to the materialized rootfs.
+/// `None` for a root user and group avoids a lookup in the image's user database.
+/// A `FROM scratch` stage may have none.
+fn workdir_owner(user: &str) -> Option<&str> {
+    let root = |id: &str| matches!(id, "" | "root" | "0");
+    let (name, group) = user.split_once(':').unwrap_or((user, ""));
+    (!(root(name) && root(group))).then_some(user)
+}
+
+/// Resolve `WORKDIR` to an absolute path as Docker does. Relative paths start at
+/// `base`, the previous or inherited `WORKDIR`. Drop `.` and empty components
+/// and resolve `..` lexically without leaving `/`.
+fn resolve_workdir(base: &str, workdir: &str) -> String {
+    let base = if workdir.starts_with('/') { "" } else { base };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(workdir.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// Apply a filesystem-changing instruction (RUN/COPY/WORKDIR) to the materialized rootfs.
 fn apply_fs(
     plan: &Plan,
     committed: &HashMap<usize, Rootfs>,
@@ -4492,7 +4532,16 @@ fn apply_fs(
             };
             ex.copy(fs, c, from.as_ref(), &state.workdir)?;
         }
-        // only RUN/COPY reach here (the driver routes ENV/WORKDIR/USER to apply_meta).
+        // `/` always exists. A directory below the guest's own `/tmp`, `/run` or `/dev`
+        // mounts lands on that mount, not in the image; a run mounts its own there too.
+        Instruction::Workdir(_) => {
+            // A relative WORKDIR is created below `/`, where RUN enters it.
+            let dir = format!("/{}", state.workdir.trim_start_matches('/'));
+            if dir != "/" {
+                ex.workdir(fs, &dir, workdir_owner(&state.user))?;
+            }
+        }
+        // only RUN/COPY/WORKDIR reach here (the driver routes ENV/USER to apply_meta).
         _ => {}
     }
     Ok(())
@@ -5400,6 +5449,168 @@ mod tests {
         ex.transcript
     }
 
+    /// WORKDIR creates even an empty directory for the USER in effect at declaration.
+    #[test]
+    fn a_workdir_creates_its_directory_for_the_user_in_effect() {
+        let t = transcript(
+            "FROM scratch\nWORKDIR /\nWORKDIR /x/..\nWORKDIR /srv/app\nUSER app:staff\n\
+             WORKDIR data\nRUN make\nCOPY f sub/\nUSER 0:0\nWORKDIR /a/../end/.\n",
+            None,
+        );
+        let steps: Vec<&str> = t
+            .iter()
+            .map(String::as_str)
+            .filter(|l| {
+                ["workdir ", "run ", "copy "]
+                    .iter()
+                    .any(|s| l.starts_with(s))
+            })
+            .collect();
+        // `/` already exists.
+        assert_eq!(
+            steps,
+            [
+                "workdir /srv/app [owner=root]",
+                "workdir /srv/app/data [owner=app:staff]",
+                "run [user=app:staff cwd=/srv/app/data mounts_from=[]] make",
+                "copy from=context [\"f\"] -> /srv/app/data/sub/",
+                "workdir /end [owner=root]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_relative_workdir_is_below_the_previous_one() {
+        for (base, workdir, want) in [
+            ("/", "a", "/a"),
+            ("/a", "b", "/a/b"),
+            ("/a", "./b//c/", "/a/b/c"),
+            ("/a/b", "../c", "/a/c"),
+            ("/a", "../../..", "/"),
+            ("/a", "/b", "/b"),
+            ("/a", "/b/../../c/.", "/c"),
+            // As in Docker, an empty one (an unset variable) stays where it is.
+            ("/a", "", "/a"),
+            // A base image's config can hold any spelling, or none.
+            ("/", "srv/app/", "/srv/app"),
+            ("/", "", "/"),
+        ] {
+            assert_eq!(resolve_workdir(base, workdir), want, "{base} {workdir}");
+        }
+    }
+
+    /// A relative WORKDIR starts from the base image's, a parent stage's or the previous one,
+    /// and its key tells the resulting directories apart.
+    #[test]
+    fn a_relative_workdir_resolves_and_keys_on_its_base() {
+        let resolve = |src: &str, base_workdir: Option<&str>| {
+            let ba = Vars::new();
+            let plan = plan_one(src, &ba);
+            let order = plan.all_order().unwrap();
+            let mut ex = Answered {
+                inner: DryRun::new(),
+                digest: None,
+                config: crate::oci::ImageConfig {
+                    workdir: base_workdir.map(str::to_string),
+                    ..Default::default()
+                },
+            };
+            let r = resolve_stages(&plan, &order, &ba, &mut ex, None).unwrap();
+            let last = &r[order.last().unwrap()];
+            (last.final_state.workdir.clone(), last.final_key.clone())
+        };
+        let dir = |src: &str, base: Option<&str>| resolve(src, base).0;
+        assert_eq!(dir("FROM x\nWORKDIR a\n", None), "/a");
+        assert_eq!(dir("FROM x\nWORKDIR a\n", Some("/app/")), "/app/a");
+        // An older vk could record a relative WORKDIR in an image.
+        assert_eq!(dir("FROM x\nWORKDIR a\n", Some("app")), "/app/a");
+        assert_eq!(dir("FROM x\n", Some("app")), "/app");
+        assert_eq!(
+            dir(
+                "FROM x\nWORKDIR /a\nENV D=b\nWORKDIR $D\nWORKDIR ../c\n",
+                None
+            ),
+            "/a/c"
+        );
+        assert_eq!(
+            dir("FROM x AS p\nWORKDIR /a\nFROM p\nWORKDIR b\n", None),
+            "/a/b"
+        );
+        let key = |src: &str, base: Option<&str>| resolve(src, base).1;
+        let relative = "FROM x\nWORKDIR b\n";
+        assert_ne!(key(relative, Some("/a")), key(relative, Some("/c")));
+        assert_ne!(
+            key("FROM x\nWORKDIR /a\nWORKDIR b\n", None),
+            key("FROM x\nWORKDIR /c\nWORKDIR b\n", None)
+        );
+        assert_eq!(
+            key(relative, Some("/a")),
+            key("FROM x\nWORKDIR /a/b\n", Some("/a"))
+        );
+    }
+
+    /// A trailing WORKDIR supplies the stage's final key. The image uses the
+    /// normalized path at runtime.
+    #[test]
+    fn a_trailing_workdir_is_the_stages_last_step() {
+        let ba = Vars::new();
+        let plan = plan_one("FROM scratch\nCOPY f /f\nWORKDIR /a/../w/.\n", &ba);
+        let order = plan.all_order().unwrap();
+        let r = resolve_stages(&plan, &order, &ba, &mut DryRun::new(), None).unwrap();
+        let last = r[&0].steps.last().unwrap();
+        assert!(matches!(&last.instr, Instruction::Workdir(_)));
+        assert_eq!(r[&0].final_key, last.key);
+        assert_eq!(r[&0].final_state.workdir, "/w");
+    }
+
+    /// The host backend creates a WORKDIR in the stage's tree: `..` does not leave it.
+    #[test]
+    fn the_host_backend_creates_a_workdir_in_the_stage() {
+        let tmp = tmpdir("host-workdir");
+        let ctx = tmp.join("ctx");
+        std::fs::create_dir_all(&ctx).unwrap();
+        let ba = Vars::new();
+        let plan = Plan::from_dockerfiles(
+            &[PlanInput {
+                dockerfile: parser::parse("FROM scratch\nWORKDIR /srv/app\nWORKDIR ../../up\n")
+                    .unwrap(),
+                origin: "Dockerfile".into(),
+                context: ctx,
+            }],
+            &ba,
+        )
+        .unwrap();
+        let order = plan
+            .build_order(plan.resolve_target(None).unwrap())
+            .unwrap();
+        let mut ex = exec::Host::new(tmp.join("scratch"));
+        let (committed, _) = drive(
+            &plan,
+            &order,
+            &ba,
+            &mut ex,
+            false,
+            BuildCache::Instructions,
+            &Progress::disabled(),
+            &Arc::new(Timings::new()),
+        )
+        .unwrap();
+        let root = ex.stage_dir(&committed[&0]).unwrap();
+        assert!(root.join("srv/app").is_dir());
+        assert!(root.join("up").is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_workdir_created_as_root_needs_no_owner() {
+        for root in ["", "root", "0", "root:root", "0:0", "root:0"] {
+            assert_eq!(workdir_owner(root), None, "{root:?}");
+        }
+        for user in ["app", "1000", "app:staff", "root:staff", "0:1000", "1000:0"] {
+            assert_eq!(workdir_owner(user), Some(user));
+        }
+    }
+
     /// A [`DryRun`] with an instruction cache: `cache_save` records keys, `cache_has`
     /// answers from them, and every cache primitive lands in the transcript so tests
     /// can assert what a warm rebuild touches.
@@ -5472,6 +5683,9 @@ mod tests {
             workdir: &str,
         ) -> Result<()> {
             self.inner.copy(fs, op, from, workdir)
+        }
+        fn workdir(&mut self, fs: &Rootfs, dir: &str, owner: Option<&str>) -> Result<()> {
+            self.inner.workdir(fs, dir, owner)
         }
         fn export_ext4(
             &mut self,
@@ -6924,6 +7138,9 @@ RUN --mount=type=bind,from=build,source=/src,target=/s /usr/bin/out --selftest
             workdir: &str,
         ) -> Result<()> {
             self.inner.copy(fs, op, from, workdir)
+        }
+        fn workdir(&mut self, fs: &Rootfs, dir: &str, owner: Option<&str>) -> Result<()> {
+            self.inner.workdir(fs, dir, owner)
         }
         fn run(
             &mut self,

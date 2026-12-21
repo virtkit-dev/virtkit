@@ -2,7 +2,7 @@
 //!
 //! One [`Progress`] is created per interactive build and shared (an `Arc`) across the
 //! parallel stage workers. It tracks every step the build will touch — one `FROM` line
-//! plus one line per `RUN`/`COPY` per needed stage, and a final `exporting` line.
+//! plus one line per `RUN`/`COPY`/`WORKDIR` per needed stage, and a final `exporting` line.
 //!
 //! Rendering is delegated to [`indicatif`], which handles the terminal quirks that a
 //! hand-rolled ANSI renderer gets wrong across emulators and multiplexers (tmux/zellij) —
@@ -60,12 +60,12 @@ pub struct StageInit {
     pub name: String,
     /// the `FROM` line label, e.g. `FROM docker.io/library/rust:1.75`.
     pub base_label: String,
-    /// one label per filesystem-changing step (`RUN …` / `COPY … -> …`), in order.
+    /// one label per filesystem-changing step (`RUN …` / `COPY … -> …` / `WORKDIR …`), in order.
     pub steps: Vec<String>,
 }
 
 /// A stage's display metadata: its cells are numbered `1..=total`, cell 1 the `FROM`
-/// line and cells `2..` the `RUN`/`COPY` steps, each with a global `#N` id.
+/// line and cells `2..` the `RUN`/`COPY`/`WORKDIR` steps, each with a global `#N` id.
 struct StageMeta {
     name: String,
     total: usize,
@@ -187,7 +187,7 @@ pub struct Progress {
     /// durations too — that is precisely where the numbers are read after the fact.
     cell_start: Mutex<HashMap<(StageId, usize), Instant>>,
     /// a step's command run-time, frozen at [`Progress::step_committing`] so the emitted line
-    /// reports how long the RUN/COPY took — not that plus the snapshot + cache push that
+    /// reports how long the step took — not that plus the snapshot + cache push that
     /// `cache_save` folds in after it (which would inflate a trivial step to minutes).
     cell_ran: Mutex<HashMap<(StageId, usize), Duration>>,
     /// cached cells counted per stage but not yet materialized — a cache hit resolves an
