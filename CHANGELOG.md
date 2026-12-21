@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.140.1] - 2026-12-21
+
 ### Fixed
 
 - **`vk-hub update` now waits up to 10 minutes for the hub to stage a release**, as
@@ -7128,7 +7130,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.140.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.140.1...HEAD
+[0.140.1]: https://github.com/virtkit-dev/virtkit/compare/v0.140.0...v0.140.1
 [0.140.0]: https://github.com/virtkit-dev/virtkit/compare/v0.139.0...v0.140.0
 [0.139.0]: https://github.com/virtkit-dev/virtkit/compare/v0.138.0...v0.139.0
 [0.138.0]: https://github.com/virtkit-dev/virtkit/compare/v0.137.0...v0.138.0

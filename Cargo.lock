@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "fsbench"
-version = "0.140.0"
+version = "0.140.1"
 
 [[package]]
 name = "fuser"
@@ -3918,7 +3918,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vk-accounting"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -3937,7 +3937,7 @@ dependencies = [
 
 [[package]]
 name = "vk-agent"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3968,7 +3968,7 @@ dependencies = [
 
 [[package]]
 name = "vk-compose"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -3986,7 +3986,7 @@ dependencies = [
 
 [[package]]
 name = "vk-config"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "vk-core"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4029,7 +4029,7 @@ dependencies = [
 
 [[package]]
 name = "vk-dev"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4061,7 +4061,7 @@ dependencies = [
 
 [[package]]
 name = "vk-disk"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "vk-driver"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4117,7 +4117,7 @@ dependencies = [
 
 [[package]]
 name = "vk-fs"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -4125,7 +4125,7 @@ dependencies = [
 
 [[package]]
 name = "vk-gitlab"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4156,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "vk-guest"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -4169,7 +4169,7 @@ dependencies = [
 
 [[package]]
 name = "vk-host"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4186,7 +4186,7 @@ dependencies = [
 
 [[package]]
 name = "vk-hub"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4223,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "vk-hub-proto"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4231,7 +4231,7 @@ dependencies = [
 
 [[package]]
 name = "vk-image"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -4272,7 +4272,7 @@ dependencies = [
 
 [[package]]
 name = "vk-node"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4317,7 +4317,7 @@ dependencies = [
 
 [[package]]
 name = "vk-oidc"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4335,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "vk-peer"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4364,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "vk-registry"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4403,7 +4403,7 @@ dependencies = [
 
 [[package]]
 name = "vk-run"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4448,7 +4448,7 @@ dependencies = [
 
 [[package]]
 name = "vk-runnerctl"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -4458,7 +4458,7 @@ dependencies = [
 
 [[package]]
 name = "vk-selfupdate"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4479,7 +4479,7 @@ dependencies = [
 
 [[package]]
 name = "vk-switch"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "etherparse 0.21.1",
@@ -4500,14 +4500,14 @@ dependencies = [
 
 [[package]]
 name = "vk-testchild"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "vk-testkit"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4520,14 +4520,14 @@ dependencies = [
 
 [[package]]
 name = "vk-testtmp"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "vk-tls"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "graviola",
  "rustls",
@@ -4536,7 +4536,7 @@ dependencies = [
 
 [[package]]
 name = "vk-tpm"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "aes",
  "cfb-mode",
@@ -4555,7 +4555,7 @@ dependencies = [
 
 [[package]]
 name = "vk-uefi-vars"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "crypto-bigint",
  "getrandom 0.4.4",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "vk-vmm"
-version = "0.140.0"
+version = "0.140.1"
 dependencies = [
  "anyhow",
  "bytes",
