@@ -1828,8 +1828,8 @@ fn resolve_stages(
                 && !default_shell(&state.shell)
             {
                 bail!(
-                    "RUN {opener}: a heredoc under SHELL {:?} is not supported: vk runs RUN \
-                     steps with /bin/sh, so only SHELL [\"/bin/sh\", \"-c\"] is taken",
+                    "RUN {opener}: a heredoc under SHELL {:?} is not supported: vk runs a \
+                     heredoc with /bin/sh, so only SHELL [\"/bin/sh\", \"-c\"] is taken",
                     state.shell
                 );
             }
@@ -1879,9 +1879,9 @@ fn resolve_stages(
                         };
                         parts.extend(part);
                     }
-                    // `canonical` keys the raw command; the shell resolves `$VAR` using ENV
-                    // (already in the chain) and exported ARGs. Scripts can read ARGs absent
-                    // from the command line, so key every exported value, as Docker does.
+                    // `canonical` keys the raw command. ENV is already in the chain.
+                    // Like Docker, key every ARG passed to RUN because the program can
+                    // read it from the environment even if the command never mentions it.
                     // Exclude DOCKER_STAGE_HASH: it is empty while keying and set only to run.
                     // Length-prefix each name and value to prevent ambiguous pairs.
                     let args: String = run_args(&vars, &state.env)
@@ -1901,7 +1901,7 @@ fn resolve_stages(
                 // a step runs under the state accumulated by the prior ENV/WORKDIR/USER.
                 let mut st = state.clone();
                 if matches!(instr, Instruction::Run(_)) {
-                    // Export the in-scope ARG values into the RUN's shell so its raw `$VAR`
+                    // Pass in-scope ARGs in RUN's environment so shell-form `$VAR`
                     // references resolve there (ENV is already in `st.env`; drop names it
                     // shadows). Kept out of the running `state` so it never leaks into a
                     // child stage or the exported runtime config.
@@ -3994,9 +3994,10 @@ fn canonical(instr: &Instruction) -> String {
             o(&f.platform)
         ),
         // A heredoc wrapper needs a distinct cache key even for identical scripts.
-        // Keep the existing key format for ordinary RUNs.
+        // Give exec-form RUN a new key because older layers may reflect shell
+        // splitting or expansion. Keep the existing keys for other RUNs.
         I::Run(r) => format!(
-            "RUN{US}{}{US}net={}{US}sec={}{US}mounts={}{}",
+            "RUN{US}{}{US}net={}{US}sec={}{US}mounts={}{}{}",
             cmd(&r.cmd),
             o(&r.network),
             o(&r.security),
@@ -4018,6 +4019,11 @@ fn canonical(instr: &Instruction) -> String {
                 .join(","),
             if r.heredoc.is_some() {
                 format!("{US}heredoc")
+            } else {
+                String::new()
+            },
+            if matches!(r.cmd, Cmdline::Exec(_)) {
+                format!("{US}direct")
             } else {
                 String::new()
             }
@@ -4534,12 +4540,8 @@ fn apply_fs(
         }
         // `/` always exists. A directory below the guest's own `/tmp`, `/run` or `/dev`
         // mounts lands on that mount, not in the image; a run mounts its own there too.
-        Instruction::Workdir(_) => {
-            // A relative WORKDIR is created below `/`, where RUN enters it.
-            let dir = format!("/{}", state.workdir.trim_start_matches('/'));
-            if dir != "/" {
-                ex.workdir(fs, &dir, workdir_owner(&state.user))?;
-            }
+        Instruction::Workdir(dir) if dir != "/" => {
+            ex.workdir(fs, dir, workdir_owner(&state.user))?;
         }
         // only RUN/COPY/WORKDIR reach here (the driver routes ENV/USER to apply_meta).
         _ => {}
@@ -6333,6 +6335,28 @@ mod tests {
         assert_eq!(
             canonical(&run("make")),
             "RUN\u{1f}shell\u{1f}make\u{1f}net=\u{1f}sec=\u{1f}mounts="
+        );
+        let exec = Instruction::Run(Run {
+            cmd: Cmdline::Exec(vec!["make".into(), "a b".into()]),
+            mounts: vec![],
+            network: None,
+            security: None,
+            extra_flags: Vec::new(),
+            heredoc: None,
+        });
+        assert_eq!(
+            canonical(&exec),
+            "RUN\u{1f}exec\u{1f}make\u{1f}a b\u{1f}net=\u{1f}sec=\u{1f}mounts=\u{1f}direct"
+        );
+        // an image's own command keeps its key
+        let argv = || Cmdline::Exec(vec!["a".into(), "b".into()]);
+        assert_eq!(
+            canonical(&Instruction::Cmd(argv())),
+            "CMD\u{1f}exec\u{1f}a\u{1f}b"
+        );
+        assert_eq!(
+            canonical(&Instruction::Entrypoint(argv())),
+            "ENTRYPOINT\u{1f}exec\u{1f}a\u{1f}b"
         );
         // content-sensitive and stable; distinct instruction kinds differ
         assert_ne!(canonical(&run("make")), canonical(&run("make test")));

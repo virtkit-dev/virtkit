@@ -6,9 +6,9 @@
 //! pattern ops — none appear in the survey).
 //!
 //! A `RUN`'s shell/exec *command* is the one exception: like Docker (`RUN` is not in the
-//! set of instructions that take environment replacement), it is left verbatim for the
-//! guest shell to expand — the in-scope ARG+ENV are exported into the RUN environment
-//! instead (see the executor). Otherwise a shell loop variable like `${opt}` would be
+//! set of instructions that take environment replacement), it is left verbatim. The guest
+//! shell expands a shell form, and nothing expands an exec form. The in-scope ARG+ENV are in
+//! the RUN's environment instead (see the executor). Otherwise a shell loop variable like `${opt}` would be
 //! substituted away to empty. Its `--mount` fields are still interpolated (those are
 //! Dockerfile-level flags, not shell text).
 
@@ -138,7 +138,7 @@ pub fn expand_instruction(instr: &Instruction, vars: &Vars) -> Instruction {
     let e = |s: &str| interpolate(s, vars);
     match instr {
         Instruction::Run(r) => Instruction::Run(parser::Run {
-            cmd: r.cmd.clone(), // left raw — the guest shell expands it (see module docs)
+            cmd: r.cmd.clone(), // left raw (see module docs)
             mounts: r.mounts.iter().map(|m| expand_mount(m, vars)).collect(),
             network: r.network.clone(),
             security: r.security.clone(),

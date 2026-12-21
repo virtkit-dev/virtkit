@@ -7002,22 +7002,24 @@ impl VmSession {
         user: Option<String>,
         sink: &crate::guestexec::OutputSink,
     ) -> Result<i32> {
-        self.exec_env(command, Vec::new(), user, sink).await
+        self.exec_env(command, Vec::new(), None, user, sink).await
     }
 
     /// [`VmSession::exec`], with `env` (`NAME=value` entries) added to the command's
-    /// environment.
+    /// environment, in `dir` (the agent's default when `None`).
     pub async fn exec_env(
         &self,
         command: &[String],
         env: Vec<String>,
+        dir: Option<String>,
         user: Option<String>,
         sink: &crate::guestexec::OutputSink,
     ) -> Result<i32> {
-        let r = crate::guestexec::exec_script_env(
+        let r = crate::guestexec::exec_in(
             &self.addr,
             command,
             env,
+            dir,
             Vec::new(),
             user,
             sink,

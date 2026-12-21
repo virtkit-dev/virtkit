@@ -56,13 +56,12 @@ pub struct ShellState {
     /// service built from a Dockerfile gates its readiness on, as a pulled one gates on the
     /// `ExposedPorts` of its OCI config.
     pub exposed_ports: Vec<u16>,
-    /// In-scope `ARG` values, exported into a `RUN`'s shell environment so `$VAR` resolves
-    /// there (Docker leaves a RUN command to the shell). Build-time only — `ENV` already
-    /// lives in `env`, and this is not part of the exported runtime config. Set per RUN
-    /// step by the resolver; empty otherwise.
+    /// The resolver sets in-scope `ARG` values only for `RUN`. They go into the
+    /// step's environment and stay out of the runtime config. `ENV` lives in `env`.
+    /// As in Docker, the shell expands `$VAR` in shell-form RUN commands.
     pub build_args: Vec<(String, String)>,
     /// The shell a `SHELL` or the base image's config names, empty for the default. A Linux
-    /// build runs every RUN with `/bin/sh` regardless; only a heredoc RUN checks it.
+    /// build runs every shell-form RUN with `/bin/sh` regardless; only a heredoc RUN checks it.
     pub shell: Vec<String>,
 }
 
@@ -378,26 +377,26 @@ impl Executor for DryRun {
     }
 }
 
-/// Build the guest shell's argv and environment (`NAME=value`) for a RUN step
-/// with the stage's ENV, ARG and WORKDIR.
+/// A RUN step's environment (`NAME=value`): the stage's ENV, then its ARG.
+fn run_env(state: &ShellState) -> Vec<String> {
+    (state.env.iter().chain(&state.build_args))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect()
+}
+
+/// Build the guest shell's argv and environment (`NAME=value`) for a shell-form RUN
+/// step with the stage's ENV, ARG and WORKDIR.
 fn run_invocation(shell: &str, heredoc: bool, state: &ShellState) -> (Vec<String>, Vec<String>) {
     // Use Docker's default shell by absolute path. The image's PATH may omit it.
     const SH: &str = "/bin/sh";
     // As in Docker, the shell expands `$VAR` in the raw RUN command. Pass ENV and
     // ARG through the environment because the guest logs argv and only the names
     // of environment entries.
-    let mut env: Vec<String> = (state.env.iter().chain(&state.build_args))
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
-    let wd = if state.workdir.is_empty() {
-        "/"
-    } else {
-        &state.workdir
-    };
+    let mut env = run_env(state);
     // WORKDIR creates its directory, but an inherited one may be missing or a RUN
     // may have removed it. As in Docker, try to create it before `cd`. Ignore mkdir
     // errors so a non-root RUN can still enter an existing directory.
-    let q = crate::shell::quote(wd);
+    let q = crate::shell::quote(&state.workdir);
     if heredoc {
         // Pass the script in a variable unused by ENV or ARG. Unset it before
         // running any commands so children do not inherit it. Start the script
@@ -420,6 +419,36 @@ fn run_invocation(shell: &str, heredoc: bool, state: &ShellState) -> (Vec<String
         let script = format!("mkdir -p {q} 2>/dev/null; cd {q} && {shell}");
         (vec![SH.to_string(), "-c".to_string(), script], env)
     }
+}
+
+/// A RUN step's argv, environment (`NAME=value`) and optional working directory.
+/// As in Docker, the agent starts the exec form directly in WORKDIR regardless
+/// of SHELL. The shell script creates and enters WORKDIR itself.
+fn run_command(
+    cmd: &Cmdline,
+    heredoc: bool,
+    state: &ShellState,
+) -> (Vec<String>, Vec<String>, Option<String>) {
+    match cmd {
+        Cmdline::Shell(script) => {
+            let (argv, env) = run_invocation(script, heredoc, state);
+            (argv, env, None)
+        }
+        Cmdline::Exec(argv) => (argv.clone(), run_env(state), Some(state.workdir.clone())),
+    }
+}
+
+/// Use the agent because `FROM scratch` has no `mkdir`. It creates `dir` and
+/// missing parents for `owner` (`user[:group]`, `None` for root) and leaves
+/// existing directories unchanged.
+fn mkdir_argv(dir: &str, owner: Option<&str>) -> Vec<String> {
+    let mut argv = vec![GUEST_AGENT.to_string(), "mkdir".to_string()];
+    if let Some(owner) = owner {
+        argv.push("--chown".into());
+        argv.push(owner.to_string());
+    }
+    argv.push(dir.to_string());
+    argv
 }
 
 /// Unmount guest targets in order and report all failed targets. A leftover mount can
@@ -2684,15 +2713,13 @@ impl Executor for MicroVm {
                 ),
             }
         }
-        let shell = match cmd {
-            Cmdline::Shell(s) => s.clone(),
-            Cmdline::Exec(v) => v.join(" "),
-        };
+        // Preserve exec-form argument boundaries in errors.
+        let shown = render_cmd(cmd);
         crate::run::check_guest_env(&state.env)
             .context("RUN: an ENV cannot be passed to the step")?;
         crate::run::check_guest_env(&state.build_args)
             .context("RUN: an ARG cannot be passed to the step")?;
-        let (argv, env) = run_invocation(&shell, heredoc.is_some(), state);
+        let (argv, env, dir) = run_command(cmd, heredoc.is_some(), state);
         let user = match state.user.as_str() {
             "" | "root" => None,
             u => Some(u.to_string()),
@@ -2764,7 +2791,26 @@ impl Executor for MicroVm {
             }
         }
         let kills_before = block_on(session.oom_count());
-        let code = block_on(session.exec_env(&argv, env, user, &sink))?;
+        // Like the shell script, create WORKDIR after mounting. A mount may
+        // hide the image's directory.
+        let unmade = match dir.as_deref().filter(|dir| *dir != "/") {
+            Some(dir) => {
+                let mkdir = mkdir_argv(dir, super::workdir_owner(&state.user));
+                (block_on(session.exec(&mkdir, None, &sink))? != 0).then_some(dir)
+            }
+            None => None,
+        };
+        // Start failures still need mount teardown. Other exec errors abandon
+        // the guest with its mounts.
+        let ran = if let Some(dir) = unmade {
+            Err(format!("creating its working directory {dir} failed"))
+        } else {
+            match block_on(session.exec_env(&argv, env, dir, user, &sink)) {
+                Ok(code) => Ok(code),
+                Err(e) if crate::guestexec::is_start_failure(&e) => Err(e.root_cause().to_string()),
+                Err(e) => return Err(e),
+            }
+        };
         let unmounts = teardown_order(
             scratch_target.as_ref(),
             binds
@@ -2774,12 +2820,13 @@ impl Executor for MicroVm {
         );
         let teardown = unmount_all(session, unmounts.into_iter(), &sink)
             .context("RUN: tearing its mounts down");
-        if code != 0 {
-            let failure = run_failure(code, &shell, heredoc);
-            let oom_after = || block_on(session.oom_count());
-            return Err(step_failure(kills_before, oom_after, failure, teardown));
-        }
-        teardown
+        let failure = match ran {
+            Ok(0) => return teardown,
+            Ok(code) => run_failure(code, &shown, heredoc),
+            Err(why) => format!("RUN {}: {why}", heredoc.unwrap_or(&shown)),
+        };
+        let oom_after = || block_on(session.oom_count());
+        Err(step_failure(kills_before, oom_after, failure, teardown))
     }
     fn copy(&mut self, fs: &Rootfs, op: &Copy, from: Option<&Rootfs>, workdir: &str) -> Result<()> {
         let needed: Vec<&str> = from.map(|src| vec![src.label.as_str()]).unwrap_or_default();
@@ -2859,13 +2906,7 @@ impl Executor for MicroVm {
     fn workdir(&mut self, fs: &Rootfs, dir: &str, owner: Option<&str>) -> Result<()> {
         self.ensure_session_with(fs, &[], false)?;
         let session = self.session.as_ref().expect("session booted");
-        // Use the agent because a `FROM scratch` stage has no `mkdir`.
-        let mut argv = vec![GUEST_AGENT.to_string(), "mkdir".to_string()];
-        if let Some(owner) = owner {
-            argv.push("--chown".into());
-            argv.push(owner.to_string());
-        }
-        argv.push(dir.to_string());
+        let argv = mkdir_argv(dir, owner);
         if block_on(session.exec(&argv, None, &self.output_sink))? != 0 {
             bail!("WORKDIR {dir}: creating the directory failed");
         }
@@ -3640,6 +3681,7 @@ mod tests {
                 ("PASS".into(), "s3cr3t-arg".into()),
                 ("SHADOWED".into(), "arg".into()),
             ],
+            workdir: "/".into(),
             ..ShellState::default()
         };
         let script = "printf '%s|' \"$TOKEN\" \"$PASS\" \"$SHADOWED\" \"$ODD\" \"$PATH\" \\\n\
@@ -3670,6 +3712,32 @@ mod tests {
                 "heredoc: {heredoc}"
             );
         }
+    }
+
+    /// Only shell-form RUN uses `/bin/sh`. Both forms receive ENV and ARG.
+    #[test]
+    fn an_exec_form_run_starts_its_program_without_a_shell() {
+        let state = ShellState {
+            env: vec![("MARK".into(), "it's $HOME".into())],
+            build_args: vec![("VERSION".into(), "1".into())],
+            workdir: "/srv/app".into(),
+            shell: vec!["/bin/bash".into(), "-c".into()],
+            ..ShellState::default()
+        };
+        let argv: Vec<String> = ["/tools/busybox", "echo", "$MARK", "two words"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            run_command(&Cmdline::Exec(argv.clone()), false, &state),
+            (
+                argv,
+                vec!["MARK=it's $HOME".to_string(), "VERSION=1".to_string()],
+                Some("/srv/app".to_string())
+            )
+        );
+        let (argv, env, dir) = run_command(&Cmdline::Shell("true".into()), false, &state);
+        assert_eq!(argv[..2], ["/bin/sh", "-c"]);
+        assert_eq!((env.len(), dir), (2, None));
     }
 
     #[test]

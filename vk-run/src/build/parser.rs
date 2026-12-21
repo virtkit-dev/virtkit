@@ -451,9 +451,12 @@ fn parse_run(rest: &str) -> Result<Run> {
     }
     // the command is everything after the leading flags, verbatim (shell form) or a
     // JSON array (exec form).
-    let after = strip_leading_flags(rest);
+    let cmd = parse_cmdline(strip_leading_flags(rest));
+    if matches!(&cmd, Cmdline::Exec(argv) if argv.is_empty()) {
+        bail!("RUN []: the exec form names no program");
+    }
     Ok(Run {
-        cmd: parse_cmdline(after),
+        cmd,
         mounts,
         network,
         security,
@@ -1011,6 +1014,12 @@ mod tests {
         );
         assert_eq!(r.cmd, Cmdline::Shell("echo hi".into()));
         assert!(parse_instruction("RUN -- echo hi").is_err());
+        // an exec form names its program; CMD may be empty
+        for run in ["RUN []", "RUN [ ]", "RUN --network=none []"] {
+            let err = parse_instruction(run).unwrap_err();
+            assert!(format!("{err:#}").contains("names no program"), "{run}");
+        }
+        assert!(parse_instruction("CMD []").is_ok());
     }
 
     #[test]

@@ -121,7 +121,17 @@ pub async fn exec_script(
     output: &OutputSink,
     cancel: Option<&CancellationToken>,
 ) -> Result<CmdResult> {
-    exec_script_env(addr, command, Vec::new(), script, user, output, cancel).await
+    exec_in(
+        addr,
+        command,
+        Vec::new(),
+        None,
+        script,
+        user,
+        output,
+        cancel,
+    )
+    .await
 }
 
 /// Run `command` with empty stdin and relay its output. Add `env` (`NAME=value` entries)
@@ -173,23 +183,11 @@ pub fn is_start_failure(e: &anyhow::Error) -> bool {
     e.downcast_ref::<StartFailure>().is_some()
 }
 
-/// [`exec_script`], with `env` (`NAME=value` entries) added to the command's environment.
-pub async fn exec_script_env(
-    addr: &SocketAddr,
-    command: &[String],
-    env: Vec<String>,
-    script: Vec<u8>,
-    user: Option<String>,
-    output: &OutputSink,
-    cancel: Option<&CancellationToken>,
-) -> Result<CmdResult> {
-    exec_in(addr, command, env, None, script, user, output, cancel).await
-}
-
-/// Shared by [`exec_script_env`] and [`exec_command`]. Run `command` as `user` in `dir`
-/// with `env` added. Feed `script` to stdin and relay output until exit or cancellation.
+/// Run `command` as `user` in `dir` (the agent's default when `None`) with `env`
+/// (`NAME=value` entries) added. Feed `script` to stdin and relay output until exit or
+/// cancellation.
 #[allow(clippy::too_many_arguments)]
-async fn exec_in(
+pub async fn exec_in(
     addr: &SocketAddr,
     command: &[String],
     env: Vec<String>,

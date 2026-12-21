@@ -13,6 +13,12 @@ All notable changes to virtkit will be documented in this file.
 - **A relative `WORKDIR` is resolved from the previous one**, or from the base image's, as
   `docker build` does: `WORKDIR /a` then `WORKDIR b` is now `/a/b`, where `vk build` used
   `/b`. Write an absolute path if a Dockerfile relied on that.
+- **An exec-form `RUN` no longer needs a shell.** As in Docker, `vk build` starts
+  `RUN ["program", "arg"]` directly, with `ENV` and `ARG` in its environment, as `USER`
+  in `WORKDIR`. It works in `FROM scratch` and distroless stages. No shell splits or
+  expands the arguments: use `["sh", "-c", "…"]` for `$VAR` and globs. A program that
+  cannot start fails the step with the guest's reason. Stages with an exec-form `RUN`
+  rebuild once.
 
 ### Fixed
 
@@ -34,7 +40,7 @@ All notable changes to virtkit will be documented in this file.
 - **`vk run` no longer retries indefinitely** when a command repeatedly loses its guest
   shortly after startup.
 - **The guest logs `RUN` environment entries by name only.** `vk build` no longer
-  puts `ENV` and `ARG` exports in the logged command. As in Docker, `RUN` starts
+  puts `ENV` and `ARG` exports in the logged command. A shell-form `RUN` starts
   `/bin/sh` regardless of `PATH` and accepts names the shell reserves or cannot
   export. Invalid environment names and values fail the build before the step runs.
 

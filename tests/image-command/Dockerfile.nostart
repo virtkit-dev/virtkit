@@ -9,3 +9,11 @@ ENV PATH=/tools
 FROM tools AS noworkdir
 WORKDIR /gone
 RUN rmdir /gone
+
+# An exec-form RUN names a program the image does not have.
+FROM noprogram AS norun
+RUN --mount=type=tmpfs,target=/mnt ["no-such-program", "one"]
+
+# A shell-form RUN in an image with no /bin/sh.
+FROM noprogram AS nosh
+RUN true

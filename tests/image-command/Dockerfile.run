@@ -1,0 +1,29 @@
+FROM docker.io/library/busybox:1.37-musl AS tools
+
+# The shell form starts /bin/sh with ENV and ARG even when PATH omits /bin.
+FROM tools AS shell
+ARG VERSION=7
+ENV GREETING="it's  here;" PATH=/nowhere
+WORKDIR /out
+RUN echo "$GREETING|$VERSION|$PWD" > shell
+RUN <<EOF
+LOCAL="$GREETING again"
+echo "$LOCAL|$VERSION|$PWD" > heredoc
+EOF
+
+# With no /bin/sh, exec-form RUN finds the program on the image's PATH and
+# runs it as USER in WORKDIR regardless of SHELL. It creates a missing WORKDIR
+# for USER even when a mount hides the image's directory.
+FROM scratch
+COPY --from=tools /bin/busybox /tools/busybox
+ARG VERSION=7
+ENV PATH=/tools MARK="two  words"
+SHELL ["/no/such/shell", "-c"]
+WORKDIR /out/sub
+RUN --mount=type=tmpfs,target=/out ["busybox", "touch", "in-the-mount"]
+WORKDIR /out
+RUN ["busybox", "rmdir", "sub", "/out"]
+USER 1000:1000
+RUN ["busybox", "sh", "-c", "echo \"$MARK|$VERSION|$PWD|$(busybox id -u)|$(busybox stat -c %u:%a .)|$1\" > exec", "sh", "a  b"]
+COPY --from=shell /out/shell /out/heredoc ./
+CMD ["busybox", "cat", "exec", "shell", "heredoc"]
