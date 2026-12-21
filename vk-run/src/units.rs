@@ -71,7 +71,8 @@ pub struct Provisioned {
     /// consumer's default filled in before provisioning); `None` = `auto`.
     pub reclaim: Option<vk_core::reclaim::Policy>,
     /// The DAX window this service's virtio-fs shares get (its compose `x-virtkit.dax`,
-    /// else the consumer's default filled in before provisioning); `None` = 8G.
+    /// else the consumer's default filled in before provisioning); `None` = the default
+    /// window.
     pub dax: Option<crate::vmm::Dax>,
     /// Whether this service's guest gets VMX/SVM and so a `/dev/kvm` of its own (its
     /// compose `x-virtkit.nested`). Uniform with the primary path.

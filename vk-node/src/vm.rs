@@ -6149,7 +6149,7 @@ mod tests {
         assert_eq!(
             vm_dax(&cfg).unwrap(),
             Some(crate::vmm::Dax::Inode {
-                window: 4 << 30,
+                window: Some(4 << 30),
                 min: crate::vmm::DAX_INODE_MIN_DEFAULT
             })
         );

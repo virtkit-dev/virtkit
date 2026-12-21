@@ -345,10 +345,14 @@
 #                      # "2G" or "5%" keep that much cache as a fixed floor; "off" keeps all.
 #                      # Rides on the balloon, so `balloon = false` stops the job VM trimming;
 #                      # its services keep a balloon of their own and go on trimming
-# dax = "8G"           # DAX window per virtio-fs share (the default). Maps the host page
-#                      # cache into the guest, so several VMs cache a shared tree once.
-#                      # Reserves guest address space, not memory. At most 64G per guest:
-#                      # eight windows at this size; further shares work without DAX.
+# dax = "8G"           # DAX window per virtio-fs share. Maps the host page cache
+#                      # into the guest, so several VMs cache a shared tree once.
+#                      # Each window's page map uses 1/64 of its size in guest RAM.
+#                      # Without a size: 8G each, in total at most 4x the guest's RAM. A
+#                      # size set here is rounded up to a power of two and may take up to
+#                      # 16x (1/4 of RAM in page maps). Rereading a file larger than its
+#                      # window is slow: set a size larger than such files.
+#                      # A guest has room for 64G of windows; sizes past it get no DAX.
 #                      # Guests above 63.25G RAM get none. A bare size maps only regular
 #                      # files of 1M and more (each mapping costs a host mmap per 2M range,
 #                      # which a small file never repays); "8G:always" maps every file,

@@ -187,18 +187,21 @@ impl Disk {
 /// A virtio-fs DAX window maps shared files into guest address space for direct access to
 /// the host page cache, avoiding a second copy through FUSE. `off` disables the window.
 ///
+/// `None` selects the default size. [`apply_dax_budget`] gives explicit sizes
+/// priority even when they match the 8G default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dax {
     /// No window: file data is copied into the guest's page cache on every read.
     Off,
-    /// A window this many bytes wide, per share, used for every file (`dax=always`).
-    Window(u64),
-    /// A window this many bytes wide, per share, used only for regular files of at least
-    /// `min` bytes (`dax=inode`): a mapping costs the host an mmap and the guest an EPT
-    /// invalidation per 2 MiB range whatever the file's size, which a small file never
-    /// repays — so a source tree reads through the guest page cache and only the large
-    /// files (images, archives, build products) share the host's.
-    Inode { window: u64, min: u64 },
+    /// A window this many bytes wide (`None`: the default size), per share, used for every
+    /// file (`dax=always`).
+    Window(Option<u64>),
+    /// A window this many bytes wide (`None`: the default size), per share, used only for
+    /// regular files of at least `min` bytes (`dax=inode`): a mapping costs the host an mmap
+    /// and the guest an EPT invalidation per 2 MiB range whatever the file's size, which a
+    /// small file never repays — so a source tree reads through the guest page cache and only
+    /// the large files (images, archives, build products) share the host's.
+    Inode { window: Option<u64>, min: u64 },
 }
 
 /// The smallest file `Dax::Inode` maps by default. The 1M floor sits well above source files,
@@ -220,17 +223,42 @@ pub struct DaxShare {
     /// `Some(bytes)`: DAX only for regular files at least this large (`dax=inode`);
     /// `None`: every file (`dax=always`).
     pub inode_min: Option<u64>,
+    /// Whether the user named the size. Only [`apply_dax_budget`] reads it, before the spec
+    /// is serialized.
+    #[serde(skip)]
+    pub requested: bool,
 }
 
-/// Default per-share window. Reserves address space, not memory: the host maps and unmaps
-/// file ranges on demand, so it costs nothing until used. Sized for a working tree, not RAM.
+/// Default per-share policy: [`DAX_DEFAULT_WINDOW`] for files from the default floor up.
 pub const DAX_DEFAULT: Dax = Dax::Inode {
-    window: 8 << 30,
+    window: None,
     min: DAX_INODE_MIN_DEFAULT,
 };
 
+/// Default per-share window. The host maps and unmaps file ranges on demand. At boot,
+/// the guest allocates a ZONE_DEVICE memmap when it probes the device. One 64-byte
+/// `struct page` per 4 KiB takes 1/64 of the window in guest RAM (128 MiB for 8G).
+/// [`apply_dax_budget`] shrinks it to fit [`DAX_DEFAULT_PER_RAM`].
+const DAX_DEFAULT_WINDOW: u64 = 8 << 30;
+
 /// Smallest useful window: the guest's FUSE DAX layer hands out 2 MiB ranges.
 const DAX_MIN: u64 = 2 << 20;
+
+/// Most bytes of default-size windows per byte of guest RAM. At 4x, their page maps take at
+/// most 1/16 of RAM: 32 MiB on a 512M service instead of 256 MiB for two unshrunk windows. A
+/// file larger than its window is mapped again on every pass: a 1G guest rereads a 3 GB file
+/// in 1.3 s through 8G and in 166 s or more through 2G. 4x gives its one share enough.
+const DAX_DEFAULT_PER_RAM: u64 = 4;
+
+/// Most bytes of windows, requested and default together, per byte of guest RAM. At 16x, the
+/// page maps take at most 1/4 of RAM: a user who names a size accepts that cost, but the
+/// guest must still boot.
+const DAX_TOTAL_PER_RAM: u64 = 16;
+
+/// Minimum size after shrinking. Below this, the share runs without DAX. The cutoff is
+/// an unmeasured heuristic. Fewer than 32 of the guest's 2 MiB ranges would likely cause
+/// frequent reclaim on files worth mapping.
+const DAX_SHRUNK_MIN: u64 = 64 << 20;
 
 /// Ceiling on the windows one guest is given in total: the span the guest's DSDT declares
 /// as a PCI host-bridge window, which is the only place a window's BAR survives Linux's
@@ -252,12 +280,14 @@ impl Dax {
         match self {
             Dax::Off => None,
             Dax::Window(window) => Some(DaxShare {
-                window,
+                window: window.unwrap_or(DAX_DEFAULT_WINDOW),
                 inode_min: None,
+                requested: window.is_some(),
             }),
             Dax::Inode { window, min } => Some(DaxShare {
-                window,
+                window: window.unwrap_or(DAX_DEFAULT_WINDOW),
                 inode_min: Some(min),
+                requested: window.is_some(),
             }),
         }
     }
@@ -297,7 +327,7 @@ impl std::str::FromStr for Dax {
     /// `off`; a window size (`<n>G`, `<n>M`, or a bare MiB count), which maps files of at
     /// least [`DAX_INODE_MIN_DEFAULT`]; `<window>:always` for every file; or
     /// `<window>:inode=<size>` for another floor. The window may be left out before the
-    /// colon (`always`, `inode=4M`) to take the default 8G.
+    /// colon (`always`, `inode=4M`) to take the default size, which is not a requested one.
     fn from_str(s: &str) -> Result<Self, String> {
         let s = s.trim();
         // The spellings a YAML or TOML scalar turns "no" into; they are not sizes, so `0M`
@@ -319,11 +349,13 @@ impl std::str::FromStr for Dax {
             None => (s, None),
         };
         let window = if size.is_empty() {
-            8 << 30
+            None
         } else {
-            parse_size(size)
-                .filter(|bytes| (DAX_MIN..=DAX_TOTAL_MAX).contains(bytes))
-                .ok_or_else(usage)?
+            Some(
+                parse_size(size)
+                    .filter(|bytes| (DAX_MIN..=DAX_TOTAL_MAX).contains(bytes))
+                    .ok_or_else(usage)?,
+            )
         };
         match mode {
             None => Ok(Dax::Inode {
@@ -341,7 +373,9 @@ impl std::str::FromStr for Dax {
                     .and_then(parse_size)
                     // Below one page the floor selects nothing a page-granular mapping can
                     // distinguish; above the window nothing would ever map.
-                    .filter(|min| (DAX_INODE_MIN_FLOOR..=window).contains(min))
+                    .filter(|min| {
+                        (DAX_INODE_MIN_FLOOR..=window.unwrap_or(DAX_DEFAULT_WINDOW)).contains(min)
+                    })
                     .ok_or_else(usage)?;
                 Ok(Dax::Inode { window, min })
             }
@@ -351,16 +385,20 @@ impl std::str::FromStr for Dax {
 
 impl std::fmt::Display for Dax {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
+        match *self {
             Dax::Off => f.write_str("off"),
-            Dax::Window(bytes) => write!(f, "{}:always", fmt_size(*bytes)),
-            // The default floor is implied by the bare window, the spelling the docs use.
-            Dax::Inode { window, min } if *min == DAX_INODE_MIN_DEFAULT => {
-                f.write_str(&fmt_size(*window))
-            }
-            Dax::Inode { window, min } => {
-                write!(f, "{}:inode={}", fmt_size(*window), fmt_size(*min))
-            }
+            Dax::Window(None) => f.write_str("always"),
+            Dax::Window(Some(bytes)) => write!(f, "{}:always", fmt_size(bytes)),
+            // A bare window implies the default floor, the spelling the docs use.
+            Dax::Inode { window, min } if min == DAX_INODE_MIN_DEFAULT => match window {
+                None => f.write_str("inode"),
+                Some(bytes) => f.write_str(&fmt_size(bytes)),
+            },
+            Dax::Inode { window: None, min } => write!(f, "inode={}", fmt_size(min)),
+            Dax::Inode {
+                window: Some(bytes),
+                min,
+            } => write!(f, "{}:inode={}", fmt_size(bytes), fmt_size(min)),
         }
     }
 }
@@ -514,17 +552,20 @@ pub fn parse_mem_mib(mem: &str) -> Option<u64> {
     mem.parse().ok()
 }
 
-/// Drop windows that do not fit the guest's DAX span so the agent receives only usable tags.
+/// Size the DAX windows to the guest, so the agent receives only usable tags.
 ///
-/// Match libkrun's placement within [`DAX_TOTAL_MAX`]: PCI memory BARs require power-of-two
-/// sizes and bases aligned to those sizes. Naming a share without a window in
-/// `VIRTKIT_VIRTIOFS_DAX` causes a refused `dax=always` mount on every boot. Shares that
-/// do not fit use slower ordinary mounts without failing the boot.
+/// Requested sizes come first: they may total [`DAX_TOTAL_PER_RAM`] times guest RAM. Default
+/// windows split what those leave of it and of [`DAX_TOTAL_MAX`], up to
+/// [`DAX_DEFAULT_PER_RAM`] times RAM. Windows that libkrun could not place within
+/// [`DAX_TOTAL_MAX`] are dropped: naming a share without a window in `VIRTKIT_VIRTIOFS_DAX`
+/// causes a refused `dax=always` mount on every boot. Shares without a window use slower
+/// ordinary mounts without failing the boot.
 pub fn apply_dax_budget(shares: &mut [FsShare], mem: &str) {
+    // The boot path rejects an unparseable size; until then it limits nothing.
+    let mib = parse_mem_mib(mem);
     // A guest whose RAM reaches into the span is given no span at all, so every window is
-    // refused rather than the ones past the ceiling. An unparseable size gives no RAM figure
-    // to hold the span against, so the windows are left to libkrun's own placement.
-    if parse_mem_mib(mem).is_some_and(|mib| mib > DAX_MAX_GUEST_MIB) {
+    // refused rather than the ones past the ceiling.
+    if mib.is_some_and(|mib| mib > DAX_MAX_GUEST_MIB) {
         if shares.iter().any(|s| s.dax.is_some()) {
             eprintln!(
                 "virtkit: a guest with more than {} GiB of RAM has no room for DAX windows; \
@@ -537,30 +578,139 @@ pub fn apply_dax_budget(shares: &mut [FsShare], mem: &str) {
         }
         return;
     }
+    let mib = mib.unwrap_or(u64::MAX);
+    let ram = mib.saturating_mul(1 << 20);
+    let total = ram.saturating_mul(DAX_TOTAL_PER_RAM);
+    split_windows(shares, true, total, mib);
+    drop_past_span(shares, true);
+    let requested = placed_total(shares, true);
+    let left = total
+        .min(DAX_TOTAL_MAX)
+        .saturating_sub(requested)
+        .min(ram.saturating_mul(DAX_DEFAULT_PER_RAM));
+    split_windows(shares, false, left, mib);
+    drop_past_span(shares, false);
+}
+
+/// Fit requested windows first. When adding defaults, drop only defaults
+/// until libkrun can place every remaining window.
+fn drop_past_span(shares: &mut [FsShare], requested: bool) {
+    while let Some(past) = first_past_span(shares, requested) {
+        let dropped = shares[..=past]
+            .iter()
+            .rposition(|s| s.dax.is_some_and(|d| d.requested == requested))
+            .unwrap_or(past);
+        eprintln!(
+            "virtkit: virtio-fs share {:?} would take the guest past its {} GiB of DAX window \
+             space; serving it without one",
+            shares[dropped].tag,
+            DAX_TOTAL_MAX >> 30
+        );
+        shares[dropped].dax = None;
+    }
+}
+
+/// The bytes of guest address space `window` takes: PCI memory BARs are powers of two.
+fn placed_size(window: u64) -> u64 {
+    window
+        .checked_next_power_of_two()
+        .unwrap_or(u64::MAX)
+        .max(DAX_MIN)
+}
+
+/// The address space all requested or all default windows take.
+fn placed_total(shares: &[FsShare], requested: bool) -> u64 {
+    shares
+        .iter()
+        .filter_map(|s| s.dax.filter(|d| d.requested == requested))
+        .fold(0, |sum, d| sum.saturating_add(placed_size(d.window)))
+}
+
+/// The first share whose window ends past [`DAX_TOTAL_MAX`] once the windows, or only the
+/// requested ones, are placed in share order, each aligned to its size.
+fn first_past_span(shares: &[FsShare], requested_only: bool) -> Option<usize> {
     let mut next = 0u64;
+    shares.iter().position(|share| {
+        let Some(dax) = share.dax.filter(|d| d.requested || !requested_only) else {
+            return false;
+        };
+        let size = placed_size(dax.window);
+        let end = next
+            .checked_next_multiple_of(size)
+            .and_then(|base| base.checked_add(size))
+            .filter(|end| *end <= DAX_TOTAL_MAX);
+        next = end.unwrap_or(next);
+        end.is_none()
+    })
+}
+
+/// Fit the requested or the default windows in `total` bytes: when they take more, split it
+/// evenly. Round each share's cap down to a power of two for libkrun's PCI BAR. Keep smaller
+/// windows without redistributing the unused allowance. Drop windows that would shrink below
+/// [`DAX_SHRUNK_MIN`]. Clamp the file-size floor to the new window size as [`Dax`]'s parser
+/// requires.
+fn split_windows(shares: &mut [FsShare], requested: bool, total: u64, mib: u64) {
+    let picked = |s: &FsShare| s.dax.filter(|d| d.requested == requested);
+    if placed_total(shares, requested) <= total {
+        return;
+    }
+    let windows = shares.iter().filter_map(picked).count() as u64;
+    let cap = (total / windows).checked_ilog2().map_or(0, |log| 1 << log);
     for share in shares.iter_mut() {
-        let Some(DaxShare { window, .. }) = share.dax else {
+        let Some(dax) = picked(share).filter(|d| d.window > cap) else {
             continue;
         };
-        let placed = window
-            .checked_next_power_of_two()
-            .map(|size| size.max(DAX_MIN))
-            .and_then(|size| Some((size, next.checked_next_multiple_of(size)?)))
-            .and_then(|(size, base)| base.checked_add(size))
-            .filter(|end| *end <= DAX_TOTAL_MAX);
-        match placed {
-            Some(end) => next = end,
-            None => {
-                eprintln!(
-                    "virtkit: virtio-fs share {:?} would take the guest past its {} GiB of \
-                     DAX window space; serving it without one",
-                    share.tag,
-                    DAX_TOTAL_MAX >> 30
-                );
-                share.dax = None;
-            }
+        let given = (cap >= DAX_SHRUNK_MIN).then(|| DaxShare {
+            window: cap,
+            inode_min: dax.inode_min.map(|min| min.min(cap)),
+            ..dax
+        });
+        if let Some(warning) = shrink_warning(&share.tag, dax, given, mib, windows, total) {
+            eprintln!("{warning}");
         }
+        share.dax = given;
     }
+}
+
+/// Report the sizes and limit when [`split_windows`] reduces `asked` to `given` (`None` drops
+/// the window). A default window is silent unless its floor falls.
+fn shrink_warning(
+    tag: &str,
+    asked: DaxShare,
+    given: Option<DaxShare>,
+    mib: u64,
+    windows: u64,
+    total: u64,
+) -> Option<String> {
+    let floor_kept = given.is_none_or(|g| g.inode_min == asked.inode_min);
+    if !asked.requested && floor_kept {
+        return None;
+    }
+    let given = match given {
+        None => "serving it without one".to_string(),
+        Some(g) if g.inode_min != asked.inode_min => format!(
+            "giving it {} for files of {} and more",
+            fmt_size(g.window),
+            fmt_size(g.inode_min.unwrap_or_default())
+        ),
+        Some(g) => format!("giving it {}", fmt_size(g.window)),
+    };
+    let kind = if asked.requested {
+        "requested"
+    } else {
+        "default"
+    };
+    let placed = placed_size(asked.window);
+    let mut size = fmt_size(asked.window);
+    if placed != asked.window {
+        size = format!("{size} (rounded up to {})", fmt_size(placed));
+    }
+    Some(format!(
+        "virtkit: virtio-fs share {tag:?}: a {size} DAX window costs the guest {} of RAM in page \
+         map, and a {mib} MiB guest's {windows} {kind} window(s) are held to {} in total; {given}",
+        fmt_size(placed / 64),
+        fmt_size(total),
+    ))
 }
 
 /// Guest networking outside the switch: a host tap by name (CI `net.mode = tap|pool`,
@@ -1260,7 +1410,7 @@ mod tests {
     fn dax_policy_parses_sizes_and_the_spellings_of_off() {
         use std::str::FromStr;
         let inode = |window| Dax::Inode {
-            window,
+            window: Some(window),
             min: DAX_INODE_MIN_DEFAULT,
         };
         // A bare window maps files from the default floor up.
@@ -1269,26 +1419,32 @@ mod tests {
         // A bare count is MiB, like every other size this CLI takes.
         assert_eq!(Dax::from_str("64").unwrap(), inode(64 << 20));
         // `:always` maps every file; `:inode=` picks the floor; the window may be left out.
-        assert_eq!(Dax::from_str("8G:always").unwrap(), Dax::Window(8 << 30));
-        assert_eq!(Dax::from_str("always").unwrap(), Dax::Window(8 << 30));
-        assert_eq!(Dax::from_str("inode").unwrap(), inode(8 << 30));
+        assert_eq!(
+            Dax::from_str("8G:always").unwrap(),
+            Dax::Window(Some(8 << 30))
+        );
+        assert_eq!(Dax::from_str("always").unwrap(), Dax::Window(None));
+        assert_eq!(Dax::from_str("inode").unwrap(), DAX_DEFAULT);
+        // The default size written out is a request, unlike the default itself.
+        assert_ne!(Dax::from_str("8G").unwrap(), DAX_DEFAULT);
         assert_eq!(
             Dax::from_str("4G:inode=64K").unwrap(),
             Dax::Inode {
-                window: 4 << 30,
+                window: Some(4 << 30),
                 min: 64 << 10
             }
         );
         assert_eq!(
             Dax::from_str("inode=4M").unwrap(),
             Dax::Inode {
-                window: 8 << 30,
+                window: None,
                 min: 4 << 20
             }
         );
         // A floor under a page or above the window, or an unknown mode, is refused.
         assert!(Dax::from_str("8G:inode=1K").is_err());
         assert!(Dax::from_str("2M:inode=4M").is_err());
+        assert!(Dax::from_str("inode=9G").is_err());
         assert!(Dax::from_str("8G:sometimes").is_err());
         // What a YAML or TOML scalar turns "no" into all mean off.
         for off in ["off", "false", "0", "no", " off "] {
@@ -1305,36 +1461,35 @@ mod tests {
             inode(DAX_TOTAL_MAX)
         );
         // Round-trips through the config file, which stores the policy as a string.
-        assert_eq!(DAX_DEFAULT.to_string(), "8G");
-        assert_eq!(Dax::Window(512 << 20).to_string(), "512M:always");
-        for spelled in ["8G:always", "4G:inode=64K", "inode=4M", "2M"] {
-            let policy = Dax::from_str(spelled).unwrap();
-            assert_eq!(
-                Dax::from_str(&policy.to_string()).unwrap(),
-                policy,
-                "{spelled}"
-            );
+        for spelled in [
+            "off",
+            "8G",
+            "2M",
+            "8G:always",
+            "4G:inode=64K",
+            "always",
+            "inode",
+            "inode=4M",
+        ] {
+            assert_eq!(Dax::from_str(spelled).unwrap().to_string(), spelled);
         }
         assert_eq!(
             Dax::from_str("8G").unwrap().share(),
             Some(DaxShare {
                 window: 8 << 30,
-                inode_min: Some(DAX_INODE_MIN_DEFAULT)
+                inode_min: Some(DAX_INODE_MIN_DEFAULT),
+                requested: true,
             })
         );
         assert_eq!(
-            Dax::Window(8 << 30).share(),
+            Dax::Window(None).share(),
             Some(DaxShare {
                 window: 8 << 30,
-                inode_min: None
+                inode_min: None,
+                requested: false,
             })
         );
         assert_eq!(Dax::Off.share(), None);
-        assert_eq!(
-            Dax::from_str(&DAX_DEFAULT.to_string()).unwrap(),
-            DAX_DEFAULT
-        );
-        assert_eq!(Dax::Off.to_string(), "off");
         assert_eq!(window(Dax::Off), None);
         assert_eq!(window(DAX_DEFAULT), Some(8 << 30));
     }
@@ -1367,6 +1522,7 @@ mod tests {
         assert_eq!(spec.cache, ShareCache::Auto);
     }
 
+    /// A share whose window, if any, has the default size's origin.
     fn dax_share(tag: &str, dax: Option<u64>) -> FsShare {
         FsShare {
             tag: tag.into(),
@@ -1375,6 +1531,7 @@ mod tests {
             dax: dax.map(|window| DaxShare {
                 window,
                 inode_min: None,
+                requested: false,
             }),
             uid_map: Vec::new(),
             gid_map: Vec::new(),
@@ -1382,41 +1539,301 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_dax_budget_drops_the_windows_that_do_not_fit() {
-        // Eight default windows fill the span exactly; the ninth gets none, and a share
-        // that asked for nothing is charged nothing.
-        let mut shares: Vec<FsShare> = (0..9)
-            .map(|i| dax_share(&format!("s{i}"), window(DAX_DEFAULT)))
-            .collect();
-        shares.push(dax_share("atop", None));
-        apply_dax_budget(&mut shares, "4G");
-        assert!(
-            shares[..8]
-                .iter()
-                .all(|s| s.dax.map(|d| d.window) == window(DAX_DEFAULT))
-        );
-        assert_eq!(shares[8].dax, None);
-        assert_eq!(shares[9].dax, None);
+    /// A share given `window` bytes by request.
+    fn requested_share(tag: &str, window: u64) -> FsShare {
+        let mut share = dax_share(tag, Some(window));
+        share.dax.as_mut().unwrap().requested = true;
+        share
+    }
+
+    fn windows(shares: &[FsShare]) -> Vec<Option<u64>> {
+        shares.iter().map(|s| s.dax.map(|d| d.window)).collect()
     }
 
     #[test]
-    fn the_dax_budget_charges_what_libkrun_will_actually_place() {
-        // libkrun rounds a window up to a power of two at a base aligned to it, so a 3G
-        // request occupies 4G: sixteen fit in the span, not the twenty a raw sum allows.
-        let mut shares: Vec<FsShare> = (0..20)
-            .map(|i| dax_share(&format!("s{i}"), Some(3 << 30)))
+    fn the_dax_budget_drops_the_requested_windows_that_do_not_fit() {
+        // Eight 8G windows fill the 64G span exactly; the ninth and tenth are dropped, and
+        // a share that wanted none is not charged for one.
+        let mut shares: Vec<FsShare> = (0..10)
+            .map(|i| requested_share(&format!("s{i}"), 8 << 30))
             .collect();
-        apply_dax_budget(&mut shares, "4G");
-        assert_eq!(shares.iter().filter(|s| s.dax.is_some()).count(), 16);
-        // The alignment is what keeps this cursor equal to libkrun's; it cannot change how
-        // many fit, since every charged size and the span itself are powers of two, so the
-        // gap an alignment leaves is always smaller than the window that follows it.
-        let mut shares = vec![dax_share("small", Some(2 << 20))];
-        shares.extend((0..8).map(|i| dax_share(&format!("s{i}"), Some(8 << 30))));
-        apply_dax_budget(&mut shares, "4G");
-        assert_eq!(shares.iter().filter(|s| s.dax.is_some()).count(), 8);
-        assert_eq!(shares.last().unwrap().dax, None);
+        shares.push(dax_share("atop", None));
+        // At 63G only the span limits these windows.
+        apply_dax_budget(&mut shares, "63G");
+        assert_eq!(windows(&shares)[..8], [Some(8 << 30); 8]);
+        assert_eq!(windows(&shares)[8..], [None; 3]);
+        // The span is charged what libkrun places: a 3G window takes 4G of it.
+        let mut shares: Vec<FsShare> = (0..20)
+            .map(|i| requested_share(&format!("s{i}"), 3 << 30))
+            .collect();
+        apply_dax_budget(&mut shares, "63G");
+        assert_eq!(windows(&shares)[..16], [Some(3 << 30); 16]);
+        assert_eq!(windows(&shares)[16..], [None; 4]);
+        // Aligning the first 8G window wastes the span after the 2M one.
+        let mut shares = vec![requested_share("small", 2 << 20)];
+        shares.extend((0..8).map(|i| requested_share(&format!("s{i}"), 8 << 30)));
+        apply_dax_budget(&mut shares, "63G");
+        assert_eq!(windows(&shares)[1..8], [Some(8 << 30); 7]);
+        assert_eq!(shares[8].dax, None);
+    }
+
+    #[test]
+    fn the_dax_budget_shrinks_windows_to_the_guests_ram() {
+        let two = || {
+            vec![
+                dax_share("a", window(DAX_DEFAULT)),
+                dax_share("b", window(DAX_DEFAULT)),
+                dax_share("atop", None),
+            ]
+        };
+        // 512M: 2G of windows, 1G each (16 MiB of memmap apiece instead of 128).
+        let mut s = two();
+        apply_dax_budget(&mut s, "512M");
+        assert_eq!(windows(&s), [Some(1 << 30), Some(1 << 30), None]);
+        // One share takes the whole allowance.
+        let mut s = vec![dax_share("a", window(DAX_DEFAULT))];
+        apply_dax_budget(&mut s, "1G");
+        assert_eq!(windows(&s), [Some(4 << 30)]);
+        // 4G: 16G allowed, the two default windows are kept whole.
+        let mut s = two();
+        apply_dax_budget(&mut s, "4G");
+        assert_eq!(
+            windows(&s),
+            [window(DAX_DEFAULT), window(DAX_DEFAULT), None]
+        );
+        // Round the cap down and keep smaller windows.
+        let mut s = vec![
+            dax_share("a", window(DAX_DEFAULT)),
+            dax_share("b", window(DAX_DEFAULT)),
+            dax_share("c", Some(64 << 20)),
+        ];
+        // 320M: 1280M of windows, 426M a share, rounded down to 256M.
+        apply_dax_budget(&mut s, "320M");
+        assert_eq!(
+            windows(&s),
+            [Some(256 << 20), Some(256 << 20), Some(64 << 20)]
+        );
+        // Too little RAM for a useful window: served without one.
+        let mut s = two();
+        apply_dax_budget(&mut s, "24M");
+        assert_eq!(windows(&s), [None, None, None]);
+        // 64M is the smallest size after a cut. At 31M the cap rounds down to 32M,
+        // so both defaults are dropped, as they are at zero RAM.
+        let mut s = two();
+        apply_dax_budget(&mut s, "32M");
+        assert_eq!(windows(&s), [Some(64 << 20), Some(64 << 20), None]);
+        // Windows below 64M survive if they already fit.
+        let mut s = vec![dax_share("a", Some(8 << 20)), dax_share("b", Some(8 << 20))];
+        apply_dax_budget(&mut s, "8M");
+        assert_eq!(windows(&s), [Some(8 << 20), Some(8 << 20)]);
+        for mem in ["31M", "0"] {
+            let mut s = two();
+            apply_dax_budget(&mut s, mem);
+            assert_eq!(windows(&s), [None, None, None]);
+        }
+        // Clamp only floors above the new window size. Keep smaller floors and `always`.
+        let mut s = vec![
+            FsShare {
+                dax: Some(DaxShare {
+                    window: 1 << 30,
+                    inode_min: Some(512 << 20),
+                    requested: false,
+                }),
+                ..dax_share("big", None)
+            },
+            FsShare {
+                dax: Some(DaxShare {
+                    window: 1 << 30,
+                    inode_min: Some(1 << 20),
+                    requested: false,
+                }),
+                ..dax_share("small", None)
+            },
+            dax_share("all", Some(1 << 30)),
+        ];
+        // 128M: 512M of windows, 170M a share, rounded down to 128M.
+        apply_dax_budget(&mut s, "128M");
+        let got: Vec<_> = s.iter().map(|s| s.dax.unwrap()).collect();
+        let want = |inode_min| DaxShare {
+            window: 128 << 20,
+            inode_min,
+            requested: false,
+        };
+        assert_eq!(
+            got,
+            [want(Some(128 << 20)), want(Some(1 << 20)), want(None)]
+        );
+        // The 64G span is split too: a 20G guest's ten windows get 4G each, not eight 8G.
+        let mut s: Vec<FsShare> = (0..10)
+            .map(|i| dax_share(&format!("s{i}"), window(DAX_DEFAULT)))
+            .collect();
+        apply_dax_budget(&mut s, "20G");
+        assert_eq!(windows(&s), [Some(4 << 30); 10]);
+        // A 16G guest shrinks seventeen 8G windows to 2G each.
+        let mut s: Vec<FsShare> = (0..17)
+            .map(|i| dax_share(&format!("s{i}"), Some(8 << 30)))
+            .collect();
+        apply_dax_budget(&mut s, "16G");
+        assert_eq!(windows(&s), [Some(2 << 30); 17]);
+    }
+
+    #[test]
+    fn a_requested_window_is_held_to_a_quarter_of_ram_in_page_map() {
+        // The size of the default window, honoured where the default is cut to 4G.
+        let mut s = vec![requested_share("a", 8 << 30)];
+        apply_dax_budget(&mut s, "1G");
+        assert_eq!(windows(&s), [Some(8 << 30)]);
+        let mut s = vec![requested_share("a", 8 << 30)];
+        apply_dax_budget(&mut s, "512M");
+        assert_eq!(windows(&s), [Some(8 << 30)]);
+        // 256M: 4G of windows in total.
+        let mut s = vec![requested_share("a", 8 << 30)];
+        apply_dax_budget(&mut s, "256M");
+        assert_eq!(windows(&s), [Some(4 << 30)]);
+        let mut s = vec![
+            requested_share("a", 8 << 30),
+            requested_share("b", 8 << 30),
+            requested_share("c", 512 << 20),
+        ];
+        apply_dax_budget(&mut s, "256M");
+        assert_eq!(windows(&s), [Some(1 << 30), Some(1 << 30), Some(512 << 20)]);
+        // Sizes that fit in total are kept, however uneven.
+        let mut s = vec![
+            requested_share("a", 4 << 30),
+            requested_share("b", 64 << 20),
+            requested_share("c", 64 << 20),
+        ];
+        apply_dax_budget(&mut s, "512M");
+        assert_eq!(windows(&s), [Some(4 << 30), Some(64 << 20), Some(64 << 20)]);
+        // 400M allows 6.25G, less than the 8G that a 5G window takes.
+        let mut s = vec![requested_share("a", 5 << 30)];
+        apply_dax_budget(&mut s, "400M");
+        assert_eq!(windows(&s), [Some(4 << 30)]);
+        // Under 64M left: served without a window.
+        let mut s = vec![requested_share("a", 8 << 30)];
+        apply_dax_budget(&mut s, "3M");
+        assert_eq!(windows(&s), [None]);
+    }
+
+    #[test]
+    fn a_requested_window_comes_before_the_default_ones() {
+        let mixed = |requested| {
+            vec![
+                dax_share("a", window(DAX_DEFAULT)),
+                requested_share("b", requested),
+                dax_share("c", window(DAX_DEFAULT)),
+            ]
+        };
+        // 1G: the request leaves 8G of the 16G, so the defaults keep their own 4G.
+        let mut s = mixed(8 << 30);
+        apply_dax_budget(&mut s, "1G");
+        assert_eq!(windows(&s), [Some(2 << 30), Some(8 << 30), Some(2 << 30)]);
+        // It takes all of a 512M guest's 8G: the defaults go without, 1/4 of RAM is the most
+        // the page maps take.
+        let mut s = mixed(8 << 30);
+        apply_dax_budget(&mut s, "512M");
+        assert_eq!(windows(&s), [None, Some(8 << 30), None]);
+        // A size that is no power of two counts for the one it is rounded up to.
+        let mut s = mixed(5 << 30);
+        apply_dax_budget(&mut s, "512M");
+        assert_eq!(windows(&s), [None, Some(5 << 30), None]);
+        // Address space goes to the request first too: the defaults share the other 32G.
+        let mut s: Vec<FsShare> = (0..8)
+            .map(|i| dax_share(&format!("s{i}"), window(DAX_DEFAULT)))
+            .collect();
+        s.push(requested_share("b", 32 << 30));
+        apply_dax_budget(&mut s, "63G");
+        assert_eq!(windows(&s)[..8], [Some(4 << 30); 8]);
+        assert_eq!(s[8].dax.unwrap().window, 32 << 30);
+        // The first default fits in the alignment gap before the 32G request.
+        // The trailing default falls outside the 64G span.
+        let mut s = mixed(32 << 30);
+        s.insert(0, requested_share("z", 16 << 30));
+        apply_dax_budget(&mut s, "63G");
+        assert_eq!(
+            windows(&s),
+            [Some(16 << 30), Some(8 << 30), Some(32 << 30), None]
+        );
+        // A request that cannot be placed takes nothing from the defaults.
+        let mut s = mixed(32 << 30);
+        s.push(requested_share("z", 64 << 30));
+        apply_dax_budget(&mut s, "63G");
+        assert_eq!(windows(&s), [Some(8 << 30), Some(32 << 30), None, None]);
+    }
+
+    /// The spec a run hands its VMM carries the resolved window, not who chose it.
+    #[test]
+    fn a_serialized_window_reads_the_same_across_versions() {
+        let share = Dax::Window(Some(2 << 20)).share().unwrap();
+        let json = serde_json::to_string(&share).unwrap();
+        assert_eq!(json, r#"{"window":2097152,"inode_min":null}"#);
+        let read: DaxShare = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.window, share.window);
+    }
+
+    /// Only a reduced requested window or a lowered floor triggers a RAM warning.
+    #[test]
+    fn only_a_chosen_window_is_warned_about_when_cut() {
+        let share = |window, inode_min, requested| DaxShare {
+            window,
+            inode_min,
+            requested,
+        };
+        let default = DAX_DEFAULT.share().unwrap();
+        let shrunk = share(256 << 20, default.inode_min, false);
+        assert_eq!(shrink_warning("a", default, None, 24, 1, 96 << 20), None);
+        assert_eq!(
+            shrink_warning("a", default, Some(shrunk), 128, 2, 512 << 20),
+            None
+        );
+        // A requested 8G is told apart from the default 8G.
+        let w = shrink_warning(
+            "a",
+            share(8 << 30, default.inode_min, true),
+            Some(share(4 << 30, default.inode_min, true)),
+            256,
+            1,
+            4 << 30,
+        );
+        assert_eq!(
+            w.as_deref(),
+            Some(
+                "virtkit: virtio-fs share \"a\": a 8G DAX window costs the guest 128M of RAM in \
+                 page map, and a 256 MiB guest's 1 requested window(s) are held to 4G in total; \
+                 giving it 4G"
+            )
+        );
+        // The page map covers the power of two the window is rounded up to.
+        let w = shrink_warning(
+            "a",
+            share(5 << 30, None, true),
+            Some(share(4 << 30, None, true)),
+            400,
+            1,
+            6400 << 20,
+        );
+        let w = w.unwrap();
+        assert!(
+            w.contains("a 5G (rounded up to 8G) DAX window costs the guest 128M of RAM"),
+            "{w}"
+        );
+        // Lowering the floor warns even on a default-sized window.
+        let w = shrink_warning(
+            "a",
+            share(default.window, Some(4 << 30), false),
+            Some(share(1 << 30, Some(1 << 30), false)),
+            512,
+            2,
+            2 << 30,
+        );
+        let w = w.unwrap();
+        assert!(w.contains("2 default window(s) are held to 2G"), "{w}");
+        assert!(w.ends_with("giving it 1G for files of 1G and more"), "{w}");
+        // Show sub-MiB costs in KiB so they don't round to zero.
+        let w = shrink_warning("a", share(32 << 20, None, true), None, 0, 1, 0);
+        let w = w.unwrap();
+        assert!(w.contains("costs the guest 512K of RAM"), "{w}");
+        assert!(w.ends_with("serving it without one"));
     }
 
     /// A guest whose RAM reaches the span's base is given no span, so telling its agent

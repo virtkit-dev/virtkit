@@ -35,6 +35,13 @@ All notable changes to virtkit will be documented in this file.
   `ENV` and `LABEL` now accept `NAME value`. `--build-arg` skips the matching `ARG` default. A
   malformed `ENV` or `LABEL`, an unterminated quote or `${` fails the build. Stages whose
   values change rebuild once.
+- **Small guests use less RAM for virtio-fs DAX windows.** Two default windows took 256
+  MiB from a 512M service and kept a 256M guest from booting. Default windows now split
+  at most four times the guest's RAM. A size set with `--dax`, `x-virtkit.dax` or
+  `[executor.vm] dax` is honoured up to 16 times the RAM in total; `vk` warns when it
+  reduces it or lowers a file-size floor. If a window would shrink below 64M, the share
+  runs without DAX. Rereading a file larger than its window is slow: a 1G guest with one
+  share now has a 4G window instead of 8G. `--dax 8G` restores the former size.
 
 ### Fixed
 

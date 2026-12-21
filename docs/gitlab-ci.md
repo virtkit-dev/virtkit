@@ -1100,21 +1100,33 @@ copy: ten concurrent job VMs reading a tools tree held eleven copies on the host
 
 ```toml
 [executor.vm]
-dax = "8G"            # per share; the default: files of 1M and more through the window
+dax = "8G"            # per share: files of 1M and more through the window
 # dax = "8G:always"   # every file through the window
 # dax = "8G:inode=64K" # another size floor
+# dax = "always"      # every file, default window size
 ```
 
-The window reserves guest address space, not memory, and costs nothing until mapped.
-`"off"` disables it. Each mapping costs the host an mmap and the guest an EPT invalidation
-per 2 MiB range whatever the file's size, which a source tree's small files never repay:
-by default only regular files of 1M and more are mapped (`dax=inode`; the host marks them),
-the rest read through the guest page cache as without DAX. Each guest supports 64G of
-windows — eight at the default size, with further shares served without DAX. Guests with
-more than 63.25G of RAM have no room for windows and receive none.
-Mappings are 4 KiB-granular, so the benefit is avoiding a tools tree's memory cost per
-VM, not per-fault latency. Compose services inherit the job VM's
-setting unless they declare `x-virtkit.dax`.
+The host maps file data on demand. At boot, the guest uses 1/64 of each window's size
+in RAM for its page map. Default windows start at 8G each and together use at most four
+times guest RAM (at most 1/16 of RAM for page maps). Explicit sizes, even `"8G"`, round
+up to a power of two and take priority. All windows together can use up to 16 times
+guest RAM (at most 1/4 of RAM for page maps). If explicit sizes exceed that limit, `vk`
+caps each at an equal share rounded down to a power of two and warns when it reduces
+a window. Shares whose windows would shrink below 64M lose DAX.
+
+A guest rereads a file at memory speed if the file fits in the window. A larger file is
+mapped again on every pass, which is much slower. If jobs reread such files, set `dax` to a
+size larger than the file.
+
+`"off"` disables it. Each mapping costs the host an mmap and the guest an EPT
+invalidation per 2 MiB range whatever the file's size, which a source tree's small files
+never repay: by default only regular files of 1M and more are mapped (`dax=inode`; the
+host marks them), the rest read through the guest page cache as without DAX. Each guest
+supports 64G of windows: windows without a size shrink to fit, and sizes past it are
+served without DAX. Guests with more than 63.25G of RAM have no room for windows and
+receive none. Mappings are 4 KiB-granular, so the benefit is avoiding a tools tree's
+memory cost per VM, not per-fault latency. Compose services inherit the job VM's setting
+unless they declare `x-virtkit.dax`.
 
 ### Keeping the host inside its memory
 

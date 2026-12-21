@@ -530,14 +530,32 @@ shared tree once; host-side content edits are visible without a re-read, and reo
 file no longer re-reads it. Mappings are 4 KiB-granular, so the win is in memory rather than
 in per-fault latency.
 
-The window reserves address space, not memory, and costs nothing until mapped. It defaults
-to 8G per share; `vk run --dax`, a service's `x-virtkit.dax` and the executor's `[executor.vm] dax`
-resize it or turn it `off`. Each mapping costs the host an mmap and the guest an EPT
-invalidation per 2 MiB range whatever the file's size, so by default only regular files of
-1M and more go through the window (`dax=inode`; the host marks them) and smaller files read
-through the guest's page cache as without DAX; `<size>:always` maps every file, and
-`<size>:inode=<min>` moves the floor. Each guest supports 64G of windows — eight at the
-default size, with further shares served without DAX. Guests with more than 63.25G of RAM
+The host maps file data on demand. At boot, the guest allocates 1/64 of each window's
+size in RAM for its page map (128 MiB for an 8G window), so `vk` sizes windows to the
+guest's RAM:
+
+- Default windows start at 8G per share and together use at most four times guest RAM
+  (at most 1/16 of RAM for page maps). A 1G guest with one share gets 4G. A 512M service
+  with two shares gets 1G each.
+- Explicit sizes take priority and round up to a power of two. All windows together can
+  use up to 16 times guest RAM (at most 1/4 of RAM for page maps). If explicit sizes
+  exceed that limit, `vk` caps each at an equal share rounded down to a power of two.
+- If a window would shrink below 64M, the share runs without DAX.
+
+`vk` warns when it reduces a size or lowers a file-size floor you set.
+
+A guest rereads a file at memory speed if the file fits in the window. A larger file is
+mapped again on every pass, which is much slower. If a guest rereads such files, name a
+window larger than the file, such as `--dax 16G`. With no size named, more RAM also gives
+larger windows, up to 8G.
+
+`vk run --dax`, a service's `x-virtkit.dax` and the executor's `[executor.vm] dax` name the
+window's size or turn it `off`. Each 2 MiB range costs the host an mmap and the guest an
+EPT invalidation regardless of file size. By default, the host marks only regular files of
+1M or more for DAX (`dax=inode`). Smaller files use the guest's page cache. `<size>:always`
+maps every file, and `<size>:inode=<min>` moves the floor. `always` and `inode=<min>` alone
+keep the default size. Each guest supports 64G of windows: windows without a size shrink to
+fit, and named sizes past it are served without DAX. Guests with more than 63.25G of RAM
 have no room for windows and receive none. Single-file binds and `vk build` stage guests
 are served the ordinary way.
 

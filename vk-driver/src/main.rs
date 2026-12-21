@@ -2488,14 +2488,17 @@ enum Cmd {
         /// DAX window for virtio-fs shares: a size, off, <size>:always or <size>:inode=<min>
         ///
         /// With a window the guest maps the host's page cache for the shared files it
-        /// reads, so a tree is not cached twice and a host-side edit is visible at once;
-        /// the window is guest address space, not memory. A bare size maps only regular
-        /// files of 1M and more (`dax=inode`): each mapping costs a host mmap per 2M range
-        /// whatever the file's size, which a source tree's small files never repay.
-        /// `:always` maps every file; `:inode=64K` moves the floor. The default is 8G per
-        /// share, and a guest holds 64G of windows in total. The built-in VMM only. Applies
-        /// to the primary and, unless a service declares its own `x-virtkit.dax`, to every
-        /// service.
+        /// reads, so a tree is not cached twice and a host-side edit is visible at once.
+        /// The guest indexes a window with a page map of 1/64 its size, taken from its RAM.
+        /// A bare size maps only regular files of 1M and more (`dax=inode`): each mapping
+        /// costs a host mmap per 2M range whatever the file's size, which a source tree's
+        /// small files never repay. `:always` maps every file; `:inode=64K` moves the floor.
+        /// The default is 8G per share, shrunk so that a guest's windows span at most 4 times
+        /// its RAM. A size given here, even 8G, is rounded up to a power of two and honoured up
+        /// to 16 times the RAM in total. Rereading a file larger than its window is slow: give
+        /// a size larger than such files.
+        /// A guest holds 64G of windows in total. The built-in VMM only. Applies to the primary
+        /// and, unless a service declares its own `x-virtkit.dax`, to every service.
         #[arg(long, value_name = "SIZE")]
         dax: Option<crate::vmm::Dax>,
         /// Forward the host SSH agent ($SSH_AUTH_SOCK) into the guest

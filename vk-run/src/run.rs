@@ -8186,9 +8186,9 @@ mod tests {
         assert_eq!(policy(&u, "b"), None);
 
         let mut u = units();
-        default_dax(&mut u, Some(Dax::Window(1 << 30)));
+        default_dax(&mut u, Some(Dax::Window(Some(1 << 30))));
         assert_eq!(policy(&u, "a"), Some(Dax::Off));
-        assert_eq!(policy(&u, "b"), Some(Dax::Window(1 << 30)));
+        assert_eq!(policy(&u, "b"), Some(Dax::Window(Some(1 << 30))));
     }
 
     #[test]
@@ -8196,12 +8196,12 @@ mod tests {
         use crate::vmm::Dax;
         // A service's own window wins over the run's, which wins over the default.
         assert_eq!(
-            effective_dax(Some(Dax::Off), Some(Dax::Window(1 << 30))),
+            effective_dax(Some(Dax::Off), Some(Dax::Window(Some(1 << 30)))),
             Dax::Off
         );
         assert_eq!(
-            effective_dax(None, Some(Dax::Window(1 << 30))),
-            Dax::Window(1 << 30)
+            effective_dax(None, Some(Dax::Window(Some(1 << 30)))),
+            Dax::Window(Some(1 << 30))
         );
         assert_eq!(effective_dax(None, None), crate::vmm::DAX_DEFAULT);
 
@@ -8219,7 +8219,7 @@ mod tests {
         let shares = [
             share("work", Some(crate::vmm::DAX_DEFAULT)),
             share("atop", None),
-            share("vol1", Some(Dax::Window(8 << 30))),
+            share("vol1", Some(Dax::Window(Some(8 << 30)))),
         ];
         assert_eq!(dax_tags(&shares), "work,vol1");
         // Only the size-floored window is mounted `dax=inode`.
@@ -8227,16 +8227,22 @@ mod tests {
         assert_eq!(dax_tags(&[share("atop", None)]), "");
         assert_eq!(dax_tags(&[]), "");
         assert_eq!(
-            dax_inode_tags(&[share("vol1", Some(Dax::Window(1 << 30)))]),
+            dax_inode_tags(&[share("vol1", Some(Dax::Window(Some(1 << 30))))]),
             ""
         );
 
         assert_eq!(dax_share(None, None), crate::vmm::DAX_DEFAULT.share());
         assert_eq!(dax_share(Some(Dax::Off), None), None);
         assert_eq!(
-            dax_share(Some(Dax::Window(1 << 30)), None).map(|d| d.window),
+            dax_share(Some(Dax::Window(Some(1 << 30))), None).map(|d| d.window),
             Some(1 << 30)
         );
+        // A named size counts as requested wherever it was named, even the default's 8G.
+        let named: Dax = "8G".parse().unwrap();
+        for share in [dax_share(Some(named), None), dax_share(None, Some(named))] {
+            assert!(share.unwrap().requested);
+        }
+        assert!(!dax_share(None, None).unwrap().requested);
     }
 
     #[test]
