@@ -1657,8 +1657,16 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             .clone()
             .or_else(|| media.config.as_ref().map(|c| c.user.clone()))
             .unwrap_or_default();
+        let run_ids = vk_run::runuser::guest_run_user_ids(&run_user, Some(&media.rootfs))
+            .unwrap_or_else(|e| {
+                eprintln!(
+                    "virtkit: warning: job user {run_user:?} does not resolve ({e}); the checkout \
+                     is shown to it as the host user's"
+                );
+                None
+            });
         let (uid_map, gid_map) =
-            vk_run::runuser::share_id_maps(&run_user, &media.rootfs, (owner.uid(), owner.gid()));
+            vk_run::runuser::share_id_maps(run_ids, (owner.uid(), owner.gid()));
         // Behind the overlay the host tree is read-only for the whole job (prepare wrote it,
         // nothing on the host touches it until cleanup), so the guest may keep every entry,
         // attribute and miss it fetched: a tree-wide pass — git status, a build tool's
@@ -1681,8 +1689,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             std::fs::create_dir_all(&seed_dir)
                 .with_context(|| format!("creating {}", seed_dir.display()))?;
             let started = std::time::Instant::now();
-            let owner = vk_run::runuser::guest_run_user_ids(&run_user, &media.rootfs);
-            match pack_checkout_seed(&host_dir, &seed_dir.join(CICHECKOUT_TAR), owner) {
+            match pack_checkout_seed(&host_dir, &seed_dir.join(CICHECKOUT_TAR), run_ids) {
                 Ok(bytes) => {
                     let secs = started.elapsed().as_secs_f64();
                     eprintln!(

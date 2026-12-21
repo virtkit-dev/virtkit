@@ -79,6 +79,9 @@ All notable changes to virtkit will be documented in this file.
   retries failed or interrupted copies.
 - **`vk publish ensure --service` names the service if its agent fails to respond.**
   Previously, the error said no VM answered for the run.
+- **Non-root image users can write to directory binds and `--workdir`.** With rootless
+  `vk`, the run user of a service or `vk run` (`user:`, else the image's `USER`) sees
+  the host user's files as its own and creates files as the user running `vk`.
 - **A `disk` volume is mounted by one guest at a time.** A VM or service naming a `disk`
   volume another guest has mounted fails to start until that guest's VM exits (on SMB, and on
   filesystems without locks, `vk` only warns that it cannot lock the disk), instead of

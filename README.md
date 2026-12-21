@@ -648,6 +648,17 @@ deliberately. Shares take `,optional` to skip a bind whose source is absent; `si
 `512M`) sets a new disk's capacity and is ignored once it exists. Like a new Docker volume,
 an empty disk inherits the files, owner and mode of the image directory it covers.
 
+On directory binds and `--workdir`, a non-root run user (`user:`, else the image's
+`USER`, e.g. `USER 1000`) sees the host user's files as its own and creates files as
+the user running `vk`. This applies to services and `vk run` when `vk` cannot switch
+ids. With both `CAP_SETUID` and `CAP_SETGID` (normally as root), `vk` creates files
+as each guest user, as Docker does.
+
+`vk` looks up names and primary groups in the image's `/etc/passwd` and `/etc/group`.
+Use a numeric `uid:gid` with `--ram` or `--boot-disk` to skip the lookup. If the
+lookup fails, `vk` warns and still maps a numeric uid. Without a group map, the
+guest may be unable to create files.
+
 Set `persist_root` when the whole root must persist — an appliance whose state is not
 confined to a few directories:
 

@@ -3306,11 +3306,20 @@ async fn build_and_boot(
         return Err(e);
     }
 
-    // Working directory: share a host dir read-write over virtiofs at WORKDIR_MOUNT (no uid
-    // map — the in-process virtio-fs writes back as the host
-    // user), so the guest command reads/writes the live tree and its outputs land on the
-    // host. The command then runs with its cwd there (see `drive`).
+    // `drive` runs the command in WORKDIR_MOUNT, a read-write virtiofs share of the live
+    // host tree, so its outputs land on the host.
     let mut shares: Vec<crate::vmm::FsShare> = Vec::new();
+    // The first workdir or directory bind maps the run user to the host user if the VMM
+    // cannot switch ids (see `crate::runuser`). Look up names on the live root disk,
+    // including `persist_root`. `--ram` has no disk and the lookup cannot read partitions
+    // on `--boot-disk`.
+    let root_disk = disks.first().map(|d| d.path.clone());
+    let id_maps = std::cell::OnceCell::new();
+    let bind_maps = || {
+        id_maps
+            .get_or_init(|| crate::runuser::bind_id_maps(&primary_user, root_disk.as_deref()))
+            .clone()
+    };
     // The DAX window each directory share gets: the guest maps the host page cache through
     // it instead of copying file data into its own, so a tree read twice is read once.
     let dax = dax_share(marker_dax, args.dax);
@@ -3324,13 +3333,14 @@ async fn build_and_boot(
             bail!("{}: the host path is a file, not a directory", at());
         }
         virtiofs.push_str(&format!("work:{WORKDIR_MOUNT}"));
+        let (uid_map, gid_map) = bind_maps();
         shares.push(crate::vmm::FsShare {
             tag: "work".into(),
             host_dir: host_dir.clone(),
             read_only: false,
             dax,
-            uid_map: Vec::new(),
-            gid_map: Vec::new(),
+            uid_map,
+            gid_map,
             cache: args.workdir_cache,
         });
     }
@@ -3434,14 +3444,20 @@ async fn build_and_boot(
                 disks.push(crate::vmm::Disk::for_image(backing, false)?);
             }
         }
+        // The single-file filesystem ignores id maps.
+        let (uid_map, gid_map) = if vol.is_file {
+            (Vec::new(), Vec::new())
+        } else {
+            bind_maps()
+        };
         shares.push(crate::vmm::FsShare {
             tag,
             host_dir: vol.host.clone(),
             read_only: vol.read_only,
             // A single-file bind is served by a filesystem with no DAX path of its own.
             dax: if vol.is_file { None } else { dax },
-            uid_map: Vec::new(),
-            gid_map: Vec::new(),
+            uid_map,
+            gid_map,
             cache: vol.cache(),
         });
     }

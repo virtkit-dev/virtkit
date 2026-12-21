@@ -699,6 +699,16 @@ pub fn boot_unit(
     // The DAX window each of this service's shares gets (its own `x-virtkit.dax`, else the
     // run-wide default already folded in before provisioning).
     let dax = crate::run::dax_share(svc.dax, None);
+    // The first directory bind maps the service's run user to the host user if the VMM
+    // cannot switch ids (see `crate::runuser`). Look up names on the service's live root
+    // disk, including `persist_root`.
+    let root_disk = overlay.clone();
+    let id_maps = std::cell::OnceCell::new();
+    let bind_maps = || {
+        id_maps
+            .get_or_init(|| crate::runuser::bind_id_maps(&svc.config.user, Some(&root_disk)))
+            .clone()
+    };
     let mut virtiofs = String::new();
     // Tags the agent should mount behind a tmpfs-backed overlay (`host:guest:overlay`),
     // exactly as the primary's own `-v`/compose volumes do in `run::build_and_boot` — a
@@ -789,14 +799,20 @@ pub fn boot_unit(
                 disks.push(crate::vmm::Disk::for_image(backing, false)?);
             }
         }
+        // The single-file filesystem ignores id maps.
+        let (uid_map, gid_map) = if vol.is_file {
+            (Vec::new(), Vec::new())
+        } else {
+            bind_maps()
+        };
         shares.push(crate::vmm::FsShare {
             tag,
             host_dir: vol.host.clone(),
             read_only: vol.read_only,
             // A single-file bind is served by a filesystem with no DAX path of its own.
             dax: if vol.is_file { None } else { dax },
-            uid_map: Vec::new(),
-            gid_map: Vec::new(),
+            uid_map,
+            gid_map,
             cache: vol.cache(),
         });
     }
