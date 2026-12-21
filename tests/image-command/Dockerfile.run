@@ -1,9 +1,10 @@
 FROM docker.io/library/busybox:1.37-musl AS tools
 
-# The shell form starts /bin/sh with ENV and ARG even when PATH omits /bin.
+# The shell form starts /bin/sh with ENV and ARG even when PATH omits /bin. ENV takes
+# escaped quotes as Docker does.
 FROM tools AS shell
 ARG VERSION=7
-ENV GREETING="it's  here;" PATH=/nowhere
+ENV GREETING="it's  \"here\";" PATH=/nowhere
 WORKDIR /out
 RUN echo "$GREETING|$VERSION|$PWD" > shell
 RUN <<EOF

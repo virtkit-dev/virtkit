@@ -49,6 +49,8 @@ pub struct Stage {
     /// enters cache keys (only context-relative names + file content do), so where a
     /// context lives cannot bust the cache.
     pub context: PathBuf,
+    /// The declaring Dockerfile's escape token, for processing the stage's words.
+    pub escape: char,
 }
 
 /// One Dockerfile going into a [`Plan`], with the paths its stages resolve against.
@@ -156,6 +158,7 @@ impl Plan {
                             guest: f.guest.clone(),
                             instructions: Vec::new(),
                             context: input.context.clone(),
+                            escape: input.dockerfile.escape,
                         });
                         pending.push(base);
                         file_of.push(fi);
@@ -165,12 +168,16 @@ impl Plan {
                     // override, else its interpolated default, else empty) into the
                     // file scope, and merge into the shared namespace equal-or-error.
                     Instruction::Arg { name, default } if !file_has_stage => {
-                        let value = build_args.get(name).cloned().unwrap_or_else(|| {
-                            default
+                        let value = match build_args.get(name) {
+                            Some(v) => v.clone(),
+                            None => default
                                 .as_deref()
-                                .map(|d| interp::interpolate(d, &file_args))
-                                .unwrap_or_default()
-                        });
+                                .map(|d| {
+                                    interp::process_word(d, &file_args, input.dockerfile.escape)
+                                })
+                                .transpose()?
+                                .unwrap_or_default(),
+                        };
                         match global_args.get(name) {
                             // conflict only across files: within one file, Docker's
                             // last-declaration-wins rule applies.
@@ -367,8 +374,13 @@ impl Plan {
                             && self.stage_ref(from).is_some()
                         {
                             for src in &c.sources {
-                                if is_ephemeral_tmp(src) {
-                                    bail!("{}", tmp_source_error("COPY --from", from, src));
+                                // Skip variable references here. Stage expansion reports
+                                // malformed words.
+                                let escape = self.stages[idx].escape;
+                                if let Ok(Some(src)) = interp::literal_word(src, escape)
+                                    && is_ephemeral_tmp(&src)
+                                {
+                                    bail!("{}", tmp_source_error("COPY --from", from, &src));
                                 }
                             }
                         }
@@ -589,6 +601,15 @@ mod tests {
     }
 
     #[test]
+    fn a_global_arg_default_loses_its_quoting() {
+        let p = plan("# escape=`\nARG ver=\"C:\\x`\"\"\nFROM a\n");
+        assert_eq!(
+            p.global_args.get("ver").map(String::as_str),
+            Some(r#"C:\x""#)
+        );
+    }
+
+    #[test]
     fn global_arg_interpolates_into_from() {
         let p = plan("ARG ver=bookworm\nFROM debian:${ver} AS base\nRUN x\n");
         assert_eq!(p.stages[0].base, Base::Image("debian:bookworm".into()));
@@ -779,6 +800,7 @@ mod tests {
             .push(Instruction::Copy(crate::build::parser::Copy {
                 sources: vec!["/a".into()],
                 dest: "/a".into(),
+                json: false,
                 from: Some("y".into()),
                 chown: None,
                 chmod: None,
@@ -969,6 +991,7 @@ mod tests {
             .push(Instruction::Copy(crate::build::parser::Copy {
                 sources: vec!["/a".into()],
                 dest: "/a".into(),
+                json: false,
                 from: Some("y".into()),
                 chown: None,
                 chmod: None,

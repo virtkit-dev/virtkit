@@ -12,15 +12,23 @@
 //! parser leaves both unimplemented (see the feature survey).
 
 use anyhow::{Context, Result, bail};
-use vk_hub_proto::dockerfile::{HINT_PREFIX, Heredoc, heredoc_word, logical_lines};
+use vk_hub_proto::dockerfile::{
+    DEFAULT_ESCAPE, HINT_PREFIX, Heredoc, escape_token, heredoc_word, logical_lines,
+};
 
 /// A parsed Dockerfile: its instruction stream in source order.
 #[derive(Debug, Clone)]
 pub struct Dockerfile {
     pub instructions: Vec<Instruction>,
+    /// The `# escape=` token, which the build needs to process the words kept raw here.
+    pub escape: char,
+    /// Whether an `# escape=` directive chose `escape`, even to restate the default.
+    pub escape_declared: bool,
 }
 
-/// One instruction. `Other` carries any keyword we do not model (kept verbatim).
+/// One instruction. `Other` stores recognised but unmodelled instructions.
+/// ENV and LABEL pairs, ARG defaults, WORKDIR, USER and COPY/ADD paths retain Dockerfile
+/// quoting and escapes for [`super::interp::process_word`]. JSON arrays are decoded first.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
     From(From),
@@ -132,6 +140,8 @@ pub struct Run {
 pub struct Copy {
     pub sources: Vec<String>,
     pub dest: String,
+    /// Whether the paths came from a JSON array. Not in the cache key.
+    pub json: bool,
     /// `--from=<stage|image>` (a build stage by name/index, or an external image).
     pub from: Option<String>,
     pub chown: Option<String>,
@@ -188,9 +198,11 @@ pub enum Cmdline {
 /// Parse a Dockerfile's text into its instruction stream.
 pub fn parse(src: &str) -> Result<Dockerfile> {
     let (logical, trailing) = logical_lines(src).map_err(anyhow::Error::msg)?;
+    let declared = escape_token(src).map_err(anyhow::Error::msg)?;
+    let escape = declared.unwrap_or(DEFAULT_ESCAPE);
     let mut instructions = Vec::new();
     for line in logical {
-        let mut instr = parse_instruction(&line.text)?;
+        let mut instr = parse_instruction(&line.text, escape)?;
         if !line.heredocs.is_empty() {
             attach_heredocs(&mut instr, &line.heredocs)?;
         }
@@ -211,7 +223,11 @@ pub fn parse(src: &str) -> Result<Dockerfile> {
     if !trailing.is_empty() {
         bail!("`# {HINT_PREFIX}` at the end of the file is about no stage");
     }
-    Ok(Dockerfile { instructions })
+    Ok(Dockerfile {
+        instructions,
+        escape,
+        escape_declared: declared.is_some(),
+    })
 }
 
 /// The keyword a parsed instruction came from, for diagnostics.
@@ -348,7 +364,7 @@ fn attach_heredocs(instr: &mut Instruction, docs: &[Heredoc]) -> Result<()> {
 }
 
 /// Split `<KEYWORD> <rest>` and dispatch. Keyword match is case-insensitive.
-fn parse_instruction(line: &str) -> Result<Instruction> {
+fn parse_instruction(line: &str, escape: char) -> Result<Instruction> {
     let (kw, rest) = match line.split_once(char::is_whitespace) {
         Some((k, r)) => (k, r.trim()),
         None => (line, ""),
@@ -356,17 +372,17 @@ fn parse_instruction(line: &str) -> Result<Instruction> {
     Ok(match kw.to_ascii_uppercase().as_str() {
         "FROM" => Instruction::From(parse_from(rest)?),
         "RUN" => Instruction::Run(parse_run(rest)?),
-        "COPY" => Instruction::Copy(parse_copy(rest)?),
-        "ADD" => Instruction::Copy(parse_add(rest)?),
+        "COPY" => Instruction::Copy(parse_copy_as(rest, "COPY", escape)?),
+        "ADD" => Instruction::Copy(parse_add(rest, escape)?),
         "ARG" => {
             let (name, default) = match rest.split_once('=') {
-                Some((n, v)) => (n.trim().to_string(), Some(unquote(v.trim()))),
+                Some((n, v)) => (n.trim().to_string(), Some(v.trim().to_string())),
                 None => (rest.trim().to_string(), None),
             };
             Instruction::Arg { name, default }
         }
-        "ENV" => Instruction::Env(parse_kv(rest)),
-        "LABEL" => Instruction::Label(parse_kv(rest)),
+        "ENV" => Instruction::Env(parse_kv(rest, "ENV", escape)?),
+        "LABEL" => Instruction::Label(parse_kv(rest, "LABEL", escape)?),
         "WORKDIR" => Instruction::Workdir(rest.to_string()),
         "USER" => Instruction::User(rest.to_string()),
         "ENTRYPOINT" => Instruction::Entrypoint(parse_cmdline(rest)),
@@ -465,13 +481,9 @@ fn parse_run(rest: &str) -> Result<Run> {
     })
 }
 
-fn parse_copy(rest: &str) -> Result<Copy> {
-    parse_copy_as(rest, "COPY")
-}
-
 /// Parse shared `COPY` syntax and use `keyword` in the missing-operand error.
-fn parse_copy_as(rest: &str, keyword: &str) -> Result<Copy> {
-    let (flags, words) = split_flags(rest)?;
+fn parse_copy_as(rest: &str, keyword: &str, escape: char) -> Result<Copy> {
+    let (flags, _) = split_flags(rest)?;
     let mut from = None;
     let mut chown = None;
     let mut chmod = None;
@@ -487,11 +499,13 @@ fn parse_copy_as(rest: &str, keyword: &str) -> Result<Copy> {
     }
     // exec (JSON-array) form: COPY ["src", ..., "dest"]
     let after = strip_leading_flags(rest);
-    let mut paths = if after.trim_start().starts_with('[') {
-        parse_json_array(after.trim()).unwrap_or(words)
+    let array = if after.trim_start().starts_with('[') {
+        parse_json_array(after.trim())
     } else {
-        words
+        None
     };
+    let json = array.is_some();
+    let mut paths = array.unwrap_or_else(|| raw_words(after, escape));
     if paths.len() < 2 {
         bail!("{keyword} needs at least one source and a dest ({rest:?})");
     }
@@ -499,6 +513,7 @@ fn parse_copy_as(rest: &str, keyword: &str) -> Result<Copy> {
     Ok(Copy {
         sources: paths,
         dest,
+        json,
         from,
         chown,
         chmod,
@@ -510,7 +525,7 @@ fn parse_copy_as(rest: &str, keyword: &str) -> Result<Copy> {
 /// `ADD [--chown] [--chmod] [--link] [--checksum=sha256:…] [--unpack[=bool]] <src>… <dest>`.
 /// Local archives unpack by default. URLs download. Git sources, `--from`, `--keep-git-dir`
 /// and `--exclude` are unsupported.
-fn parse_add(rest: &str) -> Result<Copy> {
+fn parse_add(rest: &str, escape: char) -> Result<Copy> {
     let (flags, _) = split_flags(rest)?;
     let mut add = Add::default();
     for (k, v) in &flags {
@@ -528,10 +543,15 @@ fn parse_add(rest: &str) -> Result<Copy> {
             other => bail!("ADD --{other} is not supported"),
         }
     }
-    let mut copy = parse_copy_as(rest, "ADD")?;
+    let mut copy = parse_copy_as(rest, "ADD", escape)?;
     // Validate literal sources now. `add::key` repeats the check after variable expansion.
-    if !copy.sources.iter().any(|s| s.contains('$')) {
-        check_add_sources(&copy.sources, add.checksum.as_deref())?;
+    let literal = copy
+        .sources
+        .iter()
+        .map(|s| super::interp::literal_word(s, escape))
+        .collect::<Result<Option<Vec<_>>>>()?;
+    if let Some(sources) = literal {
+        check_add_sources(&sources, add.checksum.as_deref())?;
     }
     copy.add = Some(add);
     Ok(copy)
@@ -693,38 +713,71 @@ fn tokenize(s: &str) -> Vec<String> {
     out
 }
 
-/// `k=v k2="v 2"` pairs, or the legacy single `KEY value` form (ENV/LABEL).
-fn parse_kv(rest: &str) -> Vec<(String, String)> {
-    if !rest.contains('=') {
-        return Vec::new();
+/// `k=v k2="v 2"` pairs, or the legacy single `KEY value` form (ENV/LABEL), as written.
+fn parse_kv(rest: &str, keyword: &str, escape: char) -> Result<Vec<(String, String)>> {
+    let words = raw_words(rest, escape);
+    let Some(first) = words.first() else {
+        bail!("{keyword} needs at least one name=value pair");
+    };
+    // legacy `ENV KEY rest of line`: no `=` in the first word
+    if !first.contains('=') {
+        return match rest.split_once(char::is_whitespace) {
+            Some((k, v)) => Ok(vec![(k.to_string(), v.trim_start().to_string())]),
+            None => bail!("{keyword} {rest}: needs a value"),
+        };
     }
-    // legacy `ENV KEY rest of line` (no '=' in the key position)
-    let first = rest.split_whitespace().next().unwrap_or("");
-    if !first.contains('=')
-        && let Some((k, v)) = rest.split_once(char::is_whitespace)
-    {
-        return vec![(k.to_string(), unquote(v.trim()))];
-    }
+    words
+        .into_iter()
+        .map(|word| match word.split_once('=') {
+            Some(("", _)) => bail!("{keyword} {word}: the name is empty"),
+            Some((k, v)) => Ok((k.to_string(), v.to_string())),
+            None => bail!("{keyword} {word}: expected name=value"),
+        })
+        .collect()
+}
+
+/// Split at unquoted whitespace, retaining quotes and escapes as BuildKit does for ENV
+/// and LABEL. Outside single quotes, `escape` keeps the next character in the word; at the
+/// end it stays for the lexer to drop. Inside single quotes it is literal. vk also uses this
+/// split for COPY/ADD so quoted paths can contain spaces. BuildKit splits those paths at any
+/// whitespace outside JSON arrays.
+fn raw_words(s: &str, escape: char) -> Vec<String> {
     let mut out = Vec::new();
-    for tok in tokenize(rest) {
-        if let Some((k, v)) = tok.split_once('=') {
-            out.push((k.to_string(), v.to_string()));
+    let mut cur = String::new();
+    // whether a word is open: a quoted empty word, `""`, counts
+    let mut open = false;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if quote.is_none() && c.is_whitespace() {
+            if open {
+                out.push(std::mem::take(&mut cur));
+                open = false;
+            }
+            continue;
         }
+        if c == escape && quote != Some('\'') {
+            open = true;
+            cur.push(c);
+            cur.extend(chars.next());
+            continue;
+        }
+        open = true;
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            _ => {}
+        }
+        cur.push(c);
+    }
+    if open {
+        out.push(cur);
     }
     out
 }
 
 fn parse_json_array(s: &str) -> Option<Vec<String>> {
     serde_json::from_str::<Vec<String>>(s).ok()
-}
-
-fn unquote(s: &str) -> String {
-    let b = s.as_bytes();
-    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
 }
 
 /// Small helper so `Option::context_msg` reads like anyhow's `.context` on results.
@@ -805,7 +858,8 @@ mod tests {
     #[test]
     fn from_honours_a_modelled_flag_after_the_image() {
         let Instruction::From(f) =
-            parse_instruction("FROM base --kernel=image --platform=linux/arm64 AS x").unwrap()
+            parse_instruction("FROM base --kernel=image --platform=linux/arm64 AS x", '\\')
+                .unwrap()
         else {
             unreachable!()
         };
@@ -824,7 +878,7 @@ mod tests {
             "FROM -- base",
             "FROM base -- AS x",
         ] {
-            assert!(parse_instruction(bad).is_err(), "{bad}");
+            assert!(parse_instruction(bad, '\\').is_err(), "{bad}");
         }
     }
 
@@ -834,7 +888,7 @@ mod tests {
             "FROM --platform=linux/amd64 base --platform=linux/arm64",
             "FROM --kernel=image base --kernel=image",
         ] {
-            let err = parse_instruction(bad).unwrap_err().to_string();
+            let err = parse_instruction(bad, '\\').unwrap_err().to_string();
             assert!(err.contains("given twice"), "{bad}: {err}");
         }
     }
@@ -988,9 +1042,11 @@ mod tests {
 
     #[test]
     fn run_keeps_the_flags_it_does_not_model_and_the_command_after_them() {
-        let Instruction::Run(r) =
-            parse_instruction("RUN --reboot=never --timeout=30m --network=none echo hi").unwrap()
-        else {
+        let Instruction::Run(r) = parse_instruction(
+            "RUN --reboot=never --timeout=30m --network=none echo hi",
+            '\\',
+        )
+        .unwrap() else {
             unreachable!()
         };
         assert_eq!(
@@ -1004,7 +1060,7 @@ mod tests {
         assert_eq!(r.cmd, Cmdline::Shell("echo hi".into()));
         // a quoted value with a space is one flag, not the start of the command
         let Instruction::Run(r) =
-            parse_instruction("RUN --timeout=\"30 m\" --network=none echo hi").unwrap()
+            parse_instruction("RUN --timeout=\"30 m\" --network=none echo hi", '\\').unwrap()
         else {
             unreachable!()
         };
@@ -1013,13 +1069,13 @@ mod tests {
             vec![("timeout".to_string(), "30 m".to_string())]
         );
         assert_eq!(r.cmd, Cmdline::Shell("echo hi".into()));
-        assert!(parse_instruction("RUN -- echo hi").is_err());
+        assert!(parse_instruction("RUN -- echo hi", '\\').is_err());
         // an exec form names its program; CMD may be empty
         for run in ["RUN []", "RUN [ ]", "RUN --network=none []"] {
-            let err = parse_instruction(run).unwrap_err();
+            let err = parse_instruction(run, '\\').unwrap_err();
             assert!(format!("{err:#}").contains("names no program"), "{run}");
         }
-        assert!(parse_instruction("CMD []").is_ok());
+        assert!(parse_instruction("CMD []", '\\').is_ok());
     }
 
     #[test]
@@ -1375,6 +1431,38 @@ mod tests {
         for kw in UNMODELLED {
             let df = parse(&format!("FROM x\n{} a\n", kw.to_ascii_lowercase())).unwrap();
             assert_eq!(keyword_of(&df.instructions[1]), kw);
+        }
+    }
+
+    #[test]
+    fn env_and_label_keep_their_words_as_written() {
+        let df = parse("ENV X=\"a \\\"b\\\"\" Y='c d'\nLABEL k v w\nARG A=\"x y\"\n").unwrap();
+        assert_eq!(
+            df.instructions[0],
+            Instruction::Env(vec![
+                ("X".into(), r#""a \"b\"""#.into()),
+                ("Y".into(), "'c d'".into())
+            ])
+        );
+        assert_eq!(
+            df.instructions[1],
+            Instruction::Label(vec![("k".into(), "v w".into())])
+        );
+        assert_eq!(
+            df.instructions[2],
+            Instruction::Arg {
+                name: "A".into(),
+                default: Some(r#""x y""#.into())
+            }
+        );
+        for (src, want) in [
+            ("ENV\n", "at least one"),
+            ("ENV X\n", "needs a value"),
+            ("ENV A=1 B\n", "expected name=value"),
+            ("LABEL =v\n", "the name is empty"),
+        ] {
+            let err = format!("{:#}", parse(src).unwrap_err());
+            assert!(err.contains(want), "{src}: {err}");
         }
     }
 

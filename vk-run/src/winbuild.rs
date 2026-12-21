@@ -26,6 +26,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::build::hex;
+use crate::build::interp;
 use crate::build::parser::{self, Cmdline, Instruction};
 use crate::qga::Client;
 use crate::vmm::Disk;
@@ -345,7 +346,10 @@ impl Stage {
 fn stages(df: parser::Dockerfile) -> Result<Vec<Stage>> {
     let mut stages: Vec<Stage> = Vec::new();
     for instruction in df.instructions {
-        match (instruction, stages.last_mut()) {
+        match (
+            literal(instruction, df.escape, df.escape_declared)?,
+            stages.last_mut(),
+        ) {
             (Instruction::From(from), _) => stages.push(Stage {
                 from,
                 body: Vec::new(),
@@ -355,6 +359,49 @@ fn stages(df: parser::Dockerfile) -> Result<Vec<Stage>> {
         }
     }
     Ok(stages)
+}
+
+/// Remove quotes from COPY paths, ENV pairs and WORKDIR. Windows builds reject variable
+/// references in these words because they do no substitution.
+///
+/// Unless the file declares its `escape`, they also reject an unquoted escape with nothing to
+/// escape: `C:\tools` would silently become `C:tools`. So would `"C:\\tools"` in a JSON `COPY`,
+/// whose decoded elements lose their escapes too, as in BuildKit. `ADD` is left as written
+/// for [`check_stage`] to refuse.
+fn literal(instruction: Instruction, escape: char, declared: bool) -> Result<Instruction> {
+    let word = |what: &str, text: &str| {
+        let Some(word) = interp::literal_word(text, escape)? else {
+            bail!("{what} {text}: variable substitution is not supported in a Windows build");
+        };
+        if !declared && interp::drops_escape(text, escape)? {
+            bail!(
+                "{what} {text}: `{escape}` is the escape character, so this would become `{word}`; \
+                 write `/`, or put \"# escape=`\" on the first line of the Dockerfile and \
+                 continue lines with ` too"
+            );
+        }
+        Ok(word)
+    };
+    Ok(match instruction {
+        Instruction::Copy(mut copy) if copy.add.is_none() => {
+            for path in copy.sources.iter_mut().chain([&mut copy.dest]) {
+                *path = word("COPY", path)?;
+            }
+            Instruction::Copy(copy)
+        }
+        Instruction::Env(pairs) => Instruction::Env(
+            pairs
+                .into_iter()
+                .map(|(key, value)| {
+                    let key = word("ENV", &key)?;
+                    let value = word(&format!("ENV {key}"), &value)?;
+                    Ok((key, value))
+                })
+                .collect::<Result<_>>()?,
+        ),
+        Instruction::Workdir(dir) => Instruction::Workdir(word("WORKDIR", &dir)?),
+        other => other,
+    })
 }
 
 /// The stage `target` names (its `AS` name or index), or the last one.
@@ -574,16 +621,7 @@ fn check_stage(stage: &Stage, context: &Path, no_network: bool) -> Result<()> {
                 if copy.chown.is_some() || copy.chmod.is_some() || copy.link {
                     bail!("COPY --chown, --chmod and --link do not apply to a Windows build");
                 }
-                for path in copy.sources.iter().chain([&copy.dest]) {
-                    no_substitution("COPY", path)?;
-                }
             }
-            Instruction::Env(pairs) => {
-                for (key, value) in pairs {
-                    no_substitution(&format!("ENV {key}"), value)?;
-                }
-            }
-            Instruction::Workdir(dir) => no_substitution("WORKDIR", dir)?,
             Instruction::Other { name, args } if name == "SHELL" => {
                 shell(args)?;
             }
@@ -611,19 +649,6 @@ fn disk_size(size: &str) -> Result<u64> {
         .filter(|&mib| mib >= 20 << 10)
         .and_then(|mib| mib.checked_mul(1 << 20))
         .with_context(|| format!("`# vk: disk={size}`: expected a size of at least 20G"))
-}
-
-/// Refuse a `$` variable reference in `text`, which Docker would substitute and a Windows
-/// build does not.
-fn no_substitution(what: &str, text: &str) -> Result<()> {
-    let refers = text
-        .split('$')
-        .skip(1)
-        .any(|rest| rest.starts_with(|c: char| c == '{' || c == '_' || c.is_ascii_alphabetic()));
-    if refers {
-        bail!("{what} {text}: variable substitution is not supported in a Windows build");
-    }
-    Ok(())
 }
 
 /// The `SHELL` instruction's arguments as the shell's argv.
@@ -1978,13 +2003,89 @@ mod tests {
         assert!(guest_size(plain, &bad).is_err());
     }
 
+    #[test]
+    fn an_unquoted_escape_with_nothing_to_escape_needs_an_escape_directive() {
+        // (instruction, the instruction and word its error names)
+        let refused = [
+            (r"WORKDIR C:\tools", r"WORKDIR C:\tools:"),
+            (r"WORKDIR C:\7zip", r"WORKDIR C:\7zip:"),
+            (r"WORKDIR C:/a\b", r"WORKDIR C:/a\b:"),
+            (r#"WORKDIR "C:\a"\b"#, r#"WORKDIR "C:\a"\b:"#),
+            (r"WORKDIR \\srv\share", r"WORKDIR \\srv\share:"),
+            (r"COPY C:\a C:/", r"COPY C:\a:"),
+            (r"COPY a b C:\tools", r"COPY C:\tools:"),
+            (r"COPY [a C:\b]", r"COPY C:\b]:"),
+            (r"ENV A=1 P=C:\tools", r"ENV P C:\tools:"),
+            (r"ENV P C:\tools;D:\x", r"ENV P C:\tools;D:\x:"),
+            (r"ENV K\ey=v", r"ENV K\ey:"),
+            (r"WORKDIR C:\_work", r"WORKDIR C:\_work:"),
+            (r"WORKDIR C:\été", r"WORKDIR C:\été:"),
+            (r"COPY .ssh C:\.ssh", r"COPY C:\.ssh:"),
+            (r"ENV P=C:\(x)", r"ENV P C:\(x):"),
+            // A lone `\` at the end of a line continues it; after `\\` it ends the word.
+            (r"WORKDIR C:/dir\\\", r"WORKDIR C:/dir\\\:"),
+            (r"COPY a C:/dir\\\", r"COPY C:/dir\\\:"),
+            (r"ENV P=C:/dir\\\", r"ENV P C:/dir\\\:"),
+            // JSON strings are decoded first.
+            (r#"COPY ["a", "C:\\b"]"#, r"COPY C:\b:"),
+            (r#"COPY ["a\\_b", "C:/"]"#, r"COPY a\_b:"),
+            (r#"COPY ["a", "C:/dir\\"]"#, r"COPY C:/dir\:"),
+        ];
+        for (line, want) in refused {
+            let text = format!("FROM base\n{line}\n");
+            let err = refusal(&text);
+            assert!(err.contains(want), "{line}: {err}");
+            assert!(err.contains("\"# escape=`\""), "{line}: {err}");
+            for escape in ['`', '\\'] {
+                parsed(&format!("# escape={escape}\n{text}"));
+            }
+        }
+        let env = |value: &str| Instruction::Env(vec![("P".into(), value.into())]);
+        let workdir = |dir: &str| Instruction::Workdir(dir.into());
+        let copy = |source: &str, dest: &str, json| {
+            Instruction::Copy(parser::Copy {
+                sources: vec![source.into()],
+                dest: dest.into(),
+                json,
+                from: None,
+                chown: None,
+                chmod: None,
+                link: false,
+                add: None,
+            })
+        };
+        let taken = [
+            (r"WORKDIR C:/tools", workdir("C:/tools")),
+            (r#"WORKDIR "C:\tools""#, workdir(r"C:\tools")),
+            (r"WORKDIR 'C:\tools'", workdir(r"C:\tools")),
+            (r"WORKDIR C:\\tools", workdir(r"C:\tools")),
+            (r"WORKDIR C:/a\ b", workdir("C:/a b")),
+            (r#"ENV P="a \"b\"""#, env(r#"a "b""#)),
+            (r#"ENV P="C:\a b""#, env(r"C:\a b")),
+            (r"ENV P=a\$b", env("a$b")),
+            (r#"ENV P=\"a\'b"#, env(r#""a'b"#)),
+            (r#"COPY "a\b" 'C:\c d'"#, copy(r"a\b", r"C:\c d", false)),
+            (
+                r#"COPY ["a\\ b", "C:\\\\b\\\\"]"#,
+                copy("a b", r"C:\b\", true),
+            ),
+            (r#"COPY ["a", "'C:\\b'"]"#, copy("a", r"C:\b", true)),
+        ];
+        for (line, want) in taken {
+            let stages = parsed(&format!("FROM base\n{line}\n"));
+            assert_eq!(stages[0].body, [want], "{line}");
+        }
+        for line in [r"RUN C:\setup.exe", r"CMD C:\run.exe", r"LABEL a=C:\b"] {
+            parsed(&format!("FROM base\n{line}\n"));
+        }
+    }
+
     /// The error checking the one stage of `text` gives.
     fn refusal(text: &str) -> String {
-        let stages = parsed(text);
-        format!(
-            "{:#}",
-            check_stage(&stages[0], Path::new("/ctx"), false).unwrap_err()
-        )
+        let err = stages(parser::parse(text).unwrap())
+            .and_then(|stages| check_stage(&stages[0], Path::new("/ctx"), false))
+            .unwrap_err();
+        format!("{err:#}")
     }
 
     const WINISO: &str = "FROM winiso:ws.iso@sha256:7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51 \
@@ -2101,11 +2202,13 @@ mod tests {
             ("USER admin\n", "runs every step as SYSTEM"),
             ("ARG V\n", "takes no build arguments"),
             ("ADD a.zip C:/\n", "ADD is not supported"),
+            ("ADD a.zip C:\\tools\n", "ADD is not supported"),
             ("COPY --from=other a C:/\n", "COPY --from"),
             ("COPY --chown=a a C:/\n", "--chown"),
             ("COPY ${SRC} C:/\n", "variable substitution"),
             ("ENV P=$PATH\n", "variable substitution"),
             ("WORKDIR $HOME\n", "variable substitution"),
+            ("ENV ${K}=v\n", "variable substitution"),
             ("SHELL []\n", "non-empty JSON array"),
             ("RUN --network=host a\n", "--network=host"),
             ("ENTRYPOINT [\"a\"]\n", "provisions with CMD alone"),
@@ -2118,6 +2221,20 @@ mod tests {
             let err = refusal(&format!("{WINISO}{body}"));
             assert!(err.contains(want), "{body}: {err}");
         }
+        // Single quotes keep `$` literal.
+        let quoted = parsed(&format!(
+            "# escape=`\n{WINISO}ENV P=\"C:\\a b\" Q='$X'\nWORKDIR \"C:/x y\"\n"
+        ));
+        assert_eq!(
+            quoted[0].body,
+            [
+                Instruction::Env(vec![
+                    ("P".into(), r"C:\a b".into()),
+                    ("Q".into(), "$X".into())
+                ]),
+                Instruction::Workdir("C:/x y".into())
+            ]
+        );
         let directives = [
             ("hyperv=on", "`# vk: hyperv` is not supported yet"),
             ("tpm=yes", "expected on or off"),
@@ -2528,6 +2645,7 @@ mod tests {
             let copy = parser::Copy {
                 sources: vec!["a.txt".into()],
                 dest: dest.into(),
+                json: false,
                 from: None,
                 chown: None,
                 chmod: None,

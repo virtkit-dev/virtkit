@@ -4544,6 +4544,7 @@ mod tests {
         let op = Copy {
             sources: vec!["/t".into()],
             dest: "/t2".into(),
+            json: false,
             from: Some("lib".into()),
             chown: None,
             chmod: None,
@@ -4570,6 +4571,7 @@ mod tests {
         let op = Copy {
             sources: vec!["f.txt".into()],
             dest: "/f.txt".into(),
+            json: false,
             from: None,
             chown: None,
             chmod: None,
@@ -4609,6 +4611,7 @@ mod tests {
         let copy = |sources: Vec<String>, dest: &str, from: Option<&str>| Copy {
             sources,
             dest: dest.into(),
+            json: false,
             from: from.map(str::to_string),
             chown: None,
             chmod: None,
@@ -4659,6 +4662,7 @@ mod tests {
         let op = Copy {
             sources: vec!["hello.txt".into()],
             dest: "/hello.txt".into(),
+            json: false,
             from: None,
             chown: None,
             chmod: None,

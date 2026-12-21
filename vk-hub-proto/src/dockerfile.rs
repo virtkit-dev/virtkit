@@ -41,14 +41,14 @@ fn hint_body(comment: &str) -> Option<&str> {
 /// The parser directives buildkit knows. A line naming another key ends the directives.
 const DIRECTIVES: [&str; 3] = ["syntax", "escape", "check"];
 
-/// Reads the opening directives after BOM removal. The default escape is `\`.
+/// Reads the escape token the opening directives declare, after BOM removal.
 /// BuildKit's directive pattern is `^#\s*([a-zA-Z][a-zA-Z0-9]*)\s*=\s*(.+?)\s*$`.
 /// This parser strips leading indentation and matches known keys case-insensitively.
 /// A blank line, ordinary comment or instruction ends the directives. A repeated
 /// directive or an escape other than `\` or `` ` `` is an error.
-fn detect_escape(src: &str) -> Result<char, String> {
+fn detect_escape(src: &str) -> Result<Option<char>, String> {
     let mut seen = [false; DIRECTIVES.len()];
-    let mut escape = '\\';
+    let mut escape = None;
     for (n, line) in src.lines().enumerate() {
         let Some((i, value)) = directive(line) else {
             break;
@@ -62,8 +62,8 @@ fn detect_escape(src: &str) -> Result<char, String> {
         }
         if DIRECTIVES[i] == "escape" {
             escape = match value {
-                "`" => '`',
-                "\\" => '\\',
+                "`" => Some('`'),
+                "\\" => Some('\\'),
                 other => {
                     return Err(format!(
                         "parser directive on line {line}: invalid escape token {other:?}: \
@@ -74,6 +74,15 @@ fn detect_escape(src: &str) -> Result<char, String> {
         }
     }
     Ok(escape)
+}
+
+/// The escape token without an `# escape=` directive.
+pub const DEFAULT_ESCAPE: char = '\\';
+
+/// The `# escape=` token, or `None` if the caller should use [`DEFAULT_ESCAPE`].
+/// See [`logical_lines`] for directive errors.
+pub fn escape_token(src: &str) -> Result<Option<char>, String> {
+    detect_escape(strip_bom(src))
 }
 
 fn strip_bom(src: &str) -> &str {
@@ -105,7 +114,7 @@ fn directive(line: &str) -> Option<(usize, &str)> {
 /// heredoc word that does not lex is an error.
 pub fn logical_lines(src: &str) -> Result<(Vec<LogicalLine>, Vec<String>), String> {
     let src = strip_bom(src);
-    let escape = detect_escape(src)?;
+    let escape = detect_escape(src)?.unwrap_or(DEFAULT_ESCAPE);
     let mut out = Vec::new();
     let mut hints: Vec<String> = Vec::new();
     // Physical lines with their endings, which a heredoc body keeps, counted for errors.
@@ -637,28 +646,29 @@ mod tests {
     #[test]
     fn directives_open_the_file_in_any_case_and_spacing() {
         let e = |s| detect_escape(s).unwrap();
-        assert_eq!(e("# Escape = `\nFROM x\n"), '`');
-        assert_eq!(e("# syntax=docker/dockerfile:1\n#escape=`\n"), '`');
-        assert_eq!(e("# a comment\n# escape=`\n"), '\\');
-        assert_eq!(e("\n# escape=`\n"), '\\');
-        assert_eq!(e("FROM x\n# escape=`\n"), '\\');
+        assert_eq!(e("# escape=\\\nFROM x\n"), Some('\\'));
+        assert_eq!(e("# Escape = `\nFROM x\n"), Some('`'));
+        assert_eq!(e("# syntax=docker/dockerfile:1\n#escape=`\n"), Some('`'));
+        assert_eq!(e("# a comment\n# escape=`\n"), None);
+        assert_eq!(e("\n# escape=`\n"), None);
+        assert_eq!(e("FROM x\n# escape=`\n"), None);
         assert!(detect_escape("# escape=x\n").is_err());
         assert!(detect_escape("# escape=`\n# ESCAPE=\\\n").is_err());
         assert!(logical_lines("# syntax=a\n# syntax=b\nFROM x\n").is_err());
         // a value of spaces is an escape token buildkit refuses; no value is no directive
         assert!(detect_escape("# escape= \nFROM x\n").is_err());
-        assert_eq!(e("# escape=\n# escape=`\n"), '\\');
-        assert_eq!(e("  # escape=`\n"), '`');
+        assert_eq!(e("# escape=\n# escape=`\n"), None);
+        assert_eq!(e("  # escape=`\n"), Some('`'));
         // an unknown key ends the directives
-        assert_eq!(e("# foo=bar\n# escape=`\n"), '\\');
+        assert_eq!(e("# foo=bar\n# escape=`\n"), None);
         // the value runs to the end of the line, `=` and all
-        assert_eq!(e("# check=skip=all\n# escape=`\n"), '`');
+        assert_eq!(e("# check=skip=all\n# escape=`\n"), Some('`'));
         let twice = detect_escape("# check=skip=all\n# Check=error=true\n").unwrap_err();
         assert_eq!(
             twice,
             "parser directive on line 2: only one check parser directive can be used"
         );
         // a `# vk:` comment ends the directives
-        assert_eq!(e("# vk: mem=1G\n# escape=`\n"), '\\');
+        assert_eq!(e("# vk: mem=1G\n# escape=`\n"), None);
     }
 }

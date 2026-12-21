@@ -19,6 +19,15 @@ All notable changes to virtkit will be documented in this file.
   expands the arguments: use `["sh", "-c", "…"]` for `$VAR` and globs. A program that
   cannot start fails the step with the guest's reason. Stages with an exec-form `RUN`
   rebuild once.
+- **`vk build` honours Dockerfile quotes, escapes and `# escape=`.** This applies to
+  `ENV`, `LABEL`, `ARG` defaults, `WORKDIR`, `USER`, `COPY`/`ADD` paths and `EXPOSE`.
+  `ENV X="a \"b\""` sets `a "b"`. Single quotes keep `$` literal. By default, an unquoted
+  `\` escapes the next character, so `C:\tools` becomes `C:tools`. Without `# escape=`,
+  Windows builds reject an unquoted `\` in `ENV`, `WORKDIR` and `COPY` unless it escapes
+  a quote, `$`, whitespace or another `\`. Start the file with ``# escape=` `` or write `/`.
+  `ENV` and `LABEL` now accept `NAME value`. `--build-arg` skips the matching `ARG` default. A
+  malformed `ENV` or `LABEL`, an unterminated quote or `${` fails the build. Stages whose
+  values change rebuild once.
 
 ### Fixed
 

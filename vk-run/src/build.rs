@@ -39,7 +39,7 @@
 mod add;
 mod exec;
 pub use add::Fetch;
-mod interp;
+pub(crate) mod interp;
 pub mod parser;
 
 // Disk-device naming (0 = vda, 1 = vdb, …) — also used by `run::boot_session` to name the
@@ -1765,9 +1765,12 @@ fn resolve_stages(
                 let value = if arg == DOCKER_STAGE_HASH {
                     dsh.unwrap_or_default().to_string()
                 } else {
-                    let default = default.as_deref().map(|d| interp::interpolate(d, &vars));
-                    if default.is_some() {
-                        build_args.get(arg).cloned().or(default).unwrap_or_default()
+                    if let Some(default) = default {
+                        // A --build-arg wins, so the default is never processed.
+                        match build_args.get(arg) {
+                            Some(v) => v.clone(),
+                            None => interp::process_word(default, &vars, stage.escape)?,
+                        }
                     } else {
                         build_args
                             .get(arg)
@@ -1786,7 +1789,7 @@ fn resolve_stages(
             // would bake build-time values into the exported runtime config.
             let mut instr = match raw {
                 Instruction::Entrypoint(_) | Instruction::Cmd(_) => raw.clone(),
-                _ => interp::expand_instruction(raw, &vars),
+                _ => interp::expand_instruction(raw, &vars, stage.escape)?,
             };
             // Resolved before keying: the directory a relative WORKDIR names depends on the
             // previous one, or on the base image's.
@@ -4518,6 +4521,7 @@ fn apply_fs(
                 let op = parser::Copy {
                     sources,
                     dest: dest.clone(),
+                    json: false,
                     from: staged,
                     chmod: (batch != add::Batch::Unpacked)
                         .then(|| c.chmod.clone())
@@ -5479,6 +5483,25 @@ mod tests {
                 "workdir /end [owner=root]",
             ]
         );
+    }
+
+    /// ENV and ARG values lose their quotes. A malformed ARG default fails the build
+    /// unless --build-arg overrides it.
+    #[test]
+    fn a_stage_reads_its_words_as_docker_does() {
+        let src = "FROM scratch\nARG A=\"x\nENV X=\"a \\\"b\\\"\" Y='$A'\n";
+        let resolve = |ba: &Vars| {
+            let plan = plan_one(src, ba);
+            let order = plan.all_order().unwrap();
+            resolve_stages(&plan, &order, ba, &mut DryRun::new(), None)
+                .map(|r| r[&0].final_state.env.clone())
+        };
+        let ba: Vars = [("A".to_string(), "1".to_string())].into();
+        let env = resolve(&ba).unwrap();
+        assert!(env.contains(&("X".into(), r#"a "b""#.into())), "{env:?}");
+        assert!(env.contains(&("Y".into(), "$A".into())), "{env:?}");
+        let err = format!("{:#}", resolve(&Vars::new()).unwrap_err());
+        assert!(err.contains("unterminated double quote"), "{err}");
     }
 
     #[test]

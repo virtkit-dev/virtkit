@@ -5,7 +5,8 @@
 # owned by the current USER even if they stay empty. Image and trailing commands use
 # the image's PATH, WORKDIR and ENV without a shell. On startup failure, `vk run`
 # reports the guest's error without retrying. An exec-form RUN also starts its program
-# without a shell. A shell-form RUN starts /bin/sh with ENV and ARG in its environment.
+# without a shell. A shell-form RUN starts /bin/sh with ENV and ARG in its environment, and
+# ENV takes escaped quotes as Docker does.
 #
 # Run:  VK=./dist/vk tests/image-command-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent, KVM, and network to pull Alpine and BusyBox.
@@ -47,7 +48,7 @@ echo "ok: an image with no shell runs its command and a trailing one"
 
 out=$(timeout -k 30 900 "$VK" run -q --image-command -f "$ctx/Dockerfile.run" --context "$ctx") \
   || { echo "FAIL: the RUN steps did not build: $out"; exit 1; }
-[ "$out" = $'two  words|7|/out|1000|1000:755|a  b\nit\'s  here;|7|/out\nit\'s  here; again|7|/out' ] \
+[ "$out" = $'two  words|7|/out|1000|1000:755|a  b\nit\'s  "here";|7|/out\nit\'s  "here"; again|7|/out' ] \
   || { echo "FAIL: the RUN steps did not see their ENV, ARG, USER and WORKDIR: $out"; exit 1; }
 echo "ok: an exec-form RUN needs no shell; a shell-form one reads ENV and ARG"
 

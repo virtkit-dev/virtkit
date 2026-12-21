@@ -1103,7 +1103,11 @@ vk build -f Dockerfile --out ./web-out    # a bundle: vm.json, disks, admin-pass
   allowlist lets that check through. Exit code 3010 or 1641 restarts Windows
   (`--reboot=auto|always|never`). Steps run as SYSTEM. `ENV`, `WORKDIR`, `SHELL` and
   `COPY` apply; `USER`, `ARG`, `ADD`, `ONBUILD`, `ENTRYPOINT`, `COPY --from` and `$VAR`
-  substitution in `ENV`, `WORKDIR` or `COPY` are refused.
+  substitution in `ENV`, `WORKDIR` or `COPY` are refused. Without `# escape=`, an unquoted
+  `\` in those instructions is refused unless it escapes a quote, `$`, whitespace or another
+  `\`. Otherwise it would disappear from the path. This check runs after JSON `COPY` decoding,
+  so `"C:\\b"` also fails. Write `/` or start the file with ``# escape=` `` and use `` ` ``
+  for line continuations.
 - `CMD` is the image's provisioning command, run at each compose service start.
 - Another Windows Dockerfile can start `FROM ./web-out`, on the build cache that made it.
 
