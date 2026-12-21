@@ -552,6 +552,7 @@ fn main() {
             | Some("umount")
             | Some("copy")
             | Some("mkdir")
+            | Some("step-etc")
             | Some("cleanup")
             | Some("cleanup-pending")
     ) {

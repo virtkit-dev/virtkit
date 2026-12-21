@@ -7,7 +7,8 @@
 //! gitlab-runner (`tools`), the line the marks publish (`mark`), the run's environment for login
 //! shells (`runenv`), guest statistics in atop's
 //! parseable format (`atop`, with the exited tasks `taskstats` reports), networking
-//! (`netcfg`), the context a CI job's `vk-agent build` sends its host (`guestbuild`) and the
+//! (`netcfg`), temporary `/etc` files for `RUN` (`stepetc`), the build context
+//! a CI job's `vk-agent build` sends its host (`guestbuild`) and the
 //! embedded SSH server (`ssh`/`sftp`, feature `ssh`). The shared host↔guest
 //! protocol and runtime helpers live in the `vk-core` crate.
 
@@ -35,6 +36,7 @@ pub mod runenv;
 pub mod sftp;
 #[cfg(feature = "ssh")]
 pub mod ssh;
+mod stepetc;
 pub mod taskstats;
 #[cfg(test)]
 mod testtmp;

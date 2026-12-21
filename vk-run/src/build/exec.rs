@@ -2726,6 +2726,15 @@ impl Executor for MicroVm {
         };
         let sink = self.output_sink.clone();
         let session = self.session.as_ref().expect("session booted");
+        // vk's /etc/hosts and /etc/resolv.conf, for this step only. Before the mounts, which
+        // can target them.
+        let step_etc = |op: &str| {
+            let argv = [GUEST_AGENT.to_string(), "step-etc".into(), op.into()];
+            block_on(session.exec(&argv, None, &sink))
+        };
+        if step_etc("enter")? != 0 {
+            bail!("RUN: setting up its /etc/hosts and /etc/resolv.conf failed");
+        }
         // Mount the ephemeral writable scratch at its target (rw). Defaults to the ext4
         // root:root 0755 (like BuildKit); optional uid/gid/mode override it so a non-root RUN
         // can write. The agent validates and applies them (`-` = keep the default).
@@ -2821,7 +2830,16 @@ impl Executor for MicroVm {
         let teardown = unmount_all(session, unmounts.into_iter(), &sink)
             .context("RUN: tearing its mounts down");
         let failure = match ran {
-            Ok(0) => return teardown,
+            Ok(0) => {
+                teardown?;
+                // Only after a step that worked: a failed one's image is dropped.
+                if step_etc("leave")? != 0 {
+                    bail!(
+                        "RUN: taking vk's /etc/hosts and /etc/resolv.conf out of the image failed"
+                    );
+                }
+                return Ok(());
+            }
             Ok(code) => run_failure(code, &shown, heredoc),
             Err(why) => format!("RUN {}: {why}", heredoc.unwrap_or(&shown)),
         };

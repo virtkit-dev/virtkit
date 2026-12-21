@@ -37,6 +37,30 @@ out=$(timeout -k 30 900 "$VK" run -q --image-command -f "$ctx/Dockerfile.workdir
   || { echo "FAIL: the build did not create each WORKDIR for its USER: $out"; exit 1; }
 echo "ok: the build creates a WORKDIR that nothing else fills, owned by its USER"
 
+# RUN steps have DNS, and an image ships the /etc/hosts and /etc/resolv.conf of its base or its
+# build, not vk's. The second build resumes from the snapshot of the first one's step before
+# last, and the third ends on it, which cleans it. The last resumes from the cleaned one.
+work=$(mktemp -d "${TMPDIR:-/tmp}/vk-image-command-e2e.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+printf '[build]\ncache_checkpoint_secs = 0\n' >"$work/config.toml"
+sed '/STEP/d' "$ctx/Dockerfile.etc" >"$work/Dockerfile.short"
+for step in 1 2 "" 3; do
+  file=$ctx/Dockerfile.etc
+  [ -n "$step" ] || file=$work/Dockerfile.short
+  out=$(VIRTKIT_CONFIG="$work/config.toml" timeout -k 30 900 "$VK" run --image-command \
+    -f "$file" --context "$ctx" --cache-registry "$work/cache" --build-arg "STEP=$step" 2>&1) \
+    || { echo "FAIL: the /etc images did not build: $out"; exit 1; }
+  want=$'tools\nhosts\npasswd\nresolv.conf\n10.9.8.7 db\nnameserver 192.0.2.1\nstep'"${step:+ $step}"$'\nusr/etc\n/linked/usr/etc:\n\n/relinked/usr/etc:\nusr/etc\nend\n'
+  [ -z "$step" ] || want=$'step\n'$want
+  [[ $out$'\n' == *$'\nshipped:\n'"$want"* ]] \
+    || { echo "FAIL: the images do not ship just what their build wrote in /etc: $out"; exit 1; }
+  [ "$step" = 1 ] || grep -qF 'CACHED [bare' <<<"$out" \
+    || { echo "FAIL: the build did not resume from a cached step: $out"; exit 1; }
+  [ -n "$step" ] || grep -qF 'booting it once' <<<"$out" \
+    || { echo "FAIL: the build did not clean its last step's snapshot: $out"; exit 1; }
+done
+echo "ok: RUN steps have DNS, and images ship no /etc/hosts or /etc/resolv.conf of vk's"
+
 noshell=(-q -f "$ctx/Dockerfile.noshell" --context "$ctx")
 out=$(timeout -k 30 900 "$VK" run "${noshell[@]}" --image-command) \
   || { echo "FAIL: the shell-less image's command did not run: $out"; exit 1; }

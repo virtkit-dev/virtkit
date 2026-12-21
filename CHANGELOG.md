@@ -59,6 +59,12 @@ All notable changes to virtkit will be documented in this file.
   puts `ENV` and `ARG` exports in the logged command. A shell-form `RUN` starts
   `/bin/sh` regardless of `PATH` and accepts names the shell reserves or cannot
   export. Invalid environment names and values fail the build before the step runs.
+- **Images without `/etc`, such as `FROM scratch` ones, have DNS** and a `localhost` entry
+  in `vk run` and in `RUN` steps.
+- **A built image no longer ships the `/etc/hosts` and `/etc/resolv.conf` that `vk` writes
+  for its `RUN` steps.** As in Docker, it keeps the base image's or has none. It also keeps
+  what a `RUN` writes to them, including any of `vk`'s own lines the `RUN` changed. Layers
+  that an older `vk` cached still hold `vk`'s files until they are rebuilt.
 - **Empty `disk` volumes inherit the files, owner and mode of the image directory they
   cover**, like new Docker volumes. Non-root processes keep the write access those
   permissions allow. A copy error, such as a full disk, aborts boot. If the disk is

@@ -6,6 +6,15 @@ bootloader (see the flag's help). `vk export` then packages that disk — or a
 staged directory around it — as a distributable artifact. Everything is
 written natively; no qemu-img, ovftool or xorriso on the host.
 
+Install the rootfs from a separate stage.
+
+```dockerfile
+RUN --mount=type=bind,from=rootfs,target=/src cp -ax /src/. /target/
+```
+
+Copying the live root during `RUN` (`cp -ax / /target`) also copies
+`/.virtkit-etc` and `vk`'s `/etc/hosts` and `/etc/resolv.conf` to the disk.
+
 ## VMware: `vk export vmdk` and `vk export ova`
 
 ```sh

@@ -83,7 +83,7 @@ pub fn cleanup_pending() -> bool {
     // `cleanup` always drops this file, and it is image content — so its mere presence is a
     // change, whatever it names. Keeps the answer true by construction rather than by the
     // argument that everything written to it is a path this function counts anyway.
-    if Path::new(EPHEMERAL_REGISTRY).exists() {
+    if Path::new(EPHEMERAL_REGISTRY).exists() || crate::stepetc::entered(Path::new("/")) {
         return true;
     }
     let Ok(root) = fs::metadata("/") else {
@@ -152,6 +152,36 @@ fn create_dir_all_noting(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Put vk's `/etc/hosts` and `/etc/resolv.conf` in place for a `RUN` step. The step's mounts
+/// come after this, and are gone before [`leave_step_etc`].
+fn enter_step_etc() -> Result<()> {
+    crate::stepetc::enter(Path::new("/"), crate::init::step_etc_content())
+}
+
+/// Take them out of the image after the step.
+fn leave_step_etc() -> Result<()> {
+    let root = Path::new("/");
+    if !crate::stepetc::entered(root) {
+        bail!(
+            "the step deleted /.virtkit-etc, which holds the image's /etc/hosts and \
+             /etc/resolv.conf while it runs: leave that directory alone"
+        );
+    }
+    let noted = fs::read_to_string(CREATED_REGISTRY).unwrap_or_default();
+    let stubs: Vec<PathBuf> = noted.lines().map(PathBuf::from).collect();
+    crate::stepetc::leave(root, &stubs)?;
+    // As in `umount`: a later step may create a removed stub's path as image content.
+    let kept: String = noted
+        .lines()
+        .filter(|l| !Path::new(l).starts_with("/etc") || fs::symlink_metadata(l).is_ok())
+        .map(|l| format!("{l}\n"))
+        .collect();
+    if kept != noted {
+        let _ = fs::write(CREATED_REGISTRY, kept);
+    }
+    Ok(())
+}
+
 /// Remove the agent-created ephemeral mountpoints/stubs recorded in the registry, then
 /// flush — the last guest action before the host commits the stage image. Detach any that
 /// are still mounted (the API filesystems) and drop the now-empty dir/stub; a directory
@@ -167,6 +197,12 @@ pub fn cleanup() -> Result<()> {
 /// litter the committed image. A directory that still holds real content survives
 /// (`remove_dir` fails on non-empty). Best-effort.
 fn remove_created() {
+    // Only a step cut short leaves anything to do here.
+    if crate::stepetc::entered(Path::new("/"))
+        && let Err(e) = leave_step_etc()
+    {
+        log::warn!("vk-agent: {e:#}");
+    }
     // Both registries: this boot's own record, plus whatever an earlier boot left in the
     // image (a snapshot restored mid-build). Read in full before anything is removed, since
     // detaching `/run` takes the tmpfs registry with it.
@@ -989,7 +1025,7 @@ fn primary_gid(user: &str) -> Option<u32> {
     }
 }
 
-/// CLI entry for `vk-agent mount|umount|copy|mkdir|cleanup|cleanup-pending …`. Returns the
+/// CLI entry for `vk-agent mount|umount|copy|mkdir|step-etc|cleanup|cleanup-pending …`. Returns the
 /// process exit code.
 pub fn main(args: &[String]) -> i32 {
     let result = match args.first().map(String::as_str) {
@@ -1036,6 +1072,11 @@ pub fn main(args: &[String]) -> i32 {
                 .map(|()| adopt_created(Path::new(dir))),
             None => return usage("mkdir [--chown u:g] <dir>"),
         },
+        Some("step-etc") => match &args[1..] {
+            [op] if op == "enter" => enter_step_etc(),
+            [op] if op == "leave" => leave_step_etc(),
+            _ => return usage("step-etc enter|leave"),
+        },
         Some("cleanup") => cleanup(),
         // Queried by the build host before it shuts a stage guest down: exit 0 when `cleanup`
         // still has paths to drop from this image, so the host knows the snapshot it pushed
@@ -1045,7 +1086,7 @@ pub fn main(args: &[String]) -> i32 {
             [] => return pending_exit_code(cleanup_pending()),
             _ => return usage("cleanup-pending"),
         },
-        _ => return usage("mount|umount|copy|cleanup|cleanup-pending …"),
+        _ => return usage("mount|umount|copy|mkdir|step-etc|cleanup|cleanup-pending …"),
     };
     match result {
         Ok(()) => 0,

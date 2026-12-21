@@ -1,0 +1,47 @@
+FROM docker.io/library/busybox:1.37-musl AS tools
+RUN mkdir -p /linked/usr/etc && ln -s usr/etc /linked/etc
+
+# With no /etc in the image, vk creates one with hosts and resolv.conf for each RUN step.
+FROM scratch AS bare
+COPY --from=tools /bin/busybox /tools/busybox
+ENV PATH=/tools
+RUN ["busybox", "nslookup", "registry-1.docker.io"]
+ARG STEP
+RUN ["busybox", "sh", "-c", "busybox grep -q localhost /etc/hosts && busybox grep -q nameserver /etc/resolv.conf && echo $STEP >/step"]
+
+# The build's own files survive the guest reboot required by the scratch mount.
+FROM scratch AS own
+COPY --from=tools /bin/busybox /tools/busybox
+ENV PATH=/tools
+RUN ["busybox", "sh", "-c", "echo 10.9.8.7 db >/etc/hosts; echo nameserver 192.0.2.1 >/etc/resolv.conf; >/etc/passwd"]
+RUN --mount=type=bind,from=scratch,target=/mnt,rw ["busybox", "touch", "/mnt/x"]
+ARG STEP
+RUN ["busybox", "sh", "-c", "busybox grep -q db /etc/hosts && echo $STEP >/step"]
+
+# After a RUN, /etc can still be copied as a symlink, which later RUN steps follow.
+FROM scratch AS linked
+COPY --from=tools /bin/busybox /tools/busybox
+ENV PATH=/tools
+RUN ["busybox", "true"]
+COPY --from=tools /linked/ /
+RUN ["busybox", "grep", "-q", "localhost", "/etc/hosts"]
+
+# A step can replace the /etc that vk created.
+FROM scratch AS relinked
+COPY --from=tools /bin/busybox /tools/busybox
+ENV PATH=/tools
+RUN ["busybox", "sh", "-c", "busybox rm -r /etc; busybox mkdir -p /usr/etc; busybox ln -s usr/etc /etc"]
+
+# An image's own files stay, with what a RUN appends.
+FROM docker.io/library/alpine:3.21 AS kept
+RUN grep -q nameserver /etc/resolv.conf && echo 10.9.8.6 web >>/etc/hosts
+
+# Skip ext4's lost+found and the /mnt that a resumed build keeps from its COPY sources.
+FROM docker.io/library/alpine:3.21
+COPY --from=bare / /bare
+COPY --from=own / /own
+COPY --from=linked / /linked
+COPY --from=relinked / /relinked
+COPY --from=kept /etc /kept
+COPY --from=docker.io/library/alpine:3.21 /etc /image
+CMD ["sh", "-c", "echo shipped:; ls -A /bare | grep -vxE 'lost.found|mnt'; ls -A /own/etc; cat /own/etc/hosts /own/etc/resolv.conf; echo step $(cat /own/step 2>/dev/null); readlink /linked/etc; ls -A /linked/usr/etc /relinked/usr/etc; readlink /relinked/etc; echo 10.9.8.6 web >>/image/hosts; diff -r /image /kept && echo end"]

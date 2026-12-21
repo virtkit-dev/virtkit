@@ -81,6 +81,9 @@
 //!                        the floor is reclaimed and reported back to the host. The `reclaim`
 //!                        module mounts debugfs for age-based trimming. On image-init boots,
 //!                        the trimmer uses a private mount namespace.
+//!   VIRTKIT_BUILD=1      a build stage's guest: its root disk becomes an image, so
+//!                        /etc/hosts and /etc/resolv.conf are written only for the duration
+//!                        of a RUN step (see the `stepetc` module), not at boot
 //!   VIRTKIT_MEMMARK=1    keep this guest's peak memory demand (MemTotal - MemAvailable)
 //!                        in a PID 1 sampler, for `vk-agent memmark` to read back at
 //!                        teardown (see the `memmark` module). Set by the build backend
@@ -2048,8 +2051,18 @@ fn set_hostname(cmdline: &HashMap<String, String>) {
 /// stays a DNS answer (its real LAN IP), never shadowed by a loopback entry. Also pins the
 /// `VIRTKIT_HOSTS` names ([`pin_lan_hosts`]).
 fn write_self_hosts(cmdline: &HashMap<String, String>) {
+    if build_guest(cmdline) {
+        return;
+    }
     let hosts = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
-    let mut hosts = pin_lan_hosts(&hosts, cmdline.get("VIRTKIT_HOSTS").map(String::as_str));
+    if let Err(e) = write_etc("hosts", &self_hosts(cmdline, &hosts)) {
+        warn!("vk-agent init: writing /etc/hosts failed: {e}");
+    }
+}
+
+/// `/etc/hosts` with the entries [`write_self_hosts`] adds to the image's.
+fn self_hosts(cmdline: &HashMap<String, String>, image: &str) -> String {
+    let mut hosts = pin_lan_hosts(image, cmdline.get("VIRTKIT_HOSTS").map(String::as_str));
     if !hosts
         .lines()
         .any(|l| l.split_whitespace().next() == Some("127.0.0.1"))
@@ -2063,8 +2076,24 @@ fn write_self_hosts(cmdline: &HashMap<String, String>) {
     {
         hosts.push_str(&format!("127.0.1.1\t{host}\n"));
     }
-    if let Err(e) = std::fs::write("/etc/hosts", hosts) {
-        warn!("vk-agent init: writing /etc/hosts failed: {e}");
+    hosts
+}
+
+/// Whether this guest builds an image (see `VIRTKIT_BUILD`).
+fn build_guest(cmdline: &HashMap<String, String>) -> bool {
+    cmdline.get("VIRTKIT_BUILD").map(String::as_str) == Some("1")
+}
+
+/// What a build guest's `RUN` steps get in `/etc/<name>`, given the image's text.
+pub(crate) fn step_etc_content() -> impl Fn(&str, &str) -> Option<String> {
+    let cmdline = read_cmdline();
+    move |name, image| match name {
+        "hosts" => Some(self_hosts(&cmdline, image)),
+        "resolv.conf" => cmdline
+            .get("VIRTKIT_VM_DNS")
+            .map(|dns| resolv_conf(dns))
+            .filter(|conf| !conf.is_empty()),
+        _ => None,
     }
 }
 
@@ -3448,6 +3477,9 @@ fn set_static_network(ip_cidr: &str, gw: &str) -> Result<()> {
 /// generic guest has no initramfs/userland to write one. DHCP guests get their
 /// resolver from dhclient (no VIRTKIT_VM_DNS), so this is a no-op there.
 fn write_resolv_conf(cmdline: &HashMap<String, String>) {
+    if build_guest(cmdline) {
+        return;
+    }
     let Some(dns) = cmdline.get("VIRTKIT_VM_DNS") else {
         return;
     };
@@ -3455,9 +3487,31 @@ fn write_resolv_conf(cmdline: &HashMap<String, String>) {
     if conf.is_empty() {
         return;
     }
-    match std::fs::write("/etc/resolv.conf", &conf) {
+    match write_etc("resolv.conf", &conf) {
         Ok(()) => info!("vk-agent init: resolv.conf nameservers {dns}"),
         Err(e) => warn!("vk-agent init: writing /etc/resolv.conf failed: {e}"),
+    }
+}
+
+/// Write `/etc/<name>`, creating `/etc` if the image omits it.
+fn write_etc(name: &str, content: &str) -> io::Result<()> {
+    let root = Path::new("/");
+    ensure_etc(root);
+    std::fs::write(root.join("etc").join(name), content)
+}
+
+/// Create `root/etc` (0755) for `resolv.conf` and `hosts` if the image omits it.
+/// Images built `FROM scratch` can lack `/etc`.
+pub(crate) fn ensure_etc(root: &Path) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let etc = root.join("etc");
+    match std::fs::DirBuilder::new().mode(0o755).create(&etc) {
+        // Restore bits masked by umask. If chmod fails, the directory still exists.
+        Ok(()) => {
+            let _ = std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755));
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => warn!("vk-agent init: creating {} failed: {e}", etc.display()),
     }
 }
 
@@ -4628,6 +4682,38 @@ mod tests {
     const VK_VERSION: &str = "Linux version 6.18.67 (virtkit@virtkit) (gcc 14.3.0) #1 SMP\n";
     const DEBIAN_VERSION: &str =
         "Linux version 6.12.121+deb13-amd64 (debian-kernel@lists.debian.org) (gcc-14) #1 SMP\n";
+
+    #[test]
+    fn etc_is_ensured_for_an_image_without_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = vk_testtmp::Scratch::dir("init-make-etc");
+        ensure_etc(&root);
+        let mode = std::fs::metadata(root.join("etc"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o755);
+        std::fs::write(root.join("etc/hosts"), "kept").unwrap();
+        ensure_etc(&root);
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/hosts")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn a_dangling_etc_symlink_is_left_alone() {
+        let root = vk_testtmp::Scratch::dir("init-ensure-etc-symlink");
+        std::os::unix::fs::symlink("missing", root.join("etc")).unwrap();
+        ensure_etc(&root);
+        assert!(
+            std::fs::symlink_metadata(root.join("etc"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!root.join("missing").exists());
+    }
 
     #[test]
     fn module_loading_ends_on_vks_kernel() {
