@@ -5450,6 +5450,55 @@ fn guest_command_env(image_env: &[(String, String)]) -> Vec<String> {
     image_env.iter().map(|(k, v)| format!("{k}={v}")).collect()
 }
 
+/// A disconnect is quick if the command or shell attempt lasted less than this long.
+const QUICK_LOSS: Duration = Duration::from_secs(10);
+
+/// How many quick losses in a row end the run.
+const MAX_QUICK_LOSSES: u32 = 5;
+
+/// Consecutive quick losses for the run's command or shell.
+#[derive(Default)]
+struct QuickLosses(u32);
+
+impl QuickLosses {
+    /// `ran` is the elapsed time since the command or shell attempt began.
+    /// At [`QUICK_LOSS`] or longer, reset the count and retry immediately.
+    /// Otherwise the delay starts at one second and doubles with each retry.
+    /// [`MAX_QUICK_LOSSES`] consecutive quick losses end the run.
+    fn record(&mut self, ran: Duration) -> Result<Duration> {
+        if ran >= QUICK_LOSS {
+            self.0 = 0;
+            return Ok(Duration::ZERO);
+        }
+        self.0 += 1;
+        if self.0 >= MAX_QUICK_LOSSES {
+            bail!(
+                "the guest went away within {}s of the command's start {} times in a row",
+                QUICK_LOSS.as_secs(),
+                self.0
+            );
+        }
+        Ok(Duration::from_secs(1 << (self.0 - 1)))
+    }
+}
+
+/// Report the reboot and next action, e.g. "re-running the command".
+/// A stop interrupts `pause`. The caller checks for poweroff afterward.
+async fn pause_after_reboot(pause: Duration, resuming: &str, stopping: &CancellationToken) {
+    if pause.is_zero() {
+        crate::quiet::enote!("virtkit: guest rebooted — {resuming}");
+        return;
+    }
+    crate::quiet::enote!(
+        "virtkit: guest rebooted — {resuming} in {}s",
+        pause.as_secs()
+    );
+    tokio::select! {
+        () = tokio::time::sleep(pause) => {}
+        () = stopping.cancelled() => {}
+    }
+}
+
 /// How often an inactivity-managed detached run re-checks that its guest is still there:
 /// the guest watchdog's own resolution, capped at ten seconds so a self-poweroff is noticed
 /// promptly. A zero timeout arms no watchdog and so has no poweroff to catch — it polls
@@ -5882,9 +5931,10 @@ async fn drive(
     // A reboot-capable guest can reset mid-run: the keeper stays alive and brings it back on
     // the same disks. Each pass waits for the agent, re-applies the ssh config, and re-runs
     // the workload; a keeper-alive transport error is a reboot. Ends when the command
-    // finishes without a reboot, the agent does not start it, the VMM exits, or a stop
-    // begins before the command runs. Once `stopping` is cancelled the guest is going down,
-    // and a lost session is no reboot.
+    // finishes without a reboot, the agent fails to start it, quick losses reach the
+    // limit, the VMM exits, or a stop begins before startup. Once `stopping` is cancelled,
+    // a lost session signals shutdown.
+    let mut quick_losses = QuickLosses::default();
     let mut first_pass = true;
     loop {
         let t_boot = Instant::now();
@@ -5946,12 +5996,17 @@ async fn drive(
             crate::detach::signal_ready(args.detach_log.as_deref())?;
         }
         if args.shell {
+            let t_shell = Instant::now();
             match run_shell(addr).await {
                 Ok(()) => return Ok(()),
                 // Rebooting cannot supply a missing shell.
                 Err(e) if crate::guestexec::is_start_failure(&e) => return Err(e),
-                Err(_) if !stopping.is_cancelled() && ch.try_wait()?.is_none() => {
-                    crate::quiet::enote!("virtkit: guest rebooted — reconnecting");
+                Err(e) if !stopping.is_cancelled() && ch.try_wait()?.is_none() => {
+                    let pause = match quick_losses.record(t_shell.elapsed()) {
+                        Ok(pause) => pause,
+                        Err(gave_up) => return Err(e.context(gave_up)),
+                    };
+                    pause_after_reboot(pause, "reconnecting", stopping).await;
                     first_pass = false;
                     continue;
                 }
@@ -5979,9 +6034,14 @@ async fn drive(
             // command, and rebooting cannot supply a missing program or working directory.
             Err(e) if crate::guestexec::is_start_failure(&e) => return Err(e),
             // A dropped exec channel with a live keeper is a reboot: wait and re-run. A transient
-            // vsock error is indistinguishable and re-runs a non-idempotent command.
-            Err(_) if !stopping.is_cancelled() && ch.try_wait()?.is_none() => {
-                crate::quiet::enote!("virtkit: guest rebooted — re-running the command");
+            // vsock error looks the same and can repeat a non-idempotent command.
+            // Consecutive quick losses cap these retries.
+            Err(e) if !stopping.is_cancelled() && ch.try_wait()?.is_none() => {
+                let pause = match quick_losses.record(t_exec.elapsed()) {
+                    Ok(pause) => pause,
+                    Err(gave_up) => return Err(e.context(gave_up)),
+                };
+                pause_after_reboot(pause, "re-running the command", stopping).await;
                 first_pass = false;
                 continue;
             }
@@ -9814,6 +9874,45 @@ mod tests {
             guest_command_env(&env),
             ["PATH=/bin", "A_1=x y", "my.var=a=b"]
         );
+    }
+
+    #[test]
+    fn quick_losses_pause_longer_each_time_then_end_the_run() {
+        let quick = Duration::from_secs(1);
+        let mut losses = QuickLosses::default();
+        let pauses: Vec<u64> = (1..MAX_QUICK_LOSSES)
+            .map(|_| losses.record(quick).unwrap().as_secs())
+            .collect();
+        assert_eq!(pauses, [1, 2, 4, 8]);
+        let e = losses.record(quick).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "the guest went away within 10s of the command's start 5 times in a row"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pause_after_a_reboot_ends_early_on_a_stop() {
+        let stopping = CancellationToken::new();
+        let t = tokio::time::Instant::now();
+        pause_after_reboot(Duration::ZERO, "reconnecting", &stopping).await;
+        assert_eq!(t.elapsed(), Duration::ZERO);
+        pause_after_reboot(Duration::from_secs(4), "reconnecting", &stopping).await;
+        assert_eq!(t.elapsed(), Duration::from_secs(4));
+        stopping.cancel();
+        pause_after_reboot(Duration::from_secs(8), "reconnecting", &stopping).await;
+        assert_eq!(t.elapsed(), Duration::from_secs(4));
+    }
+
+    /// Exactly `QUICK_LOSS` resets the count and incurs no delay.
+    #[test]
+    fn a_lasting_command_resets_the_quick_losses() {
+        let mut losses = QuickLosses::default();
+        for _ in 1..MAX_QUICK_LOSSES {
+            losses.record(Duration::from_secs(1)).unwrap();
+        }
+        assert_eq!(losses.record(QUICK_LOSS).unwrap(), Duration::ZERO);
+        assert_eq!(losses.record(Duration::from_secs(1)).unwrap().as_secs(), 1);
     }
 
     #[test]

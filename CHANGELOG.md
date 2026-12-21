@@ -31,6 +31,8 @@ All notable changes to virtkit will be documented in this file.
   directly in the image's environment. Without an entrypoint, a multi-argument trailing
   command runs directly and a single argument runs as a shell one-liner. With no
   command, the boot-info probe still needs a shell.
+- **`vk run` no longer retries indefinitely** when a command repeatedly loses its guest
+  shortly after startup.
 
 ## [0.140.1] - 2026-12-21
 
