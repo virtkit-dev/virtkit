@@ -1915,8 +1915,9 @@ impl Store {
     /// disk, and the tags and manifests written since the last spell. A tag the pass would
     /// drop is dropped in a spell where its bytes and mtime still match what was read; a use
     /// between that comparison and the removal, by a get that touches the tag without the
-    /// lock, is lost, which is harmless: the content stays inside the grace window, and the
-    /// build pushes the tag again. The blobs are then swept in spells that check each is still
+    /// lock, is lost. The tag is removed and its content may be swept. A pull in flight may
+    /// fail, and a build pushes the tag again. A kept tag roots its content again.
+    /// Each sweep spell checks that the blob is still
     /// unmarked, unleased and idle past the grace window — a push that references a blob has
     /// touched it, so it is fresh — and the sidecars, markers and uploads last, each checked
     /// again too. The report gives the longest spell.
@@ -2002,6 +2003,11 @@ impl Store {
             |plan, _, (seen, capped)| {
                 plan.dropping.remove(&seen.path);
                 if !seen.unchanged() {
+                    // A read updates the tag's mtime alone. Force the next spell to
+                    // rescan the directory and mark the tag's content.
+                    if let Some(tags_dir) = seen.path.parent() {
+                        plan.dirs.remove(tags_dir);
+                    }
                     return Ok(());
                 }
                 remove(&seen.path)?;
@@ -2460,9 +2466,9 @@ impl Store {
     }
 
     /// Under the exclusive lock, bring `plan`'s mark up to date with what changed since it was
-    /// made: a tag that is new, or names another manifest now, roots what it names; so does a
-    /// sidecar that is new, or whose manifest was pushed again and is fresh. A tag the pass
-    /// dropped is gone, or, on a dry run, counted as gone while it is still as it was read.
+    /// made. New tags, repointed tags and tags kept after a use all root their content.
+    /// New or updated sidecars root manifests outside the pass's scope or still within the
+    /// grace window. A dry run treats dropped tags as gone.
     fn refresh_mark(
         &self,
         policy: &GcPolicy,
@@ -3473,7 +3479,8 @@ struct GcPlan {
     marked: Marks,
     /// Blob files unmarked at listing time, each with its zstd flag and name.
     candidates: Vec<(bool, Hex)>,
-    /// Each `tags` and `manifests` dir read, by its mtime then and when it was read.
+    /// Directory mtime and read time for each `tags` and `manifests` directory.
+    /// Keeping a tag scheduled for removal invalidates the directory's entry.
     dirs: HashMap<PathBuf, (SystemTime, SystemTime)>,
 }
 
@@ -3482,7 +3489,7 @@ impl GcPlan {
     /// again would find nothing new — and if not, stamp it as read now. Every tag and sidecar
     /// is written by a rename into its dir, which changes the dir's mtime: an mtime unchanged
     /// since a read that came over a second after it, beyond any timestamp's coarseness, is a
-    /// dir nothing was written into since.
+    /// dir nothing was written into since. Touching a tag leaves the dir's mtime unchanged.
     fn unchanged(&mut self, dir: &Path) -> bool {
         let read_at = SystemTime::now();
         let Ok(mtime) = std::fs::metadata(dir).and_then(|m| m.modified()) else {
@@ -11401,6 +11408,70 @@ mod tests {
             "a blob pushed again before the last spell keeps its markers"
         );
         drop(lease);
+    }
+
+    /// A use before the drop check saves the tag and its content under both age and size
+    /// limits, even with an unchanged dir mtime. A dry run reports the same.
+    #[test]
+    fn gc_keeps_the_content_of_a_tag_used_before_its_drop() {
+        for (capped, dry_run) in [(false, false), (true, false), (false, true), (true, true)] {
+            let c = CapStore::new("gcused");
+            let (layer, idle_layer) = (c.chunk(1), c.chunk(2));
+            let child = c.tag("repo", "@", &[&layer]);
+            let index = serde_json::json!({
+                "schemaVersion": 2,
+                "manifests": [{"mediaType": DEFAULT_MANIFEST_TYPE, "digest": child, "size": 1}],
+            });
+            let index = c
+                .store
+                .put_manifest(
+                    "repo",
+                    "used",
+                    "application/vnd.oci.image.index.v1+json",
+                    index.to_string().as_bytes(),
+                )
+                .unwrap();
+            // Removing the idle tag from the same repo would force a rescan and mask the bug.
+            let idle_manifest = c.tag("other", "idle", &[&idle_layer]);
+            c.age_all();
+            // A dir written within the last second is read again anyway.
+            std::fs::File::open(c.store.tag_path("repo", "used").parent().unwrap())
+                .unwrap()
+                .set_modified(SystemTime::now() - DAY * 100)
+                .unwrap();
+            let between = |phase: Phase| {
+                if phase == Phase::Drops {
+                    assert_eq!(c.store.has_manifests("repo", &["used"]).unwrap(), [true]);
+                }
+            };
+            let policy = GcPolicy {
+                retention: (!capped).then_some(DAY * 30),
+                max_bytes: capped.then_some(0),
+                ..GcPolicy::new(DAY * 30, DAY, dry_run)
+            };
+            let GcOutcome::Done(r) = c.store.gc_between(&policy, &between).unwrap() else {
+                panic!("the lock was free");
+            };
+            let case = format!("capped: {capped}, dry run: {dry_run}");
+            assert_eq!(
+                (r.tags_dropped, r.tags_capped),
+                (usize::from(!capped), usize::from(capped)),
+                "{case}"
+            );
+            assert_eq!(
+                (r.blobs_dropped, r.manifests_dropped),
+                (2, 1),
+                "only the idle tag's: {case}"
+            );
+            for kept in [&index, &child, &layer] {
+                assert!(c.has(kept), "{kept} was swept: {case}");
+            }
+            for idle in [&idle_manifest, &idle_layer] {
+                assert_eq!(c.has(idle), dry_run, "{case}");
+            }
+            let pulled = c.store.get_manifest("repo", "used").unwrap();
+            assert_eq!(pulled.unwrap().0, index, "{case}");
+        }
     }
 
     /// A dry run counts a tag it drops as gone in every later spell, though the tag is still

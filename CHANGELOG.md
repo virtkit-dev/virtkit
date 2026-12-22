@@ -122,6 +122,8 @@ All notable changes to virtkit will be documented in this file.
   corrupting the volume's filesystem.
 - **`vk list` shows a Windows compose service's boot memory.** With no memory setting in
   the compose file, it uses the bundle's setting or 4G instead of assuming 1G.
+- **Registry gc keeps an expired tag, its manifest and its layers** if a pull uses the
+  tag before gc makes its final check for removal.
 
 ## [0.140.1] - 2026-12-21
 
