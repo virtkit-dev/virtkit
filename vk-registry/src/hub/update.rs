@@ -42,8 +42,20 @@ use crate::handover::{self, Shape};
 
 /// The previous binary's part in a trial, run by `serve` before anything else
 /// ([`trial::on_start`]).
+///
+/// Ignore trials from another enrollment. Older releases could write them into the
+/// new enrollment after `join --replace`.
 pub fn on_start(root: &Path, now: u64) -> Start {
-    trial::on_start::<Persisted>(&super::dir(root), now)
+    let dir = super::dir(root);
+    if let (Ok(enrollment), Ok(p)) = (super::read_enrollment(&dir), Persisted::load_state(&dir))
+        && p.trial.is_some()
+        && p.issuer
+            .is_some_and(|(hub, id)| hub != enrollment.hub || id != enrollment.registry_id)
+    {
+        eprintln!("vk-registry: hub: an update of the enrollment replaced is dropped");
+        return Start::Run;
+    }
+    trial::on_start::<Persisted>(&dir, now)
 }
 
 impl Keeper for Link {
@@ -63,9 +75,39 @@ impl Keeper for Link {
 }
 
 /// The release on trial reached the hub: record that it passed, install it over the installed
-/// binary and report the update done ([`trial::confirm`]).
+/// binary and report the update done ([`trial::confirm`]). If replacement interrupts an
+/// unconfirmed trial, only the original link can report failure. The release keeps
+/// serving without a deadline or installation. The next start runs the installed binary.
 pub(super) fn confirm(link: &Link) {
-    trial::confirm(link);
+    if link.trial().is_none() {
+        // If the trial vanished for another reason, such as a failure to parse the state,
+        // leave the alarm armed so the supervisor can restart the installed binary.
+        if std::env::current_exe().is_ok_and(|exe| super::in_replaced(&exe, &link.dir))
+            && vk_peer::update::alarm(None, 0)
+        {
+            eprintln!(
+                "vk-registry: hub: the enrollment this release was on trial in was replaced: \
+                 it serves on, not installed"
+            );
+        }
+        return;
+    }
+    let Some(trial) = trial::on_trial(link) else {
+        return;
+    };
+    // Finish a confirmed trial even if its directory moved.
+    let e = match link.in_place() {
+        Err(e) if !trial.passed() => e,
+        _ => return trial::confirm(link),
+    };
+    let why = format!("the release is not installed: {e:#}");
+    eprintln!("vk-registry: hub: {why}");
+    match trial::failed(link, &trial.command, &trial.version, &trial.sha256, &why) {
+        Ok(()) => {
+            vk_peer::update::alarm(None, 0);
+        }
+        Err(e) => eprintln!("vk-registry: hub: {e:#}"),
+    }
 }
 
 /// Whether the registry takes `command`, an update: `Ok` with its first outcome, `Err` with
@@ -90,7 +132,7 @@ pub(super) fn accept(link: &Link, command: &Command) -> Result<Outcome, String> 
                 .to_string(),
         );
     }
-    trial::check::<Persisted>(
+    let outcome = trial::check::<Persisted>(
         &Asked {
             version,
             sha256,
@@ -102,7 +144,11 @@ pub(super) fn accept(link: &Link, command: &Command) -> Result<Outcome, String> 
         &link.policy,
         link.persisted().installed.as_deref(),
         &link.dir,
-    )
+    )?;
+    if outcome == Outcome::Accepted {
+        link.in_place().map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(outcome)
 }
 
 /// Carry out the update `command` was accepted for: download, check, keep the running binary,
@@ -130,7 +176,7 @@ pub(super) fn failed(link: &Link, command: &Command, why: &str) -> Result<()> {
     trial::failed(link, &command.id, version, sha256, why)
 }
 
-async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
+pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
     let Operation::Update {
         version,
         sha256,
@@ -161,8 +207,12 @@ async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
         mode: 0o700,
     };
     let installed = link.persisted().installed.clone();
-    let (trial, binary) =
-        trial::stage::<Persisted>(&link.dir, &fetch, &command.id, version, installed).await?;
+    link.in_place()?;
+    let staged =
+        trial::stage::<Persisted>(&link.dir, &fetch, &command.id, version, installed).await;
+    // Report replacement first because it can explain a staging failure.
+    link.in_place()?;
+    let (trial, binary) = staged?;
     // Off the runtime: it reads the whole release.
     let file = binary.file().try_clone().context("reading the release")?;
     let shape = tokio::task::spawn_blocking(move || Shape::of(&file))
@@ -176,7 +226,8 @@ async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
         ..trial
     };
     let deadline = trial.deadline;
-    link.update(|p| {
+    // Execute the release only if the next start can find its trial.
+    link.record(|p| {
         p.trial = Some(trial);
         p.update = Some(progress(UpdatePhase::Validating));
     })?;

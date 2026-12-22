@@ -11,6 +11,7 @@
 //! it has forgotten the command. Withhold delete acknowledgments from 0.121.0, which answers
 //! unknown commands as recorded.
 
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -186,8 +187,15 @@ impl Persisted {
     /// Write it whole and private, then sync its directory: confirmation must survive a
     /// crash before the release is installed.
     pub fn save(&self, dir: &Path) -> Result<()> {
-        write(&dir.join(DELETES_FILE), &self.deletes)?;
-        write(&dir.join(STATE_FILE), self)
+        let opened = vk_fs::open_dir(dir)?;
+        self.save_in(opened.as_fd())
+            .with_context(|| format!("saving the hub state in {}", dir.display()))
+    }
+
+    /// [`Persisted::save`] through the open directory `dir`, even after a rename.
+    pub fn save_in(&self, dir: BorrowedFd<'_>) -> Result<()> {
+        write(dir, DELETES_FILE, &self.deletes)?;
+        write(dir, STATE_FILE, self)
     }
 
     /// Whether [`Persisted::load`] failed to parse a file rather than read it; a read
@@ -445,11 +453,11 @@ fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
     }
 }
 
-/// Write `value` to `path` whole and private, then sync its directory.
-fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+/// Atomically write `value` to `name` in `dir` with mode `0600`, then sync `dir`.
+fn write(dir: BorrowedFd<'_>, name: &str, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value).context("encoding the hub state")?;
-    vk_fs::write_atomic_durable(path, &bytes, 0o600)
-        .with_context(|| format!("writing {}", path.display()))
+    vk_fs::write_atomic_durable_in(dir, name.as_ref(), &bytes, 0o600)
+        .with_context(|| format!("writing {name}"))
 }
 
 #[cfg(test)]

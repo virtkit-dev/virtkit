@@ -65,16 +65,18 @@ pub fn under(path: &Path, dir: &Path) -> bool {
 }
 
 /// Arm `alarm(2)` for [`ALARM_MARGIN`] past the trial deadline `deadline`, or disarm it.
-pub fn alarm(deadline: Option<u64>, now: u64) {
-    arm(alarm_secs(deadline, now));
+/// Return whether an alarm was already armed.
+pub fn alarm(deadline: Option<u64>, now: u64) -> bool {
+    arm(alarm_secs(deadline, now)) != 0
 }
 
 /// Arm `alarm(2)` for `secs`, 0 disarming it. An ignored or blocked SIGALRM is inherited across
 /// exec, and would leave no deadline at all, so a non-zero `secs` resets SIGALRM to its default
 /// action, losing any handler of the caller's, and unblocks it in this thread, whose mask an
 /// exec passes on. Async-signal-safe: `signal`, `sigemptyset`, `sigaddset`, `pthread_sigmask`
-/// and `alarm` are all on POSIX's list, so a child may call it between fork and exec.
-fn arm(secs: libc::c_uint) {
+/// and `alarm` are all on POSIX's list, so a child may call it between fork and exec. Returns
+/// the seconds left on the previous alarm, or 0 if none was armed.
+fn arm(secs: libc::c_uint) -> libc::c_uint {
     if secs != 0 {
         // SAFETY: restores the default action and unblocks SIGALRM through a local, initialized
         // set; no memory of the caller's is touched.
@@ -87,7 +89,7 @@ fn arm(secs: libc::c_uint) {
         }
     }
     // SAFETY: `alarm` takes a count and touches no memory.
-    unsafe { libc::alarm(secs) };
+    unsafe { libc::alarm(secs) }
 }
 
 /// The count [`alarm`] passes to `alarm(2)`: 0 disarms, else at least a second from `now`.

@@ -116,11 +116,7 @@ async fn run(link: &Arc<Link>) -> Result<()> {
         |code, reason| refused(link, code, reason),
     )
     .await?;
-    // In session with the hub: an update on trial has passed.
-    let confirming = link.clone();
-    tokio::task::spawn_blocking(move || super::update::confirm(&confirming))
-        .await
-        .context("confirming the update")?;
+    confirm(link).await?;
 
     let beat = Duration::from_secs(u64::from(heartbeat_secs.clamp(1, 300)));
     let quiet = beat * 3;
@@ -158,6 +154,10 @@ async fn run(link: &Arc<Link>) -> Result<()> {
                 if link.left() {
                     link.close_tokens();
                     return Err(Permanent("this registry left its hub".into()).into());
+                }
+                // Retry if the previous attempt could not save the trial's outcome.
+                if link.persisted().trial.is_some() {
+                    confirm(link).await?;
                 }
                 send(&mut ws, &RegistryMsg::Heartbeat(link.heartbeat()), beat).await?;
             }
@@ -232,6 +232,14 @@ async fn run(link: &Arc<Link>) -> Result<()> {
             }
         }
     }
+}
+
+/// Try to confirm the running release once the hub accepts the session.
+async fn confirm(link: &Arc<Link>) -> Result<()> {
+    let link = link.clone();
+    tokio::task::spawn_blocking(move || super::update::confirm(&link))
+        .await
+        .context("confirming the update")
 }
 
 async fn send(ws: &mut Ws, msg: &RegistryMsg, within: Duration) -> Result<()> {

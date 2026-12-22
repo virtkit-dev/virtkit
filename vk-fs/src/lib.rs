@@ -887,6 +887,26 @@ pub fn write_atomic_unsynced_in(
     )
 }
 
+/// [`write_atomic_durable`] relative to an open directory descriptor. `name` must be nonempty
+/// and contain no slash.
+pub fn write_atomic_durable_in(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    contents: &[u8],
+    mode: u32,
+) -> Result<(), anyhow::Error> {
+    write_atomic_at(
+        dir,
+        &one_name(name)?,
+        Path::new(name),
+        mode,
+        Durability::Durable,
+        Publish::Replace,
+        staging_names(),
+        |staged| Ok(std::io::Write::write_all(staged, contents)?),
+    )
+}
+
 /// [`write_atomic_with`] of `final_name` in the open `parent_fd`; `path` names it in errors.
 #[allow(clippy::too_many_arguments)]
 fn write_atomic_at(
@@ -2680,6 +2700,10 @@ mod tests {
         );
         write_atomic_durable(&path, b"fourth", 0o600).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"fourth");
+        let opened = open_dir(&dir).unwrap();
+        write_atomic_durable_in(opened.as_fd(), path.file_name().unwrap(), b"fifth", 0o600)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"fifth");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

@@ -360,10 +360,15 @@ registry's ed25519 key, the hub's URL, its CA bundle when given, and the registr
 assigns; it prints the ID. `--replace` enrolls an enrolled registry again, as a new one, the
 old enrollment moved aside and put back if the new one fails. A `serve` running unenrolled
 picks up a first enrollment within a minute, and one started later connects at start; after
-`--replace`, restart `serve`.
-`vk-registry leave` deletes `<root>/hub/`; a running `serve` reports until it restarts, and
-the hub keeps the registry, disconnected, until `vk-hub registries remove <id>`. An operator
-can also issue a registry token from the web UI's Registries page.
+`--replace`, restart `serve`. Until then the original link stays with its hub, fails any
+pending update and refuses further updates. It saves state in the directory moved aside
+beside `hub/`. Remove `hub.replaced-<time>` only after the restart.
+
+`vk-registry leave` deletes `hub/`. For the default store this directory normally lives
+under `$XDG_DATA_HOME/virtkit/registry-server`. Other stores use `<root>/hub/`.
+A running `serve` stops reporting within a few heartbeats. Restart it to use another
+enrollment. The hub lists the registry as disconnected until `vk-hub registries remove <id>`.
+Operators can also issue a registry token from the web UI's Registries page.
 
 The session opens with the handshake every peer shares (hello, challenge, auth bound to the
 TLS connection), then speaks `vk_hub_proto::registry`'s messages, version 1, or 2 between a

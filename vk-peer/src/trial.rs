@@ -587,14 +587,18 @@ pub fn failed<K: Keeper>(
     Ok(())
 }
 
+/// Return the recorded trial if this binary is its release, wherever it runs.
+pub fn on_trial<K: Keeper>(keeper: &K) -> Option<Trial> {
+    keeper
+        .trial()
+        .filter(|t| running_is(&t.next) || own_sha256().as_deref() == Some(t.sha256.as_str()))
+}
+
 /// The release on trial reached the hub: record that it passed, install it over the installed
-/// binary and report the update done. Only the trial's release confirms, wherever it runs
-/// from. Retry installation and completion if a confirmed trial's end could not be saved.
+/// binary and report the update done. Only the trial's release confirms ([`on_trial`]). Retry
+/// installation and completion if a confirmed trial's end could not be saved.
 pub fn confirm<K: Keeper>(keeper: &K) {
-    let Some(trial) = keeper.trial() else {
-        return;
-    };
-    if running_is(&trial.next) || own_sha256().as_deref() == Some(trial.sha256.as_str()) {
+    if let Some(trial) = on_trial(keeper) {
         finish(keeper, &trial);
     }
 }

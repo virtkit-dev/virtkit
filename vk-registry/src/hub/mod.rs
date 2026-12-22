@@ -21,7 +21,11 @@ mod state;
 mod update;
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -140,10 +144,50 @@ pub async fn join(
     }
 }
 
+/// Directory prefix for enrollments moved aside by `join --replace`.
+const REPLACED: &str = "hub.replaced-";
+
+/// Whether `exe` runs from an enrollment moved aside from `dir`. A confirmed release
+/// or one still on trial can run there. Neither counts as the installed binary.
+fn in_replaced(exe: &Path, dir: &Path) -> bool {
+    dir.parent()
+        .and_then(|beside| std::fs::canonicalize(beside).ok())
+        .and_then(|beside| exe.strip_prefix(beside).ok()?.components().next())
+        .is_some_and(|c| {
+            c.as_os_str()
+                .as_encoded_bytes()
+                .starts_with(REPLACED.as_bytes())
+        })
+}
+
+/// Whether the directory `opened` is the one at `dir`.
+fn is_at(opened: &File, dir: &Path) -> Result<bool> {
+    // Holding the directory open prevents inode reuse.
+    let opened = opened.metadata()?;
+    let now = std::fs::metadata(dir).with_context(|| format!("looking at {}", dir.display()))?;
+    Ok((now.dev(), now.ino()) == (opened.dev(), opened.ino()))
+}
+
+/// A different directory occupies the link's enrollment path.
+#[derive(Debug)]
+struct Replaced(PathBuf);
+
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the enrollment in {} was replaced: restart `vk-registry serve`",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for Replaced {}
+
 /// Move the enrollment in `dir` to a sibling of its own, `hub.replaced-<time>`, and return
 /// where.
 fn move_aside(dir: &Path) -> Result<PathBuf> {
-    let stem = format!("hub.replaced-{}", vk_peer::now_secs());
+    let stem = format!("{REPLACED}{}", vk_peer::now_secs());
     // A rename onto an empty directory would replace it, hence a name found free.
     let aside = (0..)
         .map(|n| match n {
@@ -239,7 +283,14 @@ pub struct Facts {
 
 /// A registry's link to its hub while it serves.
 pub(crate) struct Link {
+    /// Enrollment path. `vk-registry leave` removes it and `join --replace` replaces it.
     dir: PathBuf,
+    /// The link saves state only in this directory, even after a rename.
+    opened: File,
+    /// Whether the link has logged this replacement.
+    replaced_said: AtomicBool,
+    /// Whether [`Link::left`] saw a missing enrollment without detecting a replacement.
+    missing: AtomicBool,
     enrollment: Enrollment,
     identity: Identity,
     tls: Arc<rustls::ClientConfig>,
@@ -484,6 +535,12 @@ fn prefix_windows(ctx: &Facts, desired: Option<&DesiredState>) -> (Vec<PrefixWin
 /// The link for an enrolled registry, with what the hub last asked applied; `None` when it
 /// is not enrolled.
 fn open(dir: &Path, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option<Link>> {
+    // Open before reading and check again afterward to reject a change of directory.
+    let opened = match vk_fs::open_dir(dir) {
+        Ok(fd) => File::from(fd),
+        Err(e) if vk_peer::net::is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let enrollment = match read_enrollment(dir) {
         Ok(e) => e,
         Err(e) if vk_peer::net::is_not_found(&e) => return Ok(None),
@@ -516,16 +573,23 @@ fn open(dir: &Path, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option<Link
     if let Ok(exe) = std::env::current_exe()
         && let Some(installed) =
             vk_peer::trial::installed_after(persisted.installed.as_deref(), exe, dir)
+        && !in_replaced(&installed, dir)
     {
         persisted.installed = Some(installed);
         changed = true;
     }
+    if !is_at(&opened, dir)? {
+        bail!("the enrollment in {} is being replaced", dir.display());
+    }
     if changed {
-        persisted.save(dir)?;
+        persisted.save_in(opened.as_fd())?;
     }
     let policy = ctx.settings.release_policy()?;
     let link = Link {
         dir: dir.to_path_buf(),
+        opened,
+        replaced_said: AtomicBool::new(false),
+        missing: AtomicBool::new(false),
         enrollment,
         identity,
         tls,
@@ -556,9 +620,41 @@ impl Link {
         self.persisted.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether a different directory now occupies the enrollment path.
+    fn replaced(&self) -> bool {
+        match is_at(&self.opened, &self.dir) {
+            Ok(true) => {
+                self.replaced_said.store(false, Ordering::Relaxed);
+                false
+            }
+            Ok(false) => {
+                if !self.replaced_said.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "vk-registry: hub: {}; until then it goes on under {}",
+                        Replaced(self.dir.clone()),
+                        self.enrollment.hub
+                    );
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Return [`Replaced`] if the enrollment directory has changed.
+    fn in_place(&self) -> Result<()> {
+        if self.replaced() {
+            return Err(Replaced(self.dir.clone()).into());
+        }
+        Ok(())
+    }
+
     /// Change the persisted state with `f`, save it, and wake the session to report. Nothing
     /// changes in memory when the save fails; on disk, the new state may have been published
     /// before its directory failed to sync.
+    ///
+    /// The link keeps serving its original hub until `serve` restarts. Saving through
+    /// the open directory preserves changes if `join --replace` restores the enrollment.
     fn update<R>(&self, f: impl FnOnce(&mut Persisted) -> R) -> Result<R> {
         let out = {
             let mut p = self.persisted();
@@ -567,11 +663,25 @@ impl Link {
             }
             let mut next = p.clone();
             let out = f(&mut next);
-            next.save(&self.dir)?;
+            next.save_in(self.opened.as_fd()).with_context(|| {
+                format!(
+                    "saving the state of the enrollment opened at {}",
+                    self.dir.display()
+                )
+            })?;
             *p = next;
             out
         };
         self.changed.notify_one();
+        Ok(out)
+    }
+
+    /// For state the next start must find, `record` checks for replacement before and
+    /// after [`Link::update`]. The second check can fail even if the save succeeded.
+    fn record<R>(&self, f: impl FnOnce(&mut Persisted) -> R) -> Result<R> {
+        self.in_place()?;
+        let out = self.update(f)?;
+        self.in_place()?;
         Ok(out)
     }
 
@@ -1091,9 +1201,20 @@ impl Link {
         }
     }
 
-    /// Whether `vk-registry leave` removed the enrollment under the running `serve`.
+    /// `vk-registry leave` unlinks the directory, so saves fail even after an immediate
+    /// `join`. During `join --replace` the path can briefly disappear or point to an
+    /// empty directory, and the original may return. Require two consecutive misses
+    /// unless the open directory is already unlinked. A replacement resets the count.
     fn left(&self) -> bool {
-        matches!(read_enrollment(&self.dir), Err(e) if vk_peer::net::is_not_found(&e))
+        if self.opened.metadata().is_ok_and(|m| m.nlink() == 0) {
+            return true;
+        }
+        let none = matches!(read_enrollment(&self.dir), Err(e) if vk_peer::net::is_not_found(&e));
+        if !none || self.replaced() {
+            self.missing.store(false, Ordering::Relaxed);
+            return false;
+        }
+        self.missing.swap(true, Ordering::Relaxed)
     }
 
     /// Take no more hub tokens: the hub no longer knows this registry, or it left the hub.
@@ -1420,6 +1541,10 @@ fn count_ms(now_ms: u64, previous: Option<u64>) -> u64 {
 async fn scheduled_gc(link: Arc<Link>) {
     loop {
         tokio::time::sleep(POLL).await;
+        // The hub's gc schedule expires when the registry leaves.
+        if link.left() {
+            return;
+        }
         let Some(policy) = link.gc_policy() else {
             continue;
         };
@@ -1461,9 +1586,14 @@ mod tests {
     fn enrolled(tag: &str) -> PathBuf {
         let root = crate::testtmp::root().join(format!("registry-link-{tag}"));
         let _ = std::fs::remove_dir_all(&root);
-        let dir = dir(&root);
-        vk_peer::net::create_dir(&dir).unwrap();
-        Identity::load_or_create(&dir).unwrap();
+        enrolled_at(&dir(&root));
+        root
+    }
+
+    /// Make an enrollment in the hub directory `dir`.
+    fn enrolled_at(dir: &Path) {
+        vk_peer::net::create_dir(dir).unwrap();
+        Identity::load_or_create(dir).unwrap();
         let enrollment = Enrollment {
             hub: "https://hub.invalid".into(),
             registry_id: "0".repeat(32),
@@ -1474,7 +1604,6 @@ mod tests {
             serde_json::to_vec(&enrollment).unwrap(),
         )
         .unwrap();
-        root
     }
 
     /// The link `serve` opens on `root`, configured with `settings`.
@@ -2217,6 +2346,221 @@ mod tests {
         link.take_back();
         link.update(|p| p.scheduled_gc_at = Some(1)).unwrap();
         assert_eq!(Persisted::load(&link.dir).unwrap().scheduled_gc_at, Some(1));
+    }
+
+    /// Snapshot entry names and readable file contents in `dir`.
+    fn files(dir: &Path) -> Vec<(std::ffi::OsString, Option<Vec<u8>>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name(), std::fs::read(e.path()).ok()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn update_command(id: &str) -> Command {
+        Command {
+            id: id.into(),
+            expires_at: u64::MAX,
+            op: Operation::Update {
+                version: "99.9.9".into(),
+                sha256: "0".repeat(64),
+                size: 1,
+                signature: None,
+            },
+        }
+    }
+
+    /// Replace the enrollment during update `u`. Return the root, the old enrollment's
+    /// new path and the original link.
+    fn replaced_link(tag: &str) -> (PathBuf, PathBuf, Arc<Link>) {
+        let root = enrolled(tag);
+        let settings = HubSettings {
+            allow: vec![
+                ALLOW_READ_ONLY.into(),
+                vk_hub_proto::registry::ALLOW_UPDATE.into(),
+            ],
+            ..HubSettings::default()
+        };
+        let link = open_link(&root, settings);
+        // An installed binary the registry can replace.
+        let exe = root.join("vk-registry");
+        std::fs::write(&exe, b"installed").unwrap();
+        link.update(|p| {
+            p.installed = Some(exe);
+            p.journal("u", update_command("u").op, u64::MAX, Outcome::Accepted, 0);
+        })
+        .unwrap();
+        let aside = move_aside(&dir(&root)).unwrap();
+        // An empty replacement directory does not mean the registry left its hub.
+        vk_peer::net::create_dir(&dir(&root)).unwrap();
+        assert!(!link.left() && !link.left());
+        enrolled_at(&dir(&root));
+        assert!(!link.left());
+        (root, aside, link)
+    }
+
+    /// The original link reports the failed update, refuses new updates and applies
+    /// the hub's settings without saving state in the new enrollment.
+    #[test]
+    fn a_link_leaves_the_enrollment_that_replaced_its_own_alone() {
+        let (root, aside, link) = replaced_link("replaced");
+        let hub = dir(&root);
+        let before = files(&hub);
+
+        let e = link.record(|p| p.scheduled_gc_at = Some(1)).unwrap_err();
+        assert!(e.is::<Replaced>(), "{e:#}");
+        assert!(link.persisted().scheduled_gc_at.is_none());
+
+        update::failed(&link, &update_command("u"), "why").unwrap();
+        let update = link.report().update.unwrap();
+        assert_eq!(update.phase, vk_hub_proto::UpdatePhase::Failed);
+        assert!(!link.persisted().update_under_way());
+        let ack = link.command(update_command("v")).unwrap();
+        let Outcome::Refused { reason } = ack.outcome else {
+            panic!("{:?}", ack.outcome);
+        };
+        assert!(reason.contains("was replaced"), "{reason}");
+        link.apply_desired(DesiredState {
+            read_only: Some(true),
+            gc: None,
+            ..schedule(1, 1, 1)
+        })
+        .unwrap();
+        assert!(link.state.store.read_only());
+        assert_eq!(files(&hub), before);
+
+        // A failed `join --replace` restores the enrollment with all intervening changes.
+        std::fs::remove_dir_all(&hub).unwrap();
+        std::fs::rename(&aside, &hub).unwrap();
+        let p = Persisted::load(&hub).unwrap();
+        assert!(!p.update_under_way() && p.applied.is_some());
+        link.record(|p| p.scheduled_gc_at = Some(2)).unwrap();
+        assert_eq!(Persisted::load(&hub).unwrap().scheduled_gc_at, Some(2));
+
+        // After removal the link can no longer save state.
+        assert!(leave(&root).unwrap());
+        // Detect removal by the second check.
+        let _ = link.left();
+        assert!(link.left());
+        assert!(link.update(|p| p.scheduled_gc_at = Some(3)).is_err());
+    }
+
+    /// Removing the original directory ends the link even after an immediate `join`
+    /// or if `join --replace` already moved it aside.
+    #[test]
+    fn a_removed_enrollment_is_left_whatever_took_its_place() {
+        let root = enrolled("left-and-joined");
+        let link = open_link(&root, HubSettings::default());
+        assert!(leave(&root).unwrap());
+        enrolled_at(&dir(&root));
+        let before = files(&dir(&root));
+        assert!(link.left());
+        link.close_tokens();
+        assert_eq!(files(&dir(&root)), before);
+
+        let (_, aside, link) = replaced_link("removed-aside");
+        std::fs::remove_dir_all(&aside).unwrap();
+        assert!(link.left());
+    }
+
+    /// Replacement after acceptance but before staging fails the update before it
+    /// stages any files in the new enrollment.
+    #[tokio::test]
+    async fn an_update_is_not_staged_in_the_enrollment_that_replaced_its_own() {
+        let (root, _, link) = replaced_link("replaced-staging");
+        let before = files(&dir(&root));
+        let e = update::prepare(&link, &update_command("u"))
+            .await
+            .unwrap_err();
+        assert!(e.is::<Replaced>(), "{e:#}");
+        assert!(link.persisted().trial.is_none());
+        assert_eq!(files(&dir(&root)), before);
+    }
+
+    /// If replacement interrupts a trial, the original link reports failure to its hub
+    /// without installing the release.
+    #[test]
+    fn a_release_whose_enrollment_was_replaced_is_not_installed() {
+        let (root, _, link) = replaced_link("replaced-trial");
+        let hub = dir(&root);
+        let before = files(&hub);
+        let exe = root.join("vk-registry");
+        link.update(|p| {
+            p.trial = Some(state::Trial {
+                command: "u".into(),
+                version: "99.9.9".into(),
+                // Use this binary's digest so it counts as the release on trial.
+                sha256: vk_peer::update::own_sha256().unwrap(),
+                exe: exe.clone(),
+                exe_id: (0, 0),
+                next: hub.join("releases").join("0".repeat(64)),
+                previous: "1".repeat(64),
+                attempts: 1,
+                deadline: 1 << 40,
+                confirmed: false,
+            });
+        })
+        .unwrap();
+        update::confirm(&link);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"installed");
+        assert!(link.persisted().trial.is_none());
+        assert!(!link.persisted().update_under_way());
+        let update = link.report().update.unwrap();
+        assert_eq!(update.phase, vk_hub_proto::UpdatePhase::Failed);
+        assert!(update.message.unwrap().contains("was replaced"));
+        assert_eq!(files(&hub), before);
+
+        // A trial lost for another reason keeps its alarm to end the release.
+        // No other test arms an alarm or runs a release on trial.
+        vk_peer::update::alarm(Some(1 << 40), 0);
+        update::confirm(&link);
+        assert!(vk_peer::update::alarm(None, 0));
+    }
+
+    /// Startup skips a trial an older release left in another enrollment.
+    /// Opening the link clears it.
+    #[test]
+    fn a_trial_of_another_enrollment_is_not_started() {
+        let root = enrolled("foreign-trial");
+        let hub = dir(&root);
+        let mut p = Persisted::default();
+        p.adopt_issuer("https://other.invalid", &"1".repeat(32));
+        p.trial = Some(state::Trial {
+            command: "u".into(),
+            version: "99.9.9".into(),
+            sha256: "0".repeat(64),
+            exe: root.join("vk-registry"),
+            exe_id: (0, 0),
+            next: hub.join("absent"),
+            previous: "1".repeat(64),
+            attempts: 1,
+            deadline: 1 << 40,
+            confirmed: false,
+        });
+        p.save(&hub).unwrap();
+        let before = files(&hub);
+        assert!(matches!(on_start(&root, 1), Start::Run));
+        assert_eq!(files(&hub), before);
+        let link = open_link(&root, HubSettings::default());
+        assert!(link.persisted().trial.is_none());
+    }
+
+    /// A release that runs from an enrollment moved aside is not the installed binary.
+    #[test]
+    fn a_release_moved_aside_with_its_enrollment_is_not_installed() {
+        let root = enrolled("moved-exe");
+        let hub = dir(&root);
+        let aside = move_aside(&hub).unwrap();
+        let beside = std::fs::canonicalize(aside.parent().unwrap()).unwrap();
+        let aside = beside.join(aside.file_name().unwrap());
+        assert!(in_replaced(
+            &aside.join("releases").join("0".repeat(64)),
+            &hub
+        ));
+        assert!(!in_replaced(&beside.join("vk-registry"), &hub));
+        assert!(!in_replaced(Path::new("/usr/bin/vk-registry"), &hub));
     }
 
     #[test]

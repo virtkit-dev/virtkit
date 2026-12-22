@@ -156,6 +156,11 @@ All notable changes to virtkit will be documented in this file.
   that still needs a base that looks idle.
 - **A Windows build or job fails if it cannot identify the cache entries its disk depends
   on**, instead of leaving that disk's base for a cleanup to remove.
+- **`vk-registry join --replace` keeps pending updates out of the new enrollment’s state.**
+  The new enrollment could previously retry or roll back the old update. The update now
+  fails. The registry reports the failure if the original hub link is still open.
+  Restart `serve` to use the new enrollment. Until then the original link keeps reporting
+  to its hub and refuses further updates.
 - **`vk stop NAME/SERVICE` explains why it killed a guest**. It distinguishes an
   unreachable agent, common during boot, from a guest that took too long to power off.
 - **vk rejects guests with too little memory before they time out** and reports the
