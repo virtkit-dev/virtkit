@@ -631,6 +631,12 @@ pub fn boot_unit(
     // The root disk (vda). Default: a throwaway CoW over the clean image, fresh every start.
     // `persist_root`: a standalone persistent qcow2, kept across starts and reset only when the
     // image changes — the same disk the primary path boots for a `persist_root` primary.
+    let root_lock = svc
+        .persist_root_backing
+        .as_deref()
+        .map(lock_persist_root)
+        .transpose()
+        .with_context(|| format!("service {}", svc.name))?;
     let overlay = match &svc.persist_root_backing {
         Some(backing) => crate::compose::ensure_persist_root(backing, &svc.ext4, &root_image_id)
             .with_context(|| format!("service {}: persistent root", svc.name))?,
@@ -944,6 +950,7 @@ pub fn boot_unit(
             nested: svc.nested,
             pass_fds: disk_locks
                 .iter()
+                .chain(&root_lock)
                 .map(std::os::fd::AsRawFd::as_raw_fd)
                 .collect(),
             proc_name: crate::vmm::resolve_proc_name(&svc.name),
@@ -1013,10 +1020,10 @@ fn create_overlay(ext4: &Path, overlay: &Path) -> Result<()> {
     crate::qcow2::create_overlay(overlay, &base)
 }
 
-/// Create missing `disk` backing files and lock each volume for one guest. Concurrent
-/// writes from two guests can corrupt the ext4 filesystem. Keep the files open through
-/// spawn and pass their fds in `VmSpec::pass_fds` so the VMM holds the locks across
-/// in-place reboots until it exits.
+/// Create missing `disk` backing files and lock each volume and `overlay,persist` upper for one
+/// guest. Concurrent writes from two guests can corrupt the ext4 filesystem. Keep the files
+/// open through spawn and pass their fds in `VmSpec::pass_fds` so the VMM holds the locks
+/// across in-place reboots until it exits.
 pub(crate) fn lock_disk_volumes<'a>(
     vols: impl IntoIterator<Item = &'a crate::compose::Volume>,
 ) -> Result<Vec<std::fs::File>> {
@@ -1024,7 +1031,14 @@ pub(crate) fn lock_disk_volumes<'a>(
     let mut locks: Vec<std::fs::File> = Vec::new();
     // Detect duplicates by (dev, ino) before the guest hits its own lock.
     let mut ids: Vec<(u64, u64)> = Vec::new();
-    for vol in vols.into_iter().filter(|v| v.disk) {
+    for vol in vols {
+        if let Some(backing) = vol.persist_backing.as_deref().filter(|_| vol.persist) {
+            let what = format!("persistent overlay {} ({})", vol.guest, backing.display());
+            locks.push(crate::run::lock_beside(backing, |f| in_use(&what, f))?);
+        }
+        if !vol.disk {
+            continue;
+        }
         crate::compose::ensure_disk_backing(vol)?;
         // Identify vk-managed disks by the volume names users supplied.
         let what = match &vol.named {
@@ -1035,18 +1049,28 @@ pub(crate) fn lock_disk_volumes<'a>(
         if ids.contains(&(md.dev(), md.ino())) {
             bail!("{what}: declared twice");
         }
-        locks.push(crate::run::lock_exclusive(&vol.host, |file| {
-            let holder = crate::run::flock_holder(file)
-                .map(|h| format!(" ({h})"))
-                .unwrap_or_default();
-            anyhow::anyhow!(
-                "{what} is in use by another guest{holder}: one guest mounts it at a time, \
-                 until that guest's VM exits (it may still be shutting down)"
-            )
-        })?);
+        locks.push(crate::run::lock_exclusive(&vol.host, |f| in_use(&what, f))?);
         ids.push((md.dev(), md.ino()));
     }
     Ok(locks)
+}
+
+/// Lock the `persist_root` disk `backing` for one guest, as [`lock_disk_volumes`] does a volume,
+/// before [`crate::compose::ensure_persist_root`] may replace it.
+pub(crate) fn lock_persist_root(backing: &Path) -> Result<std::fs::File> {
+    let what = format!("persistent root {}", backing.display());
+    crate::run::lock_beside(backing, |f| in_use(&what, f))
+}
+
+/// Report which disk is busy and, if known, who holds the lock on `file`.
+fn in_use(what: &str, file: &std::fs::File) -> anyhow::Error {
+    let holder = crate::run::flock_holder(file)
+        .map(|h| format!(" ({h})"))
+        .unwrap_or_default();
+    anyhow::anyhow!(
+        "{what} is in use by another guest{holder}: one guest mounts it at a time, \
+         until that guest's VM exits (it may still be shutting down)"
+    )
 }
 
 #[cfg(test)]
@@ -1091,6 +1115,46 @@ mod tests {
         let _held = lock_disk_volumes([&named]).unwrap();
         let err = lock_disk_volumes([&named]).unwrap_err();
         assert!(format!("{err:#}").contains("volume \"data\" ("), "{err:#}");
+    }
+
+    /// Persistent roots and uppers are replaced when their image changes, so their lock holds
+    /// whichever file is there.
+    #[test]
+    fn a_persistent_backing_is_locked_for_one_guest_at_a_time() {
+        if crate::testutil::rerun_alone(
+            "units::tests::a_persistent_backing_is_locked_for_one_guest_at_a_time",
+        ) {
+            return;
+        }
+        let dir = vk_testtmp::Scratch::dir("persist-lock");
+        let root = dir.join("roots/db.qcow2");
+        let held = lock_persist_root(&root).unwrap();
+        std::fs::write(&root, "replaced").unwrap();
+        let err = format!("{:#}", lock_persist_root(&root).unwrap_err());
+        assert!(
+            err.contains("persistent root") && err.contains("in use by another guest"),
+            "{err}"
+        );
+        drop(held);
+        lock_persist_root(&root).unwrap();
+
+        std::fs::create_dir(dir.join("src")).unwrap();
+        let spec = format!("{}:/w:overlay,persist", dir.join("src").display());
+        let vol = crate::compose::Volume {
+            persist_backing: Some(dir.join("overlays/db/w.qcow2")),
+            ..crate::compose::parse_volume(&spec, Path::new("/b"))
+                .unwrap()
+                .unwrap()
+        };
+        let held = lock_disk_volumes([&vol]).unwrap();
+        assert_eq!(held.len(), 1);
+        let err = format!("{:#}", lock_disk_volumes([&vol]).unwrap_err());
+        assert!(
+            err.contains("persistent overlay /w (") && err.contains("in use"),
+            "{err}"
+        );
+        drop(held);
+        lock_disk_volumes([&vol]).unwrap();
     }
 
     #[test]

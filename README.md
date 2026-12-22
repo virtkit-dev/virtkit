@@ -715,7 +715,9 @@ Other runs, including [compose up](#running-the-fleet) with `--detach` alone, re
 `.virtkit/` beside the compose file. Add it to `.gitignore`. `vk delete` leaves this data
 in place. Either way it is reset when what it
 was built on changes: a new image rebuilds a persistent root from scratch, and a new image
-or a changed host tree discards a persistent overlay's writes. A `disk` volume persists
+or a changed host tree discards a persistent overlay's writes. A second run fails to start
+if another guest holds the lock on that root or overlay. If locking is unavailable, `vk`
+warns and continues. A `disk` volume persists
 unconditionally; delete its file to start over. All of this applies alike to a service
 booted with `--primary` and to its siblings; ad-hoc `-v` binds on `vk run` accept every
 mode but `overlay,persist`, which has no compose file to keep its state beside.

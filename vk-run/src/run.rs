@@ -1903,8 +1903,34 @@ pub fn lock_exclusive(
     take_flock(file, writable, path, busy)
 }
 
-/// Take `file`'s `flock` on behalf of `disk`, for [`lock_exclusive`]. `writable`: `file` is open
-/// for writing.
+/// Lock `<path>.lock`, creating it if needed. A lock on the disk's own inode would leave
+/// its replacement unprotected.
+pub fn lock_beside(
+    path: &Path,
+    busy: impl FnOnce(&std::fs::File) -> anyhow::Error,
+) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    let lock = PathBuf::from(lock);
+    if let Some(parent) = lock.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock)
+        .with_context(|| format!("opening {}", lock.display()))?;
+    take_flock(file, true, path, busy)
+}
+
+/// Take `file`'s `flock` on behalf of `disk`, for [`lock_exclusive`] and [`lock_beside`].
+/// `writable`: `file` is open for writing.
 fn take_flock(
     file: std::fs::File,
     writable: bool,
@@ -2485,6 +2511,11 @@ async fn build_and_boot(
             "x-virtkit.persist_root needs a root disk; --ram boots the rootfs from RAM with none"
         );
     }
+    // Lock the root before building to avoid wasted work. The VMM inherits this lock with `disk_locks`.
+    let root_lock = primary_persist_root
+        .as_deref()
+        .map(crate::units::lock_persist_root)
+        .transpose()?;
     if args.boot_disk.is_some() {
         if !eff_init.is_image() {
             bail!("--boot-disk needs --init image|entrypoint");
@@ -3148,8 +3179,9 @@ async fn build_and_boot(
         }
     }
 
-    // Lock the primary's `disk` volumes before starting the switch or services so a busy
-    // volume leaves no processes to stop. The VMM inherits the run's locks until it exits.
+    // Lock the primary's `disk` volumes and `overlay,persist` uppers before starting the switch
+    // or services so a busy one leaves no processes to stop. The VMM inherits the run's locks
+    // until it exits.
     let disk_locks = crate::units::lock_disk_volumes(primary_volumes.iter().chain(&args.volumes))?;
 
     // Networking: a userspace `vk switch` gives the guest egress — attached as virtio-net
@@ -3700,7 +3732,7 @@ async fn build_and_boot(
         nested,
         pass_fds: pass_fds
             .into_iter()
-            .chain(disk_locks.iter().map(std::os::fd::AsRawFd::as_raw_fd))
+            .chain((disk_locks.iter().chain(&root_lock)).map(std::os::fd::AsRawFd::as_raw_fd))
             .collect(),
         proc_name: crate::vmm::resolve_proc_name(&unit_name),
         // A `vk run` session reboots in place on a guest reset (see keep()).

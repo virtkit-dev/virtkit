@@ -120,6 +120,8 @@ All notable changes to virtkit will be documented in this file.
   volume another guest has mounted fails to start until that guest's VM exits (on SMB, and on
   filesystems without locks, `vk` only warns that it cannot lock the disk), instead of
   corrupting the volume's filesystem.
+- **Compose runs refuse to start with a persistent root or overlay locked by another guest**
+  to prevent disk corruption. If locking is unavailable, `vk` warns and continues.
 - **`vk list` shows a Windows compose service's boot memory.** With no memory setting in
   the compose file, it uses the bundle's setting or 4G instead of assuming 1G.
 - **Registry gc keeps an expired tag, its manifest and its layers** if a pull uses the
