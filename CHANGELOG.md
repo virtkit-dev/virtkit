@@ -76,6 +76,7 @@ All notable changes to virtkit will be documented in this file.
 - **`ARG A=1 B=2` declares both variables**, as `docker build` does, even before the first
   `FROM`. Previously `A` took the value `1 B=2`. Quote defaults containing spaces
   (`ARG A="x y"`) or escape the spaces.
+- Update the guest kernel to Linux 6.18.70 LTS.
 
 ### Fixed
 

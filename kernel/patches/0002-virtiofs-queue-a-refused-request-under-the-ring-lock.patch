@@ -39,7 +39,7 @@ virtio_fs_request_dispatch_work).
 
 --- a/fs/fuse/virtio_fs.c
 +++ b/fs/fuse/virtio_fs.c
-@@ -593,12 +593,9 @@ static void virtio_fs_request_dispatch_work(struct work_struct *work)
+@@ -595,12 +595,9 @@ static void virtio_fs_request_dispatch_w
  		ret = virtio_fs_enqueue_req(fsvq, req, true, GFP_KERNEL);
  		memalloc_nofs_restore(flags);
  		if (ret < 0) {
@@ -54,7 +54,7 @@ virtio_fs_request_dispatch_work).
  			req->out.h.error = ret;
  			spin_lock(&fsvq->lock);
  			dec_in_flight_req(fsvq);
-@@ -1438,6 +1435,22 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
+@@ -1502,6 +1499,22 @@ static int virtio_fs_enqueue_req(struct
  	vq = fsvq->vq;
  	ret = virtqueue_add_sgs(vq, sgs, out_sgs, in_sgs, req, GFP_ATOMIC);
  	if (ret < 0) {
@@ -77,7 +77,7 @@ virtio_fs_request_dispatch_work).
  		spin_unlock(&fsvq->lock);
  		goto out;
  	}
-@@ -1462,7 +1475,7 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
+@@ -1526,7 +1539,7 @@ static int virtio_fs_enqueue_req(struct
  		virtqueue_notify(vq);
  
  out:
@@ -86,7 +86,7 @@ virtio_fs_request_dispatch_work).
  		kfree(req->argbuf);
  		req->argbuf = NULL;
  	}
-@@ -1497,17 +1510,12 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+@@ -1561,17 +1574,12 @@ static void virtio_fs_send_req(struct fu
  	fsvq = &fs->vqs[queue_id];
  	ret = virtio_fs_enqueue_req(fsvq, req, false, GFP_ATOMIC);
  	if (ret < 0) {
@@ -106,6 +106,6 @@ virtio_fs_request_dispatch_work).
 +		if (ret == -ENOSPC)
  			return;
 -		}
- 		req->out.h.error = ret;
- 		pr_err("virtio-fs: virtio_fs_enqueue_req() failed %d\n", ret);
- 
+ 		if (ret == -ENOMEM) {
+ 			/*
+ 			 * Only the GFP_ATOMIC allocation failed.  Hand the
