@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A VM no longer fills the disk with logs if its network process dies.** Guest traffic
+  could trigger a loop that logged tens of gigabytes in minutes. The error is now
+  logged once and the guest's traffic is dropped.
+
 ## [0.141.0] - 2026-12-22
 
 ### Added

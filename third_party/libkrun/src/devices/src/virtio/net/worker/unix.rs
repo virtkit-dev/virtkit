@@ -56,6 +56,9 @@ pub struct NetWorker {
     tx_iovec: Vec<(GuestAddress, usize)>,
     tx_frame_buf: [u8; MAX_BUFFER_SIZE],
     tx_has_deferred_frame: bool,
+    /// The backend's peer is gone: what the guest sends is dropped. Not kept across a reset: the
+    /// next worker finds out from its first event.
+    backend_gone: bool,
 }
 
 /// A backend a worker hands back when it stops, for the next one to carry on with.
@@ -146,6 +149,7 @@ impl NetWorker {
             tx_frame_buf: [0u8; MAX_BUFFER_SIZE],
             tx_iovec: Vec::with_capacity(QUEUE_SIZE as usize),
             tx_has_deferred_frame: false,
+            backend_gone: false,
         }
     }
 
@@ -223,12 +227,9 @@ impl NetWorker {
                                 if event_set.contains(EventSet::HANG_UP)
                                     || event_set.contains(EventSet::READ_HANG_UP)
                                 {
-                                    log::error!(
-                                        "Got {event_set:?} on backend fd, virtio-net will stop working"
-                                    );
-                                    eprintln!(
-                                        "LIBKRUN VIRTIO-NET FATAL: Backend process seems to have quit or crashed! Networking is now disabled!"
-                                    );
+                                    self.lose_backend(&format!("got {event_set:?} on its fd"));
+                                    // Release what the guest queued before the hangup.
+                                    self.process_tx_loop();
                                 } else {
                                     if event_set.contains(EventSet::IN) {
                                         self.process_backend_socket_readable()
@@ -271,6 +272,10 @@ impl NetWorker {
     fn process_rx_queue_event(&mut self) {
         if let Err(e) = self.rx_q.event.read() {
             log::error!("Failed to get rx event from queue: {e:?}");
+        }
+        // Nothing more to receive: each kick would only log the failed read again.
+        if self.backend_gone {
+            return;
         }
         self.process_rx_loop();
     }
@@ -327,7 +332,8 @@ impl NetWorker {
                 log::error!("Failed to finish write: {e:?}");
             }
             Err(e @ WriteError::ProcessNotRunning) => {
-                log::debug!("Failed to finish write: {e:?}");
+                self.lose_backend(&format!("{e:?}"));
+                self.process_tx_loop();
             }
         }
     }
@@ -369,15 +375,33 @@ impl NetWorker {
         }
     }
 
+    /// Record, and report once, that the backend's peer is gone.
+    fn lose_backend(&mut self, why: &str) {
+        if self.backend_gone {
+            return;
+        }
+        self.backend_gone = true;
+        log::error!("virtio-net backend lost ({why}), dropping what the guest sends");
+        eprintln!(
+            "LIBKRUN VIRTIO-NET FATAL: Backend process seems to have quit or crashed! Networking is now disabled!"
+        );
+    }
+
     fn process_tx_loop(&mut self) {
         loop {
             self.tx_q.queue.disable_notification(&self.mem).unwrap();
 
             self.tx_has_deferred_frame = match self.process_tx() {
                 Err(TxError::Backend(WriteError::NothingWritten)) => true,
+                Err(TxError::Backend(e @ WriteError::ProcessNotRunning)) => {
+                    self.lose_backend(&format!("{e:?}"));
+                    // Again, to drop what is still queued.
+                    continue;
+                }
                 Err(e) => {
                     log::error!("Failed to process tx: {e:?}");
-                    false
+                    // Frames still staged would fail again at once: leave them to the next event.
+                    self.backend.has_unfinished_write()
                 }
                 _ => false,
             };
@@ -392,7 +416,7 @@ impl NetWorker {
     fn process_tx(&mut self) -> result::Result<(), TxError> {
         let tx_queue = &mut self.tx_q.queue;
 
-        if self.backend.has_unfinished_write() {
+        if !self.backend_gone && self.backend.has_unfinished_write() {
             match self.backend.flush_frames() {
                 Ok(()) => {}
                 Err(WriteError::PartialWrite | WriteError::NothingWritten) => {
@@ -407,6 +431,15 @@ impl NetWorker {
 
         while let Some(head) = tx_queue.pop(&self.mem) {
             let head_index = head.index;
+            // No one is left to take the frame: return its chain, or the queue never empties
+            // and the worker spins on it, deaf to its stop event.
+            if self.backend_gone {
+                tx_queue
+                    .add_used(&self.mem, head_index, 0)
+                    .map_err(TxError::QueueError)?;
+                raise_irq = true;
+                continue;
+            }
             let mut next_desc = Some(head);
 
             self.tx_iovec.clear();
@@ -465,10 +498,11 @@ impl NetWorker {
                     raise_irq = true;
                 }
                 // The backend could not take the frame at all, so the chain goes back on
-                // the queue and the frame is offered again when the socket drains.
-                Err(WriteError::NothingWritten) => {
+                // the queue: the frame is offered again when the socket drains, or dropped
+                // if the peer is gone.
+                Err(e @ (WriteError::NothingWritten | WriteError::ProcessNotRunning)) => {
                     tx_queue.undo_pop();
-                    result = Err(TxError::Backend(WriteError::NothingWritten));
+                    result = Err(TxError::Backend(e));
                     break;
                 }
                 Err(e) => return Err(TxError::Backend(e)),
@@ -478,7 +512,7 @@ impl NetWorker {
         // Frames staged above leave in one send. What the socket cannot take now keeps its
         // place in the backend and goes out on the next writable event, so there is nothing
         // to wait for here: the switch could itself be blocked sending to us.
-        if result.is_ok() {
+        if result.is_ok() && !self.backend_gone {
             match self.backend.flush_frames() {
                 Ok(()) => {}
                 Err(WriteError::PartialWrite | WriteError::NothingWritten) => {
@@ -944,6 +978,160 @@ mod tests {
                 expected.extend_from_slice(body);
             }
             assert_eq!(wire, expected);
+            done.send(()).unwrap();
+        });
+        completed
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+    }
+
+    /// A guest that keeps sending once the switch is gone gets its chains back instead of
+    /// having the worker spin on them.
+    #[test]
+    fn a_gone_backend_drops_what_the_guest_sends() {
+        // One size is staged and fails in the flush, the other is sent directly.
+        for len in [64usize, 0x5000] {
+            let (done, completed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mem = &GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+                let vq = VirtQueue::new(GuestAddress(0), mem, QSIZE);
+                let (mut worker, peer, irqs) = worker(mem, &vq);
+                worker.tx_q.queue = vq.create_queue();
+                worker.tx_q.queue.set_event_idx(true);
+                // A close would wait for a child forked meanwhile to drop its copy.
+                peer.shutdown(std::net::Shutdown::Both).unwrap();
+
+                for i in 0..3 {
+                    vq.dtable[i].set(BUF_BASE, len as u32, 0, 0);
+                    vq.avail.ring[i].set(i as u16);
+                }
+                vq.avail.idx.set(2);
+                worker.process_tx_loop();
+                assert!(worker.backend_gone);
+                assert!(!worker.tx_has_deferred_frame);
+                assert_eq!(vq.used.idx.get(), 2);
+                assert_ne!(irqs.0.load(Ordering::SeqCst), 0);
+
+                vq.avail.idx.set(3);
+                worker.process_tx_loop();
+                assert_eq!(vq.used.idx.get(), 3);
+                done.send(()).unwrap();
+            });
+            completed
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap();
+        }
+    }
+
+    /// Tells the test of each interrupt the worker raises.
+    struct SendingIrq(std::sync::mpsc::Sender<()>);
+
+    impl crate::virtio::device::InterruptHandler for SendingIrq {
+        fn try_signal(
+            &self,
+            _interrupt: crate::virtio::device::InterruptType,
+        ) -> Result<(), crate::Error> {
+            let _ = self.0.send(());
+            Ok(())
+        }
+    }
+
+    /// A running worker returns what the guest queued before and after the hangup, still
+    /// stops, and so does the next one on the same backend.
+    #[test]
+    fn a_worker_whose_backend_hung_up_returns_chains_and_stops() {
+        use std::os::fd::IntoRawFd;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let features = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        let mut backend = NetWorker::connect(
+            VirtioNetBackend::UnixstreamFd(socket.into_raw_fd()),
+            features,
+        )
+        .unwrap();
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+
+        for _ in 0..2 {
+            let mem = &GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+            let vq = VirtQueue::new(GuestAddress(0), mem, QSIZE);
+            for i in 0..3 {
+                vq.dtable[i].set(BUF_BASE, 64, 0, 0);
+                vq.avail.ring[i].set(i as u16);
+            }
+            vq.avail.idx.set(2);
+
+            let (signal, signaled) = std::sync::mpsc::channel();
+            let kick = Arc::new(EventFd::new(0).unwrap());
+            let worker = NetWorker::with_backend(
+                DeviceQueue::new(Queue::new(QSIZE), Arc::new(EventFd::new(0).unwrap())),
+                DeviceQueue::new(vq.create_queue(), kick.clone()),
+                InterruptTransport::from_handler(Arc::new(SendingIrq(signal))),
+                mem.clone(),
+                features,
+                backend,
+            );
+            let stop = EventFd::new(0).unwrap();
+            let running = worker.run(stop.try_clone().unwrap());
+            let wait_used = |count| {
+                while vq.used.idx.get() < count {
+                    signaled.recv_timeout(Duration::from_secs(60)).unwrap();
+                }
+            };
+
+            // Not kicked: the hangup alone releases them.
+            wait_used(2);
+            vq.avail.idx.set(3);
+            kick.write(1).unwrap();
+            wait_used(3);
+
+            stop.write(1).unwrap();
+            // The worker drops its interrupt handler as it ends.
+            while signaled.recv_timeout(Duration::from_secs(60)).is_ok() {}
+            backend = running.join().unwrap();
+        }
+    }
+
+    /// A backend whose staged frames never leave, for a reason other than a lost peer.
+    struct FailingFlush(EventFd);
+
+    impl NetBackend for FailingFlush {
+        fn read_frame(&mut self, _buf: &mut [u8]) -> Result<usize, ReadError> {
+            Err(ReadError::NothingRead)
+        }
+        fn write_frame(&mut self, _hdr_len: usize, _buf: &mut [u8]) -> Result<(), WriteError> {
+            Ok(())
+        }
+        fn has_unfinished_write(&self) -> bool {
+            true
+        }
+        fn flush_frames(&mut self) -> Result<(), WriteError> {
+            Err(WriteError::Internal(nix::Error::ENOBUFS))
+        }
+        fn raw_socket_fd(&self) -> std::os::fd::RawFd {
+            self.0.as_raw_fd()
+        }
+    }
+
+    /// A failed flush ends the turn, with the guest's chains left for the next event.
+    #[test]
+    fn a_failing_flush_does_not_spin() {
+        let (done, completed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mem = &GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+            let vq = VirtQueue::new(GuestAddress(0), mem, QSIZE);
+            let (mut worker, _peer, _irqs) = worker(mem, &vq);
+            worker.tx_q.queue = vq.create_queue();
+            worker.backend = Box::new(FailingFlush(EventFd::new(0).unwrap()));
+            vq.dtable[0].set(BUF_BASE, 64, 0, 0);
+            vq.avail.ring[0].set(0);
+            vq.avail.idx.set(1);
+
+            worker.process_tx_loop();
+            assert!(worker.tx_has_deferred_frame);
+            assert!(!worker.backend_gone);
+            assert_eq!(vq.used.idx.get(), 0);
             done.send(()).unwrap();
         });
         completed

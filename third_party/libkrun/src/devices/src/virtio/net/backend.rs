@@ -62,7 +62,7 @@ pub enum WriteError {
     NothingWritten,
     /// Part of what was pending was written, the rest is held for the next flush_frames
     PartialWrite,
-    /// Passt doesnt seem to be running (received EPIPE)
+    /// The backend's peer is gone: no later write can succeed.
     ProcessNotRunning,
     /// Another internal error occurred
     Internal(SysError),

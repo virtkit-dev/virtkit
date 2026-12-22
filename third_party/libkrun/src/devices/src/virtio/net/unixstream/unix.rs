@@ -290,7 +290,7 @@ impl Unixstream {
                         WriteError::NothingWritten
                     });
                 }
-                Err(nix::Error::EPIPE) => return Err(WriteError::ProcessNotRunning),
+                Err(e) if peer_gone(e) => return Err(WriteError::ProcessNotRunning),
                 Err(e) => return Err(WriteError::Internal(e)),
             }
         }
@@ -314,7 +314,7 @@ impl Unixstream {
                 Ok(size) => sent += size,
                 #[allow(unreachable_patterns)]
                 Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => break,
-                Err(nix::Error::EPIPE) => return Err(WriteError::ProcessNotRunning),
+                Err(e) if peer_gone(e) => return Err(WriteError::ProcessNotRunning),
                 Err(e) => return Err(WriteError::Internal(e)),
             }
         }
@@ -323,6 +323,15 @@ impl Unixstream {
         }
         Ok(())
     }
+}
+
+/// Whether a send that failed with `e` found no peer left. A peer that closed with frames unread
+/// can be reported as a reset once, before `EPIPE`.
+fn peer_gone(e: nix::Error) -> bool {
+    matches!(
+        e,
+        nix::Error::EPIPE | nix::Error::ECONNRESET | nix::Error::ENOTCONN
+    )
 }
 
 impl NetBackend for Unixstream {

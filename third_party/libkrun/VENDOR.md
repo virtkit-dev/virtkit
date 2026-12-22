@@ -391,6 +391,15 @@ header (short, or all write-only) is returned used without a frame. Upstream and
 tree handed it to the backend, whose `write_frame` asserts on it, so a guest could panic the
 net worker. Covered by `a_header_only_transmit_chain_is_returned_without_a_frame`.
 
+`src/devices/src/virtio/net/worker/unix.rs`, `unixstream/unix.rs` — once the backend's peer
+hangs up or a send finds it gone, the worker says so once, then returns the guest's TX chains
+used without sending them. Since frames are staged (above), a dead peer left the batch pending:
+every turn failed to flush it before taking a chain, logged an error and retried at once, never
+seeing the stop event. Upstream span too, silently, with a partial write pending. A flush that
+fails for another reason now waits for the next event. Covered by
+`a_gone_backend_drops_what_the_guest_sends`,
+`a_worker_whose_backend_hung_up_returns_chains_and_stops` and `a_failing_flush_does_not_spin`.
+
 `src/devices/src/virtio/net/tap.rs` — unless the driver negotiated `VIRTIO_NET_F_CSUM`, the
 tap backend zeroes the virtio-net header of each frame the guest sends. The tap is opened
 with `IFF_VNET_HDR`, so the host kernel trusts that header's checksum and GSO fields whatever
