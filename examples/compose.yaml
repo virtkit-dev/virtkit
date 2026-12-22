@@ -1,4 +1,4 @@
-# A compose file for `vk run --compose`, exercising every compose feature a service can use.
+# Main service features for `vk run --compose`.
 #
 #   vk run --compose examples/compose.yaml                       # the fleet, until ctrl-c
 #   vk run --compose examples/compose.yaml --primary app -- sh   # `app` as the run VM

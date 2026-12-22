@@ -2422,8 +2422,8 @@ enum Cmd {
         /// for its life). Persistent state lives in the run's own state directory (`--name`,
         /// `--state-dir`, or `--detach` with a primary) or under `.virtkit/` beside the compose
         /// file, and is reset when the image (or, for an overlay, its shared host tree) changes.
-        /// `examples/compose.yaml` in the source tree shows every compose feature a service
-        /// can use.
+        /// `examples/compose.yaml` in the source tree shows the main features a service can
+        /// use.
         #[arg(long, value_name = "FILE", help_heading = "Compose services")]
         compose: Option<PathBuf>,
         /// activate a compose profile (repeatable)
