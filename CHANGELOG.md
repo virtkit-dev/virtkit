@@ -40,6 +40,8 @@ All notable changes to virtkit will be documented in this file.
 - **A sweep of the Windows cache no longer takes layers a `vk run` VM stands on.** On a host
   running CI too, layers idle for `windows_cache_idle_secs` were reclaimed under the running VM,
   which then failed to read its disk or to boot again.
+- **Cleaning up after a job never removes a Windows cache made since** under the name of the
+  job's own.
 
 ## [0.141.1] - 2026-12-22
 

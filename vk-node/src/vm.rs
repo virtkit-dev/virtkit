@@ -1355,17 +1355,26 @@ fn windows_root_in(shared: &Path, local: &crate::jobctx::LocalScope) -> PathBuf 
 /// entries go: no symlink inside followed, nothing mounted inside entered, nothing another user
 /// owns removed. Cleanup is best effort. A later sweep reclaims idle leftovers.
 fn remove_windows_scope(root: &Path) {
+    remove_windows_scope_with(root, || {});
+}
+
+/// [`remove_windows_scope`], calling `trying` before each try.
+fn remove_windows_scope_with(root: &Path, mut trying: impl FnMut()) {
     use std::os::fd::AsFd;
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
         return;
     };
-    let remove = || {
-        let parent = vk_fs::open_dir(parent)?;
+    let removed = vk_fs::open_dir(parent).and_then(|parent| {
+        // Opened once: what another job makes under the name between two tries is its own.
         let dir = vk_fs::open_dir_in(parent.as_fd(), name)?;
-        vk_fs::remove_tree_in(parent.as_fd(), name, dir.as_fd())
-    };
-    // Retry on error. A concurrent sweep can recreate a lock file in a newly emptied directory.
-    let removed = remove().or_else(|_| remove()).or_else(|_| remove());
+        let mut remove = || {
+            trying();
+            vk_fs::remove_tree_in(parent.as_fd(), name, dir.as_fd())
+        };
+        // Retry on error. A concurrent sweep can recreate a lock file in a newly emptied
+        // directory.
+        remove().or_else(|_| remove()).or_else(|_| remove())
+    });
     match removed {
         Ok(done) if done.skipped.is_empty() => {}
         Ok(_) => eprintln!(
@@ -5104,6 +5113,25 @@ mod tests {
         // Gone already: nothing to do.
         remove_windows_scope(&mine);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Removing a private scope is tried again on an error, but never on another directory that
+    /// took its name meanwhile.
+    #[test]
+    fn removing_a_scope_leaves_another_that_took_its_name() {
+        let tmp = vk_testtmp::Scratch::dir("vk-win-scope-replaced");
+        let (mine, away) = (tmp.join("scopes/ab12"), tmp.join("away"));
+        std::fs::create_dir_all(mine.join("layers")).unwrap();
+        let mut tries = 0;
+        remove_windows_scope_with(&mine, || {
+            tries += 1;
+            if tries == 1 {
+                std::fs::rename(&mine, &away).unwrap();
+                std::fs::create_dir_all(mine.join("layers/theirs")).unwrap();
+            }
+        });
+        assert!(tries > 1);
+        assert!(mine.join("layers/theirs").exists());
     }
 
     /// A job's cleanup removes what it built in its private scope, and only build-tier
