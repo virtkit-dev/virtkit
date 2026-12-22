@@ -678,20 +678,22 @@ pub fn evict_for_room(
         .collect();
     candidates.sort_by(|a, b| (a.used, &a.base).cmp(&(b.used, &b.base)));
     let sum =
-        |chunks: &[(PathBuf, u64)]| chunks.iter().map(|(_, b)| *b).fold(0, u64::saturating_add);
+        |chunks: Vec<(PathBuf, u64)>| chunks.iter().map(|(_, b)| *b).fold(0, u64::saturating_add);
     // What taking every candidate would free: their bases, and the chunks no other bundle names.
     let bases = candidates
         .iter()
         .map(|c| c.bytes)
         .fold(0, u64::saturating_add);
-    let (dead_now, dead_after) = match chunks {
-        true => {
-            let taken = |b: &Path| candidates.iter().any(|c| c.base == b);
-            let after = sum(&dead_chunks(&registry, |b| !taken(b)));
-            (sum(&dead_chunks(&registry, |_| true)), after)
-        }
-        false => (0, 0),
-    };
+    let taken = |b: &Path| candidates.iter().any(|c| c.base == b);
+    // Chunks whose bundles cannot be read count for nothing, and none is dropped.
+    let dead = chunks
+        .then(|| -> Result<(u64, u64)> {
+            let after = sum(dead_chunks(&registry, |b| !taken(b))?);
+            Ok((sum(dead_chunks(&registry, |_| true)?), after))
+        })
+        .and_then(|dead| dead.map_err(|e| not_swept(&e)).ok());
+    let chunks = dead.is_some();
+    let (dead_now, dead_after) = dead.unwrap_or_default();
     // Counted short where it errs — a file another link keeps, a bundle's own chunks before it
     // goes — so the gate may refuse what removal would have freed, never pass on what it won't.
     let reach = bases.saturating_add(dead_after);
@@ -846,11 +848,24 @@ pub fn remembered_bases(dir: &Path, key: &Path) -> Vec<PathBuf> {
 /// — harmless, since `gc_idle`'s `try_reclaim` bails out on that path's missing `.used`
 /// marker; a `.tmp`'s own cleanup is [`sweep_orphaned_build_tmp`]'s job, not this walk's.
 /// A promoted image: pulled-tier `runner.ext4` or the current or legacy build-tier name.
-fn is_base_dir(dir: &Path) -> bool {
-    dir.join("runner.ext4").is_file() || dir.join(UNIT_IMAGE).is_file()
+fn is_base_dir(dir: &Path) -> std::io::Result<bool> {
+    for image in ["runner.ext4", UNIT_IMAGE] {
+        match std::fs::metadata(dir.join(image)) {
+            Ok(m) if m.is_file() => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
 }
 
 fn base_dirs(root: &Path) -> Vec<PathBuf> {
+    walk_base_dirs(root, |_, _| {})
+}
+
+/// [`base_dirs`], telling `unread` of each entry it could not look into, and of the error.
+fn walk_base_dirs(root: &Path, mut unread: impl FnMut(&Path, std::io::Error)) -> Vec<PathBuf> {
     use std::os::unix::fs::MetadataExt;
 
     let mut out = Vec::new();
@@ -860,22 +875,44 @@ fn base_dirs(root: &Path) -> Vec<PathBuf> {
     };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        if is_base_dir(&dir) {
-            out.push(dir);
-            continue;
+        match is_base_dir(&dir) {
+            Ok(true) => {
+                out.push(dir);
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => unread(&dir, e),
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                unread(&dir, e);
+                continue;
+            }
         };
-        for e in entries.flatten() {
+        for e in entries {
+            let e = match e {
+                Ok(e) => e,
+                Err(e) => {
+                    unread(&dir, e);
+                    continue;
+                }
+            };
             // The entry itself: a symlink is not walked into, nor another filesystem. The type
             // comes from the directory listing, so the files of a tier that shares its root with
             // the build-cache store (its blobs, by the hundred thousand) cost no stat each.
-            if !e.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
+            match e.file_type() {
+                Ok(t) if t.is_dir() => {}
+                Ok(_) => continue,
+                Err(err) => {
+                    unread(&e.path(), err);
+                    continue;
+                }
             }
-            if e.metadata().is_ok_and(|m| m.dev() == dev) {
-                stack.push(e.path());
+            match e.metadata() {
+                Ok(m) if m.dev() == dev => stack.push(e.path()),
+                Ok(_) => {}
+                Err(err) => unread(&e.path(), err),
             }
         }
     }
@@ -1294,7 +1331,8 @@ pub fn staging_writer_is_gone(name: &str) -> bool {
 /// union over every still-present bundle is the live set. A chunk is only a re-pull
 /// optimization shared across bundles, so once every bundle that used it has been evicted it
 /// is dead weight — this ties the deduped chunk store's lifetime to the idle-evicted bundles.
-/// Re-materializing a swept chunk just re-downloads it. Best-effort.
+/// Re-materializing a swept chunk just re-downloads it. Best-effort, but for the live set: a
+/// bundle that cannot be read may name any chunk, so none is dropped then.
 pub fn sweep_chunks(registry_root: &Path) {
     let (dropped, _) = drop_unreferenced_chunks(registry_root);
     if dropped > 0 {
@@ -1311,6 +1349,10 @@ pub fn collect_chunks(registry_root: &Path, dry_run: bool, would_evict: &[PathBu
         return (u64::try_from(dropped).unwrap_or(u64::MAX), bytes);
     }
     dead_chunks(registry_root, |b| !would_evict.iter().any(|w| w == b))
+        .unwrap_or_else(|e| {
+            not_swept(&e);
+            Vec::new()
+        })
         .into_iter()
         .fold((0, 0), |(n, b), (_, held)| (n + 1, b.saturating_add(held)))
 }
@@ -1318,7 +1360,11 @@ pub fn collect_chunks(registry_root: &Path, dry_run: bool, would_evict: &[PathBu
 /// Sweep chunks without reporting; return the number removed and the space they held.
 fn drop_unreferenced_chunks(registry_root: &Path) -> (usize, u64) {
     let (mut dropped, mut bytes) = (0usize, 0u64);
-    for (p, held) in dead_chunks(registry_root, |_| true) {
+    let dead = dead_chunks(registry_root, |_| true).unwrap_or_else(|e| {
+        not_swept(&e);
+        Vec::new()
+    });
+    for (p, held) in dead {
         if std::fs::remove_file(&p).is_ok() {
             dropped += 1;
             bytes = bytes.saturating_add(held);
@@ -1327,28 +1373,63 @@ fn drop_unreferenced_chunks(registry_root: &Path) -> (usize, u64) {
     (dropped, bytes)
 }
 
+fn not_swept(e: &anyhow::Error) {
+    eprintln!("virtkit: warning: pulled chunks not swept: {e:#}");
+}
+
+/// The chunks named by the `chunks.list` of every bundle under `registry_root` that `counts`
+/// accepts. A list, or a directory that may hold bundles, that cannot be read is an error: the
+/// chunks it names are not known.
+fn live_chunks(
+    registry_root: &Path,
+    counts: impl Fn(&Path) -> bool,
+) -> Result<std::collections::HashSet<String>> {
+    // Gone since it was listed: evicted, or a pull's staging promoted.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    // A tier with a filesystem of its own has this one, which only root reads.
+    let lost_found = registry_root.join("lost+found");
+    let mut unread = None;
+    let bases = walk_base_dirs(registry_root, |dir, e| {
+        if !gone(&e) && dir != lost_found {
+            unread.get_or_insert_with(|| (dir.to_path_buf(), e));
+        }
+    });
+    if let Some((dir, e)) = unread {
+        return Err(e).with_context(|| format!("listing {}", dir.display()));
+    }
+    let mut live = std::collections::HashSet::new();
+    for base in bases.into_iter().filter(|b| counts(b)) {
+        let list = base.join("chunks.list");
+        match std::fs::read_to_string(&list) {
+            Ok(text) => live.extend(
+                text.lines()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map(str::to_string),
+            ),
+            // Pulled by a `vk` that recorded none, or on its way out.
+            Err(e) if gone(&e) => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", list.display())),
+        }
+    }
+    Ok(live)
+}
+
 /// List files in the `<registry_root>/chunks/` directories returned by
 /// [`crate::registry::chunk_cache_dirs`] that no bundle accepted by `counts` references,
 /// with the space each holds. These are what [`drop_unreferenced_chunks`] would remove
-/// if the other bundles were gone.
-fn dead_chunks(registry_root: &Path, counts: impl Fn(&Path) -> bool) -> Vec<(PathBuf, u64)> {
+/// if the other bundles were gone. An error if what is referenced is not known ([`live_chunks`]).
+fn dead_chunks(
+    registry_root: &Path,
+    counts: impl Fn(&Path) -> bool,
+) -> Result<Vec<(PathBuf, u64)>> {
     use std::os::unix::fs::MetadataExt;
 
     let cache = registry_root.join("chunks");
     if !cache.is_dir() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut live = std::collections::HashSet::new();
-    for base in base_dirs(registry_root).into_iter().filter(|b| counts(b)) {
-        if let Ok(list) = std::fs::read_to_string(base.join("chunks.list")) {
-            live.extend(
-                list.lines()
-                    .map(str::trim)
-                    .filter(|h| !h.is_empty())
-                    .map(str::to_string),
-            );
-        }
-    }
+    let live = live_chunks(registry_root, counts)?;
     let mut dead = Vec::new();
     // A legacy entry and its codec link share an inode. Charge its blocks to the last
     // dead link only if the sweep accounts for every link.
@@ -1388,7 +1469,7 @@ fn dead_chunks(registry_root: &Path, counts: impl Fn(&Path) -> bool) -> Vec<(Pat
         });
         dead.push((p, held));
     }
-    dead
+    Ok(dead)
 }
 
 #[cfg(test)]
@@ -2638,6 +2719,59 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A bundle whose chunk list cannot be read, or a directory that may hold bundles, keeps
+    /// every chunk: neither a sweep nor a dry run takes any, and an eviction counts on none.
+    #[test]
+    fn an_unreadable_bundle_keeps_every_chunk() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = crate::testtmp::Scratch::dir("vk-sweep-unread");
+        let root = state.join("registry");
+        let (bundle, other) = (root.join("img/deadbeef"), root.join("other/cafe"));
+        for base in [&bundle, &other] {
+            std::fs::create_dir_all(base).unwrap();
+            std::fs::write(base.join("runner.ext4"), b"x").unwrap();
+        }
+        std::fs::write(bundle.join("chunks.list"), "live\n").unwrap();
+        let chunks = root.join("chunks");
+        std::fs::create_dir_all(&chunks).unwrap();
+        for chunk in ["live", "dead"] {
+            std::fs::write(chunks.join(chunk), noise(8192)).unwrap();
+        }
+        let kept = || {
+            assert_eq!(collect_chunks(&root, true, &[]), (0, 0));
+            assert_eq!(collect_chunks(&root, false, &[]), (0, 0));
+            let hour = std::time::Duration::from_secs(3600);
+            let room = evict_for_room(&state, hour, &state, 1, &[], hour);
+            assert_eq!((room.evicted, room.reach), (Evicted::default(), Some(0)));
+            assert!(chunks.join("live").exists() && chunks.join("dead").exists());
+        };
+        // A list that is no file.
+        std::fs::create_dir(other.join("chunks.list")).unwrap();
+        kept();
+        std::fs::remove_dir(other.join("chunks.list")).unwrap();
+        // A directory that cannot be listed, but by root.
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&locked, mode(0)).unwrap();
+        if std::fs::read_dir(&locked).is_err() {
+            kept();
+        }
+        std::fs::set_permissions(&locked, mode(0o700)).unwrap();
+        // A bundle that can be listed, but its files not looked at.
+        std::fs::set_permissions(&bundle, mode(0o400)).unwrap();
+        if std::fs::metadata(bundle.join("runner.ext4")).is_err() {
+            kept();
+        }
+        std::fs::set_permissions(&bundle, mode(0o700)).unwrap();
+        // The tier's `lost+found` cannot either, and holds no bundle.
+        std::fs::rename(&locked, root.join("lost+found")).unwrap();
+        std::fs::set_permissions(root.join("lost+found"), mode(0)).unwrap();
+        assert_eq!(collect_chunks(&root, false, &[]).0, 1);
+        assert!(chunks.join("live").exists() && !chunks.join("dead").exists());
+        std::fs::set_permissions(root.join("lost+found"), mode(0o700)).unwrap();
     }
 
     /// The same live set and staging rules cover both codec directories and the cache root.

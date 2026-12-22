@@ -23,6 +23,8 @@ All notable changes to virtkit will be documented in this file.
   stands on.** A read error on a disk passed for a disk standing on none.
 - **A `vk gc` during a build's last cache pushes, also one in the background, no longer
   takes chunks they read.** The push then failed, and its stage was not cached.
+- **Cleaning up pulled images keeps every chunk when an image's chunk list cannot be read**,
+  and says so, instead of removing chunks that image may still need.
 
 ## [0.141.1] - 2026-12-22
 
