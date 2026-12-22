@@ -93,8 +93,8 @@ pub struct ManagerDirs {
 
 /// The manager owns the declared service units. Because `units::boot_unit` is synchronous,
 /// the lock is held only during synchronous boot and stop operations, never across an await.
-/// A stop can hold it for `shutdown::STOP_GRACE` (`winsvc::STOP_GRACE` for a Windows unit), so
-/// requests run outside the runtime threads.
+/// Requests run off the runtime threads because a stop can hold the lock through
+/// `shutdown::STOP_GRACE` (`winsvc::STOP_GRACE` on Windows) and forced shutdown.
 pub struct Manager {
     kernel: PathBuf,
     net_port: u32,

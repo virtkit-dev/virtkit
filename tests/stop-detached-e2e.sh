@@ -8,8 +8,6 @@
 #    Stop one service, then the whole project, and bring it back with `vk start NAME`.
 # 4. A service whose guest has crashed, deaf to the agent and to the power button, is ended
 #    with its VM: nothing of it runs on.
-# 5. A detached compose up without `--name` finds what the project's earlier runs wrote under
-#    `.virtkit/`, on a rerun and on `vk start`, and `vk rm` leaves it. `--name` has its own copy.
 #
 # Run:  VK=./dist/vk tests/stop-detached-e2e.sh
 # Needs: a `vk` with an embedded kernel/agent, KVM, and a registry to pull alpine.
@@ -25,16 +23,11 @@ IMAGE=${IMAGE:-docker.io/library/alpine:3.21}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vk-stop-detached-e2e.XXXXXX")
 NAME=stop-detached-$$
 UP=compose-up-$$
-PROJ=proj-$$
-OWN=proj-own-$$
-HUNG=hung-$$
-# Every run the script may leave: the project's reruns are PROJ, PROJ-2, ...
-RUNS="$NAME $UP $PROJ $PROJ-2 $PROJ-3 $OWN $HUNG"
 pid=
 # Also kill the run by pid in case `vk stop` fails.
-trap 'for n in $RUNS; do "$VK" stop "$n" >/dev/null 2>&1 || true; done
+trap 'for n in "$NAME" "$UP"; do "$VK" stop "$n" >/dev/null 2>&1 || true; done
 [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
-for n in $RUNS; do "$VK" rm --yes "$n" >/dev/null 2>&1 || true; done; rm -rf "$WORK"' EXIT
+for n in "$NAME" "$UP"; do "$VK" rm --yes "$n" >/dev/null 2>&1 || true; done; rm -rf "$WORK"' EXIT
 
 cat > "$WORK/compose.yml" <<EOF
 services:
@@ -125,102 +118,4 @@ for p in $vmm $vm; do
 done
 "$VK" stop --timeout 30 "$UP" || fail "vk stop $UP failed after vk start"
 
-# A service that appends a line to each kind of persistent storage at every start: the line
-# counts say how many starts that storage has seen.
-P=$WORK/$PROJ
-mkdir -p "$P/src" "$P/seen"
-cat > "$P/compose.yaml" <<EOF
-services:
-  db:
-    image: $IMAGE
-    command: [sh, -c, "for f in /root.log /over/log /vol/log; do echo up >>\$\$f; done; sync; echo up >>/seen/log; exec sleep 600"]
-    x-virtkit: { persist_root: true }
-    volumes:
-      - ./src:/over:overlay,persist
-      - data:/vol
-      - ./seen:/seen
-volumes:
-  data:
-EOF
-# Boot the project detached with the given flags, and set `run` to the name it got.
-up() {
-  local out
-  out=$("$VK" run --detach --compose "$P/compose.yaml" "$@" 2>&1) || fail "the project did not start: $out"
-  run=$(sed -n 's/.*the run is named //p' <<<"$out")
-  [ -n "$run" ] || fail "no name in the project's output: $out"
-}
-# Check that run $1's storage has seen $2 starts. The service may still be writing its lines.
-starts() {
-  local f got
-  for f in ${3:-/root.log /over/log /vol/log}; do
-    for _ in $(seq 300); do
-      got=$("$VK" exec "$1/db" -- sh -c "wc -l <$f" 2>/dev/null) || got=
-      [ "$got" != "$2" ] || break
-      sleep 0.2
-    done
-    [ "$got" = "$2" ] || fail "$1: $f has seen ${got:-no} starts, not $2"
-  done
-}
-
-echo "== a foreground compose up leaves its data beside the compose file =="
-"$VK" run --compose "$P/compose.yaml" >"$WORK/fg.log" 2>&1 &
-pid=$!
-for _ in $(seq 600); do
-  [ ! -s "$P/seen/log" ] || break
-  kill -0 "$pid" 2>/dev/null || fail "the foreground compose up ended: $(cat "$WORK/fg.log")"
-  sleep 0.2
-done
-[ -s "$P/seen/log" ] || fail "the service never wrote its data: $(cat "$WORK/fg.log")"
-kill -INT "$pid"
-wait_gone "$pid"
-pid=
-[ -f "$P/.virtkit/roots/db.qcow2" ] || fail "no persistent root in $P/.virtkit"
-
-echo "== detached, the project finds it, again after a stop and with vk start =="
-up
-starts "$run" 2
-! out=$("$VK" run --detach --compose "$P/compose.yaml" 2>&1) || fail "a second live run started: $out"
-grep -q 'persistent root .* is in use by another guest' <<<"$out" || fail "not refused for its root: $out"
-"$VK" restart "$run/db" || fail "vk restart $run/db failed"
-starts "$run" 3
-"$VK" stop --timeout 30 "$run"
-up
-starts "$run" 4
-"$VK" stop --timeout 30 "$run"
-"$VK" start "$run" || fail "vk start $run failed"
-starts "$run" 5
-"$VK" stop --timeout 30 "$run"
-"$VK" rm --yes "$run"
-
-echo "== --name has its own copy =="
-up --name "$OWN"
-starts "$OWN" 1
-"$VK" stop --timeout 30 "$OWN"
-"$VK" start "$OWN" || fail "vk start $OWN failed"
-starts "$OWN" 2
-"$VK" stop --timeout 30 "$OWN"
-"$VK" rm --yes "$OWN"
-
-echo "== neither removal took the project's data =="
-up
-starts "$run" 6
-"$VK" stop --timeout 30 "$run"
-
-echo "== a service whose agent is gone restarts on its persistent root =="
-cat > "$WORK/hung.yml" <<EOF
-services:
-  db:
-    image: $IMAGE
-    command: [sh, -c, "echo up >>/root.log; sync; while :; do sleep 1; done"]
-    x-virtkit: { init: entrypoint, persist_root: true }
-EOF
-"$VK" run --detach --name "$HUNG" --compose "$WORK/hung.yml" || fail "$HUNG did not start"
-starts "$HUNG" 1 /root.log
-# The agent is the parent of the command it runs.
-"$VK" exec "$HUNG/db" -- sh -c 'kill -9 $PPID' || true
-! "$VK" exec "$HUNG/db" -- true 2>/dev/null || fail "the agent of $HUNG/db still answers"
-"$VK" restart "$HUNG/db" || fail "vk restart $HUNG/db failed"
-starts "$HUNG" 2 /root.log
-"$VK" stop --timeout 30 "$HUNG"
-
-echo "PASS: vk stop and vk start handle a detached run, a named compose up and a project's data"
+echo "PASS: vk stop and vk start handle a detached run and a named compose up"

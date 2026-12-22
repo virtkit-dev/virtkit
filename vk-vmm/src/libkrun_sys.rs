@@ -111,8 +111,9 @@ pub const UEFI_POWER_BUTTON_GRACE: Duration = Duration::from_secs(11 * 60);
 const _: () = assert!(POWER_BUTTON_GRACE.as_secs() > crate::shutdown::STOP_GRACE.as_secs());
 
 /// How long the VM has to flush its disks and exit once the backstop ends it, before the boot
-/// child exits anyway: as long as `uefi::QUIT_GRACE` gives it when vk ends it.
-const QUIT_BACKSTOP: Duration = Duration::from_secs(10);
+/// child exits anyway. The keeper allows the same time before killing the child on a
+/// forced stop. Matches `uefi::QUIT_GRACE`.
+pub const QUIT_BACKSTOP: Duration = Duration::from_secs(10);
 
 /// The drive letter of the `index`th disk (`a` for vda), refused past `z`.
 fn disk_letter(index: usize) -> Result<char> {
@@ -536,7 +537,7 @@ fn set_process_name(name: &str) {
 }
 
 /// The signals the boot child's power-button thread takes: SIGTERM (the power button) and
-/// SIGUSR2 (the keeper's hard reset, [`keeper_sigusr1`]).
+/// SIGUSR2 (quit via [`end_vm`] for a hard reset, [`keeper_sigusr1`], or a forced stop).
 fn sigterm_set() -> libc::sigset_t {
     // SAFETY: sigemptyset initializes the set before sigaddset reads it.
     unsafe {
@@ -644,10 +645,10 @@ fn press_power_button_on_sigterm(handle: VmmHandle, grace: Duration) -> Result<(
                     }
                 };
                 if sig == libc::SIGUSR2 {
-                    // The keeper's hard reset: end the VM, disks flushed, for the keeper to
-                    // boot it again; the keeper kills it if it lingers.
+                    // Quit flushes the disks. The keeper kills a stuck VM and relaunches
+                    // it after a hard reset.
                     if let Err(e) = handle.quit() {
-                        eprintln!("virtkit: ending the VM for a hard reset: {e}");
+                        eprintln!("virtkit: ending the VM: {e}");
                     }
                     continue;
                 }
@@ -701,7 +702,9 @@ fn refresh_boot_disk(spec: &VmSpec) -> Result<()> {
 /// waits for it and, on a guest reset ([`KRUN_EXIT_GUEST_RESET`]) or a host-driven hard
 /// reset (SIGUSR1), boots it again, afresh: a snapshot it was restored from serves the first
 /// boot only. A host SIGTERM is forwarded to the child (its ACPI power button) and stops the
-/// loop. Returns the process exit code to use.
+/// loop. SIGUSR2 stops the loop and asks the child to quit. SIGPWR kills the child and exits
+/// immediately. SIGKILL ends only the keeper, so the child receives SIGTERM and can keep
+/// running until the guest powers off or its grace expires. Returns the process exit code.
 pub fn keep(spec: &VmSpec) -> Result<i32> {
     // Claim the actual queue before any guest boots. Keep it across resets too: each boot
     // inherits this open description, so another VMM cannot take the tap in between.
@@ -752,6 +755,8 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
             libc::sigemptyset(&mut set);
             libc::sigaddset(&mut set, libc::SIGTERM);
             libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::sigaddset(&mut set, libc::SIGUSR2);
+            libc::sigaddset(&mut set, libc::SIGPWR);
             libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         }
         // A stop received while refreshing /boot had no child to signal. Handle it before forking.
@@ -772,6 +777,8 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
             unsafe {
                 libc::signal(libc::SIGTERM, libc::SIG_DFL);
                 libc::signal(libc::SIGUSR1, libc::SIG_DFL);
+                libc::signal(libc::SIGUSR2, libc::SIG_DFL);
+                libc::signal(libc::SIGPWR, libc::SIG_DFL);
                 libc::signal(libc::SIGALRM, libc::SIG_DFL);
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
@@ -821,7 +828,7 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
 
 /// The current boot child's pid, for the keeper's signal handlers. 0 = none.
 static CHILD_PID: AtomicI32 = AtomicI32::new(0);
-/// Set by SIGTERM: end the relaunch loop after the child stops.
+/// SIGTERM or SIGUSR2 stops the relaunch loop once the child exits.
 static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set by SIGUSR1 (hard reset): the child was ended on purpose, so relaunch it.
 static HARD_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -842,6 +849,17 @@ extern "C" fn keeper_sigterm(_sig: libc::c_int) {
 /// kills the child if it is still there [`QUIT_BACKSTOP`] later.
 extern "C" fn keeper_sigusr1(_sig: libc::c_int) {
     HARD_RESET.store(true, Ordering::SeqCst);
+    end_vm();
+}
+
+/// SIGUSR2 (`shutdown::kill_and_reap`) ends the VM as a hard reset does, without relaunching it.
+extern "C" fn keeper_sigusr2(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    end_vm();
+}
+
+/// Ask the boot child to quit and arm SIGALRM in case it stalls. Called from signal handlers.
+fn end_vm() {
     let pid = CHILD_PID.load(Ordering::SeqCst);
     if pid > 0 {
         // SAFETY: kill(2) and alarm(2) are async-signal-safe.
@@ -852,8 +870,21 @@ extern "C" fn keeper_sigusr1(_sig: libc::c_int) {
     }
 }
 
-/// SIGALRM to the keeper: a hard reset's child did not end by itself; kill it.
+/// SIGPWR (`shutdown::cut_power`) kills the child without flushing disposable disks.
+/// Exit without waiting for the kernel to free guest memory.
+extern "C" fn keeper_sigpwr(_sig: libc::c_int) {
+    kill_child();
+    // SAFETY: _exit(2) is async-signal-safe.
+    unsafe { libc::_exit(0) };
+}
+
+/// SIGALRM kills a boot child that missed the quit deadline.
 extern "C" fn keeper_sigalrm(_sig: libc::c_int) {
+    kill_child();
+}
+
+/// Called from signal handlers.
+fn kill_child() {
     let pid = CHILD_PID.load(Ordering::SeqCst);
     if pid > 0 {
         // SAFETY: kill(2) is async-signal-safe.
@@ -872,6 +903,14 @@ fn install_keeper_signals() {
         libc::signal(
             libc::SIGUSR1,
             keeper_sigusr1 as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGUSR2,
+            keeper_sigusr2 as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGPWR,
+            keeper_sigpwr as *const () as libc::sighandler_t,
         );
         libc::signal(
             libc::SIGALRM,

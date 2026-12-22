@@ -709,9 +709,10 @@ pub async fn exec_in_service(
 const SERVICE_BOOT_WAIT: Duration = Duration::from_secs(crate::run::DEFAULT_BOOT_TIMEOUT_SECS);
 
 /// Bounds the manager's answer to `Status`, which waits on the units lock a stop holds for up
-/// to `shutdown::STOP_GRACE`.
-const STATUS_TIMEOUT: Duration =
-    crate::shutdown::STOP_GRACE.saturating_add(Duration::from_secs(10));
+/// to `shutdown::STOP_GRACE` plus `shutdown::END_GRACE` for a forced Linux stop.
+const STATUS_TIMEOUT: Duration = crate::shutdown::STOP_GRACE
+    .saturating_add(crate::shutdown::END_GRACE)
+    .saturating_add(Duration::from_secs(10));
 
 /// Return once `service`'s agent answers on `addr`, within `timeout`. A service still booting
 /// — running by the account of the manager on `ctl`, its agent not yet up — is waited for; one

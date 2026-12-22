@@ -1533,12 +1533,8 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     // `[build] kernel` override the embedded assets.
     let agent = crate::embed::resolve(crate::embed::Asset::Agent, cfg.build.agent.as_deref())?;
     let kernel = crate::embed::resolve(crate::embed::Asset::Kernel, cfg.build.kernel.as_deref())?;
-    let mut children: Vec<std::process::Child> = Vec::new();
     // Windows VMMs read firmware through these handles; keep them until supervision ends.
     let mut firmwares = Vec::new();
-    // Remember the switch so `stop_helpers` can drain it after stopping the other helpers.
-    // `None` unless `net.mode = "switch"`.
-    let mut switch_pid: Option<u32> = None;
     // Reference the materialized image bases this job overlays (the primary plus every
     // service) for the whole life of `supervise`, so the cache's idle GC cannot evict a
     // base out from under a running overlay. A shared advisory lock the kernel drops when
@@ -1554,6 +1550,9 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         eprintln!("virtkit: placing this job from the ledger ({e:#}) — using the live figures");
         crate::numa::Numa::Auto
     });
+    // Declare helpers last so an error stops them before releasing the reservation,
+    // image locks and firmware.
+    let mut helpers = Helpers::default();
     // A build-tier base already carries its own reference straight from the build that
     // promoted it (see `Media::use_guard`) — no gap to close here. Anything resolved through
     // `image::resolve_ref` instead takes its reference fresh, now.
@@ -1867,8 +1866,8 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
                     .with_context(|| format!("creating service dir for {}", svc.name))?;
             }
             let switch = spawn_switch(ctx, gateway, prefix, guest_ip, &services)?;
-            switch_pid = Some(switch.id());
-            children.push(switch);
+            helpers.switch_pid = Some(switch.id());
+            helpers.children.push(switch);
             for svc in &services {
                 let dir = ctx.job_dir.join(format!("svc-{}", svc.name));
                 if let Some(provisioning) = windows.remove(&svc.name) {
@@ -1880,7 +1879,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
                     firmwares.push(firmware);
                     println!("virtkit: service {} booting Windows ({})", svc.name, svc.ip);
                     let pid = child.id();
-                    children.push(child);
+                    helpers.children.push(child);
                     std::thread::spawn(move || {
                         let running = &mut || crate::spawn::pid_running(pid);
                         let (marker, body) = match provisioning.run(running) {
@@ -1909,8 +1908,8 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
                 )
                 .with_context(|| format!("booting service {}", svc.name))?;
                 println!("virtkit: service {} booting ({})", svc.name, svc.ip);
-                children.push(child);
-                children.extend(aux);
+                helpers.children.push(child);
+                helpers.children.extend(aux);
             }
             let attach = crate::vmm::switch_attach(
                 &ctx.vsock_sock(),
@@ -2079,7 +2078,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     // the VMM, and intentionally not bind-waited — they bind long before the guest
     // boots far enough to dial them. Both are plain `vk forward` children.
     if let Some(fwd) = ssh_agent_forward_command(ctx)? {
-        children.push(
+        helpers.children.push(
             spawn_tied_logged(fwd, &ctx.ssh_agent_forward_log())
                 .context("spawning the ssh-agent forward")?,
         );
@@ -2088,7 +2087,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     // the channel.
     if host_channel {
         match spawn_service_exec_serve(ctx, &agent.path, host_forms) {
-            Ok(child) => children.push(child),
+            Ok(child) => helpers.children.push(child),
             Err(e) => {
                 eprintln!("virtkit: warning: the job's host command channel is off: {e:#}")
             }
@@ -2110,20 +2109,20 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         tokio::select! {
             _ = term.recv() => {
                 graceful_vmm_stop(ctx, &mut vmm_child);
-                stop_helpers(children, switch_pid);
+                drop(helpers);
                 return Ok(());
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {
                 if let Some(status) = vmm_child.try_wait()? {
-                    stop_helpers(children, switch_pid);
+                    drop(helpers);
                     bail!("{} exited ({status})", vmm.name());
                 }
                 // any owned helper dying (the switch, a service VM, a forward) leaves a
                 // broken job: fail loudly rather than limp.
-                for c in &mut children {
+                for c in &mut helpers.children {
                     if let Some(status) = c.try_wait()? {
                         graceful_vmm_stop(ctx, &mut vmm_child);
-                        stop_helpers(children, switch_pid);
+                        drop(helpers);
                         bail!("a supervised helper exited ({status}) — job torn down");
                     }
                 }
@@ -2132,21 +2131,25 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     }
 }
 
-/// Stop a job's helpers after its primary VM. Kill helpers with no remaining work, then
-/// let the switch drain uploads from the now-stopped sibling VMs
-/// ([`crate::run::stop_switch`]).
-fn stop_helpers(children: Vec<std::process::Child>, switch_pid: Option<u32>) {
-    let mut switch = None;
-    for mut c in children {
-        if Some(c.id()) == switch_pid {
-            switch = Some(c);
-            continue;
+/// A job's helper processes: its switch, service VMs and forwards.
+#[derive(Default)]
+struct Helpers {
+    children: Vec<std::process::Child>,
+    /// Set only for `net.mode = "switch"`.
+    switch_pid: Option<u32>,
+}
+
+/// After the primary stops, cut power to service VMs and idle helpers. Their disks expire
+/// with the job. Let the switch drain the VMs' uploads last ([`crate::run::stop_switch`]).
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        let (switch, mut others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.children)
+            .into_iter()
+            .partition(|c| Some(c.id()) == self.switch_pid);
+        crate::shutdown::cut_power_all(&mut others);
+        for switch in switch {
+            crate::run::stop_switch(switch);
         }
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    if let Some(switch) = switch {
-        crate::run::stop_switch(switch);
     }
 }
 
@@ -5038,6 +5041,25 @@ fn log_tail(path: &Path, lines: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mock keeper stops its VM on SIGPWR. SIGKILL would leave the VM holding stdout open.
+    #[test]
+    fn a_jobs_service_vms_end_with_it() {
+        use std::io::{BufRead as _, Read as _};
+        let script = "trap 'kill $!; wait $!; exit 0' PWR; sleep 3600 & echo; wait";
+        let mut keeper = Command::new("sh")
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(keeper.stdout.take().unwrap());
+        out.read_line(&mut String::new()).unwrap();
+        drop(Helpers {
+            children: vec![keeper],
+            switch_pid: None,
+        });
+        assert_eq!(out.read_to_end(&mut Vec::new()).unwrap(), 0);
+    }
 
     /// A protocol mismatch must report both versions and the fix.
     #[test]

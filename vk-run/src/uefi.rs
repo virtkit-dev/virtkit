@@ -1136,38 +1136,39 @@ async fn power_off(ch: &mut Child, work: &Path, grace: Duration) -> Option<Durat
     exited_by(ch, deadline).await.then(|| pressed.elapsed())
 }
 
-/// How long a VMM asked to quit has to flush its disks and exit before it is killed; the boot
-/// child's own backstop (`libkrun_sys::QUIT_BACKSTOP`) gives it as long.
+/// Time to flush disks and exit before [`crate::shutdown::kill_and_reap`] signals the VMM.
+/// Matches the boot child's `libkrun_sys::QUIT_BACKSTOP`.
 pub const QUIT_GRACE: Duration = Duration::from_secs(10);
 
 // The boot child's power-button backstop outlasts every grace vk gives a UEFI guest before
-// ending it itself: a build step's and a Windows service's stop, each with the quit after it.
+// killing it. Both build steps and Windows services get their stop grace, then QUIT_GRACE
+// for the control socket and END_GRACE for the signal.
 const _: () = {
     let backstop = crate::libkrun_sys::UEFI_POWER_BUTTON_GRACE.as_secs();
-    assert!(backstop > BUILD_STOP_GRACE.as_secs() + QUIT_GRACE.as_secs());
-    assert!(backstop > crate::winsvc::STOP_GRACE.as_secs() + QUIT_GRACE.as_secs());
+    let end = QUIT_GRACE.as_secs() + crate::shutdown::END_GRACE.as_secs();
+    assert!(backstop > BUILD_STOP_GRACE.as_secs() + end);
+    assert!(backstop > crate::winsvc::STOP_GRACE.as_secs() + end);
 };
 
 /// End the guest behind `ch`, with run directory `work`, now: ask its VMM over the control
 /// socket to quit, which flushes every disk's write-back cache before the process exits (as a
-/// guest power-off does), and kill it only if it is still there after [`QUIT_GRACE`]. A kill
-/// skips that flush: imago's cached qcow2 metadata never reaches the overlay, whose L2 tables
-/// and refcounts may then disagree, and the next run of a kept disk (`--state-dir`) allocates
-/// a cluster already in use and corrupts the guest's filesystem. Then reap it.
+/// guest power-off does). On failure or after [`QUIT_GRACE`], [`crate::shutdown::kill_and_reap`]
+/// signals the VMM for one last flush, kills it if necessary and reaps it.
+/// Skipping the flush can leave imago's cached qcow2 metadata unwritten. If L2 tables and
+/// refcounts disagree, the next run with `--state-dir` can reuse an allocated cluster and
+/// corrupt the guest filesystem.
 pub async fn force_off(ch: &mut Child, work: &Path) {
     if ch.try_wait().ok().flatten().is_none() {
         match crate::vmmctl::quit(&crate::vmm::vm_control_socket(work)) {
             Ok(()) if exited_by(ch, Instant::now() + QUIT_GRACE).await => {}
             Ok(()) => eprintln!(
-                "virtkit: the VM did not end within {}s of asking it to; killed",
+                "virtkit: the VM did not end within {}s of asking it to; ending it by signal",
                 QUIT_GRACE.as_secs()
             ),
-            Err(e) => eprintln!("virtkit: asking the VM to end: {e:#}; killed"),
+            Err(e) => eprintln!("virtkit: asking the VM to end: {e:#}; ending it by signal"),
         }
-        // ESRCH (it exited meanwhile) leaves nothing to kill.
-        let _ = ch.kill();
     }
-    let _ = ch.wait();
+    crate::shutdown::kill_and_reap(ch);
 }
 
 /// [`force_off`] from synchronous code, as [`power_off_blocking`] runs [`power_off`].
@@ -1185,9 +1186,8 @@ pub fn force_off_blocking(ch: &mut Child, work: &Path) {
             .join()
     });
     if !matches!(ended, Ok(Some(()))) {
-        // No runtime to ask the VM with: kill it; ESRCH, it is gone already.
-        let _ = ch.kill();
-        let _ = ch.wait();
+        // Runtime creation failed or the worker panicked.
+        crate::shutdown::kill_and_reap(ch);
     }
 }
 
@@ -2613,10 +2613,9 @@ mod tests {
         assert!(format!("{err:#}").contains("in use"), "{err:#}");
     }
 
-    /// A VMM whose control socket cannot be reached is killed at once, not after the quit
-    /// grace, and reaped.
+    /// An unreachable control socket skips the quit grace. Signal and reap the VMM.
     #[test]
-    fn a_vmm_that_cannot_be_asked_to_quit_is_killed_and_reaped() {
+    fn a_vmm_that_cannot_be_asked_to_quit_is_ended_and_reaped() {
         let work = std::env::temp_dir().join(format!("vk-force-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).unwrap();

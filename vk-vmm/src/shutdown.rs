@@ -18,6 +18,8 @@ use anyhow::Result;
 use vk_core::addr::SocketAddr;
 use vk_core::status::{BOOT_PROBE_BUDGET, get_status_within};
 
+use crate::libkrun_sys::QUIT_BACKSTOP;
+
 /// Maximum guest shutdown time, including the poweroff request. A systemd guest stops its units
 /// within this (its per-unit default is 90 s, though a service unit rarely approaches it).
 /// `vk-agent init` gives the guest's other processes 10 s (`TERM_GRACE` in
@@ -318,7 +320,38 @@ async fn agent_command(addr: &SocketAddr, command: &str, budget: Duration) -> Re
     Ok(result.code == Some(0))
 }
 
+/// Allow the keeper time to exit after it kills a stuck boot child at [`QUIT_BACKSTOP`].
+pub const END_GRACE: Duration = QUIT_BACKSTOP.saturating_add(Duration::from_secs(2));
+
+/// Stop and reap `child` without guest cooperation. SIGUSR2 asks the VM to flush its disks
+/// and exit with its keeper (`libkrun_sys::keep`). Fall back to SIGKILL after [`END_GRACE`]
+/// or immediately if the pid won't fit in an `i32`. Killing only the keeper can leave a guest
+/// that ignores the power button running for over a minute on its replacement's disks.
 pub fn kill_and_reap(child: &mut Child) {
+    end_and_reap(child, libc::SIGUSR2);
+}
+
+/// Like [`kill_and_reap`] for a VM with only disposable writable disks. SIGPWR skips the flush.
+pub fn cut_power(child: &mut Child) {
+    end_and_reap(child, libc::SIGPWR);
+}
+
+/// Signal all `children` before waiting for any. SIGPWR also terminates non-VMM helpers.
+pub fn cut_power_all(children: &mut [Child]) {
+    for child in children.iter_mut() {
+        // Once reaped, its pid may be another process's.
+        if child.try_wait().ok().flatten().is_none() {
+            signal_child(child, libc::SIGPWR);
+        }
+    }
+    children.iter_mut().for_each(cut_power);
+}
+
+fn end_and_reap(child: &mut Child, sig: libc::c_int) {
+    // An unreadable status counts as alive. Once reaped, its pid may be another process's.
+    if child.try_wait().ok().flatten().is_none() && signal_child(child, sig) {
+        wait_exit(child, Instant::now() + END_GRACE);
+    }
     // A child that already exited makes kill fail; wait then just returns its status.
     let _ = child.kill();
     let _ = child.wait();
@@ -512,12 +545,15 @@ fn signal_child(child: &Child, sig: libc::c_int) -> bool {
 
 /// Wait until `deadline` for the VMM `child` to exit.
 pub fn wait_exit(child: &mut Child, deadline: Instant) {
+    // Short at first: a VM ended rather than powered off is gone in milliseconds.
+    let mut step = Duration::from_millis(1);
     while Instant::now() < deadline {
         // An unreadable status is taken as alive: keep waiting, the deadline bounds it.
         if child.try_wait().ok().flatten().is_some() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(step);
+        step = (step * 2).min(Duration::from_millis(50));
     }
 }
 
@@ -605,6 +641,46 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(200));
         assert!(child.try_wait().unwrap().is_none());
         kill_and_reap(&mut child);
+    }
+
+    /// The mock keeper stops its VM on either signal. Both must exit for stdout to reach EOF.
+    #[test]
+    fn a_forced_end_takes_the_vm_with_its_keeper() {
+        use std::io::{BufRead, Read};
+        for (sig, end) in [
+            ("USR2", kill_and_reap as fn(&mut Child)),
+            ("PWR", cut_power),
+        ] {
+            let script = format!("trap 'kill $!; wait $!; exit 0' {sig}; sleep 3600 & echo; wait");
+            let mut keeper = crate::testchild::Kept::spawn(
+                std::process::Command::new("sh")
+                    .args(["-c", &script])
+                    .stdout(std::process::Stdio::piped()),
+            );
+            let mut out = std::io::BufReader::new(keeper.stdout.take().unwrap());
+            out.read_line(&mut String::new()).unwrap();
+            end(&mut keeper);
+            assert!(keeper.try_wait().unwrap().is_some());
+            assert_eq!(out.read_to_end(&mut Vec::new()).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_power_cut_ends_helpers_that_are_no_vm_too() {
+        let mut children: Vec<Child> = (0..2)
+            .map(|_| {
+                std::process::Command::new("sleep")
+                    .arg("3600")
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        cut_power_all(&mut children);
+        for child in &mut children {
+            use std::os::unix::process::ExitStatusExt;
+            let status = child.try_wait().unwrap().unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGPWR));
+        }
     }
 
     #[test]

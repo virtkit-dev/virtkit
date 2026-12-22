@@ -135,6 +135,11 @@ All notable changes to virtkit will be documented in this file.
 - **UEFI guests no longer hang with a blank console** when `vk` was built without
   firmware and `VIRTKIT_UEFI_FIRMWARE` supplies it.
 - **`vk run --detach`** reports whether it started a VM or just compose services.
+- **`vk stop` and run teardown now stop unresponsive VMs.** A guest could keep running
+  for a minute alongside its replacement on the same disk. CI service VMs now stop with
+  their job.
+- **A compose primary with `persist_root` or an `overlay,persist` volume** is asked to power
+  off when its run ends, as one with a disk volume is.
 
 ## [0.140.1] - 2026-12-21
 

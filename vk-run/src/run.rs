@@ -3641,13 +3641,15 @@ async fn build_and_boot(
             .with_context(|| format!("--disk {}: cannot access", path.display()))?;
         disks.push(crate::vmm::Disk::raw(abs, *readonly));
     }
-    // Writable `disk` volumes and `--disk` images outlive the VM, so request guest poweroff
-    // before killing it. Runs backed only by the throwaway overlay or host shares retain
-    // immediate teardown; overlay writes are discarded and share writes are already host-owned.
+    // Writable `disk` and `overlay,persist` volumes, `--disk` images and a persistent root
+    // outlive the VM, so request guest poweroff before ending it. Runs backed only by the
+    // throwaway overlay or host shares retain immediate teardown; overlay writes are discarded
+    // and share writes are already host-owned.
     let persistent = primary_volumes
         .iter()
         .chain(&args.volumes)
-        .any(|v| v.disk && !v.read_only)
+        .any(|v| (v.disk && !v.read_only) || v.persist)
+        || primary_persist_root.is_some()
         || args.extra_disks.iter().any(|(_, readonly)| !readonly)
         || boot_disk.is_some();
     let usb_selectors: Vec<String> = primary_idx
@@ -4136,7 +4138,7 @@ async fn start_eager(
 
 /// The primary's power-off state when [`teardown_run`] takes over.
 enum PowerOff<'a> {
-    /// No power-off: a guest without a writable disk has nothing to lose to the kill.
+    /// Skip guest shutdown when all writable disks are disposable.
     Skip,
     /// No request yet. Thaw via the control socket, then ask the agent at this address.
     /// Press the power button if the request fails.
@@ -4185,6 +4187,7 @@ fn teardown_run(
         let _ = f.wait();
     }
     let mut deadline = Instant::now() + crate::shutdown::STOP_GRACE;
+    let throwaway = matches!(primary, PowerOff::Skip);
     let (powering_off, services) = match primary {
         PowerOff::Accepted { at, services } => {
             deadline = at + crate::shutdown::STOP_GRACE;
@@ -4215,8 +4218,11 @@ fn teardown_run(
     if powering_off {
         crate::shutdown::wait_exit(ch, deadline);
     }
-    let _ = ch.kill();
-    let _ = ch.wait();
+    if throwaway {
+        crate::shutdown::cut_power(ch);
+    } else {
+        crate::shutdown::kill_and_reap(ch);
+    }
     for mut child in aux_children.drain(..) {
         let _ = child.kill();
         let _ = child.wait();
